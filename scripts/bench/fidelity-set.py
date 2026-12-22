@@ -123,6 +123,57 @@ class ProbeClient:
         return chat
 
 
+class NemoChonkProbe(ProbeClient):
+    """Render v2 continuations with the same Tekken engine that produces the IDs."""
+
+    identity = {"text_source": "engine", "do_sample": False}
+
+    def __init__(self, base, token, timeout, arm, pin, topup_b):
+        if topup_b < 0 or topup_b % 2:
+            raise ValueError("NemoChonk v2 requires nonnegative even B topups")
+        arm_policy(arm, pin["checkpoint"])
+        if (any(arm.get(k) != v for k, v in pin.items()) or arm.get("core_view") != "original"
+                or not arm.get("engine_commit")):
+            raise ValueError("NemoChonk v2 requires the pinned original engine arm")
+        super().__init__(base, token, timeout)
+        self.arm = arm
+        self.server = None
+
+    def __call__(self, body):
+        chat = super().__call__(body)
+        server = chat.get("server", {})
+        build = server.get("build", {})
+        if (server.get("family") != "nemochonk" or server.get("model") != self.arm["checkpoint"]
+                or pathlib.Path(server.get("snapshot") or "").name != self.arm["snapshot_revision"]
+                or build.get("commit") != self.arm["engine_commit"] or build.get("dirty") is not False
+                or (self.server is not None and server != self.server)):
+            raise ValueError("NemoChonk probe server differs from pinned generation arm")
+        generated = chat["probe"]["generated"]
+        if len(generated) > body["max_tokens"]:
+            raise ValueError("NemoChonk probe exceeded max_tokens")
+        if len(generated) < body["max_tokens"] and generated[-1] != 2:  # pinned Tekken </s>
+            raise ValueError("NemoChonk probe stopped before max_tokens without EOS")
+        self.server = server
+        return chat
+
+    def prompt(self, body):
+        # The probe requires generation. Only the prompt participates in rendering.
+        chat = self({**body, "max_tokens": 1})
+        return {"probe": {"prompt_ids": chat["probe"]["prompt_ids"]}}
+
+    def conversation(self, body, messages, *, provenance):
+        # Tekken requires a distinct reply for each call, even when rendering
+        # only the unscored suffix. Never execute tools or mutate live history.
+        calls = messages[-2].get("tool_calls") or []
+        if calls:
+            replies = [{"role": "tool", "tool_call_id": call["id"], "content": V2_TOOL_UNAVAILABLE}
+                       for call in calls]
+            messages = [*messages[:-1], *replies, messages[-1]]
+            provenance["trailing_render_tool_replies"] = {
+                "count": len(replies), "content": V2_TOOL_UNAVAILABLE, "role": "ctx"}
+        return self.prompt({**body, "messages": messages})["probe"]["prompt_ids"]
+
+
 def arm_policy(arm: dict, checkpoint: str) -> None:
     if arm.get("checkpoint") != checkpoint:
         raise ValueError("arm checkpoint differs from requested checkpoint")
@@ -457,7 +508,7 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         padding = max(0, start + 512 - len(tokens))
         trailing = None
         if recipe == "v2" and padding:
-            native = native_trailing_context(body, chat, tokens, roles, padding)
+            native = native_trailing_context(body, chat, tokens, roles, padding, continuation)
             if native is not None:
                 tokens, roles = native
                 trailing = "native user turn"
@@ -577,7 +628,7 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         info.update(scored_end_turn=kept, turns_generated=len(turns))
         return tokens, roles, window_chat, body, turns[:kept], info, chat
 
-    def native_trailing_context(body, chat, tokens, roles, padding):
+    def native_trailing_context(body, chat, tokens, roles, padding, continuation):
         """#431: trailing repository text as a checkpoint-native user turn (all ctx)."""
         if not hasattr(probe, "conversation"):
             raise ValueError("recipe v2 needs the backend's checkpoint chat renderer")
@@ -586,7 +637,11 @@ def build_set(*, family: str, model: str, checkpoint: str, version: str, arm: di
         if chat.get("tool_calls"):
             assistant["tool_calls"] = chat["tool_calls"]
         text = corpus[:max(4096, padding * 8)]
-        rendered = probe.conversation(body, body["messages"] + [assistant, {"role": "user", "content": text}])
+        messages = body["messages"] + [assistant, {"role": "user", "content": text}]
+        if isinstance(probe, NemoChonkProbe):
+            rendered = probe.conversation(body, messages, provenance=continuation)
+        else:
+            rendered = probe.conversation(body, messages)
         if rendered[:len(tokens)] != tokens:
             return None
         suffix = rendered[len(tokens):len(tokens) + padding]
@@ -1470,7 +1525,11 @@ def main(argv=None):
             if any(arm.get(k, v) != v for k, v in pin.items()):
                 p.error("generation arm differs from the official Flash snapshot")
             arm.update(pin)
-        probe = ProbeClient(a.base_url, a.bench_token, a.timeout)
+        if a.family == "nemochonk" and a.recipe == "v2":
+            probe = NemoChonkProbe(a.base_url, a.bench_token, a.timeout, arm, pin, a.topup_b)
+            arm.update(probe.identity)
+        else:
+            probe = ProbeClient(a.base_url, a.bench_token, a.timeout)
         if a.backend != "probe":
             if not a.response_cache or a.checkpoint != a.model:
                 p.error("own-text backends require --response-cache and --checkpoint equal to --model")

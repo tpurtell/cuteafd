@@ -318,53 +318,138 @@ pub fn check_submission_faults(schedule: &Schedule) -> Result<(), Deadlock> {
     Ok(())
 }
 
+/// Stream lane on one GPU for [`check_reuse`]: `0` is the compute stream, `1` is the copy stream.
+#[cfg(any(test, feature = "test-support"))]
+pub const MAIN_STREAM: usize = 0;
+#[cfg(any(test, feature = "test-support"))]
+pub const COPY_STREAM: usize = 1;
+
 /// One operation of a recorded run, for [`check_reuse`]. Planes are host-unique address ranges on either GPU.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// `gpu`'s stream reads or writes its own plane.
-    Use { gpu: usize, plane: std::ops::Range<usize>, what: String },
-    /// `gpu`'s stream writes the plane on the other GPU.
-    Write { gpu: usize, plane: std::ops::Range<usize> },
-    Signal { gpu: usize, flag: usize },
-    Wait { gpu: usize, flag: usize },
+    /// `(gpu, stream)` reads `plane` (a local source buffer, a peer receive buffer, or a kernel input).
+    Read { gpu: usize, stream: usize, plane: std::ops::Range<usize>, what: String },
+    /// `(gpu, stream)` writes `plane` (a local output/scratch or the peer's receive buffer).
+    Write { gpu: usize, stream: usize, plane: std::ops::Range<usize>, what: String },
+    /// `(gpu, stream)` publishes peer flag `flag`.
+    Signal { gpu: usize, stream: usize, flag: usize },
+    /// `(gpu, stream)` waits on peer flag `flag`.
+    Wait { gpu: usize, stream: usize, flag: usize },
+    /// `(gpu, stream)` records intra-GPU CUDA event `event`.
+    Record { gpu: usize, stream: usize, event: usize },
+    /// `(gpu, stream)` waits on the most recent record of CUDA event `event`.
+    WaitEvent { gpu: usize, stream: usize, event: usize },
 }
 
-/// Whether every plane that the GPUs write for each other is safe to reuse, at any relative speed. `steps` are in the
-/// order the host queued them. Only two things order the GPUs' work: each GPU runs its own steps in order, and a wait
-/// follows its signal. By those alone, a write must follow every earlier use of the plane, and a use every earlier write.
-/// A wait whose signal isn't queued yet is an error too.
+/// Whether every plane touched across streams (either across the two GPUs or between a GPU's compute and copy
+/// streams) is safe from read-after-write, write-after-read, and write-after-write hazards at any relative speed.
+/// `steps` are in host issue order. Three mechanisms establish happens-before over the four streams
+/// `(gpu in 0..2, stream in 0..2)`:
+/// 1. Each stream executes its own steps in FIFO order.
+/// 2. A peer `Wait(flag)` follows its matching `Signal(flag)` from the other GPU (FIFO per flag).
+/// 3. A `WaitEvent(event)` follows the latest `Record(event)` on the same GPU.
+/// Also verifies that two streams on the same GPU never concurrently publish the same peer `flag` without
+/// happens-before ordering (protecting `send_state`), and that no `Wait` or `WaitEvent` precedes its producer.
 #[cfg(any(test, feature = "test-support"))]
 pub fn check_reuse(steps: &[Step]) -> Result<(), String> {
     let overlap = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| a.start < b.end && b.start < a.end;
-    let written: Vec<_> = steps.iter().filter_map(|step| match step { Step::Write { plane, .. } => Some(plane), _ => None }).collect();
-    // `seen[g]`: how many steps of each GPU are certainly done when `g` gets here, its own included.
-    let mut seen = [[0usize; 2]; 2];
-    let mut signals: HashMap<usize, VecDeque<[usize; 2]>> = HashMap::new();
-    let mut uses: Vec<(usize, usize, &std::ops::Range<usize>, &String)> = Vec::new();
-    let mut writes: Vec<(usize, usize, &std::ops::Range<usize>)> = Vec::new();
+    let lane_of = |gpu: usize, stream: usize| -> Result<usize, String> {
+        if gpu >= 2 || stream >= 2 {
+            return Err(format!("invalid stream lane (gpu={gpu}, stream={stream})"));
+        }
+        Ok(gpu * 2 + stream)
+    };
+    let lane_name = |lane: usize| format!("gpu{} {}", lane / 2, if lane % 2 == 0 { "main" } else { "copy" });
+    // Only planes ever accessed by a copy stream or written for the peer can race across streams.
+    // Specifically: any plane touched by more than one distinct stream lane.
+    let mut lane_mask: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
     for step in steps {
-        let (Step::Use { gpu, .. } | Step::Write { gpu, .. } | Step::Signal { gpu, .. } | Step::Wait { gpu, .. }) = *step;
-        seen[gpu][gpu] += 1;
-        let (now, peer) = (seen[gpu][gpu], seen[gpu][1 - gpu]);
+        let (gpu, stream, plane) = match step {
+            Step::Read { gpu, stream, plane, .. } | Step::Write { gpu, stream, plane, .. } => (*gpu, *stream, plane),
+            _ => continue,
+        };
+        let bit = 1u8 << lane_of(gpu, stream)?;
+        if let Some((_, mask)) = lane_mask.iter_mut().find(|(other, _)| other == plane) {
+            *mask |= bit;
+        } else {
+            lane_mask.push((plane.clone(), bit));
+        }
+    }
+    let cross_stream_planes: Vec<_> = lane_mask.iter()
+        .filter(|(p, mask)| mask.count_ones() > 1 || lane_mask.iter().any(|(q, m2)| (*m2 & !*mask) != 0 && overlap(p, q)))
+        .map(|(p, _)| p.clone())
+        .collect();
+    let is_shared = |plane: &std::ops::Range<usize>| cross_stream_planes.iter().any(|other| overlap(other, plane));
+
+    // `seen[l][k]`: how many steps of lane `k` are guaranteed complete when lane `l` executes its current step.
+    let mut seen = [[0usize; 4]; 4];
+    let mut signals: HashMap<usize, VecDeque<(usize, [usize; 4])>> = HashMap::new();
+    let mut events: HashMap<usize, (usize, [usize; 4])> = HashMap::new();
+    // Per (gpu, flag): last (lane, step_index) that signaled `flag` (protects per-flag `send_state`).
+    let mut flag_senders: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+    let mut reads: Vec<(usize, usize, &std::ops::Range<usize>, &String)> = Vec::new();
+    let mut writes: Vec<(usize, usize, &std::ops::Range<usize>, &String)> = Vec::new();
+
+    for step in steps {
+        let (gpu, stream) = match *step {
+            Step::Read { gpu, stream, .. } | Step::Write { gpu, stream, .. }
+            | Step::Signal { gpu, stream, .. } | Step::Wait { gpu, stream, .. }
+            | Step::Record { gpu, stream, .. } | Step::WaitEvent { gpu, stream, .. } => (gpu, stream),
+        };
+        let lane = lane_of(gpu, stream)?;
+        seen[lane][lane] += 1;
+        let now = seen[lane][lane];
         match step {
-            Step::Use { plane, what, .. } => {
-                if !written.iter().any(|other| overlap(other, plane)) { continue; }
-                if writes.iter().any(|(by, at, other)| *by != gpu && *at > peer && overlap(other, plane)) {
-                    return Err(format!("gpu{gpu} may run {what} before the other GPU's write has landed"));
+            Step::Read { plane, what, .. } => {
+                if !is_shared(plane) { continue; }
+                if let Some(&(by, _, _, writer)) = writes.iter().find(|&&(by, at, other, _)| by != lane && at > seen[lane][by] && overlap(other, plane)) {
+                    return Err(format!("{} may run {what} before {}'s write ({writer}) has landed", lane_name(lane), lane_name(by)));
                 }
-                uses.push((gpu, now, plane, what));
+                reads.push((lane, now, plane, what));
             }
-            Step::Write { plane, .. } => {
-                if let Some((.., what)) = uses.iter().find(|(by, at, other, _)| *by != gpu && *at > peer && overlap(other, plane)) {
-                    return Err(format!("gpu{gpu} may overwrite a plane that gpu{} still uses in {what}", 1 - gpu));
+            Step::Write { plane, what, .. } => {
+                if !is_shared(plane) { continue; }
+                if let Some(&(by, _, _, reader)) = reads.iter().find(|&&(by, at, other, _)| by != lane && at > seen[lane][by] && overlap(other, plane)) {
+                    return Err(format!("{} ({what}) may overwrite a plane that {} still uses in {reader}", lane_name(lane), lane_name(by)));
                 }
-                writes.push((gpu, now, plane));
+                if let Some(&(by, _, _, writer)) = writes.iter().find(|&&(by, at, other, _)| by != lane && at > seen[lane][by] && overlap(other, plane)) {
+                    return Err(format!("{} ({what}) may overwrite a plane while {} writes it in {writer}", lane_name(lane), lane_name(by)));
+                }
+                writes.push((lane, now, plane, what));
             }
-            Step::Signal { flag, .. } => signals.entry(*flag).or_default().push_back(seen[gpu]),
+            Step::Signal { flag, .. } => {
+                if let Some(&(prev_lane, prev_at)) = flag_senders.get(&(gpu, *flag)) {
+                    if prev_lane != lane && prev_at > seen[lane][prev_lane] {
+                        return Err(format!("{} signals flag {flag} concurrently with {}'s earlier signal on the same GPU",
+                            lane_name(lane), lane_name(prev_lane)));
+                    }
+                }
+                flag_senders.insert((gpu, *flag), (lane, now));
+                signals.entry(*flag).or_default().push_back((gpu, seen[lane]));
+            }
             Step::Wait { flag, .. } => {
-                let signal = signals.get_mut(flag).and_then(VecDeque::pop_front).ok_or(format!("gpu{gpu} waits before the signal is queued"))?;
-                seen[gpu][1 - gpu] = seen[gpu][1 - gpu].max(signal[1 - gpu]);
+                let (from_gpu, signal) = signals.get_mut(flag).and_then(VecDeque::pop_front)
+                    .ok_or_else(|| format!("{} waits before the signal is queued", lane_name(lane)))?;
+                if from_gpu == gpu {
+                    return Err(format!("{} waits on a signal published by the same GPU (flag {flag})", lane_name(lane)));
+                }
+                for k in 0..4 {
+                    seen[lane][k] = seen[lane][k].max(signal[k]);
+                }
+            }
+            Step::Record { event, .. } => {
+                events.insert(*event, (gpu, seen[lane]));
+            }
+            Step::WaitEvent { event, .. } => {
+                let &(ev_gpu, ev_clock) = events.get(event)
+                    .ok_or_else(|| format!("{} waits on unrecorded event {event}", lane_name(lane)))?;
+                if ev_gpu != gpu {
+                    return Err(format!("{} waits on an event recorded on gpu{ev_gpu}", lane_name(lane)));
+                }
+                for k in 0..4 {
+                    seen[lane][k] = seen[lane][k].max(ev_clock[k]);
+                }
             }
         }
     }
@@ -441,19 +526,93 @@ mod tests {
 
     #[test]
     fn a_plane_is_reused_only_after_a_signal_that_follows_its_last_use() {
-        let read = |gpu| Step::Use { gpu, plane: 8..16, what: "the sum".into() };
-        let (write, signal, wait) = (|gpu| Step::Write { gpu, plane: 0..64 }, |gpu, flag| Step::Signal { gpu, flag }, |gpu, flag| Step::Wait { gpu, flag });
+        let read = |gpu| Step::Read { gpu, stream: MAIN_STREAM, plane: 8..16, what: "the sum".into() };
+        let write = |gpu| Step::Write { gpu, stream: MAIN_STREAM, plane: 0..64, what: "a push".into() };
+        let signal = |gpu, flag| Step::Signal { gpu, stream: MAIN_STREAM, flag };
+        let wait = |gpu, flag| Step::Wait { gpu, stream: MAIN_STREAM, flag };
         let round = [write(0), signal(0, 0), wait(1, 0), read(1)];
         assert_eq!(check_reuse(&round), Ok(()));
         // A second write needs to know that the read is done; a signal from before the read doesn't say so.
         let again = |between: &[Step]| check_reuse(&[&round[..], between, &round[..]].concat());
         assert_eq!(again(&[signal(1, 1), wait(0, 1)]), Ok(()));
-        assert!(again(&[]).unwrap_err().contains("gpu0 may overwrite"));
+        assert!(again(&[]).unwrap_err().contains("gpu0 main (a push) may overwrite"));
         let early = [write(0), signal(0, 0), wait(1, 0), signal(1, 1), read(1), wait(0, 1), write(0)];
         assert!(check_reuse(&early).unwrap_err().contains("still uses in the sum"));
         // A read without its wait, and a wait that is queued first.
         assert!(check_reuse(&[write(0), signal(0, 0), read(1)]).unwrap_err().contains("has landed"));
         assert!(check_reuse(&[wait(1, 0), write(0), signal(0, 0)]).unwrap_err().contains("before the signal is queued"));
+    }
+
+    #[test]
+    fn copy_stream_overlap_checks_producer_ready_copy_done_and_flag_races() {
+        // GPU 0 produces two blocks [0..32) and [32..64) on main, sends each on copy stream,
+        // GPU 1 consumes each block on main as it arrives, and GPU 0 joins copy_done before
+        // overwriting its local source buffer or signaling the same flag on main stream.
+        let src = |r: std::ops::Range<usize>| r.start + 1000..r.end + 1000;
+        let dst = |r: std::ops::Range<usize>| r.start + 2000..r.end + 2000;
+        let valid = vec![
+            // Block 0: produce -> record(10) -> copy waits(10) -> read src0, write dst0, signal(0)
+            Step::Write { gpu: 0, stream: MAIN_STREAM, plane: src(0..32), what: "attn_o b0".into() },
+            Step::Record { gpu: 0, stream: MAIN_STREAM, event: 10 },
+            Step::WaitEvent { gpu: 0, stream: COPY_STREAM, event: 10 },
+            Step::Read { gpu: 0, stream: COPY_STREAM, plane: src(0..32), what: "push b0".into() },
+            Step::Write { gpu: 0, stream: COPY_STREAM, plane: dst(0..32), what: "push b0".into() },
+            Step::Signal { gpu: 0, stream: COPY_STREAM, flag: 0 },
+            // Block 1: produce -> record(11) -> copy waits(11) -> read src1, write dst1, signal(0) -> record(done=20)
+            Step::Write { gpu: 0, stream: MAIN_STREAM, plane: src(32..64), what: "attn_o b1".into() },
+            Step::Record { gpu: 0, stream: MAIN_STREAM, event: 11 },
+            Step::WaitEvent { gpu: 0, stream: COPY_STREAM, event: 11 },
+            Step::Read { gpu: 0, stream: COPY_STREAM, plane: src(32..64), what: "push b1".into() },
+            Step::Write { gpu: 0, stream: COPY_STREAM, plane: dst(32..64), what: "push b1".into() },
+            Step::Signal { gpu: 0, stream: COPY_STREAM, flag: 0 },
+            Step::Record { gpu: 0, stream: COPY_STREAM, event: 20 },
+            // GPU 0 main stream may concurrently read its own src0/src1 (read-read is safe).
+            Step::Read { gpu: 0, stream: MAIN_STREAM, plane: src(0..32), what: "local sum b0".into() },
+            Step::Read { gpu: 0, stream: MAIN_STREAM, plane: src(32..64), what: "local sum b1".into() },
+            // GPU 1 receives block 0 and block 1 in order on main stream.
+            Step::Wait { gpu: 1, stream: MAIN_STREAM, flag: 0 },
+            Step::Read { gpu: 1, stream: MAIN_STREAM, plane: dst(0..32), what: "peer sum b0".into() },
+            Step::Wait { gpu: 1, stream: MAIN_STREAM, flag: 0 },
+            Step::Read { gpu: 1, stream: MAIN_STREAM, plane: dst(32..64), what: "peer sum b1".into() },
+            // GPU 0 joins copy_done before reusing its local src buffer or signaling flag 0 on main.
+            Step::WaitEvent { gpu: 0, stream: MAIN_STREAM, event: 20 },
+            Step::Write { gpu: 0, stream: MAIN_STREAM, plane: src(0..64), what: "moe combine".into() },
+            // GPU 1 acknowledges consumption via flag 1 before GPU 0 reuses dst on main stream.
+            Step::Signal { gpu: 1, stream: MAIN_STREAM, flag: 1 },
+            Step::Wait { gpu: 0, stream: MAIN_STREAM, flag: 1 },
+            Step::Write { gpu: 0, stream: MAIN_STREAM, plane: dst(0..64), what: "next push".into() },
+            Step::Signal { gpu: 0, stream: MAIN_STREAM, flag: 0 },
+        ];
+        assert_eq!(check_reuse(&valid), Ok(()));
+
+        // 1. Drop producer-ready wait on copy stream for block 1 -> RAW hazard on src1.
+        let mut missing_ready = valid.clone();
+        missing_ready.retain(|s| !matches!(s, Step::WaitEvent { stream: COPY_STREAM, event: 11, .. }));
+        assert!(check_reuse(&missing_ready).unwrap_err().contains("before gpu0 main's write (attn_o b1) has landed"));
+
+        // 2. Drop copy_done wait on main stream -> WAR hazard when main overwrites src in moe combine.
+        let mut missing_done = valid.clone();
+        missing_done.retain(|s| !matches!(s, Step::WaitEvent { stream: MAIN_STREAM, event: 20, .. }));
+        assert!(check_reuse(&missing_done).unwrap_err().contains("gpu0 copy still uses in push"));
+
+        // 3. Even without src reuse, dropping copy_done catches a main/copy send_state race on flag 0.
+        let mut flag_race = valid.clone();
+        flag_race.retain(|s| !(matches!(s, Step::WaitEvent { stream: MAIN_STREAM, event: 20, .. })
+            || matches!(s, Step::Write { what, .. } if what == "moe combine")));
+        // Drop the peer ack from GPU 1 too so main doesn't transitively see copy's signal via GPU 1.
+        flag_race.retain(|s| !(matches!(s, Step::Signal { gpu: 1, .. } | Step::Wait { gpu: 0, .. })
+            || matches!(s, Step::Write { what, .. } if what == "next push")));
+        assert!(check_reuse(&flag_race).unwrap_err().contains("signals flag 0 concurrently"));
+
+        // 4. Waiting on an unrecorded event fails closed.
+        assert!(check_reuse(&[Step::WaitEvent { gpu: 0, stream: COPY_STREAM, event: 99 }])
+            .unwrap_err().contains("unrecorded event 99"));
+
+        // 5. Waiting for only block 0 then reading block 1 fails closed.
+        let mut early_peer_read = valid.clone();
+        early_peer_read.retain(|s| !matches!(s, Step::Wait { gpu: 1, flag: 0, .. }));
+        early_peer_read.insert(15, Step::Wait { gpu: 1, stream: MAIN_STREAM, flag: 0 });
+        assert!(check_reuse(&early_peer_read).unwrap_err().contains("before gpu0 copy's write (push b1) has landed"));
     }
 
     #[test]

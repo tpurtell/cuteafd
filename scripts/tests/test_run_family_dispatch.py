@@ -1508,6 +1508,8 @@ if "--resolve-settings-only" in args:
     hf = Path(os.environ["HF_HOME"])
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
     if "STUB_LING_SPECULATOR" in os.environ and args[args.index("--speculator") + 1] == "auto":
+        if not os.environ["STUB_LING_SPECULATOR"]:
+            sys.exit(2)
         print(json.dumps(dict(speculator=os.environ["STUB_LING_SPECULATOR"])))
         sys.exit(0)
     if "/run/cuteafd-p3d-kv-check.config" in args:
@@ -3288,6 +3290,11 @@ def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path):
     result = _family_launch_result(tmp_path, config, "test/glmf", keys, restart=True)
     assert result.returncode != 0 and "EXL3_PREFILL=int8: refused by the plan above; nothing was stopped" in result.stderr, result.stderr
     assert "rm -f" not in result.stderr and not _deployment_plans(result), result.stderr
+    probe = next(line for line in result.stderr.splitlines() if "--resolve-settings-only" in line)
+    assert _kv_flag(probe, "--speculator") == "off"
+    assert _kv_flag(probe, "--config") == "/run/cuteafd-kv-check.config"
+    mount = next(arg for arg in shlex.split(probe) if arg.endswith(":/run/cuteafd-kv-check.config:ro"))
+    assert not Path(mount.split(":")[0]).exists()
     (tmp_path / "fitq").mkdir()
     result = _family_launch_result(tmp_path / "fitq", GLMF_FITQ_CONFIG, "test/glmf", keys, restart=True)
     assert result.returncode == 0 and _deployment_plans(result), result.stderr
@@ -4088,11 +4095,11 @@ LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"
 LING_KEYS = "RTX_GPUS=1\nSPARK_COUNT=4\n"
 
 
-def _ling_launch(tmp_path, extra="", *, planned="mtp", base_keys=LING_KEYS):
+def _ling_launch(tmp_path, extra="", *, planned="mtp", base_keys=LING_KEYS, restart=False, physical_gpus=None):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ling3/fixtures/config.json").read_text())
     return _family_launch_result(
         tmp_path, config, LING_MODEL, base_keys + extra, extra_args=("--wip", "ling-test"),
-        extra_env={"STUB_LING_SPECULATOR": planned},
+        extra_env={"STUB_LING_SPECULATOR": planned}, restart=restart, physical_gpus=physical_gpus,
     )
 
 
@@ -4149,6 +4156,16 @@ def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, pl
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    probes = [line for line in lines if "--resolve-settings-only" in line]
+    auto = "SPECULATOR=off" not in extra and "SPECULATOR=mtp" not in extra
+    assert len(probes) == int(auto and "--split-device" not in serve)
+    if probes:
+        probe = probes[0]
+        assert _kv_flag(probe, "--network") == "none"
+        assert _kv_flag(probe, "--checkpoint-model-id") == LING_MODEL
+        assert _kv_flag(probe, "--speculator") == "auto"
+        assert _kv_flag(probe, "--rtx") == _kv_flag(plan, "--rtx") == "1"
+        assert "--config" not in probe and "--deployment" not in probe
     assert f"--speculator {want_spec}" in plan
     assert _kv_flag(plan, "--native-mtp-layers") == want_depth
     if want_spec == "mtp":
@@ -4157,11 +4174,22 @@ def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, pl
         assert "--mtp" not in serve
 
 
-def test_ling_refuses_unresolved_auto_before_deployment(tmp_path):
-    result = _ling_launch(tmp_path, planned="auto")
-    assert result.returncode != 0
-    assert "Ling planner did not resolve SPECULATOR=auto" in result.stderr
+@pytest.mark.parametrize("planned,message", [
+    ("auto", "Ling planner did not resolve SPECULATOR=auto"),
+    ("", "Ling could not resolve the checkpoint speculator"),
+])
+def test_ling_refuses_unresolved_auto_before_restart(tmp_path, planned, message):
+    result = _ling_launch(tmp_path, planned=planned, restart=True)
+    assert result.returncode != 0 and message in result.stderr, result.stderr
     assert "--deployment" not in result.stderr
+    _nothing_stopped(result)
+
+
+def test_ling_unavailable_second_gpu_fails_before_auto_probe(tmp_path):
+    result = _ling_launch(tmp_path, "RTX_GPUS=2\n", physical_gpus=(0,), restart=True)
+    assert result.returncode == 2 and "requires two physical coordinator GPUs" in result.stderr
+    assert "--resolve-settings-only" not in result.stderr and "--deployment" not in result.stderr
+    _nothing_stopped(result)
 
 
 def test_ling_unset_rtx_gpus_on_two_gpu_host_keeps_one_rtx_and_mtp(tmp_path):
@@ -4177,10 +4205,16 @@ def test_ling_unset_rtx_gpus_on_two_gpu_host_keeps_one_rtx_and_mtp(tmp_path):
     assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == "3"
 
 
-@pytest.mark.parametrize("placement", ["auto", "layers"])
-def test_ling_two_rtx_tp2_uses_layers_attention_and_split_device(tmp_path, placement):
-    result = _ling_launch(tmp_path, f"RTX_GPUS=2\nATTENTION_PLACEMENT={placement}\nRTX_EXPERT_LAYERS=auto\n")
+@pytest.mark.parametrize("request_key,placement", [
+    ("RTX_GPUS=2", "auto"),
+    ("COORDINATOR_GPUS=1,0", "layers"),
+    ("COORDINATOR_SPLIT=heads", "auto"),
+])
+def test_ling_two_rtx_tp2_uses_layers_attention_and_split_device(tmp_path, request_key, placement):
+    result = _ling_launch(tmp_path, f"{request_key}\nATTENTION_PLACEMENT={placement}\nRTX_EXPERT_LAYERS=auto\n",
+                          base_keys="SPARK_COUNT=4\n")
     assert result.returncode == 0, result.stderr
+    assert "--resolve-settings-only" not in result.stderr
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
@@ -5270,6 +5304,14 @@ def test_qwen_moe_drafter_rules_follow_the_serving_coordinator_count(tmp_path):
         assert _kv_flag(plan, "--drafter-snapshot").endswith(QWEN_MOE_DFLASH2)
         for command in (plan, serve):
             assert ("--qwen4-moe-prefix-draft" in command) == bool(extra), command
+    # Auto selects both visible cards for Qwen4 MoE, even without an explicit pair.
+    auto = _family_launch_result(tmp_path / "auto", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                 "SPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n",
+                                 physical_gpus=(0, 1), root_launcher=True)
+    assert auto.returncode == 0, auto.stderr
+    assert "note: Qwen4 MoE on 2 RTX with no Spark experts drafts with DFlash2" in auto.stderr
+    serve = next(line for line in auto.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(serve, "--split-device") == "1"
     # The same two cards serving as two whole-layer owners refuse the warm ring.
     dual = _family_launch_result(tmp_path / "dual", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
                                  "COORDINATOR_GPUS=0,1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"

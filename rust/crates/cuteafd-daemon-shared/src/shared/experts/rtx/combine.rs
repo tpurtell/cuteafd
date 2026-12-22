@@ -1058,7 +1058,16 @@ pub mod host_kernels {
     /// Host counterpart of `cuteafd_f32_add_async` (`residual.cu`).
     /// # Safety
     /// All three pointers must address `count` host elements.
-    pub unsafe extern "C" fn add(a: *const f32, b: *const f32, out: *mut f32, count: usize, _: *mut c_void) -> i32 {
+    pub unsafe extern "C" fn add(a: *const f32, b: *const f32, out: *mut f32, count: usize, stream: *mut c_void) -> i32 {
+        let bytes = count * 4;
+        let emit = TRACE.with_borrow_mut(|(emit, sums)| {
+            if emit.is_some() {
+                sums.push(Sum { stream: stream as usize, inputs: [(a as usize, bytes), (b as usize, bytes)], output: (out as usize, bytes) });
+            }
+            *emit
+        });
+        // SAFETY: the test keeps the emitter's library loaded until it ends the trace.
+        if let Some(emit) = emit { unsafe { emit(b'+' as _) }; }
         for i in 0..count { unsafe { *out.add(i) = *a.add(i) + *b.add(i) }; }
         0
     }
@@ -1073,11 +1082,22 @@ pub mod host_kernels {
         out: *mut c_void,
         count: u64,
         dtype: u32,
-        _stream: *mut c_void,
+        stream: *mut c_void,
     ) -> i32 {
         if count == 0 || dtype > 1 || out.is_null() {
             return 1;
         }
+        let in0 = if routed.is_null() { (0, 0) } else { (routed as usize, count as usize * 4) };
+        let in1 = if shared.is_null() { (0, 0) } else { (shared as usize, count as usize * 2) };
+        let out_bytes = count as usize * if dtype == 1 { 4 } else { 2 };
+        let emit = TRACE.with_borrow_mut(|(emit, sums)| {
+            if emit.is_some() {
+                sums.push(Sum { stream: stream as usize, inputs: [in0, in1], output: (out as usize, out_bytes) });
+            }
+            *emit
+        });
+        // SAFETY: the test keeps the emitter's library loaded until it ends the trace.
+        if let Some(emit) = emit { unsafe { emit(b'+' as _) }; }
         for i in 0..count as usize {
             // SAFETY: caller's host-memory fixture buffers cover `count` elements.
             unsafe {

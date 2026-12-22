@@ -1,5 +1,7 @@
 """Lean generated-vs-context provenance contract tests for scripts/bench/fidelity-set.py."""
 import importlib.util
+import io
+import json
 import pathlib
 from types import SimpleNamespace
 
@@ -88,13 +90,15 @@ class HistoryRewritingAPI(FakeAPI):
         return self.renderer.conversation_ids(body, rewritten)
 
 
-def make_api(probe, recipe, corpus):
+def make_api(probe, recipe, corpus, *, family="mistral_large4", arm=None):
+    if arm is None:
+        arm = {"checkpoint": "test-model", "snapshot_revision": "r", "config_sha256": "c", "tokenizer_sha256": "t"}
     return builder.build_set(
-        family="mistral_large4",
-        model="test-model",
-        checkpoint="test-model",
+        family=family,
+        model=arm["checkpoint"],
+        checkpoint=arm["checkpoint"],
         version="t",
-        arm={"checkpoint": "test-model", "snapshot_revision": "r", "config_sha256": "c", "tokenizer_sha256": "t"},
+        arm=arm,
         tokenizer=FakeTokenizer(),
         probe=probe,
         recipe=recipe,
@@ -144,3 +148,98 @@ def test_repo_files_match_wire_free_recipe_and_exist_on_disk():
         resolved = (ROOT / path).resolve()
         assert resolved.is_relative_to(ROOT.resolve()), f"REPO_FILES path escapes repo root: {path}"
         assert resolved.is_file(), f"REPO_FILES entry missing on disk: {path}"
+
+
+@pytest.fixture
+def nemo_arm():
+    import runpy
+    sources = runpy.run_path(str(ROOT / "python/reference/families/nemochonk/sources.py"))
+    pin = dict(checkpoint=sources["CHECKPOINT"], snapshot_revision=sources["REVISION"],
+               tokenizer_sha256=sources["TEKKEN"], config_sha256=sources["PARAMS"], tokenizer_kind="tekken")
+    arm = dict(**pin, head="bf16",
+               activations="family_native", kv="family_native", state="family_native",
+               speculation=False, prefix_cache=False, core_view="original")
+    return dict(arm, engine_commit="34a5d02735193dfd91428a1613dd7846219e85f3"), pin
+
+
+def test_nemochonk_v2_rejects_unpinned_engine_and_non_original_view(nemo_arm):
+    arm, pin = nemo_arm
+    with pytest.raises(ValueError, match="pinned original"):
+        builder.NemoChonkProbe("", None, 1, dict(arm, engine_commit=None), pin, 0)
+    with pytest.raises(ValueError, match="pinned original"):
+        builder.NemoChonkProbe("", None, 1, dict(arm, core_view="k8-compact"), pin, 0)
+    for invalid in (-2, 1):
+        with pytest.raises(ValueError, match="even B topups"):
+            builder.NemoChonkProbe("", None, 1, arm, pin, invalid)
+
+
+def test_nemochonk_v2_transport(monkeypatch, nemo_arm):
+    arm, pin = nemo_arm
+    probe = builder.NemoChonkProbe("http://localhost", "test", 1, arm, pin, 12)
+    server = dict(family="nemochonk", model=pin["checkpoint"], snapshot=pin["snapshot_revision"],
+                  build={"commit": arm["engine_commit"], "dirty": False})
+    body = {"messages": [{"role": "user", "content": "Inspect files"}], "max_tokens": 1024}
+    requests = []
+    generated = [2]
+
+    def transport(request, timeout):
+        payload = json.loads(request.data)
+        assert payload["spec"]["cold"] and payload["spec"]["no_speculation"]
+        requests.append(payload["body"])
+        record = dict(payload["spec"], prompt_ids=[1], generated=generated, engine="nemochonk")
+        return io.BytesIO(json.dumps(dict(server=server, probe=record)).encode())
+
+    monkeypatch.setattr(builder.urllib.request, "urlopen", transport)
+    server["build"]["dirty"] = True
+    with pytest.raises(ValueError, match="pinned generation arm"):
+        probe(body)
+    server["build"]["dirty"] = False
+    # Before the first valid response, only the revision pin can catch this.
+    server["snapshot"] = arm["engine_commit"]
+    with pytest.raises(ValueError, match="pinned generation arm"):
+        probe(body)
+    server["snapshot"] = pin["snapshot_revision"]
+    assert probe(body)["probe"]["generated"] == [2]
+    calls = [{"id": cid, "type": "function", "function": {"name": "list_dir", "arguments": "{}"}}
+             for cid in ("c2", "c1")]
+    messages = [*body["messages"], {"role": "assistant", "tool_calls": calls},
+                {"role": "user", "content": "Repository context"}]
+    provenance = {}
+    assert probe.conversation(body, messages, provenance=provenance) == [1]
+    replies = [{"role": "tool", "tool_call_id": cid, "content": builder.V2_TOOL_UNAVAILABLE}
+               for cid in ("c2", "c1")]
+    assert requests[-1] == {"messages": [*messages[:-1], *replies, messages[-1]], "max_tokens": 1}
+    assert provenance["trailing_render_tool_replies"] == {
+        "count": 2, "content": builder.V2_TOOL_UNAVAILABLE, "role": "ctx"}
+    assert len(messages) == 3 and len(body["messages"]) == 1 and body["max_tokens"] == 1024
+    generated = [1]
+    assert probe.prompt(body) == {"probe": {"prompt_ids": [1]}}
+    with pytest.raises(ValueError, match="without EOS"):
+        probe(body)
+    generated = [1, 2]
+    with pytest.raises(ValueError, match="exceeded max_tokens"):
+        probe.prompt(body)
+    generated = [2]
+    server["settings"] = ["changed"]
+    with pytest.raises(ValueError, match="pinned generation arm"):
+        probe.prompt(body)
+
+
+def test_nemochonk_v2_builder_pads_pending_tool_call_as_context(monkeypatch, nemo_arm, fidelity_corpus):
+    arm, pin = nemo_arm
+    probe = builder.NemoChonkProbe("", None, 1, arm, pin, 0)
+    # Leave the last call unanswered at the turn limit. Use the existing
+    # renderer for engine responses, keeping the probe's conversation path.
+    api = FakeAPI(tool_windows=("e",), calls=builder.V2_MAX_TURNS)
+    monkeypatch.setattr(builder.NemoChonkProbe, "__call__",
+                        lambda self, body: api.prompt(body) if body["max_tokens"] == 1 else api(body))
+    manifest = make_api(probe, "v2", fidelity_corpus, family="nemochonk", arm={**arm, **probe.identity})
+    window = next(w for w in manifest["windows"] if w["id"] == "e00")
+    provenance = window["provenance"]
+    assert provenance["ended_with_tool_calls"]
+    assert provenance["trailing_context"] == "native user turn"
+    assert provenance["trailing_render_tool_replies"] == {
+        "count": 1, "content": builder.V2_TOOL_UNAVAILABLE, "role": "ctx"}
+    padding = provenance["trailing_ctx"]
+    assert padding > 0
+    assert set(window["roles"][-padding:]) == {"ctx"}

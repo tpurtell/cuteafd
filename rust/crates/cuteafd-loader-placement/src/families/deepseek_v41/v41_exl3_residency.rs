@@ -1428,6 +1428,33 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn glm_flash_fitq_spark_prefill_tracks_the_clamped_packages() -> Result<()> {
+        use crate::plan::fitq_prefill::{Policy, Request};
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
+        use cuteafd_core::ExpertGeometry;
+        for (geom, pair, a8) in [
+            (ExpertGeometry::GLM5_FLASH, FITQ_FQ_TIERS, false),
+            (ExpertGeometry::GLM5_FLASH, FITQ_SPLIT_TIERS, true),
+            (ExpertGeometry::QWEN4_MOE, FITQ_FQ_TIERS, true),
+        ] {
+            let mut manifest = fitq_fixture(&pair, geom.hidden as usize, geom.intermediate as usize, geom.experts as usize);
+            manifest.experts.activation = geom.activation;
+            let catalog = crate::OfficialV41Catalog::from_test_exl3(
+                None, manifest.experts, Default::default(), vec![], manifest);
+            let mode = |request| catalog.worker_prefill_by_codebook(request);
+            assert_eq!(mode(Request::Exact)?, Policy::Exact);
+            if a8 {
+                assert_eq!(mode(Request::Auto)?, Policy::Int8);
+                assert_eq!(mode(Request::Int8)?, Policy::Int8);
+            } else {
+                assert_eq!(mode(Request::Auto)?, Policy::Exact);
+                assert!(mode(Request::Int8).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitq_residency_rejects_plain_integer_tiers() {
         for bits in [2, 3, 5, 6] {
             let mut manifest = fitq_fixture(&[4], 4096, 2048, 8);

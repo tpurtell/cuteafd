@@ -56,16 +56,27 @@ PACKAGE_DIRS = tuple(map(Path, ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libex
                                 '/bin', '/sbin', '/lib')))
 # Freeze and parity archive collectors (#670). Compare deployed bytes, including
 # uncommitted changes, even on hosts without a Git checkout.
+GC_AGENT = 'scripts/lib/cache_gc_host_agent.py'
+GC_MULTIHOST = 'scripts/lib/cache_gc_multihost.py'
+# #1138: retire this exact prior pair once every deployed checkout has rolled.
+PREVIOUS_GC_MULTIHOST_SHA = 'e5832474ce50b3255702eeccbf8b39422c226799b3a1335d8c01425c7f1669f3'
+PREVIOUS_GC_AGENT_SHA = '46d8d864ee8bd8fcf32a45616aa62477457d513a99a3eb377f9637a92f909a12'
 GC_SCRIPTS = {
     'scripts/dev/cache-gc': 'e70b4fb28024278e00eeb2ebba2b3a1bc99afe1b4fdcc96e170765ecf09cbd26',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
-    'scripts/lib/cache_gc_multihost.py': 'e5832474ce50b3255702eeccbf8b39422c226799b3a1335d8c01425c7f1669f3',
-    'scripts/lib/cache_gc_host_agent.py': '46d8d864ee8bd8fcf32a45616aa62477457d513a99a3eb377f9637a92f909a12',
+    GC_MULTIHOST: '08024e65bd0986df9f97fa81a3740bf29075a529be84922209b074e1cbad8b5d',
+    GC_AGENT: 'd8d1a29188a3a555c50109e7ef5406d2caa591e3945fec88eb2865d2ced75c68',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.
 PARITY_MANIFEST = 'scripts/build/placement-parity-archives.json'
 GC_FILES = {**GC_SCRIPTS, PARITY_MANIFEST: '7ec6d3d436622c88c86f2f7a2ebfdc76e0a46ae24db927f3bdfe9e85493647a3'}
+
+
+def protected_gc(files):
+    return files == GC_FILES or files == {
+        **GC_FILES, GC_AGENT: PREVIOUS_GC_AGENT_SHA, GC_MULTIHOST: PREVIOUS_GC_MULTIHOST_SHA,
+    }
 
 
 def require(ok, message):
@@ -661,7 +672,7 @@ def collect(policy, attempt):
             path = Path(root) / name
             require(path.resolve(strict=True) == path, f'indirect GC checkout path {path}')
             files[name] = file_sha(path)
-        require(files == GC_FILES, f'unprotected GC checkout {root}')
+        require(protected_gc(files), f'unprotected GC checkout {root}')
         checkouts[root] = files
     require(file_sha(binary) == sha, 'installed peerswarm changed during inspection')
     require(0 <= int(time.time()) - started <= MAX_AGE, f'{host}: stale collection')
@@ -691,7 +702,8 @@ def verify(policy, attempt, reports):
                 f'{host}: stale or mismatched observation')
         require(report['sha256'] == rule['sha256'], f'{host}: unapproved installed peerswarm')
         check_binary(report['compat'], host)
-        require(report['checkouts'] == {path: GC_FILES for path in rule['checkouts']},
+        require(isinstance(report['checkouts'], dict) and set(report['checkouts']) == set(rule['checkouts'])
+                and all(protected_gc(files) for files in report['checkouts'].values()),
                 f'{host}: unprotected GC checkout')
         require(re.fullmatch('[0-9a-f]{64}', rule['schedules_sha256'])
                 and report['schedules_sha256'] == rule['schedules_sha256'],

@@ -13,6 +13,18 @@ ROOT = Path(__file__).resolve().parents[2]
 PROFILED = ("glm5", "glm5_flash", "mimo_v2", "step5")
 MARKER = "spark_ring_connected "
 CASES = {"default": (8, 8388608), "small": (2, 4097), "large": (3, 16777216)}
+FP8 = "qwen4_moe_fp8"
+FP8_CASES = {**CASES, "wide": (3, 33554432)}
+
+
+def cases(profile):
+    return FP8_CASES if profile == FP8 else CASES
+
+
+def engine_family(profile):
+    return "qwen4_moe" if profile == FP8 else profile
+
+
 # CheckpointIdentity::from_view on the selected release views. Refresh with
 # cuteafd-transport's installed_spark_ring_controls when advancing a config.
 CARDS = {
@@ -24,6 +36,8 @@ CARDS = {
                 "a5ade9d7468df360b73204a1eaa581e0fee8cfeeffbb4b9770f98c50fde1fdc1"),
     "step5": ("step5-mc-original-min", 3, 19871, [4096, 352, 8, 1536, 91],
               "1e7748a55ba36be8d374a001b7bc7c4829f315e17120c3bfc257ac41cdf2da89"),
+    FP8: ("qwen4-35b-a3b-fp8", 1, 19873, [2048, 256, 8, 512, 40],
+          "503fcf5b4fc5c8bdd3556b196ccb1c569bea02e31cb968053c74645e390fb65f"),
     "qwen4_moe": ("qwen4-mul1-k4", 1, 19873, [2048, 256, 8, 512, 40],
                   "d54123bed2e510fe2ae73f636acd6306166e82eda1f27dac1bb3c8b6e60b86d3"),
 }
@@ -35,6 +49,7 @@ PINS = {
     "glm5": ("wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC", "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e", "original"),
     "mimo_v2": ("XiaomiMiMo/MiMo-V2.6-Flash-MOPD", "2479e2d0029eca9a34cc7e7f55a121925f81908e", "original"),
     "step5": ("wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4", "original"),
+    FP8: ("Qwen/Qwen4-35B-A3B-FP8", "96ea0a8503cae69ab63ba4710bce595e50d2998e", "original"),
     "qwen4_moe": ("wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC", "037120cc1c8e7da51d4e30f6d0073008990ee775", "k6-compact"),
 }
 
@@ -64,7 +79,7 @@ def expected_links(family, case, admission):
     require(integer(admission["world"]) == world, "wrong world")
     require(canonical(admission["geometry"]) == canonical(geometry), "wrong geometry")
     require(admission["checkpoint"] == checkpoint, "wrong checkpoint or view")
-    depth, slot = CASES[case]
+    depth, slot = cases(family)[case]
     rings = dict(depth=depth, slot_bytes=slot, max_frame_bytes=64 << 20, alignment=4096)
     require(canonical(admission["rings"]) == canonical(rings), "wrong ring settings")
     specs = admission["endpoints"]
@@ -79,7 +94,7 @@ def expected_links(family, case, admission):
         require(ingress in ("bf16", "fp8_k32"), "unknown ingress")
         if family != "qwen4_moe":
             require(rows == ([64, 2752] if count == 2 else [2752])[i], "wrong endpoint rows")
-        require(ingress == ("bf16" if family == "qwen4_moe" else "fp8_k32"), "wrong endpoint ingress")
+        require(ingress == ("bf16" if engine_family(family) == "qwen4_moe" else "fp8_k32"), "wrong endpoint ingress")
         single = family == "mimo_v2" and i == 0
         expected = dict(capacity=rows, ingress=ingress)
         if single:
@@ -133,16 +148,17 @@ def verify(lines, family, case):
 
 def card(family):
     name, world, port, _, _ = CARDS[family]
-    if family == "qwen4_moe":
-        entry = dict(name=name, family=family, gpus=[1], sparks=["ostrich"],
-                     config="examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config",
+    if engine_family(family) == "qwen4_moe":
+        variant = "fp8" if family == FP8 else "exl3-k4-mc-mul1"
+        entry = dict(name=name, family=engine_family(family), gpus=[1], sparks=["ostrich"],
+                     config=f"examples/configs/qwen4-35b-a3b-{variant}-1rtx-1spark.config",
                      set=dict(ADDR="0.0.0.0:8773", EXPERT_PORT=str(port), COORDINATOR_GPUS="1",
                               SPARK_COUNT="1", SPARK_0_HOST="ostrich", SPARK_0_LANE_A="10.55.0.1"))
     else:
         gate = json.loads((ROOT / "scripts/bench/kits/gate/matrix-gate.json").read_text())
         entry, = [x for x in gate["entries"] if x["name"] == name]
     values = entry["set"]
-    require(entry["family"] == family and len(entry["sparks"]) == world
+    require(entry["family"] == engine_family(family) and len(entry["sparks"]) == world
             and int(values["EXPERT_PORT"]) == port and int(values["SPARK_COUNT"]) == world
             and all(values[f"SPARK_{r}_LANE_A"] == f"10.55.0.{r+1}" for r in range(world)), "card drift")
     config = (ROOT / entry["config"]).read_text()
@@ -152,6 +168,12 @@ def card(family):
             "checkpoint pin or view changed; refresh installed ring controls")
     for key in ("MODEL_ID", "MODEL_REVISION", "CORE_VIEW"):
         require(values.get(key, pinned.get(key)) == pinned.get(key), f"changed {key}")
+    if family == FP8:
+        # Bind the scheduled workload to the combined BF16 endpoint in the CPU controls.
+        values.update(MODEL_ID=pinned["MODEL_ID"], MODEL_REVISION=pinned["MODEL_REVISION"],
+                      CORE_VIEW=pinned.get("CORE_VIEW", "original"))
+        values.update(EXPERT_BACKEND="spark", RTX_EXPERT_LAYERS="0", SPECULATOR="off",
+                      PREFILL_ROWS="2752", DECODE_ROWS="64")
     if family in ("glm5", "glm5_flash"):
         draft, revision = (("incoai/GLM-5.3-DFlash2", "425aa615ce320caac34400208b30808c8f14f76c")
                            if family == "glm5" else
@@ -171,10 +193,11 @@ def card(family):
 
 def stage(dest, family, case, instance, slot, *, mode='stage'):
     require(all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,39}", s) for s in (instance, slot)), "invalid WIP")
+    require(case in cases(family), "wrong case for profile")
     entry = card(family)
     dest.mkdir(parents=True, exist_ok=False)
     (dest / "matrix-rings.json").write_text(json.dumps(dict(entries=[entry]), indent=2))
-    depth, slot_bytes = CASES[case]
+    depth, slot_bytes = cases(family)[case]
     env = {} if case == "default" else dict(CUTEAFD_VERBS_HOST_RING_DEPTH=str(depth),
                                             CUTEAFD_VERBS_HOST_RING_SLOT_BYTES=str(slot_bytes))
     cmd = [sys.executable, str(ROOT / "scripts/bench/wip-cards.py"), "--kit", str(dest),
@@ -494,7 +517,7 @@ def native_rings(dest, entry, links):
 def measured(path, family, case, plan, receipt, ledger):
     """Rejoin a single physical smoke to the scheduler job and both ends' peaks."""
     entry = card(family)
-    depth, slot_bytes = CASES[case]
+    depth, slot_bytes = cases(family)[case]
     overrides = {} if case == "default" else dict(CUTEAFD_VERBS_HOST_RING_DEPTH=str(depth),
                                                  CUTEAFD_VERBS_HOST_RING_SLOT_BYTES=str(slot_bytes))
     require(plan["mode"] == "launch" and plan["env"] == overrides, "wrong launch settings")
@@ -514,7 +537,7 @@ def measured(path, family, case, plan, receipt, ledger):
     launch = job["entry"]
     require(job["launcher"]["commit"] == plan["source"] and launch["levels"] == [1]
             and launch["sweep_tokens"] == 16 and launch["sparks"] == entry["sparks"]
-            and launch["gpus"] == entry["gpus"] and launch["family"] == family
+            and launch["gpus"] == entry["gpus"] and launch["family"] == entry["family"]
             and all(launch["set"].get(k) == v for k, v in entry["set"].items()), "wrong card or workload")
     require(job["card"] == result["card"] == entry["name"] and job["arm"] == result["arm"] == "rings"
             and job["repeat"] == result["repeat"] == 1 and result["status"] == "pass"
@@ -538,12 +561,16 @@ def measured(path, family, case, plan, receipt, ledger):
     return roles
 
 
+def load_ledger():
+    import runpy
+    return runpy.run_path(str(ROOT / "scripts/bench/wip-cards.py"))["ledger"]
+
+
 def compare(root, family, installed=None, preflight=None):
     """Require successful launches with identical roles, view and endpoint shapes."""
-    import runpy
-    ledger = runpy.run_path(str(ROOT / "scripts/bench/wip-cards.py"))["ledger"]
+    ledger = load_ledger()
     signature, totals = None, {}
-    for case in CASES:
+    for case in cases(family):
         path = root / case
         plan = read(path / "plan.json")
         receipt = read(path / "receipt.json")
@@ -582,8 +609,8 @@ def read_log(path, family, case):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["stage", "build", "preflight", "launch", "verify", "compare", "owners"])
-    parser.add_argument("family", choices=CARDS)
-    parser.add_argument("case", nargs="?", choices=CASES)
+    parser.add_argument("family", choices=CARDS, help="qualification profile (qwen4_moe selects EXL3)")
+    parser.add_argument("case", nargs="?", choices=FP8_CASES)
     parser.add_argument("path", type=Path, help="fresh run directory or coordinator log for verify")
     parser.add_argument("--instance", default="codex-rings856")
     parser.add_argument("--slot", default="codex-rings856")
@@ -602,7 +629,7 @@ def main():
         installed = installed_profiled(args.family, args.solves, args.placement, args.worker_log) if args.solves else None
         print(json.dumps(compare(path, args.family, installed, args.preflight_root)))
         return
-    require(args.case is not None, "case required")
+    require(args.case in cases(args.family), "case required and must match profile")
     if args.mode != "verify":
         plan = stage(path, args.family, args.case, args.instance, args.slot, mode=args.mode)
         if args.mode == "stage":
@@ -622,6 +649,9 @@ def main():
         path, = (path / "state").rglob("*.coordinator.log")
     summary = read_log(path, args.family, args.case)
     if args.mode == "launch":
+        if args.family == FP8:
+            # A single wide smoke must also attest both ends of the native link and the served workload.
+            measured(args.path.resolve(), args.family, args.case, plan, summary, load_ledger())
         (args.path / "receipt.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary))
 

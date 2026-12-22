@@ -6674,6 +6674,7 @@ mod installed_ring_receipts {
             ("mimo_v2", G::MIMO_V2_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/mimo-v26-flash-mxfp4-min.config")),
             ("step5", G::STEP5, 3, CoreView::Original, include_str!("../../../../examples/configs/step5-exl3-k4-mc-min.config")),
             ("qwen4_moe", G::QWEN4_MOE, 1, CoreView::K6Compact, include_str!("../../../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config")),
+            ("qwen4_moe_fp8", G::QWEN4_MOE, 1, CoreView::Original, include_str!("../../../../examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config")),
         ] {
             let setting = |prefix: &str| config.lines().find_map(|s| s.strip_prefix(prefix)).unwrap();
             let snapshot = hub.join(format!("models--{}", setting("MODEL_ID=").replace('/', "--")))
@@ -6681,14 +6682,15 @@ mod installed_ring_receipts {
             let selected = CheckpointView::select_with_manifest(&snapshot, view, None)?;
             let checkpoint = CheckpointIdentity::from_view(&selected, None)?.fingerprint;
             let split = matches!(name, "glm5" | "mimo_v2");
-            let ingress = if name == "qwen4_moe" { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
+            let ingress = if matches!(name, "qwen4_moe" | "qwen4_moe_fp8") { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
             let mut endpoints = Vec::new();
             if split {
                 endpoints.push(SparkEndpoint { capacity: 64, ingress,
                     ring_depth: (name == "mimo_v2").then_some(1), partial_reply_bytes: None });
             }
             endpoints.push(SparkEndpoint { capacity: 2752, ingress, ring_depth: None, partial_reply_bytes: None });
-            for (depth, slot_bytes) in [(8, 8388608), (2, 4097), (3, 16777216)] {
+            let wide = (name == "qwen4_moe_fp8").then_some((3, 33554432));
+            for (depth, slot_bytes) in [(8, 8388608), (2, 4097), (3, 16777216)].into_iter().chain(wide) {
                 let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth, slot_bytes, alignment: 4096 };
                 let mut links = vec![];
                 for spec in &endpoints {

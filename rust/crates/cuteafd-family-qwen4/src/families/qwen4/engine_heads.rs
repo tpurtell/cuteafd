@@ -33,23 +33,68 @@ enum Phase { Attention, Moe }
 /// Rows per launch of the prefill `index_topk` program.
 const SCORE_ROWS: usize = 256;
 
+/// Maximum row blocks per overlapped prefill partial-sum copy (#955).
+pub(super) const OVERLAP_BLOCKS: usize = 4;
+/// Minimum rows per overlapped block:
+/// - strictly above `160`, keeping `qwen4_hc_post_pre` (`w_di [324, 10240]`),
+///   `qwen4_router_scores` (`<= 64`), `qwen42_shared` (`<= 64`), and `qwen42_attn_o_m4096`
+///   (`<= 64`) on their exact prefill TMA MMA routes (bit-for-bit invariant);
+/// - at `256` rows, even a BF16 MoE slice (`256 * 2560 * 2 = 1.31 MB`) exceeds
+///   `decode_lane_bytes` (`64 * 2560 * 4 = 655 KB`), so every block uses the copy engine.
+const OVERLAP_MIN_BLOCK: usize = 256;
+/// Interior block split alignment (matches TMA `Bf16PrefillKernel` `tile_m = 64` and keeps
+/// every workspace plane pointer >= 256-byte aligned).
+const OVERLAP_ALIGN: usize = 64;
+
 /// Where GPU 1's rows start when both GPUs pick blocks. It is a whole number of launches, so each launch
 /// is one that a single GPU would make too, with the same bits.
 fn score_split(rows: usize) -> Option<usize> { (rows > SCORE_ROWS).then(|| (rows / 2).next_multiple_of(SCORE_ROWS)) }
 
+/// Splits `rows` into `2..=OVERLAP_BLOCKS` contiguous row ranges for prefill copy/compute overlap,
+/// or `None` when `rows` is too small to split safely (`< 2 * OVERLAP_MIN_BLOCK`).
+///
+/// Every returned block has `len >= OVERLAP_MIN_BLOCK` (256), every block start is a multiple of
+/// `OVERLAP_ALIGN` (64), and block lengths differ by at most `OVERLAP_ALIGN`.
+pub(super) fn overlap_blocks(rows: usize) -> Option<Vec<std::ops::Range<usize>>> {
+    let count = (rows / OVERLAP_MIN_BLOCK).min(OVERLAP_BLOCKS);
+    if count < 2 { return None; }
+    let total_tiles = rows / OVERLAP_ALIGN;
+    let (q, r) = (total_tiles / count, total_tiles % count);
+    let mut blocks = Vec::with_capacity(count);
+    let mut start = 0;
+    for b in 0..count {
+        let end = if b + 1 == count {
+            rows
+        } else {
+            start + (q + usize::from(b < r)) * OVERLAP_ALIGN
+        };
+        blocks.push(start..end);
+        start = end;
+    }
+    Some(blocks)
+}
+
 /// One prefill unit or decode step is in flight at a time, so every call uses the first lane's four slots.
 ///
 /// A wait only shows that a push has arrived, so the next push into the same plane must itself follow the peer's
-/// last use of it. All of a GPU's pushes, waits and sums run in order on its one stream, and a GPU waits for a push
-/// that the peer queued after that use:
-/// - Attention and MoE slots: layer `i + 2` reuses those of layer `i`. By then the sender has waited for the peer's
-///   attention partial of layer `i + 1`, which every layer has and which follows the peer's sums of layer `i`.
-/// - Streams of GPU 1 (DIRECT): GPU 0 has waited for GPU 1's MoE payload, which follows all of its work on the old
-///   streams. GPU 1 therefore sends its payload in every layer, also where GPU 0 finishes the streams alone.
-/// - Index blocks (DIRECT): the peer read them before its attention partial of that layer, which the sender waited for.
-/// - From one call to the next: GPU 0 has waited for the last MoE payload, and GPU 1 first waits for GPU 0's streams.
+/// last use of it.
+/// - Decode and small prefill (`< 512` rows) run all pushes, waits and sums in order on each GPU's main stream.
+/// - Larger prefill steps (`>= 512` rows) overlap P2P partial-sum copies on each GPU's dedicated copy stream with
+///   row-blocked compute on the main stream (`overlap_blocks`):
+///   * Each block `b` records a producer-ready event on the main stream; the copy stream waits on that event, copies
+///     the block's slice into the same receive slot at its row offset, and publishes the slot's next monotonic sequence.
+///   * After the last block of a phase, the copy stream records a copy-done event; the main stream waits on it after
+///     the consumer loop and before overwriting the local send buffer or switching back to main-stream pushes.
+///   * Attention and MoE slots: layer `i + 2` reuses those of layer `i`. By then the sender's main stream has waited
+///     for the peer's attention partial of layer `i + 1` (which followed the peer's sums of layer `i`), and layer
+///     `i + 2`'s copy stream waits on the producer-ready event recorded after that wait.
+///   * Streams of GPU 1 (DIRECT): GPU 0 has waited for all blocks of GPU 1's MoE payload, which followed all of GPU 1's
+///     work on the old streams. GPU 1 therefore sends its payload in every layer, also where GPU 0 finishes alone.
+///   * Index blocks (DIRECT): the peer read them before its attention partial of that layer, which the sender waited for.
+///   * From one call to the next: `heads_layers` joins any pending copy-done event onto each rank's main stream before
+///     returning, GPU 0 has waited for the last MoE payload, and GPU 1 first waits for GPU 0's streams.
 ///
-/// The test below checks this for every plane (`order::check_reuse`).
+/// The test below checks this across all four streams (`order::check_reuse`).
 fn slot(layer: usize, phase: Phase) -> usize { 2 * (layer % 2) + phase as usize }
 
 /// One GPU's partials in a step workspace.
@@ -93,7 +138,7 @@ impl<'a> HeadSplit<'a> {
         Ok(Self {
             pair: Pair::new(library, devices, experts, hidden, topk, rows, decode_rows, 1, exchange)?,
             exchange: PeerExchange::new_abortable(library, devices, 4 * lanes, (rows * hidden * 4).max(256),
-                decode_rows * hidden * 4)?,
+                decode_rows * hidden * 4)?.with_copy_streams(OVERLAP_BLOCKS)?,
             attention: FusedCombine::new(library, attention)?,
         })
     }
@@ -171,6 +216,13 @@ impl<'a> Qwen4Engine<'a> {
         let (rows, cap) = (Scalar::I32(i32::try_from(t)?), if tables.decode { self.decode_cap() } else { "m4096" });
         let (h, layers) = (self.cfg.hidden, self.weights.layers.len());
         let sent = split.pair.combine.payload_bytes(t, h);
+        // Prefill-only overlapped copy/compute path: decode and CUDA graph capture stay untouched.
+        let blocks = if tables.decode || graphs || self.bms.is_some() || split.exchange.copy_stream(0).is_none() {
+            None
+        } else {
+            overlap_blocks(t)
+        };
+        let mut copy_pending = [false; 2];
         let run = |part: Part, index: usize, body: &dyn Fn() -> Result<()>| if graphs {
             self.replay(GraphKey::heads(part, index, t, self.weights.layers.get(index).map(|layer| layer.attention), tables), body)
         } else { body() };
@@ -190,6 +242,52 @@ impl<'a> Qwen4Engine<'a> {
             for rank in 0..2 {
                 self.on_owner(rank, || {
                     let (w, layer) = (work[rank], self.half_layer(rank, index));
+                    if let Some(blocks) = blocks.as_deref() {
+                        if entered {
+                            if copy_pending[rank] {
+                                split.exchange.wait_copy_done(rank)?;
+                                copy_pending[rank] = false;
+                            }
+                            self.hc_pre(w, streams, layer, rows)?;
+                        } else {
+                            let moe_own = self.moe_payload(split, w)?.0;
+                            for range in blocks {
+                                split.exchange.wait(rank, slot(index - 1, Phase::Moe))?;
+                                self.heads_add_range(&split.pair.combine, split, &call, rank,
+                                    slot(index - 1, Phase::Moe), moe_own, range.clone())?;
+                                self.post_pre_range(w, streams, layer, "attn", range.clone())?;
+                            }
+                            if copy_pending[rank] {
+                                split.exchange.wait_copy_done(rank)?;
+                                copy_pending[rank] = false;
+                            }
+                        }
+                        if !full {
+                            self.gdn(w, index, layer, rows, cap, tables.spec)?;
+                            let attn_out = self.attention_out(w, layer)?;
+                            let row_bytes = h * 4;
+                            split.exchange.record_copy_ready(rank, 0)?;
+                            for (b, range) in blocks.iter().enumerate() {
+                                let off = range.start * row_bytes;
+                                split.exchange.push_slice_on_copy_stream(rank, slot(index, Phase::Attention),
+                                    attn_out.wrapping_byte_add(off), off, range.len() * row_bytes,
+                                    (b == 0).then_some(0))?;
+                            }
+                            split.exchange.record_copy_done(rank)?;
+                            copy_pending[rank] = true;
+                            return Ok(());
+                        }
+                        let (cache, tails, block_keys) = self.cache(index, tables.spec)?;
+                        self.attend_records(w, Some(index), layer, cache, tails, block_keys, rows, cap, tables, None)?;
+                        if let Some(at) = score {
+                            return self.heads_blocks(split, &call, rank, index, tables, at);
+                        }
+                        let pages = w.attention_tables([0; 2], tables.page_width);
+                        if tables.long { self.index_topk(w, block_keys, 0..t, cap, tables, pages.pools)?; }
+                        self.attend_blocks_overlapped(split, w, rank, index, layer, cache, blocks, cap, tables, pages)?;
+                        copy_pending[rank] = true;
+                        return Ok(());
+                    }
                     if !entered { split.exchange.wait(rank, slot(index - 1, Phase::Moe))?; }
                     run(Part::Attention, index, &|| {
                         if entered { self.hc_pre(w, streams, layer, rows)?; } else {
@@ -215,7 +313,14 @@ impl<'a> Qwen4Engine<'a> {
                     self.on_owner(rank, || {
                         let (w, layer) = (work[rank], self.half_layer(rank, index));
                         split.exchange.wait(rank, DIRECT)?;
-                        self.attend_blocks(w, Some(index), layer, self.cache(index, tables.spec)?.0, rows, cap, tables, w.attention_tables([0; 2], tables.page_width), None)?;
+                        let cache = self.cache(index, tables.spec)?.0;
+                        let pages = w.attention_tables([0; 2], tables.page_width);
+                        if let Some(blocks) = blocks.as_deref() {
+                            self.attend_blocks_overlapped(split, w, rank, index, layer, cache, blocks, cap, tables, pages)?;
+                            copy_pending[rank] = true;
+                            return Ok(());
+                        }
+                        self.attend_blocks(w, Some(index), layer, cache, rows, cap, tables, pages, None)?;
                         split.exchange.push(rank, slot(index, Phase::Attention), self.attention_out(w, layer)?, t * h * 4)
                     })?;
                 }
@@ -228,6 +333,27 @@ impl<'a> Qwen4Engine<'a> {
             for rank in 0..2 {
                 self.on_owner(rank, || {
                     let (w, layer) = (work[rank], self.half_layer(rank, index));
+                    if let Some(blocks) = blocks.as_deref() {
+                        let attn_out = self.attention_out(w, layer)?;
+                        for range in blocks {
+                            split.exchange.wait(rank, slot(index, Phase::Attention))?;
+                            self.heads_add_range(&split.attention, split, &call, rank,
+                                slot(index, Phase::Attention), attn_out, range.clone())?;
+                            self.post_pre_range(w, streams, layer, "mlp", range.clone())?;
+                            self.moe_front_range(w, index, layer, range.clone())?;
+                        }
+                        if copy_pending[rank] {
+                            split.exchange.wait_copy_done(rank)?;
+                            copy_pending[rank] = false;
+                        }
+                        // GPU 1 always sends. GPU 0 does unless it finishes the streams alone.
+                        if rank == 0 && finish {
+                            return self.heads_experts(split, w, rank, index, t);
+                        }
+                        self.heads_experts_blocked(split, w, rank, index, t, blocks)?;
+                        copy_pending[rank] = true;
+                        return Ok(());
+                    }
                     split.exchange.wait(rank, slot(index, Phase::Attention))?;
                     run(Part::Ffn, index, &|| {
                         self.heads_add(&split.attention, split, &call, rank, slot(index, Phase::Attention), self.attention_out(w, layer)?)?;
@@ -246,6 +372,24 @@ impl<'a> Qwen4Engine<'a> {
                 let ple = next < layers && self.cfg.ple_layers.contains(&next);
                 self.on_owner(0, || {
                     let (w, streams) = (work[0], call.cur);
+                    if let Some(blocks) = blocks.as_deref() {
+                        if ple { self.finish_ple(w)?; }
+                        let moe_own = self.moe_payload(split, w)?.0;
+                        for range in blocks {
+                            split.exchange.wait(0, slot(index, Phase::Moe))?;
+                            self.heads_add_range(&split.pair.combine, split, &call, 0,
+                                slot(index, Phase::Moe), moe_own, range.clone())?;
+                            self.post_range(w, streams, range.clone())?;
+                        }
+                        let done = &w.streams[streams ^ 1];
+                        let bytes = t * HC * h * 2;
+                        if let Some(hook) = on_layer.as_mut() { hook(index, &self.download(done, bytes)?)?; }
+                        if let Some(forced) = forced_rows {
+                            ensure!(forced.len() == bytes, "teacher-forced streams of the wrong size");
+                            self.library.copy_h2d(CuteafdDeviceBuffer { bytes, ..done.buffer }, &forced)?;
+                        }
+                        return if ple { self.ple(w, done, self.half_layer(0, next), rows, tables.spec) } else { Ok(()) };
+                    }
                     split.exchange.wait(0, slot(index, Phase::Moe))?;
                     if ple { self.finish_ple(w)?; }
                     let post = || {
@@ -277,6 +421,11 @@ impl<'a> Qwen4Engine<'a> {
             }
             crate::shared::console::layer_mark(index);
         }
+        for rank in 0..2 {
+            if copy_pending[rank] {
+                self.on_owner(rank, || split.exchange.wait_copy_done(rank))?;
+            }
+        }
         split.pair.finish_checks()?;
         Ok(call.cur)
     }
@@ -302,11 +451,147 @@ impl<'a> Qwen4Engine<'a> {
     /// Adds the peer's partial in `slot`, which this GPU has waited for, to `own` in rank order, into `delta`.
     fn heads_add(&self, combine: &FusedCombine<'_>, split: &HeadSplit<'a>, call: &Call<'_, 'a>, rank: usize, slot: usize, own: *mut c_void)
         -> Result<()> {
-        let received = split.exchange.recv(rank, slot)?;
-        let (first, second) = if rank == 0 { (own, received) } else { (received, own) };
-        // SAFETY: this GPU's partial and `delta` are live `[rows, H]` planes; the caller's wait orders the peer's before this.
-        unsafe { combine.sum(first, second, call.work[rank].live(&call.work[rank].delta, self.cfg.hidden * 2).cast(), call.rows,
-            self.cfg.hidden, self.execution_stream()) }
+        self.heads_add_range(combine, split, call, rank, slot, own, 0..call.rows)
+    }
+
+    /// Adds row slice `range` of the peer's partial in `slot` to `own` in rank order into `delta`.
+    #[allow(clippy::too_many_arguments)]
+    fn heads_add_range(&self, combine: &FusedCombine<'_>, split: &HeadSplit<'a>, call: &Call<'_, 'a>, rank: usize, slot: usize,
+        own: *mut c_void, range: std::ops::Range<usize>) -> Result<()> {
+        let h = self.cfg.hidden;
+        let row_bytes = h * combine.exchange.element_bytes();
+        let off = range.start * row_bytes;
+        let own_slice = own.wrapping_byte_add(off);
+        let received = split.exchange.recv(rank, slot)?.wrapping_byte_add(off);
+        let (first, second) = if rank == 0 { (own_slice, received) } else { (received, own_slice) };
+        let out = call.work[rank].live(&call.work[rank].delta, h * 2).wrapping_byte_add(range.start * h * 2);
+        // SAFETY: this GPU's partial slice and `delta` slice are live `[range.len(), H]` planes;
+        // the caller's wait orders the peer's slice before this.
+        unsafe { combine.sum(first, second, out.cast(), range.len(), h, self.execution_stream()) }
+    }
+
+    /// `post_pre` over row slice `range` (`>= OVERLAP_MIN_BLOCK` rows, preserving exact TMA route).
+    fn post_pre_range(&self, w: &Workspace<'_>, cur: usize, layer: &Qwen4Layer<'_>, site: &str, range: std::ops::Range<usize>)
+        -> Result<()> {
+        let [norm, di, up] = Self::site(layer, site)?;
+        let h = self.cfg.hidden;
+        let off = |ptr: *mut c_void, stride: usize| ptr.wrapping_byte_add(range.start * stride);
+        let rows = Scalar::I32(i32::try_from(range.len())?);
+        self.run(FixedProgram::HcPostPre.name(self.cfg.architecture), &[
+            ("x", off(w.live(&w.delta, h * 2), h * 2)),
+            ("residual", off(w.live(&w.streams[cur], HC * h * 2), HC * h * 2)),
+            ("inject", off(w.live(&w.inject, HC * 2), HC * 2)),
+            ("norm", norm), ("w_di", di), ("w_up", up),
+            ("residual_out", off(w.live(&w.streams[cur ^ 1], HC * h * 2), HC * h * 2)),
+            ("y", off(w.live(&w.x, h * 2), h * 2)),
+            ("scratch", w.scratch.buffer.ptr),
+        ], &[rows])
+    }
+
+    /// `post` (`qwen4_hc_post`) over row slice `range` into `w.streams[cur ^ 1]`.
+    fn post_range(&self, w: &Workspace<'_>, cur: usize, range: std::ops::Range<usize>) -> Result<()> {
+        let h = self.cfg.hidden;
+        let off = |ptr: *mut c_void, stride: usize| ptr.wrapping_byte_add(range.start * stride);
+        let rows = Scalar::I32(i32::try_from(range.len())?);
+        self.run(FixedProgram::HcPost.name(self.cfg.architecture), &[
+            ("x", off(w.live(&w.delta, h * 2), h * 2)),
+            ("residual", off(w.live(&w.streams[cur], HC * h * 2), HC * h * 2)),
+            ("inject", off(w.live(&w.inject, HC * 2), HC * 2)),
+            ("out", off(w.live(&w.streams[cur ^ 1], HC * h * 2), HC * h * 2)),
+        ], &[rows])
+    }
+
+    /// Runs full-attention `index_expand` + `sparse_gqa` + `attn_o` in row blocks, pushing each
+    /// completed block's FP32 attention partial on `rank`'s copy stream while the main stream
+    /// computes the next block.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_blocks_overlapped(&self, split: &HeadSplit<'a>, w: &Workspace<'_>, rank: usize, index: usize,
+        layer: &Qwen4Layer<'_>, cache: *mut c_void, blocks: &[std::ops::Range<usize>], cap: &str,
+        tables: &StepTables, pages: AttentionTables) -> Result<()> {
+        ensure!(self.bms.is_none() && !layer.compact(), "overlapped head-split attention requires standard BF16 half layers");
+        let half = self.half.as_ref().context("Qwen head split missing half geometry")?;
+        let attn_stride = half.heads * self.cfg.head_dim * 2;
+        let h = self.cfg.hidden;
+        let attn_out = self.attention_out(w, layer)?;
+        let row_bytes = h * 4;
+        for (b, range) in blocks.iter().enumerate() {
+            let off = |ptr: *mut c_void, stride: usize| ptr.wrapping_byte_add(range.start * stride);
+            let rows = Scalar::I32(i32::try_from(range.len())?);
+            let positions = off(w.row_table(&w.positions, 8), 8);
+            let indices = off(w.indices.buffer.ptr, SPARSE_TOPK * 4);
+            let attn = off(w.attn.buffer.ptr, attn_stride);
+            self.run(FixedProgram::IndexExpand.name(self.cfg.architecture), &[
+                ("positions", positions),
+                ("blocks", off(w.blocks.buffer.ptr, self.block_row_bytes())),
+                ("indices", indices),
+                ("lengths", off(w.lengths.buffer.ptr, 4)),
+            ], &[rows])?;
+            self.run(&format!("{}_{cap}", self.layer_kv_program(layer, "sparse_gqa")), &[
+                ("query", off(w.query.buffer.ptr, attn_stride)),
+                ("kv_cache", cache),
+                ("positions", positions),
+                ("page_table", off(pages.pages, tables.page_stride * size_of::<i32>())),
+                ("indices", indices),
+                ("out", attn),
+                ("scratch", w.scratch.buffer.ptr),
+            ], &[rows, Scalar::I32(pages.width as i32), Scalar::I32(tables.page_stride as i32),
+                Scalar::I32(self.attention_plan.rows() as i32)])?;
+            let out_slice = off(attn_out, row_bytes);
+            let mut pointers = vec![("attn", attn), ("gate", off(w.gate.buffer.ptr, attn_stride))];
+            pointers.extend(Self::projection(layer, "w_o")?);
+            pointers.extend([("out", out_slice), ("scratch", w.scratch.buffer.ptr)]);
+            self.run(&self.program(layer, "attn_o", cap), &pointers, &self.w8_scalars(layer, rows, cap))?;
+            split.exchange.record_copy_ready(rank, b)?;
+            split.exchange.push_slice_on_copy_stream(rank, slot(index, Phase::Attention),
+                out_slice, range.start * row_bytes, range.len() * row_bytes, Some(b))?;
+        }
+        split.exchange.record_copy_done(rank)
+    }
+
+    /// `moe_front` (`qwen4_router_scores`, `router_select_softmax`, `qwen42_shared`, and
+    /// `qwen4_expert_input_quant`) over row slice `range` (`>= OVERLAP_MIN_BLOCK` rows,
+    /// preserving exact TMA routes and wire-row layout).
+    fn moe_front_range(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, range: std::ops::Range<usize>)
+        -> Result<()> {
+        ensure!(layer.half && !layer.compact() && self.cfg.architecture == Qwen4Architecture::FlashNext,
+            "overlapped head-split MoE front requires Flash Next half layers");
+        let h = self.cfg.hidden;
+        let n = range.len();
+        let rows = Scalar::I32(i32::try_from(n)?);
+        let off = |ptr: *mut c_void, stride: usize| ptr.wrapping_byte_add(range.start * stride);
+        let x = off(w.live(&w.x, h * 2), h * 2);
+        let logits = off(w.router_logits.buffer.ptr, self.cfg.experts * 4);
+        let ids = off(w.route_ids.buffer.ptr, self.cfg.topk * 4);
+        let weights = off(w.route_weights.buffer.ptr, self.cfg.topk * 4);
+        self.run(FixedProgram::Scores.name(self.cfg.architecture),
+            &[("x", x), ("w", layer.ptr("gate")?), ("logits", logits)], &[rows])?;
+        // SAFETY: sliced logits and route outputs are live `[n, ...]` planes on this stream.
+        unsafe {
+            self.library.router_select_softmax(logits, ids, weights, n,
+                self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
+        }
+        if !self.spark_layer(index) {
+            self.run(SHARED, &[
+                ("x", x),
+                ("w_gate_up", layer.ptr("shared.w_gate_up")?),
+                ("w_down", layer.ptr("shared.w_down")?),
+                ("out", off(w.live(&w.shared, h * 4), h * 4)),
+                ("scratch", w.scratch.buffer.ptr),
+            ], &[rows])?;
+        }
+        if self.head_split()?.pair.uses_fp8_input() {
+            let wire_stride = h + h / 32;
+            let values_ptr = off(w.wire.buffer.ptr, wire_stride);
+            let grid = self.quantize_grids[self.active_owner.get()].blocks(n, h);
+            self.run("qwen4_expert_input_quant", &[
+                ("source_ptr", x),
+                ("values_ptr", values_ptr),
+                // SAFETY: each wire row's scale bytes follow its `h` payload bytes at `+h`.
+                ("scale_rows_ptr", values_ptr.wrapping_byte_add(h)),
+                ("scale_mma_ptr", off(w.live(&w.delta, h * 2), h * 2)),
+            ], &[rows, Scalar::I32(grid as i32)])?;
+        }
+        Ok(())
     }
 
     /// This GPU's MoE payload on the link, and the scratch of its sum before a BF16 link rounds it.
@@ -331,6 +616,43 @@ impl<'a> Qwen4Engine<'a> {
                 w.router_logits.buffer, SharedHalf::F32 { half: w.live_buffer(&w.shared, h * 4), sum }, payload,
                 &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen head split abort"))
         }
+    }
+
+    /// Runs the routed half once over all `t` rows, then runs the elementwise combine in row blocks,
+    /// pushing each completed block's MoE payload on `rank`'s copy stream while later blocks combine.
+    #[allow(clippy::too_many_arguments)]
+    fn heads_experts_blocked(&self, split: &HeadSplit<'a>, w: &Workspace<'a>, rank: usize, index: usize, t: usize,
+        blocks: &[std::ops::Range<usize>]) -> Result<()> {
+        let h = self.cfg.hidden;
+        let input = if split.pair.uses_fp8_input() { ExpertInput::Fp8K32(w.wire.buffer.ptr) } else { ExpertInput::Bf16(w.live(&w.x, h * 2)) };
+        let (payload, sum) = self.moe_payload(split, w)?;
+        let row_bytes = h * split.pair.combine.exchange.element_bytes();
+        // SAFETY: this GPU's planes hold `t` rows and are live until its streams drain; each block's
+        // copy waits on its producer-ready event and `wait_copy_done` joins before local reuse.
+        unsafe {
+            split.pair.enqueue_blocked(
+                rank, index, 0, t, input,
+                Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr },
+                w.router_logits.buffer,
+                SharedHalf::F32 { half: w.live_buffer(&w.shared, h * 4), sum },
+                payload,
+                blocks,
+                &mut |b, range| {
+                    split.exchange.record_copy_ready(rank, b)?;
+                    let off = range.start * row_bytes;
+                    split.exchange.push_slice_on_copy_stream(
+                        rank,
+                        slot(index, Phase::Moe),
+                        payload.wrapping_byte_add(off),
+                        off,
+                        range.len() * row_bytes,
+                        Some(b),
+                    )
+                },
+                &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen head split abort"),
+            )?;
+        }
+        split.exchange.record_copy_done(rank)
     }
 }
 
@@ -358,7 +680,7 @@ pub(super) mod tests {
     use crate::shared::experts::rtx::{combine::host_kernels, PartialDtype, RtxShard};
     use crate::shared::memory::device::Stream;
     use crate::shared::peer_split::order::{self, Step};
-    use cuteafd_ffi::native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch};
+    use cuteafd_ffi::native_library_lifetime_fixture::{Fixture, PeerOperation, RecordedProgramLaunch, RouterSelectOp};
     use cuteafd_loader_qwen4::serving_capacity::qwen_graphs::{qwen_heads_resolve_reserve, qwen_heads_step_requests, QwenAdmissionInputs};
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -397,14 +719,64 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// What both GPUs queued, as steps of [`order::check_reuse`], over all calls on one engine.
-    struct Recorded<'f> { fixture: &'f Fixture, library: &'f NativeLibrary, entries: &'f [Value], streams: [usize; 2], events: usize, operations: usize,
+    /// What both GPUs queued across both main and copy streams, as steps of [`order::check_reuse`],
+    /// over all calls on one engine.
+    struct Recorded<'f> {
+        fixture: &'f Fixture,
+        library: &'f NativeLibrary,
+        entries: &'f [Value],
+        /// `[gpu][0 = main, 1 = copy]` raw stream handles (0 if copy stream not attached).
+        streams: [[usize; 2]; 2],
+        /// Raw handles of the exchange's copy-stream ordering events (`ready` and `done`).
+        copy_events: Vec<usize>,
+        events: usize,
+        operations: usize,
+        stream_events: usize,
         steps: Vec<Step>,
+        last_peer_ops: Vec<PeerOperation>,
+        last_sums: Vec<host_kernels::Sum>,
         /// What each captured graph holds, and how many graph launches were read.
-        graphs: BTreeMap<i32, Vec<Step>>, replayed: usize }
+        graphs: BTreeMap<i32, Vec<Step>>,
+        replayed: usize,
+    }
 
     impl Recorded<'_> {
-        fn gpu(&self, stream: usize) -> usize { self.streams.iter().position(|&at| at == stream).expect("work on an engine stream") }
+        fn new<'f>(fixture: &'f Fixture, library: &'f NativeLibrary, entries: &'f [Value],
+            peers: [RankDevice; 2], engine: &Qwen4Engine<'_>) -> Result<Recorded<'f>> {
+            let (copy, copy_events) = match engine.head_split() {
+                Ok(split) => (
+                    [0, 1].map(|r| split.exchange.copy_stream(r).map_or(0, |s| s as usize)),
+                    split.exchange.copy_events(),
+                ),
+                Err(_) => ([0, 0], Vec::new()),
+            };
+            Ok(Recorded {
+                fixture,
+                library,
+                entries,
+                streams: [0, 1].map(|r| [peers[r].stream as usize, copy[r]]),
+                copy_events,
+                events: fixture.events()?.len(),
+                operations: fixture.peer_operations(library)?.len(),
+                stream_events: fixture.stream_events(library)?.len(),
+                steps: Vec::new(),
+                last_peer_ops: Vec::new(),
+                last_sums: Vec::new(),
+                graphs: BTreeMap::new(),
+                replayed: 0,
+            })
+        }
+
+        fn lane(&self, stream: usize) -> Option<(usize, usize)> {
+            for gpu in 0..2 {
+                for s in 0..2 {
+                    if self.streams[gpu][s] != 0 && self.streams[gpu][s] == stream {
+                        return Some((gpu, s));
+                    }
+                }
+            }
+            None
+        }
 
         /// Adds everything queued since the last call, a replayed graph as what it recorded, and returns that.
         /// `launches` are the program launches among it.
@@ -413,9 +785,15 @@ pub(super) mod tests {
             let graphs = self.fixture.graph_launches(self.library)?;
             let events = self.fixture.events()?;
             let queued = self.fixture.peer_operations(self.library)?;
-            let (mut operations, mut launches) = (queued[self.operations..].iter(), launches.iter());
+            let sevs = self.fixture.stream_events(self.library)?;
+            let new_ops = queued[self.operations..].to_vec();
             let sums = host_kernels::take_sums();
-            let mut sums = sums.iter();
+            let (mut operations, mut launches, mut stream_events) = (
+                new_ops.iter(),
+                launches.iter(),
+                sevs[self.stream_events..].iter(),
+            );
+            let mut sums_iter = sums.iter();
             // A new graph is launched directly after its capture, so what it recorded stands here already.
             let (mut start, mut captured) = (0, None);
             for event in events[self.events..].chars() {
@@ -423,7 +801,8 @@ pub(super) mod tests {
                     '[' => start = self.steps.len(),
                     ']' => {
                         let steps = self.steps[start..].to_vec();
-                        ensure!(steps.iter().all(|step| matches!(step, Step::Use { .. })), "an exchange inside a graph");
+                        ensure!(steps.iter().all(|step| matches!(step, Step::Read { .. } | Step::Write { .. })),
+                            "an exchange or copy-stream sync inside a graph");
                         captured = Some(steps);
                     }
                     '!' => {
@@ -434,20 +813,37 @@ pub(super) mod tests {
                             None => self.steps.extend(self.graphs.get(graph).context("a captured graph")?.iter().cloned()),
                         }
                     }
+                    'R' | 'W' => {
+                        let ev = stream_events.next().context("a stream event operation")?;
+                        if !self.copy_events.contains(&ev.event) { continue; }
+                        let (gpu, stream) = self.lane(ev.stream).context("copy event on an engine stream")?;
+                        if ev.is_wait {
+                            self.steps.push(Step::WaitEvent { gpu, stream, event: ev.event });
+                        } else {
+                            self.steps.push(Step::Record { gpu, stream, event: ev.event });
+                        }
+                    }
                     'p' | 'w' | 'c' => {
                         let op = operations.next().context("a peer operation")?;
-                        let gpu = self.gpu(op.stream);
-                        if event == 'w' { self.steps.push(Step::Wait { gpu, flag: op.flag }); }
+                        let (gpu, stream) = self.lane(op.stream).expect("work on an engine stream");
+                        if event == 'w' { self.steps.push(Step::Wait { gpu, stream, flag: op.flag }); }
                         else if op.bytes > 0 {
-                            self.steps.push(Step::Use { gpu, plane: op.src..op.src + op.bytes, what: "a push".into() });
-                            self.steps.push(Step::Write { gpu, plane: op.dst..op.dst + op.bytes });
+                            self.steps.push(Step::Read { gpu, stream, plane: op.src..op.src + op.bytes, what: "a push".into() });
+                            self.steps.push(Step::Write { gpu, stream, plane: op.dst..op.dst + op.bytes, what: "a push".into() });
                         }
-                        if event == 'p' { self.steps.push(Step::Signal { gpu, flag: op.flag }); }
+                        if event == 'p' { self.steps.push(Step::Signal { gpu, stream, flag: op.flag }); }
                     }
                     '+' => {
-                        let sum = sums.next().context("a sum")?;
-                        let gpu = self.gpu(sum.stream);
-                        self.steps.extend(sum.inputs.iter().chain([&sum.output]).map(|&(at, bytes)| Step::Use { gpu, plane: at..at + bytes, what: "a sum".into() }));
+                        let sum = sums_iter.next().context("a sum")?;
+                        let (gpu, stream) = self.lane(sum.stream).expect("sum on an engine stream");
+                        for &(at, bytes) in &sum.inputs {
+                            if bytes > 0 {
+                                self.steps.push(Step::Read { gpu, stream, plane: at..at + bytes, what: "a sum".into() });
+                            }
+                        }
+                        if sum.output.1 > 0 {
+                            self.steps.push(Step::Write { gpu, stream, plane: sum.output.0..sum.output.0 + sum.output.1, what: "a sum".into() });
+                        }
                     }
                     'k' => {
                         let launch = launches.next().context("a launch")?;
@@ -459,15 +855,27 @@ pub(super) mod tests {
                                 Some(bytes) => bytes,
                                 None => self.fixture.device_extent(self.library, at)?.context("a live plane")?.1,
                             };
-                            self.steps.push(Step::Use { gpu: launch.device as usize, plane: at..at + bytes,
-                                what: format!("{} {} with {:?}", entry["name"], pointer["name"], launch.scalars) });
+                            let what = format!("{} {} with {:?}", entry["name"], pointer["name"], launch.scalars);
+                            let gpu = launch.device as usize;
+                            let plane = at..at + bytes;
+                            match pointer["role"].as_str() {
+                                Some("in") => self.steps.push(Step::Read { gpu, stream: order::MAIN_STREAM, plane, what }),
+                                Some("inout") => {
+                                    self.steps.push(Step::Read { gpu, stream: order::MAIN_STREAM, plane: plane.clone(), what: what.clone() });
+                                    self.steps.push(Step::Write { gpu, stream: order::MAIN_STREAM, plane, what });
+                                }
+                                _ => self.steps.push(Step::Write { gpu, stream: order::MAIN_STREAM, plane, what }),
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            ensure!(operations.next().is_none() && launches.next().is_none() && sums.next().is_none(), "work without its event");
-            (self.events, self.operations) = (events.len(), queued.len());
+            ensure!(operations.next().is_none() && launches.next().is_none() && sums_iter.next().is_none()
+                && stream_events.next().is_none(), "work without its event");
+            self.last_peer_ops = new_ops;
+            self.last_sums = sums;
+            (self.events, self.operations, self.stream_events) = (events.len(), queued.len(), sevs.len());
             Ok(&self.steps[added..])
         }
     }
@@ -498,11 +906,52 @@ pub(super) mod tests {
         assert_eq!(score_split(4096), Some(2048));
     }
 
+    /// Prefill overlap block geometry: falls back below 2*256, aligns every boundary to 64 rows,
+    /// keeps every block >= 256 rows (strictly above HC's 160-row SIMT/TMA boundary and above
+    /// `decode_lane_bytes`), and balances block widths within one 64-row tile across 1..=8192.
+    #[test]
+    fn overlap_block_partition_geometry_and_alignment() {
+        for small in [0, 1, 64, 65, 160, 161, 256, 511] {
+            assert_eq!(overlap_blocks(small), None, "rows={small} must fall back to unsplit");
+        }
+        assert_eq!(overlap_blocks(512).unwrap(), vec![0..256, 256..512]);
+        assert_eq!(overlap_blocks(700).unwrap(), vec![0..320, 320..700]);
+        assert_eq!(overlap_blocks(1023).unwrap(), vec![0..320, 320..640, 640..1023]);
+        assert_eq!(overlap_blocks(1024).unwrap(), vec![0..256, 256..512, 512..768, 768..1024]);
+        assert_eq!(overlap_blocks(1025).unwrap(), vec![0..256, 256..512, 512..768, 768..1025]);
+        assert_eq!(overlap_blocks(2048).unwrap(), vec![0..512, 512..1024, 1024..1536, 1536..2048]);
+        assert_eq!(overlap_blocks(4095).unwrap(), vec![0..1024, 1024..2048, 2048..3072, 3072..4095]);
+        assert_eq!(overlap_blocks(4096).unwrap(), vec![0..1024, 1024..2048, 2048..3072, 3072..4096]);
+        assert_eq!(overlap_blocks(4097).unwrap(), vec![0..1024, 1024..2048, 2048..3072, 3072..4097]);
+        assert_eq!(overlap_blocks(8192).unwrap(), vec![0..2048, 2048..4096, 4096..6144, 6144..8192]);
+        let decode_lane_bytes = DECODE_ROWS * 2560 * 4;
+        for rows in 512..=8192 {
+            let blocks = overlap_blocks(rows).unwrap();
+            assert!((2..=OVERLAP_BLOCKS).contains(&blocks.len()), "rows={rows}");
+            if rows >= 1024 { assert_eq!(blocks.len(), OVERLAP_BLOCKS, "rows={rows}"); }
+            assert_eq!(blocks.first().unwrap().start, 0);
+            assert_eq!(blocks.last().unwrap().end, rows);
+            assert!(blocks.windows(2).all(|w| w[0].end == w[1].start), "non-contiguous for {rows}: {blocks:?}");
+            let min = blocks.iter().map(|r| r.len()).min().unwrap();
+            let max = blocks.iter().map(|r| r.len()).max().unwrap();
+            assert!(min >= OVERLAP_MIN_BLOCK && min > 160, "rows={rows}: {blocks:?}");
+            assert!(max - min <= OVERLAP_ALIGN, "unbalanced for {rows}: {blocks:?}");
+            for r in &blocks {
+                assert_eq!(r.start % OVERLAP_ALIGN, 0, "unaligned start for {rows}: {r:?}");
+                // Every BF16 MoE slice exceeds `decode_lane_bytes` -> uses copy engine (not SM copy).
+                assert!(!crate::shared::memory::device::sm_peer_copy_for(true, r.len() * 2560 * 2, decode_lane_bytes),
+                    "rows={rows} slice {r:?} would fall back to SM copy");
+            }
+        }
+    }
+
     /// An engine of `pages` record pages and `slots` state slots over four layers on the CPU fixture: real workspaces,
     /// caches, exchange and program launches, none of which compute. With a `link` both GPUs split every layer by heads;
     /// without one, GPU 0 runs whole layers with their shared expert only. Native `mtp` runs on GPU 0 in either case.
+    /// Parameterized fixture helper supporting custom prefill capacities (e.g., 2048-row 4-block tests).
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn on_fixture(kv_format: cuteafd_core::GqaRowServingLayout, link: Option<ExchangeDtype>, mtp: bool, has_ple: bool, pages: usize, slots: usize,
+    fn on_fixture_with_prefill(kv_format: cuteafd_core::GqaRowServingLayout, link: Option<ExchangeDtype>, mtp: bool, has_ple: bool,
+        prefill_cap: usize, pages: usize, slots: usize,
         run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Qwen4Engine<'a>, [RankDevice; 2], &Value) -> Result<()>) -> Result<()> {
         // A process has one graph cache per device.
         static GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -538,10 +987,10 @@ pub(super) mod tests {
             snapshot: None, tensor_name: "embedding".into() };
         let (embedding, ()) = devices[0].run(|| TokenEmbedding::load(&library, source, crate::shared::token_io::EmbedPlacement::Gpu, || Ok(())))?;
         let ranks = [(devices[0], &programs[0], Rc::clone(&streams[0])), (devices[1], &programs[1], Rc::clone(&streams[1]))];
-        let ple = has_ple.then(|| devices[0].run(|| crate::families::qwen4::ple::PleTable::stand_in(&library, dir.path().join("ple.bin"), &cfg, PREFILL, 1, DECODE_ROWS)))
+        let ple = has_ple.then(|| devices[0].run(|| crate::families::qwen4::ple::PleTable::stand_in(&library, dir.path().join("ple.bin"), &cfg, prefill_cap, 1, DECODE_ROWS)))
             .transpose()?;
         // MTP keeps twelve upload events per prefill row and GPU, of which the fixture has few.
-        let prefill = if mtp { 128 } else { PREFILL };
+        let prefill = if mtp { 128 } else { prefill_cap };
         let mut engine = Qwen4Engine::new_placed_with_decode_rows(&library, cfg.clone(), weights, ple, if link.is_some() { &[] } else { &[0; LAYERS] },
             if link.is_some() { &ranks } else { &ranks[..1] }, 8192, prefill, None, pages, slots, DECODE_ROWS, kv_format, embedding)?;
         let Some(link) = link else {
@@ -557,36 +1006,573 @@ pub(super) mod tests {
         assert_eq!(engine.slot_regions(1).iter().filter(|region| region.device_id == 1).count(), 3 * 2 + 1, "GPU 1's per-slot state");
 
         let experts = |gpu: usize, rank: Option<u8>| -> Result<Box<dyn RtxExpertLayer + '_>> { Ok(Box::new(Routed { rank,
-            output: Allocation::new(devices[gpu], PREFILL * cfg.hidden * 4, crate::shared::memory::TEST)? })) };
+            output: Allocation::new(devices[gpu], prefill_cap * cfg.hidden * 4, crate::shared::memory::TEST)? })) };
         // GPU 1 holds the wider half; one half on both GPUs isn't a pair.
         let halves = [0, 1].map(|gpu| cuteafd_loader_qwen4::placement::families::qwen4::expert_half(cuteafd_loader_placement::placement::AttentionPlacement::Heads, gpu) as u8);
         assert_eq!(halves, [1, 0]);
-        assert!(devices[0].run(|| HeadSplit::unprimed(&library, peers, [experts(0, Some(0))?, experts(1, Some(0))?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1)).is_err());
-        let mut split = devices[0].run(|| HeadSplit::unprimed(&library, peers, [experts(0, Some(halves[0]))?, experts(1, Some(halves[1]))?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1))?;
+        assert!(devices[0].run(|| HeadSplit::unprimed(&library, peers, [experts(0, Some(0))?, experts(1, Some(0))?], cfg.hidden, cfg.topk, prefill_cap, DECODE_ROWS, 1)).is_err());
+        let mut split = devices[0].run(|| HeadSplit::unprimed(&library, peers, [experts(0, Some(halves[0]))?, experts(1, Some(halves[1]))?], cfg.hidden, cfg.topk, prefill_cap, DECODE_ROWS, 1))?;
         split.pair.combine.exchange = link;
         split.pair.sum_on_host();
         split.attention = host_kernels::load(&library, ExchangeDtype::F32).0;
-        split.prime(&library, peers, cfg.hidden, cfg.topk, PREFILL)?;
-        // Both links take the requests the planner charges, one by one.
+        split.prime(&library, peers, cfg.hidden, cfg.topk, prefill_cap)?;
+        // Both links take the requests the planner charges, one by one (copy streams add zero device buffers).
         let allocated = |link: &PeerExchange<'_>| [0, 1].map(|rank| link.allocation_buffers().into_iter()
             .filter(|(owner, name, _)| *owner == rank && name != "peer.progress").map(|(.., buffer)| buffer.bytes as u64).collect::<Vec<_>>());
-        assert_eq!(allocated(&split.pair.routes), [0; 2].map(|_: i32| head_split::route_requests(cfg.topk, PREFILL)));
-        assert_eq!(allocated(&split.exchange), [0; 2].map(|_: i32| head_split::exchange_requests(cfg.hidden as u64, PREFILL as u64, 1).unwrap()));
+        assert_eq!(allocated(&split.pair.routes), [0; 2].map(|_: i32| head_split::route_requests(cfg.topk, prefill_cap)));
+        assert_eq!(allocated(&split.exchange), [0; 2].map(|_: i32| head_split::exchange_requests(cfg.hidden as u64, prefill_cap as u64, 1).unwrap()));
+        assert!(split.exchange.copy_stream(0).is_some() && split.exchange.copy_stream(1).is_some());
         engine.set_experts(Experts::Hybrid(HybridExperts { local: Some(LocalRouted::Heads(split)), local_layers: (0..LAYERS).collect(),
             transport: Vec::new(), mtp: mtp.then(|| Ok::<_, anyhow::Error>(MtpExperts::Whole(crate::shared::experts::rtx::pair::Whole::on_host(
-                &library, 0, experts(0, None)?, cfg.hidden, PREFILL)?))).transpose()?, terminal: None }));
+                &library, 0, experts(0, None)?, cfg.hidden, prefill_cap)?))).transpose()?, terminal: None }));
 
         run(&fixture, &library, engine, peers, &manifest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn on_fixture(kv_format: cuteafd_core::GqaRowServingLayout, link: Option<ExchangeDtype>, mtp: bool, has_ple: bool, pages: usize, slots: usize,
+        run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Qwen4Engine<'a>, [RankDevice; 2], &Value) -> Result<()>) -> Result<()> {
+        on_fixture_with_prefill(kv_format, link, mtp, has_ple, PREFILL, pages, slots, run)
+    }
+
+    /// Deterministic non-constant finite FP32 partial distinct across `(gpu, row, col)`.
+    /// Always strictly positive in `[0.5, 64.0)` so an unwritten zero/sentinel or shifted row/col
+    /// never matches, with both high 7 mantissa bits (surviving BF16) and low bits varying.
+    fn test_partial(gpu: usize, row: usize, col: usize) -> f32 {
+        let mut x = (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (col as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ ((gpu as u64 + 1).wrapping_mul(0x94d0_49bb_1331_11eb));
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        let exp = 126u32 + ((x >> 10) as u32 % 6);
+        let mant = ((x & 0x3ff) as u32) << 13;
+        f32::from_bits((exp << 23) | mant)
+    }
+
+    fn seed_partials(engine: &Qwen4Engine<'_>, library: &NativeLibrary, work: &[Workspace<'_>; 2], t: usize, h: usize) -> Result<()> {
+        for (gpu, w) in work.iter().enumerate() {
+            let mut f32_bytes = Vec::with_capacity(t * h * 4);
+            for row in 0..t {
+                for col in 0..h {
+                    f32_bytes.extend_from_slice(&test_partial(gpu, row, col).to_le_bytes());
+                }
+            }
+            let sum_buf = CuteafdDeviceBuffer { bytes: f32_bytes.len(), ..w.partials()?.sum.buffer };
+            let shared_buf = CuteafdDeviceBuffer { bytes: f32_bytes.len(), ..w.shared.buffer };
+            engine.on_owner(gpu, || {
+                library.copy_h2d(sum_buf, &f32_bytes)?;
+                library.copy_h2d(shared_buf, &f32_bytes)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn poison_recv_slots(engine: &Qwen4Engine<'_>, library: &NativeLibrary) -> Result<()> {
+        let split = engine.head_split()?;
+        for rank in 0..2 {
+            for s in 0..4 {
+                let buf = split.exchange.recv_buffer(rank, s)?;
+                let sentinel = vec![0xA5u8; buf.bytes];
+                engine.on_owner(rank, || library.copy_h2d(buf, &sentinel))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn poison_delta(engine: &Qwen4Engine<'_>, library: &NativeLibrary, work: &[Workspace<'_>; 2], t: usize, h: usize) -> Result<()> {
+        let sentinel = vec![0x55u8; t * h * 2];
+        for (gpu, w) in work.iter().enumerate() {
+            let buf = CuteafdDeviceBuffer { bytes: sentinel.len(), ..w.delta.buffer };
+            engine.on_owner(gpu, || library.copy_h2d(buf, &sentinel))?;
+        }
+        Ok(())
+    }
+
+    /// After Pass 1's drain, verifies EVERY row `0..t` and EVERY column `0..h` in the four
+    /// receive slots (layer-2 GDN, layer-3 Full Attention, layer-2 MoE, layer-3 MoE) against the
+    /// exact non-constant per-row/per-col values sent by each rank.
+    fn verify_recv_slots(engine: &Qwen4Engine<'_>, library: &NativeLibrary, link: ExchangeDtype,
+        t: usize, h: usize, hooked: bool) -> Result<()> {
+        let split = engine.head_split()?;
+        let expected_f32 = |sender: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(t * h * 4);
+            for row in 0..t {
+                for col in 0..h {
+                    out.extend_from_slice(&test_partial(sender, row, col).to_le_bytes());
+                }
+            }
+            out
+        };
+        let expected_moe = |sender: usize| -> Vec<u8> {
+            match link {
+                ExchangeDtype::F32 => expected_f32(sender),
+                ExchangeDtype::Bf16 => {
+                    let mut out = Vec::with_capacity(t * h * 2);
+                    for row in 0..t {
+                        for col in 0..h {
+                            out.extend_from_slice(&host_kernels::bf16_of(test_partial(sender, row, col)).to_le_bytes());
+                        }
+                    }
+                    out
+                }
+            }
+        };
+        let check_slot = |receiver: usize, slot_idx: usize, expected: &[u8], label: &str| -> Result<()> {
+            let buf = split.exchange.recv_buffer(receiver, slot_idx)?;
+            let mut got = vec![0u8; expected.len()];
+            engine.on_owner(receiver, || library.copy_d2h_quiescent(&mut got, CuteafdDeviceBuffer { bytes: expected.len(), ..buf }))?;
+            ensure!(got == expected, "{label} (t={t}, receiver=GPU {receiver}, slot={slot_idx}) byte mismatch");
+            Ok(())
+        };
+        for sender in 0..2 {
+            let receiver = 1 - sender;
+            let f32_want = expected_f32(sender);
+            // Layer 2 is GDN (slot parity 0), Layer 3 is Full Attention (slot parity 2).
+            check_slot(receiver, slot(2, Phase::Attention), &f32_want, "GDN attention push")?;
+            check_slot(receiver, slot(3, Phase::Attention), &f32_want, "full attention push")?;
+            let moe_want = expected_moe(sender);
+            // Layer 2 MoE: GPU 1 always sends; GPU 0 sends when `!hooked`.
+            if sender == 1 || !hooked {
+                check_slot(receiver, slot(2, Phase::Moe), &moe_want, "layer-2 MoE push")?;
+            }
+            // Layer 3 MoE: GPU 1 sends to GPU 0 (`finish == true`).
+            if sender == 1 {
+                check_slot(0, slot(3, Phase::Moe), &moe_want, "layer-3 MoE push")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// After Pass 2's drain (with `delta` poisoned beforehand), verifies EVERY row `0..t` and
+    /// EVERY column `0..h` of GPU 0's `delta` (layer-3 MoE rank-order sum) and GPU 1's `delta`
+    /// (layer-3 Full Attention rank-order sum).
+    fn verify_delta_sums(engine: &Qwen4Engine<'_>, work: &[Workspace<'_>; 2], link: ExchangeDtype, t: usize, h: usize) -> Result<()> {
+        let mut want_moe = Vec::with_capacity(t * h * 2);
+        let mut want_attn = Vec::with_capacity(t * h * 2);
+        for row in 0..t {
+            for col in 0..h {
+                let a = test_partial(0, row, col);
+                let b = test_partial(1, row, col);
+                let attn_sum = host_kernels::bf16_of(a + b);
+                want_attn.extend_from_slice(&attn_sum.to_le_bytes());
+                let moe_sum = match link {
+                    ExchangeDtype::F32 => attn_sum,
+                    ExchangeDtype::Bf16 => host_kernels::bf16_of(
+                        host_kernels::f32_of(host_kernels::bf16_of(a))
+                            + host_kernels::f32_of(host_kernels::bf16_of(b)),
+                    ),
+                };
+                want_moe.extend_from_slice(&moe_sum.to_le_bytes());
+            }
+        }
+        let got0 = engine.on_owner(0, || engine.download(&work[0].delta, t * h * 2))?;
+        ensure!(got0 == want_moe, "GPU 0 MoE delta sum mismatch across {t}x{h} ({link:?})");
+        let got1 = engine.on_owner(1, || engine.download(&work[1].delta, t * h * 2))?;
+        ensure!(got1 == want_attn, "GPU 1 attention delta sum mismatch across {t}x{h} ({link:?})");
+        Ok(())
+    }
+
+    fn assert_exact_partition(what: &str, base: usize, stride: usize, t: usize, blocks: &[std::ops::Range<usize>],
+        actual: &[(usize, usize)]) -> Result<()> {
+        ensure!(actual.len() == blocks.len(), "{what}: expected {} slices, got {}", blocks.len(), actual.len());
+        let mut cursor = base;
+        for ((b, r), &(ptr, bytes)) in blocks.iter().enumerate().zip(actual) {
+            let expected_ptr = base + r.start * stride;
+            let expected_bytes = r.len() * stride;
+            ensure!(ptr == expected_ptr && bytes == expected_bytes,
+                "{what} block {b} ({r:?}): expected [{expected_ptr:#x}..+{expected_bytes}), got [{ptr:#x}..+{bytes})");
+            ensure!(ptr == cursor, "{what} block {b}: gap/overlap at {ptr:#x} vs cursor {cursor:#x}");
+            cursor += bytes;
+        }
+        ensure!(cursor == base + t * stride,
+            "{what}: union ended at {cursor:#x}, expected exact unsplit end {:#x}", base + t * stride);
+        Ok(())
+    }
+
+    fn ptr_named(entry: &Value, launch: &RecordedProgramLaunch, name: &str) -> Result<usize> {
+        let idx = entry["pointers"].as_array().context("pointers")?.iter()
+            .position(|p| p["name"].as_str() == Some(name))
+            .with_context(|| format!("{} missing pointer {name}", entry["name"]))?;
+        Ok(launch.ptrs[idx])
+    }
+
+    /// Explicitly verifies that across all overlapped blocks, every sliced copy-stream push,
+    /// every sliced host sum / MoE combine, every sliced program launch (every sliced pointer,
+    /// including `page_table` with nonzero `page_stride`, and `rows` scalar), and every sliced
+    /// `router_select_softmax` call contiguously partition the exact unsplit `0..t` ranges with
+    /// zero gaps, zero overlaps, and zero off-by-one truncations.
+    #[allow(clippy::too_many_arguments)]
+    fn check_overlapped_step_coverage<'a>(
+        engine: &Qwen4Engine<'a>,
+        work: &[Workspace<'a>; 2],
+        peers: [RankDevice; 2],
+        entries: &[Value],
+        launches: &[RecordedProgramLaunch],
+        peer_ops: &[PeerOperation],
+        sums: &[host_kernels::Sum],
+        router_ops: &[RouterSelectOp],
+        t: usize,
+        blocks: &[std::ops::Range<usize>],
+        kv_format: cuteafd_core::GqaRowServingLayout,
+        long: bool,
+        hooked: bool,
+        has_ple: bool,
+        page_stride: usize,
+    ) -> Result<()> {
+        let split = engine.head_split()?;
+        let h = engine.cfg.hidden;
+        let half = engine.half.as_ref().context("half geometry")?;
+        let attn_stride = half.heads * engine.cfg.head_dim * 2;
+        let block_row_bytes = engine.block_row_bytes();
+        let wire_stride = h + h / 32;
+        let moe_row_bytes = h * split.pair.combine.exchange.element_bytes();
+        let copy = [0, 1].map(|r| split.exchange.copy_stream(r).expect("copy stream") as usize);
+
+        // 1. Copy-stream slice pushes: exact src/dst pointer and byte-length partitions for GDN,
+        //    Full Attention, and MoE across every layer and rank.
+        let mut copy_pushes = peer_ops.iter().filter(|op| (op.stream == copy[0] || op.stream == copy[1]) && op.bytes > 0);
+        for layer in 0..LAYERS {
+            let finish = layer + 1 == LAYERS || (has_ple && layer + 1 == 1) || hooked;
+            for rank in 0..2 {
+                let src_base = engine.attention_out(&work[rank], engine.half_layer(rank, layer))? as usize;
+                let dst_base = split.exchange.recv(1 - rank, slot(layer, Phase::Attention))? as usize;
+                let mut src_slices = Vec::with_capacity(blocks.len());
+                let mut dst_slices = Vec::with_capacity(blocks.len());
+                for _ in blocks {
+                    let op = copy_pushes.next().with_context(|| format!("missing L{layer} rank {rank} attention copy push"))?;
+                    ensure!(op.stream == copy[rank], "L{layer} rank {rank} attention push on wrong stream");
+                    src_slices.push((op.src, op.bytes));
+                    dst_slices.push((op.dst, op.bytes));
+                }
+                assert_exact_partition(&format!("L{layer} rank {rank} attn push src"), src_base, h * 4, t, blocks, &src_slices)?;
+                assert_exact_partition(&format!("L{layer} rank {rank} attn push dst"), dst_base, h * 4, t, blocks, &dst_slices)?;
+            }
+            for rank in 0..2 {
+                if rank == 0 && finish { continue; }
+                let src_base = engine.moe_payload(split, &work[rank])?.0 as usize;
+                let dst_base = split.exchange.recv(1 - rank, slot(layer, Phase::Moe))? as usize;
+                let mut src_slices = Vec::with_capacity(blocks.len());
+                let mut dst_slices = Vec::with_capacity(blocks.len());
+                for _ in blocks {
+                    let op = copy_pushes.next().with_context(|| format!("missing L{layer} rank {rank} MoE copy push"))?;
+                    ensure!(op.stream == copy[rank], "L{layer} rank {rank} MoE push on wrong stream");
+                    src_slices.push((op.src, op.bytes));
+                    dst_slices.push((op.dst, op.bytes));
+                }
+                assert_exact_partition(&format!("L{layer} rank {rank} MoE push src"), src_base, moe_row_bytes, t, blocks, &src_slices)?;
+                assert_exact_partition(&format!("L{layer} rank {rank} MoE push dst"), dst_base, moe_row_bytes, t, blocks, &dst_slices)?;
+            }
+        }
+        ensure!(copy_pushes.next().is_none(), "unexpected extra copy-stream push");
+
+        // 2. Host sums (`heads_add_range`) and MoE local combines (`add` + BF16 `partial`).
+        let mut sum_iter = sums.iter();
+        let check_heads_add = |sum_iter: &mut std::slice::Iter<'_, host_kernels::Sum>,
+                               rank: usize, own_base: usize, recv_base: usize,
+                               in_row_bytes: usize, label: &str| -> Result<()> {
+            let (first_base, second_base) = if rank == 0 { (own_base, recv_base) } else { (recv_base, own_base) };
+            let out_base = work[rank].live(&work[rank].delta, h * 2) as usize;
+            let (mut in0, mut in1, mut out) = (Vec::with_capacity(blocks.len()), Vec::with_capacity(blocks.len()), Vec::with_capacity(blocks.len()));
+            for _ in blocks {
+                let s = sum_iter.next().with_context(|| format!("missing sum for {label}"))?;
+                ensure!(s.stream == peers[rank].stream as usize, "{label}: sum on wrong stream");
+                in0.push(s.inputs[0]);
+                in1.push(s.inputs[1]);
+                out.push(s.output);
+            }
+            assert_exact_partition(&format!("{label} first"), first_base, in_row_bytes, t, blocks, &in0)?;
+            assert_exact_partition(&format!("{label} second"), second_base, in_row_bytes, t, blocks, &in1)?;
+            assert_exact_partition(&format!("{label} delta"), out_base, h * 2, t, blocks, &out)?;
+            Ok(())
+        };
+        let mut sent_streams = true;
+        for layer in 0..LAYERS {
+            let entered = sent_streams;
+            if !entered {
+                for rank in 0..2 {
+                    let own = engine.moe_payload(split, &work[rank])?.0 as usize;
+                    let recv = split.exchange.recv(rank, slot(layer - 1, Phase::Moe))? as usize;
+                    check_heads_add(&mut sum_iter, rank, own, recv, moe_row_bytes,
+                        &format!("L{layer} rank {rank} fused-entry MoE sum"))?;
+                }
+            }
+            let finish = layer + 1 == LAYERS || (has_ple && layer + 1 == 1) || hooked;
+            for rank in 0..2 {
+                let attn_own = engine.attention_out(&work[rank], engine.half_layer(rank, layer))? as usize;
+                let attn_recv = split.exchange.recv(rank, slot(layer, Phase::Attention))? as usize;
+                check_heads_add(&mut sum_iter, rank, attn_own, attn_recv, h * 4,
+                    &format!("L{layer} rank {rank} attention sum"))?;
+
+                let shared_base = work[rank].live(&work[rank].shared, h * 4) as usize;
+                let sum_base = work[rank].live(&work[rank].partials()?.sum, h * 4) as usize;
+                let payload_base = engine.moe_payload(split, &work[rank])?.0 as usize;
+                let is_bf16 = split.pair.combine.exchange == ExchangeDtype::Bf16;
+                if rank == 0 && finish {
+                    let add = sum_iter.next().with_context(|| format!("L{layer} rank 0 unsplit MoE add"))?;
+                    ensure!(add.stream == peers[0].stream as usize);
+                    ensure!(add.inputs[0].1 == t * h * 4 && add.inputs[1] == (shared_base, t * h * 4)
+                        && add.output == (sum_base, t * h * 4), "L{layer} rank 0 unsplit MoE add mismatch");
+                    if is_bf16 {
+                        let narrow = sum_iter.next().with_context(|| format!("L{layer} rank 0 unsplit MoE narrow"))?;
+                        ensure!(narrow.stream == peers[0].stream as usize);
+                        ensure!(narrow.inputs[0] == (sum_base, t * h * 4) && narrow.output == (payload_base, t * h * 2),
+                            "L{layer} rank 0 unsplit MoE narrow mismatch");
+                    }
+                } else {
+                    let (mut routed_s, mut shared_s, mut sum_s) = (Vec::new(), Vec::new(), Vec::new());
+                    let (mut narrow_in, mut narrow_out) = (Vec::new(), Vec::new());
+                    for _ in blocks {
+                        let add = sum_iter.next().with_context(|| format!("L{layer} rank {rank} blocked MoE add"))?;
+                        ensure!(add.stream == peers[rank].stream as usize);
+                        routed_s.push(add.inputs[0]);
+                        shared_s.push(add.inputs[1]);
+                        sum_s.push(add.output);
+                        if is_bf16 {
+                            let narrow = sum_iter.next().with_context(|| format!("L{layer} rank {rank} blocked MoE narrow"))?;
+                            ensure!(narrow.stream == peers[rank].stream as usize);
+                            narrow_in.push(narrow.inputs[0]);
+                            narrow_out.push(narrow.output);
+                        }
+                    }
+                    let routed_base = routed_s[0].0;
+                    assert_exact_partition(&format!("L{layer} rank {rank} MoE routed"), routed_base, h * 4, t, blocks, &routed_s)?;
+                    assert_exact_partition(&format!("L{layer} rank {rank} MoE shared"), shared_base, h * 4, t, blocks, &shared_s)?;
+                    assert_exact_partition(&format!("L{layer} rank {rank} MoE sum"), sum_base, h * 4, t, blocks, &sum_s)?;
+                    if is_bf16 {
+                        assert_exact_partition(&format!("L{layer} rank {rank} MoE narrow in"), sum_base, h * 4, t, blocks, &narrow_in)?;
+                        assert_exact_partition(&format!("L{layer} rank {rank} MoE narrow out"), payload_base, h * 2, t, blocks, &narrow_out)?;
+                    }
+                }
+            }
+            if finish {
+                let moe_own = engine.moe_payload(split, &work[0])?.0 as usize;
+                let moe_recv = split.exchange.recv(0, slot(layer, Phase::Moe))? as usize;
+                check_heads_add(&mut sum_iter, 0, moe_own, moe_recv, moe_row_bytes,
+                    &format!("L{layer} rank 0 finish MoE sum"))?;
+            }
+            sent_streams = finish;
+        }
+        ensure!(sum_iter.next().is_none(), "unexpected extra host sum");
+
+        // 3. Sliced `router_select_softmax` calls (`logits`, `ids`, `routing`, `rows`).
+        let mut router_iter = router_ops.iter();
+        for layer in 0..LAYERS {
+            for rank in 0..2 {
+                let w = &work[rank];
+                let (mut logits_s, mut ids_s, mut weights_s) = (Vec::new(), Vec::new(), Vec::new());
+                for _ in blocks {
+                    let op = router_iter.next().with_context(|| format!("missing L{layer} rank {rank} router_select_softmax"))?;
+                    ensure!(op.device == rank as i32 && op.stream == peers[rank].stream as usize
+                        && op.experts == engine.cfg.experts as i32 && op.topk == engine.cfg.topk as i32,
+                        "L{layer} rank {rank} router_select_softmax metadata mismatch: {op:?}");
+                    let rows = usize::try_from(op.rows)?;
+                    logits_s.push((op.logits, rows * engine.cfg.experts * 4));
+                    ids_s.push((op.ids, rows * engine.cfg.topk * 4));
+                    weights_s.push((op.routing, rows * engine.cfg.topk * 4));
+                }
+                assert_exact_partition(&format!("L{layer} rank {rank} router logits"), w.router_logits.buffer.ptr as usize, engine.cfg.experts * 4, t, blocks, &logits_s)?;
+                assert_exact_partition(&format!("L{layer} rank {rank} router ids"), w.route_ids.buffer.ptr as usize, engine.cfg.topk * 4, t, blocks, &ids_s)?;
+                assert_exact_partition(&format!("L{layer} rank {rank} router weights"), w.route_weights.buffer.ptr as usize, engine.cfg.topk * 4, t, blocks, &weights_s)?;
+            }
+        }
+        ensure!(router_iter.next().is_none(), "unexpected extra router_select_softmax op");
+
+        // 4. Sliced program launches: every sliced pointer (including `page_table` with nonzero
+        //    `page_stride`) and `rows` scalar across every GPU, layer, and block.
+        fn next_named<'e, 'l>(
+            gpu: usize,
+            entries: &'e [Value],
+            it: &mut dyn Iterator<Item = &'l RecordedProgramLaunch>,
+            expected: &str,
+        ) -> Result<(&'e Value, &'l RecordedProgramLaunch)> {
+            let launch = it.next().with_context(|| format!("GPU {gpu}: missing launch {expected}"))?;
+            let entry = &entries[launch.index as usize];
+            let name = entry["name"].as_str().context("name")?;
+            ensure!(name == expected, "GPU {gpu}: expected {expected}, got {name}");
+            Ok((entry, launch))
+        }
+        let kv = kv_format.program_suffix();
+        let gqa_name = format!("qwen42_sparse_gqa{kv}_m4096");
+        for gpu in 0..2 {
+            let w = &work[gpu];
+            let mut gpu_launches = launches.iter().filter(|l| l.device == gpu as i32);
+            let check_post_pre_blocks = |it: &mut dyn Iterator<Item = &RecordedProgramLaunch>, cur: usize, label: &str| -> Result<()> {
+                let (mut x_s, mut res_s, mut inj_s, mut out_s, mut y_s) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for _ in blocks {
+                    let (entry, launch) = next_named(gpu, entries, it, "qwen4_hc_post_pre")?;
+                    let rows = launch.scalars[0] as usize;
+                    x_s.push((ptr_named(entry, launch, "x")?, rows * h * 2));
+                    res_s.push((ptr_named(entry, launch, "residual")?, rows * HC * h * 2));
+                    inj_s.push((ptr_named(entry, launch, "inject")?, rows * HC * 2));
+                    out_s.push((ptr_named(entry, launch, "residual_out")?, rows * HC * h * 2));
+                    y_s.push((ptr_named(entry, launch, "y")?, rows * h * 2));
+                    ensure!(ptr_named(entry, launch, "scratch")? == w.scratch.buffer.ptr as usize);
+                }
+                assert_exact_partition(&format!("{label} x"), w.live(&w.delta, h * 2) as usize, h * 2, t, blocks, &x_s)?;
+                assert_exact_partition(&format!("{label} residual"), w.live(&w.streams[cur], HC * h * 2) as usize, HC * h * 2, t, blocks, &res_s)?;
+                assert_exact_partition(&format!("{label} inject"), w.live(&w.inject, HC * 2) as usize, HC * 2, t, blocks, &inj_s)?;
+                assert_exact_partition(&format!("{label} residual_out"), w.live(&w.streams[cur ^ 1], HC * h * 2) as usize, HC * h * 2, t, blocks, &out_s)?;
+                assert_exact_partition(&format!("{label} y"), w.live(&w.x, h * 2) as usize, h * 2, t, blocks, &y_s)?;
+                Ok(())
+            };
+            let (mut cur, mut sent_streams) = (0usize, true);
+            for layer in 0..LAYERS {
+                let entered = sent_streams;
+                if entered {
+                    let (_, launch) = next_named(gpu, entries, &mut gpu_launches, "qwen4_hc_pre")?;
+                    ensure!(launch.scalars[0] as usize == t);
+                } else {
+                    check_post_pre_blocks(&mut gpu_launches, cur, &format!("GPU {gpu} L{layer} attn post_pre"))?;
+                }
+                if layer == 3 {
+                    let (_, l) = next_named(gpu, entries, &mut gpu_launches, "qwen42_attn_projection_m4096")?;
+                    ensure!(l.scalars[0] as usize == t);
+                    let (_, l) = next_named(gpu, entries, &mut gpu_launches, &format!("qwen42_attn_post_c{kv}"))?;
+                    ensure!(l.scalars[0] as usize == t);
+                    if long {
+                        let _ = next_named(gpu, entries, &mut gpu_launches, "qwen4_index_topk_m4096")?;
+                    }
+                    let (mut exp_pos, mut exp_blk, mut exp_idx, mut exp_len) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    let (mut gqa_q, mut gqa_pos, mut gqa_pt, mut gqa_idx, mut gqa_out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    let (mut o_attn, mut o_gate, mut o_out) = (Vec::new(), Vec::new(), Vec::new());
+                    let attn_out_base = engine.attention_out(w, engine.half_layer(gpu, layer))? as usize;
+                    for _ in blocks {
+                        let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_index_expand")?;
+                        let rows = l.scalars[0] as usize;
+                        exp_pos.push((ptr_named(e, l, "positions")?, rows * 8));
+                        exp_blk.push((ptr_named(e, l, "blocks")?, rows * block_row_bytes));
+                        exp_idx.push((ptr_named(e, l, "indices")?, rows * SPARSE_TOPK * 4));
+                        exp_len.push((ptr_named(e, l, "lengths")?, rows * 4));
+
+                        let (e, l) = next_named(gpu, entries, &mut gpu_launches, &gqa_name)?;
+                        let rows = l.scalars[0] as usize;
+                        ensure!(l.scalars[2] as usize == page_stride, "GPU {gpu} sparse_gqa table_stride mismatch");
+                        gqa_q.push((ptr_named(e, l, "query")?, rows * attn_stride));
+                        gqa_pos.push((ptr_named(e, l, "positions")?, rows * 8));
+                        gqa_pt.push((ptr_named(e, l, "page_table")?, rows * page_stride * size_of::<i32>()));
+                        gqa_idx.push((ptr_named(e, l, "indices")?, rows * SPARSE_TOPK * 4));
+                        gqa_out.push((ptr_named(e, l, "out")?, rows * attn_stride));
+                        ensure!(ptr_named(e, l, "scratch")? == w.scratch.buffer.ptr as usize);
+
+                        let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen42_attn_o_m4096")?;
+                        let rows = l.scalars[0] as usize;
+                        o_attn.push((ptr_named(e, l, "attn")?, rows * attn_stride));
+                        o_gate.push((ptr_named(e, l, "gate")?, rows * attn_stride));
+                        o_out.push((ptr_named(e, l, "out")?, rows * h * 4));
+                        ensure!(ptr_named(e, l, "scratch")? == w.scratch.buffer.ptr as usize);
+                    }
+                    let pos_base = w.row_table(&w.positions, 8) as usize;
+                    assert_exact_partition(&format!("GPU {gpu} index_expand positions"), pos_base, 8, t, blocks, &exp_pos)?;
+                    assert_exact_partition(&format!("GPU {gpu} index_expand blocks"), w.blocks.buffer.ptr as usize, block_row_bytes, t, blocks, &exp_blk)?;
+                    assert_exact_partition(&format!("GPU {gpu} index_expand indices"), w.indices.buffer.ptr as usize, SPARSE_TOPK * 4, t, blocks, &exp_idx)?;
+                    assert_exact_partition(&format!("GPU {gpu} index_expand lengths"), w.lengths.buffer.ptr as usize, 4, t, blocks, &exp_len)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa query"), w.query.buffer.ptr as usize, attn_stride, t, blocks, &gqa_q)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa positions"), pos_base, 8, t, blocks, &gqa_pos)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa page_table"), w.page_table.buffer.ptr as usize, page_stride * size_of::<i32>(), t, blocks, &gqa_pt)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa indices"), w.indices.buffer.ptr as usize, SPARSE_TOPK * 4, t, blocks, &gqa_idx)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa out"), w.attn.buffer.ptr as usize, attn_stride, t, blocks, &gqa_out)?;
+                    assert_exact_partition(&format!("GPU {gpu} attn_o attn"), w.attn.buffer.ptr as usize, attn_stride, t, blocks, &o_attn)?;
+                    assert_exact_partition(&format!("GPU {gpu} attn_o gate"), w.gate.buffer.ptr as usize, attn_stride, t, blocks, &o_gate)?;
+                    assert_exact_partition(&format!("GPU {gpu} attn_o out"), attn_out_base, h * 4, t, blocks, &o_out)?;
+                } else {
+                    let (_, l) = next_named(gpu, entries, &mut gpu_launches, "qwen42_gdn_m4096")?;
+                    ensure!(l.scalars[0] as usize == t);
+                }
+                if !entered { cur ^= 1; }
+                let finish = layer + 1 == LAYERS || (has_ple && layer + 1 == 1) || hooked;
+
+                // FFN per block: post_pre + router_scores + shared + expert_input_quant.
+                let (mut pp_x, mut pp_res, mut pp_inj, mut pp_out, mut pp_y) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut r_x, mut r_log) = (Vec::new(), Vec::new());
+                let (mut sh_x, mut sh_out) = (Vec::new(), Vec::new());
+                let (mut q_src, mut q_val, mut q_sc, mut q_mma) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for _ in blocks {
+                    let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_hc_post_pre")?;
+                    let rows = l.scalars[0] as usize;
+                    pp_x.push((ptr_named(e, l, "x")?, rows * h * 2));
+                    pp_res.push((ptr_named(e, l, "residual")?, rows * HC * h * 2));
+                    pp_inj.push((ptr_named(e, l, "inject")?, rows * HC * 2));
+                    pp_out.push((ptr_named(e, l, "residual_out")?, rows * HC * h * 2));
+                    pp_y.push((ptr_named(e, l, "y")?, rows * h * 2));
+                    ensure!(ptr_named(e, l, "scratch")? == w.scratch.buffer.ptr as usize);
+
+                    let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_router_scores")?;
+                    let rows = l.scalars[0] as usize;
+                    r_x.push((ptr_named(e, l, "x")?, rows * h * 2));
+                    r_log.push((ptr_named(e, l, "logits")?, rows * engine.cfg.experts * 4));
+
+                    let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen42_shared")?;
+                    let rows = l.scalars[0] as usize;
+                    sh_x.push((ptr_named(e, l, "x")?, rows * h * 2));
+                    sh_out.push((ptr_named(e, l, "out")?, rows * h * 4));
+                    ensure!(ptr_named(e, l, "scratch")? == w.scratch.buffer.ptr as usize);
+
+                    let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_expert_input_quant")?;
+                    let rows = l.scalars[0] as usize;
+                    let val_ptr = ptr_named(e, l, "values_ptr")?;
+                    let sc_ptr = ptr_named(e, l, "scale_rows_ptr")?;
+                    ensure!(sc_ptr == val_ptr + h, "GPU {gpu} L{layer} quant scale_rows_ptr mismatch");
+                    q_src.push((ptr_named(e, l, "source_ptr")?, rows * h * 2));
+                    q_val.push((val_ptr, rows * wire_stride));
+                    q_sc.push((sc_ptr - h, rows * wire_stride));
+                    q_mma.push((ptr_named(e, l, "scale_mma_ptr")?, rows * h * 2));
+                }
+                let x_base = w.live(&w.x, h * 2) as usize;
+                let delta_base = w.live(&w.delta, h * 2) as usize;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre x"), delta_base, h * 2, t, blocks, &pp_x)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre residual"), w.live(&w.streams[cur], HC * h * 2) as usize, HC * h * 2, t, blocks, &pp_res)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre inject"), w.live(&w.inject, HC * 2) as usize, HC * 2, t, blocks, &pp_inj)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre residual_out"), w.live(&w.streams[cur ^ 1], HC * h * 2) as usize, HC * h * 2, t, blocks, &pp_out)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre y"), x_base, h * 2, t, blocks, &pp_y)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} router_scores x"), x_base, h * 2, t, blocks, &r_x)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} router_scores logits"), w.router_logits.buffer.ptr as usize, engine.cfg.experts * 4, t, blocks, &r_log)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} shared x"), x_base, h * 2, t, blocks, &sh_x)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} shared out"), w.live(&w.shared, h * 4) as usize, h * 4, t, blocks, &sh_out)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} quant source_ptr"), x_base, h * 2, t, blocks, &q_src)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} quant values_ptr"), w.wire.buffer.ptr as usize, wire_stride, t, blocks, &q_val)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} quant scale_rows_ptr"), w.wire.buffer.ptr as usize, wire_stride, t, blocks, &q_sc)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} quant scale_mma_ptr"), delta_base, h * 2, t, blocks, &q_mma)?;
+
+                cur ^= 1;
+                sent_streams = finish;
+                if finish {
+                    if gpu == 0 {
+                        let (mut p_x, mut p_res, mut p_inj, mut p_out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                        for _ in blocks {
+                            let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_hc_post")?;
+                            let rows = l.scalars[0] as usize;
+                            p_x.push((ptr_named(e, l, "x")?, rows * h * 2));
+                            p_res.push((ptr_named(e, l, "residual")?, rows * HC * h * 2));
+                            p_inj.push((ptr_named(e, l, "inject")?, rows * HC * 2));
+                            p_out.push((ptr_named(e, l, "out")?, rows * HC * h * 2));
+                        }
+                        assert_exact_partition(&format!("GPU 0 L{layer} hc_post x"), delta_base, h * 2, t, blocks, &p_x)?;
+                        assert_exact_partition(&format!("GPU 0 L{layer} hc_post residual"), w.live(&w.streams[cur], HC * h * 2) as usize, HC * h * 2, t, blocks, &p_res)?;
+                        assert_exact_partition(&format!("GPU 0 L{layer} hc_post inject"), w.live(&w.inject, HC * 2) as usize, HC * 2, t, blocks, &p_inj)?;
+                        assert_exact_partition(&format!("GPU 0 L{layer} hc_post out"), w.live(&w.streams[cur ^ 1], HC * h * 2) as usize, HC * h * 2, t, blocks, &p_out)?;
+                        if has_ple && layer == 0 {
+                            let (_, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_ple_fp8")?;
+                            ensure!(l.scalars[0] as usize == t);
+                        }
+                    }
+                    cur ^= 1;
+                }
+            }
+            ensure!(gpu_launches.next().is_none(), "GPU {gpu}: unexpected extra program launch");
+        }
+        Ok(())
     }
 
     /// The engine's own step. Each call ends with both streams drained, which fails on a wait without its push,
     /// and with as many waits as pushes.
     #[test]
     fn every_step_drains_both_gpus_and_launches_each_half_on_its_own_planes() -> Result<()> {
+        const PAGES: usize = PREFILL * 4 + 16;
         for (kv_format, link, has_ple) in [(cuteafd_core::GqaRowServingLayout::Fp8, ExchangeDtype::Bf16, true),
             (cuteafd_core::GqaRowServingLayout::Bf16, ExchangeDtype::F32, false)] {
-            on_fixture(kv_format, Some(link), false, has_ple, 64, SLOTS, |fixture, library, engine, peers, manifest|
-                check_steps(fixture, library, engine, peers, manifest, kv_format, has_ple))?;
+            on_fixture(kv_format, Some(link), false, has_ple, PAGES, SLOTS, |fixture, library, engine, peers, manifest|
+                check_steps(fixture, library, engine, peers, manifest, kv_format, link, has_ple))?;
         }
         Ok(())
     }
@@ -631,8 +1617,7 @@ pub(super) mod tests {
                 let entries = manifest["programs"].as_array().context("programs")?;
                 fixture.trace_program_launches(library)?;
                 host_kernels::trace_sums(Some(Fixture::event_emitter(library)?));
-                let mut recorded = Recorded { fixture, library, entries, streams: peers.map(|peer| peer.stream as usize),
-                    events: fixture.events()?.len(), operations: fixture.peer_operations(library)?.len(), steps: Vec::new(), graphs: BTreeMap::new(), replayed: 0 };
+                let mut recorded = Recorded::new(fixture, library, entries, peers, &engine)?;
                 let mut step = |run: &mut dyn FnMut() -> Result<()>| -> Result<(Vec<(i32, String)>, String)> {
                     let events = fixture.events()?.len();
                     fixture.record_program_launches(library)?;
@@ -751,7 +1736,7 @@ pub(super) mod tests {
     }
 
     fn check_steps<'a>(fixture: &Fixture, library: &'a NativeLibrary, mut engine: Qwen4Engine<'a>, peers: [RankDevice; 2], manifest: &Value,
-        kv_format: cuteafd_core::GqaRowServingLayout, has_ple: bool) -> Result<()> {
+        kv_format: cuteafd_core::GqaRowServingLayout, link: ExchangeDtype, has_ple: bool) -> Result<()> {
         let cfg = engine.cfg.clone();
         let entries = manifest["programs"].as_array().context("programs")?;
         assert!(entries.iter().any(|entry| entry["name"] == "qwen4_index_topk_m4096" && entry["geometry"]["chunk_rows"] == SCORE_ROWS));
@@ -770,19 +1755,18 @@ pub(super) mod tests {
             })?;
         }
 
-        // Every partial and each first row of picked blocks is ones.
+        // Fill `index_topk` output to test split block picking; partials are seeded with non-constant
+        // per-row/per-column values directly in each step's workspace buffers.
         for (index, entry) in entries.iter().enumerate() {
             let name = entry["name"].as_str().context("name")?;
-            let floats = if name.contains("index_topk") { 512 }
-                else if ["qwen42_gdn_m", "qwen42_attn_o", "qwen42_shared"].iter().any(|half| name.starts_with(half)) { cfg.hidden } else { continue };
+            if !name.contains("index_topk") { continue; }
             let out = entry["pointers"].as_array().context("pointers")?.iter().position(|pointer| pointer["role"] == "out").context("output")?;
-            fixture.fill_on_launch(library, index, out, floats)?;
+            fixture.fill_on_launch(library, index, out, 512)?;
         }
 
         fixture.trace_program_launches(library)?;
         host_kernels::trace_sums(Some(Fixture::event_emitter(library)?));
-        let recorded = RefCell::new(Recorded { fixture, library, entries, streams: peers.map(|peer| peer.stream as usize),
-            events: fixture.events()?.len(), operations: fixture.peer_operations(library)?.len(), steps: Vec::new(), graphs: BTreeMap::new(), replayed: 0 });
+        let recorded = RefCell::new(Recorded::new(fixture, library, entries, peers, &engine)?);
         // The fixture delivers copies at the drain and sums on the host at once, so a sum adds what the previous
         // pass over the same rows received: each case runs twice.
         for ((t, decode, spec, long, hooked), again) in [(1, true, false, false, false), (DECODE_ROWS, true, true, true, false), (5, true, false, true, true),
@@ -790,12 +1774,19 @@ pub(super) mod tests {
             (PREFILL, false, false, false, false)].into_iter()
             .flat_map(|case| [(case, false), (case, true)]) {
             let work = [0, 1].map(|rank| engine.on_owner(rank, || engine.workspace(if decode { DECODE_ROWS } else { PREFILL }, decode, 1)).unwrap());
-            let tables = StepTables { decode, spec, long, page_width: 16, page_stride: usize::from(decode) * 16, pool_stride: usize::from(decode) * 4, ..Default::default() };
+            let page_stride = if decode { 16 } else { 4 };
+            let tables = StepTables { decode, spec, long, page_width: 16, page_stride, pool_stride: usize::from(decode) * 4, ..Default::default() };
+            seed_partials(&engine, library, &work, t, cfg.hidden)?;
+            if !again {
+                poison_recv_slots(&engine, library)?;
+            } else {
+                poison_delta(&engine, library, &work, t, cfg.hidden)?;
+            }
             if let Some(ple) = &engine.ple {
                 let rows = StepTables { ple_ids: vec![0; t * cfg.ple_rows()], ..Default::default() };
                 *engine.ple_pending.borrow_mut() = Some(ple.mapped().begin(Arc::new(rows), decode)?);
             }
-            let (events, mut seen) = (fixture.events()?.len(), Vec::new());
+            let (events, router_before, mut seen) = (fixture.events()?.len(), fixture.router_select_ops(library)?.len(), Vec::new());
             fixture.record_program_launches(library)?;
             let mut hook = |layer: usize, bytes: &[u8]| { seen.push((layer, bytes.len())); Ok(()) };
             let replace = |layer: usize| Ok((layer == 1).then(|| vec![0u8; t * HC * cfg.hidden * 2]));
@@ -809,16 +1800,26 @@ pub(super) mod tests {
             if hooked { assert_eq!(seen, (0..LAYERS).map(|layer| (layer, t * HC * cfg.hidden * 2)).collect::<Vec<_>>()); }
             let trace = &fixture.events()?[events..];
             assert_eq!(trace.matches('p').count(), trace.matches('w').count(), "a push without a wait");
-            if again {
-                // GPU 0 ends with the last MoE sum, GPU 1 with the last attention sum.
-                for (gpu, w) in work.iter().enumerate() {
-                    let delta = engine.on_owner(gpu, || engine.download(&w.delta, cfg.hidden * 2))?;
-                    assert!(delta.chunks_exact(2).all(|value| host_kernels::f32_of(u16::from_le_bytes([value[0], value[1]])) == 2.0), "GPU {gpu}, {t} rows");
-                }
+            let step_blocks = if decode { None } else { overlap_blocks(t) };
+            if !again {
+                verify_recv_slots(&engine, library, link, t, cfg.hidden, hooked)?;
+            } else {
+                verify_delta_sums(&engine, &work, link, t, cfg.hidden)?;
             }
 
             let launches = fixture.program_launches(library)?;
-            recorded.borrow_mut().add(&launches)?;
+            let router_ops = &fixture.router_select_ops(library)?[router_before..];
+            let added = recorded.borrow_mut().add(&launches)?.to_vec();
+            let used_copy_stream = added.iter().any(|s| matches!(s,
+                Step::Signal { stream: order::COPY_STREAM, .. } | Step::Record { .. } | Step::WaitEvent { .. }));
+            assert_eq!(used_copy_stream, step_blocks.is_some(),
+                "copy stream must run iff overlapped prefill (decode={decode}, t={t})");
+            if let Some(blocks) = &step_blocks {
+                let rec = recorded.borrow();
+                check_overlapped_step_coverage(&engine, &work, peers, entries, &launches,
+                    &rec.last_peer_ops, &rec.last_sums, router_ops, t, blocks, kv_format,
+                    long, hooked, has_ple, page_stride)?;
+            }
             // Each GPU picks its rows' blocks; a split leaves both sides' on both GPUs.
             let scored = launches.iter().filter(|launch| entries[launch.index as usize]["name"].as_str().unwrap().contains("index_topk"))
                 .map(|launch| launch.scalars[0] as usize).collect::<Vec<_>>();
@@ -833,20 +1834,33 @@ pub(super) mod tests {
                 .map(|launch| entries[launch.index as usize]["name"].as_str().unwrap()).collect::<Vec<_>>();
             let (cap, kv) = (if decode { "m64" } else { "m4096" }, kv_format.program_suffix());
             let ffn = ["qwen4_router_scores", "qwen42_shared", "qwen4_expert_input_quant"].map(str::to_owned);
-            let full = [format!("qwen42_attn_projection_{cap}"), format!("qwen42_attn_post_c{kv}"), format!("qwen4_index_topk_{cap}"),
-                "qwen4_index_expand".into(), format!("qwen42_sparse_gqa{kv}_{cap}"), format!("qwen42_attn_o_{cap}")];
+            let full_front = [format!("qwen42_attn_projection_{cap}"), format!("qwen42_attn_post_c{kv}"), format!("qwen4_index_topk_{cap}")];
+            let full_blocks = ["qwen4_index_expand".to_owned(), format!("qwen42_sparse_gqa{kv}_{cap}"), format!("qwen42_attn_o_{cap}")];
+            let block_count = step_blocks.as_ref().map_or(1, Vec::len);
             for gpu in 0..2 {
                 let mut expected = Vec::new();
                 for layer in 0..LAYERS {
                     // Entered from finished streams, or fused with the previous layer's end.
                     let ple = has_ple && layer == 0;
-                    expected.push(if layer == 0 || hooked || has_ple && layer == 1 { "qwen4_hc_pre" } else { "qwen4_hc_post_pre" }.to_owned());
-                    if layer == 3 { expected.extend(full.iter().filter(|name| long || !name.contains("topk")).cloned()); }
-                    else { expected.push(format!("qwen42_gdn_{cap}")); }
-                    expected.push("qwen4_hc_post_pre".into());
-                    expected.extend(ffn.clone());
-                    // GPU 0 alone finishes the streams: added and posted once, then the next layer's PLE.
-                    if gpu == 0 && (hooked || ple || layer + 1 == LAYERS) { expected.push("qwen4_hc_post".into()); }
+                    if layer == 0 || hooked || has_ple && layer == 1 {
+                        expected.push("qwen4_hc_pre".to_owned());
+                    } else {
+                        for _ in 0..block_count { expected.push("qwen4_hc_post_pre".to_owned()); }
+                    }
+                    if layer == 3 {
+                        expected.extend(full_front.iter().filter(|name| long || !name.contains("topk")).cloned());
+                        for _ in 0..block_count { expected.extend(full_blocks.clone()); }
+                    } else {
+                        expected.push(format!("qwen42_gdn_{cap}"));
+                    }
+                    for _ in 0..block_count {
+                        expected.push("qwen4_hc_post_pre".into());
+                        expected.extend(ffn.clone());
+                    }
+                    // GPU 0 alone finishes the streams: added and posted per block (or once), then the next layer's PLE.
+                    if gpu == 0 && (hooked || ple || layer + 1 == LAYERS) {
+                        for _ in 0..block_count { expected.push("qwen4_hc_post".into()); }
+                    }
                     if gpu == 0 && ple { expected.push(if decode { "qwen4_ple_fp8_decode" } else { "qwen4_ple_fp8" }.into()); }
                 }
                 assert_eq!(names(gpu), expected, "GPU {gpu}, {t} rows");
@@ -944,21 +1958,193 @@ pub(super) mod tests {
         assert!(steps == eager && !events.contains('!'), "refused captures run the step eagerly");
         host_kernels::trace_sums(None);
 
-        // No plane that one GPU writes for the other is reused too early, within a call or from one to the next;
-        // the drains between the calls don't count.
+        // No plane that either GPU's main or copy stream touches is reused too early, within a call or
+        // from one to the next; the drains between the calls don't count.
         let steps = recorded.into_inner().steps;
         order::check_reuse(&steps).map_err(anyhow::Error::msg)?;
-        // With both phases in one slot, a push would meet the peer's sum of the other phase.
+        // Negative 1: with both phases in one slot, a push meets the peer's sum of the other phase.
         let Some(Experts::Hybrid(HybridExperts { local: Some(LocalRouted::Heads(split)), .. })) = &engine.experts else { unreachable!() };
         let mut shared = steps.clone();
         for rank in 0..2 { for layer in 0..2 {
             let [attention, moe] = [Phase::Attention, Phase::Moe].map(|phase| split.exchange.recv_buffer(rank, slot(layer, phase)).unwrap());
             let (from, to) = (moe.ptr as usize, attention.ptr as usize);
-            for step in &mut shared { if let Step::Use { plane, .. } | Step::Write { plane, .. } = step {
+            for step in &mut shared { if let Step::Read { plane, .. } | Step::Write { plane, .. } = step {
                 if (from..from + moe.bytes).contains(&plane.start) { *plane = plane.start - from + to..plane.end - from + to; }
             } }
         } }
         assert!(order::check_reuse(&shared).unwrap_err().contains("a sum"));
+        // Negative 2: dropping copy-stream producer-ready waits exposes a RAW hazard on the local send buffer.
+        let mut no_ready = steps.clone();
+        let removed_ready = no_ready.len();
+        no_ready.retain(|step| !matches!(step, Step::WaitEvent { stream: order::COPY_STREAM, .. }));
+        assert!(no_ready.len() < removed_ready, "expected copy-stream producer-ready waits");
+        assert!(order::check_reuse(&no_ready).unwrap_err().contains("has landed"));
+        // Negative 3: dropping main-stream copy-done waits exposes a WAR hazard or send_state race.
+        let mut no_done = steps.clone();
+        let removed_done = no_done.len();
+        no_done.retain(|step| !matches!(step, Step::WaitEvent { stream: order::MAIN_STREAM, .. }));
+        assert!(no_done.len() < removed_done, "expected main-stream copy-done waits");
+        let err = order::check_reuse(&no_done).unwrap_err();
+        assert!(err.contains("still uses in a push") || err.contains("signals flag"), "{err}");
         Ok(())
+    }
+
+    /// Multi-block overlapped prefill across 2, 3, and 4 blocks (divisible and non-divisible widths,
+    /// short and long contexts, nonzero prefill page stride, BF16 and FP32 links): verifies exact
+    /// unsplit-range partition coverage of every sliced push, sum, router select, and kernel launch
+    /// pointer, every row/column of received partials and summed deltas against non-constant data,
+    /// planner/ledger invariance, and 4-stream reuse safety.
+    #[test]
+    fn overlapped_prefill_runs_multi_block_widths_with_clean_four_stream_reuse() -> Result<()> {
+        const CAP: usize = 2048;
+        const PAGE_STRIDE: usize = 4;
+        const PAGES: usize = CAP * PAGE_STRIDE + 16;
+        for (kv_format, link, has_ple) in [
+            (cuteafd_core::GqaRowServingLayout::Fp8, ExchangeDtype::Bf16, true),
+            (cuteafd_core::GqaRowServingLayout::Bf16, ExchangeDtype::F32, false),
+        ] {
+            on_fixture_with_prefill(kv_format, Some(link), false, has_ple, CAP, PAGES, SLOTS, |fixture, library, engine, peers, manifest| {
+                let cfg = engine.cfg.clone();
+                let entries = manifest["programs"].as_array().context("programs")?;
+                fixture.trace_program_launches(library)?;
+                host_kernels::trace_sums(Some(Fixture::event_emitter(library)?));
+                let mut recorded = Recorded::new(fixture, library, entries, peers, &engine)?;
+                let work = [0, 1].map(|rank| engine.on_owner(rank, || engine.workspace(CAP, false, 1)).unwrap());
+                for (t, long) in [(512, false), (700, true), (1023, true), (1024, false), (1025, true), (2048, true)] {
+                    let blocks = overlap_blocks(t).context("expected overlapped prefill blocks")?;
+                    for again in [false, true] {
+                        let tables = StepTables { decode: false, spec: false, long, page_width: 16, page_stride: PAGE_STRIDE, ..Default::default() };
+                        seed_partials(&engine, library, &work, t, cfg.hidden)?;
+                        if !again {
+                            poison_recv_slots(&engine, library)?;
+                        } else {
+                            poison_delta(&engine, library, &work, t, cfg.hidden)?;
+                        }
+                        if let Some(ple) = &engine.ple {
+                            let rows = StepTables { ple_ids: vec![0; t * cfg.ple_rows()], ..Default::default() };
+                            *engine.ple_pending.borrow_mut() = Some(ple.mapped().begin(Arc::new(rows), false)?);
+                        }
+                        let (events, router_before) = (fixture.events()?.len(), fixture.router_select_ops(library)?.len());
+                        fixture.record_program_launches(library)?;
+                        engine.heads_layers([&work[0], &work[1]], &tables, t, 0, false, false, None, None)?;
+                        engine.drain_state()?;
+                        let trace = &fixture.events()?[events..];
+                        assert_eq!(trace.matches('p').count(), trace.matches('w').count(), "t={t}");
+                        let launches = fixture.program_launches(library)?;
+                        let router_ops = &fixture.router_select_ops(library)?[router_before..];
+                        let added = recorded.add(&launches)?;
+                        assert!(added.iter().any(|s| matches!(s, Step::Signal { stream: order::COPY_STREAM, .. })), "t={t}");
+                        for launch in &launches { check_pointers(fixture, library, &entries[launch.index as usize], launch)?; }
+                        check_overlapped_step_coverage(&engine, &work, peers, entries, &launches,
+                            &recorded.last_peer_ops, &recorded.last_sums, router_ops, t, &blocks,
+                            kv_format, long, false, has_ple, PAGE_STRIDE)?;
+                        if !again {
+                            verify_recv_slots(&engine, library, link, t, cfg.hidden, false)?;
+                        } else {
+                            verify_delta_sums(&engine, &work, link, t, cfg.hidden)?;
+                        }
+                    }
+                }
+                host_kernels::trace_sums(None);
+                order::check_reuse(&recorded.steps).map_err(anyhow::Error::msg)?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Simulates a mid-step error immediately after both ranks enqueue copy-stream partial-sum
+    /// pushes in `heads_layers` and verifies the teardown ordering invariant:
+    /// `shutdown_submission` -> `drain_state` explicitly drains BOTH rank 0 and rank 1 copy streams
+    /// (and main streams) BEFORE any peer or workspace device memory is freed.
+    #[test]
+    fn failure_after_copy_stream_push_drains_both_copy_streams_before_freeing_memory() -> Result<()> {
+        use std::collections::HashSet;
+        on_fixture(cuteafd_core::GqaRowServingLayout::Fp8, Some(ExchangeDtype::Bf16), false, true, 64, SLOTS,
+            |fixture, library, engine, peers, _| {
+                let split = engine.head_split()?;
+                let copy0 = split.exchange.copy_stream(0).context("rank 0 copy stream")? as usize;
+                let copy1 = split.exchange.copy_stream(1).context("rank 1 copy stream")? as usize;
+                let main0 = peers[0].stream as usize;
+                let main1 = peers[1].stream as usize;
+                let mut watched: HashSet<usize> = split.exchange.allocation_buffers().into_iter().map(|(_, _, b)| b.ptr as usize).collect();
+
+                let tokens = vec![1u32; PREFILL];
+                let mut placement = Qwen4Placement::new((0..4).collect(), 0, NgramHistory(vec![1; 2]));
+                let watermark: Cell<Option<(usize, usize, usize)>> = Cell::new(None);
+                let fail_after_push = |layer: usize| -> Result<Option<Vec<u8>>> {
+                    ensure!(layer == 0, "expected injected error right after layer 0 GDN copy-stream pushes");
+                    let ops = fixture.peer_operations(library)?;
+                    ensure!(ops.iter().any(|op| op.stream == copy0 && op.bytes > 0), "rank 0 copy stream must have a queued push");
+                    ensure!(ops.iter().any(|op| op.stream == copy1 && op.bytes > 0), "rank 1 copy stream must have a queued push");
+                    watermark.set(Some((
+                        fixture.events()?.len(),
+                        fixture.peer_syncs(library)?.len(),
+                        fixture.device_frees(library)?.len(),
+                    )));
+                    anyhow::bail!("injected error immediately after copy-stream push")
+                };
+                let mut no_hook: LayerHook<'_> = None;
+                let err = engine.prefill_device_chunk(&mut placement, &tokens, PREFILL, &mut no_hook,
+                    Some(&fail_after_push), 1, None).unwrap_err();
+                assert!(err.to_string().contains("injected error immediately after copy-stream push"), "{err:#}");
+                let (events_at_err, syncs_at_err, frees_at_err) = watermark.get().context("failure hook did not fire")?;
+
+                // Also watch the active workspace partial buffers that were the sources of the copy-stream pushes.
+                for rank in 0..2 {
+                    if let Some(w) = engine.workspace_slot(rank, false)?.borrow().as_ref() {
+                        watched.insert(w.partials()?.sum.buffer.ptr as usize);
+                        watched.insert(w.partials()?.payload.buffer.ptr as usize);
+                    }
+                }
+
+                // Immediately after the error triggered `shutdown_submission` -> `drain_state` (while
+                // `engine` and all workspaces are still live): BOTH copy streams and BOTH main
+                // streams must already have been explicitly synchronized, with zero watched frees.
+                let syncs_during_shutdown = &fixture.peer_syncs(library)?[syncs_at_err..];
+                let frees_during_shutdown = &fixture.device_frees(library)?[frees_at_err..];
+                assert!(frees_during_shutdown.iter().all(|ptr| !watched.contains(ptr)),
+                    "peer/workspace memory was freed during shutdown before drop: {frees_during_shutdown:?}");
+                for (name, stream) in [
+                    ("rank 0 main", main0),
+                    ("rank 1 main", main1),
+                    ("rank 0 copy", copy0),
+                    ("rank 1 copy", copy1),
+                ] {
+                    assert!(syncs_during_shutdown.contains(&stream),
+                        "shutdown_submission/drain_state did not drain {name} stream ({stream:#x}); synced={syncs_during_shutdown:?}");
+                }
+                assert!(engine.require_live().is_err(), "engine must be retired after terminal failure");
+
+                // Drop the retired engine and verify every watched peer/workspace allocation is freed
+                // strictly AFTER both copy streams were drained.
+                drop(engine);
+                let events = fixture.events()?;
+                let syncs = fixture.peer_syncs(library)?;
+                let frees = fixture.device_frees(library)?;
+                let (mut sync_iter, mut free_iter) = (syncs[syncs_at_err..].iter().copied(), frees[frees_at_err..].iter().copied());
+                let (mut copy0_pos, mut copy1_pos, mut first_free_pos) = (None, None, None);
+                for (pos, ch) in events[events_at_err..].chars().enumerate() {
+                    match ch {
+                        's' => {
+                            let stream = sync_iter.next().context("peer sync record for 's' event")?;
+                            if stream == copy0 { copy0_pos.get_or_insert(pos); }
+                            if stream == copy1 { copy1_pos.get_or_insert(pos); }
+                        }
+                        'd' => {
+                            let ptr = free_iter.next().context("device free record for 'd' event")?;
+                            if watched.contains(&ptr) { first_free_pos.get_or_insert(pos); }
+                        }
+                        _ => {}
+                    }
+                }
+                ensure!(sync_iter.next().is_none() && free_iter.next().is_none(), "event/record count mismatch");
+                let c0 = copy0_pos.context("rank 0 copy stream was never drained after error")?;
+                let c1 = copy1_pos.context("rank 1 copy stream was never drained after error")?;
+                let free = first_free_pos.context("expected peer/workspace memory to be freed on drop")?;
+                ensure!(c0 < free, "rank 0 copy stream drained at event {c0} after memory free at {free}");
+                ensure!(c1 < free, "rank 1 copy stream drained at event {c1} after memory free at {free}");
+                Ok(())
+            })
     }
 }

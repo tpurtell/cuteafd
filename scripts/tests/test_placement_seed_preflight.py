@@ -986,3 +986,23 @@ def test_deployed_collector_must_match_before_execution(tmp_path):
     result = subprocess.run(argv, input=b'{}', capture_output=True, timeout=10)
     assert result.returncode != 0 and b'policy does not cover configured fleet' in result.stderr
     assert not result.stdout
+
+
+def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
+    policy, reports = fleet
+    host = reports[0]['host']
+    old = next(iter(reports[0]['checkouts'].values()))
+    old[gate.GC_AGENT] = gate.PREVIOUS_GC_AGENT_SHA
+    with pytest.raises(ValueError, match='unprotected GC'):
+        gate.verify(policy, ATTEMPT, reports)
+    old[gate.GC_MULTIHOST] = gate.PREVIOUS_GC_MULTIHOST_SHA
+    gate.verify(policy, ATTEMPT, reports)
+    file_sha = gate.file_sha
+    monkeypatch.setattr(gate, 'socket', SimpleNamespace(gethostname=lambda: host))
+    monkeypatch.setattr(gate, 'file_sha', lambda p: gate.PREVIOUS_GC_AGENT_SHA
+                        if str(p).endswith(gate.GC_AGENT) else gate.PREVIOUS_GC_MULTIHOST_SHA
+                        if str(p).endswith(gate.GC_MULTIHOST) else file_sha(p))
+    assert gate.collect(policy, ATTEMPT)['checkouts'] == reports[0]['checkouts']
+    old[gate.GC_AGENT] = '0' * 64
+    with pytest.raises(ValueError, match='unprotected GC'):
+        gate.verify(policy, ATTEMPT, reports)

@@ -3816,6 +3816,7 @@ def load_and_validate_plan_in(
                         approved_path_deps[tgt] = deps
         reviewed[spec.name] = {
             'status': str(ph.get('status', 'error')),
+            'reviewed_nest_wip': [c for c in cands if isinstance(c, dict) and c.get('kind') == 'sparknest_wip'],
             'cache_root': p_cache_root,
             'approved_cids': approved_cids,
             'approved_paths': approved_paths,
@@ -5348,6 +5349,9 @@ def run_multihost_gc(
             'approved_container_ids': approved_cids,
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes or {},
+            # Never authorize shared archives from the implicit --apply plan or cron.
+            'reviewed_nest_wip': (reviewed_plan_by_host[spec.name]['reviewed_nest_wip']
+                                  if spec.is_local and mode == 'apply' and reviewed_plan_by_host else []),
             'approved_path_deps': approved_path_deps or {},
             'approved_image_ids': approved_image_ids,
             'approved_image_deps': approved_image_deps or {},

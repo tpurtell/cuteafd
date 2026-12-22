@@ -2063,6 +2063,21 @@ if [[ -n "$wip_slot" ]]; then
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so
     --entrypoint /opt/cuteafd/share/release-entrypoint.sh)
 fi
+# Settings-only probes use the coordinator's checkpoint and binary, without
+# network or GPU access. KV checks also bind a temporary config read-only.
+release_plan_settings_only() {
+  local -a mounts=()
+  if [[ "${1:-}" == --mount-config ]]; then
+    local target="$3"
+    mounts=(-v "$2:$target:ro")
+    shift 3
+    set -- "$@" --config "$target"
+  fi
+  docker run --rm --network none -e "HF_HOME=$container_hf_home" \
+    "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "${mounts[@]}" \
+    "$coordinator_image" cuteafd plan "$snapshot" --checkpoint-model-id "$model" --resolve-settings-only "$@"
+}
+
 # Any non-default P3-D record is validated by the actual Rust resolver before
 # restart. The registry supplies defaults; this does not duplicate the serving gate.
 p3_candidate=0
@@ -2139,10 +2154,8 @@ if ((p3_candidate)); then
     fi
   fi
   kv_check_rc=0
-  docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
-    -v "$kv_check_config:/run/cuteafd-${p3_check_phase}-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --resolve-settings-only --speculator "$p3_check_speculator" --config /run/cuteafd-${p3_check_phase}-kv-check.config \
-    >/dev/null || kv_check_rc=$?
+  release_plan_settings_only --mount-config "$kv_check_config" "/run/cuteafd-${p3_check_phase}-kv-check.config" \
+    --speculator "$p3_check_speculator" >/dev/null || kv_check_rc=$?
   rm -f "$kv_check_config"
   ((kv_check_rc == 0)) || release_die "$p3_check_label KV cache selection refused by the plan above; nothing was stopped"
 fi
@@ -2294,7 +2307,7 @@ if [[ -z "$speculator" ]]; then
   if [[ $speculator == off && $family == glm5_flash ]]; then
     # Rust owns the conditional missing-default-drafter fallback. This header-only
     # query uses the same resolver as placement, before any drafter is fetched.
-    glmf_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home"       "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" --checkpoint-model-id "$model" --resolve-settings-only)"
+    glmf_defaults="$(release_plan_settings_only)"
     speculator="$(jq -er '.speculator' <<<"$glmf_defaults")"
     default_drafter="$(jq -er '.default_drafter' <<<"$glmf_defaults")"
     if [[ "$speculator" == off ]]; then
@@ -2304,7 +2317,7 @@ if [[ -z "$speculator" ]]; then
     fi
   fi
   if [[ $speculator == off && $family == mimo_v2 ]]; then
-    mimo_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home"       "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" --checkpoint-model-id "$model" --resolve-settings-only)"
+    mimo_defaults="$(release_plan_settings_only)"
     speculator="$(jq -er '.speculator' <<<"$mimo_defaults")"
   fi
   if [[ $speculator == off && $dsv4_dspark == 1 ]]; then
@@ -2359,6 +2372,47 @@ if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explic
   if ((ranks == 0)); then coordinator_gpu_count=2; else coordinator_gpu_count=1; fi
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
+# Resolve the serving split once, before any topology-dependent drafter
+# choice. A second visible card is insufficient for opt-in splits (Ling),
+# while Qwen uses both by default. COORDINATOR_SPLIT=off always keeps one.
+gpu="${RELEASE_COORDINATOR_GPU_INDICES[0]}"
+second=""
+((${#RELEASE_COORDINATOR_GPU_INDICES[@]} < 2)) || second="${RELEASE_COORDINATOR_GPU_INDICES[1]}"
+explicit_split=0
+if [[ "$rtx_gpus" == 2 || "$explicit_coordinator_gpus" == *,* || "$split" == heads ]]; then
+  explicit_split=1
+fi
+split_hint=""
+split_opt_in=""
+case "$family:$model_type" in
+  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|muse_glimmer:*|ergo:*|nemochonk:*) ;;
+  ling3:*) split_opt_in="TP2 is not yet hardware-qualified (#768); pass RTX_GPUS=2 to opt in" ;;
+  qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners, or Flash Next's halves.
+  mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
+  *) split_hint="add coordinator head-split kernels for $model_type" ;;
+esac
+if [[ -n "$second" && -n "$split_opt_in" && "$split" == auto && "$explicit_split" == 0 && -z "$split_hint" ]]; then
+  echo "note: $family head split is opt-in ($split_opt_in); auto selected GPU $gpu alone" >&2
+  second=""
+fi
+if [[ "$split" != off && "$explicit_split" == 1 ]]; then
+  [[ -z "$split_hint" ]] ||
+    echo "note: $family ($model_type) has no head split yet ($split_hint); serving from GPU $gpu alone" >&2
+  [[ -n "$second" ]] ||
+    { echo "RTX_GPUS=2 requires two physical coordinator GPUs; only GPU $gpu was selected" >&2; exit 2; }
+fi
+coordinator_uuids=("$RELEASE_COORDINATOR_GPU_UUID")
+head_split=0
+if [[ -n "$second" && "$split" != off ]]; then
+  if [[ -z "$split_hint" ]]; then
+    coordinator_uuids=("${RELEASE_COORDINATOR_GPU_UUIDS[@]:0:2}")
+    head_split=1
+  elif [[ "$explicit_split" != 1 ]]; then
+    echo "note: $family ($model_type) has no head split; auto selected GPU $gpu alone" >&2
+  fi
+fi
+plan_rtx=${#coordinator_uuids[@]}
+
 # With the coordinator cards resolved: Qwen4 MoE's qualified 0-Spark layouts (one or two RTX coordinators,
 # no Spark experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551, #788;
 # on 2 RTX it drafts beside the head on the first card) for both non-BMS and BMS (`i4m`, `i8:i4m`, `i4mr`)
@@ -2366,33 +2420,22 @@ release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_
 # without speculation. With Spark experts, use the planner's checkpoint-qualified
 # choice of DFlash2 (#732), native MTP (#557) or off. Explicit SPECULATOR=dflash2 is accepted on 1..=2 RTX
 # and 0..=8 Sparks across both non-BMS and BMS KV (native MTP stays refused on BMS per RFC #402 C2).
-# The count is the coordinators that serve: two resolved cards serve as two whole-layer owners unless
-# COORDINATOR_SPLIT=off keeps the first alone.
-qwen4_moe_coordinators=1
-[[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -lt 2 || "$split" == off ]] || qwen4_moe_coordinators=2
 if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 ]]; then
   speculator=dflash2
   if [[ "$kv_cache" == *i4m* ]]; then
     qwen4_bms_drafter="$(get SPECULATOR_MODEL_ID)"
     [[ -n "$qwen4_bms_drafter" ]] || qwen4_bms_drafter="$default_drafter"
-    echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts and BMS $kv_cache drafts with DFlash2 ($qwen4_bms_drafter); SPECULATOR=off overrides it" >&2
+    echo "note: Qwen4 MoE on $plan_rtx RTX with no Spark experts and BMS $kv_cache drafts with DFlash2 ($qwen4_bms_drafter); SPECULATOR=off overrides it" >&2
   else
-    echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+    echo "note: Qwen4 MoE on $plan_rtx RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
   fi
-fi
-ling3_coordinators=1
-if [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -ge 2 && "$split" != off ]] \
-  && [[ "$rtx_gpus" == 2 || "$explicit_coordinator_gpus" == *,* || "$split" == heads ]]; then
-  ling3_coordinators=2
 fi
 if [[ "$family" == ling3 && "$speculator" == auto ]]; then
   speculator=off
-  if ((ling3_coordinators == 1)); then
+  if ((plan_rtx == 1)); then
     # The planner owns NextN discovery. Resolve before --restart so depth
     # validation can reject a bad override without stopping the service.
-    ling_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home" \
-      "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" \
-      --checkpoint-model-id "$model" --resolve-settings-only --speculator auto)" ||
+    ling_defaults="$(release_plan_settings_only --rtx "$plan_rtx" --speculator auto)" ||
       release_die "Ling could not resolve the checkpoint speculator"
     speculator="$(jq -er '.speculator | select(. == "mtp" or . == "off")' <<<"$ling_defaults")" ||
       release_die "Ling planner did not resolve SPECULATOR=auto"
@@ -2413,23 +2456,16 @@ release_kv_record_check() {
   mkdir -p "$dir"
   config="$(mktemp "$dir/kv-check-XXXXXX.config")"
   printf '%s\n' "$@" >"$config"
-  docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
-    -v "$config:/run/cuteafd-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --resolve-settings-only --speculator "$speculator_arg" \
-    ${extra_args[@]+"${extra_args[@]}"} --config /run/cuteafd-kv-check.config \
-    >/dev/null || rc=$?
+  release_plan_settings_only --mount-config "$config" /run/cuteafd-kv-check.config \
+    --speculator "$speculator_arg" "${extra_args[@]}" >/dev/null || rc=$?
   rm -f "$config"
   ((rc == 0)) || release_die "$*: refused by the plan above; nothing was stopped"
 }
 if [[ "$family" == kimi_k3 ]]; then
-  kimi_rtx="${#RELEASE_COORDINATOR_GPU_INDICES[@]}"
-  [[ "$split" != off ]] || kimi_rtx=1
   release_kv_cache kv_cache MLA_KV_CACHE
   release_kv_cache kimi_draft_kv DRAFT_KV_CACHE
-  kimi_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home" \
-    "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --rtx "$kimi_rtx" --core-view "$core_view" --attention-placement "$attention_placement" \
-    "${exlr8_plan_args[@]}" --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}" --resolve-settings-only)" \
+  kimi_defaults="$(release_plan_settings_only --rtx "$plan_rtx" --core-view "$core_view" --attention-placement "$attention_placement" \
+    "${exlr8_plan_args[@]}" --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}")" \
     || release_die "Kimi launch settings refused by the plan above; nothing was stopped"
   speculator="$(jq -er '.speculator' <<<"$kimi_defaults")"
   if [[ "$speculator" == dspark ]]; then default_drafter="$(jq -er '.default_drafter' <<<"$kimi_defaults")"; fi
@@ -2632,7 +2668,7 @@ if [[ "$family" == qwen4_moe ]]; then
   case "$qwen4_warm_prefix" in
     on)
       [[ "$speculator" == dflash2 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2"
-      [[ "$qwen4_moe_coordinators" == 1 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator"
+      [[ "$plan_rtx" == 1 ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator"
       [[ "$kv_cache" != *i4m* ]] || release_die "QWEN4_MOE_PREFIX_DRAFT=on requires non-BMS GQA_KV_CACHE"
       family_args+=(--qwen4-moe-prefix-draft)
       ;;
@@ -2663,7 +2699,7 @@ if [[ "$family" == kimi_k3 ]]; then
     kimi_kv_check=(
       "MLA_KV_CACHE=$kv_cache"
       "DRAFT_KV_CACHE=$kimi_draft_kv"
-      "RTX_GPUS=$kimi_rtx"
+      "RTX_GPUS=$plan_rtx"
       "CORE_VIEW=$core_view"
       "ATTENTION_PLACEMENT=$attention_placement"
     )
@@ -3109,68 +3145,25 @@ if [[ "$family" == ergo ]]; then addr="$(get ADDR 127.0.0.1:8000)"; else addr="$
 # Leave automatic weight/device budgets to the planner; an explicit
 # SPARK_MEMORY_CAP applies to the full device layout (plan and serve receive it
 # with the other memory policy flags) and is forwarded to every worker.
-# Two coordinator GPUs (resolved above, primary first): families with a head
-# split (MiMo V2 Flash/Pro, GLM 5.x, GLM 5.3 Flash, DeepSeek V4) split every layer's
-# attention heads and dense / shared-expert MLPs over both by default (COORDINATOR_SPLIT=auto
-# or heads), one hidden all-reduce per layer over peer memory; experts, router, head and
-# drafter stay on the primary. COORDINATOR_SPLIT=off serves from the primary alone. Auto
-# selection uses one GPU for checkpoints without a split and for splits that are opt-in
-# (`split_opt_in`: measured not to pay at the reference layouts); an explicit split request
-# (RTX_GPUS=2, COORDINATOR_GPUS=a,b or COORDINATOR_SPLIT=heads) fails before containers
-# start when the checkpoint has none.
-gpu="${RELEASE_COORDINATOR_GPU_INDICES[0]}"
-second=""
-((${#RELEASE_COORDINATOR_GPU_INDICES[@]} < 2)) || second="${RELEASE_COORDINATOR_GPU_INDICES[1]}"
-explicit_split=0
-if [[ "$rtx_gpus" == 2 || "$explicit_coordinator_gpus" == *,* || "$split" == heads ]]; then
-  explicit_split=1
-fi
-split_hint=""
-split_opt_in=""
-case "$family:$model_type" in
-  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|muse_glimmer:*|ergo:*|nemochonk:*) ;;
-  ling3:*) split_opt_in="TP2 is not yet hardware-qualified (#768); pass RTX_GPUS=2 to opt in" ;;
-  qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners, or Flash Next's halves.
-  mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
-  *) split_hint="add coordinator head-split kernels for $model_type" ;;
-esac
-if [[ -n "$second" && -n "$split_opt_in" && "$split" == auto && "$explicit_split" == 0 && -z "$split_hint" ]]; then
-  echo "note: $family head split is opt-in ($split_opt_in); auto selected GPU $gpu alone" >&2
-  second=""
-fi
-if [[ "$split" != off && "$explicit_split" == 1 ]]; then
-  [[ -z "$split_hint" ]] ||
-    echo "note: $family ($model_type) has no head split yet ($split_hint); serving from GPU $gpu alone" >&2
-  [[ -n "$second" ]] ||
-    { echo "RTX_GPUS=2 requires two physical coordinator GPUs; only GPU $gpu was selected" >&2; exit 2; }
-fi
-coordinator_uuids=("$RELEASE_COORDINATOR_GPU_UUID")
-head_split=0
-if [[ -n "$second" && "$split" != off ]]; then
-  if [[ -z "$split_hint" ]]; then
-    if [[ "$family" == qwen3_5 ]]; then
-      attention_placement=layers
-    fi
-    if [[ "$family" == qwen4 && "$attention_placement" == heads ]]; then
-      # Opt-in head split (qwen4_moe + heads is refused by release_check_attention_placement before here).
-      echo "note: Qwen 3.8 Flash Next ATTENTION_PLACEMENT=heads splits every layer across both GPUs (measured faster than whole layers, #863); auto keeps whole layers" >&2
-    elif [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
-      attention_placement=layers
-    fi
-    if [[ "$family" == ling3 ]]; then
-      [[ "$attention_placement" != heads ]] || release_die "Ling on two RTX places MLA in alternating whole layers; ATTENTION_PLACEMENT=heads is unsupported (leave auto or use layers)"
-      attention_placement=layers
-    fi
-    if [[ "$family" == nemochonk ]]; then
-      [[ "$attention_placement" != heads ]] || release_die "NemoChonk on two RTX places DSA in alternating whole layers; ATTENTION_PLACEMENT=heads is unsupported (leave auto or use layers)"
-      attention_placement=layers
-    fi
-    coordinator_uuids=("${RELEASE_COORDINATOR_GPU_UUIDS[@]:0:2}")
-    head_split=1
-    family_args+=(--device 0 --split-device 1)
-  elif [[ "$explicit_split" != 1 ]]; then
-    echo "note: $family ($model_type) has no head split; auto selected GPU $gpu alone" >&2
+if ((head_split)); then
+  if [[ "$family" == qwen3_5 ]]; then
+    attention_placement=layers
   fi
+  if [[ "$family" == qwen4 && "$attention_placement" == heads ]]; then
+    # Opt-in head split (qwen4_moe + heads is refused by release_check_attention_placement before here).
+    echo "note: Qwen 3.8 Flash Next ATTENTION_PLACEMENT=heads splits every layer across both GPUs (measured faster than whole layers, #863); auto keeps whole layers" >&2
+  elif [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
+    attention_placement=layers
+  fi
+  if [[ "$family" == ling3 ]]; then
+    [[ "$attention_placement" != heads ]] || release_die "Ling on two RTX places MLA in alternating whole layers; ATTENTION_PLACEMENT=heads is unsupported (leave auto or use layers)"
+    attention_placement=layers
+  fi
+  if [[ "$family" == nemochonk ]]; then
+    [[ "$attention_placement" != heads ]] || release_die "NemoChonk on two RTX places DSA in alternating whole layers; ATTENTION_PLACEMENT=heads is unsupported (leave auto or use layers)"
+    attention_placement=layers
+  fi
+  family_args+=(--device 0 --split-device 1)
 fi
 if [[ "$family" == ernie55_flash ]]; then
   [[ ( "$head_split" == 0 && "$ranks" -ge 1 && "$ranks" -le 8 ) || "$head_split" == 1 ]] ||
@@ -3470,7 +3463,6 @@ audio_encoder_port=$((port + 2))
 audio_encoder_ranks=()
 audio_peers=()
 audio_encoder_hash=""
-  plan_rtx=1; ((head_split == 0)) || plan_rtx=2
   plan_pool="$(get POOL_TOKENS auto)"; [[ "$plan_pool" != auto ]] || plan_pool=0
   plan_cap="$profile_cap"
   if [[ "$family" == qwen4 ]] && ((!dry_run_total_capacity)); then

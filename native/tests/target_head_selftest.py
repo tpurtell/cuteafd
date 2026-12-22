@@ -1,7 +1,8 @@
 """Target vocabulary heads on a checkpoint's real BF16 head: error and time of each route.
 
 Usage: python native/tests/target_head_selftest.py /path/to/libcuteafd_native.so SNAPSHOT [SNAPSHOT ...]
-           [--rows 1,4,8,16,64] [--runs 50]
+           [--rows 1,4,8,16,64] [--runs 50] [--invariant]
+           [--row-sweep | --row-sweep-128] [--strict-pedantic]
 
 Run with Python containing CUDA PyTorch, on one GPU. For each snapshot, reads the BF16 head
 (`lm_head.weight` or DeepSeek's `head.weight`) and the final norm weight, builds final-norm-like
@@ -83,7 +84,18 @@ def timed(fn, runs):
     return single[len(single) // 2], a.elapsed_time(b) / (runs * 4)
 
 
-def check(lib, snapshot, rows_list, runs, row_sweep=False, invariant=False, part=0, parts=1):
+def check_batch(name, route, got, alone, strict):
+    rows = got.shape[0]
+    expected = alone[:rows]
+    diff = (got - expected).abs().max().item()
+    byte_equal = torch.equal(got.view(torch.int32), expected.view(torch.int32))
+    print(f"  row-sweep {route:8s} k={rows:2d} byte_equal={byte_equal} max_diff={diff:.9g}", flush=True)
+    if strict and not byte_equal:
+        raise AssertionError((name, route, rows, diff))
+    return diff
+
+
+def check(lib, snapshot, rows_list, runs, sweep_rows=0, invariant=False, part=0, parts=1, strict_pedantic=False):
     weight, head_name = tensor(snapshot, ["lm_head.weight", "head.weight", "language_model.lm_head.weight"])
     norm, norm_name = tensor(snapshot, ["model.norm.weight", "norm.weight", "model.language_model.norm.weight"])
     norm = norm.float()
@@ -92,7 +104,7 @@ def check(lib, snapshot, rows_list, runs, row_sweep=False, invariant=False, part
     first, last = weight.shape[0] * part // parts, weight.shape[0] * (part + 1) // parts
     weight = weight[first:last]
     vocab, width = weight.shape
-    max_rows = max(max(rows_list), 64 if row_sweep else 1)
+    max_rows = max(max(rows_list), sweep_rows, 1)
     torch.manual_seed(53)
     x = torch.randn(max_rows, width, device="cuda")
     x = (x / x.pow(2).mean(1, keepdim=True).sqrt() * norm).bfloat16()
@@ -143,36 +155,32 @@ def check(lib, snapshot, rows_list, runs, row_sweep=False, invariant=False, part
         print(f"  {route:8s} max|err|/max|logit| {err:.2e}  top-1 {100 * top1:.1f}%  KL mean {kl.mean().item():.2e} "
               f"max {kl.max().item():.2e}  max|dlogit| {(got - ref).abs().amax().item():.2e}")
     # Row-count invariance: each row computed in a batch of k rows against the same row alone, and
-    # against FP64, for every k up to 64 (speculative verify batches vs single-row decode).
-    if row_sweep:
-        ref_all = torch.cat([x[:64].double() @ weight[v:v + 16384].double().T for v in range(0, vocab, 16384)], dim=1)
+    # against FP64, for every requested width (speculative verify batches vs single-row decode).
+    if sweep_rows:
+        ref_all = torch.cat([x[:sweep_rows].double() @ weight[v:v + 16384].double().T for v in range(0, vocab, 16384)], dim=1)
         ref_lp = torch.log_softmax(ref_all, dim=1)
         for route in ("pedantic", "tensor"):
-            alone = torch.empty(64, vocab, device="cuda")
-            for r in range(64):
+            alone = torch.empty_like(out[:sweep_rows])
+            for r in range(sweep_rows):
                 xr = x[r:r + 1]
                 status = (lib.cuteafd_vocabulary_head_launch_width if route == "pedantic"
                           else lib.cuteafd_vocabulary_head_launch_tensor_op)(handle if route == "pedantic" else tensor_handle, xr.data_ptr(), weight.data_ptr(),
                                                                               alone[r:r + 1].data_ptr(), 1, stream)
                 assert status == 0
             worst_lp, worst_inv, worst_k = 0.0, 0.0, 0
-            for k in range(1, 65):
+            for k in range(1, sweep_rows + 1):
                 launch(route, k)
                 torch.cuda.synchronize()
                 got = out[:k]
                 lp = torch.log_softmax(got.double(), dim=1)
                 d_ref = (lp.gather(1, ref_all[:k].argmax(1, keepdim=True)) - ref_lp[:k].gather(1, ref_all[:k].argmax(1, keepdim=True))).abs().max().item()
-                d_inv = (got - alone[:k]).abs().max().item()
-                byte_equal = torch.equal(got.view(torch.int32), alone[:k].view(torch.int32))
-                print(f"  row-sweep {route:8s} k={k:2d} byte_equal={byte_equal} max_diff={d_inv:.9g}", flush=True)
-                if invariant and route == "tensor":
-                    assert byte_equal, (name, k, d_inv)
+                d_inv = check_batch(name, route, got, alone, invariant if route == "tensor" else strict_pedantic)
                 if d_ref > worst_lp:
                     worst_lp, worst_k = d_ref, k
                 worst_inv = max(worst_inv, d_inv)
-            print(f"  {route:8s} rows 1..64: max |top-1 log-prob - FP64| {worst_lp:.2e} nats (at {worst_k} rows), "
+            print(f"  {route:8s} rows 1..{sweep_rows}: max |top-1 log-prob - FP64| {worst_lp:.2e} nats (at {worst_k} rows), "
                   f"max |logit(batch of k) - logit(alone)| {worst_inv:.2e}")
-    if invariant and row_sweep:
+    if invariant and sweep_rows:
         # Distinct capacities must choose the same reduction, not just one handle.
         expected = alone
         for capacity in (1, 16, 64, 128, 4096, 65536):
@@ -180,7 +188,7 @@ def check(lib, snapshot, rows_list, runs, row_sweep=False, invariant=False, part
             assert lib.cuteafd_vocabulary_head_create_vocab(
                 workspace.data_ptr(), workspace.numel(), width, capacity, vocab, 1, C.byref(other)) == 0
             try:
-                k = min(capacity, 64)
+                k = min(capacity, sweep_rows)
                 assert lib.cuteafd_vocabulary_head_launch_tensor_op(
                     other, x.data_ptr(), weight.data_ptr(), out.data_ptr(), k, stream) == 0
                 torch.cuda.synchronize()
@@ -194,7 +202,9 @@ def check(lib, snapshot, rows_list, runs, row_sweep=False, invariant=False, part
         graphs = []
         capture_stream = torch.cuda.Stream()
         capture_stream.wait_stream(torch.cuda.current_stream())
-        for k in (1, 16, 64):
+        for k in (1, 16, 64, 65, 128):
+            if k > sweep_rows:
+                continue
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=capture_stream):
                 assert lib.cuteafd_vocabulary_head_launch_tensor_op(
@@ -224,16 +234,29 @@ def check(lib, snapshot, rows_list, runs, row_sweep=False, invariant=False, part
     torch.cuda.empty_cache()
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("library")
     parser.add_argument("snapshots", nargs="+")
     parser.add_argument("--rows", default="1,4,8,16,64")
     parser.add_argument("--runs", type=int, default=50)
-    parser.add_argument("--row-sweep", action="store_true", help="error and row-count invariance at 1..64 rows")
+    sweep = parser.add_mutually_exclusive_group()
+    sweep.add_argument("--row-sweep", dest="sweep_rows", action="store_const", const=64, default=0,
+                       help="compare batch sizes 1..64 against singleton launches and FP64")
+    sweep.add_argument("--row-sweep-128", dest="sweep_rows", action="store_const", const=128,
+                       help="extend the sweep through 128 rows independently of --rows timings")
+    parser.add_argument("--strict-pedantic", action="store_true",
+                        help="fail the sweep on any bit difference in the diagnostic pedantic route")
     parser.add_argument("--vocab-parts", default="1", help="comma-separated vocabulary partition counts")
     parser.add_argument("--invariant", action="store_true", help="test the fixed target-only tensor configuration")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.strict_pedantic and not args.sweep_rows:
+        parser.error("--strict-pedantic requires --row-sweep or --row-sweep-128")
+    return args
+
+
+def main():
+    args = parse_args()
     lib = bind(args.library, args.invariant)
     print(f"tensor route: {'fixed' if args.invariant else 'heuristic'}")
     print(torch.cuda.get_device_name(), torch.cuda.get_device_properties(0).multi_processor_count, "SMs")
@@ -242,7 +265,8 @@ def main():
         for parts in map(int, args.vocab_parts.split(",")):
             assert parts > 0
             for part in range(parts):
-                check(lib, snapshot, rows, args.runs, args.row_sweep, args.invariant, part, parts)
+                check(lib, snapshot, rows, args.runs, args.sweep_rows, args.invariant, part, parts,
+                      strict_pedantic=args.strict_pedantic)
     print("target heads: done")
 
 
