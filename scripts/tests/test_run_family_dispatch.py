@@ -5770,14 +5770,21 @@ def test_spark_ring_profile_reaches_plan_and_both_roles(tmp_path, profile, value
         assert line.count("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES=16777216") == int(bool(profile)), line
 
 
+def _qwen4_moe_fp8_config():
+    fixture = ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json"
+    return dict(_qwen4_moe_config(), quantization_config=json.loads(fixture.read_text())["quantization_config"])
+
+
 @pytest.mark.parametrize("family,serve,world", [("glm5", "serve-glm", 4), ("glm5_flash", "serve-glmf", 2),
-                                                 ("mimo_v2", "serve-mimo", 2), ("step5", "serve-step5", 3)])
+                                                 ("mimo_v2", "serve-mimo", 2), ("step5", "serve-step5", 3),
+                                                 ("qwen4_moe", "serve-qwen4", 2)])
 @pytest.mark.parametrize("depth,floor", [(None, None), ("2", "4097"), ("3", "16777216")])
 def test_spark_ring_profile_reaches_every_spark_role(tmp_path, family, serve, world, depth, floor):
     keys = ("CUTEAFD_VERBS_HOST_RING_DEPTH", "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES")
     overrides = dict(zip(keys, (depth, floor))) if depth else {}
     result = _family_launch_result(
         tmp_path, {
+            "qwen4_moe": _qwen4_moe_fp8_config(),
             "glm5_flash": GLMF_CONFIG,
             "glm5": {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
             "mimo_v2": {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]},
@@ -5791,6 +5798,10 @@ def test_spark_ring_profile_reaches_every_spark_role(tmp_path, family, serve, wo
     for marker, count in [("cuteafd plan", 1), (f"cuteafd {serve} ", 1), ("cuteafd expertd-native", world)]:
         lines = [line for line in result.stderr.splitlines() if marker in line]
         assert len(lines) == count, result.stderr
+        if marker == "cuteafd expertd-native":
+            assert {(_kv_flag(line, "--rank"), _kv_flag(line, "--world")) for line in lines} == {
+                (str(rank), str(world)) for rank in range(world)
+            }
         for line in lines:
             for key in keys:
                 assert line.count(key + "=") == int(bool(depth)), line
@@ -5831,11 +5842,15 @@ def test_spark_ring_profile_rejects_v41_before_early_dispatch(tmp_path, key):
     assert "cuteafd plan" not in result.stderr and "docker run -d" not in result.stderr
 
 
-def test_spark_ring_profile_rejects_unsupported_qwen_format(tmp_path):
-    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+@pytest.mark.parametrize("method", [None, "awq"])
+def test_spark_ring_profile_rejects_unsupported_qwen_format(tmp_path, method):
+    config = _qwen4_moe_config()
+    if method:
+        config["quantization_config"] = {"quant_method": method}
+    result = _family_launch_result(tmp_path, config, "Qwen/Qwen4-35B-A3B-FP8",
         "PROFILE=transport-timing\n", extra_env={"CUTEAFD_VERBS_HOST_RING_DEPTH": "2"})
     assert result.returncode == 2, result.stderr
-    assert "require a Qwen4 MoE EXL3 or FITQ checkpoint" in result.stderr
+    assert "require a Qwen4 MoE FP8, EXL3 or FITQ checkpoint" in result.stderr
     assert "cuteafd plan" not in result.stderr and "docker run -d" not in result.stderr
 
 
