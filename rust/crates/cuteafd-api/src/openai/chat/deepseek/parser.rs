@@ -1188,4 +1188,39 @@ mod tests {
         assert_eq!(hold_calls, 0);
         assert_eq!(content(&hold), MALFORMED_ENVELOPE);
     }
+
+    #[tokio::test]
+    async fn stop_policy_continues_past_post_eos_text_and_defers_client_stops_below_min_tokens() {
+        use crate::openai::chat::glm5::GlmStreamProcessor;
+        use deepseek_recipe::stream::FinishReason;
+
+        let policy = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 3 };
+        let parser = DeepseekOutputParser::new(ParsingOptions {
+            parse_tool_calls: false,
+            ..ParsingOptions::default()
+        });
+        let chunks = vec![
+            InferenceChunk::Ready { system_fingerprint: None, prompt_usage: PromptUsage::default() },
+            InferenceChunk::Text { content: "STOP".into(), content_tokens: 1 },
+            InferenceChunk::Text { content: " post-eos ".into(), content_tokens: 1 },
+            InferenceChunk::Text { content: "<｜User｜>hi ".into(), content_tokens: 1 },
+            InferenceChunk::Text { content: "done STOP tail".into(), content_tokens: 1 },
+            InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length },
+        ];
+        let out: Vec<OutputChunk> = GlmStreamProcessor::new(Echo, parser)
+            .with_stop_policy(policy, vec!["STOP".into()])
+            .process(futures::stream::iter(chunks))
+            .map(|r| r.expect("no stream error"))
+            .collect()
+            .await;
+        assert_eq!(content(&out), "STOP post-eos <｜User｜>hi done ");
+        assert!(matches!(
+            out.last(),
+            Some(OutputChunk::Finish {
+                reason: FinishReason::StopSequence,
+                stop_sequence: Some(seq),
+                ..
+            }) if seq == "STOP"
+        ));
+    }
 }

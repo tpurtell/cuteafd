@@ -212,6 +212,8 @@ pub struct ErgoOutputParser {
     stop: Option<GlmStop>,
     error: Option<String>,
     stream_args: ArgStream,
+    stop_suppressed: bool,
+    allow_post_stop_markers: bool,
 }
 
 impl ErgoOutputParser {
@@ -232,6 +234,29 @@ impl ErgoOutputParser {
             stop: None,
             error: None,
             stream_args: ArgStream::new(stream_args),
+            stop_suppressed: false,
+            allow_post_stop_markers: false,
+        }
+    }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self.allow_post_stop_markers = policy.ignore_eos || policy.min_tokens > 0;
+        self
+    }
+
+    fn recover_or_fail(&mut self, message: impl Into<String>, emit_pending: bool, out: &mut Vec<OutputChunk>) {
+        if self.stop_suppressed || self.allow_post_stop_markers {
+            self.mode = Mode::Content;
+            self.call = CallState::Prefix;
+            if emit_pending {
+                let text = std::mem::take(&mut self.pending);
+                self.emit(text, out);
+            } else {
+                self.pending.clear();
+            }
+        } else {
+            self.fail(message);
         }
     }
 
@@ -258,15 +283,15 @@ impl ErgoOutputParser {
         let value = match stream.next() {
             Some(Ok(value)) => value,
             Some(Err(error)) if !finishing && error.is_eof() => return false,
-            _ if finishing => { self.fail("truncated or invalid Ergo tool call"); return false; }
-            Some(Err(_)) => { self.fail("invalid Ergo tool call JSON"); return false; }
+            _ if finishing => { self.recover_or_fail("truncated or invalid Ergo tool call", true, out); return false; }
+            Some(Err(_)) => { self.recover_or_fail("invalid Ergo tool call JSON", true, out); return false; }
             None => return false,
         };
         let obj_end = stream.byte_offset();
         let rest = self.pending[obj_end..].trim_start();
         if !rest.starts_with(CALL_CLOSE) {
             if !finishing && CALL_CLOSE.starts_with(rest) { return false; }
-            self.fail("missing Ergo tool call closing marker");
+            self.recover_or_fail("missing Ergo tool call closing marker", true, out);
             return false;
         }
         let consumed = self.pending.len() - rest.len() + CALL_CLOSE.len();
@@ -284,7 +309,7 @@ impl ErgoOutputParser {
                 return true;
             }
         }
-        self.fail("invalid or undeclared Ergo tool call");
+        self.recover_or_fail("invalid or undeclared Ergo tool call", true, out);
         false
     }
 
@@ -293,7 +318,7 @@ impl ErgoOutputParser {
             if self.pending.is_empty() {
                 if finishing {
                     self.calls += 1;
-                    self.fail("truncated or invalid Ergo tool call");
+                    self.recover_or_fail("truncated or invalid Ergo tool call", false, out);
                 } else {
                     self.call = CallState::Streaming(streaming);
                 }
@@ -311,7 +336,7 @@ impl ErgoOutputParser {
                 self.stream_args.delta(prefix, out);
                 if !serde_json::from_str::<Value>(&streaming.assembled).is_ok_and(|v| v.is_object()) {
                     self.calls += 1;
-                    self.fail("invalid Ergo tool call JSON");
+                    self.recover_or_fail("invalid Ergo tool call JSON", false, out);
                     return false;
                 }
                 streaming.arguments_closed = true;
@@ -321,7 +346,7 @@ impl ErgoOutputParser {
             self.stream_args.delta(&fragment, out);
             if finishing {
                 self.calls += 1;
-                self.fail("truncated or invalid Ergo tool call");
+                self.recover_or_fail("truncated or invalid Ergo tool call", false, out);
             } else {
                 self.call = CallState::Streaming(streaming);
             }
@@ -331,7 +356,7 @@ impl ErgoOutputParser {
         if trimmed.is_empty() {
             if finishing {
                 self.calls += 1;
-                self.fail("truncated or invalid Ergo tool call");
+                self.recover_or_fail("truncated or invalid Ergo tool call", false, out);
             } else {
                 self.call = CallState::Streaming(streaming);
             }
@@ -339,7 +364,7 @@ impl ErgoOutputParser {
         }
         if !trimmed.starts_with('}') {
             self.calls += 1;
-            self.fail("invalid or undeclared Ergo tool call");
+            self.recover_or_fail("invalid or undeclared Ergo tool call", false, out);
             return false;
         }
         let after_brace = trimmed[1..].trim_start();
@@ -349,7 +374,7 @@ impl ErgoOutputParser {
                 return false;
             }
             self.calls += 1;
-            self.fail("missing Ergo tool call closing marker");
+            self.recover_or_fail("missing Ergo tool call closing marker", false, out);
             return false;
         }
         let consumed = self.pending.len() - after_brace.len() + CALL_CLOSE.len();
@@ -373,7 +398,7 @@ impl ErgoOutputParser {
                 match parse_streaming_call_header(&self.pending) {
                     HeaderMatch::Pending => {
                         if finishing {
-                            self.fail("truncated or invalid Ergo tool call");
+                            self.recover_or_fail("truncated or invalid Ergo tool call", true, out);
                         } else {
                             self.call = CallState::Prefix;
                         }
@@ -418,13 +443,25 @@ impl ErgoOutputParser {
             match kind {
                 0 if marker == THINK_CLOSE => self.mode = Mode::Content,
                 0 if self.mode == Mode::Reasoning => {},
+                0 if self.stop_suppressed || self.allow_post_stop_markers => {}
                 0 => self.fail("unexpected Ergo reasoning opener after content"),
                 1 if self.mode == Mode::Content && self.options.tools.is_some() => self.mode = Mode::Call,
-                1 if self.mode == Mode::Reasoning && self.options.tools.is_some() => self.fail("Ergo tool call before reasoning close"),
-                _ => {
+                1 if self.mode == Mode::Reasoning && self.options.tools.is_some() => {
+                    if !(self.stop_suppressed || self.allow_post_stop_markers) {
+                        self.fail("Ergo tool call before reasoning close");
+                    }
+                }
+                3 => {
                     self.mode = Mode::Done;
-                    self.stop = Some(if kind == 3 { GlmStop::Sequence(marker) } else { GlmStop::Marker(marker) });
+                    self.stop = Some(GlmStop::Sequence(marker));
                     self.pending.clear();
+                }
+                _ => {
+                    if !self.stop_suppressed {
+                        self.mode = Mode::Done;
+                        self.stop = Some(GlmStop::Marker(marker));
+                        self.pending.clear();
+                    }
                 }
             }
             return true;
@@ -469,4 +506,10 @@ impl TextParser for ErgoOutputParser {
     fn stop(&self) -> Option<&GlmStop> { self.stop.as_ref() }
     fn tool_calls(&self) -> usize { self.calls }
     fn error(&self) -> Option<String> { self.error.clone() }
+    fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
+        if suppressed {
+            self.allow_post_stop_markers = true;
+        }
+    }
 }

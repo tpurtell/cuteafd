@@ -451,6 +451,8 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     if let Some(k) = turn.sampling.top_k { body["top_k"] = json!(k); }
     if let Some(seed) = turn.sampling.seed { body["seed"] = json!(seed as i64); }
     if !turn.sampling.stop.is_empty() { body["stop"] = json!(turn.sampling.stop); }
+    if turn.sampling.ignore_eos { body["ignore_eos"] = json!(true); }
+    if let Some(min_tokens) = turn.sampling.min_tokens { body["min_tokens"] = json!(min_tokens); }
     if let Some(format) = &turn.response_format {
         body["response_format"] = match format["type"].as_str() {
             Some("json_object") => json!({"type":"json_object"}),

@@ -536,3 +536,39 @@ fn glimmer_checkpoint_renders_native_schema_and_tool_history() {
     let tool = send(json!({"tools":body["tools"],"tool_choice":"required"}));
     assert!(tool.constraint.unwrap().0.contains(" to=weather<|message|>"));
 }
+
+#[test]
+fn stop_policy_continues_past_eot_and_tool_header_without_tools() {
+    use super::{END_OF_MESSAGE, END_OF_TEXT, END_OF_TURN, MESSAGE, START};
+    use deepseek_recipe::stream::OutputChunk;
+
+    let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+    let wire = format!(
+        " to=user{MESSAGE}Hi{END_OF_MESSAGE}{START}assistant to=get_weather{MESSAGE}more{END_OF_TURN}after{END_OF_TEXT}end"
+    );
+    for step in [1usize, 5, wire.len()] {
+        let mut parser = MuseOutputParser::new(MuseParserOptions {
+            prefilled_user: false,
+            tools: None,
+            stop_sequences: vec![],
+        })
+        .with_stop_policy(ignore);
+        let mut chunks = Vec::new();
+        let chars: Vec<char> = wire.chars().collect();
+        for win in chars.chunks(step) {
+            let s: String = win.iter().collect();
+            chunks.extend(parser.push(&s));
+        }
+        chunks.extend(parser.finish());
+        assert_eq!(parser.stop(), None, "step={step}");
+        assert_eq!(parser.tool_calls(), 0, "step={step}");
+        let content: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::Raw { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content, "Hi\n\nmoreafterend", "step={step}");
+    }
+}

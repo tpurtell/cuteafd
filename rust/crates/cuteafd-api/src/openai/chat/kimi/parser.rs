@@ -3,7 +3,7 @@
 //! the object's final brace until the outer call closes. Valid assembled calls
 //! are byte-identical to buffered ones; unreadable streamed calls remain
 //! incomplete and are rejected by the completion validator.
-use super::{close, open, END, OPEN, SEP};
+use super::{close, open, CLOSE, END, OPEN, SEP};
 use crate::openai::chat::glm5::{parser::GlmStop, TextParser};
 use crate::openai::chat::stream_args::{ArgStream, held_prefix, json_string_contents, name_is_readable};
 use deepseek_recipe::stream::OutputChunk;
@@ -32,6 +32,10 @@ enum Mode {
     Lost,
     AfterTools,
     End,
+    /// Streaming post-message continuation when stop is suppressed: emits text
+    /// incrementally and drops XTML control tags (`<|open|>...<|sep|>`,
+    /// `<|close|>...<|sep|>`, `<|end_of_msg|>`) instead of buffering in `Mode::End`.
+    PostEnd,
     Done,
 }
 
@@ -86,6 +90,7 @@ pub struct KimiOutputParser {
     /// The open call's `ToolCall` was emitted to the client: a call that turns
     /// out unreadable has already been streamed and cannot be retracted.
     streamed: bool,
+    stop_suppressed: bool,
 }
 
 impl KimiOutputParser {
@@ -111,7 +116,17 @@ impl KimiOutputParser {
             stop: None,
             stream_args: ArgStream::new(stream_args),
             streamed: false,
+            stop_suppressed: false,
         }
+    }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self
+    }
+
+    pub fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
     }
 
     pub fn push(&mut self, text: &str) -> Vec<OutputChunk> {
@@ -209,7 +224,7 @@ impl KimiOutputParser {
                         } else {
                             Mode::AfterResponse
                         };
-                    } else {
+                    } else if sequence || !self.stop_suppressed {
                         self.halt(marker, sequence);
                     }
                     return true;
@@ -235,23 +250,63 @@ impl KimiOutputParser {
                 });
                 true
             }
-            Mode::ResponseOpen => self.consume(&open("response", &[]), Mode::Content),
+            Mode::ResponseOpen => {
+                let open_resp = open("response", &[]);
+                if self.consume(&open_resp, Mode::Content) {
+                    return true;
+                }
+                if self.stop_suppressed && (finishing || !open_resp.starts_with(self.pending.as_str())) {
+                    self.mode = Mode::PostEnd;
+                    return true;
+                }
+                false
+            }
             Mode::AfterResponse => {
-                if self.consume(&close("message"), Mode::End) {
+                let close_msg = close("message");
+                if self.pending.starts_with(&close_msg) {
+                    self.pending.drain(..close_msg.len());
+                    self.mode = if self.stop_suppressed { Mode::PostEnd } else { Mode::End };
                     return true;
                 }
-                if self.pending.starts_with(&open("tools", &[])) && self.options.tools.is_none() {
-                    self.halt(open("tools", &[]), false);
+                let open_tools = open("tools", &[]);
+                if self.pending.starts_with(&open_tools) && self.options.tools.is_none() {
+                    if self.stop_suppressed {
+                        self.pending.drain(..open_tools.len());
+                        self.mode = Mode::PostEnd;
+                    } else {
+                        self.halt(open_tools, false);
+                    }
                     return true;
                 }
-                self.consume(&open("tools", &[]), Mode::Calls)
+                if self.consume(&open_tools, Mode::Calls) {
+                    return true;
+                }
+                if self.stop_suppressed
+                    && (finishing
+                        || (!close_msg.starts_with(self.pending.as_str())
+                            && !open_tools.starts_with(self.pending.as_str())))
+                {
+                    self.mode = Mode::PostEnd;
+                    return true;
+                }
+                false
             }
             Mode::Calls => {
-                if self.consume(&close("tools"), Mode::AfterTools) {
+                let close_tools = close("tools");
+                if self.consume(&close_tools, Mode::AfterTools) {
                     return true;
                 }
-                if self.pending.starts_with(&format!("{OPEN}call ")) {
+                let open_call = format!("{OPEN}call ");
+                if self.pending.starts_with(&open_call) {
                     self.mode = Mode::CallHead;
+                    return true;
+                }
+                if self.stop_suppressed
+                    && (finishing
+                        || (!close_tools.starts_with(self.pending.as_str())
+                            && !open_call.starts_with(self.pending.as_str())))
+                {
+                    self.mode = Mode::PostEnd;
                     return true;
                 }
                 false
@@ -523,13 +578,97 @@ impl KimiOutputParser {
                 self.mode = Mode::Calls;
                 true
             }
-            Mode::AfterTools => self.consume(&close("message"), Mode::End),
+            Mode::AfterTools => {
+                let close_msg = close("message");
+                if self.pending.starts_with(&close_msg) {
+                    self.pending.drain(..close_msg.len());
+                    self.mode = if self.stop_suppressed { Mode::PostEnd } else { Mode::End };
+                    return true;
+                }
+                if self.stop_suppressed && (finishing || !close_msg.starts_with(self.pending.as_str())) {
+                    self.mode = Mode::PostEnd;
+                    return true;
+                }
+                false
+            }
             Mode::End => {
+                if self.stop_suppressed {
+                    self.mode = Mode::PostEnd;
+                    return true;
+                }
                 if self.pending.starts_with(END) {
                     self.halt(END.into(), false);
                     return true;
                 }
                 false
+            }
+            Mode::PostEnd => {
+                const MAX_XTML_TAG: usize = 256;
+                let mut markers: Vec<(&str, u8)> = vec![(OPEN, 0), (CLOSE, 0), (END, 1)];
+                markers.extend(self.options.stop_sequences.iter().map(|s| (s.as_str(), 2)));
+                if let Some((at, marker, kind)) = markers
+                    .iter()
+                    .filter_map(|(m, kind)| self.pending.find(m).map(|at| (at, *m, *kind)))
+                    .min_by(|a, b| a.0.cmp(&b.0).then(b.1.len().cmp(&a.1.len())))
+                {
+                    let marker = marker.to_owned();
+                    if at > 0 {
+                        let text: String = self.pending.drain(..at).collect();
+                        out.push(OutputChunk::Raw { content: text });
+                        return true;
+                    }
+                    match kind {
+                        2 => {
+                            self.pending.drain(..marker.len());
+                            self.halt(marker, true);
+                            return false;
+                        }
+                        1 => {
+                            self.pending.drain(..marker.len());
+                            if !self.stop_suppressed {
+                                self.halt(marker, false);
+                                return false;
+                            }
+                            return true;
+                        }
+                        _ => {
+                            // Drop well-formed XTML envelope `<|open|>...<|sep|>` or `<|close|>...<|sep|>`.
+                            let after = &self.pending[marker.len()..];
+                            let next_ctrl = [OPEN, CLOSE, END]
+                                .iter()
+                                .filter_map(|m| after.find(m))
+                                .min();
+                            if let Some(sep_at) = after.find(SEP).filter(|&s| {
+                                s <= MAX_XTML_TAG && next_ctrl.is_none_or(|c| s < c)
+                            }) {
+                                self.pending.drain(..marker.len() + sep_at + SEP.len());
+                                return true;
+                            }
+                            if !finishing && after.len() < MAX_XTML_TAG && next_ctrl.is_none() {
+                                return false;
+                            }
+                            // Malformed or truncated tag: drop just the opener prefix and keep streaming.
+                            self.pending.drain(..marker.len());
+                            return true;
+                        }
+                    }
+                }
+                let held = if finishing {
+                    0
+                } else {
+                    markers
+                        .iter()
+                        .map(|(m, _)| held_prefix(&self.pending, m))
+                        .max()
+                        .unwrap_or(0)
+                };
+                let emit = self.pending.len() - held;
+                if emit == 0 {
+                    return false;
+                }
+                let text = self.pending.drain(..emit).collect();
+                out.push(OutputChunk::Raw { content: text });
+                true
             }
             Mode::Done => false,
         }
@@ -636,5 +775,8 @@ impl TextParser for KimiOutputParser {
     }
     fn tool_calls(&self) -> usize {
         Self::tool_calls(self)
+    }
+    fn set_stop_suppressed(&mut self, suppressed: bool) {
+        Self::set_stop_suppressed(self, suppressed)
     }
 }

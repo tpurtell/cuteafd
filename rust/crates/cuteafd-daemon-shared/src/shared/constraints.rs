@@ -46,7 +46,7 @@ impl<'a> Compiler<'a> {
         };
         self.order.retain(|key| key != spec);
         self.order.push_back(spec.clone());
-        Ok(State { matcher: grammar.matcher()?, mask: vec![0; self.vocab.div_ceil(32)], stops: self.stops.clone(),
+        Ok(State { matcher: Matcher::Native(grammar.matcher()?), mask: vec![0; self.vocab.div_ceil(32)], stops: self.stops.clone(),
             terminated: false })
     }
 }
@@ -81,14 +81,100 @@ where
     Ok(collected)
 }
 
+#[derive(Clone)]
+struct ScriptedMatcher {
+    sequence: Vec<u32>,
+    stops: Vec<u32>,
+    pos: usize,
+}
+
+impl ScriptedMatcher {
+    fn fill_bitmask(&mut self, mask: &mut [u32]) -> Result<bool> {
+        mask.fill(0);
+        if let Some(&token) = self.sequence.get(self.pos) {
+            if let Some(word) = mask.get_mut(token as usize / 32) {
+                *word |= 1 << (token % 32);
+            }
+        } else {
+            for &stop in &self.stops {
+                if let Some(word) = mask.get_mut(stop as usize / 32) {
+                    *word |= 1 << (stop % 32);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn accept_token(&mut self, token: u32) -> Result<bool> {
+        if let Some(&expected) = self.sequence.get(self.pos) {
+            if token == expected {
+                self.pos += 1;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        Ok(self.stops.contains(&token))
+    }
+}
+
+enum Matcher<'a> {
+    Native(CuteafdXGrammarMatcher<'a>),
+    Scripted(ScriptedMatcher),
+}
+
+impl<'a> Matcher<'a> {
+    fn fill_bitmask(&mut self, mask: &mut [u32]) -> Result<bool> {
+        match self {
+            Self::Native(m) => m.fill_bitmask(mask),
+            Self::Scripted(m) => m.fill_bitmask(mask),
+        }
+    }
+
+    fn accept_token(&mut self, token: u32) -> Result<bool> {
+        match self {
+            Self::Native(m) => m.accept_token(token),
+            Self::Scripted(m) => m.accept_token(token),
+        }
+    }
+
+    fn fork(&self) -> Result<Self> {
+        match self {
+            Self::Native(m) => Ok(Self::Native(m.fork()?)),
+            Self::Scripted(m) => Ok(Self::Scripted(m.clone())),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_completed(&self) -> Result<bool> {
+        match self {
+            Self::Native(m) => m.is_completed(),
+            Self::Scripted(m) => Ok(m.pos >= m.sequence.len()),
+        }
+    }
+}
+
 pub struct State<'a> {
-    matcher: CuteafdXGrammarMatcher<'a>,
+    matcher: Matcher<'a>,
     mask: Vec<u32>,
     stops: Vec<u32>,
     /// The grammar accepted one of its stop tokens. XGrammar then refuses
     /// every further mask and token, so the request ends here: callers finish
     /// it (`terminated`), and any mask asked for meanwhile admits only stops.
     terminated: bool,
+}
+impl State<'static> {
+    /// Pure-CPU scripted grammar state for scheduler unit tests: requires
+    /// `sequence` in order, then permits only `stops` so the grammar terminates
+    /// when a stop token is accepted.
+    #[doc(hidden)]
+    pub fn scripted_for_test(vocab: usize, stops: Vec<u32>, sequence: Vec<u32>) -> Self {
+        Self {
+            matcher: Matcher::Scripted(ScriptedMatcher { sequence, stops: stops.clone(), pos: 0 }),
+            mask: vec![0; vocab.div_ceil(32)],
+            stops,
+            terminated: false,
+        }
+    }
 }
 impl State<'_> {
     /// True once the grammar accepted a stop token: the request is complete.
@@ -692,7 +778,7 @@ mod tests {
         // Returns `Some(step)` at the first token blocked by the bitmask/matcher,
         // or `None` if the grammar allowed the entire token sequence to complete.
         let try_accept_sequence =
-            |matcher: &CuteafdXGrammarMatcher<'_>, vocab: usize, tokens: &[u32]| -> Option<usize> {
+            |matcher: &Matcher<'_>, vocab: usize, tokens: &[u32]| -> Option<usize> {
                 let mut fork = matcher.fork().unwrap();
                 let mut buf = vec![0u32; vocab.div_ceil(32)];
                 for (step, &tok) in tokens.iter().enumerate() {
@@ -825,7 +911,7 @@ mod tests {
             let val_close = Step::XmlTag { canonical: t.arg_value[1], text: hy4_flash::ARG_VALUE_CLOSE };
 
             let assert_openers_refused =
-                |matcher: &CuteafdXGrammarMatcher<'_>, ctx: &str, must_reject_at_first_token: bool| {
+                |matcher: &Matcher<'_>, ctx: &str, must_reject_at_first_token: bool| {
                     for (tag_name, variants) in [
                         (hy4_flash::TOOL_CALLS_OPEN, &spelled_calls_open),
                         (hy4_flash::TOOL_CALL_OPEN, &spelled_call_open),
@@ -1596,7 +1682,7 @@ mod tests {
         let mut matcher = grammar.matcher().unwrap();
         // The committed anchor `{` (token 1) is already in the authoritative state.
         assert!(matcher.accept_token(1).unwrap(), "the anchor must be an allowed token");
-        let mut state = State { matcher, mask: vec![0u32; 1], stops: vec![6], terminated: false };
+        let mut state = State { matcher: Matcher::Native(matcher), mask: vec![0u32; 1], stops: vec![6], terminated: false };
         let before = state.mask().unwrap().map(<[u32]>::to_vec);
 
         // Hypothetical draft prefix: anchor, space, "x", colon.
@@ -1648,7 +1734,7 @@ mod tests {
         let mut matcher = grammar.matcher().unwrap();
         assert!(matcher.accept_token(7).unwrap(), "free text accepts the anchor");
         assert!(matcher.is_completed().unwrap(), "free text is completable, the case that used to drop drafts");
-        let state = State { matcher, mask: vec![0u32; 1], stops: vec![6], terminated: false };
+        let state = State { matcher: Matcher::Native(matcher), mask: vec![0u32; 1], stops: vec![6], terminated: false };
         let truncated = |proposal: &[u32]| { let mut input = proposal.to_vec(); state.truncate_proposal(&mut input).unwrap(); input };
         assert_eq!(truncated(&[7, 2, 3, 7, 2]), [7, 2, 3, 7, 2], "free-text drafts are all kept");
         assert_eq!(truncated(&[7, 2, 1, 4, 5, 7]), [7, 2, 1, 4, 5], "drafts continue through the tag, then stop after it");
@@ -1662,7 +1748,7 @@ mod tests {
         // The anchor (the closing brace) is already in the authoritative state.
         for token in [1, 2, 3, 4, 5] { assert!(matcher.accept_token(token).unwrap()); }
         assert!(matcher.is_completed().unwrap());
-        let state = State { matcher, mask: vec![0u32; 1], stops: vec![6], terminated: false };
+        let state = State { matcher: Matcher::Native(matcher), mask: vec![0u32; 1], stops: vec![6], terminated: false };
         let truncated = |proposal: &[u32]| { let mut input = proposal.to_vec(); state.truncate_proposal(&mut input).unwrap(); input };
         assert_eq!(truncated(&[5, 6, 1]), [5], "after the closing brace no draft is verified");
         assert_eq!(truncated(&[5, 1, 2]), [5], "a token past the completed value is rejected");

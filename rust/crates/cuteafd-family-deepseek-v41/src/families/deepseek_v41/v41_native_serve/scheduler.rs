@@ -108,16 +108,22 @@ impl Active<'_> {
         self.tokens.push(token);
         let generated_before = self.generated;
         self.generated += 1;
+        let policy = self.job.stop_policy();
         let is_eos = token == 1;
-        let suppressed = self.job.stop_policy().eos_stop_suppressed(generated_before);
+        let suppressed = policy.eos_stop_suppressed(generated_before);
+        // A grammar that accepted its stop token ends the request unless stop is
+        // suppressed, in which case drop the finished grammar and continue unconstrained.
         let grammar_terminated = self.constraint.as_ref().is_some_and(|c| c.terminated());
-        let stop = (is_eos && !suppressed) || grammar_terminated;
-        let looped = self.loop_abort.push(token);
+        if grammar_terminated && suppressed {
+            self.constraint = None;
+        }
+        let stop = !suppressed && (is_eos || grammar_terminated);
+        let looped = self.loop_abort.push_with_policy(token, generated_before, policy);
         self.buffered += 1;
         let mut chunks = [None, None, None];
         let mut count = 0;
         let mut push = |chunk| { chunks[count] = Some(chunk); count += 1; };
-        if !is_eos {
+        if !is_eos && !grammar_terminated {
             if let Some(content) = self.decoder.step(token)? {
                 push(InferenceChunk::Text { content, content_tokens: self.buffered });
                 self.buffered = 0;
@@ -2969,6 +2975,69 @@ fn record_verification_rows(probe: &cuteafd_api::openai::probe::Probe,
     Ok(())
 }
 
+/// Per-member selection and verification inside [`prepare_commit_lane`].
+/// Separated so CPU tests can drive the exact production selection + stop-policy
+/// verification path with drafts ON vs drafts OFF.
+fn verify_commit_member<'r>(
+    request: &Active<'_>,
+    input: &[u32],
+    next: &'r ScoreRows,
+    offset: usize,
+    round: Option<&'r SamplingRound>,
+) -> Result<(std::borrow::Cow<'r, [u32]>, cuteafd_core::GreedyVerification)> {
+    let params = request.job.sampling;
+    let base_position = request.generated as u64;
+    let policy = request.job.stop_policy();
+    let selected = select_routed(next, round, offset, offset, input.len(), || {
+        let state = request.constraint.as_ref();
+        if !policy.any_row_logit_masked(request.generated, input.len()) {
+            if params.is_greedy() {
+                match state {
+                    Some(state) => state.select_verification(next, offset, input),
+                    None => Ok(next.best[offset..offset + input.len()].to_vec()),
+                }
+            } else {
+                match state {
+                    Some(state) => {
+                        state.select_verification_sampled(next, offset, input, params, base_position)
+                    }
+                    None => sample_target_rows(next, offset, input, params, base_position),
+                }
+            }
+        } else {
+            let mut row_masks = match state {
+                Some(state) => state.prepare_verification_masks(input)?,
+                None => vec![None; input.len()],
+            };
+            for (j, mask) in row_masks.iter_mut().enumerate() {
+                *mask = policy.apply_logit_mask(mask.take(), VOCAB, &[1], request.generated + j);
+            }
+            row_masks
+                .iter()
+                .enumerate()
+                .map(|(index, mask)| {
+                    if params.is_greedy() {
+                        next.select(offset + index, mask.as_deref())
+                    } else {
+                        next.sample(offset + index, mask.as_deref(), params, base_position + index as u64)
+                    }
+                })
+                .collect()
+        }
+    })?;
+    let decision = cuteafd_core::verify_dspark_greedy_policy(
+        input,
+        &selected,
+        Some(1),
+        request.job.max_tokens - request.generated,
+        VOCAB,
+        request.generated,
+        policy,
+    )
+    .map_err(anyhow::Error::msg)?;
+    Ok((selected, decision))
+}
+
 fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
     requests: &Requests<'a>, active: &[Option<Active<'a>>], members: &[usize], inputs: &[Vec<u32>],
     next: &ScoreRows, draft: Option<&DraftRuntime<'_, 'a, C>>, verify_us: u64,
@@ -2985,7 +3054,6 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
     for (&slot, input) in members.iter().zip(inputs) {
         let request = active[slot].as_ref().unwrap();
         let params = request.job.sampling;
-        let base_position = request.generated as u64;
         // Stochastic requests select a target sample per row. Reusing the same
         // greedy verifier turns "draft equals target argmax" into the exact
         // sample-and-match rule: a draft is accepted while it equals the target
@@ -2999,59 +3067,8 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
         // with no device route at all (a whole-round CPU path), so the
         // device-selection property stays testable rather than incidental.
         let policy = request.job.stop_policy();
-        let selected = select_routed(next, round, offset, offset, input.len(), || {
-            let state = request.constraint.as_ref();
-            if !policy.any_row_logit_masked(request.generated, input.len()) {
-                if params.is_greedy() {
-                    match state {
-                        Some(state) => state.select_verification(next, offset, input),
-                        None => Ok(next.best[offset..offset + input.len()].to_vec()),
-                    }
-                } else {
-                    match state {
-                        Some(state) => {
-                            state.select_verification_sampled(next, offset, input, params, base_position)
-                        }
-                        None => sample_target_rows(next, offset, input, params, base_position),
-                    }
-                }
-            } else {
-                let mut row_masks = match state {
-                    Some(state) => state.prepare_verification_masks(input)?,
-                    None => vec![None; input.len()],
-                };
-                for (j, mask) in row_masks.iter_mut().enumerate() {
-                    *mask = policy.apply_logit_mask(mask.take(), VOCAB, &[1], request.generated + j);
-                }
-                row_masks
-                    .iter()
-                    .enumerate()
-                    .map(|(index, mask)| {
-                        if params.is_greedy() {
-                            next.select(offset + index, mask.as_deref())
-                        } else {
-                            next.sample(offset + index, mask.as_deref(), params, base_position + index as u64)
-                        }
-                    })
-                    .collect()
-            }
-        })?;
+        let (selected, decision) = verify_commit_member(request, input, next, offset, round)?;
         let selected: &[u32] = &selected;
-        let verify_policy = if request.constraint.is_some() {
-            cuteafd_core::StopPolicy::default()
-        } else {
-            policy
-        };
-        let decision = cuteafd_core::verify_dspark_greedy_policy(
-            input,
-            selected,
-            Some(1),
-            request.job.max_tokens - request.generated,
-            VOCAB,
-            request.generated,
-            verify_policy,
-        )
-        .map_err(anyhow::Error::msg)?;
         if tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG) {
             let top_two = (offset..offset + input.len())
                 .map(|row| next.top_two(row)).collect::<Result<Vec<_>>>()?;
@@ -4827,6 +4844,165 @@ mod loop_abort_tests {
         let (ignore_only, _rx3) = active_with_stop(&dir, 16, true, 0, shipped());
         let ignore_slots: [Option<Active<'static>>; 1] = [Some(ignore_only)];
         assert_eq!(round_sampling_path(true, &ignore_slots, &[0], false), RoundSamplingPath::CompactGreedy);
+    }
+
+    /// Drives the exact V4.1 `prepare_commit_lane` verification + `Active::emit`
+    /// loop across multiple rounds with drafts ON vs drafts OFF:
+    /// - `min_tokens` boundary inside a multi-token speculative verify window;
+    /// - EOS inside an accepted draft under `ignore_eos = true`;
+    /// - active grammar terminating under `ignore_eos = true` and `< min_tokens`;
+    /// - shipped loop guard suppressed under `ignore_eos = true` and `< min_tokens`.
+    #[test]
+    fn v41_verify_commit_member_drafts_on_vs_off_and_grammar_and_loop_guard() {
+        let dir = byte_tokenizer();
+
+        // Build full-VOCAB ScoreRows where each row's top token is `top`, second-best
+        // is `runner_up`, and all other logits are -10.0.
+        let make_scores = |rows: &[(u32, u32)]| -> ScoreRows {
+            let mut bytes = Vec::with_capacity(rows.len() * VOCAB * 4);
+            for &(top, runner_up) in rows {
+                for id in 0..VOCAB as u32 {
+                    let v: f32 = if id == top {
+                        10.0
+                    } else if id == runner_up {
+                        5.0
+                    } else {
+                        -10.0
+                    };
+                    bytes.extend_from_slice(&v.to_ne_bytes());
+                }
+            }
+            ScoreRows::new(VOCAB, bytes).unwrap()
+        };
+
+        // Run a deterministic target schedule through `verify_commit_member` + `Active::emit`,
+        // comparing drafts ON (`draft_width = 3`) vs drafts OFF (`draft_width = 0`).
+        let run_schedule = |ignore_eos: bool,
+                            min_tokens: usize,
+                            max_tokens: usize,
+                            schedule: &[(u32, u32)],
+                            drafts_seq: &[u32],
+                            grammar_seq: Option<Vec<u32>>,
+                            draft_width: usize|
+         -> (Vec<u32>, InferenceFinishReason, bool) {
+            let (mut req, mut rx) = active_with_stop(&dir, max_tokens, ignore_eos, min_tokens, shipped());
+            if let Some(seq) = grammar_seq {
+                req.constraint = Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![1], seq));
+            }
+            // Emit initial anchor (token 0 = 65) as prefill does, respecting constraint if any.
+            let first = 65u32;
+            req.emit(&[first]).unwrap();
+            let mut emitted_all = vec![first];
+            while !req.finished {
+                let start = req.generated;
+                let mut input = vec![req.anchor];
+                for k in 0..draft_width {
+                    if let Some(&d) = drafts_seq.get(start + k) {
+                        input.push(d);
+                    }
+                }
+                if let Some(constraint) = &req.constraint {
+                    constraint.truncate_proposal(&mut input).unwrap();
+                }
+                let row_specs: Vec<(u32, u32)> = (0..input.len())
+                    .map(|j| schedule[(start + j).min(schedule.len() - 1)])
+                    .collect();
+                let scores = make_scores(&row_specs);
+                let (_selected, decision) = verify_commit_member(&req, &input, &scores, 0, None).unwrap();
+                assert!(!decision.emitted.is_empty());
+                req.emit(&decision.emitted).unwrap();
+                emitted_all.extend_from_slice(&decision.emitted);
+            }
+            let mut reason = None;
+            while let Ok(ev) = rx.try_recv() {
+                if let InferenceChunk::Finish { finish_reason } = ev.unwrap() {
+                    reason = Some(finish_reason);
+                }
+            }
+            (emitted_all, reason.unwrap(), req.constraint.is_some())
+        };
+
+        // 1. min_tokens=3 boundary INSIDE a 4-row speculative verify window (indices 1, 2, 3, 4):
+        //    target prefers EOS=1 at every step (runner-up 66, 67, 68, 69).
+        //    Index 0 was 65; indices 1 and 2 (< 3) mask EOS -> select 66, 67;
+        //    index 3 (== 3) unmasks EOS -> selects 1 and STOPS before index 4!
+        let schedule = [
+            (65, 70), // idx 0 (prefill)
+            (1, 66),  // idx 1 (< 3 -> masked -> 66)
+            (1, 67),  // idx 2 (< 3 -> masked -> 67)
+            (1, 68),  // idx 3 (>= 3 -> unmasked -> 1 STOP!)
+            (69, 70), // idx 4 (never reached)
+        ];
+        // Drafter proposes exact post-mask tokens [66, 67, 1], so all 3 drafts match inside 1 window!
+        let drafts = [65, 66, 67, 1, 69];
+        let (off_toks, off_fin, _) = run_schedule(false, 3, 10, &schedule, &drafts, None, 0);
+        let (on_toks, on_fin, _) = run_schedule(false, 3, 10, &schedule, &drafts, None, 3);
+        assert_eq!(off_toks, vec![65, 66, 67, 1]);
+        assert_eq!(on_toks, off_toks, "V4.1 drafts ON vs OFF must match across min_tokens window");
+        assert_eq!(off_fin, InferenceFinishReason::Stop);
+        assert_eq!(on_fin, off_fin);
+
+        // 2. ignore_eos=true with EOS=1 inside an accepted draft:
+        //    schedule emits [1, 66, 1, 67, 68], drafts match [1, 66, 1] -> accepted straight through!
+        let ignore_sched = [(65, 70), (1, 66), (66, 70), (1, 67), (67, 70), (68, 70)];
+        let ignore_drafts = [65, 1, 66, 1, 67, 68];
+        let (off_toks, off_fin, _) = run_schedule(true, 0, 6, &ignore_sched, &ignore_drafts, None, 0);
+        let (on_toks, on_fin, _) = run_schedule(true, 0, 6, &ignore_sched, &ignore_drafts, None, 3);
+        assert_eq!(off_toks, vec![65, 1, 66, 1, 67, 68]);
+        assert_eq!(on_toks, off_toks, "V4.1 ignore_eos with EOS in accepted draft must match drafts OFF");
+        assert_eq!(off_fin, InferenceFinishReason::Length);
+        assert_eq!(on_fin, off_fin);
+
+        // 3. Active grammar terminating under ignore_eos=true: grammar requires [65, 66] then stop 1;
+        //    upon accepting 1 at index 2, constraint is dropped and decoding continues unconstrained.
+        let gram_sched = [(65, 70), (66, 70), (1, 70), (67, 70), (68, 70), (69, 70)];
+        let gram_drafts = [65, 66, 1, 67, 68, 69];
+        let (off_toks, off_fin, off_rem) =
+            run_schedule(true, 0, 6, &gram_sched, &gram_drafts, Some(vec![65, 66]), 0);
+        let (on_toks, on_fin, on_rem) =
+            run_schedule(true, 0, 6, &gram_sched, &gram_drafts, Some(vec![65, 66]), 3);
+        assert!(!off_rem && !on_rem, "V4.1 must drop finished grammar when ignore_eos=true");
+        assert_eq!(off_toks, vec![65, 66, 1, 67, 68, 69]);
+        assert_eq!(on_toks, off_toks);
+        assert_eq!(off_fin, InferenceFinishReason::Length);
+        assert_eq!(on_fin, off_fin);
+
+        // 4. Active grammar terminating below min_tokens=5 (ignore_eos=false):
+        //    index 0=65, index 1=66, index 2=1 (grammar terminates -> dropped because 2 < 5!),
+        //    index 3 (1 masked -> 71), index 4 (1 masked -> 72), index 5 (1 unmasked -> STOP!).
+        let gram_min_sched = [(65, 70), (66, 70), (1, 70), (1, 71), (1, 72), (1, 73)];
+        let gram_min_drafts = [65, 66, 1, 71, 72, 1];
+        let (off_toks, off_fin, off_rem) =
+            run_schedule(false, 5, 10, &gram_min_sched, &gram_min_drafts, Some(vec![65, 66]), 0);
+        let (on_toks, on_fin, on_rem) =
+            run_schedule(false, 5, 10, &gram_min_sched, &gram_min_drafts, Some(vec![65, 66]), 3);
+        assert!(!off_rem && !on_rem, "V4.1 must drop finished grammar below min_tokens");
+        assert_eq!(off_toks, vec![65, 66, 1, 71, 72, 1]);
+        assert_eq!(on_toks, off_toks);
+        assert_eq!(off_fin, InferenceFinishReason::Stop);
+        assert_eq!(on_fin, off_fin);
+
+        // 5. Loop guard disabled under ignore_eos=true and below min_tokens, active under default.
+        let (mut ign_req, _rx1) = active_with_stop(&dir, 2_000, true, 0, shipped());
+        let repeat = vec![65u32; 2_000];
+        let chunks = feed(&mut ign_req, &repeat);
+        assert!(ign_req.finished);
+        assert_eq!(ign_req.generated, 2_000, "ignore_eos must reach max_tokens without loop abort");
+        assert_eq!(ign_req.job.finish_detail.name(), None);
+        assert!(matches!(chunks.last(), Some(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length })));
+
+        let (mut min_req, _rx2) = active_with_stop(&dir, 2_000, false, 2_000, shipped());
+        let chunks = feed(&mut min_req, &repeat);
+        assert!(min_req.finished);
+        assert_eq!(min_req.generated, 2_000, "min_tokens must suppress loop abort below min_tokens");
+        assert_eq!(min_req.job.finish_detail.name(), None);
+        assert!(matches!(chunks.last(), Some(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length })));
+
+        let (mut def_req, _rx3) = active_with_stop(&dir, 2_000, false, 0, shipped());
+        let _ = feed(&mut def_req, &repeat);
+        assert!(def_req.finished);
+        assert!(def_req.generated < 2_000, "default policy must still loop-abort");
+        assert_eq!(def_req.job.finish_detail.name(), Some("repetition"));
     }
 }
 

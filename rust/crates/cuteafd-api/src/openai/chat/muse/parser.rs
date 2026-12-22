@@ -128,6 +128,7 @@ pub struct MuseOutputParser {
     stream_arg_count: usize,
     /// The parameter whose value is being streamed.
     stream_param: Option<StreamParam>,
+    stop_suppressed: bool,
 }
 
 impl MuseOutputParser {
@@ -145,7 +146,17 @@ impl MuseOutputParser {
             stream_args: ArgStream::new(stream_args), streamed: false, stream_pos: 0,
             stream_state: StreamState::SeekCalls, stream_args_open: false, stream_call_complete: false,
             stream_failed: false, stream_block_closed: false, stream_tool_name: String::new(),
-            stream_seen_keys: Vec::new(), stream_arg_count: 0, stream_param: None }
+            stream_seen_keys: Vec::new(), stream_arg_count: 0, stream_param: None,
+            stop_suppressed: false }
+    }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self
+    }
+
+    pub fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
     }
 
     pub fn push(&mut self, text: &str) -> Vec<OutputChunk> {
@@ -193,6 +204,14 @@ impl MuseOutputParser {
         let end = [END_OF_TURN, END_OF_TEXT].iter().filter_map(|marker| self.pending.find(marker)
             .map(|index| (index, *marker))).min();
         if let Some((index, marker)) = end.filter(|(index, _)| message.is_none_or(|at| *index < at)) {
+            if self.stop_suppressed {
+                self.pending.drain(..index + marker.len());
+                self.recipient = Recipient::Visible;
+                self.body.clear();
+                self.stream_reset();
+                self.mode = Mode::Body;
+                return true;
+            }
             let dropped = self.pending[..index].trim();
             if !dropped.is_empty() && dropped != START {
                 tracing::warn!(text = %excerpt(dropped), "Muse turn ended inside a message header");
@@ -213,6 +232,10 @@ impl MuseOutputParser {
         let recipient = recipient(&header[..index]);
         if let Recipient::Tool(name) = &recipient {
             if self.options.tools.is_none() {
+                if self.stop_suppressed {
+                    self.open(Recipient::Visible);
+                    return true;
+                }
                 self.halt(GlmStop::Marker(format!("to={name}")));
                 return false;
             }
@@ -279,7 +302,17 @@ impl MuseOutputParser {
                 self.end_message(out);
                 self.mode = Mode::Header;
             }
-            Marker::EndOfTurn => { self.end_message(out); self.halt(GlmStop::Marker(marker)); }
+            Marker::EndOfTurn => {
+                self.end_message(out);
+                if self.stop_suppressed {
+                    self.recipient = Recipient::Visible;
+                    self.body.clear();
+                    self.stream_reset();
+                    self.mode = Mode::Body;
+                } else {
+                    self.halt(GlmStop::Marker(marker));
+                }
+            }
             Marker::Sequence => self.halt(GlmStop::Sequence(marker)),
         }
         self.mode != Mode::Done
@@ -583,6 +616,7 @@ impl TextParser for MuseOutputParser {
     fn finish(&mut self) -> Vec<OutputChunk> { MuseOutputParser::finish(self) }
     fn stop(&self) -> Option<&GlmStop> { MuseOutputParser::stop(self) }
     fn tool_calls(&self) -> usize { MuseOutputParser::tool_calls(self) }
+    fn set_stop_suppressed(&mut self, suppressed: bool) { MuseOutputParser::set_stop_suppressed(self, suppressed) }
 }
 
 /// The recipient of a header (`<|start|>assistant to=NAME`, or ` to=NAME`

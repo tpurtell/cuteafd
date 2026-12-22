@@ -117,6 +117,24 @@ impl LoopAbort {
         true
     }
 
+    /// Feed one generated token, honoring `policy`.
+    ///
+    /// Suppressed whenever `policy.eos_stop_suppressed(generated_before)` is true
+    /// (`ignore_eos = true` or `generated_before < min_tokens`), so fixed-length
+    /// runs and minimum-length prefixes are never terminated early by post-EOS
+    /// repetition and never record a spurious `repetition` finish detail.
+    pub fn push_with_policy(
+        &mut self,
+        token: u32,
+        generated_before: usize,
+        policy: cuteafd_core::StopPolicy,
+    ) -> bool {
+        if policy.eos_stop_suppressed(generated_before) {
+            return false;
+        }
+        self.push(token)
+    }
+
     /// The request-local finish detail, for the response renderer.
     pub fn detail(&self) -> &FinishDetail { &self.detail }
 }
@@ -160,5 +178,52 @@ mod tests {
         assert_eq!(detail.name(), Some("repetition"));
         assert_eq!(other.name(), None, "the detail is request-local");
         assert_eq!(abort.detail().name(), Some("repetition"));
+    }
+
+    #[test]
+    fn stop_policy_suppresses_loop_abort_under_ignore_eos_and_below_min_tokens() {
+        let config = LoopAbortConfig::default();
+
+        // 1. ignore_eos=true: neither short-cycle (rule F) nor long-block (rule R)
+        //    ever terminates the request or marks finish_detail = "repetition".
+        let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+        for period in [1u32, 300] {
+            let detail = FinishDetail::default();
+            let mut abort = config.guard(detail.clone(), 11);
+            for pos in 0..6_000 {
+                assert!(
+                    !abort.push_with_policy((pos as u32) % period, pos, ignore),
+                    "ignore_eos must suppress loop abort for period {period} at pos {pos}"
+                );
+            }
+            assert_eq!(detail.name(), None);
+        }
+
+        // 2. min_tokens=2000: a repeating stream never aborts while generated_before < 2000,
+        //    keeps finish_detail unset below the threshold, and resumes normal loop abort
+        //    once generated_before >= 2000.
+        let min_policy = cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 2_000 };
+        let detail = FinishDetail::default();
+        let mut abort = config.guard(detail.clone(), 12);
+        for pos in 0..2_000 {
+            assert!(!abort.push_with_policy(42, pos, min_policy));
+        }
+        assert_eq!(detail.name(), None, "must not mark repetition below min_tokens");
+        let mut aborted_at = None;
+        for pos in 2_000..5_000 {
+            if abort.push_with_policy(42, pos, min_policy) {
+                aborted_at = Some(pos);
+                break;
+            }
+        }
+        assert!(aborted_at.is_some(), "loop abort must still fire once past min_tokens");
+        assert_eq!(detail.name(), Some("repetition"));
+
+        // 3. Default policy still aborts normally.
+        let default_detail = FinishDetail::default();
+        let mut default_abort = config.guard(default_detail.clone(), 13);
+        let hit = (0..2_000).any(|pos| default_abort.push_with_policy(42, pos, cuteafd_core::StopPolicy::default()));
+        assert!(hit, "default policy must still abort a 1-token loop");
+        assert_eq!(default_detail.name(), Some("repetition"));
     }
 }

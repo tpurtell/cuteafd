@@ -355,19 +355,25 @@ impl<P: Placement, D> Active<'_, P, D> {
         self.keyed_history.push(token);
         let generated_before = self.generated;
         self.generated += 1;
-        self.looped = self.loop_abort.push(token);
+        let policy = self.job.stop_policy();
+        self.looped = self.loop_abort.push_with_policy(token, generated_before, policy);
         let is_stop_token = self.job.stop_token_ids.contains(&token);
-        let suppressed = self.job.stop_policy().eos_stop_suppressed(generated_before);
-        // A grammar that accepted one of its stop tokens has ended the request.
-        let stop = (is_stop_token && !suppressed)
-            || self.constraint.as_ref().is_some_and(|state| state.terminated());
+        let suppressed = policy.eos_stop_suppressed(generated_before);
+        // A grammar that accepted one of its stop tokens ends the request unless
+        // stop is suppressed, in which case drop the finished grammar and continue
+        // unconstrained rather than halting early.
+        let grammar_terminated = self.constraint.as_ref().is_some_and(|state| state.terminated());
+        if grammar_terminated && suppressed {
+            self.constraint = None;
+        }
+        let stop = !suppressed && (is_stop_token || grammar_terminated);
         let chunk = match &mut self.output {
             // Emit the original stop/control ID too: the API token parser owns
             // interpretation of that ID, and counts it exactly once.
             Output::TokenIds => Some(InferenceChunk::Token { token_id: token }),
             Output::Text { decoder, buffered } => {
                 *buffered += 1;
-                if is_stop_token || stop {
+                if is_stop_token || grammar_terminated || stop {
                     None
                 } else if let Some(content) = decoder.step(token)? {
                     Some(InferenceChunk::Text { content, content_tokens: std::mem::take(buffered) })
@@ -3658,6 +3664,167 @@ mod probed_decode_tests {
         accept.begin()?;
         assert_eq!(engine.sealer.as_ref().unwrap().launches.take(),
             [(SealSite::Commit, vec![BmsSeal { slot: 63, unit: 83, row: 0, start: -1 }])]);
+        Ok(())
+    }
+
+    /// Real scheduler rounds (`decode_round`) running drafts ON vs drafts OFF:
+    /// - `min_tokens` boundary crossed INSIDE a multi-token verify window;
+    /// - EOS inside an accepted draft under `ignore_eos = true`;
+    /// - active grammar terminating while stop is suppressed -> dropped to unconstrained;
+    /// - shipped loop guard suppressed under `ignore_eos` and below `min_tokens`.
+    #[test]
+    fn ignore_eos_and_min_tokens_match_drafts_on_vs_off_across_verify_windows_and_grammar() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        let run_case = |ignore_eos: bool,
+                        min_tokens: usize,
+                        max_tokens: usize,
+                        stop_token_ids: Vec<u32>,
+                        with_grammar: bool,
+                        drafts_on: bool| -> Result<(Vec<u32>, InferenceFinishReason, bool, bool)> {
+            let engine = Engine {
+                hint_events: RefCell::default(),
+                exact_row_graphs: false,
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                served: Cell::new(0),
+                eager: Cell::new(0),
+                packed: RefCell::default(),
+                sealer: None,
+                rounds: RefCell::default(),
+                poison: Cell::new(None),
+            };
+            let geometry = engine.geometry();
+            let family = Family::default();
+            let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(
+                family.layout(),
+                PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+                None,
+            )?;
+            let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
+            let (mut req, mut receive) = request(&dir, 0, None);
+            req.job.ignore_eos = ignore_eos;
+            req.job.min_tokens = min_tokens;
+            req.job.max_tokens = max_tokens;
+            req.job.stop_token_ids = stop_token_ids.clone();
+            if with_grammar {
+                req.constraint = Some(crate::shared::constraints::State::scripted_for_test(
+                    VOCAB,
+                    stop_token_ids,
+                    vec![5],
+                ));
+            }
+            let mut active = vec![req];
+            let mut policy = drafts_on.then(|| {
+                Policy::new(DraftLength { draft_length: Some(3), ..Default::default() }, 3, cuteafd_core::HeadScore::None)
+            });
+            let drafts = if drafts_on { Drafts::Neural { depth: 3 } } else { Drafts::None };
+            let lanes = crate::shared::serve::lanes::LaneSet::default();
+            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            let mut lane = DecodeLane {
+                steps: 0,
+                verify_s: 0.0,
+                timing: DraftTiming::default(),
+                stats: VerifyStats::new(geometry.decode_rows),
+            };
+            let (mut free, mut trace) = (Vec::new(), None);
+            for _ in 0..64 {
+                let finished = runtime.block_on(lanes.run_one(|lease| {
+                    decode_round(
+                        lease, &engine, &geometry, drafts, &mut lane, &mut active, &mut policy,
+                        &mut selector, &mut cache, &family, &mut free, &mut trace, Instant::now(), false,
+                    )
+                }))?
+                .context("decode_round failed")?;
+                if finished[0] {
+                    break;
+                }
+            }
+            let mut finish_reason = None;
+            while let Ok(ev) = receive.try_recv() {
+                match ev.expect("no request error") {
+                    InferenceChunk::Finish { finish_reason: r } => finish_reason = Some(r),
+                    _ => {}
+                }
+            }
+            let speculated = engine.rounds.borrow().iter().any(|&(_, rows, _)| rows > 1);
+            let constraint_remaining = active[0].constraint.is_some();
+            Ok((
+                active[0].history[4..].to_vec(),
+                finish_reason.expect("finish reason"),
+                speculated,
+                constraint_remaining,
+            ))
+        };
+
+        // 1. min_tokens=2 with stop_token_ids=[6, 7]: verify window covers pos 5,6,7,8
+        //    (indices 0,1,2,3), crossing min_tokens=2 mid-window. Index 1 (pos 6) masks
+        //    stop 6 -> picks runner-up 5; index 2 (pos 7) unmasks stop 7 -> stops!
+        let (off_toks, off_fin, off_spec, _) = run_case(false, 2, 16, vec![6, 7], false, false)?;
+        let (on_toks, on_fin, on_spec, _) = run_case(false, 2, 16, vec![6, 7], false, true)?;
+        assert!(!off_spec && on_spec);
+        assert_eq!(off_toks, vec![5, 5, 7]);
+        assert_eq!(on_toks, off_toks, "drafts ON must match drafts OFF across min_tokens boundary");
+        assert_eq!(off_fin, InferenceFinishReason::Stop);
+        assert_eq!(on_fin, off_fin);
+
+        // 2. min_tokens=2 with stop_token_ids=[7]: drafts [5, 6, 7] match target through
+        //    the unmasked EOS at row 2 (index 2 == min_tokens) and stop cleanly at row 2.
+        let (off_toks, off_fin, _, _) = run_case(false, 2, 16, vec![7], false, false)?;
+        let (on_toks, on_fin, on_spec, _) = run_case(false, 2, 16, vec![7], false, true)?;
+        assert!(on_spec);
+        assert_eq!(off_toks, vec![5, 6, 7]);
+        assert_eq!(on_toks, off_toks);
+        assert_eq!(off_fin, InferenceFinishReason::Stop);
+        assert_eq!(on_fin, off_fin);
+
+        // 3. ignore_eos=true with stop_token_ids=[6]: EOS 6 is inside an accepted draft
+        //    ([5, 6, 7]) and appears twice before max_tokens=12. Runs straight to Length.
+        let (off_toks, off_fin, _, _) = run_case(true, 0, 12, vec![6], false, false)?;
+        let (on_toks, on_fin, on_spec, _) = run_case(true, 0, 12, vec![6], false, true)?;
+        assert!(on_spec);
+        assert_eq!(off_toks, vec![5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0]);
+        assert_eq!(on_toks, off_toks, "ignore_eos with EOS in accepted draft must match drafts OFF");
+        assert_eq!(off_fin, InferenceFinishReason::Length);
+        assert_eq!(on_fin, off_fin);
+
+        // 4. Active grammar terminating under ignore_eos=true: grammar enforces [5] then
+        //    terminates on stop token 6 -> drops constraint to None and continues unconstrained.
+        let (off_toks, off_fin, _, off_rem) = run_case(true, 0, 8, vec![6], true, false)?;
+        let (on_toks, on_fin, on_spec, on_rem) = run_case(true, 0, 8, vec![6], true, true)?;
+        assert!(on_spec);
+        assert!(!off_rem && !on_rem, "finished grammar must be dropped when stop is suppressed");
+        assert_eq!(off_toks, vec![5, 6, 7, 0, 1, 2, 3, 4]);
+        assert_eq!(on_toks, off_toks, "grammar drop under ignore_eos must stay bitwise invariant");
+        assert_eq!(off_fin, InferenceFinishReason::Length);
+        assert_eq!(on_fin, off_fin);
+
+        // 5. Active grammar terminating below min_tokens=4 (ignore_eos=false): grammar
+        //    terminates on stop 6 at index 1 (< 4) -> drops constraint, continues unconstrained
+        //    through min_tokens, then stops cleanly on the next unmasked EOS 6 at index 9.
+        let (off_toks, off_fin, _, off_rem) = run_case(false, 4, 16, vec![6], true, false)?;
+        let (on_toks, on_fin, on_spec, on_rem) = run_case(false, 4, 16, vec![6], true, true)?;
+        assert!(on_spec);
+        assert!(!off_rem && !on_rem, "finished grammar must be dropped below min_tokens");
+        assert_eq!(off_toks, vec![5, 6, 7, 0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(on_toks, off_toks, "grammar drop below min_tokens must stay bitwise invariant");
+        assert_eq!(off_fin, InferenceFinishReason::Stop);
+        assert_eq!(on_fin, off_fin);
+
+        // 6. Active grammar with default StopPolicy still terminates at stop token 6.
+        let (def_toks, def_fin, _, _) = run_case(false, 0, 16, vec![6], true, true)?;
+        assert_eq!(def_toks, vec![5, 6]);
+        assert_eq!(def_fin, InferenceFinishReason::Stop);
+
         Ok(())
     }
 }

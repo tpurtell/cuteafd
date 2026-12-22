@@ -204,7 +204,9 @@ pub struct OutputParser {
     stops: Vec<String>,
     visible: String,
     stopped: Option<GlmStop>,
-    ignore_eos: bool,
+    stop_suppressed: bool,
+    allow_post_stop_markers: bool,
+    saw_suppressed_stop: bool,
     error: Option<String>,
 }
 
@@ -227,13 +229,16 @@ impl OutputParser {
             stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
             visible: String::new(),
             stopped: None,
-            ignore_eos: false,
+            stop_suppressed: false,
+            allow_post_stop_markers: false,
+            saw_suppressed_stop: false,
             error: None,
         }
     }
 
-    pub fn with_ignore_eos(mut self, ignore_eos: bool) -> Self {
-        self.ignore_eos = ignore_eos;
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self.allow_post_stop_markers = policy.ignore_eos || policy.min_tokens > 0;
         self
     }
 
@@ -519,11 +524,21 @@ impl OutputParser {
 
     fn end(&mut self, output: &mut Vec<OutputChunk>) -> Result<()> {
         if self.phase == Phase::Call {
+            if self.allow_post_stop_markers {
+                let tail = std::mem::take(&mut self.call);
+                self.call_state = CallState::default();
+                self.phase = Phase::Content;
+                self.part(&tail, true, output)?;
+                let _ = self.decoder.finish();
+                return Ok(());
+            }
             bail!("incomplete assistant block: missing </tool_call> control ID");
         }
         self.flush(output)?;
         match self.phase {
-            Phase::Reasoning => bail!("incomplete assistant block: missing </think> control ID"),
+            Phase::Reasoning if !self.allow_post_stop_markers => {
+                bail!("incomplete assistant block: missing </think> control ID")
+            }
             Phase::Call => unreachable!(),
             _ => Ok(()),
         }
@@ -534,8 +549,15 @@ impl OutputParser {
         if self.stopped.is_some() || self.error.is_some() {
             return Ok(out);
         }
+        let no_tools = self.permitted_calls.as_ref().is_some_and(Vec::is_empty);
+        let relaxed = self.stop_suppressed || self.allow_post_stop_markers;
         match (self.phase, id) {
-            (_, 248046 | 248044) if self.ignore_eos => {}
+            (_, 248046 | 248044) if self.stop_suppressed => {
+                self.saw_suppressed_stop = true;
+                if self.phase == Phase::AfterCall {
+                    self.phase = Phase::Content;
+                }
+            }
             (_, 248046 | 248044) => {
                 self.end(&mut out)?;
                 if self.stopped.is_none() {
@@ -546,6 +568,8 @@ impl OutputParser {
                 self.flush(&mut out)?;
                 self.phase = Phase::Content;
             }
+            (_, THINK_CLOSE) if relaxed => {}
+            (_, TOOL_OPEN | TOOL_CLOSE) if (self.saw_suppressed_stop || no_tools) && relaxed => {}
             (Phase::Content | Phase::AfterCall, TOOL_OPEN) => {
                 self.flush(&mut out)?;
                 if self.stopped.is_some() {
@@ -562,6 +586,12 @@ impl OutputParser {
                         if !matches!(streaming.stage, StreamStage::AfterFunctionClose)
                             || streaming.cursor != self.call.len()
                         {
+                            if relaxed {
+                                self.call.clear();
+                                self.calls += 1;
+                                self.phase = Phase::Content;
+                                return Ok(out);
+                            }
                             bail!("invalid tool-call function/parameter markup");
                         }
                         debug_assert_eq!(
@@ -577,20 +607,42 @@ impl OutputParser {
                         self.stream_args.delta("}", &mut out);
                     }
                     CallState::Prefix { .. } | CallState::Hold => {
-                        let call = parse_call(&self.call)?;
-                        if let OutputChunk::ToolCall { tool_name, .. } = &call {
-                            if self
-                                .permitted_calls
-                                .as_ref()
-                                .is_some_and(|names| !names.contains(tool_name))
-                            {
-                                bail!("undeclared Qwen4 tool: {tool_name}");
+                        match parse_call(&self.call) {
+                            Ok(call) => {
+                                let rejected = if let OutputChunk::ToolCall { tool_name, .. } = &call {
+                                    if self
+                                        .permitted_calls
+                                        .as_ref()
+                                        .is_some_and(|names| !names.contains(tool_name))
+                                    {
+                                        Some(format!("undeclared Qwen4 tool: {tool_name}"))
+                                    } else if !self.parallel && self.calls > 0 {
+                                        Some("parallel_tool_calls=false".to_owned())
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(msg) = rejected {
+                                    if relaxed {
+                                        let raw = std::mem::take(&mut self.call);
+                                        self.phase = Phase::Content;
+                                        self.part(&raw, false, &mut out)?;
+                                        return Ok(out);
+                                    }
+                                    bail!("{msg}");
+                                }
+                                out.push(call);
                             }
-                            if !self.parallel && self.calls > 0 {
-                                bail!("parallel_tool_calls=false");
+                            Err(_) if relaxed => {
+                                let raw = std::mem::take(&mut self.call);
+                                self.phase = Phase::Content;
+                                self.part(&raw, false, &mut out)?;
+                                return Ok(out);
                             }
+                            Err(err) => return Err(err),
                         }
-                        out.push(call);
                     }
                 }
                 self.call.clear();
@@ -659,6 +711,12 @@ impl TextParser for OutputParser {
     }
     fn error(&self) -> Option<String> {
         self.error.clone()
+    }
+    fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
+        if suppressed {
+            self.allow_post_stop_markers = true;
+        }
     }
 }
 
@@ -1557,7 +1615,8 @@ mod tests {
 
         // With ignore_eos: both EOS IDs (248046, 248044) are ignored without stopping or
         // erroring even during Reasoning, and subsequent tokens continue streaming until Length.
-        let mut ignored = OutputParser::new(&enc, true, Vec::new()).with_ignore_eos(true);
+        let mut ignored = OutputParser::new(&enc, true, Vec::new())
+            .with_stop_policy(cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 });
         let mut out = Vec::new();
         for id in bytes("plan")
             .into_iter()
@@ -1579,5 +1638,31 @@ mod tests {
             })
             .collect();
         assert_eq!(answer, "himore");
+
+        // With no tools declared and ignore_eos=true (or below min_tokens): TOOL_OPEN/TOOL_CLOSE
+        // after EOS do not crash the parser, and min_tokens suppresses EOS before the threshold.
+        let mut min_p = OutputParser::new(&enc, false, vec![])
+            .with_tools(vec![], true)
+            .with_stop_policy(cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 3 });
+        let mut out = Vec::new();
+        for id in [b'a' as u32, 248046, TOOL_OPEN, b'b' as u32, TOOL_CLOSE] {
+            out.extend(min_p.push_token(id).unwrap());
+        }
+        assert_eq!(min_p.error(), None);
+        assert_eq!(min_p.stop(), None);
+        min_p.set_stop_suppressed(false);
+        out.extend(min_p.push_token(b'c' as u32).unwrap());
+        out.extend(min_p.push_token(248046).unwrap());
+        out.extend(min_p.finish());
+        assert_eq!(min_p.error(), None);
+        assert!(matches!(min_p.stop(), Some(GlmStop::Marker(_))));
+        let text: String = out
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::Raw { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "abc");
     }
 }

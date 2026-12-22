@@ -23,13 +23,23 @@ pub struct MiniMaxOutputParser {
     done: bool,
     calls: usize,
     stop: Option<GlmStop>,
+    stop_suppressed: bool,
 }
 
 impl MiniMaxOutputParser {
     pub fn new(mut options: MiniMaxParserOptions) -> Self {
         options.stop_sequences.retain(|s| !s.is_empty());
         Self { options, pending: String::new(), reasoning: false, in_call: false,
-            done: false, calls: 0, stop: None }
+            done: false, calls: 0, stop: None, stop_suppressed: false }
+    }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self
+    }
+
+    pub fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
     }
 
     fn emit(&self, content: String, out: &mut Vec<OutputChunk>) {
@@ -93,10 +103,17 @@ impl MiniMaxOutputParser {
                 match kind {
                     0 => self.reasoning = true,
                     1 => self.reasoning = false,
-                    _ => {
-                        self.stop = Some(if kind == 4 { GlmStop::Sequence(marker) } else { GlmStop::Marker(marker) });
+                    4 => {
+                        self.stop = Some(GlmStop::Sequence(marker));
                         self.done = true;
                         self.pending.clear();
+                    }
+                    _ => {
+                        if !self.stop_suppressed {
+                            self.stop = Some(GlmStop::Marker(marker));
+                            self.done = true;
+                            self.pending.clear();
+                        }
                     }
                 }
             }
@@ -121,6 +138,7 @@ impl TextParser for MiniMaxOutputParser {
     }
     fn stop(&self) -> Option<&GlmStop> { self.stop.as_ref() }
     fn tool_calls(&self) -> usize { self.calls }
+    fn set_stop_suppressed(&mut self, suppressed: bool) { MiniMaxOutputParser::set_stop_suppressed(self, suppressed) }
 }
 
 fn parse_calls(mut text: &str, tools: &[ToolDefinition]) -> Result<Vec<(String, String)>, &'static str> {

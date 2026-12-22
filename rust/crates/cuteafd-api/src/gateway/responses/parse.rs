@@ -207,6 +207,17 @@ pub(super) fn parse(
             *dest = Some(n as f32);
         }
     }
+    turn.sampling.ignore_eos = boolean(&wire, "ignore_eos", false)?;
+    if let Some(v) = wire.get("min_tokens").filter(|v| !v.is_null()) {
+        turn.sampling.min_tokens = Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    GatewayError::invalid("min_tokens must be a non-negative integer")
+                        .with_param("min_tokens")
+                })?,
+        );
+    }
     turn.prompt_cache_key = optional_string(&wire, "prompt_cache_key")?;
     turn.service_tier = optional_string(&wire, "service_tier")?;
     if let Some(tier) = &turn.service_tier {

@@ -126,6 +126,7 @@ pub struct QwenOutputParser {
     /// The open call's `ToolCall` was emitted to the client: a call that turns
     /// out unreadable has already been streamed and cannot be retracted.
     streamed: bool,
+    stop_suppressed: bool,
 }
 
 impl QwenOutputParser {
@@ -150,7 +151,16 @@ impl QwenOutputParser {
         let mode = if options.thinking { Mode::Reasoning } else { Mode::Content };
         Self { options, turn_markers, mode, pending: String::new(), call: None, calls: 0,
             content_started: false, held_whitespace: String::new(), stop: None,
-            stream_args: ArgStream::new(stream_args), streamed: false }
+            stream_args: ArgStream::new(stream_args), streamed: false, stop_suppressed: false }
+    }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self
+    }
+
+    pub fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
     }
 
     /// Consume generated text; returns the chunks it completes.
@@ -245,7 +255,11 @@ impl QwenOutputParser {
                 self.call = Some(Call { text: TOOL_CALL.into(), before, ..Call::default() });
                 self.mode = Mode::Function;
             }
-            Marker::Stop => self.halt(GlmStop::Marker(marker)),
+            Marker::Stop => {
+                if !self.stop_suppressed {
+                    self.halt(GlmStop::Marker(marker));
+                }
+            }
             Marker::Sequence => self.halt(GlmStop::Sequence(marker)),
         }
         self.mode != Mode::Done
@@ -574,6 +588,7 @@ impl TextParser for QwenOutputParser {
     fn finish(&mut self) -> Vec<OutputChunk> { QwenOutputParser::finish(self) }
     fn stop(&self) -> Option<&GlmStop> { QwenOutputParser::stop(self) }
     fn tool_calls(&self) -> usize { QwenOutputParser::tool_calls(self) }
+    fn set_stop_suppressed(&mut self, suppressed: bool) { QwenOutputParser::set_stop_suppressed(self, suppressed) }
 }
 
 fn arguments(content: String) -> OutputChunk { OutputChunk::ToolArgumentsDelta { content } }

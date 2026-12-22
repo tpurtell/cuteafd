@@ -273,3 +273,27 @@ fn ordinary_openai_image_parts_reach_the_native_step_placeholder() {
         assert!(prompt.find("<im_patch>").unwrap() < prompt.find("after").unwrap());
     }
 }
+
+#[test]
+fn stop_policy_continues_past_step5_turn_and_eos_markers() {
+    use crate::openai::chat::glm5::TextParser;
+    use deepseek_recipe::stream::OutputChunk;
+
+    let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+    let mut parser = Step5OutputParser::new(Step5ParserOptions {
+        tools: None,
+        stop_sequences: vec![],
+    })
+    .with_stop_policy(ignore);
+    let mut chunks = parser.push("think</think>one<|im_end|><|im_start|>two<tool_call>three</tool_call>");
+    chunks.extend(parser.finish());
+    assert_eq!(parser.stop(), None);
+    let content: String = chunks
+        .iter()
+        .filter_map(|c| match c {
+            OutputChunk::Raw { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(content, "onetwothree");
+}

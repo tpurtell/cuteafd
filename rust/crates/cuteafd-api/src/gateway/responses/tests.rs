@@ -1341,3 +1341,38 @@ async fn full_log_captures_messages_responses_and_websocket_turns() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn responses_parses_and_validates_ignore_eos_and_min_tokens() {
+    let (router, backend, _) = app(vec![vec![
+        TurnEvent::TextDelta { text: "ok".into() },
+        TurnEvent::Done { stop: StopReason::MaxTokens },
+    ]]);
+    let (status, _) = request(
+        &router,
+        "POST",
+        "/v1/responses",
+        json!({
+            "model": "test-model",
+            "input": "hi",
+            "max_output_tokens": 32,
+            "ignore_eos": true,
+            "min_tokens": 10
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let seen = backend.seen.lock().unwrap();
+    assert!(seen[0].sampling.ignore_eos);
+    assert_eq!(seen[0].sampling.min_tokens, Some(10));
+    drop(seen);
+
+    for bad in [
+        json!({"model": "test-model", "input": "hi", "ignore_eos": "yes"}),
+        json!({"model": "test-model", "input": "hi", "min_tokens": -3}),
+        json!({"model": "test-model", "input": "hi", "min_tokens": "10"}),
+    ] {
+        let (status, _) = request(&router, "POST", "/v1/responses", bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}

@@ -487,3 +487,24 @@ fn no_forced_tool_choice_sends_the_named_tool_alone_with_auto() {
     assert_eq!(request["tool_choice"], "auto");
     assert_eq!(request["tools"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn ignore_eos_and_min_tokens_forward_to_openai_and_refuse_anthropic_upstream() {
+    let mut turn = turn();
+    turn.sampling.ignore_eos = true;
+    turn.sampling.min_tokens = Some(12);
+
+    let openai = Upstream::new(UpstreamConfig::new("http://localhost/v1", Flavor::OpenaiChat, "m")).unwrap();
+    let req = openai.map_request(&turn).unwrap();
+    assert_eq!(req["ignore_eos"], true);
+    assert_eq!(req["min_tokens"], 12);
+
+    let anthropic = Upstream::new(UpstreamConfig::new("http://localhost/v1", Flavor::Anthropic, "m")).unwrap();
+    assert!(anthropic.map_request(&turn).is_err());
+
+    turn.sampling.ignore_eos = false;
+    assert!(anthropic.map_request(&turn).is_err());
+
+    turn.sampling.min_tokens = Some(0);
+    assert!(anthropic.map_request(&turn).is_ok());
+}

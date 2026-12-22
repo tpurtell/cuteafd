@@ -110,3 +110,27 @@ fn lfm3_nvfp4_template_matches_transformers() {
         assert_eq!(rendered, case["expected"].as_str().unwrap(), "{}", case["name"]);
     }
 }
+
+#[test]
+fn stop_policy_continues_past_lfm3_eos_and_no_tool_markers() {
+    use deepseek_recipe::stream::OutputChunk;
+
+    let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+    let mut parser = Lfm3OutputParser::new(Lfm3ParserOptions {
+        thinking: false,
+        tools: None,
+        stop_sequences: vec![],
+    })
+    .with_stop_policy(ignore);
+    let mut chunks = parser.push("one<|im_end|><|im_start|>two<tool_call>three");
+    chunks.extend(parser.finish());
+    assert_eq!(parser.stop(), None);
+    let content: String = chunks
+        .iter()
+        .filter_map(|c| match c {
+            OutputChunk::Raw { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(content, "onetwothree");
+}
