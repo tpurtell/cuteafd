@@ -1965,8 +1965,8 @@ fn resolve_qwen_buckets(family: &str, mode: crate::shared::decode_graph::DecodeG
             .map(|(rank, name)| format!("rank {rank} {name}")).collect();
         LiveDecodeRequirements::checked(Vec::new(), missing)
     }, |buckets| {
-        let ple_kv = ProjectionThreshold { name: "ple.kv", skinny_rows: cuteafd_loader_qwen4::families::qwen4::PLE_SKINNY_ROWS };
-        decode_graph::check_bucket_thresholds(buckets, if ple { &[ple_kv] } else { &[] })
+        let ple_kv = [ProjectionThreshold { name: "ple.kv", skinny_rows: cuteafd_loader_qwen4::families::qwen4::PLE_SKINNY_ROWS }];
+        decode_graph::check_bucket_thresholds(buckets, if ple { &ple_kv } else { &[] })
     })
 }
 

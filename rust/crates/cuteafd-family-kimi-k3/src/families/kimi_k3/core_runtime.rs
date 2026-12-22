@@ -373,9 +373,9 @@ impl<'a> CorePrograms<'a> {
         // the selected registry checks output precision, capacity and alignment.
         unsafe {
             if layout.fp8 {
-                self.native_fp8[usize::from(partial)].launch(input.ptr, weight.values.buffer.ptr,
+                self.native_fp8[usize::from(partial)].launch_live(input.ptr, weight.values.buffer.ptr,
                     weight.scales.as_ref().context("Kimi native FP8 scales absent")?.buffer.ptr, output,
-                    scratch.context("Kimi native FP8 scratch not admitted")?, rows,k,n,stream)?;
+                    scratch.context("Kimi native FP8 scratch not admitted")?, rows,k,n,std::ptr::null(), stream)?;
             } else {
                 self.native_bf16[usize::from(partial)].launch_checked(input.ptr, weight.values.buffer.ptr,
                     output,rows,k,n,stream)?;
