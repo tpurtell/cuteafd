@@ -1614,6 +1614,7 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
             output_features=tuple(p["output_features"]),
             outputs=tuple(p["outputs"]),
             reduction=str(p["reduction"]),
+            whole_tile=p["reduction"] == "ordered_k16",
         )
 
     if op == "dense_mxfp8":

@@ -283,6 +283,13 @@ impl<'a> Workspace<'a> {
         crate::shared::prefix::view(self.plane(plane)?, first * stride, rows * stride)
     }
 
+    /// `view`, which starts a plane, with at least `rows` rows of `stride` bytes: for kernels that read whole tiles.
+    pub fn widen(&self, view: Buffer, rows: usize, stride: usize) -> Result<Buffer> {
+        let planes = self.planes.values().filter(|p| p.ptr == view.ptr);
+        let plane = planes.max_by_key(|p| p.bytes).context("NemoChonk view does not start a plane")?;
+        crate::shared::prefix::view(*plane, 0, view.bytes.max(rows * stride))
+    }
+
     pub fn require_scratch(&self, program: &str, needed: usize) -> Result<()> {
         let charged = self.plane("scratch")?.bytes;
         if needed > charged {

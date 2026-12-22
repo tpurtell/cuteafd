@@ -1136,7 +1136,7 @@ where
         unsafe {
             self.phase.route_down.launch(
                 self.rows,
-                self.routed_in,
+                self.ws.widen(self.routed_in, self.phase.route_down.pair.x_rows(self.rows), self.cfg.dim * 2)?,
                 [self.moe.gate, self.moe.down_proj],
                 [self.router_logits, self.latent_down],
                 self.stream,
@@ -1977,7 +1977,7 @@ impl<'a> StepCtx<'_, 'a> {
         unsafe {
             self.phase.route_down.launch(
                 self.rows,
-                routed_in,
+                self.ws.widen(routed_in, self.phase.route_down.pair.x_rows(self.rows), self.cfg.dim * 2)?,
                 [moe.gate, moe.down_proj],
                 [router_logits, latent_down],
                 self.stream,
