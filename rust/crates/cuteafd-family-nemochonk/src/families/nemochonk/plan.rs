@@ -6,7 +6,8 @@
 //! (so non-DSA GDP/FFN sections never duplicate across DSA page-table strides).
 //!
 //! Final `readout_final + lm_head` is fused directly into the final block's epilogue
-//! on `head_rank` so it always satisfies CUDA's `>= 3` node capture threshold.
+//! on `head_rank` so it always satisfies CUDA's `>= 3` node capture threshold. With a split head
+//! the plan ends at the readout, and the head pass of `split_head` follows it.
 use super::graphs::{Key, Route};
 use crate::shared::decode_graph::GraphGeometry;
 use anyhow::{ensure, Context, Result};
@@ -114,6 +115,8 @@ pub enum LocalOp {
         from_peer_attn: bool,
     },
     ReadoutAndHead,
+    /// Final hidden rows only, for a head split over both cards.
+    Readout,
 }
 
 impl LocalOp {
@@ -123,7 +126,8 @@ impl LocalOp {
             Self::WideReadMixer { .. }
             | Self::WideWriteMixer { .. }
             | Self::WideWriteDense { .. }
-            | Self::MoeWideRead { .. } => 1,
+            | Self::MoeWideRead { .. }
+            | Self::Readout => 1,
             Self::ReduceAttnToDelta { .. }
             | Self::ReduceFfnToDelta { .. }
             | Self::ReduceSharedFfn { .. }
@@ -221,11 +225,12 @@ impl StepPlan {
     pub fn build(
         cfg: &NemoChonkConfig,
         ranks: usize,
+        split_head: bool,
         is_onboarded: impl Fn(usize) -> bool,
     ) -> Result<Self> {
         ensure!(
-            matches!(ranks, 1 | 2),
-            "NemoChonk step plan supports 1 or 2 ranks, got {ranks}"
+            matches!(ranks, 1 | 2) && (ranks == 2 || !split_head),
+            "NemoChonk step plan supports 1 or 2 ranks and splits the head over 2, got {ranks}"
         );
         ensure!(!cfg.blocks.is_empty(), "NemoChonk config has zero blocks");
         let mut raw = Vec::with_capacity(cfg.blocks.len() * 12);
@@ -718,12 +723,12 @@ impl StepPlan {
                 }
 
                 if is_last {
-                    // Drain final block epilogues and fuse `ReadoutAndHead` onto rank 1.
+                    // Drain final block epilogues and fuse the readout (and a whole head) onto rank 1.
                     raw.extend(post_ffn[0].drain(..));
                     raw.extend(post_ffn[1].drain(..));
                     raw.push(RawItem::Local {
                         rank: 1,
-                        op: LocalOp::ReadoutAndHead,
+                        op: if split_head { LocalOp::Readout } else { LocalOp::ReadoutAndHead },
                     });
                     head_emitted = true;
                     for r in 0..2 {
@@ -747,15 +752,18 @@ impl StepPlan {
             }
             ensure!(head_emitted, "NemoChonk TP2 step plan did not emit ReadoutAndHead");
             // Exit fence proves rank 1 finished reading the last block's `ffn` slot before
-            // rank 0 reuses `ffn` in the next step's `embed_wide` or MTP step 0.
-            raw.push(RawItem::Join(JoinOp::PeerSignal {
-                from: 1,
-                slot: PeerSlot::Attn,
-            }));
-            raw.push(RawItem::Join(JoinOp::PeerWait {
-                at: 0,
-                slot: PeerSlot::Attn,
-            }));
+            // rank 0 reuses `ffn` in the next step's `embed_wide` or MTP step 0. A split head pass starts
+            // with the same edge: rank 1 pushes the readout's rows on `attn`.
+            if !split_head {
+                raw.push(RawItem::Join(JoinOp::PeerSignal {
+                    from: 1,
+                    slot: PeerSlot::Attn,
+                }));
+                raw.push(RawItem::Join(JoinOp::PeerWait {
+                    at: 0,
+                    slot: PeerSlot::Attn,
+                }));
+            }
         }
 
         // Merge consecutive local ops on the same rank into maximal rank-local sections.
@@ -786,7 +794,7 @@ impl StepPlan {
                 _ => None,
             });
             let has_dsa = dsa_indexer.is_some();
-            let has_head = ops.iter().any(|op| matches!(op, LocalOp::ReadoutAndHead));
+            let has_head = ops.iter().any(|op| matches!(op, LocalOp::ReadoutAndHead | LocalOp::Readout));
             let min_nodes: usize = ops.iter().map(|op| op.min_nodes(latent_norm)).sum();
             let id = *next_id;
             *next_id += 1;
@@ -840,7 +848,7 @@ mod tests {
     #[test]
     fn nano_1x_plan_fuses_into_compact_capturable_sections_with_isolated_dsa() -> Result<()> {
         let cfg = nano_config();
-        let plan = StepPlan::build(&cfg, 1, |_| true)?;
+        let plan = StepPlan::build(&cfg, 1, false, |_| true)?;
         let sections: Vec<&Section> = plan.sections().collect();
         let dsa: Vec<_> = sections.iter().filter(|s| s.has_dsa).collect();
         let non_dsa: Vec<_> = sections.iter().filter(|s| !s.has_dsa).collect();
@@ -871,19 +879,22 @@ mod tests {
 
     #[test]
     fn flash_1x_and_2x_plans_have_zero_two_node_sections_and_fused_head() -> Result<()> {
-        for (name, cfg, ranks, onboard_count) in [
-            ("nano-1x", nano_config(), 1, 28usize),
-            ("nano-2x", nano_config(), 2, 28),
-            ("flash-1x-spark", flash_config(), 1, 4),
-            ("flash-2x-spark", flash_config(), 2, 22),
-            ("flash-2x-all-spark", flash_config(), 2, 0),
+        for (name, cfg, ranks, split_head, onboard_count) in [
+            ("nano-1x", nano_config(), 1, false, 28usize),
+            ("nano-2x", nano_config(), 2, false, 28),
+            ("nano-2x-split-head", nano_config(), 2, true, 28),
+            ("flash-1x-spark", flash_config(), 1, false, 4),
+            ("flash-2x-spark", flash_config(), 2, false, 22),
+            ("flash-2x-split-head", flash_config(), 2, true, 22),
+            ("flash-2x-all-spark", flash_config(), 2, false, 0),
+            ("flash-2x-all-spark-split-head", flash_config(), 2, true, 0),
         ] {
             let moe_subs: Vec<usize> = cfg
                 .moe_blocks()
                 .into_iter()
                 .map(|b| cfg.blocks[b].mixer_sublayer)
                 .collect();
-            let plan = StepPlan::build(&cfg, ranks, |sub| {
+            let plan = StepPlan::build(&cfg, ranks, split_head, |sub| {
                 moe_subs.iter().position(|&s| s == sub).is_some_and(|i| i < onboard_count)
             })?;
             let mut head_sections = 0usize;
@@ -908,10 +919,11 @@ mod tests {
                 }
                 if sec.has_head {
                     head_sections += 1;
-                    assert!(sec.capturable, "{name}: ReadoutAndHead must be fused into a capturable section");
+                    assert!(sec.capturable, "{name}: the readout must be fused into a capturable section");
+                    assert_eq!(sec.ops.contains(&LocalOp::ReadoutAndHead), !split_head, "{name}");
                 }
             }
-            assert_eq!(head_sections, 1, "{name}: expected exactly one ReadoutAndHead section");
+            assert_eq!(head_sections, 1, "{name}: expected exactly one readout section");
         }
         Ok(())
     }
@@ -969,6 +981,22 @@ mod tests {
         sim.wait(0, 1);
     }
 
+    /// A split head pass, target or drafter: hidden rows to rank 0 on `attn`, its winners back on `ffn`.
+    fn emit_split_head(sim: &mut Tp2ProtocolSim) {
+        use crate::shared::distributed_head::{HeadSlot, HeadStep, HEAD_STEPS};
+        let slot = |s: HeadSlot| slot_idx(if s == HeadSlot::Hidden { PeerSlot::Attn } else { PeerSlot::Ffn });
+        for step in HEAD_STEPS {
+            match step {
+                HeadStep::Push { from, slot: s } => sim.push(from, slot(s)),
+                HeadStep::Wait { at, slot: s } => sim.wait(at, slot(s)),
+                HeadStep::Signal { from, slot: s } => sim.signal(from, slot(s)),
+                HeadStep::Half { card: 0 } => sim.read(0, slot(HeadSlot::Hidden)),
+                HeadStep::Half { .. } => {}
+                HeadStep::Join => sim.read(1, slot(HeadSlot::Winners)),
+            }
+        }
+    }
+
     #[test]
     fn step_plan_protocol_sim_rejects_overwrite_signal_read_and_double_read_hazards() {
 
@@ -1024,28 +1052,36 @@ mod tests {
 
     #[test]
     fn generated_tp2_step_plan_and_device_mtp_are_deadlock_and_reuse_race_free() -> Result<()> {
-        for (cfg, onboard_count) in [
-            (nano_config(), 28usize),
-            (flash_config(), 22usize),
-            (flash_config(), 0usize),
+        for (cfg, onboard_count, split_head) in [
+            (nano_config(), 28usize, false),
+            (flash_config(), 22, false),
+            (flash_config(), 0, false),
+            (nano_config(), 28, true),
+            (flash_config(), 22, true),
+            (flash_config(), 0, true),
         ] {
             let moe_subs: Vec<usize> = cfg
                 .moe_blocks()
                 .into_iter()
                 .map(|b| cfg.blocks[b].mixer_sublayer)
                 .collect();
-            let plan = StepPlan::build(&cfg, 2, |sub| {
+            let plan = StepPlan::build(&cfg, 2, split_head, |sub| {
                 moe_subs.iter().position(|&s| s == sub).is_some_and(|i| i < onboard_count)
             })?;
             let mut sim = Tp2ProtocolSim::new(0);
             for _ in 0..3 {
                 emit_entry(&mut sim);
                 emit_step_plan(&mut sim, &plan);
+                let head = |sim: &mut Tp2ProtocolSim| if split_head { emit_split_head(sim) };
+                head(&mut sim);
                 // MTP catch-up records (host tokens) + 3-step device-side MTP chain (1 host + 2 device embeds)
                 emit_mtp_host_embed(&mut sim);
                 emit_mtp_host_embed(&mut sim);
+                head(&mut sim);
                 emit_mtp_device_embed(&mut sim);
+                head(&mut sim);
                 emit_mtp_device_embed(&mut sim);
+                head(&mut sim);
             }
             sim.verify();
         }
@@ -1193,7 +1229,8 @@ mod tests {
                     self.set(r, "delta", delta);
                     self.set(r, "residual", val("write.ffn", block, &w));
                 }
-                LocalOp::ReadoutAndHead => {
+                // The split pass itself is checked in `shared::distributed_head`.
+                LocalOp::ReadoutAndHead | LocalOp::Readout => {
                     self.logits = Some(val("head", 0, &[self.get(r, "residual")]));
                 }
             }
@@ -1289,25 +1326,27 @@ mod tests {
     fn every_plan_computes_the_layer_formula_over_one_shared_stage() -> Result<()> {
         for (cfg, ranks, onboard) in plan_cases() {
             let onboarded = onboarded_first(&cfg, onboard);
-            let plan = StepPlan::build(&cfg, ranks, &onboarded)?;
-            let mut flow = Dataflow {
-                cfg: &cfg,
-                planes: Default::default(),
-                recv: Default::default(),
-                wave: None,
-                logits: None,
-            };
-            for r in 0..ranks {
-                flow.set(r, "residual", 1);
-            }
-            for chunk in &plan.chunks {
-                match chunk {
-                    StepChunk::Section(sec) => sec.ops.iter().for_each(|&op| flow.local(sec.rank, op)),
-                    StepChunk::Join(join) => flow.join(*join),
+            for split_head in [false, true].into_iter().take(ranks) {
+                let plan = StepPlan::build(&cfg, ranks, split_head, &onboarded)?;
+                let mut flow = Dataflow {
+                    cfg: &cfg,
+                    planes: Default::default(),
+                    recv: Default::default(),
+                    wave: None,
+                    logits: None,
+                };
+                for r in 0..ranks {
+                    flow.set(r, "residual", 1);
                 }
+                for chunk in &plan.chunks {
+                    match chunk {
+                        StepChunk::Section(sec) => sec.ops.iter().for_each(|&op| flow.local(sec.rank, op)),
+                        StepChunk::Join(join) => flow.join(*join),
+                    }
+                }
+                assert!(flow.wave.is_none());
+                assert_eq!(flow.logits, Some(reference_logits(&cfg, ranks, &onboarded)));
             }
-            assert!(flow.wave.is_none());
-            assert_eq!(flow.logits, Some(reference_logits(&cfg, ranks, &onboarded)));
         }
         Ok(())
     }
@@ -1318,7 +1357,7 @@ mod tests {
     fn spark_layers_send_before_the_mixer_and_outside_graph_sections() -> Result<()> {
         for (cfg, ranks, onboard) in plan_cases() {
             let onboarded = onboarded_first(&cfg, onboard);
-            let plan = StepPlan::build(&cfg, ranks, &onboarded)?;
+            let plan = StepPlan::build(&cfg, ranks, ranks == 2, &onboarded)?;
             let at = |rank: usize, want: &dyn Fn(LocalOp) -> bool| {
                 plan.chunks.iter().position(|c| match c {
                     StepChunk::Section(s) => s.rank == rank && s.ops.iter().any(|&op| want(op)),

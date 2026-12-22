@@ -1381,6 +1381,12 @@ cuteafd_status_t cuteafd_cuda_logits_greedy_f32_async(
 cuteafd_status_t cuteafd_cuda_logits_greedy_f32_live_async(
     const float* logits, size_t rows, size_t vocab, size_t stride, uint32_t* out_ids,
     float* out_logprob, uint32_t* out_status, const uint32_t* live_rows_ptr, void* cuda_stream);
+/* Greedy selection of rows whose vocabulary lies in two parts: `ids0`/`scores0` and `ids1`/`scores1`
+ * are each part's cuteafd_cuda_logits_argmax_checked_f32_async; part 1 starts at token `split`. Same
+ * order and status as cuteafd_cuda_logits_greedy_f32_async over the whole row. */
+cuteafd_status_t cuteafd_cuda_greedy_join_f32_async(
+    const uint32_t* ids0, const float* scores0, const uint32_t* ids1, const float* scores1, size_t rows,
+    size_t split, uint32_t* out_ids, uint32_t* out_status, void* cuda_stream);
 cuteafd_status_t cuteafd_cuda_lm_head_argmax_bf16(const uint16_t* hidden, const uint16_t* lm_head,
                                               uint32_t* out_indices, float* out_scores,
                                               size_t rows, size_t hidden_dim, size_t vocab);

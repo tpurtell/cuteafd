@@ -374,7 +374,7 @@ mod tests {
         wrong_stream.stream = std::ptr::dangling_mut();
         assert!(bad_meta.push(64, wrong_stream).is_err());
         let mut has_greedy = make(0, 64);
-        has_greedy.greedy = Some((std::ptr::dangling(), std::ptr::dangling()));
+        has_greedy.greedy = Some((std::ptr::dangling(), std::ptr::dangling()).into());
         assert!(ContiguousLogits::default().push(0, has_greedy).is_err());
     }
 }

@@ -1373,8 +1373,13 @@ impl<'a> RankWeights<'a> {
         Ok(LinearWeight::Bf16 { weight: w, k, n })
     }
 
+    /// The vocabulary head, or this rank's half of a split one.
     pub fn head(&self) -> Result<LinearWeight> {
-        self.linear("output", self.dim, self.vocab_size)
+        let outputs = match self.head_trellis_index() {
+            Some(index) => self.trellis_weight(index)?.shape[0],
+            None => self.vocab_size,
+        };
+        self.linear("output", self.dim, outputs)
     }
 
     pub fn final_norm(&self) -> Result<Buffer> {
@@ -1575,8 +1580,14 @@ impl<'a> RankWeights<'a> {
         if self.rank == 0 {
             ensure!(self.embedding.is_some(), "NemoChonk rank 0 lacks tok_embeddings");
         }
-        if self.rank == weights::head_rank(ranks) {
-            let _ = self.head()?;
+        let split = weights::splits_head(cfg, ranks, self.core_mode);
+        if split || self.rank == weights::head_rank(ranks) {
+            let head = self.head()?;
+            ensure!(
+                !split || matches!(head, LinearWeight::Trellis { n, .. } if n == cfg.vocab_size / ranks),
+                "NemoChonk rank {} lacks its half of the split vocabulary head",
+                self.rank
+            );
         }
         for block in &cfg.blocks {
             let m = block.mixer_sublayer;

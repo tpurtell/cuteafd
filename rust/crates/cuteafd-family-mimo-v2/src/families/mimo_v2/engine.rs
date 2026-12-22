@@ -2273,7 +2273,7 @@ impl<'a> MimoEngine<'a> {
         let vocab = self.cfg.vocab_size;
         DeviceLogits { ptr: w.logits.buffer.ptr, rows, vocab, stride: vocab, stream: self.stream,
             greedy: greedy.then(|| (w.select.buffer.ptr.cast_const(), Self::region(&w.select, rows * 4, rows * 4).ptr
-                .cast_const())) }
+                .cast_const()).into()) }
     }
 
     /// Pages of a full context: the page-table stride of every decode step (constant,

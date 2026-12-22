@@ -1580,9 +1580,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         // A decode-shaped cold replay returns all rows; the next
                         // token and prompt snapshot use only its last logit row.
                         if logits.rows > 1 {
-                            logits.ptr = logits.ptr.cast::<u8>().wrapping_add((logits.rows - 1) * logits.stride * 4).cast();
-                            logits.rows = 1;
-                            logits.greedy = None;
+                            logits = logits.last_row(engine.library())?;
                         }
                         if caching && !probe::cold(&p.job.probe) && p.resume < p.tokens.len() {
                             p.prompt_row = Some(logits.row_host(engine.library(), 0)?);

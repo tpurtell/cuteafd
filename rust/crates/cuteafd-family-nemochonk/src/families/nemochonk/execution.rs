@@ -19,12 +19,13 @@ use super::{
         reduce_f32_to_bf16_for, upload_rotated_inputs, DsaBatch, DsaSegment, GdpBatch,
         PendingSpark, StepCtx,
     },
-    mtp::{Catchup, MtpPages, NemoChonkMtp, Propose, Source, Target, TargetEmbed},
+    mtp::{Catchup, MtpPages, NemoChonkMtp, Propose, Source, Target, TargetEmbed, TargetHead},
     options::Resolved,
     plan::{JoinOp, LocalOp, PeerPayload, PeerSlot, Section, StepChunk, StepPlan},
     prefix::Placement,
     programs::{self, MtpPrograms, PhasePrograms},
     scheduler::{Execution, Kept, PackedSegmentRef, Step, VerifyMode},
+    split_head::{HeadInput, Side, SplitHead},
     state::{DsaBank, GdpBank},
     weights::RankWeights,
     workspace::{self, Workspace},
@@ -32,6 +33,7 @@ use super::{
 use crate::shared::speculation::nextn::Execution as NextnExecution;
 use crate::shared::{
     decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState},
+    distributed_head::HalfHeads,
     memory::{
         device::{copy_device_ordered, Allocation, Stream},
         Tag,
@@ -52,7 +54,7 @@ use cuteafd_ffi::{
 use cuteafd_loader_nemochonk::families::nemochonk::{
     cache::{self, GdpLayout, PAGE_ROWS},
     config::{BlockFfn, BlockMixer, NemoChonkConfig},
-    weights::head_rank,
+    weights::{head_owner, head_rank, splits_head},
     workspace::{self as loader_ws, Phase, RankStep},
 };
 use cuteafd_loader_placement::{
@@ -399,6 +401,8 @@ pub struct NemoChonkExecution<'a> {
     peer: Option<PeerExchange<'a>>,
     step_plan: StepPlan,
     logits: Allocation<'a>,
+    /// Both cards' workspaces of a split head.
+    halves: Option<HalfHeads<'a>>,
     selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     mtp: Option<NemoChonkMtp<'a>>,
     unit_state: Vec<Option<UnitState>>,
@@ -432,12 +436,43 @@ pub(super) fn verify_warm_rows(slots: usize, capacity: usize, mtp: usize) -> Vec
         .collect()
 }
 
+/// The head pass over both cards when `halves` are mounted ([`splits_head`]).
+fn split_head<'r, 'a>(
+    halves: Option<&'r HalfHeads<'a>>,
+    ranks: &'r [Rank<'a>],
+    peer: Option<&'r PeerExchange<'a>>,
+    decode_lane: usize,
+    logits: Buffer,
+    graphs: Option<&'r JoinedGraphs<'a>>,
+) -> Result<Option<SplitHead<'r, 'a>>> {
+    let Some(heads) = halves else { return Ok(None) };
+    Ok(Some(SplitHead {
+        heads,
+        peer: peer.context("NemoChonk split head without PeerExchange")?,
+        slots: [
+            NemoChonkExecution::attn_slot(decode_lane),
+            NemoChonkExecution::ffn_slot(decode_lane),
+        ],
+        sides: [0, 1].map(|rank| Side {
+            device: ranks[rank].stream.device,
+            stream: ranks[rank].stream.raw,
+            phase: &ranks[rank].decode,
+            weights: &ranks[rank].weights,
+            ws: &ranks[rank].decode_ws,
+        }),
+        logits,
+        graphs,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_target<'r, 'a>(
     cfg: &NemoChonkConfig,
     library: &'a NativeLibrary,
     ranks: &'r [Rank<'a>],
     peer: Option<&'r PeerExchange<'a>>,
     decode_lane: usize,
+    halves: Option<&'r HalfHeads<'a>>,
     logits: Buffer,
     graphs: Option<&'r JoinedGraphs<'a>>,
 ) -> Result<Target<'r, 'a>> {
@@ -465,8 +500,10 @@ fn build_target<'r, 'a>(
         decode_phase: &ranks[head].decode,
         target_weights: &ranks[head].weights,
         embedding: embed,
-        head_weight: ranks[head].weights.head()?,
-        logits,
+        head: match split_head(halves, ranks, peer, decode_lane, logits, graphs)? {
+            Some(split) => TargetHead::Split(split),
+            None => TargetHead::Whole { weight: ranks[head].weights.head()?, logits },
+        },
         vocab: cfg.vocab_size,
         verify: ranks[head].decode_ws.plane("x")?,
         sm_count: ranks[head].sm_count,
@@ -539,7 +576,8 @@ impl<'a> NemoChonkExecution<'a> {
         let reserves: Vec<graph_reserve::Resolved> =
             mounts.iter().map(|m| m.graph_reserve).collect();
         let graph_state = DecodeGraphState::effective(resolved.decode_graphs, reserves.iter().copied());
-        let step_plan = StepPlan::build(cfg, num_ranks, |sublayer| experts.has_trunk(sublayer))?;
+        let split = splits_head(cfg, num_ranks, resolved.core_mode);
+        let step_plan = StepPlan::build(cfg, num_ranks, split, |sublayer| experts.has_trunk(sublayer))?;
 
         let body_rows = unit_rows.max(decode_rows);
         let mut ranks = Vec::with_capacity(num_ranks);
@@ -765,6 +803,14 @@ impl<'a> NemoChonkExecution<'a> {
             decode_rows * cfg.vocab_size * 4,
             Tag::workspace("nemochonk.head.logits"),
         )?;
+        let halves = split
+            .then(|| {
+                let tag = |rank| {
+                    Tag::workspace(cuteafd_ffi::memory_ledger::intern(&head_owner(rank, 2, "half")))
+                };
+                HalfHeads::new([devices[0], devices[1]], decode_rows, cfg.vocab_size, [tag(0), tag(1)])
+            })
+            .transpose()?;
 
         Ok(Self {
             graphs,
@@ -776,6 +822,7 @@ impl<'a> NemoChonkExecution<'a> {
             peer,
             step_plan,
             logits,
+            halves,
             selector_owners,
             mtp: None,
             unit_state: (0..waves).map(|_| None).collect(),
@@ -1689,20 +1736,37 @@ impl<'a> NemoChonkExecution<'a> {
         let head = self.head_rank();
         let ctx = self.step_ctx(head, false, slot, unit_rows);
         let x_rows = ctx.ws.rows("x", rows.start, count, self.cfg.dim, 2)?;
-        let out_logits = view(self.logits.buffer, 0, count * self.cfg.vocab_size * 4)?;
-        self.ranks[head].stream.device.run(|| {
-            // SAFETY: `device.run` selects `head`; `x_rows` and `out_logits` are bounds-checked
-            // views on `head`'s device retained through stream completion.
+        self.project_eagerly(&ctx, count, x_rows)
+    }
+
+    /// The vocabulary head over `count` hidden rows on the head rank, outside any graph cycle.
+    fn project_eagerly(&self, ctx: &StepCtx<'_, 'a>, count: usize, x_rows: Buffer) -> Result<DeviceLogits> {
+        let (halves, logits) = (self.halves.as_ref(), self.logits.buffer);
+        if let Some(split) =
+            split_head(halves, &self.ranks, self.peer.as_ref(), self.decode_lane(), logits, None)?
+        {
+            // SAFETY: `x_rows` is live on the head card and ordered on its lane stream; steps leave the
+            // decode lane's slots free.
+            return unsafe { split.run(HeadInput::Target, count, x_rows, None) };
+        }
+        let out_logits = view(logits, 0, count * self.cfg.vocab_size * 4)?;
+        self.ranks[self.head_rank()].stream.device.run(|| {
+            // SAFETY: `device.run` selects the head rank; `x_rows` and `out_logits` are bounds-checked
+            // views on its device retained through stream completion.
             unsafe { ctx.lm_head(count, x_rows, out_logits) }
         })?;
-        Ok(DeviceLogits {
-            ptr: out_logits.ptr,
-            rows: count,
+        Ok(self.whole_rows(out_logits, count))
+    }
+
+    fn whole_rows(&self, logits: Buffer, rows: usize) -> DeviceLogits {
+        DeviceLogits {
+            ptr: logits.ptr,
+            rows,
             vocab: self.cfg.vocab_size,
             stride: self.cfg.vocab_size,
-            stream: self.ranks[head].stream.raw,
+            stream: self.ranks[self.head_rank()].stream.raw,
             greedy: None,
-        })
+        }
     }
 
     fn target(&self) -> Result<Target<'_, 'a>> {
@@ -1712,6 +1776,7 @@ impl<'a> NemoChonkExecution<'a> {
             &self.ranks,
             self.peer.as_ref(),
             self.decode_lane(),
+            self.halves.as_ref(),
             self.logits.buffer,
             self.graphs.as_ref().filter(|_| self.graph_active),
         )
@@ -2029,6 +2094,8 @@ impl<'a> NemoChonkExecution<'a> {
                     ctx.lm_head(rows, x_rows, out_logits)
                 }
             }
+            // SAFETY: `device.run` selects `rank_idx`; the readout writes this rank's `x` on `stream`.
+            LocalOp::Readout => unsafe { ctx.readout_final() },
         })
     }
 
@@ -2041,8 +2108,9 @@ impl<'a> NemoChonkExecution<'a> {
         width: usize,
         speculative: bool,
         kind: ExpertV2SourceKind,
-    ) -> Result<()> {
+    ) -> Result<DeviceLogits> {
         let lane = self.decode_lane();
+        let whole = self.whole_rows(self.logits.buffer, rows);
         let attn = Self::attn_slot(lane);
         let ffn = Self::ffn_slot(lane);
         let cfg = &self.cfg;
@@ -2053,10 +2121,11 @@ impl<'a> NemoChonkExecution<'a> {
         let plan = &self.step_plan;
         let active_graphs = self.graphs.as_ref().filter(|_| self.graph_active);
         let warming = active_graphs.is_some_and(JoinedGraphs::warming);
+        let split = split_head(self.halves.as_ref(), ranks, peer, lane, logits_buf, active_graphs)?;
         let experts = &mut self.experts;
         let mut wave: Option<SparkWave> = None;
 
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<DeviceLogits> {
             for chunk in &plan.chunks {
                 match chunk {
                     StepChunk::Join(join) => {
@@ -2184,7 +2253,11 @@ impl<'a> NemoChonkExecution<'a> {
                 wave.is_none(),
                 "NemoChonk decode step finished with an unlanded Spark wave"
             );
-            Ok(())
+            let Some(split) = &split else { return Ok(whole) };
+            let x = ranks[1].decode_ws.rows("x", 0, rows, cfg.dim, 2)?;
+            // SAFETY: the plan's readout ordered `x` on the head card's lane stream and its joins released
+            // both decode-lane slots.
+            unsafe { split.run(HeadInput::Target, rows, x, None) }
         })();
         if result.is_err() {
             if let Some(w) = wave.take() {
@@ -2330,6 +2403,7 @@ impl<'a> NemoChonkExecution<'a> {
                         &self.ranks,
                         self.peer.as_ref(),
                         decode_lane,
+                        self.halves.as_ref(),
                         self.logits.buffer,
                         self.graphs.as_ref().filter(|_| self.graph_active),
                     )?;
@@ -2375,6 +2449,7 @@ impl<'a> NemoChonkExecution<'a> {
                             &self.ranks,
                             self.peer.as_ref(),
                             decode_lane,
+                            self.halves.as_ref(),
                             self.logits.buffer,
                             self.graphs.as_ref().filter(|_| self.graph_active),
                         )?;
@@ -2438,29 +2513,17 @@ impl<'a> NemoChonkExecution<'a> {
         }
         let ctx = self.step_ctx(head, false, 0, rows);
         let last_x = ctx.ws.rows("x", rows - 1, 1, self.cfg.dim, 2)?;
-        let out_logits = view(self.logits.buffer, 0, self.cfg.vocab_size * 4)?;
         self.ranks[head].stream.device.run(|| {
-            // SAFETY: `device.run` selects `head`; `last_x` and `out_logits` are bounds-checked
-            // views on `head`'s device ordered on `ctx.stream`.
-            unsafe {
-                ctx.readout_final()?;
-                ctx.lm_head(1, last_x, out_logits)
-            }
+            // SAFETY: `device.run` selects `head`; `ctx` holds its live workspace and readout weights.
+            unsafe { ctx.readout_final() }
         })?;
+        let logits = self.project_eagerly(&ctx, 1, last_x)?;
         if let Some(peer) = &self.peer {
             peer.signal(1, Self::attn_slot(0))?;
             peer.wait(0, Self::attn_slot(0))?;
         }
         self.drain_and_check_spark()?;
-        let mut host = vec![0u8; self.cfg.vocab_size * 4];
-        self.ranks[head]
-            .stream
-            .device
-            .run(|| self.library.copy_d2h_quiescent(&mut host, out_logits))?;
-        Ok(host
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect())
+        logits.row_host(self.library, 0)
     }
 
     /// Drain all rank streams and immediately check `spark_waves::healthy()` before reading
@@ -2989,6 +3052,7 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
             &self.ranks,
             self.peer.as_ref(),
             decode_lane,
+            self.halves.as_ref(),
             self.logits.buffer,
             self.graphs.as_ref().filter(|_| self.graph_active),
         )
@@ -3227,10 +3291,8 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             }
             self.graph_active = false;
         }
-        result?;
+        let logits = result?;
 
-        let head = self.head_rank();
-        let out_logits = view(self.logits.buffer, 0, step.rows * self.cfg.vocab_size * 4)?;
         if speculative {
             self.verified = Some(PendingAcceptance::Verify { rows: step.rows, staged });
         } else if let Some(batch) = staged {
@@ -3240,14 +3302,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 self.verified = Some(PendingAcceptance::Decode(batch));
             }
         }
-        Ok(DeviceLogits {
-            ptr: out_logits.ptr,
-            rows: step.rows,
-            vocab: self.cfg.vocab_size,
-            stride: self.cfg.vocab_size,
-            stream: self.ranks[head].stream.raw,
-            greedy: None,
-        })
+        Ok(logits)
     }
 
     fn mtp_update(
@@ -3293,6 +3348,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             &self.ranks,
             self.peer.as_ref(),
             decode_lane,
+            self.halves.as_ref(),
             self.logits.buffer,
             self.graphs.as_ref().filter(|_| self.graph_active),
         )

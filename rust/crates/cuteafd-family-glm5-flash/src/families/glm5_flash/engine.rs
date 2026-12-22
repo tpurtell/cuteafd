@@ -3648,7 +3648,7 @@ impl<'a> GlmfEngine<'a> {
         DeviceLogits { ptr: w.logits.buffer.ptr, rows, vocab, stride: vocab, stream: self.stream,
             // SAFETY: the statuses follow the ids inside the rows x 8-byte select buffer.
             greedy: greedy.then(|| (w.select.buffer.ptr.cast_const(),
-                unsafe { w.select.buffer.ptr.cast::<u8>().add(rows * 4) }.cast_const().cast())) }
+                unsafe { w.select.buffer.ptr.cast::<u8>().add(rows * 4) }.cast_const().cast()).into()) }
     }
 
     fn put<T: Copy>(&self, dev: &Dev<'_>, values: &[T]) -> Result<()> {

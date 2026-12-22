@@ -270,6 +270,38 @@ extern "C" cuteafd_status_t cuteafd_cuda_logits_greedy_f32_async(
   return status_from_cuda(cudaGetLastError());
 }
 
+namespace {
+
+// The better of two winners per row, as `logits_greedy_f32_kernel` would have chosen over both parts
+// at once: part 0 holds the lower ids, so it keeps ties. A NaN score marks a part with a non-finite logit.
+__global__ void greedy_join_f32_kernel(
+    const uint32_t* __restrict__ ids0, const float* __restrict__ scores0, const uint32_t* __restrict__ ids1,
+    const float* __restrict__ scores1, uint32_t split, uint32_t rows, uint32_t* __restrict__ out_ids,
+    uint32_t* __restrict__ out_status) {
+  const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= rows) return;
+  const float a = scores0[row], b = scores1[row];
+  out_ids[row] = b > a ? split + ids1[row] : ids0[row];
+  out_status[row] = isnan(a) || isnan(b) ? 1u : 0u;
+}
+
+}  // namespace
+
+extern "C" cuteafd_status_t cuteafd_cuda_greedy_join_f32_async(
+    const uint32_t* ids0, const float* scores0, const uint32_t* ids1, const float* scores1, size_t rows,
+    size_t split, uint32_t* out_ids, uint32_t* out_status, void* cuda_stream) {
+  if (ids0 == nullptr || scores0 == nullptr || ids1 == nullptr || scores1 == nullptr || out_ids == nullptr ||
+      out_status == nullptr || rows == 0 || rows > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      split == 0 || split > std::numeric_limits<uint32_t>::max()) {
+    return CUTEAFD_STATUS_INVALID_ARGUMENT;
+  }
+  constexpr size_t kBlockRows = 128;
+  greedy_join_f32_kernel<<<static_cast<int>((rows + kBlockRows - 1) / kBlockRows), kBlockRows, 0,
+                           reinterpret_cast<cudaStream_t>(cuda_stream)>>>(
+      ids0, scores0, ids1, scores1, static_cast<uint32_t>(split), static_cast<uint32_t>(rows), out_ids, out_status);
+  return status_from_cuda(cudaGetLastError());
+}
+
 extern "C" cuteafd_status_t cuteafd_cuda_logits_greedy_f32_live_async(
     const float* logits, size_t rows, size_t vocab, size_t stride, uint32_t* out_ids,
     float* out_logprob, uint32_t* out_status, const uint32_t* live_rows_ptr, void* cuda_stream) {

@@ -308,6 +308,14 @@ impl Fixture {
         Ok(())
     }
 
+    /// CPU values for a split vocabulary head's winners, their join and its row copies, queued with the peer
+    /// operations of [`Self::peer_ordering_model`].
+    pub fn split_head_model(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: private fixture hook enables only its host-memory queue model.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_split_head_model")?(); }
+        Ok(())
+    }
+
     /// Model the device's abortable-wait timeout in this DSO's private record:
     /// a blocked abortable wait at a drain times out as the device's would.
     pub fn peer_wait_timeouts(&self, library: &NativeLibrary) -> Result<()> {

@@ -672,11 +672,69 @@ pub struct DeviceLogits {
     /// The producing engine's stream (selection is ordered after it).
     pub stream: *mut c_void,
     /// The engine's own greedy selection of these rows, when it ran one
-    /// (inside its decode graph): U32 ids and U32 statuses, `rows` each.
-    pub greedy: Option<(*const c_void, *const c_void)>,
+    /// (inside its decode graph).
+    pub greedy: Option<EngineGreedy>,
+}
+
+/// An engine's own greedy selection: U32 ids and U32 statuses, one per row.
+#[derive(Debug, Clone, Copy)]
+pub struct EngineGreedy {
+    pub ids: *const c_void,
+    pub statuses: *const c_void,
+    /// A head split over two cards leaves the rows in halves: columns `[0, vocab / 2)` on the other card,
+    /// the rest on the stream's, each back to back. `DeviceLogits::ptr` then receives only the rows that
+    /// somebody reads ([`DeviceLogits::whole`]).
+    pub halves: Option<[CuteafdDeviceBuffer; 2]>,
+}
+
+impl From<(*const c_void, *const c_void)> for EngineGreedy {
+    fn from((ids, statuses): (*const c_void, *const c_void)) -> Self {
+        Self { ids, statuses, halves: None }
+    }
 }
 
 impl DeviceLogits {
+    /// Queues whatever `ptr` still lacks of the `(first, count)` row spans. A split head's halves are copied
+    /// next to each other on the producing stream, which already waited for the other card's half; the bytes
+    /// are the ones a whole head writes. Nothing to do for every other head.
+    fn whole(&self, library: &NativeLibrary, spans: &[(usize, usize)]) -> Result<()> {
+        let Some(halves) = self.greedy.and_then(|greedy| greedy.halves) else { return Ok(()) };
+        let (half, row) = (self.vocab / 2 * 4, self.stride * 4);
+        ensure!(halves.iter().all(|part| part.bytes >= self.rows * half), "split logits halves are too short");
+        // SAFETY: the caller's live producing stream.
+        let device_id = unsafe { library.cuda_stream_device(self.stream)? };
+        let _device = crate::shared::memory::device::Device { library, id: device_id }.enter()?;
+        let copy = library.device_row_copy()?;
+        for &(first, count) in spans {
+            ensure!(first + count <= self.rows, "logits rows {first}+{count} of {}", self.rows);
+            if count == 0 { continue; }
+            for (column, part) in halves.into_iter().enumerate() {
+                let offset = first * row + column * half;
+                let to = CuteafdDeviceBuffer { ptr: self.ptr.cast_mut().cast::<u8>().wrapping_add(offset).cast(),
+                    bytes: self.rows * row - offset, device_id, ..CuteafdDeviceBuffer::default() };
+                let from = crate::shared::prefix::view(part, first * half, count * half)?;
+                // SAFETY: disjoint live rows of the producing engine, valid until its next step. The stream
+                // is ordered after both halves, and peer access between the cards is on.
+                unsafe { copy.launch_rows(to, from, half, count, row, half, self.stream)? };
+            }
+        }
+        Ok(())
+    }
+
+    /// These rows without the engine's own selection, every row whole.
+    pub fn without_greedy(self, library: &NativeLibrary) -> Result<Self> {
+        self.whole(library, &[(0, self.rows)])?;
+        Ok(Self { greedy: None, ..self })
+    }
+
+    /// Only the last row, whole and without the engine's own selection.
+    pub fn last_row(self, library: &NativeLibrary) -> Result<Self> {
+        ensure!(self.rows > 0, "last row of no logits");
+        let row = self.rows - 1;
+        self.whole(library, &[(row, 1)])?;
+        Ok(Self { ptr: self.ptr.cast::<u8>().wrapping_add(row * self.stride * 4).cast(), rows: 1, greedy: None, ..self })
+    }
+
     /// Row `row` downloaded (synchronizes the stream).
     pub fn row_host(&self, library: &NativeLibrary, row: usize) -> Result<Vec<f32>> {
         ensure!(row < self.rows, "logits row {row} of {}", self.rows);
@@ -701,6 +759,7 @@ impl DeviceLogits {
         let total: usize = spans.iter().map(|&(_, count)| count).sum();
         ensure!(spans.iter().all(|&(row, count)| row + count <= self.rows && (count == 1 || self.stride == self.vocab)),
             "logits download outside {} rows", self.rows);
+        self.whole(library, spans)?;
         let mut out = vec![0f32; total * self.vocab];
         // SAFETY: DeviceLogits retains its producing stream through this download.
         let device_id = unsafe { library.cuda_stream_device(self.stream)? };
@@ -1093,11 +1152,15 @@ impl<'a> TokenSelector<'a> {
             ..self.landing.buffer
         };
         let device = |ptr: *const c_void, bytes: usize| CuteafdDeviceBuffer { ptr: ptr.cast_mut(), bytes, ..self.out.buffer };
+        let engine = logits.greedy.filter(|_| !logprob);
+        if engine.is_none() {
+            logits.whole(self.library, &[(0, n)])?;
+        }
         // SAFETY: the logits rows, the engine's greedy outputs and ours are
         // live device buffers of these shapes; the stream orders every copy.
         unsafe {
-            match logits.greedy.filter(|_| !logprob) {
-                Some((engine_ids, engine_status)) => {
+            match engine {
+                Some(EngineGreedy { ids: engine_ids, statuses: engine_status, .. }) => {
                     self.library.copy_d2h_host_buffer_async(landing(0, 4 * n), device(engine_ids, 4 * n), 4 * n,
                         logits.stream)?;
                     self.library.copy_d2h_host_buffer_async(landing(4 * self.capacity, 4 * n),
@@ -1135,6 +1198,7 @@ impl<'a> TokenSelector<'a> {
     fn sampled(&mut self, logits: &DeviceLogits, rows: &[RowSelect], routes: &[Route]) -> Result<Vec<RowResult>> {
         let n = rows.len();
         ensure!(logits.stride == self.vocab, "the GPU sampler reads contiguous logits rows");
+        logits.whole(self.library, &[(0, n)])?;
         if self.wave.is_none() {
             self.wave = Some(TargetSamplingWave::new(self.library, self.capacity.min(128), self.vocab)?);
         }
@@ -1246,7 +1310,7 @@ pub fn gate(library: &NativeLibrary, embedding: &TokenEmbedding<'_>, first: u32,
         engine_greedy += usize::from(logits.greedy.is_some());
         let batch = greedy(&logits);
         let ours = device.select(&logits, &batch)?;
-        let plain = device.select(&DeviceLogits { greedy: None, ..logits }, &batch)?;
+        let plain = device.select(&logits.without_greedy(library)?, &batch)?;
         for (i, (a, b)) in ours.iter().zip(&plain).enumerate() {
             let want = TargetSamplingParams::greedy().select_token(&host[i * logits.vocab..][..logits.vocab], None, 0)?
                 as u32;

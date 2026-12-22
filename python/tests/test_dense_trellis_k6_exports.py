@@ -1590,11 +1590,13 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
     plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
 
     shapes = plain["NEMOCHONK_SHAPES"]
-    assert len(shapes) == 38
-    assert len(plain["shapes_for"](("nemochonk",))) == 76
+    assert len(shapes) == 40
+    assert len(plain["shapes_for"](("nemochonk",))) == 80
     assert sorted(item[0] for item in shapes if plain["output_dtype"](*item[1:4]) == "f32") == [
         "nemochonk_flash_lm_head",
+        "nemochonk_flash_lm_head_tp2",
         "nemochonk_nano_lm_head",
+        "nemochonk_nano_lm_head_tp2",
     ]
 
     # Standalone NemoChonk build: every FITQ policy backs onto exported programs and heads skip A8.
@@ -1608,8 +1610,8 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
         for key in ("native_input", "native_program", "output_program", "fused_program", "a8_program"):
             if key in p:
                 assert p[key] in names, (p["shape"], key, p[key])
-        if p["output_features"] == 262144:
-            assert "a8_program" not in p
+        if p["output_features"] in (262144, 131072):
+            assert "a8_program" not in p and "a8_decode_program" not in p
 
     # Adding nemochonk to existing dynamic families preserves every existing program/policy in order,
     # and combining with Ergo keeps every existing program definition and policy intact.

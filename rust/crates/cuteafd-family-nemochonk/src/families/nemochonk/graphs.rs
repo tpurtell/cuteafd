@@ -27,6 +27,7 @@ use crate::shared::{
     },
     memory::device::Device,
 };
+use super::split_head::HeadInput;
 use anyhow::{ensure, Result};
 use cuteafd_loader_placement::placement::graph_reserve::Resolved;
 use std::{
@@ -84,6 +85,19 @@ impl Route {
 /// Fixed section IDs for head-rank MTP segments (disjoint from trunk `StepPlan` section IDs).
 pub const MTP_RECORDS_SECTION: usize = usize::MAX - 1;
 pub const MTP_DRAFT_STEP_SECTION: usize = usize::MAX;
+/// Fixed section IDs of a split vocabulary head's halves.
+const SPLIT_HEAD_SECTION: usize = usize::MAX - 4;
+
+/// One card's half of a split head pass. Card 0 always reads the same exchange slot, so target and drafter share
+/// its graphs; the head card reads the target's or the drafter's hidden plane.
+pub fn split_head_key(card: usize, source: HeadInput, rows: usize) -> Key {
+    let (section, route) = match (card, source) {
+        (0, _) => (SPLIT_HEAD_SECTION, Route::Head),
+        (_, HeadInput::Target) => (SPLIT_HEAD_SECTION + 1, Route::Head),
+        (_, HeadInput::Draft) => (SPLIT_HEAD_SECTION + 2, Route::DraftStep),
+    };
+    Key { section, rows, route, geometry: GraphGeometry::unused() }
+}
 
 /// One captured section: everything its launches bake and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -581,6 +595,14 @@ mod tests {
             Key { geometry: GraphGeometry::paged(128, 128, true), ..key },
         ] {
             assert!(seen.insert(other), "{other:?}");
+        }
+        // A split head's other card serves target and drafter from one graph; the head card can't.
+        let [target, draft] = [HeadInput::Target, HeadInput::Draft].map(|s| [0, 1].map(|card| split_head_key(card, s, 4)));
+        assert_eq!(target[0], draft[0]);
+        assert_ne!(target[1], draft[1]);
+        for other in [target[0], target[1], draft[1]] {
+            assert!(seen.insert(other), "{other:?}");
+            assert!(![MTP_RECORDS_SECTION, MTP_DRAFT_STEP_SECTION].contains(&other.section));
         }
         // Non-DSA sections share one graph across all context lengths.
         assert_eq!(

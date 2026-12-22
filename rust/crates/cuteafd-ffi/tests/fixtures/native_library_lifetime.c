@@ -84,7 +84,13 @@ struct peer_model_op {
     uint32_t *flag, *state;
     const uint32_t *aborted;
     int kind, done;
+    /* Split head model: the winners to join (kind 5), and row shapes (kinds 3 and 4). */
+    const void *more[3];
+    size_t rows, dst_pitch, src_pitch;
 };
+/* Opt-in CPU values for the kernels of a split vocabulary head, queued like the peer operations. */
+static int split_head_model;
+void fixture_split_head_model(void) { split_head_model = 1; }
 #define PEER_MODEL_OPS 16384
 static struct peer_model_op peer_model_ops[PEER_MODEL_OPS];
 static size_t peer_model_count;
@@ -137,14 +143,15 @@ int cuteafd_rtx_tp2_sum_async(const void *left, const void *right, uint16_t *out
 }
 /* Allocation-only expert construction resolves these ABIs but never launches. */
 int64_t cuteafd_l2_cache_bytes(void) { return 96 * 1024 * 1024; }
-int cuteafd_peer_copy_initialize(void) { return extent_only ? 0 : 1; }
+int cuteafd_peer_copy_initialize(void) { return extent_only || split_head_model ? 0 : 1; }
 int cuteafd_peer_copy_async(void *dst, const void *src, uint64_t bytes, void *stream) {
     (void)dst; (void)src; (void)bytes; (void)stream; return 1;
 }
 int cuteafd_peer_copy_rows_async(void *dst, const void *src, uint64_t bytes,
     uint64_t rows, uint64_t dst_pitch, uint64_t src_pitch, void *stream) {
-    (void)dst; (void)src; (void)bytes; (void)rows;
-    (void)dst_pitch; (void)src_pitch; (void)stream; return 1;
+    if (!split_head_model) return 1;
+    return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = dst, .src = src, .bytes = bytes,
+        .kind = 3, .rows = rows, .dst_pitch = dst_pitch, .src_pitch = src_pitch });
 }
 int cuteafd_peer_abort_initialize(void) { return extent_only || peer_abort_initialization || peer_model ? 0 : 1; }
 int cuteafd_peer_push_signal(void *dst, const void *src, uint64_t bytes,
@@ -1291,6 +1298,33 @@ int cuteafd_copy_peer_async(struct device_buffer dst, struct device_buffer src,
         .src = src.ptr, .bytes = bytes, .kind = 0 });
 }
 
+static int split_head_run(const struct peer_model_op *op) {
+    if (op->kind == 3) {
+        for (size_t row = 0; row < op->rows; ++row)
+            memcpy((char *)op->dst + row * op->dst_pitch, (const char *)op->src + row * op->src_pitch, op->bytes);
+    } else if (op->kind == 4) {
+        for (size_t row = 0; row < op->rows; ++row) {
+            const float *logits = (const float *)op->src + row * op->bytes;
+            size_t best = 0;
+            int invalid = 0;
+            for (size_t i = 0; i < op->bytes; ++i) {
+                if (!(logits[i] - logits[i] == 0.0f)) invalid = 1;
+                if (logits[i] > logits[best] || logits[best] != logits[best]) best = i;
+            }
+            ((uint32_t *)op->dst)[row] = (uint32_t)best;
+            ((float *)op->more[0])[row] = invalid ? __builtin_nanf("") : logits[best];
+        }
+    } else {
+        const float *a = op->more[0], *b = op->more[2];
+        for (size_t row = 0; row < op->rows; ++row) {
+            ((uint32_t *)op->dst)[row] = b[row] > a[row] ? (uint32_t)op->bytes + ((const uint32_t *)op->more[1])[row]
+                                                         : ((const uint32_t *)op->src)[row];
+            op->state[row] = a[row] != a[row] || b[row] != b[row];
+        }
+    }
+    return 0;
+}
+
 static int peer_model_drain(void *stream) {
     if (peer_model_fault_stream == stream && !peer_model_cancelled) { event('f'); return 1; }
     for (size_t pass = 0; pass <= peer_model_count; ++pass) {
@@ -1311,6 +1345,8 @@ static int peer_model_drain(void *stream) {
                 if (op->aborted && (*op->aborted || peer_model_timeout_count)) { op->done = 1; progress = 1; continue; }
                 if (!op->flag || !op->state || *op->flag <= *op->state) continue;
                 ++*op->state;
+            } else if (op->kind >= 3) {
+                split_head_run(op);
             } else {
                 if (op->bytes) fixture_copy(op->dst, op->src, op->bytes);
                 if (op->kind == 1) {
@@ -1364,6 +1400,8 @@ int cuteafd_copy_d2h_quiescent(void *dst, struct device_buffer src, size_t bytes
 int cuteafd_copy_d2h_async(void *dst, struct device_buffer src, size_t bytes, void *stream) {
     (void)stream;
     if (!immediate_copies || bytes > src.bytes || src.device_id != current_device) return 1;
+    /* The queued kernels of a split head write what this copy reads. */
+    if (split_head_model && peer_model_drain(stream)) return 1;
     fixture_copy(dst, src.ptr, bytes);
     event('J');
     return 0;
@@ -1875,8 +1913,9 @@ int cuteafd_router_select_softmax(const void *logits, void *ids, void *routing, 
     return peer_model && logits && ids && routing && rows > 0 ? 0 : 1;
 }
 int cuteafd_cuda_logits_argmax_checked_f32_async(const float *logits, uint32_t *indices, float *scores, size_t rows, size_t vocab, void *stream) {
-    (void)logits; (void)vocab; (void)stream;
     if (extent_only) return 0;
+    if (split_head_model) return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = indices,
+        .src = logits, .bytes = vocab, .kind = 4, .more = { scores }, .rows = rows });
     fixture_zero(indices, rows * sizeof(*indices));
     fixture_zero(scores, rows * sizeof(*scores));
     return 0;
@@ -1890,6 +1929,12 @@ int cuteafd_cuda_logits_greedy_f32_async(const float *logits, size_t rows, size_
     uint32_t *ids, float *logprob, uint32_t *status, void *stream) {
     (void)logprob; (void)stream;
     return peer_model && logits && ids && status && rows > 0 && stride >= vocab ? 0 : 1;
+}
+int cuteafd_cuda_greedy_join_f32_async(const uint32_t *ids0, const float *scores0, const uint32_t *ids1,
+    const float *scores1, size_t rows, size_t split, uint32_t *ids, uint32_t *status, void *stream) {
+    if (!split_head_model) return 1;
+    return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = ids, .src = ids0, .bytes = split,
+        .state = status, .kind = 5, .more = { scores0, ids1, scores1 }, .rows = rows });
 }
 int cuteafd_v41_router(void) { return 0; }
 /* V4.1 dSpark entry points looked up when chain/terminal owners construct; compute stubs fail closed. */

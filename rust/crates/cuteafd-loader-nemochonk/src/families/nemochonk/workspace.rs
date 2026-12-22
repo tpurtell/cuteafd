@@ -787,7 +787,7 @@ pub fn spark_mxfp4_workspace(
 }
 
 /// Packed dense trellis scratch sizes for one coordinator rank (`nemochonk.r{g}.trellis.scratch`,
-/// `nemochonk.head.trellis.scratch` on `head_rank`, and `nemochonk.mtp.trellis.scratch` on `head_rank`).
+/// `nemochonk.head.trellis.scratch` on the ranks that hold the head, and `nemochonk.mtp.trellis.scratch` on `head_rank`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrellisScratchBytes {
     pub body: u64,
@@ -796,7 +796,7 @@ pub struct TrellisScratchBytes {
 }
 
 /// Exact dense trellis scratch bytes (`ProjectionScratchLayout::for_exact_core`) for
-/// one coordinator rank's trunk compact core (`body`), vocabulary head (`head` on `head_rank`),
+/// one coordinator rank's trunk compact core (`body`), vocabulary head (`head`, half on each rank when split),
 /// and MTP compact core (`mtp` on `head_rank`). Returns zeroes when `compact_core` is empty.
 pub fn trellis_scratch_bytes(
     cfg: &NemoChonkConfig,
@@ -823,10 +823,10 @@ pub fn trellis_scratch_bytes(
         if !is_mtp && !is_trunk_core(p) {
             continue;
         }
-        if (is_mtp || is_head) && rank != head_gpu {
+        if is_mtp && rank != head_gpu {
             continue;
         }
-        let (local_k, local_n, side) = if is_mtp || is_head {
+        let (local_k, local_n, side) = if is_mtp {
             (proj.shape[1], proj.stored_outputs, 1usize)
         } else {
             let Some(sh) = share_for_mode(cfg, p, ranks, mode) else { continue };

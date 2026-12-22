@@ -2525,7 +2525,8 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub(super) fn verify_graphed_greedy(&self, logits: &DeviceLogits, graphed: &[f32], rows: usize) -> Result<()> {
-        let (ids, statuses) = logits.greedy.context("Qwen graphed greedy selection missing")?;
+        let crate::shared::token_io::EngineGreedy { ids, statuses, .. } =
+            logits.greedy.context("Qwen graphed greedy selection missing")?;
         let device = self.gdn_banks[0].device.id;
         let mut selected = vec![0u8; rows * 4];
         let mut status = vec![0u8; rows * 4];
@@ -5040,7 +5041,7 @@ impl<'a> Qwen4Engine<'a> {
         let vocab = self.cfg.vocab_size;
         DeviceLogits { ptr: w.logits.buffer.ptr, rows, vocab, stride: vocab, stream: self.execution_stream(),
             greedy: greedy.then(|| (w.select.buffer.ptr.cast_const(), Self::region(&w.select, rows * 4, rows * 4).ptr
-                .cast_const())) }
+                .cast_const()).into()) }
     }
 
     /// The first `rows` logits rows through the pinned landing buffer.
