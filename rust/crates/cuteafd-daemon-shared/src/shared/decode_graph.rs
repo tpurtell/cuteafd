@@ -148,6 +148,12 @@ pub type CapturedGraph = (*mut std::ffi::c_void, usize, usize, bool, Option<Stri
 pub unsafe fn capture(library: &cuteafd_ffi::NativeLibrary, stream: *mut std::ffi::c_void,
     ticket: &mut CaptureTicket, record: impl FnOnce() -> anyhow::Result<()>)
     -> anyhow::Result<Option<CapturedGraph>> {
+    // A spanning graph can grow the peer's backing without a ticket there.
+    // Separate recording from instantiate/upload. Never query device memory
+    // during capture or after a failed end (a peer may still be recording).
+    if ticket.spans_devices() {
+        census::startup_phase(library, "before_capture", std::ptr::null_mut());
+    }
     let mut end_failed = false;
     // SAFETY: forwarded stream ownership and captured-storage contract.
     let (error, ended) = match unsafe { begin_capture(library, stream, ticket) } {
@@ -156,6 +162,9 @@ pub unsafe fn capture(library: &cuteafd_ffi::NativeLibrary, stream: *mut std::ff
             let recorded = record();
             // SAFETY: this capture began above; it ends here whether or not recording succeeded.
             let source = unsafe { library.cuda_graph_capture_source(stream) };
+            if ticket.spans_devices() && source.is_ok() {
+                census::startup_phase(library, "recorded", std::ptr::null_mut());
+            }
             end_failed = source.as_ref().is_err_and(|error| !cuteafd_ffi::is_small_graph(error));
             match (recorded, source) {
                 (Ok(()), Ok(source)) => match ticket.complete_source(library, source, stream) {

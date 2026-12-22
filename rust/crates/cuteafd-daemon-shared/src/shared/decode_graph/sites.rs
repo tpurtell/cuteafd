@@ -71,7 +71,7 @@ pub unsafe fn settle_startup_upload(library: &cuteafd_ffi::NativeLibrary,
     if STARTUP.with(|depth| depth.get() == 0) { return Ok(()) }
     // SAFETY: forwarded live-stream contract.
     unsafe { library.cuda_stream_synchronize(stream) }?;
-    super::census::startup_upload(library, exec);
+    super::census::startup_phase(library, "uploaded", exec);
     Ok(())
 }
 
