@@ -1,4 +1,7 @@
-"""Load local v4 calibration tool tranches in their pinned native-render order."""
+"""Load local v4 calibration tool tranches in their pinned native-render order.
+
+Each target tokenizer and template requires its own packing audit.
+"""
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +11,14 @@ from .panel_corpus import (
     _render_conversation,
     _validate_conversation,
 )
+
+
+class ToolTranches(dict):
+    """Tranche mapping with the size of the unused calibration selection pool."""
+
+    def __init__(self, tranches, *, unselected_count):
+        super().__init__(tranches)
+        self.unselected_count = unselected_count
 
 
 def _checked_bytes(path, digest):
@@ -73,4 +84,4 @@ def load_tool_tranches(tools_root: Path, packing_root: Path, tokenizer, *, audit
         if len(pairs) != declaration["records"] or sum(len(ids) for ids, _ in pairs) != declaration["tokens"]:
             raise ValueError(f"{tranche}: tool tranche size differs")
         tranches[tranche] = pairs
-    return tranches
+    return ToolTranches(tranches, unselected_count=len(calibration))

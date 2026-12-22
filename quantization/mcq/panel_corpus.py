@@ -343,7 +343,7 @@ def _validate_conversation(record):
     rid, split = record["id"], record["split"]
     messages = record.get("messages")
     if not isinstance(messages, list) or not messages or messages[0].get("role") not in ("system", "user"):
-        raise ValueError(f"{rid}: long_context requires nonempty messages starting with system or user")
+        raise ValueError(f"{rid}: conversation requires nonempty messages starting with system or user")
 
     tools = record.get("tools")
     if tools is not None:
@@ -355,7 +355,7 @@ def _validate_conversation(record):
 
     actual_hash = _content_hash(messages, tools)
     if record.get("content_sha256") is not None and record["content_sha256"] != actual_hash:
-        raise ValueError(f"{rid}: long_context content_sha256 mismatch")
+        raise ValueError(f"{rid}: conversation content_sha256 mismatch")
 
     has_tool_calls = has_tool_results = has_reasoning = False
     pending: set[str] = set()
