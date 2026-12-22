@@ -641,8 +641,6 @@ impl NemoChonkGeometry {
         // GDP projections
         shapes.insert((d, self.gdp_conv_width(), NemoChonkProjectionOutput::Bf16));
         shapes.insert((d, self.gdp_value_width(), NemoChonkProjectionOutput::Bf16));
-        shapes.insert((d, self.gdp_heads(), NemoChonkProjectionOutput::Bf16));
-        shapes.insert((d, self.gdp_beta_width(), NemoChonkProjectionOutput::Bf16));
         shapes.insert((self.gdp_value_width(), d, NemoChonkProjectionOutput::Bf16));
         if self.tp == 2 {
             shapes.insert((self.gdp_value_width(), d, NemoChonkProjectionOutput::F32));
@@ -661,14 +659,13 @@ impl NemoChonkGeometry {
         }
         shapes.insert((d, MQA_KV_HEADS * MQA_HEAD_DIM, NemoChonkProjectionOutput::Bf16));
 
-        // DSA FP8 Indexer projections (including weights_proj N=4 Nano / N=8 Flash)
+        // DSA FP8 indexer projections (`wk` alone for the KV-only unit)
         shapes.insert((
             d,
             self.index_heads() * INDEX_HEAD_DIM,
             NemoChonkProjectionOutput::Bf16,
         ));
         shapes.insert((d, INDEX_HEAD_DIM, NemoChonkProjectionOutput::Bf16));
-        shapes.insert((d, self.index_heads(), NemoChonkProjectionOutput::Bf16));
 
         // Dense & shared FFN projections
         shapes.insert((d, self.dense_inter(), NemoChonkProjectionOutput::Bf16));
@@ -682,18 +679,52 @@ impl NemoChonkGeometry {
             shapes.insert((self.full_shared_inter(), d, NemoChonkProjectionOutput::Bf16));
         }
 
-        // LatentMoE bottleneck projections
-        shapes.insert((d, self.latent_dim(), NemoChonkProjectionOutput::Bf16));
+        // LatentMoE up projection
         shapes.insert((self.latent_dim(), d, NemoChonkProjectionOutput::Bf16));
 
-        // Router gate (F32) & LM head (F32)
-        shapes.insert((d, NUM_EXPERTS, NemoChonkProjectionOutput::F32));
+        // LM head (F32)
         shapes.insert((d, VOCAB_SIZE, NemoChonkProjectionOutput::F32));
 
         // MTP linear [D, 2*D]
         shapes.insert((2 * d, d, NemoChonkProjectionOutput::Bf16));
 
         shapes.into_iter().collect()
+    }
+
+    /// Pairs of BF16 projections that read the same rows, one launch each, matching
+    /// `export_b12x_nemochonk_aot.py:bf16_pairs`.
+    pub fn bf16_pairs(self) -> [NemoChonkBf16Pair; 3] {
+        [self.gdp_scalar_pair(), self.index_pair(), self.route_pair()]
+    }
+
+    /// GDP `w_decay` and `w_beta`.
+    pub fn gdp_scalar_pair(self) -> NemoChonkBf16Pair {
+        NemoChonkBf16Pair {
+            input_features: self.hidden(),
+            output_features: [self.gdp_heads(), self.gdp_beta_width()],
+            outputs: [NemoChonkProjectionOutput::Bf16; 2],
+            split_k: true,
+        }
+    }
+
+    /// DSA indexer `wk` and `weights_proj`.
+    pub fn index_pair(self) -> NemoChonkBf16Pair {
+        NemoChonkBf16Pair {
+            input_features: self.hidden(),
+            output_features: [INDEX_HEAD_DIM, self.index_heads()],
+            outputs: [NemoChonkProjectionOutput::Bf16; 2],
+            split_k: true,
+        }
+    }
+
+    /// Router gate (F32 logits) and LatentMoE `down_proj`.
+    pub fn route_pair(self) -> NemoChonkBf16Pair {
+        NemoChonkBf16Pair {
+            input_features: self.hidden(),
+            output_features: [NUM_EXPERTS, self.latent_dim()],
+            outputs: [NemoChonkProjectionOutput::F32, NemoChonkProjectionOutput::Bf16],
+            split_k: false,
+        }
     }
 
     /// Sorted deduplicated `(K, N)` MXFP8 shapes for Ask #301 Nano `fp8-compact`.
@@ -941,6 +972,9 @@ pub fn inventory_program_names(
                     NemoChonkProjectionDescriptor::bf16_program_name(k, n, output, false)?,
                     include_live && !is_lm_head,
                 );
+            }
+            for pair in geom.bf16_pairs() {
+                insert(pair.program_name(), false);
             }
             if has_fp8_compact {
                 let mxfp8_shapes = geom.mxfp8_projection_shapes()?;
@@ -1824,6 +1858,27 @@ impl NemoChonkRouterDescriptor {
         }
         let live = if live_rows { "_live" } else { "" };
         Ok(format!("{FAMILY}_expert_input_quant_h{hidden}{live}"))
+    }
+}
+
+/// Two BF16 projections of the same rows that run as one launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NemoChonkBf16Pair {
+    pub input_features: usize,
+    pub output_features: [usize; 2],
+    pub outputs: [NemoChonkProjectionOutput; 2],
+    /// K split over threads for few outputs. Otherwise the ordered K16 chain of the single projections.
+    pub split_k: bool,
+}
+
+impl NemoChonkBf16Pair {
+    pub fn program_name(self) -> String {
+        let [first, second] = [0, 1].map(|i| format!("_n{}{}", self.output_features[i], self.outputs[i].name_suffix()));
+        format!("{FAMILY}_bf16_pair_k{}{first}{second}", self.input_features)
+    }
+
+    const fn reduction(self) -> &'static str {
+        if self.split_k { "split_k" } else { "ordered_k16" }
     }
 }
 
@@ -5647,6 +5702,74 @@ impl<'a> NemoChonkBf16Projection<'a> {
     }
 }
 
+/// One launch for two projections of the same rows, exact row counts only.
+pub struct NemoChonkBf16PairProjection<'a> {
+    program: Program<'a>,
+    pub pair: NemoChonkBf16Pair,
+    pub capacity: usize,
+}
+
+impl<'a> NemoChonkBf16PairProjection<'a> {
+    pub const POINTERS: [&'static str; 5] = ["x", "w0", "w1", "out0", "out1"];
+
+    /// Returns the row capacity.
+    pub fn validate_spec(spec: &ProgramSpec, pair: NemoChonkBf16Pair) -> Result<usize> {
+        if spec.name != pair.program_name() || spec.capacity_rows == 0 {
+            return Err(NemoChonkError::Invalid("bf16_pair name/capacity"));
+        }
+        check_abi_pointers_and_scalars(spec, &Self::POINTERS, b"i", false)?;
+        let g = &spec.geometry;
+        let dtypes = pair.outputs.map(NemoChonkProjectionOutput::torch_dtype);
+        if g["width"].as_u64() != Some(pair.input_features as u64)
+            || g["outputs"] != serde_json::json!(pair.output_features)
+            || g["output_dtypes"] != serde_json::json!(dtypes)
+            || g["reduction"].as_str() != Some(pair.reduction())
+            // Every decode and verify width must take the same route, or a row's bits depend on its batch.
+            || (pair.split_k && g["split_rows"].as_u64().is_none_or(|rows| rows < WIDE_DECODE_ROWS as u64))
+            || !spec.scratch.is_empty()
+        {
+            return Err(NemoChonkError::Invalid("bf16_pair geometry"));
+        }
+        Ok(spec.capacity_rows as usize)
+    }
+
+    pub fn bind(programs: &'a Programs<'a>, pair: NemoChonkBf16Pair) -> Result<Self> {
+        let name = pair.program_name();
+        let capacity = Self::validate_spec(programs.spec(&name)?, pair)?;
+        Ok(Self { program: programs.program(&name, &Self::POINTERS)?, pair, capacity })
+    }
+
+    fn validate_launch(&self, rows: usize, x: Buffer, w: [Buffer; 2], out: [Buffer; 2]) -> Result<[*mut c_void; 5]> {
+        check_rows_i32(rows, self.capacity)?;
+        let NemoChonkBf16Pair { input_features: k, output_features: n, outputs, .. } = self.pair;
+        let items = [
+            (x, checked_prod(&[rows, k, 2], "bf16_pair x")?),
+            (w[0], checked_prod(&[n[0], k, 2], "bf16_pair w0")?),
+            (w[1], checked_prod(&[n[1], k, 2], "bf16_pair w1")?),
+            (out[0], checked_prod(&[rows, n[0], outputs[0].bytes()], "bf16_pair out0")?),
+            (out[1], checked_prod(&[rows, n[1], outputs[1].bytes()], "bf16_pair out1")?),
+        ];
+        validate_buffers_ex(&items, &[16, 16, 16, 16, 16], &[3, 4], &[])?;
+        Ok(items.map(|(buf, _)| buf.ptr))
+    }
+
+    /// # Safety
+    /// Caller retains valid nonoverlapping device buffers and stream through queued work.
+    pub unsafe fn launch(
+        &self,
+        rows: usize,
+        x: Buffer,
+        w: [Buffer; 2],
+        out: [Buffer; 2],
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let ptrs = self.validate_launch(rows, x, w, out)?;
+        // SAFETY: the checked pointers cover the program's extents; the caller retains them and `stream`.
+        unsafe { self.program.launch(&ptrs, &[Scalar::I32(rows as i32)], stream)? };
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mxfp8QuantLayout {
     pub input_features: usize,
@@ -6611,9 +6734,13 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano_orig.len(), 107);
-        assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n4"));
-        assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n4_live"));
+        assert_eq!(nano_orig.len(), 100);
+        assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n128"));
+        assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n128_live"));
+        for pair in ["k3072_n24_n72", "k3072_n128_n4", "k3072_n512_f32_n768"] {
+            assert!(nano_orig.iter().any(|n| *n == format!("nemochonk_bf16_pair_{pair}")));
+        }
+        assert!(!nano_orig.iter().any(|n| n.contains("_bf16_pair_") && n.ends_with("_live")));
         assert!(nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n262144_f32"));
         assert!(!nano_orig.iter().any(|n| n == "nemochonk_bf16_projection_k3072_n262144_f32_live"));
         assert!(nano_orig.iter().any(|n| n == "nemochonk_nano_gdp_core_h24_m64_live"));
@@ -6635,7 +6762,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano_all.len(), 149);
+        assert_eq!(nano_all.len(), 142);
         assert!(nano_all.iter().any(|n| n == "nemochonk_mxfp8_k3072_n4096_live"));
         assert!(nano_all.iter().any(|n| n == "nemochonk_wide_residual_read_norm_s3_h3072_mxfp8_live"));
 
@@ -6653,7 +6780,7 @@ mod tests {
             .unwrap();
         // Flash has 4 more programs than Nano (111 vs 107) because dsa_q_dim=8192 != shared_inter=7168,
         // whereas Nano deduplicates dsa_q_dim=4096 == shared_inter=4096 (2 exact + 2 live).
-        assert_eq!(flash_orig.len(), 111);
+        assert_eq!(flash_orig.len(), 104);
         let flash_all = NemoChonkGeometry::FLASH
             .program_names(
                 &NemoChonkKvFormat::ALL,
@@ -6680,7 +6807,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_orig.len(), 123);
+        assert_eq!(nano2_orig.len(), 116);
         let nano2_all = NemoChonkGeometry::NANO_TP2
             .program_names(
                 &NemoChonkKvFormat::ALL,
@@ -6693,7 +6820,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_all.len(), 169);
+        assert_eq!(nano2_all.len(), 162);
 
         let flash2_orig = NemoChonkGeometry::FLASH_TP2
             .program_names(
@@ -6707,8 +6834,8 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(flash2_orig.len(), 137);
-        assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_projection_k5632_n8_live"));
+        assert_eq!(flash2_orig.len(), 130);
+        assert!(flash_orig.iter().any(|n| n == "nemochonk_bf16_pair_k5632_n128_n8"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_flash_gdp_core_h40_m128_live"));
         assert!(flash_orig.iter().any(|n| n == "nemochonk_router_logit_live"));
         assert!(NemoChonkGeometry::FLASH
@@ -6736,7 +6863,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(union_all.len(), 338);
+        assert_eq!(union_all.len(), 318);
         for name in &union_all {
             validate_program_name(name).unwrap();
         }
@@ -7354,6 +7481,32 @@ mod tests {
             false,
         )
         .unwrap();
+
+        // BF16 pairs: GDP scalars split K, the route pair keeps the chain
+        for geom in [NemoChonkGeometry::NANO, NemoChonkGeometry::FLASH] {
+            for pair in geom.bf16_pairs() {
+                let geometry = json!({
+                    "width": pair.input_features,
+                    "outputs": pair.output_features,
+                    "output_dtypes": pair.outputs.map(NemoChonkProjectionOutput::torch_dtype),
+                    "reduction": if pair.split_k { "split_k" } else { "ordered_k16" },
+                    "split_rows": WIDE_DECODE_ROWS,
+                });
+                let spec = |geometry| {
+                    make_spec(pair.program_name(), NemoChonkBf16PairProjection::POINTERS.to_vec(), b"i", 4096, None, geometry)
+                };
+                assert_eq!(NemoChonkBf16PairProjection::validate_spec(&spec(geometry.clone()), pair).unwrap(), 4096);
+                let refused = |key: &str, value: serde_json::Value| {
+                    let mut geometry = geometry.clone();
+                    geometry[key] = value;
+                    NemoChonkBf16PairProjection::validate_spec(&spec(geometry), pair).is_err()
+                };
+                assert!(refused("outputs", json!([pair.output_features[1], pair.output_features[0]])));
+                assert!(refused("output_dtypes", json!(["torch.float32", "torch.float32"])));
+                assert!(refused("reduction", json!(if pair.split_k { "ordered_k16" } else { "split_k" })));
+                assert_eq!(refused("split_rows", json!(DECODE_ROWS)), pair.split_k);
+            }
+        }
 
         // 6. Router, RMSNorm, ExpertInputQuant, ClampedRelu2, MXFP8, F32NarrowPack
         let rdesc = NemoChonkRouterDescriptor::from_geometry(NemoChonkGeometry::FLASH);

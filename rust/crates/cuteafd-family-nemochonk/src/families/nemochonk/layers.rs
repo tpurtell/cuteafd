@@ -805,12 +805,7 @@ pub unsafe fn run_dsa_attention(
                 stream,
             )?;
             project_linear(phase, weights, compact, ws, rows, sm_count, idx_w.wq_b, q_normed, SLOT_DSA_QN, idx_q, false, stream)?;
-            phase
-                .bf16(d, cfg.dsa.head_dim, NemoChonkProjectionOutput::Bf16)?
-                .launch(rows, x, idx_w.wk, idx_k, stream)?;
-            phase
-                .bf16(d, idx_heads, NemoChonkProjectionOutput::Bf16)?
-                .launch(rows, x, idx_w.weights_proj, idx_w_bf16, stream)?;
+            phase.index_kw.launch(rows, x, [idx_w.wk, idx_w.weights_proj], [idx_k, idx_w_bf16], stream)?;
             phase.index_q_quant.launch(
                 rows,
                 NemoChonkIndexQQuant::default_weights_scale(idx_heads)?,
@@ -1134,14 +1129,18 @@ where
     }
 
     fn route(&mut self, _layer: usize, _route: LatentExpertRoute) -> Result<Self::Routes> {
-        let gate = self
-            .phase
-            .bf16(self.cfg.dim, self.cfg.moe.num_experts, NemoChonkProjectionOutput::F32)?;
-        // SAFETY: `self.router_logits`, `self.topk_ids`, and `self.topk_weights` are disjoint
+        // One launch: the gate and `down_proj`, whose rows `latent_down` hands on.
+        // SAFETY: `self.router_logits`, `self.latent_down`, `self.topk_ids`, and `self.topk_weights` are disjoint
         // bounds-checked views carved by `carve_ffn_stage`; `LocalLatentCoord::with_coord` guarantees
         // `self.routed_in`, `self.moe`, and `self.stream` are valid on the active device.
         unsafe {
-            gate.launch(self.rows, self.routed_in, self.moe.gate, self.router_logits, self.stream)?;
+            self.phase.route_down.launch(
+                self.rows,
+                self.routed_in,
+                [self.moe.gate, self.moe.down_proj],
+                [self.router_logits, self.latent_down],
+                self.stream,
+            )?;
             self.phase.router.launch(
                 self.rows,
                 self.router_logits,
@@ -1155,16 +1154,6 @@ where
     }
 
     fn latent_down(&mut self, _layer: usize, _route: LatentExpertRoute) -> Result<Self::LatentInput> {
-        let down = self.phase.bf16(
-            self.cfg.dim,
-            self.cfg.moe.expert_latent_dim,
-            NemoChonkProjectionOutput::Bf16,
-        )?;
-        // SAFETY: `self.latent_down` is a carved staging slice of `self.ws`; `LocalLatentCoord::with_coord`
-        // guarantees `self.routed_in`, `self.moe.down_proj`, and `self.stream` live on the active device.
-        unsafe {
-            down.launch(self.rows, self.routed_in, self.moe.down_proj, self.latent_down, self.stream)?;
-        }
         Ok(self.latent_down)
     }
 
@@ -1560,12 +1549,13 @@ impl<'a> StepCtx<'_, 'a> {
                 false,
                 self.stream,
             )?;
-            self.phase
-                .bf16(d, heads, NemoChonkProjectionOutput::Bf16)?
-                .launch(self.rows, x, gw.w_decay, decay, self.stream)?;
-            self.phase
-                .bf16(d, beta_w, NemoChonkProjectionOutput::Bf16)?
-                .launch(self.rows, x, gw.w_beta, beta_logits, self.stream)?;
+            self.phase.gdp_scalars.launch(
+                self.rows,
+                x,
+                [gw.w_decay, gw.w_beta],
+                [decay, beta_logits],
+                self.stream,
+            )?;
             self.phase.gdp_core.launch(
                 GdpCoreWeights {
                     conv_w: gw.conv_w,
@@ -1978,23 +1968,20 @@ impl<'a> StepCtx<'_, 'a> {
         sublayer: usize,
         routed_in: Buffer,
     ) -> Result<(Buffer, Buffer, Buffer, Buffer)> {
-        let d = self.cfg.dim;
         let moe = self.weights.moe_core(self.cfg, sublayer)?;
         let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(false)?, self.rows)?;
         let (latent_down, router_logits, topk_ids, topk_weights, wire_quant) =
             (st[2], st[4], st[5], st[6], st[7]);
-        let gate = self
-            .phase
-            .bf16(d, self.cfg.moe.num_experts, NemoChonkProjectionOutput::F32)?;
-        let down = self.phase.bf16(
-            d,
-            self.cfg.moe.expert_latent_dim,
-            NemoChonkProjectionOutput::Bf16,
-        )?;
         // SAFETY: `latent_down`, `router_logits`, `topk_ids`, and `topk_weights` are disjoint
         // bounds-checked stage views of `self.ws`; caller guarantees `routed_in`, `moe`, and `self.stream` are live.
         unsafe {
-            gate.launch(self.rows, routed_in, moe.gate, router_logits, self.stream)?;
+            self.phase.route_down.launch(
+                self.rows,
+                routed_in,
+                [moe.gate, moe.down_proj],
+                [router_logits, latent_down],
+                self.stream,
+            )?;
             self.phase.router.launch(
                 self.rows,
                 router_logits,
@@ -2003,7 +1990,6 @@ impl<'a> StepCtx<'_, 'a> {
                 topk_weights,
                 self.stream,
             )?;
-            down.launch(self.rows, routed_in, moe.down_proj, latent_down, self.stream)?;
         }
         Ok((latent_down, topk_ids, topk_weights, wire_quant))
     }

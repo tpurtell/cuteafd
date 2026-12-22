@@ -14,7 +14,8 @@ use cuteafd_ffi::{
     draft_projection::{ProjectionOutput, ProjectionSchedule},
     native_attention::{self, Fp8Projections},
     nemochonk::{
-        self, NemoChonkAddRmsNorm, NemoChonkBf16Projection, NemoChonkClampedRelu2,
+        self, NemoChonkAddRmsNorm, NemoChonkBf16Pair, NemoChonkBf16PairProjection,
+        NemoChonkBf16Projection, NemoChonkClampedRelu2,
         NemoChonkClampedRelu2Descriptor, NemoChonkCoreView, NemoChonkExpertInputQuant,
         NemoChonkF32NarrowPack, NemoChonkGdpCommit, NemoChonkGdpCore, NemoChonkGdpDescriptor,
         NemoChonkGeometry, NemoChonkIndexKWrite, NemoChonkIndexQQuant, NemoChonkIndexSpace,
@@ -258,10 +259,11 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
         names.insert(NemoChonkClampedRelu2Descriptor::new(geom.full_shared_inter())?.program_name(false));
     }
 
-    // BF16 + F32 core projections (always needed for GDP, latent, router, lm_head, indexer wk/weights_proj).
+    // BF16 + F32 core projections (always needed for GDP, latent, router, lm_head, indexer).
     for (k, n, out) in geom.bf16_projection_shapes() {
         names.insert(NemoChonkProjectionDescriptor::bf16_program_name(k, n, out, false)?);
     }
+    names.extend(geom.bf16_pairs().map(NemoChonkBf16Pair::program_name));
 
     // Ask #301 MXFP8 W8A8 projections + quantizers + f32_narrow_pack (opt-in fp8-compact on Nano).
     if resolved.core_mode == CoreNumericsMode::Mxfp8W8A8 {
@@ -975,6 +977,10 @@ pub struct PhasePrograms<'a> {
     pub clamped_relu2_dense: NemoChonkClampedRelu2<'a>,
     pub clamped_relu2_shared: NemoChonkClampedRelu2<'a>,
     pub bf16_proj: BTreeMap<(usize, usize, NemoChonkProjectionOutput), NemoChonkBf16Projection<'a>>,
+    /// Products of the same rows as one launch: GDP decay + beta, indexer key + weights, router gate + latent down.
+    pub gdp_scalars: NemoChonkBf16PairProjection<'a>,
+    pub index_kw: NemoChonkBf16PairProjection<'a>,
+    pub route_down: NemoChonkBf16PairProjection<'a>,
     pub mxfp8: Option<Mxfp8Programs<'a>>,
     pub reduce: Option<(cuteafd_ffi::F32Add<'a>, cuteafd_ffi::F32Bf16Narrow<'a>)>,
     pub block_fp8: Option<BlockFp8Programs<'a>>,
@@ -1090,6 +1096,9 @@ impl<'a> PhasePrograms<'a> {
             clamped_relu2_dense,
             clamped_relu2_shared,
             bf16_proj,
+            gdp_scalars: NemoChonkBf16PairProjection::bind(programs, geom.gdp_scalar_pair())?,
+            index_kw: NemoChonkBf16PairProjection::bind(programs, geom.index_pair())?,
+            route_down: NemoChonkBf16PairProjection::bind(programs, geom.route_pair())?,
             mxfp8,
             reduce,
             block_fp8,
@@ -1360,6 +1369,10 @@ mod tests {
         assert!(nano_tp2_names.contains("nemochonk_nano_gdp_core_h12_m4096"));
         assert!(nano_tp2_names.contains("nemochonk_nano_gdp_commit_h12_m64"));
         assert!(nano_tp2_names.contains("nemochonk_bf16_projection_k768_n3072_f32"));
+        assert!(orig_names.contains("nemochonk_bf16_pair_k3072_n24_n72"));
+        assert!(nano_tp2_names.contains("nemochonk_bf16_pair_k3072_n12_n36"));
+        assert!(nano_tp2_names.contains("nemochonk_bf16_pair_k3072_n128_n4"));
+        assert!(nano_tp2_names.contains("nemochonk_bf16_pair_k3072_n512_f32_n768"));
         assert!(nano_tp2_names.contains("nemochonk_bf16_projection_k6144_n3072_f32"));
         assert!(nano_tp2_names.contains("nemochonk_bf16_projection_k2048_n3072_f32"));
         assert!(nano_tp2_names.contains("nemochonk_clamped_relu2_w6144"));
@@ -1372,6 +1385,10 @@ mod tests {
         assert!(flash_tp2_names.contains("nemochonk_flash_gdp_core_h20_m4096"));
         assert!(flash_tp2_names.contains("nemochonk_flash_gdp_commit_h20_m64"));
         assert!(flash_tp2_names.contains("nemochonk_bf16_projection_k1280_n5632_f32"));
+        assert!(flash_names.contains("nemochonk_bf16_pair_k5632_n40_n120"));
+        assert!(flash_tp2_names.contains("nemochonk_bf16_pair_k5632_n20_n60"));
+        assert!(flash_tp2_names.contains("nemochonk_bf16_pair_k5632_n128_n8"));
+        assert!(flash_tp2_names.contains("nemochonk_bf16_pair_k5632_n512_f32_n1536"));
         assert!(flash_tp2_names.contains("nemochonk_bf16_projection_k11264_n5632_f32"));
         assert!(flash_tp2_names.contains("nemochonk_bf16_projection_k3584_n5632_f32"));
         assert!(flash_tp2_names.contains("nemochonk_clamped_relu2_w11264"));
