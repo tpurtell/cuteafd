@@ -2359,7 +2359,7 @@ class PackageProfileTests(unittest.TestCase):
                         else:
                             self.assertTrue(call.kwargs.get('warp_specialized'))
                             self.assertTrue(call.kwargs.get('ws_dynamic_tiles'))
-                            self.assertNotIn('tile', call.kwargs)
+                            self.assertEqual(call.kwargs.get('tile'), (64, 256, 64, 256))
                             expected_block = 32 if (geometry == 'qwen4moe' and cap == 256) else 64
                             self.assertEqual(call.kwargs.get('route_block'), expected_block)
                     self.caps.require_routed_fitq_q_a8.assert_not_called()
@@ -2384,7 +2384,7 @@ class PackageProfileTests(unittest.TestCase):
                         self.assertTrue(call.kwargs.get('warp_specialized'))
                         self.assertTrue(call.kwargs.get('ws_dynamic_tiles'))
                         self.assertEqual(call.kwargs.get('route_block'), 64)
-                        self.assertNotIn('tile', call.kwargs)
+                        self.assertEqual(call.kwargs.get('tile'), (64, 256, 64, 256))
                     else:
                         self.assertFalse(call.kwargs.get('warp_specialized'))
                         self.assertEqual(call.kwargs.get('route_block', 8), 8)
@@ -2459,21 +2459,59 @@ class PackageProfileTests(unittest.TestCase):
                 (out / 'manifest.json').write_text(json.dumps(signed))
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
                 meta_path.write_text(original)
-                for change, refusal in (({'activations': 'a8'}, 'in its coordinator form'),
-                                        ({'activations': 'a4'}, 'require A16 activations'),
-                                        ({'route_block': 8}, 'requires 16\\+ row blocks'),
-                                        ({'input_format': 'e4m3_k32'}, 'read BF16 input only'),
-                                        ({'row_addresses': True}, 'no row-addressed segment form')):
-                    meta_path.write_text(json.dumps({**json.loads(original), **change}))
+                for change, refusal in (
+                        ({'activations': 'a8'}, 'in its coordinator form'),
+                        ({'activations': 'a4'}, 'require A16 activations'),
+                        ({'route_block': 8}, 'route_block \\(64\\), ws_dynamic_tiles and tile contract'),
+                        ({'route_block': 16}, 'route_block \\(64\\), ws_dynamic_tiles and tile contract'),
+                        ({'route_block': 32}, 'route_block \\(64\\), ws_dynamic_tiles and tile contract'),
+                        ({'ws_dynamic_tiles': False}, 'route_block \\(64\\), ws_dynamic_tiles and tile contract'),
+                        ({'ws_dynamic_tiles': None}, 'route_block \\(64\\), ws_dynamic_tiles and tile contract'),
+                        ({'tile': [64, 128, 64, 256]}, 'route_block \\(64\\), ws_dynamic_tiles and tile contract'),
+                        ({'direct': True}, 'route_block \\(64\\), ws_dynamic_tiles and tile contract'),
+                        ({'input_format': 'e4m3_k32'}, 'read BF16 input only'),
+                        ({'row_addresses': True}, 'no row-addressed segment form')):
+                    mutated = json.loads(original)
                     signed = json.loads(json.dumps(manifest))
-                    if set(change) & {'input_format', 'route_block', 'activations'}:
-                        next(v for v in signed['variants'] if v['directory'] == prefill_variant['directory']).update(change)
+                    v_entry = next(v for v in signed['variants'] if v['directory'] == prefill_variant['directory'])
+                    for key, value in change.items():
+                        if value is None:
+                            mutated.pop(key, None)
+                            v_entry.pop(key, None)
+                        else:
+                            mutated[key] = value
+                            if key in ('input_format', 'route_block', 'activations', 'ws_dynamic_tiles', 'tile'):
+                                v_entry[key] = value
+                    meta_path.write_text(json.dumps(mutated))
                     signed['files'][str(meta_path.relative_to(out))] = {'bytes': meta_path.stat().st_size,
                                                                         'sha256': package.digest(meta_path)}
                     (out / 'manifest.json').write_text(json.dumps(signed))
-                    with self.assertRaisesRegex(ValueError, refusal):
+                    with self.assertRaisesRegex(ValueError, refusal, msg=str(change)):
                         package.verify(out)
                 meta_path.write_text(original)
+                # Qwen4 m256 expects route_block=32: tampering it to 64 must fail closed.
+                m256_variant = next(v for v in manifest['variants']
+                                    if v['capacity'] == 256 and 'activations' not in v)
+                m256_path = out / m256_variant['directory'] / 'v41_exl3.json'
+                m256_orig = m256_path.read_text()
+                m256_path.write_text(json.dumps({**json.loads(m256_orig), 'route_block': 64}))
+                signed = json.loads(json.dumps(manifest))
+                next(v for v in signed['variants'] if v['directory'] == m256_variant['directory'])['route_block'] = 64
+                signed['files'][str(m256_path.relative_to(out))] = {'bytes': m256_path.stat().st_size,
+                                                                    'sha256': package.digest(m256_path)}
+                (out / 'manifest.json').write_text(json.dumps(signed))
+                with self.assertRaisesRegex(ValueError, 'route_block \\(32\\), ws_dynamic_tiles and tile contract'):
+                    package.verify(out)
+                m256_path.write_text(m256_orig)
+                # Explicit --tile A/B overrides record tile_requested and continue to verify.
+                with tempfile.TemporaryDirectory() as ab_root:
+                    ab_out, ab_manifest, _, _ = self.build_fixture(
+                        Path(ab_root), 'coordinator', bits, geometry='qwen4moe', capacities=(1024,),
+                        codebook='fitq', tiles=('rtx-tp1=1024:64,128,64,256',))
+                    ab_v = next(v for v in ab_manifest['variants'] if v['directory'] == 'rtx-tp1/m1024')
+                    self.assertEqual(ab_v['tile'], [64, 128, 64, 256])
+                    self.assertEqual(ab_v['tile_requested'], [64, 128, 64, 256])
+                    self.assertEqual(package.verify(ab_out)['codebook'], 'fitq')
                 # Decode capacities remain cooperative A16 only.
                 decode_variant = next(v for v in manifest['variants'] if v['capacity'] == 128)
                 decode_path = out / decode_variant['directory'] / 'v41_exl3.json'
@@ -2492,6 +2530,97 @@ class PackageProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             self.build_fixture(Path(root), 'coordinator', (4, 1046), geometry='qwen4moe', capacities=(1,), codebook='fitq')
             self.caps.require_routed_fitq_q.assert_not_called()
+
+    def test_fitq_q_coordinator_ws_tiling_matches_arm_c_and_ignores_coop_route_block_env(self):
+        # Review #4152 [NIT] 5: every native FITQ Q pair on Qwen4 MoE and GLM Flash coordinator
+        # gets dynamic tiles with the canonical 256-wide tile (never the generic _WS_S14 128-wide
+        # TILE_RTX_MIXED fallback), and CUTEAFD_EXL3_ROUTE_BLOCKS applies only to cooperative
+        # exports (decode and ungated NemoChonk), never to paired WS prefill.
+        for geom in ('qwen4moe', 'glmf'):
+            inter_full = package.GEOMETRIES[geom][1]
+            for profile, width in (('rtx-tp1', inter_full), ('rtx-tp2', inter_full // 2)):
+                for cap in (256, 1024, 2048, 2752, 4096):
+                    for bits in package.FITQ_Q_BITS:
+                        tiling = package.ws_tiling_options(
+                            geom, 'coordinator', profile, width, cap, bits, 'fitq', (12, 0))
+                        self.assertEqual(tiling, {'ws_dynamic_tiles': True, 'tile': (64, 256, 64, 256)},
+                                         (geom, profile, cap, bits))
+                        self.assertNotEqual(tiling['tile'], package.TILE_RTX_MIXED)
+
+        with patch.dict('os.environ', {'CUTEAFD_EXL3_ROUTE_BLOCKS': '128=16,256=16,1024=16'}):
+            for geom, expected_m256 in (('qwen4moe', 32), ('glmf', 64)):
+                with tempfile.TemporaryDirectory() as root:
+                    _, _, calls, _ = self.build_fixture(
+                        Path(root), 'coordinator', (10325, 10235), geometry=geom,
+                        capacities=(128, 256, 1024), codebook='fitq')
+                    by_cap = {c.args[3]: c.kwargs for c in calls}
+                    # Cooperative decode still honors CUTEAFD_EXL3_ROUTE_BLOCKS; WS prefill ignores it.
+                    self.assertEqual(by_cap[128].get('route_block'), 16)
+                    self.assertEqual(by_cap[256].get('route_block'), expected_m256)
+                    self.assertEqual(by_cap[1024].get('route_block'), 64)
+            # Ungated NemoChonk coordinator stays cooperative and continues to honor the env override.
+            with tempfile.TemporaryDirectory() as root:
+                _, _, calls, _ = self.build_fixture(
+                    Path(root), 'coordinator', (10325, 10235), geometry='nemochonk_nano',
+                    capacities=(128, 256, 1024), codebook='fitq')
+                for cap in (128, 256, 1024):
+                    self.assertEqual(next(c.kwargs for c in calls if c.args[3] == cap).get('route_block'), 16)
+
+        # When torch + a #1099/#1041-capable SparkInfer pin (>= f59acd76, no legacy fitq_srow_bytes)
+        # are importable, assert exact kernel __cache_key__ equality between the packager/exporter
+        # recipe and #1099 Arm C across all 8 measured cells and all 11 FITQ Q pairs.
+        if POLICY_TILE is None:
+            return
+        import inspect
+        path_snapshot = list(sys.path)
+        try:
+            sys.path.insert(0, str(ROOT / 'third_party' / 'sparkinfer'))
+            sys.path.insert(0, str(ROOT / 'third_party' / 'sparkinfer' / 'benchmarks'))
+            import torch
+            from b12x._lib.aot_target import describe_target
+            from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+            from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
+            import b12x.moe._shared.kernels.w4a16.kernel as kmod
+            import bench_fitq2_general as bench
+        except Exception:
+            return
+        finally:
+            sys.path[:] = path_snapshot
+        if 'fitq_srow_bytes' in inspect.signature(mt.compile_mixed_trellis).parameters:
+            return
+        describe_target((12, 0))
+        seen = []
+        with patch.object(mt, 'b12x_compile', side_effect=lambda k, *a, **kw: (seen.append(k), lambda *x, **y: None)[1]), \
+                patch.object(kmod, 'compile_w4a16_topk_sum',
+                             return_value=SimpleNamespace(compiled=None, live_rows=False)):
+            for model_key, geom in (('q4', 'qwen4moe'), ('glmf', 'glmf')):
+                hidden, width, experts, topk = package.GEOMETRIES[geom]
+                for cap in (1024, 2048, 2752, 4096):
+                    arm_c = bench.planner_options(model_key, 'a16p', cap, 'sm120')
+                    block = package.ws_route_block(geom, 'coordinator', width, cap)
+                    tiling = package.ws_tiling_options(
+                        geom, 'coordinator', 'rtx-tp1', width, cap, (10325, 10235), 'fitq', (12, 0))
+                    slots = route_pack_capacity(cap * topk, block, experts, topk=topk)[1]
+                    mblocks = (slots + block - 1) // block
+                    force = POLICY_TILE(tiling.get('tile'), hidden_size=hidden, intermediate_size=width,
+                                        token_count=cap, direct_topk_routes=False)
+                    for bits in package.FITQ_Q_BITS:
+                        seen.clear(); mt._CACHE.clear()
+                        mt.compile_mixed_trellis(**dict(arm_c, tier0_bits=bits[0], tier1_bits=bits[1]))
+                        key_arm_c = seen[0].__cache_key__
+                        seen.clear(); mt._CACHE.clear()
+                        mt.compile_mixed_trellis(
+                            size_m=cap, hidden_size=hidden, intermediate_size=width,
+                            tier0_num_experts=experts, tier1_num_experts=experts, top_k=topk,
+                            route_num_experts=experts, max_m_blocks=mblocks, sms=188, workspace_sms=188,
+                            max_shared_mem=101376, direct_topk_routes=False, force_tile_config=force,
+                            tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook='fitq',
+                            swiglu_limit=package.swiglu_limit(geom), moe_block_size=block,
+                            rotation_input_dtype='bf16', full_rotation_output_dtype='fp32',
+                            route_ids_dtype=torch.int32, warp_specialized=True,
+                            ws_dynamic_tiles=tiling['ws_dynamic_tiles'],
+                        )
+                        self.assertEqual(seen[0].__cache_key__, key_arm_c, (geom, cap, bits))
 
     def test_int8_decode_siblings_are_opt_in_and_change_no_other_variant(self):
         capacities = (1, 16, 80, 128, 256, 1024)

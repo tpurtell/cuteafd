@@ -2636,6 +2636,8 @@ def test_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8,
         if rows == 16:
             expected_tile = [64, 256, 64, 256] if width % 256 == 0 else [64, 128, 64, 128]
             assert options.get("tile") == expected_tile, (target, options)
+        elif role == "coordinator" and rows > 128 and not target.endswith("-a8"):
+            assert options.get("tile") == [64, 256, 64, 256], (target, options)
         else:
             assert "tile" not in options, (target, options)
         if not target.endswith("-a8"):
@@ -2680,7 +2682,7 @@ def test_glmf_fitq_q_prefill_preserves_clamp_in_both_exporters(monkeypatch, tmp_
         assert width in (1024, 2048) and rows in (256, 1024, 4096)
         assert (experts, topk, dtype) == (288, 8, "fp32")
         assert options.get("warp_specialized") is True and options.get("ws_dynamic_tiles") is True
-        assert options.get("route_block") == 64 and "tile" not in options
+        assert options.get("route_block") == 64 and options.get("tile") == [64, 256, 64, 256]
     siblings = [json.loads(spec) for target, spec in recorded if target.endswith("-a8")]
     assert len(siblings) == (6 if q_a8 else 0)
     for width, experts, rows, topk, dtype, bits, options in siblings:
