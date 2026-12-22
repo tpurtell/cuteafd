@@ -193,11 +193,12 @@ def test_migration_freezes_legacy_before_first_group_or_set(cache, monkeypatch, 
     assert before == set((cache / 'builds').rglob('*'))
 
 
-def test_parity_archive_audit_and_retirement(cache, monkeypatch, capsys):
+@pytest.mark.parametrize('retain_v4', [False, True])
+def test_parity_archive_audit_and_retirement(cache, monkeypatch, capsys, retain_v4):
     spec = json.loads(prune.GC.parity_manifest_text())
     store = cache / 'builds/placement-inputs'
     v4 = cache / 'builds/v4-placement-inputs'
-    pairs = [(store / sha(3), v4 / sha(101)), (store / sha(8), v4 / sha(102))]
+    pairs = [(store / sha(3), v4 / sha(101)), (store / sha(8), v4 / sha(101 if retain_v4 else 102))]
     for row, pair in zip(spec['batches'], pairs):
         for key, path in zip(('all', 'v4'), pair):
             row[key] = hashlib.sha256((path / 'INPUTS.json').read_bytes()).hexdigest()
@@ -211,7 +212,7 @@ def test_parity_archive_audit_and_retirement(cache, monkeypatch, capsys):
     assert not (store / sha(4)).exists()
 
 
-@pytest.mark.parametrize('bad', ['missing', 'duplicate', 'schema', 'batch', 'digest', 'pmul'])
+@pytest.mark.parametrize('bad', ['missing', 'duplicate', 'schema', 'batch', 'digest', 'pmul', 'duplicate_all'])
 def test_invalid_parity_refuses_retirement(cache, monkeypatch, tmp_path, bad):
     spec = json.loads(prune.GC.parity_manifest_text())
     path = tmp_path / 'archives.json'
@@ -220,6 +221,8 @@ def test_invalid_parity_refuses_retirement(cache, monkeypatch, tmp_path, bad):
         spec['schema'] = True
     if bad == 'batch':
         spec['batches'].pop()
+    if bad == 'duplicate_all':
+        spec['batches'][1]['all'] = spec['batches'][0]['all']
     if bad == 'digest':
         spec['batches'][1]['all'] = 'f' * 63
     if bad == 'pmul':

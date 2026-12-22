@@ -9749,9 +9749,14 @@ def parity_references():
                 raise ValueError('expected increasing positive batch numbers')
             last = batch
             for store, key in zip(PLACEMENT_STORES, ('all', 'v4')):
-                archives[store, digest(row[key])] = f'parity archive B{batch} ({key})'
-        if len(archives) != 4:
-            raise ValueError('duplicate archive digest within store')
+                ref = store, digest(row[key])
+                reason = f'parity archive B{batch} ({key})'
+                if ref in archives:
+                    # An ALL-only publication retains the previous V4 measurement.
+                    if key != 'v4':
+                        raise ValueError('duplicate archive digest within store')
+                    reason = f'{archives[ref]}, {reason}'
+                archives[ref] = reason
         pmul = {digest(spec['pmul'][key]): f'parity archive {key}' for key in ('sm120', 'sm121', 'worker_union')}
         return archives, digest(spec['revision'], 40), pmul
     except (KeyError, ValueError, TypeError, RecursionError) as error:
