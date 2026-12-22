@@ -373,7 +373,7 @@ impl<'a> MappedTableDevice<'a> {
             destination_gate_steps = d.destination_gate_steps, destination_gate_ms = d.destination_gate_ns as f64 / 1e6,
             destination_gate_histogram = ?d.destination_gate_histogram,
             decode_hint_rounds = d.decode_hint_rounds, decode_hint_rows = d.decode_hint_rows,
-            decode_hint_replaced_rounds = d.decode_hint_replaced_rounds, "mapped table");
+            decode_hint_replaced_rounds = d.decode_hint_replaced_rounds, locked_bytes = d.locked_bytes, "mapped table");
     }
 }
 

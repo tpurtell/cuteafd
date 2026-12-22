@@ -124,7 +124,7 @@ impl TableWarm {
         })
     }
 
-    fn spawn(name: &str, body: impl FnOnce(&AtomicBool) + Send + 'static) -> Result<Self> {
+    pub(super) fn spawn(name: &str, body: impl FnOnce(&AtomicBool) + Send + 'static) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let thread = thread::Builder::new().name(name.into()).spawn(move || body(&flag))
@@ -139,7 +139,7 @@ impl Drop for TableWarm {
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             if thread.join().is_err() {
-                tracing::error!("mapped table warm panicked");
+                tracing::error!("mapped table background thread panicked");
             }
         }
     }

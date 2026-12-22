@@ -150,6 +150,20 @@ fn sample_host_layout(cache: u64, tables: &[(&str, u64)], formulas: &[(&str, u64
     host_layout(memory, resident, cache, tables, deferred_logits, headroom)
 }
 
+/// Host prefix-cache bytes granted to this process but not allocated yet. The
+/// shared pool pins its whole quota before readiness, so this is zero then
+/// (less one chunk of rounding); an owner that fills later is still counted.
+pub fn unfilled_host_prefix_bytes() -> u64 {
+    let quota = cuteafd_bench::context::kv().and_then(|kv| kv.host_bytes).unwrap_or(0);
+    unfilled_host_prefix(quota, &cuteafd_ffi::memory_ledger::snapshot())
+}
+
+fn unfilled_host_prefix(quota: u64, snapshot: &cuteafd_ffi::memory_ledger::Snapshot) -> u64 {
+    let filled: usize = snapshot.rows.iter().filter(|row| row.key.space == cuteafd_ffi::memory_ledger::Space::Pinned
+        && row.key.tag.owner == super::super::prefix::HOST_CHUNK_OWNER).map(|row| row.bytes).sum();
+    quota.saturating_sub(filled as u64)
+}
+
 /// Pinned bytes by ledger label, each with its kind's planner category: the
 /// recorded tag is mandatory for every physical backing.
 fn pinned_by_label(snapshot: &cuteafd_ffi::memory_ledger::Snapshot)
@@ -225,6 +239,18 @@ mod tests {
         assert_eq!(releasable_capacity(14, &layout)?, 0);
         assert!(require_host_capacity(layout).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn only_pinned_host_chunks_count_as_filled_prefix_quota() {
+        use cuteafd_ffi::memory_ledger::{Key, Row, Snapshot, Space};
+        let row = |space, owner, bytes| Row { key: Key { space, device: -1, tag: cuteafd_core::memory_layout::Tag::prefix(owner),
+            scope: "prefix", owner: None, tensor: None, format: None }, bytes, allocations: 1 };
+        let chunks = crate::shared::prefix::HOST_CHUNK_OWNER;
+        let snapshot = Snapshot { rows: vec![row(Space::Pinned, chunks, 60), row(Space::Pinned, "other", 7)], ..Default::default() };
+        assert_eq!(unfilled_host_prefix(100, &snapshot), 40);
+        assert_eq!(unfilled_host_prefix(60, &snapshot), 0);
+        assert_eq!(unfilled_host_prefix(0, &Snapshot::default()), 0);
     }
 
     #[test]

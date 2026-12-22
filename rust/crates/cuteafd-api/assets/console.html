@@ -522,7 +522,7 @@ function renderMappedTables() {
       bytes(count('device_bytes_estimate')), host];
     rows.push(`<tr>${cells.map(c => `<td>${c}</td>`).join('')}</tr>`);
     const bins = (key, available) => Array.from({length:7}, (_, i) => available ? number(Math.max(0, Number(total[key]?.[i] || 0) - Number(before[key]?.[i] || 0))) : '-').map(c => `<td>${c}</td>`).join('');
-    tiers.push(`<tr><td>${escape(table.name)} demand misses (rows)${table.backend === 'mincore-routed' ? `<br>resident memcpy ${number(count('resident_copy_rows'))}; late major faults ${number(count('late_major_faults'))}` : ''}</td>${bins('miss_histogram', latency)}<td>${number(count('prefetch_hits'))} / ${number(count('prefetch_misses'))}</td><td>${(count('residency_ns') / 1e6).toFixed(3)} ms</td></tr>`);
+    tiers.push(`<tr><td>${escape(table.name)} demand misses (rows)${table.backend === 'mincore-routed' ? `<br>resident memcpy ${number(count('resident_copy_rows'))}; late major faults ${number(count('late_major_faults'))}` : ''}${total.locked_bytes ? `<br>locked in memory ${bytes(total.locked_bytes)}` : ''}</td>${bins('miss_histogram', latency)}<td>${number(count('prefetch_hits'))} / ${number(count('prefetch_misses'))}</td><td>${(count('residency_ns') / 1e6).toFixed(3)} ms</td></tr>`);
     if (count('prefetch_hits') + count('prefetch_misses')) {
       tiers.push(`<tr><td>${escape(table.name)} prefetch misses (rows)</td>${bins('prefetch_miss_histogram', latency)}<td>-</td><td>${(count('prefetch_residency_ns') / 1e6).toFixed(3)} ms</td></tr>`);
     }

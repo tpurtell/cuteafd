@@ -55,7 +55,7 @@ impl StagedChunks {
         let mut costs = Vec::new();
         while self.buffers.len() < count {
             let (buffer, charge) = measured_pin(|| self.free_bytes(),
-                || library.alloc_host_buffer(chunk_bytes, Tag::prefix("shared/prefix-host")),
+                || library.alloc_host_buffer(chunk_bytes, Tag::prefix(crate::shared::prefix::HOST_CHUNK_OWNER)),
                 |mut buffer| library.free_host_buffer(&mut buffer))?;
             for (cost, &charge) in self.costs.iter_mut().zip(&charge) {
                 *cost = cost.checked_add(charge).context("prefix mapping size overflow")?;
