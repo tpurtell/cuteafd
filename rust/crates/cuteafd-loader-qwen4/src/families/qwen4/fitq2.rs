@@ -607,7 +607,8 @@ impl Qwen4Fitq2Catalog {
     ///
     /// Enforces `Qwen4MoeFp8::geometry`, `Publication::Fitq2`, `CoreView::Original`
     /// (refusing any `CORE_VIEW` override or MC view), `rot_in = rot_out = 128`,
-    /// single quantized dense core, and `<= 2` active routed codes.
+    /// a quantized dense core, and routed codes supported by a paired export
+    /// or a slot class with up to four codes per layer.
     pub fn open(view: &CheckpointView) -> Result<Self> {
         let config = view.config()?;
         let cfg = Qwen4MoeFp8::geometry(&config)
@@ -5051,6 +5052,56 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
                 ]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn half_step_core_preserves_slot_routing_and_requires_its_own_program() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75};
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+
+        let bank = tempfile::tempdir()?;
+        let manifest = install_fitq2_slot_program_bank(bank.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        let topo = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let codes = [FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
+        let price = |core_code: &'static str, marker, tile: usize| -> Result<Qwen4Fitq2MemoryTable> {
+            let dir = tempfile::tempdir()?;
+            let mut spec = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ2);
+            spec.core_code = core_code;
+            spec.layer_routed_codes.insert(0, codes.to_vec());
+            spec.down_code_shift = 1;
+            write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let catalog = Qwen4Fitq2Catalog::open(&view)?;
+            assert_eq!(catalog.core_codes_present, BTreeSet::from([marker]));
+            assert_eq!(catalog.routed_codes_present, BTreeSet::from(codes));
+            assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotClass::L));
+            let table = Qwen4Fitq2MemoryTable::build(&catalog, &topo, None, Request::Auto,
+                Some(&manifest), SparkReplyFormat::Bf16)?;
+            assert_eq!(table.routed.abi(), Fitq2RoutedAbi::Slots);
+            let rank = &table.rtx_ranks[0];
+            assert_eq!(catalog.layer_tiers(0, &rank.partition)?, codes);
+            assert_eq!(catalog.layer_tiers(1, &rank.partition)?, [FITQ_FQ2]);
+            assert_eq!(rank.core.format, format!("fitq2-{core_code}"));
+            let expected = catalog.core_projections.values().map(|projection| {
+                let [n, k] = projection.shape;
+                n / 16 * (k / 16) * tile + 4 * n + 2 * (n + k)
+            }).sum::<usize>();
+            assert_eq!(rank.core.weight_arena.payload_bytes(), expected);
+            let verification = verify_program_bank(&catalog, &topo, &manifest, Request::Auto,
+                SparkReplyFormat::Bf16, &[188]);
+            if core_code == "fq6" {
+                verification?;
+            } else {
+                let err = verification.unwrap_err();
+                assert!(err.to_string().contains("dense core program verification"), "{err:#}");
+            }
+            Ok(table)
+        };
+        let baseline = price("fq6", FITQ_Q4K6, 192)?;
+        let half = price("fq4p5", FITQ_Q3K4P5, 144)?;
+        assert_eq!(half.package_name, baseline.package_name);
+        assert_eq!(half.rtx_ranks[0].routed_arena, baseline.rtx_ranks[0].routed_arena);
         Ok(())
     }
 
