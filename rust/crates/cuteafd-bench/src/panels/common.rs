@@ -525,6 +525,9 @@ pub fn mapped_interval(before: &[Value], after: &[Value]) -> Vec<Value> {
                 let old = previous.map(|p| &p["cumulative"][key]);
                 if key.ends_with("max_ns") {
                     maxima.insert(key.clone(), value.clone());
+                } else if key == "locked_bytes" {
+                    // A level, not a count: what is locked at the end.
+                    counters.insert(key.clone(), value.clone());
                 } else if let Some(n) = value.as_u64() {
                     counters.insert(key.clone(), json!(n.saturating_sub(old.and_then(Value::as_u64).unwrap_or(0))));
                 } else if let Some(bins) = value.as_array() {
@@ -635,14 +638,15 @@ mod tests {
     #[test]
     fn mapped_intervals_preserve_histograms_and_label_lifetime_maxima() {
         use serde_json::json;
-        let before = json!({"name":"ple", "cumulative":{"page_hits":10,"miss_histogram":[1,2],"miss_max_ns":50},
+        let before = json!({"name":"ple", "cumulative":{"page_hits":10,"miss_histogram":[1,2],"miss_max_ns":50,"locked_bytes":4096},
             "host_wide_device_reads":[{"device":"259:2","bytes":1024}]});
         let after = json!({"name":"ple", "backend":"uring", "accounting":"nowait",
-            "cumulative":{"page_hits":14,"miss_histogram":[2,5],"miss_max_ns":50},
+            "cumulative":{"page_hits":14,"miss_histogram":[2,5],"miss_max_ns":50,"locked_bytes":4096},
             "host_wide_device_reads":[{"device":"259:2","bytes":4096}]});
         let delta = super::mapped_interval(&[before], &[after]);
         assert_eq!(delta[0]["interval"]["page_hits"], 4);
         assert_eq!(delta[0]["interval"]["miss_histogram"], json!([1,3]));
+        assert_eq!(delta[0]["interval"]["locked_bytes"], 4096);
         assert!(delta[0]["interval"].get("miss_max_ns").is_none());
         assert_eq!(delta[0]["lifetime_maxima"]["miss_max_ns"], 50);
         assert_eq!(delta[0]["host_wide_device_reads"][0]["bytes"], 3072);
