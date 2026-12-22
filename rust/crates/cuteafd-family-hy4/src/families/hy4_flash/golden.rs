@@ -166,7 +166,6 @@ fn check_headers_only(
 }
 
 pub async fn run_golden(args: GoldenArgs) -> Result<()> {
-    let formats = KvFormats::launch(args.kv_cache, args.swa_kv_cache)?;
     let qualification = cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?;
     if qualification.is_some() {
         ensure!(!args.check_headers && !args.decode && !args.verify_waves && args.resume_at.is_empty(),
@@ -178,10 +177,12 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         device_ids.push(second);
     }
     let (_, attention) = super::serve::resolve_attention_placement(device_ids.len(), args.attention_placement.as_str())?;
-    let context_split = EnginePlacement::Golden(attention).context_split(device_ids.len(), formats)?;
     if args.check_headers {
         return check_headers_only(&args, attention);
     }
+    // Header reports plan weights only. KV admission applies to execution.
+    let formats = KvFormats::launch(args.kv_cache, args.swa_kv_cache)?;
+    let context_split = EnginePlacement::Golden(attention).context_split(device_ids.len(), formats)?;
     let view = args.attention.core_view;
     let selected = CheckpointView::select(&args.snapshot, view)?;
     let checkpoint = Checkpoint::open_view(&selected)?;
@@ -1144,6 +1145,7 @@ mod tests {
         assert!(Serving(Heads).context_split(2, i8).is_err());
         assert!(Golden(Context).context_split(2, i8)?);
         assert!(Golden(Layers).context_split(2, i8).is_err());
+        assert!(Serving(Layers).context_split(2, i8).is_err());
         assert!(Golden(Heads).context_split(3, i8).is_err());
         assert!(i8.check_tp2_dflash(2, true, false).is_err());
         for dsa in [I4, I8RopeI8, I4RopeI8] {
@@ -1159,6 +1161,34 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
+    async fn installed_flash_header_placement_is_independent_of_kv_admission() -> anyhow::Result<()> {
+        let snap = installed_flash_snapshot()?;
+        for (placement, kv) in [("auto", "i8"), ("context", "i8"), ("heads", "i8"), ("heads", "i4"), ("heads", "i4m")] {
+            let cli = crate::cli::Cli::try_parse_from([
+                "cuteafd", "hy4f-golden", "--snapshot", snap.to_str().unwrap(),
+                "--core-view", "k8-compact", "--split-device", "1", "--check-headers",
+                "--attention-placement", placement, "--mla-kv-cache", kv, "--swa-kv-cache", "i8",
+            ])?;
+            let crate::cli::Commands::Hy4fGolden(mut args) = cli.command else { unreachable!() };
+            super::run_golden(args.clone()).await?;
+            if kv != "i8" {
+                args.check_headers = false;
+                let err = super::run_golden(args).await.unwrap_err();
+                assert!(err.to_string().contains("not qualified"), "{err}");
+            }
+        }
+        Ok(())
+    }
+
+    fn installed_flash_snapshot() -> anyhow::Result<std::path::PathBuf> {
+        use std::path::PathBuf;
+        let home = std::env::var_os("HF_HOME").map(PathBuf::from)
+            .unwrap_or(PathBuf::from(std::env::var("HOME")?).join(".cache/huggingface"));
+        Ok(home.join("hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d"))
+    }
+
     // A valid target arena is insufficient for execution. The live loader uses
     // head shards on both ranks, while Layers needs one full-width owner.
     #[test]
@@ -1169,9 +1199,7 @@ mod tests {
             placement::families::hy4_flash::layer_modes};
         use cuteafd_loader_placement::{placement::AttentionPlacement::{Heads, Layers}, plan::checkpoint::CoreView};
 
-        let home = std::env::var_os("HF_HOME").map(PathBuf::from)
-            .unwrap_or(PathBuf::from(std::env::var("HOME")?).join(".cache/huggingface"));
-        let snap = home.join("hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d");
+        let snap = installed_flash_snapshot()?;
         let selected = CheckpointView::select(&snap, CoreView::K8Compact)?;
         let checkpoint = Checkpoint::open_view(&selected)?;
         let cfg = Hy4FlashConfig::read(&snap)?;

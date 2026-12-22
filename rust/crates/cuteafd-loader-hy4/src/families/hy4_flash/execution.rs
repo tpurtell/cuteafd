@@ -609,6 +609,29 @@ mod tests {
         assert_eq!(super::mla_split_scratch_bytes(32, 2), full / 4);
     }
 
+    #[test]
+    fn flash_tp2_layer_modes_preserve_attention_placement() {
+        use crate::placement::families::hy4_flash::layer_modes;
+        use cuteafd_loader_placement::placement::{AttentionPlacement, FfnMode, LayerMode};
+
+        let cfg = test_cfg();
+        let heads = layer_modes(&cfg, 2, AttentionPlacement::Heads);
+        let context = layer_modes(&cfg, 2, AttentionPlacement::Context);
+        let layers = layer_modes(&cfg, 2, AttentionPlacement::Layers);
+        for layer in 0..cfg.layers {
+            assert_eq!(heads[layer], LayerMode::HeadSplit);
+            assert_eq!(context[layer], if cfg.sparse_layer[layer] {
+                LayerMode::ContextSplit
+            } else {
+                LayerMode::HeadSplit
+            });
+            assert_eq!(layers[layer], LayerMode::Whole {
+                gpu: u8::from(layer >= 21),
+                ffn: FfnMode::Owner,
+            });
+        }
+    }
+
     fn test_cfg() -> Hy4FlashConfig {
         Hy4FlashConfig {
             vocab_size: 120_832,
