@@ -1835,8 +1835,8 @@ one part at INT8 is a diagnostic, not INT8 decode.
 - **Memory:** the decode slot of each card gets one INT8 scratch buffer sized for 64 rows. The routed INT8 exports use
   the buffers of the 16-bit ones.
 
-A row's result does not depend on how many rows run beside it, so speculative decoding stays lossless. Quality against
-16-bit decode has not been measured on any checkpoint yet; the server warns about that at start.
+A row's result does not depend on how many rows run beside it, so speculative decoding stays lossless. Quality and speed
+against 16-bit decode have not been measured on any checkpoint yet.
 
 ## Media
 
