@@ -1881,7 +1881,8 @@ impl NemoChonkBf16Pair {
         if self.split_k { "split_k" } else { "ordered_k16" }
     }
 
-    /// Rows of `x` the launch reads: the chain reads whole tiles up to the decode budget, however few rows are live.
+    /// Rows that `x` must hold at least. Up to the decode budget the chain reads whole tiles of 32 rows, however few
+    /// are live, so `rows` is rounded up to 32. Split K reads the live rows only.
     pub const fn x_rows(self, rows: usize) -> usize {
         if rows <= WIDE_DECODE_ROWS { rows.next_multiple_of(self.x_tile_rows()) } else { rows }
     }
@@ -5749,11 +5750,17 @@ impl<'a> NemoChonkBf16PairProjection<'a> {
         Ok(Self { program: programs.program(&name, &Self::POINTERS)?, pair, capacity })
     }
 
-    fn validate_launch(&self, rows: usize, x: Buffer, w: [Buffer; 2], out: [Buffer; 2]) -> Result<[*mut c_void; 5]> {
-        check_rows_i32(rows, self.capacity)?;
-        let NemoChonkBf16Pair { input_features: k, output_features: n, outputs, .. } = self.pair;
+    fn check_buffers(
+        pair: NemoChonkBf16Pair,
+        rows: usize,
+        x: Buffer,
+        w: [Buffer; 2],
+        out: [Buffer; 2],
+    ) -> Result<[*mut c_void; 5]> {
+        let NemoChonkBf16Pair { input_features: k, output_features: n, outputs, .. } = pair;
         let items = [
-            (x, checked_prod(&[self.pair.x_rows(rows), k, 2], "bf16_pair x")?),
+            // The rows that are read, not the live ones.
+            (x, checked_prod(&[pair.x_rows(rows), k, 2], "bf16_pair x")?),
             (w[0], checked_prod(&[n[0], k, 2], "bf16_pair w0")?),
             (w[1], checked_prod(&[n[1], k, 2], "bf16_pair w1")?),
             (out[0], checked_prod(&[rows, n[0], outputs[0].bytes()], "bf16_pair out0")?),
@@ -5763,7 +5770,8 @@ impl<'a> NemoChonkBf16PairProjection<'a> {
         Ok(items.map(|(buf, _)| buf.ptr))
     }
 
-    /// `x` holds [`NemoChonkBf16Pair::x_rows`] rows; what stands behind the live ones does not matter.
+    /// `x` holds at least [`NemoChonkBf16Pair::x_rows`] rows, for the chain `rows` rounded up to 32; a shorter buffer
+    /// is refused. What stands behind the live rows does not matter.
     ///
     /// # Safety
     /// Caller retains valid nonoverlapping device buffers and stream through queued work.
@@ -5775,7 +5783,8 @@ impl<'a> NemoChonkBf16PairProjection<'a> {
         out: [Buffer; 2],
         stream: *mut c_void,
     ) -> Result<()> {
-        let ptrs = self.validate_launch(rows, x, w, out)?;
+        check_rows_i32(rows, self.capacity)?;
+        let ptrs = Self::check_buffers(self.pair, rows, x, w, out)?;
         // SAFETY: the checked pointers cover the program's extents; the caller retains them and `stream`.
         unsafe { self.program.launch(&ptrs, &[Scalar::I32(rows as i32)], stream)? };
         Ok(())
@@ -7521,6 +7530,17 @@ mod tests {
                 assert!(refused("x_tile_rows", json!(2 * pair.x_rows(1))));
                 let read = [1, 8, 9, 33, 64, 127, 128, 129].map(|rows| pair.x_rows(rows));
                 assert_eq!(read, if pair.split_k { [1, 8, 9, 33, 64, 127, 128, 129] } else { [32, 32, 32, 64, 64, 128, 128, 129] });
+
+                // One row fewer than the launch reads is refused.
+                let row = pair.input_features * 2;
+                let at = |i: usize, bytes| Buffer { ptr: ((i + 1) << 32) as *mut c_void, bytes, device_id: 0, flags: 0 };
+                let w = [0, 1].map(|i| at(1 + i, pair.output_features[i] * row));
+                for rows in [1, 16, 17, 33, 63, 64, 128, 129] {
+                    let out = [0, 1].map(|i| at(3 + i, rows * pair.output_features[i] * pair.outputs[i].bytes()));
+                    let accepts = |x_rows| NemoChonkBf16PairProjection::check_buffers(pair, rows, at(0, x_rows * row), w, out).is_ok();
+                    let least = if pair.split_k || rows > 128 { rows } else { rows.div_ceil(32) * 32 };
+                    assert!(accepts(least) && !accepts(least - 1), "{} rows {rows}", pair.program_name());
+                }
             }
         }
 
