@@ -920,8 +920,8 @@ fn cpu_slot_modules(
 /// heterogeneous per-layer slot checkpoints.
 ///
 /// Uses the repo sparse checkpoint generator (`generate_sparse_checkpoint`, native geometry
-/// `H=4096, I=2048, E=288, topk=8, 45 layers`) because no real GLM Flash FITQ 2.0 slot
-/// checkpoint exists in cache yet (`#1028`/Ask `#333`; live serving verification deferred).
+/// `H=4096, I=2048, E=288, topk=8, 45 layers`) because end-to-end GLM Flash FITQ 2.0
+/// serving and live GPU verification are tracked in `#1133`.
 #[test]
 fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
     use crate::shared::{

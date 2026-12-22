@@ -2,8 +2,8 @@
 use super::*;
 use crate::shared::{
     experts::rtx::{
-        RtxExpertLayer, RtxSelectionPolicy, RtxShard,
-        exl3::{Exl3Tp2, Exl3Tp2Weights, glmf_fitq2},
+        RtxExpertLayer, RtxShard,
+        exl3::{Exl3Tp2, Exl3Tp2Weights, fitq2, glmf_fitq2},
     },
     memory::receipts::Inventory,
 };
@@ -27,13 +27,7 @@ pub(super) fn requests(
     policy: impl Into<RoutedPrograms>,
 ) -> Result<Package> {
     let policy = policy.into();
-    let selection = if policy.decode == Policy::Int8 {
-        RtxSelectionPolicy::Int8Decode
-    } else if policy.c6_decode {
-        RtxSelectionPolicy::C6Decode
-    } else {
-        RtxSelectionPolicy::CanonicalDecode
-    };
+    let selection = fitq2::selection(policy);
     let [scratch, output] = glmf_fitq2::workspace_requests(package, tp, rows, policy)?;
     let owners = Exl3Tp2::allocation_layout_for_selection(
         package,

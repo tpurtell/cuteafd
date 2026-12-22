@@ -100,36 +100,15 @@ fn rtx_requests(
         for capacity in routed_policy.capacities(row_policy, rows_usize)? {
             let meta =
                 routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, routed_policy)?;
-            let is_slots = meta.get("fitq2_slots").is_some();
-            match programs {
-                Fitq2RoutedPrograms::Paired(pair) => {
-                    ensure!(
-                        !is_slots
-                            && meta
-                                .get("bits")
-                                .and_then(|v| v.as_array())
-                                .is_some_and(|bits| {
-                                    bits.iter()
-                                        .map(|b| b.as_u64().and_then(|n| usize::try_from(n).ok()))
-                                        .eq(pair.into_iter().map(Some))
-                                }),
-                        "GLM Flash paired FITQ 2.0 checkpoint requires paired {pair:?} export at {}",
-                        routed_policy.export(capacity)
-                    );
-                }
-                Fitq2RoutedPrograms::Slots(slots) => {
-                    ensure!(
-                        is_slots
-                            && meta
-                                .get("fitq2_slots")
-                                .and_then(|s| s.get("slot_class"))
-                                .and_then(|v| v.as_str())
-                                == Some(slots.class.name()),
-                        "GLM Flash FITQ 2.0 slot checkpoint requires slot class {} export at {}",
-                        slots.class.name(),
-                        routed_policy.export(capacity)
-                    );
-                }
+            let export = routed_policy.export(capacity);
+            programs
+                .check_slot_export(&meta)
+                .with_context(|| format!("GLM Flash FITQ 2.0 routed export {export}"))?;
+            if let Fitq2RoutedPrograms::Paired(pair) = programs {
+                ensure!(
+                    meta["bits"] == serde_json::json!(pair),
+                    "GLM Flash paired FITQ 2.0 checkpoint requires paired {pair:?} export at {export}"
+                );
             }
         }
     }
@@ -924,8 +903,7 @@ mod tests {
 
     /// CPU test for GLM Flash FITQ 2.0 slot-ABI MTP draft mounting and `DraftBank::requests`
     /// (repo generators `generate_fixture_with_codes` & `generate_sparse_checkpoint`, no
-    /// synthetic `np.zeros`; live serving verification remains deferred until a real GLM Flash
-    /// FITQ 2.0 slot checkpoint exists after `#1028`/Ask `#333`).
+    /// synthetic `np.zeros`; end-to-end serving and live GPU verification are tracked in `#1133`).
     #[test]
     fn glmf_fitq2_mtp_slot_mount_and_draft_bank() -> Result<()> {
         use crate::shared::experts::rtx::exl3::fitq2::fixture::{

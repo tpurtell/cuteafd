@@ -114,8 +114,8 @@ pub fn preload_fitq2_modules<'a>(
     )
 }
 
-/// How a lane picks its exports: canonical decode over the 16-bit or the INT8 decode capacities.
-fn selection(programs: RoutedPrograms) -> RtxSelectionPolicy {
+/// How a lane picks its exports: INT8 decode, C6 decode, or canonical 16-bit decode.
+pub fn selection(programs: RoutedPrograms) -> RtxSelectionPolicy {
     if programs.decode == Policy::Int8 { RtxSelectionPolicy::Int8Decode }
     else if programs.c6_decode { RtxSelectionPolicy::C6Decode }
     else { RtxSelectionPolicy::CanonicalDecode }
@@ -1584,5 +1584,27 @@ mod tests {
         drop(weights);
         assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
         Ok(())
+    }
+
+    #[test]
+    fn selection_prefers_int8_over_c6_and_canonical() {
+        for prefill in [Policy::Exact, Policy::Int8] {
+            assert_eq!(
+                selection(RoutedPrograms { prefill, decode: Policy::Exact, c6_decode: false }),
+                RtxSelectionPolicy::CanonicalDecode
+            );
+            assert_eq!(
+                selection(RoutedPrograms { prefill, decode: Policy::Exact, c6_decode: true }),
+                RtxSelectionPolicy::C6Decode
+            );
+            assert_eq!(
+                selection(RoutedPrograms { prefill, decode: Policy::Int8, c6_decode: false }),
+                RtxSelectionPolicy::Int8Decode
+            );
+            assert_eq!(
+                selection(RoutedPrograms { prefill, decode: Policy::Int8, c6_decode: true }),
+                RtxSelectionPolicy::Int8Decode
+            );
+        }
     }
 }
