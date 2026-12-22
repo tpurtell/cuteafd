@@ -372,6 +372,7 @@ shared_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_SPARK_INTAKE=$intak
   -e "CUTEAFD_ATTENTION_PLACEMENT=$attention_placement" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill"
   -e "CUTEAFD_EXL3_PREFILL=$fitq_prefill"
   -e "CUTEAFD_SPARK_ADMISSION_TIMEOUT_SECONDS=${CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS:-900}")
+# Called after the plan, whose answer has replaced `auto` in fitq_decode; without an answer the server keeps its own default.
 if [[ $fitq_decode != *auto* ]]; then
   shared_env_args+=(-e "CUTEAFD_EXL3_DECODE=$fitq_decode")
 fi
