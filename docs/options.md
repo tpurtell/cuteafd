@@ -1851,7 +1851,8 @@ one part at INT8 is a diagnostic, not INT8 decode.
 - **Stays at 16 bits:** the LM head and an external drafter.
 - **One launch for matrices with the same input:** the shared expert's gate and up run together, and so do the
   attention's `q`, `k`, `v` and `index_qk`. The weights stay as they are and the output bits don't change. A layer whose
-  matrices differ in code or input signs runs them one by one. The start-up line `Qwen4 trellis input rotations` counts
+  matrices differ in code runs them one by one. The matrices of one input must name the same `sign_in` record in the
+  checkpoint, as they do in every FITQ 2.0 checkpoint so far; INT8 decode of any other core is refused. The start-up line `Qwen4 trellis input rotations` counts
   the groups that run as one launch (`int8_decode_stacks`).
 - **Memory:** the decode slot of each card gets one INT8 scratch buffer sized for 64 rows, and its row buffer grows to the
   widest of these launches. The routed INT8 exports use the buffers of the 16-bit ones.

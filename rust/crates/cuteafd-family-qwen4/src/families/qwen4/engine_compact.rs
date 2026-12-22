@@ -28,8 +28,7 @@
 //! decode graphs; bucketed live graphs are not qualified for them.
 //!
 //! EXL3_DECODE=int8 runs the attention's four input projections, and the shared expert's gate and
-//! up, each as one launch over the matrices' own weights ([`A8_STACKS`]) where they have one code and
-//! equal input signs. Its rows lie as `attn_post_c` and the SwiGLU read them, so no pack follows.
+//! up, each as one launch over the matrices' own weights ([`A8_STACKS`]) where they have one code. Its rows lie as `attn_post_c` and the SwiGLU read them, so no pack follows.
 use super::*;
 use crate::shared::dense_trellis::{codebook, CoreHead, CoreWeights, Projection, ProjectionLayout, ProjectionScratch};
 use crate::families::qwen4::weights::SplitWeights;
@@ -125,12 +124,9 @@ struct Rank<'a> {
 }
 
 impl<'a> Rank<'a> {
-    /// The one launch that serves these matrices of a layer in the decode slot: they have one code, their stored input
-    /// signs are equal, and the slot decodes in INT8. Otherwise they run one by one.
+    /// The one launch that serves these matrices of a layer in the decode slot: they have one code, and the slot decodes
+    /// in INT8. Otherwise they run one by one. Admission (`check_stack_signs`) and the load made sure that their signs are equal.
     fn stack(&self, matrices: &[&CoreWeights<'_>]) -> Option<&A8Stack<'a>> {
-        let mut classes = matrices.iter().map(|w| self.ingress.get(&(w.suh.buffer.ptr as usize)));
-        let first = classes.next()??;
-        if !classes.all(|class| class == Some(first)) { return None; }
         let key = a8_stack_key(&matrices.iter().map(|w| key(w)).collect::<Vec<_>>())?;
         self.stacks.iter().find(|stack| *stack.key() == key)
     }
@@ -384,7 +380,15 @@ impl<'a> Qwen4Engine<'a> {
             inputs.push((weights.suh.buffer.ptr as usize, signs));
         }
         let ingress = input_classes(inputs);
-        Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Trellis(projections), ingress, stacks })
+        let built = Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Trellis(projections), ingress, stacks };
+        for layer in layers.iter().copied().chain(self.weights.mtp.iter().filter(|_| rank == 0).map(|m| &m.layer)) {
+            for (_, matrices) in A8_STACKS.iter().filter_map(|group| Self::layer_stack(&built, layer, group)) {
+                let classes = matrices.iter().map(|w| built.ingress.get(&(w.suh.buffer.ptr as usize))).collect::<Vec<_>>();
+                ensure!(classes[0].is_some() && classes.windows(2).all(|pair| pair[0] == pair[1]),
+                    "Qwen4 MoE stacked INT8 decode: matrices of one sign_in record were loaded with different signs");
+            }
+        }
+        Ok(built)
     }
 
     /// fp8-compact: every `(K, N)` of the rank's layers bound at the decode slot's GEMV stage
