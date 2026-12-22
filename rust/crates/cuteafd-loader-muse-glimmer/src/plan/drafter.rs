@@ -234,7 +234,8 @@ impl GlimmerDrafter {
             ensure!(
                 names.contains("nvfp4_w4a16_linear_bf16"),
                 "Glimmer W4A16_NVFP4 DFlash-2 requires nvfp4_w4a16_linear_bf16 in PROGRAMS.json \
-                 (rebuild with CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON or union nvfp4_w4a16 export)"
+                 (rebuild with CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON, which exports both \
+                 nvfp4_w4a16_linear_bf16 and Glimmer's draft_bf16 projections)"
             );
         }
         for (k, n) in self.required_bf16_shapes()? {
@@ -242,7 +243,8 @@ impl GlimmerDrafter {
             ensure!(
                 names.contains(stem.as_str()),
                 "Glimmer {:?} DFlash-2 (TP{}) requires {stem} in PROGRAMS.json \
-                 (rebuild with CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON)",
+                 (rebuild with CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON so --dense-trellis-families \
+                 includes glimmer; the union placement job does not include glimmer yet)",
                 self.representation,
                 self.draft_ranks()
             );

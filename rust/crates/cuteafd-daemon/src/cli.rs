@@ -858,6 +858,31 @@ mod tests {
     }
 
     #[test]
+    fn glimmer_tp2_dflash_defaults_off_and_preserves_explicit_true() {
+        use clap::{CommandFactory, FromArgMatches};
+        for split in [false, true] {
+            for draft in [false, true] {
+                for explicit in [None, Some("false"), Some("true")] {
+                    let mut argv = vec![
+                        "cuteafd", "serve-muse-glimmer", "--snapshot", "/model", "--native-lib", "/native.so",
+                    ];
+                    if split { argv.extend(["--split-device", "1"]); }
+                    if draft { argv.extend(["--draft", "/draft"]); }
+                    if let Some(value) = explicit { argv.extend(["--tp2-dflash", value]); }
+                    let matches = super::Cli::command().try_get_matches_from(argv).unwrap();
+                    let mut cli = super::Cli::from_arg_matches(&matches).unwrap();
+                    super::resolve_tp2_dflash(&mut cli.command, &matches).unwrap();
+                    let super::Commands::ServeMuseGlimmer(args) = cli.command else {
+                        panic!("expected ServeMuseGlimmer");
+                    };
+                    assert_eq!(args.tp2_dflash, explicit == Some("true"),
+                        "split={split} draft={draft} explicit={explicit:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_serve_and_golden_commands_check_their_own_p3d_family_records() {
         use clap::Parser;
         for (family, commands) in [

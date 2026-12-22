@@ -2509,6 +2509,7 @@ fi
 if [[ "$tp2_dflash_supported" == 1 && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && "$split" != off ]]; then
   tp2_dflash_default=on
   [[ "$family" != kimi_k3 ]] || tp2_dflash_default=auto
+  [[ "$family" != muse_glimmer ]] || tp2_dflash_default=off
 fi
 tp2_dflash="$(get TP2_DFLASH "$tp2_dflash_default")"
 case "$tp2_dflash" in on|off) ;; auto) [[ "$family" == kimi_k3 && -z "$(get TP2_DFLASH)" ]] || release_die "TP2_DFLASH must be on or off" ;; *) release_die "TP2_DFLASH must be on or off" ;; esac

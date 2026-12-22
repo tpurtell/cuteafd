@@ -86,9 +86,9 @@ Set `CONSOLE_TEXT=off` to hide it.
 Audio resolves to off. Speculative drafting defaults to native `W4A16_NVFP4`
 DFlash-2 (`SPECULATOR=dflash2`, default
 `SPECULATOR_MODEL_ID=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`,
-`DRAFT_KV_CACHE=fp8|bf16|i8`, `TP2_DFLASH=on|off` on 2× RTX, plus BF16
-assistant compatibility; `SPECULATOR=off` disables it; see
-[Muse-Glimmer](models/muse_glimmer.md)). Prefix snapshots and host
+`DRAFT_KV_CACHE=fp8|bf16|i8`, `TP2_DFLASH=off|on` on 2× RTX (`off` default
+until live 2× RTX qualification `#1086`), plus BF16 assistant compatibility;
+`SPECULATOR=off` disables it; see [Muse-Glimmer](models/muse_glimmer.md)). Prefix snapshots and host
 offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
 Glimmer runs one prefill wave of up to 4,096 rows. Sliding attention appends
 at most `DECODE_ROWS` rows at a time. `PREFILL_PACKING=unrestricted` (default)
@@ -404,8 +404,9 @@ Concurrency defaults to 16 and supports up to 64 sequences.
 The default is one lane and 64 decode rows; serving and `muse-glimmer-golden`
 both accept `DECODE_ROWS` up to 128 (`native_draft_block = 15` for DFlash-2).
 `DRAFT_KV_CACHE` selects the DFlash-2 ring format (`fp8` default, `bf16`, or
-`i8`), and `TP2_DFLASH` defaults to `on` on 2× RTX (`off` keeps the whole
-drafter on GPU 0). Graphs use masked rows at a fixed width, so leave
+`i8`), and `TP2_DFLASH` defaults to `off` on 2× RTX (keeping the whole drafter
+on GPU 0 until live 2× RTX qualification `#1086`; set `TP2_DFLASH=on` to split
+it across both GPUs). Graphs use masked rows at a fixed width, so leave
 `DECODE_GRAPH_BUCKETS` at `auto` or `off`.
 `PREFILL_ROWS` and `PREFILL_WAVES` request a prefill shape from the planner.
 Promoted release cards remain pending Stage B (`#1085`).

@@ -1126,6 +1126,52 @@ fn drafter_contract_validates_nvfp4_bf16_softcap_and_manifest() -> Result<()> {
     write_synthetic_glimmer_drafter(&bad_mult_dir, &bad_mult, true)?;
     assert!(GlimmerDrafter::inspect(&cfg, &bad_mult_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false).is_err());
 
+    // Refusal checks for mismatched hidden size, vocab size, target_layer_ids, and sliding_window.
+    let assert_refused = |label: &str, mut raw: serde_json::Value, needle: &str| -> Result<()> {
+        let bad_case = dir.path().join(format!("drafter-refuse-{label}"));
+        std::fs::create_dir_all(&bad_case)?;
+        std::fs::write(bad_case.join("config.json"), serde_json::to_vec(&raw)?)?;
+        let err = GlimmerDrafter::inspect(&cfg, &bad_case, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false)
+            .expect_err(&format!("expected refusal for {label}"));
+        let msg = format!("{err:#}");
+        assert!(msg.contains(needle), "{label}: expected {needle:?} in {msg:?}");
+        raw.take();
+        Ok(())
+    };
+    {
+        let mut wrong_hidden = synthetic_glimmer_drafter_config(true);
+        wrong_hidden["hidden_size"] = serde_json::json!(4096);
+        assert_refused("wrong-hidden", wrong_hidden, "do not match target")?;
+
+        let mut wrong_vocab = synthetic_glimmer_drafter_config(true);
+        wrong_vocab["vocab_size"] = serde_json::json!(128_000);
+        assert_refused("wrong-vocab", wrong_vocab, "do not match target")?;
+
+        let mut wrong_window = synthetic_glimmer_drafter_config(true);
+        wrong_window["sliding_window"] = serde_json::json!(1024);
+        assert_refused("wrong-window", wrong_window, "sliding_window")?;
+
+        let mut missing_window = synthetic_glimmer_drafter_config(true);
+        missing_window.as_object_mut().unwrap().remove("sliding_window");
+        assert_refused("missing-window", missing_window, "sliding_window")?;
+
+        let mut empty_taps = synthetic_glimmer_drafter_config(true);
+        empty_taps["dflash_config"]["target_layer_ids"] = serde_json::json!([]);
+        assert_refused("empty-taps", empty_taps, "target_layer_ids")?;
+
+        let mut dup_taps = synthetic_glimmer_drafter_config(true);
+        dup_taps["dflash_config"]["target_layer_ids"] = serde_json::json!([1, 13, 13, 37, 49]);
+        assert_refused("duplicate-taps", dup_taps, "target_layer_ids")?;
+
+        let mut oob_taps = synthetic_glimmer_drafter_config(true);
+        oob_taps["dflash_config"]["target_layer_ids"] = serde_json::json!([1, 13, 25, 37, 52]);
+        assert_refused("oob-taps", oob_taps, "target_layer_ids")?;
+
+        let mut neg_taps = synthetic_glimmer_drafter_config(true);
+        neg_taps["dflash_config"]["target_layer_ids"] = serde_json::json!([-1, 13, 25, 37, 49]);
+        assert_refused("negative-taps", neg_taps, "nonnegative integers")?;
+    }
+
     // End-to-end admission with NVFP4 drafter (TP1, TP2 whole, TP2 split), BF16 drafter,
     // and SPECULATOR=off; plus TP2_DFLASH rejected on TP1 or without drafter.
     let manifest_path = dir.path().join("PROGRAMS_full.json");
@@ -1178,6 +1224,7 @@ fn drafter_contract_validates_nvfp4_bf16_softcap_and_manifest() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires cached Muse-Glimmer / NVFP4-assistant snapshots (set CUTEAFD_DEPLOYMENT_TEST_HF_HOME)"]
 fn real_checkpoint_dflash2_admission_and_memory_breakdown() -> Result<()> {
     use cuteafd_core::memory_layout::Category;
     use cuteafd_loader_plan::plan::testing::{BudgetedPlanInput, SimCluster};
@@ -1195,12 +1242,13 @@ fn real_checkpoint_dflash2_admission_and_memory_breakdown() -> Result<()> {
     let drafter = hub.join(
         "models--meta-models--Muse-Glimmer-1.5-30B-NVFP4-assistant/snapshots/29586efd3008f8df8f0c6fd573ec283e3cd85e43",
     );
-    if !bf16.join("config.json").is_file()
-        || !fitq.join("config.json").is_file()
-        || !drafter.join("model.safetensors").is_file()
-    {
-        return Ok(());
-    }
+    anyhow::ensure!(
+        bf16.join("config.json").is_file()
+            && fitq.join("config.json").is_file()
+            && drafter.join("model.safetensors").is_file(),
+        "missing cached Muse-Glimmer / NVFP4-assistant snapshots under {}",
+        hub.display()
+    );
 
     for (label, target_path, is_fitq) in [
         ("BF16", bf16.as_path(), false),
