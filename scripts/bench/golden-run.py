@@ -210,6 +210,7 @@ def _load(name, path):
 hwlock = _load('hwlock', REPO / 'scripts/hw/peerswarm_resource.py')
 rtx_power_lock = _load('rtx_power_lock', REPO / 'scripts/hw/rtx_power_lock.py')
 cards = _load('wip_cards', REPO / 'scripts/bench/wip-cards.py')
+checkpoint_family = _load('checkpoint_family', REPO / 'scripts/lib/checkpoint-family.py')
 spark_plan = _load('golden_spark_plan', REPO / 'scripts/bench/golden_spark_plan.py')
 
 
@@ -1372,17 +1373,19 @@ def cli_from_help(text):
 
 
 def validate_golden_cli(state, arm, text):
+    """Return the sealed CLI options with this arm's arguments overlaid on its defaults."""
     parser, defaults = cli_from_help(text)
     argv = run_args(state, arm)[1:]
     parsed = vars(parser.parse_args(argv))
+    options = defaults.copy()
+    options.update({'--' + key.replace('_', '-'): value for key, value in parsed.items() if value is not None})
     for flag in WRITERS:
         value = parsed.get(flag[2:].replace('-', '_'))
         if value is not None and not (value == OUT or value.startswith(OUT + '/')):
             raise ValueError(f'{flag}: write outputs under the arm directory ({flag} {{out}}/NAME)')
 
     def number(flag):
-        value = parsed.get(flag[2:].replace('-', '_'))
-        value = value if value is not None else defaults.get(flag)
+        value = options.get(flag)
         if value is None:
             return None
         try:
@@ -1410,7 +1413,44 @@ def validate_golden_cli(state, arm, text):
     if not (waves == 0 and defaults.get('--prefill-waves') == '0'):
         if waves is not None and not 1 <= waves <= 4:
             raise ValueError('--prefill-waves must be in 1..4')
-    return any('--check-headers' in action.option_strings for action in parser._actions)
+    return options
+
+
+def check_flash_next_programs(name, slot, options, env):
+    """Both Qwen architectures share qwen4-golden. Only Flash Next uses qwen4_*."""
+    config = json.loads(checkpoint_config(options['--snapshot']).read_text())
+    # Match Qwen4Config::from_config, including text-only Flash Next snapshots.
+    family = checkpoint_family.FAMILIES.get(config.get('model_type'))
+    text = config.get('text_config') or config
+    if family == 'qwen4_moe' or (family != 'qwen4' and text.get('model_type') != 'qwen4_exp_text'):
+        return
+
+    # FixedProgram sites shared by whole layers and head split. Live rows, PLE
+    # and qwen42_* depend on the execution path.
+    required = {'qwen4_hc_pre', 'qwen4_hc_post_pre', 'qwen4_hc_post', 'qwen4_router_scores'}
+    if options.get('--split-device') is None and 'CUTEAFD_QWEN_SPLIT_DEVICE' not in env:
+        required.add('qwen4_shared')  # Head-split layers use qwen42_shared.
+    # Mirror qwen4::required_fp8_programs for the selected core, KV and head.
+    if options.get('--fp8-decode') == 'true':
+        rows = (options.get('--decode-rows') or 'auto').strip().lower()
+        decode = 64 if rows == 'auto' or int(rows) <= 64 else 128
+        required.update(f'qwen4_{op}_w8_m{cap}' for cap in (decode, 4096)
+                        for op in ('gdn', 'attn_projection', 'attn_o'))
+        key, _, value = (options.get('--gqa-kv-cache') or 'fp8').partition(':')
+        layout = key if not value or key == value else f'{key}_{value}'
+        required.add('qwen4_attn_post_c' + ('' if layout == 'bf16' else f'_kv_{layout}'))
+    if options.get('--mtp-fp8-head') == 'true':
+        required.add('qwen4_head_fp8')
+
+    path = Path(slot['root']) / 'workspace/.cuteafd-wip/PROGRAMS.json'
+    manifest = json.loads(path.read_text())
+    programs = manifest.get('programs') if isinstance(manifest, dict) else None
+    if not isinstance(programs, list):
+        raise ValueError(f'arm {name}: {path} lacks a programs array')
+    missing = required.difference(p['name'] for p in programs if isinstance(p, dict) and isinstance(p.get('name'), str))
+    if missing:
+        raise ValueError(f"arm {name}: {slot['instance']}:{slot['slot']} PROGRAMS.json lacks Flash Next "
+                         f"programs {', '.join(sorted(missing))}; use a coordinator slot exported with qwen4")
 
 
 def check_sealed_headers(state, name, arm, slot):
@@ -1456,8 +1496,10 @@ def preflight(state, arms, at_grant=True):
         if state['mode'] == 'golden' and state.get('sparks') and '--spark-memory-samples' in spark_plan.options(run_args(state, arm)):
             raise ValueError('--spark-memory-samples comes from the Spark measurements')
         if state['mode'] == 'golden':
-            supports_check_headers = validate_golden_cli(state, arm, sealed_help(slot, state['golden'][0]))
-            if supports_check_headers:
+            options = validate_golden_cli(state, arm, sealed_help(slot, state['golden'][0]))
+            if state['family'] == 'qwen4':
+                check_flash_next_programs(name, slot, options, arm['env'])
+            if '--check-headers' in options:
                 check_sealed_headers(state, name, arm, slot)
         if container_exists(container_name(state['task'], name)):
             raise ValueError(f"container {container_name(state['task'], name)} already exists "
