@@ -1838,7 +1838,7 @@ one part at INT8 is a diagnostic, not INT8 decode.
   that read each layer's codes at launch. They have the same choices: 16-bit decode by default, INT8 with `int8`.
 - **Programs:** the package must carry them. They are off by default: build with `-DCUTEAFD_FITQ_A8_DECODE=ON`, or
   `CUTEAFD_WIP_FITQ_A8_DECODE=ON` for a WIP slot. This adds one dense core program per projection shape
-  (`trellis_..._a8_decode`) and the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.
+  and one input step per input width (`trellis_..._a8_decode`), and the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.
   FITQ 2.0 uses FP32 row scales and requires programs tagged with `fitq_abi=1`.
 - **How a step picks its program:** the dense core goes by phase, so every decode and verify step runs the INT8 core and
   prefill keeps its own. The routed experts go by row count, as at 16 bits: steps of up to 64 rows run the INT8 decode
