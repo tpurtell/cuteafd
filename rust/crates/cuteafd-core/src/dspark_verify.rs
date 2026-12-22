@@ -65,10 +65,34 @@ pub fn verify_dspark_greedy(
 /// `None` disables EOS stopping for fixed-length numerical qualification.
 pub fn verify_dspark_greedy_vocab(inputs: &[u32], target_next: &[u32], eos: Option<u32>,
     remaining: usize, vocab: usize) -> Result<GreedyVerification, &'static str> {
+    verify_dspark_greedy_policy(inputs, target_next, eos, remaining, vocab, 0, crate::StopPolicy::default())
+}
+
+/// Vocabulary-parametric greedy verification honoring [`crate::StopPolicy`] at
+/// each per-row 0-based emitted index `generated + i`.
+///
+/// - `inputs[0]` (the previously emitted anchor) is rejected as an already-done
+///   EOS only when EOS stopping was NOT suppressed for that previous token
+///   (`generated == 0 || !policy.eos_stop_suppressed(generated - 1)`).
+/// - At step `i`, `token == eos` ends verification if and only if
+///   `!policy.eos_stop_suppressed(generated + i)`.
+/// - When `policy == StopPolicy::default()`, this is identical to
+///   [`verify_dspark_greedy_vocab`].
+pub fn verify_dspark_greedy_policy(
+    inputs: &[u32],
+    target_next: &[u32],
+    eos: Option<u32>,
+    remaining: usize,
+    vocab: usize,
+    generated: usize,
+    policy: crate::StopPolicy,
+) -> Result<GreedyVerification, &'static str> {
     if inputs.is_empty() || inputs.len() != target_next.len() {
         return Err("verification requires nonempty corresponding target rows");
     }
-    if remaining == 0 || eos == Some(inputs[0]) {
+    let anchor_eos_completed =
+        eos == Some(inputs[0]) && (generated == 0 || !policy.eos_stop_suppressed(generated - 1));
+    if remaining == 0 || anchor_eos_completed {
         return Err("completed request cannot verify another anchor");
     }
     if vocab == 0 || eos.is_some_and(|id| id as usize >= vocab)
@@ -87,7 +111,7 @@ pub fn verify_dspark_greedy_vocab(inputs: &[u32], target_next: &[u32], eos: Opti
         if matched {
             result.accepted_inputs += 1;
         }
-        result.eos = eos == Some(token);
+        result.eos = eos == Some(token) && !policy.eos_stop_suppressed(generated + i);
         result.length_limit = result.emitted.len() == remaining;
         if !matched || result.eos || result.length_limit {
             break;
@@ -190,5 +214,49 @@ mod tests {
         assert!(verify_dspark_greedy(&[10], &[11], 1, 0).is_err());
         assert!(verify_dspark_greedy(&[10], &[], 1, 1).is_err());
         assert!(verify_dspark_greedy(&[10], &[129280], 1, 1).is_err());
+    }
+
+    #[test]
+    fn policy_crosses_min_tokens_mid_round_and_matches_one_token_decode() {
+        let policy = crate::StopPolicy { ignore_eos: false, min_tokens: 3 };
+        // Start at generated = 1 (anchor was emitted at index 0 < 3).
+        // Row 0 -> index 1 (< 3, suppressed)
+        // Row 1 -> index 2 (< 3, suppressed)
+        // Row 2 -> index 3 (>= 3, UNMASKED -> must stop at row 2, NOT run to row 3!)
+        let inputs = [10, 11, 12, 1];
+        let target = [11, 12, 1, 99];
+        let spec = verify_dspark_greedy_policy(&inputs, &target, Some(1), 20, 129280, 1, policy).unwrap();
+        assert_eq!(spec.emitted, [11, 12, 1]);
+        assert_eq!(spec.accepted_inputs, 4); // anchor + 11 + 12 + matched eos draft 1
+        assert!(spec.eos);
+        assert!(!spec.length_limit);
+
+        // Even when an unmasked defense-in-depth stream emits EOS at index 1 (< 3)
+        // followed by a real EOS at index 3 (>= 3), verification continues past index 1
+        // and stops cleanly at index 3.
+        let inputs2 = [10, 1, 12, 13];
+        let target2 = [1, 12, 1, 99];
+        let spec2 = verify_dspark_greedy_policy(&inputs2, &target2, Some(1), 20, 129280, 1, policy).unwrap();
+        assert_eq!(spec2.emitted, [1, 12, 1]);
+        assert_eq!(spec2.accepted_inputs, 3);
+        assert!(spec2.eos);
+
+        // Anchor == EOS from a suppressed position (generated = 3 means anchor was at index 2 < 3)
+        // must NOT fail with "completed request cannot verify another anchor", even though the
+        // next emitted token (index 3 >= 3) is unmasked!
+        let next_after_suppressed = verify_dspark_greedy_policy(&[1, 20], &[20, 1], Some(1), 10, 129280, 3, policy).unwrap();
+        assert_eq!(next_after_suppressed.emitted, [20, 1]);
+        assert!(next_after_suppressed.eos);
+
+        // Anchor == EOS when anchor WAS at an unmasked position (generated = 4 -> index 3 >= 3)
+        // is still rejected as an already-completed request.
+        assert!(verify_dspark_greedy_policy(&[1, 20], &[20, 21], Some(1), 10, 129280, 4, policy).is_err());
+
+        // ignore_eos = true never stops on EOS (anchor or emitted), only on mismatch or remaining.
+        let ignore = crate::StopPolicy { ignore_eos: true, min_tokens: 0 };
+        let res = verify_dspark_greedy_policy(&[1, 1, 1], &[1, 1, 1], Some(1), 2, 129280, 5, ignore).unwrap();
+        assert_eq!(res.emitted, [1, 1]);
+        assert!(!res.eos);
+        assert!(res.length_limit);
     }
 }

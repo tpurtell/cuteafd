@@ -457,17 +457,15 @@ impl Reserving for Active<'_> {
 impl Active<'_> {
     /// Selects from a host logits row (a whole-prompt cache hit's retained row).
     fn select(&mut self, logits: &[f32]) -> Result<u32> {
-        let position = self.placement.len as u64;
-        let mask = match self.constraint.as_mut() {
-            Some(state) => state.mask()?,
-            None => None,
-        };
-        let token = self.job.sampling.select_token(logits, mask, position)
-            .map_err(|e| anyhow::anyhow!("sampling: {e:?}"))? as u32;
-        if let Some(state) = self.constraint.as_mut() {
-            state.accept(token)?;
-        }
-        Ok(token)
+        crate::shared::token_io::select_host_with_stop(
+            self.constraint.as_mut(),
+            self.job.sampling,
+            logits,
+            self.placement.len as u64,
+            &self.job.stop_token_ids,
+            0,
+            self.job.stop_policy(),
+        )
     }
 
     fn send(&self, chunk: InferenceChunk) -> Result<()> {
@@ -479,13 +477,16 @@ impl Active<'_> {
     fn emit(&mut self, token: u32) -> Result<bool> {
         crate::shared::probe::token(&self.job.probe, token);
         self.history.push(token);
+        let generated_before = self.generated;
         self.generated += 1;
         self.looped = self.loop_abort.push(token);
         self.buffered += 1;
+        let is_stop_token = self.job.stop_token_ids.contains(&token);
+        let suppressed = self.job.stop_policy().eos_stop_suppressed(generated_before);
         // A grammar that accepted one of its stop tokens has ended the request.
-        let stop = self.job.stop_token_ids.contains(&token)
+        let stop = (is_stop_token && !suppressed)
             || self.constraint.as_ref().is_some_and(|state| state.terminated());
-        if !stop {
+        if !is_stop_token && !stop {
             if let Some(content) = self.decoder.step(token)? {
                 self.send(InferenceChunk::Text { content, content_tokens: self.buffered })?;
                 self.buffered = 0;
@@ -592,7 +593,10 @@ fn prefill_group(engine: &GlmEngine<'_>, family: &GlmPrefix<'_, '_>,
             if job.events.is_closed() { return Ok(Err(anyhow::anyhow!("client went away"))); }
             if end != len { return Ok(Ok(())); }
             let mut batch = SelectBatch::default();
-            if let Err(error) = batch.push_next(job.sampling, constraint.as_mut(), *end as u64) {
+            if let Err(error) = batch.push_next_with_stop(
+                job.sampling, constraint.as_mut(), *end as u64,
+                engine.cfg.vocab_size, &job.stop_token_ids, job.stop_policy(),
+            ) {
                 return Ok(Err(error));
             }
             let selected = selector.select(&logits, &batch)?;
@@ -979,7 +983,10 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                             // prompt snapshot keeps that row (downloaded only when the cache retains).
                             let logits = logits.context("prefill produced no logits")?;
                             let mut batch = SelectBatch::default();
-                            batch.push_next(p.job.sampling, p.constraint.as_mut(), p.placement.len as u64)?;
+                            batch.push_next_with_stop(
+                                p.job.sampling, p.constraint.as_mut(), p.placement.len as u64,
+                                engine.cfg.vocab_size, &p.job.stop_token_ids, p.job.stop_policy(),
+                            )?;
                             let selected = selector.select(&logits, &batch)?;
                             p.first = Some(take(p.constraint.as_mut(), &selected[0])?);
                             if cache.enabled() && !probe::cold(&p.job.probe) {
@@ -1382,7 +1389,10 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Ope
     let mut batch = SelectBatch::default();
     for (i, ((a, rows), &start)) in active.iter().zip(&sequences).zip(&starts).enumerate() {
         // A grammar failure fails that sequence alone, after the step.
-        poisoned[i] = batch.push_sequence_isolated(a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1);
+        poisoned[i] = batch.push_sequence_isolated_with_stop(
+            a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1,
+            engine.cfg.vocab_size, &a.job.stop_token_ids, a.generated, a.job.stop_policy(),
+        );
     }
     phases[2] += timer.elapsed().as_secs_f64();
     cuteafd_transport::route_log::step(|| active.iter().zip(&sequences).map(|(a, s)| (a.id, s.len() as u32)).collect());

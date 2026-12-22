@@ -450,19 +450,17 @@ fn accept_rows(rows: &[u32], mut emit: impl FnMut(usize) -> Result<(u32, bool)>)
 }
 
 /// Selects (and commits) a token from host logits: a whole-prompt prefix hit's retained row.
-fn select_host(constraint: Option<&mut crate::shared::constraints::State<'_>>,
-    sampling: cuteafd_core::TargetSamplingParams, logits: &[f32], position: u64) -> Result<u32> {
-    let mut constraint = constraint;
-    let mask = match constraint.as_deref_mut() {
-        Some(state) => state.mask()?.map(<[u32]>::to_vec),
-        None => None,
-    };
-    let token = sampling.select_token(logits, mask.as_deref(), position)
-        .map_err(|e| anyhow::anyhow!("sampling: {e:?}"))? as u32;
-    if let Some(state) = constraint {
-        state.accept(token)?;
-    }
-    Ok(token)
+fn select_host(
+    constraint: Option<&mut crate::shared::constraints::State<'_>>,
+    sampling: cuteafd_core::TargetSamplingParams,
+    logits: &[f32],
+    position: u64,
+    stop_token_ids: &[u32],
+    policy: cuteafd_core::StopPolicy,
+) -> Result<u32> {
+    crate::shared::token_io::select_host_with_stop(
+        constraint, sampling, logits, position, stop_token_ids, 0, policy,
+    )
 }
 
 impl Active<'_> {
@@ -476,13 +474,16 @@ impl Active<'_> {
         probe::token(&self.job.probe, token);
         self.history.push(token);
         self.digest = digest(self.digest, token);
+        let generated_before = self.generated;
         self.generated += 1;
         self.looped = self.loop_abort.push(token);
         self.buffered += 1;
+        let is_stop_token = self.job.stop_token_ids.contains(&token);
+        let suppressed = self.job.stop_policy().eos_stop_suppressed(generated_before);
         // A grammar that accepted one of its stop tokens has ended the request.
-        let stop = self.job.stop_token_ids.contains(&token)
+        let stop = (is_stop_token && !suppressed)
             || self.constraint.as_ref().is_some_and(|state| state.terminated());
-        if !stop {
+        if !is_stop_token && !stop {
             if let Some(content) = self.decoder.step(token)? {
                 self.send(InferenceChunk::Text { content, content_tokens: self.buffered })?;
                 self.buffered = 0;
@@ -1190,7 +1191,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                             probe::host_row(&p.job.probe, p.tokens.len(), logits);
                         }
                         p.constraint.as_mut() }, p.job.sampling, logits,
-                        p.placement.len as u64),
+                        p.placement.len as u64, &p.job.stop_token_ids, p.job.stop_policy()),
                     (None, None) => Err(anyhow::anyhow!("prefill produced no logits")),
                 };
                 let first = match first {
@@ -1562,7 +1563,10 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
             let mut batch = SelectBatch::default();
             for (i, ((a, rows), &start)) in active.iter().zip(&sequences).zip(&starts).enumerate() {
                 // A grammar failure fails that sequence alone, after the step.
-                poisoned[i] = batch.push_sequence_isolated(a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1);
+                poisoned[i] = batch.push_sequence_isolated_with_stop(
+                    a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1,
+                    engine.cfg.vocab_size, &a.job.stop_token_ids, a.generated, a.job.stop_policy(),
+                );
             }
             Ok((selector.select(&logits, &batch)?, logits))
         });
@@ -1771,7 +1775,10 @@ fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
                 probe::device_rows(library, &p.job.probe, &logits, 0, 1, p.tokens.len())?;
             }
             let mut batch = SelectBatch::default();
-            batch.push_next(p.job.sampling, p.constraint.as_mut(), p.placement.len as u64)?;
+            batch.push_next_with_stop(
+                p.job.sampling, p.constraint.as_mut(), p.placement.len as u64,
+                engine.cfg.vocab_size, &p.job.stop_token_ids, p.job.stop_policy(),
+            )?;
             let selected = selector.select(&logits, &batch)?;
             p.first = Some(take(p.constraint.as_mut(), &selected[0])?);
         }
@@ -1896,7 +1903,10 @@ fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
                     probe::device_rows(cx.library, &job.probe, &logits, 0, 1, *len)?;
                 }
                 let mut batch = SelectBatch::default();
-                if let Err(error) = batch.push_next(job.sampling, constraint.as_mut(), *end as u64) {
+                if let Err(error) = batch.push_next_with_stop(
+                    job.sampling, constraint.as_mut(), *end as u64,
+                    engine.cfg.vocab_size, &job.stop_token_ids, job.stop_policy(),
+                ) {
                     return Ok(Err(error));
                 }
                 let selected = selector.select(&logits, &batch)?;

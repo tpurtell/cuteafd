@@ -128,7 +128,7 @@ fn score(serve: crate::cli::NativeServeArgs, spec: ProbeSpec, dump: &std::path::
     let (queue, worker) = super::v41_native_serve::start_worker(serve)?;
     let result = (|| -> Result<()> {
         let (events, mut receive) = tokio::sync::mpsc::unbounded_channel();
-        let request = NativeRequest { prefill_timing: None, image_groups: Vec::new(),
+        let request = NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(),
             prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(),
             constraint: None,
             images: Vec::new(),

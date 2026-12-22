@@ -805,6 +805,78 @@ impl SelectBatch {
         Ok(())
     }
 
+    /// Like [`Self::push_sequence_isolated`], additionally applying `policy`'s
+    /// `min_tokens` logit mask to every row `j` whose 0-based emitted index
+    /// `generated + j < policy.min_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_sequence_isolated_with_stop(
+        &mut self,
+        sampling: TargetSamplingParams,
+        constraint: Option<&crate::shared::constraints::State<'_>>,
+        input: &[u32],
+        first_position: u64,
+        vocab: usize,
+        stop_token_ids: &[u32],
+        generated: usize,
+        policy: cuteafd_core::StopPolicy,
+    ) -> Option<String> {
+        let base = self.rows.len();
+        let poisoned = self.push_sequence_isolated(sampling, constraint, input, first_position);
+        if poisoned.is_none() && policy.any_row_logit_masked(generated, input.len()) {
+            for (j, row) in self.rows[base..].iter_mut().enumerate() {
+                row.mask = policy.apply_logit_mask(row.mask.take(), vocab, stop_token_ids, generated + j);
+            }
+        }
+        poisoned
+    }
+
+    /// Like [`Self::push_next`], additionally applying `policy`'s `min_tokens`
+    /// logit mask for the first generated token (`generated = 0`).
+    pub fn push_next_with_stop(
+        &mut self,
+        sampling: TargetSamplingParams,
+        constraint: Option<&mut crate::shared::constraints::State<'_>>,
+        position: u64,
+        vocab: usize,
+        stop_token_ids: &[u32],
+        policy: cuteafd_core::StopPolicy,
+    ) -> Result<()> {
+        self.push_next(sampling, constraint, position)?;
+        if policy.eos_logit_masked(0) {
+            if let Some(row) = self.rows.last_mut() {
+                row.mask = policy.apply_logit_mask(row.mask.take(), vocab, stop_token_ids, 0);
+            }
+        }
+        Ok(())
+    }
+
+}
+
+/// Selects (and commits) a token from host logits (e.g. a whole-prompt prefix
+/// hit's retained row), applying both any grammar mask and `policy`'s
+/// `min_tokens` mask for `generated`.
+pub fn select_host_with_stop(
+    constraint: Option<&mut crate::shared::constraints::State<'_>>,
+    sampling: TargetSamplingParams,
+    logits: &[f32],
+    position: u64,
+    stop_token_ids: &[u32],
+    generated: usize,
+    policy: cuteafd_core::StopPolicy,
+) -> Result<u32> {
+    let mut constraint = constraint;
+    let grammar_mask = match constraint.as_deref_mut() {
+        Some(state) => state.mask()?.map(<[u32]>::to_vec),
+        None => None,
+    };
+    let mask = policy.apply_logit_mask(grammar_mask, logits.len(), stop_token_ids, generated);
+    let token = sampling
+        .select_token(logits, mask.as_deref(), position)
+        .map_err(|e| anyhow::anyhow!("sampling: {e:?}"))? as u32;
+    if let Some(state) = constraint {
+        state.accept(token)?;
+    }
+    Ok(token)
 }
 
 pub type RowResult = std::result::Result<Selected, TargetSamplingError>;
@@ -1770,6 +1842,75 @@ mod tests {
         let logits = [1.0f32, 2.0, 3.0, f32::NEG_INFINITY];
         let z: f64 = [1.0f64, 2.0, 3.0].iter().map(|v| (v - 3.0f64).exp()).sum();
         assert!((host_logprob(&logits, 2) - (-(z.ln()) as f32)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn select_batch_with_stop_matches_one_token_decode_across_min_tokens_boundary() {
+        let vocab = 40;
+        let stops = [1u32, 37u32];
+        let policy = cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 3 };
+        // Build logits where stop tokens dominate at every step.
+        let mut logits_per_step = Vec::new();
+        for step in 0..5 {
+            let mut row = vec![-5.0f32; vocab];
+            row[1] = 20.0;
+            row[37] = 19.0;
+            row[5 + step] = 10.0;
+            row[12 + step] = 9.5;
+            logits_per_step.push(row);
+        }
+
+        for sampling in [
+            TargetSamplingParams::greedy(),
+            TargetSamplingParams::new(0.7, 0.9, Some(16), 0.0, 777).unwrap(),
+        ] {
+            // 1. Single-token decode: prefill (generated=0) + 4 decode steps (generated=1..=4).
+            let mut single = Vec::new();
+            let first = select_host_with_stop(None, sampling, &logits_per_step[0], 10, &stops, 0, policy).unwrap();
+            assert!(!stops.contains(&first));
+            single.push(first);
+            for g in 1..5 {
+                let mut batch = SelectBatch::default();
+                assert!(batch.push_sequence_isolated_with_stop(
+                    sampling, None, &[single[g - 1]], 10 + g as u64, vocab, &stops, g, policy
+                ).is_none());
+                assert_eq!(batch.rows[0].mask.is_some(), g < 3);
+                let tok = TokenSelector::host_select(&logits_per_step[g], &batch.rows[0]).unwrap().token;
+                single.push(tok);
+            }
+
+            // 2. Speculative verify starting at generated=1 covering 4 rows (indices 1, 2, 3, 4),
+            //    crossing min_tokens=3 right between row 1 (masked) and row 2 (unmasked).
+            let mut spec_batch = SelectBatch::default();
+            let verify_inputs = [single[0], single[1], single[2], single[3]];
+            assert!(spec_batch.push_sequence_isolated_with_stop(
+                sampling, None, &verify_inputs, 11, vocab, &stops, 1, policy
+            ).is_none());
+            assert!(spec_batch.rows[0].mask.is_some()); // generated 1 < 3
+            assert!(spec_batch.rows[1].mask.is_some()); // generated 2 < 3
+            assert!(spec_batch.rows[2].mask.is_none()); // generated 3 >= 3
+            assert!(spec_batch.rows[3].mask.is_none()); // generated 4 >= 3
+            let spec_tokens: Vec<u32> = (0..4)
+                .map(|j| TokenSelector::host_select(&logits_per_step[1 + j], &spec_batch.rows[j]).unwrap().token)
+                .collect();
+            assert_eq!(spec_tokens, &single[1..], "spec verify must be bitwise identical to 1-token decode");
+            // First 3 tokens (0, 1, 2) must never be stop tokens; index 3 unmasks stops.
+            assert!(!stops.contains(&single[0]));
+            assert!(!stops.contains(&single[1]));
+            assert!(!stops.contains(&single[2]));
+            assert!(stops.contains(&single[3]), "expected stop token at index 3, got {}", single[3]);
+            if sampling.is_greedy() {
+                assert_eq!(single[3], 1);
+            }
+        }
+
+        // Default policy produces zero masks on push_next_with_stop and push_sequence_isolated_with_stop.
+        let mut default_batch = SelectBatch::default();
+        default_batch.push_next_with_stop(TargetSamplingParams::greedy(), None, 10, vocab, &stops, cuteafd_core::StopPolicy::default()).unwrap();
+        assert!(default_batch.rows[0].mask.is_none());
+        let mut masked_first = SelectBatch::default();
+        masked_first.push_next_with_stop(TargetSamplingParams::greedy(), None, 10, vocab, &stops, policy).unwrap();
+        assert!(masked_first.rows[0].mask.is_some());
     }
 }
 
