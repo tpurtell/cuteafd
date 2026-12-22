@@ -1860,7 +1860,7 @@ fn spark_offline_manifests(
 ) -> Result<Vec<Value>> {
     match routed {
         Fitq2RoutedPrograms::Paired(pair) => {
-            find_census_manifests(part.width, capacities, policy, part.expert_count, Some(pair))
+            find_census_manifests(part.width, capacities, policy, part.expert_count, pair)
         }
         Fitq2RoutedPrograms::Slots(_) => Ok(capacities.iter().map(|&capacity| offline_capacity_manifest(
             OfflineRecipe::Slots { spark: true }, part.width, part.expert_count, capacity, policy.routed_a8(capacity),
@@ -1873,69 +1873,29 @@ fn find_census_manifests(
     capacities: &[u32],
     policy: Policy,
     experts: usize,
-    spark_pair: Option<[usize; 2]>,
+    spark_pair: [usize; 2],
 ) -> Result<Vec<Value>> {
-    let rows = cuteafd_loader_plan::plan::layout::spark_slots::exl3_census();
-    let row = rows
-        .iter()
-        .find(|row| {
-            row["family"] == "qwen4_moe"
-                && row["format"] == "exl3"
-                && row["codebook"] == "fitq"
-                && row["width"].as_u64() == Some(width as u64)
-                && row["manifests"][0]["bits"] == serde_json::json!([4, FITQ_Q4K6])
-                && !row["compact"].as_bool().unwrap_or(false)
-        })
-        .with_context(|| format!("missing SM121 qwen4_moe FITQ census row for width {width}"))?;
-    let a16 = row["manifests"]
-        .as_array()
-        .context("SM121 census missing a16 manifests")?;
-    let a8 = row.get("a8_manifests").and_then(Value::as_array);
-    capacities
-        .iter()
-        .map(|&cap| {
-            let use_a8 = policy.routed_a8(cap);
-            let pool = a8.filter(|_| use_a8).unwrap_or(a16);
-            let mut m = pool
-                .iter()
-                .find(|entry| entry["capacity"].as_u64() == Some(u64::from(cap)))
-                .cloned()
-                .with_context(|| {
-                    format!(
-                        "SM121 qwen4_moe FITQ census lacks width{width}/m{cap}{}",
-                        if use_a8 { "-a8" } else { "" }
-                    )
-                })?;
-            // SM121 K4 fuses the top-k sum at some prefill capacities. General
-            // FITQ pairs use a separate sum kernel. Their only A16 buffer delta
-            // is the absence of arrive counters, leaving the same workspace
-            // as unfused decode at every width (#1009).
-            if spark_pair.is_some_and(|pair| pair != [4, FITQ_Q4K6])
-                && m.get("fitq_ws_a16_fused_sum").is_some()
-            {
-                let unfused = a16.iter()
-                    .find(|entry| entry["capacity"] == 1 && entry.get("fitq_ws_a16_fused_sum").is_none())
-                    .and_then(|entry| entry["buffers"].get("workspace"))
-                    .context("SM121 Qwen4 FITQ census missing unfused workspace")?;
-                m["buffers"]["workspace"] = unfused.clone();
-                m.as_object_mut().context("invalid SM121 FITQ census entry")?
-                    .remove("fitq_ws_a16_fused_sum");
-            }
-            // For 8 Sparks (EP2 x TP4: experts=128, width=128), adjust exact expert table extents
-            // when pricing offline from the width=128 census template.
-            if experts != 256 {
-                if let Some(bufs) = m.get_mut("buffers").and_then(Value::as_object_mut) {
-                    if let Some(off) = bufs.get_mut("expert_offsets").and_then(Value::as_object_mut) {
-                        off.insert("bytes".into(), serde_json::json!((experts + 1) * 4));
-                    }
-                    if let Some(cnt) = bufs.get_mut("expert_counts").and_then(Value::as_object_mut) {
-                        cnt.insert("bytes".into(), serde_json::json!(experts * 4));
-                    }
+    use cuteafd_loader_plan::plan::layout::spark_slots::{exl3_census, select_recorded_exl3_manifests};
+    let requested = match policy { Policy::Int8 => Request::Int8, Policy::Exact => Request::Exact };
+    let (mut manifests, _) = select_recorded_exl3_manifests(
+        exl3_census(), "qwen4_moe", ExpertGeometry::QWEN4_MOE, width.try_into()?, false,
+        Some(cuteafd_loader_io::Exl3Codebook::FitqF32), Some(&spark_pair), capacities, requested,
+    )?;
+    for m in &mut manifests {
+        // For 8 Sparks (EP2 x TP4: experts=128, width=128), adjust exact expert table extents
+        // when pricing offline from the width=128 census template.
+        if experts != 256 {
+            if let Some(bufs) = m.get_mut("buffers").and_then(Value::as_object_mut) {
+                if let Some(off) = bufs.get_mut("expert_offsets").and_then(Value::as_object_mut) {
+                    off.insert("bytes".into(), serde_json::json!((experts + 1) * 4));
+                }
+                if let Some(cnt) = bufs.get_mut("expert_counts").and_then(Value::as_object_mut) {
+                    cnt.insert("bytes".into(), serde_json::json!(experts * 4));
                 }
             }
-            Ok(m)
-        })
-        .collect()
+        }
+    }
+    Ok(manifests)
 }
 
 fn load_installed_manifests(
@@ -5287,13 +5247,13 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
     fn mixed_spark_census_excludes_k4_arrive_counters() -> Result<()> {
         let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(4096)?;
         for width in [512, 256, 128] {
-            let k4 = find_census_manifests(width, &caps, Policy::Exact, 256, Some([4, FITQ_Q4K6]))?;
+            let k4 = find_census_manifests(width, &caps, Policy::Exact, 256, [4, FITQ_Q4K6])?;
             let fused_bytes: u64 = k4.iter()
                 .map(|m| m["buffers"]["workspace"]["bytes"].as_u64().unwrap() - 776)
                 .sum();
             assert!(fused_bytes > 0);
             for pair in [QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_4BPW_PAIR] {
-                let mixed = find_census_manifests(width, &caps, Policy::Exact, 256, Some(pair))?;
+                let mixed = find_census_manifests(width, &caps, Policy::Exact, 256, pair)?;
                 assert!(mixed.iter().all(|m| m["buffers"]["workspace"]["bytes"] == 776));
                 assert_eq!(
                     exl3_workspace_bytes(&mixed, false, Exl3Epilogue::Sum)? + fused_bytes,

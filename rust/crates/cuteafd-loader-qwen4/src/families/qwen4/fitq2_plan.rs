@@ -4452,7 +4452,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_input_end_to_end_rtx_all_pairs_and_sparks_4_6_and_plain8_core() -> Result<()> {
+    fn plan_input_end_to_end_rtx_and_sparks_all_pairs_and_plain8_core() -> Result<()> {
         // 1. Full 40-layer Qwen4 MoE FITQ 2.0 through `PlanInput::plan_spark_count`:
         //    - 1x RTX & 2x RTX local across fq2p5+fq3p5, fq3p5+fq4p5, flat fq3p5, fq4+fq6, and plain8 core.
         let rtx_cases: &[(&str, Qwen4Fitq2FixtureSpec, [usize; 2])] = &[
@@ -4579,33 +4579,29 @@ mod tests {
                 );
             }
 
-            // For `4+6` (`FITQ_SPLIT_TIERS`), also run `PlanInput::plan_spark_count` end-to-end
-            // on 1, 2, and 4 Sparks!
-            if *pair == [4, FITQ_Q4K6] {
-                for sparks in [1usize, 2, 4] {
-                    let options = PlanOptions {
-                        layout: Some(make_layout_options(
-                            vec![96 << 30],
-                            128 << 30,
-                            Some(manifest.clone()),
-                        )),
-                        inventory_host_memory: Some((256 << 30, 128 << 30)),
-                        ..Default::default()
-                    };
-                    let report = input.plan_spark_count(&options, sparks, Some(sparks))?;
-                    assert!(
-                        report.fits && report.placement_supported && report.executable(),
-                        "{label} {sparks}sparks: hints={:?}",
-                        report.hints
-                    );
-                    let mem = report.memory_layout.as_ref().unwrap();
-                    assert_eq!(mem.devices.len(), 1 + sparks);
-                    assert!(mem.pool_tokens > 0);
-                    assert_eq!(report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
-                    for dev in &mem.devices {
-                        assert!(dev.used_bytes() <= dev.capacity_bytes);
-                        assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
-                    }
+            for sparks in [1usize, 2, 4] {
+                let options = PlanOptions {
+                    layout: Some(make_layout_options(
+                        vec![96 << 30],
+                        128 << 30,
+                        Some(manifest.clone()),
+                    )),
+                    inventory_host_memory: Some((256 << 30, 128 << 30)),
+                    ..Default::default()
+                };
+                let report = input.plan_spark_count(&options, sparks, Some(sparks))?;
+                assert!(
+                    report.fits && report.placement_supported && report.executable(),
+                    "{label} {sparks}sparks: hints={:?}",
+                    report.hints
+                );
+                let mem = report.memory_layout.as_ref().unwrap();
+                assert_eq!(mem.devices.len(), 1 + sparks);
+                assert!(mem.pool_tokens > 0);
+                assert_eq!(report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
+                for dev in &mem.devices {
+                    assert!(dev.used_bytes() <= dev.capacity_bytes);
+                    assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
                 }
             }
         }

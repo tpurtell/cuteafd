@@ -538,7 +538,7 @@ mod tests {
         for world in [3, 5, 6, 7] {
             assert!(matches!(spark_recipe(package, 2048, world), Err(SparkRecipeRefusal::UnevenFitq { .. })), "TP{world}");
         }
-        // FITQ packages exist for GLM Flash K4/K6 only.
+        // Reject invalid FITQ tags and other families.
         for wrong in ["glm:exl3-k4q4k6-fitq", "glmf:exl3-k34-fitq", "glmf:exl3-k4-fitq", "dsv4p:exl3-k4q4k6-fitq"] {
             assert!(matches!(spark_recipe(wrong, 2048, 4), Err(SparkRecipeRefusal::UnknownPackage(_))), "{wrong}");
         }
