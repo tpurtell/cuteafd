@@ -2700,7 +2700,14 @@ def test_prefill_coordinator_clock_and_ambiguous_receipt(tmp_path, monkeypatch):
     sweep = {'prefill': [{'length': 8192, 'attempts': [run]}]}
     calls = []
     monkeypatch.setattr(cards.prefill_timing, 'gpu0_oom_times', lambda *args: calls.append(args))
-    row, = cards.prefill_timing.correlate(None, sweep, log)
+    host = cards.socket.gethostname()
+    for other in (None, host + '-other'):
+        row, = cards.prefill_timing.correlate(None, sweep, log, coordinator_host=other)
+        assert row['send_to_prefill_wall_us'] == 486139
+        assert row['journal_host'] is None and row['gpu0_oom_unix_us'] is None
+    assert not calls
+    row, = cards.prefill_timing.correlate(None, sweep, log, coordinator_host=host)
+    assert row['journal_host'] == row['coordinator_host'] == host
     assert row['send_to_receipt_wall_us'] == 1139
     assert row['send_to_prefill_wall_us'] == 486139
     assert row['gpu0_oom_unix_us'] is None
@@ -2716,3 +2723,19 @@ def test_prefill_missing_log_keeps_client_window(tmp_path):
     assert row['sent_unix_us'] == run['request_window']['sent_unix_us']
     assert row['missing_or_ambiguous'] == ['request_received', 'request_dequeued', 'prefill_start']
     assert 'gpu0_oom_unix_us' not in row
+
+
+def test_prefill_schema_error_preserves_card_summary(tmp_path):
+    jobs, variants = _kv_quality_pair(tmp_path)
+    cards.mark_opt_in_kv_arms(jobs, variants, ['ctl', 'kv'])
+    job = jobs[1]
+    job['entry']['family'] = 'glm5_flash'
+    _write_quick_report(job)
+    path = Path(job['state']) / 'reports/run/report.json'
+    report = json.loads(path.read_text())
+    report['baseline']['card']['prefill']['runs'] = [{}]  # missing ttft_s
+    cards.save(path, report)
+    row = cards.summarize_job(job, 0)
+    assert row['prefill_timing_error'] == 'KeyError'
+    assert row['status'] == 'pass' and row['exit_code'] == 0
+    assert row['quality'] == 'fail' and row['opt_in_kv_quality']
