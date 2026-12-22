@@ -349,6 +349,74 @@ mod tests {
         Ok(())
     }
 
+    /// Two passes with an embedding exchange between them, as a draft step has, all queued before anything runs.
+    /// Whichever card runs ahead, each pass joins its own winners: both slots stay untouched until they are read.
+    #[test]
+    fn queued_passes_keep_their_slots_when_one_card_runs_ahead() -> Result<()> {
+        for ahead in 0..2 {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            for id in 0..2 { fixture.configure_memory(&library, id, 1 << 30)?; }
+            fixture.configure_device_flags(&library, 0)?;
+            fixture.peer_ordering_model(&library)?;
+            fixture.split_head_model(&library)?;
+            let devices = [0, 1].map(|id| Device { library: &library, id });
+            let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+            fixture.peer_runs_ahead(&library, streams[ahead].raw)?;
+            let ranks = [0, 1].map(|r| RankDevice { device: r as i32, stream: streams[r].raw });
+            const ROWS: usize = 4;
+            let row_bytes = VOCAB * 4;
+            let peer = PeerExchange::new_abortable(&library, ranks, 2, ROWS * row_bytes, ROWS * row_bytes)?;
+            let tag = || Tag::workspace("test/split-head");
+            let heads = HalfHeads::new(devices, ROWS, VOCAB, [tag(), tag()])?;
+            let logits = Allocation::new(devices[1], ROWS * row_bytes, tag())?;
+            let embedded = Allocation::new(devices[0], ROWS * row_bytes, tag())?;
+            devices[0].run(|| library.copy_h2d(embedded.buffer, &vec![0x7f; ROWS * row_bytes]))?;
+            let copy = devices[0].run(|| library.device_row_copy())?;
+            let passes = [[0, 1, 5, 7], [6, 2, 7, 3]].map(|picked| picked.map(|i| cases()[i].clone()));
+            let hidden = passes.iter().map(|rows| {
+                let owner = Allocation::new(devices[1], ROWS * row_bytes, tag())?;
+                devices[1].run(|| library.copy_h2d(owner.buffer, &bytes(&rows.concat())))?;
+                Ok(owner)
+            }).collect::<Result<Vec<_>>>()?;
+            let selected = [Allocation::new(devices[1], ROWS * 8, tag())?, Allocation::new(devices[1], ROWS * 8, tag())?];
+            for (pass, (hidden, selected)) in hidden.iter().zip(&selected).enumerate() {
+                if pass > 0 {
+                    peer.push(0, 1, embedded.buffer.ptr, ROWS * row_bytes)?;
+                    peer.wait(1, 1)?;
+                    peer.signal(1, 1)?;
+                    peer.wait(0, 1)?;
+                }
+                let out = HeadOutput { logits: logits.buffer, ids: view(selected.buffer, 0, ROWS * 4)?,
+                    statuses: view(selected.buffer, ROWS * 4, ROWS * 4)? };
+                // SAFETY: fixture host memory; every buffer outlives the drained streams.
+                unsafe {
+                    heads.run(&peer, [0, 1], streams[1].raw, ROWS, hidden.buffer, out, false, |card, input| {
+                        devices[card].run(|| {
+                            let columns = view(input, card * row_bytes / 2, input.bytes - card * row_bytes / 2)?;
+                            copy.launch_rows(heads.logits(card, ROWS)?, columns, row_bytes / 2, ROWS, row_bytes / 2,
+                                row_bytes, streams[card].raw)?;
+                            heads.pick(card, ROWS, streams[card].raw)
+                        })
+                    })?;
+                }
+            }
+            for stream in &streams { stream.drain()?; }
+            for (rows, selected) in passes.iter().zip(&selected) {
+                let mut host = vec![0u8; ROWS * 8];
+                devices[1].run(|| library.copy_d2h_quiescent(&mut host, selected.buffer))?;
+                let got = host.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>();
+                let want = rows.iter().map(|row| TargetSamplingParams::greedy().select_token(row, None, 0).unwrap() as u32)
+                    .chain([0; ROWS]).collect::<Vec<_>>();
+                assert_eq!(got, want, "card {ahead} ahead");
+            }
+            peer.publish_abort()?;
+            peer.drain_compute()?;
+            peer.finish_terminal(true);
+        }
+        Ok(())
+    }
+
     #[test]
     fn warming_records_both_halves_and_sends_nothing() -> Result<()> {
         let fixture = Fixture::build_for_tests()?;

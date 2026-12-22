@@ -272,8 +272,9 @@ extern "C" cuteafd_status_t cuteafd_cuda_logits_greedy_f32_async(
 
 namespace {
 
-// The better of two winners per row, as `logits_greedy_f32_kernel` would have chosen over both parts
-// at once: part 0 holds the lower ids, so it keeps ties. A NaN score marks a part with a non-finite logit.
+// The better of two winners per row. With status 0 it is the one `logits_greedy_f32_kernel` chooses over both
+// parts at once: part 0 holds the lower ids, so it keeps ties. A NaN score marks a part with a non-finite logit;
+// the row then gets status 1 and some token of the row, not always the one that kernel leaves there.
 __global__ void greedy_join_f32_kernel(
     const uint32_t* __restrict__ ids0, const float* __restrict__ scores0, const uint32_t* __restrict__ ids1,
     const float* __restrict__ scores1, uint32_t split, uint32_t rows, uint32_t* __restrict__ out_ids,

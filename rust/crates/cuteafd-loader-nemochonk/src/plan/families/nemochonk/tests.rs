@@ -5395,7 +5395,7 @@ mod fitq2_native_tests {
             assert_eq!(ids(&one), [at(0, "nemochonk.head.blas"), at(0, "nemochonk.head.logits"),
                 at(0, "nemochonk.head.trellis.scratch")]);
             assert_eq!(ids(&two), [at(0, "nemochonk.r0.head.half"), at(0, "nemochonk.r0.head.trellis.scratch"),
-                at(1, "nemochonk.head.blas"), at(1, "nemochonk.head.half"), at(1, "nemochonk.head.logits"),
+                at(1, "nemochonk.head.half"), at(1, "nemochonk.head.logits"),
                 at(1, "nemochonk.head.trellis.scratch")]);
             for (gpu, id, selects) in [(0, "nemochonk.r0.head.half", false), (1, "nemochonk.head.half", true)] {
                 let half = HalfHeadLayout::new(64, cfg.vocab_size, selects).unwrap().bytes() as u64;

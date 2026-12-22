@@ -105,6 +105,10 @@ static int peer_model_enqueue(struct peer_model_op op) {
     return 0;
 }
 static int peer_model_drain(void *stream);
+/* Opt-in schedule: this stream runs as far as it can before any other stream takes one step, so work that
+ * lacks a wait really overtakes. Without it, operations run in queue order as soon as they can. */
+static void *peer_model_first;
+void fixture_peer_model_first(void *stream) { peer_model_first = stream; }
 /* Operation `at` in queue order; each one is also one event: a push 'p', a wait 'w', a bare copy 'c'. */
 int fixture_peer_operation(size_t at, void **stream, const void **dst, const void **src, size_t *bytes, const void **flag) {
     if (at >= peer_model_count) return 1;
@@ -1329,9 +1333,10 @@ static int peer_model_drain(void *stream) {
     if (peer_model_fault_stream == stream && !peer_model_cancelled) { event('f'); return 1; }
     for (size_t pass = 0; pass <= peer_model_count; ++pass) {
         int progress = 0;
+        for (int others = 0; others < 2 && !progress; ++others)
         for (size_t i = 0; i < peer_model_count; ++i) {
             struct peer_model_op *op = &peer_model_ops[i];
-            if (op->done) continue;
+            if (op->done || (peer_model_first && (op->stream != peer_model_first) != others)) continue;
             int earlier = 0;
             for (size_t j = 0; j < i; ++j) {
                 if (!peer_model_ops[j].done && peer_model_ops[j].stream == op->stream) { earlier = 1; break; }
@@ -1355,6 +1360,7 @@ static int peer_model_drain(void *stream) {
                 }
             }
             op->done = 1; progress = 1;
+            if (peer_model_first && others) break;
         }
         if (!progress) {
             /* The first blocked abortable wait at the head of its stream times out. */

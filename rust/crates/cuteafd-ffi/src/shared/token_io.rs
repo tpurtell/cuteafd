@@ -83,6 +83,8 @@ impl NativeLibrary {
 
     /// [`Self::cuda_logits_greedy_f32_async`] over rows whose vocabulary lies in two parts, from the winners
     /// `(ids, scores)` of [`Self::cuda_logits_argmax_checked_f32_async`] per part. Part 1 starts at token `split`.
+    /// Statuses are the whole rows', and tokens too where the status is 0. A row with status 1 gets some token of
+    /// the row, valid to embed but never a selection.
     ///
     /// # Safety
     /// Every pointer is live device memory of `rows` 4-byte values on `stream`'s device; the outputs

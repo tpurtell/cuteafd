@@ -11,7 +11,8 @@
 //! | `nemochonk.r{g}.gdp.scratch`, `.decode`, `.unit.{w}` | each GPU | step planes (`workspace::RankStep::planes`) |
 //! | `nemochonk.r{g}.dsa.pages` | each GPU owning DSA blocks | pool pages (`4/4` Nano, `6/6` Flash on TP2): KV + 132 B FP8 indexer |
 //! | `nemochonk.r{g}.peer.*` | each GPU of a pair | TP2 reduce exchange |
-//! | `nemochonk.head.logits`, `nemochonk.head.blas`, `selector.*` | head GPU | vocabulary at `DECODE_ROWS` |
+//! | `nemochonk.head.logits`, `selector.*` | head GPU | vocabulary at `DECODE_ROWS` |
+//! | `nemochonk.head.blas` | head GPU, whole head | cuBLAS workspace |
 //! | `nemochonk.head.half`, `nemochonk.r0.head.half` | both GPUs, split head | half the vocabulary at `DECODE_ROWS` |
 //! | `nemochonk.mtp.*` | head GPU | MTP core arena, MTP MXFP4 experts arena, MTP DSA+indexer pages, scratch, expert workspace |
 //! | `nemochonk.mtp.uploads.{plane}`, `nemochonk.mtp.draft.staging` | pinned host | MTP ordered uploads and per-step depth-3 draft staging |
@@ -747,7 +748,8 @@ pub fn contract(
                 owners.push((at(name), bytes as u64, Category::Transport, "TP2 peer exchange"));
             }
         }
-        if splits_head(cfg, gpus, inv.core_mode) {
+        let split_head = splits_head(cfg, gpus, inv.core_mode);
+        if split_head {
             let rows = usize::try_from(s.decode_rows).map_err(|_| Refusal::Overflow("nemochonk head rows"))?;
             let half = HalfHeadLayout::new(rows, cfg.vocab_size, gpu == head).map_err(refusal)?;
             owners.push((
@@ -758,12 +760,14 @@ pub fn contract(
             ));
         }
         if gpu == head {
-            owners.push((
-                "nemochonk.head.blas".into(),
-                cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64,
-                Category::Workspace,
-                "target vocabulary head cuBLAS workspace",
-            ));
+            if !split_head {
+                owners.push((
+                    "nemochonk.head.blas".into(),
+                    cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64,
+                    Category::Workspace,
+                    "target vocabulary head cuBLAS workspace",
+                ));
+            }
             owners.push((
                 "nemochonk.head.logits".into(),
                 s.decode_rows * cfg.vocab_size as u64 * 4,

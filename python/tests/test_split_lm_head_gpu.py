@@ -141,5 +141,5 @@ def test_join_keeps_the_whole_rows_tie_and_status_rules(torch, native):
     halves = [whole[:, :HALF].contiguous(), whole[:, HALF:].contiguous()]
     expected, joined = greedy(torch, native, whole).cpu(), join(torch, native, halves).cpu()
     assert torch.equal(joined[1], expected[1]) and set(expected[1].tolist()) == {0, 1}
-    finite = expected[1] == 0  # The host reads whole rows for the others, so their token is never used.
-    assert torch.equal(joined[0][finite], expected[0][finite])
+    finite = expected[1] == 0  # The others are never selections; a drafter may still embed them.
+    assert torch.equal(joined[0][finite], expected[0][finite]) and (0 <= joined[0]).all() and (joined[0] < VOCAB).all()

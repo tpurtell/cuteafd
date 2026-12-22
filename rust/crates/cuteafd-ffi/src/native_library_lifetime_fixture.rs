@@ -316,6 +316,13 @@ impl Fixture {
         Ok(())
     }
 
+    /// Lets `stream` run as far as it can before any other stream takes a step ([`Self::peer_ordering_model`]).
+    pub fn peer_runs_ahead(&self, library: &NativeLibrary, stream: *mut std::ffi::c_void) -> Result<()> {
+        // SAFETY: private fixture hook; it only orders the host-memory queue model.
+        unsafe { library.lib.get::<unsafe extern "C" fn(*mut std::ffi::c_void)>(b"fixture_peer_model_first")?(stream); }
+        Ok(())
+    }
+
     /// Model the device's abortable-wait timeout in this DSO's private record:
     /// a blocked abortable wait at a drain times out as the device's would.
     pub fn peer_wait_timeouts(&self, library: &NativeLibrary) -> Result<()> {
