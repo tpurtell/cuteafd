@@ -1,5 +1,5 @@
 //! The same physical owners feed offline forecasts and measured startup budgets.
-use super::{Config, Family, KvLayout, WeightLayout, ID, MUSE_GLIMMER};
+use super::{drafter::{self, GlimmerDrafter}, Config, Family, KvLayout, WeightLayout, ID, MUSE_GLIMMER};
 use crate::families::muse_glimmer::{weights, PAGE_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
@@ -30,6 +30,7 @@ pub struct Admission {
     pub graph_policies: Vec<graph_reserve::Resolved>,
     pub fitq_prefill: fitq_prefill::Policy,
     pub dense_scratch: Vec<Option<ProjectionScratchLayout>>,
+    pub drafter: Option<GlimmerDrafter>,
     pub kv: KvLayout,
     pub slots: u64,
     pub marks: u64,
@@ -243,6 +244,20 @@ pub fn solve(
     vision: MediaMode,
     budgets: Vec<p::Budget>,
 ) -> Result<Admission> {
+    let sms: Vec<u64> = (0..opts.rtx_bytes.len())
+        .map(|rank| u64::from(opts.coordinator_sms(rank)))
+        .collect();
+    solve_with_sms(source, opts, prefill_rows, vision, budgets, &sms)
+}
+
+pub fn solve_with_sms(
+    source: &Checkpoint,
+    opts: &mut LayoutOptions,
+    prefill_rows: u64,
+    vision: MediaMode,
+    budgets: Vec<p::Budget>,
+    sms: &[u64],
+) -> Result<Admission> {
     let cfg = Config::parse(&source.config)?;
     weights::validate(source, &cfg)?;
     let world = opts.rtx_bytes.len();
@@ -251,8 +266,21 @@ pub fn solve(
         "Glimmer requires TP1 or balanced head-split TP2 and a host budget"
     );
     ensure!(
-        opts.decode_lanes == 1 && !opts.host_embedding && opts.drafter_bytes == 0,
-        "Glimmer needs one local lane and a device embedding without an external drafter"
+        sms.len() == world,
+        "Glimmer SM count list ({}) must match coordinator world ({world})",
+        sms.len()
+    );
+    ensure!(
+        opts.decode_lanes == 1 && !opts.host_embedding,
+        "Glimmer needs one local lane and a device embedding"
+    );
+    ensure!(
+        opts.drafter_bytes == 0,
+        "Glimmer drafter admission derives exact physical owners from the drafter snapshot, not --drafter-gib"
+    );
+    ensure!(
+        !opts.tp2_dflash || (world == 2 && opts.glimmer_drafter_snapshot.is_some()),
+        "Glimmer TP2 DFlash requires 2x RTX TP2 and a DFlash-2 drafter snapshot"
     );
     ensure!(
         opts.context_tokens <= cfg.max_position_embeddings as u64,
@@ -280,7 +308,9 @@ pub fn solve(
         "Glimmer needs at least one decode row per active sequence"
     );
     let fitq_prefill = fitq_prefill_policy(source, opts.fitq_prefill, opts.decode_rows)?;
-    let manifest_json = if source.view.as_ref().is_some_and(|v| v.fitq2().is_some()) {
+    let needs_manifest = source.view.as_ref().is_some_and(|v| v.fitq2().is_some())
+        || opts.glimmer_drafter_snapshot.is_some();
+    let manifest_json = if needs_manifest {
         opts.workspace_manifest
             .as_deref()
             .map(|path| -> Result<serde_json::Value> {
@@ -294,6 +324,31 @@ pub fn solve(
             .transpose()?
     } else {
         None
+    };
+    let drafter = match opts.glimmer_drafter_snapshot.as_deref() {
+        Some(snapshot) => {
+            let draft_kv = opts.windowed_draft_format();
+            cuteafd_core::require_p3c_kv_serving(ID, &Default::default(), Some(draft_kv.label()))?;
+            let draft_sequences = opts
+                .draft_sequences
+                .map_or(drafter::DEFAULT_DRAFT_SEQUENCES, |n| n as usize)
+                .min(slots as usize)
+                .max(1);
+            let admitted = GlimmerDrafter::inspect(
+                &cfg,
+                snapshot,
+                slots as usize,
+                draft_sequences,
+                sms,
+                draft_kv,
+                opts.tp2_dflash,
+            )?;
+            if let Some(manifest) = manifest_json.as_ref() {
+                admitted.validate_manifest(manifest)?;
+            }
+            Some(admitted)
+        }
+        None => None,
     };
     let kv = KvLayout::new(&cfg, world, opts.glimmer_kv, rows)?;
     let rank_geometry = &kv.geometry.ranks[0];
@@ -604,6 +659,67 @@ pub fn solve(
         }
         graph_policies.push(policy);
     }
+    if let Some(drafter) = &drafter {
+        let draft_life = p::Lifetime {
+            first: p::Phase::DraftLoad,
+            last: p::Phase::Growth,
+        };
+        for rank in 0..drafter.draft_ranks() {
+            let gpu = p::Location::coordinator(rank as u8);
+            let arena = drafter.arena(rank, rank as u8)?;
+            components.extend(p::weight_arena_components(
+                &arena,
+                gpu,
+                draft_life,
+                maximum,
+                MemoryKind::DrafterWeights,
+            )?);
+            let layout = &drafter.ranks[rank];
+            let prefix = format!("glimmer.drafter.r{rank}");
+            let weight_ids: std::collections::BTreeSet<String> = layout
+                .weight_owners()
+                .map(|owner| format!("{prefix}.{}", owner.id))
+                .collect();
+            for owner in layout
+                .allocations(&prefix, gpu)
+                .into_iter()
+                .filter(|owner| !weight_ids.contains(&owner.id))
+            {
+                allocations.push(owner);
+            }
+        }
+        if let Some(peer) = &drafter.peer_exchange {
+            for rank in 0..2 {
+                let gpu = p::Location::coordinator(rank as u8);
+                allocations.push(p::Allocation::buffer(
+                    format!("glimmer.drafter.r{rank}.peer.recv.0"),
+                    gpu,
+                    peer.receive_bytes as u64,
+                    draft_life,
+                    Category::Transport,
+                    "Glimmer TP2 draft peer exchange",
+                ));
+                allocations.push(p::Allocation::buffer(
+                    format!("glimmer.drafter.r{rank}.peer.control"),
+                    gpu,
+                    peer.control_bytes as u64,
+                    draft_life,
+                    Category::Transport,
+                    "Glimmer TP2 draft peer exchange",
+                ));
+                if peer.progress_bytes > 0 {
+                    allocations.push(p::Allocation::buffer(
+                        format!("glimmer.drafter.r{rank}.peer.progress"),
+                        gpu,
+                        peer.progress_bytes as u64,
+                        draft_life,
+                        Category::Transport,
+                        "Glimmer TP2 draft peer exchange",
+                    ));
+                }
+            }
+        }
+    }
     allocations.extend(mount.allocations("glimmer.mount"));
     if transient > 0 {
         allocations.push(p::Allocation::buffer(
@@ -686,6 +802,7 @@ pub fn solve(
         graph_policies,
         fitq_prefill,
         dense_scratch,
+        drafter,
         kv,
         slots,
         marks,
@@ -795,10 +912,24 @@ pub(super) fn layout(
         admitted.slots,
         admitted.marks,
     );
+    let mut notes = vec![
+        extent,
+        "Offline SM120 module and graph forecasts require reconciliation against startup measurements.".into(),
+    ];
+    if let Some(drafter) = &admitted.drafter {
+        notes.push(format!(
+            "Glimmer DFlash-2 drafter: {:?}, TP{}, block {}, {} draft sequences, {} KV ring.",
+            drafter.representation,
+            drafter.draft_ranks(),
+            drafter.block,
+            drafter.sequences,
+            drafter.kv_cache.label(),
+        ));
+    }
     Ok(MemoryLayout {
         devices,
         pool_tokens: plan.pool_tokens,
         waste: vec![],
-        notes: vec![extent, "Offline SM120 module and graph forecasts require reconciliation against startup measurements.".into()],
+        notes,
     })
 }

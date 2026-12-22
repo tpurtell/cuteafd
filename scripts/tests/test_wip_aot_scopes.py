@@ -1088,7 +1088,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/scope.txt" "${{CUTEAFD_PROGRAM_GEOMETRY}}|${{C
 """)
     build = src_sm120 / "build"
     subprocess.run(["cmake", "-S", str(src_sm120), "-B", str(build)], check=True, timeout=60)
-    assert (build / "scope.txt").read_text() == "dense_trellis_k6,expert_reply|glimmer|4"
+    assert (build / "scope.txt").read_text() == "dense_trellis_k6,nvfp4_w4a16,expert_reply|glimmer|4"
     argv = (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
     assert argv[argv.index("--dense-trellis-families") + 1] == "glimmer"
     assert argv[argv.index("--fitq-srow-bytes") + 1] == "4"

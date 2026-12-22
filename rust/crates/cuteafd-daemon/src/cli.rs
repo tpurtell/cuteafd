@@ -51,6 +51,7 @@ pub(crate) fn resolve_tp2_dflash(command: &mut Commands, matches: &clap::ArgMatc
         Commands::MimoGolden(args) => (&mut args.engine.tp2_dflash, "mimo_v2", args.engine.split_device.is_some(), args.engine.draft.is_some()),
         Commands::ServeKimi(args) => (&mut args.tp2_dflash, "kimi_k3", args.split_device.is_some(), args.draft.is_some()),
         Commands::ServeMuse(args) => (&mut args.tp2_dflash, "muse_spark", args.split_device.is_some(), args.draft.is_some()),
+        Commands::ServeMuseGlimmer(args) => (&mut args.tp2_dflash, "muse_glimmer", args.split_device.is_some(), args.draft.is_some()),
         Commands::Hy4fGolden(args) => (&mut args.tp2_dflash, "hy4_flash", args.split_device.is_some(), args.resume_dfly2),
         Commands::Hy4Golden(args) => (&mut args.tp2_dflash, "hy4", args.split_device.is_some(), args.resume_dfly2),
         _ => return Ok(()),

@@ -539,6 +539,36 @@ def glimmer_bf16_work():
             for k, n, output, rows in shapes]
 
 
+def glimmer_draft_bf16_shapes():
+    """(K, N) BF16 projections for Muse-Glimmer-1.5-30B DFlash-2 drafters (#1098).
+
+    Covers both the default ModelOpt W4A16_NVFP4 assistant (whose conv/selector
+    projections `(6656, 1664)` and `(6656, 256)` stay BF16 while body linears run
+    `nvfp4_w4a16_linear_bf16`) and BF16 assistant checkpoints on TP1 and TP2
+    (hidden 6656, 32Q/8KV x 128, intermediate 19968, 5 taps).
+    """
+    h, heads, kv, d, inter, taps = 6656, 32, 8, 128, 19968, 5
+    shapes = {(h, h // 4), (h, 256)}
+    for world in (1, 2):
+        q, kvh, mlp = heads // world, kv // world, inter // world
+        shapes.update({
+            (h * taps, h),
+            (h, (q + 2 * kvh) * d),
+            (h, 2 * kvh * d),
+            (q * d, h),
+            (h, 2 * mlp),
+            (mlp, h),
+        })
+    return shapes
+
+
+def glimmer_draft_bf16_work():
+    """Shared `draft_bf16` projections for Muse-Glimmer DFlash-2 drafters (TP1 + TP2)."""
+    return [("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 2048},
+             functools.partial(compile_draft_bf16_projection, k, n))
+            for k, n in sorted(glimmer_draft_bf16_shapes())]
+
+
 def ergo_only_draft_bf16_shapes():
     """Projection shapes only the Ergo dSpark drafter needs (#530)."""
     return sorted(shape for shape, families in draft_bf16_shapes().items() if families == ["dspark-ergo"])
@@ -4562,6 +4592,9 @@ def build_worklist(args, props):
     ):
         existing = {(family, suffix) for family, suffix, *_ in work}
         work += [item for item in nvfp4_w4a16_linear_work(include_live=True) if item[:2] not in existing]
+        if "glimmer" in dense_families:
+            existing = {(family, suffix) for family, suffix, *_ in work}
+            work += [item for item in glimmer_draft_bf16_work() if item[:2] not in existing]
     return manifest, work
 
 

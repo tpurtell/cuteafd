@@ -207,3 +207,53 @@ def test_nvfp4_w4a16_placement_group_assignment_and_manifest_fixture() -> None:
     assert live["scratch_bytes_at_capacity"] == {}
     assert base["geometry"]["exact_row_cap"] == 2**31 - 1
     assert live["geometry"]["live_rows"] is True
+
+
+def test_nvfp4_w4a16_with_glimmer_exports_dflash2_bf16_conv_selector_and_assistant_shapes(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """When both `nvfp4_w4a16` and `glimmer` dense-trellis family are selected on SM120,
+    the exporter appends `nvfp4_w4a16_linear_bf16[_live]` plus all 13 Muse-Glimmer
+    DFlash-2 BF16 projections (conv/selector for NVFP4 + TP1/TP2 BF16 assistant shapes)."""
+    mod, _ = _load_dsv4_exporter(monkeypatch, supports_nvfp4=True)
+    props = SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+    args_glimmer = mod.parse_args(
+        [
+            "--output-dir",
+            str(tmp_path),
+            "--geometry",
+            "nvfp4_w4a16",
+            "--dense-trellis-families",
+            "glimmer",
+        ]
+    )
+    _, work = mod.build_worklist(args_glimmer, props)
+    stems = [mod.program_stem(f, s, op) for f, s, op, *_ in work]
+    assert stems[:2] == ["nvfp4_w4a16_linear_bf16", "nvfp4_w4a16_linear_bf16_live"]
+    draft_stems = set(stems[2:])
+    expected = {
+        f"draft_bf16_k{k}_n{n}"
+        for k, n in {
+            (6656, 1664),
+            (6656, 256),
+            (33280, 6656),
+            (6656, 6144),
+            (6656, 2048),
+            (4096, 6656),
+            (6656, 39936),
+            (19968, 6656),
+            (6656, 3072),
+            (6656, 1024),
+            (2048, 6656),
+            (6656, 19968),
+            (9984, 6656),
+        }
+    }
+    assert draft_stems == expected
+    assert len(stems) == 2 + len(expected)
+
+    # Union placement jobs include nvfp4_w4a16 so standard PROGRAMS.json carries the kernel.
+    jobs = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text(encoding="utf-8"))
+    prog_args = jobs["all"][0][2]
+    geoms = prog_args[prog_args.index("--geometry") + 1].split(",")
+    assert "nvfp4_w4a16" in geoms

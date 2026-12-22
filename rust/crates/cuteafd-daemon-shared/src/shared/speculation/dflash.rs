@@ -827,6 +827,9 @@ enum DraftInput<'r, 'e> {
     Rows(&'r [u8]),
     /// Gathered on the device from the target's embedding table by token id.
     Table(&'r TokenEmbedding<'e>),
+    /// Gathered directly from a target-owned device BF16 embedding table without
+    /// applying an input norm (Muse-Glimmer DFlash-2 embeds raw token rows).
+    RawTable(CuteafdDeviceBuffer),
     NormalizedTable { table: CuteafdDeviceBuffer, norm: CuteafdDeviceBuffer, eps: f32 },
     /// A device-ordered gather/transport bridge owned by the target.
     Launch(&'r InputLaunch<'r>),
@@ -2976,6 +2979,11 @@ impl<'a> DflashDrafter<'a> {
     }
 
     /// Borrow the target BF16 embedding and apply its RMSNorm to the full block.
+    pub fn draft_raw_table(&self, sequences: &[DraftSeq], table: CuteafdDeviceBuffer, head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
+        self.draft_from(sequences, DraftInput::RawTable(table), self.head_call(&head)?, true)
+    }
+
     pub fn draft_normalized_table(&self, sequences: &[DraftSeq], table: CuteafdDeviceBuffer, norm: CuteafdDeviceBuffer, eps: f32, head: TargetHead<'_>) -> Result<Vec<Draft>> {
         ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
         self.draft_from(sequences, DraftInput::NormalizedTable { table, norm, eps }, self.head_call(&head)?, true)
@@ -3040,7 +3048,7 @@ impl<'a> DflashDrafter<'a> {
             "MLA draft borrows the target device embedding; host mask-row fallback is not admitted");
         let rows_ok = match input {
             DraftInput::Rows(r) => r.len() == s_count * h * 2,
-            DraftInput::Table(_) | DraftInput::NormalizedTable { .. } | DraftInput::Launch(_) => true,
+            DraftInput::Table(_) | DraftInput::RawTable(_) | DraftInput::NormalizedTable { .. } | DraftInput::Launch(_) => true,
         };
         ensure!(s_count > 0 && s_count <= self.max_sequences && rows_ok, "draft step of {s_count} sequences");
         let rows = s_count * block;
@@ -3130,6 +3138,15 @@ impl<'a> DflashDrafter<'a> {
             DraftInput::Table(embedding) => {
                 let ids = draft_input_ids(sequences, c.mask_token, block);
                 embedding.embed(&ids, w.head()?.ids.buffer, 1, w.h.buffer, self.stream)?;
+            }
+            DraftInput::RawTable(table) => {
+                let ids = draft_input_ids(sequences, c.mask_token, block);
+                self.put(&w.head()?.ids, bytes_of(&ids))?;
+                // SAFETY: disjoint admitted ids, target embedding table, and w.h share the drafter stream.
+                unsafe {
+                    self.library.cuda_embedding_lookup_bf16_async(table, w.head()?.ids.buffer,
+                        w.h.buffer, rows, c.vocab, h, self.stream)?;
+                }
             }
             DraftInput::NormalizedTable { table, norm, eps } => {
                 let ids = draft_input_ids(sequences, c.mask_token, block);

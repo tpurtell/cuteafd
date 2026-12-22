@@ -8,22 +8,24 @@ use std::path::Path;
 fn decode_width_obeys_verify_demand() -> Result<()> {
     use cuteafd_loader_plan::plan::{decode_rows::DecodeRowsRequest, resolve_decode_rows};
 
-    let resolve = |requested| {
+    let resolve = |requested, concurrency, draft_length| {
         resolve_decode_rows(
             "muse_glimmer",
             DecodeRowsRequest {
                 requested,
-                concurrency: 16,
+                concurrency,
                 decode_lanes: 1,
                 rtx_gpus: 1,
-                draft_length: None,
+                draft_length,
             },
         )
     };
-    assert_eq!(resolve(None)?, 64);
-    assert!(resolve(Some(128)).is_err());
-    assert!(resolve(Some(129)).is_err());
-    assert!(resolve(Some(15)).is_err());
+    assert_eq!(resolve(None, 16, None)?, 64);
+    assert_eq!(resolve(Some(128), 16, None)?, 128);
+    assert!(resolve(Some(128), 4, None).is_err());
+    assert!(resolve(Some(128), 16, Some(0)).is_err());
+    assert!(resolve(Some(129), 16, None).is_err());
+    assert!(resolve(Some(15), 16, None).is_err());
     Ok(())
 }
 
@@ -921,6 +923,385 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
         let refused_natural = input.plan(&opts)?;
         assert!(!refused_natural.executable(), "expected refusal on natural-order trellis_input");
+    }
+    Ok(())
+}
+
+fn synthetic_glimmer_drafter_config(nvfp4: bool) -> serde_json::Value {
+    let mut raw = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": 6656,
+        "intermediate_size": 19968,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "rms_norm_eps": 1e-5,
+        "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+        "vocab_size": 202048,
+        "sliding_window": 2048,
+        "layer_types": vec!["sliding_attention"; 5],
+        "is_causal": false,
+        "dflash_config": {
+            "block_size": 16,
+            "mask_token_id": 201818,
+            "target_layer_ids": [1, 13, 25, 37, 49],
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16
+        }
+    });
+    if nvfp4 {
+        raw["quantization_config"] = serde_json::json!({
+            "quant_method": "modelopt",
+            "quant_algo": "W4A16_NVFP4",
+            "group_size": 16,
+            "kv_cache_quant_algo": null,
+            "exclude_modules": [
+                "candidate_selector*",
+                "*attention_conv*",
+                "*mlp_conv*",
+                "*embed_tokens*",
+                "*lm_head*"
+            ]
+        });
+    }
+    raw
+}
+
+fn write_synthetic_glimmer_drafter(dir: &Path, raw: &serde_json::Value, nvfp4: bool) -> Result<()> {
+    use cuteafd_loader_plan::{
+        draft_physical::{gqa_weight_recipe_with_kind, GlmDflashConfig},
+        draft_representation::{gqa_matrix_storage, GlmDraftRepresentation, GqaMatrixStorage},
+        plan::testing::{t, write_safetensors},
+    };
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(raw)?)?;
+    let cfg = GlmDflashConfig::from_value(raw)?;
+    let repr = if nvfp4 {
+        GlmDraftRepresentation::Nvfp4W4a16
+    } else {
+        GlmDraftRepresentation::Bf16Only
+    };
+    let specs = std::cell::RefCell::new(Vec::new());
+    gqa_weight_recipe_with_kind(
+        &cfg,
+        0,
+        1,
+        |name, shape| {
+            specs.borrow_mut().push(("BF16", name.to_owned(), shape.to_vec()));
+            Ok(())
+        },
+        |parts, cols, _axis, kind| {
+            match gqa_matrix_storage(repr, kind) {
+                GqaMatrixStorage::Bf16 => {
+                    for &(name, rows) in parts {
+                        specs.borrow_mut().push(("BF16", name.to_owned(), vec![rows, cols]));
+                    }
+                }
+                GqaMatrixStorage::Nvfp4W4a16 => {
+                    for &(name, rows) in parts {
+                        let stem = name.strip_suffix(".weight").unwrap();
+                        specs.borrow_mut().push(("U8", name.to_owned(), vec![rows, cols / 2]));
+                        specs
+                            .borrow_mut()
+                            .push(("F8_E4M3", format!("{stem}.weight_scale"), vec![rows, cols / 16]));
+                        specs
+                            .borrow_mut()
+                            .push(("F32", format!("{stem}.weight_scale_2"), vec![]));
+                    }
+                }
+                GqaMatrixStorage::Fp8 => unreachable!(),
+            }
+            Ok(())
+        },
+    )?;
+    let tensors: Vec<_> = specs
+        .into_inner()
+        .into_iter()
+        .map(|(dt, name, shape)| t(&name, dt, &shape))
+        .collect();
+    write_safetensors(&dir.join("model.safetensors"), &tensors);
+    Ok(())
+}
+
+fn manifest_with_glimmer_draft(base: serde_json::Value, include_nvfp4: bool, omit_bf16: Option<&str>) -> serde_json::Value {
+    let mut manifest = base;
+    let programs = manifest["programs"].as_array_mut().unwrap();
+    if include_nvfp4 {
+        programs.push(serde_json::json!({"name": "nvfp4_w4a16_linear_bf16"}));
+    }
+    for (k, n) in [
+        (6656usize, 1664usize),
+        (6656, 256),
+        (6656, 39936),
+        (19968, 6656),
+        (33280, 6656),
+        (6656, 6144),
+        (6656, 2048),
+        (4096, 6656),
+        (6656, 19968),
+        (9984, 6656),
+        (6656, 3072),
+        (6656, 1024),
+        (2048, 6656),
+    ] {
+        let name = format!("draft_bf16_k{k}_n{n}");
+        if omit_bf16 != Some(name.as_str()) {
+            programs.push(serde_json::json!({"name": name}));
+        }
+    }
+    manifest
+}
+
+#[test]
+fn drafter_contract_validates_nvfp4_bf16_softcap_and_manifest() -> Result<()> {
+    use crate::plan::drafter::GlimmerDrafter;
+    use cuteafd_core::WindowedPlaneKvLayout;
+    use cuteafd_loader_plan::{
+        draft_representation::GlmDraftRepresentation,
+        plan::testing::{BudgetedPlanInput, SimCluster},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let target_dir = dir.path().join("target");
+    std::fs::create_dir_all(&target_dir)?;
+    fixture(&target_dir)?;
+    let cfg = Config::parse(&config())?;
+
+    let nvfp4_dir = dir.path().join("drafter-nvfp4");
+    write_synthetic_glimmer_drafter(&nvfp4_dir, &synthetic_glimmer_drafter_config(true), true)?;
+    let bf16_dir = dir.path().join("drafter-bf16");
+    write_synthetic_glimmer_drafter(&bf16_dir, &synthetic_glimmer_drafter_config(false), false)?;
+
+    // Exact per-rank arena bytes for NVFP4 (TP1 + TP2) and BF16 compatibility.
+    let nvfp4_tp1 = GlimmerDrafter::inspect(&cfg, &nvfp4_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false)?;
+    assert_eq!(nvfp4_tp1.representation, GlmDraftRepresentation::Nvfp4W4a16);
+    assert_eq!(nvfp4_tp1.arena(0, 0)?.bytes(), 1_870_212_864);
+    assert_eq!(nvfp4_tp1.required_bf16_shapes()?, vec![(6656, 1664), (6656, 256)]);
+
+    let nvfp4_tp2 = GlimmerDrafter::inspect(&cfg, &nvfp4_dir, 16, 16, &[188, 188], WindowedPlaneKvLayout::Fp8, true)?;
+    assert_eq!(nvfp4_tp2.arena(0, 0)?.bytes(), 1_213_665_024);
+    assert_eq!(nvfp4_tp2.arena(1, 1)?.bytes(), 1_003_360_000);
+    assert!(nvfp4_tp2.peer_exchange.is_some());
+
+    let bf16_tp1 = GlimmerDrafter::inspect(&cfg, &bf16_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false)?;
+    assert_eq!(bf16_tp1.representation, GlmDraftRepresentation::Bf16Only);
+    assert_eq!(bf16_tp1.required_bf16_shapes()?.len(), 8);
+
+    // Manifest fail-closed validation.
+    let full_manifest = manifest_with_glimmer_draft(glimmer_manifest(true, 4, true), true, None);
+    nvfp4_tp1.validate_manifest(&full_manifest)?;
+    nvfp4_tp2.validate_manifest(&full_manifest)?;
+    bf16_tp1.validate_manifest(&full_manifest)?;
+
+    let no_nvfp4 = manifest_with_glimmer_draft(glimmer_manifest(true, 4, true), false, None);
+    assert!(nvfp4_tp1.validate_manifest(&no_nvfp4).is_err());
+    bf16_tp1.validate_manifest(&no_nvfp4)?;
+
+    let no_conv = manifest_with_glimmer_draft(glimmer_manifest(true, 4, true), true, Some("draft_bf16_k6656_n1664"));
+    assert!(nvfp4_tp1.validate_manifest(&no_conv).is_err());
+    assert!(bf16_tp1.validate_manifest(&no_conv).is_err());
+
+    // RFC §3.4: optional final_logit_softcapping & output_multiplier match target when present,
+    // allowed absent, fail closed when mismatched.
+    let mut matching_meta = synthetic_glimmer_drafter_config(true);
+    matching_meta["dflash_config"]["final_logit_softcapping"] = serde_json::json!(cfg.final_logit_softcapping);
+    matching_meta["dflash_config"]["output_multiplier"] = serde_json::json!(cfg.output_multiplier);
+    let match_dir = dir.path().join("drafter-match-meta");
+    write_synthetic_glimmer_drafter(&match_dir, &matching_meta, true)?;
+    GlimmerDrafter::inspect(&cfg, &match_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false)?;
+
+    let mut bad_softcap = matching_meta.clone();
+    bad_softcap["dflash_config"]["final_logit_softcapping"] = serde_json::json!(30.0);
+    let bad_dir = dir.path().join("drafter-bad-softcap");
+    write_synthetic_glimmer_drafter(&bad_dir, &bad_softcap, true)?;
+    assert!(GlimmerDrafter::inspect(&cfg, &bad_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false).is_err());
+
+    let mut bad_mult = matching_meta;
+    bad_mult["dflash_config"]["output_multiplier"] = serde_json::json!(1.0);
+    let bad_mult_dir = dir.path().join("drafter-bad-mult");
+    write_synthetic_glimmer_drafter(&bad_mult_dir, &bad_mult, true)?;
+    assert!(GlimmerDrafter::inspect(&cfg, &bad_mult_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false).is_err());
+
+    // End-to-end admission with NVFP4 drafter (TP1, TP2 whole, TP2 split), BF16 drafter,
+    // and SPECULATOR=off; plus TP2_DFLASH rejected on TP1 or without drafter.
+    let manifest_path = dir.path().join("PROGRAMS_full.json");
+    std::fs::write(&manifest_path, serde_json::to_vec(&full_manifest)?)?;
+    let input = BudgetedPlanInput::open_with_families(&target_dir, crate::FAMILIES)?;
+
+    for (ranks, tp2_dflash, draft_dir) in [
+        (1usize, false, Some(nvfp4_dir.as_path())),
+        (2, false, Some(nvfp4_dir.as_path())),
+        (2, true, Some(nvfp4_dir.as_path())),
+        (1, false, Some(bf16_dir.as_path())),
+        (1, false, None),
+    ] {
+        let mut opts = SimCluster::zero_spark(ranks).plan_options();
+        opts.decode_rows = Some(64);
+        let layout = opts.layout.as_mut().unwrap();
+        layout.workspace_manifest = Some(manifest_path.clone());
+        layout.glimmer_drafter_snapshot = draft_dir.map(Path::to_path_buf);
+        layout.tp2_dflash = tp2_dflash;
+        let report = input.plan(&opts)?;
+        assert!(
+            report.executable(),
+            "ranks={ranks} tp2_dflash={tp2_dflash} draft={draft_dir:?}: {:?} {:?}",
+            report.config_error,
+            report.hints
+        );
+        assert_eq!(
+            report
+                .fitq2
+                .as_ref()
+                .unwrap()
+                .resident_accounting
+                .as_ref()
+                .unwrap()
+                .other_bytes,
+            0
+        );
+    }
+
+    // TP2_DFLASH refused on TP1 and when SPECULATOR=off.
+    let mut bad_tp1 = SimCluster::zero_spark(1).plan_options();
+    bad_tp1.layout.as_mut().unwrap().glimmer_drafter_snapshot = Some(nvfp4_dir.clone());
+    bad_tp1.layout.as_mut().unwrap().tp2_dflash = true;
+    assert!(!input.plan(&bad_tp1)?.executable());
+
+    let mut bad_off = SimCluster::zero_spark(2).plan_options();
+    bad_off.layout.as_mut().unwrap().tp2_dflash = true;
+    assert!(!input.plan(&bad_off)?.executable());
+    Ok(())
+}
+
+#[test]
+fn real_checkpoint_dflash2_admission_and_memory_breakdown() -> Result<()> {
+    use cuteafd_core::memory_layout::Category;
+    use cuteafd_loader_plan::plan::testing::{BudgetedPlanInput, SimCluster};
+
+    let hf_home = std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/mnt/sparknest/hf-home"));
+    let hub = hf_home.join("hub");
+    let bf16 = hub.join(
+        "models--meta-models--Muse-Glimmer-1.5-30B/snapshots/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+    );
+    let fitq = hub.join(
+        "models--wrldsuksgo2mars--Muse-Glimmer-1.5-30B-FITQ2-K6/snapshots/dddc184f6f81df09d9f4a95923267e6333ba10c9",
+    );
+    let drafter = hub.join(
+        "models--meta-models--Muse-Glimmer-1.5-30B-NVFP4-assistant/snapshots/29586efd3008f8df8f0c6fd573ec283e3cd85e43",
+    );
+    if !bf16.join("config.json").is_file()
+        || !fitq.join("config.json").is_file()
+        || !drafter.join("model.safetensors").is_file()
+    {
+        return Ok(());
+    }
+
+    for (label, target_path, is_fitq) in [
+        ("BF16", bf16.as_path(), false),
+        ("FITQ2-K6", fitq.as_path(), true),
+    ] {
+        let input = BudgetedPlanInput::open_with_families(target_path, crate::FAMILIES)?;
+        for (mode, ranks, tp2_dflash, with_drafter) in [
+            ("TP1+DFlash2", 1usize, false, true),
+            ("TP2+DFlash2-whole", 2, false, true),
+            ("TP2+DFlash2-split", 2, true, true),
+            ("TP1+off", 1, false, false),
+        ] {
+            let mut opts = SimCluster::zero_spark(ranks).plan_options();
+            opts.decode_rows = Some(64);
+            let layout_opts = opts.layout.as_mut().unwrap();
+            layout_opts.glimmer_drafter_snapshot = with_drafter.then(|| drafter.clone());
+            layout_opts.tp2_dflash = tp2_dflash;
+            let report = input.plan(&opts)?;
+            assert!(
+                report.executable(),
+                "{label} {mode}: {:?} {:?}",
+                report.config_error,
+                report.hints
+            );
+            if is_fitq {
+                assert_eq!(
+                    report
+                        .fitq2
+                        .as_ref()
+                        .unwrap()
+                        .resident_accounting
+                        .as_ref()
+                        .unwrap()
+                        .other_bytes,
+                    0
+                );
+            }
+            let ml = report.memory_layout.as_ref().unwrap();
+            let served_ctx = report.phase_ledger.as_ref().unwrap().served_context_tokens;
+            println!(
+                "=== {label} {mode} (served_ctx={served_ctx}, pool_tokens={}, host_prefix_bytes={}) ===",
+                ml.pool_tokens, report.host_budget_bytes
+            );
+            for dev in &ml.devices {
+                let drafter_bytes: u64 = dev
+                    .items
+                    .iter()
+                    .filter(|i| i.category == Category::Drafter)
+                    .map(|i| i.bytes)
+                    .sum();
+                let drafter_arena_bytes: u64 = dev
+                    .items
+                    .iter()
+                    .filter(|i| i.category == Category::Drafter && i.group == "weight arena")
+                    .map(|i| i.bytes)
+                    .sum();
+                let transport_bytes: u64 = dev
+                    .items
+                    .iter()
+                    .filter(|i| i.category == Category::Transport)
+                    .map(|i| i.bytes)
+                    .sum();
+                let target_weight_bytes: u64 = dev
+                    .items
+                    .iter()
+                    .filter(|i| i.category == Category::Weights)
+                    .map(|i| i.bytes)
+                    .sum();
+                let kv_bytes: u64 = dev
+                    .items
+                    .iter()
+                    .filter(|i| i.category == Category::Kv)
+                    .map(|i| i.bytes)
+                    .sum();
+                let expected_drafter_arena = match (with_drafter, tp2_dflash, dev.index) {
+                    (false, _, _) => 0,
+                    (true, false, 0) => 1_870_212_864,
+                    (true, false, _) => 0,
+                    (true, true, 0) => 1_213_665_024,
+                    (true, true, 1) => 1_003_360_000,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    drafter_arena_bytes, expected_drafter_arena,
+                    "{label} {mode} r{} drafter arena bytes",
+                    dev.index
+                );
+                assert_eq!(transport_bytes > 0, tp2_dflash);
+                println!(
+                    "  r{}: used={:.2} GiB / {:.2} GiB | weights={} B | drafter_total={} B (arena={} B) | transport={} B | kv={} B",
+                    dev.index,
+                    dev.used_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                    dev.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    target_weight_bytes,
+                    drafter_bytes,
+                    drafter_arena_bytes,
+                    transport_bytes,
+                    kv_bytes,
+                );
+            }
+        }
     }
     Ok(())
 }

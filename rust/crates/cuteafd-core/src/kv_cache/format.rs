@@ -818,7 +818,7 @@ pub fn require_p3c_kv_serving(
     use KvPrecision::*;
     let mimo = family == "mimo_v2";
     let step = family == "step5";
-    let muse = family == "muse_spark";
+    let muse = matches!(family, "muse_spark" | "muse_glimmer");
     if !(mimo || step || muse) {
         return Ok(());
     }
@@ -849,7 +849,7 @@ mod p3c_prep_tests {
     #[test]
     fn p3c_swa_and_full_choices_are_independent_and_refuse_windowed_i4() {
         use KvPrecision::*;
-        for family in ["mimo_v2", "step5", "muse_spark"] {
+        for family in ["mimo_v2", "step5", "muse_spark", "muse_glimmer"] {
             for gqa in [GqaKvFormat::uniform(Bf16), GqaKvFormat::uniform(Fp8),
                 GqaKvFormat::uniform(I8), GqaKvFormat { k: I8, v: I4 }, GqaKvFormat::uniform(I4)] {
                 for swa in [Bf16, Fp8, I8] {
@@ -861,7 +861,7 @@ mod p3c_prep_tests {
             assert!(matches!(require_p3c_kv_serving(family, &set, None),
                 Err(KvFormatError::Unsupported { cache: "SWA_KV_CACHE (windowed)", supported: "fp8, bf16, i8", .. })));
         }
-        for family in ["mimo_v2", "muse_spark"] {
+        for family in ["mimo_v2", "muse_spark", "muse_glimmer"] {
             for draft in ["fp8", "bf16", "i8"] {
                 assert!(require_p3c_kv_serving(family, &KvFormatSet::default(), Some(draft)).is_ok(), "{family} {draft}");
             }

@@ -179,6 +179,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 glm5_draft_bf16: args.glm5_draft_bf16 || args.draft_fp8 == Some(false),
                 kimi_drafter_snapshot: None,
                 muse_drafter_snapshot: None,
+                glimmer_drafter_snapshot: None,
                 qwen4_moe_drafter_snapshot: None,
                 qwen4_moe_warm_hf_home: args.qwen4_moe_prefix_draft
                     .then(|| args.hf_home.clone().unwrap_or_else(default_hf_home)),
@@ -815,10 +816,16 @@ fn settings_only_output(
         ("kimi_k3", true) => cuteafd_core::launch_settings::KIMI_K3_DFLASH2,
         ("kimi_k3", false) => cuteafd_core::launch_settings::KIMI_K31_DSPARK,
         ("qwen4_moe", _) => cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID,
+        ("muse_glimmer", _) => crate::families::muse_glimmer::draft::DEFAULT_DRAFTER_MODEL,
         _ => GLMF_DEFAULT_DRAFTER });
     if family == "qwen4_moe" {
         output["default_drafter_revision"] = serde_json::json!(
             cuteafd_loader_qwen4::families::qwen4::draft_prefix::REVISION
+        );
+    }
+    if family == "muse_glimmer" {
+        output["default_drafter_revision"] = serde_json::json!(
+            crate::families::muse_glimmer::draft::DEFAULT_DRAFTER_REVISION
         );
     }
     if family == "kimi_k3" {
@@ -1028,9 +1035,9 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
         "qwen4_moe" | "qwen3_5" | "minimax_m3" | "nemochonk" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
-        "step5" | "lfm3" | "muse_glimmer" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "step5" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
         "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
-        "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
+        "muse_spark" | "muse_glimmer" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         _ => &[],
     }
 }
@@ -1306,7 +1313,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 resolve_draft_kv_config(args, family, cfg)?;
             }
         }
-        "muse_spark" => {
+        "muse_spark" | "muse_glimmer" => {
             args.kv.windowed_draft = draft_choice.map(str::parse).transpose()?;
             if args.kv.windowed_draft != Some(cuteafd_core::WindowedPlaneKvLayout::I8) {
                 resolve_draft_kv_config(args, family, cfg)?;
@@ -1899,6 +1906,11 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             layout.muse_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("Muse Spark DFlash2 planning requires its checkpoint")?);
         }
+        if family == "muse_glimmer" && args.speculator != "off" {
+            let resolved = file_args(args.clone(), &snapshot)?;
+            layout.glimmer_drafter_snapshot = Some(resolved.drafter_snapshot
+                .context("Muse-Glimmer DFlash-2 planning requires its checkpoint")?);
+        }
         if family == "qwen4_moe" && args.speculator == "dflash2" {
             let resolved = file_args(args.clone(), &snapshot)?;
             layout.qwen4_moe_drafter_snapshot = Some(resolved.drafter_snapshot
@@ -2420,7 +2432,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
                     snapshot,
                     args.attention.core_view,
                 )?) => "dfly2",
-        "glm5" | "glm5_flash" | "muse_spark" => "dflash2",
+        "glm5" | "glm5_flash" | "muse_spark" | "muse_glimmer" => "dflash2",
         "qwen3_5" if serde_json::from_slice::<serde_json::Value>(&std::fs::read(snapshot.join("config.json"))?)
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
         "mimo_v2" if matches!(checkpoint_model_id(args, cfg), "XiaomiMiMo/MiMo-V2.6-Flash-MOPD" | "XiaomiMiMo/MiMo-V2.6-Pro-MOPD") => "dflash2",
@@ -2483,13 +2495,13 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         anyhow::ensure!(args.drafter_snapshot.is_none() && args.role.as_deref() != Some("drafter"), "--no-speculator conflicts with drafter inputs/role");
         args.speculator = "off".into();
     } else if (args.include_speculator || args.drafter_snapshot.is_some()) && args.speculator == "off" {
-        args.speculator = if matches!(family, "kimi_k3" | "muse_spark" | "qwen4_moe") && args.drafter_snapshot.is_some() { "dflash2".into() }
+        args.speculator = if matches!(family, "kimi_k3" | "muse_spark" | "muse_glimmer" | "qwen4_moe") && args.drafter_snapshot.is_some() { "dflash2".into() }
             else if matches!(family, "mimo_v2" | "qwen4_moe") && args.include_speculator { "mtp".into() }
             else { default.into() };
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
     let enabled = match (family, args.speculator.as_str()) {
-        (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
+        (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "muse_glimmer" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
         | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash" | "ergo", "dspark") => true,
         (_, "mtp") if declared_mtp.is_some() => true,
@@ -2592,6 +2604,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                 ("kimi_k3", "dflash2") if args.kimi_k3_target => Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2),
                 ("glm5", "dflash2") => Some("incoai/GLM-5.3-DFlash2"),
                 ("muse_spark", "dflash2") => Some("nvidia/Muse-Spark-Open-816B-A42B-DFlash2"),
+                ("muse_glimmer", "dflash2") => Some(crate::families::muse_glimmer::draft::DEFAULT_DRAFTER_MODEL),
                 ("inkling2_mini", "dflash2") => Some(cuteafd_loader_inkling2::families::inkling2_mini::dflash::MODEL),
                 ("glm5_flash", "dflash2") => Some("incoai/GLM-5.3-Flash-DFlash2"),
                 ("glm5_flash", "dspark") => Some("RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"),
@@ -2613,6 +2626,9 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                     }
                     if family == "muse_spark" && model == "nvidia/Muse-Spark-Open-816B-A42B-DFlash2" {
                         return Some("22e2669e4c60689f9bff0749a34d9d8e59ce7cd6");
+                    }
+                    if family == "muse_glimmer" && model == crate::families::muse_glimmer::draft::DEFAULT_DRAFTER_MODEL {
+                        return Some(crate::families::muse_glimmer::draft::DEFAULT_DRAFTER_REVISION);
                     }
                     if family == "qwen4_moe" && model == cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID {
                         return Some(cuteafd_loader_qwen4::families::qwen4::draft_prefix::REVISION);
@@ -3652,12 +3668,46 @@ mod tests {
             assert_eq!(formats(&[("GQA_KV_CACHE", full)]).unwrap().full.label(), full);
             assert!(formats(&[("SWA_KV_CACHE", full)]).is_err());
         }
-        assert!(formats(&[("DRAFT_KV_CACHE", "fp8")]).is_err());
+        for draft_kv in ["fp8", "bf16", "i8"] {
+            let kv = resolved_kv("muse_glimmer", &[("DRAFT_KV_CACHE", draft_kv)]).unwrap();
+            assert_eq!(kv.windowed_draft.unwrap().label(), draft_kv);
+        }
+        assert!(resolved_kv("muse_glimmer", &[("DRAFT_KV_CACHE", "i4")]).is_err());
         let crate::cli::Commands::ServeMuseGlimmer(serve) = crate::cli::Cli::try_parse_from([
             "cuteafd", "serve-muse-glimmer", "--snapshot", "/model", "--native-lib", "/native.so",
-            "--gqa-kv-cache", "fp8", "--swa-kv-cache", "i8", "--decode-rows", "128", "--split-device", "1"
+            "--gqa-kv-cache", "fp8", "--swa-kv-cache", "i8", "--decode-rows", "128", "--split-device", "1",
+            "--draft", "/draft", "--draft-kv-cache", "i8", "--tp2-dflash", "true",
         ]).unwrap().command else { panic!("serve-muse-glimmer") };
         assert_eq!(serve.kv_formats().unwrap(), formats(&[("GQA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "i8")]).unwrap());
+        assert_eq!(serve.draft_kv_cache, cuteafd_core::WindowedPlaneKvLayout::I8);
+        assert!(serve.tp2_dflash);
+        assert_eq!(serve.validate().unwrap(), 128);
+    }
+
+    #[test]
+    fn glimmer_speculator_defaults_to_dflash2_and_honors_off_and_tp2_dflash() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"muse_glimmer"}"#).unwrap();
+        let empty = std::collections::BTreeMap::new();
+        let mut req = args(dir.path(), 0, false);
+        req.speculator = "auto".into();
+        resolve_speculator(&mut req, dir.path(), "muse_glimmer", &empty).unwrap();
+        assert_eq!(req.speculator, "dflash2");
+        let mut off = args(dir.path(), 0, false);
+        off.speculator = "off".into();
+        resolve_speculator(&mut off, dir.path(), "muse_glimmer", &empty).unwrap();
+        assert_eq!(off.speculator, "off");
+        let mut bad = args(dir.path(), 0, false);
+        bad.speculator = "dspark".into();
+        assert!(resolve_speculator(&mut bad, dir.path(), "muse_glimmer", &empty).is_err());
+        let mut tp2 = args(dir.path(), 0, true);
+        tp2.rtx = 2;
+        tp2.speculator = "dflash2".into();
+        assert!(tp2_dflash(&tp2, "muse_glimmer", &empty).unwrap());
+        let off_cfg = [("TP2_DFLASH".into(), "off".into())].into_iter().collect();
+        assert!(!tp2_dflash(&tp2, "muse_glimmer", &off_cfg).unwrap());
+        tp2.rtx = 1;
+        assert!(!tp2_dflash(&tp2, "muse_glimmer", &empty).unwrap());
     }
 
     #[test]

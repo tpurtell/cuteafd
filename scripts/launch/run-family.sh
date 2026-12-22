@@ -1781,7 +1781,7 @@ fi
 release_reject_kv_kinds "$family" "$checkpoint_family"
 # Muse's drafter cache is validated whether or not this launch drafts (SPECULATOR=off still
 # refuses a bad DRAFT_KV_CACHE); it is forwarded only when the DFlash2 drafter is served.
-[[ "$family" != muse_spark ]] || release_kv_cache muse_draft_kv DRAFT_KV_CACHE
+[[ "$family" != muse_spark && "$family" != muse_glimmer ]] || release_kv_cache muse_draft_kv DRAFT_KV_CACHE
 [[ "$family" != qwen4_moe ]] || release_kv_cache qwen4_draft_kv DRAFT_KV_CACHE
 # Refuse retired GLM/ML4 keys before handling their values or staging anything.
 if [[ "$family" == glm5 ]]; then
@@ -2250,7 +2250,11 @@ fi
 # SPECULATOR=off serves without it.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
-if [[ ( "$family" == lfm3 || "$family" == muse_glimmer ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
+if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto ) ]]; then
+  speculator=dflash2
+  echo "note: Muse-Glimmer drafts with DFlash-2 (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); SPECULATOR=off disables it" >&2
+fi
+if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 # Ling-3.2-flash resolves SPECULATOR=auto after coordinator GPUs are known:
 # 1 RTX defaults to native MTP when layer-N eh_proj weights exist (#516);
 # 2 RTX defaults to off (NextN MTP is single-GPU only; explicit SPECULATOR=mtp refuses).
@@ -2273,6 +2277,7 @@ if [[ "$family" == hy4 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
 fi
 default_drafter=""
 [[ "$family" != muse_spark ]] || default_drafter=nvidia/Muse-Spark-Open-816B-A42B-DFlash2
+[[ "$family" != muse_glimmer ]] || default_drafter=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant
 [[ "$family" != inkling2_mini ]] || default_drafter=incoai/Inkling-2-Mini-DFlash2
 [[ "$family" != qwen4_moe ]] || default_drafter=RadixArk/Qwen4-35B-A3B-Dflash2
 [[ "$family:$speculator" != ergo:dspark ]] || default_drafter=Amazon-FMR/Ergo-dspark
@@ -2322,7 +2327,7 @@ case "$family:$speculator" in
   qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
-  *:off|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:auto|ling3:mtp|nemochonk:auto|nemochonk:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
+  *:off|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:auto|ling3:mtp|nemochonk:auto|nemochonk:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|muse_glimmer:dflash2|deepseek_v4:dspark) ;;
   *) echo "SPECULATOR=$speculator does not apply to $family" >&2; exit 2 ;;
 esac
 draft_args=()
@@ -2496,7 +2501,7 @@ tp2_dflash_default=off
 tp2_dflash_supported=0
 if [[ ( "$family" == hy4_flash || "$family" == hy4 ) && "$speculator" == dfly2 ]]; then
   tp2_dflash_supported=1
-elif [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark ) && "$speculator" == dflash2 ]]; then
+elif [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == muse_glimmer ) && "$speculator" == dflash2 ]]; then
   tp2_dflash_supported=1
 elif [[ ( "$family" == glm5 || "$family" == ernie55_flash ) && "$speculator" == dspark ]]; then
   tp2_dflash_supported=1
@@ -2509,7 +2514,7 @@ tp2_dflash="$(get TP2_DFLASH "$tp2_dflash_default")"
 case "$tp2_dflash" in on|off) ;; auto) [[ "$family" == kimi_k3 && -z "$(get TP2_DFLASH)" ]] || release_die "TP2_DFLASH must be on or off" ;; *) release_die "TP2_DFLASH must be on or off" ;; esac
 [[ "$tp2_dflash" != on || ( "$tp2_dflash_supported" == 1 && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 ) ]] ||
   release_die "TP2_DFLASH requires GLM 5.3/MiMo/Kimi/GLM Flash/Muse with DFlash2, Mistral Large 4/ERNIE with dSpark, or Hy4/Hy4-flash with DFly2 and two selected RTX GPUs"
-if [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ) && "$tp2_dflash" != auto ]]; then
+if [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == muse_glimmer || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ) && "$tp2_dflash" != auto ]]; then
   # Forward false as well: an explicit off must survive future default changes.
   tp2_dflash_bool="$([[ "$tp2_dflash" == on ]] && echo true || echo false)"
   family_args+=(--tp2-dflash "$tp2_dflash_bool")
@@ -2613,6 +2618,9 @@ case "$speculator" in
       if [[ -z "$draft_revision" && $family == muse_spark && $drafter == nvidia/Muse-Spark-Open-816B-A42B-DFlash2 ]]; then
         draft_revision=22e2669e4c60689f9bff0749a34d9d8e59ce7cd6
       fi
+      if [[ -z "$draft_revision" && $family == muse_glimmer && $drafter == meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant ]]; then
+        draft_revision=29586efd3008f8df8f0c6fd573ec283e3cd85e43
+      fi
       if [[ -z "$draft_revision" && $family:$speculator == qwen3_5:dspark && $drafter == RadixArk/Qwen3.8-27B-DSpark ]]; then
         draft_revision=85ef153be924f17ce4bf62726954eeaa4a73e854
       fi
@@ -2622,7 +2630,7 @@ case "$speculator" in
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2; exit 1; }
       draft_args=(--draft "$draft_snapshot")
-      if [[ "$family" == muse_spark || "$family" == kimi_k3 ]]; then
+      if [[ "$family" == muse_spark || "$family" == muse_glimmer || "$family" == kimi_k3 ]]; then
         [[ "$family" != kimi_k3 ]] || muse_draft_kv="$kimi_draft_kv"
         draft_args+=(--draft-kv-cache "$muse_draft_kv")
       fi
@@ -3497,7 +3505,7 @@ audio_encoder_hash=""
     plan_cap="$(python3 -c 'import sys;f,t,b=map(int,sys.argv[1:]);print(max(1,b-(t-f)*2**20))' "$free_mib" "$total_mib" "$profile_cap")"
   fi
   plan_draft_args=(--draft-context-window "$draft_context_window" --concurrency "$effective_concurrency" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
-  if [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ) && "$tp2_dflash" != auto ]]; then
+  if [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == muse_glimmer || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ) && "$tp2_dflash" != auto ]]; then
     plan_draft_args+=(--tp2-dflash "$tp2_dflash_bool")
   fi
   [[ -z "$decode_lanes" ]] || plan_draft_args+=(--decode-lanes "$decode_lanes")
@@ -3510,7 +3518,7 @@ audio_encoder_hash=""
   if [[ "$family" == kimi_k3 && ( "$speculator" == dflash2 || "$speculator" == dspark ) ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
-  if [[ "$family:$speculator" == muse_spark:dflash2 || "$family:$speculator" == inkling2_mini:dflash2 ]]; then
+  if [[ "$family:$speculator" == muse_spark:dflash2 || "$family:$speculator" == muse_glimmer:dflash2 || "$family:$speculator" == inkling2_mini:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 ]]; then
@@ -3617,6 +3625,7 @@ audio_encoder_hash=""
   if [[ "$family" == lfm3 || "$family" == muse_glimmer ]]; then
     plan_draft_args+=(--gqa-kv-cache "$dense_gqa_kv" --swa-kv-cache "$dense_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
+    [[ "$family:$speculator" != muse_glimmer:dflash2 ]] || plan_draft_args+=(--draft-kv-cache "$muse_draft_kv")
     if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
       plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     fi
