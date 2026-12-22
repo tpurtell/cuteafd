@@ -739,35 +739,58 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         speculative: bool,
     ) -> Result<()> {
         let draft = self.engine.borrow().draft();
-        ensure!(
-            !speculative || draft.is_some(),
-            "Glimmer speculative accept without a drafter"
-        );
-        for seq in verified.iter_mut() {
-            let keep = seq.kept.map_or(0, |(n, _)| n);
-            ensure!(
-                keep <= seq.rows.len(),
-                "Glimmer accept beyond proposed rows"
-            );
-            seq.placement.len = seq.start + keep;
-        }
-        if let Some(draft) = draft {
-            for seq in verified.iter_mut() {
-                let Some((keep, after)) = seq.neural_kept() else {
-                    continue;
-                };
-                ensure!(
-                    keep > 0 && seq.placement.len == seq.start + keep,
-                    "Glimmer draft accept differs from the committed target state"
-                );
-                draft.update_rows(seq.placement.slot, seq.first_row, seq.start, keep)?;
-                seq.seq.ready = true;
-                seq.seq.anchor = Some(after);
-            }
-        }
+        commit_verified(
+            verified,
+            draft.is_some(),
+            speculative,
+            |slot, tap_row, first, rows| {
+                draft
+                    .as_ref()
+                    .context("Glimmer drafter missing during accept")?
+                    .update_rows(slot, tap_row, first, rows)
+            },
+        )?;
         // The scheduler has consumed the rank-zero selection after the final peer join.
         self.engine.borrow().observe()
     }
+}
+
+/// Commit accepted verify rows onto target placements and drafter state, rolling
+/// back any rejected suffix so the next decode step overwrites those KV positions
+/// and only accepted tap rows enter the drafter KV ring.
+fn commit_verified(
+    verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>],
+    has_draft: bool,
+    speculative: bool,
+    mut update_draft_rows: impl FnMut(usize, usize, usize, usize) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        !speculative || has_draft,
+        "Glimmer speculative accept without a drafter"
+    );
+    for seq in verified.iter_mut() {
+        let keep = seq.kept.map_or(0, |(n, _)| n);
+        ensure!(
+            keep <= seq.rows.len(),
+            "Glimmer accept beyond proposed rows"
+        );
+        seq.placement.len = seq.start + keep;
+    }
+    if has_draft {
+        for seq in verified.iter_mut() {
+            let Some((keep, after)) = seq.neural_kept() else {
+                continue;
+            };
+            ensure!(
+                keep > 0 && seq.placement.len == seq.start + keep,
+                "Glimmer draft accept differs from the committed target state"
+            );
+            update_draft_rows(seq.placement.slot, seq.first_row, seq.start, keep)?;
+            seq.seq.ready = true;
+            seq.seq.anchor = Some(after);
+        }
+    }
+    Ok(())
 }
 
 impl Media for super::vision::Binding {
@@ -891,6 +914,170 @@ mod tests {
         assert!(step_rows(&placement, &[42], &pool, 6656).is_err());
         placement.len = 64;
         assert_eq!(step_rows(&placement, &[42], &pool, 6656)?[0].position, 64);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_draft_rolls_back_target_frontier_kv_ring_and_drafter_taps() -> Result<()> {
+        use crate::shared::qwen::scheduler::DraftState as _;
+        use cuteafd_core::prefix::AppendRing;
+
+        // Allocate enough private pages to span position 2112 (SWA wrap at DECODE_ROWS=64).
+        let mut pool = RefPagePool::new(40, 64);
+        let p0_pages = pool.alloc(34)?; // 2176 token capacity
+        let p1_pages = pool.alloc(2)?;  // 128 token capacity (crosses page 0 -> 1 at 64)
+        let p2_pages = pool.alloc(2)?;
+
+        let mut p0 = Placement {
+            slot: 0,
+            pages: p0_pages,
+            len: 2108,
+            media: None,
+        };
+        let mut p1 = Placement {
+            slot: 1,
+            pages: p1_pages,
+            len: 62,
+            media: None,
+        };
+        let mut p2 = Placement {
+            slot: 2,
+            pages: p2_pages,
+            len: 100,
+            media: None,
+        };
+        let mut d0 = DraftState {
+            anchor: Some(10),
+            ready: true,
+            valid_from: 0,
+            confidence: vec![0.9, 0.8, 0.2],
+        };
+        let mut d1 = DraftState {
+            anchor: Some(20),
+            ready: true,
+            valid_from: 0,
+            confidence: vec![0.3, 0.1, 0.1],
+        };
+        let mut d2 = DraftState {
+            anchor: Some(30),
+            ready: true,
+            valid_from: 0,
+            confidence: vec![0.5, 0.4],
+        };
+
+        // Verify proposal rows cover [anchor, d1, d2, d3] across ring/page boundaries.
+        // Note: Cycle::Verify leaves placement.len unchanged until accept/commit_verified.
+        let verify_rows_0 = step_rows(&p0, &[10, 11, 12, 13], &pool, 6656)?;
+        assert_eq!(verify_rows_0.iter().map(|r| r.position).collect::<Vec<_>>(), vec![2108, 2109, 2110, 2111]);
+        let verify_rows_1 = step_rows(&p1, &[20, 21, 22, 23], &pool, 6656)?;
+        assert_eq!(verify_rows_1.iter().map(|r| r.position).collect::<Vec<_>>(), vec![62, 63, 64, 65]);
+
+        let mut committed_taps = Vec::new();
+        {
+            let mut batch = [
+                // Partial rejection: keep 2 of 4 (anchor + d1 accepted; d2, d3 rejected).
+                scheduler::Verified {
+                    placement: &mut p0,
+                    seq: &mut d0,
+                    start: 2108,
+                    history: (),
+                    rows: &[10, 11, 12, 13],
+                    first_row: 0,
+                    kept: Some((2, 99)),
+                    finished: false,
+                    neural: true,
+                },
+                // Full draft rejection: only anchor accepted (1 of 4); all 3 drafts rejected.
+                scheduler::Verified {
+                    placement: &mut p1,
+                    seq: &mut d1,
+                    start: 62,
+                    history: (),
+                    rows: &[20, 21, 22, 23],
+                    first_row: 4,
+                    kept: Some((1, 88)),
+                    finished: false,
+                    neural: true,
+                },
+                // Zero-kept / cancelled verification: rolls back completely to start (100).
+                scheduler::Verified {
+                    placement: &mut p2,
+                    seq: &mut d2,
+                    start: 100,
+                    history: (),
+                    rows: &[30, 31, 32],
+                    first_row: 8,
+                    kept: None,
+                    finished: true,
+                    neural: true,
+                },
+            ];
+            commit_verified(&mut batch, true, true, |slot, tap_row, first, rows| {
+                committed_taps.push((slot, tap_row, first, rows));
+                Ok(())
+            })?;
+        }
+
+        // 1. Exact target frontier rollback: rejected rows (2110..2112, 63..66, 100..103) are excluded.
+        assert_eq!(p0.len, 2110);
+        assert_eq!(p1.len, 63);
+        assert_eq!(p2.len, 100);
+
+        // 2. Drafter KV ring commits ONLY accepted tap slices (never rejected draft suffixes or cancelled seqs).
+        assert_eq!(committed_taps, vec![(0, 0, 2108, 2), (1, 4, 62, 1)]);
+        assert!(d0.ready && d0.anchor == Some(99) && d0.valid_from == 0);
+        assert!(d1.ready && d1.anchor == Some(88) && d1.valid_from == 0);
+        assert!(d2.ready && d2.anchor == Some(30));
+
+        // 3. Next decode step overwrites the exact rolled-back KV positions, and SWA AppendRing
+        //    visibility excludes every rejected slot past the committed frontier.
+        let next_rows_0 = step_rows(&p0, &[99, 100], &pool, 6656)?;
+        assert_eq!(next_rows_0.iter().map(|r| r.position).collect::<Vec<_>>(), vec![2110, 2111]);
+        let next_rows_1 = step_rows(&p1, &[88, 89], &pool, 6656)?;
+        assert_eq!(next_rows_1.iter().map(|r| r.position).collect::<Vec<_>>(), vec![63, 64]);
+
+        let ring = AppendRing::new(2048, 64, 64).context("valid SWA append ring")?;
+        let visible_slots: Vec<u64> = ring
+            .visible(p0.len as u64)
+            .into_iter()
+            .flat_map(|run| run.slot..run.slot + run.rows)
+            .collect();
+        assert_eq!(visible_slots.len(), 2048);
+        assert!(visible_slots.contains(&(2109 % ring.rows)));
+        assert!(!visible_slots.contains(&(2110 % ring.rows)));
+        assert!(!visible_slots.contains(&(2111 % ring.rows)));
+
+        // 4. Prefix-cache restore marks drafter cold at the frontier until subsequent commit re-arms it.
+        d0.restored(p0.len);
+        assert!(!d0.ready && d0.valid_from == 2110 && d0.pending_rows() == 0);
+
+        // 5. Fail-closed guards: speculative without drafter, keep > rows.len(), and neural keep == 0.
+        let mut over = [scheduler::Verified {
+            placement: &mut p0,
+            seq: &mut d0,
+            start: 2110,
+            history: (),
+            rows: &[99, 100],
+            first_row: 0,
+            kept: Some((3, 101)),
+            finished: false,
+            neural: true,
+        }];
+        assert!(commit_verified(&mut over, false, true, |_, _, _, _| Ok(())).is_err());
+        assert!(commit_verified(&mut over, true, true, |_, _, _, _| Ok(())).is_err());
+
+        let mut zero_neural = [scheduler::Verified {
+            placement: &mut p0,
+            seq: &mut d0,
+            start: 2110,
+            history: (),
+            rows: &[99, 100],
+            first_row: 0,
+            kept: Some((0, 101)),
+            finished: false,
+            neural: true,
+        }];
+        assert!(commit_verified(&mut zero_neural, true, true, |_, _, _, _| Ok(())).is_err());
         Ok(())
     }
 }

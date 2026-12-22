@@ -3725,7 +3725,7 @@ def test_muse_glimmer_defaults(tmp_path, muse_glimmer_config):
 @pytest.mark.parametrize("rtx,extra,gqa,swa,vision", [
     (1, "", "bf16", "bf16", "rtx:0"),
     (2, "VISION=off\nGQA_KV_CACHE=i8:i4mr\n", "i8:i4mr", "bf16", "off"),
-    (2, "VISION=off\nGQA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", "fp8", "i8", "off"),
+    (2, "VISION=off\nGQA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\nTP2_DFLASH=on\n", "fp8", "i8", "off"),
     (2, "VISION=rtx:0\nGQA_KV_CACHE=i8\nSWA_KV_CACHE=fp8\n", "i8", "fp8", "rtx:0"),
     (2, "VISION=rtx:1\n", "bf16", "bf16", "rtx:1"),
 ])
@@ -3756,8 +3756,9 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
     assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
     assert f"--rtx {rtx}" in plan and "--spark-ranks 0" in plan
     assert ("--split-device 1" in serve) == (rtx == 2)
-    assert (f"--tp2-dflash {'true' if rtx == 2 else 'false'}" in serve)
-    assert (f"--tp2-dflash {'true' if rtx == 2 else 'false'}" in plan)
+    expected_tp2_dflash = "true" if "TP2_DFLASH=on" in extra else "false"
+    assert f"--tp2-dflash {expected_tp2_dflash}" in serve
+    assert f"--tp2-dflash {expected_tp2_dflash}" in plan
     assert "--draft " in serve and "--drafter-snapshot " in plan
     assert "--peers" not in serve and "--rtx-expert-layers" not in serve
     assert "cuteafd expertd-native" not in result.stderr
@@ -3772,6 +3773,7 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
     ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
     ("AUDIO=rtx", "no bundled audio"),
     ("SPECULATOR=dspark", "does not apply to muse_glimmer"),
+    ("TP2_DFLASH=on", "two selected RTX GPUs"),
     ("DRAFT_KV_CACHE=i4", "is not a muse_glimmer KV cache format"),
     ("SWA_KV_CACHE=i4mr", "is not a muse_glimmer KV cache format"),
     ("SWA_KV_CACHE=i4", "is not a muse_glimmer KV cache format"),

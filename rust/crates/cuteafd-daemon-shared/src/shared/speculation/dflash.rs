@@ -2978,12 +2978,13 @@ impl<'a> DflashDrafter<'a> {
         self.draft_from(sequences, DraftInput::Table(embedding), self.head_call(&head)?, true)
     }
 
-    /// Borrow the target BF16 embedding and apply its RMSNorm to the full block.
+    /// Borrow the target's raw un-normalized BF16 embedding table directly (no RMSNorm).
     pub fn draft_raw_table(&self, sequences: &[DraftSeq], table: CuteafdDeviceBuffer, head: TargetHead<'_>) -> Result<Vec<Draft>> {
         ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
         self.draft_from(sequences, DraftInput::RawTable(table), self.head_call(&head)?, true)
     }
 
+    /// Borrow the target BF16 embedding and apply its RMSNorm to the full block.
     pub fn draft_normalized_table(&self, sequences: &[DraftSeq], table: CuteafdDeviceBuffer, norm: CuteafdDeviceBuffer, eps: f32, head: TargetHead<'_>) -> Result<Vec<Draft>> {
         ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
         self.draft_from(sequences, DraftInput::NormalizedTable { table, norm, eps }, self.head_call(&head)?, true)

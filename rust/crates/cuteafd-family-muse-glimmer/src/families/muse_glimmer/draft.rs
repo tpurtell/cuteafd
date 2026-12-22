@@ -366,19 +366,20 @@ mod tests {
     };
 
     #[test]
+    #[ignore = "requires cached Muse-Glimmer-1.5-30B-NVFP4-assistant snapshot (set CUTEAFD_DEPLOYMENT_TEST_HF_HOME or HF_HOME)"]
     fn installed_glimmer_nvfp4_drafter_arenas_follow_physical_devices_and_match_admission()
     -> Result<()> {
-        let Some(hf_home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
+        let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
             .or_else(|| std::env::var_os("HF_HOME"))
-        else {
-            return Ok(());
-        };
+            .context("set CUTEAFD_DEPLOYMENT_TEST_HF_HOME or HF_HOME to run installed drafter arena check")?;
         let snapshot = cuteafd_loader_io::model_cache_dir(Path::new(&hf_home), DEFAULT_DRAFTER_MODEL)
             .join("snapshots")
             .join(DEFAULT_DRAFTER_REVISION);
-        if !snapshot.join("config.json").is_file() {
-            return Ok(());
-        }
+        ensure!(
+            snapshot.join("config.json").is_file(),
+            "missing cached Glimmer NVFP4 drafter snapshot at {}",
+            snapshot.display()
+        );
         let target_cfg = Config::parse(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json"
         ))?)?;

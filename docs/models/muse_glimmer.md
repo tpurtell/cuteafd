@@ -143,23 +143,37 @@ Plain BF16 assistant checkpoints (for example
   arena (`U8` packed weights + `F8_E4M3` block-16 scales + `F32` global scale
   `weight_scale_2`; zero persistent BF16/FP8/INT8 dequantized caches) and run
   through SparkInfer's `nvfp4_w4a16_linear_bf16` AOT kernel (exported in both
-  `CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON` builds and the standard union
-  `PROGRAMS.json`). The 11 conv/selector BF16 projections run through shared
-  `draft_bf16` programs, and the drafter borrows rank 0's raw un-normalized
-  BF16 `embed_tokens` and chunked TP1/TP2 `lm_head` + `Op::Logits` (softcap
-  `20.0`, `output_multiplier = 0.19611613513818404`).
+  `CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON` builds and the union `nvfp4_w4a16`
+  placement job). The 11 conv/selector BF16 projections (and BF16 assistant
+  projections) run through `draft_bf16_k{k}_n{n}` programs, which—like
+  Muse-Glimmer's target static projections—require `glimmer` in
+  `--dense-trellis-families` (`CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON` /
+  `--wip SLOT`; the union `PROGRAMS.json` job does not list `glimmer` yet).
+  The drafter borrows rank 0's raw un-normalized BF16 `embed_tokens` and
+  chunked TP1/TP2 `lm_head` + `Op::Logits` (softcap `20.0`,
+  `output_multiplier = 0.19611613513818404`).
 - **Options**: `DRAFT_KV_CACHE` selects the drafter's 2048-token windowed GQA
   ring format (`fp8` default, `bf16`, or `i8`; `i4` is refused). `TP2_DFLASH`
-  defaults to `on` on 2× RTX TP2 (splitting drafter attention/MLP across both
-  GPUs over a dedicated `PeerExchange` while keeping selector and head on GPU 0;
-  set `TP2_DFLASH=off` to keep the whole drafter on GPU 0). `DRAFT_LENGTH`,
-  `DRAFT_POLICY`, and `SPECULATION_TRACE` follow the shared scheduler contract.
-- **Bitwise lossless Gate 4 contract**: target taps capture fixed
-  `DECODE_ROWS` rows inside decode/verify CUDA graphs on rank 0 with zero
-  live-row dependence (`784 + 5 = 789` nodes on BF16, `2032 + 5 = 2037` nodes
-  on FITQ2-K6; 1 prewarmed capture, 0 steady-state captures), preserving strict
-  bitwise `spec == decode` invariance across `DECODE_ROWS` (10/10
-  `spec_lossless_set` PASS on live 1× RTX PRO 6000 for both BF16 and FITQ2-K6).
+  defaults to `off` on 2× RTX (keeping the whole drafter on GPU 0 until live
+  2× RTX qualification in `#1086`; set `TP2_DFLASH=on` to split drafter
+  attention/MLP across both GPUs over a dedicated `PeerExchange` while keeping
+  selector and head on GPU 0). `DRAFT_LENGTH`, `DRAFT_POLICY`, and
+  `SPECULATION_TRACE` follow the shared scheduler contract. After an exact
+  prefix-cache hit, the drafter's KV ring starts cold at the restored frontier,
+  so the first post-hit turn drafts conservatively until its context warms up.
+- **Bitwise lossless Gate 4 contract & live-tested scope**: target taps
+  capture fixed `DECODE_ROWS` rows inside decode/verify CUDA graphs on rank 0
+  with zero live-row dependence (`784 + 5 = 789` nodes on BF16,
+  `2032 + 5 = 2037` nodes on FITQ2-K6; 1 prewarmed capture, 0 steady-state
+  captures). Live lossless verification has been run on **1× RTX PRO 6000
+  (TP1), `DECODE_ROWS=64`, C1**: 10/10 `spec_lossless_set` cold cases (prompts
+  of 200–227 tokens + 128 generated tokens) plus 2/2 raw matched greedy prompts
+  (183–192 prompt tokens + 128 generated tokens) on both BF16 and FITQ2-K6 with
+  the NVFP4 assistant. Drafting past the 2,048-token drafter / 2,112-row target
+  SWA ring wrap, `DECODE_ROWS=128` with drafts, concurrent multi-request
+  lossless checks, media or prefix-hit turns with drafts, plain BF16 assistant
+  live serving, and 2× RTX (`TP2_DFLASH=off|on`) have not yet been run live
+  (tracked with `#1085` / `#1086`).
 
 ## Qualification (`muse-glimmer-golden`)
 
@@ -228,22 +242,48 @@ restore).
 > through the exact A16 decode path — **FITQ2-K6 dense INT8 decode follows in
 > Stage B (`#1085`)**.
 
-### Gate 4 live 1× RTX PRO 6000 native `W4A16_NVFP4` DFlash-2 qualification (`#1098` — PASS)
+### Gate 4 live 1× RTX PRO 6000 native `W4A16_NVFP4` DFlash-2 qualification (`#1098` — PASS on 1× RTX C1)
 
-Measured on 1× RTX PRO 6000 (`DECODE_ROWS=64`, `bf16/bf16` target KV, `fp8`
-draft KV, `PROFILE=census`, `GRAPH_PREWARM=on`, matched `CUTEAFD_BENCH_NONCE_SEED`
-with verified identical prompt/output SHA-256 across `SPECULATOR=off` vs
+Measured on 1× RTX PRO 6000 (`DECODE_ROWS=64`, `CONCURRENCY=16`, `bf16/bf16`
+target KV, `fp8` draft KV, `DRAFT_POLICY=history`, `PROFILE=census`,
+`GRAPH_PREWARM=on`, `Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`). The table
+below reports the like-for-like **fixed-prompt baseline card**
+(`decode-fixed-v1`, identical `prompt_sha256` across `SPECULATOR=off` and
 `SPECULATOR=dflash2`):
 
-| Target (`1× RTX PRO 6000`) | `other_bytes` (`ready` / `first_req`) | Drafter Arena | Steady-State Captures | `spec_lossless_set` (`spec-lossless-set-v1`) | `decode_content` Mean (8 cats) | Code / JSON / Math Speedup | C1 Concurrency (`off` -> `dflash2`) |
-|---|---:|---:|---:|---|---:|---:|---:|
-| **BF16** (`4bc2b405`) | `0` / `0` (`Δ=-2 MiB`) | `1,870,212,864 B` | `0` (`789` prewarmed nodes) | **10/10 PASS** (IDs & row hashes identical) | **2.42×** (acc `0.408`, len `2.61`) | **2.71×** / **4.51×** / **3.69×** | `19.19` -> **`35.91`** tok/s (**1.87×**) |
-| **FITQ2-K6** (`dddc184f`, `EXL3_PREFILL=auto`) | `0` / `0` (`Δ=+2 MiB`) | `1,870,212,864 B` | `0` (`2037` prewarmed nodes) | **10/10 PASS** (IDs & row hashes identical) | **2.17×** (acc `0.398`, len `2.46`) | **2.99×** / **4.01×** / **2.62×** | `27.21` -> **`49.41`** tok/s (**1.82×**) |
+| Target (`1× RTX PRO 6000`) | `other_bytes` (`ready` / `first_req`) | Drafter Arena | Steady-State Captures | `spec_lossless_set` (`spec-lossless-set-v1`) | Fixed-Prompt C1 Decode (`code` / `prose` / `json`, `off` -> `dflash2`) | Fixed-Prompt C1 / C4 / C8 / C16 Aggregate tok/s (`off` -> `dflash2`) |
+|---|---:|---:|---:|---|---|---|
+| **BF16** (`4bc2b405`) | `0` / `0` (`Δ=-2 MiB`) | `1,870,212,864 B` | `0` (`789` prewarmed nodes) | **10/10 PASS** (IDs & row hashes identical) | `18.4->55.6` (**3.02×**) / `18.4->25.0` (**1.36×**) / `18.1->81.1` (**4.47×**) | C1 `18.4->55.6` (**3.02×**), C4 `77.5->92.3` (**1.19×**), C8 `153.9->164.1` (**1.07×**), C16 `300.9->254.7` (**0.85×**) |
+| **FITQ2-K6** (`dddc184f`, `EXL3_PREFILL=auto`) | `0` / `0` (`Δ=+2 MiB`) | `1,870,212,864 B` | `0` (`2037` prewarmed nodes) | **10/10 PASS** (IDs & row hashes identical) | `25.5->78.6` (**3.08×**) / `25.6->33.5` (**1.31×**) / `25.1->104.4` (**4.15×**) | C1 `25.5->78.6` (**3.08×**), C4 `110.0->120.8` (**1.10×**), C8 `218.1->197.2` (**0.90×**), C16 `433.3->298.5` (**0.69×**) |
 
-- `SPECULATOR=off` verified clean on both targets (`other_bytes = 0`, 0
-  steady-state captures, exact output SHA-256 parity with `dflash2`).
-- 2× RTX `TP2_DFLASH=on` live hardware qualification remains grouped with the
-  2× RTX TP2 follow-up below.
+- **High-concurrency regression (`#1113`)**: under the launcher default
+  `CONCURRENCY=16`, `DECODE_ROWS=64`, and `DRAFT_POLICY=history`, drafting
+  improves C1–C4 strongly (and BF16 C8 slightly) but **regresses aggregate
+  throughput at C16 on BF16 (`0.85×`) and at C8/C16 on FITQ2-K6 (`0.90×` /
+  `0.69×`)**. Lower power-capped SM clocks under heavier draft/verify power
+  draw (`2784 -> 2612 MHz` at BF16 C16; `2612 -> 2159 MHz` at FITQ2-K6 C16)
+  account for only part of the gap; shared `DRAFT_POLICY=history` continuing to
+  draft at high concurrency is tracked in **`#1113`**. Set `SPECULATOR=off`
+  for throughput-bound C8/C16 workloads until `#1113` lands.
+- **Exact prompt/output identity scope & bench nonce-shift caveat (`#1112`)**:
+  exact prompt and output SHA-256 identity across `SPECULATOR=off` vs
+  `SPECULATOR=dflash2` was verified on **2/2 raw matched greedy prompts**
+  (`matched_text.json`, 183–192 prompt tokens + 128 generated tokens) on both
+  targets, alongside **10/10 `spec_lossless_set`** cases (`spec-lossless-set-v1`,
+  200–227 prompt tokens + 128 generated tokens, identical token IDs and per-row
+  logit hashes against internal drafts-off). `SPECULATOR=off` also verified
+  clean on both targets (`other_bytes = 0`, 0 steady-state captures). Note that
+  the separate `decode_content` and `concurrency` sweep panels in the `#32081`
+  run had a 1-step prompt nonce shift between `off` and `dflash2` caused by
+  `cuteafd-bench`'s extra `nonce()` call in `spec_lossless` when a speculator
+  is active (`#1112`), so those panels are directional only and are excluded
+  from the like-for-like table above.
+- **Untested live DFlash-2 scope**: drafting past `2,048` / `2,112` tokens
+  (drafter and target SWA ring wrap), `DECODE_ROWS=128` with drafts, concurrent
+  multi-request lossless checks, media or prefix-hit turns with drafts, plain
+  BF16 assistant live serving, and 2× RTX (`TP2_DFLASH=off|on`, currently
+  defaulting `TP2_DFLASH=off`) remain pending live qualification (`#1085` /
+  `#1086`).
 
 ### Gate C vision-tower parity (`#1078` — OPEN)
 
@@ -270,9 +310,16 @@ Gate C end-to-end 50-layer vision-tower FP32 yardstick parity (threshold
 
 - **Gate C vision parity (`#1078`)**: root-cause block-34 cumulative drift vs
   BF16 sensitivity on the 50-layer vision tower before closing Gate C.
-- **2× RTX TP2 live qualification**: live TP2 hardware qualification (including
-  live-row TP2 head gather, TP2 memory reconciliation, TP2 `muse-glimmer-golden`,
-  and TP2 section-join measurement) and remaining untested 4-bit KV modes.
+- **High-concurrency speculation regression (`#1113`)**: shared
+  `DRAFT_POLICY=history` continues drafting at C8/C16 under `DECODE_ROWS=64`
+  where aggregate throughput currently regresses vs `SPECULATOR=off` (BF16 C16
+  `0.85×`, FITQ2-K6 C8 `0.90×` / C16 `0.69×`).
+- **2× RTX TP2 & extended DFlash-2 live qualification (`#1086`)**: live TP2
+  hardware qualification (including live-row TP2 head gather, TP2 memory
+  reconciliation, TP2 `muse-glimmer-golden`, TP2 `TP2_DFLASH=off|on`, and TP2
+  section-join measurement), remaining untested 4-bit KV modes, and untested
+  DFlash-2 regimes (`>2,048`-token ring wrap, `DECODE_ROWS=128`, concurrent
+  lossless, media/prefix-hit turns, plain BF16 assistant).
 - **Stage B performance optimizations (`#1085`)**: FITQ2-K6 dense INT8 decode,
   bucketed `live_rows` decode/verify graphs (`DECODE_GRAPH_BUCKETS` stays
   `auto`/`off` with fixed masked width in Stage A), SparkInfer CuTe DSL AOT

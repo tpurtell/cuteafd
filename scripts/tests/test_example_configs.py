@@ -2362,6 +2362,6 @@ def test_muse_glimmer_configs_are_rtx_only_and_linked(
         serve = next(line for line in result.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
         assert ("--split-device 1" in serve) == (rtx == "2")
         assert "--draft " in serve and "--draft-kv-cache fp8" in serve
-        assert (f"--tp2-dflash true" in serve) == (rtx == "2")
+        assert "--tp2-dflash false" in serve
         assert "--vision rtx:0" in serve and "--audio off" in serve
         assert "cuteafd expertd-native" not in result.stderr

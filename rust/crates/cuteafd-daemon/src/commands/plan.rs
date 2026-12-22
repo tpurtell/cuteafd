@@ -1529,6 +1529,8 @@ fn tp2_dflash(args: &PlanArgs, family: &str,
     let split = args.rtx == 2 || (matches!(family, "glm5" | "glm5_flash" | "mistral_large4" | "ernie55_flash") && args.spark_range);
     let applicable = if matches!(family, "mistral_large4" | "ernie55_flash") {
         args.layout && split && args.speculator == "dspark"
+    } else if family == "muse_glimmer" {
+        args.layout && split && args.speculator == "dflash2"
     } else {
         let draft_compatible = if matches!(family, "hy4" | "hy4_flash") {
             args.speculator == "dfly2"
@@ -1538,6 +1540,7 @@ fn tp2_dflash(args: &PlanArgs, family: &str,
         crate::cli::tp2_dflash_default(family, args.layout && split, draft_compatible)
     };
     let default_on = applicable
+        && family != "muse_glimmer"
         && (!matches!(family, "glm5" | "glm5_flash" | "mistral_large4") || args.drafter_gib == 0.0);
     let configured = match cfg.get("TP2_DFLASH").map(String::as_str) {
         None | Some("") => default_on,
@@ -3703,11 +3706,20 @@ mod tests {
         let mut tp2 = args(dir.path(), 0, true);
         tp2.rtx = 2;
         tp2.speculator = "dflash2".into();
-        assert!(tp2_dflash(&tp2, "muse_glimmer", &empty).unwrap());
+        // Default off on 2x RTX pending live TP2 qualification (#1086); opt-in works.
+        assert!(!tp2_dflash(&tp2, "muse_glimmer", &empty).unwrap());
+        let on_cfg = [("TP2_DFLASH".into(), "on".into())].into_iter().collect();
+        assert!(tp2_dflash(&tp2, "muse_glimmer", &on_cfg).unwrap());
         let off_cfg = [("TP2_DFLASH".into(), "off".into())].into_iter().collect();
         assert!(!tp2_dflash(&tp2, "muse_glimmer", &off_cfg).unwrap());
+        tp2.tp2_dflash = Some(true);
+        assert!(tp2_dflash(&tp2, "muse_glimmer", &empty).unwrap());
+        tp2.tp2_dflash = Some(false);
+        assert!(!tp2_dflash(&tp2, "muse_glimmer", &on_cfg).unwrap());
+        tp2.tp2_dflash = None;
         tp2.rtx = 1;
         assert!(!tp2_dflash(&tp2, "muse_glimmer", &empty).unwrap());
+        assert!(tp2_dflash(&tp2, "muse_glimmer", &on_cfg).is_err());
     }
 
     #[test]
