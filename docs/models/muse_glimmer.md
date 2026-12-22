@@ -8,34 +8,37 @@ package `wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6` (pinned revision
 two RTX with attention heads and MLP width split (TP2), with no Spark expert
 role (`SPARK_COUNT=0`, `EXPERT_BACKEND=local`).
 
-Stage B live **1× RTX PRO 6000 (TP1)** target qualification (`#1085`, measured
-before `#1098` DFlash-2 integration) passed 11/11 `muse-glimmer-golden` 0-bit
-byte-exact checks (BF16 and FITQ2-K6, `bf16` and `i8` KV, `EXL3_DECODE=exact`
-and `int8`, `D64` and 2-stripe `D128`, SWA wraps, bucketed
-`DECODE_GRAPH_BUCKETS=on`, and wide/packed prefill), 4/4 full 53-window
-(22,882 generated rows) M5 strict IEEE F32 golden fidelity checks,
-`PROFILE=census` memory reconciliation (`other_bytes = 0`), and C1–C64 +
-8K/64K speed cards (replacing Stage A's serial-scan attention with SparkInfer
+Stage B live **1× RTX PRO 6000 (TP1)** target + native `W4A16_NVFP4` DFlash-2
+qualification (`#1085` + `#1098`) passed all `muse-glimmer-golden` checks
+(BF16 and FITQ2-K6; `bf16`, `i8`, and BMS 64-token `i4mr`/`i8:i4m` KV;
+`EXL3_DECODE=exact` and opt-in `int8`; `D64` and 2-stripe `D128`; bucketed
+rungs `1/4/16/48/64` + concurrent multi-sequence eager/graphed verify past the
+2,048-token SWA wrap; non-vacuous `<1,024` + cross-1,024 + low-entropy
+`--check-prefill-rounding`; and `--prefix-check-at 2144` exact restore on both
+BF16 and FITQ2-K6), 4/4 full 53-window (22,882 generated rows) M5 strict IEEE
+F32 golden fidelity checks, default-reserve `PROFILE=census` memory
+reconciliation (`other_bytes = 0`, 7/7 prewarmed bucket rungs, single-copy
+drafter arena) on both BF16 and FITQ2-K6, `spec_lossless_set` C1 (10/10) and
+concurrent C4 (10/10, under `PREFILL_PACKING=exact` on FITQ2-K6 and
+`unrestricted` on BF16), live drafts past the 2,048/2,112-token SWA ring wrap
+(`4,858–4,861` prompt tokens), and matched C1–C16 fixed-prompt + 8K prefill
+cards (replacing Stage A's serial-scan attention with SparkInfer
 `MimoGqaAttention` D128, bucketed `live_rows` decode graphs, live-row
 `lm_head`, and fused text kernels). Defaults on Muse-Glimmer are now
 **`GQA_KV_CACHE=i8` / `SWA_KV_CACHE=i8`**, **`DECODE_GRAPH_BUCKETS=auto`
 (resolving `on` on 1× RTX TP1 and `off` on 2× RTX TP2 until `#1086` passes)**,
 **`SPECULATOR=dflash2`** (native `W4A16_NVFP4` assistant),
 **`EXL3_PREFILL=auto` (`int8` on FITQ2-K6)**, and **`EXL3_DECODE=exact`** (with
-opt-in **`EXL3_DECODE=int8`** for high-concurrency C32/C64). Combined
-Stage B + DFlash-2 (`#1098`) live 1× RTX qualification (covering bucketed
-rungs `1/4/16/48` + multi-sequence verify, `i4mr`/`i8:i4m` BMS page boundaries,
-post-Wave-107 `EXL3_DECODE=int8`, prefill-vs-decode rounding past 1,024 keys,
-prefix restore past 2,112 tokens, lossless drafting + acceptance + default-reserve
-drafter census + C1–C16 fixed-prompt card) is queued next. **Gate C end-to-end
-50-layer vision-tower FP32 yardstick parity did not pass** and remains open
-under `#1078` (moving-video group 1 `1.2032` and landscape still `1.4357` vs
-the `1.10` limit; see
+opt-in **`EXL3_DECODE=int8`** for high-concurrency C32/C64). **Gate C
+end-to-end 50-layer vision-tower FP32 yardstick parity did not pass** and
+remains open under `#1078` (moving-video group 1 `1.2032` and landscape still
+`1.4357` vs the `1.10` limit; see
 [Gate C vision parity](#gate-c-vision-tower-parity-1078--open)). **2× RTX
-TP2** (`#1086`), remaining untested 4-bit KV combinations, `#1113`
-high-concurrency drafting policy, and promoted release cards remain pending.
-Serving currently requires a matching `./wip.sh` coordinator slot (`--wip SLOT`)
-built with `CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON` (derived automatically by
+TP2** (`#1086`), remaining untested 4-bit KV combinations (`i4`, `i8:i4`,
+`i4m`, `i8:i4mr`, `fp8`), `#1113` high-concurrency drafting policy, and
+promoted release cards remain pending. Serving currently requires a matching
+`./wip.sh` coordinator slot (`--wip SLOT`) built with
+`CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON` (derived automatically by
 `scripts/lib/wip_aot_scopes.py`, with `glimmer` in default
 `CUTEAFD_LIVE_ROW_FAMILIES`). Options and limits: [options](../options.md).
 
@@ -157,11 +160,16 @@ the default for both BF16 and FITQ2-K6:
   vs `bf16`/`bf16` (`9.89M` tokens @ C16 on FITQ2-K6, `5.54M` @ C16 on BF16).
 
 **Stage B live coverage by KV format**:
-- **Tested on Stage B 1× RTX (golden + 53-window M5 fidelity)**: `i8`/`i8`
-  (default) and `bf16`/`bf16`.
-- **Queued in the combined Stage B + DFlash-2 1× RTX golden pass**: `i4mr` and
-  `i8:i4m` (across a 64-token BMS page boundary, exercising the Stage B BMS
-  staging, seal, and RHT-128 sign-table paths).
+- **Tested on Stage B 1× RTX (golden + 53-window M5 fidelity + DFlash-2 serving)**:
+  `i8`/`i8` (default) and `bf16`/`bf16` (golden + 53-window M5 fidelity).
+- **Tested on Stage B 1× RTX (`muse-glimmer-golden` BMS page-64 + multi-seq)**:
+  `i4mr` and `i8:i4m` (on `FITQ2-K6` with `swa=i8`: all single-page
+  `N=1,4,16,48,64` prefill/decode/graphed arms and concurrent multi-sequence
+  eager/graphed verify 0-bit byte-identical to `N=1` across 3 pages / 192
+  tokens; multi-page `prefill_unit(N=192)` verified 0-bit exact
+  `bms_seal_from` vs `bms_seal` parity on first full-attention layer 3 and
+  `mean_cos = 0.99985` / `0.99966`, `top1 = 95.31%` per RFC #402 C4
+  before-attention sealing).
 - **Untested on Stage B** (wired, not yet qualified on Stage B attention/sealer
   or 2× RTX TP2): `fp8` (failed Stage A 10-window paired NI at `97.238%` Top-1
   / `0.008334` KL; remains opt-in), `i8:i4`, `i4`, `i4m`, `i8:i4mr` (`i8:i4m`
@@ -220,19 +228,19 @@ Plain BF16 assistant checkpoints (for example
   `Op::PostAddFinal` / `Op::PostAdd`), bucketed decode/verify CUDA graphs tap
   `bucket_rows` rows on rank 0 (eager decode taps `live_rows`), and multi-unit
   BMS prefill projects each unit's rows onto call-relative tap offsets so later
-  units never overwrite offset 0. Live Gate 4 verification in `#1098` ran on
-  Stage A (**1× RTX PRO 6000 (TP1), `DECODE_ROWS=64`, C1, `bf16/bf16` KV,
-  single fixed graph**): 10/10 `spec_lossless_set` cold cases (prompts of
-  200–227 tokens + 128 generated tokens) plus 2/2 raw matched greedy prompts
-  (183–192 prompt tokens + 128 generated tokens) on both BF16 and FITQ2-K6 with
-  the NVFP4 assistant (`784 + 5 = 789` nodes on BF16, `2032 + 5 = 2037` nodes
-  on FITQ2-K6; 1 prewarmed capture, 0 steady-state captures). Combined Stage B
-  + DFlash-2 live 1× RTX verification (single + multi-request lossless across
-  bucket rungs, acceptance rate parity vs `#1098`, default-reserve drafter
-  census, drafts past the 2,048-token drafter / 2,112-row target SWA ring wrap,
-  and C1–C16 fixed-prompt card) is queued next; `DECODE_ROWS=128` with drafts,
-  media or prefix-hit turns with drafts, plain BF16 assistant live serving, and
-  2× RTX (`TP2_DFLASH=off|on`) remain tracked in `#1086`.
+  units never overwrite offset 0. Live **combined Stage B + DFlash-2**
+  verification passed on **1× RTX PRO 6000 (TP1)** with 100% shipping defaults
+  (`i8/i8` KV, `DECODE_GRAPH_BUCKETS=auto -> on`, `SPECULATOR=dflash2`, zero
+  `GPU_GRAPH_RESERVE` override) on both BF16 and FITQ2-K6: **10/10
+  `spec_lossless_set` C1**, **10/10 concurrent C4** (under default
+  `PREFILL_PACKING=unrestricted` on BF16 and under `PREFILL_PACKING=exact` on
+  FITQ2-K6; see note below), non-empty byte-identical outputs with live
+  accepted drafts past the `2,048` / `2,112`-token SWA ring wrap (`4,858–4,861`
+  prompt tokens), `other_bytes = 0` census with 7/7 prewarmed bucket rungs and
+  single-copy drafter arena, and matched C1–C16 fixed-prompt speed cards.
+  `DECODE_ROWS=128` with drafts, media or prefix-hit turns with drafts, plain
+  BF16 assistant live serving, and 2× RTX (`TP2_DFLASH=off|on`) remain tracked
+  in `#1086`.
 
 ## Qualification (`muse-glimmer-golden`)
 
@@ -268,13 +276,19 @@ python3 scripts/bench/golden-run.py --task glimmer-n1 --family muse_glimmer \
   automatic wide `prefill_unit` (`> decode_rows`, up to `--prefill-rows 4096`,
   covering full-unit projections and `sliding_strips`). `--route all` (or
   `--route packed` / `--check-packed-prefill true`) also checks a 2-sequence
-  `prefill_packed` unit. **Split-KV reduction boundary (`1,024` keys)**: wide
-  and packed `Cycle::Prefill` runs SWA and full attention with `max_splits = 1`
-  (single-split reduction), whereas `Cycle::Decode` / `Verify` splits both SWA
-  (`max_splits = 2`) and full (`max_splits = 32`) attention into `1,024`-key
-  chunks past 1,024 keys. Consequently, prefill vs token-by-token decode is
-  **0-bit byte-exact up to 1,024 keys** and differs by normal 1-ULP BF16
-  reduction-order rounding past 1,024 keys (do not run
+  `prefill_packed` unit. Over BMS 64-token KV formats (`i4mr`, `i8:i4m`,
+  `i4m`, `i8:i4mr`), single-page prefill/decode/graph arms (`<= 64` rows, with
+  mid-page prefill chunks clamped to the page end) match `N=1` 0-bit exact on
+  logits and all 52 layers of KV; multi-page `prefill_unit` (`> 64` rows) seals
+  earlier pages before attention per RFC #402 C4 and verifies 0-bit exact
+  `bms_seal_from` vs `bms_seal` parity on the first full-attention layer (layer
+  3) plus logit cosine/NLL/KL integrity. **Split-KV reduction boundary (`1,024`
+  keys)**: wide and packed `Cycle::Prefill` runs SWA and full attention with
+  `max_splits = 1` (single-split reduction), whereas `Cycle::Decode` / `Verify`
+  splits both SWA (`max_splits = 2`) and full (`max_splits = 32`) attention
+  into `1,024`-key chunks past 1,024 keys. Consequently, prefill vs
+  token-by-token decode is **0-bit byte-exact up to 1,024 keys** and differs by
+  normal 1-ULP BF16 reduction-order rounding past 1,024 keys (do not run
   `--route all --prefix-len 2040` expecting byte-exact prefill vs decode).
   Decode/verify invariance (`--route decode`, `--check-decode-graphs true`,
   `--check-multi-seq true`) remains **0-bit byte-exact at every context
@@ -357,48 +371,73 @@ override, `reserve_overridden = false`):
 > single-request `cuteafd bench` 8K prefill, while the `4,666.2` / `3,751.4`
 > figures are multi-prompt matched 8K sweeps against Stage A `bf16/bf16`.
 
-### Gate 4 live 1× RTX PRO 6000 native `W4A16_NVFP4` DFlash-2 qualification (`#1098` — PASS on 1× RTX C1)
+### Combined Stage B + DFlash-2 live 1× RTX PRO 6000 qualification (`#1085` + `#1098` — PASS)
 
-Measured on 1× RTX PRO 6000 (`DECODE_ROWS=64`, `CONCURRENCY=16`, `bf16/bf16`
-target KV, `fp8` draft KV, `DRAFT_POLICY=history`, `PROFILE=census`,
-`GRAPH_PREWARM=on`, `Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`). The table
-below reports the like-for-like **fixed-prompt baseline card**
-(`decode-fixed-v1`, identical `prompt_sha256` across `SPECULATOR=off` and
-`SPECULATOR=dflash2`):
+Measured on 1× RTX PRO 6000 with **100% shipping defaults** (`i8/i8` target KV,
+`fp8` draft KV, `DECODE_GRAPH_BUCKETS=auto -> on`, `EXL3_PREFILL=auto -> int8`
+on FITQ2-K6, `EXL3_DECODE=exact`, `SPECULATOR=dflash2`, `DRAFT_POLICY=history`,
+`PROFILE=census`, `GRAPH_PREWARM=on`, zero `GPU_GRAPH_RESERVE` override,
+`Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`). The table below reports the
+like-for-like **fixed-prompt baseline card** (`decode-fixed-v1`, identical
+`prompt_sha256` and verified identical output openings across `SPECULATOR=off`
+and `SPECULATOR=dflash2`):
 
-| Target (`1× RTX PRO 6000`) | `other_bytes` (`ready` / `first_req`) | Drafter Arena | Steady-State Captures | `spec_lossless_set` (`spec-lossless-set-v1`) | Fixed-Prompt C1 Decode (`code` / `prose` / `json`, `off` -> `dflash2`) | Fixed-Prompt C1 / C4 / C8 / C16 Aggregate tok/s (`off` -> `dflash2`) |
-|---|---:|---:|---:|---|---|---|
-| **BF16** (`4bc2b405`) | `0` / `0` (`Δ=-2 MiB`) | `1,870,212,864 B` | `0` (`789` prewarmed nodes) | **10/10 PASS** (IDs & row hashes identical) | `18.4->55.6` (**3.02×**) / `18.4->25.0` (**1.36×**) / `18.1->81.1` (**4.47×**) | C1 `18.4->55.6` (**3.02×**), C4 `77.5->92.3` (**1.19×**), C8 `153.9->164.1` (**1.07×**), C16 `300.9->254.7` (**0.85×**) |
-| **FITQ2-K6** (`dddc184f`, `EXL3_PREFILL=auto`) | `0` / `0` (`Δ=+2 MiB`) | `1,870,212,864 B` | `0` (`2037` prewarmed nodes) | **10/10 PASS** (IDs & row hashes identical) | `25.5->78.6` (**3.08×**) / `25.6->33.5` (**1.31×**) / `25.1->104.4` (**4.15×**) | C1 `25.5->78.6` (**3.08×**), C4 `110.0->120.8` (**1.10×**), C8 `218.1->197.2` (**0.90×**), C16 `433.3->298.5` (**0.69×**) |
+| Target (`1× RTX PRO 6000`, `i8/i8` KV, bucketed graphs) | `other_bytes` (`ready` / `first_req`) | Prewarmed Graphs / Drafter Arena / KV Pool | `spec_lossless_set` (C1 / C4) & `>2,112` SWA Wrap | Fixed-Prompt C1 Decode (`code` / `prose` / `json`, `off` -> `dflash2`) | Fixed-Prompt C1 / C4 / C8 / C16 Aggregate tok/s (`off` -> `dflash2`) & 8K Prefill |
+|---|---:|---|---|---|---|
+| **BF16** (`4bc2b405`, 425 W budget window) | `0` / `0` (`Δ=+2 MiB`) | `7/7` rungs (`14.0 MiB`, `5,775` nodes in `114 MiB` reserve) / `2,801,793,216 B` (`1.742 GiB` weights) / `5.13M` | C1 **10/10**, C4 **10/10** (`unrestricted`); `4,861`-tok wrap exact (`sha=b327aaddee610a30`, `+11` neural / `+65` copy drafts) | `24.23->71.52` (**2.95×**, `acc 0.533`, `3.22 tpc`) / `24.13->31.38` (**1.30×**) / `24.12->99.65` (**4.13×**, `acc 0.703`, `4.49 tpc`) | C1 `24.23->71.52` (**2.95×**), C4 `96.38->104.94` (**1.09×**), C8 `180.95->191.34` (**1.06×**), C16 `342.06->292.71` (**0.86×**); 8K `3,296–3,332` (`2.68×` Stage A) |
+| **FITQ2-K6** (`dddc184f`, `EXL3_PREFILL=auto`, 425–585 W budget window) | `0` / `0` (`Δ=+2 MiB`) | `7/7` rungs (`40.0 MiB`, `14,355` nodes in `158 MiB` reserve) / `2,801,793,216 B` (`1.742 GiB` weights) / `9.50M` | C1 **10/10** (`unrestricted`), C4 **10/10** (`PREFILL_PACKING=exact`); `4,858–4,861`-tok wrap exact (`sha=b482fb6ebe20007a`, `+13` neural / `+67` copy drafts) | `54.93->154.37` (**2.81×**, `160.17` @ 493 W, `acc 0.539`, `3.51 tpc`) / `54.99->63.97` (**1.16×**, `66.20` clean) / `54.82->189.98` (**3.47×**, `190.45` clean, `acc 0.614`, `4.20 tpc`) | C1 `54.93->154.37` (**2.81×**), C4 `219.40->200.31` (`219.72` @ 585 W), C8 `433.17->302.83` (`321.08` @ 572 W), C16 `838.23->379.86` (`421.02` @ 535 W); 8K `4,882–5,439` (`3.84–4.28×` Stage A) |
 
-- **High-concurrency regression (`#1113`)**: under the launcher default
+- **Stage B vs Stage A (`#1098`) DFlash-2 gains & acceptance parity**: relative
+  to Stage A `#1098` (`bf16/bf16` KV, single fixed graph: BF16 C1 code `55.6` /
+  json `81.1`, FITQ2-K6 C1 code `78.6` / json `104.4`), Stage B + DFlash-2
+  delivers **`1.29×`** on BF16 C1 code (`55.6 -> 71.5 tok/s`) and **`1.96×–2.04×`**
+  on FITQ2-K6 C1 code (`78.6 -> 154.4–160.2 tok/s`) with matching or higher
+  DFlash-2 acceptance rates (BF16 code `0.533` vs `#1098` `0.485`, json `0.703`
+  vs `0.619`; FITQ2-K6 code `0.539` vs `0.521`, json `0.614` vs `0.635`) and
+  zero graph evictions, zero eager fallbacks, and zero steady-state captures
+  within `<= 4,096` tokens (1-time `Body(*, 128/256)` captures only when
+  requests cross `4,096` / `8,192` tokens).
+- **Combined R2 `muse-glimmer-golden` pass matrix**:
+  - `i8/i8` rungs `1, 4, 16, 48, 64` + concurrent multi-seq eager & graphed
+    verify past 2,048 SWA wrap (`--prefix-len 2040`): **0-bit exact** on both
+    FITQ2-K6 (`9ae83a8d6072...`) and BF16 (`09607b53d93b...`), plus opt-in
+    `EXL3_DECODE=int8` (`d91e99aa5f13...`, with default-package fail-closed
+    refusal verified).
+  - `--prefix-check-at 2144` (past 2,112 SWA ring wrap): **0-bit exact** state,
+    continuation logits, and final KV vs warm prefilled source on both FITQ2-K6
+    (`dcc1e013e511...`) and BF16 (`a633eb1f77e3...`).
+  - `--check-prefill-rounding`: non-vacuous `rows<1024 = 64` (`diffs = 0`) and
+    cross-1,024 integrity (`960..1200`: `mean_cos = 0.99916` FITQ2 / `0.99945`
+    BF16) plus low-entropy `1738..1930` strict pass (`mean_kl = 0.000018` /
+    `0.000000`, `top1 = 100.00%` on both).
+  - BMS 64-token page-boundary goldens (`i4mr` `a9956d823e76...` and `i8:i4m`
+    `3c0d0d921157...`, `swa=i8`, 192 tokens = 3 pages): all `N=1,4,16,48,64`
+    prefill/decode/graphed arms + multi-seq eager & graphed verify **0-bit
+    exact**, and `prefill_unit(N=192)` verified `first_full_layer=3` 0-bit exact
+    seal parity (`bms_seal_from` == `bms_seal`) with `mean_cos = 0.99985` /
+    `0.99966`, `top1 = 95.31%`.
+- **High-concurrency regression (`#1113`)**: under launcher defaults
   `CONCURRENCY=16`, `DECODE_ROWS=64`, and `DRAFT_POLICY=history`, drafting
-  improves C1–C4 strongly (and BF16 C8 slightly) but **regresses aggregate
-  throughput at C16 on BF16 (`0.85×`) and at C8/C16 on FITQ2-K6 (`0.90×` /
-  `0.69×`)**. Lower power-capped SM clocks under heavier draft/verify power
-  draw (`2784 -> 2612 MHz` at BF16 C16; `2612 -> 2159 MHz` at FITQ2-K6 C16)
-  account for only part of the gap; shared `DRAFT_POLICY=history` continuing to
-  draft at high concurrency is tracked in **`#1113`**. Set `SPECULATOR=off`
+  improves C1–C8 on BF16 (`2.95× / 1.09× / 1.06×`) and C1 on FITQ2-K6 (`2.81×`)
+  but **regresses aggregate throughput at C16 on BF16 (`0.86×`) and at C8/C16
+  on FITQ2-K6 (`0.70×` / `0.45×–0.50×`, with shared `gpu-powerd` 425–572 W
+  power-cap windows contributing)**. Shared `DRAFT_POLICY=history` continuing
+  to draft at high concurrency is tracked in **`#1113`**; set `SPECULATOR=off`
   for throughput-bound C8/C16 workloads until `#1113` lands.
-- **Exact prompt/output identity scope & bench nonce-shift caveat (`#1112`)**:
-  exact prompt and output SHA-256 identity across `SPECULATOR=off` vs
-  `SPECULATOR=dflash2` was verified on **2/2 raw matched greedy prompts**
-  (`matched_text.json`, 183–192 prompt tokens + 128 generated tokens) on both
-  targets, alongside **10/10 `spec_lossless_set`** cases (`spec-lossless-set-v1`,
-  200–227 prompt tokens + 128 generated tokens, identical token IDs and per-row
-  logit hashes against internal drafts-off). `SPECULATOR=off` also verified
-  clean on both targets (`other_bytes = 0`, 0 steady-state captures). Note that
-  the separate `decode_content` and `concurrency` sweep panels in the `#32081`
-  run had a 1-step prompt nonce shift between `off` and `dflash2` caused by
-  `cuteafd-bench`'s extra `nonce()` call in `spec_lossless` when a speculator
-  is active (`#1112`), so those panels are directional only and are excluded
-  from the like-for-like table above.
-- **Untested live DFlash-2 scope**: drafting past `2,048` / `2,112` tokens
-  (drafter and target SWA ring wrap), `DECODE_ROWS=128` with drafts, concurrent
-  multi-request lossless checks, media or prefix-hit turns with drafts, plain
-  BF16 assistant live serving, and 2× RTX (`TP2_DFLASH=off|on`, currently
-  defaulting `TP2_DFLASH=off`) remain pending live qualification (`#1085` /
-  `#1086`).
+- **Packed-prefill note (`PREFILL_PACKING=exact` for strict concurrent C4)**:
+  under default `PREFILL_PACKING=unrestricted`, BF16 passed concurrent C4
+  `spec_lossless_set` 10/10, while FITQ2-K6 (`EXL3_PREFILL=auto -> int8`) had
+  4/10 cases differ by 1 ULP from token 0 (`median = 0.0000 nats`) due to
+  varying cross-request packed prefill batch widths; setting
+  `PREFILL_PACKING=exact` passed FITQ2-K6 concurrent C4 `spec_lossless_set`
+  **10/10** with 0 verify graph captures. Note also that the separate
+  `decode_content` and `concurrency` sweep panels remain directional until
+  `#1112` removes the bench nonce shift between `off` and `dflash2` arms, so
+  the table above reports only the like-for-like fixed-prompt baseline card.
+- **Remaining untested live DFlash-2 scope**: `DECODE_ROWS=128` with drafts,
+  media or prefix-hit turns with drafts, plain BF16 assistant live serving, and
+  2× RTX (`TP2_DFLASH=off|on`, currently defaulting `TP2_DFLASH=off`) remain
+  tracked in `#1086`.
 
 ### Gate C vision-tower parity (`#1078` — OPEN)
 
