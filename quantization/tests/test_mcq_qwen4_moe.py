@@ -696,7 +696,7 @@ else:
             for left, right in zip(actual[unit], reference[unit], strict=True):
                 torch.testing.assert_close(left, right, rtol=0, atol=0)
 
-    def test_curve_store_restarts_at_last_sealed_boundary(snapshot, tmp_path):
+    def test_curve_store_restarts_at_last_sealed_boundary(snapshot, tmp_path, monkeypatch):
         from mcq.curve import PanelCurve, CurveStore
 
         prompts = tiny.prompts([*tiny.PROMPTS, 13, 7])
@@ -706,8 +706,21 @@ else:
         contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
         store = CurveStore(tmp_path / "curve")
 
+        placed = set()
+
         def run(interrupt=False):
             adapter = qwen4_moe.Adapter(source, prompts)
+            finish = adapter.finish
+
+            def check_placement(module, context, combined, bank):
+                if bank is not None:
+                    assert isinstance(context.placed, calibrate.RoutedInputs)
+                    assert context.placed.rows.data_ptr() == bank.inputs.data_ptr()
+                    assert context.placed.store._memory is not None
+                    placed.add(context.unit)
+                return finish(module, context, combined, bank)
+
+            monkeypatch.setattr(adapter, "finish", check_placement)
             journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="curve"), store.files)
             plan = [read for unit in adapter.units() if unit not in journal.sealed for read in adapter.read_plan(unit)]
 
@@ -718,7 +731,8 @@ else:
             with contextlib.closing(journal), source.open(plan, tmp_path / "prefetch") as prefetcher:
                 calibrate.CausalPass(adapter, prefetcher, journal, (), contract=contract,
                                      profile=profiles.profile("gb10"), device="cpu", workers=2,
-                                     hooks=dict(seal=stop), curve=PanelCurve(records, store)).run()
+                                     hooks=dict(seal=stop), attention_in_memory=True,
+                                     curve=PanelCurve(records, store)).run()
             assert journal.sealed == adapter.units()
 
         with pytest.raises(RuntimeError, match="interrupted before seal"):
@@ -731,9 +745,56 @@ else:
         assert store.raw("head", "lm_head", "ABC")["count"] == sum(tiny.PROMPTS)
         group = next(g for g in store.index("mtp")["groups"].values() if g["routed"])
         assert store.raw("mtp", group["names"][0], "AD")["count"] == 64
+        assert placed == {unit for unit in store.journal.sealed if unit.startswith("layer-") or unit == "mtp"}
+        # Compare the replayed unit, lm_head and drafter with an uninterrupted source pass
+        # containing only A+D. Its ordinary unfused rows and bank never see B, C or E.
+        subset = [ids for row, ids in zip(records, prompts) if row["tranche"] in "AD"]
+        boundaries = _boundaries(snapshot, subset, tmp_path / "subset")
+        adapter = qwen4_moe.Adapter(source, subset)
+        for unit in (adapter.units()[2], "head", "mtp"):
+            previous = adapter.units()[adapter.units().index(unit) - 1]
+            _check_subset(store, contract, adapter, unit, boundaries[previous], tmp_path / "direct" / unit)
         records[1]["tranche"] = "B"
         with pytest.raises(journaling.IdentityMismatch, match="panel differs"):
             PanelCurve(records, store).prepare(qwen4_moe.Adapter(source, prompts), store.journal, contract)
+
+    @torch.inference_mode()
+    def _check_subset(store, contract, adapter, unit, inputs, root):
+        def edge(*keys, start=0):
+            return ((i, {key: rec[key] for key in keys or rec}) for i, rec in enumerate(inputs))
+
+        def compare(name, reference):
+            raw = store.raw(unit, name, "AD")
+            torch.testing.assert_close(raw, reference, rtol=2e-5, atol=1e-5)
+
+        context = calibrate.UnitContext(unit, torch.device("cpu"), edge,
+                                        lambda name: journaling.RecordStore(root / name, durable=False))
+        module = _built(adapter, unit, root / "module")
+        for capture in adapter.stages(module, context):
+            name = next(iter(capture.modules))
+            acc = contract.accumulator(capture.modules[name].shape[1], "cpu")
+            for rows in capture.rows():
+                acc.add(rows)
+            compare(name, calibrate.raw_hessian(acc))
+
+        spec = adapter.expert_groups(unit)
+        if spec is None:
+            return
+        bank = calibrate.ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit),
+                                    experts=spec.count, width=spec.width, top_k=spec.top_k, device="cpu",
+                                    minimum=contract.min_expert_rows, input_dtype=spec.input_dtype)
+        math = adapter.expert_math(module, context)
+        weights = {}
+        experts = module.block.mlp.experts
+        for expert in range(spec.count):
+            gate, up = experts.gate_up_proj[expert].chunk(2)
+            weights[expert] = dict(gate_proj=gate, up_proj=up, down_proj=experts.down_proj[expert])
+        buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
+        for stage, parts in enumerate(spec.stages):
+            reference = encode.capture_stage(bank, list(weights), weights, stage, parts, math=math,
+                                             contract=contract, buffers=buffers, workspace=workspace)
+            for expert, raw in reference.items():
+                compare(math.name(expert, parts[0]), raw)
 
     def _built(adapter, unit, scratch):
         """``unit`` built from its core lease, its PLE rows gathered and its routed experts loaded."""

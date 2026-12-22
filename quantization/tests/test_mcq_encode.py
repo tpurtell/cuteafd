@@ -444,6 +444,11 @@ def test_panel_curve_matches_independent_expert_captures(tmp_path):
     store.resume(journal, contract)
     PanelCurve(curve.records, store).experts("layer-0", bank, spec, math, contract, list(weights),
                                             weights, buffers, None)
+    recovery = next(group["recovery"] for group in store.groups.values() if group["recovery"])
+    variant_name, entry = recovery.popitem()
+    with pytest.raises(ValueError, match="incomplete curve recovery inventory"):
+        store.finish(set(tensors), lengths, curve.variants, "panel")
+    recovery[variant_name] = entry
     journal.seal("layer-0", dict(curve=store.finish(set(tensors), lengths, curve.variants, "panel")))
     journal.close()
     for name in ("A", "AB", "ABC", "AD", "ABDE"):
