@@ -69,8 +69,9 @@ impl NativePrograms {
             if let Some(manifest) = manifest {
                 let refusal = |detail| Refusal::MissingExport { export: name.clone(),
                     geometry: format!("native [{n}, {k}], {:?}", request.output), context: rows as u64, detail };
-                let entry = manifest.get(&name).ok_or_else(|| refusal(
-                    cuteafd_ffi::native_attention::absent(&name, 128)))?;
+                let entry = manifest.get(&name).ok_or_else(|| refusal(if fp8 {
+                    cuteafd_ffi::native_attention::absent(&name, 128)
+                } else { "absent from PROGRAMS.json".into() }))?; // BF16: the same program at every DECODE_ROWS
                 if fp8 {
                     cuteafd_ffi::native_attention::validate_decode_spec(&entry.spec, k, n, rows, request.output)
                         .map_err(|error| refusal(error.to_string()))?;
@@ -238,6 +239,10 @@ mod tests {
             assert_eq!(steps.fp8_scratch_bytes, 4096);
         }
         assert!(resolve(&programs, 129).is_err());
+        // Fewer decode rows don't help a missing BF16 program.
+        let refusal = NativePrograms::resolve_decode(&requests[1..], 128,
+            Some(&ProgramsManifest::from_manifest(&json!({"programs": []})).unwrap())).unwrap_err().to_string();
+        assert!(refusal.contains("draft_bf16_k4096_n8192") && !refusal.contains("DECODE_ROWS"), "{refusal}");
     }
 
     #[test]

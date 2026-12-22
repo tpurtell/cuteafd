@@ -179,18 +179,22 @@ impl<'a> Fp8Projections<'a> {
 
     pub fn load_scheduled(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
         output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<Self> {
-        let mut registry = Self::load_scheduled_base_only(programs, shapes, max_rows, output, schedule)?;
+        let registry = Self::load_scheduled_base_only(programs, shapes, max_rows, output, schedule)?;
         // Static schedules have no live route; a row-tiled twin must keep the exact ABI.
-        if schedule == ProjectionSchedule::RowTiled {
-            for (&(k, n), program) in &registry.programs {
-                let live_name = crate::live_program_name(&program.spec().name);
-                if let Some(live_spec) = programs.spec_optional(&live_name)? {
-                    crate::validate_live_twin(program.spec(), live_spec, &[])?;
-                    registry.live.insert((k, n), programs.program(&live_name, &LIVE_POINTERS)?);
-                }
+        if schedule == ProjectionSchedule::RowTiled { registry.with_live(programs) } else { Ok(registry) }
+    }
+
+    /// Bind the packaged `*_live` twins: an absent one stays listed by [`Self::missing_live`], a
+    /// malformed or unloadable one is this load's error.
+    fn with_live(mut self, programs: &'a Programs<'a>) -> Result<Self> {
+        for (&(k, n), program) in &self.programs {
+            let live_name = crate::live_program_name(&program.spec().name);
+            if let Some(live_spec) = programs.spec_optional(&live_name)? {
+                crate::validate_live_twin(program.spec(), live_spec, &[])?;
+                self.live.insert((k, n), programs.program(&live_name, &LIVE_POINTERS)?);
             }
         }
-        Ok(registry)
+        Ok(self)
     }
 
     /// Resolve static-schedule decode FP8 projections (`m64_static` for `<= 64`,
@@ -384,9 +388,7 @@ impl<'a> Fp8Steps<'a> {
     pub fn load(programs: &'a Programs<'a>, shapes: &[(usize, usize)], decode_rows: usize, max_rows: usize,
         output: ProjectionOutput) -> Result<Self> {
         let decode = if decode_capacity(decode_rows)? > 64 {
-            let mut decode = Fp8Projections::load_decode_base_only(programs, shapes, decode_rows, output)?;
-            decode.bind_live(programs); // absent twins are listed by `missing_live`
-            Some(decode)
+            Some(Fp8Projections::load_decode_base_only(programs, shapes, decode_rows, output)?.with_live(programs)?)
         } else { None };
         Ok(Self { wide: Fp8Projections::load(programs, shapes, max_rows, output)?, decode })
     }

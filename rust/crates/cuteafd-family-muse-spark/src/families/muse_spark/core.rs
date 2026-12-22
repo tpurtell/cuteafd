@@ -277,6 +277,12 @@ mod tests {
 
     #[test]
     fn native_registries_preserve_output_stage_rows_and_exact_scratch() -> Result<()> {
+        // Either stage may need the larger scratch: `m64`, `m128`, `m4096`.
+        native_registries([1024, 4096, 2048])?;
+        native_registries([1024, 2048, 4096])
+    }
+
+    fn native_registries(f32_scratch: [usize; 3]) -> Result<()> {
         use cuteafd_ffi::{draft_projection::ProjectionOutput as Output, native_library_lifetime_fixture::Fixture};
         use cuteafd_loader_muse_spark::{families::muse_spark::core::NativeLayout, families::muse_spark::weight_layout::NativeRequest};
         use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, placement::inventory::ProgramsManifest};
@@ -293,12 +299,12 @@ mod tests {
                 "scratch_bytes_at_capacity":{},"geometry":{"width":128,"outputs":128,
                     "output_dtype":output.torch_dtype(),"reduction":"ordered_k16","tiles_by_rows":[[1,16,32,2]],
                     "exact_row_cap":4096}}));
-            for (stage, decode_rows) in [(64, 64), (128, 128), (4096, 64)] {
+            for ((stage, decode_rows), scratch) in [(64, 64), (128, 128), (4096, 64)].into_iter().zip(f32_scratch) {
                 let suffix = if output == Output::F32 { "_f32" } else { "" };
                 entries.push(json!({"name":format!("native_attention_n128_k128_m{stage}{suffix}"),
                     "capacity_rows":stage,"pointers":[{"name":"x"},{"name":"weight"},{"name":"scales"},
                         {"name":"out"},{"name":"scratch"}],"scalars":[{"type":"int32"}],
-                    "scratch_bytes_at_capacity":{"scratch":if output == Output::F32 {2048} else {512}},
+                    "scratch_bytes_at_capacity":{"scratch":if output == Output::F32 {scratch} else {512}},
                     "geometry":{"input_features":128,"output_features":128,"output_dtype":output.torch_dtype(),
                         "max_rows":stage,"decode_rows":decode_rows,"scale_block":128,"storage":"row_major_e4m3",
                         "reduction":format!("canonical_fp8_gemv{decode_rows}_w8a16"),"exact_row_cap":stage}}));
@@ -330,8 +336,9 @@ mod tests {
                 native_programs: Resolved::resolve_steps(&requests, decode_rows, ceiling, Some(&typed))?,
                 native: owners.clone(), native_head: None };
             let (mut registry, scratch_bytes) = NativePrograms::bind(&programs, device, &admitted)?;
+            let [narrow, decode, wide] = f32_scratch;
+            assert_eq!(scratch_bytes, match (ceiling, decode_rows) { (64, _) => narrow, (_, 64) => wide, _ => wide.max(decode) });
             registry.scratch = Some(Allocation::new(device, scratch_bytes, crate::shared::memory::TEST)?);
-            assert_eq!(registry.scratch.as_ref().unwrap().buffer.bytes, 2048);
             for owner in &owners {
                 let weight = device.own(|| {
                     use crate::shared::{memory::DeviceAllocation, native_attention::NativeAttentionWeights};

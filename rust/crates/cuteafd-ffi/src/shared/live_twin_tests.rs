@@ -1,7 +1,7 @@
 //! Zero-waste `*_live` twins of the shared FP8/BF16 projections and trellis chain (#309),
 //! loaded through the real program table against the CPU lifetime fixture.
 use crate::draft_projection::{DraftProjections, ProjectionOutput};
-use crate::native_attention::Fp8Projections;
+use crate::native_attention::{Fp8Projections, Fp8Steps};
 use crate::native_library_lifetime_fixture::Fixture;
 use crate::CuteafdDeviceBuffer;
 use serde_json::{json, Value};
@@ -78,6 +78,37 @@ fn fp8_projections_load_validated_live_twins_and_never_fall_back() {
         let err = Fp8Projections::load(programs, &[(4096, 8192)], 64, ProjectionOutput::Bf16).err().unwrap();
         assert!(err.to_string().contains("live_rows_ptr"), "{err}");
     });
+}
+
+/// Above 64 decode rows an absent `m128` twin is listed for the bucketed graphs; a broken one says what is broken.
+#[test]
+fn fp8_steps_tell_an_absent_live_twin_from_a_broken_one() {
+    let gemv = "canonical_fp8_gemv128_w8a16";
+    let decode = |live, reduction| {
+        let mut entry = fp8_entry(if live { "native_attention_n8192_k4096_m128_live" } else { "native_attention_n8192_k4096_m128" },
+            live, reduction);
+        entry["capacity_rows"] = json!(128);
+        entry["geometry"]["max_rows"] = json!(128);
+        entry["geometry"]["decode_rows"] = json!(128);
+        entry
+    };
+    let load = |twin: Option<Value>, fail| {
+        let entries = [fp8_entry(FP8, false, "canonical_fp8_gemv64_w8a16"), decode(false, gemv)].into_iter().chain(twin)
+            .collect::<Vec<_>>();
+        let fixture = Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        fixture.register_programs(&library, &entries).unwrap();
+        if fail { fixture.fail_program_load(&library, &entries, "native_attention_n8192_k4096_m128_live", None, 209).unwrap(); }
+        let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+        Fp8Steps::load(&programs, &[(4096, 8192)], 128, 64, ProjectionOutput::Bf16).map(|steps| steps.missing_live())
+            .map_err(|error| format!("{error:#}"))
+    };
+    assert_eq!(load(None, false).unwrap(), ["native_attention_n8192_k4096_m128_live"]);
+    assert!(load(Some(decode(true, gemv)), false).unwrap().is_empty());
+    let abi = load(Some(decode(true, "w8a8")), false).unwrap_err();
+    assert!(abi.contains("geometry reduction"), "{abi}");
+    let cuda = load(Some(decode(true, gemv)), true).unwrap_err();
+    assert!(cuda.contains("209"), "{cuda}");
 }
 
 #[test]
