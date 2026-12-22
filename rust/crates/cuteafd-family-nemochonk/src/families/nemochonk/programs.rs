@@ -70,6 +70,26 @@ pub fn geometry(cfg: &NemoChonkConfig, ranks: usize) -> Result<NemoChonkGeometry
     Ok(geom)
 }
 
+/// The joined BF16 programs have fixed widths and write that many outputs a row, so the checkpoint's must be the same.
+fn check_pair_widths(cfg: &NemoChonkConfig, geom: NemoChonkGeometry, mtp: bool) -> Result<()> {
+    let gdp = [cfg.gdp.n_qk_heads, cfg.gdp.n_qk_heads * cfg.gdp.num_householder];
+    let split = geom.gdp_scalar_pair().output_features.map(|n| n * geom.tp());
+    let index = geom.index_pair().output_features;
+    let mut widths = vec![
+        ("GDP decay and beta", gdp, split),
+        ("indexer key and weights", [cfg.dsa.head_dim, cfg.dsa.n_heads], index),
+        ("router and latent", [cfg.moe.num_experts, cfg.moe.expert_latent_dim], geom.route_pair().output_features),
+    ];
+    if mtp {
+        let dsa = &cfg.mtp.as_ref().context("NemoChonk drafter without MTP config")?.dsa;
+        widths.push(("MTP indexer key and weights", [dsa.head_dim, dsa.n_heads], index));
+    }
+    for (what, checkpoint, program) in widths {
+        ensure!(checkpoint == program, "NemoChonk {what} widths {checkpoint:?} have no {} program ({program:?})", geom.name());
+    }
+    Ok(())
+}
+
 /// Physical program ABI only. The serving capability gate remains independent.
 pub fn kv_format_dsa(layout: GqaRowServingLayout) -> Result<NemoChonkKvFormat> {
     match layout {
@@ -263,6 +283,7 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
     for (k, n, out) in geom.bf16_projection_shapes() {
         names.insert(NemoChonkProjectionDescriptor::bf16_program_name(k, n, out, false)?);
     }
+    check_pair_widths(cfg, geom, resolved.mtp > 0)?;
     names.extend(geom.bf16_pairs().map(NemoChonkBf16Pair::program_name));
 
     // Ask #301 MXFP8 W8A8 projections + quantizers + f32_narrow_pack (opt-in fp8-compact on Nano).
@@ -997,6 +1018,7 @@ impl<'a> PhasePrograms<'a> {
         trellis: Option<Rc<TrellisPrograms<'a>>>,
         mode: NemoChonkMqaMode,
     ) -> Result<Self> {
+        check_pair_widths(cfg, geom, resolved.mtp > 0)?;
         let d = geom.hidden();
         let decode = mode == NemoChonkMqaMode::Decode;
         let capacity = if decode {
@@ -1260,6 +1282,40 @@ mod tests {
             let missing: Vec<_> = names.iter().filter(|name| !programs.contains(name)).collect();
             ensure!(missing.is_empty(), "missing {target:?} target / i8 MTP package exports: {missing:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_widths_without_a_joined_program_are_refused() -> Result<()> {
+        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
+        type Change = fn(&mut NemoChonkConfig);
+        let changes: [(&str, Change); 7] = [
+            ("GDP decay and beta", |cfg| cfg.gdp.num_householder = 4),
+            ("indexer key", |cfg| cfg.dsa.head_dim = 64),
+            ("indexer key", |cfg| cfg.dsa.n_heads *= 2),
+            ("router and latent", |cfg| cfg.moe.num_experts = 640),
+            ("router and latent", |cfg| cfg.moe.expert_latent_dim += 128),
+            ("MTP indexer", |cfg| cfg.mtp.as_mut().unwrap().dsa.n_heads *= 2),
+            ("MTP indexer", |cfg| cfg.mtp.as_mut().unwrap().dsa.head_dim = 256),
+        ];
+        for (good, ranks) in [(nano_config(), 1), (nano_config(), 2), (options::tests::flash_config(), 1), (options::tests::flash_config(), 2)] {
+            let geom = geometry(&good, ranks)?;
+            check_pair_widths(&good, geom, true)?;
+            for (what, change) in changes {
+                let mut cfg = good.clone();
+                change(&mut cfg);
+                let error = check_pair_widths(&cfg, geom, true).unwrap_err().to_string();
+                assert!(error.contains(what), "{error}");
+                // Only an active drafter's indexer runs.
+                assert_eq!(check_pair_widths(&cfg, geom, false).is_ok(), what.starts_with("MTP"), "{what}");
+            }
+        }
+        // The launch path refuses before any program is bound.
+        let mut cfg = nano_config();
+        let resolved = options::resolve(&args, &cfg, true, 0)?;
+        required_program_names(&cfg, &resolved)?;
+        cfg.moe.num_experts = 640;
+        assert!(required_program_names(&cfg, &resolved).unwrap_err().to_string().contains("router and latent"));
         Ok(())
     }
 

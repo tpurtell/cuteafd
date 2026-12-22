@@ -805,7 +805,8 @@ pub unsafe fn run_dsa_attention(
                 stream,
             )?;
             project_linear(phase, weights, compact, ws, rows, sm_count, idx_w.wq_b, q_normed, SLOT_DSA_QN, idx_q, false, stream)?;
-            phase.index_kw.launch(rows, x, [idx_w.wk, idx_w.weights_proj], [idx_k, idx_w_bf16], stream)?;
+            let wide_x = ws.widen(x, phase.index_kw.pair.x_rows(rows), d * 2)?;
+            phase.index_kw.launch(rows, wide_x, [idx_w.wk, idx_w.weights_proj], [idx_k, idx_w_bf16], stream)?;
             phase.index_q_quant.launch(
                 rows,
                 NemoChonkIndexQQuant::default_weights_scale(idx_heads)?,
@@ -1551,7 +1552,7 @@ impl<'a> StepCtx<'_, 'a> {
             )?;
             self.phase.gdp_scalars.launch(
                 self.rows,
-                x,
+                self.ws.widen(x, self.phase.gdp_scalars.pair.x_rows(self.rows), self.cfg.dim * 2)?,
                 [gw.w_decay, gw.w_beta],
                 [decay, beta_logits],
                 self.stream,

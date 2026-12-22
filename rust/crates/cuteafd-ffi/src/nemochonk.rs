@@ -1881,13 +1881,13 @@ impl NemoChonkBf16Pair {
         if self.split_k { "split_k" } else { "ordered_k16" }
     }
 
-    /// Rows of `x` the launch reads: the chain reads a whole tile however few rows are live, and stores the live ones.
-    pub fn x_rows(self, rows: usize) -> usize {
-        rows.max(self.x_rows_min())
+    /// Rows of `x` the launch reads: whole tiles up to the decode budget, however few rows are live.
+    pub const fn x_rows(self, rows: usize) -> usize {
+        if rows <= WIDE_DECODE_ROWS { rows.next_multiple_of(self.x_tile_rows()) } else { rows }
     }
 
-    const fn x_rows_min(self) -> usize {
-        if self.split_k { 1 } else { 16 }
+    const fn x_tile_rows(self) -> usize {
+        if self.split_k { 8 } else { 32 }
     }
 }
 
@@ -5733,9 +5733,9 @@ impl<'a> NemoChonkBf16PairProjection<'a> {
             || g["outputs"] != serde_json::json!(pair.output_features)
             || g["output_dtypes"] != serde_json::json!(dtypes)
             || g["reduction"].as_str() != Some(pair.reduction())
-            || g["x_rows_min"].as_u64() != Some(pair.x_rows_min() as u64)
-            // Every decode and verify width must take the same route, or a row's bits depend on its batch.
-            || (pair.split_k && g["split_rows"].as_u64().is_none_or(|rows| rows < WIDE_DECODE_ROWS as u64))
+            || g["x_tile_rows"].as_u64() != Some(pair.x_tile_rows() as u64)
+            // One kernel serves every decode and verify width.
+            || g["decode_rows"].as_u64() != Some(WIDE_DECODE_ROWS as u64)
             || !spec.scratch.is_empty()
         {
             return Err(NemoChonkError::Invalid("bf16_pair geometry"));
@@ -7502,8 +7502,8 @@ mod tests {
                     "outputs": pair.output_features,
                     "output_dtypes": pair.outputs.map(NemoChonkProjectionOutput::torch_dtype),
                     "reduction": if pair.split_k { "split_k" } else { "ordered_k16" },
-                    "split_rows": WIDE_DECODE_ROWS,
-                    "x_rows_min": pair.x_rows(1),
+                    "decode_rows": WIDE_DECODE_ROWS,
+                    "x_tile_rows": pair.x_rows(1),
                 });
                 let spec = |geometry| {
                     make_spec(pair.program_name(), NemoChonkBf16PairProjection::POINTERS.to_vec(), b"i", 4096, None, geometry)
@@ -7517,9 +7517,10 @@ mod tests {
                 assert!(refused("outputs", json!([pair.output_features[1], pair.output_features[0]])));
                 assert!(refused("output_dtypes", json!(["torch.float32", "torch.float32"])));
                 assert!(refused("reduction", json!(if pair.split_k { "ordered_k16" } else { "split_k" })));
-                assert_eq!(refused("split_rows", json!(DECODE_ROWS)), pair.split_k);
-                assert!(refused("x_rows_min", json!(17 - pair.x_rows(1))));
-                assert_eq!([1, 4, 16, 17].map(|rows| pair.x_rows(rows)), if pair.split_k { [1, 4, 16, 17] } else { [16, 16, 16, 17] });
+                assert!(refused("decode_rows", json!(DECODE_ROWS)));
+                assert!(refused("x_tile_rows", json!(2 * pair.x_rows(1))));
+                let read = [1, 8, 9, 33, 64, 127, 128, 129].map(|rows| pair.x_rows(rows));
+                assert_eq!(read, if pair.split_k { [8, 8, 16, 40, 64, 128, 128, 129] } else { [32, 32, 32, 64, 64, 128, 128, 129] });
             }
         }
 
