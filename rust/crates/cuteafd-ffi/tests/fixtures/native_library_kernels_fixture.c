@@ -132,7 +132,25 @@ int fixture_fill_on_launch(uint32_t index, uint32_t pointer, uint32_t floats) {
 
 /* From here on every registered program launches, whatever its input and scalars hold. */
 static int accept_program_launches;
+static int execute_bf16_linear;
 void fixture_accept_program_launches(void) { accept_program_launches = 1; }
+void fixture_execute_bf16_linear(void) { execute_bf16_linear = 1; accept_program_launches = 1; }
+
+static float fixture_bf16_to_f32(uint16_t h) {
+    uint32_t bits = (uint32_t)h << 16;
+    float v;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static uint16_t fixture_f32_to_bf16(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((bits >> 16) | 0x0040u);
+    uint32_t lsb = (bits >> 16) & 1u;
+    bits += 0x7FFFu + lsb;
+    return (uint16_t)(bits >> 16);
+}
 
 uint32_t cuteafd_kernels_program_count(void) { return draft_program_count; }
 
@@ -181,6 +199,27 @@ int32_t cuteafd_kernels_program_launch(uint32_t index, void *const *ptrs,
         for (uint32_t i = 0; i < np; ++i) rec->ptrs[i] = (uint64_t)(uintptr_t)ptrs[i];
         for (uint32_t i = 0; i < ns; ++i) rec->scalars[i] = scalars[i];
         if (trace_program_launches && host_emit_event) host_emit_event('k');
+    }
+    if (execute_bf16_linear && draft_programs[index].pointers >= 3 && draft_programs[index].scalars >= 1) {
+        unsigned int k = 0, n = 0;
+        if (sscanf(draft_programs[index].name, "draft_bf16_k%u_n%u", &k, &n) == 2 && k > 0 && n > 0) {
+            const uint32_t rows = (uint32_t)scalars[0];
+            const uint16_t *x = (const uint16_t *)ptrs[0];
+            const uint16_t *w = (const uint16_t *)ptrs[1];
+            uint16_t *out = (uint16_t *)ptrs[2];
+            if (!x || !w || !out) return 1;
+            for (uint32_t r = 0; r < rows; ++r) {
+                const uint16_t *xr = x + (size_t)r * k;
+                for (uint32_t col = 0; col < n; ++col) {
+                    const uint16_t *wc = w + (size_t)col * k;
+                    float acc = 0.0f;
+                    for (uint32_t j = 0; j < k; ++j) {
+                        acc += fixture_bf16_to_f32(xr[j]) * fixture_bf16_to_f32(wc[j]);
+                    }
+                    out[(size_t)r * n + col] = fixture_f32_to_bf16(acc);
+                }
+            }
+        }
     }
     if (host_emit_event && program_replies[index].event) host_emit_event(program_replies[index].event);
     return 0;

@@ -298,22 +298,52 @@ impl<'a> GlimmerDraft<'a> {
             tap_row + rows <= TAP_ROWS,
             "Glimmer drafter tap rows beyond {TAP_ROWS}"
         );
-        self.device.run(|| {
-            self.drafter.update(
-                &(0..rows)
-                    .map(|r| ContextRow {
-                        tap_row: tap_row + r,
-                        slot,
-                        position: first + r,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
+        let batch: Vec<_> = (0..rows)
+            .map(|r| ContextRow {
+                tap_row: tap_row + r,
+                slot,
+                position: first + r,
+            })
+            .collect();
+        self.update_batch(&batch)
+    }
+
+    /// Commit a multi-sequence batch of kept tap rows in ONE `drafter.update` call
+    /// (avoids per-sequence `fc`/`kv` weight re-reads and `copy_h2d_ordered` host stalls).
+    pub fn update_batch(&self, rows: &[ContextRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            rows.iter().all(|row| row.tap_row < TAP_ROWS),
+            "Glimmer drafter tap rows beyond {TAP_ROWS}"
+        );
+        self.device.run(|| self.drafter.update(rows))
     }
 
     /// Draft one block per sequence, borrowing rank 0's raw BF16 `embed_tokens`
     /// and chunked TP1/TP2 target `lm_head` + `Op::Logits`.
     pub fn draft(&self, engine: &Engine<'a>, sequences: &[DraftSeq]) -> Result<Vec<Draft>> {
+        self.draft_inner(engine, sequences, None)
+    }
+
+    /// Draft only `depths[i]` verifiable positions per sequence through `lm_head`,
+    /// top-k, and candidate selection (bit-identical to full-block drafting on `0..depths[i]`).
+    pub fn draft_depths(
+        &self,
+        engine: &Engine<'a>,
+        sequences: &[DraftSeq],
+        depths: &[usize],
+    ) -> Result<Vec<Draft>> {
+        self.draft_inner(engine, sequences, Some(depths))
+    }
+
+    fn draft_inner(
+        &self,
+        engine: &Engine<'a>,
+        sequences: &[DraftSeq],
+        depths: Option<&[usize]>,
+    ) -> Result<Vec<Draft>> {
         ensure!(
             sequences.len() <= self.max_sequences,
             "Glimmer draft batch ({}) exceeds admitted sequences ({})",
@@ -324,8 +354,12 @@ impl<'a> GlimmerDraft<'a> {
         let head = TargetHead::Launch(Box::new(move |x, logits, rows, stream| {
             engine.project_draft_head(x, logits, rows, stream)
         }));
-        self.device
-            .run(|| self.drafter.draft_raw_table(sequences, embed_table, head))
+        self.device.run(|| match depths {
+            Some(depths) => self
+                .drafter
+                .draft_raw_table_depths(sequences, depths, embed_table, head),
+            None => self.drafter.draft_raw_table(sequences, embed_table, head),
+        })
     }
 }
 

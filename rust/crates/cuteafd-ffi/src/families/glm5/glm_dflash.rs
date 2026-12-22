@@ -244,6 +244,40 @@ impl NativeLibrary {
             i(sequences)?, i(block_rows)?, i(drafts)?, i(rank)?, i(top_k)?, softcap, stream) }, "post-softcap select")
     }
 
+    /// Top-k over packed contiguous drafted rows `[rows, stride]` (valid prefix `0..vocab`).
+    ///
+    /// # Safety
+    /// As [`Self::dflash_topk_valid`]; `logits` holds `rows` contiguous rows of width `stride`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dflash_topk_packed(&self, logits: P, unary: M, candidates: M, workspace: M,
+        rows: usize, vocab: usize, stride: usize, top_k: usize, stream: M) -> Result<()> {
+        anyhow::ensure!(rows > 0 && matches!(top_k, 16 | 32) && vocab >= top_k && stride >= vocab,
+            "invalid DFlash packed top-k extent");
+        type F = unsafe extern "C" fn(P, M, M, M, i32, i32, i32, i32, M) -> i32;
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_dflash_topk_packed") }?;
+        check(unsafe { f(logits, unary, candidates, workspace, i(rows)?, i(vocab)?, i(stride)?,
+            i(top_k)?, stream) }, "packed top-k")
+    }
+
+    /// Packed/ragged greedy candidate-selector walk over contiguous live drafted rows.
+    /// `seq_offsets` points to `sequences + 1` device `u32` monotonic row offsets.
+    ///
+    /// # Safety
+    /// As [`Self::dflash_select_width`]; `projected`, `candidates`, `unary`, `tokens`, and `features`
+    /// cover `seq_offsets[sequences]` contiguous rows.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dflash_select_packed(&self, pred_cb: P, succ_cb: P, projected: P, candidates: P,
+        unary: P, anchors: P, seq_offsets: P, tokens: M, features: M, sequences: usize,
+        rank: usize, top_k: usize, post_softcap: Option<f32>, stream: M) -> Result<()> {
+        let cap = post_softcap.unwrap_or(0.0);
+        anyhow::ensure!(sequences > 0 && matches!(top_k, 16 | 32) && cap.is_finite() && cap >= 0.0
+            && (cap == 0.0 || top_k == 16), "invalid DFlash packed selector arguments");
+        type F = unsafe extern "C" fn(P, P, P, P, P, P, P, M, M, i32, i32, i32, f32, M) -> i32;
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_dflash_select_packed") }?;
+        check(unsafe { f(pred_cb, succ_cb, projected, candidates, unary, anchors, seq_offsets, tokens,
+            features, i(sequences)?, i(rank)?, i(top_k)?, cap, stream) }, "packed select")
+    }
+
     /// Greedy candidate-selector walk: tokens [sequences, drafts] U32 and
     /// features [sequences, drafts, 4] F32.
     ///

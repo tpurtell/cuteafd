@@ -500,3 +500,461 @@ extern "C" void fixture_tracked_host_free_with_hook(
     if (during_free && addr != 0) during_free(addr, ctx);
   });
 }
+
+// CPU stand-ins for DFlash2 / peer BF16 kernels used by end-to-end TP1/TP2 CPU tests.
+namespace {
+
+inline float dflash_f(uint16_t h) { return cuteafd_load_quant::bf16(h); }
+
+inline uint16_t dflash_bf16(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return cuteafd_load_quant::narrow_f32(bits);
+}
+
+inline float dflash_r(float v) { return dflash_f(dflash_bf16(v)); }
+
+inline float dflash_conv_value(const uint16_t* source, const uint16_t* dynamic, const uint16_t* base,
+                               uint64_t row, int column, int block_rows, int hidden, int group, int side) {
+  const int groups = hidden / group;
+  const int g = column / group;
+  const uint16_t* dyn = dynamic + row * 4 * groups + side * 2 * groups + g;
+  const float current = dflash_f(source[row * hidden + column]);
+  float v = dflash_r(current * dflash_f(base[(2 * side) * hidden + column]));
+  v = dflash_r(v + current * dflash_f(dyn[0]));
+  if (int(row % uint64_t(block_rows)) > 0) {
+    const float previous = dflash_f(source[(row - 1) * hidden + column]);
+    v = dflash_r(v + dflash_r(previous * dflash_f(base[(2 * side + 1) * hidden + column])));
+    v = dflash_r(v + previous * dflash_f(dyn[groups]));
+  }
+  return v;
+}
+
+inline bool dflash_better(float v, int idx, float bv, int bi) {
+  return v > bv || (v == bv && idx < bi);
+}
+
+void dflash_topk_row_cpu(const float* row, int vocab, int top_k, float* out_unary, int* out_candidates) {
+  float bv[32];
+  int bi[32];
+  for (int k = 0; k < top_k; ++k) {
+    bv[k] = -INFINITY;
+    bi[k] = INT32_MAX;
+  }
+  for (int i = 0; i < vocab; ++i) {
+    const float v = dflash_r(row[i]);
+    if (!dflash_better(v, i, bv[top_k - 1], bi[top_k - 1])) continue;
+    int pos = top_k - 1;
+    while (pos > 0 && dflash_better(v, i, bv[pos - 1], bi[pos - 1])) {
+      bv[pos] = bv[pos - 1];
+      bi[pos] = bi[pos - 1];
+      --pos;
+    }
+    bv[pos] = v;
+    bi[pos] = i;
+  }
+  for (int k = 0; k < top_k; ++k) {
+    out_unary[k] = bv[k];
+    out_candidates[k] = bi[k];
+  }
+}
+
+void dflash_select_step_cpu(const uint16_t* pred_cb, const uint16_t* succ_cb, const uint16_t* proj,
+                            const int* candidates, const float* unary, uint32_t* tokens, float* features,
+                            int n, int rank, int top_k, float post_softcap, uint32_t& previous) {
+  float conditioned[256];
+  for (int r = 0; r < rank; ++r) {
+    conditioned[r] = dflash_r(dflash_f(pred_cb[uint64_t(previous) * rank + r]) * dflash_f(proj[r]));
+  }
+  float edges[32];
+  for (int k = 0; k < top_k; ++k) {
+    const uint16_t* succ = succ_cb + uint64_t(candidates[uint64_t(n) * top_k + k]) * rank;
+    float dot = 0.0f;
+    for (int j = 0; j < rank; ++j) dot = std::fma(conditioned[j], dflash_f(succ[j]), dot);
+    const float score = dflash_r(unary[uint64_t(n) * top_k + k] + dflash_r(dot));
+    if (post_softcap > 0.0f) {
+      edges[k] = dflash_r(post_softcap * dflash_r(std::tanh(dflash_r(score / post_softcap))));
+    } else {
+      edges[k] = score;
+    }
+  }
+  int best = 0;
+  for (int k = 1; k < top_k; ++k) {
+    if (edges[k] > edges[best]) best = k;
+  }
+  float runner = -INFINITY, total = 0.0f, weighted = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    if (k != best) runner = std::max(runner, edges[k]);
+    const float shifted = edges[k] - edges[best];
+    const float mass = std::exp(shifted);
+    total += mass;
+    weighted += mass * shifted;
+  }
+  float* feature = features + uint64_t(n) * 4;
+  feature[0] = edges[best] - runner;
+  feature[1] = 1.0f / total;
+  feature[2] = std::log(total) - weighted / total;
+  feature[3] = float(best);
+  previous = uint32_t(candidates[uint64_t(n) * top_k + best]);
+  tokens[n] = previous;
+}
+
+}  // namespace
+
+extern "C" int32_t cuteafd_peer_add_bf16_async(const void* a, const void* b, void* out, uint64_t count,
+                                               void* stream) {
+  (void)stream;
+  if (!a || !b || !out || count == 0) return 1;
+  const auto* x = static_cast<const uint16_t*>(a);
+  const auto* y = static_cast<const uint16_t*>(b);
+  auto* z = static_cast<uint16_t*>(out);
+  for (uint64_t i = 0; i < count; ++i) z[i] = dflash_bf16(dflash_f(x[i]) + dflash_f(y[i]));
+  return 0;
+}
+
+extern "C" int32_t cuteafd_glm_dflash_rmsnorm(const void* x, const void* w, void* out, int32_t rows,
+                                              int32_t width, float eps, void* stream) {
+  (void)stream;
+  if (!x || !w || !out || rows < 1 || width < 1) return 1;
+  const auto* xs = static_cast<const uint16_t*>(x);
+  const auto* ws = static_cast<const uint16_t*>(w);
+  auto* dst = static_cast<uint16_t*>(out);
+  for (int32_t row = 0; row < rows; ++row) {
+    float sum = 0.0f;
+    for (int32_t i = 0; i < width; ++i) {
+      const float v = dflash_f(xs[uint64_t(row) * width + i]);
+      sum += v * v;
+    }
+    const float inv = 1.0f / std::sqrt(sum / float(width) + eps);
+    for (int32_t i = 0; i < width; ++i) {
+      dst[uint64_t(row) * width + i] = dflash_bf16(dflash_r(dflash_f(xs[uint64_t(row) * width + i]) * inv) * dflash_f(ws[i]));
+    }
+  }
+  return 0;
+}
+
+extern "C" int32_t cuteafd_glm_dflash_conv(const void* source, const void* dynamic, const void* base,
+                                           void* out, int32_t rows, int32_t block_rows, int32_t hidden,
+                                           int32_t group, void* stream) {
+  (void)stream;
+  if (!source || !dynamic || !base || !out || rows < 1 || block_rows < 1 || hidden % group != 0) return 1;
+  const auto* src = static_cast<const uint16_t*>(source);
+  const auto* dyn = static_cast<const uint16_t*>(dynamic);
+  const auto* b = static_cast<const uint16_t*>(base);
+  auto* dst = static_cast<uint16_t*>(out);
+  for (int32_t row = 0; row < rows; ++row) {
+    for (int32_t col = 0; col < hidden; ++col) {
+      dst[uint64_t(row) * hidden + col] =
+          dflash_bf16(dflash_conv_value(src, dyn, b, uint64_t(row), col, block_rows, hidden, group, 0));
+    }
+  }
+  return 0;
+}
+
+extern "C" int32_t cuteafd_glm_dflash_conv_residual_norm(const void* source, const void* dynamic,
+                                                         const void* base, const void* residual,
+                                                         const void* w, void* residual_out,
+                                                         void* normalized, int32_t rows, int32_t block_rows,
+                                                         int32_t hidden, int32_t group, float eps,
+                                                         void* stream) {
+  (void)stream;
+  if (!source || !dynamic || !base || !residual || !w || !residual_out || !normalized || rows < 1 ||
+      block_rows < 1 || hidden % group != 0 || hidden > 8192)
+    return 1;
+  const auto* src = static_cast<const uint16_t*>(source);
+  const auto* dyn = static_cast<const uint16_t*>(dynamic);
+  const auto* b = static_cast<const uint16_t*>(base);
+  const auto* res = static_cast<const uint16_t*>(residual);
+  const auto* ws = static_cast<const uint16_t*>(w);
+  auto* res_out = static_cast<uint16_t*>(residual_out);
+  auto* norm_out = static_cast<uint16_t*>(normalized);
+  float vals[8192];
+  for (int32_t row = 0; row < rows; ++row) {
+    float sum = 0.0f;
+    for (int32_t col = 0; col < hidden; ++col) {
+      const float conv = dflash_conv_value(src, dyn, b, uint64_t(row), col, block_rows, hidden, group, 1);
+      const float v = dflash_r(dflash_f(res[uint64_t(row) * hidden + col]) + conv);
+      vals[col] = v;
+      sum += v * v;
+    }
+    const float inv = 1.0f / std::sqrt(sum / float(hidden) + eps);
+    for (int32_t col = 0; col < hidden; ++col) {
+      res_out[uint64_t(row) * hidden + col] = dflash_bf16(vals[col]);
+      norm_out[uint64_t(row) * hidden + col] = dflash_bf16(dflash_r(vals[col] * inv) * dflash_f(ws[col]));
+    }
+  }
+  return 0;
+}
+
+extern "C" int32_t cuteafd_glm_dflash_qk_rope(const void* qkv, const void* q_norm, const void* k_norm,
+                                              const void* positions, const void* slots, void* q_out,
+                                              void* k_out, void* v_out, int32_t rows, int32_t heads,
+                                              int32_t kv_heads, float theta, float eps, void* stream) {
+  (void)stream;
+  if (!qkv || !q_norm || !k_norm || !positions || !k_out || !v_out || rows < 1 || kv_heads < 1 || heads < 0)
+    return 1;
+  constexpr int kDim = 128;
+  const auto* src = static_cast<const uint16_t*>(qkv);
+  const auto* qn = static_cast<const uint16_t*>(q_norm);
+  const auto* kn = static_cast<const uint16_t*>(k_norm);
+  const auto* pos = static_cast<const int64_t*>(positions);
+  const auto* sl = static_cast<const int32_t*>(slots);
+  auto* qo = static_cast<uint16_t*>(q_out);
+  auto* ko = static_cast<uint16_t*>(k_out);
+  auto* vo = static_cast<uint16_t*>(v_out);
+  const uint64_t width = uint64_t(heads + 2 * kv_heads) * kDim;
+  for (int32_t row = 0; row < rows; ++row) {
+    const int slot = sl != nullptr ? sl[row] : row;
+    for (int32_t head = 0; head < heads + kv_heads; ++head) {
+      const bool is_q = head < heads;
+      if (!is_q && slot < 0) continue;
+      const uint16_t* in = src + uint64_t(row) * width + uint64_t(head) * kDim;
+      const uint16_t* norm = is_q ? qn : kn;
+      float x[kDim], sum = 0.0f;
+      for (int e = 0; e < kDim; ++e) {
+        x[e] = dflash_f(in[e]);
+        sum += x[e] * x[e];
+      }
+      const float inv = 1.0f / std::sqrt(sum / float(kDim) + eps);
+      for (int e = 0; e < kDim; ++e) x[e] = dflash_r(dflash_r(x[e] * inv) * dflash_f(norm[e]));
+      float y[kDim];
+      const float position = float(pos[row]);
+      for (int e = 0; e < kDim; ++e) {
+        const int half = kDim / 2;
+        const int i = e % half;
+        const float angle = position / std::pow(theta, float(2 * i) / float(kDim));
+        const float c = dflash_r(std::cos(angle)), s = dflash_r(std::sin(angle));
+        const float pair = x[(e + half) % kDim];
+        y[e] = e < half ? dflash_r(dflash_r(x[e] * c) - dflash_r(pair * s))
+                        : dflash_r(dflash_r(x[e] * c) + dflash_r(pair * s));
+      }
+      if (is_q) {
+        if (!qo) return 1;
+        uint16_t* out = qo + (uint64_t(row) * heads + head) * kDim;
+        for (int e = 0; e < kDim; ++e) out[e] = dflash_bf16(y[e]);
+      } else {
+        const int kv = head - heads;
+        const uint16_t* vin = src + uint64_t(row) * width + uint64_t(heads + kv_heads + kv) * kDim;
+        uint16_t* kdst = ko + (uint64_t(slot) * kv_heads + kv) * kDim;
+        uint16_t* vdst = vo + (uint64_t(slot) * kv_heads + kv) * kDim;
+        for (int e = 0; e < kDim; ++e) {
+          kdst[e] = dflash_bf16(y[e]);
+          vdst[e] = vin[e];
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+extern "C" int32_t cuteafd_glm_dflash_attention(const void* q, const void* k_block, const void* v_block,
+                                                const void* k_ring, const void* v_ring, const void* seq_slots,
+                                                const void* ctx_lengths, const void* ctx_ends, void* out,
+                                                void* workspace, int32_t sequences, int32_t block_rows,
+                                                int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
+                                                int32_t window, int32_t causal, float scale, void* stream) {
+  (void)workspace; (void)max_keys; (void)stream;
+  if (!q || !k_block || !v_block || !k_ring || !v_ring || !seq_slots || !ctx_lengths || !ctx_ends || !out)
+    return 1;
+  constexpr int kDim = 128;
+  const auto* qp = static_cast<const uint16_t*>(q);
+  const auto* kb = static_cast<const uint16_t*>(k_block);
+  const auto* vb = static_cast<const uint16_t*>(v_block);
+  const auto* kr = static_cast<const uint16_t*>(k_ring);
+  const auto* vr = static_cast<const uint16_t*>(v_ring);
+  const auto* s_slots = static_cast<const int32_t*>(seq_slots);
+  const auto* c_lens = static_cast<const int32_t*>(ctx_lengths);
+  const auto* c_ends = static_cast<const int32_t*>(ctx_ends);
+  auto* dst = static_cast<uint16_t*>(out);
+  const int gqa = heads / kv_heads;
+  for (int32_t s = 0; s < sequences; ++s) {
+    const int slot = s_slots[s];
+    const int ctx_len = c_lens[s];
+    const int ctx_end = c_ends[s];
+    const int ctx_start = ctx_end - ctx_len;
+    for (int32_t b = 0; b < block_rows; ++b) {
+      const int qrow = s * block_rows + b;
+      const int qpos = ctx_end + b;
+      for (int32_t h = 0; h < heads; ++h) {
+        const int kv = h / gqa;
+        const uint16_t* qv = qp + (uint64_t(qrow) * heads + h) * kDim;
+        float m = -INFINITY;
+        float denom = 0.0f;
+        float acc[kDim] = {};
+        auto attend = [&](const uint16_t* kptr, const uint16_t* vptr) {
+          float dot = 0.0f;
+          for (int e = 0; e < kDim; ++e) dot += dflash_f(qv[e]) * dflash_f(kptr[e]);
+          const float sc = dot * scale;
+          const float new_m = std::max(m, sc);
+          const float alpha = m == -INFINITY ? 0.0f : std::exp(m - new_m);
+          const float beta = std::exp(sc - new_m);
+          denom = denom * alpha + beta;
+          for (int e = 0; e < kDim; ++e) acc[e] = acc[e] * alpha + beta * dflash_f(vptr[e]);
+          m = new_m;
+        };
+        for (int pos = ctx_start; pos < ctx_end; ++pos) {
+          if (window > 0 && qpos - pos >= window) continue;
+          const uint64_t rslot = uint64_t(slot) * ring + uint64_t(pos % ring);
+          attend(kr + (rslot * kv_heads + kv) * kDim, vr + (rslot * kv_heads + kv) * kDim);
+        }
+        const int blim = causal != 0 ? (b + 1) : block_rows;
+        for (int k = 0; k < blim; ++k) {
+          const uint64_t brow = uint64_t(s) * block_rows + k;
+          attend(kb + (brow * kv_heads + kv) * kDim, vb + (brow * kv_heads + kv) * kDim);
+        }
+        uint16_t* out_h = dst + (uint64_t(qrow) * heads + h) * kDim;
+        const float inv = denom > 0.0f ? (1.0f / denom) : 0.0f;
+        for (int e = 0; e < kDim; ++e) out_h[e] = dflash_bf16(acc[e] * inv);
+      }
+    }
+  }
+  return 0;
+}
+
+extern "C" int32_t cuteafd_glm_dflash_silu_mul(const void* gate_up, void* out, int32_t rows, int32_t inter,
+                                               void* stream) {
+  (void)stream;
+  if (!gate_up || !out || rows < 1 || inter < 1) return 1;
+  const auto* src = static_cast<const uint16_t*>(gate_up);
+  auto* dst = static_cast<uint16_t*>(out);
+  for (int32_t r = 0; r < rows; ++r) {
+    for (int32_t c = 0; c < inter; ++c) {
+      const float g = dflash_f(src[uint64_t(r) * 2 * inter + c]);
+      const float u = dflash_f(src[uint64_t(r) * 2 * inter + inter + c]);
+      dst[uint64_t(r) * inter + c] = dflash_bf16(dflash_r(g / (1.0f + std::exp(-g))) * u);
+    }
+  }
+  return 0;
+}
+
+extern "C" uint64_t cuteafd_dflash_topk_workspace_width(int32_t rows, int32_t top_k) {
+  if (rows < 1 || (top_k != 16 && top_k != 32)) return 0;
+  return uint64_t(rows) * 64 * uint64_t(top_k) * 8;
+}
+
+extern "C" int32_t cuteafd_dflash_topk_valid(const void* logits, void* unary, void* candidates, void* workspace,
+                                             int32_t sequences, int32_t block_rows, int32_t drafts,
+                                             int32_t vocab, int32_t stride, int32_t top_k, void* stream) {
+  (void)workspace; (void)stream;
+  if (!logits || !unary || !candidates || sequences < 1 || drafts < 1 || drafts >= block_rows ||
+      (top_k != 16 && top_k != 32) || vocab < top_k || stride < vocab)
+    return 1;
+  const auto* lg = static_cast<const float*>(logits);
+  auto* u = static_cast<float*>(unary);
+  auto* c = static_cast<int*>(candidates);
+  for (int32_t s = 0; s < sequences; ++s) {
+    for (int32_t d = 0; d < drafts; ++d) {
+      const int n = s * drafts + d;
+      const uint64_t row = uint64_t(s) * block_rows + 1 + d;
+      dflash_topk_row_cpu(lg + row * stride, vocab, top_k, u + uint64_t(n) * top_k, c + uint64_t(n) * top_k);
+    }
+  }
+  return 0;
+}
+
+extern "C" int32_t cuteafd_dflash_topk_width(const void* logits, void* unary, void* candidates, void* workspace,
+                                             int32_t sequences, int32_t block_rows, int32_t drafts,
+                                             int32_t vocab, int32_t top_k, void* stream) {
+  return cuteafd_dflash_topk_valid(logits, unary, candidates, workspace, sequences, block_rows, drafts,
+                                   vocab, vocab, top_k, stream);
+}
+
+extern "C" int32_t cuteafd_glm_dflash_topk(const void* logits, void* unary, void* candidates, void* workspace,
+                                           int32_t sequences, int32_t block_rows, int32_t drafts,
+                                           int32_t vocab, void* stream) {
+  return cuteafd_dflash_topk_valid(logits, unary, candidates, workspace, sequences, block_rows, drafts,
+                                   vocab, vocab, 16, stream);
+}
+
+extern "C" int32_t cuteafd_dflash_topk_packed(const void* logits, void* unary, void* candidates, void* workspace,
+                                              int32_t rows, int32_t vocab, int32_t stride, int32_t top_k,
+                                              void* stream) {
+  (void)workspace; (void)stream;
+  if (!logits || !unary || !candidates || rows < 1 || (top_k != 16 && top_k != 32) ||
+      vocab < top_k || stride < vocab)
+    return 1;
+  const auto* lg = static_cast<const float*>(logits);
+  auto* u = static_cast<float*>(unary);
+  auto* c = static_cast<int*>(candidates);
+  for (int32_t n = 0; n < rows; ++n) {
+    dflash_topk_row_cpu(lg + uint64_t(n) * stride, vocab, top_k, u + uint64_t(n) * top_k, c + uint64_t(n) * top_k);
+  }
+  return 0;
+}
+
+extern "C" int32_t cuteafd_dflash_select_post_softcap(const void* pred_cb, const void* succ_cb,
+                                                      const void* projected, const void* candidates,
+                                                      const void* unary, const void* anchors, void* tokens,
+                                                      void* features, int32_t sequences, int32_t block_rows,
+                                                      int32_t drafts, int32_t rank, int32_t top_k,
+                                                      float post_softcap, void* stream) {
+  (void)stream;
+  if (!pred_cb || !succ_cb || !projected || !candidates || !unary || !anchors || !tokens || !features ||
+      sequences < 1 || drafts < 1 || drafts >= block_rows || rank != 256 || (top_k != 16 && top_k != 32) ||
+      !(post_softcap >= 0.0f))
+    return 1;
+  const auto* pred = static_cast<const uint16_t*>(pred_cb);
+  const auto* succ = static_cast<const uint16_t*>(succ_cb);
+  const auto* proj = static_cast<const uint16_t*>(projected);
+  const auto* cand = static_cast<const int*>(candidates);
+  const auto* un = static_cast<const float*>(unary);
+  const auto* anc = static_cast<const uint32_t*>(anchors);
+  auto* tok = static_cast<uint32_t*>(tokens);
+  auto* feat = static_cast<float*>(features);
+  for (int32_t s = 0; s < sequences; ++s) {
+    uint32_t prev = anc[s];
+    for (int32_t d = 0; d < drafts; ++d) {
+      const int n = s * drafts + d;
+      const uint16_t* p = proj + (uint64_t(s) * block_rows + 1 + d) * rank;
+      dflash_select_step_cpu(pred, succ, p, cand, un, tok, feat, n, rank, top_k, post_softcap, prev);
+    }
+  }
+  return 0;
+}
+
+extern "C" int32_t cuteafd_dflash_select_width(const void* pred_cb, const void* succ_cb, const void* projected,
+                                               const void* candidates, const void* unary, const void* anchors,
+                                               void* tokens, void* features, int32_t sequences,
+                                               int32_t block_rows, int32_t drafts, int32_t rank, int32_t top_k,
+                                               void* stream) {
+  return cuteafd_dflash_select_post_softcap(pred_cb, succ_cb, projected, candidates, unary, anchors, tokens,
+                                            features, sequences, block_rows, drafts, rank, top_k, 0.0f, stream);
+}
+
+extern "C" int32_t cuteafd_glm_dflash_select(const void* pred_cb, const void* succ_cb, const void* projected,
+                                             const void* candidates, const void* unary, const void* anchors,
+                                             void* tokens, void* features, int32_t sequences,
+                                             int32_t block_rows, int32_t drafts, int32_t rank, void* stream) {
+  return cuteafd_dflash_select_post_softcap(pred_cb, succ_cb, projected, candidates, unary, anchors, tokens,
+                                            features, sequences, block_rows, drafts, rank, 16, 0.0f, stream);
+}
+
+extern "C" int32_t cuteafd_dflash_select_packed(const void* pred_cb, const void* succ_cb, const void* projected,
+                                                const void* candidates, const void* unary, const void* anchors,
+                                                const void* seq_offsets, void* tokens, void* features,
+                                                int32_t sequences, int32_t rank, int32_t top_k,
+                                                float post_softcap, void* stream) {
+  (void)stream;
+  if (!pred_cb || !succ_cb || !projected || !candidates || !unary || !anchors || !seq_offsets || !tokens ||
+      !features || sequences < 1 || rank != 256 || (top_k != 16 && top_k != 32) || !(post_softcap >= 0.0f))
+    return 1;
+  const auto* pred = static_cast<const uint16_t*>(pred_cb);
+  const auto* succ = static_cast<const uint16_t*>(succ_cb);
+  const auto* proj = static_cast<const uint16_t*>(projected);
+  const auto* cand = static_cast<const int*>(candidates);
+  const auto* un = static_cast<const float*>(unary);
+  const auto* anc = static_cast<const uint32_t*>(anchors);
+  const auto* offsets = static_cast<const uint32_t*>(seq_offsets);
+  auto* tok = static_cast<uint32_t*>(tokens);
+  auto* feat = static_cast<float*>(features);
+  for (int32_t s = 0; s < sequences; ++s) {
+    uint32_t prev = anc[s];
+    const uint32_t first = offsets[s];
+    const uint32_t end = offsets[s + 1];
+    for (uint32_t n = first; n < end; ++n) {
+      const uint16_t* p = proj + uint64_t(n) * rank;
+      dflash_select_step_cpu(pred, succ, p, cand, un, tok, feat, int(n), rank, top_k, post_softcap, prev);
+    }
+  }
+  return 0;
+}
