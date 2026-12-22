@@ -504,7 +504,7 @@ impl<'a> Qwen4Engine<'a> {
         let planes = &slot.projection()?.buffers;
         let plane = |name: &str| planes.get(name).copied().with_context(|| format!("stacked INT8 decode without {name}"));
         let (payloads, svhs): (Vec<_>, Vec<_>) = matrices.iter().map(|m| (m.payload.buffer, m.svh.buffer)).unzip();
-        stack.launch(rows, A8StackBuffers { input: self.buffer(input, rows * stack.key().input * 2),
+        stack.launch(rows, A8StackBuffers { input: self.buffer(input, rows * stack.key().input() * 2),
             suh: matrices[0].suh.buffer, payloads: &payloads, svhs: &svhs, scratch: plane("a8")?,
             accumulator: plane("accumulator")?, output }, self.execution_stream())
             .with_context(|| format!("stacked INT8 decode of {} at {rows} rows", group[0].0))?;

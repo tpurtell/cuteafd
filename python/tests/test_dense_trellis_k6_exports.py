@@ -705,6 +705,31 @@ def test_int8_decode_exports_require_supported_tiers_replies_and_rows(monkeypatc
             routed.export(Path("/unused"), 512, 256, routing="packed", **asked)
 
 
+def test_int8_decode_needs_every_stacked_program(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    monkeypatch.delitem(sys.modules, "_pinned_sparkinfer", raising=False)
+    spec = importlib.util.spec_from_file_location("stack_capabilities", ROOT / "python/tools/lib/_sparkinfer_capabilities.py")
+    caps = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(caps)
+    root = tmp_path / "b12x" / "integration" / "cuteafd"
+    root.mkdir(parents=True)
+    programs = [("trellis_linear.py", "trellis_linear_a8_decode_prequant"), ("trellis_linear.py", "trellis_linear_a8_decode_stacked"),
+                ("trellis_transform.py", "trellis_output_stacked"), ("qwen4moe_split.py", "qwen4moe_shared_act_joined")]
+
+    def write(items):
+        for file in {file for file, _ in programs}:
+            (root / file).write_text("".join(f"def compile_{name}_aot():\n    pass\n" for f, name in items if f == file))
+
+    write(programs)
+    assert caps.supports_fitq_a8_decode(tmp_path)
+    for missing in programs:
+        write([item for item in programs if item != missing])
+        assert not caps.supports_fitq_a8_decode(tmp_path), missing
+    write(programs)
+    (root / "qwen4moe_split.py").unlink()
+    assert not caps.supports_fitq_a8_decode(tmp_path)
+
+
 def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()

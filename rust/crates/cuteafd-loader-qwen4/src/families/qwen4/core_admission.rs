@@ -39,8 +39,8 @@ pub const A8_JOINED_ACT: &str = "dense_trellis_k6_qwen4moe_shared_act_joined";
 /// one by one, on scratch that covers both.
 pub fn a8_stack_key(matrices: &[(usize, usize, &str, usize)]) -> Option<A8StackKey> {
     let &(input, _, codebook, bits) = matrices.first()?;
-    (codebook.starts_with("fitq_") && matrices.iter().all(|m| (m.0, m.2, m.3) == (input, codebook, bits)))
-        .then(|| A8StackKey { input, widths: matrices.iter().map(|m| m.1).collect(), bits, codebook: codebook.to_owned() })
+    matrices.iter().all(|m| (m.0, m.2, m.3) == (input, codebook, bits))
+        .then(|| A8StackKey::new(input, matrices.iter().map(|m| m.1).collect(), bits, codebook)).flatten()
 }
 
 /// Every stack of the layers in `body`.
@@ -423,9 +423,9 @@ impl CoreCharges {
                 let bundle = cuteafd_ffi::dense_trellis::package_a8_stack(manifest, &key, decode_rows)?
                     .with_context(|| format!("int8 decode: the package has no stacked FITQ INT8 decode program for K{} N{:?} \
                         ({}); use placement inputs exported with --fitq-a8-decode by this version or set EXL3_DECODE=exact",
-                        key.input, key.widths, key.codebook))?;
+                        key.input(), key.widths(), key.codebook()))?;
                 programs.extend(bundle.programs);
-                if key.widths == [cfg.shared_intermediate; 2] {
+                if key.widths() == [cfg.shared_intermediate; 2] {
                     ensure!(manifest["programs"].as_array().is_some_and(|all| all.iter().any(|p| p["name"] == A8_JOINED_ACT)),
                         "int8 decode: the package lacks {A8_JOINED_ACT}, which reads the stacked gate and up rows");
                     programs.insert(A8_JOINED_ACT.to_owned());
@@ -540,7 +540,7 @@ mod tests {
             side: TrellisSide::Output, rank: 0, ranks: 1, shape: [n, 2048], bytes: 0, bits, codebook };
         let attention = |layer: &str, bits: [usize; 4], book| A8_STACKS[0].iter().zip([8192, 512, 512, 640]).zip(bits)
             .map(|(((_, leaf), n), bits)| weight(layer, leaf, n, bits, book)).collect::<Vec<_>>();
-        let widths = |body: &[CoreWeightLayout]| body_stacks(body).into_iter().map(|key| key.widths).collect::<Vec<_>>();
+        let widths = |body: &[CoreWeightLayout]| body_stacks(body).into_iter().map(|key| key.widths().to_vec()).collect::<Vec<_>>();
         let (fitq, q4k6) = (Exl3Codebook::FitqF32, cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6);
         let full = attention("model.language_model.layers.3.", [q4k6; 4], fitq);
         assert_eq!(widths(&full), [vec![8192, 512, 512, 640]]);

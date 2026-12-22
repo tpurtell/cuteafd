@@ -82,7 +82,7 @@ impl Qwen4Engine<'_> {
                 if !group.iter().all(|(name, _)| layer.trellis_projections().any(|(n, _)| n == *name)) { continue; }
                 let (stack, matrices) = Self::layer_stack(rank, layer, group)
                     .with_context(|| format!("layer {index}: {} runs its matrices one by one", group[0].0))?;
-                let (k, n) = (stack.key().input, stack.key().output());
+                let (k, n) = (stack.key().input(), stack.key().output());
                 let output = Allocation::new(device, most * n * 2, tag)?;
                 let alone = matrices.iter().map(|m| Allocation::new(device, most * m.shape[0] * 2, tag)).collect::<Result<Vec<_>, _>>()?;
                 for &rows in counts {
