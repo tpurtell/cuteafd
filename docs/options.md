@@ -1876,9 +1876,10 @@ GLM FITQ 2.0 serving lands, GLM 5.3 Flash), `rtx:int8` is the only INT8 decode m
   programs by its own experts' codes (staying at 16 bits on Qwen4 MoE, on GLM 5.3 Flash slot drafters, and on NemoChonk
   slot drafters; a paired NemoChonk FITQ 2.0 drafter beside a paired trunk follows `EXL3_DECODE=rtx:int8`).
 - **Programs:** the package must carry them, and coordinator builds export them for Qwen4 MoE.
-  `-DCUTEAFD_FITQ_A8_DECODE=OFF`, or `CUTEAFD_WIP_FITQ_A8_DECODE=OFF` for a WIP slot, leaves them out. They are one dense
-  core program per projection shape and one input step per input width (`trellis_..._a8_decode`), the programs that run
-  several matrices of one input in one launch, and the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.
+  `CUTEAFD_FITQ_A8_DECODE`, or `CUTEAFD_WIP_FITQ_A8_DECODE` for a WIP slot, names the families that get them (default
+  `qwen4moe`), and an empty value leaves them out. They are one dense core program per projection shape and one input
+  step per input width (`trellis_..._a8_decode`), the programs that run several matrices of one input in one launch, and
+  the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.
   With a package that lacks any of them `auto` decodes at 16 bits and `int8` is refused.
   FITQ 2.0 uses FP32 row scales and requires programs tagged with `fitq_abi=1`.
 - **How a step picks its program:** the dense core goes by phase, so every decode and verify step runs the INT8 core and

@@ -730,7 +730,7 @@ def test_int8_decode_needs_every_stacked_program(monkeypatch, tmp_path):
     assert not caps.supports_fitq_a8_decode(tmp_path)
 
 
-def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks(monkeypatch):
+def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks_of_qwen4_moe(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
     caps.require_fitq_a8_decode = lambda: None
@@ -774,8 +774,15 @@ def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks(monkeypatch):
     cores = [item for item in added if item[2] == "trellis_linear_fitq_a8_decode_prequant"]
     assert len(added) == len(inputs) + len(cores) == len({item[1] for item in added})
     assert set(named) == {item[1] for item in cores} and len(cores) == len(named)
-    assert {p["shape"] for p in manifest["row_policies"] if p["codebook"].startswith("fitq") and "a8_decode_program" not in p} \
-        == {"glmf_lm_head", "qwen4moe_lm_head"}, "every FITQ projection but the heads"
+    key, shapes_for = module["_key"], module["shapes_for"]
+    qwen = {key(item) for item in shapes_for(("qwen4moe",)) if not item[0].endswith("_lm_head")}
+    expected = {(item[0], module["_bits"](item)) for item in shapes_for(families) if key(item) in qwen}
+    assert {(p["shape"], p.get("bits", 6)) for p in named.values()} == expected, "Qwen4 MoE's projections but the head"
+    without = dict(row_policies=module["row_policies"](("glmf",)))
+    glmf = [("dense_trellis_k6", *item) for item in module["programs"](families=("glmf",), input_dtype="bf16")]
+    before = list(glmf)
+    module["add_fitq_a8_decode"](glmf, without, ("glmf",))
+    assert glmf == before and not any("a8_decode_program" in p for p in without["row_policies"]), "no other family has them"
     readers = {stem: [p for p in named.values() if p["a8_decode_input"] == stem] for stem in inputs}
     assert sum(map(len, readers.values())) == len(named), "every core names an exported input step"
     for stem, (_, _, _, params, compile_program) in inputs.items():

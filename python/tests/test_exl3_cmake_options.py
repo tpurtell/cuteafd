@@ -148,22 +148,17 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 return [line for line in rules.splitlines() if 'package_exl3_aot.py build' in line], stamps
         for arch in ('120', '121'):
             with self.subTest(arch=arch):
-                default, off = commands(arch), commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=OFF')
-                self.assertEqual(default, off)
-                self.assertFalse(any('a8-decode' in line for line in default[0] + list(default[1].values())))
-                on, stamps = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=ON')
-                asked = [line for line in on if '--fitq-a8-decode' in line]
-                self.assertEqual(len(asked), 4 if arch == '120' else 0)
-                self.assertTrue(all('--bits 10325 10235' in line for line in asked))
-                self.assertEqual(
-                    {name for name, text in stamps.items() if '|fitq-a8-decode' in text},
-                    {
-                        'exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp',
-                        'exl3_glmf_kq3k2p5q2k3p5_fitq_config.stamp',
-                        'exl3_nemochonk_nano_kq3k2p5q2k3p5_fitq_config.stamp',
-                        'exl3_nemochonk_flash_kq3k2p5q2k3p5_fitq_config.stamp',
-                    } if arch == '120' else set(),
-                )
+                off = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=')
+                self.assertFalse(any('a8-decode' in line for line in off[0] + list(off[1].values())))
+                every = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
+                for named in (every[:1], every):
+                    on, stamps = commands(arch, f'-DCUTEAFD_FITQ_A8_DECODE={";".join(named)}')
+                    asked = [line for line in on if '--fitq-a8-decode' in line]
+                    self.assertEqual(len(asked), len(named) if arch == '120' else 0)
+                    self.assertTrue(all('--bits 10325 10235' in line for line in asked))
+                    self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text},
+                                     {f'exl3_{family}_kq3k2p5q2k3p5_fitq_config.stamp' for family in named}
+                                     if arch == '120' else set())
 
     def test_default_keeps_disjoint_export(self):
         for architecture in ('120', '121'):
@@ -488,7 +483,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             root, build = Path(temporary), Path(temporary) / 'build'
                             (root / 'CMakeLists.txt').write_text(harness(architecture))
                             result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES={entry}',
-                                                              f'-DCUTEAFD_FITQ_A8_DECODE={"ON" if a8_decode else "OFF"}'])
+                                                              f'-DCUTEAFD_FITQ_A8_DECODE={geometry if a8_decode else ""}'])
                             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                             command, = [line for line in (build / 'build.ninja').read_text().splitlines()
                                         if 'package_exl3_aot.py build' in line]
@@ -670,6 +665,53 @@ file(WRITE "{out}" "GEOM=${{CUTEAFD_PROGRAM_GEOMETRY}}\\nDENSE=${{CUTEAFD_DENSE_
                 else:
                     self.assertNotIn('dense_trellis_k6', lines['GEOM'].split(','))
                     self.assertNotIn('v41', lines['DENSE'].split(';'))
+
+    def test_dense_int8_decode_exports_come_with_qwen4_moe_only(self):
+        dsv4_cmake = RULES.with_name('dsv4_programs.cmake')
+        for family, option, expected in (('QWEN4_MOE', 'qwen4moe', True), ('QWEN4_MOE', '', False), ('GLMF', 'qwen4moe', False)):
+            with self.subTest(family=family, option=option), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                out = root / 'result.txt'
+                (root / 'CMakeLists.txt').write_text(f'''
+cmake_minimum_required(VERSION 3.24)
+project(dense_int8_decode_probe NONE)
+set(CMAKE_CURRENT_SOURCE_DIR "{RULES.parents[2]}")
+set(CUTEAFD_ENABLE_CUDA ON)
+set(CUTEAFD_CUDA_ARCHITECTURES "120")
+set(CUTEAFD_ENABLE_{family}_AOT ON)
+set(CUTEAFD_ENABLE_EXL3_PACKAGES ON)
+set(CUTEAFD_FITQ_A8_DECODE "{option}")
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
+set(CUTEAFD_DSV4_DECODE_ROWS 64)
+set(CUTEAFD_DSV4_PREFILL_ROWS 4096)
+set(CUTEAFD_GLMF_WIDE_DECODE_ROWS 128)
+set(CUTEAFD_DSV4_MAX_CONTEXT 1048576)
+set(CUTEAFD_LIVE_ROW_FAMILIES "")
+set(Python3_EXECUTABLE python3)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{dsv4_cmake}")
+file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT_ARGS}}\\n")
+''')
+                proc = self.cmake(root, build, [])
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                families, args = out.read_text().splitlines()
+                self.assertEqual(families.split(';'), [family.lower().replace('_', '')])
+                self.assertEqual('--fitq-a8-decode' in args.split(';'), expected)
+
+    def test_the_int8_decode_exports_are_on_by_default_for_qwen4_moe_alone(self):
+        lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
+        block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
+        for option, value in (([], 'qwen4moe'), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
+                              (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glmf'], 'qwen4moe;glmf'),
+                              (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glm'], None)):
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / 'CMakeLists.txt').write_text('cmake_minimum_required(VERSION 3.24)\nproject(probe NONE)\n' + block
+                                                     + 'file(WRITE "${CMAKE_BINARY_DIR}/value" "${CUTEAFD_FITQ_A8_DECODE}")\n')
+                result = self.cmake(root, root / 'build', option)
+                self.assertEqual(result.returncode == 0, value is not None, result.stderr)
+                if value is not None:
+                    self.assertEqual((root / 'build/value').read_text(), value)
 
     def test_nemochonk_fitq2_opt_in_cmake_gate_and_even_spark_worlds(self):
         # SM120 coordinator refuses nemochonk_*:exl3-* unless CUTEAFD_ENABLE_NEMOCHONK_AOT=ON.

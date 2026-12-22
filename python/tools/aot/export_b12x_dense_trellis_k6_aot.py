@@ -1049,6 +1049,8 @@ def fitq_a8_programs(shapes, shared):
 
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
 FITQ_A8_DECODE_MAX_ROWS = 64
+# The dense families whose engine binds them.
+FITQ_A8_DECODE_FAMILIES = ("qwen4moe",)
 
 
 # Core matrices of one layer that read the same rows and signs: INT8 decode runs them in one launch (#1119).
@@ -1107,7 +1109,8 @@ def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
 
 
 def add_fitq_a8_decode(work, family_manifest, families):
-    """Append the INT8 decode programs of every FITQ core projection except the LM head, and name them in its row policy.
+    """Append the INT8 decode programs of the FITQ core projections of `FITQ_A8_DECODE_FAMILIES`, except the LM head, and
+    name them in their row policies.
 
     One input step per input width and codebook rotates and quantizes the rows; every core of that width reads its
     scratch and writes the exact core's F32 rows, so the policy's output program serves it unchanged. The input step
@@ -1122,9 +1125,11 @@ def add_fitq_a8_decode(work, family_manifest, families):
 
     shared = shared_codebooks(families)
     policies = {(row["shape"], row["codebook"], row.get("bits", 6)): row for row in family_manifest["row_policies"]}
+    needed = {(_key(item), book) for item in shapes_for(tuple(f for f in families if f in FITQ_A8_DECODE_FAMILIES))
+              if not item[0].endswith("_lm_head")
+              for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
     cores = [(item, book) for item in shapes_for(tuple(f for f in families if f != "ergo"))
-             if not item[0].endswith("_lm_head")
-             for book in _codebooks(item[0], _bits(item), shared) if _is_fitq_codebook(book)]
+             for book in _codebooks(item[0], _bits(item), shared) if (_key(item), book) in needed]
     owners = {}
     for (_, k, n, *_), book in cores:
         owners[(k, book)] = max(n, owners.get((k, book), 0))
