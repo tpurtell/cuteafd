@@ -2852,6 +2852,29 @@ impl<'a> DflashDrafter<'a> {
             let head: HeadLaunch<'_> = Box::new(head);
             self.draft_from_rank(&sequences, None, DraftInput::Launch(&input), HeadCall::Launch(&head), true, paired)?;
         }
+        if matches!(self.head_ops, DraftHeadOps::Selector { .. }) {
+            // Prime packed head compaction, top-k, and candidate-selection CUDA kernels
+            // (`sm_copy_regions`, `dflash_topk_packed`, `dflash_select_packed`) and small/max-M
+            // selector projection tiles at startup so the first live request never lazy-loads.
+            let mut packed_counts = vec![1usize];
+            if self.max_sequences > 1 {
+                packed_counts.push(self.max_sequences);
+            }
+            for count in packed_counts {
+                let sequences = (0..count).map(|slot| DraftSeq { slot, anchor: self.cfg.mask_token,
+                    position: TAP_ROWS, valid_from: TAP_ROWS }).collect::<Vec<_>>();
+                let depth = if count == 1 { 1 } else { self.cfg.drafts() };
+                let depths = vec![depth; count];
+                let head = |_: *const c_void, out: *mut f32, rows: usize, stream: *mut c_void| {
+                    let bytes = rows * self.cfg.vocab * 4;
+                    // SAFETY: initialized scratch logits precede packed selection on this stream.
+                    unsafe { self.library.cuda_zero_bytes_async(CuteafdDeviceBuffer { ptr: out.cast(), bytes,
+                        ..Default::default() }, bytes, stream) }
+                };
+                let head: HeadLaunch<'_> = Box::new(head);
+                self.draft_from_rank(&sequences, Some(&depths), DraftInput::Launch(&input), HeadCall::Launch(&head), true, paired)?;
+            }
+        }
         for layer in &self.layers {
             if let DraftAttention::Gqa(layer) = &layer.attention {
                 for ring in [&layer.k_ring, &layer.v_ring] {
@@ -2971,7 +2994,10 @@ impl<'a> DflashDrafter<'a> {
     }
 
     /// [`Self::draft`] projecting and selecting only `depths[i]` (`1..=block - 1`) live draft
-    /// positions per sequence (bit-identical prefix to full-block drafting, zero anchor/tail waste).
+    /// positions per sequence (bit-identical prefix for fixed-route heads; row-dependent heads
+    /// such as cuBLAS/trellis may vary at rounding ULP across row counts while verified target
+    /// outputs remain unaffected).
+    #[cfg(test)]
     pub fn draft_depths(&self, sequences: &[DraftSeq], depths: &[usize], anchor_rows: &[u8], head: TargetHead<'_>)
         -> Result<Vec<Draft>> {
         self.draft_from(sequences, Some(depths), DraftInput::Rows(anchor_rows), self.head_call(&head)?, false)
@@ -2986,7 +3012,9 @@ impl<'a> DflashDrafter<'a> {
     }
 
     /// Serving [`Self::draft_device`] compacting `lm_head`, top-k, and candidate selection
-    /// to only the `depths[i]` verifiable positions per sequence.
+    /// to only the `depths[i]` live draft positions per sequence (bit-identical prefix for
+    /// fixed-route heads; row-dependent heads like Qwen4's BF16 `launch_tensor_op` or trellis
+    /// heads may vary at rounding ULP across row counts while target verification is unaffected).
     pub fn draft_device_depths(&self, sequences: &[DraftSeq], depths: &[usize], embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
         self.draft_from(sequences, Some(depths), DraftInput::Table(embedding), self.head_call(&head)?, true)
@@ -2999,7 +3027,8 @@ impl<'a> DflashDrafter<'a> {
     }
 
     /// Serving [`Self::draft_raw_table`] compacting `lm_head`, top-k, and candidate selection
-    /// to only the `depths[i]` verifiable positions per sequence.
+    /// to only the `depths[i]` live draft positions per sequence (bit-identical prefix for
+    /// fixed-route heads such as Muse-Glimmer's static ordered-K16 head).
     pub fn draft_raw_table_depths(&self, sequences: &[DraftSeq], depths: &[usize], table: CuteafdDeviceBuffer,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
         ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
@@ -3010,14 +3039,6 @@ impl<'a> DflashDrafter<'a> {
     pub fn draft_normalized_table(&self, sequences: &[DraftSeq], table: CuteafdDeviceBuffer, norm: CuteafdDeviceBuffer, eps: f32, head: TargetHead<'_>) -> Result<Vec<Draft>> {
         ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
         self.draft_from(sequences, None, DraftInput::NormalizedTable { table, norm, eps }, self.head_call(&head)?, true)
-    }
-
-    /// Serving [`Self::draft_normalized_table`] compacting `lm_head`, top-k, and candidate selection
-    /// to only the `depths[i]` verifiable positions per sequence.
-    pub fn draft_normalized_table_depths(&self, sequences: &[DraftSeq], depths: &[usize], table: CuteafdDeviceBuffer,
-        norm: CuteafdDeviceBuffer, eps: f32, head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
-        self.draft_from(sequences, Some(depths), DraftInput::NormalizedTable { table, norm, eps }, self.head_call(&head)?, true)
     }
 
     /// Diagnostic device-input replay retains the explicit head arithmetic selection.
@@ -3035,7 +3056,9 @@ impl<'a> DflashDrafter<'a> {
     }
 
     /// Serving [`Self::draft_device_with`] compacting `lm_head`, top-k, and candidate selection
-    /// to only the `depths[i]` verifiable positions per sequence.
+    /// to only the `depths[i]` live draft positions per sequence (bit-identical prefix for
+    /// fixed-route heads; row-dependent heads may vary at rounding ULP across row counts while
+    /// verified target outputs remain unaffected).
     pub fn draft_device_with_depths(&self, sequences: &[DraftSeq], depths: &[usize], input: &InputLaunch<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
         self.draft_from(sequences, Some(depths), DraftInput::Launch(input), self.head_call(&head)?, true)
@@ -3336,11 +3359,11 @@ impl<'a> DflashDrafter<'a> {
             if matches!(self.head_ops, DraftHeadOps::Peer) {
                 return Ok(Vec::new());
             }
-            let (head_rows, drafted) = if let Some(offsets) = &packed_offsets {
+            let drafted = if let Some(offsets) = &packed_offsets {
                 let total_drafted = *offsets.last().unwrap() as usize;
-                // Compact only the live verifiable draft positions `1..=depth` per sequence
-                // from `w.n` into dead `w.delta` (zero anchor rows, zero discarded tail rows;
-                // bit-identical to full-block head/topk/select on positions `1..=depth`).
+                // Compact only the live draft positions `1..=depth` per sequence from `w.n` into
+                // dead `w.delta` (zero anchor rows, zero discarded tail rows; bit-identical to
+                // full-block head/topk/select for fixed-route heads on positions `1..=depth`).
                 let row_bytes = h * 2;
                 let mut regions = Vec::with_capacity(s_count);
                 for seq_idx in 0..s_count {
@@ -3389,7 +3412,7 @@ impl<'a> DflashDrafter<'a> {
                     candidates, unary, anchors, w.head()?.ids.buffer.ptr, tokens, features,
                     s_count, c.rank, top_k, c.post_selector_softcap, s)?;
                 self.timing.end(select_span, s)?;
-                (total_drafted, total_drafted)
+                total_drafted
             } else {
                 let head_span = self.timing.begin("head_topk", None, rows, s)?;
                 match &head {
@@ -3443,9 +3466,8 @@ impl<'a> DflashDrafter<'a> {
                         self.timing.end(markov_span, s)?;
                     }
                 }
-                (rows, s_count * c.drafts())
+                s_count * c.drafts()
             };
-            let _ = head_rows;
             // The round's results download on its stream; one host wait then
             // covers the round and both copies (no second, synchronous drain).
             // SAFETY: the device buffers hold `drafted` rows; the landing is
@@ -5555,6 +5577,255 @@ mod replay_mode_tests {
             let mut over_depth = [3usize; 16];
             over_depth[5] = block;
             assert!(lead_device.run(|| drafter.draft_depths(&seqs, &over_depth, &anchor_rows, make_head(dummy_rows.clone()))).is_err());
+
+            drop(drafter);
+            fixture.finish_ordered_uploads(&library)?;
+            assert_eq!(fixture.mapped_bytes(&library)?, 0);
+        }
+        Ok(())
+    }
+
+    /// Direct byte-for-byte ring K/V equivalence proof (Review #4135 [IMPORTANT] 3):
+    /// compares EVERY byte of every layer's `k_ring` and `v_ring` on BOTH 1 card (TP1)
+    /// and 2 cards (TP2 lead=0 and lead=1) after per-request `drafter.update` vs ONE
+    /// single batched `drafter.update` with partial rejection gaps, a cancelled middle
+    /// request, and ring wrap (`position = RING - 1 -> RING`). Pre-poisoning rings with
+    /// `0xA5` also proves gap rows (`slot = -1`) never touch any unkept slot or position.
+    #[test]
+    fn batched_context_update_with_gaps_matches_per_request_ring_kv_byte_for_byte_tp1_and_tp2() -> Result<()> {
+        use crate::shared::{
+            memory::device::{Device, Stream},
+            peer_split::{PeerExchange, RankDevice},
+        };
+        use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+        use std::os::unix::fs::FileExt;
+
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let mut bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits = bits.wrapping_add(0x7FFF + lsb);
+            (bits >> 16) as u16
+        };
+        let hash_val = |seed: u64, idx: usize| -> f32 {
+            let mut x = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            ((x & 0x3FF) as f32 - 512.0) / 1536.0
+        };
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_immediate(&library)?;
+        fixture.execute_bf16_linear(&library)?;
+        fixture.quiet_events(&library, true)?;
+        for id in 0..2 {
+            fixture.configure_memory(&library, id, 16usize << 30)?;
+        }
+        let root = tempfile::tempdir_in(fixture.directory())?;
+
+        let (hidden, vocab, block, slots) = (128usize, 40usize, 8usize, 4usize);
+        let mut all_shapes = std::collections::BTreeSet::new();
+        for (k, n) in [
+            (256, 128), (128, 32), (128, 768), (128, 512), (128, 256), (128, 128), (128, 384), (64, 128),
+        ] {
+            all_shapes.insert((k, n));
+        }
+        let mut manifest = serde_json::json!({ "programs": [] });
+        for (k, n) in all_shapes {
+            manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": format!("draft_bf16_k{k}_n{n}"),
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+                "scalars": [{"name": "rows", "type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "capacity_rows": TAP_ROWS,
+                "geometry": {
+                    "width": k, "outputs": n, "output_dtype": "torch.bfloat16",
+                    "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]
+                }
+            }));
+        }
+        fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+        let manifest_path = root.path().join("programs.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let programs = library.programs()?.with_manifest(&manifest_path)?;
+
+        let snap_dir = root.path().join("snap");
+        std::fs::create_dir_all(&snap_dir)?;
+        let raw_cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": hidden,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "vocab_size": vocab,
+            "sliding_window": RING,
+            "is_causal": false,
+            "dflash_config": {
+                "block_size": block,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [0, 1]
+            }
+        });
+        std::fs::write(snap_dir.join("config.json"), serde_json::to_vec(&raw_cfg)?)?;
+        let cfg = DflashConfig::from_value(&raw_cfg)?;
+        let entries: Vec<_> = cfg.tensor_shapes().into_iter().map(|(n, s)| t(&n, "BF16", &s)).collect();
+        let st_path = snap_dir.join("model.safetensors");
+        write_safetensors(&st_path, &entries);
+        let file = std::fs::OpenOptions::new().write(true).open(&st_path)?;
+        for (t_idx, meta) in cuteafd_loader_io::read_safetensors_metadata(&st_path)?.into_iter().enumerate() {
+            let byte_len = meta.byte_length as usize;
+            let is_norm = meta.name.contains("norm") && !meta.name.contains("fc");
+            let mut buf = Vec::with_capacity(byte_len);
+            for j in 0..byte_len / 2 {
+                let v = if is_norm { 1.0 + 0.15 * hash_val(0x3000 + t_idx as u64, j) } else { hash_val(0x4000 + t_idx as u64, j) };
+                buf.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            file.write_all_at(&buf, meta.byte_offset)?;
+        }
+        let st_bytes = std::fs::read(&st_path)?;
+        let mask_row: Vec<u8> = (0..hidden).flat_map(|j| f32_to_bf16(hash_val(0x8888, j)).to_le_bytes()).collect();
+        let tap_width = cfg.taps.len() * hidden;
+        let taps: Vec<u8> = (0..24 * tap_width).flat_map(|i| f32_to_bf16(hash_val(0x6666, i)).to_le_bytes()).collect();
+
+        // Request 0: partial rejection (kept 2 of 4 at tap 0..2, slot 0 pos 10..12) -> gap at 2..4.
+        // Request 1: cancelled/zero-kept in middle (tap 4..7, slot 1) -> gap at 4..7; slot 1 MUST stay 0xA5!
+        // Request 2: partial rejection (kept 3 of 5 at tap 7..10, slot 2 pos 50..53) -> gap at 10..12.
+        // Request 3: ring-wrapping keep (kept 2 of 4 at tap 12..14, slot 3 pos RING-1..RING+1).
+        let req0 = [
+            ContextRow { tap_row: 0, slot: 0, position: 10 },
+            ContextRow { tap_row: 1, slot: 0, position: 11 },
+        ];
+        let req2 = [
+            ContextRow { tap_row: 7, slot: 2, position: 50 },
+            ContextRow { tap_row: 8, slot: 2, position: 51 },
+            ContextRow { tap_row: 9, slot: 2, position: 52 },
+        ];
+        let req3 = [
+            ContextRow { tap_row: 12, slot: 3, position: RING - 1 },
+            ContextRow { tap_row: 13, slot: 3, position: RING },
+        ];
+        let mut batched = Vec::new();
+        batched.extend_from_slice(&req0);
+        batched.extend_from_slice(&req2);
+        batched.extend_from_slice(&req3);
+
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+
+        for (ranks, head_rank) in [(1usize, 0usize), (2, 0), (2, 1)] {
+            let lead_device = devices[head_rank];
+            let drafter = lead_device.run(|| {
+                if ranks == 2 {
+                    let exchange = Rc::new(PeerExchange::new_abortable(
+                        &library,
+                        [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw }),
+                        1, 1 << 20, 1 << 20,
+                    )?);
+                    DflashDrafter::load_tp2_on_with(
+                        &library, &programs, TargetProjection::Native, &snap_dir, st_bytes.clone(),
+                        slots, slots, mask_row.clone(), true, GlmDraftRepresentation::Bf16Only,
+                        fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16,
+                        cuteafd_core::WindowedPlaneKvLayout::Bf16, exchange, head_rank,
+                        |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
+                    )
+                } else {
+                    DflashDrafter::load_with(
+                        &library, &programs, TargetProjection::Native, &snap_dir, st_bytes.clone(),
+                        streams[head_rank].raw, slots, slots, mask_row.clone(), true,
+                        GlmDraftRepresentation::Bf16Only, fp8_linear::Fp8Scales::Amax,
+                        fp8_linear::Fp8Rows::W8a16, cuteafd_core::WindowedPlaneKvLayout::Bf16,
+                        |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
+                    )
+                }
+            })?;
+            lead_device.run(|| drafter.prepare_workspace())?;
+            lead_device.run(|| drafter.put_taps(&taps))?;
+
+            let poison_rings = |drafter: &DflashDrafter<'_>| -> Result<()> {
+                let fill_owner = |owner: &DflashDrafter<'_>, dev: Device<'_>| -> Result<()> {
+                    dev.run(|| {
+                        for layer in &owner.layers {
+                            let a = layer.attention.gqa()?;
+                            for ring in [&a.k_ring, &a.v_ring] {
+                                let poison = vec![0xA5u8; ring.buffer.bytes];
+                                library.copy_h2d(ring.buffer, &poison)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                };
+                fill_owner(drafter, lead_device)?;
+                if let Some(split) = &drafter.head_split {
+                    fill_owner(&split.peer, split.peer.device)?;
+                }
+                Ok(())
+            };
+            let snapshot_rings = |drafter: &DflashDrafter<'_>| -> Result<Vec<Vec<u8>>> {
+                let mut out = Vec::new();
+                let read_owner = |owner: &DflashDrafter<'_>, dev: Device<'_>, out: &mut Vec<Vec<u8>>| -> Result<()> {
+                    dev.run(|| {
+                        for layer in &owner.layers {
+                            let a = layer.attention.gqa()?;
+                            for ring in [&a.k_ring, &a.v_ring] {
+                                let mut bytes = vec![0u8; ring.buffer.bytes];
+                                library.copy_d2h_quiescent(&mut bytes, ring.buffer)?;
+                                out.push(bytes);
+                            }
+                        }
+                        Ok(())
+                    })
+                };
+                read_owner(drafter, lead_device, &mut out)?;
+                if let Some(split) = &drafter.head_split {
+                    read_owner(&split.peer, split.peer.device, &mut out)?;
+                }
+                Ok(out)
+            };
+
+            // 1. Per-request updates from poisoned rings.
+            poison_rings(&drafter)?;
+            lead_device.run(|| {
+                drafter.update(&req0)?;
+                drafter.update(&req2)?;
+                drafter.update(&req3)
+            })?;
+            let per_request_rings = snapshot_rings(&drafter)?;
+
+            // 2. Single batched update with gaps from identical poisoned rings.
+            poison_rings(&drafter)?;
+            lead_device.run(|| drafter.update(&batched))?;
+            let batched_rings = snapshot_rings(&drafter)?;
+
+            assert_eq!(batched_rings.len(), per_request_rings.len());
+            assert_eq!(batched_rings.len(), ranks * cfg.layers * 2);
+            for (idx, (actual, expected)) in batched_rings.iter().zip(&per_request_rings).enumerate() {
+                assert_eq!(
+                    actual, expected,
+                    "TP{ranks} lead={head_rank} ring#{idx}: batched update with gaps must match per-request K/V byte-for-byte"
+                );
+                // Slot 1 was cancelled/zero-kept in the middle: its entire ring extent MUST stay 0xA5.
+                let slot_bytes = actual.len() / slots;
+                assert!(
+                    actual[slot_bytes..2 * slot_bytes].iter().all(|&b| b == 0xA5),
+                    "TP{ranks} lead={head_rank} ring#{idx}: cancelled middle slot 1 must remain untouched"
+                );
+                // Kept slots (0, 2, 3) must contain non-poison written data.
+                assert!(
+                    actual[..slot_bytes].iter().any(|&b| b != 0xA5),
+                    "TP{ranks} lead={head_rank} ring#{idx}: kept slot 0 must have written ring bytes"
+                );
+            }
 
             drop(drafter);
             fixture.finish_ordered_uploads(&library)?;

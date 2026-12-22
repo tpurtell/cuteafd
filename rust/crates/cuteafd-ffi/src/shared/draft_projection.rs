@@ -212,6 +212,11 @@ impl<'a> DraftProjections<'a> {
             k, n, reason: "shape was not admitted at startup".into() })
     }
 
+    /// Maximum rows accepted in one launch of the admitted `(k, n)` program.
+    pub fn capacity_rows(&self, k: usize, n: usize) -> Result<usize> {
+        Ok(self.admitted_program(k, n)?.spec().capacity_rows as usize)
+    }
+
     /// Loaded programs participating in the family's packing exactness proof.
     pub fn program_names(&self) -> impl Iterator<Item = &str> {
         self.programs.values().map(|program| program.spec().name.as_str())
