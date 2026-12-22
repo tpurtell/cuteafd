@@ -4957,8 +4957,8 @@ def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(t
                 assert not occ_started.is_set(), "occupier MUST NOT start before spark-memory-probe.py finishes!"
                 events.append("spark_memory_probe_idle")
                 yield "probed idle spark memory\n"
-                (bdir / "ready").write_text("999\n", encoding="utf-8")
                 events.append("barrier_ready")
+                (bdir / "ready").write_text("999\n", encoding="utf-8")
                 yield mod.G5B_POST_PROBE_BARRIER_MARKER + "\n"
                 # Block on the launcher acknowledgment barrier until occupier Phase 1 finishes!
                 ack_path = bdir / "ack"
