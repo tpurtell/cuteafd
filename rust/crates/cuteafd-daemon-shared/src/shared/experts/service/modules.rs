@@ -27,6 +27,8 @@ pub(super) enum WarmModules<'a> {
     Exl3(Option<Vec<Exl3Modules<'a>>>),
     Fitq2 {
         modules: Option<Vec<Exl3Modules<'a>>>,
+        /// The package this rank was admitted with: every execution slot builds from it.
+        directory: std::path::PathBuf,
         prepared: Option<Fitq2PreparedRank>,
     },
     LingExl3(LingModules<'a>),
@@ -282,6 +284,7 @@ impl<'a> WarmModules<'a> {
             drop(residency_refs);
             Ok(Self::Fitq2 {
                 modules: Some(modules),
+                directory: directory.clone(),
                 prepared: Some(Fitq2PreparedRank {
                     directory,
                     exports,
@@ -499,6 +502,17 @@ impl<'a> WarmModules<'a> {
         }
     }
 
+    /// The package an execution slot builds its EXL3 execution from: for FITQ 2.0 the one this rank
+    /// was admitted with (a slot layer's own codes do not name its package), else the one the
+    /// layer's plan names.
+    pub(super) fn exl3_directory(&self, config: &NativeExpertServiceConfig,
+        plan: &cuteafd_loader_placement::V41Exl3Residency) -> std::path::PathBuf {
+        match self {
+            Self::Fitq2 { directory, .. } => directory.clone(),
+            _ => config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout()),
+        }
+    }
+
     /// The single-pass FITQ 2.0 staged layers & rank plan built during module warmup.
     pub(super) fn take_fitq2_plan(&mut self) -> Result<Fitq2PreparedRank> {
         match self {
@@ -544,6 +558,7 @@ mod tests {
     fn fitq2_rank_plan_is_built_once_in_warmup_and_reused_by_mount() {
         let mut modules = super::WarmModules::Fitq2 {
             modules: Some(Vec::new()),
+            directory: Default::default(),
             prepared: None,
         };
         assert!(modules.take_exl3().unwrap().is_some());
