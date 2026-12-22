@@ -4812,6 +4812,7 @@ def run_multihost_gc(
     nvidia_smi_bin: str = 'nvidia-smi',
     peerswarm_bin: str | None = None,
     kache_bin: str | None = None,
+    sparknest_wip_dir: Path | str | None = None,
     legacy_cache_root: str | Path | None = None,
     remote_tmp_root: str | Path | None = None,
     remote_var_tmp_root: str | Path | None = None,
@@ -5358,6 +5359,9 @@ def run_multihost_gc(
             'docker_bin': docker_bin,
             'nvidia_smi_bin': nvidia_smi_bin,
             'kache_bin': kache_bin,
+            'sparknest_wip_dir': (
+                str(sparknest_wip_dir) if (spec.is_local and mode == 'apply' and sparknest_wip_dir) else None
+            ),
         }
 
     # -------------------- PLAN PHASE (skipped when --apply --plan-in supplies reviewed targets) --------------------

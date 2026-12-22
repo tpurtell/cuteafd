@@ -155,6 +155,12 @@ def main(argv=None):
         parser.error('--json requires --plan, --apply, --hosts, or --all-build-hosts')
 
     root = args.root.expanduser().resolve()
+    default_nest_wip_dir = Path('/mnt/sparknest/build-cache/wip')
+    sparknest_wip_dir = (
+        default_nest_wip_dir
+        if root == cuteafd_paths.cache_root(_REPO_ROOT).resolve() and default_nest_wip_dir.is_dir()
+        else None
+    )
     if args.check_pins:
         if args.apply or multihost_mode:
             parser.error(
@@ -223,6 +229,7 @@ def main(argv=None):
                 ssh_connect_timeout=args.ssh_connect_timeout,
                 plan_timeout=args.remote_timeout,
                 apply_timeout=args.apply_timeout,
+                sparknest_wip_dir=sparknest_wip_dir,
             )
             return exit_code
         except (mh.ConfigError, mh.LivenessError, _agent.PinError, OSError) as error:
@@ -249,7 +256,7 @@ def main(argv=None):
         except BlockingIOError:
             _agent.log('another cache-gc is running')
             return 0
-        code = _agent.collect(root, args)
+        code = _agent.collect(root, args, sparknest_wip_dir=sparknest_wip_dir)
     if _agent.PLACEMENT_MIGRATION_FREEZE or args.no_placement_prune or code == 2:
         return code
     prune = Path(__file__).resolve().parent / 'prune-placement-inputs'
