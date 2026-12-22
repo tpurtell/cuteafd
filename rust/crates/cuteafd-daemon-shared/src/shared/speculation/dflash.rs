@@ -699,7 +699,7 @@ pub struct DraftSeq {
 
 /// One committed tapped row: its row in the last step's taps, the sequence's
 /// ring slot and the row's position.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextRow {
     pub tap_row: usize,
     pub slot: usize,
@@ -2850,7 +2850,7 @@ impl<'a> DflashDrafter<'a> {
                     ..Default::default() }, bytes, stream) }
             };
             let head: HeadLaunch<'_> = Box::new(head);
-            self.draft_from_rank(&sequences, DraftInput::Launch(&input), HeadCall::Launch(&head), true, paired)?;
+            self.draft_from_rank(&sequences, None, DraftInput::Launch(&input), HeadCall::Launch(&head), true, paired)?;
         }
         for layer in &self.layers {
             if let DraftAttention::Gqa(layer) = &layer.attention {
@@ -2967,7 +2967,14 @@ impl<'a> DflashDrafter<'a> {
     /// Drafts `block - 1` tokens after each sequence's anchor. `anchor_rows`
     /// holds the anchors' embedding rows; `head` is the target's vocabulary head.
     pub fn draft(&self, sequences: &[DraftSeq], anchor_rows: &[u8], head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        self.draft_from(sequences, DraftInput::Rows(anchor_rows), self.head_call(&head)?, false)
+        self.draft_from(sequences, None, DraftInput::Rows(anchor_rows), self.head_call(&head)?, false)
+    }
+
+    /// [`Self::draft`] projecting and selecting only `depths[i]` (`1..=block - 1`) live draft
+    /// positions per sequence (bit-identical prefix to full-block drafting, zero anchor/tail waste).
+    pub fn draft_depths(&self, sequences: &[DraftSeq], depths: &[usize], anchor_rows: &[u8], head: TargetHead<'_>)
+        -> Result<Vec<Draft>> {
+        self.draft_from(sequences, Some(depths), DraftInput::Rows(anchor_rows), self.head_call(&head)?, false)
     }
 
     /// [`Self::draft`] with the block's input rows gathered from the target's
@@ -2975,25 +2982,48 @@ impl<'a> DflashDrafter<'a> {
     /// drafter's mask row is that table row).
     pub fn draft_device(&self, sequences: &[DraftSeq], embedding: &TokenEmbedding<'_>, head: TargetHead<'_>)
         -> Result<Vec<Draft>> {
-        self.draft_from(sequences, DraftInput::Table(embedding), self.head_call(&head)?, true)
+        self.draft_from(sequences, None, DraftInput::Table(embedding), self.head_call(&head)?, true)
+    }
+
+    /// Serving [`Self::draft_device`] compacting `lm_head`, top-k, and candidate selection
+    /// to only the `depths[i]` verifiable positions per sequence.
+    pub fn draft_device_depths(&self, sequences: &[DraftSeq], depths: &[usize], embedding: &TokenEmbedding<'_>,
+        head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        self.draft_from(sequences, Some(depths), DraftInput::Table(embedding), self.head_call(&head)?, true)
     }
 
     /// Borrow the target's raw un-normalized BF16 embedding table directly (no RMSNorm).
     pub fn draft_raw_table(&self, sequences: &[DraftSeq], table: CuteafdDeviceBuffer, head: TargetHead<'_>) -> Result<Vec<Draft>> {
         ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
-        self.draft_from(sequences, DraftInput::RawTable(table), self.head_call(&head)?, true)
+        self.draft_from(sequences, None, DraftInput::RawTable(table), self.head_call(&head)?, true)
+    }
+
+    /// Serving [`Self::draft_raw_table`] compacting `lm_head`, top-k, and candidate selection
+    /// to only the `depths[i]` verifiable positions per sequence.
+    pub fn draft_raw_table_depths(&self, sequences: &[DraftSeq], depths: &[usize], table: CuteafdDeviceBuffer,
+        head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
+        self.draft_from(sequences, Some(depths), DraftInput::RawTable(table), self.head_call(&head)?, true)
     }
 
     /// Borrow the target BF16 embedding and apply its RMSNorm to the full block.
     pub fn draft_normalized_table(&self, sequences: &[DraftSeq], table: CuteafdDeviceBuffer, norm: CuteafdDeviceBuffer, eps: f32, head: TargetHead<'_>) -> Result<Vec<Draft>> {
         ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
-        self.draft_from(sequences, DraftInput::NormalizedTable { table, norm, eps }, self.head_call(&head)?, true)
+        self.draft_from(sequences, None, DraftInput::NormalizedTable { table, norm, eps }, self.head_call(&head)?, true)
+    }
+
+    /// Serving [`Self::draft_normalized_table`] compacting `lm_head`, top-k, and candidate selection
+    /// to only the `depths[i]` verifiable positions per sequence.
+    pub fn draft_normalized_table_depths(&self, sequences: &[DraftSeq], depths: &[usize], table: CuteafdDeviceBuffer,
+        norm: CuteafdDeviceBuffer, eps: f32, head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        ensure!(table.bytes == self.cfg.vocab * self.cfg.hidden * 2 && table.device_id == self.library.cuda_get_device()?, "DFlash raw target table geometry");
+        self.draft_from(sequences, Some(depths), DraftInput::NormalizedTable { table, norm, eps }, self.head_call(&head)?, true)
     }
 
     /// Diagnostic device-input replay retains the explicit head arithmetic selection.
     pub fn draft_device_diagnostic(&self, sequences: &[DraftSeq], embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        self.draft_from(sequences, DraftInput::Table(embedding), self.head_call(&head)?, false)
+        self.draft_from(sequences, None, DraftInput::Table(embedding), self.head_call(&head)?, false)
     }
 
     /// Device input bridge for a drafter on another GPU. Existing same-device
@@ -3001,7 +3031,14 @@ impl<'a> DflashDrafter<'a> {
     /// returning and keep its owners alive through the draft's stream drain.
     pub fn draft_device_with(&self, sequences: &[DraftSeq], input: &InputLaunch<'_>, head: TargetHead<'_>)
         -> Result<Vec<Draft>> {
-        self.draft_from(sequences, DraftInput::Launch(input), self.head_call(&head)?, true)
+        self.draft_from(sequences, None, DraftInput::Launch(input), self.head_call(&head)?, true)
+    }
+
+    /// Serving [`Self::draft_device_with`] compacting `lm_head`, top-k, and candidate selection
+    /// to only the `depths[i]` verifiable positions per sequence.
+    pub fn draft_device_with_depths(&self, sequences: &[DraftSeq], depths: &[usize], input: &InputLaunch<'_>,
+        head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        self.draft_from(sequences, Some(depths), DraftInput::Launch(input), self.head_call(&head)?, true)
     }
 
     fn head_call<'h>(&self, head: &'h TargetHead<'h>) -> Result<HeadCall<'h>> {
@@ -3028,13 +3065,13 @@ impl<'a> DflashDrafter<'a> {
         Ok(owner.ptr)
     }
 
-    fn draft_from(&self, sequences: &[DraftSeq], input: DraftInput<'_, '_>, head: HeadCall<'_>,
-        serving: bool) -> Result<Vec<Draft>> {
-        self.draft_from_rank(sequences, input, head, serving, true)
+    fn draft_from(&self, sequences: &[DraftSeq], depths: Option<&[usize]>, input: DraftInput<'_, '_>,
+        head: HeadCall<'_>, serving: bool) -> Result<Vec<Draft>> {
+        self.draft_from_rank(sequences, depths, input, head, serving, true)
     }
 
-    fn draft_from_rank(&self, sequences: &[DraftSeq], input: DraftInput<'_, '_>, head: HeadCall<'_>,
-        serving: bool, paired: bool) -> Result<Vec<Draft>> {
+    fn draft_from_rank(&self, sequences: &[DraftSeq], depths: Option<&[usize]>, input: DraftInput<'_, '_>,
+        head: HeadCall<'_>, serving: bool, paired: bool) -> Result<Vec<Draft>> {
         if matches!(head, HeadCall::Bf16(_)) {
             self.cfg.require_bf16_head_supported()?;
         }
@@ -3052,6 +3089,21 @@ impl<'a> DflashDrafter<'a> {
             DraftInput::Table(_) | DraftInput::RawTable(_) | DraftInput::NormalizedTable { .. } | DraftInput::Launch(_) => true,
         };
         ensure!(s_count > 0 && s_count <= self.max_sequences && rows_ok, "draft step of {s_count} sequences");
+        let packed_offsets: Option<Vec<u32>> = match depths {
+            Some(depths) => {
+                ensure!(depths.len() == s_count, "draft depths count {} differs from {s_count} sequences", depths.len());
+                let mut offsets = Vec::with_capacity(s_count + 1);
+                offsets.push(0u32);
+                let mut total = 0usize;
+                for &d in depths {
+                    ensure!((1..=c.drafts()).contains(&d), "draft depth {d} outside 1..={}", c.drafts());
+                    total = total.checked_add(d).context("draft depth sum overflow")?;
+                    offsets.push(u32::try_from(total)?);
+                }
+                matches!(self.head_ops, DraftHeadOps::Selector { .. }).then_some(offsets)
+            }
+            None => None,
+        };
         let rows = s_count * block;
         let mut slot = self.workspace.borrow_mut();
         if slot.as_ref().is_none_or(|w| w.sequences < s_count) {
@@ -3284,59 +3336,116 @@ impl<'a> DflashDrafter<'a> {
             if matches!(self.head_ops, DraftHeadOps::Peer) {
                 return Ok(Vec::new());
             }
-            let head_span = self.timing.begin("head_topk", None, rows, s)?;
-            match &head {
-                HeadCall::Bf16(weight) if serving => crate::shared::draft::launch_bf16_head(w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
-                    w.n.buffer.ptr.cast(), weight.cast(), w.head()?.logits.buffer.ptr.cast(), rows, s)?,
-                HeadCall::Bf16(weight) => launch_draft_head(l, w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?, w.n.buffer.ptr, *weight,
-                    w.head()?.logits.buffer.ptr.cast(), rows, h, c.vocab, s, self.head_mode.get())?,
-                HeadCall::Launch(launch) => launch(w.n.buffer.ptr.cast_const(), w.head()?.logits.buffer.ptr.cast(), rows, s)?,
-            }
-            match &self.head_ops {
-                DraftHeadOps::Peer => anyhow::bail!("peer drafter cannot launch selection"),
-                DraftHeadOps::Selector { projection, predecessor, successor } => {
-                    let top_k = match &self.context { DraftContext::Mla(context) => context.cfg.selector_top_k, _ => 16 };
-                    let (logits, unary, candidates, scratch) = (w.head()?.logits.buffer.ptr,
-                        w.head()?.unary.as_ref().context("selector workspace missing")?.buffer.ptr,
-                        w.head()?.candidates.as_ref().context("selector workspace missing")?.buffer.ptr,
-                        w.head()?.topk_workspace.as_ref().context("selector workspace missing")?.buffer.ptr);
-                    if self.valid_vocab == c.vocab {
-                        l.dflash_topk_width(logits, unary, candidates, scratch, s_count, block, c.drafts(), c.vocab, top_k, s)?;
-                    } else {
-                        l.dflash_topk_valid(logits, unary, candidates, scratch, s_count, block, c.drafts(), self.valid_vocab, c.vocab, top_k, s)?;
-                    }
-                    self.timing.end(head_span, s)?;
-                    let select_span = self.timing.begin("selector_confidence", None, rows, s)?;
-                    self.linear(w.n.buffer.ptr, projection, 0,
-                        w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr, rows, h, c.rank)?;
-                    let (projected, anchors, tokens, features) = (
-                        w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr,
-                        w.head()?.anchors.buffer.ptr, w.head()?.tokens.buffer.ptr,
-                        w.head()?.features.as_ref().context("selector workspace missing")?.buffer.ptr);
-                    if let Some(cap) = c.post_selector_softcap {
-                        l.dflash_select_post_softcap(predecessor.buffer.ptr, successor.buffer.ptr, projected,
-                            candidates, unary, anchors, tokens, features, s_count, block, c.drafts(), c.rank, top_k, cap, s)?;
-                    } else {
-                        l.dflash_select_width(predecessor.buffer.ptr, successor.buffer.ptr, projected,
-                            candidates, unary, anchors, tokens, features, s_count, block, c.drafts(), c.rank, top_k, s)?;
-                    }
-                    self.timing.end(select_span, s)?;
+            let (head_rows, drafted) = if let Some(offsets) = &packed_offsets {
+                let total_drafted = *offsets.last().unwrap() as usize;
+                // Compact only the live verifiable draft positions `1..=depth` per sequence
+                // from `w.n` into dead `w.delta` (zero anchor rows, zero discarded tail rows;
+                // bit-identical to full-block head/topk/select on positions `1..=depth`).
+                let row_bytes = h * 2;
+                let mut regions = Vec::with_capacity(s_count);
+                for seq_idx in 0..s_count {
+                    let first = offsets[seq_idx] as usize;
+                    let count = offsets[seq_idx + 1] as usize - first;
+                    regions.push((
+                        w.delta.buffer.ptr.wrapping_byte_add(first * row_bytes),
+                        w.n.buffer.ptr.wrapping_byte_add((seq_idx * block + 1) * row_bytes).cast_const(),
+                        (count * row_bytes) as u64,
+                    ));
                 }
-                DraftHeadOps::RnnMarkov { softcap, embedding, joint_w, joint_b, output, norms, rank } => {
-                    // The target's soft cap on the base logits, then the recurrent Markov
-                    // head draws every block row greedily (its bias is not capped).
-                    l.cuda_logits_softcap_f32_async(w.head()?.logits.buffer.ptr, rows, c.vocab, c.vocab, *softcap, s)?;
-                    self.timing.end(head_span, s)?;
-                    let markov_span = self.timing.begin("markov", None, rows, s)?;
-                    let workspace = self.markov_workspace.as_ref().context("mtp_dspark Markov workspace")?;
-                    l.ml4_dspark_markov(w.head()?.logits.buffer.ptr, w.n.buffer.ptr, embedding.buffer.ptr,
-                        joint_w.buffer.ptr, joint_b.buffer.ptr, output.buffer.ptr, norms.buffer.ptr,
-                        w.head()?.anchors.buffer.ptr, w.head()?.tokens.buffer.ptr, workspace.buffer.ptr, s_count, block, c.vocab,
-                        *rank, h, s)?;
-                    self.timing.end(markov_span, s)?;
+                for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
+                    l.sm_copy_regions(chunk, s)?;
                 }
-            }
-            let drafted = s_count * c.drafts();
+                let head_span = self.timing.begin("head_topk", None, total_drafted, s)?;
+                match &head {
+                    HeadCall::Bf16(weight) if serving => crate::shared::draft::launch_bf16_head(
+                        w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
+                        w.delta.buffer.ptr.cast(), weight.cast(), w.head()?.logits.buffer.ptr.cast(), total_drafted, s)?,
+                    HeadCall::Bf16(weight) => launch_draft_head(
+                        l, w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
+                        w.delta.buffer.ptr, *weight, w.head()?.logits.buffer.ptr.cast(), total_drafted, h, c.vocab, s, self.head_mode.get())?,
+                    HeadCall::Launch(launch) => launch(w.delta.buffer.ptr.cast_const(), w.head()?.logits.buffer.ptr.cast(), total_drafted, s)?,
+                }
+                let DraftHeadOps::Selector { projection, predecessor, successor } = &self.head_ops else {
+                    unreachable!("packed_offsets is only populated for Selector head ops");
+                };
+                let top_k = match &self.context { DraftContext::Mla(context) => context.cfg.selector_top_k, _ => 16 };
+                let (logits, unary, candidates, scratch) = (w.head()?.logits.buffer.ptr,
+                    w.head()?.unary.as_ref().context("selector workspace missing")?.buffer.ptr,
+                    w.head()?.candidates.as_ref().context("selector workspace missing")?.buffer.ptr,
+                    w.head()?.topk_workspace.as_ref().context("selector workspace missing")?.buffer.ptr);
+                l.dflash_topk_packed(logits, unary, candidates, scratch, total_drafted, self.valid_vocab, c.vocab, top_k, s)?;
+                self.timing.end(head_span, s)?;
+                let select_span = self.timing.begin("selector_confidence", None, total_drafted, s)?;
+                self.linear(w.delta.buffer.ptr, projection, 0,
+                    w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr, total_drafted, h, c.rank)?;
+                // `head.ids` is dead once the initial embedding lookup finished on `self.stream`,
+                // was pre-reserved by `prime_metadata`, and holds `max_sequences * block >= s_count + 1` u32s.
+                self.put(&w.head()?.ids, bytes_of(offsets))?;
+                let (projected, anchors, tokens, features) = (
+                    w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr,
+                    w.head()?.anchors.buffer.ptr, w.head()?.tokens.buffer.ptr,
+                    w.head()?.features.as_ref().context("selector workspace missing")?.buffer.ptr);
+                l.dflash_select_packed(predecessor.buffer.ptr, successor.buffer.ptr, projected,
+                    candidates, unary, anchors, w.head()?.ids.buffer.ptr, tokens, features,
+                    s_count, c.rank, top_k, c.post_selector_softcap, s)?;
+                self.timing.end(select_span, s)?;
+                (total_drafted, total_drafted)
+            } else {
+                let head_span = self.timing.begin("head_topk", None, rows, s)?;
+                match &head {
+                    HeadCall::Bf16(weight) if serving => crate::shared::draft::launch_bf16_head(w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
+                        w.n.buffer.ptr.cast(), weight.cast(), w.head()?.logits.buffer.ptr.cast(), rows, s)?,
+                    HeadCall::Bf16(weight) => launch_draft_head(l, w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?, w.n.buffer.ptr, *weight,
+                        w.head()?.logits.buffer.ptr.cast(), rows, h, c.vocab, s, self.head_mode.get())?,
+                    HeadCall::Launch(launch) => launch(w.n.buffer.ptr.cast_const(), w.head()?.logits.buffer.ptr.cast(), rows, s)?,
+                }
+                match &self.head_ops {
+                    DraftHeadOps::Peer => anyhow::bail!("peer drafter cannot launch selection"),
+                    DraftHeadOps::Selector { projection, predecessor, successor } => {
+                        let top_k = match &self.context { DraftContext::Mla(context) => context.cfg.selector_top_k, _ => 16 };
+                        let (logits, unary, candidates, scratch) = (w.head()?.logits.buffer.ptr,
+                            w.head()?.unary.as_ref().context("selector workspace missing")?.buffer.ptr,
+                            w.head()?.candidates.as_ref().context("selector workspace missing")?.buffer.ptr,
+                            w.head()?.topk_workspace.as_ref().context("selector workspace missing")?.buffer.ptr);
+                        if self.valid_vocab == c.vocab {
+                            l.dflash_topk_width(logits, unary, candidates, scratch, s_count, block, c.drafts(), c.vocab, top_k, s)?;
+                        } else {
+                            l.dflash_topk_valid(logits, unary, candidates, scratch, s_count, block, c.drafts(), self.valid_vocab, c.vocab, top_k, s)?;
+                        }
+                        self.timing.end(head_span, s)?;
+                        let select_span = self.timing.begin("selector_confidence", None, rows, s)?;
+                        self.linear(w.n.buffer.ptr, projection, 0,
+                            w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr, rows, h, c.rank)?;
+                        let (projected, anchors, tokens, features) = (
+                            w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr,
+                            w.head()?.anchors.buffer.ptr, w.head()?.tokens.buffer.ptr,
+                            w.head()?.features.as_ref().context("selector workspace missing")?.buffer.ptr);
+                        if let Some(cap) = c.post_selector_softcap {
+                            l.dflash_select_post_softcap(predecessor.buffer.ptr, successor.buffer.ptr, projected,
+                                candidates, unary, anchors, tokens, features, s_count, block, c.drafts(), c.rank, top_k, cap, s)?;
+                        } else {
+                            l.dflash_select_width(predecessor.buffer.ptr, successor.buffer.ptr, projected,
+                                candidates, unary, anchors, tokens, features, s_count, block, c.drafts(), c.rank, top_k, s)?;
+                        }
+                        self.timing.end(select_span, s)?;
+                    }
+                    DraftHeadOps::RnnMarkov { softcap, embedding, joint_w, joint_b, output, norms, rank } => {
+                        // The target's soft cap on the base logits, then the recurrent Markov
+                        // head draws every block row greedily (its bias is not capped).
+                        l.cuda_logits_softcap_f32_async(w.head()?.logits.buffer.ptr, rows, c.vocab, c.vocab, *softcap, s)?;
+                        self.timing.end(head_span, s)?;
+                        let markov_span = self.timing.begin("markov", None, rows, s)?;
+                        let workspace = self.markov_workspace.as_ref().context("mtp_dspark Markov workspace")?;
+                        l.ml4_dspark_markov(w.head()?.logits.buffer.ptr, w.n.buffer.ptr, embedding.buffer.ptr,
+                            joint_w.buffer.ptr, joint_b.buffer.ptr, output.buffer.ptr, norms.buffer.ptr,
+                            w.head()?.anchors.buffer.ptr, w.head()?.tokens.buffer.ptr, workspace.buffer.ptr, s_count, block, c.vocab,
+                            *rank, h, s)?;
+                        self.timing.end(markov_span, s)?;
+                    }
+                }
+                (rows, s_count * c.drafts())
+            };
+            let _ = head_rows;
             // The round's results download on its stream; one host wait then
             // covers the round and both copies (no second, synchronous drain).
             // SAFETY: the device buffers hold `drafted` rows; the landing is
@@ -3383,21 +3492,27 @@ impl<'a> DflashDrafter<'a> {
         }
         self.timing.publish_completed()?;
         self.timing.dump_head_input(w.n.buffer, rows, h, s)?;
-        let drafted = s_count * c.drafts();
+        let drafted = packed_offsets.as_ref().map_or(s_count * c.drafts(), |offsets| *offsets.last().unwrap() as usize);
         let landing_bytes = drafted * if read_features { 20 } else { 4 };
         let (tokens, features) = w.head()?.landing.bytes()[..landing_bytes].split_at(drafted * 4);
         let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
-        Ok((0..s_count).map(|i| Draft {
-            tokens: (0..c.drafts()).map(|j| word(tokens, i * c.drafts() + j)).collect(),
-            // A token-only drafter (mtp_dspark) carries no selector features.
-            features: if !trace_features { Vec::new() } else { (0..c.drafts()).map(|j| {
-                let n = (i * c.drafts() + j) * 4;
-                [0, 1, 2, 3].map(|k| f32::from_bits(word(features, n + k)))
-            }).collect() },
-            confidence: if policy_scores { (0..c.drafts()).map(|j| {
-                let row = i * c.drafts() + j;
-                f32::from_bits(word(features, row * 4 + 1))
-            }).collect() } else { Vec::new() },
+        Ok((0..s_count).map(|i| {
+            let (first, count) = match (&packed_offsets, depths) {
+                (Some(offsets), _) => (offsets[i] as usize, (offsets[i + 1] - offsets[i]) as usize),
+                (None, Some(depths)) => (i * c.drafts(), depths[i]),
+                (None, None) => (i * c.drafts(), c.drafts()),
+            };
+            Draft {
+                tokens: (first..first + count).map(|row| word(tokens, row)).collect(),
+                // A token-only drafter (mtp_dspark) carries no selector features.
+                features: if !trace_features { Vec::new() } else { (first..first + count).map(|row| {
+                    let n = row * 4;
+                    [0, 1, 2, 3].map(|k| f32::from_bits(word(features, n + k)))
+                }).collect() },
+                confidence: if policy_scores { (first..first + count).map(|row| {
+                    f32::from_bits(word(features, row * 4 + 1))
+                }).collect() } else { Vec::new() },
+            }
         }).collect())
     }
 
@@ -3512,7 +3627,7 @@ impl ReplayDrafter for DflashDrafter<'_> {
         -> Result<Vec<Vec<u32>>> {
         let seqs: Vec<DraftSeq> = seqs.iter().map(|&(slot, anchor, position)| DraftSeq { slot, anchor, position, valid_from: 0 }).collect();
         // Replay's caller keeps the target BF16 head owner live throughout.
-        Ok(self.draft_from(&seqs, DraftInput::Rows(anchor_rows), HeadCall::Bf16(head), false)?.into_iter()
+        Ok(self.draft_from(&seqs, None, DraftInput::Rows(anchor_rows), HeadCall::Bf16(head), false)?.into_iter()
             .map(|d| d.tokens).collect())
     }
 
@@ -5142,6 +5257,308 @@ mod replay_mode_tests {
             let tp2 = DflashDrafter::arena_requests(real, GlmDraftRepresentation::Nvfp4W4a16, &[0, 1], 0)?;
             assert_eq!(WeightArenaLayout::new("tp2-r0", tp2[&0].clone())?.bytes(), 1_213_665_024);
             assert_eq!(WeightArenaLayout::new("tp2-r1", tp2[&1].clone())?.bytes(), 1_003_360_000);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compacted_draft_depths_matches_full_block_bit_exact_on_tp1_and_tp2() -> Result<()> {
+        use crate::shared::{
+            memory::device::{Device, Stream},
+            peer_split::{PeerExchange, RankDevice},
+        };
+        use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+        use std::os::unix::fs::FileExt;
+
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let mut bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits = bits.wrapping_add(0x7FFF + lsb);
+            (bits >> 16) as u16
+        };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits(u32::from(h) << 16) };
+        let hash_val = |seed: u64, idx: usize| -> f32 {
+            let mut x = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            ((x & 0x3FF) as f32 - 512.0) / 1536.0
+        };
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_immediate(&library)?;
+        fixture.execute_bf16_linear(&library)?;
+        fixture.quiet_events(&library, true)?;
+        for id in 0..2 {
+            fixture.configure_memory(&library, id, 16usize << 30)?;
+        }
+        let root = tempfile::tempdir_in(fixture.directory())?;
+
+        // Build deterministic BF16 target head weight [vocab=40, hidden=128].
+        let (hidden, vocab, block, seq_count) = (128usize, 40usize, 16usize, 16usize);
+        let head_w: Vec<f32> = (0..vocab * hidden)
+            .map(|i| hash_val(0x4EAD_1234, i) * 3.0)
+            .collect();
+        let make_head = |recorded_rows: Rc<std::cell::Cell<usize>>| -> TargetHead<'_> {
+            let head_w = head_w.clone();
+            TargetHead::Launch(Box::new(move |x, logits, rows, _stream| {
+                recorded_rows.set(rows);
+                // SAFETY: host-memory fixture buffers cover `rows * hidden` BF16 and `rows * vocab` F32.
+                let (xs, out) = unsafe {
+                    (
+                        std::slice::from_raw_parts(x.cast::<u16>(), rows * hidden),
+                        std::slice::from_raw_parts_mut(logits, rows * vocab),
+                    )
+                };
+                for r in 0..rows {
+                    let xr = &xs[r * hidden..(r + 1) * hidden];
+                    for v in 0..vocab {
+                        let wv = &head_w[v * hidden..(v + 1) * hidden];
+                        let mut acc = 0.0f32;
+                        for j in 0..hidden {
+                            acc += bf16_to_f32(xr[j]) * wv[j];
+                        }
+                        // Put larger scores on padded tail tokens >= 32 so `valid_vocab = 32` is non-trivial.
+                        if v >= 32 {
+                            acc += 12.0;
+                        }
+                        out[r * vocab + v] = acc;
+                    }
+                }
+                Ok(())
+            }))
+        };
+
+        // Register BF16 linear program shapes covering both TP1 and TP2 geometries.
+        let mut all_shapes = std::collections::BTreeSet::new();
+        for (k, n) in [
+            (256, 128), (128, 32), (128, 768), (128, 512), (256, 128), (128, 256), (128, 128),
+            (128, 384), (128, 256), (64, 128),
+        ] {
+            all_shapes.insert((k, n));
+        }
+        let mut manifest = serde_json::json!({ "programs": [] });
+        for (k, n) in all_shapes {
+            manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": format!("draft_bf16_k{k}_n{n}"),
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+                "scalars": [{"name": "rows", "type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "capacity_rows": TAP_ROWS,
+                "geometry": {
+                    "width": k, "outputs": n, "output_dtype": "torch.bfloat16",
+                    "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]
+                }
+            }));
+        }
+        fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+        let manifest_path = root.path().join("programs.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let programs = library.programs()?.with_manifest(&manifest_path)?;
+
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+
+        for (case_idx, (ranks, head_rank, valid_vocab, post_softcap)) in [
+            (1usize, 0usize, 40usize, None),
+            (1, 0, 32, Some(20.0f32)),
+            (2, 0, 40, None),
+            (2, 1, 32, Some(20.0f32)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let snap_dir = root.path().join(format!("snap-{case_idx}"));
+            std::fs::create_dir_all(&snap_dir)?;
+            let mut raw_cfg = serde_json::json!({
+                "architectures": ["DFlash2DraftModel"],
+                "hidden_size": hidden,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 500000.0,
+                "vocab_size": vocab,
+                "sliding_window": RING,
+                "is_causal": false,
+                "dflash_config": {
+                    "block_size": block,
+                    "conv_group_size": 16,
+                    "conv_kernel_size": 2,
+                    "mask_token_id": 0,
+                    "selector_rank": 256,
+                    "selector_top_k": 16,
+                    "target_layer_ids": [0, 1]
+                }
+            });
+            if let Some(cap) = post_softcap {
+                raw_cfg["dflash_config"]["post_selector_softcap"] = serde_json::json!(cap);
+            }
+            std::fs::write(snap_dir.join("config.json"), serde_json::to_vec(&raw_cfg)?)?;
+            let cfg = DflashConfig::from_value(&raw_cfg)?;
+            let entries: Vec<_> = cfg
+                .tensor_shapes()
+                .into_iter()
+                .map(|(name, shape)| t(&name, "BF16", &shape))
+                .collect();
+            let st_path = snap_dir.join("model.safetensors");
+            write_safetensors(&st_path, &entries);
+            let file = std::fs::OpenOptions::new().write(true).open(&st_path)?;
+            for (t_idx, meta) in cuteafd_loader_io::read_safetensors_metadata(&st_path)?.into_iter().enumerate() {
+                let byte_len = meta.byte_length as usize;
+                let count = byte_len / 2;
+                let is_norm = meta.name.contains("norm") && !meta.name.contains("fc");
+                let mut buf = Vec::with_capacity(byte_len);
+                for j in 0..count {
+                    let v = if is_norm {
+                        1.0 + 0.15 * hash_val(0x1000 + t_idx as u64, j)
+                    } else {
+                        hash_val(0x2000 + t_idx as u64, j)
+                    };
+                    buf.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                }
+                file.write_all_at(&buf, meta.byte_offset)?;
+            }
+            let st_bytes = std::fs::read(&st_path)?;
+            let mask_row: Vec<u8> = (0..hidden)
+                .flat_map(|j| f32_to_bf16(hash_val(0x9999, j)).to_le_bytes())
+                .collect();
+
+            let lead_device = devices[head_rank];
+            let mut drafter = lead_device.run(|| {
+                if ranks == 2 {
+                    let exchange = Rc::new(PeerExchange::new_abortable(
+                        &library,
+                        [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw }),
+                        1,
+                        1 << 20,
+                        1 << 20,
+                    )?);
+                    DflashDrafter::load_tp2_on_with(
+                        &library, &programs, TargetProjection::Native, &snap_dir, st_bytes,
+                        seq_count, seq_count, mask_row, true, GlmDraftRepresentation::Bf16Only,
+                        fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16,
+                        cuteafd_core::WindowedPlaneKvLayout::Bf16, exchange, head_rank,
+                        |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
+                    )
+                } else {
+                    DflashDrafter::load_with(
+                        &library, &programs, TargetProjection::Native, &snap_dir, st_bytes,
+                        streams[head_rank].raw, seq_count, seq_count, mask_row, true,
+                        GlmDraftRepresentation::Bf16Only, fp8_linear::Fp8Scales::Amax,
+                        fp8_linear::Fp8Rows::W8a16, cuteafd_core::WindowedPlaneKvLayout::Bf16,
+                        |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
+                    )
+                }
+            })?;
+            drafter.set_valid_vocab(valid_vocab)?;
+            drafter.set_selector_readback(true, true);
+            lead_device.run(|| drafter.prepare_workspace())?;
+
+            // Populate non-zero taps and commit all 16 slots in ONE batched update with rejection gaps.
+            let tap_width = cfg.taps.len() * hidden;
+            let tap_rows = seq_count * 4;
+            let mut taps = Vec::with_capacity(tap_rows * tap_width * 2);
+            for idx in 0..tap_rows * tap_width {
+                taps.extend_from_slice(&f32_to_bf16(hash_val(0x5555, idx)).to_le_bytes());
+            }
+            lead_device.run(|| drafter.put_taps(&taps))?;
+            let mut context_rows = Vec::new();
+            for s in 0..seq_count {
+                // Leave gaps between sequences (every 4th tap row rejected, slot 7 keeps 1 row).
+                let keep = if s == 7 { 1 } else { 2 + (s % 2) };
+                for r in 0..keep {
+                    context_rows.push(ContextRow { tap_row: s * 4 + r, slot: s, position: r });
+                }
+            }
+            lead_device.run(|| drafter.update(&context_rows))?;
+
+            let seqs: Vec<DraftSeq> = (0..seq_count)
+                .map(|s| DraftSeq {
+                    slot: s,
+                    anchor: (s * 3 + 1) as u32 % valid_vocab as u32,
+                    position: if s == 7 { 1 } else { 2 + (s % 2) },
+                    valid_from: 0,
+                })
+                .collect();
+            let mut anchor_rows = Vec::with_capacity(seq_count * hidden * 2);
+            for s in 0..seq_count {
+                for j in 0..hidden {
+                    anchor_rows.extend_from_slice(&f32_to_bf16(hash_val(0x7700 + s as u64, j)).to_le_bytes());
+                }
+            }
+
+            // 1. Full-block baseline: 16 * 16 = 256 head rows.
+            let full_head_rows = Rc::new(std::cell::Cell::new(0usize));
+            let full = lead_device.run(|| {
+                drafter.draft(&seqs, &anchor_rows, make_head(full_head_rows.clone()))
+            })?;
+            assert_eq!(full_head_rows.get(), seq_count * block);
+            assert_eq!(full.len(), seq_count);
+            for d in &full {
+                assert_eq!(d.tokens.len(), block - 1);
+                assert_eq!(d.confidence.len(), block - 1);
+                assert_eq!(d.features.len(), block - 1);
+                assert!(d.tokens.iter().all(|&tok| (tok as usize) < valid_vocab));
+            }
+            let distinct_tokens: std::collections::BTreeSet<u32> =
+                full.iter().flat_map(|d| d.tokens.iter().copied()).collect();
+            assert!(distinct_tokens.len() >= 4, "draft outputs must be non-trivial: {distinct_tokens:?}");
+
+            // 2. Compacted C16 D64 uniform depths = 3 (48 head rows vs 256) AND ragged depths (sum = 60).
+            let uniform_depths = [3usize; 16];
+            let ragged_depths = [3, 1, 5, 2, 15, 1, 4, 3, 2, 6, 1, 3, 2, 7, 1, 4];
+            for depths in [&uniform_depths[..], &ragged_depths[..]] {
+                let expected_head_rows: usize = depths.iter().sum();
+                let compacted_head_rows = Rc::new(std::cell::Cell::new(0usize));
+                let compacted = lead_device.run(|| {
+                    drafter.draft_depths(&seqs, depths, &anchor_rows, make_head(compacted_head_rows.clone()))
+                })?;
+                assert_eq!(
+                    compacted_head_rows.get(),
+                    expected_head_rows,
+                    "TP{ranks} lead={head_rank}: head must run only {expected_head_rows} live rows, not {}",
+                    seq_count * block
+                );
+                assert_eq!(compacted.len(), seq_count);
+                for s in 0..seq_count {
+                    let d = depths[s];
+                    assert_eq!(
+                        compacted[s].tokens,
+                        full[s].tokens[..d],
+                        "TP{ranks} lead={head_rank} seq={s} depth={d}: tokens must be bit-identical"
+                    );
+                    assert_eq!(
+                        compacted[s].confidence.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        full[s].confidence[..d].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "TP{ranks} lead={head_rank} seq={s} depth={d}: confidence must be bit-identical"
+                    );
+                    assert_eq!(
+                        compacted[s].features.iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>(),
+                        full[s].features[..d].iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>(),
+                        "TP{ranks} lead={head_rank} seq={s} depth={d}: selector features must be bit-identical"
+                    );
+                }
+            }
+
+            // 3. Fail-closed depth validation.
+            let dummy_rows = Rc::new(std::cell::Cell::new(0usize));
+            assert!(lead_device.run(|| drafter.draft_depths(&seqs, &[3; 15], &anchor_rows, make_head(dummy_rows.clone()))).is_err());
+            let mut zero_depth = [3usize; 16];
+            zero_depth[5] = 0;
+            assert!(lead_device.run(|| drafter.draft_depths(&seqs, &zero_depth, &anchor_rows, make_head(dummy_rows.clone()))).is_err());
+            let mut over_depth = [3usize; 16];
+            over_depth[5] = block;
+            assert!(lead_device.run(|| drafter.draft_depths(&seqs, &over_depth, &anchor_rows, make_head(dummy_rows.clone()))).is_err());
+
+            drop(drafter);
+            fixture.finish_ordered_uploads(&library)?;
+            assert_eq!(fixture.mapped_bytes(&library)?, 0);
         }
         Ok(())
     }

@@ -181,13 +181,17 @@ def topk_width_check(lib, stream):
     topk_fn.argtypes, topk_fn.restype = [P, P, P, P] + [C.c_int32] * 5 + [P], C.c_int32
     select_fn = lib.cuteafd_dflash_select_width
     select_fn.argtypes, select_fn.restype = [P] * 8 + [C.c_int32] * 5 + [P], C.c_int32
+    topk_packed_fn = lib.cuteafd_dflash_topk_packed
+    topk_packed_fn.argtypes, topk_packed_fn.restype = [P, P, P, P] + [C.c_int32] * 4 + [P], C.c_int32
+    select_packed_fn = lib.cuteafd_dflash_select_packed
+    select_packed_fn.argtypes, select_packed_fn.restype = [P] * 9 + [C.c_int32] * 3 + [C.c_float, P], C.c_int32
     legacy_select = lib.cuteafd_glm_dflash_select
     legacy_select.argtypes, legacy_select.restype = [P] * 8 + [C.c_int32] * 4 + [P], C.c_int32
     assert workspace_fn(0, 32) == workspace_fn(1, 17) == 0
     torch.manual_seed(326)
     for top_k in (16, 32):
-        for vocab in ((16, 17, 32, 33, 154880, 163840, 202048, 1000000) if top_k == 16
-                      else (32, 33, 154880, 163840, 202048, 1000000)):
+        for vocab in ((16, 17, 32, 33, 154880, 163840, 202048, 262144, 262145, 1000000) if top_k == 16
+                      else (32, 33, 154880, 163840, 202048, 262144, 1000000)):
             sequences, block, drafts = 2, 5, 4
             logits = torch.randint(-128, 129, (sequences, block, vocab), device="cuda").float() / 16
             logits[..., -1] = 32
@@ -208,6 +212,17 @@ def topk_width_check(lib, stream):
                 assert lib.cuteafd_glm_dflash_topk(logits.data_ptr(), old_values.data_ptr(), old_ids.data_ptr(),
                     storage.data_ptr(), sequences, block, drafts, vocab, stream) == 0
                 assert torch.equal(ids, old_ids) and torch.equal(values.view(torch.int32), old_values.view(torch.int32))
+            # Packed ragged check (depths [3, 1] out of 4): exact bit-for-bit match against strided top-k.
+            ragged_depths = [3, 1]
+            packed_logits = torch.cat([logits[s, 1:1 + d] for s, d in enumerate(ragged_depths)], dim=0).contiguous()
+            packed_rows = packed_logits.shape[0]
+            p_values = torch.empty(packed_rows, top_k, device="cuda")
+            p_ids = torch.empty(packed_rows, top_k, device="cuda", dtype=torch.int32)
+            assert topk_packed_fn(packed_logits.data_ptr(), p_values.data_ptr(), p_ids.data_ptr(),
+                                  storage.data_ptr(), packed_rows, vocab, vocab, top_k, stream) == 0
+            expected_p_ids = torch.cat([ids[s, :d] for s, d in enumerate(ragged_depths)], dim=0)
+            expected_p_vals = torch.cat([values[s, :d] for s, d in enumerate(ragged_depths)], dim=0)
+            assert torch.equal(p_ids, expected_p_ids) and torch.equal(p_values.view(torch.int32), expected_p_vals.view(torch.int32))
         # Integer-valued BF16 operands make the expanded selector oracle exact.
         pred = torch.randint(-1, 2, (vocab, 256), device="cuda").bfloat16()
         succ = torch.randint(-1, 2, (vocab, 256), device="cuda").bfloat16()
@@ -231,7 +246,19 @@ def topk_width_check(lib, stream):
             assert legacy_select(pred.data_ptr(), succ.data_ptr(), projected.data_ptr(), ids.data_ptr(), values.data_ptr(),
                 anchors.data_ptr(), old_tokens.data_ptr(), old_features.data_ptr(), sequences, block, drafts, 256, stream) == 0
             assert torch.equal(tokens, old_tokens) and torch.equal(features.view(torch.int32), old_features.view(torch.int32))
-        print(f"topk-width: width={top_k} exact topk/path/legacy oracle and scratch guards PASS", flush=True)
+        # Packed ragged select oracle (depths [3, 1]) matches full strided prefixes bit-for-bit.
+        packed_proj = torch.cat([projected[s, 1:1 + d] for s, d in enumerate(ragged_depths)], dim=0).contiguous()
+        seq_offsets = torch.tensor([0, 3, 4], device="cuda", dtype=torch.uint32)
+        p_tokens = torch.empty(packed_rows, device="cuda", dtype=torch.uint32)
+        p_features = torch.empty(packed_rows, 4, device="cuda")
+        assert select_packed_fn(pred.data_ptr(), succ.data_ptr(), packed_proj.data_ptr(), p_ids.data_ptr(),
+            p_values.data_ptr(), anchors.data_ptr(), seq_offsets.data_ptr(), p_tokens.data_ptr(), p_features.data_ptr(),
+            sequences, 256, top_k, 0.0, stream) == 0
+        expected_p_toks = torch.cat([tokens[s, :d] for s, d in enumerate(ragged_depths)], dim=0)
+        expected_p_feats = torch.cat([features[s, :d] for s, d in enumerate(ragged_depths)], dim=0)
+        assert torch.equal(p_tokens, expected_p_toks)
+        assert torch.equal(p_features.view(torch.int32), expected_p_feats.view(torch.int32))
+        print(f"topk-width: width={top_k} exact topk/path/legacy/packed oracle and scratch guards PASS", flush=True)
 
 
 def row_quant_repeat_check(lib, snapshot, baseline_path=None):

@@ -62,6 +62,7 @@ impl SlotCommit {
 
     /// Withdraw the certificate before any potentially partial write. Publish
     /// only after the stream-ordered context update has successfully queued.
+    #[cfg(test)]
     fn update(&mut self, first: usize, rows: usize, write: impl FnOnce() -> Result<()>) -> Result<()> {
         let previous = self.certified.take();
         let end = first.checked_add(rows).context("DFlash2 context frontier overflow")?;
@@ -71,6 +72,90 @@ impl SlotCommit {
         self.certified = certified;
         Ok(())
     }
+}
+
+/// One sequence's tap-row span to commit into its drafter ring slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CommitSpan {
+    slot: usize,
+    tap_row: usize,
+    first: usize,
+    rows: usize,
+}
+
+/// Validate and commit all `spans` in ONE batched `write(&all_rows)` call while
+/// preserving per-slot `SlotCommit` semantics atomically:
+/// - Pre-validation errors fail before mutating any slot or calling `write`.
+/// - Before calling `write` (when `all_rows` is non-empty), every touched slot's
+///   certificate is withdrawn (`certified = None`), matching `SlotCommit::update`.
+/// - If `write` returns `Err`, NO slot advances `cold_end` or `certified`.
+/// - Only when `write` returns `Ok(())` do all touched slots publish their new
+///   `cold_end` and `certified` intervals.
+fn commit_slots_batch(
+    committed: &mut [SlotCommit],
+    spans: &[CommitSpan],
+    write: impl FnOnce(&[ContextRow]) -> Result<()>,
+) -> Result<()> {
+    let mut next: std::collections::BTreeMap<usize, SlotCommit> = std::collections::BTreeMap::new();
+    let mut rows = Vec::new();
+    for &span in spans {
+        let current = match next.get(&span.slot).copied() {
+            Some(state) => state,
+            None => *committed.get(span.slot).context("Qwen4 DFlash2 state slot")?,
+        };
+        ensure!(
+            span.tap_row.checked_add(span.rows).is_some_and(|end| end <= TAP_ROWS),
+            "Qwen4 DFlash2 tap rows beyond {TAP_ROWS}"
+        );
+        let end = span.first.checked_add(span.rows).context("DFlash2 context frontier overflow")?;
+        let certified = CommittedInterval::append(current.certified, span.first, span.rows)?;
+        next.insert(span.slot, SlotCommit { cold_end: end, certified });
+        rows.extend((0..span.rows).map(|r| ContextRow {
+            tap_row: span.tap_row + r,
+            slot: span.slot,
+            position: span.first + r,
+        }));
+    }
+    if !rows.is_empty() {
+        for &slot in next.keys() {
+            committed[slot].certified = None;
+        }
+        write(&rows)?;
+    }
+    for (slot, state) in next {
+        committed[slot] = state;
+    }
+    Ok(())
+}
+
+fn commit_verified_draft(
+    committed: &mut [SlotCommit],
+    verified: &mut [Verified<'_>],
+    warm: bool,
+    write: impl FnOnce(&[ContextRow]) -> Result<()>,
+) -> Result<()> {
+    let mut spans = Vec::new();
+    let mut updates = Vec::new();
+    for (index, v) in verified.iter().enumerate() {
+        let Some((kept, after)) = v.neural_kept() else { continue };
+        let slot = slot(v.placement)?;
+        spans.push(CommitSpan { slot, tap_row: v.first_row, first: v.start, rows: kept });
+        updates.push((index, slot, after));
+    }
+    commit_slots_batch(committed, &spans, write)?;
+    for (index, slot, after) in updates {
+        let v = &mut verified[index];
+        v.seq.block.ready = true;
+        v.seq.block.anchor = Some(after);
+        if warm {
+            let valid = committed.get(slot)
+                .and_then(|state| state.certified)
+                .filter(|interval| interval.bounds().end == v.placement.len)
+                .context("Qwen4 DFlash2 ready without committed context")?;
+            v.seq.block.valid_from = valid.bounds().start;
+        }
+    }
+    Ok(())
 }
 
 /// The drafter's own config against the target.
@@ -213,17 +298,14 @@ impl<'a> Qwen4Dflash<'a> {
 
     /// Commits tap rows `tap_row..tap_row + rows` as positions `first..first + rows` of `slot`.
     fn commit(&self, slot: usize, tap_row: usize, first: usize, rows: usize) -> Result<()> {
+        self.commit_batch(&[CommitSpan { slot, tap_row, first, rows }])
+    }
+
+    /// Commits multiple sequences' tap-row spans in ONE batched `drafter.update` call
+    /// while updating every touched slot's `CommittedInterval` atomically on success.
+    fn commit_batch(&self, spans: &[CommitSpan]) -> Result<()> {
         let mut committed = self.committed.borrow_mut();
-        let state = committed.get_mut(slot).context("Qwen4 DFlash2 state slot")?;
-        state.update(first, rows, || {
-            ensure!(tap_row.checked_add(rows).is_some_and(|end| end <= TAP_ROWS),
-                "Qwen4 DFlash2 tap rows beyond {TAP_ROWS}");
-            if rows > 0 {
-                self.drafter.update(&(0..rows).map(|r| ContextRow { tap_row: tap_row + r, slot, position: first + r })
-                    .collect::<Vec<_>>())?;
-            }
-            Ok(())
-        })
+        commit_slots_batch(&mut committed, spans, |rows| self.drafter.update(rows))
     }
 }
 
@@ -306,11 +388,24 @@ pub fn prefill_packed(engine: &Qwen4Engine<'_>,
     sequences: &mut [crate::shared::qwen::scheduler::PrefillSeq<'_, Qwen4Placement, MtpSeq>],
     segments: &[crate::shared::prefill_packing::Segment]) -> Result<()> {
     let draft = drafter(engine)?;
-    for (s, segment) in sequences.iter_mut().zip(segments) {
+    let mut spans = Vec::new();
+    let mut updates = Vec::new();
+    for (index, (s, segment)) in sequences.iter().zip(segments).enumerate() {
         if !s.neural { continue; }
-        draft.commit(slot(s.placement)?, segment.tap_offset, s.start + segment.rows - segment.tap_rows, segment.tap_rows)?;
+        let slot = slot(s.placement)?;
+        spans.push(CommitSpan {
+            slot,
+            tap_row: segment.tap_offset,
+            first: s.start + segment.rows - segment.tap_rows,
+            rows: segment.tap_rows,
+        });
+        updates.push((index, slot));
+    }
+    draft.commit_batch(&spans)?;
+    for (index, slot) in updates {
+        let s = &mut sequences[index];
         chunk_ready(s.draft, s.start, s.next);
-        draft.clamp_warm_floor(slot(s.placement)?, s.placement.len, s.draft)?;
+        draft.clamp_warm_floor(slot, s.placement.len, s.draft)?;
     }
     Ok(())
 }
@@ -320,11 +415,12 @@ pub fn prefill_packed(engine: &Qwen4Engine<'_>,
 pub fn score_rows(engine: &Qwen4Engine<'_>, appended: &[(usize, usize, usize)]) -> Result<()> {
     let draft = drafter(engine)?;
     let mut tap_row = 0;
+    let mut spans = Vec::with_capacity(appended.len());
     for &(slot, first, rows) in appended {
-        draft.commit(slot, tap_row, first, rows)?;
+        spans.push(CommitSpan { slot, tap_row, first, rows });
         tap_row += rows;
     }
-    Ok(())
+    draft.commit_batch(&spans)
 }
 
 /// One block per drafting sequence, through the target's embedding and head.
@@ -354,15 +450,18 @@ pub fn draft(engine: &Qwen4Engine<'_>, seqs: &mut [DraftSeq<'_>], timing: &mut D
         } else { s.seq.block.valid_from };
         Ok((index, dflash::DraftSeq { slot,
             anchor: s.seq.block.anchor.context("Qwen4 DFlash2 anchor absent")?, position: s.placement.len,
-            valid_from }))
+            valid_from }, s.depth))
     }).collect::<Result<Vec<_>>>()?;
     for batch in selected.chunks(draft.drafter.max_batch_sequences()) {
-        let rows = batch.iter().map(|(_, seq)| *seq).collect::<Vec<_>>();
-        let proposals = draft.drafter.draft_device(&rows, &engine.embedding, head()?)?;
+        let rows = batch.iter().map(|(_, seq, _)| *seq).collect::<Vec<_>>();
+        let depths = batch.iter().map(|(_, _, depth)| *depth).collect::<Vec<_>>();
+        let proposals = draft.drafter.draft_device_depths(&rows, &depths, &engine.embedding, head()?)?;
         ensure!(proposals.len() == batch.len(), "Qwen4 DFlash2 output count differs from its batch");
-        for ((index, _), proposal) in batch.iter().zip(proposals) {
+        for ((index, _, depth), proposal) in batch.iter().zip(proposals) {
+            ensure!(proposal.tokens.len() == *depth,
+                "Qwen4 DFlash2 token count {} differs from requested depth {depth}", proposal.tokens.len());
             seqs[*index].seq.block.scores = proposal.confidence;
-            output[*index] = proposal.tokens.into_iter().take(seqs[*index].depth).collect();
+            output[*index] = proposal.tokens;
         }
         timing.steps += 1;
     }
@@ -371,8 +470,9 @@ pub fn draft(engine: &Qwen4Engine<'_>, seqs: &mut [DraftSeq<'_>], timing: &mut D
 }
 
 /// After a verify step: commits each sequence's kept rows to the GDN and PLE
-/// state and rewinds its placement (a speculative step), then commits a drafting
-/// sequence's kept rows, tapped by the step at its row offset, as context.
+/// state and rewinds its placement (a speculative step), then commits all drafting
+/// sequences' kept rows, tapped by the step at their row offsets, in ONE batched
+/// drafter context update.
 pub fn accept(engine: &Qwen4Engine<'_>, verified: &mut [Verified<'_>], spec: bool) -> Result<()> {
     let draft = drafter(engine)?;
     let mut commits = Vec::new();
@@ -388,14 +488,8 @@ pub fn accept(engine: &Qwen4Engine<'_>, verified: &mut [Verified<'_>], spec: boo
         }
     }
     engine.commit(&commits)?;
-    for v in verified.iter_mut() {
-        let Some((kept, after)) = v.neural_kept() else { continue };
-        draft.commit(slot(v.placement)?, v.first_row, v.start, kept)?;
-        v.seq.block.ready = true;
-        v.seq.block.anchor = Some(after);
-        draft.clamp_warm_floor(slot(v.placement)?, v.placement.len, v.seq)?;
-    }
-    Ok(())
+    let mut committed = draft.committed.borrow_mut();
+    commit_verified_draft(&mut committed, verified, draft.warm.is_some(), |rows| draft.drafter.update(rows))
 }
 
 #[cfg(test)]
@@ -599,5 +693,137 @@ mod tests {
                 && match_head.contains("TargetProjection::Native"),
             "Qwen4Dflash::load must select TargetProjection::Bf16 only for Qwen4Head::Bf16 and Native for Trellis/BlockFp8"
         );
+    }
+
+    #[test]
+    fn batched_commit_preserves_gaps_cancellation_per_slot_certificates_and_atomic_rollback() -> Result<()> {
+        let mut committed = vec![SlotCommit::default(); 4];
+        committed[0].update(10, 10, || Ok(()))?; // 10..20
+        committed[1].update(30, 10, || Ok(()))?; // 30..40 (will be cancelled/untouched)
+        committed[2].update(50, 10, || Ok(()))?; // 50..60 (non-neural/untouched)
+        committed[3].update(70, 10, || Ok(()))?; // 70..80
+
+        let placement = |slot: i32, len: usize| Qwen4Placement {
+            units: vec![slot as u32],
+            pages: vec![slot],
+            pool_pages: vec![slot],
+            slot,
+            len,
+            state_len: len,
+            mtp_frontier: std::cell::Cell::new(0),
+            mtp_snapshot_pending: std::cell::Cell::new(false),
+            history: cuteafd_loader_qwen4::families::qwen4::NgramHistory(Vec::new()),
+            rope: cuteafd_loader_qwen4::families::qwen4::RopePositions::default(),
+            media: None,
+        };
+        let mut p0 = placement(0, 22);
+        let mut p1 = placement(1, 40);
+        let mut p2 = placement(2, 62);
+        let mut p3 = placement(3, 81);
+        let mut s0 = MtpSeq::default();
+        let mut s1 = MtpSeq::default();
+        let mut s2 = MtpSeq::default();
+        let mut s3 = MtpSeq::default();
+
+        let mut calls = Vec::new();
+        {
+            let mut verified = [
+                // Partial rejection: kept 2 of 4 -> gap at tap_rows 2..4.
+                Verified {
+                    placement: &mut p0, seq: &mut s0, start: 20, history: cuteafd_loader_qwen4::families::qwen4::NgramHistory(Vec::new()),
+                    rows: &[1, 2, 3, 4], first_row: 0, kept: Some((2, 91)), finished: false, neural: true,
+                },
+                // Cancelled / zero-kept in the middle -> gap at tap_rows 4..7; slot 1 untouched.
+                Verified {
+                    placement: &mut p1, seq: &mut s1, start: 40, history: cuteafd_loader_qwen4::families::qwen4::NgramHistory(Vec::new()),
+                    rows: &[5, 6, 7], first_row: 4, kept: None, finished: true, neural: true,
+                },
+                // Non-neural in the middle -> gap at tap_rows 7..9; slot 2 untouched.
+                Verified {
+                    placement: &mut p2, seq: &mut s2, start: 60, history: cuteafd_loader_qwen4::families::qwen4::NgramHistory(Vec::new()),
+                    rows: &[8, 9], first_row: 7, kept: Some((2, 92)), finished: false, neural: false,
+                },
+                // Kept 1 of 4 after gaps -> tap_row 9.
+                Verified {
+                    placement: &mut p3, seq: &mut s3, start: 80, history: cuteafd_loader_qwen4::families::qwen4::NgramHistory(Vec::new()),
+                    rows: &[10, 11, 12, 13], first_row: 9, kept: Some((1, 93)), finished: false, neural: true,
+                },
+            ];
+            commit_verified_draft(&mut committed, &mut verified, true, |rows| {
+                calls.push(rows.to_vec());
+                Ok(())
+            })?;
+        }
+
+        // Single batched update containing ONLY kept neural rows with gaps intact.
+        assert_eq!(calls.len(), 1, "Qwen4 accept must issue ONE batched drafter.update call");
+        assert_eq!(calls[0], vec![
+            ContextRow { tap_row: 0, slot: 0, position: 20 },
+            ContextRow { tap_row: 1, slot: 0, position: 21 },
+            ContextRow { tap_row: 9, slot: 3, position: 80 },
+        ]);
+        assert_eq!(committed[0].cold_end, 22);
+        assert_eq!(committed[0].certified.unwrap().bounds(), 10..22);
+        assert_eq!(committed[1].cold_end, 40);
+        assert_eq!(committed[1].certified.unwrap().bounds(), 30..40);
+        assert_eq!(committed[2].cold_end, 60);
+        assert_eq!(committed[2].certified.unwrap().bounds(), 50..60);
+        assert_eq!(committed[3].cold_end, 81);
+        assert_eq!(committed[3].certified.unwrap().bounds(), 70..81);
+        assert!(s0.block.ready && s0.block.anchor == Some(91) && s0.block.valid_from == 10);
+        assert!(!s1.block.ready && s1.block.anchor.is_none());
+        assert!(!s2.block.ready && s2.block.anchor.is_none());
+        assert!(s3.block.ready && s3.block.anchor == Some(93) && s3.block.valid_from == 70);
+
+        // Pre-validation failure (slot 3 overflow) must fail BEFORE mutating slot 0 or calling write.
+        let mut called_on_invalid = false;
+        let err = commit_slots_batch(
+            &mut committed,
+            &[
+                CommitSpan { slot: 0, tap_row: 0, first: 22, rows: 2 },
+                CommitSpan { slot: 3, tap_row: 2, first: usize::MAX, rows: 1 },
+            ],
+            |_| { called_on_invalid = true; Ok(()) },
+        );
+        assert!(err.is_err());
+        assert!(!called_on_invalid, "pre-validation failure must not call drafter.update");
+        assert_eq!(committed[0].cold_end, 22);
+        assert_eq!(committed[0].certified.unwrap().bounds(), 10..22);
+        assert_eq!(committed[3].cold_end, 81);
+        assert_eq!(committed[3].certified.unwrap().bounds(), 70..81);
+
+        // Runtime failure during batched `drafter.update`: NO slot advances `cold_end`,
+        // touched slots withdraw their prior certificates (`certified = None`), untouched
+        // slots retain theirs, and NO verified sequence updates `ready`/`anchor`.
+        s0.block.ready = false; s0.block.anchor = Some(100);
+        s3.block.ready = false; s3.block.anchor = Some(300);
+        p0.len = 24;
+        p3.len = 83;
+        let mut fail_calls = 0usize;
+        {
+            let mut fail_verified = [
+                Verified {
+                    placement: &mut p0, seq: &mut s0, start: 22, history: cuteafd_loader_qwen4::families::qwen4::NgramHistory(Vec::new()),
+                    rows: &[1, 2], first_row: 0, kept: Some((2, 101)), finished: false, neural: true,
+                },
+                Verified {
+                    placement: &mut p3, seq: &mut s3, start: 81, history: cuteafd_loader_qwen4::families::qwen4::NgramHistory(Vec::new()),
+                    rows: &[3, 4], first_row: 2, kept: Some((2, 301)), finished: false, neural: true,
+                },
+            ];
+            let res = commit_verified_draft(&mut committed, &mut fail_verified, true, |_| {
+                fail_calls += 1;
+                anyhow::bail!("injected drafter update error")
+            });
+            assert!(res.is_err());
+        }
+        assert_eq!(fail_calls, 1);
+        assert_eq!((committed[0].cold_end, committed[0].certified), (22, None));
+        assert_eq!((committed[1].cold_end, committed[1].certified.map(CommittedInterval::bounds)), (40, Some(30..40)));
+        assert_eq!((committed[2].cold_end, committed[2].certified.map(CommittedInterval::bounds)), (60, Some(50..60)));
+        assert_eq!((committed[3].cold_end, committed[3].certified), (81, None));
+        assert!(!s0.block.ready && s0.block.anchor == Some(100));
+        assert!(!s3.block.ready && s3.block.anchor == Some(300));
+        Ok(())
     }
 }
