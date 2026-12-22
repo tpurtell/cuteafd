@@ -11,8 +11,9 @@
 //!   directly on rank 0 (`draft_raw_table`), matching Meta's official
 //!   `modeling_muse_glimmer.py` DFlash embedding contract.
 //! - Target head: borrows target `lm_head` + `Op::Logits` (softcap + output
-//!   multiplier), chunked by target decode width (TP1 in-place, TP2 parallel
-//!   half-head + gather), requiring zero extra head scratch.
+//!   multiplier), chunked by the exported static head program's capacity (TP1
+//!   in-place, TP2 parallel half-head bounded by admitted `partial`/`plane`
+//!   buffers), requiring zero extra head scratch.
 use super::engine::{Engine, Rank};
 use crate::shared::{
     fitq2_staging::Fitq2SourceReader,

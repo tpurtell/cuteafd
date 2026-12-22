@@ -198,11 +198,13 @@ __global__ void silu_mul_kernel(const bf16* gate_up, bf16* out, uint64_t rows, i
 // index on ties): 64 chunk-local top-ks, then a merge.
 constexpr int kTopChunks = 64;
 constexpr int kTopThreads = 256;
-// 16 statically-indexed register slots per thread cover vocabularies up to
-// 16 * 256 * 64 = 262,144 (including Muse-Glimmer 202,048 and NemoChonk 262,144)
-// without spilling to local memory.
-constexpr int kTopSmallLocal = 16;
-constexpr int kTopSmallMaxVocab = kTopSmallLocal * kTopThreads * kTopChunks;
+// 12 statically-indexed register slots cover vocab <= 196,608 (GLM/Kimi, unchanged);
+// 16 statically-indexed register slots cover 196,609..=262,144 (Muse-Glimmer 202,048,
+// Qwen4 248,320, NemoChonk 262,144) without spilling to local memory.
+constexpr int kTopSmallLocal12 = 12;
+constexpr int kTopSmallMaxVocab12 = kTopSmallLocal12 * kTopThreads * kTopChunks;  // 196,608
+constexpr int kTopSmallLocal16 = 16;
+constexpr int kTopSmallMaxVocab16 = kTopSmallLocal16 * kTopThreads * kTopChunks;  // 262,144
 
 __device__ __forceinline__ bool better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
 
@@ -232,13 +234,13 @@ __device__ void block_argmax(float& v, int& i) {
   __syncthreads();
 }
 
-template <int kTopK>
+template <int kTopK, int kLocal>
 __device__ __forceinline__ void topk_partial_small_row(const float* in, float* values, int* indices, int chunk, int n,
                                                        int vocab) {
   const int per = (vocab + kTopChunks - 1) / kTopChunks, first = chunk * per, last = min(vocab, first + per);
-  float local[kTopSmallLocal];
+  float local[kLocal];
 #pragma unroll
-  for (int j = 0; j < kTopSmallLocal; ++j) {
+  for (int j = 0; j < kLocal; ++j) {
     const int idx = first + int(threadIdx.x) + j * kTopThreads;
     local[j] = idx < last ? r(in[idx]) : -CUDART_INF_F;
   }
@@ -246,7 +248,7 @@ __device__ __forceinline__ void topk_partial_small_row(const float* in, float* v
     float bv = -CUDART_INF_F;
     int bi = INT32_MAX;
 #pragma unroll
-    for (int j = 0; j < kTopSmallLocal; ++j) {
+    for (int j = 0; j < kLocal; ++j) {
       const int idx = first + int(threadIdx.x) + j * kTopThreads;
       if (idx < last && better(local[j], idx, bv, bi)) {
         bv = local[j];
@@ -259,7 +261,7 @@ __device__ __forceinline__ void topk_partial_small_row(const float* in, float* v
       indices[(uint64_t(n) * kTopChunks + chunk) * kTopK + k] = bi;
     }
 #pragma unroll
-    for (int j = 0; j < kTopSmallLocal; ++j) {
+    for (int j = 0; j < kLocal; ++j) {
       if (first + int(threadIdx.x) + j * kTopThreads == bi) local[j] = -CUDART_INF_F;
     }
   }
@@ -318,12 +320,12 @@ __device__ __forceinline__ void topk_partial_large_row(const float* in, float* v
 }
 
 // Drafted row n is block row 1 + n % drafts of sequence n / drafts.
-template <int kTopK>
+template <int kTopK, int kLocal>
 __global__ void topk_partial_small_kernel(const float* logits, float* values, int* indices, int vocab, int block_rows,
                                           int drafts, int stride) {
   const int chunk = blockIdx.x, n = blockIdx.y;
   const uint64_t row = uint64_t(n / drafts) * block_rows + 1 + n % drafts;
-  topk_partial_small_row<kTopK>(logits + row * stride, values, indices, chunk, n, vocab);
+  topk_partial_small_row<kTopK, kLocal>(logits + row * stride, values, indices, chunk, n, vocab);
 }
 
 // Drafted row n is block row 1 + n % drafts of sequence n / drafts.
@@ -336,11 +338,11 @@ __global__ void topk_partial_kernel(const float* logits, float* values, int* ind
 }
 
 // Packed contiguous drafted rows [0..rows): row n is logits[n * stride..].
-template <int kTopK>
+template <int kTopK, int kLocal>
 __global__ void topk_partial_small_packed_kernel(const float* logits, float* values, int* indices, int vocab,
                                                  int stride) {
   const int chunk = blockIdx.x, n = blockIdx.y;
-  topk_partial_small_row<kTopK>(logits + uint64_t(n) * stride, values, indices, chunk, n, vocab);
+  topk_partial_small_row<kTopK, kLocal>(logits + uint64_t(n) * stride, values, indices, chunk, n, vocab);
 }
 
 template <int kTopK>
@@ -594,8 +596,11 @@ extern "C" int32_t cuteafd_glm_dflash_topk(const void* logits, void* unary, void
   auto* values = static_cast<float*>(workspace);
   auto* indices = reinterpret_cast<int*>(values + uint64_t(rows) * kTopChunks * 16);
   auto s = static_cast<cudaStream_t>(stream);
-  if (vocab <= kTopSmallMaxVocab) {
-    topk_partial_small_kernel<16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+  if (vocab <= kTopSmallMaxVocab12) {
+    topk_partial_small_kernel<16, kTopSmallLocal12><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+        static_cast<const float*>(logits), values, indices, vocab, block_rows, drafts, vocab);
+  } else if (vocab <= kTopSmallMaxVocab16) {
+    topk_partial_small_kernel<16, kTopSmallLocal16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
         static_cast<const float*>(logits), values, indices, vocab, block_rows, drafts, vocab);
   } else {
     topk_partial_kernel<16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
@@ -625,8 +630,11 @@ extern "C" int32_t cuteafd_dflash_topk_width(const void* logits, void* unary, vo
   auto* values = static_cast<float*>(workspace);
   auto* indices = reinterpret_cast<int*>(values + uint64_t(rows) * kTopChunks * 32);
   auto s = static_cast<cudaStream_t>(stream);
-  if (vocab <= kTopSmallMaxVocab) {
-    topk_partial_small_kernel<32><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+  if (vocab <= kTopSmallMaxVocab12) {
+    topk_partial_small_kernel<32, kTopSmallLocal12><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+        static_cast<const float*>(logits), values, indices, vocab, block_rows, drafts, vocab);
+  } else if (vocab <= kTopSmallMaxVocab16) {
+    topk_partial_small_kernel<32, kTopSmallLocal16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
         static_cast<const float*>(logits), values, indices, vocab, block_rows, drafts, vocab);
   } else {
     topk_partial_kernel<32><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
@@ -652,8 +660,11 @@ extern "C" int32_t cuteafd_dflash_topk_valid(const void* logits, void* unary, vo
   auto* values = static_cast<float*>(workspace);
   auto* indices = reinterpret_cast<int*>(values + uint64_t(rows) * kTopChunks * 16);
   auto s = static_cast<cudaStream_t>(stream);
-  if (vocab <= kTopSmallMaxVocab) {
-    topk_partial_small_kernel<16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+  if (vocab <= kTopSmallMaxVocab12) {
+    topk_partial_small_kernel<16, kTopSmallLocal12><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+        static_cast<const float*>(logits), values, indices, vocab, block_rows, drafts, stride);
+  } else if (vocab <= kTopSmallMaxVocab16) {
+    topk_partial_small_kernel<16, kTopSmallLocal16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
         static_cast<const float*>(logits), values, indices, vocab, block_rows, drafts, stride);
   } else {
     topk_partial_kernel<16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
@@ -673,8 +684,11 @@ extern "C" int32_t cuteafd_dflash_topk_packed(const void* logits, void* unary, v
   auto* indices = reinterpret_cast<int*>(values + uint64_t(rows) * kTopChunks * top_k);
   auto s = static_cast<cudaStream_t>(stream);
   if (top_k == 16) {
-    if (vocab <= kTopSmallMaxVocab) {
-      topk_partial_small_packed_kernel<16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+    if (vocab <= kTopSmallMaxVocab12) {
+      topk_partial_small_packed_kernel<16, kTopSmallLocal12><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+          static_cast<const float*>(logits), values, indices, vocab, stride);
+    } else if (vocab <= kTopSmallMaxVocab16) {
+      topk_partial_small_packed_kernel<16, kTopSmallLocal16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
           static_cast<const float*>(logits), values, indices, vocab, stride);
     } else {
       topk_partial_packed_kernel<16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
@@ -683,8 +697,11 @@ extern "C" int32_t cuteafd_dflash_topk_packed(const void* logits, void* unary, v
     topk_merge_kernel<16><<<rows, kTopThreads, 0, s>>>(values, indices,
         static_cast<float*>(unary), static_cast<int*>(candidates));
   } else {
-    if (vocab <= kTopSmallMaxVocab) {
-      topk_partial_small_packed_kernel<32><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+    if (vocab <= kTopSmallMaxVocab12) {
+      topk_partial_small_packed_kernel<32, kTopSmallLocal12><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
+          static_cast<const float*>(logits), values, indices, vocab, stride);
+    } else if (vocab <= kTopSmallMaxVocab16) {
+      topk_partial_small_packed_kernel<32, kTopSmallLocal16><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
           static_cast<const float*>(logits), values, indices, vocab, stride);
     } else {
       topk_partial_packed_kernel<32><<<dim3(kTopChunks, rows), kTopThreads, 0, s>>>(
