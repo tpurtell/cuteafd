@@ -8502,16 +8502,53 @@ fn mixed_fitq_spark_recipes_have_exact_owner_censuses() -> anyhow::Result<()> {
                 } else {
                     assert_eq!(recipe?.stored_widths, vec![geometry.intermediate as usize / world; world]);
                 }
-                if pair == cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS { continue; }
                 let width = geometry.intermediate / world as u32;
                 let owner = |extent| recorded_exl3_owner_bytes_for(exl3_census(), family, geometry,
                     width, world, false, Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
                     Some(&pair), Request::Exact, extent);
                 let bytes = owner(extent)?;
                 assert!(bytes.scratch > 0);
-                assert_eq!(bytes.scratch, owner(OwnerExtent { buffered_units: 1, ..extent })?.scratch);
+                let singleton = owner(OwnerExtent { buffered_units: 1, ..extent })?;
+                // Only GLM Flash K4 exports row-addressed waves with a decoded input plane.
+                let merged = prefix == "glmf" && pair == cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
+                assert_eq!(bytes.io > singleton.io, merged);
+                if !merged { assert_eq!(bytes.scratch, singleton.scratch); }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn glm_flash_fitq_spark_census_prices_the_exported_prefill_modes() -> anyhow::Result<()> {
+    use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
+    use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
+    use layout::spark_slots::{exl3_census, recorded_exl3_owner};
+    let extent = OwnerExtent {
+        owner: ExecutionOwner::Prefill, capacity: 4096, compiled: 4096,
+        staging_rows: 4096, buffered_units: 1,
+    };
+    // #31480 SM121/48, shared buffer maxima + private allocations and LUTs
+    // for the eight retained capacities (GLM Flash skips m16), including K32 decode.
+    for (world, split_a16, split_a8, fq_a16) in [
+        (1, 772_015_940, 199_391_020, 772_000_068),
+        (2, 570_754_372, 159_545_132, 570_673_476),
+        (4, 470_091_076, 139_622_188, 470_010_180),
+        (8, 419_889_988, 129_660_716, 419_678_532),
+    ] {
+        let owner = |pair: [usize; 2], request| {
+            let (bytes, policy) = recorded_exl3_owner(exl3_census(), "glm5_flash", ExpertGeometry::GLM5_FLASH,
+                2048 / world as u32, world, false, Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+                Some(&pair), request, extent)?;
+            anyhow::Ok((bytes.scratch, policy))
+        };
+        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Exact)?, (split_a16, Policy::Exact));
+        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Auto)?, (split_a8, Policy::Int8));
+        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Int8)?, (split_a8, Policy::Int8));
+        assert_eq!(owner(FITQ_FQ_TIERS, Request::Exact)?, (fq_a16, Policy::Exact));
+        assert_eq!(owner(FITQ_FQ_TIERS, Request::Auto)?, (fq_a16, Policy::Exact));
+        assert!(owner(FITQ_FQ_TIERS, Request::Int8).is_err());
     }
     Ok(())
 }

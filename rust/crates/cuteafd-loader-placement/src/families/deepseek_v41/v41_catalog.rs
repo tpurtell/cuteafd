@@ -419,11 +419,16 @@ impl OfficialV41Catalog {
         request.routed_for(self.exl3().map(|exl3| exl3.codebook()), ships_a8)
             .map_err(|error| anyhow::anyhow!("{}: {error}", self.model_name()))
     }
-    /// [`Self::routed_prefill`] of the GLM Flash Spark workers, whose package only the Sparks have: FITQ's always has
-    /// the int8 programs, and a worker whose package lacks them refuses the plan.
+    /// GLM Flash's coordinator has no Spark package to inspect. Among paired FITQ
+    /// exports only K4 carries Spark A8: the Q kernel requires unclamped SiLU.
     pub fn worker_prefill_by_codebook(&self, request: crate::plan::fitq_prefill::Request)
         -> anyhow::Result<crate::plan::fitq_prefill::Policy> {
-        self.routed_prefill(request, self.exl3().is_some_and(|exl3| exl3.codebook().is_fitq()))
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
+        let ships_a8 = self.exl3().is_some_and(|exl3| exl3.codebook().is_fitq()
+            && (!exl3.fitq2_abi.is_paired() || exl3.decoder_tiers() == FITQ_SPLIT_TIERS
+                || (exl3.decoder_tiers() == FITQ_FQ_TIERS
+                    && self.experts.activation == cuteafd_core::ExpertActivation::SiluUnclamped)));
+        self.routed_prefill(request, ships_a8)
     }
     pub fn tensors(&self) -> &[V41Tensor] {
         &self.tensors
