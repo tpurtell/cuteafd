@@ -2361,6 +2361,8 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
         let report = match candidate(ranks) {
             Ok(report) => report,
             Err(error) if is_infeasible_fitq2_spark_world(&error) => continue,
+            // A named count keeps its own refusal: the others only fill the list of counts that work.
+            Err(_) if explicit.is_some() => continue,
             Err(error) => return Err(error),
         };
         if first_valid.is_none() {

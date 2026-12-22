@@ -1630,6 +1630,15 @@ mod tests {
                 && !warn.contains("using 4 Sparks"),
             "unexpected unlaunchable diagnostic warning: {warn}"
         );
+        // A named count's own refusal survives an error in the counts tried after it.
+        let named = crate::plan::plan_spark_count_with(&unlaunchable_input, &options, 6, Some(0), |candidate| {
+            if candidate.placement.spark_ranks() > 0 {
+                return Err(crate::plan::PlanError::InvalidOption { option: "--other-count", reason: "does not apply to Sparks".into() });
+            }
+            unlaunchable_input.plan(candidate)
+        })?;
+        assert!(named.spark_ranks == 0 && !named.wip_launchable());
+        assert!(named.hints.iter().any(|hint| hint.what.contains("Spark count 0 refused")), "{:?}", named.hints);
         Ok(())
     }
 
