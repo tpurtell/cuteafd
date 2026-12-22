@@ -516,6 +516,80 @@ impl Drop for MlaPageLease<'_, '_> {
     }
 }
 
+/// Ensures any async H2D/D2H touching `HeadWorkspace::landing` retires on
+/// `stream` before `draft_from_rank` returns on an error path, so pinned
+/// `landing` bytes are never overwritten or freed while queued DMA reads or
+/// writes them. On the normal path, `disarm()` runs immediately after
+/// `round.wait(stream)` succeeds (zero steady-state overhead).
+struct LandingDmaGuard<'a> {
+    library: &'a NativeLibrary,
+    stream: *mut c_void,
+    armed: bool,
+}
+
+impl<'a> LandingDmaGuard<'a> {
+    fn new(library: &'a NativeLibrary, stream: *mut c_void) -> Self {
+        Self { library, stream, armed: false }
+    }
+    fn arm(&mut self) { self.armed = true; }
+    fn disarm(&mut self) { self.armed = false; }
+}
+
+impl Drop for LandingDmaGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed { return; }
+        // SAFETY: `self.stream` is the drafter's live owned stream and `w.head.landing`
+        // stays borrowed until after this guard drops (declared after `slot`).
+        if unsafe { self.library.cuda_stream_synchronize(self.stream) }.is_err() {
+            self.library.quarantine_module_after_failed_drain();
+        }
+    }
+}
+
+/// Stage packed per-sequence draft offsets into the already-admitted pinned
+/// `head.landing` buffer and enqueue an asynchronous H2D copy into dead
+/// `head.ids` on `stream` without calling `copy_h2d_ordered` (which would
+/// wait on the per-destination event recorded by the step's earlier embedding
+/// ID upload and stall the host mid-step).
+fn stage_packed_offsets(
+    library: &NativeLibrary,
+    head: &mut HeadWorkspace<'_>,
+    offsets: &[u32],
+    stream: *mut c_void,
+    landing_guard: &mut LandingDmaGuard<'_>,
+) -> Result<()> {
+    let offsets_bytes = bytes_of(offsets);
+    ensure!(!offsets_bytes.is_empty(), "packed selector offsets cannot be empty");
+    ensure!(
+        !library.is_quarantined_after_failed_drain(),
+        "packed selector offsets upload refused: native library is quarantined"
+    );
+    ensure!(
+        offsets_bytes.len() <= head.ids.buffer.bytes,
+        "packed selector offsets ({} B) exceed ids buffer ({} B)",
+        offsets_bytes.len(),
+        head.ids.buffer.bytes
+    );
+    ensure!(
+        offsets_bytes.len() <= head.landing.buffer.bytes,
+        "packed selector offsets ({} B) exceed pinned landing buffer ({} B)",
+        offsets_bytes.len(),
+        head.landing.buffer.bytes
+    );
+    head.landing.bytes_mut()[..offsets_bytes.len()].copy_from_slice(offsets_bytes);
+    let src = cuteafd_ffi::CuteafdHostBuffer {
+        bytes: offsets_bytes.len(),
+        ..head.landing.buffer
+    };
+    landing_guard.arm();
+    // SAFETY: `head.landing` is pinned and idle (retired by the prior step's
+    // `round.wait(stream)`), stays borrowed/drained through `landing_guard` or
+    // this step's `round.wait(stream)`, and precedes the step's D2H into
+    // `head.landing` on the same stream; `head.ids` is dead once the initial
+    // embedding lookup ran earlier on `stream`.
+    unsafe { library.copy_host_buffer_h2d_async(head.ids.buffer, src, offsets_bytes.len(), stream) }
+}
+
 pub struct MlaContext<'a> {
     cfg: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
     layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
@@ -609,6 +683,9 @@ impl MlaWorkspace<'_> {
 impl<'a> Workspace<'a> {
     fn head(&self) -> Result<&HeadWorkspace<'a>> {
         self.head.as_ref().context("peer drafter has no selector/head workspace")
+    }
+    fn head_mut(&mut self) -> Result<&mut HeadWorkspace<'a>> {
+        self.head.as_mut().context("peer drafter has no selector/head workspace")
     }
     fn dflash(&self) -> Result<&DflashWorkspace<'a>> {
         self.dflash.as_ref().context("DFlash-only workspace requested by plain drafter")
@@ -3134,7 +3211,7 @@ impl<'a> DflashDrafter<'a> {
             *slot = None;
             *slot = Some(self.workspace(self.max_sequences)?);
         }
-        let w = slot.as_ref().context("draft workspace")?;
+        let w = slot.as_mut().context("draft workspace")?;
         let mut mla_lease = match &self.context {
             DraftContext::Gqa(_) => None,
             DraftContext::Mla(context) => Some(MlaPageLease { context, library: self.library,
@@ -3253,6 +3330,7 @@ impl<'a> DflashDrafter<'a> {
             }
         }
         let (s, l) = (self.stream, self.library);
+        let mut landing_guard = LandingDmaGuard::new(l, s);
         let (eps, group, inter) = (c.eps, c.group, c.intermediate);
         let attention_width = c.heads * c.head_dim;
         let forward_span = self.timing.begin("forward", None, rows, s)?;
@@ -3361,6 +3439,10 @@ impl<'a> DflashDrafter<'a> {
             }
             let drafted = if let Some(offsets) = &packed_offsets {
                 let total_drafted = *offsets.last().unwrap() as usize;
+                // Upload packed offsets asynchronously via pinned `head.landing` into dead
+                // `head.ids` before `head_topk`/`selector_confidence` (zero `copy_h2d_ordered`
+                // event sync on `head.ids`, which was already written at step entry for embed IDs).
+                stage_packed_offsets(l, w.head_mut()?, offsets, s, &mut landing_guard)?;
                 let head_span = self.timing.begin("head_topk", None, total_drafted, s)?;
                 // Compact only the live draft positions `1..=depth` per sequence from `w.n` into
                 // dead `w.delta` (zero anchor rows, zero discarded tail rows; bit-identical to
@@ -3401,9 +3483,6 @@ impl<'a> DflashDrafter<'a> {
                 let select_span = self.timing.begin("selector_confidence", None, total_drafted, s)?;
                 self.linear(w.delta.buffer.ptr, projection, 0,
                     w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr, total_drafted, h, c.rank)?;
-                // `head.ids` is dead once the initial embedding lookup finished on `self.stream`,
-                // was pre-reserved by `prime_metadata`, and holds `max_sequences * block >= s_count + 1` u32s.
-                self.put(&w.head()?.ids, bytes_of(offsets))?;
                 let (projected, anchors, tokens, features) = (
                     w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr,
                     w.head()?.anchors.buffer.ptr, w.head()?.tokens.buffer.ptr,
@@ -3483,6 +3562,7 @@ impl<'a> DflashDrafter<'a> {
                     bind_draft_view(w.head()?.tokens.buffer, &views[0])?
                 } else { draft_view(w.head()?.tokens.buffer, 0, drafted * 4)? }
             } else { draft_view(w.head()?.tokens.buffer, 0, drafted * 4)? };
+            landing_guard.arm();
             l.copy_d2h_host_buffer_async(landing(0, drafted * 4), token_buffer, drafted * 4, s)?;
             if read_features {
                 // Four interleaved fields; a single contiguous DMA avoids a gather
@@ -3493,6 +3573,7 @@ impl<'a> DflashDrafter<'a> {
                 self.timing.end(span, s)?;
             }
             self.round.borrow_mut().wait(s)?;
+            landing_guard.disarm();
         }
         if let Some(mut lease) = mla_lease.take() {
             let mut state = lease.context.state.borrow_mut();
@@ -5847,6 +5928,316 @@ mod replay_mode_tests {
             fixture.finish_ordered_uploads(&library)?;
             assert_eq!(fixture.mapped_bytes(&library)?, 0);
         }
+        Ok(())
+    }
+
+    /// Regression for #1113 Track A (`#32518` 1.14 ms host stall in `selector_confidence`):
+    /// proves that `draft_raw_table_depths` (which uploads embedding token IDs to `head.ids`
+    /// at step entry via `copy_h2d_ordered` and then stages packed selector offsets via pinned
+    /// `head.landing` + `copy_host_buffer_h2d_async`) emits ZERO mid-step `cuda_event_synchronize`
+    /// or `cuda_stream_synchronize` calls between embedding lookup and end-of-step D2H, stays
+    /// bit-identical to full-block `draft_raw_table` across back-to-back steps with changing
+    /// depths, and drains `self.stream` via `LandingDmaGuard` when an error occurs mid-step.
+    #[test]
+    fn packed_offsets_upload_via_landing_avoids_mid_step_event_sync_and_drains_on_error() -> Result<()> {
+        use crate::shared::memory::device::{Device, Stream};
+        use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+        use std::os::unix::fs::FileExt;
+
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let mut bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits = bits.wrapping_add(0x7FFF + lsb);
+            (bits >> 16) as u16
+        };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits(u32::from(h) << 16) };
+        let hash_val = |seed: u64, idx: usize| -> f32 {
+            let mut x = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            ((x & 0x3FF) as f32 - 512.0) / 1536.0
+        };
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_immediate(&library)?;
+        fixture.execute_bf16_linear(&library)?;
+        fixture.quiet_events(&library, true)?;
+        fixture.configure_memory(&library, 0, 16usize << 30)?;
+        let root = tempfile::tempdir_in(fixture.directory())?;
+
+        let (hidden, vocab, block, seq_count) = (128usize, 40usize, 8usize, 8usize);
+        let head_w: Vec<f32> = (0..vocab * hidden).map(|i| hash_val(0x51A1, i) * 3.0).collect();
+        let make_head = |fail: bool| -> TargetHead<'_> {
+            let head_w = head_w.clone();
+            TargetHead::Launch(Box::new(move |x, logits, rows, _stream| {
+                if fail {
+                    anyhow::bail!("injected head launch failure after stage_packed_offsets");
+                }
+                // SAFETY: host-memory fixture buffers cover `rows * hidden` BF16 and `rows * vocab` F32.
+                let (xs, out) = unsafe {
+                    (
+                        std::slice::from_raw_parts(x.cast::<u16>(), rows * hidden),
+                        std::slice::from_raw_parts_mut(logits, rows * vocab),
+                    )
+                };
+                for r in 0..rows {
+                    let xr = &xs[r * hidden..(r + 1) * hidden];
+                    for v in 0..vocab {
+                        let wv = &head_w[v * hidden..(v + 1) * hidden];
+                        let mut acc = 0.0f32;
+                        for j in 0..hidden {
+                            acc += bf16_to_f32(xr[j]) * wv[j];
+                        }
+                        out[r * vocab + v] = acc;
+                    }
+                }
+                Ok(())
+            }))
+        };
+
+        let mut all_shapes = std::collections::BTreeSet::new();
+        for (k, n) in [(256, 128), (128, 32), (128, 768), (128, 512), (128, 256), (128, 128)] {
+            all_shapes.insert((k, n));
+        }
+        let mut manifest = serde_json::json!({ "programs": [] });
+        for (k, n) in all_shapes {
+            manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": format!("draft_bf16_k{k}_n{n}"),
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+                "scalars": [{"name": "rows", "type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "capacity_rows": TAP_ROWS,
+                "geometry": {
+                    "width": k, "outputs": n, "output_dtype": "torch.bfloat16",
+                    "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]
+                }
+            }));
+        }
+        fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+        let manifest_path = root.path().join("programs.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let programs = library.programs()?.with_manifest(&manifest_path)?;
+
+        let snap_dir = root.path().join("snap");
+        std::fs::create_dir_all(&snap_dir)?;
+        let raw_cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": hidden,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "vocab_size": vocab,
+            "sliding_window": RING,
+            "is_causal": false,
+            "dflash_config": {
+                "block_size": block,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [0, 1]
+            }
+        });
+        std::fs::write(snap_dir.join("config.json"), serde_json::to_vec(&raw_cfg)?)?;
+        let cfg = DflashConfig::from_value(&raw_cfg)?;
+        let entries: Vec<_> = cfg.tensor_shapes().into_iter().map(|(n, s)| t(&n, "BF16", &s)).collect();
+        let st_path = snap_dir.join("model.safetensors");
+        write_safetensors(&st_path, &entries);
+        let file = std::fs::OpenOptions::new().write(true).open(&st_path)?;
+        for (t_idx, meta) in cuteafd_loader_io::read_safetensors_metadata(&st_path)?.into_iter().enumerate() {
+            let byte_len = meta.byte_length as usize;
+            let is_norm = meta.name.contains("norm") && !meta.name.contains("fc");
+            let mut buf = Vec::with_capacity(byte_len);
+            for j in 0..byte_len / 2 {
+                let v = if is_norm { 1.0 + 0.15 * hash_val(0x1100 + t_idx as u64, j) } else { hash_val(0x2200 + t_idx as u64, j) };
+                buf.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            file.write_all_at(&buf, meta.byte_offset)?;
+        }
+        let st_bytes = std::fs::read(&st_path)?;
+
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        // Populate a deterministic BF16 raw embedding table [vocab, hidden] on device 0.
+        let embed_bytes: Vec<u8> = (0..vocab * hidden)
+            .flat_map(|i| f32_to_bf16(hash_val(0x9001, i)).to_le_bytes())
+            .collect();
+        let embed_table = device.run(|| {
+            let alloc = DeviceAllocation::new(&library, embed_bytes.len(), crate::shared::memory::TEST)?;
+            library.copy_h2d(alloc.buffer, &embed_bytes)?;
+            Ok(alloc)
+        })?;
+        let mask_row = embed_bytes[..hidden * 2].to_vec();
+
+        let drafter = device.run(|| {
+            DflashDrafter::load_with(
+                &library, &programs, TargetProjection::Native, &snap_dir, st_bytes,
+                stream.raw, seq_count, seq_count, mask_row, true,
+                GlmDraftRepresentation::Bf16Only, fp8_linear::Fp8Scales::Amax,
+                fp8_linear::Fp8Rows::W8a16, cuteafd_core::WindowedPlaneKvLayout::Bf16,
+                |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
+            )
+        })?;
+        drafter.set_selector_readback(true, true);
+        device.run(|| drafter.prepare_workspace())?;
+
+        let tap_width = cfg.taps.len() * hidden;
+        let taps: Vec<u8> = (0..seq_count * 2 * tap_width)
+            .flat_map(|i| f32_to_bf16(hash_val(0x7331, i)).to_le_bytes())
+            .collect();
+        device.run(|| drafter.put_taps(&taps))?;
+        let context_rows: Vec<_> = (0..seq_count)
+            .flat_map(|s| (0..2).map(move |r| ContextRow { tap_row: s * 2 + r, slot: s, position: r }))
+            .collect();
+        device.run(|| drafter.update(&context_rows))?;
+
+        let seqs_a: Vec<DraftSeq> = (0..seq_count)
+            .map(|s| DraftSeq { slot: s, anchor: ((s * 3 + 1) % vocab) as u32, position: 2, valid_from: 0 })
+            .collect();
+        let seqs_b: Vec<DraftSeq> = (0..seq_count)
+            .map(|s| DraftSeq { slot: s, anchor: ((s * 5 + 3) % vocab) as u32, position: 2, valid_from: 0 })
+            .collect();
+
+        let full_a = device.run(|| drafter.draft_raw_table(&seqs_a, embed_table.buffer, make_head(false)))?;
+        let full_b = device.run(|| drafter.draft_raw_table(&seqs_b, embed_table.buffer, make_head(false)))?;
+
+        // 1. Steady-state `draft_raw_table_depths`: ZERO mid-step sync between embedding gather ('G')
+        //    and end-of-step D2H ('J'), with async H2D ('Q') of packed offsets from pinned `landing`.
+        let depths_a = [3, 1, 7, 2, 5, 1, 4, 6];
+        fixture.quiet_events(&library, false)?;
+        let before = fixture.events()?.len();
+        let packed_a = device.run(|| {
+            drafter.draft_raw_table_depths(&seqs_a, &depths_a, embed_table.buffer, make_head(false))
+        })?;
+        let after = fixture.events()?;
+        let step_events = &after[before..];
+        let g_pos = step_events.find('G').expect("embedding lookup must emit 'G'");
+        let j_pos = step_events.find('J').expect("end-of-step token D2H must emit 'J'");
+        assert!(g_pos < j_pos, "embedding lookup must precede D2H: {step_events}");
+        let mid_step = &step_events[g_pos + 1..j_pos];
+        assert!(
+            mid_step.contains('Q'),
+            "packed offsets must enqueue an async H2D ('Q') after embedding lookup: {mid_step}"
+        );
+        assert!(
+            !mid_step.contains('S')
+                && !mid_step.contains('s')
+                && !mid_step.contains('L')
+                && !mid_step.contains('R'),
+            "packed offsets upload must NOT trigger mid-step event/stream sync or ordered record: {mid_step}"
+        );
+        assert_eq!(
+            &step_events[j_pos..],
+            "JJR",
+            "step must finish with token D2H ('J'), feature D2H ('J'), and one round.wait(s) record ('R'): {}",
+            &step_events[j_pos..]
+        );
+
+        for s in 0..seq_count {
+            let d = depths_a[s];
+            assert_eq!(packed_a[s].tokens, full_a[s].tokens[..d]);
+            assert_eq!(
+                packed_a[s].confidence.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                full_a[s].confidence[..d].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                packed_a[s].features.iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>(),
+                full_a[s].features[..d].iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>()
+            );
+        }
+
+        // 2. Error-path safety: when `TargetHead::Launch` fails AFTER `stage_packed_offsets` armed
+        //    `LandingDmaGuard`, Drop must synchronize `self.stream` ('S') before returning Err,
+        //    and a subsequent healthy call with different anchors & depths must stay bit-identical.
+        let before_err = fixture.events()?.len();
+        let err = device
+            .run(|| drafter.draft_raw_table_depths(&seqs_b, &[2; 8], embed_table.buffer, make_head(true)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("injected head launch failure"), "{err}");
+        let after_err = fixture.events()?;
+        let err_events = &after_err[before_err..];
+        let g_err = err_events.find('G').expect("embedding lookup ran before head failure");
+        let after_g = &err_events[g_err + 1..];
+        let q_err = after_g.find('Q').expect("packed offsets H2D ran before head failure");
+        assert!(
+            after_g[q_err + 1..].contains('s') || after_g[q_err + 1..].contains('S'),
+            "LandingDmaGuard must synchronize stream on mid-step error after staging landing H2D: {after_g}"
+        );
+        fixture.quiet_events(&library, true)?;
+
+        let depths_b = [1, 6, 2, 7, 3, 5, 2, 4];
+        let packed_b = device.run(|| {
+            drafter.draft_raw_table_depths(&seqs_b, &depths_b, embed_table.buffer, make_head(false))
+        })?;
+        for s in 0..seq_count {
+            let d = depths_b[s];
+            assert_eq!(packed_b[s].tokens, full_b[s].tokens[..d]);
+            assert_eq!(
+                packed_b[s].confidence.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                full_b[s].confidence[..d].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                packed_b[s].features.iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>(),
+                full_b[s].features[..d].iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>()
+            );
+        }
+
+        // 3. Direct fail-closed capacity bounds on `stage_packed_offsets`.
+        {
+            let mut slot = drafter.workspace.borrow_mut();
+            let head = slot.as_mut().unwrap().head_mut()?;
+            let mut guard = LandingDmaGuard::new(&library, stream.raw);
+
+            assert!(stage_packed_offsets(&library, head, &[], stream.raw, &mut guard).is_err());
+            assert!(!guard.armed, "empty offsets failure must not arm LandingDmaGuard");
+
+            let too_many_ids = vec![0u32; head.ids.buffer.bytes / 4 + 1];
+            let err_ids = stage_packed_offsets(&library, head, &too_many_ids, stream.raw, &mut guard)
+                .unwrap_err()
+                .to_string();
+            assert!(err_ids.contains("exceed ids buffer"), "{err_ids}");
+            assert!(!guard.armed, "ids overflow failure must not arm LandingDmaGuard");
+
+            // Shrink `head.landing` view temporarily via a standalone minimal HeadWorkspace check
+            // by testing a landing smaller than ids (e.g. 8 bytes vs 16 bytes ids).
+            let tiny_landing = crate::shared::memory::HostAllocation::new(
+                &library, 8, crate::shared::memory::TEST,
+            )?;
+            let old_landing = std::mem::replace(&mut head.landing, tiny_landing);
+            let err_landing = stage_packed_offsets(&library, head, &[0, 1, 2], stream.raw, &mut guard)
+                .unwrap_err()
+                .to_string();
+            assert!(err_landing.contains("exceed pinned landing buffer"), "{err_landing}");
+            assert!(!guard.armed, "landing overflow failure must not arm LandingDmaGuard");
+            // Exact boundary (8 bytes == 2 u32s) succeeds and copies exact LE bytes to `head.ids`.
+            stage_packed_offsets(&library, head, &[0, 7], stream.raw, &mut guard)?;
+            assert!(guard.armed);
+            let mut readback = [0u8; 8];
+            device.run(|| {
+                library.copy_d2h_quiescent(
+                    &mut readback,
+                    CuteafdDeviceBuffer { bytes: 8, ..head.ids.buffer },
+                )
+            })?;
+            assert_eq!(readback, bytes_of(&[0u32, 7u32]));
+            guard.disarm();
+            head.landing = old_landing;
+        }
+
+        drop(embed_table);
+        drop(drafter);
+        fixture.finish_ordered_uploads(&library)?;
+        assert_eq!(fixture.mapped_bytes(&library)?, 0);
         Ok(())
     }
 }
