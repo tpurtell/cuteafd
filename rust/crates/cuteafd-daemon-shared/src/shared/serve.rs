@@ -229,16 +229,23 @@ mod retirement_tests {
             ("mimo_v2/serve.rs", crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs")),
         ] {
             assert!(source.contains("eos_stop_suppressed("), "{name} missing eos_stop_suppressed");
+            assert!(source.contains("loop_abort.push_with_policy("), "{name} missing loop_abort.push_with_policy");
+            assert!(source.contains("self.constraint = None;"), "{name} missing finished-grammar drop");
             assert!(source.contains("push_next_with_stop("), "{name} missing push_next_with_stop");
             assert!(source.contains("push_sequence_isolated_with_stop("), "{name} missing push_sequence_isolated_with_stop");
             assert!(source.contains("select_host_with_stop("), "{name} missing select_host_with_stop");
-            assert!(!source.contains("batch.push_next("), "{name} still has bare batch.push_next(");
-            assert!(!source.contains("batch.push_sequence_isolated("), "{name} still has bare batch.push_sequence_isolated(");
+            let code = source.split("#[cfg(test)]").next().unwrap();
+            assert!(!code.contains("batch.push_next("), "{name} still has bare batch.push_next(");
+            assert!(!code.contains("batch.push_sequence_isolated("), "{name} still has bare batch.push_sequence_isolated(");
+            assert!(!code.contains("loop_abort.push("), "{name} still has bare loop_abort.push(");
         }
         // DeepSeek V4.1 scheduler covers both single-lane and independent dual-lane execution.
         let v41 = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs");
         let v41_code = v41.split("#[cfg(test)]\nmod sampling_tests").next().unwrap();
         assert!(v41_code.contains("eos_stop_suppressed("), "v41 missing eos_stop_suppressed");
+        assert!(v41_code.contains("loop_abort.push_with_policy("), "v41 missing loop_abort.push_with_policy");
+        assert!(!v41_code.contains("loop_abort.push("), "v41 still has bare loop_abort.push(");
+        assert!(v41_code.contains("self.constraint = None;"), "v41 missing finished-grammar drop");
         assert!(v41_code.contains("apply_logit_mask_cow("), "v41 missing prefill apply_logit_mask_cow");
         assert!(v41_code.contains("apply_logit_mask("), "v41 missing decode apply_logit_mask");
         assert!(v41_code.contains("verify_dspark_greedy_policy("), "v41 missing verify_dspark_greedy_policy");

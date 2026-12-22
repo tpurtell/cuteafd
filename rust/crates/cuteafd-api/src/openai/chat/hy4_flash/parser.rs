@@ -63,6 +63,7 @@ pub struct Hy4OutputParser {
     stop: Option<GlmStop>,
     stream_args: ArgStream,
     json_answer: bool,
+    stop_suppressed: bool,
 }
 
 impl Hy4OutputParser {
@@ -86,7 +87,17 @@ impl Hy4OutputParser {
             stop: None,
             stream_args: ArgStream::new(stream_args),
             json_answer: false,
+            stop_suppressed: false,
         }
+    }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self
+    }
+
+    pub fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
     }
 
     pub(crate) fn reasoning_excludes() -> Vec<&'static str> {
@@ -238,6 +249,10 @@ impl Hy4OutputParser {
                     let before = self.pending[..pos].to_owned();
                     self.emit_reasoning(before, out);
                     if is_stop {
+                        if self.stop_suppressed && !matched.is_empty() {
+                            self.pending.drain(..pos + matched.len());
+                            return true;
+                        }
                         self.stop = Some(GlmStop::Marker(matched.to_owned()));
                         self.pending.clear();
                         self.mode = Mode::Done;
@@ -296,6 +311,10 @@ impl Hy4OutputParser {
                     let before = self.pending[..pos].to_owned();
                     self.emit_content(before, out);
                     if is_stop {
+                        if self.stop_suppressed && !matched.is_empty() {
+                            self.pending.drain(..pos + matched.len());
+                            return true;
+                        }
                         self.stop = Some(GlmStop::Marker(matched.to_owned()));
                         self.pending.clear();
                         self.mode = Mode::Done;
@@ -307,6 +326,10 @@ impl Hy4OutputParser {
                         return true;
                     }
                     if !self.tools_enabled() {
+                        if self.stop_suppressed {
+                            self.pending.drain(..pos + matched.len());
+                            return true;
+                        }
                         self.stop = Some(GlmStop::Marker(matched.to_owned()));
                         self.pending.clear();
                         self.mode = Mode::Done;
@@ -336,6 +359,11 @@ impl Hy4OutputParser {
                 let markers = [TOOL_CALL_OPEN, TOOL_CALLS_CLOSE];
                 if let Some((pos, matched, is_stop)) = self.find_earliest(&markers, true) {
                     if is_stop {
+                        if self.stop_suppressed && !matched.is_empty() {
+                            self.pending.drain(..pos + matched.len());
+                            self.mode = Mode::Content;
+                            return true;
+                        }
                         self.stop = Some(GlmStop::Marker(matched.to_owned()));
                         self.pending.clear();
                         self.mode = Mode::Done;
@@ -367,11 +395,17 @@ impl Hy4OutputParser {
                     if let Some(call) = self.call.as_mut() {
                         call.name.push_str(&piece);
                         call.raw_text.push_str(&piece);
-                        call.raw_text.push_str(matched);
+                        if !is_stop || !self.stop_suppressed {
+                            call.raw_text.push_str(matched);
+                        }
                     }
                     if is_stop {
                         if let Some(call) = self.call.take() {
                             self.emit_content(call.raw_text, out);
+                        }
+                        if self.stop_suppressed && !matched.is_empty() {
+                            self.mode = Mode::Content;
+                            return true;
                         }
                         self.stop = Some(GlmStop::Marker(matched.to_owned()));
                         self.pending.clear();
@@ -408,6 +442,10 @@ impl Hy4OutputParser {
                         if let Some(call) = self.call.take() {
                             self.emit_content(call.raw_text, out);
                         }
+                        if self.stop_suppressed && !matched.is_empty() {
+                            self.mode = Mode::Content;
+                            return true;
+                        }
                         self.stop = Some(GlmStop::Marker(matched.to_owned()));
                         self.pending.clear();
                         self.mode = Mode::Done;
@@ -430,11 +468,17 @@ impl Hy4OutputParser {
                     self.pending.drain(..pos + matched.len());
                     if let Some(call) = self.call.as_mut() {
                         call.raw_text.push_str(&piece);
-                        call.raw_text.push_str(matched);
+                        if !is_stop || !self.stop_suppressed {
+                            call.raw_text.push_str(matched);
+                        }
                     }
                     if is_stop {
                         if let Some(call) = self.call.take() {
                             self.emit_content(call.raw_text, out);
+                        }
+                        if self.stop_suppressed && !matched.is_empty() {
+                            self.mode = Mode::Content;
+                            return true;
                         }
                         self.stop = Some(GlmStop::Marker(matched.to_owned()));
                         self.pending.clear();
@@ -460,6 +504,10 @@ impl Hy4OutputParser {
                     if is_stop {
                         if let Some(call) = self.call.take() {
                             self.emit_content(call.raw_text, out);
+                        }
+                        if self.stop_suppressed && !matched.is_empty() {
+                            self.mode = Mode::Content;
+                            return true;
                         }
                         self.stop = Some(GlmStop::Marker(matched.to_owned()));
                         self.pending.clear();
@@ -489,11 +537,17 @@ impl Hy4OutputParser {
                     self.pending.drain(..pos + matched.len());
                     if let Some(call) = self.call.as_mut() {
                         call.raw_text.push_str(&piece);
-                        call.raw_text.push_str(matched);
+                        if !is_stop || !self.stop_suppressed {
+                            call.raw_text.push_str(matched);
+                        }
                     }
                     if is_stop {
                         if let Some(call) = self.call.take() {
                             self.emit_content(call.raw_text, out);
+                        }
+                        if self.stop_suppressed && !matched.is_empty() {
+                            self.mode = Mode::Content;
+                            return true;
                         }
                         self.stop = Some(GlmStop::Marker(matched.to_owned()));
                         self.pending.clear();
@@ -547,5 +601,9 @@ impl TextParser for Hy4OutputParser {
 
     fn tool_calls(&self) -> usize {
         self.calls
+    }
+
+    fn set_stop_suppressed(&mut self, suppressed: bool) {
+        Hy4OutputParser::set_stop_suppressed(self, suppressed)
     }
 }

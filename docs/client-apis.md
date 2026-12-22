@@ -44,6 +44,32 @@ in the final usage-only chunk. It is absent when no drafts were proposed.
 Benchmark request records retain these counters and derive tokens/cycle from
 emitted decode tokens, without subtracting overlapping global counters.
 
+**Stop controls (`ignore_eos`, `min_tokens`).** OpenAI/vLLM-compatible
+`ignore_eos` (boolean, default `false`) and `min_tokens` (non-negative integer,
+default `0`) are accepted on `/v1/chat/completions`, `/v1/responses`, and
+`/v1/messages` across all served model families:
+- Invalid types, `min_tokens > max_tokens` (`max_output_tokens` on Responses),
+  or `min_tokens` exceeding the server's `--max-output-tokens` limit fail
+  closed with HTTP 400.
+- `min_tokens`: while fewer than `min_tokens` tokens have been generated
+  (0-based emitted index `< min_tokens`), model stop/EOS token IDs are masked
+  out of logits before sampling (preserving a strict grammar mask if only stop
+  tokens remain legal), model EOS/protocol-marker halts are suppressed, client
+  `stop` / `stop_sequences` strings are skipped, and the repetition loop guard
+  is suppressed. Once `min_tokens` tokens have been generated, EOS, explicit
+  client `stop` strings, and the loop guard resume normally.
+- `ignore_eos`: suppresses model EOS/protocol-marker termination without
+  masking logits, disables the repetition loop guard so fixed-length runs reach
+  `max_tokens` (`finish_reason: "length"`), and still honors explicit client
+  `stop` / `stop_sequences` once `min_tokens` is satisfied.
+- Active grammars (`response_format`, strict tools, or `tool_decoding_assistance`):
+  if a grammar terminates on a stop token while stop is suppressed (`ignore_eos: true`
+  or below `min_tokens`), the finished grammar is dropped and generation
+  continues unconstrained while maintaining bitwise `spec == decode` invariance.
+- Chat/output parsers suppress post-EOS protocol-marker errors and halts while
+  stop is suppressed so fixed-length continuations stream cleanly across every
+  family.
+
 **Request capacity failures.** A request refused for decode-lane capacity or
 an attributable host-side decode validation failure is retryable: JSON returns
 HTTP 429 with `Retry-After: 1`. Chat errors carry `type: rate_limit_error`,

@@ -796,3 +796,77 @@ fn normal_image_parts_render_native_pad_but_text_pad_spelling_stays_literal() {
     assert!(rendered.contains("[literal:Literal <|media_pad|> before ]<|media_pad|>[literal: after]"));
     assert!(!rendered.contains("base64"));
 }
+
+#[test]
+fn stop_policy_streams_past_message_close_without_buffering_raw_markup() {
+    use super::{close, open, END};
+    use deepseek_recipe::stream::OutputChunk;
+
+    let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+    let mut parser = KimiOutputParser::new(KimiParserOptions {
+        thinking: true,
+        tools: None,
+        stop_sequences: vec![],
+    })
+    .with_stop_policy(ignore);
+
+    let mut emitted_before_finish = String::new();
+    let collect = |chunks: Vec<OutputChunk>, dest: &mut String| {
+        for chunk in chunks {
+            if let OutputChunk::Raw { content } = chunk {
+                dest.push_str(&content);
+            }
+        }
+    };
+    collect(
+        parser.push(&format!(
+            "plan{}{}Hello.{}{}{}",
+            close("think"),
+            open("response", &[]),
+            close("response"),
+            close("message"),
+            END
+        )),
+        &mut emitted_before_finish,
+    );
+    assert_eq!(emitted_before_finish, "Hello.");
+    assert_eq!(parser.stop(), None);
+
+    // Post-message continuation MUST stream incrementally BEFORE finish(), and MUST NOT
+    // leak raw XTML tags (`<|open|>...<|sep|>`, `<|close|>...<|sep|>`, `<|end_of_msg|>`).
+    collect(
+        parser.push(&format!("{}next chunk ", open("message", &[("role", "user".into())]))),
+        &mut emitted_before_finish,
+    );
+    assert_eq!(
+        emitted_before_finish, "Hello.next chunk ",
+        "post-message text must stream incrementally instead of freezing in Mode::End"
+    );
+    collect(
+        parser.push(&format!("{}still going{}", close("message"), END)),
+        &mut emitted_before_finish,
+    );
+    assert_eq!(emitted_before_finish, "Hello.next chunk still going");
+    assert_eq!(parser.stop(), None);
+    let tail = parser.finish();
+    assert!(tail.is_empty(), "nothing should be buffered until finish: {tail:?}");
+
+    // Once min_tokens clears (`set_stop_suppressed(false)`), a later END still terminates cleanly.
+    let mut min_p = KimiOutputParser::new(KimiParserOptions {
+        thinking: false,
+        tools: None,
+        stop_sequences: vec![],
+    })
+    .with_stop_policy(cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 2 });
+    let mut text = String::new();
+    collect(
+        min_p.push(&format!("A{}{}B", close("response"), close("message"))),
+        &mut text,
+    );
+    assert_eq!(min_p.stop(), None);
+    min_p.set_stop_suppressed(false);
+    collect(min_p.push(&format!("C{END}ignored")), &mut text);
+    collect(min_p.finish(), &mut text);
+    assert_eq!(text, "ABC");
+    assert!(matches!(min_p.stop(), Some(crate::openai::chat::glm5::GlmStop::Marker(m)) if m == END));
+}

@@ -1003,3 +1003,42 @@ fn claude_code_billing_header_is_not_part_of_the_system_prompt() {
             {"type":"text","text":"Use tools."}]}), true).unwrap();
     assert_eq!(turn.system.as_deref(), Some("Keep answers short.\nUse tools."), "instructions after the header line stay");
 }
+
+#[test]
+fn ignore_eos_and_min_tokens_are_parsed_and_validated() {
+    let (turn, _) = super::request::parse(
+        &json!({
+            "model": "m",
+            "max_tokens": 32,
+            "ignore_eos": true,
+            "min_tokens": 12,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+        true,
+    )
+    .unwrap();
+    assert!(turn.sampling.ignore_eos);
+    assert_eq!(turn.sampling.min_tokens, Some(12));
+
+    let (default_turn, _) = super::request::parse(
+        &json!({
+            "model": "m",
+            "max_tokens": 32,
+            "ignore_eos": null,
+            "min_tokens": null,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+        true,
+    )
+    .unwrap();
+    assert!(!default_turn.sampling.ignore_eos);
+    assert_eq!(default_turn.sampling.min_tokens, None);
+
+    for bad in [
+        json!({"model":"m","max_tokens":8,"ignore_eos":"yes","messages":[{"role":"user","content":"hi"}]}),
+        json!({"model":"m","max_tokens":8,"min_tokens":-1,"messages":[{"role":"user","content":"hi"}]}),
+        json!({"model":"m","max_tokens":8,"min_tokens":"5","messages":[{"role":"user","content":"hi"}]}),
+    ] {
+        assert!(super::request::parse(&bad, true).is_err(), "{bad}");
+    }
+}

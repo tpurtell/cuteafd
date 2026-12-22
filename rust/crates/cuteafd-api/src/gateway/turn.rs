@@ -91,6 +91,10 @@ pub struct Sampling {
     pub top_k: Option<u32>,
     pub stop: Vec<String>,
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub ignore_eos: bool,
+    #[serde(default)]
+    pub min_tokens: Option<u32>,
 }
 
 /// Reasoning controls, normalized across protocols.

@@ -266,3 +266,27 @@ mod streamed_args {
         assert!(serde_json::from_str::<Value>(&assembled(&streamed)).is_err());
     }
 }
+
+#[test]
+fn stop_policy_continues_past_mistral_tool_markers_without_tools() {
+    use crate::openai::chat::glm5::TextParser;
+    use deepseek_recipe::stream::OutputChunk;
+
+    let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+    let mut parser = MistralOutputParser::new(MistralParserOptions {
+        tools: None,
+        stop_sequences: vec![],
+    })
+    .with_stop_policy(ignore);
+    let mut chunks = parser.push(&format!("alpha{TOOL_CALLS}beta{ARGS}gamma"));
+    chunks.extend(parser.finish());
+    assert_eq!(parser.stop(), None);
+    let content: String = chunks
+        .iter()
+        .filter_map(|c| match c {
+            OutputChunk::Raw { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(content, "alphabetagamma");
+}

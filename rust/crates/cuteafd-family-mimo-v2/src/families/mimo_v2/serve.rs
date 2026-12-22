@@ -413,14 +413,19 @@ impl Active<'_> {
         self.keyed_history.push(token);
         let generated_before = self.generated;
         self.generated += 1;
-        self.looped = self.loop_abort.push(token);
+        let policy = self.job.stop_policy();
+        self.looped = self.loop_abort.push_with_policy(token, generated_before, policy);
         self.buffered += 1;
         let is_stop_token = self.job.stop_token_ids.contains(&token);
-        let suppressed = self.job.stop_policy().eos_stop_suppressed(generated_before);
-        // A grammar that accepted one of its stop tokens has ended the request.
-        let stop = (is_stop_token && !suppressed)
-            || self.constraint.as_ref().is_some_and(|state| state.terminated());
-        if !is_stop_token && !stop {
+        let suppressed = policy.eos_stop_suppressed(generated_before);
+        // A grammar that accepted one of its stop tokens ends the request unless stop is
+        // suppressed, in which case drop the finished grammar and continue unconstrained.
+        let grammar_terminated = self.constraint.as_ref().is_some_and(|state| state.terminated());
+        if grammar_terminated && suppressed {
+            self.constraint = None;
+        }
+        let stop = !suppressed && (is_stop_token || grammar_terminated);
+        if !is_stop_token && !grammar_terminated && !stop {
             if let Some(content) = self.decoder.step(token)? {
                 self.send(InferenceChunk::Text { content, content_tokens: self.buffered })?;
                 self.buffered = 0;

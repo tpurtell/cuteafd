@@ -1982,7 +1982,7 @@ Benchmark cards report the resolved drafter placement, process CUDA owner and le
 | `HOST_WAIT` | `block` | `spin`, `block` | Serving host-thread wait mode. |
 | `IDLE_PARK_SECONDS` | `30` | positive number | Park polling threads after this idle time. |
 | `THERMAL` | `on` | `on`, `off` | NVML thermal sampling for stats/bench reports. |
-| `LOOP_ABORT_RUN`, `LOOP_ABORT_COPIES`, `LOOP_FAST_SPAN`, `LOOP_FAST_COPIES` | 512, 8, 1024, 8 | integers | Loop-abort rule guards; 0 disables. |
+| `LOOP_ABORT_RUN`, `LOOP_ABORT_COPIES`, `LOOP_FAST_SPAN`, `LOOP_FAST_COPIES` | 512, 8, 1024, 8 | integers | Loop-abort rule guards; 0 disables (suppressed under `ignore_eos` or below `min_tokens`). |
 | `PROBE_DUMP_ROOT` | unset | existing absolute dir | Remote bench probe dump root. |
 | `COORDINATOR_DOCKER_INFERENCE`, `COORDINATOR_DOCKER_DEV`, `SPARK_EXPERT_DOCKER_*` | release/dev image names | image ref | Image selection. |
 

@@ -678,3 +678,77 @@ fn installed_ernie_official_token_ids_match_api_build() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn stop_policy_continues_past_eos_and_post_eos_protocol_markers_without_error() {
+    use crate::openai::chat::glm5::TextParser;
+    use deepseek_recipe::stream::OutputChunk;
+
+    // Default policy still fails on unexpected `<|ernie:im_start|>` after content.
+    let mut strict = ErnieOutputParser::new(ErnieParserOptions {
+        thinking: false,
+        tools: None,
+        stop_sequences: vec![],
+    })
+    .unwrap();
+    let _ = strict.push(&format!("Hello{START}user\nnext"));
+    assert!(strict.error().is_some());
+
+    // ignore_eos=true: drops END, MASK, START, THINK, CALL/CALL_END (no tools) cleanly.
+    let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+    let wire = format!(
+        "plan{THINK_END}first{END}{START}user\nhi{MASK}{THINK}again{CALL}x{CALL_END}tail"
+    );
+    for step in [1usize, 5, wire.len()] {
+        let mut parser = ErnieOutputParser::new(ErnieParserOptions {
+            thinking: true,
+            tools: None,
+            stop_sequences: vec![],
+        })
+        .unwrap()
+        .with_stop_policy(ignore);
+        let mut chunks = Vec::new();
+        let chars: Vec<char> = wire.chars().collect();
+        for win in chars.chunks(step) {
+            let s: String = win.iter().collect();
+            chunks.extend(parser.push(&s));
+        }
+        chunks.extend(parser.finish());
+        assert_eq!(parser.error(), None, "step={step}");
+        assert_eq!(parser.stop(), None, "step={step}");
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::Raw { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "firstuser\nhiagainxtail", "step={step}");
+    }
+
+    // min_tokens>0: once min_tokens passes (`set_stop_suppressed(false)`), `<|ernie:im_start|>`
+    // still drops without error, while a later `END` terminates cleanly.
+    let mut min_parser = ErnieOutputParser::new(ErnieParserOptions {
+        thinking: false,
+        tools: None,
+        stop_sequences: vec![],
+    })
+    .unwrap()
+    .with_stop_policy(cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 2 });
+    let mut out = min_parser.push(&format!("a{END}{START}b"));
+    assert_eq!(min_parser.error(), None);
+    assert_eq!(min_parser.stop(), None);
+    min_parser.set_stop_suppressed(false);
+    out.extend(min_parser.push(&format!("{START}c{END}trailing")));
+    out.extend(min_parser.finish());
+    assert_eq!(min_parser.error(), None);
+    assert!(matches!(min_parser.stop(), Some(GlmStop::Marker(m)) if m == END));
+    let text: String = out
+        .iter()
+        .filter_map(|c| match c {
+            OutputChunk::Raw { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "abc");
+}

@@ -261,3 +261,27 @@ fn check_container_splits(case: &Value, reason: &str, call: &str, expected: &Val
         }
     }
 }
+
+#[test]
+fn stop_policy_continues_past_ling_role_and_eos_markers() {
+    let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+    let mut parser = GlmOutputParser::new(GlmParserOptions {
+        thinking: false,
+        tools: None,
+        stop_sequences: vec![],
+        id: "ling".into(),
+    })
+    .with_ling_roles()
+    .with_stop_policy(ignore);
+    let mut chunks = parser.push("alpha<|role_end|><role>USER</role>beta<|endoftext|>gamma");
+    chunks.extend(parser.finish());
+    assert_eq!(parser.stop(), None);
+    let content: String = chunks
+        .iter()
+        .filter_map(|c| match c {
+            OutputChunk::Raw { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(content, "alphaUSERbetagamma");
+}

@@ -1247,9 +1247,19 @@ fn build_shielded(
             _ => return Err(Rejection::bad(format!("model must be {}", profile.id))),
         }
     };
-    let max_tokens = limits.requested_output(converted.inference_options.max_tokens).map_err(Rejection::bad)?;
+    let requested_max = converted.inference_options.max_tokens;
+    let max_tokens = limits.requested_output(requested_max).map_err(Rejection::bad)?;
+    if let Some(requested_max) = requested_max {
+        if min_tokens > requested_max as usize {
+            return Err(Rejection::bad(format!(
+                "min_tokens ({min_tokens}) cannot exceed max_tokens ({requested_max})"
+            )));
+        }
+    }
     if min_tokens > max_tokens {
-        return Err(Rejection::bad("min_tokens must be less than or equal to max_tokens"));
+        return Err(Rejection::bad(format!(
+            "min_tokens ({min_tokens}) exceeds server max_output_tokens limit ({max_tokens})"
+        )));
     }
     // Tekken retains the user's schema in the prompt even when the
     // output grammar permits any JSON object or array.
@@ -1308,6 +1318,11 @@ fn build_shielded(
     // atomically until complete and validated.
     let stream_args = streaming;
     let stop_sequences = converted.parsing_options.stop_sequences.clone();
+    let stop_policy = cuteafd_core::StopPolicy { ignore_eos, min_tokens };
+    // When min_tokens > 0, defer client stop-string matching to GlmStreamProcessor so
+    // stop strings never terminate generation while generated < min_tokens (vLLM parity).
+    let parser_stops: Vec<String> = if min_tokens > 0 { Vec::new() } else { stop_sequences.clone() };
+    let processor_stops: Vec<String> = if min_tokens > 0 { stop_sequences.clone() } else { Vec::new() };
     let id = receipt.as_ref().map_or_else(prefill_timing::completion_id, |r| r.id().to_owned());
     let tap = Arc::new(Mutex::new(Tap::default()));
     // Created here so the engine and the response renderer share one handle.
@@ -1355,11 +1370,12 @@ fn build_shielded(
             let parser = ergo::ErgoOutputParser::with_stream_args(ergo::ErgoParserOptions {
                 thinking: thinking.enabled,
                 tools: offered.then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone(),
-            }, stream_args);
+                stop_sequences: parser_stops.clone(),
+            }, stream_args).with_stop_policy(stop_policy);
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
-                thinking.enabled.then_some(ergo::THINK_CLOSE), &stop_sequences);
-            (prompt, Vec::new(), OutputProcessor::Ergo(glm5::GlmStreamProcessor::new(generator, parser)))
+                thinking.enabled.then_some(ergo::THINK_CLOSE), &parser_stops);
+            (prompt, Vec::new(), OutputProcessor::Ergo(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Ernie55Flash(encoding), raw, thinking)) => {
             let (prompt, spans) = encoding.render(&raw, &thinking).map_err(Rejection::bad)?;
@@ -1368,10 +1384,12 @@ fn build_shielded(
                 thinking: thinking.enabled,
                 tools: (tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
                     .then(|| converted.conversation.tools.clone()),
-                stop_sequences: stop_sequences.clone() }, stream_args).map_err(Rejection::bad)?;
+                stop_sequences: parser_stops.clone() }, stream_args).map_err(Rejection::bad)?
+                .with_stop_policy(stop_policy);
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
-                thinking.enabled.then_some(ernie55_flash::THINK_END), &stop_sequences);
-            (prompt, Vec::new(), OutputProcessor::Ernie55Flash(glm5::GlmStreamProcessor::new(generator, parser)))
+                thinking.enabled.then_some(ernie55_flash::THINK_END), &parser_stops);
+            (prompt, Vec::new(), OutputProcessor::Ernie55Flash(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Qwen4Moe(encoding), raw, thinking)) => {
             let mut options = qwen4_moe::Options::from_chat(&raw).map_err(Rejection::bad)?;
@@ -1395,11 +1413,12 @@ fn build_shielded(
                 .as_ref()
                 .map(|constraints| constraints.outcomes().clone())
                 .unwrap_or_default();
-            let parser = qwen4_moe::output::OutputParser::new(&encoding, thinking.enabled, stop_sequences.clone())
+            let parser = qwen4_moe::output::OutputParser::new(&encoding, thinking.enabled, parser_stops.clone())
                 .with_tools(permitted, parallel)
                 .with_stream_args(stream_args, outcomes)
-                .with_ignore_eos(ignore_eos);
-            (prompt, Vec::new(), OutputProcessor::Qwen4Moe(glm5::GlmStreamProcessor::new(generator, parser)))
+                .with_stop_policy(stop_policy);
+            (prompt, Vec::new(), OutputProcessor::Qwen4Moe(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Kimi(encoding), mut raw, thinking)) => {
             // Keep selected tools and the rendered declaration in agreement.
@@ -1415,8 +1434,9 @@ fn build_shielded(
             let parser = kimi::KimiOutputParser::with_stream_args(kimi::KimiParserOptions { thinking:thinking.enabled,
                 tools:(tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
                     .then(|| converted.conversation.tools.clone()),
-                stop_sequences:converted.parsing_options.stop_sequences.clone() }, stream_args);
-            (prompt, Vec::new(), OutputProcessor::Kimi(glm5::GlmStreamProcessor::new(generator, parser)))
+                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
+            (prompt, Vec::new(), OutputProcessor::Kimi(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Ling3(encoding), raw, thinking)) => {
             let tool_choice = match (selection.name(), selection.required) {
@@ -1435,9 +1455,11 @@ fn build_shielded(
             };
             let parser = glm5::GlmOutputParser::with_stream_args(glm5::GlmParserOptions {
                 thinking: thinking.enabled, tools: tools_offered.then(|| converted.conversation.tools.clone()),
-                stop_sequences: stop_sequences.clone(), id: id.clone() }, stream_args).with_ling_roles()
-                .with_json_answer(response_validator.is_some());
-            (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
+                stop_sequences: parser_stops.clone(), id: id.clone() }, stream_args).with_ling_roles()
+                .with_json_answer(response_validator.is_some())
+                .with_stop_policy(stop_policy);
+            (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Glm(encoding), raw, thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1454,9 +1476,11 @@ fn build_shielded(
             };
             let parser = glm5::GlmOutputParser::with_stream_args(glm5::GlmParserOptions { thinking: thinking.enabled,
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone(), id: id.clone() }, stream_args)
-                .with_json_answer(response_validator.is_some());
-            (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
+                stop_sequences: parser_stops.clone(), id: id.clone() }, stream_args)
+                .with_json_answer(response_validator.is_some())
+                .with_stop_policy(stop_policy);
+            (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Step5(encoding), raw, _thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1472,11 +1496,12 @@ fn build_shielded(
             };
             let parser = step5::Step5OutputParser::with_stream_args(step5::Step5ParserOptions {
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
+                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
             // Step-5's template always opens reasoning, as does its native parser.
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
-                Some(qwen4::parser::THINK_CLOSE), &stop_sequences);
-            (prompt, Vec::new(), OutputProcessor::Step5(glm5::GlmStreamProcessor::new(generator, parser)))
+                Some(qwen4::parser::THINK_CLOSE), &parser_stops);
+            (prompt, Vec::new(), OutputProcessor::Step5(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Muse(encoding), raw, thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1494,8 +1519,9 @@ fn build_shielded(
                 prefilled_user: !thinking.enabled,
                 tools: (tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
                     .then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
-            (prompt, Vec::new(), OutputProcessor::Muse(glm5::GlmStreamProcessor::new(generator, parser)))
+                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
+            (prompt, Vec::new(), OutputProcessor::Muse(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Mistral(encoding), raw, _thinking)) => {
             let options = mistral::MistralPromptOptions {
@@ -1508,8 +1534,9 @@ fn build_shielded(
             };
             let parser = mistral::MistralOutputParser::with_stream_args(mistral::MistralParserOptions {
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
-            (prompt, Vec::new(), OutputProcessor::Mistral(glm5::GlmStreamProcessor::new(generator, parser)))
+                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
+            (prompt, Vec::new(), OutputProcessor::Mistral(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Inkling(encoding), raw, _thinking)) => {
             let options = inkling2::InklingPromptOptions {
@@ -1518,8 +1545,9 @@ fn build_shielded(
             let parser = inkling2::InklingOutputParser::with_stream_args(inkling2::InklingParserOptions {
                 tools: (tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
                     .then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
-            (prompt, Vec::new(), OutputProcessor::Inkling(glm5::GlmStreamProcessor::new(generator, parser)))
+                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
+            (prompt, Vec::new(), OutputProcessor::Inkling(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Hy4Flash(encoding), raw, thinking)) => {
             let options = hy4_flash::Hy4PromptOptions {
@@ -1531,9 +1559,11 @@ fn build_shielded(
                 thinking: thinking.enabled,
                 tools: (tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
                     .then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone(),
-                id: id.clone() }, stream_args).with_json_answer(response_validator.is_some());
-            (prompt, Vec::new(), OutputProcessor::Hy4Flash(glm5::GlmStreamProcessor::new(generator, parser)))
+                stop_sequences: parser_stops.clone(),
+                id: id.clone() }, stream_args).with_json_answer(response_validator.is_some())
+                .with_stop_policy(stop_policy);
+            (prompt, Vec::new(), OutputProcessor::Hy4Flash(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::MiniMax(encoding), raw, _thinking)) => {
             let options = minimax::MiniMaxPromptOptions {
@@ -1541,8 +1571,9 @@ fn build_shielded(
             let prompt = encoding.render(&raw, &options).map_err(Rejection::bad)?;
             let parser = minimax::MiniMaxOutputParser::new(minimax::MiniMaxParserOptions {
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone() });
-            (prompt, Vec::new(), OutputProcessor::MiniMax(glm5::GlmStreamProcessor::new(generator, parser)))
+                stop_sequences: parser_stops.clone() }).with_stop_policy(stop_policy);
+            (prompt, Vec::new(), OutputProcessor::MiniMax(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Qwen(encoding), raw, thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1559,10 +1590,11 @@ fn build_shielded(
             };
             let parser = qwen4::QwenOutputParser::with_stream_args(qwen4::QwenParserOptions { thinking: thinking.enabled,
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
+                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
-                thinking.enabled.then_some(qwen4::parser::THINK_CLOSE), &stop_sequences);
-            (prompt, Vec::new(), OutputProcessor::Qwen(glm5::GlmStreamProcessor::new(generator, parser)))
+                thinking.enabled.then_some(qwen4::parser::THINK_CLOSE), &parser_stops);
+            (prompt, Vec::new(), OutputProcessor::Qwen(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         Some((Templated::Lfm3(encoding), raw, thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1578,20 +1610,26 @@ fn build_shielded(
             };
             let parser = lfm3::Lfm3OutputParser::with_stream_args(lfm3::Lfm3ParserOptions { thinking: thinking.enabled,
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
+                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
-                thinking.enabled.then_some(lfm3::parser::THINK_CLOSE), &stop_sequences);
-            (prompt, Vec::new(), OutputProcessor::Lfm3(glm5::GlmStreamProcessor::new(generator, parser)))
+                thinking.enabled.then_some(lfm3::parser::THINK_CLOSE), &parser_stops);
+            (prompt, Vec::new(), OutputProcessor::Lfm3(glm5::GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(stop_policy, processor_stops.clone())))
         }
         None => {
             let json_answer = response_validator.is_some() && !converted.parsing_options.tool_call_initial_stage;
-            let parser = deepseek::parser::DeepseekOutputParser::with_stream_args(converted.parsing_options, stream_args);
+            let mut parsing_options = converted.parsing_options;
+            if min_tokens > 0 {
+                parsing_options.stop_sequences.clear();
+            }
+            let parser = deepseek::parser::DeepseekOutputParser::with_stream_args(parsing_options, stream_args);
             let parser = JsonAnswer::new(parser, json_answer,
                 converted.conversation.thinking_mode.then_some(deepseek_recipe::stream::state_machine::REASONING_END_LABEL),
-                &stop_sequences);
+                &parser_stops);
             if expanded_media_probe {
                 // Supplied native ids already contain image rows; do not render another prompt.
-                (String::new(), Vec::new(), OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, parser)))
+                (String::new(), Vec::new(), OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, parser)
+                    .with_stop_policy(stop_policy, processor_stops.clone())))
             } else {
             if !v41_isolated {
                 shield.tool_definitions(&mut converted.conversation.tools, &profile.literal_tokens);
@@ -1622,7 +1660,8 @@ fn build_shielded(
                 rendered
             };
             (rendered.prompt, rendered.image_sources,
-                OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, parser)))
+                OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, parser)
+                    .with_stop_policy(stop_policy, processor_stops.clone())))
             }
         }
     };
@@ -4275,5 +4314,118 @@ mod tests {
             );
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn min_tokens_error_distinguishes_client_max_tokens_from_server_limit() {
+        let limits = NativeLimits::new(262_144, 131_072).unwrap();
+        let cases: &[(Option<u32>, usize, &str)] = &[
+            (Some(8), 9, "min_tokens (9) cannot exceed max_tokens (8)"),
+            (
+                Some(200_000),
+                200_000,
+                "min_tokens (200000) exceeds server max_output_tokens limit (131072)",
+            ),
+            (
+                None,
+                200_000,
+                "min_tokens (200000) exceeds server max_output_tokens limit (131072)",
+            ),
+            (
+                Some(200_000),
+                250_000,
+                "min_tokens (250000) cannot exceed max_tokens (200000)",
+            ),
+        ];
+        for &(max_tokens, min_tokens, expected) in cases {
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+            let app = router_for_model(
+                tx,
+                limits,
+                Arc::new(Mutex::new(Value::Null)),
+                std::time::Duration::from_secs(5),
+                ConsoleHub::disabled(),
+                ModelProfile::default(),
+            );
+            let mut body = json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "min_tokens": min_tokens,
+            });
+            if let Some(max) = max_tokens {
+                body["max_tokens"] = json!(max);
+            }
+            let response = app
+                .oneshot(
+                    axum::http::Request::post("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.contains(expected), "expected `{expected}` in `{text}`");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_completions_skips_client_stop_below_min_tokens_then_stops_at_or_above() {
+        let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+        let worker = tokio::spawn(async move {
+            let job = rx.recv().await.unwrap();
+            assert_eq!(job.min_tokens, 3);
+            assert!(job.ignore_eos);
+            for event in [
+                InferenceChunk::Ready {
+                    system_fingerprint: None,
+                    prompt_usage: PromptUsage { prompt_tokens: 4, prompt_cache_hit_tokens: 0 },
+                },
+                InferenceChunk::Text { content: "STOP".into(), content_tokens: 1 },
+                InferenceChunk::Text { content: " one ".into(), content_tokens: 1 },
+                InferenceChunk::Text { content: "STOP".into(), content_tokens: 1 },
+                InferenceChunk::Text { content: " two ".into(), content_tokens: 1 },
+                InferenceChunk::Text { content: "STOP".into(), content_tokens: 1 },
+                InferenceChunk::Text { content: " ignored".into(), content_tokens: 1 },
+                InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length },
+            ] {
+                let _ = job.events.send(Ok(event));
+            }
+        });
+        let app = router_for_model(
+            tx,
+            NativeLimits::default(),
+            Arc::new(Mutex::new(Value::Null)),
+            std::time::Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            ModelProfile::default(),
+        );
+        let body = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "disabled"},
+            "max_tokens": 16,
+            "min_tokens": 3,
+            "ignore_eos": true,
+            "stop": ["STOP"],
+        });
+        let response = app
+            .oneshot(
+                axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["choices"][0]["message"]["content"], "STOP one STOP two ");
+        assert_eq!(payload["choices"][0]["finish_reason"], "stop");
+        worker.await.unwrap();
     }
 }

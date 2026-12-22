@@ -2009,3 +2009,129 @@ async fn ling_chat_responses_share_reasoning_and_effective_tool_stops() {
         }
     }
 }
+
+#[tokio::test]
+async fn messages_and_responses_forward_ignore_eos_and_min_tokens_to_native_engine() {
+    let mut profile = ModelProfile::new("test-glm", ModelEncoding::Glm(Arc::new(glm5::fixtures::encoding())));
+    profile.gateway = Some(Arc::new(GatewayMount {
+        models: crate::gateway::ModelMap::official_names(profile.id.clone()),
+        snapshot: None,
+        search: None,
+        gate: None,
+        origins: Default::default(),
+    }));
+    let (tx, mut rx) = mpsc::channel::<NativeRequest>(4);
+    let seen = Arc::new(Mutex::new(Vec::<(bool, usize)>::new()));
+    let seen_worker = seen.clone();
+    tokio::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            seen_worker.lock().unwrap().push((job.ignore_eos, job.min_tokens));
+            for event in [
+                InferenceChunk::Ready {
+                    system_fingerprint: None,
+                    prompt_usage: PromptUsage { prompt_tokens: 4, prompt_cache_hit_tokens: 0 },
+                },
+                InferenceChunk::Text { content: "ok".into(), content_tokens: 1 },
+                InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length },
+            ] {
+                let _ = job.events.send(Ok(event));
+            }
+        }
+    });
+    let app = router_for_model(
+        tx,
+        NativeLimits::default(),
+        Arc::new(Mutex::new(Value::Null)),
+        std::time::Duration::from_secs(5),
+        ConsoleHub::disabled(),
+        profile,
+    );
+
+    // /v1/messages forwards ignore_eos & min_tokens and enforces min_tokens <= max_tokens.
+    let res = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-glm",
+                        "max_tokens": 16,
+                        "ignore_eos": true,
+                        "min_tokens": 10,
+                        "messages": [{"role": "user", "content": "Hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+
+    let bad_msg = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-glm",
+                        "max_tokens": 8,
+                        "min_tokens": 9,
+                        "messages": [{"role": "user", "content": "Hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_msg.status(), StatusCode::BAD_REQUEST);
+
+    // /v1/responses forwards ignore_eos & min_tokens and enforces min_tokens <= max_output_tokens.
+    let res = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-glm",
+                        "max_output_tokens": 24,
+                        "ignore_eos": true,
+                        "min_tokens": 12,
+                        "input": "Hi"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-glm",
+                        "max_output_tokens": 8,
+                        "min_tokens": 9,
+                        "input": "Hi"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    assert_eq!(*seen.lock().unwrap(), vec![(true, 10), (true, 12)]);
+}

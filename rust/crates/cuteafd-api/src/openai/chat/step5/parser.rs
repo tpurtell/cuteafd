@@ -24,6 +24,11 @@ impl Step5OutputParser {
         Self(QwenOutputParser::with_turn_markers_and_stream_args(QwenParserOptions { thinking: true,
             tools: options.tools, stop_sequences: options.stop_sequences }, &super::STOP_MARKERS, stream_args))
     }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.0 = self.0.with_stop_policy(policy);
+        self
+    }
 }
 
 impl crate::openai::chat::json_answer::JsonContent for Step5OutputParser {
@@ -37,4 +42,5 @@ impl TextParser for Step5OutputParser {
     fn finish(&mut self) -> Vec<OutputChunk> { self.0.finish() }
     fn stop(&self) -> Option<&GlmStop> { self.0.stop() }
     fn tool_calls(&self) -> usize { self.0.tool_calls() }
+    fn set_stop_suppressed(&mut self, suppressed: bool) { self.0.set_stop_suppressed(suppressed) }
 }

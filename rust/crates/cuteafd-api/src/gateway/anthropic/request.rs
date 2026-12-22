@@ -207,6 +207,18 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
     turn.sampling.temperature = float(value, "temperature")?;
     turn.sampling.top_p = float(value, "top_p")?;
     turn.sampling.top_k = number(value, "top_k")?;
+    turn.sampling.ignore_eos = match value.get("ignore_eos") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| GatewayError::invalid("ignore_eos must be boolean"))?,
+    };
+    turn.sampling.min_tokens = match value.get("min_tokens") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| GatewayError::invalid("min_tokens must be a non-negative integer"))?,
+        ),
+    };
     if let Some(thinking) = value.get("thinking") {
         turn.reasoning.enabled = Some(match string(thinking, "type")?.as_str() {
             "enabled" | "adaptive" => true,

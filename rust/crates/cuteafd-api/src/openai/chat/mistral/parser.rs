@@ -110,6 +110,7 @@ pub struct MistralOutputParser {
     /// The open call's `ToolCall` was emitted to the client: a call that turns
     /// out unreadable has already been streamed and cannot be retracted.
     streamed: bool,
+    stop_suppressed: bool,
 }
 
 impl MistralOutputParser {
@@ -123,7 +124,16 @@ impl MistralOutputParser {
         options.stop_sequences.retain(|sequence| !sequence.is_empty());
         Self { options, mode: Mode::Content, pending: String::new(), call: None, calls: 0,
             content_started: false, held_whitespace: String::new(), stop: None,
-            stream_args: ArgStream::new(stream_args), streamed: false }
+            stream_args: ArgStream::new(stream_args), streamed: false, stop_suppressed: false }
+    }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self
+    }
+
+    pub fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
     }
 
     fn tools_enabled(&self) -> bool { self.options.tools.is_some() }
@@ -179,7 +189,11 @@ impl MistralOutputParser {
                 self.call = Some(Call { text: TOOL_CALLS.into(), before, ..Call::default() });
                 self.mode = Mode::Name;
             }
-            Marker::Stop => self.halt(GlmStop::Marker(marker)),
+            Marker::Stop => {
+                if !self.stop_suppressed {
+                    self.halt(GlmStop::Marker(marker));
+                }
+            }
             Marker::Sequence => self.halt(GlmStop::Sequence(marker)),
         }
         self.mode != Mode::Done
@@ -399,6 +413,8 @@ impl TextParser for MistralOutputParser {
 
     /// Parsed tool calls so far; a lost call never counts.
     fn tool_calls(&self) -> usize { self.calls }
+
+    fn set_stop_suppressed(&mut self, suppressed: bool) { MistralOutputParser::set_stop_suppressed(self, suppressed) }
 }
 
 /// Characters that cannot be part of a tool name.

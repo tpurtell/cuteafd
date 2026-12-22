@@ -336,3 +336,37 @@ fn inkling2_mini_generation_and_dictsort_tool_calls_render() {
         "case-sensitive dictsort must place 'A' before 'a' before 'z': {prompt}"
     );
 }
+
+#[test]
+fn stop_policy_continues_past_eos_and_post_eos_markers_without_error() {
+    use super::{CALL, END, EOS, MODEL, TEXT, THINK};
+    use crate::openai::chat::glm5::TextParser;
+    use deepseek_recipe::stream::OutputChunk;
+
+    let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+    let wire = format!("{MODEL}{TEXT}first{EOS}{MODEL}second{THINK}third{END}{MODEL}{CALL}fourth");
+    for step in [1usize, 5, wire.len()] {
+        let mut parser = InklingOutputParser::new(InklingParserOptions {
+            tools: None,
+            stop_sequences: vec![],
+        })
+        .with_stop_policy(ignore);
+        let mut chunks = Vec::new();
+        let chars: Vec<char> = wire.chars().collect();
+        for win in chars.chunks(step) {
+            let s: String = win.iter().collect();
+            chunks.extend(TextParser::push(&mut parser, &s));
+        }
+        chunks.extend(TextParser::finish(&mut parser));
+        assert_eq!(TextParser::error(&parser), None, "step={step}");
+        assert_eq!(parser.stop(), None, "step={step}");
+        let content: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::Raw { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content, "firstsecondthirdfourth", "step={step}");
+    }
+}

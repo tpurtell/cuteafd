@@ -228,6 +228,11 @@ pub struct ErnieOutputParser {
     error: Option<String>,
     done: bool,
     stream_args: ArgStream,
+    /// Model stop/EOS markers are currently suppressed (`ignore_eos` or `< min_tokens`).
+    stop_suppressed: bool,
+    /// Request enabled `ignore_eos` or `min_tokens > 0`: post-EOS protocol markers
+    /// (such as `<|ernie:im_start|>`) are dropped instead of failing the response.
+    allow_post_stop_markers: bool,
 }
 
 impl ErnieOutputParser {
@@ -240,7 +245,14 @@ impl ErnieOutputParser {
         let schemas = options.tools.iter().flatten().map(|tool| Ok((tool.name.clone(), Schema::new(tool)?)))
             .collect::<Result<_, String>>()?;
         Ok(Self { options, schemas, mode, pending: String::new(), raw: String::new(), call: None, block_calls: 0,
-            after_block: false, calls: 0, stop: None, error: None, done: false, stream_args: ArgStream::new(stream_args) })
+            after_block: false, calls: 0, stop: None, error: None, done: false, stream_args: ArgStream::new(stream_args),
+            stop_suppressed: false, allow_post_stop_markers: false })
+    }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self.allow_post_stop_markers = policy.ignore_eos || policy.min_tokens > 0;
+        self
     }
 
     fn emit(&self, text: String, out: &mut Vec<OutputChunk>) {
@@ -316,19 +328,34 @@ impl ErnieOutputParser {
         match marker.as_str() {
             _ if client => self.end(GlmStop::Sequence(marker)),
             THINK_END if reasoning => self.mode = Mode::Content,
-            END | MASK if !reasoning => {
-                let trailing = !self.pending.trim().is_empty();
-                self.end(GlmStop::Marker(marker));
-                if trailing { self.fail("ERNIE unexpected text after assistant end".into()); }
+            END | MASK => {
+                if self.stop_suppressed {
+                    // Stop suppressed: drop the turn-end marker and keep streaming.
+                } else if !reasoning || self.allow_post_stop_markers {
+                    let trailing = !self.pending.trim().is_empty();
+                    self.end(GlmStop::Marker(marker));
+                    if trailing && !self.allow_post_stop_markers {
+                        self.fail("ERNIE unexpected text after assistant end".into());
+                    }
+                } else {
+                    self.fail(format!("ERNIE unexpected generated protocol marker {marker} in reasoning"));
+                }
             }
             // No tools declared: a generated call marker ends the turn as a
-            // plain stop. Text before it is kept; the marker and everything
-            // after it are dropped, never parsed or sent as tool_calls.
-            CALL | CALL_END if !tools => self.end(GlmStop::Marker(marker)),
+            // plain stop unless stop is suppressed.
+            CALL | CALL_END if !tools => {
+                if !self.stop_suppressed {
+                    self.end(GlmStop::Marker(marker));
+                }
+            }
             CALL if !reasoning => {
                 self.mode = Mode::Block;
                 self.raw = marker;
                 self.block_calls = 0;
+            }
+            _ if self.stop_suppressed || self.allow_post_stop_markers => {
+                // Post-EOS / min_tokens continuation: drop unexpected protocol
+                // markers (e.g. `<|ernie:im_start|>`, repeated `<ernie:think>`).
             }
             _ => self.fail(format!("ERNIE unexpected generated protocol marker {marker}{}",
                 if reasoning { " in reasoning" } else { "" })),
@@ -471,4 +498,10 @@ impl TextParser for ErnieOutputParser {
     fn stop(&self) -> Option<&GlmStop> { self.stop.as_ref() }
     fn tool_calls(&self) -> usize { self.calls }
     fn error(&self) -> Option<String> { self.error.clone() }
+    fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
+        if suppressed {
+            self.allow_post_stop_markers = true;
+        }
+    }
 }

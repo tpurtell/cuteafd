@@ -195,6 +195,8 @@ fn chat(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> Resul
     if let Some(p) = turn.sampling.top_p { request["top_p"] = json!(p); }
     if let Some(seed) = turn.sampling.seed { request["seed"] = json!(seed); }
     if !turn.sampling.stop.is_empty() { request["stop"] = json!(turn.sampling.stop); }
+    if turn.sampling.ignore_eos { request["ignore_eos"] = json!(true); }
+    if let Some(min_tokens) = turn.sampling.min_tokens { request["min_tokens"] = json!(min_tokens); }
     if let Some(format) = &turn.response_format {
         request["response_format"] = if format.get("schema").is_some() && (format.get("type").is_none() || format["type"] == "json_schema") {
             let mut schema = format.clone();
@@ -257,6 +259,12 @@ fn anthropic(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> 
     if let Some(p) = turn.sampling.top_p { request["top_p"] = json!(p); }
     if let Some(k) = turn.sampling.top_k { request["top_k"] = json!(k); }
     if !turn.sampling.stop.is_empty() { request["stop_sequences"] = json!(turn.sampling.stop); }
+    if turn.sampling.ignore_eos {
+        return Err(GatewayError::unsupported("ignore_eos is not supported by an Anthropic upstream backend").with_param("ignore_eos"));
+    }
+    if turn.sampling.min_tokens.is_some_and(|n| n > 0) {
+        return Err(GatewayError::unsupported("min_tokens is not supported by an Anthropic upstream backend").with_param("min_tokens"));
+    }
     if let Some(format) = &turn.response_format {
         if let Some(schema) = format.get("schema").or_else(|| format["json_schema"].get("schema")) { request["output_config"]["format"] = json!({"type":"json_schema","schema":schema}); }
         else { return Err(GatewayError::unsupported("Anthropic upstream requires a JSON schema for structured output")); }

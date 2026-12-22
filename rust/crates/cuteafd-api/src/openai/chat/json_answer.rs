@@ -147,6 +147,7 @@ impl<P: JsonContent> TextParser for JsonAnswer<P> {
     fn stop(&self) -> Option<&GlmStop> { self.stop.as_ref().or_else(|| self.native.stop()) }
     fn tool_calls(&self) -> usize { self.native.tool_calls() }
     fn error(&self) -> Option<String> { self.native.error() }
+    fn set_stop_suppressed(&mut self, suppressed: bool) { self.native.set_stop_suppressed(suppressed); }
 }
 
 #[cfg(test)]

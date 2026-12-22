@@ -135,6 +135,7 @@ pub struct GlmOutputParser {
     /// The open call's `ToolCall` was emitted to the client: a call that turns
     /// out unreadable has already been streamed and cannot be retracted.
     streamed: bool,
+    stop_suppressed: bool,
 }
 
 impl GlmOutputParser {
@@ -149,7 +150,16 @@ impl GlmOutputParser {
         let mode = if options.thinking { Mode::Reasoning } else { Mode::Content };
         Self { options, mode, ling_roles: false, json_answer: None, pending: String::new(), call: None, calls: 0, content_started: false,
             held_whitespace: String::new(), stop: None, stream_args: ArgStream::new(stream_args),
-            streamed: false }
+            streamed: false, stop_suppressed: false }
+    }
+
+    pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
+        self.stop_suppressed = policy.eos_stop_suppressed(0);
+        self
+    }
+
+    pub fn set_stop_suppressed(&mut self, suppressed: bool) {
+        self.stop_suppressed = suppressed;
     }
 
     pub(crate) fn with_json_answer(mut self, enabled: bool) -> Self {
@@ -285,7 +295,11 @@ impl GlmOutputParser {
                 self.call = Some(Call { text: TOOL_CALL.into(), before, ..Call::default() });
                 self.mode = Mode::Name;
             }
-            Marker::Stop => self.halt(GlmStop::Marker(marker)),
+            Marker::Stop => {
+                if !self.stop_suppressed {
+                    self.halt(GlmStop::Marker(marker));
+                }
+            }
             Marker::Sequence => self.halt(GlmStop::Sequence(marker)),
         }
         self.mode != Mode::Done

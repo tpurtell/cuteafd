@@ -336,3 +336,72 @@ fn multiline_tool_descriptions_and_whitespace_added_tokens_keep_valid_json() {
         vec!["<ctrl4>"]
     );
 }
+
+#[test]
+fn stop_policy_continues_past_eos_and_ctrl1_without_error() {
+    use crate::openai::chat::glm5::TextParser;
+    use deepseek_recipe::stream::OutputChunk;
+
+    // Default policy still fails on `<ctrl1>` after content.
+    let mut strict = ErgoOutputParser::new(ErgoParserOptions {
+        thinking: false,
+        tools: None,
+        stop_sequences: vec![],
+    });
+    let _ = strict.push(&format!("answer{THINK}again"));
+    assert!(strict.error().is_some());
+
+    // ignore_eos=true: drops `<eos>`, `<end>`, `<turn>`, `<ctrl1>` in content, and `<ctrl3>`/`<ctrl4>`.
+    let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+    let wire = format!("plan{THINK_CLOSE}hello{EOS}{THINK}second{TURN}{END}{CALL}more{CALL_CLOSE}!");
+    for step in [1usize, 4, wire.len()] {
+        let mut parser = ErgoOutputParser::new(ErgoParserOptions {
+            thinking: true,
+            tools: None,
+            stop_sequences: vec![],
+        })
+        .with_stop_policy(ignore);
+        let mut chunks = Vec::new();
+        let chars: Vec<char> = wire.chars().collect();
+        for win in chars.chunks(step) {
+            let s: String = win.iter().collect();
+            chunks.extend(parser.push(&s));
+        }
+        chunks.extend(parser.finish());
+        assert_eq!(parser.error(), None, "step={step}");
+        assert_eq!(parser.stop(), None, "step={step}");
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::Raw { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "hellosecondmore!", "step={step}");
+    }
+
+    // min_tokens>0: after min_tokens clears (`set_stop_suppressed(false)`), `<ctrl1>` still
+    // drops without error while `<eos>` terminates cleanly.
+    let mut min_p = ErgoOutputParser::new(ErgoParserOptions {
+        thinking: false,
+        tools: None,
+        stop_sequences: vec![],
+    })
+    .with_stop_policy(cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 2 });
+    let mut out = min_p.push(&format!("a{EOS}{THINK}b"));
+    assert_eq!(min_p.error(), None);
+    assert_eq!(min_p.stop(), None);
+    min_p.set_stop_suppressed(false);
+    out.extend(min_p.push(&format!("{THINK}c{EOS}ignored")));
+    out.extend(min_p.finish());
+    assert_eq!(min_p.error(), None);
+    assert!(matches!(min_p.stop(), Some(crate::openai::chat::glm5::GlmStop::Marker(m)) if m == EOS));
+    let text: String = out
+        .iter()
+        .filter_map(|c| match c {
+            OutputChunk::Raw { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "abc");
+}
