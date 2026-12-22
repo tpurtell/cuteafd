@@ -493,7 +493,8 @@ mod bucket_census_tests {
         assert_eq!(names(2048, 64), [head.to_string(), stage(4096), stage(64)]);
         assert_eq!(names(2048, 128), [head.to_string(), stage(128), stage(4096)]);
         assert_eq!(target.fp8_scratch(&full, 2048, 128).unwrap(), 256 + 4096);
-        assert!(target.fp8_programs(&body, 2048, 65).is_err(), "the package lacks the m128 stage");
+        let error = format!("{:#}", target.fp8_programs(&body, 2048, 65).unwrap_err());
+        assert!(error.contains(&stage(128)) && error.contains("DECODE_ROWS=64"), "{error}");
     }
 
     /// The checkpoint's compact projections need their twins too, except the vocabulary head,

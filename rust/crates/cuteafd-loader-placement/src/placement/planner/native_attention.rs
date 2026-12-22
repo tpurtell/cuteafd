@@ -69,7 +69,8 @@ impl NativePrograms {
             if let Some(manifest) = manifest {
                 let refusal = |detail| Refusal::MissingExport { export: name.clone(),
                     geometry: format!("native [{n}, {k}], {:?}", request.output), context: rows as u64, detail };
-                let entry = manifest.get(&name).ok_or_else(|| refusal("absent from PROGRAMS.json".into()))?;
+                let entry = manifest.get(&name).ok_or_else(|| refusal(
+                    cuteafd_ffi::native_attention::absent(&name, 128)))?;
                 if fp8 {
                     cuteafd_ffi::native_attention::validate_decode_spec(&entry.spec, k, n, rows, request.output)
                         .map_err(|error| refusal(error.to_string()))?;
@@ -225,7 +226,10 @@ mod tests {
             assert_eq!(resolve(&programs, rows).unwrap(), NativePrograms::resolve(&requests, 2048,
                 Some(&ProgramsManifest::from_manifest(&json!({"programs": programs})).unwrap())).unwrap());
         }
-        for rows in [65, 128] { assert!(resolve(&programs, rows).is_err(), "the package lacks the m128 stage"); }
+        for rows in [65, 128] {
+            let refusal = resolve(&programs, rows).unwrap_err().to_string();
+            assert!(refusal.contains("native_attention_n8192_k4096_m128_f32") && refusal.contains("DECODE_ROWS=64"), "{refusal}");
+        }
         programs.push(decode);
         for rows in [65, 128] {
             let steps = resolve(&programs, rows).unwrap();

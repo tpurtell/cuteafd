@@ -327,12 +327,21 @@ impl<'a> Fp8Projections<'a> {
     }
 }
 
+/// What a launch without export `name` of row stage `stage` says.
+pub fn absent(name: &str, stage: usize) -> String {
+    let mut message = format!("{name} is not among this build's exported programs (PROGRAMS.json)");
+    if stage == 128 {
+        message += "; it is the decode program for DECODE_ROWS above 64: export it, or launch with DECODE_ROWS=64";
+    }
+    message
+}
+
 fn validate_package_geometry_at(manifest: &serde_json::Value, k: usize, n: usize, stage: usize,
     output: ProjectionOutput, check: impl FnOnce(&ProgramSpec) -> Result<()>) -> Result<(String, usize)> {
     let name = name(k, n, stage, output);
     let entries = manifest["programs"].as_array().context("native FP8 program inventory")?;
     let mut matches = entries.iter().filter(|entry| entry["name"].as_str() == Some(&name));
-    let entry = matches.next().context("native FP8 projection export missing")?;
+    let entry = matches.next().with_context(|| absent(&name, stage))?;
     require(matches.next().is_none(), "duplicate native FP8 projection export")?;
     let pointers = entry["pointers"].as_array().context("native FP8 pointers")?.iter()
         .map(|p| p["name"].as_str().map(str::to_owned).context("native FP8 pointer name").map_err(Into::into))
@@ -479,6 +488,10 @@ mod tests {
             assert_eq!(validate_decode_package_geometry(&m, 4096, 8192, 128, output).unwrap().1, 256);
             assert_eq!(validate_decode_package_geometry(&m, 4096, 8192, 65, output).unwrap().1, 256);
             assert!(validate_decode_package_geometry(&m, 4096, 8192, 64, output).is_err());
+            let empty = serde_json::json!({"programs": []});
+            let error = |rows| validate_decode_package_geometry(&empty, 4096, 8192, rows, output).unwrap_err().to_string();
+            assert!(error(128).contains(&name(4096, 8192, 128, output)) && error(128).contains("DECODE_ROWS=64"));
+            assert!(error(64).contains("PROGRAMS.json") && !error(64).contains("DECODE_ROWS"));
             assert!(validate_decode_package_geometry(&m, 4096, 8192, 129, output).is_err());
             let mut bad = m.clone();
             bad["programs"][0]["geometry"]["reduction"] = "canonical_fp8_gemv64_w8a16".into();

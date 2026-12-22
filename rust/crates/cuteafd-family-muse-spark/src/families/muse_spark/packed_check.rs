@@ -115,8 +115,8 @@ fn wide_verify_partition(total: usize) -> Vec<usize> {
 }
 
 /// Qualify wide verify batches (`decode_rows > 64`): verify capture/replay/eager
-/// bit-identity at the full admitted `decode_rows` width and compare each
-/// sequence's rows against its single-sequence eager run.
+/// bit-identity at the full admitted `decode_rows` width, and the same bits for each
+/// sequence's rows as in its single-sequence eager run.
 fn check_wide_decode_rows(
     backend: &MuseBackend<'_, '_>,
     prefix_args: &crate::shared::prefix::PrefixArgs,
@@ -171,8 +171,7 @@ fn check_wide_decode_rows(
     let vocab = backend.cfg.vocab_size;
     let wide_logits = &outputs[2];
     let mut offset = 0usize;
-    let mut top1_matches = 0usize;
-    let mut kl_sum = 0.0f64;
+    let (mut equal, mut largest) = (0usize, 0f32);
     for &(prompt, cont) in &seq_inputs {
         clear_rings(backend)?;
         let (family, mut cache) = backend.prefix_cache(prefix_args, slots)?;
@@ -186,28 +185,14 @@ fn check_wide_decode_rows(
         for r in 0..cont.len() {
             let a = &solo[r * vocab..(r + 1) * vocab];
             let b = &wide_logits[(offset + r) * vocab..(offset + r + 1) * vocab];
-            let argmax = |slice: &[f32]| slice.iter().enumerate()
-                .max_by(|(_, x), (_, y)| x.total_cmp(y)).map(|(idx, _)| idx).unwrap_or(0);
-            if argmax(a) == argmax(b) { top1_matches += 1; }
-            let max_a = a.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-            let max_b = b.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-            let log_za = a.iter().map(|&v| ((v as f64) - max_a).exp()).sum::<f64>().ln() + max_a;
-            let log_zb = b.iter().map(|&v| ((v as f64) - max_b).exp()).sum::<f64>().ln() + max_b;
-            let mut row_kl = 0.0f64;
-            for (&va, &vb) in a.iter().zip(b.iter()) {
-                let la = va as f64 - log_za;
-                let lb = vb as f64 - log_zb;
-                row_kl += la.exp() * (la - lb);
-            }
-            kl_sum += row_kl.max(0.0);
+            equal += usize::from(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+            largest = a.iter().zip(b).fold(largest, |most, (x, y)| most.max((x - y).abs()));
         }
         offset += cont.len();
     }
-    let top1 = top1_matches as f64 / wide as f64;
-    let mean_kl = kl_sum / wide as f64;
-    println!("Muse wide {wide}-row vs solo-sequence eager: top1={top1:.6} ({top1_matches}/{wide}), mean_kl={mean_kl:.6}");
-    ensure!(top1 >= 0.99 && mean_kl <= 0.005,
-        "Muse wide {wide}-row verify batch drifted from solo eager: top1={top1:.6}, mean_kl={mean_kl:.6}");
+    println!("Muse wide {wide}-row vs solo-sequence eager: {equal}/{wide} rows bit identical, largest difference {largest}");
+    ensure!(equal == wide, "Muse {wide}-row verify: {equal} of {wide} rows keep the bits they have in their sequence's own \
+        batch (largest difference {largest})");
     Ok(())
 }
 

@@ -4049,7 +4049,8 @@ mod packing_inventory_tests {
                 assert!(unselected.programs.iter().all(|name| !catalogue.iter().any(|(selected, _)| selected == name)));
                 let stages = if decode_rows > 64 { 2 } else { 1 };
                 assert_eq!(native.programs.iter().filter(|name| name.ends_with("_f32")).count(), stages * usize::from(ranks == 2));
-                assert_eq!(native.programs.iter().filter(|name| name.contains("_m128")).count(), 2 * (stages - 1));
+                assert_eq!(native.programs.iter().filter(|name| name.contains("_m128")).count(),
+                    (1 + ranks) * (stages - 1), "two GPUs also run the whole q_b projection");
             }
         } } }
         Ok(())
