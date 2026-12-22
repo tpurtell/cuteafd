@@ -36,6 +36,7 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: "thinkingmachines/Inkling-2-Small-MXFP8", siblings: &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"], revision: dataset::INKLING2_REVISION, config: dataset::INKLING2_CONFIG },
     // Official FP8 block-128 release; inclusionAI publishes no BF16 master.
     Publication { root: dataset::LING3_ROOT, siblings: &[dataset::LING3_ROOT], revision: dataset::LING3_REVISION, config: dataset::LING3_CONFIG },
+    Publication { root: dataset::NEMOCHONK_ROOT, siblings: &[dataset::NEMOCHONK_ROOT], revision: dataset::NEMOCHONK_REVISION, config: dataset::NEMOCHONK_CONFIG },
     // Official FP8 block-128 release; Mistral publishes no BF16 master.
     Publication { root: "mistralai/Mistral-Large-4-1T-A52B", siblings: &["mistralai/Mistral-Large-4-1T-A52B"], revision: dataset::MISTRAL_LARGE4_REVISION, config: dataset::MISTRAL_LARGE4_CONFIG },
     Publication { root: "stepfun-ai/Step-5-Preview-BF16", siblings: &["stepfun-ai/Step-5-Preview-BF16", "stepfun-ai/Step-5-Preview", "stepfun-ai/Step-5-Preview-NVFP4"], revision: dataset::STEP5_REVISION, config: dataset::STEP5_CONFIG },
@@ -507,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn nemochonk_flash_stops_at_native_root_pending_publication() {
+    fn nemochonk_flash_native_and_fitq2_resolve_to_official_reference() {
         let tmp = tempfile::tempdir().unwrap();
         let root = dataset::NEMOCHONK_ROOT;
         let quant = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw";
@@ -518,10 +519,13 @@ mod tests {
         assert_eq!(official_root(quant), None);
         assert_eq!(official_root("mistralai/NemoChonk-Nano-95B-A7B-Preview"), None);
         assert_eq!(lineage_in(quant, None, tmp.path()), [quant, root]);
-        for id in [root, quant] {
-            let error = resolve_in(id, None, tmp.path()).unwrap_err();
-            assert_eq!(error.to_string(), format!("no published fidelity dataset for official root {root}"));
+        for (id, how) in [(root, "name"), (quant, "base_model")] {
+            let resolved = resolve_in(id, None, tmp.path()).unwrap();
+            assert_eq!(resolved.reference_match, how);
+            assert_eq!((resolved.reference_root.as_str(), resolved.revision.as_str(), resolved.config.as_str()),
+                (root, dataset::NEMOCHONK_REVISION, dataset::NEMOCHONK_CONFIG));
         }
+        assert!(resolve_in("someone/NemoChonk-Flash-422B-A24B-Preview-FITQ2", None, tmp.path()).is_err());
     }
 
     #[test]
