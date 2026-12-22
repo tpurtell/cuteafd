@@ -8636,6 +8636,24 @@ mod tests {
                 // Every package holds the generic decode, whichever decode runs.
                 assert_eq!(bank(Request::Int8).is_err(), needed || program == "m16", "{class:?} without {program}");
             }
+            // A record of the other phase is refused at every capacity, on both chips.
+            for (layout, topology) in [("tp2-rank1", &topology), ("rtx-tp1", &onboard)] {
+                for (program, donor) in [("m256", "m16"), ("m16", "m256")] {
+                    let swapped_dir = tempfile::tempdir()?;
+                    let swapped = install_fitq2_slot_program_bank(swapped_dir.path(), class, ExpertTileOrder::InputMajor)?;
+                    let layout_dir = swapped_dir.path().join("exl3").join(catalog.package_name()).join(layout);
+                    let read = |name: &str| -> Result<serde_json::Value> {
+                        Ok(serde_json::from_slice(&std::fs::read(layout_dir.join(name).join("v41_exl3.json"))?)?)
+                    };
+                    let mut value = read(program)?;
+                    value["fitq2_slots"] = read(donor)?["fitq2_slots"].clone();
+                    std::fs::write(layout_dir.join(program).join("v41_exl3.json"), serde_json::to_vec(&value)?)?;
+                    let error = verify_program_bank(&catalog, topology, &swapped, Request::Auto, SparkReplyFormat::Bf16, &[188])
+                        .err().with_context(|| format!("{class:?}: {layout}/{program} with {donor}'s record passed"))?;
+                    let error = format!("{error:#}");
+                    assert!(error.contains(program) && error.contains("slot kernel"), "{error}");
+                }
+            }
             // INT8 decode, opt-in: its own programs up to 64 rows, whatever the 16-bit decode would run.
             let request = "rtx:int8".parse().map_err(|error: String| anyhow::anyhow!(error))?;
             let int8_decode = onboard.clone().with_decode(&catalog, request)?;

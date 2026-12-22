@@ -62,7 +62,7 @@ use cuteafd_loader_io::formats::{
         bits_tag, fitq_routed_code, fitq_srow_header_bytes, tier_tag, tile_bytes, trellis_bytes, trellis_width,
         Exl3Codebook, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6,
     },
-    fitq2::{check_config, check_slice, A8Block, Kind, Record},
+    fitq2::{check_config, check_slice, slots::SlotKernel, A8Block, Kind, Record},
 };
 use cuteafd_loader_placement::{
     formats::{fitq2::{Fitq2RoutedAbi, Fitq2RoutedPrograms, RtxWorkspace}, trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout}},
@@ -2543,7 +2543,7 @@ fn validate_exl3_manifest_entry(
     routed: Fitq2RoutedPrograms,
     expected_output_dtype: &str,
     expected_capacity: u32,
-    expected_a8: bool,
+    kernel: SlotKernel,
     is_spark: bool,
 ) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
     ensure!(
@@ -2578,9 +2578,18 @@ fn validate_exl3_manifest_entry(
         .check_aot_manifest(manifest)
         .with_context(|| format!("{}: FITQ FP32 row-scale manifest check", path.display()))?;
     // A slot package's exports are its class's programs; a paired package's carry its pair.
-    routed
+    let slots = routed
         .check_slot_export(manifest)
         .with_context(|| format!("{}: FITQ 2.0 routed program", path.display()))?;
+    if let Some(slots) = slots {
+        ensure!(
+            slots.kernel == kernel,
+            "{}: the export runs the {:?} slot kernel, and m{expected_capacity} needs {kernel:?} here",
+            path.display(),
+            slots.kernel
+        );
+    }
+    let expected_a8 = kernel.a8();
     if let Fitq2RoutedPrograms::Paired(expected_pair) = routed {
         ensure!(
             manifest["bits"] == serde_json::json!(expected_pair),
@@ -2839,7 +2848,9 @@ pub fn verify_program_bank_with_draft(
     }
     let dense_core_programs = core_charges.programs.clone();
 
-    // 4. Verify RTX routed program bank when any layers are onboarded.
+    // 4. Verify RTX routed program bank when any layers are onboarded. Every package holds the
+    // 16-bit programs of the generic decode and of the prefill (`a16`).
+    let a16 = fitq_decode::RoutedPrograms::from(Policy::Exact);
     let mut resolved_tile_order: Option<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> = None;
     let mut record_tile_order = |order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
                                  path: &Path|
@@ -2879,7 +2890,7 @@ pub fn verify_program_bank_with_draft(
                 catalog.routed,
                 "fp32",
                 cap,
-                false,
+                a16.slot_kernel(cap),
                 false,
             )?;
             record_tile_order(order, &a16_path)?;
@@ -2899,7 +2910,7 @@ pub fn verify_program_bank_with_draft(
                     catalog.routed,
                     "fp32",
                     cap,
-                    true,
+                    SlotKernel::A8Prefill,
                     false,
                 )?;
                 record_tile_order(order, &a8_path)?;
@@ -2914,7 +2925,7 @@ pub fn verify_program_bank_with_draft(
                     &fs::read(&path).with_context(|| format!("missing RTX program key {}", path.display()))?)?;
                 programs.check_export(cap, &value).with_context(|| path.display().to_string())?;
                 record_tile_order(validate_exl3_manifest_entry(&value, &path, [12, 0], None, rtx_part0.width,
-                    rtx_part0.expert_count, catalog.routed, "fp32", cap, programs.slot_kernel(cap).a8(), false)?, &path)?;
+                    rtx_part0.expert_count, catalog.routed, "fp32", cap, programs.slot_kernel(cap), false)?, &path)?;
             }
         }
         if topology.decode.routed == Policy::Int8 {
@@ -2938,7 +2949,7 @@ pub fn verify_program_bank_with_draft(
                     catalog.routed,
                     "fp32",
                     cap,
-                    true,
+                    SlotKernel::A8Decode,
                     false,
                 )?;
                 record_tile_order(order, &path)?;
@@ -2986,7 +2997,7 @@ pub fn verify_program_bank_with_draft(
                         catalog.routed,
                         "bf16",
                         cap,
-                        false,
+                        a16.slot_kernel(cap),
                         true,
                     )?;
                     record_tile_order(order, &a16_path)?;
@@ -3006,7 +3017,7 @@ pub fn verify_program_bank_with_draft(
                             catalog.routed,
                             "bf16",
                             cap,
-                            true,
+                            SlotKernel::A8Prefill,
                             true,
                         )?;
                         record_tile_order(order, &a8_path)?;
@@ -3041,7 +3052,7 @@ pub fn verify_program_bank_with_draft(
                         catalog.routed,
                         "fp32",
                         cap,
-                        false,
+                        a16.slot_kernel(cap),
                         false,
                     )?;
                     record_tile_order(order, &a16_path)?;
