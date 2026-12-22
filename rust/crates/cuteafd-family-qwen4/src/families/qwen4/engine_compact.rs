@@ -111,8 +111,8 @@ type Held<'p> = (usize, &'p str);
 
 struct Rank<'a> {
     backend: Backend<'a>,
-    /// Per resident sign vector (its device address), the class of equal input steps: equal stored signs and input
-    /// program. Matrices of one class that read the same rows share one rotation.
+    /// Per resident sign vector (its device address), the class of equal stored signs. Matrices of one class that read
+    /// the same rows and run the same input program share one rotation ([`Held`]).
     ingress: BTreeMap<usize, usize>,
     slots: [Slot<'a>; 2],
 }
@@ -137,12 +137,13 @@ pub(super) struct CompactCore<'a> {
 /// The matrices of one layer that read the same rows, in launch order ([`Qwen4Engine::compact_linears`]).
 const SAME_INPUT: [&[&str]; 3] = [&["qkv", "z"], &["q", "k", "v", "index_qk"], &["shared.gate", "shared.up"]];
 
-/// The class of every sign vector `(address, stored signs, input program)`: one class per distinct signs and program.
-fn input_classes(inputs: impl IntoIterator<Item = (usize, Vec<u8>, String)>) -> BTreeMap<usize, usize> {
+/// The class of every sign vector `(address, stored signs)`: one per distinct signs. The input program is not part of it,
+/// because it depends on the step ([`cuteafd_ffi::dense_trellis::DenseTrellisDispatch::input_program`]).
+fn input_classes(inputs: impl IntoIterator<Item = (usize, Vec<u8>)>) -> BTreeMap<usize, usize> {
     let mut classes = BTreeMap::new();
-    inputs.into_iter().map(|(address, signs, program)| {
+    inputs.into_iter().map(|(address, signs)| {
         let next = classes.len();
-        (address, *classes.entry((signs, program)).or_insert(next))
+        (address, *classes.entry(signs).or_insert(next))
     }).collect()
 }
 
@@ -152,10 +153,10 @@ fn reuses_held(step: Option<Held<'_>>, held: Option<Held<'_>>, reuses_input: boo
     reuses_input && step.is_some() && step == held
 }
 
-/// How many launches of a group skip their input step: those whose class is the launch's before them. `None` is a
+/// How many launches of a group skip their input step: those whose step is the launch's before them. `None` is a
 /// fused launch, which leaves no rotated rows behind.
-fn reused_rotations(classes: &[Option<usize>]) -> usize {
-    classes.windows(2).filter(|pair| pair[0].is_some() && pair[0] == pair[1]).count()
+fn reused_rotations<T: PartialEq>(steps: &[Option<T>]) -> usize {
+    steps.windows(2).filter(|pair| pair[0].is_some() && pair[0] == pair[1]).count()
 }
 
 /// The trellis input rotations of one launch, for its start-up line.
@@ -179,10 +180,12 @@ impl<'a> Qwen4Engine<'a> {
             core_matrices += layer.trellis_projections().count();
             let Some(rank) = self.compact.as_ref().and_then(|c| c.ranks.get(self.state_map.layers[index].owner)) else { continue };
             let Backend::Trellis(projections) = &rank.backend else { continue };
-            let class = |name: &&str| layer.trellis_projections().find(|(n, _)| n == name)
-                .filter(|(_, weights)| projections.get(&key(weights)).is_some_and(|p| p.local_rotates_first(1, false, DispatchStep::Decode)))
-                .and_then(|(_, weights)| rank.ingress.get(&(weights.suh.buffer.ptr as usize)).copied());
-            for group in SAME_INPUT { reused += reused_rotations(&group.iter().map(class).collect::<Vec<_>>()); }
+            let step = |name: &&str| -> Option<Held<'_>> {
+                let (_, weights) = layer.trellis_projections().find(|(n, _)| n == name)?;
+                let projection = projections.get(&key(weights)).filter(|p| p.local_rotates_first(1, false, DispatchStep::Decode))?;
+                Some((*rank.ingress.get(&(weights.suh.buffer.ptr as usize))?, projection.program.input_program(DispatchStep::Decode)))
+            };
+            for group in SAME_INPUT { reused += reused_rotations(&group.iter().map(step).collect::<Vec<_>>()); }
         }
         if let Qwen4Head::Trellis(_) = &self.weights.head { core_matrices += 1; }
         if core_matrices == 0 { return; }
@@ -344,8 +347,7 @@ impl<'a> Qwen4Engine<'a> {
         for weights in matrices() {
             let mut signs = vec![0u8; weights.suh.buffer.bytes];
             library.copy_d2h_quiescent(&mut signs, weights.suh.buffer)?;
-            let program = projections[&key(weights)].program.policy().native_input.clone();
-            inputs.push((weights.suh.buffer.ptr as usize, signs, program));
+            inputs.push((weights.suh.buffer.ptr as usize, signs));
         }
         let ingress = input_classes(inputs);
         Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Trellis(projections), ingress })
@@ -769,24 +771,29 @@ mod tests {
         assert_eq!(startup.matches(".log_input_rotations(").count(), startup.matches(".bind_compact_core(").count());
     }
 
-    /// Matrices share an input step only when their stored signs are equal byte for byte and they name one program.
+    /// Matrices share an input step only when their stored signs are equal byte for byte and the step runs one program.
     #[test]
     fn only_equal_signs_and_programs_share_an_input_step() {
-        use super::{input_classes, reuses_held};
+        use super::{input_classes, reused_rotations, reuses_held};
         let signs = vec![0x3cu8; 4096];
         let mut one_flipped = signs.clone();
         one_flipped[4095] ^= 0x80;
-        let input = |address, signs: &Vec<u8>, program: &str| (address, signs.clone(), program.to_owned());
-        let classes = input_classes([input(1, &signs, "k2048"), input(2, &signs, "k2048"), input(3, &one_flipped, "k2048"),
-            input(4, &signs, "other")]);
-        assert_eq!([1, 2, 3, 4].map(|address| classes[&address]), [0, 0, 1, 2]);
+        let classes = input_classes([(1, signs.clone()), (2, signs), (3, one_flipped)]);
+        assert_eq!([1, 2, 3].map(|address| classes[&address]), [0, 0, 1]);
         let step = |address: usize, program| Some((classes[&address], program));
-        let held = step(1, "k2048");
-        assert!(reuses_held(step(2, "k2048"), held, true));
-        assert!(!reuses_held(step(3, "k2048"), held, true), "one sign differs: it runs its own input step");
+        let held = step(1, "int8");
+        // Only the program the step runs counts: matrices may differ in their other step.
+        assert!(reuses_held(step(2, "int8"), held, true));
+        assert!(!reuses_held(step(3, "int8"), held, true), "one sign differs: it runs its own input step");
         assert!(!reuses_held(step(2, "16-bit"), held, true), "another input program");
-        assert!(!reuses_held(step(2, "k2048"), held, false), "the counters' owner");
-        assert!(!reuses_held(step(2, "k2048"), None, true) && !reuses_held(None, None, true), "nothing held");
+        assert!(!reuses_held(step(2, "int8 of another codebook"), held, true), "another input program");
+        assert!(!reuses_held(step(2, "int8"), held, false), "the counters' owner");
+        assert!(!reuses_held(step(2, "int8"), None, true) && !reuses_held(None, None, true), "nothing held");
+        // The start-up line counts the same steps.
+        assert_eq!(reused_rotations(&[held, step(2, "int8"), step(2, "16-bit"), step(2, "16-bit"), step(3, "16-bit")]), 2);
+        // The names compared are the running step's, not the 16-bit policy's.
+        let source = include_str!("engine_compact.rs").split("mod tests {").next().unwrap();
+        assert!(source.contains("projection.program.input_program(dispatch)") && !source.contains("policy().native_input"));
     }
 
     #[test]
