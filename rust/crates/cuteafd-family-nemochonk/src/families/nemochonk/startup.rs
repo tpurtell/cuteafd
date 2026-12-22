@@ -1759,6 +1759,7 @@ pub(super) fn with_runtime<T>(
     let device0 = devices[0];
     let spark_experts = if let Some(layout) = spark_link_layout {
         let ingress = inv.spark_ingress();
+        let link_rows = usize::try_from(layout.geometry().endpoints.endpoint.capacity)?;
         let mut link = device0.run(|| {
             SparkLink::prepared(
                 &library,
@@ -1825,8 +1826,8 @@ pub(super) fn with_runtime<T>(
             ingress,
             PLACEMENT_VERSION,
             resolved.decode_rows,
-            resolved.decode_rows,
             unit_rows,
+            link_rows,
             request_planes,
             Some(wire_alloc),
         )?)

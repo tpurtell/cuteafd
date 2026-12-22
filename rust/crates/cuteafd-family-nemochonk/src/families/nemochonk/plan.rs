@@ -207,6 +207,16 @@ enum RawItem {
     Break,
 }
 
+/// Rank 0 routes and projects one Spark layer's rows and sends them. The send copies its sources in
+/// stream order, so whatever follows may reuse `stage`.
+fn push_spark_send(raw: &mut Vec<RawItem>, block: usize, sublayer: usize, from_shortcut: bool) {
+    raw.push(RawItem::Local {
+        rank: 0,
+        op: LocalOp::MoeRouteAndDown { sublayer, from_shortcut },
+    });
+    raw.push(RawItem::Join(JoinOp::SparkDispatch { block, sublayer }));
+}
+
 impl StepPlan {
     pub fn build(
         cfg: &NemoChonkConfig,
@@ -221,6 +231,12 @@ impl StepPlan {
         let mut raw = Vec::with_capacity(cfg.blocks.len() * 12);
         let last_block = cfg.blocks.len() - 1;
         let shortcut = cfg.moe.shortcut_moe_pos1;
+        // The shortcut input is read from the residual before the mixer, so a Spark layer's wave
+        // departs ahead of the mixer and the Sparks work behind it.
+        let send_first = |ffn: BlockFfn| match ffn {
+            BlockFfn::Moe { sublayer } if shortcut && !is_onboarded(sublayer) => Some(sublayer),
+            _ => None,
+        };
 
         if ranks == 1 {
             for (block_idx, block) in cfg.blocks.iter().enumerate() {
@@ -230,6 +246,9 @@ impl StepPlan {
                             rank: 0,
                             op: LocalOp::WideReadMixer { block: block_idx },
                         });
+                        if let Some(sublayer) = send_first(block.ffn) {
+                            push_spark_send(&mut raw, block_idx, sublayer, true);
+                        }
                         raw.push(RawItem::Local {
                             rank: 0,
                             op: LocalOp::GdpBody {
@@ -254,6 +273,9 @@ impl StepPlan {
                             rank: 0,
                             op: LocalOp::WideReadMixer { block: block_idx },
                         });
+                        if let Some(sublayer) = send_first(block.ffn) {
+                            push_spark_send(&mut raw, block_idx, sublayer, true);
+                        }
                         raw.push(RawItem::Local {
                             rank: 0,
                             op: LocalOp::DsaBody {
@@ -294,28 +316,12 @@ impl StepPlan {
                         });
                     }
                     BlockFfn::Moe { sublayer } => {
-                        if !shortcut {
-                            raw.push(RawItem::Local {
-                                rank: 0,
-                                op: LocalOp::MoeWideRead { sublayer },
-                            });
-                        }
                         raw.push(RawItem::Local {
                             rank: 0,
-                            op: LocalOp::MoeRouteAndDown {
-                                sublayer,
-                                from_shortcut: shortcut,
-                            },
+                            op: LocalOp::MoeWideRead { sublayer },
                         });
-                        raw.push(RawItem::Join(JoinOp::SparkDispatch {
-                            block: block_idx,
-                            sublayer,
-                        }));
-                        if shortcut {
-                            raw.push(RawItem::Local {
-                                rank: 0,
-                                op: LocalOp::MoeWideRead { sublayer },
-                            });
+                        if !shortcut {
+                            push_spark_send(&mut raw, block_idx, sublayer, false);
                         }
                         raw.push(RawItem::Local {
                             rank: 0,
@@ -365,6 +371,9 @@ impl StepPlan {
                                 rank: r,
                                 op: LocalOp::WideReadMixer { block: block_idx },
                             });
+                            if let (0, Some(sublayer)) = (r, send_first(block.ffn)) {
+                                push_spark_send(&mut raw, block_idx, sublayer, true);
+                            }
                             raw.push(RawItem::Local {
                                 rank: r,
                                 op: LocalOp::GdpBody {
@@ -440,6 +449,10 @@ impl StepPlan {
                             from: other,
                             slot: PeerSlot::Attn,
                         }));
+                        // After the signals, so the owner's DSA does not wait for the send.
+                        if let (0, Some(sublayer)) = (other, send_first(block.ffn)) {
+                            push_spark_send(&mut raw, block_idx, sublayer, true);
+                        }
                         raw.extend(post_ffn[owner].drain(..));
                         if attn_fence[owner] {
                             raw.push(RawItem::Join(JoinOp::PeerSignal {
@@ -464,6 +477,9 @@ impl StepPlan {
                             rank: owner,
                             op: LocalOp::WideReadMixer { block: block_idx },
                         });
+                        if let (0, Some(sublayer)) = (owner, send_first(block.ffn)) {
+                            push_spark_send(&mut raw, block_idx, sublayer, true);
+                        }
                         raw.push(RawItem::Local {
                             rank: owner,
                             op: LocalOp::DsaBody {
@@ -607,33 +623,17 @@ impl StepPlan {
                         attn_fence = [true, true];
                     }
                     BlockFfn::Moe { sublayer } => {
-                        // Spark-hosted TP2 MoE: R0 launches Spark RDMA immediately; both ranks
-                        // overlap split shared experts; R0 lands Spark & pushes latent sum to R1;
+                        // Spark-hosted TP2 MoE: R0's wave is in flight (from before the mixer with a
+                        // shortcut input, else from here); both ranks overlap split shared experts; R0 lands Spark & pushes latent sum to R1;
                         // both ranks fold shared F32 reduce into their post-latent epilogue fused
                         // into the next block's GDP mixer prologue.
                         raw.extend(post_mixer[0].drain(..));
-                        if !shortcut {
-                            raw.push(RawItem::Local {
-                                rank: 0,
-                                op: LocalOp::MoeWideRead { sublayer },
-                            });
-                        }
                         raw.push(RawItem::Local {
                             rank: 0,
-                            op: LocalOp::MoeRouteAndDown {
-                                sublayer,
-                                from_shortcut: shortcut,
-                            },
+                            op: LocalOp::MoeWideRead { sublayer },
                         });
-                        raw.push(RawItem::Join(JoinOp::SparkDispatch {
-                            block: block_idx,
-                            sublayer,
-                        }));
-                        if shortcut {
-                            raw.push(RawItem::Local {
-                                rank: 0,
-                                op: LocalOp::MoeWideRead { sublayer },
-                            });
+                        if !shortcut {
+                            push_spark_send(&mut raw, block_idx, sublayer, false);
                         }
                         raw.push(RawItem::Local {
                             rank: 0,
@@ -1048,6 +1048,304 @@ mod tests {
                 emit_mtp_device_embed(&mut sim);
             }
             sim.verify();
+        }
+        Ok(())
+    }
+
+    /// One symbolic value: the operation that made it and the values it read.
+    fn val(op: &str, id: usize, inputs: &[u64]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (op, id, inputs).hash(&mut h);
+        h.finish()
+    }
+
+    /// Planes `carve_ffn_stage` lays over the one `stage` region that both mixers also use.
+    const STAGE: [&str; 5] = ["act", "shared_out", "latent_down", "latent_sum", "routes"];
+
+    /// Runs a plan's ops in order over symbolic planes, with `stage` lost to whatever reuses it.
+    struct Dataflow<'c> {
+        cfg: &'c NemoChonkConfig,
+        planes: [std::collections::HashMap<&'static str, u64>; 2],
+        recv: [[Option<u64>; 2]; 2],
+        wave: Option<(usize, u64)>,
+        logits: Option<u64>,
+    }
+
+    impl Dataflow<'_> {
+        fn get(&self, r: usize, plane: &'static str) -> u64 {
+            *self.planes[r].get(plane).unwrap_or_else(|| panic!("rank {r} reads lost plane {plane}"))
+        }
+
+        fn set(&mut self, r: usize, plane: &'static str, value: u64) {
+            self.planes[r].insert(plane, value);
+        }
+
+        fn lose_stage(&mut self, r: usize) {
+            for plane in STAGE {
+                self.planes[r].remove(plane);
+            }
+        }
+
+        fn sum(&self, r: usize, local: &'static str, slot: PeerSlot) -> u64 {
+            let peer = self.recv[r][slot_idx(slot)].expect("peer partial");
+            let own = self.get(r, local);
+            let parts = if r == 0 { [own, peer] } else { [peer, own] };
+            val("sum", 0, &parts)
+        }
+
+        fn local(&mut self, r: usize, op: LocalOp) {
+            let part = |f32_out: bool| if f32_out { r + 1 } else { 0 };
+            match op {
+                LocalOp::WideReadMixer { block } => {
+                    let w = self.get(r, "residual");
+                    self.set(r, "x", val("read", block, &[w]));
+                    if matches!(self.cfg.blocks[block].ffn, BlockFfn::Moe { .. })
+                        && self.cfg.moe.shortcut_moe_pos1
+                    {
+                        self.set(r, "update", val("read.shortcut", block, &[w]));
+                    }
+                }
+                LocalOp::GdpBody { block, f32_out } => {
+                    let v = val("mixer", block, &[self.get(r, "x"), part(f32_out) as u64]);
+                    self.lose_stage(r);
+                    self.set(r, if f32_out { "partial" } else { "delta" }, v);
+                }
+                LocalOp::DsaBody { block, .. } => {
+                    let v = val("mixer", block, &[self.get(r, "x"), 0]);
+                    self.lose_stage(r);
+                    self.set(r, "delta", v);
+                }
+                LocalOp::ReduceAttnToDelta { .. } => {
+                    let v = self.sum(r, "partial", PeerSlot::Attn);
+                    self.set(r, "delta", v);
+                }
+                LocalOp::WideWriteMixer { block, from_peer } => {
+                    let delta = if from_peer {
+                        self.recv[r][0].expect("peer delta")
+                    } else {
+                        self.get(r, "delta")
+                    };
+                    let w = val("write.mixer", block, &[self.get(r, "residual"), delta]);
+                    self.set(r, "residual", w);
+                }
+                LocalOp::DenseBody { block, f32_out } => {
+                    let x = val("read.dense", block, &[self.get(r, "residual")]);
+                    self.set(r, "x", x);
+                    self.lose_stage(r);
+                    let v = val("dense", block, &[x, part(f32_out) as u64]);
+                    self.set(r, if f32_out { "partial" } else { "delta" }, v);
+                }
+                LocalOp::ReduceFfnToDelta { .. } => {
+                    let v = self.sum(r, "partial", PeerSlot::Ffn);
+                    self.set(r, "delta", v);
+                }
+                LocalOp::WideWriteDense { block } => {
+                    let w = val("write.ffn", block, &[self.get(r, "residual"), self.get(r, "delta")]);
+                    self.set(r, "residual", w);
+                }
+                LocalOp::MoeOnboardedTp1 { block } => {
+                    let BlockFfn::Moe { sublayer } = self.cfg.blocks[block].ffn else {
+                        panic!("onboarded op on non-MoE block {block}")
+                    };
+                    self.local(r, LocalOp::MoeWideRead { sublayer });
+                    let from_shortcut = self.cfg.moe.shortcut_moe_pos1;
+                    self.local(r, LocalOp::MoeRouteAndDown { sublayer, from_shortcut });
+                    let experts = val("experts", sublayer, &[self.get(r, "latent_down"), self.get(r, "routes")]);
+                    self.set(r, "latent_sum", experts);
+                    self.local(r, LocalOp::MoeSharedBody { sublayer, f32_out: false });
+                    self.local(r, LocalOp::MoePostLatent { block, sublayer, from_peer_attn: false });
+                }
+                LocalOp::MoeWideRead { sublayer } => {
+                    let v = val("read.ffn", sublayer, &[self.get(r, "residual")]);
+                    self.set(r, "x", v);
+                }
+                LocalOp::MoeRouteAndDown { sublayer, from_shortcut } => {
+                    let input = self.get(r, if from_shortcut { "update" } else { "x" });
+                    self.set(r, "routes", val("route", sublayer, &[input]));
+                    self.set(r, "latent_down", val("down", sublayer, &[input]));
+                }
+                LocalOp::MoeSharedBody { sublayer, f32_out } => {
+                    let v = val("shared", sublayer, &[self.get(r, "x"), part(f32_out) as u64]);
+                    self.set(r, "act", 0);
+                    self.set(r, if f32_out { "partial" } else { "shared_out" }, v);
+                }
+                LocalOp::ReduceSharedFfn { .. } => {
+                    let v = self.sum(r, "partial", PeerSlot::Ffn);
+                    self.set(r, "shared_out", v);
+                }
+                LocalOp::MoeTp2Routed { sublayer } => {
+                    let v = [self.get(r, "latent_down"), self.get(r, "routes"), r as u64 + 1];
+                    self.set(r, "trunk_out", val("experts", sublayer, &v));
+                }
+                LocalOp::ReduceLatentAttn => {
+                    let v = self.sum(r, "trunk_out", PeerSlot::Attn);
+                    self.set(r, "latent_sum", v);
+                }
+                LocalOp::MoePostLatent { block, from_peer_attn, .. } => {
+                    let latent = if from_peer_attn {
+                        self.recv[r][0].expect("peer latent")
+                    } else {
+                        self.get(r, "latent_sum")
+                    };
+                    let delta = val("up", block, &[latent]);
+                    let w = [self.get(r, "residual"), delta, self.get(r, "shared_out")];
+                    self.set(r, "delta", delta);
+                    self.set(r, "residual", val("write.ffn", block, &w));
+                }
+                LocalOp::ReadoutAndHead => {
+                    self.logits = Some(val("head", 0, &[self.get(r, "residual")]));
+                }
+            }
+        }
+
+        fn join(&mut self, join: JoinOp) {
+            match join {
+                JoinOp::PeerPush { from, slot, payload } => {
+                    let plane = match payload {
+                        PeerPayload::PartialF32 => "partial",
+                        PeerPayload::DeltaBf16 => "delta",
+                        PeerPayload::Tp2RoutedLatent => "trunk_out",
+                        PeerPayload::LatentSumBf16 => "latent_sum",
+                    };
+                    self.recv[1 - from][slot_idx(slot)] = Some(self.get(from, plane));
+                }
+                JoinOp::PeerSignal { .. } | JoinOp::PeerWait { .. } => {}
+                // The send copies the rows, so the wave no longer depends on the stage.
+                JoinOp::SparkDispatch { sublayer, .. } => {
+                    assert!(self.wave.is_none(), "two waves in flight");
+                    let sent = [self.get(0, "latent_down"), self.get(0, "routes")];
+                    self.wave = Some((sublayer, val("experts", sublayer, &sent)));
+                }
+                JoinOp::SparkLand { sublayer, .. } => {
+                    let (sent, sum) = self.wave.take().expect("land without a wave");
+                    assert_eq!(sent, sublayer);
+                    self.set(0, "latent_sum", sum);
+                }
+            }
+        }
+    }
+
+    /// The layer formula itself: mixer, then FFN, with the routed rows read before the mixer when
+    /// the model has the shortcut input.
+    fn reference_logits(cfg: &NemoChonkConfig, ranks: usize, onboarded: impl Fn(usize) -> bool) -> u64 {
+        let split = |op: &str, id: usize, inputs: &[u64], split: bool| {
+            let part = |p: u64| val(op, id, &[inputs, &[p]].concat());
+            if split { val("sum", 0, &[part(1), part(2)]) } else { part(0) }
+        };
+        let tp2 = ranks == 2;
+        let mut w = 1;
+        for (b, block) in cfg.blocks.iter().enumerate() {
+            let shortcut = val("read.shortcut", b, &[w]);
+            let gdp = matches!(block.mixer, BlockMixer::Gdp);
+            let mixed = split("mixer", b, &[val("read", b, &[w])], tp2 && gdp);
+            w = val("write.mixer", b, &[w, mixed]);
+            match block.ffn {
+                BlockFfn::None => {}
+                BlockFfn::Dense { .. } => {
+                    let dense = split("dense", b, &[val("read.dense", b, &[w])], tp2);
+                    w = val("write.ffn", b, &[w, dense]);
+                }
+                BlockFfn::Moe { sublayer } => {
+                    let x = val("read.ffn", sublayer, &[w]);
+                    let input = if cfg.moe.shortcut_moe_pos1 { shortcut } else { x };
+                    let rows = [val("down", sublayer, &[input]), val("route", sublayer, &[input])];
+                    let latent = if tp2 && onboarded(sublayer) {
+                        split("experts", sublayer, &rows, true)
+                    } else {
+                        val("experts", sublayer, &rows)
+                    };
+                    let shared = split("shared", sublayer, &[x], tp2);
+                    w = val("write.ffn", b, &[w, val("up", b, &[latent]), shared]);
+                }
+            }
+        }
+        val("head", 0, &[w])
+    }
+
+    fn plan_cases() -> Vec<(NemoChonkConfig, usize, usize)> {
+        let mut cases = Vec::new();
+        for mut cfg in [nano_config(), flash_config()] {
+            for shortcut in [true, false] {
+                cfg.moe.shortcut_moe_pos1 = shortcut;
+                let layers = cfg.moe_blocks().len();
+                for ranks in [1, 2] {
+                    for onboard in [0, 12, layers] {
+                        cases.push((cfg.clone(), ranks, onboard));
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    fn onboarded_first(cfg: &NemoChonkConfig, count: usize) -> impl Fn(usize) -> bool {
+        let first: Vec<usize> =
+            cfg.moe_blocks().into_iter().take(count).map(|b| cfg.blocks[b].mixer_sublayer).collect();
+        move |sublayer| first.contains(&sublayer)
+    }
+
+    #[test]
+    fn every_plan_computes_the_layer_formula_over_one_shared_stage() -> Result<()> {
+        for (cfg, ranks, onboard) in plan_cases() {
+            let onboarded = onboarded_first(&cfg, onboard);
+            let plan = StepPlan::build(&cfg, ranks, &onboarded)?;
+            let mut flow = Dataflow {
+                cfg: &cfg,
+                planes: Default::default(),
+                recv: Default::default(),
+                wave: None,
+                logits: None,
+            };
+            for r in 0..ranks {
+                flow.set(r, "residual", 1);
+            }
+            for chunk in &plan.chunks {
+                match chunk {
+                    StepChunk::Section(sec) => sec.ops.iter().for_each(|&op| flow.local(sec.rank, op)),
+                    StepChunk::Join(join) => flow.join(*join),
+                }
+            }
+            assert!(flow.wave.is_none());
+            assert_eq!(flow.logits, Some(reference_logits(&cfg, ranks, &onboarded)));
+        }
+        Ok(())
+    }
+
+    /// The send runs between two sections, so its copies are ordered on the stream after the graph
+    /// that routes and before the graph that rewrites the stage, in capture, replay and eager runs.
+    #[test]
+    fn spark_layers_send_before_the_mixer_and_outside_graph_sections() -> Result<()> {
+        for (cfg, ranks, onboard) in plan_cases() {
+            let onboarded = onboarded_first(&cfg, onboard);
+            let plan = StepPlan::build(&cfg, ranks, &onboarded)?;
+            let at = |rank: usize, want: &dyn Fn(LocalOp) -> bool| {
+                plan.chunks.iter().position(|c| match c {
+                    StepChunk::Section(s) => s.rank == rank && s.ops.iter().any(|&op| want(op)),
+                    StepChunk::Join(_) => false,
+                })
+            };
+            for (b, block) in cfg.blocks.iter().enumerate() {
+                let BlockFfn::Moe { sublayer } = block.ffn else { continue };
+                let send = plan.chunks.iter().position(
+                    |c| matches!(c, StepChunk::Join(JoinOp::SparkDispatch { block, .. }) if *block == b),
+                );
+                assert_eq!(send.is_none(), onboarded(sublayer));
+                let Some(send) = send else { continue };
+                let StepChunk::Section(routed) = &plan.chunks[send - 1] else {
+                    panic!("block {b}: nothing routed right before the send")
+                };
+                assert!(routed.rank == 0
+                    && matches!(routed.ops.last(), Some(LocalOp::MoeRouteAndDown { sublayer: s, .. }) if *s == sublayer));
+                let mixer = (0..ranks)
+                    .filter_map(|r| at(r, &|op| {
+                        matches!(op, LocalOp::GdpBody { block, .. } | LocalOp::DsaBody { block, .. } if block == b)
+                    }))
+                    .min()
+                    .context("block without a mixer")?;
+                assert_eq!(send < mixer, cfg.moe.shortcut_moe_pos1, "block {b} on {ranks} RTX");
+                assert!(at(0, &|op| matches!(op, LocalOp::MoeSharedBody { sublayer: s, .. } if s == sublayer)) > Some(send));
+            }
         }
         Ok(())
     }

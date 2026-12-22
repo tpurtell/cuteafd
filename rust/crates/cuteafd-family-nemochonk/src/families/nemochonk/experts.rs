@@ -31,7 +31,7 @@ use crate::shared::{
         StagingStats,
     },
     latent_moe::{
-        abort_latent_wave, handoff_chunks, land_and_reduce_latent_wave, row_view, send_latent_wave,
+        abort_latent_wave, land_and_reduce_latent_wave, row_view, send_latent_wave,
         LatentExpertRoute, LatentMoeGeometry, LatentNormMode, LatentSparkSource,
     },
     memory::{
@@ -393,10 +393,9 @@ impl<'a> MtpExperts<'a> {
     }
 }
 
-/// An in-flight latent-space Spark wave covering `[first_row..first_row + rows)` of `layer`.
+/// An in-flight latent-space Spark wave covering all `rows` of one step or unit in `layer`.
 pub struct SparkWave {
     pub layer: usize,
-    pub first_row: usize,
     pub rows: usize,
     pub slot: Option<usize>,
     ticket: WaveTicket,
@@ -417,13 +416,12 @@ pub(crate) enum WireDispatch {
 /// (`Staged`), enforcing the per-slot pre-write reuse fence before any GPU kernel writes the plane.
 pub(crate) fn select_wire_dispatch(
     kind: ExpertV2SourceKind,
-    first_row: usize,
     slot: Option<usize>,
     wire_bytes: usize,
     slot_in_flight: &[bool],
     plane_len: Option<usize>,
 ) -> Result<WireDispatch> {
-    if kind != ExpertV2SourceKind::Prefill || first_row != 0 {
+    if kind != ExpertV2SourceKind::Prefill {
         return Ok(WireDispatch::StagedScratch);
     }
     let Some(slot) = slot else {
@@ -487,7 +485,6 @@ pub struct SparkExperts<'a> {
     layer_range: Range<usize>,
     placement_version: u64,
     decode_rows: usize,
-    decode_handoff: usize,
     unit_rows: usize,
     sequence: u64,
 }
@@ -518,6 +515,17 @@ pub fn latent_geometry(cfg: &NemoChonkConfig) -> Result<LatentMoeGeometry> {
     latent_geometry_for(cfg, SparkIngress::Fp8K32)
 }
 
+/// One wave carries a whole decode step or prefill unit. The decode plan sends a layer's rows
+/// before its mixer, which reuses the workspace stage, so nothing of the reply may land in the
+/// stage before `SparkLand`: a step split over several waves would lose its earlier parts.
+fn require_single_wave(link_rows: usize, decode_rows: usize, unit_rows: usize) -> Result<()> {
+    ensure!(
+        decode_rows > 0 && unit_rows > 0 && decode_rows.max(unit_rows) <= link_rows,
+        "NemoChonk Spark link of {link_rows} rows cannot carry a decode step ({decode_rows} rows) and a prefill unit ({unit_rows} rows) in one wave each"
+    );
+    Ok(())
+}
+
 impl<'a> SparkExperts<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -526,8 +534,8 @@ impl<'a> SparkExperts<'a> {
         cfg: &NemoChonkConfig,
         placement_version: u64,
         decode_rows: usize,
-        decode_handoff: usize,
         unit_rows: usize,
+        link_rows: usize,
         request_planes: Vec<RequestPlane>,
         wire_alloc: Option<Allocation<'a>>,
     ) -> Result<Self> {
@@ -538,8 +546,8 @@ impl<'a> SparkExperts<'a> {
             SparkIngress::Fp8K32,
             placement_version,
             decode_rows,
-            decode_handoff,
             unit_rows,
+            link_rows,
             request_planes,
             wire_alloc,
         )
@@ -553,16 +561,13 @@ impl<'a> SparkExperts<'a> {
         ingress: SparkIngress,
         placement_version: u64,
         decode_rows: usize,
-        decode_handoff: usize,
         unit_rows: usize,
+        link_rows: usize,
         request_planes: Vec<RequestPlane>,
         wire_alloc: Option<Allocation<'a>>,
     ) -> Result<Self> {
         ensure!(placement_version > 0, "NemoChonk Spark requests need a positive placement version");
-        ensure!(
-            decode_rows > 0 && decode_handoff > 0 && decode_handoff <= decode_rows && unit_rows > 0,
-            "NemoChonk Spark row bounds invalid (decode={decode_rows}, handoff={decode_handoff}, unit={unit_rows})"
-        );
+        require_single_wave(link_rows, decode_rows, unit_rows)?;
         ensure!(
             request_planes.is_empty() || wire_alloc.is_some(),
             "NemoChonk Spark retained RequestPlanes require an owned backing allocation"
@@ -580,7 +585,6 @@ impl<'a> SparkExperts<'a> {
             layer_range: 0..cfg.n_layers,
             placement_version,
             decode_rows,
-            decode_handoff,
             unit_rows,
             sequence: 0,
         })
@@ -594,7 +598,7 @@ impl<'a> SparkExperts<'a> {
         self.geometry
     }
 
-    /// Quantize `[first_row..first_row + rows)` of BF16 `latent_in` into either a retained
+    /// Quantize the `rows` rows of BF16 `latent_in` into either a retained
     /// `RequestPlane` (eligible prefill slot -> `LatentSparkSource::InPlace`) or transient
     /// `wire_scratch` (`Decode`/`MtpVerify`/ineligible -> `LatentSparkSource::Staged`) and send
     /// the latent Spark wave over device-driven RDMA/verbs.
@@ -607,7 +611,6 @@ impl<'a> SparkExperts<'a> {
         quant: &NemoChonkExpertInputQuant<'_>,
         sm_count: usize,
         layer: usize,
-        first_row: usize,
         rows: usize,
         kind: ExpertV2SourceKind,
         slot: Option<usize>,
@@ -625,16 +628,15 @@ impl<'a> SparkExperts<'a> {
             .checked_mul(wire_stride)
             .context("NemoChonk Spark wire payload overflow")?;
 
-        let src = row_view(latent_in, first_row, rows, bf16_stride)?;
-        let ids_slice = row_view(ids, first_row, rows, route_stride)?;
-        let weights_slice = row_view(weights, first_row, rows, route_stride)?;
+        let src = row_view(latent_in, 0, rows, bf16_stride)?;
+        let ids_slice = row_view(ids, 0, rows, route_stride)?;
+        let weights_slice = row_view(weights, 0, rows, route_stride)?;
 
         let plane_len = slot
             .and_then(|idx| self.request_planes.get(idx))
             .map(|plane| plane.slice().bytes);
         let dispatch = select_wire_dispatch(
             kind,
-            first_row,
             slot,
             wire_bytes,
             &self.slot_in_flight,
@@ -688,7 +690,7 @@ impl<'a> SparkExperts<'a> {
                 version,
                 layer,
                 range.clone(),
-                first_row,
+                0,
                 rows,
                 max_rows,
                 sequence,
@@ -761,7 +763,6 @@ impl<'a> SparkExperts<'a> {
         self.sequence = sequence;
         Ok(SparkWave {
             layer,
-            first_row,
             rows,
             slot: active_slot,
             ticket,
@@ -769,7 +770,7 @@ impl<'a> SparkExperts<'a> {
     }
 
     /// Land `wave` on `stream` (device wait) and FP32-reduce all Spark rank partials
-    /// into `[wave.first_row..wave.first_row + wave.rows)` of `latent_out` (single BF16 round).
+    /// into the first `wave.rows` rows of `latent_out` (single BF16 round).
     /// Releases the prefill slot's pre-write reuse fence only after `land` queues the device wait.
     ///
     /// # Safety
@@ -781,7 +782,7 @@ impl<'a> SparkExperts<'a> {
         stream: *mut c_void,
     ) -> Result<()> {
         let bf16_stride = self.geometry.bf16_latent_row_bytes()?;
-        let dst = row_view(latent_out, wave.first_row, wave.rows, bf16_stride)?;
+        let dst = row_view(latent_out, 0, wave.rows, bf16_stride)?;
         let exchange = self.link.exchange()?;
         // SAFETY: `dst` is a bounds-checked `[wave.rows, bf16_stride]` view of caller's disjoint
         // `latent_out` on `stream`'s device retained through completion, and `wave.ticket` came from `exchange`.
@@ -1621,9 +1622,9 @@ impl<'a> RoutedExperts<'a> {
         Ok(())
     }
 
-    /// Dispatch a Spark-hosted trunk sublayer for `rows` (chunking automatically via
-    /// `shared::latent_moe::handoff_chunks` if `rows` ever exceeds `decode_handoff`, returning
-    /// the final in-flight `SparkWave` to overlap with `shared_experts`).
+    /// Send all `rows` of a Spark-hosted trunk sublayer in one wave (see [`require_single_wave`]).
+    /// Decode and verify copy the operands into the link's staging on `stream`, so stream work
+    /// after this call may overwrite them.
     ///
     /// # Safety
     /// All operand buffers are live on `stream`'s device and retained until stream drain.
@@ -1639,49 +1640,37 @@ impl<'a> RoutedExperts<'a> {
         latent_in: Buffer,
         routes: (Buffer, Buffer),
         wire_scratch: Buffer,
-        latent_out: Buffer,
         stream: *mut c_void,
     ) -> Result<SparkWave> {
         let spark = self
             .spark
             .as_mut()
             .with_context(|| format!("NemoChonk routed sublayer {sublayer} requires Spark link"))?;
-        let mut iter = handoff_chunks(
-            kind,
-            rows,
-            spark.decode_rows,
-            spark.decode_handoff,
-            spark.unit_rows,
-        )?
-        .peekable();
-        while let Some(range) = iter.next() {
-            // SAFETY: `handoff_chunks` bounded `range` within `0..rows`; caller guarantees all
-            // operand buffers are live on `stream`'s device and retained until drain.
-            let wave = unsafe {
-                spark.send_slice(
-                    quant,
-                    sm_count,
-                    sublayer,
-                    range.start,
-                    range.len(),
-                    kind,
-                    slot,
-                    latent_in,
-                    routes,
-                    wire_scratch,
-                    None,
-                    stream,
-                )?
-            };
-            if iter.peek().is_none() {
-                return Ok(wave);
-            }
-            // Intermediate chunk in a multi-chunk decode handoff: land before reusing wire_scratch.
-            // SAFETY: `wave` was dispatched above on `stream` and `latent_out` is a live disjoint
-            // BF16 buffer on `stream`'s device; landing fences before `wire_scratch` is reused.
-            unsafe { spark.land_slice(wave, latent_out, stream)? };
+        let limit = match kind {
+            ExpertV2SourceKind::Prefill => spark.unit_rows,
+            _ => spark.decode_rows,
+        };
+        ensure!(
+            rows > 0 && rows <= limit,
+            "NemoChonk Spark {kind:?} rows {rows} outside 1..={limit}"
+        );
+        // SAFETY: `rows` is checked above; caller guarantees all operand buffers are live on
+        // `stream`'s device and retained until drain.
+        unsafe {
+            spark.send_slice(
+                quant,
+                sm_count,
+                sublayer,
+                rows,
+                kind,
+                slot,
+                latent_in,
+                routes,
+                wire_scratch,
+                None,
+                stream,
+            )
         }
-        bail!("NemoChonk Spark dispatch produced zero handoff chunks for rows={rows}")
     }
 
     /// Send one single-wave Spark prefill request (`rows <= unit_rows`) without waiting.
@@ -1718,7 +1707,6 @@ impl<'a> RoutedExperts<'a> {
                 quant,
                 sm_count,
                 sublayer,
-                0,
                 rows,
                 ExpertV2SourceKind::Prefill,
                 Some(slot),
@@ -1909,7 +1897,6 @@ mod tests {
         assert_eq!(
             select_wire_dispatch(
                 ExpertV2SourceKind::Prefill,
-                0,
                 Some(0),
                 wide_bytes,
                 &in_flight,
@@ -1927,7 +1914,6 @@ mod tests {
         assert_eq!(
             select_wire_dispatch(
                 ExpertV2SourceKind::Prefill,
-                0,
                 Some(0),
                 small_bytes,
                 &in_flight,
@@ -1945,7 +1931,6 @@ mod tests {
         in_flight[0] = true;
         let err = select_wire_dispatch(
             ExpertV2SourceKind::Prefill,
-            0,
             Some(0),
             wide_bytes,
             &in_flight,
@@ -1956,7 +1941,6 @@ mod tests {
         assert_eq!(
             select_wire_dispatch(
                 ExpertV2SourceKind::Prefill,
-                0,
                 Some(1),
                 wide_bytes,
                 &in_flight,
@@ -1971,7 +1955,6 @@ mod tests {
         in_flight[0] = false;
         assert!(select_wire_dispatch(
             ExpertV2SourceKind::Prefill,
-            0,
             Some(0),
             wide_bytes,
             &in_flight,
@@ -1979,16 +1962,15 @@ mod tests {
         )
         .is_ok());
 
-        // Decode, MtpVerify, non-zero first_row, or absent request planes always fall back to Staged.
-        for (kind, first_row, slot, planes, cap) in [
-            (ExpertV2SourceKind::Decode, 0, Some(0), &in_flight[..], Some(slot_bytes)),
-            (ExpertV2SourceKind::MtpVerify, 0, Some(0), &in_flight[..], Some(slot_bytes)),
-            (ExpertV2SourceKind::Prefill, 64, Some(0), &in_flight[..], Some(slot_bytes)),
-            (ExpertV2SourceKind::Prefill, 0, None, &in_flight[..], Some(slot_bytes)),
-            (ExpertV2SourceKind::Prefill, 0, Some(0), &[][..], None),
+        // Decode, MtpVerify, or absent request planes always fall back to Staged.
+        for (kind, slot, planes, cap) in [
+            (ExpertV2SourceKind::Decode, Some(0), &in_flight[..], Some(slot_bytes)),
+            (ExpertV2SourceKind::MtpVerify, Some(0), &in_flight[..], Some(slot_bytes)),
+            (ExpertV2SourceKind::Prefill, None, &in_flight[..], Some(slot_bytes)),
+            (ExpertV2SourceKind::Prefill, Some(0), &[][..], None),
         ] {
             assert_eq!(
-                select_wire_dispatch(kind, first_row, slot, small_bytes, planes, cap).unwrap(),
+                select_wire_dispatch(kind, slot, small_bytes, planes, cap).unwrap(),
                 WireDispatch::StagedScratch
             );
         }
@@ -1996,13 +1978,21 @@ mod tests {
         // Oversized wire payload past slot capacity fails closed.
         assert!(select_wire_dispatch(
             ExpertV2SourceKind::Prefill,
-            0,
             Some(0),
             slot_bytes + 1,
             &in_flight,
             Some(slot_bytes),
         )
         .is_err());
+    }
+
+    #[test]
+    fn one_wave_must_carry_a_whole_decode_step_and_unit() {
+        assert!(require_single_wave(2752, 64, 2752).is_ok());
+        assert!(require_single_wave(128, 128, 64).is_ok());
+        assert!(require_single_wave(64, 128, 64).is_err());
+        assert!(require_single_wave(64, 64, 128).is_err());
+        assert!(require_single_wave(64, 0, 64).is_err());
     }
 
     #[test]
