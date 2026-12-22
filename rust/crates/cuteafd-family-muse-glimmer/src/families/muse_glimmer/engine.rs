@@ -1389,25 +1389,7 @@ impl<'a> Rank<'a> {
         is_prefill: bool,
         taps: &[(usize, usize, usize)],
     ) -> Result<()> {
-        if self.rank != 0 {
-            return Ok(());
-        }
-        let Some(draft) = draft else {
-            return Ok(());
-        };
-        if !is_prefill {
-            // Decode / verify / score_eager: capture `count` rows (`bucket_rows`
-            // inside bucketed CUDA graphs, `live_rows` in eager `score_eager`,
-            // `self.width` when unbucketed) — never unconditionally `self.width`.
-            draft.tap(completed_layer, hidden, 0, count, 0)?;
-        } else {
-            // Prefill (single-unit, multi-unit BMS, or packed): each tuple is
-            // already projected onto this unit's rows with call-relative tap offset.
-            for &(first, n, to) in taps {
-                draft.tap(completed_layer, hidden, first, n, to)?;
-            }
-        }
-        Ok(())
+        emit_rank0_tap_into(self.rank, draft, completed_layer, hidden, count, is_prefill, taps)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1567,19 +1549,20 @@ impl<'a> Rank<'a> {
                 .weights
                 .tensor(&format!("{prefix}.{next_name}_layernorm.weight"), h)?;
             let branch = self.reduce_branch(idx, kind, count, delta, step_header)?;
-            run(
-                Op::PostAddPre,
-                branch.ptr,
+            execute_post_add_pre_and_tap(
+                stage,
+                self.rank,
+                branch,
                 post_w,
-                hidden.ptr,
+                hidden,
                 next_w,
-                norm.ptr,
+                norm,
+                count,
+                is_prefill,
+                draft,
+                taps,
+                run,
             )?;
-            // Layer `layer - 1`'s true completed output now sits in `hidden` (before
-            // the fused `input_layernorm` written into `norm`). Tap `layer - 1` here.
-            if let Some(completed_layer) = tap_layer_after_post_add_pre(stage) {
-                self.emit_rank0_tap(draft, completed_layer, hidden, count, is_prefill, taps)?;
-            }
         }
         let project = |stem: &str, x, y, k, n| {
             if n == h && self.ranks == 2 {
@@ -1741,6 +1724,92 @@ impl<'a> Rank<'a> {
     pub(super) fn route_thresholds(&self, max_rows: usize) -> Result<(Vec<usize>, Vec<usize>)> {
         self.weights.route_thresholds(max_rows)
     }
+}
+
+trait DraftTapSink {
+    fn tap(
+        &self,
+        layer: usize,
+        source: Buffer,
+        first: usize,
+        rows: usize,
+        to: usize,
+    ) -> Result<()>;
+}
+
+impl DraftTapSink for GlimmerDraft<'_> {
+    fn tap(
+        &self,
+        layer: usize,
+        source: Buffer,
+        first: usize,
+        rows: usize,
+        to: usize,
+    ) -> Result<()> {
+        GlimmerDraft::tap(self, layer, source, first, rows, to)
+    }
+}
+
+fn emit_rank0_tap_into<D: DraftTapSink>(
+    rank: usize,
+    draft: Option<&D>,
+    completed_layer: usize,
+    hidden: Buffer,
+    count: usize,
+    is_prefill: bool,
+    taps: &[(usize, usize, usize)],
+) -> Result<()> {
+    if rank != 0 {
+        return Ok(());
+    }
+    let Some(draft) = draft else {
+        return Ok(());
+    };
+    if !is_prefill {
+        // Decode / verify / score_eager: capture `count` rows (`bucket_rows`
+        // inside bucketed CUDA graphs, `live_rows` in eager `score_eager`,
+        // `self.width` when unbucketed) — never unconditionally `self.width`.
+        draft.tap(completed_layer, hidden, 0, count, 0)?;
+    } else {
+        // Prefill (single-unit, multi-unit BMS, or packed): each tuple is
+        // already projected onto this unit's rows with call-relative tap offset.
+        for &(first, n, to) in taps {
+            draft.tap(completed_layer, hidden, first, n, to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Production `Op::PostAddPre` + immediate rank-0 drafter tap execution shared by `Rank::section`.
+#[allow(clippy::too_many_arguments)]
+fn execute_post_add_pre_and_tap<D: DraftTapSink>(
+    stage: Stage,
+    rank: usize,
+    branch: Buffer,
+    post_w: Ptr,
+    hidden: Buffer,
+    next_w: Ptr,
+    norm: Buffer,
+    count: usize,
+    is_prefill: bool,
+    draft: Option<&D>,
+    taps: &[(usize, usize, usize)],
+    mut run_op: impl FnMut(Op, Ptr, Ptr, Ptr, Ptr, Ptr) -> Result<()>,
+) -> Result<()> {
+    run_op(
+        Op::PostAddPre,
+        branch.ptr,
+        post_w,
+        hidden.ptr,
+        next_w,
+        norm.ptr,
+    )?;
+    // Layer `layer - 1`'s true completed output now sits in `hidden` (before
+    // the fused `input_layernorm` written into `norm`). Tap `layer - 1` here.
+    if let Some(completed_layer) = tap_layer_after_post_add_pre(stage) {
+        emit_rank0_tap_into(rank, draft, completed_layer, hidden, count, is_prefill, taps)?;
+    }
+    Ok(())
 }
 
 fn tap_layer_after_post_add_pre(stage: Stage) -> Option<usize> {
@@ -2753,5 +2822,213 @@ mod tests {
             64
         );
         assert_eq!(Engine::draft_head_chunk_rows(1, 0, 0, 0, 202_048), 0);
+    }
+
+    #[test]
+    fn post_add_pre_emits_rank0_drafter_tap_from_hidden_after_op() -> Result<()> {
+        #[derive(Debug, PartialEq, Eq)]
+        enum TraceEvent {
+            PostAddPre {
+                branch: usize,
+                hidden: usize,
+                norm: usize,
+            },
+            Tap {
+                layer: usize,
+                source: usize,
+                first: usize,
+                rows: usize,
+                to: usize,
+            },
+        }
+
+        struct RecordingDraft<'t>(&'t RefCell<Vec<TraceEvent>>);
+        impl DraftTapSink for RecordingDraft<'_> {
+            fn tap(
+                &self,
+                layer: usize,
+                source: Buffer,
+                first: usize,
+                rows: usize,
+                to: usize,
+            ) -> Result<()> {
+                self.0.borrow_mut().push(TraceEvent::Tap {
+                    layer,
+                    source: source.ptr as usize,
+                    first,
+                    rows,
+                    to,
+                });
+                Ok(())
+            }
+        }
+
+        let buf = |addr: usize| Buffer {
+            ptr: std::ptr::without_provenance_mut(addr),
+            bytes: 64 * 6656 * 2,
+            device_id: 0,
+            flags: 0,
+        };
+        let hidden = buf(0x1000_0000);
+        let norm = buf(0x2000_0000);
+        let branch = buf(0x3000_0000);
+        let post_w = std::ptr::without_provenance_mut(0x4000_0000);
+        let next_w = std::ptr::without_provenance_mut(0x5000_0000);
+
+        // 1. Rank 0 decode (`is_prefill = false`, `count = 16`): every `Stage::Attention(l)`
+        //    for `l in 1..52` must invoke `Op::PostAddPre` FIRST and immediately tap `l - 1`
+        //    from `hidden` (NOT `norm` or `branch`) with `(0, 16, 0)`; `Stage::FeedForward(_)`
+        //    must invoke `Op::PostAddPre` with zero taps.
+        let mut tapped_layers = Vec::new();
+        for stage in body_stages(52).skip(1) {
+            let log = RefCell::new(Vec::new());
+            let draft = RecordingDraft(&log);
+            execute_post_add_pre_and_tap(
+                stage,
+                0,
+                branch,
+                post_w,
+                hidden,
+                next_w,
+                norm,
+                16,
+                false,
+                Some(&draft),
+                &[],
+                |op, x, w, y, g, p| {
+                    assert_eq!((op, w, g), (Op::PostAddPre, post_w, next_w));
+                    log.borrow_mut().push(TraceEvent::PostAddPre {
+                        branch: x as usize,
+                        hidden: y as usize,
+                        norm: p as usize,
+                    });
+                    Ok(())
+                },
+            )?;
+            let events = log.into_inner();
+            let op_event = TraceEvent::PostAddPre {
+                branch: branch.ptr as usize,
+                hidden: hidden.ptr as usize,
+                norm: norm.ptr as usize,
+            };
+            match stage {
+                Stage::Attention(layer) => {
+                    assert_eq!(
+                        events,
+                        vec![
+                            op_event,
+                            TraceEvent::Tap {
+                                layer: layer - 1,
+                                source: hidden.ptr as usize,
+                                first: 0,
+                                rows: 16,
+                                to: 0,
+                            },
+                        ],
+                        "Stage::Attention({layer}) must emit drafter tap for layer {} from hidden immediately after Op::PostAddPre",
+                        layer - 1
+                    );
+                    tapped_layers.push(layer - 1);
+                }
+                Stage::FeedForward(_) => {
+                    assert_eq!(events, vec![op_event], "{stage:?} must not tap after PostAddPre");
+                }
+                Stage::Head => unreachable!(),
+            }
+        }
+        assert_eq!(tapped_layers, (0..51).collect::<Vec<_>>());
+        for target in [1usize, 13, 25, 37, 49] {
+            assert!(tapped_layers.contains(&target));
+        }
+
+        // 2. Rank 0 prefill (`is_prefill = true`): emits each `(first, n, to)` slice in order
+        //    from `hidden` strictly after `Op::PostAddPre`.
+        let prefill_slices = [(2usize, 4usize, 0usize), (9, 3, 4)];
+        let log = RefCell::new(Vec::new());
+        let draft = RecordingDraft(&log);
+        execute_post_add_pre_and_tap(
+            Stage::Attention(14),
+            0,
+            branch,
+            post_w,
+            hidden,
+            next_w,
+            norm,
+            32,
+            true,
+            Some(&draft),
+            &prefill_slices,
+            |op, x, _, y, _, p| {
+                assert_eq!(op, Op::PostAddPre);
+                log.borrow_mut().push(TraceEvent::PostAddPre {
+                    branch: x as usize,
+                    hidden: y as usize,
+                    norm: p as usize,
+                });
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            log.into_inner(),
+            vec![
+                TraceEvent::PostAddPre {
+                    branch: branch.ptr as usize,
+                    hidden: hidden.ptr as usize,
+                    norm: norm.ptr as usize,
+                },
+                TraceEvent::Tap {
+                    layer: 13,
+                    source: hidden.ptr as usize,
+                    first: 2,
+                    rows: 4,
+                    to: 0,
+                },
+                TraceEvent::Tap {
+                    layer: 13,
+                    source: hidden.ptr as usize,
+                    first: 9,
+                    rows: 3,
+                    to: 4,
+                },
+            ]
+        );
+
+        // 3. Rank 1 (non-lead TP2 rank) and `draft = None` both run `Op::PostAddPre` with zero taps.
+        for (rank, with_draft) in [(1usize, true), (0, false)] {
+            let log = RefCell::new(Vec::new());
+            let draft = RecordingDraft(&log);
+            execute_post_add_pre_and_tap(
+                Stage::Attention(2),
+                rank,
+                branch,
+                post_w,
+                hidden,
+                next_w,
+                norm,
+                16,
+                false,
+                with_draft.then_some(&draft),
+                &[],
+                |op, x, _, y, _, p| {
+                    assert_eq!(op, Op::PostAddPre);
+                    log.borrow_mut().push(TraceEvent::PostAddPre {
+                        branch: x as usize,
+                        hidden: y as usize,
+                        norm: p as usize,
+                    });
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                log.into_inner(),
+                vec![TraceEvent::PostAddPre {
+                    branch: branch.ptr as usize,
+                    hidden: hidden.ptr as usize,
+                    norm: norm.ptr as usize,
+                }],
+                "rank={rank} with_draft={with_draft}"
+            );
+        }
+        Ok(())
     }
 }
