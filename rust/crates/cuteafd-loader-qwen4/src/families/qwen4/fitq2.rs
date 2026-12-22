@@ -5532,7 +5532,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
                     (&exact.projections[1], &exact.stages, &exact.target_head));
                 let widest = int8.body.iter().map(|w| cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64,
                     w.shape()[1], w.shape()[0]).unwrap()).max().unwrap();
-                assert_eq!(int8.a8_stacks.iter().map(|s| s.widths.clone()).collect::<Vec<_>>(),
+                assert_eq!(int8.a8_stacks.iter().map(|s| s.widths().to_vec()).collect::<Vec<_>>(),
                     [vec![512, 512], vec![8192, 512, 512, 640]], "rank {rank}");
                 assert!(exact.a8_stacks.is_empty());
                 // q, k, v and index_qk side by side are the widest INT8 launch of K2048.

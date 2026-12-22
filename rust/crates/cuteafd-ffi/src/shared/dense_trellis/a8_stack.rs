@@ -3,12 +3,30 @@
 //! matrices lie side by side, with the bits of their single launches ([`DenseTrellisDispatch::bind_a8_decode`]).
 use super::*;
 
-/// The matrices of a stack: `input` features, the outputs of each matrix in row order, and their one code.
+/// The matrices of a stack: `input` features, the outputs of each matrix in row order, and their one code. Only
+/// [`Self::new`] makes one, so every size of a launch of up to [`FITQ_A8_DECODE_MAX_ROWS`] rows fits a `usize`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct A8StackKey { pub input: usize, pub widths: Vec<usize>, pub bits: usize, pub codebook: String }
+pub struct A8StackKey { input: usize, widths: Vec<usize>, bits: usize, codebook: String, output: usize, payloads: Vec<usize> }
 
 impl A8StackKey {
-    pub fn output(&self) -> usize { self.widths.iter().sum() }
+    /// `None`: no stacked launch can serve these matrices.
+    pub fn new(input: usize, widths: Vec<usize>, bits: usize, codebook: &str) -> Option<Self> {
+        let whole = |n: usize| n > 0 && n % 128 == 0;
+        if widths.len() < 2 || !whole(input) || !widths.iter().all(|&n| whole(n)) || !fitq_codebook(codebook, bits) { return None; }
+        // Each matrix's own native tiles, then its F32 row scales.
+        let tile = tile_bytes(bits)?;
+        let payloads = widths.iter().map(|&n| (input / 16).checked_mul(n / 16)?.checked_mul(tile)?.checked_add(n.checked_mul(4)?))
+            .collect::<Option<Vec<_>>>()?;
+        let output = widths.iter().try_fold(0usize, |sum, &n| sum.checked_add(n))?;
+        // F32 rows are the widest plane of either side.
+        for features in [input, output] { features.checked_mul(4)?.checked_mul(FITQ_A8_DECODE_MAX_ROWS)?; }
+        Some(Self { input, widths, bits, codebook: codebook.to_owned(), output, payloads })
+    }
+    pub fn input(&self) -> usize { self.input }
+    pub fn widths(&self) -> &[usize] { &self.widths }
+    pub fn codebook(&self) -> &str { &self.codebook }
+    /// Outputs of all matrices together.
+    pub fn output(&self) -> usize { self.output }
 }
 
 /// A package's programs of one stack ([`package_a8_stack`]).
@@ -48,8 +66,7 @@ fn record(family: &serde_json::Value, key: &A8StackKey) -> Result<Option<([Strin
 /// Checks the three program records against the stack and each other; returns their row capacity and scratch.
 fn validate([input, core, output]: [&ProgramSpec; 3], key: &A8StackKey, owner: usize) -> Result<(usize, usize)> {
     let (rows, n, count) = (core.capacity_rows as usize, key.output(), key.widths.len());
-    if !(1..=FITQ_A8_DECODE_MAX_ROWS).contains(&rows) || !fitq_codebook(&key.codebook, key.bits) || count < 2
-        || key.widths.iter().any(|w| *w == 0 || w % 128 != 0) { return Err(BAD); }
+    if !(1..=FITQ_A8_DECODE_MAX_ROWS).contains(&rows) { return Err(BAD); }
     let counters = core.geometry["counter_owner"].as_bool().ok_or(BAD)?;
     // The core uses arrival counters only behind an input step of its own width, which resets them.
     if counters && owner != n { return Err(BAD); }
@@ -129,13 +146,13 @@ impl<'a> A8Stack<'a> {
     pub fn launch(&self, rows: usize, b: A8StackBuffers<'_>, stream: *mut c_void) -> Result<()> {
         // The kernels skip row counts above their compiled capacity without an error.
         if rows == 0 || rows > self.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
-        let (k, n, count) = (self.key.input, self.key.output(), self.key.widths.len());
+        let (k, n, count) = (self.key.input, self.key.output, self.key.widths.len());
         if b.payloads.len() != count || b.svhs.len() != count { return Err(DenseTrellisError::Invalid("stacked matrix count")); }
+        // The key's constructor checked these products at the most rows a program may have.
         let mut items = vec![("input", b.input, rows * k * 2), ("suh", b.suh, k * 2), ("a8", b.scratch, self.scratch),
             ("accumulator", b.accumulator, rows * n * 4), ("output", b.output, rows * n * 2)];
-        for ((&payload, &svh), &width) in b.payloads.iter().zip(b.svhs).zip(&self.key.widths) {
-            let tiles = (k / 16) * (width / 16) * tile_bytes(self.key.bits).ok_or(BAD)?;
-            items.extend([("payload", payload, tiles + width * 4), ("svh", svh, width * 2)]);
+        for (((&payload, &svh), &width), &bytes) in b.payloads.iter().zip(b.svhs).zip(&self.key.widths).zip(&self.key.payloads) {
+            items.extend([("payload", payload, bytes), ("svh", svh, width * 2)]);
         }
         buffers("stacked INT8 decode", &items)?;
         // Only the written ranges may not overlap anything: matrices may share their signs.
@@ -163,7 +180,30 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
-    fn key() -> A8StackKey { A8StackKey { input: 2048, widths: vec![512, 512], bits: 6, codebook: "fitq_q4k6".into() } }
+    fn key() -> A8StackKey { A8StackKey::new(2048, vec![512, 512], 6, "fitq_q4k6").unwrap() }
+
+    /// Every size of a launch is checked once, where the key is made.
+    #[test]
+    fn a_key_refuses_sizes_no_launch_can_have() {
+        let new = |input, widths: &[usize]| A8StackKey::new(input, widths.to_vec(), 6, "fitq_q4k6");
+        let key = new(2048, &[8192, 512, 512, 640]).unwrap();
+        assert_eq!((key.input(), key.output()), (2048, 9856));
+        assert_eq!(key.payloads, [8192, 512, 512, 640].map(|n| 128 * (n / 16) * 192 + n * 4));
+        // Sizes that would wrap: the tiles of one matrix through its outputs, through the inputs, and by the bytes per tile.
+        let top = 1usize << (usize::BITS - 1);
+        for (input, widths) in [(2048, [top, top]), (2048, [512, top]), (top, [128, 128]), (128, [128, top >> 6])] {
+            assert_eq!(new(input, &widths), None, "K{input} {widths:?}");
+        }
+        // At K128 a matrix takes 100 bytes per output and 64 F32 rows take 256: here only the rows of all matrices wrap.
+        let part = |of: usize| usize::MAX / of & !127;
+        assert!(new(128, &[part(300), 128]).is_some());
+        assert_eq!(new(128, &[part(200), 128]), None);
+        assert_eq!(new(128, &[part(300), part(300)]), None);
+        assert_eq!(new(2048, &[512]), None, "a single matrix is no stack");
+        for widths in [[0, 512], [512, 100]] { assert_eq!(new(2048, &widths), None); }
+        assert!(new(0, &[512, 512]).is_none() && new(2000, &[512, 512]).is_none());
+        assert!(A8StackKey::new(2048, vec![512, 512], 6, "mul1").is_none() && A8StackKey::new(2048, vec![512, 512], 8, "fitq_q4k6").is_none());
+    }
 
     /// A package with one stack; `owner`: the width its input step is compiled for.
     fn manifest(key: &A8StackKey, owner: usize) -> Value {
@@ -203,7 +243,7 @@ mod tests {
         }
         let ok = manifest(&key, 8192);
         assert!(package_a8_stack(&ok, &key, 65).is_err() && package_a8_stack(&ok, &key, 0).is_err());
-        for other in [A8StackKey { widths: vec![512, 640], ..key.clone() }, A8StackKey { bits: 8, codebook: "fitq_plain8".into(), ..key.clone() }] {
+        for other in [A8StackKey::new(2048, vec![512, 640], 6, "fitq_q4k6").unwrap(), A8StackKey::new(2048, vec![512, 512], 8, "fitq_plain8").unwrap()] {
             assert_eq!(package_a8_stack(&ok, &other, 64).unwrap(), None, "another stack");
         }
         for (path, value) in [("/programs/1/geometry/counter_owner", json!(true)), ("/programs/1/geometry/output_widths", json!([640, 384])),
