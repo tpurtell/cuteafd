@@ -914,12 +914,14 @@ impl MappedTable {
     }
 
     /// Read one piece through the part's own descriptor (`buffer` holds it, unused
-    /// after) and lock its pages, so they arrive in one read and not a fault each.
-    pub(in crate::formats) fn lock_piece(&self, (part, offset, length): (usize, u64, usize), buffer: &mut [u8]) -> Result<()> {
-        let part = &self.parts[part];
-        part.read_payload(offset, &mut buffer[..length])
-            .map_err(|source| MappedTableError::Io { context: "mapped table lock read".into(), source })?;
-        part.lock(offset, length)?;
+    /// after), so that locking it finds its pages instead of faulting each one.
+    pub(in crate::formats) fn read_piece(&self, (part, offset, length): (usize, u64, usize), buffer: &mut [u8]) -> Result<()> {
+        self.parts[part].read_payload(offset, &mut buffer[..length])
+            .map_err(|source| MappedTableError::Io { context: "mapped table lock read".into(), source })
+    }
+
+    pub(in crate::formats) fn lock_piece(&self, (part, offset, length): (usize, u64, usize)) -> Result<()> {
+        self.parts[part].lock(offset, length)?;
         self.stats.locked_bytes.fetch_add(length as u64, Ordering::Relaxed);
         Ok(())
     }
