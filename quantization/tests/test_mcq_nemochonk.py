@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 
@@ -35,6 +36,20 @@ def snapshot(tmp_path_factory):
 @pytest.fixture(scope="module")
 def adapter(snapshot):
     return nemochonk.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
+
+
+@pytest.mark.parametrize("code", ["fq4p5", "fq5", "fq5p5"])
+def test_fitq2_refuses_unservable_core_before_reading_source(code):
+    options = cli._options(SimpleNamespace(core_code=code, expert_bits=4))
+    with pytest.raises(ValueError, match="NemoChonk.*fq6 and plain8"):
+        nemochonk.Adapter(None, [], **options)
+
+
+@pytest.mark.parametrize("code,width", [("fq6", 6), ("plain8", 8)])
+def test_fitq2_exported_cores_allow_narrower_experts(snapshot, code, width):
+    options = cli._options(SimpleNamespace(core_code=code, expert_bits=4.5))
+    adapter = nemochonk.Adapter(sourcing.SnapshotSource(snapshot), [], **options)
+    assert adapter.core_widths == (width,) and adapter.expert_bits == 4.5
 
 
 def test_units_kinds_roles_and_modules_follow_params(adapter):
@@ -249,7 +264,6 @@ def test_the_mtp_envelope_stays_native_bf16_byte_for_byte(tmp_path, monkeypatch)
 def test_a_tapped_envelope_takes_mtp_linear_s_own_input(snapshot, monkeypatch):
     """Where the envelope is a core projection (its shared role not native), its captured rows are exactly what the
     projection received (a pre-hook on it): the normed next-token embedding beside the normed target output."""
-    from types import SimpleNamespace
     import torch.nn.functional as F
     from safetensors.torch import load_file
     monkeypatch.setattr(nemochonk, "stays_native", lambda role: False)

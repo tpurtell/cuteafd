@@ -248,6 +248,10 @@ class Adapter:
 
     def __init__(self, source, prompts, *, core_widths=(8, 6), expert_bits=4, units=None):
         """``prompts`` are the calibration token rows in corpus order; ``units`` a causal prefix of the units."""
+        # FITQ 2.0 passes one core width here. NemoChonk exports only fq6 and plain8 dense programs.
+        self.core_widths = tuple(core_widths)
+        if not self.core_widths or any(width not in (6, 8) for width in self.core_widths):
+            raise ValueError(f"NemoChonk supports core widths 6 and 8 (FITQ 2.0 fq6 and plain8), got {self.core_widths}")
         self.source, self.inventory = source, source.inventory()
         self.document = json.loads((source.snapshot / "params.json").read_text())
         r = self._r = _reference()
@@ -266,10 +270,8 @@ class Adapter:
             raise ValueError("unreviewed NemoChonk head or residual contract")
         if any(spec.is_dsa and not (spec.use_sparse and spec.has_indexer) for spec in c.blocks):
             raise ValueError("every DSA block must select with its own indexer")
-        if not core_widths:
-            raise ValueError("NemoChonk packages are MC: a recipe needs core widths")
         self.layers, self.width = c.num_blocks, c.dim
-        self.core_widths, self.expert_bits = tuple(core_widths), expert_bits
+        self.expert_bits = expert_bits
         self.prompts = [ids.reshape(-1).to(torch.int64) for ids in prompts]
         if any(len(ids) < 2 for ids in self.prompts):
             raise ValueError("the MTP block pairs each position with the next token: prompts need two tokens")
