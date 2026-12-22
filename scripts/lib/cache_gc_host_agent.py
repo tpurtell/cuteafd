@@ -9446,8 +9446,6 @@ def collect(
     now_utc=None,
     docker_bin: str = 'docker',
     docker_inspector=None,
-    sparknest_wip_dir: Path | str | None = None,
-    nest_bin: str = 'nest',
 ) -> int:
     """Single-host GC execution backed by the shared safety/locking/removal engine (I9)."""
     root = Path(root)
@@ -9615,18 +9613,6 @@ def collect(
                 emptied_inodes.update(ancestor_inodes)
                 if candidate.kind == 'wip-run':
                     deleted_wip_paths.add(candidate.path)
-                if (
-                    sparknest_wip_dir
-                    and candidate.path.parent == root / 'builds'
-                    and candidate.path.name.startswith('wip-')
-                ):
-                    nest_err = _cleanup_sparknest_wip_area(
-                        Path(sparknest_wip_dir),
-                        wip_instance=candidate.path.name[len('wip-'):],
-                        nest_bin=nest_bin,
-                    )
-                    if nest_err:
-                        log(f'WARNING: {nest_err}')
                 print('deleted ' + line)
             except _ReusedDuringDelete as reused:
                 kept.append(Candidate(candidate.path, candidate.kind, reason=str(reused)))
@@ -10688,47 +10674,6 @@ def _prune_git_worktree(common_dir: str) -> str:
         return ''
     res = _run_git(['--git-dir', common_dir, 'worktree', 'prune'], timeout=30)
     return '' if (res and res.returncode == 0) else f'git worktree prune failed for {common_dir}'
-
-
-_SPARKNEST_WIP_TOKEN_RE = re.compile(r'^[A-Za-z0-9._-]+$')
-
-
-def _cleanup_sparknest_wip_area(
-    nest_wip_dir: Path,
-    *,
-    wip_instance: str,
-    slot: str = '',
-    nest_bin: str = 'nest',
-) -> str:
-    """Remove a deleted WIP slot's (or instance's) SparkNest archive folder."""
-    inst = wip_instance or '_default'
-    if inst in ('.', '..') or not _SPARKNEST_WIP_TOKEN_RE.fullmatch(inst):
-        return ''
-    if slot:
-        if slot in ('.', '..') or not _SPARKNEST_WIP_TOKEN_RE.fullmatch(slot):
-            return ''
-        target = nest_wip_dir / inst / slot
-    else:
-        if not wip_instance:
-            return ''
-        target = nest_wip_dir / inst
-    if not (target.exists() or target.is_symlink()):
-        return ''
-    try:
-        res = subprocess.run([nest_bin, 'rm', '-r', str(target)], capture_output=True, text=True, timeout=60)
-    except OSError as error:
-        return f'sparknest cleanup failed for {target}: {error}'
-    if res.returncode != 0:
-        detail = (res.stderr or res.stdout or '').strip()
-        return f'sparknest cleanup failed for {target}: {detail or f"exit {res.returncode}"}'
-    if slot:
-        parent = target.parent
-        try:
-            if parent.is_dir() and not any(parent.iterdir()):
-                subprocess.run([nest_bin, 'rm', '-r', str(parent)], capture_output=True, text=True, timeout=60)
-        except OSError:
-            pass
-    return ''
 
 
 def _inspect_task_build_jsons(
@@ -14459,9 +14404,6 @@ def run_host_agent(payload: dict) -> dict:
     remote_script_jobs = list(payload.get('remote_script_jobs') or [])
     raw_remote_allowed = list(payload.get('remote_script_allowed_roots') or [])
     explicit_kache_bin = payload.get('kache_bin')
-    sparknest_wip_dir_raw = payload.get('sparknest_wip_dir')
-    sparknest_wip_dir = Path(str(sparknest_wip_dir_raw)) if sparknest_wip_dir_raw else None
-    nest_bin = str(payload.get('nest_bin') or 'nest')
 
     raw_cache_root = payload.get('cache_root')
     if raw_cache_root:
@@ -16291,24 +16233,6 @@ def run_host_agent(payload: dict) -> dict:
                                 prune_err = _prune_git_worktree(str(cand.meta['git_common_dir']))
                                 if prune_err:
                                     warnings.append(prune_err)
-                            if sparknest_wip_dir is not None:
-                                if cand.kind == 'wip_slot' and cand.meta.get('slot'):
-                                    nest_err = _cleanup_sparknest_wip_area(
-                                        sparknest_wip_dir,
-                                        wip_instance=str(cand.meta.get('wip_instance') or ''),
-                                        slot=str(cand.meta['slot']),
-                                        nest_bin=nest_bin,
-                                    )
-                                    if nest_err:
-                                        warnings.append(nest_err)
-                                elif cand.kind == 'wip_root' and cand.meta.get('wip_instance'):
-                                    nest_err = _cleanup_sparknest_wip_area(
-                                        sparknest_wip_dir,
-                                        wip_instance=str(cand.meta['wip_instance']),
-                                        nest_bin=nest_bin,
-                                    )
-                                    if nest_err:
-                                        warnings.append(nest_err)
                             removed.append({
                                 'kind': cand.kind,
                                 'target': str(cand.path),

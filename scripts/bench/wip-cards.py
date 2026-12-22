@@ -5864,9 +5864,9 @@ def cleanup(arms, task, dry, seed=None):
         inst_area = NEST_BUILD_AREA / arm['instance']
         slot_area = inst_area / arm['slot']
         cmd = [
-            'bash', '-c',
-            'if [ -e "$1" ]; then nest rm -r "$1"; else echo "verified absent $1"; fi; '
-            'if [ -d "$2" ] && [ -z "$(ls -A "$2" 2>/dev/null)" ]; then nest rm -r "$2" >/dev/null 2>&1 || rmdir "$2" 2>/dev/null || true; fi',
+            'bash', '-ec',
+            'if [ -e "$1" ] || [ -L "$1" ]; then nest rm -r "$1"; else echo "verified absent $1"; fi\n'
+            'if [ -d "$2" ] && [ -z "$(ls -A "$2" 2>/dev/null)" ]; then rmdir "$2" 2>/dev/null || true; fi',
             'nest-area', str(slot_area), str(inst_area),
         ]
         print(shlex.join(cmd))

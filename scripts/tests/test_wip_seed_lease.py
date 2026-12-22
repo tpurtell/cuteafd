@@ -161,7 +161,7 @@ def test_recorded_clone_queues_exact_source_and_legacy_probe_skips_busy(fixture)
 wip_prepare_seed_access
 [[ "$seed_host" == cassowary && "$seed_explicit" == 1 ]]
 wip_build_resource_release
-''', FROM_SLOT="source", SOURCE_HOST="cassowary")
+''', ROLE="coordinator", FROM_SLOT="source", SOURCE_HOST="cassowary")
     assert result.returncode == 0, result.stderr
     assert trace[:2] == ["request cassowary", "grant cassowary"]
     assert trace[2].startswith("ssh cassowary ")
@@ -174,7 +174,7 @@ def test_denied_recorded_clone_never_probes_other_host(fixture, other_source):
     root.mkdir(parents=True)
     (root / "seed-host").write_text("cassowary\n")
     result, trace = run(fixture, "wip_prepare_seed_access",
-                        FROM_SLOT="source", SOURCE_HOST=other_source, DENIED="cassowary")
+                        ROLE="coordinator", FROM_SLOT="source", SOURCE_HOST=other_source, DENIED="cassowary")
     assert result.returncode != 0
     assert "required source WIP seed lease unavailable" in result.stderr
     assert trace == ["request cassowary"]
@@ -185,7 +185,7 @@ def test_explicit_clone_conflict_with_record_fails_before_any_contact(fixture):
     root.mkdir(parents=True)
     (root / "seed-host").write_text("cassowary\n")
     result, trace = run(fixture, "wip_prepare_seed_access",
-                        FROM_SLOT="source", REQUESTED="kakapo", EXPLICIT="1")
+                        ROLE="coordinator", FROM_SLOT="source", REQUESTED="kakapo", EXPLICIT="1")
     assert result.returncode != 0
     assert "conflicts with --from-slot" in result.stderr
     assert not trace
@@ -196,7 +196,7 @@ def test_recorded_source_missing_after_grant_never_uses_replica(fixture):
     root.mkdir(parents=True)
     (root / "seed-host").write_text("cassowary\n")
     result, trace = run(fixture, "wip_prepare_seed_access",
-                        FROM_SLOT="source", SOURCE_HOST="ostrich")
+                        ROLE="coordinator", FROM_SLOT="source", SOURCE_HOST="ostrich")
     assert result.returncode != 0
     assert trace[:2] == ["request cassowary", "grant cassowary"]
     assert trace[2].startswith("ssh cassowary ")
@@ -205,7 +205,7 @@ def test_recorded_source_missing_after_grant_never_uses_replica(fixture):
 
 def test_denied_explicit_clone_without_record_never_probes_other_host(fixture):
     result, trace = run(fixture, "wip_prepare_seed_access",
-                        FROM_SLOT="source", SOURCE_HOST="ostrich", REQUESTED="cassowary",
+                        ROLE="coordinator", FROM_SLOT="source", SOURCE_HOST="ostrich", REQUESTED="cassowary",
                         EXPLICIT="1", DENIED="cassowary")
     assert result.returncode != 0
     assert "required source WIP seed lease unavailable" in result.stderr
@@ -219,7 +219,7 @@ def test_invalid_record_rejected_before_any_lease_or_remote_contact(fixture, rec
     root = Path(fixture[0]["STATE"]) / "slots" / slot
     root.mkdir(parents=True)
     (root / "seed-host").write_text(record + "\n")
-    args = {"FROM_SLOT": "source"} if clone else {"ROLE": "coordinator", "SPARK_LEG": "0"}
+    args = {"FROM_SLOT": "source", "ROLE": "coordinator"} if clone else {"ROLE": "coordinator", "SPARK_LEG": "0"}
     result, trace = run(fixture, "wip_prepare_seed_access", **args)
     assert result.returncode != 0
     assert not trace
@@ -230,7 +230,7 @@ def test_legacy_clone_probes_only_granted_candidates(fixture):
 wip_prepare_seed_access
 [[ "$seed_host" == cassowary ]]
 wip_build_resource_release
-''', FROM_SLOT="source", SOURCE_HOST="cassowary", DENIED="kakapo")
+''', ROLE="coordinator", FROM_SLOT="source", SOURCE_HOST="cassowary", DENIED="kakapo")
     assert result.returncode == 0, result.stderr
     assert trace[0] == "request kakapo"
     assert trace[1:3] == ["request cassowary", "grant cassowary"]
