@@ -475,6 +475,45 @@ impl<'weights, 'library> ExpertExecution<'weights, 'library> {
     pub fn inputs(&self) -> [CuteafdDeviceBuffer; 3] {
         [self.hidden.buffer, self.ids.buffer, self.routing.buffer]
     }
+
+    /// Retained device views only. Width switches swap kernel state, while
+    /// inputs, compact replies and wave storage belong to the execution.
+    pub(super) fn census_views(&self) -> Vec<(String, CuteafdDeviceBuffer)> {
+        let [hidden, ids, routing] = self.inputs();
+        let mut views = vec![
+            ("input.hidden".into(), hidden),
+            ("input.route_ids".into(), ids),
+            ("input.route_weights".into(), routing),
+        ];
+        for (name, buffer) in [("output", &self.output), ("shared", &self.shared),
+            ("compact_output", &self.compact_output), ("workspace.staged_units", &self.staged_plane)] {
+            if let Some(buffer) = buffer { views.push((name.into(), buffer.buffer)); }
+        }
+
+        let active = (&self.kernel, &self.scratch, &self.decode, &self.small);
+        let others = self.alternate_widths.iter().map(|s| (&s.kernel, &s.scratch, &s.decode, &s.small));
+        for (kernel, scratch, decode, small) in std::iter::once(active).chain(others) {
+            let role = kernel.info().role;
+            views.push((format!("workspace.role.{role}.main_scratch"), scratch.buffer));
+            for (name, state) in [("serial_scratch", decode), ("grouped_decode_scratch", small)] {
+                if let Some(state) = state {
+                    views.push((format!("workspace.role.{role}.{name}"), state.scratch.buffer));
+                }
+            }
+        }
+        if let Some(waves) = &self.waves {
+            // The wave borrows its hidden plane from staged_units.
+            views.push(("wave.hidden".into(), waves.plane()));
+            let names = ["input_addresses", "route_ids", "route_weights", "output_addresses"];
+            views.extend(names.into_iter().zip(waves.device_tables())
+                .map(|(name, view)| (format!("wave.{name}"), view)));
+        }
+        if let Some(segments) = &self.segments {
+            views.extend(segments.census_views());
+        }
+        views
+    }
+
     pub fn shared(&self) -> Option<CuteafdDeviceBuffer> {
         self.shared.as_ref().map(|b| b.buffer)
     }

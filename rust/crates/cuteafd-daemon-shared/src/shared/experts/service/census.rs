@@ -37,6 +37,7 @@ pub(super) fn device_views(executions: &[super::backend::Execution<'_, '_>],
     for (extent, execution) in owners.owners().zip(executions) {
         use super::backend::Execution;
         let (backend, buffers) = match execution {
+            Execution::Full(worker) => ("native", worker.census_views()),
             Execution::Exl3(worker) => ("exl3", worker.census_views()),
             Execution::Fp8(groups) => ("fp8", groups.census_views()),
             _ => continue,

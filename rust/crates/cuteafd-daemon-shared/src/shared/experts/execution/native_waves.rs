@@ -26,6 +26,16 @@ pub(super) struct NativeSegments<'a> {
     arena: DeviceAllocation<'a>,
 }
 
+// Every width binds its manifest layout into the same maximum-sized arena.
+// These are overlapping views, never additional allocation charges.
+fn segment_views<'a>(arena: CuteafdDeviceBuffer, width: usize, layout: &'a [(String, u64, u64)])
+    -> impl Iterator<Item = (String, CuteafdDeviceBuffer)> + 'a {
+    layout.iter().map(move |(name, offset, bytes)| {
+        let ptr = arena.ptr.cast::<u8>().wrapping_add(*offset as usize).cast();
+        (format!("wave.width.{width}.{name}"), CuteafdDeviceBuffer { ptr, bytes: *bytes as usize, ..arena })
+    })
+}
+
 impl<'a> NativeSegments<'a> {
     /// Bind every width's segments program, and its core-only sibling when
     /// the bundle ships one. Without the core (bundles built before #667)
@@ -49,6 +59,12 @@ impl<'a> NativeSegments<'a> {
         }
         Ok(Self { programs: loaded, arena: DeviceAllocation::new(library, bytes.try_into()?,
             crate::shared::memory::Tag::workspace("experts/workspace/native_segments"))? })
+    }
+
+    pub(super) fn census_views(&self) -> impl Iterator<Item = (String, CuteafdDeviceBuffer)> + '_ {
+        let arena = self.arena.buffer;
+        std::iter::once(("workspace.native_segments".into(), arena)).chain(self.programs.iter()
+            .flat_map(move |(&width, program)| segment_views(arena, width, &program.layout)))
     }
 
     /// Whether a merged wave at `width` can end in per-member compressed replies.
@@ -368,6 +384,26 @@ mod tests {
         assert!(plan(&skewed).is_err_and(|error| error.to_string().contains("scratch differs")));
         // The segments program itself stays required.
         assert!(plan(&producers).is_err_and(|error| error.to_string().contains("missing native_experts_dsv4f_w512_segments")));
+    }
+
+    #[test]
+    fn census_segment_views_reuse_the_arena_at_manifest_offsets() -> Result<()> {
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let (layout, bytes) = cuteafd_core::spark_executions::wave_scratch_layout([
+            ("meta", 17), ("partial", 64),
+        ]).unwrap();
+        let arena = DeviceAllocation::new(&library, bytes.try_into()?,
+            crate::shared::memory::Tag::workspace("test/native-segments"))?;
+        for width in [384, 512] {
+            let views = segment_views(arena.buffer, width, &layout).collect::<Vec<_>>();
+            assert_eq!(views[0].1.ptr, arena.buffer.ptr);
+            assert_eq!(views[0].1.bytes, 17);
+            assert_eq!(views[1].0, format!("wave.width.{width}.partial"));
+            assert_eq!(views[1].1.ptr, arena.buffer.ptr.cast::<u8>().wrapping_add(32).cast());
+            assert_eq!(views[1].1.bytes, 64);
+        }
+        Ok(())
     }
 
     #[test]
