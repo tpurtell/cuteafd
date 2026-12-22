@@ -540,6 +540,17 @@ def _empty_fit(experts, targets):
             for expert in experts}
 
 
+def expert_sum(bank, rows, gamma, weights, stage, width, *, math, contract, buffers, workspace):
+    """Accumulate routed observations before any identity recovery, including an empty selection."""
+    accumulator = contract.accumulator(width, bank.inputs.device, defer_status=True)
+    offset = 0
+    for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
+        count = len(chunk)
+        accumulator.add(math.capture(stage, chunk, weights, gamma[offset:offset + count], workspace))
+        offset += count
+    return accumulator
+
+
 @torch.inference_mode()
 def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffers, workspace, stop=None):
     """The raw Hessian of one stage of each expert, through the source weights of the stages before it.
@@ -547,7 +558,6 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
     Returns ``{expert: raw}`` (FP32 ``width**2`` each), or None once ``stop`` is set (checked before
     each expert and after the last)."""
     from .calibrate import raw_hessian
-    device = bank.inputs.device
     raws = {}
     for expert in experts:
         if _stopped(stop):
@@ -555,13 +565,9 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
         if not set(parts) <= weights[expert].keys():
             raise ValueError("expert source weights differ from the declared stages")
         rows, gamma, _, identity = bank.selection(expert)
-        accumulator = contract.accumulator(weights[expert][parts[0]].shape[1], device, defer_status=True)
-        offset = 0
         try:
-            for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
-                count = len(chunk)
-                accumulator.add(math.capture(stage, chunk, weights[expert], gamma[offset:offset + count], workspace))
-                offset += count
+            accumulator = expert_sum(bank, rows, gamma, weights[expert], stage, weights[expert][parts[0]].shape[1],
+                                     math=math, contract=contract, buffers=buffers, workspace=workspace)
             # On the device a bad chunk shows here. Nobody has seen anything of this Hessian yet.
             raw = raw_hessian(accumulator, identity_rows=identity)
         except ValueError as error:
@@ -679,7 +685,8 @@ def group_bytes(width, intermediate, *, workers, group_size, chunk_rows, source_
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
-               witness=False, progress=None, stop=None, original=None, means=None, beside=None, observer=None):
+               witness=False, progress=None, stop=None, original=None, means=None, beside=None, observer=None,
+               capture_only=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.
 
     ``units`` are the read units of the groups, in order (one unit per group of
@@ -693,7 +700,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     not even that). ``stop`` (an Event, also set by any failure)
     cancels the pass: once it is set no group is dispatched, published or committed.
     ``observer`` (``predict.Mix``) sees every Hessian built here before its encode, and hands back those it kept from an
-    earlier call; with no codecs the Hessians are built for it alone.
+    earlier call. In a source-only pass, capture_only sees the original weights before replay.
     """
     groups = [list(range(start, min(start + spec.group_size, spec.count)))
               for start in range(0, spec.count, spec.group_size)]
@@ -765,6 +772,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                 return
             fitted = _empty_fit(groups[index], targets)
             if not targets:
+                if capture_only is not None:
+                    capture_only(groups[index], native, buffers, workspace, stop)
                 for stage in range(0 if observer is None else len(spec.stages)):
                     if capture(index, stage, native, buffers, workspace) is None:
                         return

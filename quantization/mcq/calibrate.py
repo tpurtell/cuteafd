@@ -209,7 +209,7 @@ class ExpertBank:
 
     @torch.inference_mode()
     def __init__(self, batches, *, tokens, width, experts, top_k, device, input_dtype=torch.float32,
-                 minimum=MINIMUM_EXPERT_ROWS, inputs=None):
+                 minimum=MINIMUM_EXPERT_ROWS, inputs=None, tranches=None):
         """``inputs`` (``RoutedInputs.rows``): the bank's rows, already in place; the batches then are views of them."""
         if tokens <= 0 or width <= 0 or top_k <= 0 or experts < 2 * top_k:
             raise ValueError("invalid expert bank dimensions")
@@ -259,6 +259,21 @@ class ExpertBank:
             raise ValueError("incomplete routed layer")
         self.native, _ = _group(ids, gamma, experts)
         counts = torch.bincount(ids.reshape(-1), minlength=experts)
+        if tranches is not None:
+            if any(length <= 0 for length in tranches.values()) or sum(tranches.values()) != tokens:
+                raise ValueError("tranches do not cover the expert bank")
+            # Whole-bank recovery discards candidates needed by smaller subsets. A
+            # subset containing a tranche can never need more than its local deficit.
+            self.tranches = {}
+            start = 0
+            for name, length in tranches.items():
+                end = start + length
+                local = torch.bincount(ids[start:end].reshape(-1), minlength=experts)
+                extra, _ = _group(near[start:end], near_gamma[start:end], experts,
+                                  deficits=(minimum - local).clamp(min=0))
+                extra.rows.add_(start)
+                self.tranches[name] = local.tolist(), extra
+                start = end
         del ids, gamma
         self.recovery, _ = _group(near, near_gamma, experts, deficits=(minimum - counts).clamp(min=0))
         self.experts, self.top_k, self.minimum = experts, top_k, minimum
@@ -793,9 +808,14 @@ class CausalPass:
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
                  workers=None, cache=None, witness=False, hooks=None, reply_ref=None, carried=None,
-                 mix_room=0, attention_in_memory=False, beside_encode=False):
+                 mix_room=0, attention_in_memory=False, beside_encode=False, curve=None):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
         self.outputs, self.mix_room = tuple(outputs), mix_room
+        self.curve = curve
+        if curve is not None:
+            if self.outputs or cache is not None or journal.sealed:
+                raise ValueError("a panel curve requires a fresh source pass without encodes or cached Hessians")
+            curve.check(adapter.prompts)
         self.mixes = {output.key: output.mix for output in self.outputs if output.mix is not None}
         self.mix = next(iter(self.mixes.values()), None)                  # every mix has the same layers
         if self.mixes and (len(self.mixes) != len(self.outputs) or len({output.codec.name for output in self.outputs}) != 1):
@@ -885,6 +905,9 @@ class CausalPass:
         """Run the unit's core forward: ``CoreEncodes``'s captures, each ``(modules, raw Hessian, widths)``."""
         captures = []
         for capture in self.adapter.stages(module, context):
+            if self.curve is not None:
+                self.curve.core(context, capture)
+                continue
             if not self.outputs:
                 continue
             names = list(capture.modules)
@@ -923,6 +946,8 @@ class CausalPass:
                               (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
                               lambda name: journal.scratch(unit, name),
                               hessian=self._accumulator if self.outputs else None)
+        if self.curve is not None:
+            context.hessian = self.curve.factory(unit, self._accumulator)
         timing.mark("prepare_ns")
         journal.progress(phase="core", unit=unit, groups_done=0, groups=len(groups))
         timing.mark("core_progress_ns")
@@ -995,8 +1020,12 @@ class CausalPass:
                 timing.mark("routes_progress_ns")
                 if core is None:
                     self._release_cached()
-                bank = ExpertBank(adapter.routes(module, context), experts=spec.count, device=self.device,
-                                  minimum=self.contract.min_expert_rows if self.outputs else 0,
+                batches = adapter.routes(module, context)
+                if self.curve is not None:
+                    batches = self.curve.routed(unit, batches)
+                bank = ExpertBank(batches, experts=spec.count, device=self.device,
+                                  minimum=self.contract.min_expert_rows if self.outputs or self.curve is not None else 0,
+                                  tranches=self.curve.lengths(unit) if self.curve is not None else None,
                                   inputs=placed, **routed)
             timing.mark("routes_ns")
             if core is not None:
@@ -1050,8 +1079,11 @@ class CausalPass:
                     self.carried.finish(beside)
                 return combined
 
+            capture = None if self.curve is None else functools.partial(
+                self.curve.experts, unit, bank, spec, math, self.contract)
             fit = functools.partial(encoding.fit_groups, bank, spec, math, prefetcher=self.prefetcher,
-                                    contract=self.contract, workers=self.workers, device=self.device, observer=mix)
+                                    contract=self.contract, workers=self.workers, device=self.device,
+                                    observer=mix, capture_only=capture)
             targets = self.targets
             if mix is not None:
                 # The source experts' replay needs no encode: it goes with the first read, the next boundary after it.

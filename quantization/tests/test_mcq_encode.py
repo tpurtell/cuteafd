@@ -395,14 +395,15 @@ class Leases:
     events = None
 
 
-def routed_layer():
+def routed_layer(*, tranches=None, selected=slice(None)):
     g = torch.Generator().manual_seed(8)
     hidden = torch.randn(300, synthetic.HIDDEN, generator=g)
     scores = torch.sigmoid(torch.randn(300, synthetic.EXPERTS, generator=g))
     ids = scores.topk(synthetic.TOP_K, dim=1, sorted=False).indices
     gamma = scores.gather(1, ids)
     near, near_gamma = calibrate.candidate_routes(scores, scores, ids, norm_topk_prob=False, scale=1.0)
-    bank = calibrate.ExpertBank([(hidden, ids, gamma, near, near_gamma)], tokens=300, width=synthetic.HIDDEN,
+    batch = tuple(t[selected] for t in (hidden, ids, gamma, near, near_gamma))
+    bank = calibrate.ExpertBank([batch], tokens=len(batch[0]), width=synthetic.HIDDEN, tranches=tranches,
                                 experts=synthetic.EXPERTS, top_k=synthetic.TOP_K, device="cpu", minimum=64)
     math = synthetic.Math(0)
     tensors = {}
@@ -413,6 +414,60 @@ def routed_layer():
                                 group_size=synthetic.GROUP, stages=(("up",), ("down",)), chunk_rows=48)
     units = [SimpleNamespace(id=f"g{index}") for index in range(synthetic.EXPERTS // synthetic.GROUP)]
     return bank, math, tensors, spec, units
+
+
+@torch.inference_mode()
+def test_panel_curve_matches_independent_expert_captures():
+    from mcq.curve import PanelCurve
+
+    lengths = dict(zip("ABCDE", (7, 63, 100, 20, 110)))
+    indices = dict(zip(lengths, torch.arange(300).split(list(lengths.values()))))
+    bank, math, tensors, spec, _ = routed_layer(tranches=lengths)
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    weights = {e: math.weights(tensors, e) for e in range(spec.count)}
+    buffers = encode.GatherBuffers.allocate(spec, "cpu")
+    slices, results = {}, {}
+
+    def observe(unit, modules, name, h, count, routes):
+        slices[next(iter(modules)), name] = h, count, routes
+
+    def variant(unit, modules, name, raw, recovery):
+        results[next(iter(modules)), name] = raw, recovery
+
+    curve = PanelCurve([dict(tranche=name, tokens=n) for name, n in lengths.items()],
+                       SimpleNamespace(slice=observe, variant=variant))
+    curve.experts("layer-0", bank, spec, math, contract, list(weights), weights, buffers, None)
+    assert any(count == 0 for _, count, _ in slices.values())
+    for name in ("A", "AB", "ABC", "AD", "ABDE"):
+        selected = torch.cat([indices[key] for key in name])
+        direct, *_ = routed_layer(selected=selected)
+        for stage, parts in enumerate(spec.stages):
+            reference = encode.capture_stage(direct, list(weights), weights, stage, parts,
+                                             math=math, contract=contract, buffers=buffers, workspace=None)
+            for expert, expected in reference.items():
+                module = math.name(expert, parts[0])
+                raw, recovery = results[module, name]
+                assert raw["count"] == expected["count"] and raw["identity_rows"] == expected["identity_rows"]
+                assert raw["finalized"] is False
+                # K128 products can be reassociated across slice and recovery boundaries.
+                torch.testing.assert_close(raw["H"], expected["H"], rtol=2e-5, atol=1e-5)
+                natural, gamma = direct.natural(expert)
+                entries = [slices[module, key] for key in name]
+                assert sum(count for _, count, _ in entries) == len(natural)
+                assert torch.equal(torch.cat([rows for _, _, (rows, _) in entries]), selected[natural])
+                assert torch.equal(torch.cat([g for _, _, (_, g) in entries]), gamma)
+                for h, count, _ in entries:
+                    if count == 0:
+                        assert h.count_nonzero() == 0
+                near = direct.recovery
+                region = near.part(expert)
+                if recovery is None:
+                    assert region.start == region.stop
+                else:
+                    rows, scales, ranks = recovery
+                    assert torch.equal(rows, selected[near.rows[region]])
+                    assert torch.equal(scales, near.gamma[region])
+                    assert torch.equal(ranks, near.ranks[region])
 
 
 def fit_layer(workers, codecs=None, commit=None):

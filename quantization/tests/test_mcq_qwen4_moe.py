@@ -653,7 +653,7 @@ else:
             adapter.pins()
 
     # 3. The calibration path against the vendor forward.
-    def _boundaries(snapshot, prompts, root, **options):
+    def _boundaries(snapshot, prompts, root, *, curve=None, **options):
         """The source causal pass (no outputs): every unit's output boundary, by unit."""
         source = sourcing.SnapshotSource(snapshot)
         adapter = qwen4_moe.Adapter(source, prompts, **options)
@@ -668,10 +668,33 @@ else:
         with source.open(plan, root / "prefetch") as prefetcher:
             calibrate.CausalPass(adapter, prefetcher, journal, (), contract=contract,
                                  profile=profiles.profile("gb10"), device="cpu", workers=1,
-                                 hooks=dict(seal=keep)).run()
+                                 hooks=dict(seal=keep), curve=curve).run()
         keep(None)
         journal.close()
         return boundaries
+
+    def test_panel_curve_preserves_source_boundaries_and_shifts_each_mtp_record(snapshot, tmp_path):
+        from mcq.curve import PanelCurve
+
+        prompts = tiny.prompts([*tiny.PROMPTS, 13, 7])
+        records = [dict(tranche=name, tokens=len(ids), input_ids=ids.tolist())
+                   for name, ids in zip("AABCDE", prompts, strict=True)]
+        seen = set()
+
+        def observe(unit, modules, name, raw, recovery):
+            if not any(".experts." in key for key in modules):
+                assert raw["count"] == sum(row["tokens"] - int(unit == "mtp")
+                                           for row in records if row["tranche"] in name)
+                seen.add((unit, name))
+
+        curve = PanelCurve(records, SimpleNamespace(slice=lambda *args: None, variant=observe))
+        actual = _boundaries(snapshot, prompts, tmp_path / "curve", curve=curve)
+        reference = _boundaries(snapshot, prompts, tmp_path / "plain")
+        assert {("mtp", name) for name in curve.variants} <= seen
+        assert actual.keys() == reference.keys()
+        for unit in actual:
+            for left, right in zip(actual[unit], reference[unit], strict=True):
+                torch.testing.assert_close(left, right, rtol=0, atol=0)
 
     def _built(adapter, unit, scratch):
         """``unit`` built from its core lease, its PLE rows gathered and its routed experts loaded."""
