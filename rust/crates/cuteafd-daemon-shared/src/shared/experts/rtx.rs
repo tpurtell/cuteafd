@@ -58,6 +58,9 @@ pub enum RtxSelectionPolicy {
     /// [`Self::CanonicalDecode`] over the opt-in FITQ INT8 decode exports (`EXL3_DECODE`, #1057), which replace the
     /// 16-bit decode capacities.
     Int8Decode,
+    /// [`Self::CanonicalDecode`] over a FITQ 2.0 slot package's C6 decode exports, which replace the 16-bit ones up
+    /// to 80 rows (#1053). Every 16-bit slot decode shares one reduction tile, so the wider ones join the plan.
+    C6Decode,
     /// Pin every runtime row count (`1..=max_rows`) to the single admitted
     /// compiled capacity covering `max_rows`, passing active rows strictly as
     /// the runtime launch argument so live wave width never switches kernels
@@ -83,7 +86,7 @@ impl RtxSelectionPolicy {
                 .find(|&(_, capacity)| capacity >= required)
                 .map(|(index, _)| index)
                 .ok_or_else(|| anyhow::anyhow!("no expert execution for admitted rows")),
-            Self::CanonicalDecode | Self::Int8Decode => canonical(),
+            Self::CanonicalDecode | Self::Int8Decode | Self::C6Decode => canonical(),
             Self::FixedCapacity => capacities
                 .enumerate()
                 .last()

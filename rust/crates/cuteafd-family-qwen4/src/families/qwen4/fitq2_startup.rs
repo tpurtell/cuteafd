@@ -429,7 +429,7 @@ pub fn preflight_fitq2_rtx_routed(
     let geometry = ExpertGeometry::QWEN4_MOE;
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
     let max_rows = topology.bound_rows();
-    let policy = topology.routed_programs(bank.resolved_prefill.rtx_routed);
+    let policy = topology.routed_programs(catalog.routed, bank.resolved_prefill.rtx_routed);
     let pkg_root = package_root_beside(manifest_path, &catalog.package_name())?;
     let capacities = policy.capacities(row_policy, max_rows)?;
 
@@ -667,9 +667,7 @@ pub fn plan_fitq2_spark_admissions(
             owned_pkgs.push(pkg_root.join(&part.layout_name));
         } else {
             remote_bounds.push(spark_census_workspace_bound(
-                catalog.routed.pair().context(
-                    "Qwen4 FITQ 2.0 slot packages price remote Spark workspaces from installed layouts only",
-                )?,
+                catalog.routed,
                 &part,
                 &model.executions,
                 spark_prefill,
@@ -1347,7 +1345,7 @@ pub(super) mod tests {
     use clap::Parser;
     use cuteafd_core::DType;
     use cuteafd_loader_io::formats::{
-        exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5},
+        exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5P5},
         fitq2::{fixture::generate as generate_io_fitq2_fixture, A8Block, MANIFEST},
         mapped_table::table_reactor_workspace_bytes,
     };
@@ -1909,7 +1907,7 @@ pub(super) mod tests {
         //     code no slot class holds fails closed by name.
         for (codes, expected) in [
             (vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5], "exl3-qwen4moe-kfq0p5"),
-            (vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5], "no FITQ 2.0 slot class holds every routed code"),
+            (vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5P5], "unsupported FITQ 2.0 routed code marker"),
         ] {
             let three_dir = tempfile::tempdir()?;
             let mut three_spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
@@ -1986,7 +1984,7 @@ pub(super) mod tests {
                 let [scratch, output] = plan.workspace.requests;
                 assert_eq!(output, rows * catalog.geometry.hidden * 4);
                 assert_eq!(admitted.routed_budget_bytes()?, plan.arena_bytes + scratch + output);
-                let policy = opened.topology.routed_programs(opened.bank.resolved_prefill.rtx_routed);
+                let policy = opened.topology.routed_programs(opened.catalog.routed, opened.bank.resolved_prefill.rtx_routed);
                 plan.verify_mount(rank, rows, policy, &local)?;
                 assert!(plan.verify_mount(rank ^ 1, rows, policy, &local).is_err());
                 assert!(plan.verify_mount(rank, rows - 1, policy, &local).is_err());
@@ -4999,17 +4997,15 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// #1053 (a4): a Qwen4 slot package (3 codes, and layers on 3, 2 and 1 codes) builds its
+    /// #1053 (a4), (g): a Qwen4 slot package (3 codes, and layers on 3, 2 and 1 codes) builds its
     /// startup binding: the verified bank, the staging plan bound to it, every RTX layer's slot
-    /// residency and the rank arena, and each Spark rank's rank plan. The executor validates the
-    /// slot programs at m1 and m16 and refuses the m80 one by name on the RTX preflight and the
-    /// Spark admission: today's slot kernels serve decode capacities 1..=64 only, so no real slot
-    /// package serves until the m80+ and prefill slot programs land (#1053 (c)-(e), (g)).
+    /// residency and the rank arena, and each Spark rank's rank plan. Every program the launch binds,
+    /// decode and prefill, passes the executor's checks on the RTX preflight and the Spark admission.
     #[test]
-    fn slot_package_builds_startup_binding_and_executor_refuses_m80_slot_programs() -> Result<()> {
+    fn slot_package_builds_startup_binding_and_passes_every_execution_gate() -> Result<()> {
         use cuteafd_loader_io::formats::{
             exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75},
-            fitq2::slots::SlotClass,
+            fitq2::slots::{SlotClass, SlotPrograms},
         };
         use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, Fitq2RoutedPrograms};
         use cuteafd_loader_qwen4::families::qwen4::fitq2::{
@@ -5029,7 +5025,7 @@ pub(super) mod tests {
         let args = make_args(snap.path(), &manifest, &["--local-experts"])?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         let (catalog, topology) = validate_qwen4_fitq2_cli_and_catalog(&args, &cfg, &view, MountMode::DirectMount)?;
-        assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotClass::L));
+        assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }));
         let bank = verify_program_bank(&catalog, &topology, &manifest, args.fitq_prefill, SparkReplyFormat::Bf16,
             &[188])?;
         let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
@@ -5046,16 +5042,16 @@ pub(super) mod tests {
         shared_exl3_fitq2::rank_arena_layout(0, "fitq2", &plans)?;
         let rtx = bank_dir.path().join("exl3").join(catalog.package_name()).join("rtx-tp1");
         let refs = residencies.iter().collect::<Vec<_>>();
-        for cap in [1, 16] {
-            Exl3Execution::validate_planned_residencies(&rtx.join(format!("m{cap}")), &refs,
-                ExpertGeometry::QWEN4_MOE)?;
+        for program in ["m1", "m1-c6", "m80-c6", "m128", "m256", "m4096", "m256-a8", "m16-a8-decode"] {
+            Exl3Execution::validate_planned_residencies(&rtx.join(program), &refs, ExpertGeometry::QWEN4_MOE)
+                .with_context(|| program.to_string())?;
         }
-        let error = format!("{:#}", prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])
-            .unwrap_err());
-        assert!(error.contains("RTX TP1 m80") && error.contains("1..=64 rows"), "{error}");
+        let programs = topology.routed_programs(catalog.routed, bank.resolved_prefill.rtx_routed);
+        assert_eq!([1, 80, 128, 256].map(|cap| programs.export(cap)), ["m1-c6", "m80-c6", "m128", "m256-a8"]);
+        prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
 
-        // 1 RTX + 2 Sparks, all layers remote: the rank plans bind slot layers; the Spark
-        // admission refuses the m80 slot program the same way.
+        // 1 RTX + 2 Sparks, all layers remote: the rank plans bind slot layers, and the Spark
+        // admission checks every program. A separated coordinator prices the workers offline.
         let args = make_args(snap.path(), &manifest, &["--peers", &spark_peers(2)])?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         let (catalog, topology) = validate_qwen4_fitq2_cli_and_catalog(&args, &cfg, &view, MountMode::DirectMount)?;
@@ -5068,9 +5064,12 @@ pub(super) mod tests {
             let refs = layers.iter().map(|(layer, plan)| (*layer, plan)).collect::<Vec<_>>();
             crate::shared::memory::push_exl3::Fitq2RankPlan::new(&refs, 2, rank, 256, usize::MAX)?;
         }
-        let error = format!("{:#}", prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])
-            .unwrap_err());
-        assert!(error.contains("Spark rank 0 m80") && error.contains("1..=64 rows"), "{error}");
+        prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
+        for rank in 0..2 {
+            std::fs::remove_dir_all(rtx.with_file_name(format!("tp2-rank{rank}")))?;
+        }
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
         Ok(())
     }
 }

@@ -633,8 +633,16 @@ _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
 _FITQ2_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
+# The families whose loader binds the FITQ 2.0 slot packages (#1053).
+_FITQ2_SLOT_FAMILIES = frozenset({'qwen4_moe', 'nemochonk'})
 _FITQ2_NAME_KEYS = frozenset({'embedding', 'experts', 'head', 'layers'})
 _FITQ2_ROUTED_MARKERS = {
+    'fq0p5': 20050,
+    'fq0p75': 20075,
+    'fq1': 20100,
+    'fq1p25': 20125,
+    'fq1p5': 20150,
+    'fq1p75': 20175,
     'fq2': 2020,
     'fq2p5': 10325,
     'fq3': 2030,
@@ -644,7 +652,6 @@ _FITQ2_ROUTED_MARKERS = {
     'fq5': 1035,
     'fq6': 1046,
 }
-_FITQ2_LOW_CODES = frozenset({'fq0p5', 'fq0p75', 'fq1', 'fq1p25', 'fq1p5', 'fq1p75'})
 # Canonical exported decoder pair for a uniform single-tier FITQ 2.0 checkpoint
 # (mirrors FITQ_UNIFORM_PAIRS in cuteafd-loader-placement).
 _FITQ2_UNIFORM_PAIRS = {
@@ -988,7 +995,7 @@ def fitq2_native_scope(family, values, env) -> str:
     if not isinstance(tensors, dict) or not tensors:
         raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing or empty tensors map')
 
-    routed_codes: set[str] = set()
+    layer_codes: dict[str, set[str]] = {}
     for name, record in tensors.items():
         if not isinstance(name, str) or not name or not isinstance(record, dict):
             raise ValueError(f'invalid tensor record {name!r} in FITQ 2.0 manifest {manifest_path}')
@@ -1032,42 +1039,34 @@ def fitq2_native_scope(family, values, env) -> str:
             raise ValueError(
                 f'FITQ 2.0 routed expert {name} in {manifest_path} must have kind="packed", got {kind!r}'
             )
-        routed_codes.add(record['code'])
+        layer_codes.setdefault(name.split('.experts.')[0], set()).add(record['code'])
 
+    routed_codes = set().union(*layer_codes.values())
     if not routed_codes:
         raise ValueError(f'FITQ 2.0 manifest {manifest_path} has no active backbone routed experts')
-    if len(routed_codes) > 2:
-        raise ValueError(
-            f'FITQ 2.0 manifest {manifest_path} uses {len(routed_codes)} routed codes '
-            f'({", ".join(sorted(routed_codes))}); exported FITQ 2.0 routed AOT programs '
-            'support 1 or 2 codes (a canonical pair), not 3+ codes yet (#1053)'
-        )
-    low_present = sorted(routed_codes & _FITQ2_LOW_CODES)
-    if low_present:
-        raise ValueError(
-            f'FITQ 2.0 manifest {manifest_path} uses sub-2-bit routed code(s) '
-            f'({", ".join(low_present)}); no exported FITQ 2.0 routed AOT package exists '
-            'for codes below fq2 yet (#1053)'
-        )
     unknown = sorted(code for code in routed_codes if code not in _FITQ2_ROUTED_MARKERS)
     if unknown:
         raise ValueError(f'unsupported FITQ 2.0 routed expert code(s) {unknown} in {manifest_path}')
     markers = {_FITQ2_ROUTED_MARKERS[code] for code in routed_codes}
     registry = _load_fitq_aot_registry()
-    if len(markers) == 1:
-        pair = _FITQ2_UNIFORM_PAIRS[next(iter(markers))]
-        tag = registry.FITQ_NATIVE_TAGS[pair]
+    # As fitq2_routed_abi in cuteafd-loader-placement: a pair package serves every layer, or the slot package of
+    # the smallest class that holds every code does (#1053).
+    pairs = [_FITQ2_UNIFORM_PAIRS[code] for code in markers if code in _FITQ2_UNIFORM_PAIRS] if len(markers) == 1 else [
+        pair for pair in registry.FITQ_NATIVE_TAGS if set(pair) == markers]
+    if pairs:
+        tag = registry.FITQ_NATIVE_TAGS[pairs[0]]
     else:
-        matches = [
-            tag for pair, tag in registry.FITQ_NATIVE_TAGS.items()
-            if set(pair) == markers
-        ]
-        if len(matches) != 1:
-            raise ValueError(
-                f'Expected a supported FITQ 2.0 expert pair in {manifest_path}, '
-                f'got {sorted(routed_codes)}'
-            )
-        tag = matches[0]
+        crowded = sorted(layer for layer, codes in layer_codes.items() if len(codes) > 4)
+        if crowded:
+            raise ValueError(f'FITQ 2.0 manifest {manifest_path} uses more than 4 routed codes in {crowded[0]}')
+        # Class H also serves fq5, at 16 bits only.
+        fq5 = {_FITQ2_ROUTED_MARKERS['fq5']}
+        menu = next((menu for name, menu in registry.FITQ_SLOT_CLASSES.items()
+                     if markers <= set(menu) | (fq5 if name == 'H' else set())), None)
+        if menu is None or family not in _FITQ2_SLOT_FAMILIES:
+            raise ValueError(f'no exported FITQ 2.0 routed AOT package holds the codes {sorted(routed_codes)} '
+                             f'of {manifest_path} for {family}')
+        tag = registry.FITQ_SLOT_TAGS[menu]
     if env.setdefault('CUTEAFD_WIP_FITQ_SROW_BYTES', '4') != '4':
         raise ValueError('FITQ checkpoints with different row-scale widths need separate WIP slots')
     return f':exl3-k{tag}-fitq'

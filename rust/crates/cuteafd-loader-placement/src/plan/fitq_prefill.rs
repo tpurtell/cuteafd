@@ -217,6 +217,16 @@ impl Request {
             }
         }
     }
+    /// What Spark routed experts run from a FITQ 2.0 slot package (#1053): as for the general pairs, `auto` runs
+    /// A16 and `exact` asks for it. `int8` runs the package's INT8 programs, which gated experts have.
+    pub fn routed_for_spark_slots(self, gated: bool, ships_a8: bool) -> anyhow::Result<Policy> {
+        match self.modes().1 {
+            Mode::Exact | Mode::Auto => Ok(Policy::Exact),
+            Mode::Int8 if gated && ships_a8 => Ok(Policy::Int8),
+            Mode::Int8 => Err(no_int8(if gated { "the FITQ 2.0 slot package this layout runs has none" }
+                else { "ungated FITQ 2.0 slot experts on Sparks run A16 only (no Spark A8 kernel)" })),
+        }
+    }
     /// V4.1 uses one prefill mode across RTX and Spark experts. With Sparks, `auto` keeps A16
     /// until end-to-end speed and generated-row fidelity qualify INT8 (#961). The GB10 kernel
     /// benchmark alone (#935) measured a 1.0435× geometric mean speedup and a 0.9914× minimum.
@@ -381,9 +391,8 @@ pub const ROUTED_DECODE_ROWS: u32 = 128;
 /// Whether an EXL3 export manifest (`v41_exl3.json`) records A8 activations, in the
 /// encodings the runtime binds: an absent or null field or `"a16"` is A16, `"a8"` is A8.
 /// Any other string or type is refused, so placement never sizes an export the engine
-/// rejects at startup. A FITQ 2.0 slot-class binary (`fitq2_slots`, #1053) is a decode program
-/// whose INT8 activations are its own routed decode path: it fills an `m<capacity>` slot, never
-/// an A8 prefill sibling.
+/// rejects at startup. A FITQ 2.0 slot-class binary (`fitq2_slots`, #1053) must be one the runtime
+/// accepts.
 pub fn manifest_a8(manifest: &serde_json::Value) -> anyhow::Result<bool> {
     let a8 = match manifest.get("activations") {
         None | Some(serde_json::Value::Null) => false,
@@ -391,16 +400,8 @@ pub fn manifest_a8(manifest: &serde_json::Value) -> anyhow::Result<bool> {
         Some(serde_json::Value::String(value)) if value == "a8" => true,
         Some(other) => anyhow::bail!("invalid EXL3 export activations {other}"),
     };
-    let Some(record) = crate::formats::fitq2::Fitq2SlotsRecord::of(manifest)? else {
-        return Ok(a8);
-    };
-    let bits = serde_json::from_value::<Vec<usize>>(manifest.get("bits").cloned().unwrap_or_default())
-        .map_err(|error| anyhow::anyhow!("invalid FITQ 2.0 slot export bits: {error}"))?;
-    let version = manifest.get("native_info_version").and_then(serde_json::Value::as_u64)
-        .and_then(|version| u32::try_from(version).ok());
-    let text = |key: &str| manifest.get(key).and_then(serde_json::Value::as_str);
-    record.class(&bits, version, text("activations"), text("fitq2_routed_layout"))?;
-    Ok(false)
+    crate::formats::fitq2::Fitq2SlotsRecord::export_of(manifest)?;
+    Ok(a8)
 }
 
 /// The one form of MUL1 int8 prefill program the engine runs (`a8_form`, #898): its core leaves each route's
@@ -668,15 +669,30 @@ mod tests {
             (json!({"activations": "a8", "fitq2_slots": null}), true)] {
             assert_eq!(manifest_a8(&manifest).unwrap(), a8, "{manifest}");
         }
-        // A slot-class binary is a decode program, but only a record the runtime would accept says so.
-        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-        let slots = |class: SlotClass| json!({"activations": "a8", "native_info_version": 4, "bits": class.menu(),
-            "fitq2_routed_layout": "option_c_input_major",
-            "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": class.menu(),
-                "fitq_code_menu": class.menu_mask(), "tile_order": "input_major", "path": "a8_decode"}});
+        // A slot-class binary needs a record the runtime would accept, of a path with these activations.
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel};
+        let program = |class: SlotClass, kernel: SlotKernel| {
+            let mut manifest = json!({"native_info_version": 4, "bits": class.menu(),
+                "fitq2_routed_layout": "option_c_input_major",
+                "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": kernel.menu(class),
+                    "fitq_code_menu": kernel.menu_mask(class), "tile_order": "input_major", "path": kernel.path()}});
+            if kernel.a8() { manifest["activations"] = json!("a8"); }
+            if let Some(name) = kernel.kernel() { manifest["fitq2_slots"]["kernel"] = json!(name); }
+            manifest
+        };
         for class in SlotClass::ALL {
-            assert!(!manifest_a8(&slots(class)).unwrap());
+            for kernel in SlotKernel::ALL {
+                assert_eq!(manifest_a8(&program(class, kernel)).unwrap(), kernel.a8(), "{class:?} {kernel:?}");
+                let mut other = program(class, kernel);
+                other["activations"] = json!(if kernel.a8() { "a16" } else { "a8" });
+                assert!(manifest_a8(&other).unwrap_err().to_string().contains("activations"), "{class:?} {kernel:?}");
+            }
         }
+        let slots = |class| program(class, SlotKernel::A8Decode);
+        // The menu is the program's own, not the package's `bits`.
+        let mut c6 = program(SlotClass::L, SlotKernel::C6Decode);
+        c6["fitq2_slots"]["menu"] = json!(SlotClass::L.menu());
+        assert!(manifest_a8(&c6).is_err());
         let mut broken = Vec::new();
         for (pointer, value) in [("/fitq2_slots", json!(false)), ("/fitq2_slots", json!({"path": "a8_decode"})),
             ("/fitq2_slots/abi_version", json!(2)), ("/fitq2_slots/slot_class", json!("X")),
@@ -689,9 +705,14 @@ mod tests {
             *manifest.pointer_mut(pointer).unwrap() = value;
             broken.push(manifest);
         }
-        let mut extra = slots(SlotClass::H);
-        extra["fitq2_slots"]["tier_bits"] = json!([4]);
-        broken.push(extra);
+        for (key, value) in [("tier_bits", json!([4])), ("kernel", json!("c6"))] {
+            let mut extra = slots(SlotClass::H);
+            extra["fitq2_slots"][key] = value;
+            broken.push(extra);
+        }
+        let mut unnamed = program(SlotClass::H, SlotKernel::A16Decode);
+        unnamed["fitq2_slots"].as_object_mut().unwrap().remove("kernel");
+        broken.push(unnamed);
         for manifest in broken {
             assert!(manifest_a8(&manifest).is_err(), "{manifest}");
         }

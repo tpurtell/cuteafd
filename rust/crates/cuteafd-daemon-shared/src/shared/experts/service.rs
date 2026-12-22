@@ -368,7 +368,7 @@ impl Fitq2SparkSource {
                         "NemoChonk FITQ 2.0 sublayer {sub} has {count} routed projections, expected {expected_per_sub}"
                     );
                 }
-                let programs = cuteafd_loader_placement::formats::fitq2::fitq2_shared_routed_programs(view, || {
+                let programs = cuteafd_loader_placement::formats::fitq2::fitq2_shared_routed_programs(view, false, || {
                     decoder_family(&projections)
                 })?;
                 let (tiers, abi) = (programs.bits().to_vec(), programs.abi());

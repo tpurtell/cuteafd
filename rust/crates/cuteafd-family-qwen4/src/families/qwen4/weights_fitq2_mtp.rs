@@ -71,7 +71,7 @@ impl<'a> DraftExecution<'a> {
         let package =
             package_root_beside(manifest, &package_name(&plan.routed_pair))?.join("rtx-tp1");
         decode.check_tiers(&plan.routed_pair)?;
-        let policy = RoutedPrograms { prefill: Policy::Exact, decode: decode.routed };
+        let policy = RoutedPrograms { decode: decode.routed, ..Policy::Exact.into() };
         let requests = fitq2_rtx_workspace_requests(
             ExpertGeometry::QWEN4_MOE,
             &package,

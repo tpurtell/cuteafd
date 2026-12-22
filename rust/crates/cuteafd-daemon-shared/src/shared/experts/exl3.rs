@@ -706,10 +706,15 @@ impl<'a> Exl3Weights<'a> {
     /// The FITQ WS A8 effective FC2 weight-scale bound of this layer, read once
     /// from the resident tables (the device's committed load or push work is
     /// drained first). Precedes every graph capture: it runs at the first A8 bind.
+    /// A slot-ABI layer (#1053) has its own 1 to 4 codes and one descriptor row per expert, and
+    /// `bits` are then the program's class menu, which its own checks compare.
     pub fn fitq_ws_a8_bound(&self, library: &NativeLibrary, hidden: usize, bits: &[usize]) -> Result<f64> {
-        ensure!(self.layout.codebook.is_fitq() && bits.len() == 2
-            && self.layout.tiers == bits && self.layout.projection_counts.len() == 2,
-            "FITQ WS A8 needs a two-tier FITQ residency");
+        let slots = self.layout.fitq2_abi == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots;
+        ensure!(self.layout.codebook.is_fitq() && self.layout.projection_counts.len() == self.layout.tiers.len()
+            && if slots { (1..=fitq_ws_a8::SLOTS).contains(&self.layout.tiers.len()) }
+                else { bits.len() == 2 && self.layout.tiers == bits },
+            "FITQ WS A8 needs a two-tier or slot-ABI FITQ residency");
+        let bits = self.layout.tiers.as_slice();
         if let Some(&bound) = self.fitq_ws_a8_bound.get() { return Ok(bound); }
         library.cuda_device_synchronize()?;
         let read = |name: &str| -> Result<Vec<u8>> {
@@ -740,17 +745,26 @@ impl<'a> Exl3Weights<'a> {
             let (rows, factor) = fitq_ws_a8::w2_rows(bits[tier], spec, &raw, self.layout.projection_counts[tier][2], hidden, stride)?;
             Ok((magnitudes(rows)?, factor))
         };
-        let [(srow0, factor0), (srow1, factor1)] = [scales(0)?, scales(1)?];
+        let tiers = (0..bits.len()).map(scales).collect::<Result<Vec<_>>>()?;
         let svh = halves(&read("down_svh")?);
         let descriptor = read("descriptor_map")?.chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>();
-        // Combined experts: every tier binds `experts` route slots (`tier{t}_num_experts`).
-        let total_experts = self.layout.experts * 2;
-        let bound = fitq_ws_a8::effective_w2_bound(&fitq_ws_a8::ScaleTables {
-            hidden, bits: [bits[0], bits[1]], q_factors: [factor0, factor1], w2_srow: [&srow0, &srow1], down_svh: &svh,
-            descriptor: &descriptor, total_experts,
-            descriptor_bits: if self.layout.experts <= 512 { 9 } else { 10 },
-        })?;
+        let descriptor_bits = if self.layout.experts <= 512 { 9 } else { 10 };
+        fn tables<'s, const N: usize>(tiers: &'s [(Vec<f32>, Option<f32>)], bits: &[usize]) -> ([usize; N], [Option<f32>; N], [&'s [f32]; N]) {
+            (std::array::from_fn(|t| bits.get(t).copied().unwrap_or(fitq_ws_a8::ABSENT_CODE)),
+             std::array::from_fn(|t| tiers.get(t).and_then(|(_, factor)| *factor)),
+             std::array::from_fn(|t| tiers.get(t).map_or(&[][..], |(rows, _)| rows.as_slice())))
+        }
+        let bound = if slots {
+            let (bits, q_factors, w2_srow) = tables::<{ fitq_ws_a8::SLOTS }>(&tiers, bits);
+            fitq_ws_a8::effective_w2_bound_slots(&fitq_ws_a8::ScaleTables { hidden, bits, q_factors, w2_srow,
+                down_svh: &svh, descriptor: &descriptor, total_experts: self.layout.experts, descriptor_bits })?
+        } else {
+            // Combined experts: every tier binds `experts` route slots (`tier{t}_num_experts`).
+            let (bits, q_factors, w2_srow) = tables::<2>(&tiers, bits);
+            fitq_ws_a8::effective_w2_bound(&fitq_ws_a8::ScaleTables { hidden, bits, q_factors, w2_srow,
+                down_svh: &svh, descriptor: &descriptor, total_experts: self.layout.experts * 2, descriptor_bits })?
+        };
         Ok(*self.fitq_ws_a8_bound.get_or_init(|| bound))
     }
 

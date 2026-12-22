@@ -486,7 +486,9 @@ def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path
     fitq_aot = _load_module("fitq_aot_registry_check", ROOT / "python/tools/lib/_fitq_aot.py")
 
     marker_to_v2 = {marker: name for name, marker in wip._FITQ2_ROUTED_MARKERS.items()}
-    assert set(marker_to_v2) == set(fitq_aot.FITQ_Q_CODES)
+    # The pair programs' codes, and the low ones that only the slot classes hold (#1053).
+    low = {marker for menu in fitq_aot.FITQ_SLOT_CLASSES.values() for marker in menu} - set(fitq_aot.FITQ_Q_CODES)
+    assert len(low) == 6 and set(marker_to_v2) == set(fitq_aot.FITQ_Q_CODES) | low
 
     # All 12 canonical pairs in both orders.
     for idx, (pair, tag) in enumerate(fitq_aot.FITQ_NATIVE_TAGS.items()):
@@ -746,14 +748,14 @@ def test_fitq2_checked_in_writer_fixtures_contract(tmp_path: Path) -> None:
     """Verify real checked-in MCQ FITQ 2.0 writer fixtures (3-code Qwen4 & tiny NemoChonk)."""
     wip = _load_module("wip_aot_scopes_fitq2_fixtures", SCRIPT)
 
-    # Checked-in 3-code low-bit writer fixture fails closed citing #1053.
+    # Checked-in 3-code low-bit writer fixture takes the class L slot package (#1053).
     three_code = ROOT / "rust/crates/cuteafd-loader-placement/tests/fixtures/fitq2_writer_3code"
     assert (three_code / "fitq_manifest.json").is_file()
-    with pytest.raises(ValueError, match=r"3 routed codes.*fq1p25, fq1p75, fq2.*#1053"):
-        wip.family_scopes(
-            [{"family": "qwen4_moe", "resolved_values": {"MODEL_ID": str(three_code), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],
-            None,
-        )
+    slots = "qwen4moe:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5-fitq"
+    assert slots in str(wip.family_scopes(
+        [{"family": "qwen4_moe", "resolved_values": {"MODEL_ID": str(three_code), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],
+        None,
+    ))
 
     # Checked-in NemoChonk writer fixture: its synthetic expert_hidden_dim=256 fails closed,
     # and when promoted to Flash width 7168 its real MCQ manifest resolves fq2p5+fq3p5 cleanly.
@@ -883,18 +885,25 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         "no active backbone routed experts",
     )
 
-    # 5. 3+ routed codes (e.g. 1.5bpw low-bit triple & standard triple), low-bit codes, dense-only & invalid pairs.
-    for label, codes, pattern in (
-        ("low-triple-1p5bpw", ("fq1p25", "fq1p75", "fq2"), r"3 routed codes.*fq1p25, fq1p75, fq2.*#1053"),
-        ("std-triple", ("fq2p5", "fq3p5", "fq4p5"), r"3 routed codes.*#1053"),
-        ("low-flat", ("fq1p25",), r"sub-2-bit.*fq1p25.*#1053"),
-        ("low-pair", ("fq1p25", "fq2"), r"sub-2-bit.*fq1p25.*#1053"),
-        ("dense-only-fq5p5", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
-        ("unknown-code", ("fq99",), "unsupported FITQ 2.0 routed expert code"),
-        ("bad-pair-2-6", ("fq2", "fq6"), "supported FITQ 2.0 expert pair"),
-        ("bad-pair-2p5-4p5", ("fq2p5", "fq4p5"), "supported FITQ 2.0 expert pair"),
+    # 5. Codes that no pair program decodes take the slot package of the smallest class that holds them (#1053).
+    registry = wip._load_fitq_aot_registry()
+    for label, codes, slot_class in (
+        ("low-triple-1p5bpw", ("fq1p25", "fq1p75", "fq2"), "L"), ("low-pair-0p75bpw", ("fq0p5", "fq1"), "L"),
+        ("low-flat", ("fq1p25",), "L"), ("low-pair", ("fq1p25", "fq2"), "L"), ("mid-triple", ("fq2", "fq2p5", "fq3"), "M"),
+        ("std-triple", ("fq2p5", "fq3p5", "fq4p5"), "H"), ("wide-pair-2-6", ("fq2", "fq6"), "H"),
+        ("wide-pair-2p5-4p5", ("fq2p5", "fq4p5"), "H"), ("fq5-triple", ("fq2", "fq3", "fq5"), "H"),
     ):
+        tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES[slot_class]]
         snap = _write_fitq2_snapshot(tmp_path / f"codes-{label}", family="qwen4_moe", routed_codes=codes, mtp_code=None)
+        values = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
+        assert f"qwen4moe:exl3-k{tag}-fitq" in str(wip.config_scopes(values)), label
+    for label, family, codes, pattern in (
+        ("glmf-triple", "glm5_flash", ("fq2", "fq2p5", "fq3"), "no exported FITQ 2.0 routed AOT package.*glm5_flash"),
+        ("five-codes", "qwen4_moe", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.0"),
+        ("dense-only-fq5p5", "qwen4_moe", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
+        ("unknown-code", "qwen4_moe", ("fq99",), "unsupported FITQ 2.0 routed expert code"),
+    ):
+        snap = _write_fitq2_snapshot(tmp_path / f"codes-{label}", family=family, routed_codes=codes, mtp_code=None)
         with pytest.raises(ValueError, match=pattern):
             wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
 

@@ -116,7 +116,9 @@ pub fn preload_fitq2_modules<'a>(
 
 /// How a lane picks its exports: canonical decode over the 16-bit or the INT8 decode capacities.
 fn selection(programs: RoutedPrograms) -> RtxSelectionPolicy {
-    if programs.decode == Policy::Int8 { RtxSelectionPolicy::Int8Decode } else { RtxSelectionPolicy::CanonicalDecode }
+    if programs.decode == Policy::Int8 { RtxSelectionPolicy::Int8Decode }
+    else if programs.c6_decode { RtxSelectionPolicy::C6Decode }
+    else { RtxSelectionPolicy::CanonicalDecode }
 }
 
 fn extract_rtx_layer_ids(
@@ -444,7 +446,7 @@ mod tests {
         let order = ExpertTileOrder::InputMajor;
         let tmp = tempfile::tempdir()?;
         write_rtx_package(tmp.path(), geom, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], order, [12, 0], "fp32", false)?;
-        let int8 = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Int8 };
+        let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
         assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), 1, 1024, int8, order).is_err(), "no INT8 programs yet");
         let base: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.path().join("m1/v41_exl3.json"))?)?;
         let write = |cap: u64, edit: &dyn Fn(&mut serde_json::Value)| -> Result<()> {

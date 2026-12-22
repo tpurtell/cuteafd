@@ -3240,7 +3240,7 @@ mod mc_mul1_tests {
         assert_eq!(cat_ws, expected_exact);
 
         // 2. Offline pre-export fallback also skips segments and charges ONE BF16 input buffer + routes.
-        let offline = workspace::spark_exl3_workspace(&flash_cfg, 3584, &executions).unwrap();
+        let offline = workspace::spark_exl3_workspace(&flash_cfg, 3584, &executions, &pair_backend()).unwrap();
         assert_eq!(offline.pinned_bytes, expected_exact.pinned_bytes);
 
         // 3. BudgetedPlanInput with workspace_manifest uses the exact package owners in placement.
@@ -4612,7 +4612,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
 
     // A slot package's trunk exports are `#1053` slot-class binaries (native info version 4).
     let slot_class = match catalog.routed {
-        cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(class) => Some(class),
+        cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(slots) => Some(slots.class),
         cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Paired(_) => None,
     };
     let write_routed_layout = |pkg_tiers: &[usize], layout_name: &str, width: usize, compute: [u64; 2],
@@ -4770,12 +4770,10 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                     Some("option_c_n64_major") => "n64_major",
                     _ => "input_major",
                 };
-                doc["activations"] = json!("a8");
+                doc["route_block"] = json!(if cap > 128 { 64 } else { 8 });
+                doc["warp_specialized"] = json!(cap > 128);
                 doc["native_info_version"] = json!(4);
-                doc["fitq2_slots"] = json!({
-                    "abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": class.menu(),
-                    "fitq_code_menu": class.menu_mask(), "tile_order": tile_order, "path": "a8_decode",
-                });
+                doc["fitq2_slots"] = slot_record(class, cap, tile_order);
                 doc["objects"][0]["pointer_slots"] = json!(pointers);
                 doc["objects"][0]["scalar_slots"] = json!(scalars);
             }
@@ -4812,6 +4810,30 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     }
 
     programs_json
+}
+
+#[cfg(test)]
+fn slots(class: cuteafd_loader_io::formats::fitq2::slots::SlotClass) -> cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms {
+    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+    // C6 has no ungated body.
+    Fitq2RoutedPrograms::Slots(cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class, c6_decode: false })
+}
+
+#[cfg(test)]
+fn pair_backend() -> crate::families::nemochonk::weights::RoutedBackend {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5};
+    crate::families::nemochonk::weights::RoutedBackend::Exl3 {
+        codebook: cuteafd_loader_io::Exl3Codebook::FitqF32, tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5] }
+}
+
+/// The exporter's `fitq2_slots` record of the 16-bit program at `capacity`.
+fn slot_record(class: cuteafd_loader_io::formats::fitq2::slots::SlotClass, capacity: u32, tile_order: &str) -> Value {
+    use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+    let kernel = if capacity > 128 { SlotKernel::A16Prefill } else { SlotKernel::A16Decode };
+    let mut record = json!({"abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": kernel.menu(class),
+        "fitq_code_menu": kernel.menu_mask(class), "tile_order": tile_order, "path": kernel.path()});
+    if let Some(name) = kernel.kernel() { record["kernel"] = json!(name); }
+    record
 }
 
 #[cfg(test)]
@@ -5153,13 +5175,14 @@ mod fitq2_native_tests {
 
         // Code sets no exported pair decodes take the #1053 slot class holding them all.
         for (codes, class) in [(&["fq2p5", "fq3p5", "fq4"][..], SlotClass::H), (&["fq2", "fq6"], SlotClass::H),
+            (&["fq2p5", "fq3p5", "fq5"], SlotClass::H), (&["fq2", "fq5"], SlotClass::H),
             (&["fq1p25", "fq1p75", "fq2"], SlotClass::L), (&["fq1", "fq3"], SlotClass::M)] {
             let dir = tempfile::tempdir().unwrap();
             let opts = Fitq2FixtureOpts { routed_codes: codes.to_vec(), include_mtp: false, ..Default::default() };
             let cfg = write_fitq2(dir.path(), &tiny_params_json(), &opts);
             let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
             let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap_or_else(|e| panic!("codes={codes:?}: {e:#}"));
-            assert_eq!(cat.routed, Fitq2RoutedPrograms::Slots(class), "codes={codes:?}");
+            assert_eq!(cat.routed, slots(class), "codes={codes:?}");
             assert_eq!(cat.routed_manifest.decoder_tiers(), class.menu(), "codes={codes:?}");
         }
 
@@ -5167,8 +5190,7 @@ mod fitq2_native_tests {
         let unsupported: &[&[&str]] = &[
             &["plain8"],
             &["fq5p5"],
-            &["fq2p5", "fq3p5", "fq5"],
-            &["fq2", "fq5"],
+            &["fq2p5", "fq3p5", "fq5p5"],
         ];
         for codes in unsupported {
             let dir = tempfile::tempdir().unwrap();
@@ -5189,8 +5211,8 @@ mod fitq2_native_tests {
     /// 3, 2, 1 and 3 codes of class L, with FC2 one code after FC1, opens on the slot ABI, stages
     /// each layer's own codes over one expert stride on 1-2 RTX and 2 Sparks, and passes the bank
     /// check against a complete slot-class bank. Its pair-coded MTP drafter keeps its pair
-    /// programs; a 3-code drafter, a slot bank without Spark layouts for remote workers, and a
-    /// slot bank of another class are refused by name.
+    /// programs; a 3-code drafter and a slot bank of another class are refused by name. Without
+    /// installed Spark layouts the planner and the bank check price remote workers offline.
     #[test]
     fn fitq2_native_slot_package_stages_and_verifies_on_rtx_and_sparks() {
         use crate::families::nemochonk::fitq2::{verify_fitq2_program_bank, Fitq2ProgramBankRequest};
@@ -5212,7 +5234,7 @@ mod fitq2_native_tests {
         let cfg = write_fitq2(dir.path(), &nano_params_json(), &opts);
         let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
-        assert_eq!(cat.routed, Fitq2RoutedPrograms::Slots(SlotClass::L));
+        assert_eq!(cat.routed, slots(SlotClass::L));
         assert_eq!(cat.routed_manifest.decoder_tiers(), SlotClass::L.menu());
         assert_eq!(cat.routed_manifest.draft_decoder_tiers(), [FITQ_Q3K2P5, FITQ_Q2K3P5]);
         let expected = |layer: usize| -> Vec<usize> {
@@ -5260,7 +5282,7 @@ mod fitq2_native_tests {
             assert!(report.mtp_routed_manifests_verified > 0);
             assert_eq!(report.rtx_routed_manifests_verified > 0, onboard > 0);
         }
-        // The offline planner (no installed bank) has no Spark workspace formula for slot programs.
+        // The offline planner (no installed bank) misses the bank, as for a pair, and nothing about slots.
         let mut plan_opts = plan_options(1, 2, 16, 64);
         plan_opts.vision = MediaMode::Off;
         let layout = plan_opts.layout.as_mut().unwrap();
@@ -5269,22 +5291,21 @@ mod fitq2_native_tests {
         layout.host_cache_bytes = Some(0);
         let report = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap().plan(&plan_opts).unwrap();
         let hints = report.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join(" | ");
-        assert!(!report.fits && hints.contains("slot class L package has no offline Spark workspace estimate"),
-            "{hints}");
-        // A slot package needs installed Spark layouts: remote workers have no slot estimate.
+        assert!(!report.fits && hints.contains("program bank unavailable") && !hints.contains("slot"), "{hints}");
+        // A separated coordinator holds no Spark layouts: its workers check their own.
         let pkg = bank_dir.path().join("share/exl3")
             .join(Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::L.menu()));
         std::fs::remove_dir_all(pkg.join("tp2-rank0")).unwrap();
         std::fs::remove_dir_all(pkg.join("tp2-rank1")).unwrap();
-        let error = format!("{:#}", verify_fitq2_program_bank(&cfg, &cat, &request(1, 2, 0)).unwrap_err());
-        assert!(error.contains("slot class L") && error.contains("no Spark workspace estimate"), "{error}");
+        let report = verify_fitq2_program_bank(&cfg, &cat, &request(1, 2, 0)).unwrap();
+        assert!(!report.spark_bank_verified_locally && report.rtx_routed_manifests_verified > 0);
         // A bank of another class.
         opts.routed_codes = vec!["fq1p25", "fq1p75", "fq3"];
         let other_dir = tempfile::tempdir().unwrap();
         let other_cfg = write_fitq2(other_dir.path(), &nano_params_json(), &opts);
         let other_view = CheckpointView::select(other_dir.path(), CoreView::Original).unwrap();
         let other_cat = Fitq2Catalog::open(&other_cfg, &other_view, 1).unwrap();
-        assert_eq!(other_cat.routed, Fitq2RoutedPrograms::Slots(SlotClass::M));
+        assert_eq!(other_cat.routed, slots(SlotClass::M));
         let m_bank = tempfile::tempdir().unwrap();
         write_synthetic_nemochonk_fitq2_program_bank(m_bank.path(), &other_cfg, &other_cat,
             &Fitq2BankFixtureOpts::default());
@@ -8205,17 +8226,8 @@ mod fitq2_native_tests {
             doc["warp_specialized"] = json!(true);
         }
         if let Some(class) = slot_class {
-            doc["activations"] = json!("a8");
             doc["native_info_version"] = json!(4);
-            doc["fitq2_slots"] = json!({
-                "abi_version": 1,
-                "slot_count": 4,
-                "slot_class": class.name(),
-                "menu": class.menu(),
-                "fitq_code_menu": class.menu_mask(),
-                "tile_order": "input_major",
-                "path": "a8_decode"
-            });
+            doc["fitq2_slots"] = slot_record(class, capacity, "input_major");
         }
         doc
     }
@@ -8272,7 +8284,7 @@ mod fitq2_native_tests {
 
         // 2. Exact `#31631` live `ostrich.log` receipt (`1xRTX + 2 Sparks`, `m80 + m2752`, 3 waves).
         let exec_live = recipe::spark_executions_for(&flash_cfg, &backend, 64, 2752, 3).unwrap();
-        let ws_live = workspace::spark_exl3_workspace(&flash_cfg, 3584, &exec_live).unwrap();
+        let ws_live = workspace::spark_exl3_workspace(&flash_cfg, 3584, &exec_live, &pair_backend()).unwrap();
         assert_eq!(
             (ws_live.device_bytes, ws_live.pinned_bytes),
             (542_408_928, 665_600),
@@ -8281,7 +8293,7 @@ mod fitq2_native_tests {
         // Verify decode (`20,705,964 B`) and prefill (`521,702,964 B`) owners separately via
         // `SparkExecutions::admit` (using m1+m16+m80 for decode=64 and m1..m2752 for prefill=2752).
         let decode_twice = SparkExecutions::admit(&[64], 64, 64, 1, &EXL3_CAPACITIES).unwrap();
-        let dec_twice_ws = workspace::spark_exl3_workspace(&flash_cfg, 3584, &decode_twice).unwrap();
+        let dec_twice_ws = workspace::spark_exl3_workspace(&flash_cfg, 3584, &decode_twice, &pair_backend()).unwrap();
         assert_eq!(dec_twice_ws.device_bytes, 2 * 20_705_964);
         assert_eq!(dec_twice_ws.pinned_bytes, 2 * 5_120);
         let prefill_only_device = ws_live.device_bytes - 20_705_964;
@@ -8326,7 +8338,7 @@ mod fitq2_native_tests {
                     )
                     .unwrap();
                     let offline =
-                        workspace::spark_exl3_workspace(cfg, width as u32, &exec).unwrap();
+                        workspace::spark_exl3_workspace(cfg, width as u32, &exec, &pair_backend()).unwrap();
                     let exact = workspace::spark_exl3_workspace_from_manifests(
                         cfg,
                         &manifests,
@@ -8355,7 +8367,7 @@ mod fitq2_native_tests {
                             )
                             .unwrap();
                             let offline =
-                                workspace::spark_exl3_workspace(cfg, width as u32, &exec).unwrap();
+                                workspace::spark_exl3_workspace(cfg, width as u32, &exec, &pair_backend()).unwrap();
                             let exact = workspace::spark_exl3_workspace_from_manifests(
                                 cfg,
                                 &manifests,
@@ -8433,7 +8445,7 @@ mod fitq2_native_tests {
         ];
         for &(width, cap, expected_uniq) in expected_sm120_unique {
             let bufs =
-                workspace::rtx_exl3_capacity_buffers(&flash_cfg, width as u64, cap, true).unwrap();
+                workspace::rtx_exl3_capacity_buffers(&flash_cfg, width as u64, cap, workspace::Exl3Recipe::CooperativeOnly).unwrap();
             assert_eq!(
                 bufs.unique_execution_buffer_bytes().unwrap(),
                 expected_uniq,
@@ -8597,7 +8609,7 @@ mod fitq2_native_tests {
             .join(Exl3Codebook::FitqF32.package_name("nemochonk_nano", slot_tiers));
         let nano_width = nano_cfg.moe.expert_hidden_dim;
         for &cap in &EXL3_CAPACITIES {
-            let bm = if cap >= 1024 { 64 } else { 8 };
+            let bm = if cap > 128 { 64 } else { 8 };
             let dir = slot_pkg.join("rtx-tp1").join(format!("m{cap}"));
             std::fs::create_dir_all(&dir).unwrap();
             let doc = build_real_nemochonk_exl3_manifest(
@@ -8629,8 +8641,22 @@ mod fitq2_native_tests {
             workspace::rtx_exl3_workspace_parts(&nano_cfg, nano_width as u64, 2752).unwrap();
         let sentinel_bytes =
             cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES as u64;
-        // 8 retained capacities for m2752: m1, m16, m80, m128, m256, m1024, m2048, m2752.
+        // 8 retained capacities for m2752: m1, m16, m80, m128, m256, m1024, m2048, m2752. The wider
+        // prefill programs already set every shared maximum at route block 64.
         assert_eq!(slot_ws.scratch, pair_equiv.scratch + 8 * sentinel_bytes);
         assert_eq!(slot_ws.output, pair_equiv.output);
+        // The offline formula agrees, at every row count (the pair recipe differs at m256, whose route blocks also set the m1024 bank's block ids).
+        let backend = |tiers: &[usize]| crate::families::nemochonk::weights::RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32, tiers: tiers.to_vec() };
+        for rows in [1, 128, 256, 1024, 4096] {
+            let installed = workspace::rtx_exl3_workspace_from_fitq2_if_installed(&nano_cfg, Exl3Codebook::FitqF32,
+                slot_tiers, 1, rows, fitq_prefill::Request::Auto, Some(A8Block::Default), Some(&programs_json)).unwrap().unwrap();
+            let offline = |tiers| workspace::rtx_exl3_workspace_parts_for_backend(&nano_cfg, nano_width as u64, rows,
+                &backend(tiers)).unwrap();
+            assert_eq!(offline(slot_tiers), installed, "{rows} rows");
+            let guards = Exl3RowPolicy::for_geometry(recipe::geometry(&nano_cfg)).capacities(rows as usize).unwrap().len();
+            let pair = offline(&fitq_tiers).scratch + guards as u64 * sentinel_bytes;
+            assert_eq!(offline(slot_tiers).scratch == pair, !matches!(rows, 256 | 1024), "{rows} rows");
+        }
     }
 }

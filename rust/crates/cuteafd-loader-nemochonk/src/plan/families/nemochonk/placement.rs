@@ -961,16 +961,6 @@ pub(super) fn solve_fitq2(
     } else {
         None
     };
-    // The offline Spark workspace formula prices pair and flat programs only.
-    if let (true, None, cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(class)) =
-        (sparks > 0, &spark_exl3_workspaces, catalog.routed)
-    {
-        anyhow::bail!(
-            "NemoChonk FITQ 2.0 slot class {} package has no offline Spark workspace estimate (it holds pair \
-             and flat programs only); install its tp{sparks}-rank* layouts beside PROGRAMS.json",
-            class.name()
-        );
-    }
 
     // Prefer exact installed SM120 RTX/MTP manifests (covering slot-class `slot_sentinel`
     // as well as pair/flat banks); fall back to the exact offline SM120 formula when no

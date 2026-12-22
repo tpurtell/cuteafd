@@ -1018,22 +1018,38 @@ const fn spark_exl3_route_block(capacity: u32) -> u64 {
 ///   `64` for `>= 1024`.
 /// - Warp-specialized coordinator packages (MUL1/MCG/FITQ K4): `8` for `<= 128`, `32` at `256`
 ///   (`_WS_S14_M256`), `64` for `>= 1024` (`_WS_S14`).
-const fn rtx_exl3_route_block(capacity: u32, cooperative_only: bool) -> u64 {
-    if capacity >= 1024 {
-        64
-    } else if !cooperative_only && capacity == 256 {
-        32
-    } else {
-        8
+/// - FITQ 2.0 slot packages (#1053): `8` for `<= 128`, `64` above, as on the Sparks.
+const fn rtx_exl3_route_block(capacity: u32, recipe: Exl3Recipe) -> u64 {
+    match recipe {
+        Exl3Recipe::Slots => spark_exl3_route_block(capacity),
+        _ if capacity >= 1024 => 64,
+        Exl3Recipe::WarpSpecialized if capacity == 256 => 32,
+        _ => 8,
     }
 }
 
-fn rtx_exl3_is_cooperative_only(
-    codebook: cuteafd_loader_io::Exl3Codebook,
-    tiers: &[usize],
-) -> bool {
-    codebook.is_fitq()
-        && tiers != cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS
+/// How the packager builds a routed package's prefill programs, which sets their route block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exl3Recipe {
+    CooperativeOnly,
+    WarpSpecialized,
+    /// A FITQ 2.0 slot package, whose programs each own the absent-slot guard too.
+    Slots,
+}
+
+impl Exl3Recipe {
+    fn of(backend: &super::weights::RoutedBackend) -> Self {
+        use cuteafd_loader_io::formats::{exl3_storage::FITQ_SPLIT_TIERS, fitq2::slots::SlotClass};
+        match backend {
+            super::weights::RoutedBackend::Exl3 { codebook, tiers } if codebook.is_fitq() => {
+                if SlotClass::ALL.iter().any(|class| class.menu() == tiers.as_slice()) { Self::Slots }
+                else if tiers.as_slice() == FITQ_SPLIT_TIERS { Self::WarpSpecialized }
+                else { Self::CooperativeOnly }
+            }
+            super::weights::RoutedBackend::Exl3 { .. } => Self::WarpSpecialized,
+            super::weights::RoutedBackend::Mxfp4 => Self::CooperativeOnly,
+        }
+    }
 }
 
 /// Exact direct-owner buffer breakdown for one SM121 Spark NemoChonk capacity specialization.
@@ -1060,7 +1076,7 @@ pub fn rtx_exl3_capacity_buffers(
     cfg: &NemoChonkConfig,
     expert_width: u64,
     capacity: u32,
-    cooperative_only: bool,
+    recipe: Exl3Recipe,
 ) -> Result<UngatedExl3CapacityBuffers> {
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     UngatedExl3CapacityBuffers::compute(
@@ -1069,7 +1085,7 @@ pub fn rtx_exl3_capacity_buffers(
         u64::from(geometry.experts),
         u64::from(geometry.topk),
         u64::from(capacity),
-        rtx_exl3_route_block(capacity, cooperative_only),
+        rtx_exl3_route_block(capacity, recipe),
         SM120_EXL3_AOT_MAX_SMS,
         4,
     )
@@ -1080,13 +1096,14 @@ pub fn rtx_exl3_capacity_buffers(
 /// takes the exact per-buffer maximum (with the 16-byte floor) across all retained
 /// capacities for the 11 shared buffers (capturing non-monotonic `block_expert_ids` when
 /// `route_block` jumps from `8` to `64`), plus per-capacity private `workspace` and
-/// `trellis_lut` (`4096 B`).
+/// `trellis_lut` (`4096 B`), and a slot program's 64 B guard.
 fn ungated_exl3_scratch_bytes(
     cfg: &NemoChonkConfig,
     width: u64,
     capacities: &[u32],
     sms: u64,
     output_elem_bytes: u64,
+    recipe: Exl3Recipe,
     route_block_for_cap: impl Fn(u32) -> u64,
 ) -> Result<u64> {
     ensure!(
@@ -1099,6 +1116,10 @@ fn ungated_exl3_scratch_bytes(
     let topk = u64::from(geometry.topk);
     let lut_bytes =
         cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES.max(EXL3_MIN_OWNER_BYTES);
+    let guard_bytes = match recipe {
+        Exl3Recipe::Slots => cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES as u64,
+        _ => 0,
+    };
 
     let mut shared = [0u64; 11];
     let mut private_total = 0u64;
@@ -1132,7 +1153,7 @@ fn ungated_exl3_scratch_bytes(
         let ws_bytes = bufs.workspace.max(EXL3_MIN_OWNER_BYTES);
         private_total = private_total
             .checked_add(ws_bytes)
-            .and_then(|v| v.checked_add(lut_bytes))
+            .and_then(|v| v.checked_add(lut_bytes + guard_bytes))
             .context("NemoChonk EXL3 per-capacity private workspace overflows")?;
     }
     shared
@@ -1153,20 +1174,14 @@ pub fn rtx_exl3_workspace_parts_for_backend(
     max_rows: u64,
     backend: &super::weights::RoutedBackend,
 ) -> Result<RtxExpertWorkspace> {
-    let cooperative_only = match backend {
-        super::weights::RoutedBackend::Exl3 { codebook, tiers } => {
-            rtx_exl3_is_cooperative_only(*codebook, tiers)
-        }
-        super::weights::RoutedBackend::Mxfp4 => true,
-    };
-    rtx_exl3_workspace_parts_with_policy(cfg, expert_width, max_rows, cooperative_only)
+    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, max_rows, Exl3Recipe::of(backend))
 }
 
-fn rtx_exl3_workspace_parts_with_policy(
+fn rtx_exl3_workspace_parts_with_recipe(
     cfg: &NemoChonkConfig,
     expert_width: u64,
     max_rows: u64,
-    cooperative_only: bool,
+    recipe: Exl3Recipe,
 ) -> Result<RtxExpertWorkspace> {
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
@@ -1178,7 +1193,8 @@ fn rtx_exl3_workspace_parts_with_policy(
         &capacities,
         SM120_EXL3_AOT_MAX_SMS,
         4,
-        |cap| rtx_exl3_route_block(cap, cooperative_only),
+        recipe,
+        |cap| rtx_exl3_route_block(cap, recipe),
     )?;
     let output = cuteafd_loader_placement::serving_capacity::exl3_rtx_output_bytes(
         max_rows,
@@ -1196,7 +1212,7 @@ pub fn rtx_exl3_workspace_parts(
     expert_width: u64,
     max_rows: u64,
 ) -> Result<RtxExpertWorkspace> {
-    rtx_exl3_workspace_parts_with_policy(cfg, expert_width, max_rows, true)
+    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, max_rows, Exl3Recipe::CooperativeOnly)
 }
 
 /// Offline RTX EXL3/FITQ routed-expert workspace total (`scratch + output`) when
@@ -1624,12 +1640,15 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
 /// `output`, bucketed `packed_route_indices` & `block_expert_ids`, `packed_route_count` [16 B
 /// floor], `expert_offsets`, `expert_counts`, FP32 `fc1_scratch` & `fc2_scratch`), plus
 /// per-retained-capacity private zeroed `workspace` (`776 B`) and `trellis_lut` (`4096 B`),
-/// plus one BF16 input plane and routes (`capacity * (hidden * 2 + topk * 8)`).
+/// plus one BF16 input plane and routes (`capacity * (hidden * 2 + topk * 8)`). A FITQ 2.0 slot
+/// package (`backend`) adds its programs' 64 B absent-slot guards.
 pub fn spark_exl3_workspace(
     cfg: &NemoChonkConfig,
     spark_width: u32,
     executions: &cuteafd_core::SparkExecutions,
+    backend: &super::weights::RoutedBackend,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    let recipe = Exl3Recipe::of(backend);
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let width = u64::from(spark_width);
@@ -1642,6 +1661,7 @@ pub fn spark_exl3_workspace(
                 &capacities,
                 SM121_EXL3_AOT_MAX_SMS,
                 2,
+                recipe,
                 spark_exl3_route_block,
             )?;
             cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(

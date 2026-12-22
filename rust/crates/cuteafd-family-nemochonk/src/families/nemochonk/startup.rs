@@ -473,15 +473,7 @@ pub(super) fn plan_fitq2_spark_admission(
             .collect();
         return SparkAdmission::plan_fitq2(view, geometry, working, world, model, policy, &rank_inputs);
     }
-    // Remote workers are priced from the coordinator's pair/flat workspace formula.
-    if let cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(class) = catalog.routed {
-        bail!(
-            "NemoChonk FITQ 2.0 slot class {} package {} has no Spark workspace estimate for remote workers \
-             (it holds pair and flat programs only); install its tp{world}-rank* layouts beside PROGRAMS.json",
-            class.name(),
-            pkg_dir.display()
-        );
-    }
+    // Remote workers are priced from the coordinator's workspace formula.
 
     ensure!(
         world > 0 && cfg.moe.expert_hidden_dim % world == 0,
@@ -511,6 +503,7 @@ pub(super) fn plan_fitq2_spark_admission(
         cfg,
         width,
         &model.executions,
+        &catalog.routed_backend(),
     )?;
     let mut per_rank_plans = Vec::with_capacity(world);
     for rank in 0..world {
@@ -661,12 +654,10 @@ where
 ///
 /// - When SM121 `tp<world>-rank*` layouts are installed beside `PROGRAMS.json`, returns their exact
 ///   per-rank bounds (`Ok(Some(per_rank))`).
-/// - On a separated SM120 coordinator container (no local `tp<world>-rank*` directories):
-///   - Pair/flat packages return `Ok(None)` so `recipe::solve` uses the offline pair/flat Spark
-///     workspace estimate, matching `placement::solve_fitq2` and `plan_fitq2_spark_admission` (while
-///     remote Spark workers remain verified by `SparkAdmission::plan_fitq2_remote_workers`).
-///   - Slot-class (`Fitq2RoutedPrograms::Slots`) packages have no offline Spark workspace estimate
-///     and fail closed.
+/// - On a separated SM120 coordinator container (no local `tp<world>-rank*` directories),
+///   returns `Ok(None)` so `recipe::solve` uses the offline Spark workspace estimate, matching
+///   `placement::solve_fitq2` and `plan_fitq2_spark_admission` (while remote Spark workers remain
+///   verified by `SparkAdmission::plan_fitq2_remote_workers`).
 fn resolve_fitq2_spark_exl3_workspaces(
     cfg: &NemoChonkConfig,
     fitq2: &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog,
@@ -677,7 +668,7 @@ fn resolve_fitq2_spark_exl3_workspaces(
     fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     manifest_path: &std::path::Path,
 ) -> Result<Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>> {
-    let per_rank = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
+    workspace::spark_exl3_workspaces_from_fitq2_if_installed(
         cfg,
         codebook,
         tiers,
@@ -686,20 +677,7 @@ fn resolve_fitq2_spark_exl3_workspaces(
         fitq_prefill,
         Some(fitq2.a8_block),
         Some(manifest_path),
-    )?;
-    if per_rank.is_none() {
-        if let cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(class) =
-            fitq2.routed
-        {
-            bail!(
-                "NemoChonk FITQ 2.0 slot class {} package has no offline Spark workspace estimate \
-                 (it holds pair and flat programs only); install its tp{spark_world}-rank* layouts \
-                 beside PROGRAMS.json",
-                class.name()
-            );
-        }
-    }
-    Ok(per_rank)
+    )
 }
 
 pub(super) fn with_runtime<T>(
@@ -3606,12 +3584,11 @@ mod tests {
     }
 
     /// #1053 (a4): a Nano slot package (class L, layers on 3, 2 and 1 codes, real sublayer
-    /// numbering) prices its installed Spark workspaces and stages every Spark rank's own codes,
-    /// and the shared Spark admission validates its slot programs with the executor: today's slot
-    /// kernels serve decode capacities 1..=64 only, so the m80 program is refused by name until
-    /// the m80+ and prefill slot programs land (#1053 (c)-(e), (g)).
+    /// numbering) prices its Spark workspaces, stages every Spark rank's own codes, and passes the
+    /// shared Spark admission, which validates every slot program with the executor. Remote workers
+    /// of a separated coordinator are priced offline, at the same bytes (#1053 (g)).
     #[test]
-    fn fitq2_slot_package_spark_admission_refuses_m80_slot_programs() -> Result<()> {
+    fn fitq2_slot_package_passes_spark_admission_with_and_without_installed_layouts() -> Result<()> {
         use cuteafd_loader_nemochonk::{
             families::nemochonk::fitq2::Fitq2Catalog,
             plan::families::nemochonk::tests::{
@@ -3650,7 +3627,8 @@ mod tests {
         );
         let view = CheckpointView::select(ckpt_dir.path(), CoreView::Original)?;
         let cat = Fitq2Catalog::open(&cfg, &view, rtx_gpus)?;
-        assert_eq!(cat.routed, Fitq2RoutedPrograms::Slots(SlotClass::L));
+        assert_eq!(cat.routed, Fitq2RoutedPrograms::Slots(
+            cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::L, c6_decode: false }));
         let bank_dir = tempfile::tempdir()?;
         let manifest = write_synthetic_nemochonk_fitq2_program_bank(
             bank_dir.path(),
@@ -3726,30 +3704,21 @@ mod tests {
             1,
             executions,
         )?;
-        let Err(error) = plan_fitq2_spark_admission(
+        plan_fitq2_spark_admission(
             &cfg, &cat, &view, geom, &working, rtx_gpus, sparks, model.clone(), fitq_prefill::Policy::Exact,
             &manifest, None, None, &[120usize << 30; 2],
-        ) else {
-            panic!("the m80 slot program must be refused");
-        };
-        let error = format!("{error:#}");
-        assert!(error.contains("Spark rank 0 m80") && error.contains("1..=64 rows"), "{error}");
+        )?;
 
-        // Without installed Spark layouts, remote workers have no slot workspace estimate.
+        // Without installed Spark layouts, remote workers are priced offline.
         let pkg = manifest.parent().unwrap().join("exl3")
             .join(cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::L.menu()));
         for rank in 0..sparks {
             std::fs::remove_dir_all(pkg.join(format!("tp{sparks}-rank{rank}")))?;
         }
-        let Err(error) = plan_fitq2_spark_admission(
+        plan_fitq2_spark_admission(
             &cfg, &cat, &view, geom, &working, rtx_gpus, sparks, model, fitq_prefill::Policy::Exact,
             &manifest, None, None, &[120usize << 30; 2],
-        ) else {
-            panic!("a slot package without Spark layouts must be refused for remote workers");
-        };
-        let error = format!("{error:#}");
-        assert!(error.contains("slot class L") && error.contains("no Spark workspace estimate for remote workers"),
-            "{error}");
+        )?;
         Ok(())
     }
 
@@ -5089,7 +5058,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_fitq2_spark_exl3_workspaces_allows_separated_pair_and_refuses_separated_slots() -> Result<()> {
+    fn resolve_fitq2_spark_exl3_workspaces_leaves_separated_packages_to_the_offline_estimate() -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
         use cuteafd_loader_nemochonk::{
             families::nemochonk::fitq2::Fitq2Catalog,
@@ -5182,7 +5151,7 @@ mod tests {
         );
 
         // 2. Slot-class package (`SlotClass::L`): unified bank returns Some(per_rank); separated
-        //    SM120 coordinator MUST fail closed because slot classes have no offline Spark estimate.
+        //    SM120 coordinator returns Ok(None) like a pair's.
         let slot_dir = tempfile::tempdir()?;
         let base_nano = NemoChonkConfig::from_params(&nano_params_json())?;
         let moe_layers: Vec<usize> = base_nano
@@ -5209,7 +5178,8 @@ mod tests {
         let slot_cat = Fitq2Catalog::open(&slot_cfg, &slot_view, 1)?;
         assert_eq!(
             slot_cat.routed,
-            cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(SlotClass::L)
+            cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(
+                cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::L, c6_decode: false })
         );
         let slot_backend = slot_cat.routed_backend();
         let RoutedBackend::Exl3 {
@@ -5232,7 +5202,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let err = resolve_fitq2_spark_exl3_workspaces(
+        let separated = resolve_fitq2_spark_exl3_workspaces(
             &slot_cfg,
             &slot_cat,
             *slot_cb,
@@ -5241,13 +5211,8 @@ mod tests {
             &slot_exec,
             fitq_prefill::Request::Auto,
             &slot_sep_manifest,
-        )
-        .expect_err("separated SM120 coordinator slot-class package must fail closed");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("slot class L") && msg.contains("no offline Spark workspace estimate"),
-            "unexpected error: {msg}"
-        );
+        )?;
+        assert!(separated.is_none());
         Ok(())
     }
 
@@ -5325,7 +5290,7 @@ mod tests {
         ] {
             let executions = recipe::spark_executions_for(&cfg, &backend, 64, 2752, 3)?;
             let width = u32::try_from(cfg.moe.expert_hidden_dim / world)?;
-            let expected_ws = workspace::spark_exl3_workspace(&cfg, width, &executions)?;
+            let expected_ws = workspace::spark_exl3_workspace(&cfg, width, &executions, &backend)?;
             assert_eq!(
                 (expected_ws.device_bytes, expected_ws.pinned_bytes),
                 (expected_device, expected_pinned),

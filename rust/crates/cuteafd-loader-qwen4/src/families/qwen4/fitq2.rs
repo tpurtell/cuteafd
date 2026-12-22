@@ -897,6 +897,7 @@ impl Qwen4Fitq2Catalog {
         let routed = Fitq2RoutedPrograms::resolve(
             resolve_routed_pair(&routed_codes_present),
             layer_codes.iter().map(|(layer, codes)| (format!("Qwen4 MoE FITQ 2.0 routed layer {layer}"), codes)),
+            true,
         )?;
         let effective_routed_bpw = if total_projections == 0 {
             0.0
@@ -982,20 +983,6 @@ impl Qwen4Fitq2Catalog {
         self.routed
             .layer_tiers(&local)
             .with_context(|| format!("Qwen4 MoE FITQ 2.0 layer {layer} on {}", part.layout_name))
-    }
-
-    /// Refuse SM121/SM120 census pricing for slot programs: the census holds pair and flat
-    /// programs only, so a slot package is sized from its installed layouts.
-    pub fn ensure_census_prices(&self, what: &str) -> Result<()> {
-        match self.routed {
-            Fitq2RoutedPrograms::Paired(_) => Ok(()),
-            Fitq2RoutedPrograms::Slots(class) => bail!(
-                "Qwen4 MoE FITQ 2.0 {what}: the slot class {} package {} has no census rows (the census \
-                 holds pair and flat programs); install its layouts beside PROGRAMS.json",
-                class.name(),
-                self.package_name()
-            ),
-        }
     }
 
     pub(super) fn core_format_label(&self) -> String {
@@ -1118,13 +1105,9 @@ impl Qwen4Fitq2Topology {
     pub fn with_decode(mut self, catalog: &Qwen4Fitq2Catalog, request: fitq_decode::Request) -> Result<Self> {
         if request.int8() {
             request.check_shape(self.decode_rows, self.has_spark_layers())?;
-            request.check_tiers(catalog.routed.bits())?;
-            ensure!(
-                request.routed == Policy::Exact || catalog.routed.abi() == Fitq2RoutedAbi::Paired,
-                "Qwen4 MoE FITQ 2.0 {}={request} refused: a slot package decodes with its own INT8 programs; \
-                 set the routed part to exact",
-                fitq_decode::KEY
-            );
+            // A slot package's `bits` are its class menu, so ask about the checkpoint's own codes.
+            let codes = catalog.routed_codes_present.iter().copied().collect::<Vec<_>>();
+            request.check_tiers(if catalog.routed.abi() == Fitq2RoutedAbi::Slots { &codes } else { catalog.routed.bits() })?;
             // Either part: the dense kernel quantizes activations per (row, K128) like the routed one, and INT8
             // prefill of the core has the same condition. A checkpoint that declares no block size has 128.
             catalog.a8_block.require_a8().with_context(|| {
@@ -1135,9 +1118,9 @@ impl Qwen4Fitq2Topology {
         Ok(self)
     }
 
-    /// The routed programs of the RTX ranks, by row count, over a resolved prefill.
-    pub fn routed_programs(&self, prefill: Policy) -> RoutedPrograms {
-        RoutedPrograms { prefill, decode: self.decode.routed }
+    /// The programs of the RTX ranks over a `routed` package, by row count, over a resolved prefill.
+    pub fn routed_programs(&self, routed: Fitq2RoutedPrograms, prefill: Policy) -> RoutedPrograms {
+        routed.rtx(prefill, self.decode.routed)
     }
 
     /// Coordinator whole-layer ownership map (`0..total_layers` -> rank in `0..rtx_ranks`).
@@ -1238,7 +1221,8 @@ impl Qwen4Fitq2Topology {
     /// those that decide whether routed prefill can run INT8. The widest does not depend on the prefill mode.
     pub fn bound_capacities(&self) -> Result<Vec<u32>> {
         let ladder = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE);
-        let programs = self.routed_programs(Policy::Exact).capacities(ladder, self.bound_rows())?;
+        let programs = RoutedPrograms { decode: self.decode.routed, ..Policy::Exact.into() }
+            .capacities(ladder, self.bound_rows())?;
         Ok(ladder.capacities(*programs.last().context("no routed capacity")? as usize)?)
     }
 }
@@ -1353,18 +1337,6 @@ pub fn resolve_prefill_policy(
     spark_reply: SparkReplyFormat,
 ) -> Result<ResolvedFitq2Prefill> {
     let request = request.for_decode_rows(u32::try_from(topology.decode_rows)?)?;
-    if let Fitq2RoutedPrograms::Slots(class) = catalog.routed {
-        ensure!(
-            request.routed() != Request::Int8,
-            "Qwen4 MoE FITQ 2.0 EXL3_PREFILL={request} refused: the slot class {} package has no \
-             routed A8 prefill program yet (#1053 (c)); use EXL3_PREFILL=auto or exact",
-            class.name()
-        );
-    }
-    // A slot package's routed prefill is exact until its A8 prefill programs exist (#1053 (c)),
-    // whatever an installed layout or the manifest-free estimate claims.
-    let paired = catalog.routed.abi() == Fitq2RoutedAbi::Paired;
-    let (rtx_ships_a8, spark_ships_a8) = (rtx_ships_a8 && paired, spark_ships_a8 && paired);
     let a8_allowed = catalog.a8_block.require_a8().is_ok();
     let wants_forced_core_a8 = matches!(request, Request::Parts { core: Mode::Int8, .. })
         || matches!(request, Request::Int8);
@@ -1405,12 +1377,15 @@ pub fn resolve_prefill_policy(
             true,
             spark_reply,
         )?;
-        Some(request.routed_for_spark_tiers(
-            Some(Exl3Codebook::FitqF32),
-            catalog.routed.bits(),
-            true,
-            spark_ships_a8,
-        )?)
+        Some(match catalog.routed {
+            Fitq2RoutedPrograms::Slots(_) => request.routed_for_spark_slots(true, spark_ships_a8)?,
+            Fitq2RoutedPrograms::Paired(_) => request.routed_for_spark_tiers(
+                Some(Exl3Codebook::FitqF32),
+                catalog.routed.bits(),
+                true,
+                spark_ships_a8,
+            )?,
+        })
     } else {
         None
     };
@@ -1764,22 +1739,41 @@ fn owner_label(owner: ExecutionOwner) -> String {
     }
 }
 
-/// Mirror package_exl3_aot's Qwen4 coordinator recipes and SparkInfer's
+/// The packager's recipe of a routed program, for offline pricing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfflineRecipe {
+    /// An SM120 pair program; `k4` is `[4, q4k6]`.
+    RtxPair { k4: bool },
+    /// Any program of a FITQ 2.0 slot package (#1053). Its buffers do not depend on the class.
+    Slots { spark: bool },
+}
+
+fn rtx_capacity_manifest(width: usize, k4: bool, capacity: u32, policy: Policy) -> Value {
+    offline_capacity_manifest(OfflineRecipe::RtxPair { k4 }, width, ExpertGeometry::QWEN4_MOE.experts as usize,
+        capacity, policy.routed_a8(capacity))
+}
+
+/// Mirror package_exl3_aot's Qwen4 recipes and SparkInfer's
 /// _make_mixed_trellis_buffers. Feed only the allocation contract to the same
 /// layout builder as installed packages so aliases, floors and pooling agree.
-fn rtx_capacity_manifest(width: usize, k4: bool, capacity: u32, policy: Policy) -> Value {
+/// `a8`: the INT8 prefill program. (An INT8 decode program has the 16-bit one's buffers.)
+fn offline_capacity_manifest(recipe: OfflineRecipe, width: usize, experts: usize, capacity: u32, a8: bool) -> Value {
+    let (k4, slot_package, spark) = match recipe {
+        OfflineRecipe::RtxPair { k4 } => (k4, false, false),
+        OfflineRecipe::Slots { spark } => (false, true, spark),
+    };
     // export_b12x_exl3_aot passes EXL3_AOT_MAX_SMS, even on a 170-SM card.
-    const SMS: u64 = 188;
+    let sms: u64 = if spark { 48 } else { 188 };
     let g = ExpertGeometry::QWEN4_MOE;
-    let (hidden, experts, topk) = (g.hidden as u64, g.experts as u64, g.topk as u64);
+    let (hidden, experts, topk) = (g.hidden as u64, experts as u64, g.topk as u64);
     let width = width as u64;
     let rows = u64::from(capacity);
     let routes = rows * topk;
-    let a8 = policy.routed_a8(capacity);
-    // General Q pairs ship cooperative A16, including large prefill. Only
-    // [4, q4k6] ships warp-specialized A16 on the coordinator.
+    // General Q pairs ship cooperative A16, including large prefill. Only [4, q4k6] and
+    // the slot packages ship warp-specialized A16 on the coordinator.
     let block = match (rows, k4, a8) {
-        (1..=128, _, _) | (256, false, false) => 8,
+        (1..=128, _, _) => 8,
+        (256, false, false) if !slot_package => 8,
         (256, true, _) => 32,
         _ => 64,
     };
@@ -1788,7 +1782,7 @@ fn rtx_capacity_manifest(width: usize, k4: bool, capacity: u32, policy: Policy) 
     // uses the actual route bound, including the second bank for block 8.
     let slots = packed(rows.next_power_of_two() * topk);
     let scratch = |cols: u64| {
-        (cols * packed(routes)).min(SMS * 4 * block * 256) * if block == 8 { 8 } else { 4 }
+        (cols * packed(routes)).min(sms * 4 * block * 256) * if block == 8 { 8 } else { 4 }
     };
 
     let mut buffers = serde_json::Map::new();
@@ -1801,7 +1795,8 @@ fn rtx_capacity_manifest(width: usize, k4: bool, capacity: u32, policy: Policy) 
     let half = "torch.float16";
     let float = "torch.float32";
     let int = "torch.int32";
-    add("output", rows * hidden * 4, float, "output");
+    let output = if spark { ("torch.bfloat16", 2) } else { (float, 4) };
+    add("output", rows * hidden * output.1, output.0, "output");
     add("packed_route_indices", slots * 4, int, "packed_route_indices");
     add("block_expert_ids", slots.div_ceil(block) * 4, int, "block_expert_ids");
     add("packed_route_count", 4, int, "packed_route_count");
@@ -1811,19 +1806,26 @@ fn rtx_capacity_manifest(width: usize, k4: bool, capacity: u32, policy: Policy) 
         // Broadcast SUH stores two INT8 projections per token, otherwise
         // per route. FC1 holds their metadata and FC2 reduces into workspace.
         let broadcast = !k4 || (width == 512 && rows >= 1024);
-        let rotation = (if broadcast { rows } else { routes }) * hidden * 2;
+        // A Spark slot program shares one FC1 row between the two projections.
+        let rotation = (if broadcast { rows } else { routes }) * hidden * if spark { 1 } else { 2 };
         add("rotation_gate", rotation, half, "rotation_gate");
         add("rotation_up", rotation, half, "rotation_gate");
         add("fc1", rotation / 16, half, "fc1");
-        add("activated", routes * (width + width / 16), half, "activated");
+        add("activated", routes * (width + width / 16).next_multiple_of(16), half, "activated");
         add("fc2", 16, half, "fc2");
         add("fc1_scratch", 16, float, "fc1_scratch");
         add("fc2_scratch", 16, float, "fc2_scratch");
-        let accum = rows * hidden * 4;
+        // A core that finalizes the sum itself (Sparks) keeps a smaller accumulator.
+        let accum = rows * hidden * if spark { 1 } else { 4 };
         add("workspace", 1536 + accum + (rows * 4).next_multiple_of(256), int, "workspace");
     } else {
         let rotation = routes * hidden * 2;
-        let in_tile = k4 && width == 512 && 2 * rotation >= 128 << 20;
+        // Large prefill rotates inside the FC1 tiles instead of storing two rotated copies.
+        let in_tile = match recipe {
+            OfflineRecipe::RtxPair { k4 } => k4 && width == 512 && 2 * rotation >= 128 << 20,
+            OfflineRecipe::Slots { spark: true } => rows > 128,
+            OfflineRecipe::Slots { spark: false } => 2 * rotation > (128 << 20) - u64::from(width == 512),
+        };
         add("rotation_gate", rotation, half, "rotation_gate");
         add("rotation_up", rotation, half, if in_tile { "rotation_gate" } else { "rotation_up" });
         add("fc1", routes * 2 * width * 2, half, "fc1");
@@ -1831,9 +1833,30 @@ fn rtx_capacity_manifest(width: usize, k4: bool, capacity: u32, policy: Policy) 
         add("fc2", rotation, half, "rotation_gate");
         add("fc1_scratch", scratch(2 * width), float, "fc1_scratch");
         add("fc2_scratch", scratch(hidden), float, "fc2_scratch");
-        add("workspace", (SMS * 4 + 2) * 4, int, "workspace");
+        add("workspace", (sms * 4 + 2) * 4, int, "workspace");
     }
-    serde_json::json!({"capacity": capacity, "buffers": buffers, "trellis_lut": {"bytes": 4096}})
+    let mut manifest = serde_json::json!({"capacity": capacity, "buffers": buffers, "trellis_lut": {"bytes": 4096}});
+    // The layout adds the absent-slot guard to every slot program.
+    if slot_package { manifest["fitq2_slots"] = true.into(); }
+    manifest
+}
+
+/// The Spark programs of `routed` at `capacities`, without an installed SM121 layout: a pair's from the
+/// census, a slot package's from its recipe.
+fn spark_offline_manifests(
+    routed: Fitq2RoutedPrograms,
+    part: &Qwen4Fitq2RankPartition,
+    capacities: &[u32],
+    policy: Policy,
+) -> Result<Vec<Value>> {
+    match routed {
+        Fitq2RoutedPrograms::Paired(pair) => {
+            find_census_manifests(part.width, capacities, policy, part.expert_count, Some(pair))
+        }
+        Fitq2RoutedPrograms::Slots(_) => Ok(capacities.iter().map(|&capacity| offline_capacity_manifest(
+            OfflineRecipe::Slots { spark: true }, part.width, part.expert_count, capacity, policy.routed_a8(capacity),
+        )).collect()),
+    }
 }
 
 fn find_census_manifests(
@@ -2000,11 +2023,11 @@ pub fn pkg_root_has_spark_layouts(pkg_root: &Path, spark_world: usize) -> Result
     Ok(false)
 }
 
-/// Compute the SM121 offline-census workspace bound for one Spark rank partition when
+/// Compute the SM121 offline workspace bound for one Spark rank partition when
 /// the coordinator runs from an SM120-only build without local `tp{world}-rank{rank}`
 /// directories.
 pub fn spark_census_workspace_bound(
-    pair: [usize; 2],
+    routed: Fitq2RoutedPrograms,
     part: &Qwen4Fitq2RankPartition,
     executions: &cuteafd_core::SparkExecutions,
     spark_prefill: Policy,
@@ -2014,8 +2037,7 @@ pub fn spark_census_workspace_bound(
     executions
         .workspace_bytes(|extent| -> Result<cuteafd_core::OwnerBytes> {
             let caps = row_policy.capacities(extent.capacity as usize)?;
-            let manifests =
-                find_census_manifests(part.width, &caps, spark_prefill, part.expert_count, Some(pair))?;
+            let manifests = spark_offline_manifests(routed, part, &caps, spark_prefill)?;
             let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
                 .map_err(|e| anyhow::anyhow!("Spark offline workspace layout: {e}"))?;
             cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(
@@ -2093,10 +2115,12 @@ pub(super) fn resolve_bank_prefill_policy(
                 all_have_a8
             }
             // Offline census (or SM120-only coordinator build without local SM121
-            // `tp{spark_ranks}-rank*` layouts) carries SM121 A8 manifests only for eligible pairs.
-            None => cuteafd_loader_io::formats::exl3_storage::fitq_supports_spark_a8(
-                catalog.routed.bits(),
-            ),
+            // `tp{spark_ranks}-rank*` layouts) carries SM121 A8 manifests only for eligible pairs
+            // and for every slot package.
+            None => catalog.routed.abi() == Fitq2RoutedAbi::Slots
+                || cuteafd_loader_io::formats::exl3_storage::fitq_supports_spark_a8(
+                    catalog.routed.bits(),
+                ),
         }
     } else {
         false
@@ -2191,10 +2215,15 @@ impl Qwen4Fitq2MemoryTable {
                 (None, Vec::new())
             } else {
                 let prefill = resolved_prefill.rtx_routed;
-                let programs = topology.routed_programs(prefill);
+                let programs = topology.routed_programs(catalog.routed, prefill);
                 let manifests = if let Some(root) = &rtx_layout_root {
                     let caps = programs.capacities(Exl3RowPolicy::for_geometry(geometry), bound_rows)?;
                     load_installed_manifests(root, &caps, programs)?
+                } else if catalog.routed.abi() == Fitq2RoutedAbi::Slots {
+                    programs.capacities(Exl3RowPolicy::for_geometry(geometry), bound_rows)?.into_iter()
+                        .map(|cap| offline_capacity_manifest(OfflineRecipe::Slots { spark: false }, part.width,
+                            part.expert_count, cap, prefill.routed_a8(cap)))
+                        .collect()
                 } else {
                     ensure!(
                         programs.decode == Policy::Exact,
@@ -2202,7 +2231,6 @@ impl Qwen4Fitq2MemoryTable {
                         fitq_decode::KEY,
                         topology.decode
                     );
-                    catalog.ensure_census_prices("RTX routed workspace")?;
                     let k4 = catalog.routed.pair() == Some([4, FITQ_Q4K6]);
                     bound_caps.iter()
                         .map(|&cap| rtx_capacity_manifest(part.width, k4, cap, prefill))
@@ -2319,10 +2347,7 @@ impl Qwen4Fitq2MemoryTable {
                     let manifests = if let Some(dir) = &installed_dir {
                         load_installed_manifests(dir, &caps, spark_prefill)?
                     } else {
-                        catalog.ensure_census_prices("Spark routed workspace")?;
-                        find_census_manifests(
-                            part.width, &caps, spark_prefill, part.expert_count, catalog.routed.pair(),
-                        )?
+                        spark_offline_manifests(catalog.routed, &part, &caps, spark_prefill)?
                     };
                     let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
                         .map_err(|e| anyhow::anyhow!("Spark workspace layout: {e}"))?;
@@ -2552,9 +2577,8 @@ fn validate_exl3_manifest_entry(
     Exl3Codebook::FitqF32
         .check_aot_manifest(manifest)
         .with_context(|| format!("{}: FITQ FP32 row-scale manifest check", path.display()))?;
-    // A slot package's exports are slot-class routed decode programs (`a8` by construction, no
-    // A8 prefill siblings); a paired package's carry its pair and decode in A16.
-    let slot_order = routed
+    // A slot package's exports are its class's programs; a paired package's carry its pair.
+    routed
         .check_slot_export(manifest)
         .with_context(|| format!("{}: FITQ 2.0 routed program", path.display()))?;
     if let Fitq2RoutedPrograms::Paired(expected_pair) = routed {
@@ -2590,14 +2614,6 @@ fn validate_exl3_manifest_entry(
         path.display(),
         manifest.get("row_addresses")
     );
-    if let Some(order) = slot_order {
-        ensure!(
-            !expected_a8,
-            "{}: a FITQ 2.0 slot package has no A8 prefill sibling programs",
-            path.display()
-        );
-        return Ok(order);
-    }
     let actual_a8 = manifest.get("activations").and_then(Value::as_str) == Some("a8");
     let decodes_a8 = fitq_decode::manifest_a8_decode(manifest).with_context(|| path.display().to_string())?;
     if expected_capacity <= ROUTED_DECODE_ROWS {
@@ -2889,8 +2905,19 @@ pub fn verify_program_bank_with_draft(
                 record_tile_order(order, &a8_path)?;
             }
         }
+        let programs = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed);
+        // A slot package: every program this launch binds is the kernel its capacity needs.
+        if catalog.routed.abi() == Fitq2RoutedAbi::Slots {
+            for cap in programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), topology.bound_rows())? {
+                let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
+                let value: Value = serde_json::from_slice(
+                    &fs::read(&path).with_context(|| format!("missing RTX program key {}", path.display()))?)?;
+                programs.check_export(cap, &value).with_context(|| path.display().to_string())?;
+                record_tile_order(validate_exl3_manifest_entry(&value, &path, [12, 0], None, rtx_part0.width,
+                    rtx_part0.expert_count, catalog.routed, "fp32", cap, programs.slot_kernel(cap).a8(), false)?, &path)?;
+            }
+        }
         if topology.decode.routed == Policy::Int8 {
-            let programs = topology.routed_programs(resolved_prefill.rtx_routed);
             for cap in fitq_decode::ROUTED_CAPACITIES {
                 let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
                 let value: Value = serde_json::from_slice(&fs::read(&path).with_context(|| {
@@ -3020,16 +3047,9 @@ pub fn verify_program_bank_with_draft(
                     record_tile_order(order, &a16_path)?;
                 }
             }
-            catalog.ensure_census_prices("coordinator check of remote Spark ranks")?;
             for rank in 0..topology.spark_ranks {
                 let part = topology.spark_partition(&catalog.geometry, rank)?;
-                let _ = find_census_manifests(
-                    part.width,
-                    &capacities,
-                    spark_prefill,
-                    part.expert_count,
-                    catalog.routed.pair(),
-                )
+                let _ = spark_offline_manifests(catalog.routed, &part, &capacities, spark_prefill)
                 .with_context(|| {
                     format!(
                         "Qwen4 MoE FITQ 2.0 Spark rank {rank} ({}) lacks SM121 census coverage",
@@ -3066,7 +3086,7 @@ pub fn verify_program_bank_with_draft(
 pub mod test_fixture {
     use super::*;
     use cuteafd_core::PhysicalKvLayout;
-    use cuteafd_loader_io::formats::fitq2::{slots::SlotClass, INDEX, MANIFEST};
+    use cuteafd_loader_io::formats::fitq2::{slots::{SlotClass, SlotKernel, SlotPrograms, C6_MAX_ROWS}, INDEX, MANIFEST};
     use serde_json::json;
     use std::io::{BufWriter, Write};
 
@@ -3862,14 +3882,14 @@ pub mod test_fixture {
 
     /// Install a complete synthetic `fq6` program bank whose routed package holds the `#1053`
     /// slot-class binaries of `class` (`exl3-qwen4moe-k<class menu>-fitq/`) at every capacity of
-    /// the ladder, across `rtx-tp1`, `rtx-tp2` and `1, 2, 4, 8` Sparks. A complete slot bank:
-    /// today's slot kernels serve decode capacities `1..=64` only, which the executor enforces.
+    /// the ladder, across `rtx-tp1`, `rtx-tp2` and `1, 2, 4, 8` Sparks: a complete slot bank, with both
+    /// 16-bit decodes and the opt-in INT8 decode on the coordinator, and both prefills everywhere.
     pub fn install_fitq2_slot_program_bank(
         root: &Path,
         class: SlotClass,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     ) -> Result<PathBuf> {
-        install_fitq2_routed_program_bank(root, Fitq2RoutedPrograms::Slots(class), "fq6", false, false, 4, true,
+        install_fitq2_routed_program_bank(root, Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false }), "fq6", true, true, 4, true,
             tile_order)
     }
 
@@ -4252,11 +4272,22 @@ pub mod test_fixture {
         };
         let sms_val = sms.unwrap_or(188);
         for &cap in caps {
-            let mut variants = vec![(format!("m{cap}"), false)];
-            if ship_a8 && cap > ROUTED_DECODE_ROWS {
-                variants.push((format!("m{cap}-a8"), true));
+            let slots = matches!(programs, Fitq2RoutedPrograms::Slots(_));
+            let prefill = cap > ROUTED_DECODE_ROWS;
+            let mut variants = vec![(format!("m{cap}"), cap,
+                slots.then_some(if prefill { SlotKernel::A16Prefill } else { SlotKernel::A16Decode }))];
+            if ship_a8 && prefill {
+                variants.push((format!("m{cap}-a8"), cap, slots.then_some(SlotKernel::A8Prefill)));
             }
-            for (subdir, is_a8) in variants {
+            if slots && !is_spark && !prefill {
+                if cap <= C6_MAX_ROWS { variants.push((format!("m{cap}-c6"), cap, Some(SlotKernel::C6Decode))); }
+                let int8 = cap.min(fitq_decode::MAX_ROWS);
+                if fitq_decode::ROUTED_CAPACITIES.contains(&int8) {
+                    variants.push((format!("m{int8}-a8-decode"), int8, Some(SlotKernel::A8Decode)));
+                }
+            }
+            for (subdir, cap, kernel) in variants {
+                let is_a8 = subdir.ends_with("-a8");
                 let path = dir.join(subdir);
                 fs::create_dir_all(&path)?;
                 let routed = cap as usize * 8;
@@ -4376,8 +4407,8 @@ pub mod test_fixture {
                     "output_dtype": output_dtype,
                     "input_format": "bf16",
                     "direct": false,
-                    "route_block": if is_a8 { 64 } else { 8 },
-                    "warp_specialized": is_a8,
+                    "route_block": if is_a8 || slots && prefill { 64 } else { 8 },
+                    "warp_specialized": is_a8 || slots && prefill,
                     "tile": [64, 256, 64, 256],
                     "blocks_per_sm": 1,
                     "descriptor_rows": 3,
@@ -4407,9 +4438,8 @@ pub mod test_fixture {
                 if let Some(s) = sms {
                     doc["physical_sms"] = json!(s);
                 }
-                if let Fitq2RoutedPrograms::Slots(class) = programs {
-                    // The exporter's slot-class record and slot names (SparkInfer
-                    // `W4A16MixedTrellisFitqA8DecodeSlots`, native info version 4).
+                if let (Fitq2RoutedPrograms::Slots(SlotPrograms { class, .. }), Some(kernel)) = (programs, kernel) {
+                    // The exporter's slot-class record and slot names (native info version 4).
                     let mut pointers: Vec<String> =
                         ["rotation_input_ptr", "rotation_gate", "rotation_up"].map(Into::into).into();
                     for slot in 0..4 {
@@ -4426,12 +4456,21 @@ pub mod test_fixture {
                         scalars.extend((0..4).map(|slot| format!("tier{slot}_{name}")));
                     }
                     scalars.push("route_num_experts".into());
-                    doc["activations"] = json!("a8");
+                    if is_a8 {
+                        pointers.extend(["down_svh_ptr", "output_ptr"].map(String::from));
+                        scalars.push("accum_shift".into());
+                    }
+                    if kernel.a8() { doc["activations"] = json!("a8"); }
+                    if kernel == SlotKernel::A8Decode {
+                        doc["a8_decode"] = json!(true);
+                        doc.as_object_mut().context("export manifest")?.remove("route_block");
+                    }
                     doc["native_info_version"] = json!(4);
                     doc["fitq2_slots"] = json!({
-                        "abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": class.menu(),
-                        "fitq_code_menu": class.menu_mask(), "tile_order": tile_order, "path": "a8_decode",
+                        "abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": kernel.menu(class),
+                        "fitq_code_menu": kernel.menu_mask(class), "tile_order": tile_order, "path": kernel.path(),
                     });
+                    if let Some(name) = kernel.kernel() { doc["fitq2_slots"]["kernel"] = json!(name); }
                     doc["objects"] = json!([
                         {"label": "v41_exl3_core", "pointer_slots": pointers, "scalar_slots": scalars},
                         {"label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr", "topk_weights_ptr",
@@ -4972,7 +5011,7 @@ pub mod test_fixture {
 mod tests {
     use super::test_fixture::*;
     use super::*;
-    use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q3K5P5, fitq2::slots::SlotClass};
+    use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q3K5P5, fitq2::slots::{SlotClass, SlotPrograms}};
 
     /// A flat checkpoint selects a two-tier export even though one tier is empty.
     /// Check WIP's choice and the ordered package tag against actual placement.
@@ -4984,12 +5023,23 @@ mod tests {
 import json, wip_aot_scopes as wip
 tags = wip._load_fitq_aot_registry().FITQ_NATIVE_TAGS
 uniform = wip._FITQ2_UNIFORM_PAIRS
-assert set(uniform) == set(wip._FITQ2_ROUTED_MARKERS.values())
-print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()]))
+registry = wip._load_fitq_aot_registry()
+low = set(registry.FITQ_SLOT_CLASSES["L"]) - set(uniform)
+assert len(low) == 6 and set(uniform) | low == set(wip._FITQ2_ROUTED_MARKERS.values())
+print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items()],
+    [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in registry.FITQ_SLOT_CLASSES.values()]]))
 "#])
             .output()?;
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let exports: Vec<(usize, [usize; 2], String)> = serde_json::from_slice(&output.stdout)?;
+        #[allow(clippy::type_complexity)]
+        let (exports, slots): (Vec<(usize, [usize; 2], String)>, Vec<(Vec<usize>, String)>) =
+            serde_json::from_slice(&output.stdout)?;
+        // The other codes, alone or mixed, take a slot package (#1053).
+        assert_eq!(slots.len(), SlotClass::ALL.len());
+        for (class, (menu, tag)) in SlotClass::ALL.into_iter().zip(slots) {
+            assert_eq!(class.menu(), menu);
+            assert_eq!(planner_package_key(class.menu()), format!("qwen4moe:exl3-k{tag}-fitq"));
+        }
         let markers: BTreeSet<_> = cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().flatten().copied().collect();
         assert_eq!(exports.iter().map(|row| row.0).collect::<BTreeSet<_>>(), markers);
         for (marker, pair, tag) in exports {
@@ -5240,6 +5290,30 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
         Ok(())
     }
 
+    /// #1053 (g): offline slot pricing equals the exporter's buffers. `fitq2_slot_buffers.json` records them from
+    /// real Qwen4 slot packages (SparkInfer e140ae55, every RTX and Spark layout and path; class H has L's).
+    #[test]
+    fn slot_programs_price_offline_as_exported_on_both_chips() -> Result<()> {
+        let recorded: Value = serde_json::from_str(include_str!("fitq2_slot_buffers.json"))?;
+        let names: Vec<String> = serde_json::from_value(recorded["buffers"].clone())?;
+        let rows = recorded["programs"].as_array().context("programs")?;
+        assert_eq!(rows.len(), 82);
+        for row in rows {
+            let n = |key: &str| row[key].as_u64().map(|n| n as usize).with_context(|| format!("{key}"));
+            let spark = row["compute"] == serde_json::json!([12, 1]);
+            let offline = offline_capacity_manifest(OfflineRecipe::Slots { spark }, n("width")?, n("experts")?,
+                n("capacity")? as u32, row["path"] == "a8_prefill");
+            let bytes: Vec<u64> = names.iter().map(|name| offline["buffers"][name]["bytes"].as_u64().unwrap()).collect();
+            assert_eq!(offline["buffers"].as_object().unwrap().len(), names.len());
+            assert_eq!(serde_json::json!(bytes), row["bytes"], "{row}");
+            // The aliases decide what is allocated.
+            let shared: Vec<&String> = names.iter().filter(|name| offline["buffers"][*name]["allocation"] != **name).collect();
+            assert_eq!(serde_json::json!(shared), row["aliased"], "{row}");
+            assert_eq!(offline["fitq2_slots"], true);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires SM120 package_exl3_aot exports for both Q and K4"]
     fn fitq2_rtx_offline_matches_exported_owners_and_aliases() -> Result<()> {
@@ -5312,7 +5386,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             let catalog = Qwen4Fitq2Catalog::open(&view)?;
             assert_eq!(catalog.core_codes_present, BTreeSet::from([marker]));
             assert_eq!(catalog.routed_codes_present, BTreeSet::from(codes));
-            assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotClass::L));
+            assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }));
             let table = Qwen4Fitq2MemoryTable::build(&catalog, &topo, None, Request::Auto,
                 Some(&manifest), SparkReplyFormat::Bf16)?;
             assert_eq!(table.routed.abi(), Fitq2RoutedAbi::Slots);
@@ -5410,7 +5484,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             let policy = |topology: &Qwen4Fitq2Topology| -> Result<Policy> {
                 let resolved = verify(topology)?.resolved_prefill.rtx_routed;
                 assert_eq!(build(topology, Some(&manifest))?.rtx_ranks[0].routed_workspace.unwrap().policy,
-                    topology.routed_programs(resolved), "plan and bank agree at {rows} rows");
+                    topology.routed_programs(catalog.routed, resolved), "plan and bank agree at {rows} rows");
                 Ok(resolved)
             };
             assert_eq!((policy(&units("exact")?)?, policy(&units("int8")?)?), (exact_prefill, prefill), "{rows} rows");
@@ -5686,20 +5760,30 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             );
         }
 
-        // 5. 3+ routed codes bind the #1053 slot programs of the smallest class holding them;
-        //    a code no slot class decodes (fq5) is refused by name.
+        // 5. 3+ routed codes bind the #1053 slot programs of the smallest class holding them. fq5 has every body
+        //    but the INT8 decode's, and a code no slot kernel decodes (fq5p5) is refused by name.
         let three_dir = tempfile::tempdir()?;
         let mut three_spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
         three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5];
         write_qwen4_fitq2_snapshot(three_dir.path(), &three_spec)?;
         let three = Qwen4Fitq2Catalog::open(&CheckpointView::select(three_dir.path(), CoreView::Original)?)?;
-        assert_eq!(three.routed, Fitq2RoutedPrograms::Slots(SlotClass::H));
+        assert_eq!(three.routed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode: false }));
         let fq5_dir = tempfile::tempdir()?;
         three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5];
         write_qwen4_fitq2_snapshot(fq5_dir.path(), &three_spec)?;
-        let err = format!("{:#}", Qwen4Fitq2Catalog::open(&CheckpointView::select(fq5_dir.path(), CoreView::Original)?)
+        let fq5 = Qwen4Fitq2Catalog::open(&CheckpointView::select(fq5_dir.path(), CoreView::Original)?)?;
+        assert_eq!(fq5.routed, three.routed);
+        let local = Qwen4Fitq2Topology::new(1, 0, 40, 40, 2752, 1, 64, MountMode::DirectMount)?;
+        let int8 = fitq_decode::Request { routed: Policy::Int8, ..Default::default() };
+        local.clone().with_decode(&three, int8)?;
+        let err = format!("{:#}", local.with_decode(&fq5, int8).unwrap_err());
+        assert!(err.contains("no fq5 or fq5p5 form"), "{err}");
+        let fq5p5_dir = tempfile::tempdir()?;
+        three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5P5];
+        write_qwen4_fitq2_snapshot(fq5p5_dir.path(), &three_spec)?;
+        let err = format!("{:#}", Qwen4Fitq2Catalog::open(&CheckpointView::select(fq5p5_dir.path(), CoreView::Original)?)
             .unwrap_err());
-        assert!(err.contains("slot class holds every routed code") && err.contains("fq5"), "{err}");
+        assert!(err.contains("unsupported FITQ 2.0 routed code marker") && err.contains("q3k5p5"), "{err}");
         Ok(())
     }
 

@@ -1830,8 +1830,9 @@ independent of `EXL3_PREFILL` and takes the same form, without `auto`:
 one part at INT8 is a diagnostic, not INT8 decode.
 
 - **Where it exists:** Qwen4 MoE's FITQ 2.0 checkpoints on 1 or 2 RTX cards. Sparks, other families and codebooks,
-  experts with `fq5` codes, checkpoints with three or four routed codes and `DECODE_ROWS` above 64 are refused with a
-  message that names the reason.
+  experts with `fq5` codes and `DECODE_ROWS` above 64 are refused with a message that names the reason.
+- **Checkpoints with three or four codes in a layer,** or two codes that no pair program decodes, run general programs
+  that read each layer's codes at launch. They have the same choices: 16-bit decode by default, INT8 with `int8`.
 - **Programs:** the package must carry them. They are off by default: build with `-DCUTEAFD_FITQ_A8_DECODE=ON`, or
   `CUTEAFD_WIP_FITQ_A8_DECODE=ON` for a WIP slot. This adds one dense core program per projection shape
   (`trellis_..._a8_decode`) and the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.

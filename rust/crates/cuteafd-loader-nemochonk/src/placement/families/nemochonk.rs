@@ -1208,7 +1208,7 @@ pub fn contract(
                                 .ok_or_else(|| invalid("nemochonk EXL3 Spark rank outside recipe"))?,
                         )
                         .map_err(|_| Refusal::Overflow("nemochonk EXL3 Spark width"))?;
-                        workspace::spark_exl3_workspace(cfg, width, executions).map_err(refusal)?
+                        workspace::spark_exl3_workspace(cfg, width, executions, &inv.routed_backend).map_err(refusal)?
                     }
                 } else {
                     let widths = spark_rank_widths(cfg, &remote_sublayers, inv.sparks, rank)?;

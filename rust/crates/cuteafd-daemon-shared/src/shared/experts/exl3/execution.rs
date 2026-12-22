@@ -368,7 +368,7 @@ struct Manifest {
     /// The scratch contract of a FITQ A8 program.
     #[serde(default)]
     fitq_ws_a8: Option<super::fitq_ws_a8::Contract>,
-    /// A FITQ 2.0 pair's routed INT8 decode program (`fitq_decode`, #1057): the 16-bit decode's buffers, FC2 rows
+    /// A FITQ 2.0 pair's or slot class's routed INT8 decode program (`fitq_decode`, #1057): the 16-bit decode's buffers, FC2 rows
     /// and separate top-k sum around INT8 products.
     #[serde(default)]
     a8_decode: bool,
@@ -378,19 +378,14 @@ struct Manifest {
     fitq_ws_a16_fused_sum: Option<FusedSum>,
     #[serde(default)]
     warp_specialized: bool,
-    /// A FITQ 2.0 slot-class binary (#1053, `native_info_version` 4): the routed INT8 decode
-    /// general kernel serving every layer whose codes lie in its class menu.
+    /// A FITQ 2.0 slot-class binary (#1053, `native_info_version` 4): a general kernel serving every
+    /// layer whose codes lie in its class menu, on the routed path the record names.
     #[serde(default)]
     fitq2_slots: Option<cuteafd_loader_placement::formats::fitq2::Fitq2SlotsRecord>,
 }
 fn default_fitq_stride() -> u64 { 2 }
 
-/// A validated slot-class binary: its class and tile order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SlotContract {
-    class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
-    tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
-}
+use cuteafd_loader_placement::formats::fitq2::SlotExport;
 
 /// The bridge info's `tile_order` word.
 fn tile_order_word(order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder) -> u32 {
@@ -638,28 +633,35 @@ impl Manifest {
 
     /// The slot contract of a FITQ 2.0 slot-class binary (DESIGN-1053 1.4(i), section 3), validated
     /// against the rest of the export; `None` for every pair, flat and non-FITQ export.
-    fn slots(&self) -> Result<Option<SlotContract>> {
+    fn slots(&self) -> Result<Option<SlotExport>> {
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, C6_MAX_ROWS};
         let Some(record) = &self.fitq2_slots else {
             ensure!(self.native_info_version != Some(cuteafd_ffi::SLOT_NATIVE_INFO_VERSION),
                 "EXL3 native_info_version {} is the FITQ 2.0 slot ABI, but the export lacks its fitq2_slots record",
                 cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
             return Ok(None);
         };
-        let class = record.class(&self.bits, self.native_info_version, self.activations.as_deref(),
+        let export = record.export(&self.bits, self.native_info_version, self.activations.as_deref(),
             self.fitq2_routed_layout.as_deref())?;
-        ensure!(self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none(),
-            "a FITQ 2.0 slot export (routed INT8 decode) carries no WS A8 or fused-sum contract");
+        let (kernel, prefill) = (export.kernel, export.kernel.prefill());
+        ensure!(self.a8_decode == (kernel == SlotKernel::A8Decode)
+            && self.fitq_ws_a8.is_some() == (kernel == SlotKernel::A8Prefill) && self.fitq_ws_a16_fused_sum.is_none(),
+            "a FITQ 2.0 slot export of the {kernel:?} kernel carries another program's INT8 or fused-sum contract");
         ensure!(self.codebook.as_deref() == Some("fitq") && self.fitq_srow_bytes == 4
             && self.descriptor_rows.is_none_or(|rows| rows == 3) && !self.direct && !self.row_addresses
-            && !self.warp_specialized && !self.wire_input()? && self.route_block == 8
-            && self.decode_capacity == Some(true) && (1..=64).contains(&self.capacity)
+            && !self.wire_input()? && self.warp_specialized == prefill && self.decode_capacity == Some(!prefill)
+            && self.route_block == if prefill { 64 } else { 8 } && self.capacity > 0
+            && prefill == (self.capacity > Exl3Prefill::DECODE_ROWS as usize)
             && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
-            "a FITQ 2.0 slot export must be a packed-route BF16-input FITQ decode program of 1..=64 rows with \
-             route block 8 and FP32 row scales");
+            "a FITQ 2.0 slot export must be a packed-route BF16-input FITQ program with FP32 row scales: decode up to \
+             {} rows with route block 8, warp-specialized prefill above with route block 64", Exl3Prefill::DECODE_ROWS);
+        ensure!(kernel != SlotKernel::C6Decode || self.compute == Some([12, 0]) && self.is_gated()
+            && self.capacity <= C6_MAX_ROWS as usize,
+            "the C6 slot decode is a gated SM120 program of at most {C6_MAX_ROWS} rows");
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
         ensure!(labels == ["v41_exl3_core", "v41_exl3_sum"],
             "a FITQ 2.0 slot export ships its core and a separate top-k sum, got {labels:?}");
-        Ok(Some(SlotContract { class, tile_order: record.tile_order }))
+        Ok(Some(export))
     }
 
     /// A routed INT8 decode export is of the one form the engine runs, so that it binds, sizes and replies like its
@@ -670,7 +672,7 @@ impl Manifest {
             "a8_decode": true, "activations": self.activations, "codebook": self.codebook, "capacity": self.capacity,
             "decode_capacity": self.decode_capacity, "direct": self.direct, "fitq_srow_bytes": self.fitq_srow_bytes,
             "bits": self.bits, "warp_specialized": self.warp_specialized, "row_addresses": self.row_addresses}))?
-            && self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none() && self.fitq2_slots.is_none()
+            && self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none()
             && self.route_block == 8 && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
             "an EXL3 int8 decode export carries another program's contract");
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
@@ -681,12 +683,12 @@ impl Manifest {
 
     /// The FITQ WS A8 scratch contract of a FITQ `a8` export, validated against its
     /// own buffers; `None` for A16, for MUL1's A8 ([`Self::check_mul1_a8`]) and for the
-    /// routed INT8 decode of a pair ([`Self::check_a8_decode`]) or a slot-class binary ([`Self::slots`]).
+    /// routed INT8 decode ([`Self::check_a8_decode`]).
     fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
         match (self.activations.as_deref(), &self.fitq_ws_a8) {
             (None | Some("a16"), None) => Ok(None),
             (Some("a8"), None) if self.codebook()? == cuteafd_loader_io::Exl3Codebook::Mul1 => Ok(None),
-            (Some("a8"), None) if self.fitq2_slots.is_some() || self.a8_decode => Ok(None),
+            (Some("a8"), None) if self.a8_decode => Ok(None),
             (Some("a8"), Some(contract)) => {
                 ensure!(self.codebook()?.is_fitq() && !self.direct
                     && self.row_addresses == contract.fc2_split_rows.is_some()
@@ -700,7 +702,8 @@ impl Manifest {
                 );
                 // The tiers are the export's own (bound against the checkpoint's residency
                 // tiers); only tiers the pinned kernel cannot certify are refused (#680).
-                super::fitq_ws_a8::check_tiers(&self.bits)?;
+                // A slot class's codes are its menu's ([`Self::slots`]).
+                if self.fitq2_slots.is_none() { super::fitq_ws_a8::check_tiers(&self.bits)?; }
                 if self.bits.iter().any(|&key| cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(key) != 0) {
                     ensure!(self.warp_specialized && contract.broadcast_suh != contract.shared_fc1_rotation,
                         "FITQ Q WS A8 requires one SUH for every expert, as separate or shared FC1 rows, and refuses \
@@ -1037,7 +1040,7 @@ impl Manifest {
         Ok((pointers, values))
     }
 
-    fn check_fitq2_abi(&self, layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<Option<SlotContract>> {
+    fn check_fitq2_abi(&self, layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<Option<SlotExport>> {
         use cuteafd_loader_io::formats::exl3_storage::bits_tag;
         use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
         let codes = || layout.tiers.iter().map(|&code| bits_tag(code)).collect::<Vec<_>>().join(" + ");
@@ -1046,12 +1049,12 @@ impl Manifest {
             (Some(contract), Fitq2RoutedAbi::Slots) => {
                 ensure!(layout.codebook == cuteafd_loader_io::Exl3Codebook::FitqF32,
                     "FITQ 2.0 slot exports bind FP32 row-scale FITQ weights");
-                let menu = contract.class.menu();
+                let menu = contract.kernel.menu(contract.class);
                 ensure!((1..=cuteafd_loader_io::formats::fitq2::slots::SLOT_COUNT).contains(&layout.tiers.len())
                     && layout.tiers.iter().all(|code| menu.contains(code)),
-                    "FITQ 2.0 layer {:?} codes ({}) do not lie in the slot class {} menu of this export; it needs \
+                    "FITQ 2.0 layer {:?} codes ({}) do not lie in the slot class {} menu of this {:?} export; it needs \
                      the class {} binary", layout.layer, codes(),
-                    contract.class.name(), cuteafd_loader_io::formats::fitq2::slots::SlotClass::for_codes(
+                    contract.class.name(), contract.kernel, cuteafd_loader_io::formats::fitq2::slots::SlotClass::for_codes(
                         layout.tiers.iter().copied()).map_or("(none)", |class| class.name()));
                 Ok(Some(contract))
             }
@@ -1884,7 +1887,7 @@ impl<'a> Exl3Modules<'a> {
                         (Some(native), Some(contract)) => native == cuteafd_ffi::V41Exl3SlotInfo {
                             slot_count: cuteafd_loader_io::formats::fitq2::slots::SLOT_COUNT,
                             class_id: contract.class.id(),
-                            menu_mask: contract.class.menu_mask(),
+                            menu_mask: contract.kernel.menu_mask(contract.class),
                             tile_order: tile_order_word(contract.tile_order),
                             abi_version: cuteafd_loader_io::formats::fitq2::slots::SLOT_ABI_VERSION,
                         },
@@ -4635,25 +4638,152 @@ mod tests {
         (pointers, scalars)
     }
 
-    /// A slot-class export over the 3-code writer package's geometry (4 experts, hidden 256).
-    fn slot_manifest(class: cuteafd_loader_io::formats::fitq2::slots::SlotClass, intermediate: usize)
-        -> serde_json::Value {
-        let (pointers, scalars) = slot_core_slots();
-        serde_json::json!({
+    /// A slot-class export of every kernel over the 3-code writer package's geometry (4 experts, hidden 256):
+    /// m8, or m256 for the prefills. The INT8 prefill is the RTX one (one SUH row per projection).
+    fn slot_program(class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        kernel: cuteafd_loader_io::formats::fitq2::slots::SlotKernel, intermediate: usize) -> serde_json::Value {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+        let (mut pointers, mut scalars) = slot_core_slots();
+        let mut sum_scalars = vec!["weight_num_experts", "route_num_experts", "active_m"];
+        if kernel == SlotKernel::A8Prefill {
+            pointers.extend(["down_svh_ptr", "output_ptr"].map(String::from));
+            scalars.push("accum_shift".into());
+            sum_scalars.push("accum_shift");
+        }
+        let mut manifest = serde_json::json!({
             "schema": "cuteafd.v41-exl3-aot.v1", "compute": [12, 0], "output_dtype": "fp32",
             "sparkinfer_revision": "test", "hidden": 256, "intermediate": intermediate, "experts": 4,
-            "capacity": 8, "decode_capacity": true, "top_k": 2, "bits": class.menu(), "codebook": "fitq",
+            "capacity": if kernel.prefill() { 256 } else { 8 }, "decode_capacity": !kernel.prefill(), "top_k": 2,
+            "bits": class.menu(), "codebook": "fitq",
             "fitq_srow_bytes": 4, "fitq2_routed_layout": "option_c_input_major", "swiglu_limit": null,
-            "direct": false, "route_block": 8, "sms": 188, "blocks_per_sm": 1, "activations": "a8",
-            "native_info_version": 4,
-            "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": class.menu(),
-                "fitq_code_menu": class.menu_mask(), "tile_order": "input_major", "path": "a8_decode"},
+            "direct": false, "route_block": if kernel.prefill() { 64 } else { 8 }, "sms": 188, "blocks_per_sm": 1,
+            "warp_specialized": kernel.prefill(), "native_info_version": 4,
+            "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": kernel.menu(class),
+                "fitq_code_menu": kernel.menu_mask(class), "tile_order": "input_major", "path": kernel.path()},
             "buffers": {},
             "objects": [
                 {"label": "v41_exl3_core", "pointer_slots": pointers, "scalar_slots": scalars},
-                {"label": "v41_exl3_sum", "pointer_slots": SUM_SLOTS,
-                    "scalar_slots": ["weight_num_experts", "route_num_experts", "active_m"]}],
-            "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}})
+                {"label": "v41_exl3_sum", "pointer_slots": SUM_SLOTS, "scalar_slots": sum_scalars}],
+            "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}});
+        if kernel.a8() { manifest["activations"] = "a8".into(); }
+        if let Some(name) = kernel.kernel() { manifest["fitq2_slots"]["kernel"] = name.into(); }
+        match kernel {
+            SlotKernel::A8Decode => {
+                manifest["a8_decode"] = true.into();
+                manifest["capacity"] = 16.into();
+            }
+            SlotKernel::A8Prefill => {
+                manifest["fitq_ws_a8"] = serde_json::json!({"abi_version": super::super::fitq_ws_a8::ABI_VERSION,
+                    "schedule": "fused", "accum_bits": 32, "workspace_words": 4096, "tok_exp_off": 8192, "prerotate": true,
+                    "in_kernel_finalize": false, "activated_stride_bytes": (intermediate + intermediate / 16).next_multiple_of(16),
+                    "sum_input": {"buffer": "workspace", "offset_bytes": super::super::fitq_ws_a8::SUM_INPUT_OFFSET},
+                    "zero_initialized": true, "exclusive_owner": true, "prefill_only": true, "broadcast_suh": true});
+                manifest["buffers"]["workspace"] = serde_json::json!({"allocation": "workspace", "dtype": "torch.int32",
+                    "bytes": 4096 * 4, "zero_on_create": true});
+            }
+            _ => {}
+        }
+        manifest
+    }
+
+    /// The generic 16-bit decode, which every slot package runs somewhere.
+    fn slot_manifest(class: cuteafd_loader_io::formats::fitq2::slots::SlotClass, intermediate: usize) -> serde_json::Value {
+        slot_program(class, cuteafd_loader_io::formats::fitq2::slots::SlotKernel::A16Decode, intermediate)
+    }
+
+    /// #1053 (g): every slot kernel's export passes the same contract, and no export passes as another kernel's.
+    #[test]
+    fn slot_exports_of_every_kernel_hold_their_own_contract_and_no_other() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel};
+        let check = |value: serde_json::Value| -> Result<Manifest> {
+            let meta: Manifest = serde_json::from_value(value)?;
+            meta.validate_native_contract()?;
+            Ok(meta)
+        };
+        for class in SlotClass::ALL {
+            for kernel in SlotKernel::ALL {
+                let meta = check(slot_program(class, kernel, 256)).with_context(|| format!("{class:?} {kernel:?}"))?;
+                let export = meta.slots()?.unwrap();
+                assert_eq!((export.class, export.kernel), (class, kernel));
+                let a8 = kernel == SlotKernel::A8Prefill;
+                assert_eq!(meta.fitq_ws_a8()?.is_some(), a8);
+                assert_eq!(meta.dispatch(Exl3Epilogue::Sum)?, Dispatch { sum: true, core_output_slot: a8.then_some(45),
+                    output_slot: Some(1), down_svh: a8 });
+                assert_eq!(meta.dispatch(Exl3Epilogue::PartialReplies).is_err(), a8, "a direct reduce leaves no FC2 rows");
+            }
+        }
+        let refused: [(SlotKernel, &str, fn(&mut serde_json::Value)); 13] = [
+            (SlotKernel::A16Decode, "wide decode", |m| m["capacity"] = 256.into()),
+            (SlotKernel::A16Decode, "prefill schedule", |m| m["warp_specialized"] = true.into()),
+            (SlotKernel::A16Decode, "INT8 decode flag", |m| m["a8_decode"] = true.into()),
+            (SlotKernel::A8Decode, "no INT8 decode flag", |m| { m.as_object_mut().unwrap().remove("a8_decode"); }),
+            (SlotKernel::A8Decode, "wide INT8 decode", |m| m["capacity"] = 80.into()),
+            (SlotKernel::C6Decode, "wide C6", |m| m["capacity"] = 128.into()),
+            (SlotKernel::C6Decode, "C6 on a Spark", |m| m["compute"] = serde_json::json!([12, 1])),
+            (SlotKernel::C6Decode, "ungated C6", |m| m["activation"] = "clamped_relu2".into()),
+            (SlotKernel::A16Prefill, "narrow prefill", |m| m["capacity"] = 128.into()),
+            (SlotKernel::A16Prefill, "route block", |m| m["route_block"] = 8.into()),
+            (SlotKernel::A8Prefill, "no contract", |m| { m.as_object_mut().unwrap().remove("fitq_ws_a8"); }),
+            (SlotKernel::A8Prefill, "64-bit accumulator", |m| m["fitq_ws_a8"]["accum_bits"] = 64.into()),
+            (SlotKernel::A8Prefill, "per-expert SUH", |m| m["fitq_ws_a8"]["broadcast_suh"] = false.into()),
+        ];
+        for (kernel, what, edit) in refused {
+            let mut manifest = slot_program(SlotClass::L, kernel, 256);
+            edit(&mut manifest);
+            assert!(check(manifest).is_err(), "{what}");
+        }
+        // The Spark INT8 prefill: one FC1 row for both projections, BF16 sums, finalized in the core.
+        let mut spark = slot_program(SlotClass::M, SlotKernel::A8Prefill, 256);
+        spark["compute"] = serde_json::json!([12, 1]);
+        spark["output_dtype"] = "bf16".into();
+        for (key, value) in [("broadcast_suh", false.into()), ("shared_fc1_rotation", true.into()),
+            ("in_kernel_finalize", true.into()), ("sum_input", serde_json::json!({"buffer": "fc2", "offset_bytes": 0}))] {
+            spark["fitq_ws_a8"][key] = value;
+        }
+        assert_eq!(check(spark.clone())?.fitq_ws_a8()?.unwrap().suh_check(), Some(true));
+        spark["activation"] = "clamped_relu2".into();
+        assert!(check(spark).is_err(), "ungated experts have no Spark INT8 prefill");
+        Ok(())
+    }
+
+    /// The same contract, on the exports of real slot packages: `CUTEAFD_FITQ2_SLOT_PACKAGES` lists package
+    /// folders (`:` between them).
+    #[test]
+    #[ignore = "requires package_exl3_aot slot packages in CUTEAFD_FITQ2_SLOT_PACKAGES"]
+    fn real_slot_packages_hold_the_contract_of_their_kernel() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+        let mut seen = std::collections::BTreeMap::new();
+        for package in std::env::var("CUTEAFD_FITQ2_SLOT_PACKAGES")?.split(':') {
+            for layout in std::fs::read_dir(package)?.filter_map(|entry| entry.ok()).filter(|e| e.path().is_dir()) {
+                for export in std::fs::read_dir(layout.path())? {
+                    let export = export?;
+                    let name = export.file_name().into_string().unwrap();
+                    let meta: Manifest = serde_json::from_slice(
+                        &super::super::read_export_manifest_bytes(&export.path(), None)?)?;
+                    (|| -> Result<()> {
+                        meta.validate_native_contract()?;
+                        let kernel = meta.slots()?.context("no slot record")?.kernel;
+                        let suffix = match kernel {
+                            SlotKernel::A16Decode | SlotKernel::A16Prefill => "",
+                            SlotKernel::C6Decode => "-c6",
+                            SlotKernel::A8Prefill => "-a8",
+                            SlotKernel::A8Decode => "-a8-decode",
+                        };
+                        ensure!(name == format!("m{}{suffix}", meta.capacity), "named {name}, runs {kernel:?}");
+                        meta.dispatch(Exl3Epilogue::Sum)?;
+                        ensure!(meta.private_allocations(Exl3Epilogue::Sum, Exl3WorkspaceAlign::Standard, true)?.last()
+                            .is_some_and(|(name, _)| name == "slot_sentinel"), "no absent-slot guard");
+                        *seen.entry((meta.compute, format!("{kernel:?}"))).or_insert(0usize) += 1;
+                        Ok(())
+                    })().with_context(|| export.path().display().to_string())?;
+                }
+            }
+        }
+        println!("{seen:?}");
+        // C6 and the INT8 decode run on the RTX only.
+        assert_eq!(seen.keys().filter(|(compute, _)| *compute == Some([12, 1])).count(), 3);
+        assert_eq!(seen.keys().filter(|(compute, _)| *compute == Some([12, 0])).count(), 5);
+        Ok(())
     }
 
     /// #1053 (a4) review #4051: the executor's private allocations for a slot-class binary (the
@@ -4678,7 +4808,7 @@ mod tests {
         let slot = |capacity| with_buffers(slot_manifest(SlotClass::L, 256), capacity);
         let paired = |capacity| {
             let mut doc = slot(capacity);
-            for key in ["fitq2_slots", "native_info_version", "activations"] {
+            for key in ["fitq2_slots", "native_info_version"] {
                 doc.as_object_mut().unwrap().remove(key);
             }
             doc

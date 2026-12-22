@@ -5,7 +5,8 @@
 //! of up to [`MAX_ROWS`] rows and the prefill exports the wider ones. Whatever has no INT8 programs is refused.
 use super::fitq_prefill::{Mode, Policy, ROUTED_DECODE_ROWS};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_io::{formats::exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, Exl3Codebook};
+use crate::formats::fitq2::Fitq2SlotsRecord;
+use cuteafd_loader_io::{formats::{exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, fitq2::slots::{SlotKernel, C6_MAX_ROWS}}, Exl3Codebook};
 use std::{fmt, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_EXL3_DECODE";
@@ -85,14 +86,31 @@ impl fmt::Display for Request {
 pub struct RoutedPrograms {
     pub prefill: Policy,
     pub decode: Policy,
+    /// 16-bit decode steps of up to [`C6_MAX_ROWS`] rows run a FITQ 2.0 slot package's `m<capacity>-c6` programs
+    /// ([`Fitq2RoutedPrograms::rtx`](crate::formats::fitq2::Fitq2RoutedPrograms::rtx) sets it).
+    pub c6_decode: bool,
 }
 impl From<Policy> for RoutedPrograms {
     /// Decode at 16 bits.
-    fn from(prefill: Policy) -> Self { Self { prefill, decode: Policy::Exact } }
+    fn from(prefill: Policy) -> Self { Self { prefill, decode: Policy::Exact, c6_decode: false } }
 }
 impl RoutedPrograms {
     /// Whether a capacity is one of the INT8 decode exports.
     pub fn a8_decode(self, capacity: u32) -> bool { self.decode == Policy::Int8 && capacity <= MAX_ROWS }
+
+    /// Whether a capacity is one of a slot package's C6 decode exports.
+    pub fn c6(self, capacity: u32) -> bool {
+        self.c6_decode && self.decode == Policy::Exact && capacity <= C6_MAX_ROWS
+    }
+
+    /// The slot kernel a capacity runs over a FITQ 2.0 slot package.
+    pub fn slot_kernel(self, capacity: u32) -> SlotKernel {
+        if self.a8_decode(capacity) { SlotKernel::A8Decode }
+        else if self.c6(capacity) { SlotKernel::C6Decode }
+        else if capacity <= ROUTED_DECODE_ROWS { SlotKernel::A16Decode }
+        else if self.prefill.routed_a8(capacity) { SlotKernel::A8Prefill }
+        else { SlotKernel::A16Prefill }
+    }
 
     /// The capacities an executor of `rows` rows binds, by ascending rows. With INT8 decode, steps above [`MAX_ROWS`]
     /// rows run the prefill programs, so an executor of 65 to [`ROUTED_DECODE_ROWS`] rows (prefill units of 128)
@@ -118,12 +136,21 @@ impl RoutedPrograms {
 
     /// The export directory name of a capacity.
     pub fn export(self, capacity: u32) -> String {
-        if self.a8_decode(capacity) { format!("m{capacity}-a8-decode") } else { self.prefill.routed_export(capacity) }
+        if self.a8_decode(capacity) { format!("m{capacity}-a8-decode") }
+        else if self.c6(capacity) { format!("m{capacity}-c6") }
+        else { self.prefill.routed_export(capacity) }
     }
 
     /// The export of a capacity records that capacity, and the activations and the phase it runs.
     pub fn check_export(self, capacity: u32, manifest: &serde_json::Value) -> Result<()> {
         check_capacity(capacity, manifest)?;
+        let slots = Fitq2SlotsRecord::export_of(manifest)?;
+        ensure!(!self.c6(capacity) || slots.is_some(), "EXL3 {} export is not a FITQ 2.0 slot program", self.export(capacity));
+        if let Some(slots) = slots {
+            let kernel = self.slot_kernel(capacity);
+            ensure!(slots.kernel == kernel, "EXL3 {} export runs the {:?} slot kernel, and the launch needs {kernel:?}",
+                self.export(capacity), slots.kernel);
+        }
         let decode = manifest_a8_decode(manifest)?;
         ensure!(decode == self.a8_decode(capacity), "EXL3 m{capacity} export {} an int8 decode program, and the launch \
             needs {}", if decode { "is" } else { "is not" }, self.export(capacity));
@@ -146,18 +173,24 @@ pub fn check_capacity(capacity: u32, manifest: &serde_json::Value) -> Result<()>
 /// Whether an EXL3 export is a routed INT8 decode program (`a8_decode`). A record that contradicts itself is an error,
 /// so placement never sizes an export the engine rejects at startup.
 pub fn manifest_a8_decode(manifest: &serde_json::Value) -> Result<bool> {
+    let slots = Fitq2SlotsRecord::export_of(manifest)?.map(|slots| slots.kernel);
     match manifest.get("a8_decode") {
-        None => return Ok(false),
+        None => {
+            ensure!(slots != Some(SlotKernel::A8Decode), "a FITQ 2.0 slot export of the int8 decode path records no a8_decode");
+            return Ok(false);
+        }
         Some(serde_json::Value::Bool(true)) => {}
         Some(other) => anyhow::bail!("invalid EXL3 a8_decode {other}"),
     }
+    ensure!(slots.is_none_or(|kernel| kernel == SlotKernel::A8Decode), "an EXL3 int8 decode export carries the {slots:?} \
+        slot kernel");
     let absent = |key: &str| manifest.get(key).is_none_or(|value| value.is_null() || value == false);
     ensure!(manifest["activations"] == "a8" && manifest["codebook"] == "fitq" && manifest["decode_capacity"] == true
         && manifest["direct"] == false && manifest["fitq_srow_bytes"] == 4
         && manifest["capacity"].as_u64().is_some_and(|capacity| ROUTED_CAPACITIES.map(u64::from).contains(&capacity))
         && manifest["bits"].as_array().is_some_and(|tiers| !tiers.iter()
             .any(|tier| [FITQ_Q3K5, FITQ_Q3K5P5].iter().any(|&refused| tier.as_u64() == Some(refused as u64))))
-        && ["fitq_ws_a8", "fitq_ws_a16_fused_sum", "fitq2_slots", "a8_form", "warp_specialized", "row_addresses",
+        && ["fitq_ws_a8", "fitq_ws_a16_fused_sum", "a8_form", "warp_specialized", "row_addresses",
             "token_major_rotation", "decode_schedule", "route_block"].into_iter().all(absent),
         "an EXL3 int8 decode export must be a packed FITQ 2.0 decode program of {ROUTED_CAPACITIES:?} rows without a \
          prefill contract");
@@ -234,7 +267,7 @@ mod tests {
                 }
             }
         }
-        let programs = RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8 };
+        let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
         let exports = |rows| programs.capacities(Exl3RowPolicy::Nearest, rows).unwrap().into_iter()
             .map(|capacity| programs.export(capacity)).collect::<Vec<_>>();
         assert_eq!(exports(1), ["m1-a8-decode"]);
@@ -244,8 +277,14 @@ mod tests {
         for rows in [65, 80, 100, 128, 129, 256] {
             assert_eq!(exports(rows), ["m1-a8-decode", "m16-a8-decode", "m64-a8-decode", "m256-a8"], "{rows} rows");
         }
-        let exact_prefill = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Int8 };
+        let exact_prefill = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
         assert_eq!(exact_prefill.export(256), "m256");
+        // A slot package's C6 programs replace the 16-bit decode ones up to 80 rows, and nothing else.
+        let c6 = RoutedPrograms { c6_decode: true, ..Policy::Int8.into() };
+        let of = |programs: RoutedPrograms| programs.capacities(Exl3RowPolicy::Nearest, 1024).unwrap().into_iter()
+            .map(|capacity| programs.export(capacity)).collect::<Vec<_>>();
+        assert_eq!(of(c6), ["m1-c6", "m16-c6", "m80-c6", "m128", "m256-a8", "m1024-a8"]);
+        assert_eq!(of(RoutedPrograms { decode: Policy::Int8, ..c6 }), of(programs));
     }
 
     #[test]
@@ -253,7 +292,7 @@ mod tests {
         let decode = json!({"activations": "a8", "a8_decode": true, "codebook": "fitq", "fitq_srow_bytes": 4,
             "decode_capacity": true, "direct": false, "capacity": 16, "bits": [10325, 10235]});
         let a16 = json!({"codebook": "fitq", "capacity": 16, "decode_capacity": true});
-        let int8 = RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8 };
+        let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
         let exact = RoutedPrograms::from(Policy::Int8);
         int8.check_export(16, &decode).unwrap();
         exact.check_export(16, &a16).unwrap();
@@ -271,5 +310,43 @@ mod tests {
             broken[key] = value;
             assert!(manifest_a8_decode(&broken).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn every_capacity_of_a_slot_package_takes_its_own_kernel_only() {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        let manifest = |capacity: u32, kernel: SlotKernel| {
+            let mut manifest = json!({"capacity": capacity, "codebook": "fitq", "fitq_srow_bytes": 4, "direct": false,
+                "decode_capacity": !kernel.prefill(), "native_info_version": 4, "bits": SlotClass::H.menu(),
+                "fitq2_routed_layout": "option_c_input_major",
+                "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": "H", "menu": kernel.menu(SlotClass::H),
+                    "fitq_code_menu": kernel.menu_mask(SlotClass::H), "tile_order": "input_major", "path": kernel.path()}});
+            if kernel.a8() { manifest["activations"] = json!("a8"); }
+            if kernel == SlotKernel::A8Decode { manifest["a8_decode"] = json!(true); }
+            if let Some(name) = kernel.kernel() { manifest["fitq2_slots"]["kernel"] = json!(name); }
+            manifest
+        };
+        for prefill in [Policy::Exact, Policy::Int8] {
+            for decode in [Policy::Exact, Policy::Int8] {
+                for c6_decode in [false, true] {
+                    let programs = RoutedPrograms { prefill, decode, c6_decode };
+                    for capacity in programs.capacities(Exl3RowPolicy::Nearest, 4096).unwrap() {
+                        for kernel in SlotKernel::ALL {
+                            assert_eq!(programs.check_export(capacity, &manifest(capacity, kernel)).is_ok(),
+                                kernel == programs.slot_kernel(capacity), "{programs:?} m{capacity} {kernel:?}");
+                        }
+                    }
+                }
+            }
+        }
+        let mut unmarked = manifest(16, SlotKernel::A8Decode);
+        unmarked.as_object_mut().unwrap().remove("a8_decode");
+        assert!(manifest_a8_decode(&unmarked).is_err(), "the path and the flag go together");
+        let mut marked = manifest(16, SlotKernel::A16Decode);
+        marked["a8_decode"] = json!(true);
+        assert!(manifest_a8_decode(&marked).is_err());
+        let c6 = RoutedPrograms { c6_decode: true, ..Policy::Exact.into() };
+        let pair = json!({"codebook": "fitq", "capacity": 16, "decode_capacity": true});
+        assert!(c6.check_export(16, &pair).unwrap_err().to_string().contains("m16-c6"));
     }
 }

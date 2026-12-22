@@ -4,19 +4,25 @@
 //! layer binds all [`SLOT_COUNT`] slots (resident slots first, absent slots with code 0, zero
 //! counts and the shared sentinel guard) over one `total_experts = E` stride.
 //!
+//! A slot package holds one class of every routed path: the 16-bit and the INT8 decode, the 16-bit
+//! and the INT8 prefill ([`SlotKernel`]). The menus of one class differ a little by kernel, because
+//! each kernel groups the codes by its own shared-memory needs. The class letter of a package, its
+//! `bits` and so its name are the INT8 decode's ([`SlotClass::menu`]).
+//!
 //! The code ladder, the class menus and the default dispatch mirror SparkInfer
 //! (`b12x/moe/_shared/kernels/w4a16/fitq2_slots.py`: `FITQ2_CODE_LADDER`, `SLOT_DISPATCH_PATHS`,
-//! `FITQ2_SLOTS_FASTER_CELLS`, `fitq2_slots_dispatch`; `fitq2_slots_a8_decode.py`: `A8S_CLASSES`), mirrored from [`SPARKINFER_SOURCE`]. The exporter
-//! records every class binary's menu and bitmask, the loader checks them against these tables,
-//! and `scripts/tests/test_fitq2_slots_mirror.py` pins them to the pinned SparkInfer source.
+//! `FITQ2_SLOTS_FASTER_CELLS`, `fitq2_slots_dispatch`; `fitq2_slots_{a8_decode,c6_decode,a16_decode,ws_a8,ws_a16}.py`:
+//! the `*_CLASSES`), mirrored from [`SPARKINFER_SOURCE`]. The exporter records every class binary's
+//! menu and bitmask, the loader checks them against these tables, and
+//! `scripts/tests/test_fitq2_slots_mirror.py` pins them to the pinned SparkInfer source.
 use crate::formats::exl3_storage::{
     FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3,
     FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6,
 };
 use anyhow::{bail, ensure, Context, Result};
 
-/// The SparkInfer commit these tables were copied from (#1053 ticket (b), old programs by default).
-pub const SPARKINFER_SOURCE: &str = "91a4112a8d58";
+/// The SparkInfer commit these tables were copied from (#1053 tickets (b) to (f), old programs by default).
+pub const SPARKINFER_SOURCE: &str = "e140ae55fbd5";
 /// ABI slots every slot-class binary binds (`SLOT_COUNT`).
 pub const SLOT_COUNT: usize = 4;
 /// `SLOT_ABI_VERSION` of the slot binaries.
@@ -68,14 +74,14 @@ pub fn code_menu_mask(markers: &[usize]) -> Result<u32> {
     })
 }
 
-/// A width class of the routed INT8 decode slot kernel (nested menus in width order).
+/// A width class of the slot kernels (nested menus in width order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub enum SlotClass {
     /// fq0p5 ..= fq2p5 (tiles of 20 words or fewer).
     L,
     /// L + fq3, fq3p5.
     M,
-    /// M + fq4, fq4p5, fq6 (fq5 and fq5p5 have no INT8 routed decoder).
+    /// M + fq4, fq4p5, fq6, and fq5 where the kernel has a body for it (the INT8 decode does not).
     H,
 }
 
@@ -90,6 +96,120 @@ const CLASS_H: [usize; 13] = [
     FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_Q3K2P5,
     FITQ_FQ3, FITQ_Q2K3P5, 4, FITQ_Q3K4P5, FITQ_Q4K6,
 ];
+// The SM120 C6 decode, in its kernel's order.
+const C6_L: [usize; 7] = [
+    FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2,
+];
+const C6_M: [usize; 9] = [
+    FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q4K6,
+];
+const C6_H: [usize; 10] = [
+    FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q4K6, 4,
+];
+// The generic 16-bit decode's H; its L and M are the INT8 decode's.
+const A16_H: [usize; 14] = [
+    FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_Q3K2P5,
+    FITQ_FQ3, FITQ_Q2K3P5, 4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q4K6,
+];
+// The warp-specialized prefills' M; their L is the INT8 decode's and their H the generic decode's.
+const WS_M: [usize; 11] = [
+    FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_Q3K2P5,
+    FITQ_FQ3, FITQ_Q2K3P5, 4,
+];
+
+/// One of the slot kernels a package holds. An export's `fitq2_slots` record names it by its path
+/// and, for the two 16-bit decodes, its `kernel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum SlotKernel {
+    /// The opt-in INT8 decode (`EXL3_DECODE`).
+    A8Decode,
+    /// The 16-bit decode with SM120's dedicated kernel (C6): gated experts, steps of up to
+    /// [`C6_MAX_ROWS`] rows, no fq2p5, fq3p5, fq4p5 or fq5 body.
+    C6Decode,
+    /// The 16-bit decode for every code and chip.
+    A16Decode,
+    /// The INT8 prefill (`EXL3_PREFILL`).
+    A8Prefill,
+    /// The 16-bit prefill.
+    A16Prefill,
+}
+
+/// The widest step of the C6 decode kernel.
+pub const C6_MAX_ROWS: u32 = 80;
+
+impl SlotKernel {
+    pub const ALL: [Self; 5] = [Self::A8Decode, Self::C6Decode, Self::A16Decode, Self::A8Prefill, Self::A16Prefill];
+
+    /// The record's `path`, one of [`SLOT_DISPATCH_PATHS`].
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::A8Decode => "a8_decode",
+            Self::C6Decode | Self::A16Decode => "a16_decode",
+            Self::A8Prefill => "a8_prefill",
+            Self::A16Prefill => "a16_prefill",
+        }
+    }
+
+    /// The record's `kernel`, which only the 16-bit decodes name.
+    pub const fn kernel(self) -> Option<&'static str> {
+        match self {
+            Self::C6Decode => Some("c6"),
+            Self::A16Decode => Some("generic"),
+            _ => None,
+        }
+    }
+
+    pub fn from_record(path: &str, kernel: Option<&str>) -> Result<Self> {
+        Self::ALL.into_iter().find(|found| found.path() == path && found.kernel() == kernel)
+            .with_context(|| format!("no FITQ 2.0 slot kernel has path {path:?} and kernel {kernel:?}"))
+    }
+
+    pub const fn prefill(self) -> bool { matches!(self, Self::A8Prefill | Self::A16Prefill) }
+    pub const fn a8(self) -> bool { matches!(self, Self::A8Decode | Self::A8Prefill) }
+
+    /// This kernel's menu of a class, in the order its exporter records.
+    pub const fn menu(self, class: SlotClass) -> &'static [usize] {
+        match (self, class) {
+            (Self::C6Decode, SlotClass::L) => &C6_L,
+            (Self::C6Decode, SlotClass::M) => &C6_M,
+            (Self::C6Decode, SlotClass::H) => &C6_H,
+            (_, SlotClass::L) => &CLASS_L,
+            (Self::A8Prefill | Self::A16Prefill, SlotClass::M) => &WS_M,
+            (_, SlotClass::M) => &CLASS_M,
+            (Self::A8Decode, SlotClass::H) => &CLASS_H,
+            (_, SlotClass::H) => &A16_H,
+        }
+    }
+
+    pub fn menu_mask(self, class: SlotClass) -> u32 {
+        code_menu_mask(self.menu(class)).expect("class menus hold canonical markers")
+    }
+}
+
+/// The slot programs a checkpoint runs: its package's class, and which 16-bit decode serves the RTX
+/// steps of up to [`C6_MAX_ROWS`] rows. This is the one place that chooses between the two: C6 where it
+/// has a body for every routed code of a gated checkpoint, else the generic kernel. The package holds
+/// both, and the record of each names its kernel. Sparks have the generic kernel only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct SlotPrograms {
+    pub class: SlotClass,
+    pub c6_decode: bool,
+}
+
+impl SlotPrograms {
+    /// Refuses, by name, a code that neither 16-bit decode has a body for.
+    pub fn for_codes(codes: impl IntoIterator<Item = usize>, gated: bool) -> Result<Self> {
+        let codes: Vec<usize> = codes.into_iter().collect();
+        let class = SlotClass::for_codes(codes.iter().copied())?;
+        let c6 = SlotKernel::C6Decode.menu(class);
+        Ok(Self { class, c6_decode: gated && codes.iter().all(|code| c6.contains(code)) })
+    }
+
+    /// The 16-bit decode kernel of an RTX export of `capacity` rows.
+    pub fn a16_decode_kernel(self, capacity: u32) -> SlotKernel {
+        if self.c6_decode && capacity <= C6_MAX_ROWS { SlotKernel::C6Decode } else { SlotKernel::A16Decode }
+    }
+}
 
 impl SlotClass {
     pub const ALL: [Self; 3] = [Self::L, Self::M, Self::H];
@@ -121,7 +241,8 @@ impl SlotClass {
             .with_context(|| format!("unknown FITQ 2.0 slot class {name:?} (expected L, M or H)"))
     }
 
-    /// The class menu's markers, in width order.
+    /// The markers naming this class's package (its exports' `bits`): the INT8 decode's menu, in
+    /// width order.
     pub const fn menu(self) -> &'static [usize] {
         match self {
             Self::L => &CLASS_L,
@@ -130,29 +251,27 @@ impl SlotClass {
         }
     }
 
-    pub fn menu_mask(self) -> u32 {
-        code_menu_mask(self.menu()).expect("class menus hold canonical markers")
-    }
+    /// The codes a package of this class serves: every kernel but the INT8 decode, which has no fq5
+    /// form, decodes them all (C6 where [`SlotPrograms`] picks it).
+    pub const fn codes(self) -> &'static [usize] { SlotKernel::A16Decode.menu(self) }
 
-    /// The smallest class whose menu holds every code.
+    /// The smallest class serving every code.
     pub fn for_codes(codes: impl IntoIterator<Item = usize>) -> Result<Self> {
         let codes: Vec<usize> = codes.into_iter().collect();
         ensure!(!codes.is_empty(), "a FITQ 2.0 slot layer needs at least one code");
         for &code in &codes {
             let kind = code_kind(code)
                 .with_context(|| format!("{code} is not a canonical FITQ 2.0 routed marker"))?;
-            ensure!(CLASS_H.contains(&code), "FITQ 2.0 code {kind} has no routed INT8 decode slot body");
+            ensure!(Self::H.codes().contains(&code), "FITQ 2.0 code {kind} has no routed slot kernel body");
         }
         Ok(Self::ALL.into_iter()
-            .find(|class| codes.iter().all(|code| class.menu().contains(code)))
-            .expect("H holds every routed INT8 code"))
+            .find(|class| codes.iter().all(|code| class.codes().contains(code)))
+            .expect("H holds every routed slot code"))
     }
 }
 
 /// `SLOT_DISPATCH_PATHS`: the routed paths the dispatch policy covers.
 pub const SLOT_DISPATCH_PATHS: [&str; 4] = ["a8_decode", "a16_decode", "a8_prefill", "a16_prefill"];
-/// The paths whose slot kernel this engine binds; [`default_program`] refuses the others by name.
-pub const SLOT_KERNEL_PATHS: [&str; 1] = ["a8_decode"];
 
 /// The program of one routed layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -197,7 +316,6 @@ pub fn default_program(
     slot_package: bool,
 ) -> Result<SlotProgram> {
     ensure!(SLOT_DISPATCH_PATHS.contains(&path), "unknown FITQ 2.0 routed path {path:?}");
-    ensure!(SLOT_KERNEL_PATHS.contains(&path), "FITQ 2.0 path {path:?} has no slot kernel in this engine");
     let mut indices = markers.iter().map(|&marker| ladder_index(marker)
         .with_context(|| format!("{marker} is not a canonical FITQ 2.0 routed marker")))
         .collect::<Result<Vec<_>>>()?;
@@ -210,8 +328,12 @@ pub fn default_program(
         3..=SLOT_COUNT => SlotProgram::General,
         _ => bail!("a FITQ 2.0 slot layer holds 1..={SLOT_COUNT} distinct codes, got {markers:?}"),
     };
-    // Refuses codes without an INT8 decode body.
-    SlotClass::for_codes(indices.iter().map(|&index| FITQ2_CODE_LADDER[index].1))?;
+    // Refuses codes without a body on this path.
+    let kernel = SlotKernel::ALL.into_iter().rev().find(|kernel| kernel.path() == path).expect("every path has a kernel");
+    for &index in &indices {
+        let (kind, code) = FITQ2_CODE_LADDER[index];
+        ensure!(kernel.menu(SlotClass::H).contains(&code), "FITQ 2.0 code {kind} has no routed {path} slot body");
+    }
     let faster = FITQ2_SLOTS_FASTER_CELLS.iter().any(|cell| cell.path == path && cell.compute == compute
         && cell.kinds == kinds.as_slice()
         && (cell.hidden, cell.intermediate, cell.capacity) == (hidden, intermediate, capacity));
@@ -223,19 +345,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classes_nest_in_width_order_and_refuse_codes_without_an_int8_body() -> Result<()> {
-        assert_eq!(SlotClass::L.menu_mask(), 0xff);
-        assert_eq!(SlotClass::M.menu_mask(), 0x3ff);
-        assert_eq!(SlotClass::H.menu_mask(), 0x3ff | 1 << 10 | 1 << 11 | 1 << 14);
+    fn classes_nest_in_every_kernel_and_refuse_codes_without_a_body() -> Result<()> {
+        let mask = |kernel: SlotKernel| SlotClass::ALL.map(|class| kernel.menu_mask(class));
+        assert_eq!(mask(SlotKernel::A8Decode), [0xff, 0x3ff, 0x4fff]);
+        assert_eq!(mask(SlotKernel::C6Decode), [0x7f, 0x417f, 0x457f]);
+        assert_eq!(mask(SlotKernel::A16Decode), [0xff, 0x3ff, 0x5fff]);
+        assert_eq!(mask(SlotKernel::A8Prefill), [0xff, 0x7ff, 0x5fff]);
+        assert_eq!(mask(SlotKernel::A16Prefill), mask(SlotKernel::A8Prefill));
+        for kernel in SlotKernel::ALL {
+            assert_eq!(SlotKernel::from_record(kernel.path(), kernel.kernel())?, kernel);
+            let [l, m, h] = mask(kernel);
+            assert!(l & !m == 0 && m & !h == 0, "{kernel:?} classes nest");
+            // A layer's class is chosen once, so each kernel but C6 must decode every code of it.
+            for class in SlotClass::ALL {
+                let holds = |codes: &[usize]| codes.iter().all(|code| kernel.menu(class).contains(code));
+                assert_eq!(holds(class.codes()), match kernel {
+                    SlotKernel::C6Decode => false,
+                    SlotKernel::A8Decode => class != SlotClass::H,
+                    _ => true,
+                }, "{kernel:?} {class:?}");
+                assert!(kernel == SlotKernel::C6Decode || holds(class.menu()));
+            }
+        }
+        for (path, kernel) in [("a16_decode", None), ("a8_decode", Some("c6")), ("a16_prefill", Some("generic")), ("decode", None)] {
+            assert!(SlotKernel::from_record(path, kernel).is_err(), "{path} {kernel:?}");
+        }
         assert_eq!(SlotClass::for_codes([FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2])?, SlotClass::L);
         assert_eq!(SlotClass::for_codes([FITQ_FQ1, FITQ_FQ1P5, FITQ_Q3K2P5])?, SlotClass::L);
         assert_eq!(SlotClass::for_codes([FITQ_FQ0P5, FITQ_FQ1P25, FITQ_FQ2, FITQ_FQ3])?, SlotClass::M);
+        // fq4 is in the prefills' M, but the decodes need H for it.
         assert_eq!(SlotClass::for_codes([FITQ_FQ0P75, FITQ_FQ2, 4])?, SlotClass::H);
         assert_eq!(SlotClass::for_codes([FITQ_FQ1P75, FITQ_FQ3, FITQ_Q4K6])?, SlotClass::H);
-        for code in [FITQ_Q3K5, FITQ_Q3K5P5] {
-            let error = format!("{:#}", SlotClass::for_codes([FITQ_FQ2, code]).unwrap_err());
-            assert!(error.contains("no routed INT8 decode slot body"), "{error}");
-        }
+        assert_eq!(SlotClass::for_codes([FITQ_FQ2, FITQ_Q3K5])?, SlotClass::H);
+        let error = format!("{:#}", SlotClass::for_codes([FITQ_FQ2, FITQ_Q3K5P5]).unwrap_err());
+        assert!(error.contains("fq5p5 has no routed slot kernel body"), "{error}");
         assert!(SlotClass::for_codes([2]).is_err(), "stored-width aliases are not canonical markers");
         for class in SlotClass::ALL {
             assert_eq!(SlotClass::from_id(class.id())?, class);
@@ -245,25 +388,47 @@ mod tests {
     }
 
     #[test]
+    fn c6_decodes_gated_checkpoints_whose_codes_all_have_its_body() -> Result<()> {
+        let low = [FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2];
+        for extra in [None, Some(FITQ_FQ3), Some(4), Some(FITQ_Q4K6), Some(FITQ_Q3K2P5), Some(FITQ_Q2K3P5),
+            Some(FITQ_Q3K4P5), Some(FITQ_Q3K5)] {
+            let codes = || low.into_iter().chain(extra);
+            let c6 = extra.is_none_or(|code| [FITQ_FQ3, 4, FITQ_Q4K6].contains(&code));
+            let gated = SlotPrograms::for_codes(codes(), true)?;
+            assert_eq!(gated.c6_decode, c6, "{extra:?}");
+            assert_eq!(gated.class, SlotClass::for_codes(codes())?);
+            assert!(!SlotPrograms::for_codes(codes(), false)?.c6_decode, "C6 has no ungated body");
+            for capacity in [1, 16, 80, 128] {
+                assert_eq!(gated.a16_decode_kernel(capacity) == SlotKernel::C6Decode, c6 && capacity <= 80);
+            }
+        }
+        let error = format!("{:#}", SlotPrograms::for_codes([FITQ_FQ1, FITQ_Q3K5P5], true).unwrap_err());
+        assert!(error.contains("fq5p5"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn default_dispatch_keeps_the_old_programs_for_one_and_two_codes() -> Result<()> {
         let codes = SlotClass::H.menu();
-        for compute in [[12, 0], [12, 1]] {
-            for (hidden, intermediate) in [(2048, 512), (4096, 1024), (4096, 2048)] {
-                for capacity in [1, 8, 16, 64] {
-                    let program = |markers: &[usize], slot_package| default_program("a8_decode", compute, markers,
-                        hidden, intermediate, capacity, slot_package);
-                    for (i, &a) in codes.iter().enumerate() {
-                        assert_eq!(program(&[a], false)?, SlotProgram::Flat);
-                        for &b in &codes[i + 1..] {
-                            assert_eq!(program(&[b, a, b], false)?, SlotProgram::Paired);
+        for path in SLOT_DISPATCH_PATHS {
+            for compute in [[12, 0], [12, 1]] {
+                for (hidden, intermediate) in [(2048, 512), (4096, 1024), (4096, 2048)] {
+                    for capacity in [1, 8, 16, 64, 256, 4096] {
+                        let program = |markers: &[usize], slot_package| default_program(path, compute, markers,
+                            hidden, intermediate, capacity, slot_package);
+                        for (i, &a) in codes.iter().enumerate() {
+                            assert_eq!(program(&[a], false)?, SlotProgram::Flat);
+                            for &b in &codes[i + 1..] {
+                                assert_eq!(program(&[b, a, b], false)?, SlotProgram::Paired);
+                            }
                         }
-                    }
-                    let four = [FITQ_FQ0P5, FITQ_FQ1P25, FITQ_FQ2, FITQ_FQ3];
-                    assert_eq!(program(&four[..3], false)?, SlotProgram::General);
-                    assert_eq!(program(&four, false)?, SlotProgram::General);
-                    // A slot-class package binds slot programs for every layer.
-                    for count in 1..=four.len() {
-                        assert_eq!(program(&four[..count], true)?, SlotProgram::General);
+                        let four = [FITQ_FQ0P5, FITQ_FQ1P25, FITQ_FQ2, FITQ_FQ3];
+                        assert_eq!(program(&four[..3], false)?, SlotProgram::General);
+                        assert_eq!(program(&four, false)?, SlotProgram::General);
+                        // A slot-class package binds slot programs for every layer.
+                        for count in 1..=four.len() {
+                            assert_eq!(program(&four[..count], true)?, SlotProgram::General);
+                        }
                     }
                 }
             }
@@ -275,12 +440,12 @@ mod tests {
     fn default_dispatch_refuses_paths_codes_and_layers_it_cannot_serve() {
         let error = |path, markers: &[usize]| format!("{:#}",
             default_program(path, [12, 0], markers, 2048, 512, 8, false).unwrap_err());
-        for path in SLOT_DISPATCH_PATHS.into_iter().filter(|path| !SLOT_KERNEL_PATHS.contains(path)) {
-            let error = error(path, &[FITQ_FQ2]);
-            assert!(error.contains(path) && error.contains("no slot kernel"), "{error}");
-        }
         assert!(error("a8d", &[FITQ_FQ2]).contains("unknown FITQ 2.0 routed path"));
-        assert!(error("a8_decode", &[FITQ_Q3K5]).contains("no routed INT8 decode slot body"));
+        assert!(error("a8_decode", &[FITQ_Q3K5]).contains("fq5 has no routed a8_decode slot body"));
+        for path in SLOT_DISPATCH_PATHS {
+            assert!(error(path, &[FITQ_Q3K5P5]).contains("fq5p5 has no routed"));
+            assert_eq!(default_program(path, [12, 0], &[FITQ_Q3K5], 2048, 512, 8, false).is_ok(), path != "a8_decode");
+        }
         assert!(error("a8_decode", &[2]).contains("not a canonical FITQ 2.0 routed marker"));
         for markers in [&[][..], &[FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ2, FITQ_FQ3]] {
             assert!(error("a8_decode", markers).contains("distinct codes"));

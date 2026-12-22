@@ -53,6 +53,7 @@ use cuteafd_loader_placement::{
     media::still_tower::{StillTowerInventory, StillTowerKind},
     plan::{
         checkpoint::{Checkpoint, CheckpointView, CoreView},
+        fitq_decode::RoutedPrograms,
         fitq_prefill,
     },
     serving_capacity::WeightArenaLayout,
@@ -688,7 +689,7 @@ impl Fitq2Catalog {
                 }
             }
         }
-        let routed = fitq2_shared_routed_programs(view, || decoder_family(&backbone_projections))
+        let routed = fitq2_shared_routed_programs(view, false, || decoder_family(&backbone_projections))
             .context("NemoChonk FITQ 2.0 trunk routed experts")?;
         let backbone_tiers = routed.bits().to_vec();
 
@@ -1574,12 +1575,23 @@ pub fn verify_fitq2_routed_manifest(
         bits.as_slice() == tiers,
         "NemoChonk FITQ 2.0 routed manifest tiers {bits:?} differ from checkpoint {tiers:?}"
     );
-    // A slot package's exports are slot-class binaries whose bits are their class menu (#1053);
-    // `manifest_a8` above already applied the record's class rules, so only its presence is left.
+    // A slot package's exports are its class's programs (#1053), at 16 bits here: `manifest_a8` above
+    // already applied the record's own rules, so its presence and the capacity's kernel are left.
+    let slots = Fitq2SlotsRecord::export_of(manifest)?;
     ensure!(
-        tiers.len() <= 2 || Fitq2SlotsRecord::of(manifest)?.is_some(),
+        tiers.len() <= 2 || slots.is_some(),
         "NemoChonk FITQ 2.0 slot package routed manifest (bits {bits:?}) lacks its fitq2_slots record"
     );
+    if let Some(slots) = slots {
+        let capacity = manifest.get("capacity").and_then(Value::as_u64).and_then(|rows| u32::try_from(rows).ok())
+            .context("NemoChonk FITQ 2.0 slot export lacks its capacity")?;
+        let kernel = RoutedPrograms::from(policy).slot_kernel(capacity);
+        ensure!(
+            slots.kernel == kernel,
+            "NemoChonk FITQ 2.0 m{capacity} slot export runs the {:?} kernel; expected {kernel:?}",
+            slots.kernel
+        );
+    }
     Ok(policy)
 }
 
@@ -2744,15 +2756,6 @@ pub fn verify_fitq2_program_bank(
                 }
             }
             spark_bank_verified_locally = true;
-        } else if let Fitq2RoutedPrograms::Slots(class) = catalog.routed {
-            bail!(
-                "NemoChonk FITQ 2.0 slot class {} package {} has no Spark workspace estimate for remote \
-                 workers (it holds pair and flat programs only); install its tp{}-rank* layouts beside \
-                 PROGRAMS.json",
-                class.name(),
-                trunk_pkg_dir.display(),
-                req.sparks
-            );
         } else if req.onboard_layers == 0 {
             let host_machine = host_elf_machine()?;
             ensure!(

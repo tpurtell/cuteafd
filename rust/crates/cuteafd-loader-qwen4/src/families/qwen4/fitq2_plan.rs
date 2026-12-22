@@ -82,6 +82,7 @@ use cuteafd_loader_placement::{
     },
     plan::{
         checkpoint::{Checkpoint, CheckpointView, CoreView},
+        fitq_decode::RoutedPrograms,
         fitq_prefill::{Policy, Request},
     },
     serving_capacity::{
@@ -3704,9 +3705,10 @@ pub fn solve_fitq2_memory_layout_with_draft(
         if let Some(Fitq2DraftMemory { plan, workspace, prefill_scratch }) = native_mtp.filter(|_| rank == 0) {
             use crate::serving_capacity::QWEN_MTP_INDEX_TAIL_BYTES;
             use cuteafd_loader_placement::placement::planner::independent_backing_slack;
+            let draft_programs = RoutedPrograms { decode: topology.decode.routed, ..Policy::Exact.into() };
             ensure!(
                 plan.geometry() == cfg && workspace.rows == bound_rows
-                    && workspace.policy == topology.routed_programs(Policy::Exact) && workspace.requests.iter().all(|&n| n > 0),
+                    && workspace.policy == draft_programs && workspace.requests.iter().all(|&n| n > 0),
                 "FITQ 2.0 MTP admission differs from the target or TP1 workspace"
             );
             let rows = topology.prefill_rows as u64;
@@ -4231,7 +4233,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
     };
     let routed_note = match catalog.routed {
         Fitq2RoutedPrograms::Paired(pair) => format!("pair {pair:?}"),
-        Fitq2RoutedPrograms::Slots(class) => format!("slot class {}", class.name()),
+        Fitq2RoutedPrograms::Slots(slots) => format!("slot class {}", slots.class.name()),
     };
     let notes = vec![format!(
         "Qwen4 MoE native FITQ 2.0 ({}, {}, {}): pool {} tokens; {} of {} routed layers on RTX; \
@@ -8533,7 +8535,7 @@ mod tests {
         use crate::families::qwen4::fitq2::test_fixture::install_fitq2_slot_program_bank;
         use cuteafd_loader_io::formats::{
             exl3_storage::{FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5, FITQ_Q3K4P5},
-            fitq2::slots::SlotClass,
+            fitq2::slots::{SlotClass, SlotPrograms},
         };
         let mut low = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25);
         low.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
@@ -8546,12 +8548,13 @@ mod tests {
             (3, vec![FITQ_FQ1, FITQ_FQ2, FITQ_FQ3, 4]),
             (5, vec![FITQ_Q4K6]),
         ]);
-        for (spec, class) in [(low, SlotClass::L), (mixed, SlotClass::H)] {
+        // C6 decodes the low codes; fq2p5, fq3p5 and fq4p5 need the generic kernel.
+        for (spec, class, c6_decode) in [(low, SlotClass::L, true), (mixed, SlotClass::H, false)] {
             let dir = tempfile::tempdir()?;
             write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let catalog = Qwen4Fitq2Catalog::open(&view)?;
-            assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(class));
+            assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode }));
             assert_eq!(catalog.package_name(), crate::families::qwen4::fitq2::package_name(class.menu()));
             let bank_dir = tempfile::tempdir()?;
             let manifest = install_fitq2_slot_program_bank(bank_dir.path(), class, ExpertTileOrder::InputMajor)?;
@@ -8563,7 +8566,9 @@ mod tests {
                 let bank = verify_program_bank(&catalog, &topology, &manifest, Request::Auto,
                     SparkReplyFormat::Bf16, &vec![188; rtx]).with_context(|| label.clone())?;
                 assert_eq!(bank.package_name, catalog.package_name());
-                assert_eq!(bank.resolved_prefill.rtx_routed, Policy::Exact, "{label}");
+                // As for a pair with INT8 programs: auto prefills at INT8 on RTX and at 16 bits on Sparks.
+                let rtx_prefill = if onboard > 0 { Policy::Int8 } else { Policy::Exact };
+                assert_eq!(bank.resolved_prefill.rtx_routed, rtx_prefill, "{label}");
                 assert_eq!(bank.resolved_prefill.spark_routed, (sparks > 0).then_some(Policy::Exact), "{label}");
                 let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
                     bank.tile_order)?;
@@ -8591,6 +8596,16 @@ mod tests {
                 assert_eq!(table.routed, catalog.routed);
                 assert!(table.rtx_ranks.iter().all(|rank| rank.other_bytes() == 0));
                 assert!(table.spark_ranks.iter().all(|rank| rank.other_bytes() == 0));
+                for rank in table.rtx_ranks.iter().filter_map(|rank| rank.routed_workspace) {
+                    assert_eq!((rank.policy.prefill, rank.policy.c6_decode), (rtx_prefill, c6_decode), "{label}");
+                }
+                // Without an installed package every rank is priced too (`slot_programs_price_offline_as_exported`
+                // checks the sizes).
+                let offline = Qwen4Fitq2MemoryTable::build(&catalog, &topology, None, Request::Auto, None,
+                    SparkReplyFormat::Bf16)?;
+                assert_eq!(offline.resolved_prefill, table.resolved_prefill, "{label}");
+                assert!(offline.rtx_ranks.iter().all(|rank| rank.other_bytes() == 0));
+                assert!(offline.spark_ranks.iter().all(|rank| rank.other_bytes() == 0));
             }
             // The per-layer code sets the fixtures wrote.
             if class == SlotClass::H {
@@ -8602,15 +8617,33 @@ mod tests {
                 }
             }
 
-            // Refusals stay precise: forced routed A8, census pricing without installed layouts, and
-            // a bank of another class or of a pair.
+            // Forced INT8 prefill runs on both chips. A bank of another class or of a pair, or one that lacks
+            // a program the launch binds, is refused.
             let topology = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
-            let error = format!("{:#}", crate::families::qwen4::fitq2::resolve_prefill_policy(&catalog, &topology, Request::Int8, true, true,
-                SparkReplyFormat::Bf16).unwrap_err());
-            assert!(error.contains("no routed A8 prefill program"), "{error}");
-            let error = format!("{:#}", Qwen4Fitq2MemoryTable::build(&catalog, &topology, None, Request::Auto, None,
-                SparkReplyFormat::Bf16).unwrap_err());
-            assert!(error.contains("has no census rows"), "{error}");
+            let int8 = verify_program_bank(&catalog, &topology, &manifest, Request::Int8, SparkReplyFormat::Bf16, &[188])?;
+            assert_eq!(int8.resolved_prefill.spark_routed, Some(Policy::Int8));
+            let refused = crate::families::qwen4::fitq2::resolve_prefill_policy(&catalog, &topology, Request::Int8, true,
+                false, SparkReplyFormat::Bf16).unwrap_err().to_string();
+            assert!(refused.contains("the FITQ 2.0 slot package this layout runs has none"), "{refused}");
+            let onboard = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+            for (program, needed) in [("m16-c6", c6_decode), ("m16", !c6_decode), ("m2048-a8", true), ("m16-a8-decode", false)] {
+                let holey_dir = tempfile::tempdir()?;
+                let holey = install_fitq2_slot_program_bank(holey_dir.path(), class, ExpertTileOrder::InputMajor)?;
+                let bank = |request| verify_program_bank(&catalog, &onboard, &holey, request, SparkReplyFormat::Bf16, &[188]);
+                bank(Request::Int8)?;
+                let gone = holey_dir.path().join("exl3").join(catalog.package_name()).join("rtx-tp1").join(program);
+                std::fs::remove_dir_all(gone)?;
+                // Every package holds the generic decode, whichever decode runs.
+                assert_eq!(bank(Request::Int8).is_err(), needed || program == "m16", "{class:?} without {program}");
+            }
+            // INT8 decode, opt-in: its own programs up to 64 rows, whatever the 16-bit decode would run.
+            let request = "rtx:int8".parse().map_err(|error: String| anyhow::anyhow!(error))?;
+            let int8_decode = onboard.clone().with_decode(&catalog, request)?;
+            let table = Qwen4Fitq2MemoryTable::build(&catalog, &int8_decode, None, Request::Auto, Some(&manifest),
+                SparkReplyFormat::Bf16)?;
+            let policy = table.rtx_ranks[0].routed_workspace.context("RTX workspace")?.policy;
+            assert_eq!((policy.decode, policy.export(16)), (Policy::Int8, "m16-a8-decode".into()));
+            verify_program_bank(&catalog, &int8_decode, &manifest, Request::Auto, SparkReplyFormat::Bf16, &[188])?;
             let other = if class == SlotClass::L { SlotClass::H } else { SlotClass::L };
             let other_dir = tempfile::tempdir()?;
             let other_manifest =
@@ -8633,7 +8666,7 @@ mod tests {
     #[test]
     fn slot_package_ep_halves_stage_their_own_code_sets_on_8_sparks() -> Result<()> {
         use crate::families::qwen4::fitq2::test_fixture::install_fitq2_slot_program_bank;
-        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5}, fitq2::slots::SlotClass};
+        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5}, fitq2::slots::{SlotClass, SlotPrograms}};
         let dir = tempfile::tempdir()?;
         let mut spec = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25);
         spec.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_Q3K2P5];
@@ -8641,7 +8674,7 @@ mod tests {
         write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Qwen4Fitq2Catalog::open(&view)?;
-        assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotClass::L));
+        assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: false }));
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
         let topology = Qwen4Fitq2Topology::new(1, 8, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
@@ -8673,12 +8706,11 @@ mod tests {
         Ok(())
     }
 
-    /// #1053 (a4) review #4051: EXL3_PREFILL=auto never resolves routed Int8 for a slot package,
-    /// neither from the manifest-free estimate (`pkg_root = None`, which assumes a paired bank
-    /// ships A8) nor from stray `m<c>-a8` exports in an installed slot package; a paired
-    /// package under the same estimate still takes A8.
+    /// #1053 (g): EXL3_PREFILL=auto resolves a slot package like a pair's: INT8 on RTX and 16 bits on
+    /// Sparks, the same from the manifest-free estimate as from the installed package. An installed package
+    /// that lacks one INT8 program prefills at 16 bits.
     #[test]
-    fn slot_packages_resolve_exact_routed_prefill_under_auto() -> Result<()> {
+    fn slot_packages_resolve_auto_prefill_like_pairs() -> Result<()> {
         use crate::families::qwen4::fitq2::{resolve_bank_prefill_policy, test_fixture::install_fitq2_slot_program_bank};
         use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75}, fitq2::slots::SlotClass};
         let dir = tempfile::tempdir()?;
@@ -8695,13 +8727,6 @@ mod tests {
         let bank_dir = tempfile::tempdir()?;
         install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
         let pkg = bank_dir.path().join("exl3").join(catalog.package_name());
-        for layout in ["rtx-tp1", "tp2-rank0", "tp2-rank1"] {
-            for cap in caps {
-                let stray = pkg.join(layout).join(format!("m{cap}-a8"));
-                std::fs::create_dir_all(&stray)?;
-                std::fs::copy(pkg.join(layout).join(format!("m{cap}/v41_exl3.json")), stray.join("v41_exl3.json"))?;
-            }
-        }
         for (rtx, sparks, onboard) in [(1, 0, 40), (1, 2, 20)] {
             let (rows, waves) = if sparks == 0 { (4096, 1) } else { (2752, 3) };
             let topology = Qwen4Fitq2Topology::new(rtx, sparks, onboard, 40, rows, waves, 64, MountMode::DirectMount)?;
@@ -8709,12 +8734,16 @@ mod tests {
                 let resolved = resolve_bank_prefill_policy(&catalog, &topology, root, &caps, Request::Auto,
                     SparkReplyFormat::Bf16)?;
                 assert_eq!((resolved.rtx_routed, resolved.spark_routed),
-                    (Policy::Exact, (sparks > 0).then_some(Policy::Exact)), "{sparks} Sparks, root {root:?}");
+                    (Policy::Int8, (sparks > 0).then_some(Policy::Exact)), "{sparks} Sparks, root {root:?}");
             }
             let paired = resolve_bank_prefill_policy(&pair_catalog, &topology, None, &caps, Request::Auto,
                 SparkReplyFormat::Bf16)?;
             assert_eq!(paired.rtx_routed, Policy::Int8, "{sparks} Sparks: the paired estimate keeps A8");
         }
+        std::fs::remove_dir_all(pkg.join("rtx-tp1/m1024-a8"))?;
+        let topology = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        assert_eq!(resolve_bank_prefill_policy(&catalog, &topology, Some(&pkg), &caps, Request::Auto,
+            SparkReplyFormat::Bf16)?.rtx_routed, Policy::Exact);
         Ok(())
     }
 

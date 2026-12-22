@@ -168,7 +168,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         serial: Option<(Rc<Exl3Workspace<'a>>, *mut c_void)>) -> Result<Exl3Tp2<'a>> {
         let reduction_plan = match self.selection {
             RtxSelectionPolicy::FirstCapacity | RtxSelectionPolicy::FixedCapacity => None,
-            RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode => Some(Exl3ReductionPlan::new(
+            RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode | RtxSelectionPolicy::C6Decode => Some(Exl3ReductionPlan::new(
                 &selected_directories(&self.package, self.max_rows, self.row_policy, self.selection, self.prefill)?)?),
         };
         let mut lane = Exl3Tp2 {
@@ -222,7 +222,8 @@ fn load_layer_pairs<T, W>(
 /// The programs a lane of `selection` runs, by capacity.
 fn programs(selection: RtxSelectionPolicy, prefill: Exl3Prefill) -> RoutedPrograms {
     let policy = |int8: bool| if int8 { Policy::Int8 } else { Policy::Exact };
-    RoutedPrograms { prefill: policy(prefill == Exl3Prefill::A8), decode: policy(selection == RtxSelectionPolicy::Int8Decode) }
+    RoutedPrograms { prefill: policy(prefill == Exl3Prefill::A8), decode: policy(selection == RtxSelectionPolicy::Int8Decode),
+        c6_decode: selection == RtxSelectionPolicy::C6Decode }
 }
 
 fn selected_capacities(
@@ -429,7 +430,7 @@ impl<'a> Exl3Tp2<'a> {
             programs(selection, prefill).check_export(capacity, &manifest)
                 .with_context(|| format!("EXL3 TP2 workspace metadata {}", metadata.display()))?;
         }
-        if matches!(selection, RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode) {
+        if matches!(selection, RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode | RtxSelectionPolicy::C6Decode) {
             Exl3ReductionPlan::new(&paths)?;
         }
         Ok([Exl3Workspace::plan_with_align(&paths, format, Exl3Epilogue::Sum, align)?,
