@@ -62,15 +62,47 @@ impl Qwen4Engine<'_> {
             let output = Allocation::new(device, most * n * 2, tag)?;
             for &rows in &case.rows {
                 self.compact_linear(w, &self.weights.layers[*layer], name, input.buffer.ptr, output.buffer.ptr, rows)?;
-                let (_, slot) = self.compact_slot(w)?;
+                let (rank, slot) = self.compact_slot(w)?;
                 let scratch = &slot.projection()?.buffers;
                 let accumulator = scratch.get("accumulator").or_else(|| scratch.get("static accumulator"))
                     .context("accumulator")?;
                 let file = |what: &str| format!("dense.{layer}.{name}.m{rows}.{what}.bin");
-                save(file("rotated"), scratch["rotated"], rows * k * 2)?;
-                save(file("scales"), scratch["scales"], k / 128 * 2)?;
                 save(file("core"), *accumulator, rows * n * 4)?;
                 save(file("out"), output.buffer, rows * n * 2)?;
+                // The INT8 input step quantizes its rotated rows in registers; the 16-bit one writes the same rows.
+                let Backend::Trellis(projections) = &rank.backend else { anyhow::bail!("expected a trellis core") };
+                projections[&key(weights)].local_from(rows, self.buffer(input.buffer.ptr, rows * k * 2), weights,
+                    slot.projection()?, InputStep::Rotate, DispatchStep::Prefill, output.buffer, None, stream)?;
+                save(file("rotated"), scratch["rotated"], rows * k * 2)?;
+                save(file("scales"), scratch["scales"], k / 128 * 2)?;
+            }
+        }
+        // As the engine launches a layer: one input step for the matrices of one input. Each result is the matrix's alone.
+        for layer in case.dense.iter().map(|(layer, _)| *layer).collect::<std::collections::BTreeSet<_>>() {
+            let weights = &self.weights.layers[layer];
+            let shapes = weights.trellis_projections().map(|(name, w)| (name.to_string(), w.shape)).collect::<BTreeMap<_, _>>();
+            for group in SAME_INPUT.iter().filter(|group| shapes.contains_key(group[0])) {
+                let k = shapes[group[0]][1];
+                let input = upload(format!("dense.k{k}.x.bin"), most * k * 2)?;
+                let planes = || group.iter().map(|name| Allocation::new(device, most * shapes[*name][0] * 2, tag)).collect::<Result<Vec<_>, _>>();
+                let (alone, shared) = (planes()?, planes()?);
+                for &rows in &case.rows {
+                    for (name, output) in group.iter().zip(&alone) {
+                        self.compact_linear(w, weights, name, input.buffer.ptr, output.buffer.ptr, rows)?;
+                    }
+                    let matrices = group.iter().zip(&shared).map(|(&name, output)| (name, output.buffer.ptr)).collect::<Vec<_>>();
+                    self.compact_linears(w, weights, &matrices, input.buffer.ptr, rows)?;
+                    // SAFETY: the engine is idle; its one stream drains before the reads.
+                    unsafe { self.library.cuda_stream_synchronize(stream)? };
+                    for ((name, alone), shared) in group.iter().zip(&alone).zip(&shared) {
+                        let bytes = rows * shapes[*name][0] * 2;
+                        let [mut a, mut b] = [vec![0u8; bytes], vec![0u8; bytes]];
+                        self.library.copy_d2h_quiescent(&mut a, Buffer { bytes, ..alone.buffer })?;
+                        self.library.copy_d2h_quiescent(&mut b, Buffer { bytes, ..shared.buffer })?;
+                        ensure!(a == b, "layer {layer} {name} at {rows} rows differs behind a shared input step");
+                    }
+                }
+                println!("layer {layer} {group:?}: the same bytes with one input step");
             }
         }
         let Some(Experts::Hybrid(experts)) = &self.experts else { anyhow::bail!("no routed experts") };
