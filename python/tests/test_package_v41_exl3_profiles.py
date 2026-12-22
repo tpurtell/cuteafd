@@ -351,12 +351,8 @@ class PackageProfileTests(unittest.TestCase):
                 (raw / f'{label}.o').write_bytes(image)
             menu, mask = caps.routed_fitq2_slot_menus()[path, slot_kernel][slot_class]
             reduce = path == 'a8_prefill'
-            pointers = [f't{s}_{part}_ptr' for s in range(4) for part in (
-                'w13', 'w2', 'w13_scales', 'w2_scales', 'w13_global', 'w2_global')]
-            scalars = [f'tier{s}_{part}' for s in range(4) for part in ('code', 'gate_experts', 'up_experts', 'fc2_experts')]
-            objects = [dict(label='v41_exl3_core', pointer_slots=pointers + ['down_svh_ptr', 'output_ptr'] * reduce,
-                            scalar_slots=scalars + ['accum_shift'] * reduce),
-                       dict(label='v41_exl3_sum', pointer_slots=['output_ptr'], scalar_slots=['accum_shift'] * reduce)]
+            objects = [dict(label=label, pointer_slots=pointers, scalar_slots=scalars) for label, (pointers, scalars) in zip(
+                ('v41_exl3_core', 'v41_exl3_sum'), package.fitq_slot_arguments(reduce))]
             meta = dict(capacity=capacity, intermediate=width, experts=experts, top_k=topk, output_dtype=output_dtype,
                         bits=list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
                         sparkinfer_revision=pinned.REVISION, hidden=hidden, decode_capacity=not prefill, objects=objects,
@@ -376,11 +372,14 @@ class PackageProfileTests(unittest.TestCase):
             if path == 'a8_decode':
                 meta['a8_decode'] = True
             if path == 'a8_prefill':
-                meta['buffers'] = dict(workspace=dict(bytes=4096, zero_on_create=True))
+                meta['buffers'] = dict(workspace=dict(
+                    bytes=8192, dtype='torch.int32', allocation='workspace', zero_on_create=True))
                 meta['fitq_ws_a8'] = dict(
-                    schedule='fused', accum_bits=32, workspace_words=1024, prerotate=True, prefill_only=True,
+                    schedule='fused', accum_bits=32, workspace_words=2048, tok_exp_off=4096, prerotate=True, prefill_only=True,
                     zero_initialized=True, exclusive_owner=True, in_kernel_finalize=shared_fc1_rotation,
-                    sum_input=dict(buffer='fc2' if shared_fc1_rotation else 'workspace'),
+                    activated_stride_bytes=(width + width // 16 + 15) // 16 * 16,
+                    sum_input=dict(buffer='fc2', offset_bytes=0) if shared_fc1_rotation else dict(
+                        buffer='workspace', offset_bytes=1536),
                     **({'shared_fc1_rotation': True} if shared_fc1_rotation else {'broadcast_suh': True}))
             if prefill:
                 meta.update(route_block=64, warp_specialized=True)
@@ -2549,7 +2548,16 @@ class PackageProfileTests(unittest.TestCase):
             slot = lambda **change: lambda meta: meta['fitq2_slots'].update(change)
             a8 = lambda **change: lambda meta: meta['fitq_ws_a8'].update(change)
             top = lambda **change: lambda meta: meta.update(change)
-            arguments = lambda index, key, name: lambda meta: meta['objects'][index][key].remove(name)
+
+            def arguments(index, key, edit):
+                return lambda meta: edit(meta['objects'][index][key])
+
+            def swap(first, second):
+                def edit(names):
+                    a, b = names.index(first), names.index(second)
+                    names[a], names[b] = names[b], names[a]
+                return edit
+
             menus = self.caps.routed_fitq2_slot_menus()
             c6, menu = menus['a16_decode', 'c6']['L'][0], menus['a16_decode', 'generic']['L'][0]
             for directory, change, what in (
@@ -2580,16 +2588,24 @@ class PackageProfileTests(unittest.TestCase):
                     ('rtx-tp1/m16', top(fitq2_routed_layout='option_c_n64_major'), 'fitq2_routed_layout'),
                     ('rtx-tp1/m256', top(route_block=8), 'route_block'),
                     ('rtx-tp1/m256', top(ws_dynamic_tiles=False), 'ws_dynamic_tiles'),
-                    ('rtx-tp1/m16', arguments(0, 'pointer_slots', 't3_w2_scales_ptr'), 'program arguments'),
-                    ('rtx-tp1/m16', arguments(0, 'scalar_slots', 'tier2_code'), 'program arguments'),
-                    ('rtx-tp1/m256-a8', arguments(1, 'scalar_slots', 'accum_shift'), 'program arguments'),
+                    # Values are passed in the order of these lists.
+                    ('rtx-tp1/m16', arguments(0, 'pointer_slots', swap('t0_w13_ptr', 't0_w2_ptr')), 'program arguments'),
+                    ('rtx-tp1/m16', arguments(0, 'pointer_slots', lambda names: names.append('fc1')), 'program arguments'),
+                    ('rtx-tp1/m16', arguments(0, 'scalar_slots', swap('tier0_code', 'tier3_code')), 'program arguments'),
+                    ('rtx-tp1/m16-c6', arguments(1, 'pointer_slots', swap('fc2_ptr', 'output_ptr')), 'program arguments'),
+                    ('rtx-tp1/m16', arguments(1, 'scalar_slots', lambda names: names.append('x')), 'program arguments'),
+                    ('rtx-tp1/m256-a8', arguments(1, 'scalar_slots', lambda names: names.remove('accum_shift')),
+                     'program arguments'),
+                    ('rtx-tp1/m256', lambda meta: meta['objects'].reverse(), 'program arguments'),
                     ('rtx-tp1/m256-a8', a8(shared_fc1_rotation=True), 'fitq_ws_a8'),
                     ('rtx-tp1/m256-a8', a8(accum_bits=64), 'fitq_ws_a8'),
                     ('rtx-tp1/m256-a8', a8(schedule='grouped'), 'fitq_ws_a8'),
                     ('rtx-tp1/m256-a8', a8(prerotate=False), 'fitq_ws_a8'),
                     ('rtx-tp1/m256-a8', a8(in_kernel_finalize=True), 'fitq_ws_a8'),
-                    ('rtx-tp1/m256-a8', a8(sum_input=dict(buffer='fc2')), 'fitq_ws_a8'),
-                    ('rtx-tp1/m256-a8', a8(workspace_words=1025), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(sum_input=dict(buffer='workspace', offset_bytes=0)), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(activated_stride_bytes=512), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(tok_exp_off=8192), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(workspace_words=1024), 'fitq_ws_a8'),
                     ('rtx-tp1/m256', lambda meta: meta.update(fitq_ws_a8={}), 'fitq_ws_a8')):
                 with self.subTest(directory=directory, what=what):
                     refused(directory, change, rf'invalid FITQ 2.0 slot program \(.*{what}.*\)')

@@ -46,6 +46,29 @@ def fitq_slot_class(codebook, bits):
                  if codebook == "fitq" and tuple(bits) == menu), None)
 
 
+def fitq_slot_arguments(int8_prefill):
+    """The runtime arguments of a slot program's core and of its top-k sum, (pointers, scalars) each, in call order.
+    All slot kernels share them; only the INT8 prefill also reduces inside the core. The engine passes values in the
+    order a manifest lists them, so the exporter and the packager both compare the whole lists with these."""
+    slots = range(4)
+    pointers = ["rotation_input_ptr", "rotation_gate", "rotation_up",
+                *(f"t{s}_{part}_ptr" for s in slots
+                  for part in ("w13", "w2", "w13_scales", "w2_scales", "w13_global", "w2_global")),
+                "fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids", "block_expert_ids",
+                "packed_route_count", "descriptor_map_ptr", "global_to_combined_ptr", "topk_weights_ptr", "fc1_scratch",
+                "fc2_scratch", "workspace", "intermediate_rotations_ptr", "gate_suh_ptr", "up_suh_ptr", "trellis_lut_ptr"]
+    scalars = ["total_experts", "active_m", "grid_x",
+               *(f"tier{s}_{part}" for part in ("code", "gate_experts", "up_experts", "fc2_experts") for s in slots),
+               "route_num_experts"]
+    total = (["fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"],
+             ["weight_num_experts", "route_num_experts", "active_m"])
+    if int8_prefill:
+        pointers += ["down_svh_ptr", "output_ptr"]
+        scalars.append("accum_shift")
+        total[1].append("accum_shift")
+    return [(pointers, scalars), total]
+
+
 if __name__ == "__main__":
     # CMake configures before SparkInfer or a CUDA runtime is available.
     import sys

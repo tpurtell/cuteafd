@@ -22,7 +22,7 @@ import re
 import _pinned_sparkinfer
 from _fitq_aot import (
     FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES,
-    FITQ_SLOT_CLASSES,
+    FITQ_SLOT_CLASSES, fitq_slot_arguments,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -1190,6 +1190,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     if experts > 512:
         manifest["descriptor_bits"] = 10
     write_bridge(output, manifest)
+    if [(entry["pointer_slots"], entry["scalar_slots"]) for entry in objects] != fitq_slot_arguments(path == "a8_prefill"):
+        raise ValueError(f"the FITQ 2.0 slot {path} program of this SparkInfer pin takes other runtime arguments")
     attach_route_preparation(output, manifest, layouts, block_m)
     (output / "v41_exl3.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps({'path': path, **{k: manifest[k] for k in (
