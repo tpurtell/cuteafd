@@ -134,6 +134,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             f'nemochonk_nano:exl3-k{slot_l}-fitq',
             f'nemochonk_flash:exl3-k{slot_l}-fitq',
             'qwen4moe:exl3-k34',
+            'hy4f:exl3-kfq2fq3-fitq',
         ])
         def commands(arch, *options):
             with tempfile.TemporaryDirectory() as temporary:
@@ -153,6 +154,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 off = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=')
                 self.assertFalse(any('a8-decode' in line for line in off[0] + list(off[1].values())))
+                # Hy4-flash names its dense core only.
+                self.assertEqual(commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=hy4f'), off)
                 every = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
                 for named in (every[:1], every):
                     on, stamps = commands(arch, f'-DCUTEAFD_FITQ_A8_DECODE={";".join(named)}')
@@ -895,7 +898,7 @@ include("{dsv4_rules}")
         # CMakeLists.txt accepts nemochonk alongside nemochonk_nano/nemochonk_flash while keeping default qwen4moe.
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        for token in ('nemochonk', 'nemochonk_nano', 'nemochonk_flash', 'qwen4moe;nemochonk'):
+        for token in ('nemochonk', 'nemochonk_nano', 'nemochonk_flash', 'qwen4moe;nemochonk', 'hy4f'):
             with self.subTest(token=token), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 (root / 'CMakeLists.txt').write_text(
@@ -917,6 +920,7 @@ set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES 120 CACHE STRING "test architecture")
 set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON CACHE BOOL "")
 set(CUTEAFD_ENABLE_GLMF_AOT ON CACHE BOOL "")
+set(CUTEAFD_ENABLE_HY4F_AOT ON CACHE BOOL "")
 set(CUTEAFD_ENABLE_QWEN4_MOE_AOT ON CACHE BOOL "")
 set(CUTEAFD_CONTEXT_SPLIT_AOT OFF CACHE STRING "")
 set(CUTEAFD_FITQ_A8_DECODE "qwen4moe" CACHE STRING "")
@@ -931,6 +935,7 @@ include("{dsv4_rules}")
             ('', '', False, None),
             ('qwen4moe', '', True, None),
             ('glmf', '', True, 'glmf'),
+            ('hy4f', 'hy4f', True, 'hy4f'),
             ('qwen4moe;glmf;nemochonk', '', True, 'qwen4moe,glmf,nemochonk'),
             ('nemochonk', '', True, 'nemochonk'),
             ('nemochonk_nano', '', True, 'nemochonk'),
