@@ -11,7 +11,7 @@ use cuteafd_loader_placement::{
         DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, Fitq2RoutedAbi,
         Fitq2RoutedPrograms, MatrixBytes, RoutedLayerStaging, fitq2_layer_codes,
         fitq2_routed_tiers, fitq2_shared_routed_programs, plan_dense_staging, plan_exact_staging,
-        plan_routed_staging_abi, rank_arena_regions, resident_accounting,
+        plan_routed_staging_abi, resident_accounting,
     },
     placement::AttentionPlacement,
     plan::checkpoint::CheckpointView,
@@ -759,31 +759,45 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         .layout
         .as_ref()
         .map_or(ctx.options.fitq_prefill, |l| l.fitq_prefill);
-    let routed = plan_routed_staging_abi(
-        ctx.view,
-        inv.routed_tp,
-        0,
-        ctx.options.placement.spark_ranks() != 0,
-        prefill == Request::Int8,
-        order,
-        programs.abi(),
-    )?;
-    let Some(layers) = routed_layers(&cfg, &routed, &inv.routed_per_rank, programs)? else {
-        return Ok(None);
-    };
-    let mut accounting = resident_accounting(&exact, &dense, &layers)?;
+    use crate::placement::families::glm5_flash::admission::fitq2::routed_arena;
+
+    // The inventory reports one shard. Check every rank against admission
+    // before publishing that representative extent, including inter-layer gaps.
+    let spark = ctx.options.placement.spark_ranks() != 0;
+    let mut representative = None;
+    for rank in 0..inv.routed_tp {
+        let routed = plan_routed_staging_abi(
+            ctx.view,
+            inv.routed_tp,
+            rank,
+            spark,
+            prefill == Request::Int8,
+            order,
+            programs.abi(),
+        )?;
+        let Some(layers) = routed_layers(&cfg, &routed, &inv.routed_per_rank, programs)? else {
+            return Ok(None);
+        };
+        let arena = routed_arena(&layers, cfg.experts, spark, inv.routed_tp, rank, 0)?;
+        if let Some((_, bytes, padding)) = &representative {
+            ensure!(
+                *bytes == arena.bytes() && *padding == arena.padding_bytes(),
+                "GLM Flash FITQ routed arena differs at rank {rank}"
+            );
+        } else {
+            representative = Some((
+                resident_accounting(&exact, &dense, &layers)?,
+                arena.bytes(),
+                arena.padding_bytes(),
+            ));
+        }
+    }
+    let (mut accounting, _, padding) = representative.context("missing FITQ routed rank")?;
     ensure!(
         accounting.exact_bytes == inv.exact_bytes,
         "GLM Flash FITQ exact tensor bytes mismatch"
     );
-
-    // The executor mounts one arena in numeric layer order. Per-layer layouts
-    // omit padding from the final view to the next layer's first view.
-    let arena = WeightArenaLayout::new(
-        "glmf/fitq2/routed",
-        rank_arena_regions(layers.iter().copied()),
-    )?;
-    let padding = arena.padding_bytes() as u64;
+    let padding = padding as u64;
     accounting.total_resident_bytes = accounting
         .total_resident_bytes
         .checked_sub(accounting.routed_arena_alignment_bytes)
@@ -1403,6 +1417,12 @@ mod tests {
                 &[&["fq2", "fq2p5", "fq3"][..], &["fq2", "fq3"][..]][..],
                 Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::M, c6_decode: false }),
                 [3, 2],
+            ),
+            (
+                "glm53f-fisher-extreme-triples",
+                &[&["fq2p5", "fq3", "fq3p5"][..], &["fq4", "fq4p5", "fq5"][..]][..],
+                Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode: false }),
+                [3, 3],
             ),
             (
                 "4-code-class-H-c6",
