@@ -1134,6 +1134,7 @@ pub fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Result<Ad
     recipe.owners.push(kimi::host_prefix_owner(host_prefix.as_ref().map_or(0, |config| config.bytes), maximum_pages));
     let rows = lane_layouts[0][0].rows();
     let scoring_bytes = kimi::host_scoring_bytes(rows.min(decode_rows), rows, cfg.vocab_size)?;
+    recipe.add_selector(rows.min(decode_rows), cfg.vocab_size)?;
     recipe.owners.push(kimi::host_scoring_owner(scoring_bytes, maximum_pages));
     recipe.owners.push(kimi::host_upload_owner(maximum_pages));
     recipe.owners.extend(kimi::stream_slab_owners_with_block(RANKS,maximum_pages,

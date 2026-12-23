@@ -350,6 +350,28 @@ pub fn usage_devices(geometry: &cuteafd_core::expert_usage::Geometry, ranks: usi
 }
 
 impl KimiRecipe {
+    /// The scheduler constructs one TokenSelector after graph warmup. Both
+    /// placements retain its output and pinned landing before Ready. Kimi
+    /// leaves the sampling wave lazy. Return the landing for the host table.
+    pub fn add_selector(&mut self, capacity: usize, vocab: usize) -> Result<u64, Refusal> {
+        let rank = match self.gpus {
+            1 => 0,
+            2 => 1,
+            _ => return Err(invalid("invalid Kimi selector rank count")),
+        };
+        let selector = serving::SelectorOwners {
+            location: Location::coordinator(rank), capacity, vocab, device_sampling: false,
+        };
+        let owners = selector.allocations("selector", Lifetime { first: Phase::Ready, last: Phase::Growth })?;
+        let landing = owners.iter().find(|owner| owner.location == Location::PINNED)
+            .ok_or_else(|| invalid("missing Kimi selector landing"))?.bytes;
+        for owner in owners {
+            let bytes = ByteCurve::fixed(owner.bytes, self.maximum_pages);
+            self.owners.push(Component::allocation(owner, bytes, false, self.maximum_pages));
+        }
+        Ok(landing)
+    }
+
     /// Physical whole-MLA homes share the same tap/embedding producer (rank 0).
     /// Only startup copies the native head; each cycle transfers actual tap and input rows.
     pub fn draft_homes(&mut self, layout: &DraftLayout,
@@ -1613,6 +1635,39 @@ mod tests {
         assert_eq!(admitted.solved.remaining("host", Phase::Load), Some(1024 + scoring));
         budgets.last_mut().unwrap().logical_bytes -= 1;
         assert!(recipe.admit(single(), budgets).is_err());
+    }
+
+    #[test]
+    fn selector_is_retained_once_on_the_terminal_rank_and_pinned_host() {
+        use cuteafd_loader_placement::{placement::planner::Location, placement::planner::Phase};
+        for gpus in [1, 2] {
+            let mut recipe = recipe();
+            recipe.gpus = gpus;
+            recipe.records_per_page = vec![128, 0][..gpus].to_vec();
+            recipe.records_by_layer = vec![[64, 0], [64, 0]];
+            recipe.arenas = recipe.arenas.iter().map(|arena| Arena { count: arena.count,
+                peak: vec![arena.peak[0]; gpus], resident: vec![arena.resident[0]; gpus],
+                weights: vec![arena.weights[0]; gpus] }).collect();
+            for capacity in [64, 128] {
+                let mut recipe = recipe.clone();
+                let bytes = 12 * capacity as u64;
+                assert_eq!(recipe.add_selector(capacity, 163_840).unwrap(), bytes);
+                let mut contract = recipe.prepare(&single()).unwrap();
+                contract.add_driver_page_tables();
+                let facts = contract.facts(&vec![0; contract.variables.len()], 1).unwrap();
+                let owners = facts.allocations.iter().filter(|a| a.id.starts_with("selector.")).collect::<Vec<_>>();
+                assert_eq!(owners.len(), 2);
+                for (id, location) in [("selector.output", Location::coordinator((gpus - 1) as u8)),
+                    ("selector.landing", Location::PINNED)] {
+                    let owner = owners.iter().find(|owner| owner.id == id).unwrap();
+                    assert_eq!((owner.location, owner.bytes), (location, bytes));
+                    assert!(!owner.lifetime.contains(Phase::Warmup, facts.phase_order));
+                    assert!(owner.lifetime.contains(Phase::Ready, facts.phase_order));
+                    assert!(owner.lifetime.contains(Phase::Growth, facts.phase_order));
+                }
+                assert_eq!(facts.driver_page_tables.iter().filter(|m| m.backing == "selector.landing").count(), gpus);
+            }
+        }
     }
 
     #[test]

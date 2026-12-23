@@ -737,6 +737,10 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Ok(bytes) => bytes,
         Err(error) => { report.refuse_placement(error.to_string(), "Use supported scoring dimensions."); return memory; }
     };
+    let landing = match recipe.add_selector(rows.min(decode_rows), cfg.vocab_size) {
+        Ok(bytes) => bytes,
+        Err(error) => { report.refuse_placement(error.to_string(), "Use supported selector dimensions."); return memory; }
+    };
     recipe.owners.push(kimi::host_scoring_owner(scoring_bytes, maximum_pages));
     recipe.owners.push(kimi::host_upload_owner(maximum_pages));
     match kimi::stream_slab_owners_with_block(gpus,maximum_pages,
@@ -766,6 +770,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     };
     report.host_budget_bytes = host_quota;
     let mut host_items = vec![cuteafd_core::memory_layout::host_table_item("Kimi host scoring logits", scoring_bytes),
+        cuteafd_core::memory_layout::host_table_item("Kimi token selector landing", landing),
         cuteafd_core::memory_layout::host_table_item("Kimi reusable H2D staging (estimated)", kimi::HOST_UPLOAD_BYTES)];
     for (lane, link) in recipe.links.iter().enumerate() {
         for (location, &bytes) in link.envelope() {
