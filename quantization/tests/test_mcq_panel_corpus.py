@@ -730,11 +730,15 @@ def test_v5_pinned_whole_calibration(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             pc.load_token_records(root, schema=schema)
     for key, value in (("checkpoint", "zai-org/GLM-5.3-Flash-BF16"), ("revision", pc.V3_PANEL.revision),
-                       ("manifest_sha256", pc.V4_INVENTORY_SHA256)):
+                       ("revision", None), ("manifest_sha256", pc.V4_INVENTORY_SHA256)):
         with pytest.raises(ValueError):
             pc.load_v5_token_records(root, **{**pins, key: value})
 
-    # Re-pin each corrupted manifest to exercise validation below the outer digest.
+    def rejects_repinned(corrupted):
+        path.write_bytes(pc.canonical(corrupted))
+        with pytest.raises(ValueError):
+            pc.load_v5_token_records(root, **dict(pins, manifest_sha256=pc.sha256_file(path)))
+
     for target, key, bad in (("row", "offset", 1), ("row", "split", "heldout"),
                              ("row", "input_ids_sha256", report["sha256"]),
                              ("manifest", "sha256", pins["manifest_sha256"]),
@@ -742,6 +746,15 @@ def test_v5_pinned_whole_calibration(tmp_path, monkeypatch):
                              ("manifest", "tokenizer", dict(vocab_size=1))):
         corrupted = deepcopy(manifest)
         (corrupted["records"][0] if target == "row" else corrupted)[key] = bad
-        path.write_bytes(pc.canonical(corrupted))
-        with pytest.raises(ValueError):
-            pc.load_v5_token_records(root, **dict(pins, manifest_sha256=pc.sha256_file(path)))
+        rejects_repinned(corrupted)
+
+    # Validate shape before indexing nested fields or hashing record identities.
+    for malformed in (None, [], dict(manifest, tokenizer=[]), dict(manifest, records={}),
+                      dict(manifest, sha256=[]), dict(manifest, records=[None])):
+        rejects_repinned(malformed)
+    for key in manifest:
+        rejects_repinned({k: v for k, v in manifest.items() if k != key})
+    row = manifest["records"][0]
+    for key in ("id", "component", "input_ids_sha256", "offset", "tokens"):
+        for bad_row in ({k: v for k, v in row.items() if k != key}, dict(row, **{key: []})):
+            rejects_repinned(dict(manifest, records=[bad_row, *manifest["records"][1:]]))

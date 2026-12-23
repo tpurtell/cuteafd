@@ -1171,24 +1171,34 @@ def load_v5_token_records(
     """
     root = Path(root)
     manifest = _pinned_json(root / "manifest.json", manifest_sha256)
-    vocab = manifest.get("tokenizer", {}).get("vocab_size")
-    if (manifest.get("schema") != V5_PREPARED_SCHEMA or manifest.get("status") != "passed"
-            or not checkpoint or manifest.get("checkpoint") != checkpoint
-            or not _HEX40.fullmatch(revision) or manifest.get("revision") != revision
-            or type(vocab) is not int or vocab <= 0 or manifest.get("private")
-            or type(manifest.get("tokens")) is not int):
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("tokenizer"), dict):
         raise ValueError("v5 calibration contract differs")
+    vocab = manifest["tokenizer"].get("vocab_size")
+    records = manifest.get("records")
+    if (manifest.get("schema") != V5_PREPARED_SCHEMA or manifest.get("status") != "passed"
+            or not isinstance(checkpoint, str) or not checkpoint or manifest.get("checkpoint") != checkpoint
+            or not isinstance(revision, str) or not _HEX40.fullmatch(revision) or manifest.get("revision") != revision
+            or type(vocab) is not int or vocab <= 0 or manifest.get("private", False) is not False
+            or type(manifest.get("tokens")) is not int or not isinstance(manifest.get("sha256"), str)
+            or not isinstance(records, list) or not records):
+        raise ValueError("v5 calibration contract differs")
+
+    # Check identities before the shared verifier indexes and hashes them.
+    for row in records:
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+                or not isinstance(row.get("component"), str) or not isinstance(row.get("input_ids_sha256"), str)
+                or type(row.get("offset")) is not int or type(row.get("tokens")) is not int
+                or row.get("local", False) is not False or row.get("split", "calibration") != "calibration"):
+            raise ValueError("v5 calibration record differs")
+    if {r["component"] for r in records} != V5_COMPONENTS:
+        raise ValueError("v5 calibration components differ")
 
     report = dict(manifest, file="calibration.safetensors")
     result = []
     for row, start, ids in _verified_rows(root, "calibration", report, vocab):
-        if (type(row.get("offset")) is not int or row["offset"] != start or type(row["tokens"]) is not int
-                or not isinstance(row["id"], str) or not row["id"] or row.get("local")
-                or row.get("split", "calibration") != "calibration"):
-            raise ValueError("v5 calibration record or offset differs")
+        if row["offset"] != start:
+            raise ValueError("v5 calibration offset differs")
         result.append(dict(row, input_ids=ids))
-    if {r.get("component") for r in result} != V5_COMPONENTS:
-        raise ValueError("v5 calibration components differ")
     return result
 
 
