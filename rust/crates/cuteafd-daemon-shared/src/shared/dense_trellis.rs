@@ -854,6 +854,8 @@ impl<'a> Projection<'a> {
     }
     /// Whether this FITQ projection has its INT8 IMMA decode program bound.
     pub fn has_a8_decode(&self)->bool { self.program.has_a8_decode() }
+    /// Whether this FITQ projection has its INT8 IMMA decode `*_live` twins bound (`#1147`).
+    pub fn has_a8_decode_live(&self)->bool { self.program.has_a8_decode_live() }
     /// Bind the FITQ A8 decode program on the caller's current device.
     pub fn bind_a8_decode(&mut self,programs:&'a Programs<'a>)->Result<()> {
         self.program.bind_a8_decode_core(programs)?;Ok(())

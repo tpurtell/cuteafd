@@ -20,12 +20,14 @@ Appends:
    FITQ2-K6 dense exact A16 ``*_live`` decode twins (``trellis_glimmer_*_fitq_q4k6_live``,
    FITQ2-order ``trellis_input_k*_bf16_fitq2_live``, and ``trellis_output_n*_{bf16,f32}_live``).
 
-Never twinned: prefill attention (``attention_full_prefill``,
+Never twinned here: prefill attention (``attention_full_prefill``,
 ``attention_swa_prefill``), BMS page sealers (``bms_seal``, ``bms_seal_from``),
-FITQ A8 prefill (``*_fitq_q4k6_a8``), and `#1111` prequant FITQ A8 decode
-(``trellis_input_fitq_a8_decode`` / ``trellis_linear_fitq_a8_decode_prequant``,
-which have no ``live_rows`` wrapper on SparkInfer ``36ae6875`` and run on
-exact-row decode graphs).
+and FITQ A8 prefill (``*_fitq_q4k6_a8``). Opt-in `#1111` prequant FITQ A8
+decode ``*_live`` twins (``trellis_input_fitq_a8_decode`` /
+``trellis_linear_fitq_a8_decode_prequant``, `#1147`) are appended by
+``add_fitq_a8_decode(..., live_families=live_namespaces)`` after exact dense
+INT8 decode entries when ``--fitq-a8-decode`` is enabled on a ``live_rows``-capable
+SparkInfer pin.
 """
 
 from __future__ import annotations

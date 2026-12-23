@@ -431,6 +431,16 @@ fn glimmer_manifest(
     abi: u64,
     fitq2_input: bool,
 ) -> serde_json::Value {
+    glimmer_manifest_with_a8_decode_live(with_a8, with_a8_decode, with_a8_decode, abi, fitq2_input)
+}
+
+fn glimmer_manifest_with_a8_decode_live(
+    with_a8: bool,
+    with_a8_decode: bool,
+    with_a8_decode_live: bool,
+    abi: u64,
+    fitq2_input: bool,
+) -> serde_json::Value {
     use serde_json::json;
     let mut policies = Vec::new();
     let mut programs = Vec::new();
@@ -531,17 +541,21 @@ fn glimmer_manifest(
             if seen_a8d_in.insert(k) {
                 let in_scratch =
                     cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, k, owner).unwrap();
-                programs.push(json!({
-                    "name": format!("dense_trellis_k6_{a8d_in}"),
-                    "capacity_rows": 64,
-                    "pointers": [{"name": "x"}, {"name": "suh"}, {"name": "scratch"}],
-                    "scalars": [{"type": "int32"}, {"type": "int32"}],
-                    "scratch_bytes_at_capacity": {"scratch": in_scratch},
-                    "geometry": {
-                        "input_features": k, "output_features": owner, "codebook": "fitq_q4k6",
-                        "max_rows": 64, "exact_row_cap": 64, "activation_precision": "int8_k128"
-                    }
-                }));
+                push_with_live(
+                    &mut programs,
+                    json!({
+                        "name": format!("dense_trellis_k6_{a8d_in}"),
+                        "capacity_rows": 64,
+                        "pointers": [{"name": "x"}, {"name": "suh"}, {"name": "scratch"}],
+                        "scalars": [{"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"scratch": in_scratch},
+                        "geometry": {
+                            "input_features": k, "output_features": owner, "codebook": "fitq_q4k6",
+                            "max_rows": 64, "exact_row_cap": 64, "activation_precision": "int8_k128"
+                        }
+                    }),
+                    with_a8_decode_live,
+                );
             }
             let core_scratch = cuteafd_ffi::dense_trellis::fitq_a8_decode_core_scratch_bytes(
                 64,
@@ -550,22 +564,26 @@ fn glimmer_manifest(
                 counter_owner,
             )
             .unwrap();
-            programs.push(json!({
-                "name": format!("dense_trellis_k6_{a8d}"),
-                "capacity_rows": 64,
-                "pointers": [{"name": "payload"}, {"name": "scratch"}, {"name": "output"}],
-                "scalars": [{"type": "int32"}, {"type": "int32"}],
-                "scratch_bytes_at_capacity": {"scratch": core_scratch},
-                "geometry": {
-                    "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
-                    "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
-                    "activation_precision": "int8_k128", "prequant_input": true,
-                    "counter_owner": counter_owner,
-                    "max_rows": 64, "exact_row_cap": 64,
-                    "decode_route_thresholds": [],
-                    "input_dtype": "bf16", "fitq_abi": abi
-                }
-            }));
+            push_with_live(
+                &mut programs,
+                json!({
+                    "name": format!("dense_trellis_k6_{a8d}"),
+                    "capacity_rows": 64,
+                    "pointers": [{"name": "payload"}, {"name": "scratch"}, {"name": "output"}],
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": core_scratch},
+                    "geometry": {
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
+                        "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
+                        "activation_precision": "int8_k128", "prequant_input": true,
+                        "counter_owner": counter_owner,
+                        "max_rows": 64, "exact_row_cap": 64,
+                        "decode_route_thresholds": [],
+                        "input_dtype": "bf16", "fitq_abi": abi
+                    }
+                }),
+                with_a8_decode_live,
+            );
         }
         if seen_in.insert(k) {
             let mut in_geom =
@@ -2147,34 +2165,81 @@ fn stage_b_attention_and_bms_workspace_admission_matches_tp1_tp2_and_zero_other_
     opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
     assert!(!input.plan(&opts)?.executable(), "exact-only manifest must fail closed when buckets=on");
 
-    // Full manifest with attention + exact A16 dense *_live passes when buckets=on under EXL3_DECODE=exact/auto,
-    // while EXL3_DECODE=int8 fails closed under buckets=on and drops cleanly to single-graph under buckets=auto.
-    let full_live = dir.path().join("full_live_PROGRAMS.json");
-    let full_m = glimmer_manifest(true, true, 1, true);
-    std::fs::write(&full_live, serde_json::to_vec(&full_m)?)?;
-    opts.layout.as_mut().unwrap().workspace_manifest = Some(full_live.clone());
+    // 1. Pre-#1147 manifest (exact A16 *_live + exact a8_decode, NO *_a8_decode_live):
+    //    EXL3_DECODE=exact/auto passes when buckets=on; EXL3_DECODE=int8 fails closed under
+    //    buckets=on and drops cleanly to single fixed-width graph under buckets=auto.
+    let pre1147_live = dir.path().join("pre1147_live_PROGRAMS.json");
+    let pre1147_m = glimmer_manifest_with_a8_decode_live(true, true, false, 1, true);
+    std::fs::write(&pre1147_live, serde_json::to_vec(&pre1147_m)?)?;
+    opts.layout.as_mut().unwrap().workspace_manifest = Some(pre1147_live.clone());
     opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
-    assert!(input.plan(&opts)?.executable(), "full live manifest passes when buckets=on");
+    assert!(input.plan(&opts)?.executable(), "full A16 live manifest passes when buckets=on");
 
     let fitq_dir = tempfile::tempdir()?;
     fixture(fitq_dir.path())?;
     let fitq_input = BudgetedPlanInput::open_with_families(fitq_dir.path(), crate::FAMILIES)?;
     let mut fitq_opts = SimCluster::zero_spark(1).context(32768).plan_options();
-    fitq_opts.layout.as_mut().unwrap().workspace_manifest = Some(full_live);
+    fitq_opts.layout.as_mut().unwrap().workspace_manifest = Some(pre1147_live);
     fitq_opts.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
     fitq_opts.layout.as_mut().unwrap().fitq_decode =
         cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
     fitq_opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
     assert!(
         !fitq_input.plan(&fitq_opts)?.executable(),
-        "DECODE_GRAPH_BUCKETS=on + EXL3_DECODE=int8 must fail closed (#1111 prequant has no *_live twins)"
+        "DECODE_GRAPH_BUCKETS=on + EXL3_DECODE=int8 must fail closed when manifest lacks *_a8_decode_live twins"
     );
     fitq_opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Auto;
-    let i8_auto = fitq_input.plan(&fitq_opts)?;
+    let i8_auto_pre1147 = fitq_input.plan(&fitq_opts)?;
     assert!(
-        i8_auto.executable(),
-        "DECODE_GRAPH_BUCKETS=auto + EXL3_DECODE=int8 must resolve cleanly to exact-row graph: {:?}",
-        i8_auto.hints
+        i8_auto_pre1147.executable(),
+        "DECODE_GRAPH_BUCKETS=auto + EXL3_DECODE=int8 must drop cleanly to exact-row graph without *_a8_decode_live: {:?}",
+        i8_auto_pre1147.hints
     );
+
+    // 2. #1147 manifest WITH complete *_a8_decode_live twins:
+    //    EXL3_DECODE=int8 + DECODE_GRAPH_BUCKETS=on AND auto both pass across TP1 & TP2 and D64/D128.
+    let full_live = dir.path().join("full_live_1147_PROGRAMS.json");
+    let full_m = glimmer_manifest_with_a8_decode_live(true, true, true, 1, true);
+    std::fs::write(&full_live, serde_json::to_vec(&full_m)?)?;
+    for world in [1usize, 2] {
+        for decode_rows in [64u32, 128] {
+            for mode in [BucketsMode::On, BucketsMode::Auto] {
+                let mut o = SimCluster::zero_spark(world).context(32768).plan_options();
+                o.decode_rows = Some(decode_rows);
+                o.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+                let lay = o.layout.as_mut().unwrap();
+                lay.workspace_manifest = Some(full_live.clone());
+                lay.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+                lay.decode_graph_buckets = mode;
+                let report = fitq_input.plan(&o)?;
+                assert!(
+                    report.executable(),
+                    "world={world} d={decode_rows} mode={mode:?} must accept EXL3_DECODE=int8 with #1147 *_live twins: {:?}",
+                    report.hints
+                );
+            }
+        }
+    }
+
+    // 3. Partial *_a8_decode_live manifest (drop one core twin) fails closed under BOTH on and auto.
+    let partial_live = dir.path().join("partial_live_1147_PROGRAMS.json");
+    let mut partial_m = full_m.clone();
+    partial_m["programs"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["name"].as_str() != Some("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live"));
+    std::fs::write(&partial_live, serde_json::to_vec(&partial_m)?)?;
+    for mode in [BucketsMode::On, BucketsMode::Auto] {
+        let mut o = SimCluster::zero_spark(1).context(32768).plan_options();
+        o.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+        let lay = o.layout.as_mut().unwrap();
+        lay.workspace_manifest = Some(partial_live.clone());
+        lay.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+        lay.decode_graph_buckets = mode;
+        assert!(
+            !fitq_input.plan(&o)?.executable(),
+            "partial *_a8_decode_live manifest must fail closed under {mode:?}"
+        );
+    }
     Ok(())
 }

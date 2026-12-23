@@ -4572,6 +4572,7 @@ def build_worklist(args, props):
         work += nemochonk_native_fp8_work(
             {suffix for family, suffix, *_ in work if family == "native_attention"},
         )
+    live_namespaces: tuple[str, ...] = ()
     if not args.context_split_only:
         try:
             live_namespaces = live_programs.parse_live_rows_namespaces(getattr(args, "live_rows", ""))
@@ -4599,7 +4600,13 @@ def build_worklist(args, props):
         from export_b12x_dense_trellis_k6_aot import add_fitq_a8_decode
         raw_a8_families = getattr(args, "fitq_a8_decode_families", None)
         a8_families = tuple(name.strip() for name in raw_a8_families.split(",") if name.strip()) if raw_a8_families else None
-        add_fitq_a8_decode(work, manifest["families"]["dense_trellis_k6"], dense_families, a8_families=a8_families)
+        add_fitq_a8_decode(
+            work,
+            manifest["families"]["dense_trellis_k6"],
+            dense_families,
+            a8_families=a8_families,
+            live_families=live_namespaces,
+        )
     if "dense_trellis_k6" in manifest["families"]:
         from export_b12x_dense_trellis_k6_aot import bind_fitq_abi
         bind_fitq_abi(work, manifest["families"]["dense_trellis_k6"])

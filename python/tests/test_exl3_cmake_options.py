@@ -143,8 +143,9 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                     *options,
                 ])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                stamps = {path.name: path.read_text().replace(temporary, '') for path in build.glob('exl3_*_config.stamp')}
-                rules = (build / 'build.ninja').read_text().replace(temporary, '')
+                repo = str(RULES.parents[2])
+                stamps = {path.name: path.read_text().replace(temporary, '').replace(repo, '') for path in build.glob('exl3_*_config.stamp')}
+                rules = (build / 'build.ninja').read_text().replace(temporary, '').replace(repo, '')
                 return [line for line in rules.splitlines() if 'package_exl3_aot.py build' in line], stamps
         for arch in ('120', '121'):
             with self.subTest(arch=arch):

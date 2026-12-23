@@ -116,7 +116,7 @@ impl FitqProgramFilter {
                 .strip_suffix("_bf16_fitq2")
                 .or_else(|| rest.strip_suffix("_bf16_h128"))
                 .or_else(|| {
-                    (self.include_a8_decode && stem == base)
+                    self.include_a8_decode
                         .then(|| rest.strip_suffix("_fitq_q4k6_a8_decode"))
                         .flatten()
                 });
@@ -246,8 +246,13 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     )?
     .ring
     .rows;
-    let (effective_buckets, _decode_bucket_note) =
-        admission::buckets_for_fitq_decode(args.decode_graph_buckets.into(), fitq_decode)?;
+    let (effective_buckets, decode_bucket_note) = admission::buckets_for_fitq_decode_with_manifest(
+        args.decode_graph_buckets.into(),
+        fitq_decode,
+        fitq_dense,
+        manifest_json.as_ref(),
+        width,
+    )?;
     let want_live_programs = admission::resolve_buckets(
         effective_buckets,
         world,
@@ -556,7 +561,9 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     let runtime_buckets_mode = if args.decode_graph_buckets == DecodeGraphBuckets::Auto
         && !admitted.decode_graph_buckets
     {
-        if world != 1 {
+        if let Some(note) = &decode_bucket_note {
+            tracing::info!("{note}");
+        } else if world != 1 {
             tracing::info!(
                 world,
                 "muse_glimmer: DECODE_GRAPH_BUCKETS=auto resolved to single-graph decode on TP{world} (use DECODE_GRAPH_BUCKETS=on to force bucketed graphs)"
@@ -806,13 +813,18 @@ mod tests {
             assert!(tp2_a8.matches(name), "tp2 a8 must include dep {name}");
             assert!(tp2_both.matches(name), "tp2 both must include dep {name}");
         }
-        // #1111 prequant INT8 decode input steps match ONLY when include_a8_decode is enabled.
+        // #1111/#1147 prequant INT8 decode input steps (exact and *_live) match ONLY when include_a8_decode is enabled.
         for (name, tp1, tp2) in [
             ("dense_trellis_k6_trellis_input_k6656_fitq_q4k6_a8_decode", true, true),
             ("dense_trellis_k6_trellis_input_k4096_fitq_q4k6_a8_decode", true, false),
             ("dense_trellis_k6_trellis_input_k19968_fitq_q4k6_a8_decode", true, false),
             ("dense_trellis_k6_trellis_input_k2048_fitq_q4k6_a8_decode", false, true),
             ("dense_trellis_k6_trellis_input_k9984_fitq_q4k6_a8_decode", false, true),
+            ("dense_trellis_k6_trellis_input_k6656_fitq_q4k6_a8_decode_live", true, true),
+            ("dense_trellis_k6_trellis_input_k4096_fitq_q4k6_a8_decode_live", true, false),
+            ("dense_trellis_k6_trellis_input_k19968_fitq_q4k6_a8_decode_live", true, false),
+            ("dense_trellis_k6_trellis_input_k2048_fitq_q4k6_a8_decode_live", false, true),
+            ("dense_trellis_k6_trellis_input_k9984_fitq_q4k6_a8_decode_live", false, true),
         ] {
             assert!(!tp1_exact.matches(name) && !tp1_a8.matches(name));
             assert!(!tp2_exact.matches(name) && !tp2_a8.matches(name));

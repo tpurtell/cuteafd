@@ -730,6 +730,122 @@ def test_int8_decode_needs_every_stacked_program(monkeypatch, tmp_path):
     assert not caps.supports_fitq_a8_decode(tmp_path)
 
 
+def test_fitq_int8_decode_live_capability_probe(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    monkeypatch.delitem(sys.modules, "_pinned_sparkinfer", raising=False)
+    spec = importlib.util.spec_from_file_location("stack_live_caps", ROOT / "python/tools/lib/_sparkinfer_capabilities.py")
+    caps = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(caps)
+    root = tmp_path / "b12x" / "integration" / "cuteafd"
+    root.mkdir(parents=True)
+    fns = [
+        ("trellis_linear.py", "compile_trellis_input_a8_decode_aot"),
+        ("trellis_linear.py", "compile_trellis_linear_a8_decode_prequant_aot"),
+        ("trellis_linear.py", "compile_trellis_linear_a8_decode_stacked_aot"),
+        ("trellis_transform.py", "compile_trellis_output_stacked_aot"),
+        ("qwen4moe_split.py", "compile_qwen4moe_shared_act_joined_aot"),
+    ]
+
+    def write(live_enabled):
+        for filename in {f for f, _ in fns}:
+            lines = []
+            for f, fn in fns:
+                if f != filename:
+                    continue
+                sig = "(*, live_rows: bool = False)" if (f, fn) in live_enabled else "()"
+                lines.append(f"def {fn}{sig}:\n    pass\n")
+            (root / filename).write_text("".join(lines), encoding="utf-8")
+
+    write(set(fns))
+    assert caps.supports_fitq_a8_decode_live(tmp_path)
+    caps.require_fitq_a8_decode_live(tmp_path, revision="test")
+    for missing in fns:
+        write(set(fns) - {missing})
+        assert not caps.supports_fitq_a8_decode_live(tmp_path), missing
+        with pytest.raises(ValueError, match="dense FITQ INT8 decode live_rows"):
+            caps.require_fitq_a8_decode_live(tmp_path, revision="test")
+    write(set(fns))
+    (root / "trellis_transform.py").unlink()
+    assert not caps.supports_fitq_a8_decode_live(tmp_path)
+    # Smoke-check the real checkout when present without tying the test to a specific pin.
+    sparkinfer = ROOT / "third_party" / "sparkinfer"
+    if (sparkinfer / "b12x" / "integration" / "cuteafd" / "trellis_linear.py").is_file():
+        assert isinstance(caps.supports_fitq_a8_decode_live(sparkinfer), bool)
+
+
+def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact_indices(monkeypatch):
+    module = _fitq_exporter(monkeypatch, True, a8=True)
+    caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
+    caps.require_fitq_a8_decode = lambda: None
+    api = sys.modules["b12x.integration.cuteafd.trellis_linear"]
+    same = lambda **params: params
+    api.compile_trellis_linear_a8_decode_prequant_aot = api.compile_trellis_input_a8_decode_aot = same
+    api.compile_trellis_linear_a8_decode_stacked_aot = same
+    split = SimpleNamespace(compile_qwen4moe_shared_act_joined_aot=same)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_split", split)
+    transform = sys.modules["b12x.integration.cuteafd.trellis_transform"]
+    monkeypatch.setattr(transform, "compile_trellis_output_stacked_aot", same, raising=False)
+
+    # 1. Pre-#1147 SparkInfer pin (supports_fitq_a8_decode_live=False): zero *_live twins appended.
+    caps.supports_fitq_a8_decode_live = lambda source=None: False
+    families = ("qwen4moe",)
+    work_old = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
+    manifest_old = {"row_policies": module["row_policies"](families)}
+    module["add_fitq_a8_decode"](work_old, manifest_old, families, live_families=("qwen4moe",))
+    assert not any(stem.endswith("_live") for _, stem, *_ in work_old)
+
+    # 2. #1147 SparkInfer pin (supports_fitq_a8_decode_live=True): exact prefix unchanged,
+    #    all 28 Qwen4 MoE dense INT8 decode *_live twins appended (6 inputs + 13 cores + 2 own
+    #    stacked inputs + 4 stacked cores + 2 stacked outputs + 1 joined shared_act).
+    caps.supports_fitq_a8_decode_live = lambda source=None: True
+    work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
+    manifest = {"row_policies": module["row_policies"](families)}
+    module["add_fitq_a8_decode"](work, manifest, families, live_families=("qwen4moe",))
+    assert [(f, s, o, p) for f, s, o, p, _ in work[:len(work_old)]] == [
+        (f, s, o, p) for f, s, o, p, _ in work_old
+    ], "exact entries and indices must stay byte-identical"
+    added_live = work[len(work_old):]
+    assert len(added_live) == 28
+    assert len({s for _, s, *_ in added_live}) == 28
+    assert all(s.endswith("_live") and p.get("live_rows") is True for _, s, _, p, _ in added_live)
+    exact_by_stem = {s: (o, p) for _, s, o, p, _ in work_old}
+    for _, stem, op, params, compile_fn in added_live:
+        base_stem = stem.removesuffix("_live")
+        assert base_stem in exact_by_stem, stem
+        base_op, base_params = exact_by_stem[base_stem]
+        assert op == base_op and params == {**base_params, "live_rows": True}
+        assert compile_fn() == params
+    assert any(s == "qwen4moe_shared_act_joined_live" for _, s, *_ in added_live)
+    assert any(s == "trellis_output_qwen4moe_qkv_index_live" for _, s, *_ in added_live)
+    assert any(s == "trellis_output_qwen4moe_shared_gate_up_live" for _, s, *_ in added_live)
+    module["bind_fitq_abi"](work, manifest)
+    live_linears = [
+        (s, p) for _, s, o, p, _ in work[len(work_old):] if o.startswith("trellis_linear")
+    ]
+    assert len(live_linears) == 17  # 13 prequant + 4 stacked
+    assert all(p.get("fitq_abi") == 1 for _, p in live_linears)
+
+    # 3. Combined qwen4moe + glimmer build with live_families=("glimmer",):
+    #    Glimmer's 5 input *_live twins inherit exact combined owners (K=2048 -> N=8192,
+    #    K=4096 -> N=6656, K=6656 -> N=19968) and counter_owner parity matches exact entries.
+    comb_families = ("qwen4moe", "glimmer")
+    comb_work = [("dense_trellis_k6", *item) for item in module["programs"](families=comb_families, input_dtype="bf16")]
+    comb_manifest = {"row_policies": module["row_policies"](comb_families)}
+    module["add_fitq_a8_decode"](
+        comb_work, comb_manifest, comb_families,
+        a8_families=("qwen4moe", "glimmer"), live_families=("glimmer",),
+    )
+    comb_live = {s: (o, p) for _, s, o, p, _ in comb_work if s.endswith("_live")}
+    comb_exact = {s: (o, p) for _, s, o, p, _ in comb_work if not s.endswith("_live")}
+    assert len(comb_live) == 15  # 5 inputs + 10 Glimmer cores (zero Qwen4-only live entries)
+    assert comb_live["trellis_input_k2048_fitq_q4k6_a8_decode_live"][1]["output_features"] == 8192
+    assert comb_live["trellis_input_k4096_fitq_q4k6_a8_decode_live"][1]["output_features"] == 6656
+    assert comb_live["trellis_glimmer_o_tp2_fitq_q4k6_a8_decode_live"][1]["counter_owner"] is False
+    for stem, (op, params) in comb_live.items():
+        base_op, base_params = comb_exact[stem.removesuffix("_live")]
+        assert op == base_op and params == {**base_params, "live_rows": True}
+
+
 def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks_of_qwen4_moe(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
@@ -899,6 +1015,38 @@ def test_a_missing_capability_probe_is_an_error_and_drops_no_program(monkeypatch
         module["programs"](families=families, input_dtype="bf16", **kwargs)
 
 
+def test_missing_fitq_a8_decode_live_probe_raises_attribute_error(monkeypatch):
+    """Deleting `supports_fitq_a8_decode_live` fails closed rather than silently dropping `*_live` twins."""
+    module = _fitq_exporter(monkeypatch, True, a8=True)
+    caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
+    caps.require_fitq_a8_decode = lambda: None
+    api = sys.modules["b12x.integration.cuteafd.trellis_linear"]
+    same = lambda **params: params
+    api.compile_trellis_linear_a8_decode_prequant_aot = api.compile_trellis_input_a8_decode_aot = same
+    api.compile_trellis_linear_a8_decode_stacked_aot = same
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.integration.cuteafd.qwen4moe_split",
+        SimpleNamespace(compile_qwen4moe_shared_act_joined_aot=same),
+    )
+    monkeypatch.setattr(
+        sys.modules["b12x.integration.cuteafd.trellis_transform"],
+        "compile_trellis_output_stacked_aot",
+        same,
+        raising=False,
+    )
+    monkeypatch.delattr(caps, "supports_fitq_a8_decode_live")
+    work = [("dense_trellis_k6", *item) for item in module["programs"](families=("glimmer",), input_dtype="bf16")]
+    manifest = {"row_policies": module["row_policies"](("glimmer",))}
+    with pytest.raises(
+        AttributeError,
+        match="_sparkinfer_capabilities .* has no capability probe supports_fitq_a8_decode_live;",
+    ):
+        module["add_fitq_a8_decode"](
+            work, manifest, ("glimmer",), a8_families=("glimmer",), live_families=("glimmer",)
+        )
+
+
 def test_the_exporter_asks_only_for_probes_that_exist():
     """Every probe name the exporter passes to `_probed` is a function of `_sparkinfer_capabilities.py`."""
     import ast
@@ -906,7 +1054,8 @@ def test_the_exporter_asks_only_for_probes_that_exist():
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_probed"}
     probes = ast.parse((ROOT / "python/tools/lib/_sparkinfer_capabilities.py").read_text(encoding="utf-8"))
     assert asked == {"supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq", "supports_fitq_a8",
-                     "supports_v41_core", "supports_v41_mul1_decode", "supports_mul1_prefill"}
+                     "supports_fitq_a8_decode_live", "supports_v41_core", "supports_v41_mul1_decode",
+                     "supports_mul1_prefill"}
     assert asked <= {node.name for node in probes.body if isinstance(node, ast.FunctionDef)}
 
 

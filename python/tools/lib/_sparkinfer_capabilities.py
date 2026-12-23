@@ -148,6 +148,41 @@ def require_fitq_a8_decode(source: Path | None = None, revision: str | None = No
         )
 
 
+def supports_fitq_a8_decode_live(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree compiles ``live_rows=True`` twins for every dense FITQ INT8 decode
+    program (#1147): shared input step, prequant GEMM, stacked GEMM, stacked output, and joined Qwen4 shared_act."""
+    root = _default_source(source) / "b12x" / "integration" / "cuteafd"
+    wanted = {
+        "trellis_linear.py": (
+            "compile_trellis_input_a8_decode_aot",
+            "compile_trellis_linear_a8_decode_prequant_aot",
+            "compile_trellis_linear_a8_decode_stacked_aot",
+        ),
+        "trellis_transform.py": ("compile_trellis_output_stacked_aot",),
+        "qwen4moe_split.py": ("compile_qwen4moe_shared_act_joined_aot",),
+    }
+    for filename, names in wanted.items():
+        path = root / filename
+        if not path.is_file():
+            return False
+        defined = {
+            node.name: {arg.arg for arg in (*node.args.args, *node.args.kwonlyargs)}
+            for node in ast.parse(path.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.FunctionDef)
+        }
+        if not all(name in defined and "live_rows" in defined[name] for name in names):
+            return False
+    return True
+
+
+def require_fitq_a8_decode_live(source: Path | None = None, revision: str | None = None) -> None:
+    if not supports_fitq_a8_decode_live(source):
+        raise ValueError(
+            "dense FITQ INT8 decode live_rows twins require a newer SparkInfer pin "
+            f"(current revision {_default_revision(revision)})"
+        )
+
+
 def supports_routed_fitq_a8_decode(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree compiles the routed FITQ INT8 decode (#1064)."""
     kernels = _default_source(source) / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
