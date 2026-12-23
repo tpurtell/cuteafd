@@ -175,10 +175,17 @@ HESSIAN_BLEND_TILE_ROWS = 128
 
 
 def hessian_blend_scratch_bytes(width: int) -> int:
-    """Device scratch bytes of ``combine_expert_hessians``: two bounded FP64 row tiles."""
+    """Peak device scratch bytes of ``combine_expert_hessians`` across all phases:
+    diagonal scaling check, rescue finiteness probe, two bounded FP64 blend tiles,
+    and post-blend finiteness scan."""
     if type(width) is not int or width <= 0:
         raise ValueError(f"Hessian width must be a positive integer, got {width!r}")
-    return 2 * min(HESSIAN_BLEND_TILE_ROWS, width) * width * 8
+    tile_rows = min(HESSIAN_BLEND_TILE_ROWS, width)
+    diag_phase = max(2 * width * 8, width * 8 + 8)
+    rescue_phase = tile_rows * width * 8 + tile_rows * width + 1
+    blend_phase = 2 * tile_rows * width * 8
+    validate_phase = tile_rows * width + 2
+    return max(diag_phase, rescue_phase, blend_phase, validate_phase)
 
 
 @torch.inference_mode()
@@ -231,10 +238,14 @@ def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False
         mode = "sum"
     else:
         scale = float(w_nat) / n
-        diag_nat = h_nat.diagonal().double()
         diag_rec = h_rec.diagonal().double()
-        diag_mean = float((diag_nat + scale * diag_rec).mean().item()) / (n + m)
         rec_diag_mean = float(diag_rec.mean().item()) / m
+        diag_rec.mul_(scale)
+        diag_nat = h_nat.diagonal().double()
+        diag_nat.add_(diag_rec)
+        del diag_rec
+        diag_mean = float(diag_nat.mean().item()) / (n + m)
+        del diag_nat
         if diag_mean < 1e-20 and rec_diag_mean >= 1e-20:
             inv_scale = float(n) / float(w_nat)
             unit_finite = math.isfinite(inv_scale)
@@ -248,6 +259,7 @@ def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False
                     if not bool(torch.isfinite(a).all()):
                         unit_finite = False
                         break
+                del a
             if unit_finite:
                 mode = "rescue"
             else:
@@ -262,7 +274,6 @@ def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False
         if tile_a is None:
             tile_a = torch.empty((tile_rows, width), dtype=torch.float64, device=device)
         tile_b = torch.empty((tile_rows, width), dtype=torch.float64, device=device)
-        finite = torch.ones((), dtype=torch.bool, device=combined.device)
         for start in range(0, width, tile_rows):
             end = min(start + tile_rows, width)
             a, b = tile_a[:end - start], tile_b[:end - start]
@@ -277,16 +288,14 @@ def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False
                 a.mul_(inv_scale)
                 a.add_(b)
             combined[start:end].copy_(a)
-            finite &= torch.isfinite(combined[start:end]).all()
-        del tile_a, tile_b
-    else:
-        finite = torch.ones((), dtype=torch.bool, device=combined.device)
-        for start in range(0, width, tile_rows):
-            end = min(start + tile_rows, width)
-            finite &= torch.isfinite(combined[start:end]).all()
+        del a, b, tile_a, tile_b
+
     if identity_rows:
         combined.diagonal().add_(identity_rows)
-        finite &= torch.isfinite(combined.diagonal()).all()
+    finite = torch.ones((), dtype=torch.bool, device=combined.device)
+    for start in range(0, width, tile_rows):
+        end = min(start + tile_rows, width)
+        finite &= torch.isfinite(combined[start:end]).all()
     if not bool(finite):
         raise ValueError("nonfinite combined expert Hessian")
     return dict(H=combined, count=n + m + identity_rows, identity_rows=identity_rows, finalized=False)
@@ -471,13 +480,17 @@ def _select_tranched_margin_recovery(inputs, ids, cutoff, experts, tranches, min
             if k_max > 0:
                 part = packed[lo:hi]
                 if bests[cursor] is None:
-                    cand = part.clone() if (lo > 0 or hi < n) else part
+                    if len(part) > k_max:
+                        bests[cursor] = part.topk(k_max, dim=0, largest=True, sorted=False).values
+                    else:
+                        bests[cursor] = part.clone() if (lo > 0 or hi < n) else part
+                    del part
                 else:
                     cand = torch.cat((bests[cursor], part), dim=0)
                     bests[cursor] = None
-                del part
-                bests[cursor] = cand.topk(k_max, dim=0, largest=True, sorted=False).values if len(cand) > k_max else cand
-                del cand
+                    del part
+                    bests[cursor] = cand.topk(k_max, dim=0, largest=True, sorted=False).values if len(cand) > k_max else cand
+                    del cand
             cursor += 1
         del packed
         offset = chunk_end

@@ -558,11 +558,11 @@ def _full_fp64_combine_reference(h_nat, n, h_rec, m, *, width, weighted=False, w
 
 
 def test_combine_expert_hessians_tiled_blend_is_bit_identical_to_full_fp64():
-    """Bounded tiled FP64 blend matches a full-FP64 reference bit-for-bit across widths and edge cases, with <=8 MiB scratch at W=4096."""
+    """Bounded tiled FP64 blend matches a full-FP64 reference bit-for-bit across widths and edge cases, with exact scratch bound."""
     assert calibrate.hessian_blend_scratch_bytes(4096) == 8 << 20
     g = torch.Generator().manual_seed(2026)
-    # Include widths < tile_rows (37), exact multiple (128), and non-multiples (131, 300).
-    for width in (37, calibrate.HESSIAN_BLEND_TILE_ROWS, calibrate.HESSIAN_BLEND_TILE_ROWS + 3, 300):
+    # Include width=1, widths < tile_rows (37), exact multiple (128), and non-multiples (131, 300).
+    for width in (1, 37, calibrate.HESSIAN_BLEND_TILE_ROWS, calibrate.HESSIAN_BLEND_TILE_ROWS + 3, 300):
         a_nat = torch.randn(40, width, generator=g)
         a_rec = torch.randn(50, width, generator=g)
         h_nat = (a_nat.T @ a_nat).float()
@@ -588,48 +588,135 @@ def test_combine_expert_hessians_tiled_blend_is_bit_identical_to_full_fp64():
             # Underflow rescue with subnormal w_nat (inv_scale == inf) -> fallback to h_rec
             (h_tiny, 40, h_rec, 50, True, 1e-320, 2),
         ]
+        budget = calibrate.hessian_blend_scratch_bytes(width)
         for nat_src, n, rec_src, m, weighted, w_nat, ident in cases:
             expected = _full_fp64_combine_reference(
                 nat_src, n, rec_src, m, width=width, weighted=weighted, w_nat=w_nat, identity_rows=ident)
-            # Out-of-place must match bit-for-bit and never mutate caller inputs.
+            # Out-of-place must match bit-for-bit, never mutate caller inputs, and bound scratch strictly.
             nat_copy = None if nat_src is None else nat_src.clone()
             rec_copy = None if rec_src is None else rec_src.clone()
-            out = calibrate.combine_expert_hessians(
-                nat_copy, n, rec_copy, m, width=width, device="cpu",
-                weighted=weighted, w_nat=w_nat, identity_rows=ident, in_place=False)
+            oop_tracker = _PeakStorageMode(ignore=tuple(t for t in (nat_copy, rec_copy) if t is not None))
+            with oop_tracker:
+                out = calibrate.combine_expert_hessians(
+                    nat_copy, n, rec_copy, m, width=width, device="cpu",
+                    weighted=weighted, w_nat=w_nat, identity_rows=ident, in_place=False)
             assert same_bits(out["H"], expected)
             assert out["count"] == n + m + ident and out["identity_rows"] == ident and out["finalized"] is False
+            assert oop_tracker.peak <= out["H"].nbytes + budget, (width, n, m, weighted, w_nat, oop_tracker.peak, budget)
             if nat_src is not None:
                 assert same_bits(nat_copy, nat_src)
             if rec_src is not None:
                 assert same_bits(rec_copy, rec_src)
-            # In-place must match bit-for-bit and reuse h_nat storage on the blend path.
+            # In-place must match bit-for-bit, reuse h_nat on blend paths, and strictly obey hessian_blend_scratch_bytes.
             nat_ip = None if nat_src is None else nat_src.clone()
             rec_ip = None if rec_src is None else rec_src.clone()
-            out_ip = calibrate.combine_expert_hessians(
-                nat_ip, n, rec_ip, m, width=width, device="cpu",
-                weighted=weighted, w_nat=w_nat, identity_rows=ident, in_place=True)
+            ip_tracker = _PeakStorageMode(ignore=tuple(t for t in (nat_ip, rec_ip) if t is not None))
+            with ip_tracker:
+                out_ip = calibrate.combine_expert_hessians(
+                    nat_ip, n, rec_ip, m, width=width, device="cpu",
+                    weighted=weighted, w_nat=w_nat, identity_rows=ident, in_place=True)
             assert same_bits(out_ip["H"], expected)
+            if n > 0 or m > 0:
+                assert ip_tracker.peak <= budget, (width, n, m, weighted, w_nat, ip_tracker.peak, budget)
+            else:
+                assert ip_tracker.peak <= out_ip["H"].nbytes + budget
             if n > 0 and m > 0 and (not weighted or (w_nat > 0.0 and w_nat >= 1e-300)):
                 assert out_ip["H"].data_ptr() == nat_ip.data_ptr()
 
-    # Nonfinite values fail closed.
+    # Nonfinite values (including diagonal overflow from identity_rows) fail closed.
     bad = torch.zeros((32, 32), dtype=torch.float32)
     bad[5, 7] = float("nan")
     with pytest.raises(ValueError, match="nonfinite"):
         calibrate.combine_expert_hessians(bad, 10, torch.eye(32), 10, width=32, device="cpu", weighted=False)
+    huge_diag = torch.zeros((32, 32), dtype=torch.float32)
+    huge_diag[3, 3] = float("inf")
+    with pytest.raises(ValueError, match="nonfinite"):
+        calibrate.combine_expert_hessians(huge_diag, 10, None, 0, width=32, device="cpu", identity_rows=5)
 
-    # Verify bounded scratch allocation on W=300 (strictly below a single full [W, W] FP64 tensor).
+    # Strict bounded scratch check on W=300 (zero slack above hessian_blend_scratch_bytes, well below full [W, W] FP64).
     width = 300
     nat = torch.randn(width, width, generator=g).float()
     rec = torch.randn(width, width, generator=g).float()
     tracker = _PeakStorageMode(ignore=(nat, rec))
     with tracker:
         calibrate.combine_expert_hessians(nat, 40, rec, 50, width=width, device="cpu",
-                                          weighted=True, w_nat=0.5, in_place=True)
+                                          weighted=True, w_nat=0.5, identity_rows=7, in_place=True)
     full_fp64 = width * width * 8
-    scratch_budget = calibrate.hessian_blend_scratch_bytes(width) + calibrate.HESSIAN_BLEND_TILE_ROWS * width + 64 * width
-    assert tracker.peak <= scratch_budget < full_fp64
+    assert tracker.peak <= calibrate.hessian_blend_scratch_bytes(width) < full_fp64
+
+
+def test_tranched_margin_recovery_skips_clone_on_partial_slice_exceeding_k_max():
+    """Partial first tranche slices with len(part) > k_max feed torch.topk directly without cloning."""
+    class _CloneAndPeakMode(_PeakStorageMode):
+        def __init__(self, ignore=()):
+            super().__init__(ignore=ignore)
+            self.int64_clones = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.clone.default and args and isinstance(args[0], torch.Tensor):
+                if args[0].dtype == torch.int64:
+                    self.int64_clones.append(tuple(args[0].shape))
+            return super().__torch_dispatch__(func, types, args, kwargs)
+
+    g = torch.Generator().manual_seed(4243)
+    width, experts, top_k, minimum = 16, 24, 4, 32
+
+    # 1. All partial tranche slices exceed k_max (80, 120, 96 > 32) inside one 296-row chunk -> zero int64 clones.
+    tranches_large = dict(A=80, B=120, C=96)
+    tokens = sum(tranches_large.values())
+    hidden = torch.randn(tokens, width, generator=g)
+    choice = torch.randn(tokens, experts, generator=g) + torch.linspace(3, -5, experts)
+    ids = choice.topk(top_k, dim=1, sorted=False).indices
+    gamma = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32)
+    cutoff = calibrate.route_cutoff(choice, ids)
+    batches = [(hidden, ids, gamma, cutoff)]
+    ref = ReferenceMarginBank(batches, choice, experts=experts, minimum=minimum)
+
+    tracker = _CloneAndPeakMode(ignore=(hidden, ids, gamma, cutoff, choice))
+    with tracker:
+        bank_large = calibrate.ExpertBank(
+            batches, tokens=tokens, width=width, experts=experts, top_k=top_k, device="cpu",
+            minimum=minimum, tranches=tranches_large, scorer=make_scorer(choice, chunk_size=tokens))
+    assert tracker.int64_clones == []
+    assert list(bank_large.receipts()) == list(ref.receipts())
+    # Chunk-aligned scoring must match single-spanning-chunk scoring bit-for-bit per tranche.
+    def aligned_scorer(inputs, cold):
+        offset = 0
+        for length in tranches_large.values():
+            yield choice[offset:offset + length, cold]
+            offset += length
+    bank_aligned = calibrate.ExpertBank(
+        batches, tokens=tokens, width=width, experts=experts, top_k=top_k, device="cpu",
+        minimum=minimum, tranches=tranches_large, scorer=aligned_scorer)
+    for name in tranches_large:
+        c1, r1 = bank_large.tranches[name]
+        c2, r2 = bank_aligned.tranches[name]
+        assert c1 == c2 and r1.bounds == r2.bounds
+        assert same_bits(r1.rows, r2.rows) and same_bits(r1.margins, r2.margins)
+
+    # 2. Mixed chunk with a small partial slice (20 <= k_max=20) and large partial slices (100, 80 > k_max=32):
+    # only the small partial slice is cloned (to avoid pinning packed), while the large slices go straight to topk.
+    tranches_mixed = dict(S=20, M=100, L=80)
+    tokens_m = sum(tranches_mixed.values())
+    hidden_m = torch.randn(tokens_m, width, generator=g)
+    choice_m = torch.randn(tokens_m, experts, generator=g) + torch.linspace(3, -5, experts)
+    ids_m = choice_m.topk(top_k, dim=1, sorted=False).indices
+    gamma_m = torch.full((tokens_m, top_k), 1.0 / top_k, dtype=torch.float32)
+    cutoff_m = calibrate.route_cutoff(choice_m, ids_m)
+    batches_m = [(hidden_m, ids_m, gamma_m, cutoff_m)]
+    ref_m = ReferenceMarginBank(batches_m, choice_m, experts=experts, minimum=minimum)
+
+    tracker_m = _CloneAndPeakMode(ignore=(hidden_m, ids_m, gamma_m, cutoff_m, choice_m))
+    with tracker_m:
+        bank_mixed = calibrate.ExpertBank(
+            batches_m, tokens=tokens_m, width=width, experts=experts, top_k=top_k, device="cpu",
+            minimum=minimum, tranches=tranches_mixed, scorer=make_scorer(choice_m, chunk_size=tokens_m))
+    assert list(bank_mixed.receipts()) == list(ref_m.receipts())
+    assert len(tracker_m.int64_clones) == 1 and tracker_m.int64_clones[0][0] == 20
+    budget = calibrate.ExpertBank.device_bytes(
+        tokens=tokens_m, width=width, top_k=top_k, input_dtype=torch.float32, experts=experts,
+        minimum=minimum, tranches=tranches_mixed, chunk_rows=tokens_m)
+    assert tracker_m.peak <= budget
 
 
 def test_warm_layer_skips_cold_scorer_and_keeps_pure_natural_hessians():
