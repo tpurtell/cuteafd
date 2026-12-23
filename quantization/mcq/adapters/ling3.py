@@ -166,6 +166,8 @@ class _Workspace:
             return torch.empty((rows, features), dtype=torch.float32, device=device)
         self.fused, self.activated, self.scaled = bank(intermediate * 2), bank(intermediate), bank(intermediate)
         self.outputs = bank(width)
+        # Stage-0 FP32 gamma-scaled inputs reuse ``outputs`` (only used by ``down`` during replay/forward).
+        self.scaled_in = self.outputs
         self._gate = self._gate_up = self._down = self._down_f32 = None
 
     def activate(self, chunk, weights, limit):
@@ -211,10 +213,12 @@ class _Experts:
                 for part in PARTS}
 
     def capture(self, stage, chunk, weights, gamma, workspace):
+        # All routed-expert stages (gate_proj/up_proj and down_proj) weight observations by native
+        # routing weight gamma so H_nat = sum_t g_t^2 x_t x_t^T (recovery passes ones).
         if stage == 0:
-            return chunk
-        # The linear down output is route weighted. Its Hessian observations carry the same
-        # weight, including the hypothetical candidate routes of low-row recovery.
+            scaled = workspace.scaled_in[:len(chunk)]
+            torch.mul(chunk, gamma[:, None], out=scaled)
+            return scaled
         activation = workspace.activate(chunk, weights, self.limit)
         scaled = workspace.scaled[:len(chunk)]
         torch.mul(activation, gamma[:, None], out=scaled)
