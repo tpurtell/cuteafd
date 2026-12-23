@@ -677,7 +677,7 @@ const LAYOUT_SETTINGS: &[&str] = &["split-device", "rtx-gpus", "peers", "spark-c
     "local-experts", "rtx-expert-layers", "attention-placement", "index-cache",
     "embedding-placement", "replay-records", "prefill-rows", "prefill-span-rows", "prefill-waves",
     "route-source",
-    "listen", "CUTEAFD_CONSOLE_LINK_COMMAND", "CUTEAFD_OBSERVER_CONTEXT_FILE"];
+    "listen", "CUTEAFD_CONSOLE_LINK_COMMAND", "CUTEAFD_OBSERVER_CONTEXT_FILE", DUMP_ROOT_SETTING];
 
 /// `kv-format` names the records and, in its `tp=` part, how the ranks share them. Only that part
 /// is layout: the name without it, or `None` unless it has exactly one part that names a [`cuteafd_core::KvSplit`].
@@ -806,6 +806,10 @@ fn layout_comparison(a: &Run, b: &Run) -> Result<LayoutComparison> {
     for key in LAYOUT_SETTINGS {
         let av = candidate.get_mut("settings").and_then(|s| s.as_object_mut()).and_then(|s| s.remove(*key));
         let bv = baseline.get_mut("settings").and_then(|s| s.as_object_mut()).and_then(|s| s.remove(*key));
+        if *key == DUMP_ROOT_SETTING && (av.is_some() || bv.is_some()) {
+            ensure!([&av, &bv].into_iter().all(|v| v.as_ref().and_then(serde_json::Value::as_str)
+                .is_some_and(|path| !path.is_empty())), "layout A/B requires a nonempty {key} on both arms or neither");
+        }
         if av != bv { differences.push(LayoutDifference { key: (*key).into(), candidate: av, baseline: bv }); }
     }
     let mut kv_cache_changed = false;
@@ -1664,6 +1668,39 @@ mod tests {
         a = b.clone(); a.tier = "quick".into(); a.path_shape = "prefill-shaped".into();
         assert!(compare(&a, &a, 0.01, 0.01, 100, 1).is_err());
     }
+    #[test]
+    fn layout_pairing_allows_only_paired_dump_paths_and_records_both() {
+        use serde_json::json;
+        let mut baseline = run(3, 8);
+        baseline.settings = json!({"snapshot": "/hub/checkpoint/snapshots/revision", "settings": [{"name": DUMP_ROOT_SETTING, "value": "/baseline"}]});
+        let mut candidate = baseline.clone();
+        candidate.settings["settings"][0]["value"] = json!("/candidate");
+        let compare = |a: &Run, b: &Run| compare_paired(a, b, 0.005, 0.005, 100, 1, Pairing::LayoutChange);
+        let evidence = compare(&candidate, &baseline).unwrap().layout_ab.unwrap();
+        assert_eq!(evidence.differences.len(), 1);
+        let difference = &evidence.differences[0];
+        assert_eq!(difference.key, DUMP_ROOT_SETTING);
+        assert_eq!(difference.candidate, Some(json!("/candidate")));
+        assert_eq!(difference.baseline, Some(json!("/baseline")));
+
+        let mut missing = candidate.clone();
+        missing.settings["settings"] = json!([]);
+        assert!(compare(&missing, &baseline).is_err());
+        assert!(compare(&baseline, &missing).is_err());
+        assert!(compare(&missing, &missing).is_ok());
+        for value in [json!(""), json!(null), json!(true), json!(42), json!(["/path"])] {
+            let mut bad = candidate.clone();
+            bad.settings["settings"][0]["value"] = value;
+            assert!(compare(&bad, &baseline).is_err());
+            assert!(compare(&bad, &bad).is_err());
+        }
+        for name in [DUMP_ROOT_SETTING, "exl3-decode", "unknown"] {
+            let mut bad = candidate.clone();
+            bad.settings["settings"].as_array_mut().unwrap().push(json!({"name": name, "value": "different"}));
+            assert!(compare(&bad, &baseline).is_err());
+        }
+    }
+
     #[test]
     fn layout_pairing_preserves_evidence_and_refuses_nonlayout_changes() {
         let mut baseline = run(3, 8);
