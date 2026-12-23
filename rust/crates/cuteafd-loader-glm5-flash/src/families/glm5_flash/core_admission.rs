@@ -4,6 +4,7 @@
 pub mod fixture;
 use super::{core::CoreInventory, GlmNextConfig};
 use cuteafd_loader_io::{formats::dense_trellis::TrellisSide};
+use cuteafd_loader_placement::formats::fitq2::dense_codes_hint;
 use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
 use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
@@ -243,8 +244,13 @@ impl CoreCharges {
                 if is_head { decode_rows.max(draft_rows.unwrap_or(1)) } else { unit.max(decode_rows) },
                 if is_head { cuteafd_ffi::dense_trellis::TrellisDType::F32 }
                 else { cuteafd_ffi::dense_trellis::TrellisDType::Bf16 })
-                .with_context(|| format!("{}: no installed dense trellis program ({book} K{} N{} side {side})",
-                    weight.stem, weight.shape[1], weight.shape[0]))?;
+                .with_context(|| {
+                    let markers = core.projections.values().filter(|p| p.codebook.is_fitq()).map(|p| p.bits);
+                    let hint = dense_codes_hint(&manifest["families"]["dense_trellis_k6"], markers)
+                        .map(|hint| format!(". {hint}")).unwrap_or_default();
+                    format!("{}: no installed dense trellis program ({book} K{} N{} side {side}){hint}",
+                        weight.stem, weight.shape[1], weight.shape[0])
+                })?;
             if resolved.len() == 4 {
                 fused_keys.insert((weight.shape[1], weight.shape[0], side, weight.width(), book, is_head));
             }
@@ -252,8 +258,9 @@ impl CoreCharges {
             if int8 && !is_head {
                 let key = (weight.shape[1], weight.shape[0], side, weight.width(), book);
                 if let std::collections::btree_map::Entry::Vacant(entry) = decode_bytes.entry(key) {
+                    let needed = || format!("{}: {NEED_INT8}", weight.stem);
                     let bundle = validate_package_a8_decode_striped(manifest, key.0, key.1, side, key.3, book, decode_rows)
-                        .context(NEED_INT8)?.context(NEED_INT8)?;
+                        .with_context(needed)?.with_context(needed)?;
                     entry.insert(bundle.scratch);
                     programs.extend(bundle.programs);
                 }

@@ -14,6 +14,9 @@ use cuteafd_loader_placement::{
 };
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
+/// The dense program widths of the core: only fq6.
+pub const CORE_WIDTHS: &[usize] = &[6];
+
 pub struct Checkpoint {
     pub config: Config,
     pub source: Source,
@@ -196,7 +199,7 @@ impl WeightLayout {
         let expected = inventory(cfg);
         let fitq = source.view.as_ref().filter(|view| view.fitq2().is_some());
         let dense = match fitq {
-            Some(view) => fitq2::plan_dense_staging(view, &expected, rank, ranks, |stem| {
+            Some(view) => fitq2::plan_dense_staging(view, &expected, CORE_WIDTHS, rank, ranks, |stem| {
                 // An unsplit TP1 projection has no cross-rank reduction before egress
                 // and uses the side-1 whole program (glimmer_o, glimmer_mlp_down).
                 if ranks == 1 {

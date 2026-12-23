@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn glmf_fitq2_mtp_admission() -> Result<()> {
-        for code in ["fq6", "bf16"] {
+        for code in ["fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8", "bf16"] {
             check_mtp_admission(code)?;
         }
         Ok(())

@@ -893,7 +893,7 @@ mod tests {
     use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextConfig,
         serving_capacity::{GlmfCoreScratch, GlmfScratchOptions, GlmfStepShape}};
     use cuteafd_loader_io::formats::{dense_trellis::{LoadedDenseTrellis, NativeTrellisShard, TrellisSide},
-        exl3_storage::{Exl3Codebook, FITQ_Q4K6}};
+        exl3_storage::{Exl3Codebook, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6}};
     use cuteafd_loader_placement::{formats::trellis_core::{CoreProjection, CoreSplit}, placement::*};
     use serde_json::json;
     const K: usize = 4096;
@@ -921,6 +921,7 @@ mod tests {
         use cuteafd_loader_glm5_flash::families::glm5_flash::{core::CoreInventory,core_admission::fixture::package};
         use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision,Policy};
         const ROWS: usize = 128;
+        const CODES: [usize; 5] = [FITQ_Q4K6, 4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5];
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 40)?;
@@ -945,7 +946,7 @@ mod tests {
         let (qkv, mla) = (["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], ["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"]);
         let ffn = ["mlp.gate_proj", "mlp.up_proj"];
 
-        let mut manifest = package(&cfg,&[(K,N,1),(K,12288,1)],None,&[(K,vec![N;2])])?;
+        let mut manifest = package(&cfg,&CODES,&[(K,N,1),(K,12288,1)],None,&[(K,vec![N;2])])?;
         let entries = manifest["programs"].as_array_mut().unwrap();
         // The step programs a workspace's sizes come from.
         for name in ["mhc_pre", "mhc_post_pre_m4096", "kda_m4096", "mla_producer_m4096", "sparse_mla_prefill_m4096", "o_m4096",
@@ -967,14 +968,22 @@ mod tests {
             core.projections.insert(stem.clone(), CoreProjection {stem, bits:FITQ_Q4K6,
                 codebook:Exl3Codebook::FitqF32,shape:[N,K],stored_outputs:N,split:CoreSplit::Output,source_bytes:0});
         }
-        for (flipped, other_input) in [(None,false),(Some(mla[1]),false),(Some(qkv[1]),false),(Some(qkv[2]),false),(None,true)] {
+        let signs = [(None,false),(Some(mla[1]),false),(Some(qkv[1]),false),(Some(qkv[2]),false),(None,true)];
+        // Every matrix in one code, or K and V in another than the rest.
+        for (marker, kv, (flipped, other_input)) in signs.map(|signs|(FITQ_Q4K6,FITQ_Q4K6,signs)).into_iter()
+            .chain(CODES[1..].iter().map(|&marker|(marker,marker,(None,false))))
+            .chain([(FITQ_Q4K6,FITQ_Q3K5P5,(None,false)),(FITQ_Q3K5,4,(None,false))]) {
+            for projection in core.projections.values_mut() {
+                projection.bits = if qkv[1..].iter().any(|name| projection.stem.ends_with(name)) { kv } else { marker };
+            }
             let mut manifest = manifest.clone();
             if other_input {
                 manifest["families"]["dense_trellis_k6"]["a8_decode_stacks"][0]["input_program"] = json!("a8_input_other");
             }
             let programs = library.programs()?.with_manifest_value(manifest.clone())?;
             let matrices = qkv.into_iter().chain(mla).chain(ffn).map(|name|(name,Some(name)==flipped)).collect::<Vec<_>>();
-            let layers = vec![layer(device,GlmNextAttention::Kda,FITQ_Q4K6,&matrices)?];
+            let mut layers = vec![layer(device,GlmNextAttention::Kda,marker,&matrices)?];
+            for name in &qkv[1..] { layers[0].core.insert((*name).into(),matrix(device,name,kv,Some(*name)==flipped)?); }
             let head = GlmfHead::Bf16(DeviceAllocation::from_allocation(Allocation::new(device,256,TEST)?));
             let weights = GlmfWeights { layers, norm: DeviceAllocation::from_allocation(Allocation::new(device, 256, TEST)?), head };
             let (embedding, ()) = TokenEmbedding::load(&library, EmbedSource { path: table.path().to_owned(), offset: 0, vocab: 1,
@@ -982,9 +991,13 @@ mod tests {
             let mut engine = GlmfEngine::new(&library, &programs, cfg.clone(), weights, Rc::new(Stream::new(device)?), 1024, 64, 1,
                 64, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, ROWS, None, None, false, &execution,
                 StepExperts { local_fp8: false, spark: false, tp2: false })?;
-            let charges = CoreCharges::from_package(&cfg,&core,1,1,None,64,1,ROWS,None,
-                false,CorePrecision { fitq_decode: Policy::Int8, ..CorePrecision::EXACT },&[188],&manifest)?;
-            let startup = engine.bind_core(Some(charges));
+            let charges = |precision| CoreCharges::from_package(&cfg,&core,1,1,None,64,1,ROWS,None,false,precision,&[188],&manifest);
+            // 16-bit decode binds no INT8 program, though this package has them all.
+            engine.bind_core(Some(charges(CorePrecision::EXACT)?))?;
+            assert!(!engine.core_rank(0)?.projections.values().any(Projection::has_a8_decode));
+            engine.core.clear();
+            engine.core_admission = None;
+            let startup = engine.bind_core(Some(charges(CorePrecision { fitq_decode: Policy::Int8, ..CorePrecision::EXACT })?));
             if flipped==Some(qkv[1]) {
                 assert!(format!("{:#}",startup.unwrap_err()).contains("suh"));
                 continue;
@@ -1005,6 +1018,32 @@ mod tests {
             let group = [0, 1, 2].map(|i| (qkv[i], outputs[i].buffer));
             let stacks = &engine.core_rank(0)?.stacks;
             let [q, k, v] = qkv.map(|name| &layer.core[name]);
+            // INT8 decode has no live rows: it rules live graphs out at the start, and a launch in one runs nothing.
+            assert_eq!(engine.core_rank(0)?.live_decode_requirements(ROWS).ineligible,
+                ["GLM Flash dense INT8 decode requires exact-row graphs"]);
+            let header = Allocation::new(device, 16, TEST)?;
+            fixture.record_program_launches(&library)?;
+            {
+                let _live = engine.enter_live_rows(0, cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header.buffer)?);
+                for matrices in [&group[..], &group[2..]] {
+                    let refused = engine.core_linears(0,&w,layer,matrices,input.buffer,64,0,decode_cap(64)).unwrap_err();
+                    assert!(format!("{refused:#}").contains("requires exact rows"),"{refused:#}");
+                }
+            }
+            assert!(fixture.program_launches(&library)?.is_empty());
+            if marker != kv {
+                // Q and K run one by one. V takes K's input step, but only for a single stripe.
+                assert!(stacks.get([q, k]).is_none());
+                for (rows, expected) in [(1,8),(64,8),(96,15)] {
+                    fixture.record_program_launches(&library)?;
+                    engine.core_linears(0,&w,layer,&group,input.buffer,rows,0,decode_cap(rows))?;
+                    let launches = fixture.program_launches(&library)?;
+                    assert_eq!(launches.len(),expected,"{rows}");
+                    let payloads = [q,k,v].map(|w| launches.iter().filter(|c| c.ptrs[0]==w.payload.buffer.ptr as usize).count());
+                    assert_eq!(payloads,[rows.div_ceil(64);3]);
+                }
+                continue;
+            }
             assert!(stacks.get([q, k]).is_some());
             assert!(stacks.get([q, v]).is_none());
             assert!(stacks.get([k, q]).is_none());

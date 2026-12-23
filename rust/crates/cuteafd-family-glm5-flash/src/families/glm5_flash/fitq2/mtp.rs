@@ -23,17 +23,15 @@ use cuteafd_ffi::dense_trellis::{DispatchStep, FITQ_A8_DECODE_MAX_ROWS, InputSte
 use cuteafd_ffi::draft_projection::DraftProjections;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::TrellisDType, programs::Programs};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::EMBEDDING;
-use cuteafd_loader_io::formats::{
-    dense_trellis::TrellisSide,
-    exl3_storage::{Exl3Codebook, FITQ_Q4K6},
-};
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+use cuteafd_loader_placement::formats::fitq2::dense_codes_hint;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
 use cuteafd_loader_placement::plan::fitq_decode::Request;
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
 enum Eh<'w, 'a, T, N = DraftProjections<'a>> {
     Native(&'w Allocation<'a>, N),
-    Fq6(&'w CoreWeights<'a>, T),
+    Encoded(&'w CoreWeights<'a>, T),
 }
 
 struct InputWeights<'w, 'a> {
@@ -93,12 +91,11 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             (None, Some(w)) => {
                 ensure!(
                     w.side == TrellisSide::Output
-                        && w.bits == FITQ_Q4K6
                         && w.codebook == Exl3Codebook::FitqF32
                         && w.shape == [cfg.hidden, inputs],
-                    "expected whole fq6 GLM Flash eh_proj"
+                    "expected whole FITQ GLM Flash eh_proj"
                 );
-                (Eh::Fq6(w, ()), w.payload.device)
+                (Eh::Encoded(w, ()), w.payload.device)
             }
             _ => anyhow::bail!("missing or ambiguous GLM Flash MTP eh_proj"),
         };
@@ -126,13 +123,12 @@ impl<'w, 'a> InputWeights<'w, 'a> {
                 width > 0
                     && w.shape == [width, inputs]
                     && w.side == TrellisSide::Output
-                    && w.bits == FITQ_Q4K6
                     && w.codebook == Exl3Codebook::FitqF32
                     && [&w.payload, &w.suh, &w.svh]
                         .iter()
                         .all(|a| a.device.id == device.id
                             && std::ptr::eq(a.device.library, device.library)),
-                "expected whole fq6 GLM Flash MTP {name}"
+                "expected whole FITQ GLM Flash MTP {name}"
             );
             Ok(w)
         };
@@ -177,13 +173,12 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             cfg.vocab_size > 0
                 && head.shape == [cfg.vocab_size, cfg.hidden]
                 && head.side == TrellisSide::Output
-                && head.bits == FITQ_Q4K6
                 && head.codebook == Exl3Codebook::FitqF32
                 && [&head.payload, &head.suh, &head.svh]
                     .iter()
                     .all(|a| a.device.id == device.id
                         && std::ptr::eq(a.device.library, device.library)),
-            "expected whole fq6 GLM Flash target lm_head"
+            "expected whole FITQ GLM Flash target lm_head"
         );
         // DenseRank validates the exact BF16 shape before discarding metadata.
         // The single-rank lane cannot gather a table placed on another rank.
@@ -471,7 +466,17 @@ impl<'w, 'a> InputProjection<'w, 'a> {
             std::ptr::eq(device.library, programs.library()),
             "MTP program library mismatch"
         );
-        let project = |w: &CoreWeights<'_>, dtype| {
+        let [gate, up, down] = weights.shared;
+        let encoded = match &eh {
+            Eh::Encoded(w, ()) => Some(*w),
+            Eh::Native(..) => None,
+        };
+        let markers = (weights.mla.into_iter().chain(weights.shared))
+            .chain([weights.q_b, weights.o, weights.head])
+            .chain(encoded)
+            .map(|w| w.bits)
+            .collect::<Vec<_>>();
+        let project = |name: &str, w: &CoreWeights<'_>, dtype| {
             device.run(|| {
                 Projection::load_geometry_bits_base_only(
                     programs,
@@ -484,11 +489,22 @@ impl<'w, 'a> InputProjection<'w, 'a> {
                     dtype,
                 )
             })
+            .with_context(|| {
+                let hint = programs
+                    .family_metadata("dense_trellis_k6")
+                    .ok()
+                    .and_then(|family| dense_codes_hint(family, markers.iter().copied()))
+                    .map(|hint| format!(". {hint}"))
+                    .unwrap_or_default();
+                format!("GLM Flash MTP {name}: no usable {} program{hint}", codebook(w))
+            })
         };
-        let load = |w: &CoreWeights<'_>| -> Result<_> {
-            let mut p = project(w, TrellisDType::Bf16)?;
+        let load = |name: &str, w: &CoreWeights<'_>| -> Result<_> {
+            let mut p = project(name, w, TrellisDType::Bf16)?;
             if int8 {
-                device.run(|| decode::bind(&mut p, programs, rows))?;
+                device
+                    .run(|| decode::bind(&mut p, programs, rows))
+                    .with_context(|| format!("GLM Flash MTP {name}"))?;
             }
             Ok(p)
         };
@@ -501,14 +517,20 @@ impl<'w, 'a> InputProjection<'w, 'a> {
                     .run(|| Ok(DraftProjections::load_base_only(programs, &[shape], rows)?))?;
                 Eh::Native(w, projection)
             }
-            Eh::Fq6(w, ()) => Eh::Fq6(w, load(w)?),
+            Eh::Encoded(w, ()) => Eh::Encoded(w, load("eh_proj", w)?),
         };
-        let mla = [load(weights.mla[0])?, load(weights.mla[1])?];
-        let q_b = load(weights.q_b)?;
-        let o = load(weights.o)?;
-        let [gate, up, down] = weights.shared;
-        let shared = [load(gate)?, load(up)?, load(down)?];
-        let head = project(weights.head, TrellisDType::F32)?;
+        let mla = [
+            load("q_a_proj", weights.mla[0])?,
+            load("kv_a_proj_with_mqa", weights.mla[1])?,
+        ];
+        let q_b = load("q_b_proj", weights.q_b)?;
+        let o = load("o_proj", weights.o)?;
+        let shared = [
+            load("gate_proj", gate)?,
+            load("up_proj", up)?,
+            load("down_proj", down)?,
+        ];
+        let head = project("lm_head", weights.head, TrellisDType::F32)?;
         let mut layout = ProjectionLayout::new(&mla[0].program, rows)?;
         layout.merge(&ProjectionLayout::new(&mla[1].program, rows)?)?;
         layout.merge(&ProjectionLayout::new(&q_b.program, rows)?)?;
@@ -516,7 +538,7 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         for program in shared.iter().chain([&head]) {
             layout.merge(&ProjectionLayout::new(&program.program, rows)?)?;
         }
-        if let Eh::Fq6(_, projection) = &eh {
+        if let Eh::Encoded(_, projection) = &eh {
             layout.merge(&ProjectionLayout::new(&projection.program, rows)?)?;
         }
         let mut stacks = decode::Stacks::default();
@@ -527,7 +549,7 @@ impl<'w, 'a> InputProjection<'w, 'a> {
                 extents: layout.extents,
             };
             let envelope = match &eh {
-                Eh::Fq6(_, p) => Some(p),
+                Eh::Encoded(_, p) => Some(p),
                 _ => None,
             };
             let bytes = mla
@@ -771,7 +793,7 @@ impl InputLane<'_, '_> {
                     }
                     Ok(())
                 }
-                Eh::Fq6(eh, projection) => self.project(
+                Eh::Encoded(eh, projection) => self.project(
                     projection,
                     eh,
                     rows,
@@ -868,7 +890,7 @@ pub(super) fn check_mounted_input(
             ));
             (w.buffer, None)
         }
-        Eh::Fq6(w, ()) => {
+        Eh::Encoded(w, ()) => {
             assert!(std::ptr::eq(w, &weights.layers[&cfg.layers]["eh_proj"]));
             (w.payload.buffer, Some(scratch(w)?))
         }
@@ -1135,6 +1157,7 @@ fn glmf_dense_int8_nextn_startup_workspace_and_launches() -> Result<()> {
     let (mounted, weights) = mount_dense_with_mtp(&[device], &[target], &plan)?;
     let manifest = package(
         &cfg,
+        &[cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6],
         &[(256, 256, 1), (256, 2048, 1), (512, 256, 1)],
         Some((256, 512)),
         &[(256, vec![256, 256])],
@@ -1171,7 +1194,7 @@ fn glmf_dense_int8_nextn_startup_workspace_and_launches() -> Result<()> {
             .chain([&int8.q_b, &int8.o])
             .all(Projection::has_a8_decode)
     );
-    assert!(matches!(&int8.eh, Eh::Fq6(_,p) if p.has_a8_decode()));
+    assert!(matches!(&int8.eh, Eh::Encoded(_,p) if p.has_a8_decode()));
     assert!(!int8.head.has_a8_decode());
     let bytes = int8.workspace_bytes();
     let lane = int8.bind(bytes)?;
@@ -1235,5 +1258,135 @@ fn glmf_dense_int8_nextn_startup_workspace_and_launches() -> Result<()> {
             .to_string()
             .contains("suh")
     );
+    Ok(())
+}
+
+/// The drafter's matrices and the target's head run in any dense code, each on its own programs and with the workspace
+/// of fq6. Only gate and up in one code share an INT8 launch, and only `q_a` and `kv_a` in one code an input step.
+#[cfg(test)]
+#[test]
+fn glmf_nextn_matrices_may_have_any_dense_code() -> Result<()> {
+    use super::{DenseRank, mount_dense_with_mtp};
+    use cuteafd_loader_glm5_flash::{
+        families::glm5_flash::core_admission::fixture::package,
+        plan::families::glm5_flash::fitq2::generate_fixture_with_dense_codes,
+    };
+    use cuteafd_loader_io::formats::exl3_storage::{
+        FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::ExpertTileOrder,
+        plan::checkpoint::{CheckpointView, CoreView},
+    };
+    const CODES: [(&str, usize); 6] = [
+        ("fq6", FITQ_Q4K6),
+        ("plain8", 8),
+        ("fq4", 4),
+        ("fq4p5", FITQ_Q3K4P5),
+        ("fq5", FITQ_Q3K5),
+        ("fq5p5", FITQ_Q3K5P5),
+    ];
+    let mixed = |name: &str| match name.trim_end_matches(".weight").rsplit('.').next().unwrap() {
+        "lm_head" => "fq4p5",
+        "q_a_proj" | "up_proj" | "q_b_proj" => "fq5",
+        "kv_a_proj_with_mqa" | "gate_proj" | "eh_proj" => "fq5p5",
+        "o_proj" => "fq4",
+        "down_proj" => "plain8",
+        _ => "fq6",
+    };
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let mut workspaces = None;
+    for whole in CODES.map(Some).into_iter().chain([None]) {
+        let label = whole.map_or("mixed", |(code, _)| code);
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        generate_fixture_with_dense_codes(
+            dir.path(),
+            256,
+            512,
+            0,
+            Some("fq6"),
+            &[&["fq2", "fq3"], &["fq2", "fq3"]],
+            &["fq2p5", "fq3p5"],
+            |name| Some(whole.map_or_else(|| mixed(name), |(code, _)| code)),
+        )?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        let target = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
+        let plan = DenseRank::mtp(&view, ExpertTileOrder::InputMajor)?;
+        let (mounted, weights) = mount_dense_with_mtp(&[device], &[target], &plan)?;
+        check_mounted_input(&weights, &mounted[0], &cfg)?;
+        for w in weights.layers[&cfg.layers].values() {
+            let [n, k] = w.shape;
+            let bytes = cuteafd_loader_io::formats::exl3_storage::trellis_bytes(k, n, w.bits) + 4 * n;
+            assert_eq!(w.payload.buffer.bytes, bytes, "{label}");
+        }
+        let manifest = package(
+            &cfg,
+            &CODES.map(|(_, marker)| marker),
+            &[(256, 256, 1), (256, 2048, 1), (512, 256, 1)],
+            Some((256, 512)),
+            &[(256, vec![256, 256])],
+        )?;
+        fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+        let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+        let bind =
+            |request| InputProjection::load(&weights, &mounted[0], &cfg, &programs, 64, request);
+        let (exact, int8) = (bind(Request::EXACT)?, bind(Request::CORE_INT8)?);
+        for bound in [&exact, &int8] {
+            let Eh::Encoded(eh, projection) = &bound.eh else {
+                anyhow::bail!("{label}: eh_proj is encoded")
+            };
+            let w = &bound.weights;
+            for (weights, projection) in (w.mla.into_iter().chain(w.shared))
+                .zip(bound.mla.iter().chain(&bound.shared))
+                .chain([(*eh, projection), (w.q_b, &bound.q_b), (w.o, &bound.o)])
+                .chain([(w.head, &bound.head)])
+            {
+                let policy = projection.program.policy();
+                assert_eq!(policy.codebook, codebook(weights), "{label}");
+                assert_eq!(policy.bits, weights.width(), "{label}");
+            }
+        }
+        let shared = int8.weights.shared;
+        assert_eq!(int8.stacks.get([shared[0], shared[1]]).is_some(), whole.is_some(), "{label}");
+        assert_eq!(int8.reuse_mla, whole.is_some(), "{label}");
+        let bytes = [exact.workspace_bytes(), int8.workspace_bytes()];
+        // Without a stack, the joined rows of gate and up need no room.
+        if whole.is_some() {
+            assert_eq!(bytes, *workspaces.get_or_insert(bytes), "{label}");
+        }
+
+        // A default build runs fq6 and plain8; else the refusal names the matrix and the option.
+        let mut manifest = manifest;
+        manifest["families"]["dense_trellis_k6"]["row_policies"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|p| p["codebook"] == "fitq_q4k6" || p["codebook"] == "fitq_plain8");
+        let programs = library.programs()?.with_manifest_value(manifest)?;
+        let default =
+            InputProjection::load(&weights, &mounted[0], &cfg, &programs, 64, Request::EXACT);
+        let option = match label {
+            "fq6" | "plain8" => {
+                default?;
+                continue;
+            }
+            "mixed" => "fq4;fq4p5;fq5;fq5p5",
+            code => code,
+        };
+        let error = format!("{:#}", default.err().context("missing programs accepted")?);
+        assert!(
+            error.contains("GLM Flash MTP eh_proj: no usable fitq_")
+                && error.contains(&format!("CUTEAFD_FITQ_DENSE_CODES=\"{option}\"")),
+            "{label}: {error}"
+        );
+    }
     Ok(())
 }

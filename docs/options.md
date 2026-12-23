@@ -2001,25 +2001,34 @@ while `exact` stays the default (`98.265%` Top-1, lower KL `0.003223`, preservin
 ### FITQ dense core codes
 
 A FITQ 2.0 package may store every dense core matrix in a code of its own. Every coordinator build has the dense
-programs of `fq6` and `plain8`. Those of `fq4`, `fq4p5`, `fq5` and `fq5p5` are a build option for Hy4-flash:
-`CUTEAFD_FITQ_DENSE_CODES`, or `CUTEAFD_WIP_FITQ_DENSE_CODES` for a WIP slot, lists the codes to add, such as
-`"fq5;fq5p5"`. The default is empty. Other names are refused, and so is a build without Hy4-flash or GLM 5.3 Flash. GLM
-5.3 Flash builds get the same programs, but its engine takes only `fq6` and `plain8` so far.
+programs of `fq6` and `plain8`. Those of `fq4`, `fq4p5`, `fq5` and `fq5p5` are a build option for Hy4-flash and GLM 5.3
+Flash: `CUTEAFD_FITQ_DENSE_CODES`, or `CUTEAFD_WIP_FITQ_DENSE_CODES` for a WIP slot, lists the codes to add, such as
+`"fq5;fq5p5"`. The default is empty. Other names are refused, and so is a build without either family. On GLM 5.3 Flash
+the codes cover the core, the vocabulary head and the bundled MTP drafter, whose FITQ 2.0 serving is still pending
+(`#1133`).
 
-- **What a code adds:** for each matrix shape of Hy4-flash one 16-bit program with its live-row twin and one INT8
-  prefill program, 41 programs and 19 twins. `kv_b`, which is decoded once while loading, has neither a twin nor an INT8
-  program.
-- **What runs:** decode and verify steps run the 16-bit program at every row count, and prefill follows
-  `EXL3_PREFILL`, as for `fq6`. The memory plan counts each matrix at the size of its own code.
-- **Missing programs:** the launch is refused before any weight is loaded. The message names the matrices and the
-  option with every code the package needs.
+- **What a code adds:** for each matrix shape one 16-bit program, with a live-row twin, and one INT8 prefill program: 41
+  programs and 19 twins for Hy4-flash, 37 programs and 18 twins for GLM 5.3 Flash. Hy4-flash's `kv_b`, which is decoded
+  once while loading, and the vocabulary head have neither a twin nor an INT8 program.
+- **INT8 decode:** a build with `glmf` in `CUTEAFD_FITQ_A8_DECODE` also adds the INT8 decode programs of each code for
+  GLM 5.3 Flash, 34 more. Matrices that share a launch (KDA `q` and `k`, gate and up) must have one code for it; in
+  different codes each runs alone, with the same bits. Hy4-flash decodes every code at 16 bits.
+- **What runs:** decode and verify steps run the same programs at every row count, at 16 bits unless
+  [`EXL3_DECODE`](#fitq-int8-decode) asks for INT8, and prefill follows `EXL3_PREFILL`, as for `fq6`. The memory plan
+  counts each matrix at the size of its own code.
+- **Missing programs:** the launch is refused before any weight is loaded. The message names a matrix without a program
+  (Hy4-flash: all of them) and the option with every code the package needs. A WIP build for a package with a
+  core matrix in a code that `CUTEAFD_WIP_FITQ_DENSE_CODES` does not name is refused before it starts.
 - **Speed:** `fq4p5`, `fq5` and `fq5p5` run general kernels, without the tuned RTX decode and wide prefill kernels of
-  `fq4`, `fq6` and `plain8`. One 16-bit decode launch of a 16384x3072 matrix takes 41 us in `fq5p5` and 30 us in `fq6`
-  for 1 or 16 rows, and 72 and 41 us for 64 rows (one RTX PRO 6000, #1183). Two such matrices in `fq5p5` therefore add
-  about 20 us to a decode step with up to 16 rows and about 60 us with 64. `fq4p5`, `fq5` and prefill were not timed.
+  `fq4`, `fq6` and `plain8`. One 16-bit decode launch of a matrix with 16384 inputs and 3072 outputs takes 41 us for 1
+  row, 42 us for 16 and 72 us for 64 in `fq5p5`, and 30, 30 and 41 us in `fq6` (one RTX PRO 6000, #1183). Extrapolated
+  from this shape, two such matrices in `fq5p5` add about 20 us to a decode step with up to 16 rows and about 60 us with
+  64. A matrix with 3072 inputs and 16384 outputs differs by less at 16 rows (42 and 35 us). `fq4p5`, `fq5`, prefill and
+  INT8 decode were not timed.
 - **Check a build before a package uses it:** the ignored test `fitq2_dense_programs_match_the_host_decoder` in
   `cuteafd-daemon-shared` compares every program of the codes in `CUTEAFD_DENSE_CODES` with a decoder on the host, at the
-  shapes the build has. It needs one RTX.
+  shapes the build has, INT8 decode included. `fitq2_stacked_int8_decode_has_the_bits_of_single_launches` does the same
+  for the shared INT8 launches. Both need one RTX.
 
 ## Media
 

@@ -459,7 +459,7 @@ mod tests {
             }
             generate_sparse_checkpoint(dir.path(), 1, cfg.layers, None, &signs, &linears, &exact);
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            assert!(plan_dense_staging(&view, &Default::default(), 0, 1, |_| None)?.is_empty());
+            assert!(plan_dense_staging(&view, &Default::default(), &[6, 8], 0, 1, |_| None)?.is_empty());
             assert!(plan_routed_staging(&view, 1, 0, false, false, order)?.is_empty());
             let plan = MtpQuantized::plan(&view, &cfg, order);
             if code != "fq6" {

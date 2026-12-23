@@ -629,8 +629,9 @@ _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 # Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes have the same).
 _FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
                           'hy4_flash': 'hy4f'}
-# Hy4-flash core linears run fq6 or plain8 dense programs; no other code has one for its shapes.
-_HY4F_CORE_CODE = 'fq6'
+# Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
+_FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'hy4_flash': 'Hy4-flash'}
+_FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
 _HY4F_VISION_PREFIX = 'vit.'
 _FITQ2_NAME_KEYS = frozenset({'embedding', 'experts', 'head', 'layers'})
@@ -939,6 +940,7 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
     draft_prefix = None
     if family == 'glm5_flash' and backbone_layers and text.get('num_nextn_predict_layers') == 1:
         draft_prefix = f'model.language_model.layers.{backbone_layers}.mlp.experts.'
+    dense_codes = {'fq6', *os.environ.get(_FITQ2_DENSE_CODES_KEY, '').split(';')}
     draft_codes: dict[str, set[str]] = {}
     layer_codes: dict[str, set[str]] = {}
     for name, record in tensors.items():
@@ -984,9 +986,9 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                 code = record.get('code')
                 if not isinstance(code, str) or not code:
                     raise ValueError(f'FITQ 2.0 packed linear {name} in {manifest_path} is missing code')
-                if family == 'hy4_flash' and not routed and code != _HY4F_CORE_CODE:
-                    raise ValueError(f'Hy4-flash core linear {name} in {manifest_path} has code {code!r}; its dense '
-                                     f'programs decode {_HY4F_CORE_CODE} and plain8 only')
+                if family in _FITQ2_DENSE_CODE_FAMILIES and not routed and code not in dense_codes:
+                    raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
+                                     f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
         if not routed:
             continue
         if kind != 'packed':

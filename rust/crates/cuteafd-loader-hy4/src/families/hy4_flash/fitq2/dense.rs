@@ -5,7 +5,7 @@
 use cuteafd_ffi::dense_trellis::{validate_fitq_abi, validate_package_a8, validate_package_geometry_bits, TrellisDType};
 use anyhow::anyhow;
 use cuteafd_loader_io::formats::exl3_storage::core_width;
-use cuteafd_loader_placement::formats::fitq2::dense_codes_option;
+use cuteafd_loader_placement::formats::fitq2::dense_codes_hint;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
 use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy};
 
@@ -150,14 +150,12 @@ impl DensePrograms {
             }
             cards.push(DenseCard { staging, scratch, load_bytes });
         }
-        // A default build has no programs for some codes: then the error names the option that adds them.
-        let lacks = |key: &ProgramKey| !programs["families"]["dense_trellis_k6"]["row_policies"].as_array()
-            .is_some_and(|policies| policies.iter().any(|policy| policy["codebook"] == key.codebook));
-        let option = found.iter().any(|((key, _), layout)| layout.is_none() && lacks(key))
-            .then(|| dense_codes_option(catalog.core.values().chain(catalog.decoded.values()).map(|matrix| matrix.bits))).flatten();
-        refuse(&refusals, "cannot run on the installed programs").map_err(|error| match &option {
-            Some(option) => anyhow!("{error}. A build with {option} has the programs of these codes"),
-            None => error,
+        refuse(&refusals, "cannot run on the installed programs").map_err(|error| {
+            let markers = catalog.core.values().chain(catalog.decoded.values()).map(|matrix| matrix.bits);
+            match dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers) {
+                Some(hint) => anyhow!("{error}. {hint}"),
+                None => error,
+            }
         })?;
         let host_rows = catalog.roles.iter().filter(|(_, role)| **role == Role::HostRows)
             .map(|(name, _)| name.clone()).collect();
