@@ -287,6 +287,11 @@ pub trait Family: Sync {
     fn fitq2_dense_accounting(&self, _ctx: &super::fitq2::Fitq2PlanContext<'_>)
         -> anyhow::Result<Option<super::fitq2::ResidentAccounting>> { Ok(None) }
 
+    /// What a FITQ 2.0 package holds, by component, with the tensors that have no program as rejections.
+    /// An error means the package itself is wrong. A family without a catalog returns nothing.
+    fn fitq2_components(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView)
+        -> anyhow::Result<Vec<super::ComponentPlan>> { Ok(Vec::new()) }
+
     /// Dense FITQ weights use each family's existing shape and partition rules.
     /// None leaves the layout unpriced when the family has no such rules.
     fn fitq2_dense_slices(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,

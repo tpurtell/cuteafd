@@ -1585,6 +1585,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     };
     let family = input.family();
     if let Some(view) = native_fitq {
+        report.components = family.map_or(Ok(Vec::new()), |family| family.fitq2_components(view))?;
         fitq2::inspect(&mut report, view, options, family)?;
     } else {
         report.quantization = modelopt.as_ref().map(|m| m.summary());

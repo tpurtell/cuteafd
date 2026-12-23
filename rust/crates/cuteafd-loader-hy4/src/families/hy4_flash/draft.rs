@@ -89,6 +89,53 @@ pub fn matrix_shapes(cfg: &Hy4FlashConfig, layer: usize) -> [(&'static str, [usi
     ]
 }
 
+/// The norms of one drafter layer.
+fn layer_norms(cfg: &Hy4FlashConfig) -> [(&'static str, usize); 5] {
+    [
+        ("input_layernorm.weight", cfg.hidden),
+        ("post_attention_layernorm.weight", cfg.hidden),
+        ("self_attn.q_a_layernorm.weight", cfg.q_lora_rank),
+        ("self_attn.kv_a_layernorm.weight", cfg.kv_lora_rank),
+        ("self_attn.post_proj_norm.weight", cfg.hidden),
+    ]
+}
+
+/// The drafter's tensors outside its layers. The pinned vendor proposal path explicitly skips
+/// [`CONFIDENCE_HEAD`]: shared history calibrates from verifier outcomes, as for unscored MTP.
+fn shared_shapes(h: usize) -> [(&'static str, Vec<usize>); 10] {
+    [
+        ("mtp_fusion.enorm.weight", vec![h]),
+        ("mtp_fusion.hnorm.weight", vec![h]),
+        ("mtp_fusion.gate", vec![h]),
+        ("mtp_fusion.eh_proj.weight", vec![h, 2 * h]),
+        ("hidden_correction.hidden_norm.weight", vec![h]),
+        ("hidden_correction.embed_norm.weight", vec![h]),
+        ("hidden_correction.gate_proj.weight", vec![h, 2 * h]),
+        ("hidden_correction.up_proj.weight", vec![h, 2 * h]),
+        ("hidden_correction.down_proj.weight", vec![h, h]),
+        ("final_norm.weight", vec![h]),
+    ]
+}
+
+/// Drafter tensors a checkpoint may hold and no program reads.
+pub const CONFIDENCE_HEAD: &str = "model.dfly_layers.confidence_head.";
+
+/// Every tensor [`DraftWeights::plan`] reads, with its shape. All are BF16 in an unencoded drafter.
+pub fn tensor_shapes(text: &Hy4FlashConfig, cfg: &Hy4DflyConfig) -> BTreeMap<String, Vec<usize>> {
+    let mut out = BTreeMap::new();
+    for (stage, &layer) in cfg.target_kv_layers.iter().enumerate() {
+        for (suffix, shape) in matrix_shapes(text, layer) {
+            out.insert(format!("{PREFIX}{stage}.{suffix}.weight"), shape.to_vec());
+        }
+        for (suffix, width) in layer_norms(text) {
+            out.insert(format!("{PREFIX}{stage}.{suffix}"), vec![width]);
+        }
+        out.insert(format!("{PREFIX}{stage}.self_attn.learnable_sink_param"), vec![text.attention(layer).heads]);
+    }
+    out.extend(shared_shapes(text.hidden).into_iter().map(|(suffix, shape)| (format!("{PREFIX}{suffix}"), shape)));
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct DraftWeights {
     pub rank: usize,
@@ -181,13 +228,7 @@ impl DraftWeights {
                     views.insert(name, full_bytes / eff_ranks);
                 }
             }
-            for (suffix, width) in [
-                ("input_layernorm.weight", text.hidden),
-                ("post_attention_layernorm.weight", text.hidden),
-                ("self_attn.q_a_layernorm.weight", text.q_lora_rank),
-                ("self_attn.kv_a_layernorm.weight", text.kv_lora_rank),
-                ("self_attn.post_proj_norm.weight", text.hidden),
-            ] {
+            for (suffix, width) in layer_norms(text) {
                 add_bf16(
                     checkpoint,
                     &mut views,
@@ -206,21 +247,7 @@ impl DraftWeights {
             views.insert(name, (heads / tp) * 4);
         }
         if rank == 0 {
-            let h = text.hidden;
-            // The pinned vendor proposal path explicitly skips confidence_head.*.
-            // Shared history calibrates from verifier outcomes, as for unscored MTP.
-            for (suffix, shape) in [
-                ("mtp_fusion.enorm.weight", vec![h]),
-                ("mtp_fusion.hnorm.weight", vec![h]),
-                ("mtp_fusion.gate", vec![h]),
-                ("mtp_fusion.eh_proj.weight", vec![h, 2 * h]),
-                ("hidden_correction.hidden_norm.weight", vec![h]),
-                ("hidden_correction.embed_norm.weight", vec![h]),
-                ("hidden_correction.gate_proj.weight", vec![h, 2 * h]),
-                ("hidden_correction.up_proj.weight", vec![h, 2 * h]),
-                ("hidden_correction.down_proj.weight", vec![h, h]),
-                ("final_norm.weight", vec![h]),
-            ] {
+            for (suffix, shape) in shared_shapes(text.hidden) {
                 add_bf16(checkpoint, &mut views, format!("{PREFIX}{suffix}"), &shape)?;
             }
         }

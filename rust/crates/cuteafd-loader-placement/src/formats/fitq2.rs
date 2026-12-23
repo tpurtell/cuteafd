@@ -362,8 +362,11 @@ fn exported_pair(codes: &BTreeSet<usize>) -> Option<[usize; 2]> {
 /// that pair, also when it holds only one of its codes); otherwise `Slots` (3+ codes, or codes no
 /// pair program decodes, such as the low pairs), whose codes must all lie in one slot class.
 pub fn fitq2_routed_abi(view: &CheckpointView) -> Result<Fitq2RoutedAbi> {
+    routed_abi_of(&fitq2_layer_codes(view)?)
+}
+
+fn routed_abi_of(codes: &BTreeMap<String, BTreeSet<usize>>) -> Result<Fitq2RoutedAbi> {
     use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-    let codes = fitq2_layer_codes(view)?;
     if codes.is_empty() {
         return Ok(Fitq2RoutedAbi::Paired);
     }
@@ -371,7 +374,7 @@ pub fn fitq2_routed_abi(view: &CheckpointView) -> Result<Fitq2RoutedAbi> {
     if exported_pair(&all).is_some() {
         return Ok(Fitq2RoutedAbi::Paired);
     }
-    for (prefix, layer) in &codes {
+    for (prefix, layer) in codes {
         fitq2_slot_tiers(layer).with_context(|| prefix.clone())?;
     }
     SlotClass::for_codes(all)
@@ -387,7 +390,16 @@ pub fn fitq2_shared_routed_programs(
     gated: bool,
     pair: impl FnOnce() -> Result<Vec<usize>>,
 ) -> Result<Fitq2RoutedPrograms> {
-    match fitq2_routed_abi(view)? {
+    fitq2_routed_programs_of(&fitq2_layer_codes(view)?, gated, pair)
+}
+
+/// [`fitq2_shared_routed_programs`] for the routed codes of each layer.
+pub fn fitq2_routed_programs_of(
+    codes: &BTreeMap<String, BTreeSet<usize>>,
+    gated: bool,
+    pair: impl FnOnce() -> Result<Vec<usize>>,
+) -> Result<Fitq2RoutedPrograms> {
+    match routed_abi_of(codes)? {
         Fitq2RoutedAbi::Paired => {
             let tiers = pair()?;
             let pair = <[usize; 2]>::try_from(tiers.as_slice())
@@ -395,7 +407,6 @@ pub fn fitq2_shared_routed_programs(
             Ok(Fitq2RoutedPrograms::Paired(pair))
         }
         Fitq2RoutedAbi::Slots => {
-            let codes = fitq2_layer_codes(view)?;
             Fitq2RoutedPrograms::slots(codes.iter().map(|(prefix, codes)| (prefix.clone(), codes)), gated)
         }
     }
@@ -2542,7 +2553,6 @@ pub fn dense_slices(
     expected: &BTreeMap<String, Vec<usize>>,
     split: impl Fn(&str) -> Option<CoreSplit>,
 ) -> Result<BTreeMap<String, DenseSlice>> {
-    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
     let manifest = view.fitq2().context("missing FITQ manifest")?;
     let projections = core(
         view,
@@ -2562,35 +2572,25 @@ pub fn dense_slices(
     projections
         .into_iter()
         .map(|(stem, p)| {
-            let tp = if p.split == CoreSplit::Whole {
-                1
-            } else {
-                ranks
-            };
-            let side = if p.split == CoreSplit::Input {
-                TrellisSide::Input
-            } else {
-                TrellisSide::Output
-            };
-            let layout = CoreWeightLayout::new(&p, side, 0, tp).with_context(|| stem.clone())?;
-            let [payload, input_signs, output_signs] = layout.allocation_extents();
-            let row_scales = layout.codebook.row_scale_bytes(layout.shape[0]) as u64;
-            let bytes = MatrixBytes {
-                tiles: payload - row_scales,
-                row_scales,
-                input_signs,
-                output_signs,
-            };
-            Ok((
-                stem,
-                DenseSlice {
-                    tp,
-                    shape: layout.shape,
-                    bytes,
-                },
-            ))
+            let slice = dense_slice(&p, ranks).with_context(|| stem.clone())?;
+            Ok((stem, slice))
         })
         .collect()
+}
+
+/// What one participating device holds of `projection` when `ranks` devices split it.
+pub fn dense_slice(projection: &CoreProjection, ranks: usize) -> Result<DenseSlice> {
+    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+    let (tp, side) = match projection.split {
+        CoreSplit::Whole => (1, TrellisSide::Output),
+        CoreSplit::Output => (ranks, TrellisSide::Output),
+        CoreSplit::Input => (ranks, TrellisSide::Input),
+    };
+    let layout = CoreWeightLayout::new(projection, side, 0, tp)?;
+    let [payload, input_signs, output_signs] = layout.allocation_extents();
+    let row_scales = layout.codebook.row_scale_bytes(layout.shape[0]) as u64;
+    let bytes = MatrixBytes { tiles: payload - row_scales, row_scales, input_signs, output_signs };
+    Ok(DenseSlice { tp, shape: layout.shape, bytes })
 }
 
 fn local(record: &Record, projection: &str, world: usize) -> Result<MatrixBytes> {

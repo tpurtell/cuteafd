@@ -9,11 +9,14 @@
 //! tensor headers, and `cuteafd-mc.json` view / `engram_fp8` declarations.
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 
+use crate::families::hy4_flash::fitq2::Catalog;
 use crate::{families::hy4_flash::weight_layout::core_contract, families::hy4_flash::weight_layout::HEAD_STEM};
 use crate::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig, families::hy4_flash::Hy4VisionConfig};
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::format::Encoding, plan::format::QuantOperand, plan::names::indexed};
 use cuteafd_loader_plan::{plan::family::*, plan::spec::*};
 
@@ -59,116 +62,124 @@ pub struct Model {
     pub expert_storage: BTreeMap<usize, ExpertStorage>,
 }
 
+/// Every tensor of the target model, keyed by stem ([`Contract::bare`] tensors by name): role, shape and the
+/// form it is stored in before any encoding.
+pub fn target_contracts(cfg: &Hy4FlashConfig) -> Result<BTreeMap<String, Contract>> {
+    let (h, v, hc) = (cfg.hidden, cfg.vocab_size, cfg.hc_mult);
+
+    let mut contracts = BTreeMap::new();
+    let mut add = |stem: String, role: TensorRole, shape: Vec<usize>, storage: Storage, companions: Vec<&'static str>, bare: bool| {
+        contracts.insert(stem, Contract { role, shape, storage, companions, bare });
+    };
+
+    // Globals
+    add("model.embed_tokens".into(), TensorRole::new(Component::Embedding), vec![v, h], Storage::Bf16, vec![], false);
+    add(HEAD_STEM.into(), TensorRole::new(Component::LmHead), vec![v, h], Storage::Bf16, vec![], false);
+    add("model.norm".into(), TensorRole::new(Component::Norm), vec![h], Storage::Bf16, vec![], false);
+    add("model.hc_head.hc_head_fn".into(), TensorRole::new(Component::HyperConnection), vec![hc, hc * h], Storage::F32, vec![], true);
+    add("model.hc_head.hc_head_base".into(), TensorRole::new(Component::HyperConnection), vec![hc], Storage::F32, vec![], true);
+    add("model.hc_head.hc_head_scale".into(), TensorRole::new(Component::HyperConnection), vec![1], Storage::F32, vec![], true);
+
+    for layer in 0..cfg.layers {
+        let base = format!("model.layers.{layer}");
+        let at = |c| TensorRole::layer(c, layer);
+        let attn = cfg.attention(layer);
+
+        // Layer norms + 4-stream iHC
+        add(format!("{base}.input_layernorm"), at(Component::Norm), vec![h], Storage::Bf16, vec![], false);
+        add(format!("{base}.post_attention_layernorm"), at(Component::Norm), vec![h], Storage::Bf16, vec![], false);
+        for tag in ["hc_attn_layer", "hc_mlp_layer"] {
+            let p = format!("{base}.{tag}.hc_pre");
+            add(format!("{p}.hc_fn"), at(Component::HyperConnection), vec![2 * hc, hc * h], Storage::F32, vec![], true);
+            add(format!("{p}.hc_base"), at(Component::HyperConnection), vec![2 * hc], Storage::F32, vec![], true);
+            add(format!("{p}.hc_scale"), at(Component::HyperConnection), vec![2], Storage::F32, vec![], true);
+        }
+
+        // Attention
+        let a = format!("{base}.self_attn");
+        add(format!("{a}.q_a_proj"), at(Component::Attention), vec![cfg.q_lora_rank, h], Storage::Bf16, vec![], false);
+        add(format!("{a}.q_a_layernorm"), at(Component::Attention), vec![cfg.q_lora_rank], Storage::Bf16, vec![], false);
+        add(format!("{a}.q_b_proj"), at(Component::Attention), vec![attn.heads * attn.qk_head_dim(), cfg.q_lora_rank], Storage::Bf16, vec![], false);
+        add(format!("{a}.kv_a_proj_with_mqa"), at(Component::Attention), vec![cfg.kv_lora_rank + attn.qk_rope_dim, h], Storage::Bf16, vec![], false);
+        add(format!("{a}.kv_a_layernorm"), at(Component::Attention), vec![cfg.kv_lora_rank], Storage::Bf16, vec![], false);
+        add(format!("{a}.kv_b_proj"), at(Component::Attention), vec![attn.heads * (attn.qk_nope_dim + attn.v_head_dim), cfg.kv_lora_rank], Storage::Bf16, vec![], false);
+        add(format!("{a}.linear_gate"), at(Component::Attention), vec![attn.heads * attn.v_head_dim, h], Storage::Bf16, vec![], false);
+        add(format!("{a}.o_proj"), at(Component::Attention), vec![h, attn.heads * attn.v_head_dim], Storage::Bf16, vec![], false);
+        add(format!("{a}.post_proj_norm"), at(Component::Attention), vec![h], Storage::Bf16, vec![], false);
+        add(format!("{a}.learnable_sink_param"), at(Component::Attention), vec![attn.heads], Storage::F32, vec![], true);
+
+        // Compressed indexer (DSA layers)
+        if attn.sparse {
+            let d = cfg.indexer_head_dim;
+            let n = cfg.indexer_heads;
+            let ip = format!("{a}.compressed_indexer");
+            add(format!("{ip}.query_projection"), at(Component::Indexer), vec![n * d, cfg.q_lora_rank], Storage::Bf16, vec![], false);
+            add(format!("{ip}.head_weight_projection"), at(Component::Indexer), vec![n, h], Storage::Bf16, vec![], false);
+            add(format!("{ip}.token_key_projection"), at(Component::Indexer), vec![d, h], Storage::Bf16, vec![], false);
+            add(format!("{ip}.token_key_norm"), at(Component::Indexer), vec![d], Storage::Bf16, vec![], false);
+            add(format!("{ip}.key_norm"), at(Component::Indexer), vec![d], Storage::F32, vec![], false);
+            add(format!("{ip}.key_value_projection"), at(Component::Indexer), vec![d, d], Storage::F32, vec![], false);
+            add(format!("{ip}.key_gate_projection"), at(Component::Indexer), vec![d, d], Storage::F32, vec![], false);
+            add(format!("{ip}.intra_group_ape"), at(Component::Indexer), vec![cfg.indexer_compress_ratio, d], Storage::F32, vec![], true);
+        }
+
+        // FFN: dense vs LatentMoE
+        if cfg.dense_layer[layer] {
+            add(format!("{base}.mlp.gate_proj"), at(Component::DenseFfn), vec![cfg.intermediate, h], Storage::Bf16, vec![], false);
+            add(format!("{base}.mlp.up_proj"), at(Component::DenseFfn), vec![cfg.intermediate, h], Storage::Bf16, vec![], false);
+            add(format!("{base}.mlp.down_proj"), at(Component::DenseFfn), vec![h, cfg.intermediate], Storage::Bf16, vec![], false);
+            add(format!("{base}.mlp.post_fc2_norm"), at(Component::DenseFfn), vec![h], Storage::Bf16, vec![], false);
+        } else {
+            let shared = cfg.moe_intermediate * cfg.shared_experts;
+            add(format!("{base}.mlp.gate"), at(Component::Router), vec![cfg.experts, h], Storage::Bf16, vec![], false);
+            add(format!("{base}.mlp.gate.e_score_correction_bias"), at(Component::Router), vec![cfg.experts], Storage::F32, vec![], true);
+            add(format!("{base}.mlp.routed_expert_down_proj"), at(Component::LatentProjection), vec![cfg.routed_expert_hidden, h], Storage::Bf16, vec![], false);
+            add(format!("{base}.mlp.routed_expert_up_proj"), at(Component::LatentProjection), vec![h, cfg.routed_expert_hidden], Storage::Bf16, vec![], false);
+            add(format!("{base}.mlp.combine_output_norm"), at(Component::LatentProjection), vec![h], Storage::Bf16, vec![], false);
+            add(format!("{base}.mlp.shared_experts.gate_proj"), at(Component::SharedExpert), vec![shared, h], Storage::Bf16, vec![], false);
+            add(format!("{base}.mlp.shared_experts.up_proj"), at(Component::SharedExpert), vec![shared, h], Storage::Bf16, vec![], false);
+            add(format!("{base}.mlp.shared_experts.down_proj"), at(Component::SharedExpert), vec![h, shared], Storage::Bf16, vec![], false);
+        }
+
+        // Engram layers (1, 11, 21, 31)
+        if let Some(rows) = cfg.engram_rows(layer) {
+            let ep = format!("{base}.engram_layer");
+            let w = cfg.engram_head_width();
+            let concat = cfg.engram_concat_width();
+            add(
+                format!("{ep}.multi_head_embedding.embedding"),
+                at(Component::MappedTable),
+                vec![usize::try_from(rows)?, w],
+                Storage::MappedEngram,
+                vec![],
+                false,
+            );
+            add(format!("{ep}.lookup_table"), at(Component::TableProjection), vec![cfg.engram_lookup_table_size], Storage::I32, vec![], true);
+            add(format!("{ep}.unified_pre_gamma"), at(Component::TableProjection), vec![h], Storage::Bf16, vec![], true);
+            add(format!("{ep}.value_proj"), at(Component::TableProjection), vec![h, concat], Storage::Bf16, vec!["bias"], false);
+            for j in 0..cfg.engram_total_heads() {
+                add(format!("{ep}.lookup_per_head_norms.{j}"), at(Component::TableProjection), vec![w], Storage::Bf16, vec![], false);
+            }
+            for j in 0..hc {
+                add(format!("{ep}.key_projs.{j}"), at(Component::TableProjection), vec![h, concat], Storage::Bf16, vec!["bias"], false);
+                add(format!("{ep}.norm_key.{j}"), at(Component::TableProjection), vec![h], Storage::Bf16, vec![], false);
+                add(format!("{ep}.norm_query.{j}"), at(Component::TableProjection), vec![h], Storage::Bf16, vec![], false);
+                add(format!("{ep}.unified_per_hc_scales.{j}"), at(Component::TableProjection), vec![h], Storage::Bf16, vec![], true);
+            }
+        }
+    }
+    Ok(contracts)
+}
+
 impl Model {
     pub fn open(checkpoint: &Checkpoint) -> Result<Self> {
+        ensure!(checkpoint.view.as_ref().is_none_or(|view| view.fitq2().is_none()),
+            "Hy4-flash cannot start from a FITQ 2.0 package yet; cuteafd plan shows what it holds");
         let cfg = Hy4FlashConfig::from_hf(&checkpoint.config)?;
         cfg.release_geometry()?;
         let dfly = Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?;
         let vision = Hy4VisionConfig::from_hf(&checkpoint.config)?;
-        let (h, v, hc) = (cfg.hidden, cfg.vocab_size, cfg.hc_mult);
-
-        let mut contracts = BTreeMap::new();
-        let mut add = |stem: String, role: TensorRole, shape: Vec<usize>, storage: Storage, companions: Vec<&'static str>, bare: bool| {
-            contracts.insert(stem, Contract { role, shape, storage, companions, bare });
-        };
-
-        // Globals
-        add("model.embed_tokens".into(), TensorRole::new(Component::Embedding), vec![v, h], Storage::Bf16, vec![], false);
-        add(HEAD_STEM.into(), TensorRole::new(Component::LmHead), vec![v, h], Storage::Bf16, vec![], false);
-        add("model.norm".into(), TensorRole::new(Component::Norm), vec![h], Storage::Bf16, vec![], false);
-        add("model.hc_head.hc_head_fn".into(), TensorRole::new(Component::HyperConnection), vec![hc, hc * h], Storage::F32, vec![], true);
-        add("model.hc_head.hc_head_base".into(), TensorRole::new(Component::HyperConnection), vec![hc], Storage::F32, vec![], true);
-        add("model.hc_head.hc_head_scale".into(), TensorRole::new(Component::HyperConnection), vec![1], Storage::F32, vec![], true);
-
-        for layer in 0..cfg.layers {
-            let base = format!("model.layers.{layer}");
-            let at = |c| TensorRole::layer(c, layer);
-            let attn = cfg.attention(layer);
-
-            // Layer norms + 4-stream iHC
-            add(format!("{base}.input_layernorm"), at(Component::Norm), vec![h], Storage::Bf16, vec![], false);
-            add(format!("{base}.post_attention_layernorm"), at(Component::Norm), vec![h], Storage::Bf16, vec![], false);
-            for tag in ["hc_attn_layer", "hc_mlp_layer"] {
-                let p = format!("{base}.{tag}.hc_pre");
-                add(format!("{p}.hc_fn"), at(Component::HyperConnection), vec![2 * hc, hc * h], Storage::F32, vec![], true);
-                add(format!("{p}.hc_base"), at(Component::HyperConnection), vec![2 * hc], Storage::F32, vec![], true);
-                add(format!("{p}.hc_scale"), at(Component::HyperConnection), vec![2], Storage::F32, vec![], true);
-            }
-
-            // Attention
-            let a = format!("{base}.self_attn");
-            add(format!("{a}.q_a_proj"), at(Component::Attention), vec![cfg.q_lora_rank, h], Storage::Bf16, vec![], false);
-            add(format!("{a}.q_a_layernorm"), at(Component::Attention), vec![cfg.q_lora_rank], Storage::Bf16, vec![], false);
-            add(format!("{a}.q_b_proj"), at(Component::Attention), vec![attn.heads * attn.qk_head_dim(), cfg.q_lora_rank], Storage::Bf16, vec![], false);
-            add(format!("{a}.kv_a_proj_with_mqa"), at(Component::Attention), vec![cfg.kv_lora_rank + attn.qk_rope_dim, h], Storage::Bf16, vec![], false);
-            add(format!("{a}.kv_a_layernorm"), at(Component::Attention), vec![cfg.kv_lora_rank], Storage::Bf16, vec![], false);
-            add(format!("{a}.kv_b_proj"), at(Component::Attention), vec![attn.heads * (attn.qk_nope_dim + attn.v_head_dim), cfg.kv_lora_rank], Storage::Bf16, vec![], false);
-            add(format!("{a}.linear_gate"), at(Component::Attention), vec![attn.heads * attn.v_head_dim, h], Storage::Bf16, vec![], false);
-            add(format!("{a}.o_proj"), at(Component::Attention), vec![h, attn.heads * attn.v_head_dim], Storage::Bf16, vec![], false);
-            add(format!("{a}.post_proj_norm"), at(Component::Attention), vec![h], Storage::Bf16, vec![], false);
-            add(format!("{a}.learnable_sink_param"), at(Component::Attention), vec![attn.heads], Storage::F32, vec![], true);
-
-            // Compressed indexer (DSA layers)
-            if attn.sparse {
-                let d = cfg.indexer_head_dim;
-                let n = cfg.indexer_heads;
-                let ip = format!("{a}.compressed_indexer");
-                add(format!("{ip}.query_projection"), at(Component::Indexer), vec![n * d, cfg.q_lora_rank], Storage::Bf16, vec![], false);
-                add(format!("{ip}.head_weight_projection"), at(Component::Indexer), vec![n, h], Storage::Bf16, vec![], false);
-                add(format!("{ip}.token_key_projection"), at(Component::Indexer), vec![d, h], Storage::Bf16, vec![], false);
-                add(format!("{ip}.token_key_norm"), at(Component::Indexer), vec![d], Storage::Bf16, vec![], false);
-                add(format!("{ip}.key_norm"), at(Component::Indexer), vec![d], Storage::F32, vec![], false);
-                add(format!("{ip}.key_value_projection"), at(Component::Indexer), vec![d, d], Storage::F32, vec![], false);
-                add(format!("{ip}.key_gate_projection"), at(Component::Indexer), vec![d, d], Storage::F32, vec![], false);
-                add(format!("{ip}.intra_group_ape"), at(Component::Indexer), vec![cfg.indexer_compress_ratio, d], Storage::F32, vec![], true);
-            }
-
-            // FFN: dense vs LatentMoE
-            if cfg.dense_layer[layer] {
-                add(format!("{base}.mlp.gate_proj"), at(Component::DenseFfn), vec![cfg.intermediate, h], Storage::Bf16, vec![], false);
-                add(format!("{base}.mlp.up_proj"), at(Component::DenseFfn), vec![cfg.intermediate, h], Storage::Bf16, vec![], false);
-                add(format!("{base}.mlp.down_proj"), at(Component::DenseFfn), vec![h, cfg.intermediate], Storage::Bf16, vec![], false);
-                add(format!("{base}.mlp.post_fc2_norm"), at(Component::DenseFfn), vec![h], Storage::Bf16, vec![], false);
-            } else {
-                let shared = cfg.moe_intermediate * cfg.shared_experts;
-                add(format!("{base}.mlp.gate"), at(Component::Router), vec![cfg.experts, h], Storage::Bf16, vec![], false);
-                add(format!("{base}.mlp.gate.e_score_correction_bias"), at(Component::Router), vec![cfg.experts], Storage::F32, vec![], true);
-                add(format!("{base}.mlp.routed_expert_down_proj"), at(Component::LatentProjection), vec![cfg.routed_expert_hidden, h], Storage::Bf16, vec![], false);
-                add(format!("{base}.mlp.routed_expert_up_proj"), at(Component::LatentProjection), vec![h, cfg.routed_expert_hidden], Storage::Bf16, vec![], false);
-                add(format!("{base}.mlp.combine_output_norm"), at(Component::LatentProjection), vec![h], Storage::Bf16, vec![], false);
-                add(format!("{base}.mlp.shared_experts.gate_proj"), at(Component::SharedExpert), vec![shared, h], Storage::Bf16, vec![], false);
-                add(format!("{base}.mlp.shared_experts.up_proj"), at(Component::SharedExpert), vec![shared, h], Storage::Bf16, vec![], false);
-                add(format!("{base}.mlp.shared_experts.down_proj"), at(Component::SharedExpert), vec![h, shared], Storage::Bf16, vec![], false);
-            }
-
-            // Engram layers (1, 11, 21, 31)
-            if let Some(rows) = cfg.engram_rows(layer) {
-                let ep = format!("{base}.engram_layer");
-                let w = cfg.engram_head_width();
-                let concat = cfg.engram_concat_width();
-                add(
-                    format!("{ep}.multi_head_embedding.embedding"),
-                    at(Component::MappedTable),
-                    vec![usize::try_from(rows)?, w],
-                    Storage::MappedEngram,
-                    vec![],
-                    false,
-                );
-                add(format!("{ep}.lookup_table"), at(Component::TableProjection), vec![cfg.engram_lookup_table_size], Storage::I32, vec![], true);
-                add(format!("{ep}.unified_pre_gamma"), at(Component::TableProjection), vec![h], Storage::Bf16, vec![], true);
-                add(format!("{ep}.value_proj"), at(Component::TableProjection), vec![h, concat], Storage::Bf16, vec!["bias"], false);
-                for j in 0..cfg.engram_total_heads() {
-                    add(format!("{ep}.lookup_per_head_norms.{j}"), at(Component::TableProjection), vec![w], Storage::Bf16, vec![], false);
-                }
-                for j in 0..hc {
-                    add(format!("{ep}.key_projs.{j}"), at(Component::TableProjection), vec![h, concat], Storage::Bf16, vec!["bias"], false);
-                    add(format!("{ep}.norm_key.{j}"), at(Component::TableProjection), vec![h], Storage::Bf16, vec![], false);
-                    add(format!("{ep}.norm_query.{j}"), at(Component::TableProjection), vec![h], Storage::Bf16, vec![], false);
-                    add(format!("{ep}.unified_per_hc_scales.{j}"), at(Component::TableProjection), vec![h], Storage::Bf16, vec![], true);
-                }
-            }
-        }
-        drop(add);
+        let contracts = target_contracts(&cfg)?;
 
         let routed_bytes = checkpoint.tensors.iter()
             .filter(|t| t.meta.name.contains(".mlp.experts."))
@@ -351,6 +362,63 @@ fn build_spec(
     }
 }
 
+/// The part of the model a tensor belongs to.
+pub fn classify(layers: usize, name: &str) -> Option<TensorRole> {
+    if name.starts_with("vit.") {
+        return Some(TensorRole::new(Component::Vision));
+    }
+    if name.starts_with("model.dfly_layers.") {
+        return Some(TensorRole::new(Component::Speculator));
+    }
+    if name.starts_with("lm_head.") {
+        return Some(TensorRole::new(Component::LmHead));
+    }
+    let rest = name.strip_prefix("model.")?;
+    if rest.starts_with("embed_tokens.") {
+        return Some(TensorRole::new(Component::Embedding));
+    }
+    if rest.starts_with("norm.") {
+        return Some(TensorRole::new(Component::Norm));
+    }
+    if rest.starts_with("hc_head.") {
+        return Some(TensorRole::new(Component::HyperConnection));
+    }
+    let (layer, rest) = indexed(rest, "layers.")?;
+    if layer >= layers {
+        return None;
+    }
+    if let Some(expert) = rest.strip_prefix("mlp.experts.")
+        .and_then(|r| r.split_once('.'))
+        .and_then(|(e, _)| e.parse::<usize>().ok())
+    {
+        return Some(TensorRole::expert(Component::RoutedExpert, layer, expert));
+    }
+    let component = if rest.starts_with("self_attn.compressed_indexer.") {
+        Component::Indexer
+    } else if rest.starts_with("self_attn.") {
+        Component::Attention
+    } else if rest.starts_with("hc_attn_layer.") || rest.starts_with("hc_mlp_layer.") {
+        Component::HyperConnection
+    } else if rest.starts_with("input_layernorm.") || rest.starts_with("post_attention_layernorm.") {
+        Component::Norm
+    } else if rest.starts_with("engram_layer.multi_head_embedding.embedding.") {
+        Component::MappedTable
+    } else if rest.starts_with("engram_layer.") {
+        Component::TableProjection
+    } else if rest.starts_with("mlp.gate.") {
+        Component::Router
+    } else if rest.starts_with("mlp.shared_experts.") {
+        Component::SharedExpert
+    } else if rest.starts_with("mlp.routed_expert_") || rest.starts_with("mlp.combine_output_norm.") {
+        Component::LatentProjection
+    } else if rest.starts_with("mlp.") {
+        Component::DenseFfn
+    } else {
+        return None;
+    };
+    Some(TensorRole::layer(component, layer))
+}
+
 impl Family for Hy4Flash {
     fn launch_description(&self, config: &serde_json::Value) -> anyhow::Result<cuteafd_loader_plan::plan::spec::LaunchDescription> {
         let model_type = config.get("model_type").and_then(serde_json::Value::as_str).unwrap_or("?");
@@ -408,59 +476,16 @@ impl Family for Hy4Flash {
         Ok(Box::new(Model::open(checkpoint).map_err(ConfigError::from_anyhow)?))
     }
     fn classify(&self, spec: &ModelSpec, name: &str) -> Option<TensorRole> {
-        if name.starts_with("vit.") {
-            return Some(TensorRole::new(Component::Vision));
-        }
-        if name.starts_with("model.dfly_layers.") {
-            return Some(TensorRole::new(Component::Speculator));
-        }
-        if name.starts_with("lm_head.") {
-            return Some(TensorRole::new(Component::LmHead));
-        }
-        let rest = name.strip_prefix("model.")?;
-        if rest.starts_with("embed_tokens.") {
-            return Some(TensorRole::new(Component::Embedding));
-        }
-        if rest.starts_with("norm.") {
-            return Some(TensorRole::new(Component::Norm));
-        }
-        if rest.starts_with("hc_head.") {
-            return Some(TensorRole::new(Component::HyperConnection));
-        }
-        let (layer, rest) = indexed(rest, "layers.")?;
-        if layer >= spec.layers.len() {
-            return None;
-        }
-        if let Some(expert) = rest.strip_prefix("mlp.experts.")
-            .and_then(|r| r.split_once('.'))
-            .and_then(|(e, _)| e.parse::<usize>().ok())
-        {
-            return Some(TensorRole::expert(Component::RoutedExpert, layer, expert));
-        }
-        let component = if rest.starts_with("self_attn.compressed_indexer.") {
-            Component::Indexer
-        } else if rest.starts_with("self_attn.") {
-            Component::Attention
-        } else if rest.starts_with("hc_attn_layer.") || rest.starts_with("hc_mlp_layer.") {
-            Component::HyperConnection
-        } else if rest.starts_with("input_layernorm.") || rest.starts_with("post_attention_layernorm.") {
-            Component::Norm
-        } else if rest.starts_with("engram_layer.multi_head_embedding.embedding.") {
-            Component::MappedTable
-        } else if rest.starts_with("engram_layer.") {
-            Component::TableProjection
-        } else if rest.starts_with("mlp.gate.") {
-            Component::Router
-        } else if rest.starts_with("mlp.shared_experts.") {
-            Component::SharedExpert
-        } else if rest.starts_with("mlp.routed_expert_") || rest.starts_with("mlp.combine_output_norm.") {
-            Component::LatentProjection
-        } else if rest.starts_with("mlp.") {
-            Component::DenseFfn
-        } else {
-            return None;
-        };
-        Some(TensorRole::layer(component, layer))
+        classify(spec.layers.len(), name)
+    }
+    fn fitq2_components(&self, view: &CheckpointView) -> Result<Vec<cuteafd_loader_plan::plan::ComponentPlan>> {
+        Catalog::read(view)?.components(view.fitq2().context("not a FITQ 2.0 package")?)
+    }
+    /// The matrices that stay encoded. The card holds the others in BF16.
+    fn fitq2_dense_slices(&self, view: &CheckpointView, ranks: usize, attention: AttentionPlacement)
+        -> Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
+        let ranks = if attention == AttentionPlacement::Layers { 1 } else { ranks };
+        Catalog::read(view)?.dense_slices(ranks).map(Some)
     }
     fn component_hint(&self, component: Component) -> Option<Hint> {
         if component == Component::Vision { return None; }
