@@ -258,11 +258,11 @@ Plain BF16 assistant checkpoints (for example
   - **`>2,112`-token SWA ring wrap with drafts**: **BF16** (`#32640`) passed at
     `4,861` prompt tokens with non-empty byte-identical output
     (`sha=b327aaddee610a30`) and `+11` accepted neural / `+65` copy drafts.
-    **FITQ2-K6** has NOT yet been shown in a single run (`#32639` accepted
-    `+13` neural drafts on empty output, while `#32669` matched non-empty
-    output `sha=b482fb6ebe20007a` with `0` accepted neural drafts); a single
-    FITQ2-K6 wrap run with both non-empty output and accepted neural drafts is
-    queued for the post-Wave-117 GPU requalification pass.
+    **FITQ2-K6** passed in the post-Wave-117 single-run check (`#33050`,
+    `PREFILL_PACKING=exact`, `4,147` prompt tokens -> `128` coherent output
+    tokens, `output_sha256=6fe40958c7e0bc85...`, exact match vs
+    `SPECULATOR=off`, `82/117` neural = `70.1%` + `11/11` copy = `93/128`
+    accepted drafts across `34` rounds).
   - `other_bytes = 0` census with 7/7 prewarmed bucket rungs and single-copy
     drafter arena passed on both targets.
   - `DECODE_ROWS=128` with drafts, media or prefix-hit turns with drafts, plain
@@ -453,8 +453,9 @@ C16 (**`0.45×`**) under shared `DRAFT_POLICY=history` (`#1113`).
       detect window/ring off-by-one errors (`2047`/`2049`/`2112`) or dropped
       keys/64-key pages, window-edge correctness is gated instead by the new
       exact synthetic **SWA `2048` window-edge kernel test**
-      (`--check-swa-window-edge true`, GPU execution queued in the post-Wave-117
-      pass).
+      (`--check-swa-window-edge true`), which passed **6/6** on SM120 GPU 1
+      post-Wave-117 (`i8`/`fp8`/`bf16` × `D64`/`D128`, `0.0` edge/split/page/key
+      error, `rope <= 2.17e-19`, `live_checked=true`).
   - BMS 64-token page-boundary goldens (`i4mr` `a9956d823e76...` and `i8:i4m`
     `3c0d0d921157...`, `swa=i8`, 192 tokens = 3 pages): all `N=1,4,16,48,64`
     prefill/decode/graphed arms + multi-seq eager & graphed verify **0-bit
@@ -481,16 +482,32 @@ C16 (**`0.45×`**) under shared `DRAFT_POLICY=history` (`#1113`).
   that the table above reports only the like-for-like fixed-prompt baseline
   card (`decode-fixed-v1`), and the FITQ2-K6 C1 pair was not power-matched
   (`425 W` with drafts vs `534–571 W` without drafts).
-- **Post-Wave-117 GPU requalification & remaining untested live DFlash-2 scope**:
-  queued for Wave 118 right after Wave 117 lands: (1) single FITQ2-K6 `>2,112`
-  SWA wrap run with non-empty output AND accepted neural drafts, (2) exact SWA
-  `2048` window-edge GPU kernel test (`--check-swa-window-edge true`), (3)
-  matched `425 W` FITQ2-K6 C1 drafts-on/off pair, and (4) post-Wave-117
-  goldens/lossless sets on both BF16 and FITQ2-K6 (including `#1111` prequant
-  `EXL3_DECODE=int8` exact-row goldens). `DECODE_ROWS=128` with drafts, media
-  or prefix-hit turns with drafts, plain BF16 assistant live serving, and 2×
-  RTX (`TP2_DFLASH=off|on`, currently defaulting `TP2_DFLASH=off`) remain
-  tracked in `#1086`.
+- **Post-Wave-117 1× RTX GPU requalification (PASS, `agy-glimmer-1085-r3` @
+  `53404de4498a`, SparkInfer `36ae6875`)**: all 4 Review `#4194` R3 gates passed
+  on 1× RTX PRO 6000:
+  1. **Exact SWA `2048` window-edge GPU kernel check (`6/6` PASS)**:
+     `{i8, fp8, bf16} × {D64, D128}` (`0.0` prefill/page/key/dec_split error,
+     `rope <= 2.17e-19`, `live_checked=true`).
+  2. **Post-Wave-117 goldens & ported `#1111` `EXL3_DECODE=int8` (`7/7` PASS)**:
+     BF16 and FITQ2-K6 shipping defaults (`all-s1000` + `decode-prefix2144`,
+     bucketed `*_live` `[4,8,16,48]` + `multi_seq_graph` 0-bit exact), plus
+     opt-in `#1111` prequant `EXL3_DECODE=int8` at `D64` and 2-stripe `D128`
+     (`DECODE_GRAPH_BUCKETS=auto` downgrade + fail-closed `on` refusal).
+  3. **Single FITQ2-K6 `>2,112` SWA wrap run (`PASS`)**: `4,147` prompt tokens,
+     `128` non-empty output tokens (`exact_match=true` vs `SPECULATOR=off`,
+     `82/117` neural = `70.1%` + `11/11` copy = `93/128` accepted drafts across
+     `34` rounds).
+  4. **Lossless sets & matched locked `425 W` C1 FITQ2-K6 pair (`PASS`)**:
+     `PREFILL_PACKING=exact` `spec_lossless_set` passed **10/10** at C1 and C4
+     on both BF16 (`graph_captures 8->8`) and FITQ2-K6 (`10->10`), and a matched
+     locked `425 W` C1 FITQ2-K6 off/on pair on `gpu0` under uniform
+     `performance` CPU governor measured **`C1` `53.00 -> 86.99 tok/s`
+     (`1.64×`)**, `C2` `1.15×`, `C4` `1.08×`, `C8` `0.87×`, `C16` `0.68×`
+     (`decode_content` `1.23×–3.82×` with `8/8` matching openings: `code 2.48×`,
+     `json 3.82×`, `math 3.05×`, `table 1.97×`; C8/C16 tracked in `#1113`).
+  - `DECODE_ROWS=128` with drafts, media or prefix-hit turns with drafts, plain
+    BF16 assistant live serving, and 2× RTX (`TP2_DFLASH=off|on`, currently
+    defaulting `TP2_DFLASH=off`) remain tracked in `#1086`.
 
 ### Gate C vision-tower parity (`#1078` — OPEN)
 
