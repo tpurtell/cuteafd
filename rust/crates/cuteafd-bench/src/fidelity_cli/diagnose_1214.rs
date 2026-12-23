@@ -65,7 +65,7 @@ fn registry(args: &[&str]) -> Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn job_log(job: u64) -> Result<String> {
+pub(super) fn job_log(job: u64) -> Result<String> {
     let id = job.to_string();
     let status = registry(&["wait", &id, "--timeout", "1"])?;
     let record = &status["job"];

@@ -27,6 +27,15 @@ pub enum Action {
     /// Verify three durable Flash 1214 capture jobs and print diagnostics only.
     #[command(name = "diagnose-full-1214")]
     Diagnose1214(diagnose_1214::Inputs),
+    /// Check Standard-v2 estimator agreement from a durable NemoChonk full capture. Diagnostic only.
+    DiagnoseNemochonk {
+        /// Directory containing full-JOB-probes.
+        #[arg(long)] captures: PathBuf,
+        /// Retained original teacher archive.
+        #[arg(long)] source: PathBuf,
+        #[arg(long)] dataset_cache: Option<PathBuf>,
+        #[arg(long)] job: u64,
+    },
     /// Gate Full on both paths: points <= margins, both upper95 strictly below margins.
     CompareFull {
         #[arg(long)]
@@ -1129,6 +1138,13 @@ fn emit_dual(comparison: &FullComparison, out: Option<PathBuf>) -> Result<bool> 
 /// Exit 0 pass / 3 gate failure / 1 error is handled at the daemon edge.
 pub fn execute(args: Args) -> Result<bool> {
     match args.action {
+        Action::DiagnoseNemochonk { captures, source, dataset_cache, job } => {
+            let log = diagnose_1214::job_log(job)?;
+            let diagnostics = crate::fidelity_dataset::full::nemochonk::run(
+                &dataset_cache_path(dataset_cache), &source, &captures, job, &log)?;
+            println!("{}", serde_json::to_string_pretty(&diagnostics)?);
+            Ok(true) // Completion only, no qualification decision.
+        }
         Action::Diagnose1214(inputs) => {
             let diagnostics = diagnose_1214::run(inputs)?;
             println!("{}", serde_json::to_string_pretty(&diagnostics)?);
@@ -1677,6 +1693,16 @@ mod tests {
         argv.extend_from_slice(extra);
         let Action::Run(args) = Cli::try_parse_from(argv).unwrap().args.action else { panic!("run action") };
         args
+    }
+
+    #[test]
+    fn diagnose_nemochonk_requires_job_provenance() {
+        let argv = ["fidelity", "diagnose-nemochonk", "--captures", ".", "--source", ".", "--job", "1"];
+        assert!(Cli::try_parse_from(argv).is_ok());
+        assert!(Cli::try_parse_from(&argv[..6]).is_err());
+        for flag in ["--receipt", "--job-log", "--settings", "--bootstrap", "--estimator"] {
+            assert!(Cli::try_parse_from(argv.into_iter().chain([flag, "override"])).is_err());
+        }
     }
 
     #[test]
