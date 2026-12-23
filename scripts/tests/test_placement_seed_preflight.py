@@ -992,10 +992,11 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
     policy, reports = fleet
     host = reports[0]['host']
     old = next(iter(reports[0]['checkouts'].values()))
-    old[gate.GC_AGENT] = gate.PREVIOUS_GC_AGENT_SHA
-    gate.verify(policy, ATTEMPT, reports)
+    for agent in (gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA):
+        old[gate.GC_AGENT] = agent
+        gate.verify(policy, ATTEMPT, reports)
     old[gate.GC_MULTIHOST] = gate.PRE_1138_GC_MULTIHOST_SHA
-    for agent in (gate.GC_FILES[gate.GC_AGENT], gate.PREVIOUS_GC_AGENT_SHA):
+    for agent in (gate.GC_FILES[gate.GC_AGENT], gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA):
         old[gate.GC_AGENT] = agent
         with pytest.raises(ValueError, match='unprotected GC'):
             gate.verify(policy, ATTEMPT, reports)
