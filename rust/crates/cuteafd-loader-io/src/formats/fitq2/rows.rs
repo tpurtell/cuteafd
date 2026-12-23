@@ -1,0 +1,297 @@
+//! Matrices the engine has no program for, decoded to BF16 rows on the host while loading: an `int8row`
+//! embedding, and an encoded head without output rotation (`rot_out` 1).
+use super::*;
+use cuteafd_core::reply_ref::to_bf16;
+use std::{fs::File, ops::Range, os::unix::fs::FileExt};
+
+/// Rows read and decoded at once. Bounds the host memory of one [`Bf16Rows::read_into`] call.
+const CHUNK_ROWS: usize = 1024;
+const TILE: usize = 16;
+const BLOCK: usize = 128;
+
+const K0: [u32; 4] = [0xa4b0_a0d3, 0x56a3_8bfb, 0x67bc_822d, 0xed74_4423];
+const K1: [u32; 4] = [0xca26_0199, 0xe0a3_bae7, 0x3054_1ca5, 0x6764_aa37];
+const NIBBLES: u32 = 0x0f0f_0f0f;
+
+/// The value function of a code's coarse bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coarse {
+    Q3,
+    Q4,
+}
+
+/// A code of four values per step: `q = scale * coarse + delta * fine`.
+#[derive(Debug, Clone, Copy)]
+struct TileCode {
+    words: usize,
+    step_bits: usize,
+    window: usize,
+    coarse: Coarse,
+    fine_bits: usize,
+    scale: u32,
+    delta: u32,
+    centre: f32,
+}
+
+/// The codes a head can have: those the engine also knows in a dense core.
+fn tile_code(marker: u32) -> Option<TileCode> {
+    let code = |step_bits, window, coarse, fine_bits, scale, delta, centre| TileCode {
+        words: 2 * step_bits + 8 * fine_bits,
+        step_bits,
+        window,
+        coarse,
+        fine_bits,
+        scale,
+        delta,
+        centre,
+    };
+    Some(match marker {
+        4 => code(8, 32, Coarse::Q3, 2, 1, 4, 28.5),
+        10345 => code(10, 32, Coarse::Q3, 2, 1, 4, 28.5),
+        1035 => code(8, 32, Coarse::Q3, 3, 4, 7, 114.5),
+        10355 => code(6, 24, Coarse::Q3, 4, 3, 4, 97.5),
+        1046 => code(8, 32, Coarse::Q4, 4, 3, 4, 120.0),
+        _ => return None,
+    })
+}
+
+/// Whether [`Bf16Rows`] decodes `marker` (`plain8` is 8).
+pub(super) fn decodes(marker: u32) -> bool {
+    marker == 8 || tile_code(marker).is_some()
+}
+
+/// The FP32 step of `marker`; the reader accepts no other in a record.
+fn unit(marker: u32) -> Option<f32> {
+    ["fq4", "fq4p5", "fq5", "fq5p5", "fq6"].iter().filter_map(|name| code(name).ok())
+        .find(|(found, ..)| *found == marker).map(|(.., bits)| f32::from_bits(bits))
+}
+
+fn nibble_sum(x: u32) -> u32 {
+    x.wrapping_sub(15u32.wrapping_mul((x >> 4) & NIBBLES))
+}
+
+/// The four fine values of step `t`, one per byte.
+fn fine(words: &[u32], bits: usize, t: usize) -> u32 {
+    match bits {
+        2 => (words[t / 4] >> (2 * (t % 4))) & 0x0303_0303,
+        3 => {
+            let group = &words[t / 8 * 3..][..3];
+            match t % 8 {
+                6 => ((group[0] >> 6) & 0x0303_0303) | ((group[1] >> 4) & 0x0404_0404),
+                7 => ((group[1] >> 7) & 0x0101_0101) | ((group[2] >> 5) & 0x0606_0606),
+                s => (group[s / 2] >> (3 * (s % 2))) & 0x0707_0707,
+            }
+        }
+        _ => (words[t / 2] >> (4 * (t % 2))) & NIBBLES,
+    }
+}
+
+/// One tile to its values, output-major: value `p` is output `p / 16`, input `p % 16`.
+fn decode_tile(code: TileCode, words: &[u32]) -> [u8; TILE * TILE] {
+    let (ring, fine_words) = words.split_at(2 * code.step_bits);
+    let ring_bits = ring.len() * 32;
+    let mut out = [0; TILE * TILE];
+    for (t, values) in out.chunks_exact_mut(4).enumerate() {
+        // The state is the `window` ring bits that end with this step's, most significant bit first.
+        let start = (code.step_bits * (t + 1) + ring_bits - code.window) % ring_bits;
+        let (word, shift) = (start / 32, start % 32);
+        let pair = u64::from(ring[word]) << 32 | u64::from(ring[(word + 1) % ring.len()]);
+        let state = ((pair << shift) >> (64 - code.window)) as u32;
+        let (a, b) = (state.wrapping_mul(K0[t % 4]), state.wrapping_mul(K1[t % 4]));
+        let coarse = nibble_sum(a).wrapping_add(match code.coarse {
+            Coarse::Q3 => b & NIBBLES,
+            Coarse::Q4 => nibble_sum(b),
+        });
+        let q = code.scale.wrapping_mul(coarse)
+            .wrapping_add(code.delta.wrapping_mul(fine(fine_words, code.fine_bits, t)));
+        values.copy_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+/// The normalized Sylvester Hadamard transform of each 128-wide block, then the input signs.
+fn unrotate_input(row: &mut [f64], flips: &[bool]) {
+    let norm = (BLOCK as f64).sqrt();
+    for (block, flips) in row.chunks_exact_mut(BLOCK).zip(flips.chunks_exact(BLOCK)) {
+        let mut half = 1;
+        while half < BLOCK {
+            for pair in block.chunks_exact_mut(2 * half) {
+                let (low, high) = pair.split_at_mut(half);
+                for (a, b) in low.iter_mut().zip(high) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+            half *= 2;
+        }
+        for (x, flip) in block.iter_mut().zip(flips) {
+            *x = if *flip { -(*x / norm) } else { *x / norm };
+        }
+    }
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let (exponent, mantissa) = (u32::from(bits >> 10) & 31, u32::from(bits) & 1023);
+    let magnitude = match exponent {
+        0 => mantissa as f32 * 2f32.powi(-24),
+        31 => f32::from_bits(0x7f80_0000 | mantissa << 13),
+        _ => f32::from_bits((exponent + 112) << 23 | mantissa << 13),
+    };
+    if bits >> 15 == 0 { magnitude } else { -magnitude }
+}
+
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+#[derive(Debug)]
+enum Form {
+    Int8Row { u8: u64, scales: Vec<f32> },
+    Plain8 { u8: u64, s_row: Vec<f32>, flips: Vec<bool> },
+    Packed { streams: u64, code: TileCode, unit: f32, s_row: Vec<f32>, flips: Vec<bool> },
+}
+
+/// One matrix of a package as BF16 rows, `[rows, cols]` row-major. It holds the row scales and signs; the
+/// matrix itself is read as rows are asked for, so several threads can decode disjoint rows.
+#[derive(Debug)]
+pub struct Bf16Rows {
+    name: String,
+    rows: usize,
+    cols: usize,
+    file: File,
+    form: Form,
+}
+
+impl Bf16Rows {
+    /// Open the record `name`, a [`Kind::Int8Row`] or [`Kind::InputRotated`] matrix.
+    pub fn open(snapshot: &Path, manifest: &Manifest, name: &str) -> Result<Self> {
+        let record = manifest.records.get(name).with_context(|| format!("missing FITQ tensor {name}"))?;
+        let &[rows, cols] = record.shape.as_slice() else { bail!("{name}: expected a matrix") };
+        let part = |record: &Record, field: &str| {
+            record.parts.get(field).cloned().with_context(|| format!("{name}: missing part {field}"))
+        };
+        let open = |record: &Record| File::open(snapshot.join(&record.shard)).with_context(|| record.shard.clone());
+        let read = |file: &File, meta: &SafetensorsTensorMetadata| -> Result<Vec<u8>> {
+            let mut bytes = vec![0; usize::try_from(meta.byte_length)?];
+            file.read_exact_at(&mut bytes, meta.byte_offset).with_context(|| meta.name.clone())?;
+            Ok(bytes)
+        };
+        let file = open(record)?;
+        let form = match &record.kind {
+            Kind::Int8Row => {
+                let scales: Vec<f32> = read(&file, &part(record, "scale")?)?.chunks_exact(2)
+                    .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect();
+                if let Some(row) = scales.iter().position(|s| !s.is_finite() || *s == 0.0) {
+                    bail!("{name}: the scale of row {row} is {}", scales[row]);
+                }
+                Form::Int8Row { u8: part(record, "u8")?.byte_offset, scales }
+            }
+            Kind::InputRotated { marker, sign_in } => {
+                let s_row: Vec<f32> = words(&read(&file, &part(record, "s_row")?)?).into_iter()
+                    .map(f32::from_bits).collect();
+                if let Some(row) = s_row.iter().position(|s| !s.is_normal()) {
+                    bail!("{name}: the scale of row {row} is {}", s_row[row]);
+                }
+                let signs = manifest.records.get(sign_in).with_context(|| format!("{name}: missing {sign_in}"))?;
+                let flips = unpack_signs(&read(&open(signs)?, &part(signs, "bits")?)?, cols)?
+                    .into_iter().map(|sign| sign < 0).collect();
+                if *marker == 8 {
+                    Form::Plain8 { u8: part(record, "u8")?.byte_offset, s_row, flips }
+                } else {
+                    let code = tile_code(*marker).with_context(|| format!("{name}: no BF16 decoder for code {marker}"))?;
+                    Form::Packed { streams: part(record, "streams")?.byte_offset, code,
+                        unit: unit(*marker).context("missing FITQ unit")?, s_row, flips }
+                }
+            }
+            kind => bail!("{name}: {kind:?} is not decoded to BF16 rows"),
+        };
+        Ok(Self { name: name.to_owned(), rows, cols, file, form })
+    }
+
+    pub fn shape(&self) -> [usize; 2] {
+        [self.rows, self.cols]
+    }
+
+    /// The rows a range of [`Self::read_into`] must start and end on.
+    pub fn row_step(&self) -> usize {
+        if matches!(self.form, Form::Packed { .. }) { TILE } else { 1 }
+    }
+
+    /// Decode `range` into `out`, little-endian BF16, rounded to nearest even from the exact FP32 value.
+    pub fn read_into(&self, range: Range<usize>, out: &mut [u8]) -> Result<()> {
+        let (name, step) = (&self.name, self.row_step());
+        ensure!(
+            range.start <= range.end && range.end <= self.rows && range.start % step == 0 && range.end % step == 0,
+            "{name}: invalid rows {range:?} of {}", self.rows
+        );
+        ensure!(out.len() == range.len() * self.cols * 2, "{name}: {} output bytes for rows {range:?}", out.len());
+        let mut start = range.start;
+        for out in out.chunks_mut(CHUNK_ROWS * self.cols * 2) {
+            let end = start + out.len() / (self.cols * 2);
+            self.chunk(start..end, out).with_context(|| format!("{name}: rows {start}..{end}"))?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn chunk(&self, range: Range<usize>, out: &mut [u8]) -> Result<()> {
+        let cols = self.cols;
+        let read_u8 = |offset: u64| -> Result<Vec<u8>> {
+            let mut bytes = vec![0; range.len() * cols];
+            self.file.read_exact_at(&mut bytes, offset + (range.start * cols) as u64)?;
+            Ok(bytes)
+        };
+        let put = |out: &mut [u8], value: f32| out.copy_from_slice(&to_bf16(value).to_le_bytes());
+        match &self.form {
+            Form::Int8Row { u8, scales } => {
+                let bytes = read_u8(*u8)?;
+                for ((row, out), scale) in bytes.chunks_exact(cols).zip(out.chunks_exact_mut(cols * 2)).zip(&scales[range]) {
+                    for (u, out) in row.iter().zip(out.chunks_exact_mut(2)) {
+                        put(out, scale * (f32::from(*u) - 128.0));
+                    }
+                }
+            }
+            Form::Plain8 { u8, s_row, flips } => {
+                let bytes = read_u8(*u8)?;
+                let mut values = vec![0f64; cols];
+                for ((row, out), scale) in bytes.chunks_exact(cols).zip(out.chunks_exact_mut(cols * 2)).zip(&s_row[range]) {
+                    for (value, u) in values.iter_mut().zip(row) {
+                        *value = f64::from(scale * (f32::from(*u) - 128.0));
+                    }
+                    unrotate_input(&mut values, flips);
+                    values.iter().zip(out.chunks_exact_mut(2)).for_each(|(v, out)| put(out, *v as f32));
+                }
+            }
+            Form::Packed { streams, code, unit, s_row, flips } => {
+                // Tiles lie input-major, `[cols / 16, rows / 16]`: these rows are one run per input tile.
+                let (tile_bytes, bands) = (code.words * 4, range.len() / TILE);
+                let run = bands * tile_bytes;
+                let mut tiles = vec![0; cols / TILE * run];
+                for (column, tiles) in tiles.chunks_exact_mut(run).enumerate() {
+                    let tile = column * (self.rows / TILE) + range.start / TILE;
+                    self.file.read_exact_at(tiles, streams + (tile * tile_bytes) as u64)?;
+                }
+                let tiles = words(&tiles);
+                let mut values = vec![0f64; TILE * cols];
+                for (band, out) in out.chunks_exact_mut(TILE * cols * 2).enumerate() {
+                    let scales = &s_row[range.start + band * TILE..][..TILE];
+                    for column in 0..cols / TILE {
+                        let tile = &tiles[(column * bands + band) * code.words..][..code.words];
+                        for (p, q) in decode_tile(*code, tile).into_iter().enumerate() {
+                            let (row, k) = (p / TILE, column * TILE + p % TILE);
+                            values[row * cols + k] = f64::from((f32::from(q) - code.centre) * unit * scales[row]);
+                        }
+                    }
+                    for (values, out) in values.chunks_exact_mut(cols).zip(out.chunks_exact_mut(cols * 2)) {
+                        unrotate_input(values, flips);
+                        values.iter().zip(out.chunks_exact_mut(2)).for_each(|(v, out)| put(out, *v as f32));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "rows_tests.rs"]
+mod tests;

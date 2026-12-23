@@ -803,7 +803,7 @@ impl Fitq2Catalog {
                         }
                     }
                 }
-                Kind::Signs => bail!("{probe_name}: unexpected Signs record for MTP routed expert"),
+                _ => bail!("{probe_name}: unexpected {:?} record for MTP routed expert", probe.kind),
             }
         }
 

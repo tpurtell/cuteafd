@@ -142,7 +142,7 @@ pub fn populate_patterned_fixture(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     use std::io::{Seek, SeekFrom};
     let manifest_bytes = fs::read(dir.join(MANIFEST)).unwrap();
     let index_bytes = fs::read(dir.join(INDEX)).unwrap();
-    let parsed = Manifest::read(dir, &manifest_bytes, &index_bytes, None).unwrap();
+    let parsed = Manifest::read(dir, Forms::default(), &manifest_bytes, &index_bytes, None).unwrap();
     let mut raw_by_part = BTreeMap::new();
     let mut seed = 1u64;
     for (rec_name, rec) in &parsed.records {
@@ -495,4 +495,171 @@ pub fn generate_sparse_checkpoint(
     )
     .unwrap();
     root
+}
+
+/// Word `i` of a payload. `quantization/tests/test_mcq_fitq2.py` uses the same formula for the golden rows.
+pub fn payload_word(seed: u32, i: u32) -> u32 {
+    let x = ((i + 1).wrapping_mul(0x9e37_79b1) ^ seed.wrapping_mul(0x85eb_ca6b)).wrapping_mul(0xc2b2_ae35);
+    x ^ x >> 15
+}
+
+/// Row scale `i`, negative for every fifth row.
+pub fn payload_scale(i: usize) -> f32 {
+    let scale = 0.25 + (i % 7) as f32 * 0.125;
+    if i % 5 == 0 { -scale } else { scale }
+}
+
+/// One stored tensor of a record: field, dtype, shape and bytes.
+pub struct PartSpec(pub &'static str, pub &'static str, pub Vec<usize>, pub Vec<u8>);
+
+fn u32_part(field: &'static str, shape: Vec<usize>, seed: u32) -> PartSpec {
+    let words = shape.iter().product::<usize>() as u32;
+    PartSpec(field, "U32", shape, (0..words).flat_map(|i| payload_word(seed, i).to_le_bytes()).collect())
+}
+
+/// The input-sign record of `n` values; unused high bits are zero.
+pub fn signs_record(n: usize, block: usize, seed: u32) -> (Value, Vec<PartSpec>) {
+    let mut part = u32_part("bits", vec![n.div_ceil(32)], seed);
+    for i in n..part.3.len() * 8 {
+        part.3[i / 8] &= !(1 << (i % 8));
+    }
+    (json!({"kind":"signs","role":"signs","n":n,"block":block,"shape":[n]}), vec![part])
+}
+
+/// A linear record of any rotation; `code` is a FITQ 2.0 name or `plain8`.
+pub fn linear_record(
+    code_name: &str,
+    [n, k]: [usize; 2],
+    [rot_in, rot_out]: [usize; 2],
+    sign_in: &str,
+    seed: u32,
+) -> (Value, Vec<PartSpec>) {
+    let mut record = json!({"role":"proj","shape":[n,k],"rot_in":rot_in,"rot_out":rot_out,"sign_in":sign_in});
+    let mut parts = vec![PartSpec("s_row", "F32", vec![n], (0..n).flat_map(|i| payload_scale(i).to_le_bytes()).collect())];
+    if rot_out > 1 {
+        let (_, mut signs) = signs_record(n, rot_out, seed + 1);
+        signs[0].0 = "out_signs";
+        parts.append(&mut signs);
+    }
+    if code_name == "plain8" {
+        record["kind"] = "plain8".into();
+        let mut part = u32_part("u8", vec![n * k / 4], seed);
+        (part.1, part.2) = ("U8", vec![n, k]);
+        parts.push(part);
+    } else {
+        let (_, words, unit) = code(code_name).unwrap();
+        for (field, value) in [("kind", json!("packed")), ("code", json!(code_name)), ("effort", json!("1x")),
+            ("tile_order", json!("input_major")), ("unit", json!(f64::from(f32::from_bits(unit))))] {
+            record[field] = value;
+        }
+        parts.push(u32_part("streams", vec![k / 16, n / 16, words], seed));
+    }
+    (record, parts)
+}
+
+/// Write a one-shard package with real payloads: part names, 256-byte alignment and padding as a FITQ 2.0
+/// writer lays them out. `edit` changes the manifest, `config` is `config.json` without the FITQ 2.0 block.
+pub fn write_package(
+    dir: &Path,
+    config: Value,
+    records: Vec<(&str, i64, (Value, Vec<PartSpec>))>,
+    edit: impl Fn(&mut Value),
+) {
+    const SHARD: &str = "model.safetensors";
+    let mut header = json!({"__metadata__":{"format":"fitq","version":VERSION,"tile_order":"input_major","manifest":MANIFEST}});
+    let (mut tensors, mut index, mut data, mut pads) = (json!({}), json!({}), Vec::new(), 0);
+    let entry = |header: &mut Value, data: &mut Vec<u8>, name: &str, dtype: &str, shape: &[usize], bytes: &[u8]| {
+        header[name] = json!({"dtype":dtype,"shape":shape,"data_offsets":[data.len(),data.len() + bytes.len()]});
+        data.extend_from_slice(bytes);
+    };
+    for (name, layer, (mut record, parts)) in records {
+        let mut names = json!({});
+        for PartSpec(field, dtype, shape, bytes) in parts {
+            let part = match field {
+                "data" => name.to_owned(),
+                "bits" => format!("{name}.signs"),
+                "u8" => format!("{name}.q"),
+                "scale" => format!("{name}.scales"),
+                field => format!("{name}.{field}"),
+            };
+            let pad = data.len().next_multiple_of(256) - data.len();
+            if pad > 0 {
+                entry(&mut header, &mut data, &format!("__fitq_pad_{pads}"), "U8", &[pad], &vec![0; pad]);
+                pads += 1;
+            }
+            entry(&mut header, &mut data, &part, dtype, &shape, &bytes);
+            index[&part] = SHARD.into();
+            names[field] = part.into();
+        }
+        (record["layer"], record["shard"], record["parts"]) = (layer.into(), 0.into(), names);
+        tensors[name] = record;
+    }
+    let mut offset = 256;
+    let raw = loop {
+        let pad = (data.len() + offset).next_multiple_of(16384) - data.len() - offset;
+        let mut header = header.clone();
+        if pad > 0 {
+            header["__fitq_shard_pad"] = json!({"dtype":"U8","shape":[pad],"data_offsets":[data.len(),data.len() + pad]});
+        }
+        let raw = serde_json::to_vec(&header).unwrap();
+        if raw.len() + 8 <= offset {
+            data.resize(data.len() + pad, 0);
+            break raw;
+        }
+        offset += 256;
+    };
+    let mut file = (offset as u64 - 8).to_le_bytes().to_vec();
+    file.extend_from_slice(&raw);
+    file.resize(offset, b' ');
+    file.append(&mut data);
+    fs::write(dir.join(SHARD), &file).unwrap();
+    let names = json!({"embedding":"model.embed_tokens.weight","head":"lm_head.weight","layers":"model.layers.","experts":"mlp.experts"});
+    let mut root = json!({"format":"FITQ","version":2,"tile_order":"input_major","tensors":tensors,"meta":{
+        "snapshot":VERSION,"partial":null,"names":names,"weights_sha256":"forms-fixture-identity",
+        "shards":[{"file":SHARD,"bytes":file.len(),"data_offset":offset,"sha256":"0".repeat(64)}]}});
+    edit(&mut root);
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&root).unwrap()).unwrap();
+    fs::write(dir.join(INDEX), json!({"metadata":{},"weight_map":index}).to_string()).unwrap();
+    let mut config = config;
+    config["quantization_config"] =
+        json!({"quant_method":"fitq","version":VERSION,"manifest":MANIFEST,"tile_order":"input_major"});
+    fs::write(dir.join("config.json"), config.to_string()).unwrap();
+}
+
+/// Every form of [`generate_every_form`]'s package.
+pub const EVERY_FORM: Forms = Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit.") };
+
+/// Read a package folder.
+pub fn open_package(dir: &Path, forms: Forms) -> Result<Manifest> {
+    let read = |name: &str| fs::read(dir.join(name)).with_context(|| name.to_owned());
+    Manifest::read(dir, forms, &read(MANIFEST)?, &read(INDEX)?, None)
+}
+
+/// A small package with every form of [`Forms`]: an `int8row` embedding, a head without output
+/// rotation and an encoded vision tower with sizes that are no multiple of 128.
+pub fn generate_every_form(dir: &Path, config: Value, edit: impl Fn(&mut Value)) {
+    let exact = |shape: Vec<usize>| {
+        let bytes = patterned_bytes(7, "BF16", shape.iter().product::<usize>() * 2);
+        (json!({"kind":"exact","dtype":"BF16","role":"norm","shape":shape.clone()}), vec![PartSpec("data", "BF16", shape, bytes)])
+    };
+    let scales = (0..128u16).flat_map(|i| (0x2c00 + i * 8).to_le_bytes()).collect();
+    let mut values = u32_part("u8", vec![128 * 256 / 4], 2);
+    (values.1, values.2) = ("U8", vec![128, 256]);
+    let embedding = (json!({"kind":"int8row","role":"embedding","shape":[128,256]}),
+        vec![PartSpec("scale", "F16", vec![128], scales), values]);
+    write_package(dir, config, vec![
+        ("model.embed_tokens.weight", -1, embedding),
+        ("L0.in", 0, signs_record(256, 128, 11)),
+        ("model.layers.0.self_attn.o_proj.weight", 0, linear_record("fq6", [128, 256], [128, 128], "L0.in", 12)),
+        ("model.norm.weight", -1, exact(vec![256])),
+        ("HEAD.in", -1, signs_record(256, 128, 21)),
+        ("lm_head.weight", -1, linear_record("fq6", [128, 256], [128, 1], "HEAD.in", 22)),
+        ("vit.patch.weight", -1, exact(vec![16, 3, 4, 4])),
+        ("VIT.in.fc1", -1, signs_record(128, 128, 31)),
+        ("VIT.in.fc2", -1, signs_record(144, 16, 32)),
+        ("VIT.in.q", -1, signs_record(256, 128, 36)),
+        ("vit.layers.0.q_proj.weight", -1, linear_record("fq6", [128, 256], [128, 128], "VIT.in.q", 33)),
+        ("vit.layers.0.mlp.fc1.weight", -1, linear_record("fq6", [144, 128], [128, 16], "VIT.in.fc1", 34)),
+        ("vit.layers.0.mlp.fc2.weight", -1, linear_record("fq6", [128, 144], [16, 128], "VIT.in.fc2", 35)),
+    ], edit);
 }

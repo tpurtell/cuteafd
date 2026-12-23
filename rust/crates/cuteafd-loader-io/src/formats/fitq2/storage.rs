@@ -80,20 +80,26 @@ struct Part<'a> {
     shape: Vec<usize>,
 }
 
-pub(super) fn read(dir: &Path, root: &Value, index: &Value) -> Result<BTreeMap<String, Record>> {
+pub(super) fn read(
+    dir: &Path,
+    root: &Value,
+    index: &Value,
+    forms: Forms,
+) -> Result<BTreeMap<String, Record>> {
     let shards: Vec<Shard> = serde_json::from_value(root["meta"]["shards"].clone())?;
     ensure!(!shards.is_empty(), "missing FITQ shards");
     let weights = index["weight_map"]
         .as_object()
         .context("missing weight_map")?;
     let tensors = root["tensors"].as_object().context("missing tensors")?;
+    let package = Package::new(root, forms);
     let mut parts = BTreeMap::new();
     let mut records = BTreeMap::new();
     for (name, r) in tensors {
         ensure!(!name.is_empty(), "empty tensor name");
         let d: Descriptor = serde_json::from_value(r.clone()).with_context(|| name.clone())?;
         let shard = &shards.get(d.shard).context("invalid shard index")?.file;
-        let (kind, specs) = specs(r, &d.shape, &root["tensors"]).with_context(|| name.clone())?;
+        let (kind, specs) = specs(name, r, &d.shape, &package).with_context(|| name.clone())?;
         ensure!(specs.len() == d.parts.len(), "invalid parts for {name}");
         for (field, dtype, shape) in specs {
             let key = d

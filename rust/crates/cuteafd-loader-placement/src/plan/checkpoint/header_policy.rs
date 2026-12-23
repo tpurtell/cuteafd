@@ -5,6 +5,7 @@
 //! family registry, so `CheckpointView` and `Checkpoint` operate identically in
 //! Layer-1 crates, isolated family crates, and `cuteafd-transport`.
 //! Verified 1-for-1 against `plan::family::registry()` in `cuteafd-loader`.
+use cuteafd_loader_io::formats::fitq2::Forms;
 use serde_json::Value;
 
 use super::opt_usize_field;
@@ -608,4 +609,48 @@ pub fn is_unused_glm_mtp_tensor(config: &Value, name: &str) -> bool {
         return false;
     };
     indexed(stripped, "layers.").is_some_and(|(layer, _)| layer >= layers)
+}
+
+/// The FITQ 2.0 forms a family's engine takes beyond exact and fully rotated tensors. A family without an entry
+/// refuses packages that hold them.
+pub fn fitq2_forms(config: &Value) -> Forms {
+    match detect_header_family(config) {
+        // The vision tower always runs unencoded, from the checkpoint that also has the FP8 Engram tables (#1155).
+        Some(HeaderFamily::Hy4Flash) => {
+            Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit.") }
+        }
+        _ => Forms::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use cuteafd_loader_io::formats::fitq2::{fixture::generate_every_form, Kind};
+    use serde_json::json;
+
+    /// A package with every form opens for Hy4-flash only.
+    #[test]
+    fn fitq2_forms_are_stated_per_family() {
+        let open = |config: Value| {
+            let dir = tempfile::tempdir().unwrap();
+            generate_every_form(dir.path(), config, |_| {});
+            CheckpointView::select(dir.path(), CoreView::Original)
+        };
+        let view = open(json!({"model_type":"hy_v4_flash"})).unwrap();
+        assert_eq!(view.fitq2().unwrap().records["model.embed_tokens.weight"].kind, Kind::Int8Row);
+        for config in [
+            json!({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}),
+            json!({"architectures":["Glm5NextForConditionalGeneration"]}),
+            json!({"model_type":"muse_glimmer"}),
+            json!({"model_type":"hy_v4_vl"}),
+            json!({"hybrid_layer_pattern":"A","gdp":{},"residual":{"wide_residual":{}},"moe":{"expert_latent_dim":128}}),
+        ] {
+            assert_eq!(fitq2_forms(&config), Forms::default(), "{config}");
+            let error = format!("{:#}", open(config.clone()).err().unwrap());
+            assert!(["is not supported", "rot_out=1", "invalid signs block", "multiple of 128"].iter()
+                .any(|reason| error.contains(reason)), "{config}: {error}");
+        }
+    }
 }
