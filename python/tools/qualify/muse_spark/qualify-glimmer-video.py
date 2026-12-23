@@ -164,6 +164,10 @@ def run(args):
     tower, blob = muse.pack_spec(json.loads((args.snapshot / "config.json").read_text()), muse.read_visual(args.snapshot))
     if tower.geometry_reserved != 1 or tower.weight_bytes != 3843691616:
         raise ValueError("unexpected Glimmer tower layout")
+    if not args.reference_only:
+        with args.library.open("rb") as library:
+            library_sha256 = hashlib.file_digest(library, "sha256").hexdigest()
+        gpu = torch.cuda.get_device_name()
     for result, (_, pairs, patches), bf16, fp32 in zip(clips, inputs, bf16_refs, fp32_refs, strict=True):
         if np.array_equal(bf16[0], bf16[1]):
             raise AssertionError(f"{result['source']}: indistinguishable temporal groups")
@@ -173,8 +177,7 @@ def run(args):
                                         for name, data in (("bf16", bf16), ("fp32", fp32))})
         if not args.reference_only:
             actual, result["ledger"] = encode(args.library, tower, blob, pairs, patches)
-            result.update(library_sha256=hashlib.sha256(args.library.read_bytes()).hexdigest(),
-                          gpu=torch.cuda.get_device_name(), patches_exact=True, byte_repeatable=True)
+            result.update(library_sha256=library_sha256, gpu=gpu, patches_exact=True, byte_repeatable=True)
             result["groups"] = [dict(strict_bf16=muse.common.metrics(a, b),
                                      fp32_yardstick=muse.stage_metrics(a, b, f))
                                 for a, b, f in zip(actual, bf16, fp32)]
