@@ -2015,7 +2015,8 @@ the codes cover the core, the vocabulary head and the bundled MTP drafter, whose
   [`EXL3_DECODE`](#fitq-int8-decode) asks for INT8, and prefill follows `EXL3_PREFILL`, as for `fq6`. The memory plan
   counts each matrix at the size of its own code.
 - **Missing programs:** the launch is refused before any weight is loaded. The message names a matrix without a program
-  (Hy4-flash: all of them) and the option with every code the package needs.
+  (Hy4-flash: all of them) and the option with every code the package needs. A WIP build for a package with a
+  core matrix in a code that `CUTEAFD_WIP_FITQ_DENSE_CODES` does not name is refused before it starts.
 - **Speed:** `fq4p5`, `fq5` and `fq5p5` run general kernels, without the tuned RTX decode and wide prefill kernels of
   `fq4`, `fq6` and `plain8`. One 16-bit decode launch of a matrix with 16384 inputs and 3072 outputs takes 41 us for 1
   row, 42 us for 16 and 72 us for 64 in `fq5p5`, and 30, 30 and 41 us in `fq6` (one RTX PRO 6000, #1183). Extrapolated
