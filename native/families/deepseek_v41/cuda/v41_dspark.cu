@@ -292,10 +292,19 @@ static int32_t launch_head(void* opaque, const uint16_t* embedding,
       cuteafd::VocabularyHeadGemmMath::PedanticFp32;
   const auto compute = pedantic ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F;
   const auto algorithm = pedantic ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
-  return cuteafd::raw_cuda_status(cublasGemmEx(handle->blas, CUBLAS_OP_T, CUBLAS_OP_N,
-      handle->vocab_rows, rows, width, &alpha, weight, CUDA_R_16BF, width,
-      embedding, CUDA_R_16BF, width, &beta, logits, CUDA_R_32F, handle->vocab_rows,
-      compute, algorithm));
+  // Pedantic controls precision, but cuBLAS can still change the reduction
+  // between one and two rows. Match singleton decode even inside verify graphs.
+  // Only the diagnostic pays for one GEMM per row. Keep heuristic GEMMs batched.
+  const int batch = launch == cuteafd::VocabularyHeadLaunch::ExactPedantic ? 1 : rows;
+  for (int first = 0; first < rows; first += batch) {
+    result = cublasGemmEx(handle->blas, CUBLAS_OP_T, CUBLAS_OP_N,
+        handle->vocab_rows, batch, width, &alpha, weight, CUDA_R_16BF, width,
+        embedding + uint64_t(first) * width, CUDA_R_16BF, width, &beta,
+        logits + uint64_t(first) * handle->vocab_rows, CUDA_R_32F, handle->vocab_rows,
+        compute, algorithm);
+    if (result != CUBLAS_STATUS_SUCCESS) return cuteafd::raw_cuda_status(result);
+  }
+  return cudaSuccess;
 }
 
 extern "C" int32_t cuteafd_v41_markov_launch(void* handle, const uint16_t* input,
@@ -351,7 +360,7 @@ extern "C" int32_t cuteafd_v41_vocabulary_head_launch(void* handle, const uint16
     const uint16_t* weight, float* output, int32_t rows, void* stream) {
   return launch_head(handle, input, weight, output, rows, stream,
                      cuteafd::VocabularyHeadRole::Vocabulary, 5120,
-                     cuteafd::VocabularyHeadLaunch::ExactPedantic);
+                     cuteafd::VocabularyHeadLaunch::BatchedPedantic);
 }
 
 namespace {

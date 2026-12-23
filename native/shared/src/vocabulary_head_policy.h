@@ -21,6 +21,8 @@ enum class VocabularyHeadLaunch : uint8_t {
   HeuristicTensor = 1,
   // Default target vocabulary head: fixed cuBLASLt tile, split-K off (mode 1).
   InvariantTensorLt = 2,
+  // V4.1's separate entry point also serves its dSpark drafter.
+  BatchedPedantic = 3,
 };
 
 enum class VocabularyHeadGemmMath : uint8_t {
@@ -59,13 +61,15 @@ inline constexpr bool vocabulary_head_launch_valid(
     return launch == VocabularyHeadLaunch::HeuristicTensor;
   }
   return launch == VocabularyHeadLaunch::ExactPedantic ||
+         launch == VocabularyHeadLaunch::BatchedPedantic ||
          launch == VocabularyHeadLaunch::HeuristicTensor;
 }
 
 inline constexpr VocabularyHeadGemmMath vocabulary_head_gemm_math(
     VocabularyHeadRole role, VocabularyHeadLaunch launch) {
   if (role == VocabularyHeadRole::Vocabulary &&
-      launch == VocabularyHeadLaunch::ExactPedantic) {
+      (launch == VocabularyHeadLaunch::ExactPedantic ||
+       launch == VocabularyHeadLaunch::BatchedPedantic)) {
     return VocabularyHeadGemmMath::PedanticFp32;
   }
   return VocabularyHeadGemmMath::HeuristicTensor;

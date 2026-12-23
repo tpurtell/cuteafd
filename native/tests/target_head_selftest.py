@@ -95,6 +95,31 @@ def check_batch(name, route, got, alone, strict):
     return diff
 
 
+def check_graphs(name, route, launch, handle, x, weight, out, expected):
+    sweep_rows = expected.shape[0]
+    # Capture several shapes before replaying any: later layout mutations must
+    # not alter an earlier graph's launch or overwrite its workspace contract.
+    graphs = []
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    for k in (1, 2, 16, 64, 65, 128):
+        if k > sweep_rows:
+            continue
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            assert launch(
+                handle, x.data_ptr(), weight.data_ptr(), out.data_ptr(), k,
+                capture_stream.cuda_stream) == 0
+        graphs.append((k, graph))
+    for k, graph in graphs:
+        out[:k].fill_(float("nan"))  # A skipped replay must not reuse the sweep output.
+        graph.replay()
+        torch.cuda.synchronize()
+        equal = torch.equal(out[:k].view(torch.int32), expected[:k].view(torch.int32))
+        print(f"  {route} graph rows={k} byte_equal={equal}", flush=True)
+        assert equal, (name, route, "graph", k)
+
+
 def check(lib, snapshot, rows_list, runs, sweep_rows=0, invariant=False, part=0, parts=1, strict_pedantic=False):
     weight, head_name = tensor(snapshot, ["lm_head.weight", "head.weight", "language_model.lm_head.weight"])
     norm, norm_name = tensor(snapshot, ["model.norm.weight", "norm.weight", "model.language_model.norm.weight"])
@@ -180,6 +205,9 @@ def check(lib, snapshot, rows_list, runs, sweep_rows=0, invariant=False, part=0,
                 worst_inv = max(worst_inv, d_inv)
             print(f"  {route:8s} rows 1..{sweep_rows}: max |top-1 log-prob - FP64| {worst_lp:.2e} nats (at {worst_k} rows), "
                   f"max |logit(batch of k) - logit(alone)| {worst_inv:.2e}")
+            if route == "pedantic" and strict_pedantic:
+                check_graphs(name, route, lib.cuteafd_vocabulary_head_launch_width,
+                             handle, x, weight, out, alone)
     if invariant and sweep_rows:
         # Distinct capacities must choose the same reduction, not just one handle.
         expected = alone
@@ -197,27 +225,8 @@ def check(lib, snapshot, rows_list, runs, sweep_rows=0, invariant=False, part=0,
                 assert equal, (name, capacity)
             finally:
                 assert lib.cuteafd_v41_markov_destroy(other) == 0
-        # Capture several shapes before replaying any: later layout mutations must
-        # not alter an earlier graph's launch or overwrite its workspace contract.
-        graphs = []
-        capture_stream = torch.cuda.Stream()
-        capture_stream.wait_stream(torch.cuda.current_stream())
-        for k in (1, 16, 64, 65, 128):
-            if k > sweep_rows:
-                continue
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=capture_stream):
-                assert lib.cuteafd_vocabulary_head_launch_tensor_op(
-                    tensor_handle, x.data_ptr(), weight.data_ptr(), out.data_ptr(), k,
-                    capture_stream.cuda_stream) == 0
-            graphs.append((k, graph))
-        for k, graph in graphs:
-            graph.replay()
-            torch.cuda.synchronize()
-            equal = torch.equal(out[:k].view(torch.int32), expected[:k].view(torch.int32))
-            print(f"  graph rows={k} byte_equal={equal}", flush=True)
-            assert equal, (name, "graph", k)
-        del graphs, graph
+        check_graphs(name, "tensor", lib.cuteafd_vocabulary_head_launch_tensor_op,
+                     tensor_handle, x, weight, out, expected)
     print(f"  ms (median single / burst mean of {runs * 4}): rows " + "  ".join(f"{r:>17s}" for r in routes))
     for rows in rows_list:
         cells = []
