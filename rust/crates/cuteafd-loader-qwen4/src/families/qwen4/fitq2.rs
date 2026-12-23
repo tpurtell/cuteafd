@@ -5094,40 +5094,51 @@ mod tests {
     use super::*;
     use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q3K5P5, fitq2::slots::{SlotClass, SlotPrograms}};
 
-    /// A flat checkpoint selects a two-tier export even though one tier is empty.
-    /// Check WIP's choice and the ordered package tag against actual placement.
+    /// Match WIP's package for each flat manifest code against placement, including
+    /// the low codes served by slots and the ordered pairs with one empty tier.
     #[test]
     fn resolve_routed_pair_matches_native_wip_uniform_exports() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::code_kind;
+
         let output = std::process::Command::new("python3")
             .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/lib"))
             .args(["-B", "-c", r#"
 import json, wip_aot_scopes as wip
-tags = wip._load_fitq_aot_registry().FITQ_NATIVE_TAGS
-uniform = wip._FITQ2_UNIFORM_PAIRS
 registry = wip._load_fitq_aot_registry()
-low = set(registry.FITQ_SLOT_CLASSES["L"]) - set(uniform)
-assert len(low) == 6 and set(uniform) | low == set(wip._FITQ2_ROUTED_MARKERS.values())
-print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items()],
-    [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in registry.FITQ_SLOT_CLASSES.values()]]))
+uniform = wip._FITQ2_UNIFORM_PAIRS
+assert set(uniform) == set(registry.FITQ_Q_CODES)
+exports = [(code, marker, uniform.get(marker),
+            wip._fitq2_bank_scope("qwen4_moe", "fitq_manifest.json", {"layer": {code}}, registry))
+           for code, marker in wip._FITQ2_ROUTED_MARKERS.items()]
+print(json.dumps([exports, list(registry.FITQ_SLOT_TAGS.items())]))
 "#])
             .output()?;
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        #[allow(clippy::type_complexity)]
-        let (exports, slots): (Vec<(usize, [usize; 2], String)>, Vec<(Vec<usize>, String)>) =
-            serde_json::from_slice(&output.stdout)?;
-        // The other codes, alone or mixed, take a slot package (#1053).
+        type Export = (String, usize, Option<[usize; 2]>, String);
+        type Slot = (Vec<usize>, String);
+        let (exports, slots): (Vec<Export>, Vec<Slot>) = serde_json::from_slice(&output.stdout)?;
         assert_eq!(slots.len(), SlotClass::ALL.len());
         for (class, (menu, tag)) in SlotClass::ALL.into_iter().zip(slots) {
             assert_eq!(class.menu(), menu);
             assert_eq!(planner_package_key(class.menu()), format!("qwen4moe:exl3-k{tag}-fitq"));
         }
         let markers: BTreeSet<_> = cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().flatten().copied().collect();
-        assert_eq!(exports.iter().map(|row| row.0).collect::<BTreeSet<_>>(), markers);
-        for (marker, pair, tag) in exports {
-            let resolved = resolve_routed_pair(&BTreeSet::from([marker]))?;
-            assert!(resolved.contains(&marker), "flat marker {marker} absent from {resolved:?}");
-            assert_eq!(resolved, pair, "flat FITQ 2.0 marker {marker}");
-            assert_eq!(planner_package_key(&resolved), format!("qwen4moe:exl3-k{tag}-fitq"));
+        let routed: BTreeSet<_> = markers.iter().chain(SlotClass::H.codes()).copied().collect();
+        assert_eq!(exports.iter().map(|row| row.1).collect::<BTreeSet<_>>(), routed);
+        for (code, marker, pair, scope) in exports {
+            assert_eq!(code_kind(marker), Some(code.as_str()));
+            let resolved = resolve_routed_pair(&BTreeSet::from([marker]));
+            let expected = if markers.contains(&marker) {
+                let resolved = resolved?;
+                assert!(resolved.contains(&marker), "flat marker {marker} absent from {resolved:?}");
+                assert_eq!(pair, Some(resolved), "flat FITQ 2.0 code {code}");
+                planner_package_key(&resolved)
+            } else {
+                assert!(resolved.is_err(), "unexpected flat export for {code}");
+                assert_eq!(pair, None, "slot-only FITQ 2.0 code {code}");
+                planner_package_key(SlotClass::for_codes([marker])?.menu())
+            };
+            assert_eq!(expected, format!("qwen4moe{scope}"), "flat FITQ 2.0 code {code}");
         }
         Ok(())
     }
