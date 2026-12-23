@@ -1214,6 +1214,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                 })();
                 if result.is_err() { pass.discard(&mut batch)?; }
                 scores = Some(result?);
+                probe.prefill_step(chunk.len());
             } else {
                 if index + 1 == probe.spec.cold_steps.len() {
                     requests.record_state(lease, &job.probe, "checkpoint")?;
@@ -1697,9 +1698,8 @@ fn prefill_continuation<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a Na
     ensure!(!tokens.is_empty(), "prefix continuation has no uncached rows");
     let mut anchor = None;
     let count = tokens.len().div_ceil(chunk_rows);
-    for (index, chunk) in tokens.chunks(chunk_rows).enumerate() {
-        // The previous chunk committed (or none ran): a drained boundary.
-        ensure!(!job.events.is_closed(), ClientGone);
+    prefill_target::run_steps(&job.probe, || job.events.is_closed(), 0..tokens.len(), chunk_rows, |range| {
+        let (index, chunk) = (range.start / chunk_rows, &tokens[range]);
         prefill_hold(hold);
         let started = Instant::now();
         let mut batch = requests.prepare(&[RequestTokens { lease, tokens: chunk,
@@ -1715,7 +1715,8 @@ fn prefill_continuation<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a Na
         anchor = Some(result?);
         console::totals::prefill(chunk.len());
         console::Prefill::done(console::PrefillKind::Continuation, 0, index, count, chunk.len(), started);
-    }
+        Ok(())
+    })?;
     // The last chunk committed: a client that left meanwhile is answered here,
     // at a drained boundary, instead of between its pass and its commit.
     ensure!(!job.events.is_closed(), ClientGone);

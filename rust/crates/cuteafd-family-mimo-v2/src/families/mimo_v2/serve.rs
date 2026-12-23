@@ -29,7 +29,7 @@ use crate::shared::draft::length::DraftLength;
 use super::{open, Opened};
 use crate::shared::token_io::{SelectBatch, SelectPlacement, TokenSelector};
 use crate::shared::prefill_pipeline::PrefillUnitObserver;
-use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs};
+use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs, StepPrompt};
 use anyhow::{Context, Result};
 use cuteafd_api::openai::chat::qwen4::QwenEncoding;
 use cuteafd_api::openai::{
@@ -850,8 +850,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             }
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.packed_limits();
-            let finished = prefills.round_packed_excluding(limits.rows, engine.decode_budget(), turn.prefill_excluded(),
-                |p| packed_chunk(p).map(|(_, rows)| rows),
+            let finished = prefills.round_steps(limits.rows, engine.decode_budget(), turn.prefill_excluded(),
                 |group, next| {
                     let chunks = group.iter().chain([next]).filter_map(packed_chunk).collect::<Vec<_>>();
                     // Over BMS pages each member must also be one legal launch unit.
@@ -859,7 +858,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                         && (!engine.bms_pages() || crate::shared::bms_seal::packable(&chunks))
                 },
                 |group| {
-                    if group.len() > 1 && group.iter().all(|p| packed_chunk(p).is_some()) {
+                    if group.len() > 1 {
                         if let Err(error) = offer() {
                             let reason = error.to_string();
                             return group.iter().map(|_| Err(anyhow::anyhow!(reason.clone()))).collect();
@@ -1637,6 +1636,12 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
     Some((p.placement.len, p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len()) - p.done))
 }
 
+impl StepPrompt for Prefill<'_> {
+    fn probe(&self) -> &probe::ProbeRef { &self.job.probe }
+    fn chunk_rows(&self) -> usize { self.plan.chunks.get(self.chunks).copied().unwrap_or(self.tokens.len()) - self.done }
+    fn packs(&self) -> bool { packed_chunk(self).is_some() }
+}
+
 fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
     cache: &mut PrefixCache<HostCopyEngine<'_>>, selector: &mut TokenSelector<'_>, group: &mut [Prefill<'_>])
     -> Vec<Result<Chunk>> {
@@ -1884,5 +1889,25 @@ mod bms_clamp_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod prefill_step_tests {
+    use super::*;
+
+    #[test]
+    fn a_probed_prompt_reports_every_prefill_step_that_ran_it() {
+        crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
+            let keys = MediaKeys::new(&tokens, 2, &[]).unwrap();
+            let media = RequestMedia::new(Vec::new(), 1, tokens.len()).unwrap();
+            let placement = MimoPlacement { pages: Vec::new(), ring: 0, len: resume };
+            Prefill { job, constraint: None, tokens, keys, media, done: resume, resume, plan, chunks: 0,
+                cancelled: false, placement, capacity: 0, lease, slot: None, logits: None, first: None,
+                started: Instant::now(), busy: 0.0, phases: [0.0; 2], ticket: console::Ticket::new(0, 0, None) }
+        }, |p| {
+            p.done = p.plan.chunks[p.chunks];
+            p.chunks += 1;
+        });
     }
 }

@@ -305,8 +305,7 @@ and arms for cleanup. Source worktrees are retained for inspection.
   them, the pair is not comparable: its wave runs again, at most twice, and the
   pass lists what it replaced under `set_aside`. A case that never becomes
   comparable makes the gate `incomplete`, which fails the row like a mismatch.
-  Every other difference fails at once. Engines that report no step sizes (those
-  with a prefill scheduler of their own) are judged without this exception.
+  Every other difference fails at once.
 - `--panels none --client 'ARGV'` runs a client workload (for example
   `bench-agentic-session.py record`) against the live server once the card is
   ready, inside the card's turn and before teardown. It is smoke's precheck

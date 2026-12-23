@@ -27,7 +27,7 @@ use cuteafd_engine::prefix::{After, PointPlan, PointPolicy, PrefixCache, PrefixC
 
 use super::{open, Opened};
 use crate::shared::token_io::{SelectBatch, SelectPlacement, TokenSelector};
-use crate::shared::prefill_share::{Chunk, DecodeShareArgs};
+use crate::shared::prefill_share::{Chunk, DecodeShareArgs, StepPrompt};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::chat::{glm5::{GlmEncoding, GlmThinkingOff}, mistral::MistralEncoding};
 use cuteafd_api::openai::{
@@ -581,6 +581,12 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
     Some((p.placement.len, p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len()) - p.done))
 }
 
+impl StepPrompt for Prefill<'_> {
+    fn probe(&self) -> &probe::ProbeRef { &self.job.probe }
+    fn chunk_rows(&self) -> usize { self.plan.chunks.get(self.chunks).copied().unwrap_or(self.tokens.len()) - self.done }
+    fn packs(&self) -> bool { packed_chunk(self).is_some() }
+}
+
 fn prefill_group(engine: &GlmEngine<'_>, family: &GlmPrefix<'_, '_>,
     cache: &mut PrefixCache<HostCopyEngine<'_>>, selector: &mut TokenSelector<'_>, group: &mut [Prefill<'_>])
     -> Vec<Result<Chunk>> {
@@ -961,12 +967,11 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
         if prefills.due(!active.is_empty()) {
             // One chunk (a lane wave) of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.packed_limits();
-            let finished = prefills.round_packed_excluding(limits.rows, DECODE_ROWS, turn.prefill_excluded(),
-                |p| packed_chunk(p).map(|(_, rows)| rows),
+            let finished = prefills.round_steps(limits.rows, DECODE_ROWS, turn.prefill_excluded(),
                 |group, next| crate::shared::prefill_packing::plan(&group.iter().chain([next])
                     .filter_map(packed_chunk).collect::<Vec<_>>(), &limits).is_ok(),
                 |group| {
-                    if group.len() > 1 && group.iter().all(|p| packed_chunk(p).is_some()) {
+                    if group.len() > 1 {
                         if let Err(error) = offer() {
                             let reason = error.to_string();
                             return group.iter().map(|_| Err(anyhow::anyhow!(reason.clone()))).collect();
@@ -1773,5 +1778,25 @@ mod chat_encoding_tests {
             assert_eq!(matches!(encoding, super::ModelEncoding::Mistral(_)), mistral, "{snapshot}");
             assert_eq!(matches!(encoding, super::ModelEncoding::Glm(_)), !mistral, "{snapshot}");
         }
+    }
+}
+
+#[cfg(test)]
+mod prefill_step_tests {
+    use super::*;
+
+    #[test]
+    fn a_probed_prompt_reports_every_prefill_step_that_ran_it() {
+        crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
+            let keys = MediaKeys::new(&tokens, 2, &[]).unwrap();
+            let media = RequestMedia::new(Vec::new(), 1, tokens.len()).unwrap();
+            let placement = GlmPlacement { pages: Vec::new(), len: resume, draft_slot: None, bms_slot: None };
+            Prefill { job, constraint: None, tokens, keys, media, done: resume, resume, plan, chunks: 0,
+                cancelled: false, placement, capacity: 0, lease, slot: None, logits: None, first: None,
+                started: Instant::now(), busy: 0.0, id: 0, ticket: console::Ticket::new(0, 0, None) }
+        }, |p| {
+            p.done = p.plan.chunks[p.chunks];
+            p.chunks += 1;
+        });
     }
 }

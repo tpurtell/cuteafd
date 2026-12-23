@@ -23,7 +23,7 @@ use cuteafd_engine::reserve::Lease;
 use super::metadata::SOURCE_PAGE_TOKENS;
 use crate::shared::draft::history::{self, Policy as DraftPolicy, Proposal};
 use crate::shared::token_io::{DeviceLogits, RowResult, SelectBatch, TokenSelector};
-use crate::shared::prefill_share::{Chunk, DecodeShareArgs};
+use crate::shared::prefill_share::{Chunk, DecodeShareArgs, StepPrompt};
 use cuteafd_engine::prefix::{After, MarkArena, PointPlan, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{
@@ -677,6 +677,12 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
     Some((p.placement.len, end - p.placement.len))
 }
 
+impl StepPrompt for Prefill<'_> {
+    fn probe(&self) -> &probe::ProbeRef { &self.job.probe }
+    fn chunk_rows(&self) -> usize { self.plan.chunks.get(self.chunks).copied().unwrap_or(self.tokens.len()) - self.placement.len }
+    fn packs(&self) -> bool { packed_chunk(self).is_some() }
+}
+
 fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
     family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
     selector: &mut TokenSelector<'_>, transports: &mut [crate::shared::spark_intake::SparkLink<'_>],
@@ -935,12 +941,11 @@ fn schedule(
             let caching = cache.enabled();
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.packed_limits();
-            let finished = prefills.round_packed(limits.rows, engine.verify_rows,
-                |p| packed_chunk(p).map(|(_, rows)| rows),
+            let finished = prefills.round_steps(limits.rows, engine.verify_rows, &Default::default(),
                 |group, next| engine.packed_plan(&group.iter().chain([next])
                     .filter_map(packed_chunk).collect::<Vec<_>>()).is_ok(),
                 |group| {
-                    if group.len() > 1 && group.iter().all(|p| packed_chunk(p).is_some()) {
+                    if group.len() > 1 {
                         return prefill_group(engine, loaded, &family, &mut cache, selector, transports, eos, group);
                     }
                     group.iter_mut().map(|p| {
@@ -1304,5 +1309,24 @@ mod tests {
     fn model_id_from_snapshot_path() {
         let path = std::path::Path::new("/hub/models--deepseek-ai--DeepSeek-V4-Flash-0731/snapshots/abc");
         assert_eq!(super::model_id(path).as_deref(), Some("deepseek-ai/DeepSeek-V4-Flash-0731"));
+    }
+}
+
+#[cfg(test)]
+mod prefill_step_tests {
+    use super::*;
+
+    #[test]
+    fn a_probed_prompt_reports_every_prefill_step_that_ran_it() {
+        crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
+            let mut placement = Placement::new(0, Vec::new());
+            placement.len = resume;
+            Prefill { job, constraint: None, tokens, resume, plan, chunks: 0, cancelled: false, placement,
+                capacity: 0, lease, logits: None, first: None, prompt_row: None, started: Instant::now(), busy: 0.0,
+                ticket: console::Ticket::new(0, 0, None) }
+        }, |p| {
+            p.placement.len = p.plan.chunks[p.chunks];
+            p.chunks += 1;
+        });
     }
 }
