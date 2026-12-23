@@ -318,6 +318,13 @@ cache snapshot of exactly that repository and revision, the FITQ 2.0 format, the
 FITQ 2.0 loader it needs, and "Engine fidelity is not measured yet" unless `--fidelity` gives a receipt of exactly this
 package (`package`, `weights_sha256`, a one-line `summary`); it is the card of the #1040 Qwen4 publish. The card step
 refuses a FITQ 2.0 card without the `fitq2` tag, the loader or the fidelity statement, or with `FITQp` or `-MC` in it.
+For the pinned Qwen4 Panel v5 curve only, use `--repo ORG/NAME-cal-v5` for the card and publication.
+Keep `NAME` unchanged for the directory, verification and fidelity receipts. A relocated curve has no `run.json`.
+Use `publish --curve-receipts ORIGINAL` with a separate stage and its own fresh `verify-fitq2` report under
+`STAGE/packages/NAME`. The publisher checks the curve pin, original `complete.json` and
+`packages/NAME/verify-fitq2.json`, staged report, card and every staged file hash. This explicit path skips
+release cleanup. Scoring and a passing generated-row engine verdict remain separate prerequisites.
+
 A FITQ 2.0 run under `peerswarm.state/work/data/<YYYY>/<MM>/<DD>/<run>/` (`out/` and the run root beside it, or
 `out/` inside a run root directly in that directory) is
 cleaned there: its packages in `out/`, `out/` once empty and this package's stage go, and the run root, with its

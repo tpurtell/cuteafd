@@ -3,7 +3,7 @@
 Uploads a finished MCQ package through the shared verified, resumable HTTP LFS
 publisher (``hub_lfs.upload_folder``); nothing here moves bytes itself. Weight
 SHA256s come from the package's sha256sum baseline, never from rereading the
-weights; the small files are hashed once (and cached under the run root) and
+weights (except a relocated curve stage, rehashed in full); the small files are hashed once (and cached under the run root) and
 checked against the same baseline before anything is sent. The run ends with a
 Hub-side check of every file's size and LFS oid (or Git blob id) at the final
 revision and a receipt JSON in the run root.
@@ -133,16 +133,16 @@ VERIFIED = ("passed", "loader-pending")
 PACKAGE_CHECKS = ("heldout", "package", "golden_decode")     # the sections a complete verification holds
 
 
-def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS, *, repo=None):
+def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS, *, repo=None, curve_receipts=None):
     """The run root holds a verification of exactly this package with every package check passed:
     the same files, sizes, non-weight sha256s and weight baseline sha256s. The loader check is not
     required; a report that says a loader ran must also say it passed. Returns the verification
     status and the loader's state for the receipt. A FITQ 2.0 package is held to its run's
     ``verify-fitq2.json`` instead (``require_fitq2_verified``), never to a ``verification.json``."""
     if fitq2_package(output):
-        if repo is not None and repo.rsplit("/", 1)[-1] != Path(output).resolve().name:
-            raise ValueError(f"FITQ 2.0 repository {repo!r} must match the package name {Path(output).resolve().name!r}")
-        return require_fitq2_verified(root, output, baseline, ignore)
+        return require_fitq2_verified(root, output, baseline, ignore, repo=repo, curve_receipts=curve_receipts)
+    if curve_receipts is not None or (repo and repo.endswith(naming.CAL_V5)):
+        raise ValueError("Panel v5 publication requires a FITQ 2.0 package")
     path = Path(root) / "verification.json"
     report = json.loads(path.read_text()) if path.is_file() else {}
     status, loader = report.get("status"), report.get("loader", "not run")
@@ -210,7 +210,35 @@ def fitq2_inventory(output, ignore=IGNORE_PATTERNS):
     return files
 
 
-def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
+def _check_curve_receipts(directory, output, report, addendum):
+    """A relocated Panel v5 encode needs *both* the original completion and a fresh staged verification."""
+    directory = Path(directory)
+    complete = _document(directory / "complete.json", "the curve completion")
+    original = _document(directory / "packages" / output.name / FITQ2_RECEIPT, "the original curve verification")
+    identity = addendum["provenance"].get("identity")
+    if (complete.get("status") != "complete" or complete.get("kind") != "fitq2"
+            or complete.get("variant") != "V" or complete.get("verification") != "passed"
+            or not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{32}", identity)
+            or complete.get("identity") != identity or complete.get("output") != original.get("output")
+            or not isinstance(original.get("output"), str) or not Path(original["output"]).is_absolute()
+            or Path(original["output"]).parts[-2:] != ("weights", output.name)
+            or Path(original["output"]).resolve() == output):
+        raise ValueError("wrong Panel v5 curve completion, identity or original output")
+    fields = ("status", "name", "weights_sha256", "shards", "bytes", "inventory", "codes", "addendum")
+    if (any(original.get(k) != report.get(k) for k in fields) or not isinstance(report.get("addendum"), dict)
+            or report["addendum"].get("source") != addendum["source"]):
+        raise ValueError("original curve verification and fresh staged verification disagree")
+    for proof in (original, report):
+        decoded = proof.get("decode")
+        if (not isinstance(decoded, list) or not decoded or not isinstance(proof.get("codes"), list)
+                or not all(isinstance(r, dict) and isinstance(r.get("code"), str)
+                           and "fork-v2-decoder-exact" in str(r.get("comparison")).split("+") for r in decoded)
+                or sorted({r["code"] for r in decoded}) != proof["codes"]):
+            raise ValueError("both curve verifications need the fork decode sample for each code")
+    return complete
+
+
+def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS, *, repo=None, curve_receipts=None):
     """The receipts root ``root`` (``RUN_ROOT/packages/NAME``) holds the run's passed ``verify-fitq2.json`` of exactly
     this package, and nothing in the package changed since. Fails closed on any of:
 
@@ -224,7 +252,8 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
       but ``README.md`` (the release's card), each at its size now;
     - the baseline (the LFS ids ``publish`` uploads by, the release's one hash pass) names exactly the package's
       files, and each one's sha256 there is the inventory's, so a weight file's is the one the writer recorded in the
-      manifest. Nothing is hashed here.
+      manifest. An explicit Panel v5 curve uses its original completion and verification in place of
+      run.json, plus a fresh staged verification. Its relocated files are hashed against the baseline.
 
     Returns the verification for the publish receipt."""
     root, output = Path(root).resolve(), Path(output).resolve()
@@ -265,20 +294,28 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
         naming.fitq2_core(output.name, addendum["source"]["repo"], manifest["tensors"])
     except (KeyError, TypeError, AttributeError, ValueError) as error:
         refuse(f"cannot match the package name to its core: {error}")
-    run_path = root.parent.parent / "run.json"
-    run = _document(run_path, "the run result") if run_path.is_file() else {}
-    row = (run.get("packages") or {}).get(output.name)
-    if run.get("status") != "complete" or not isinstance(row, dict):
-        refuse(f"{run_path} is not a complete run with this package")
+    public = naming.fitq2_public_name(output.name, repo, addendum)
+    if curve_receipts is not None:
+        if (public == output.name or root.name != output.name or root.parent.name != "packages"
+                or (root.parent.parent / "run.json").exists() or root.is_relative_to(Path(curve_receipts).resolve())):
+            refuse("--curve-receipts needs a separate Panel v5 stage and the -cal-v5 repository")
+        row = _check_curve_receipts(curve_receipts, output, report, addendum)
+    else:
+        run_path = root.parent.parent / "run.json"
+        run = _document(run_path, "the run result") if run_path.is_file() else {}
+        row = (run.get("packages") or {}).get(output.name)
+        if run.get("status") != "complete" or not isinstance(row, dict):
+            refuse(f"{run_path} is not a complete run with this package")
+        if (row.get("verify_fitq2") != "passed" or not isinstance(row.get("receipts"), str)
+                or Path(row["receipts"]).resolve() != root or not isinstance(row.get("output"), str)
+                or Path(row["output"]).resolve() != output):
+            refuse(f"run.json's row for {output.name} is not this package's passed verify-fitq2")
     digests = (report.get("weights_sha256"), meta.get("weights_sha256"),
                (addendum.get("base") or {}).get("weights_sha256"), row.get("weights_sha256"))
     if len(set(digests)) != 1 or not re.fullmatch(r"[0-9a-f]{64}", str(digests[0])):
-        refuse(f"weights_sha256 differs between the report, the manifest, cuteafd.json and run.json: {digests}")
-    if (row.get("verify_fitq2") != "passed" or not isinstance(row.get("receipts"), str)
-            or Path(row["receipts"]).resolve() != root or not isinstance(row.get("output"), str)
-            or Path(row["output"]).resolve() != output or row.get("weight_files") != count
-            or row.get("weight_bytes") != total):
-        refuse(f"run.json's row for {output.name} is not this package's passed verify-fitq2 ({count} files, {total} bytes)")
+        refuse(f"weights_sha256 differs between the report, manifest, cuteafd.json and completion: {digests}")
+    if row.get("weight_files") != count or row.get("weight_bytes") != total:
+        refuse(f"completion row for {output.name} differs from verify-fitq2 ({count} files, {total} bytes)")
     inventory = report.get("inventory")
     if not isinstance(inventory, dict) or not all(isinstance(row, dict) for row in inventory.values()):
         refuse("it records no file inventory (a report from before #1065): rerun "
@@ -299,25 +336,42 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
     changed = sorted(name for name in files if recorded[name] != inventory[name].get("sha256"))
     if changed:
         refuse(f"package files changed since it (the baseline's sha256 is not the verified one): {changed[:4]}")
+    if public != output.name:
+        from . import release
+        if CARD not in present:
+            refuse("missing Panel v5 card")
+        release.check_card(present[CARD], output, output.name)
+        card = present[CARD].read_text()
+        if (f"# {public.replace('-FITQ2-', ' FITQ2 ', 1)}" not in card.splitlines()
+                or release.front_matter(card).get("datasets") != [naming.PANEL_V5_DATASET]):
+            refuse("the card must name the -cal-v5 repository and Panel v5 dataset")
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return dict(status="passed", loader="not run", check="verify-fitq2", report=str(path), report_sha256=digest)
+    result = dict(status="passed", loader="not run", check="verify-fitq2", report=str(path), report_sha256=digest)
+    if public != output.name:
+        for name in present if curve_receipts is not None else (FITQ2_ADDENDUM, CARD):
+            with present[name].open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != recorded[name]:
+                    refuse(f"staged file differs from baseline: {name}")
+    if curve_receipts is not None:
+        result.update(curve_receipts=str(Path(curve_receipts).resolve()), identity=row["identity"])
+    return result
 
 
-def publish(output, repo, baseline, root, *, options=None, api=None, ignore=IGNORE_PATTERNS):
+def publish(output, repo, baseline, root, *, options=None, api=None, ignore=IGNORE_PATTERNS, curve_receipts=None):
     """Create the public repository if needed, upload every batch, verify on the Hub, write the receipt."""
     output = Path(output).resolve(strict=True)
     with package_fence(output.parent):
-        return _publish(output, repo, baseline, root, options, api, ignore)
+        return _publish(output, repo, baseline, root, options, api, ignore, curve_receipts)
 
 
-def _publish(output, repo, baseline, root, options, api, ignore):
+def _publish(output, repo, baseline, root, options, api, ignore, curve_receipts):
     use_http_lfs()  # HF_HUB_DISABLE_XET=1 before the SDK is imported or used.
     options = options or hub_lfs.UploadOptions()
     root = Path(root).resolve()
     if root == output or output in root.parents:
         raise ValueError("the run root must lie outside the package")
-    verification = require_verified(root, output, baseline, ignore, repo=repo)
+    verification = require_verified(root, output, baseline, ignore, repo=repo, curve_receipts=curve_receipts)
     summary, paths, digests = plan(output, baseline, options, ignore=ignore)
     state = root / "publish"
     state.mkdir(parents=True, exist_ok=True)
@@ -351,10 +405,12 @@ def main(args):
     options = hub_lfs.UploadOptions(args.upload_workers, args.upload_batch_files)
     if not MIN_BATCH_FILES <= options.batch_files <= MAX_BATCH_FILES:
         raise ValueError(f"publish batches hold {MIN_BATCH_FILES} to {MAX_BATCH_FILES} files")
+    curve_receipts = getattr(args, "curve_receipts", None)
     if args.dry_run:
         with package_fence(Path(args.output).resolve().parent):
-            verification = require_verified(args.root, args.output, args.baseline, repo=args.repo)
+            verification = require_verified(args.root, args.output, args.baseline, repo=args.repo,
+                                            curve_receipts=curve_receipts)
             summary = plan(args.output, args.baseline, options)[0]
         return dict(status="dry-run", repo=args.repo, xet=False, verification=verification, **summary)
-    receipt = publish(args.output, args.repo, args.baseline, args.root, options=options)
+    receipt = publish(args.output, args.repo, args.baseline, args.root, options=options, curve_receipts=curve_receipts)
     return {key: value for key, value in receipt.items() if key != "manifest"}

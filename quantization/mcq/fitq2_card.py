@@ -196,7 +196,7 @@ def source_readme(snapshot, repo, revision):
     return resolved / "README.md"
 
 
-def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
+def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None, publication_repo=None):
     """The card text of the FITQ 2.0 package at ``output`` named ``name``. ``siblings``: {name: repo} of the other
     packages of the same encode; ``source_snapshot``: the HF cache snapshot of the package's source repository and
     revision, whose README.md gives the license and pipeline tag; ``fidelity``: a fidelity receipt of exactly this
@@ -205,6 +205,7 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     repo, revision = package.source["repo"], package.source["revision"]
     try:
         core_code = naming.fitq2_core(name, repo, package.tensors)
+        public = naming.fitq2_public_name(name, publication_repo, package.addendum)
     except ValueError as error:
         raise CardError(str(error)) from None
     core = f"`{core_code}`"
@@ -221,6 +222,8 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     pipeline = upstream.get("pipeline_tag") or ("image-text-to-text" if package.vision() else "text-generation")
     provenance = package.provenance
     dataset = provenance.get("dataset") or {}
+    if public != name:
+        dataset = dict(repo_id=naming.PANEL_V5_DATASET, revision=naming.PANEL_V5_REVISION)
     family = package.addendum.get("family") or package.config.get("model_type")
     experts = _experts(package)
     quantized_core = {n: r for n, r in package.tensors.items()
@@ -266,7 +269,7 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     if family:
         tags.append(f"- {family}")
     lines += tags
-    lines += ["---", "", f"# {name.replace('-FITQ2-', ' FITQ2 ', 1)}", ""]
+    lines += ["---", "", f"# {public.replace('-FITQ2-', ' FITQ2 ', 1)}", ""]
     if experts is not None:
         core_desc = ("a mixed FITQ 2.0 core" if core_code == "mixed"
                      else "an exact BF16 core" if core_code == "exact"
@@ -471,7 +474,10 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
             made += f" One encode wrote {NUMBERS.get(len(others) + 1, f'all {len(others) + 1}')} siblings."
         lines.append(made)
     components = provenance.get("components") or {}
-    if dataset.get("repo_id") and components:
+    if public != name:
+        lines.append(f"- **Calibration:** [Panel v5]({HUB}/datasets/{dataset['repo_id']}/tree/{dataset['revision']}), "
+                     "2,322 records and 2,003,674 tokens.")
+    elif dataset.get("repo_id") and components:
         parts, total = [], 0
         for key, row in components.items():
             if not isinstance(row, dict) or not isinstance(row.get("tokens"), int):
@@ -516,7 +522,7 @@ def main(args):
     source = Path(tomllib.loads(Path(args.recipe).read_text())["source"])
     siblings = {name: row["repo"] for name, row in packages.items() if name != args.package and row.get("repo")}
     text = render(packages[args.package]["output"], name=args.package, siblings=siblings,
-                  source_snapshot=source, fidelity=args.fidelity)
+                  source_snapshot=source, fidelity=args.fidelity, publication_repo=args.repo)
     card = Path(args.card)
     card.parent.mkdir(parents=True, exist_ok=True)
     card.write_text(text)

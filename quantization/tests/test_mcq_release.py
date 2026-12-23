@@ -1127,3 +1127,89 @@ def test_fitq2_has_experts_fails_closed_when_manifest_missing_or_corrupt(fitq2_w
         release.fitq2_has_experts(w.package)
     with pytest.raises(release.Refused, match=match):
         release.check_card(w.card, w.package, F2NAME)
+
+
+@pytest.fixture
+def v5_stage(tmp_path):
+    name = "Qwen4-35B-A3B-FITQ2-K3"
+    curve = tmp_path / "V/3"
+    package = tmp_path / "stage/out" / name
+    receipts = tmp_path / "stage/packages" / name
+    facts = fitq2_package(package)
+    source = dict(repo="Qwen/Qwen4-35B-A3B", revision="c93e56b88723044caa5fb44d752795e41f7a0cc8")
+    provenance = dict(identity="a" * 32, recipe=dict(panel_revision="c3b001922ca68309bc32a7a3a2e56aa3"),
+                      codebook="fitq2")
+    addendum = package / "cuteafd.json"
+    addendum.write_text(json.dumps(dict(json.loads(addendum.read_text()), source=source, provenance=provenance)))
+    card = F2CARD.replace("org/Model-BF16", source["repo"]).replace("Model FITQ2 3bpw", "Qwen4-35B-A3B FITQ2 K3-cal-v5")
+    (package / "README.md").write_text(card.replace("tags:", "datasets:\n- wrldsuksgo2mars/agentic-quant-panel-v5\ntags:"))
+    original = f"/out/V/3/weights/{name}"
+    report = dict(addendum=dict(source=source), codes=["fq3", "fq6"],
+                  decode=[dict(code=code, comparison="mcq-reference+fork-v2-decoder-exact")
+                          for code in ("fq3", "fq6") for _ in range(2)])
+    write_verify_fitq2(package, curve / "packages" / name, facts, output=original, **report)
+    write_verify_fitq2(package, receipts, facts, **report)
+    complete = dict(status="complete", kind="fitq2", output=original, identity=provenance["identity"], variant="V",
+                    verification="passed", weight_bytes=facts["bytes"], weight_files=facts["shards"],
+                    weights_sha256=facts["weights"])
+    (curve / "complete.json").write_text(json.dumps(complete))
+    baseline = receipts / f"{name}.sha256"
+    baseline.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {n}\n"
+                                for n, p in publish.package_files(package).items()))
+    return dict(output=package, root=receipts, repo="org/" + name + "-cal-v5", baseline=baseline, curve_receipts=curve)
+
+
+def test_panel_v5_publish_dry_run_keeps_original_receipts(v5_stage, capsys):
+    w = v5_stage
+    original = w["curve_receipts"] / "packages" / w["output"].name / publish.FITQ2_RECEIPT
+    before = original.read_bytes()
+    cli.main(["publish", str(w["output"]), "--root", str(w["root"]), "--repo", w["repo"], "--baseline",
+              str(w["baseline"]), "--curve-receipts", str(w["curve_receipts"]), "--dry-run"])
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["repo"] == w["repo"] and plan["verification"]["report"] == str(w["root"] / publish.FITQ2_RECEIPT)
+    assert not (w["root"] / "publish-receipt.json").exists()
+    hub = FakeHub()
+    receipt = publish.publish(**w, api=hub)
+    assert receipt["repo"] == w["repo"] and receipt["verification"] == plan["verification"] and hub.adds
+    assert original.read_bytes() == before
+    with pytest.raises(ValueError, match="not a complete run"):
+        publish.require_verified(**dict(w, curve_receipts=None))
+
+
+@pytest.mark.parametrize("failure", ["v4", "source", "arbitrary", "no-suffix", "variant", "identity", "inventory",
+                                     "fresh", "original", "decode", "weight", "card", "run"])
+def test_panel_v5_refuses_unrelated_or_unverified_packages(v5_stage, failure):
+    w = v5_stage
+
+    def change(path, **changes):
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), **changes)))
+
+    package, curve = w["output"], w["curve_receipts"]
+    report = curve / "packages" / package.name / publish.FITQ2_RECEIPT
+    if failure == "v4":
+        change(package / "cuteafd.json", provenance=dict(codebook="fitq2",
+               recipe=dict(panel_revision="c3d2dcc6ba787c01d0a1fe6d6e13c655"), identity="a" * 32))
+    elif failure == "source":
+        change(package / "cuteafd.json", source=dict(repo="Qwen/Qwen4-35B-A3B", revision="d" * 40))
+    elif failure in ("arbitrary", "no-suffix"):
+        w["repo"] = "org/" + package.name + ("-other" if failure == "arbitrary" else "")
+    elif failure in ("variant", "identity"):
+        change(curve / "complete.json", **{failure: "AD"})
+    elif failure == "inventory":
+        change(report, inventory={})
+    elif failure == "fresh":
+        change(w["root"] / publish.FITQ2_RECEIPT, output=json.loads(report.read_text())["output"])
+    elif failure == "original":
+        change(report, status="failed")
+    elif failure == "decode":
+        change(w["root"] / publish.FITQ2_RECEIPT, decode=[dict(note="skipped")])
+    elif failure == "weight":
+        shard = next(package.glob("*.safetensors"))
+        shard.write_bytes(b"x" * shard.stat().st_size)
+    elif failure == "card":
+        card = package / "README.md"
+        card.write_text(card.read_text().replace("cal-v5", "cal-v4"))
+    elif failure == "run":
+        (w["root"].parent.parent / "run.json").write_text("{}")
+    with pytest.raises(ValueError):
+        publish.publish(**w, api=object())
