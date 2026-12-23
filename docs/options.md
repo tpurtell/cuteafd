@@ -428,9 +428,11 @@ These three formats are the only choices for `SWA_KV_CACHE`.
 Only full layers (`GQA_KV_CACHE`) accept the six 4-bit modes. The plain
 modes are `i8:i4` and `i4`. The `i8:i4m` and
 `i4m` modes subtract block means on sealed pages. The `i8:i4mr` and
-`i4mr` modes also rotate the 4-bit heads with RHT-128. `i8:i4m` and `i8:i4mr`
-passed quick 1× RTX fidelity checks while the remaining 4-bit modes and 2× RTX
-TP2 await live qualification. Keep `ATTENTION_PRECISION=bf16`.
+`i4mr` modes also rotate the 4-bit heads with RHT-128.
+All six modes passed exact restore checks on 1× and 2× RTX (TP2).
+On 1× RTX, all six passed the absolute fidelity check over 22,882 generated
+positions. Each exceeded the paired top-1 loss bound of 0.005 against the
+BF16 control, so all six remain opt-in. Keep `ATTENTION_PRECISION=bf16`.
 Concurrency defaults to 16 and supports up to 64 sequences.
 The default is one lane and 64 decode rows; serving and `muse-glimmer-golden`
 both accept `DECODE_ROWS` up to 128 (`native_draft_block = 15` for DFlash-2).
