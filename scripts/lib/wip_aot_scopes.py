@@ -644,17 +644,20 @@ _FITQ2_ROUTED_MARKERS = {
     'fq5': 1035,
     'fq6': 1046,
 }
-# Canonical exported decoder pair for a uniform single-tier FITQ 2.0 checkpoint
-# (mirrors FITQ_UNIFORM_PAIRS in cuteafd-loader-placement).
+# Mirror placement's FITQ_UNIFORM_PAIRS by manifest code. Pair order is
+# the export ABI, even when only the second tier is populated. Low codes use slots.
 _FITQ2_UNIFORM_PAIRS = {
-    2020: (2020, 2030),
-    2030: (2020, 2030),
-    4: (4, 1046),
-    1046: (4, 1046),
-    10325: (10325, 2030),
-    10235: (10235, 4),
-    10345: (4, 10345),
-    1035: (4, 1035),
+    _FITQ2_ROUTED_MARKERS[code]: (_FITQ2_ROUTED_MARKERS[first], _FITQ2_ROUTED_MARKERS[second])
+    for code, first, second in (
+        ('fq2', 'fq2', 'fq3'),
+        ('fq3', 'fq2', 'fq3'),
+        ('fq4', 'fq4', 'fq6'),
+        ('fq6', 'fq4', 'fq6'),
+        ('fq2p5', 'fq2p5', 'fq3'),
+        ('fq3p5', 'fq3p5', 'fq4'),
+        ('fq4p5', 'fq4', 'fq4p5'),
+        ('fq5', 'fq4', 'fq5'),
+    )
 }
 
 
