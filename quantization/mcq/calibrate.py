@@ -39,6 +39,15 @@ IDENTITY_CONTRACT = "raw-XTX-missing-times-I-equivalent-to-normalized-2I"
 # passes on is its source forward, never a forward through encoded weights. Recorded in the
 # numeric identity and in every package's provenance.
 ACTIVATIONS = "original"
+# Weight-only (H = I) vision linear encodes report the unweighted squared Frobenius ratio
+# ||W - W_hat||_F^2 / ||W||_F^2 (the same squared NMSE metric as ``encode.ERROR_BARS``).
+# Under isotropic H = I with pinned FITQ_BEAM=1024 (``fitq2_distortion.json``), rotated Gaussian
+# tiles measure ~2.9e-4 at fq6, ~5.8e-4 at fq5p5, and ~1.15e-3 at fq5 (rising to ~1.1e-3 at fq6
+# and ~4.4e-3 at fq5 under beam=1 unit tests; plain8 measures ~4.2e-5). Scaling ``encode.ERROR_BARS``
+# by 2x per width (capped at 1.0) keeps a tight squared-ratio sanity ceiling per width (2e-4 at
+# plain8, 2e-3 at fq6, 2e-2 at fq4..fq5p5, etc.) that catches broken encodes while accommodating
+# beam=1 tests and heavier-tailed vision weights.
+VISION_ERROR_BARS = {width: min(1.0, 2.0 * bar) for width, bar in encoding.ERROR_BARS.items()}
 
 
 def _k128(width, device, **options):
@@ -1158,13 +1167,17 @@ class Output:
     codebook share every core encode; only their experts differ. ``scales`` ("refit" or "plain") picks one
     of the two packages an encode with the scale refit yields (``encode.package_tensors``); packages that differ only
     there share every encode, the experts' too. ``mix`` (``allocate.Split``): the routed experts, a drafter's included,
-    take two widths, chosen layer by layer."""
+    take two widths, chosen layer by layer. ``widths``: fixed per-module width map ``{module: bits | None}``
+    (``None`` = exact passthrough, mutually exclusive with ``mix``). ``vision_widths``: ordered
+    ``{vision_module: bits}`` for weight-only vision-tower quantization."""
     codec: Any
     sink: Sink
     expert_bits: int | None = None
     name: str | None = None
     scales: str | None = None
     mix: Any = None
+    widths: Any = None
+    vision_widths: Any = None
 
     @property
     def key(self):
@@ -1243,10 +1256,13 @@ class CausalPass:
             if self.outputs or cache is not None:
                 raise ValueError("a panel curve requires a source pass without encodes or cached Hessians")
             curve.prepare(adapter, journal, contract)
+        if any(output.mix is not None and output.widths is not None for output in self.outputs):
+            raise ValueError("an output cannot set both mix and fixed widths")
         self.mixes = {output.key: output.mix for output in self.outputs if output.mix is not None}
         self.mix = next(iter(self.mixes.values()), None)                  # every mix has the same layers
         if self.mixes and (len(self.mixes) != len(self.outputs) or len({output.codec.name for output in self.outputs}) != 1):
             raise ValueError("the packages of one pass are all mixes of one codebook, or none is")
+        self._has_module_widths = any(output.widths is not None for output in self.outputs)
         self.attention_in_memory, self.beside_encode = attention_in_memory, beside_encode
         names = [output.key for output in self.outputs]
         if len(set(names)) != len(names):
@@ -1257,7 +1273,7 @@ class CausalPass:
         first = {}
 
         def experts(output):
-            return output.codec.name, output.expert_bits
+            return (output.codec.name, output.key) if output.widths is not None else (output.codec.name, output.expert_bits)
         for output in self.outputs:
             first.setdefault(experts(output), output)
         self.encodes = {output.key: first[experts(output)].key for output in self.outputs}
@@ -1265,7 +1281,7 @@ class CausalPass:
             group = sorted(str(output.scales) for output in self.outputs if self.encodes[output.key] == key)
             if not self.mixes and group not in (["None"], ["refit"], ["plain"], ["plain", "refit"]):
                 raise ValueError(f"packages of one codebook and width must differ in their scales: {group}")
-        self.targets = tuple(encoding.ExpertTarget(output.key, output.codec, output.expert_bits)
+        self.targets = tuple(encoding.ExpertTarget(output.key, output.codec, output.expert_bits, widths=output.widths)
                              for output in self.outputs if self.encodes[output.key] == output.key)
         self.reply_ref, self.carried = reply_ref, carried
         self.contract, self.profile = contract, profile
@@ -1337,8 +1353,30 @@ class CausalPass:
                 continue
             if not self.outputs:
                 continue
-            names = list(capture.modules)
-            width = next(iter(capture.modules.values())).shape[1]
+            active_modules = capture.modules
+            capture_widths = tuple(capture.widths)
+            if self._has_module_widths:
+                per_module = {}
+                for name in capture.modules:
+                    wanted = []
+                    for output in self.outputs:
+                        if output.widths is not None:
+                            bits = output.widths.get(name)
+                            if bits is not None and bits not in wanted:
+                                wanted.append(bits)
+                        else:
+                            for bits in capture.widths:
+                                if bits not in wanted:
+                                    wanted.append(bits)
+                    if wanted:
+                        per_module[name] = tuple(wanted)
+                if not per_module:
+                    del capture
+                    continue
+                active_modules = {name: capture.modules[name] for name in per_module}
+                capture_widths = per_module
+            names = list(active_modules)
+            width = next(iter(active_modules.values())).shape[1]
             key = self.journal.upstream_key("+".join(names))
             raw = self.cache.get(key, width, self.device) if self.cache else None
             if raw is None:
@@ -1355,9 +1393,48 @@ class CausalPass:
                 raise ValueError("core projections cannot use expert recovery rows")
             if self.witness:
                 evidence["hessians"]["+".join(names)] = hessian_witness(raw)
-            captures.append((capture.modules, raw, tuple(capture.widths)))
+            captures.append((active_modules, raw, capture_widths))
             del capture, raw
         return captures
+
+    def _encode_vision(self, unit, vision_weights, vision_order, evidence):
+        """Encode quantized vision-tower 2D linears weight-only (``H = I``) grouped by input width ``K``,
+        and commit to sinks in exact plan order."""
+        by_k = {}
+        for name in vision_order:
+            weight = vision_weights[name]
+            by_k.setdefault(int(weight.shape[1]), []).append(name)
+        encoded_all = {codec.name: {} for codec in self.codecs}
+        for k_dim, names in by_k.items():
+            raw = dict(H=torch.eye(k_dim, dtype=torch.float32, device=self.device), count=1, identity_rows=0,
+                       finalized=False)
+            k_modules = {name: vision_weights[name].to(self.device) for name in names}
+            k_widths = {}
+            for name in names:
+                wanted = []
+                for output in self.outputs:
+                    bits = (output.vision_widths or {}).get(name)
+                    if bits is not None and bits not in wanted:
+                        wanted.append(bits)
+                k_widths[name] = tuple(wanted)
+            enc = encoding.CoreEncodes([(k_modules, raw, k_widths)], self.device, codecs=self.codecs,
+                                       parallel=False, max_error=VISION_ERROR_BARS)
+            for _, result in enc.results():
+                for codec_name, mod_map in result.items():
+                    encoded_all[codec_name].update(mod_map)
+            del raw, k_modules
+        vision_weights.clear()
+        for name in vision_order:
+            for output in self.outputs:
+                bits = (output.vision_widths or {}).get(name)
+                if bits is None or output.sink is None:
+                    continue
+                result = encoded_all[output.codec.name][name]
+                packed = {bits: encoding.package_tensors(result.packed[bits], output.scales)}
+                metrics = {bits: encoding.package_record(result.metrics[bits], output.scales)}
+                self._record(evidence, output.key, name,
+                             {f"k{bits}.{key}": value for key, value in packed[bits].items()})
+                output.sink.core(unit, name, packed, metrics)
 
     @torch.inference_mode()
     def unit(self, unit):
@@ -1380,10 +1457,22 @@ class CausalPass:
         timing.mark("core_progress_ns")
         module = None
         beside = None if self.carried is None else self.carried.begin(unit)
+        vision_order = []
+        for output in self.outputs:
+            for vname in (output.vision_widths or ()):
+                if vname not in vision_order:
+                    vision_order.append(vname)
+        vision_wanted = set(vision_order)
+        vision_weights = {}
         if plan:
             lease = self.prefetcher.take(plan[0].id)
             for output in self.outputs:
                 output.sink.original(unit, lease)
+            if vision_wanted:
+                for extent in lease.unit.extents:
+                    vmod = extent.name.removesuffix(".weight")
+                    if vmod in vision_wanted:
+                        vision_weights[vmod] = lease.tensors[extent.name].detach().cpu().clone()
             if self.offline is None:
                 module = adapter.build(unit, lease.tensors, context)
             else:
@@ -1400,11 +1489,19 @@ class CausalPass:
             lease = self.prefetcher.take(read.id)
             for output in self.outputs:
                 output.sink.original(unit, lease)
+            if vision_wanted:
+                for extent in lease.unit.extents:
+                    vmod = extent.name.removesuffix(".weight")
+                    if vmod in vision_wanted:
+                        vision_weights[vmod] = lease.tensors[extent.name].detach().cpu().clone()
             if self.offline is None:
                 adapter.gather(module, lease.tensors, context)
             if beside is not None:
                 beside.gather(lease.tensors)
             lease.release(after=h2d_event(self.device))
+        if vision_weights:
+            unit_vision_order = [vname for vname in vision_order if vname in vision_weights]
+            self._encode_vision(unit, vision_weights, unit_vision_order, evidence)
         timing.mark("load_ns")
         spec = adapter.expert_groups(unit)
         routed = None
@@ -1440,11 +1537,19 @@ class CausalPass:
             for modules, encoded in core.results():
                 for name in modules:
                     for output in self.outputs:
-                        result = encoded[output.codec.name][name]
-                        packed = {bits: encoding.package_tensors(tensors, output.scales)
-                                  for bits, tensors in result.packed.items()}
-                        metrics = {bits: encoding.package_record(record, output.scales)
-                                   for bits, record in result.metrics.items()}
+                        if output.widths is not None:
+                            bits = output.widths.get(name)
+                            if bits is None:
+                                continue
+                            result = encoded[output.codec.name][name]
+                            packed = {bits: encoding.package_tensors(result.packed[bits], output.scales)}
+                            metrics = {bits: encoding.package_record(result.metrics[bits], output.scales)}
+                        else:
+                            result = encoded[output.codec.name][name]
+                            packed = {bits: encoding.package_tensors(tensors, output.scales)
+                                      for bits, tensors in result.packed.items()}
+                            metrics = {bits: encoding.package_record(record, output.scales)
+                                       for bits, record in result.metrics.items()}
                         self._record(evidence, output.key, name,
                                      {f"k{bits}.{key}": value for bits, tensors in packed.items()
                                       for key, value in tensors.items()})
