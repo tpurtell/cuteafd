@@ -352,6 +352,56 @@ mod tests {
     };
     use std::{fs, os::unix::fs::FileExt};
 
+    /// Exercise the writer's real shard ranges and sign sharing without a device or program kit.
+    #[test]
+    #[ignore = "set CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT to a Qwen4 FITQ2 snapshot with fq6 MTP"]
+    fn fitq2_mtp_stages_real_snapshot() -> Result<()> {
+        use crate::shared::fitq2_staging::{HostArenaSink, stage_dense_projections, stage_routed_layer};
+        use cuteafd_loader_placement::formats::fitq2::dense_staging_arena_layout;
+
+        let root = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT")?);
+        let view = CheckpointView::select(&root, CoreView::Original)?;
+        let plan = MtpNative::plan(&view, MtpNativeFormat::Fq6, ExpertTileOrder::InputMajor, 0)?;
+        assert!(plan.fp8().is_empty());
+        assert_eq!(plan.dense().len(), if plan.split_feedback() { 10 } else { 8 });
+        assert_eq!(plan.routed.projections.len(), 3 * plan.geometry().experts);
+
+        let mut dense = HostArenaSink::new(dense_staging_arena_layout("mtp", plan.dense())?);
+        stage_dense_projections(&root, plan.dense(), &mut dense)?;
+        dense.verify_complete()?;
+        for (name, region) in dense.layout().views() {
+            assert_eq!(plan.arena().view(name).unwrap().bytes(), region.bytes(), "{name}");
+        }
+        let mut feedback = 0;
+        for tensor in &plan.checkpoint().tensors {
+            let meta = &tensor.meta;
+            assert!(meta.name.starts_with("mtp."));
+            let mut data = vec![0; usize::try_from(meta.byte_length)?];
+            fs::File::open(root.join(&tensor.shard))?.read_exact_at(&mut data, meta.byte_offset)?;
+            if matches!(meta.name.as_str(), "mtp.fc_hidden.weight" | "mtp.fc_embedding.weight") {
+                feedback += 1;
+                assert_eq!(plan.arena().view(&meta.name).unwrap().bytes(), data.len());
+            }
+        }
+        assert_eq!(feedback, if plan.split_feedback() { 0 } else { 2 });
+        drop(dense);
+
+        let mut routed = HostArenaSink::new(plan.routed.arena_layout("mtp")?);
+        stage_routed_layer(&root, &plan.routed, &mut routed)?;
+        routed.verify_complete()?;
+        assert_eq!(routed.layout().payload_bytes(), plan.expert_arena().payload_bytes());
+        for (name, region) in routed.layout().views() {
+            let key = format!("{}.{name}", plan.routed.layer_prefix);
+            let admitted = plan.expert_arena().view(&key).context("missing MTP expert view")?;
+            assert_eq!(admitted.offset(), region.offset(), "{key}");
+            assert_eq!(admitted.bytes(), region.bytes(), "{key}");
+        }
+        eprintln!("MTP staged {} fq6 projections, {} exact tensors, {} routed projections ({:?})",
+            plan.dense().len(), plan.checkpoint().tensors.len(), plan.routed.projections.len(),
+            plan.routed.projections.iter().map(|p| p.marker).collect::<std::collections::BTreeSet<_>>());
+        Ok(())
+    }
+
     #[test]
     fn fitq2_bundled_mtp_mounts_exact_block_fp8_and_fq6_with_mixed_experts() -> Result<()> {
         const CHILD: &str = "CUTEAFD_QWEN4_MTP_EXEC_CHILD";
