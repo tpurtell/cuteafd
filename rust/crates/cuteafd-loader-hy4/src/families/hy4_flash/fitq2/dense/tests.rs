@@ -157,6 +157,100 @@ fn the_codes_may_differ_from_matrix_to_matrix() -> Result<()> {
     Ok(())
 }
 
+/// A package whose matrices with FITQ programs have the codes `code` gives for their order; `None` keeps the own one.
+fn coded(code: impl Fn(usize) -> Option<&'static str>) -> (tempfile::TempDir, CheckpointView) {
+    let names: Vec<_> = catalog().core.keys().chain(catalog().decoded.keys()).map(|stem| format!("{stem}.weight")).collect();
+    let dir = tempfile::tempdir().unwrap();
+    fixture::write_with(dir.path(), |name| code(names.iter().position(|matrix| matrix == name)?), |_| {});
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    (dir, view)
+}
+
+fn resolve_view(view: &CheckpointView, programs: &serde_json::Value, gpus: usize, prefill: Policy) -> Result<DensePrograms> {
+    let catalog = Catalog::open(view)?;
+    let modes = layer_modes(&catalog.cfg, gpus, AttentionPlacement::Heads);
+    DensePrograms::resolve(&catalog, view.fitq2().unwrap(), programs, &modes, gpus, ROWS, prefill)
+}
+
+/// The codes a build adds on request, each for the whole core: every matrix runs its 16-bit program at every step and
+/// its INT8 program at prefill. None has a fused decode program.
+#[test]
+fn the_whole_core_may_have_any_dense_code() -> Result<()> {
+    // Code, codebook, width key, bytes of 16 x 16 values.
+    for (code, book, width, tile) in [("fq5p5", "fitq_q3k5p5", 10355, 176), ("fq5", "fitq_q3k5", 1035, 160),
+        ("fq4p5", "fitq_q3k4p5", 10345, 144), ("fq4", "fitq_t4", 4, 128)] {
+        let (_dir, view) = coded(|_| Some(code));
+        let programs = fixture::programs_with(&[code], |_| {});
+        for gpus in [1, 2] {
+            let dense = resolve_view(&view, &programs, gpus, Policy::Int8)?;
+            for card in &dense.cards {
+                for source in card.staging.native.iter().chain(card.staging.decoded.iter().map(|matrix| &matrix.source)) {
+                    let ([n, k], key) = (source.local_shape, ProgramKey::new(source));
+                    assert_eq!((key.width, key.codebook, key.input, key.output), (width, book, k, n));
+                    assert_eq!(source.payload_bytes, n * k / 256 * tile + n * 4, "{code}: {}", source.stem);
+                }
+            }
+            // The arena holds what the staging fills.
+            for (stem, slice) in Catalog::open(&view)?.dense_slices(gpus)? {
+                let source = dense.cards[0].staging.native.iter().find(|source| source.stem == stem).unwrap();
+                assert_eq!(slice.bytes.total()?, source.resident_bytes as u64, "{code}: {stem}");
+            }
+            // The programs of the usual codes, by shape.
+            let shapes = |dense: &DensePrograms| dense.programs.iter().filter(|name| !name.ends_with("_fused"))
+                .map(|name| ["_fitq_q4k6", "_fitq_plain8_k8", &format!("_{book}")].iter().fold(name.clone(), |name, book| name.replace(book, "")))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(shapes(&dense), shapes(&resolve(gpus, Policy::Int8)), "{code} on {gpus}");
+            assert!(!dense.programs.iter().any(|name| name.contains("q4k6") || name.contains("plain8") || name.ends_with("_fused")));
+            let exact = resolve_view(&view, &programs, gpus, Policy::Exact)?;
+            assert_eq!(exact.programs, dense.programs.iter().filter(|name| !name.ends_with("_a8")).cloned().collect());
+        }
+        let one = &resolve_view(&view, &programs, 1, Policy::Int8)?.cards[0];
+        assert_eq!(extents(one), BTreeMap::from([
+            // o_proj of a sliding layer, as in fq6; no down projection adds a fused program's buffer.
+            ("rotated", 64 * 16384 * 2), ("scales", 256), ("table", 8), ("partial", 64 * 16 * 3072 * 4),
+            ("accumulator", 2048 * 16384 * 4), ("a8", 4096 * 16384 + 4096 * 128 * 4 + 4096 * 4 + 160 * 4 * 64 * 64 * 4),
+        ]), "{code}");
+        // kv_b of a sliding layer while loading: its records, the identity, the transposed result, scratch of 512 rows.
+        let n = 28672;
+        assert_eq!(one.load_bytes, n * 512 / 256 * tile + n * 4 + 2 * 512 + 2 * n + 2 * 512 * 512 + 2 * n * 512
+            + (2 * 512 * 512 + (64 << 10)) + 256 + 8 + 129 * n * 4 + 512 * n * 4, "{code}");
+    }
+    Ok(())
+}
+
+/// Each matrix in the code after its neighbour's. A build that lacks some of the codes refuses the package by matrix
+/// and names the option with every code the package needs.
+#[test]
+fn a_mixed_core_needs_the_programs_of_all_its_codes() -> Result<()> {
+    const CODES: [&str; 6] = ["fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"];
+    let (_dir, view) = coded(|at| Some(CODES[at % 6]));
+    for gpus in [1, 2] {
+        let dense = resolve_view(&view, &fixture::programs_with(&fixture::EXTRA_CODES, |_| {}), gpus, Policy::Int8)?;
+        for book in ["fitq_t4", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5", "fitq_q4k6", "fitq_plain8_k8"] {
+            assert!(dense.programs.iter().any(|name| name.ends_with(book)) && dense.programs.contains(&format!("{}_a8",
+                dense.programs.iter().find(|name| name.ends_with(book) && !name.contains("kv_b")).unwrap())), "{book}");
+        }
+        let option = "A build with CUTEAFD_FITQ_DENSE_CODES=\"fq4;fq4p5;fq5;fq5p5\" has the programs of these codes";
+        for extra in [&[][..], &["fq5p5"], &["fq4", "fq5", "fq5p5"]] {
+            let error = resolve_view(&view, &fixture::programs_with(extra, |_| {}), gpus, Policy::Int8).unwrap_err().to_string();
+            assert!(error.contains(".weight: no usable program for fitq_") && error.ends_with(option), "{error}");
+        }
+    }
+    // One matrix is enough.
+    let stem = "model.layers.2.self_attn.o_proj";
+    let at = catalog().core.keys().position(|name| name == stem).unwrap();
+    let (_dir, view) = coded(|matrix| (matrix == at).then_some("fq5p5"));
+    let error = resolve_view(&view, &fixture::programs(|_| {}), 1, Policy::Exact).unwrap_err().to_string();
+    assert!(error.contains(&format!("{stem}.weight: no usable program for fitq_q3k5p5 K16384 N3072"))
+        && error.contains("CUTEAFD_FITQ_DENSE_CODES=\"fq5p5\"") && !error.contains("; model"), "{error}");
+    // A build that has the code, but not this shape, is not helped by the option.
+    let programs = fixture::programs_with(&["fq5p5"], |programs| programs["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap()
+        .retain(|policy| policy["shape"] != "hy4f_o_swa" || policy["codebook"] != "fitq_q3k5p5"));
+    let error = resolve_view(&view, &programs, 1, Policy::Exact).unwrap_err().to_string();
+    assert!(error.contains(stem) && !error.contains("CUTEAFD_FITQ_DENSE_CODES"), "{error}");
+    Ok(())
+}
+
 /// Remove `key` from the row policy of `shape` in `book`, or the whole policy.
 fn without(shape: &str, book: &str, key: Option<&str>) -> serde_json::Value {
     fixture::programs(|programs| {
@@ -243,11 +337,27 @@ fn a_program_with_too_few_rows_is_refused() {
     }
 }
 
-/// The programs of a real export run a whole package on one and two cards.
+/// The programs of a real export run a whole package on one and two cards, in the usual codes and in those the export
+/// has besides.
 #[test]
 #[ignore = "requires CUTEAFD_DEPLOYMENT_TEST_PROGRAMS of an export with the Hy4-flash FITQ programs"]
 fn exported_programs_run_a_whole_package() -> Result<()> {
-    let programs = serde_json::from_slice(&std::fs::read(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?)?)?;
+    let programs: serde_json::Value = serde_json::from_slice(&std::fs::read(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?)?)?;
+    let books: BTreeSet<_> = programs["families"]["dense_trellis_k6"]["row_policies"].as_array().unwrap().iter()
+        .filter_map(|policy| policy["codebook"].as_str()).collect();
+    for (code, book) in [("fq4", "fitq_t4"), ("fq4p5", "fitq_q3k4p5"), ("fq5", "fitq_q3k5"), ("fq5p5", "fitq_q3k5p5")] {
+        if !books.contains(book) { continue; }
+        println!("{code}");
+        let (_dir, view) = coded(|_| Some(code));
+        for (gpus, prefill) in [(1, Policy::Int8), (2, Policy::Int8), (1, Policy::Exact), (2, Policy::Exact)] {
+            let real = resolve_view(&view, &programs, gpus, prefill)?;
+            let fixture = resolve_view(&view, &fixture::programs_with(&[code], |_| {}), gpus, prefill)?;
+            assert_eq!(real.programs, fixture.programs);
+            for (real, fixture) in real.cards.iter().zip(&fixture.cards) {
+                assert_eq!((&real.scratch, real.load_bytes), (&fixture.scratch, fixture.load_bytes));
+            }
+        }
+    }
     for gpus in [1, 2] {
         for prefill in [Policy::Int8, Policy::Exact] {
             let (real, fixture) = (resolve_on(catalog(), &programs, gpus, ROWS, prefill)?, resolve(gpus, prefill));

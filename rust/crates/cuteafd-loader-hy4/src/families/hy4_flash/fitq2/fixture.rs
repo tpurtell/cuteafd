@@ -1,6 +1,7 @@
 //! A Hy4-flash FITQ 2.0 package in full size: real shapes and headers, no data. The code mix is invented.
 use std::path::Path;
 
+use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
 use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
 use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, FITQ2_CODE_LADDER};
 use serde_json::{json, Value};
@@ -180,9 +181,22 @@ pub const PROGRAM_SHAPES: [(&str, usize, usize, usize); 22] = [
     ("shared_down_tp2", 768, 3072, 2),
 ];
 
+/// The codes a build adds with `CUTEAFD_FITQ_DENSE_CODES`.
+pub const EXTRA_CODES: [&str; 4] = ["fq4", "fq4p5", "fq5", "fq5p5"];
+
 /// The dense part of `PROGRAMS.json` as the exporter writes it for [`PROGRAM_SHAPES`]: `fq6` and `plain8`, INT8
 /// prefill for all but `kv_b`, and a fused decode program for `plain8`. `edit` changes it.
 pub fn programs(edit: impl Fn(&mut Value)) -> Value {
+    programs_with(&[], edit)
+}
+
+/// [`programs`] of a build with some of the [`EXTRA_CODES`].
+pub fn programs_with(extra: &[&str], edit: impl Fn(&mut Value)) -> Value {
+    let extra = extra.iter().map(|code| {
+        let bits = FITQ2_CODE_LADDER.iter().find(|(name, _)| name == code).unwrap().1;
+        (Exl3Codebook::FitqF32.native_name(bits), bits, "")
+    });
+    let codes: Vec<_> = [("fitq_q4k6", 6, ""), ("fitq_plain8", 8, "_k8")].into_iter().chain(extra).collect();
     let pointers = |names: &[&str]| names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>();
     let mut programs = BTreeMap::<String, Value>::new();
     let mut add = |name: &str, rows: usize, points: &[&str], scalars: usize, scratch: Value, mut geometry: Value| {
@@ -193,7 +207,7 @@ pub fn programs(edit: impl Fn(&mut Value)) -> Value {
     };
     let mut policies = Vec::new();
     for (shape, k, n, side) in PROGRAM_SHAPES {
-        for (book, bits, suffix) in [("fitq_q4k6", 6, ""), ("fitq_plain8", 8, "_k8")] {
+        for &(book, bits, suffix) in &codes {
             let native = format!("trellis_hy4f_{shape}_{book}{suffix}");
             let (input, output) = (format!("trellis_input_k{k}_bf16_fitq2"), format!("trellis_output_n{n}_bf16"));
             let splits = k.div_ceil(1024);

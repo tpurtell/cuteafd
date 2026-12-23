@@ -331,8 +331,8 @@ fn a_package_that_is_not_hy4_flash_is_an_error() {
 fn what_has_no_program_is_refused_by_tensor() -> Result<()> {
     type Edit = fn(&mut BTreeMap<String, Record>);
     let cases: &[(&str, &str, Edit)] = &[
-        (O_PROJ, "no program runs a dense matrix in fq5p5", |r| recode(r.get_mut(O_PROJ).unwrap(), 10355)),
-        (KV_B, "no program runs a dense matrix in fq4 ", |r| recode(r.get_mut(KV_B).unwrap(), 4)),
+        (O_PROJ, "no program runs a dense matrix in fq3 (only fq4 to fq6 and plain8)", |r| recode(r.get_mut(O_PROJ).unwrap(), 2030)),
+        (KV_B, "no program runs a dense matrix in fq2 ", |r| recode(r.get_mut(KV_B).unwrap(), 2020)),
         ("model.layers.1.self_attn.compressed_indexer.token_key_projection.weight", "no FITQ program runs this matrix",
             |r| encode(r, "model.layers.1.self_attn.compressed_indexer.token_key_projection.weight", 8)),
         ("model.layers.1.mlp.gate.weight", "no FITQ program runs this matrix", |r| encode(r, "model.layers.1.mlp.gate.weight", 8)),
@@ -364,7 +364,7 @@ fn what_has_no_program_is_refused_by_tensor() -> Result<()> {
     }
     // A long list is cut, and says so.
     let catalog = changed(|records| {
-        for layer in 2..14 { recode(records.get_mut(&format!("model.layers.{layer}.self_attn.o_proj.weight")).unwrap(), 4); }
+        for layer in 2..14 { recode(records.get_mut(&format!("model.layers.{layer}.self_attn.o_proj.weight")).unwrap(), 2030); }
     })?;
     let error = format!("{:#}", catalog.require_programs().unwrap_err());
     assert!(catalog.refusals.len() == 12 && error.ends_with("; and 4 more"), "{error}");
@@ -526,6 +526,13 @@ fn the_plan_shows_the_package_and_stays_planned() -> Result<()> {
     let refused = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?.plan_spark_count(&three, 6, Some(2)).err().unwrap();
     let error = format!("{:#}", anyhow::Error::from(refused));
     assert!(error.contains("one or two local RTX devices") && !error.contains("model.layers.3"), "{error}");
+    // The plan counts core matrices in any dense code, tiles of 16 x 16 values.
+    let (_dir, report) = recoded(&|record| match record { O_PROJ => Some("fq5p5"), KV_B => Some("fq4"), _ => None })?;
+    let report = report?;
+    let text = render(&report);
+    assert!(text.contains("FITQ fq5p5") && text.contains("FITQ fq4"), "{text}");
+    let slices = report.fitq2.as_ref().unwrap().dense_slices.as_ref().unwrap();
+    assert_eq!(slices[O_PROJ.strip_suffix(".weight").unwrap()].bytes.tiles, 3072 * 16384 / 256 * 176);
     let (_dir, report) = recoded(&|record| (record == DRAFT_Q).then_some("fq6"))?;
     let report = report?;
     let text = render(&report);

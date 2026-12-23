@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
-use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q4K6};
+use cuteafd_loader_io::formats::exl3_storage::{fitq_dense_code, Exl3Codebook};
 use cuteafd_loader_io::formats::fitq2::{slots::{code_kind, SlotPrograms, SLOT_COUNT}, Kind, Manifest, Record};
 use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
 use cuteafd_loader_placement::formats::fitq2::{
@@ -31,9 +31,6 @@ use super::{draft, Hy4DflyConfig, Hy4FlashConfig};
 use crate::plan::families::hy4_flash::{classify, target_contracts, Storage};
 
 pub const EMBEDDING: &str = "model.embed_tokens.weight";
-
-/// The codes a dense matrix can have: those with exported programs.
-const CORE_CODES: [u32; 2] = [FITQ_Q4K6 as u32, 8];
 
 /// What the engine does with one record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -354,8 +351,8 @@ impl Catalog {
         ensure!(expected.storage == Storage::Bf16, "{name}: must be stored unencoded");
         if !decoded && !runs_encoded(stem) {
             self.refuse(name, "no FITQ program runs this matrix; it must be BF16");
-        } else if !CORE_CODES.contains(&marker) {
-            self.refuse(name, format!("no program runs a dense matrix in {} (only fq6 and plain8)", code_name(marker)));
+        } else if !fitq_dense_code(marker as usize) {
+            self.refuse(name, format!("no program runs a dense matrix in {} (only fq4 to fq6 and plain8)", code_name(marker)));
         } else {
             let owner = if decoded { &mut self.decoded } else { &mut self.core };
             owner.insert(stem.clone(), projection(stem, record, marker)?);
