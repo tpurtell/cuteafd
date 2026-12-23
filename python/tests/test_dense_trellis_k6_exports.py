@@ -2239,13 +2239,56 @@ def test_glmf_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch, familie
     assert all(added[s["core_program"]]["fitq_abi"] == 1 for s in stacks)
 
 
-@pytest.mark.parametrize("families", [("glmf",), ("hy4f", "glmf", "qwen4moe", "nemochonk")])
-def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, families):
+@pytest.mark.parametrize("families", [("hy4f",), ("hy4", "hy4f", "glmf", "qwen4moe", "nemochonk")])
+def test_hy4f_fitq_a8_decode_programs(monkeypatch, families):
+    """INT8 decode of Hy4-flash: every matrix that also prefills in INT8, one input step per input width, and the
+    pairs of gate and up. Other families keep their programs."""
+    module = _stack_exporter(monkeypatch)
+    assert "hy4f" not in module["FITQ_A8_DECODE_DEFAULT_FAMILIES"] + module["FITQ_A8_DECODE_LIVE_CONSUMERS"]
+    work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
+    before = len(work)
+    manifest = {"row_policies": module["row_policies"](families)}
+    module["add_fitq_a8_decode"](work, manifest, families, a8_families=("hy4f",))
+    module["bind_fitq_abi"](work, manifest)
+    names = [name for _, name, *_ in work]
+    assert len(names) == len(set(names)) and all(len(f"dense_trellis_k6_{name}".encode()) < 128 for name in names)
+    added = {name: params for _, name, _, params, _ in work[before:]}
+    assert not any("kv_b" in name or "lm_head" in name or "draft" in name or name.endswith("_live") for name in added)
+    shapes = {name: (k, n, side) for name, k, n, side in module["HY4F_SHAPES"]
+              if name in module["HY4F_FITQ_STEMS"] and "kv_b" not in name}
+    policies = {(p["input_features"], p["output_features"], p["sharded_side"], p["codebook"]): p
+                for p in manifest["row_policies"] if "a8_decode_program" in p}
+    books = {"fitq_q4k6": 6, "fitq_plain8": 8}
+    assert len(shapes) == 19 and set(policies) == {(*shape, book) for shape in shapes.values() for book in books}
+    widest = {k: max(n for other, n, _ in shapes.values() if other == k) for k, _, _ in shapes.values()}
+    for (k, n, side, book), policy in policies.items():
+        step, core = added[policy["a8_decode_input"]], added[policy["a8_decode_program"]]
+        assert step == dict(input_features=k, output_features=widest[k], codebook=book, max_rows=64)
+        assert core == dict(input_features=k, output_features=n, bits=books[book], codebook=book, sharded_side=side,
+                            max_rows=64, input_dtype="bf16", counter_owner=n == widest[k], fitq_abi=1)
+        assert policy["a8_program"] in names
+    stacks = {(s["output_widths"][0], s["codebook"]): s for s in manifest["a8_decode_stacks"]}
+    assert set(stacks) == {(n, book) for n in (13824, 6912, 1536, 768) for book in books}
+    for (n, book), stack in stacks.items():
+        # The wide pair counts arrivals behind an input step of its own; the narrow one shares that of its input width.
+        counters, core = n in (13824, 6912), added[stack["core_program"]]
+        assert (stack["input_features"], stack["output_widths"], stack["bits"]) == (3072, [n, n], books[book])
+        assert stack["input_owner"] == added[stack["input_program"]]["output_features"] == (2 * n if counters else 16384)
+        assert (stack["input_program"] == f"trellis_input_k3072_{book}_a8_decode") == (not counters)
+        assert core["counter_owner"] == counters and tuple(core["output_widths"]) == (n, n)
+        assert added[stack["output_program"]] == dict(widths=(n, n), max_rows=64)
+    assert len(added) == 2 * (len(widest) + len(shapes) + 4 + 2) + 4
+
+
+@pytest.mark.parametrize("family, families, singles, pairs", [
+    ("glmf", ("glmf",), 18, 6), ("glmf", ("hy4f", "glmf", "qwen4moe", "nemochonk"), 18, 6),
+    ("hy4f", ("hy4f",), 19, 4), ("hy4f", ("hy4f", "glmf", "qwen4moe", "nemochonk"), 19, 4)])
+def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, family, families, singles, pairs):
     """The programs of each code a build adds mirror those of fq6, one by one. The others stay as they are."""
     module = _stack_exporter(monkeypatch)
     books = {"fitq_t4": 4, "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
 
-    def build(codes, a8_families=("glmf",), live=()):
+    def build(codes, a8_families=(family,), live=()):
         work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
         manifest = {"row_policies": module["row_policies"](families)}
         if codes:
@@ -2260,24 +2303,24 @@ def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, families):
         text = json.dumps(items, sort_keys=True)
         return json.loads(text.replace(book, "fitq_q4k6").replace(f'"bits": {books[book]}', '"bits": 6'))
 
-    for live in ((), ("glmf",)):
+    for live in ((), (family,)):
         plain, before = build((), live=live)
         programs, manifest = build(("fq5p5", "fq5", "fq4p5", "fq4"), live=live)
         assert {name: programs[name] for name in plain} == plain
         added = {name: entry for name, entry in programs.items() if name not in plain}
         fq6 = {name: entry for name, entry in plain.items() if "fitq_q4k6" in name}
-        assert len(added) == len(books) * len(fq6) and len(fq6) == (1 + bool(live)) * (8 + 18 + 6 + 2)
+        assert len(added) == len(books) * len(fq6) and len(fq6) == (1 + bool(live)) * 34
         named = lambda manifest, book: {(p["input_features"], p["output_features"], p["sharded_side"]): [
             p["a8_decode_input"], p["a8_decode_program"]] for p in manifest["row_policies"]
             if p["codebook"] == book and "a8_decode_program" in p}
         stacks = lambda manifest, book: [s for s in manifest["a8_decode_stacks"] if s["codebook"] == book]
-        assert len(manifest["a8_decode_stacks"]) == 36 and len(named(before, "fitq_q4k6")) == 18
+        assert len(manifest["a8_decode_stacks"]) == 6 * pairs and len(named(before, "fitq_q4k6")) == singles
         for book in books:
             assert of({name: entry for name, entry in added.items() if re.search(rf"{book}(?!p)", name)}, book) == json.loads(json.dumps(fq6))
             strings = lambda rows: {str(key): value for key, value in rows.items()}
             assert of(strings(named(manifest, book)), book) == strings(named(before, "fitq_q4k6"))
             assert of(stacks(manifest, book), book) == stacks(before, "fitq_q4k6")
-    # Only GLM Flash decodes them in INT8.
+    # Only the families that can have these codes decode them in INT8.
     if "nemochonk" in families:
         assert build(("fq5",), ("nemochonk",))[0] == build((), ("nemochonk",))[0]
 
