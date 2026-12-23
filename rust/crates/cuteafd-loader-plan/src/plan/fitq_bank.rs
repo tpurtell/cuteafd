@@ -11,7 +11,7 @@ use cuteafd_loader_placement::{
     formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms},
     plan::{
         fitq_decode::{self, RoutedPrograms},
-        fitq_prefill::{Policy, ROUTED_DECODE_ROWS},
+        fitq_prefill::{self, Policy, Request, ROUTED_DECODE_ROWS},
     },
     serving_capacity::{exl3_workspace_bytes, Exl3Epilogue},
 };
@@ -93,14 +93,22 @@ pub fn pkg_root_has_spark_layouts(pkg_root: &Path, spark_world: usize) -> Result
     Ok(false)
 }
 
-/// Whether a rank layout holds the INT8 program of every prefill capacity.
-pub fn layout_ships_a8(layout_root: &Path, prefill_caps: &[u32]) -> Result<bool> {
-    let programs = a8_programs(layout_root, prefill_caps)?;
-    Ok(!programs.is_empty() && programs.iter().all(|(_, installed)| *installed))
+/// Whether the layouts of `dirs` hold the INT8 programs of these capacities. A build with only some of them is
+/// broken: it is refused, so that it does not prefill in 16 bits unnoticed.
+pub fn bank_ships_a8(prefill: Request, dirs: impl Iterator<Item = PathBuf>, capacities: &[u32]) -> Result<bool> {
+    if prefill.routed() == Request::Exact { return Ok(false); }
+    let mut programs = Vec::new();
+    for dir in dirs { programs.extend(a8_programs(&dir, capacities)?); }
+    if programs.iter().all(|(_, installed)| !installed) { return Ok(false); }
+    if let Some((missing, _)) = programs.iter().find(|(_, installed)| !installed) {
+        anyhow::bail!("this build has only some of the INT8 prefill programs it needs: {} is missing; {}=exact prefills \
+            in 16 bits", missing.display(), fitq_prefill::KEY);
+    }
+    Ok(true)
 }
 
 /// The INT8 program of every prefill capacity in a rank layout, and whether it is installed.
-pub fn a8_programs(layout_root: &Path, capacities: &[u32]) -> Result<Vec<(PathBuf, bool)>> {
+fn a8_programs(layout_root: &Path, capacities: &[u32]) -> Result<Vec<(PathBuf, bool)>> {
     capacities
         .iter()
         .filter(|&&c| c > ROUTED_DECODE_ROWS)

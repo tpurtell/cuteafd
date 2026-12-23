@@ -8956,8 +8956,19 @@ mod tests {
         }
         std::fs::remove_dir_all(pkg.join("rtx-tp1/m1024-a8"))?;
         let topology = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
-        assert_eq!(resolve_bank_prefill_policy(&catalog, &topology, Some(&pkg), &caps, Request::Auto,
-            SparkReplyFormat::Bf16)?.rtx_routed, Policy::Exact);
+        let resolve = |request| resolve_bank_prefill_policy(&catalog, &topology, Some(&pkg), &caps,
+            request, SparkReplyFormat::Bf16);
+        for request in [Request::Auto, Request::Int8] {
+            let error = resolve(request).unwrap_err().to_string();
+            assert!(error.contains("rtx-tp1/m1024-a8/v41_exl3.json")
+                && error.contains("EXL3_PREFILL=exact"), "{error}");
+        }
+        assert_eq!(resolve("rtx:exact".parse().unwrap())?.rtx_routed, Policy::Exact);
+        for cap in [256, 2048, 2752] {
+            std::fs::remove_dir_all(pkg.join(format!("rtx-tp1/m{cap}-a8")))?;
+        }
+        assert_eq!(resolve(Request::Auto)?.rtx_routed, Policy::Exact);
+        assert!(resolve(Request::Int8).is_err());
         Ok(())
     }
 

@@ -2742,8 +2742,7 @@ pub(super) mod tests {
             rank_sms: &[188],
         })?;
 
-        // 2. Asymmetric Spark ranks (rank 0 ships A8 + A16, rank 1 ships A16-only) on legacy
-        //    fq2+fq3 pass Auto mode consistently with A16 in both bank verification & memory sizing.
+        // 2. Only a uniformly A16-only Spark bank can fall back under auto (#1181).
         let legacy_snap = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(
             legacy_snap.path(),
@@ -2759,28 +2758,41 @@ pub(super) mod tests {
             true,
         )?;
         let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&[FITQ_FQ2, FITQ_FQ3]);
-        let rank1_dir = asym_bank.path().join("exl3").join(&pkg).join("tp2-rank1");
-        for entry in fs::read_dir(&rank1_dir)? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.ends_with("-a8"))
-            {
-                fs::remove_dir_all(entry.path())?;
+        let strip_a8 = |rank: usize| -> Result<()> {
+            let dir = asym_bank.path().join("exl3").join(&pkg).join(format!("tp2-rank{rank}"));
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_name().to_str().is_some_and(|n| n.ends_with("-a8")) {
+                    fs::remove_dir_all(entry.path())?;
+                }
             }
+            Ok(())
+        };
+        let preflight = |mode: &str| {
+            let args = make_args(legacy_snap.path(), &asym_manifest,
+                &["--peers", &peers2, "--exl3-prefill", mode])?;
+            validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+                args: &args,
+                rtx_budgets: &[96 << 30],
+                spark_budgets: &[128 << 30; 2],
+                spark_reply: SparkReplyFormat::Bf16,
+                mount_mode: MountMode::DirectMount,
+                rank_sms: &[188],
+            })
+        };
+        strip_a8(1)?;
+        for mode in ["auto", "int8"] {
+            let error = format!("{:#}", preflight(mode).unwrap_err());
+            assert!(error.contains("tp2-rank1/m256-a8/v41_exl3.json")
+                && error.contains("EXL3_PREFILL=exact"), "{mode}: {error}");
         }
-        let asym_args = make_args(legacy_snap.path(), &asym_manifest, &["--peers", &peers2])?;
-        let asym = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
-            args: &asym_args,
-            rtx_budgets: &[96 << 30],
-            spark_budgets: &[128 << 30; 2],
-            spark_reply: SparkReplyFormat::Bf16,
-            mount_mode: MountMode::DirectMount,
-            rank_sms: &[188],
-        })?;
-        assert_eq!(asym.bank.resolved_prefill.spark_routed, Some(Policy::Exact));
-        assert_eq!(asym.memory.resolved_prefill.spark_routed, Some(Policy::Exact));
+        let exact = preflight("exact")?;
+        strip_a8(0)?;
+        let auto = preflight("auto")?;
+        for estimate in [exact, auto] {
+            assert_eq!(estimate.bank.resolved_prefill.spark_routed, Some(Policy::Exact));
+            assert_eq!(estimate.memory.resolved_prefill.spark_routed, Some(Policy::Exact));
+        }
         Ok(())
     }
 
