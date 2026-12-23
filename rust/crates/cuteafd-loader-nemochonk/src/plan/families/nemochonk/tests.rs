@@ -4486,10 +4486,10 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 if !is_mtp && !crate::families::nemochonk::weights::is_trunk_core(p) {
                     continue;
                 }
-                if (is_mtp || is_head) && rank != head_gpu {
+                if is_mtp && rank != head_gpu {
                     continue;
                 }
-                let (k, n, side) = if is_mtp || is_head {
+                let (k, n, side) = if is_mtp {
                     (proj.shape[1], proj.stored_outputs, 1usize)
                 } else {
                     let Some(sh) = crate::families::nemochonk::weights::share_for_mode(
@@ -4985,6 +4985,18 @@ mod fitq2_native_tests {
         mtp: bool,
         workspace_manifest: Option<PathBuf>,
     ) -> anyhow::Result<(cuteafd_loader_placement::placement::planner::ResolvedPlan, u64)> {
+        solve_fitq2_contract_decoding(cfg, view, rtx_gpus, sparks, mtp, workspace_manifest, Default::default())
+    }
+
+    fn solve_fitq2_contract_decoding(
+        cfg: &NemoChonkConfig,
+        view: &CheckpointView,
+        rtx_gpus: usize,
+        sparks: usize,
+        mtp: bool,
+        workspace_manifest: Option<PathBuf>,
+        fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
+    ) -> anyhow::Result<(cuteafd_loader_placement::placement::planner::ResolvedPlan, u64)> {
         use cuteafd_loader_placement::placement::planner as p;
 
         let mut opts = plan_options(rtx_gpus, sparks, 16, 64);
@@ -5064,7 +5076,7 @@ mod fitq2_native_tests {
             rtx_expert_workspace: None,
             mtp_expert_workspace: None,
             fitq_prefill: opts.fitq_prefill,
-            fitq_decode: Default::default(),
+            fitq_decode,
             trellis_scratch: None,
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
@@ -5451,6 +5463,123 @@ mod fitq2_native_tests {
             let price = |tiers: &[usize]| crate::families::nemochonk::workspace::mtp_exl3_workspace_parts(&mtp_cfg, tiers, 64).unwrap();
             let (slot, pair) = (price(SlotClass::L.menu()), price(&[FITQ_Q3K2P5, FITQ_Q2K3P5]));
             assert_eq!((slot.scratch - pair.scratch, slot.output), (64 * rows, pair.output));
+        }
+    }
+
+    /// #1127: on 2 RTX each card loads half of a trellis head and is charged for its half pass; 1 RTX and the
+    /// official BF16 head keep it whole on the head card.
+    #[test]
+    fn trellis_head_splits_over_two_rtx_and_stays_whole_elsewhere() {
+        use crate::families::nemochonk::weights::splits_head;
+        use cuteafd_loader_io::shared::vocabulary::HalfHeadLayout;
+        use cuteafd_loader_placement::placement::planner as p;
+        use std::collections::BTreeMap;
+
+        for (params, sparks) in [(nano_params_json(), 0), (flash_params_json(), 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = write_fitq2(dir.path(), &params, &Fitq2FixtureOpts::default());
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+            let head = |gpus: usize, rank: usize| -> BTreeMap<String, usize> {
+                let inv = super::super::header_inventory(&cfg, &input, true, gpus, sparks).unwrap();
+                inv.targets[rank].views().iter().filter(|(name, _)| name.starts_with("output."))
+                    .map(|(name, view)| (name.clone(), view.bytes())).collect()
+            };
+            let (whole, halves) = (head(1, 0), [head(2, 0), head(2, 1)]);
+            assert!(!whole.is_empty());
+            assert_eq!(halves[0], halves[1]);
+            for (name, bytes) in &whole {
+                // Input signs belong to the hidden width, which both halves read whole.
+                let expected = if name.ends_with(".suh") { *bytes } else { bytes / 2 };
+                assert_eq!(halves[0].get(name), Some(&expected), "{name}");
+            }
+
+            let owned = |gpus: usize| -> BTreeMap<(usize, String), u64> {
+                let (plan, _) = solve_fitq2_contract(&cfg, &view, gpus, sparks, true, None).unwrap();
+                plan.facts.allocations.iter()
+                    .filter(|a| a.id.contains(".head."))
+                    .map(|a| {
+                        let gpu = (0..gpus).find(|&g| a.location == p::Location::coordinator(g as u8)).unwrap();
+                        ((gpu, a.id.clone()), a.bytes)
+                    }).collect()
+            };
+            let at = |gpu: usize, id: &str| (gpu, id.to_owned());
+            let (one, two) = (owned(1), owned(2));
+            let ids = |owned: &BTreeMap<(usize, String), u64>| owned.keys().cloned().collect::<Vec<_>>();
+            assert_eq!(ids(&one), [at(0, "nemochonk.head.blas"), at(0, "nemochonk.head.logits"),
+                at(0, "nemochonk.head.trellis.scratch")]);
+            assert_eq!(ids(&two), [at(0, "nemochonk.r0.head.half"), at(0, "nemochonk.r0.head.trellis.scratch"),
+                at(1, "nemochonk.head.half"), at(1, "nemochonk.head.logits"),
+                at(1, "nemochonk.head.trellis.scratch")]);
+            for (gpu, id, selects) in [(0, "nemochonk.r0.head.half", false), (1, "nemochonk.head.half", true)] {
+                let half = HalfHeadLayout::new(64, cfg.vocab_size, selects).unwrap().bytes() as u64;
+                assert_eq!(two[&at(gpu, id)], half);
+            }
+            let scratch = [at(0, "nemochonk.r0.head.trellis.scratch"), at(1, "nemochonk.head.trellis.scratch")];
+            assert_eq!(two[&scratch[0]], two[&scratch[1]]);
+            assert!(two[&scratch[0]] < one[&at(0, "nemochonk.head.trellis.scratch")]);
+
+            for (ranks, mode, split) in [
+                (1, CoreNumericsMode::Fitq2Native { bits: 6 }, false),
+                (2, CoreNumericsMode::Fitq2Native { bits: 6 }, true),
+                (2, CoreNumericsMode::Exl3Compact { bits: 8 }, true),
+                (2, CoreNumericsMode::Bf16, false),
+                (2, CoreNumericsMode::Mxfp8W8A8, false),
+                (2, CoreNumericsMode::Fp8Block128, false),
+            ] {
+                assert_eq!(splits_head(&cfg, ranks, mode), split, "{ranks} {mode:?}");
+            }
+            // Halves that are no whole H128 blocks cannot reproduce the whole head's transform.
+            let odd = NemoChonkConfig { vocab_size: 128 * 3, ..cfg.clone() };
+            assert!(!splits_head(&odd, 2, CoreNumericsMode::Fitq2Native { bits: 6 }));
+        }
+    }
+
+    /// `EXL3_DECODE=rtx:int8` decodes only the routed experts in INT8 (#1115). The split head is charged the same in
+    /// both modes, and the plans differ only in the expert scratch, by the sizes of the programs each mode loads.
+    #[test]
+    fn split_head_plans_the_same_owners_with_int8_expert_decode() {
+        use crate::families::nemochonk::weights::splits_head;
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::Policy};
+        use std::collections::BTreeMap;
+
+        let int8 = "rtx:int8".parse::<fitq_decode::Request>().unwrap().opt_in();
+        for params in [nano_params_json(), flash_params_json()] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = write_fitq2(dir.path(), &params, &Fitq2FixtureOpts::default());
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let catalog = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+            assert!(splits_head(&cfg, 2, catalog.core_mode));
+            let owned = |decode| -> BTreeMap<String, u64> {
+                let (plan, _) = solve_fitq2_contract_decoding(&cfg, &view, 2, 0, true, None, decode).unwrap();
+                plan.facts.allocations.iter().map(|a| (format!("{} {:?}", a.id, a.location), a.bytes)).collect()
+            };
+            let (exact, routed_int8) = (owned(fitq_decode::Decode::EXACT), owned(int8));
+            assert_eq!(exact.keys().collect::<Vec<_>>(), routed_int8.keys().collect::<Vec<_>>());
+            assert_eq!(exact.keys().filter(|id| id.contains(".head.")).count(), 5, "{exact:?}");
+
+            let backend = catalog.routed_backend();
+            let trunk = |decode| workspace::rtx_exl3_workspace_parts_for_backend_with_decode(
+                &cfg, cfg.moe.expert_hidden_dim as u64 / 2, 4096, &backend, decode).unwrap().scratch;
+            let draft = |decode| workspace::mtp_exl3_workspace_parts_for_decode(
+                &cfg, catalog.routed_manifest.draft_decoder_tiers(), 64, decode).unwrap().scratch;
+            let mut scratch = 0;
+            for (id, &bytes) in &exact {
+                let name = id.split(' ').next().unwrap();
+                let sizes = match (name.starts_with("nemochonk.mtp.experts."), name.ends_with(".scratch")) {
+                    (true, true) => Some((draft(Policy::Exact), draft(Policy::Int8))),
+                    (false, true) if name.contains(".experts.") => Some((trunk(Policy::Exact), trunk(Policy::Int8))),
+                    _ => None,
+                };
+                let Some(sizes) = sizes else {
+                    assert_eq!(routed_int8[id], bytes, "{id}");
+                    continue;
+                };
+                scratch += 1;
+                assert_eq!((bytes, routed_int8[id]), sizes, "{id}");
+                assert!(sizes.1 < sizes.0, "{id}");
+            }
+            assert_eq!(scratch, 3, "both cards' onboarded experts and the drafter's");
         }
     }
 

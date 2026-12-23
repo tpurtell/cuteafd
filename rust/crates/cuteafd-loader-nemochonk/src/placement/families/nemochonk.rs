@@ -11,7 +11,9 @@
 //! | `nemochonk.r{g}.gdp.scratch`, `.decode`, `.unit.{w}` | each GPU | step planes (`workspace::RankStep::planes`) |
 //! | `nemochonk.r{g}.dsa.pages` | each GPU owning DSA blocks | pool pages (`4/4` Nano, `6/6` Flash on TP2): KV + 132 B FP8 indexer |
 //! | `nemochonk.r{g}.peer.*` | each GPU of a pair | TP2 reduce exchange |
-//! | `nemochonk.head.logits`, `nemochonk.head.blas`, `selector.*` | head GPU | vocabulary at `DECODE_ROWS` |
+//! | `nemochonk.head.logits`, `selector.*` | head GPU | vocabulary at `DECODE_ROWS` |
+//! | `nemochonk.head.blas` | head GPU, whole head | cuBLAS workspace |
+//! | `nemochonk.head.half`, `nemochonk.r0.head.half` | both GPUs, split head | half the vocabulary at `DECODE_ROWS` |
 //! | `nemochonk.mtp.*` | head GPU | MTP core arena, MTP MXFP4 experts arena, MTP DSA+indexer pages, scratch, expert workspace |
 //! | `nemochonk.mtp.uploads.{plane}`, `nemochonk.mtp.draft.staging` | pinned host | MTP ordered uploads and per-step depth-3 draft staging |
 //! | `nemochonk.r{g}.experts.{n}`, `.workspace` | onboarding GPUs | header-exact MXFP4 routed layers `[..n]` (whole on 1 RTX, TP2 halves on 2 RTX) |
@@ -21,6 +23,7 @@
 use cuteafd_core::memory_layout::{Category, DriverPageTableModel, MemoryKind};
 use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
+use cuteafd_loader_io::shared::vocabulary::HalfHeadLayout;
 use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
 use cuteafd_loader_placement::placement::{
     self,
@@ -44,7 +47,7 @@ use std::collections::BTreeMap;
 use crate::families::nemochonk::{
     cache::{self, DsaPages, GdpLayout, MtpPages},
     config::{CoreNumericsMode, NemoChonkConfig},
-    weights::{head_rank, MtpExpertBackend, Packed, RoutedBackend, RoutedLayer},
+    weights::{head_owner, head_rank, splits_head, MtpExpertBackend, Packed, RoutedBackend, RoutedLayer},
     workspace::{self, RankStep},
 };
 
@@ -447,7 +450,8 @@ pub struct Settings {
     pub fitq_decode: fitq_decode::Decode,
     /// Optional per-GPU exact dense trellis body scratch overrides (`nemochonk.r{g}.trellis.scratch`).
     pub trellis_scratch: Option<Vec<u64>>,
-    /// Optional exact target vocabulary head dense trellis scratch override (`nemochonk.head.trellis.scratch`).
+    /// Optional exact target vocabulary head dense trellis scratch override (`nemochonk.head.trellis.scratch`; a split
+    /// head's halves have the same size on both GPUs).
     pub head_trellis_scratch: Option<u64>,
     /// Optional exact MTP dense trellis scratch override (`nemochonk.mtp.trellis.scratch`).
     pub mtp_trellis_scratch: Option<u64>,
@@ -785,16 +789,13 @@ pub fn contract(
                     "dense EXL3/FITQ core projection scratch",
                 ));
             }
-            if gpu == head {
-                let head_bytes = s.head_trellis_scratch.unwrap_or(computed.head);
-                if head_bytes > 0 {
-                    owners.push((
-                        "nemochonk.head.trellis.scratch".into(),
-                        head_bytes,
-                        Category::Workspace,
-                        "dense EXL3/FITQ vocabulary head projection scratch",
-                    ));
-                }
+            if computed.head > 0 {
+                owners.push((
+                    head_owner(gpu, gpus, "trellis.scratch"),
+                    s.head_trellis_scratch.unwrap_or(computed.head),
+                    Category::Workspace,
+                    "dense EXL3/FITQ vocabulary head projection scratch",
+                ));
             }
         }
         if gpus == 2 {
@@ -824,13 +825,26 @@ pub fn contract(
                 owners.push((at(name), bytes as u64, Category::Transport, "TP2 peer exchange"));
             }
         }
-        if gpu == head {
+        let split_head = splits_head(cfg, gpus, inv.core_mode);
+        if split_head {
+            let rows = usize::try_from(s.decode_rows).map_err(|_| Refusal::Overflow("nemochonk head rows"))?;
+            let half = HalfHeadLayout::new(rows, cfg.vocab_size, gpu == head).map_err(refusal)?;
             owners.push((
-                "nemochonk.head.blas".into(),
-                cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64,
+                head_owner(gpu, gpus, "half"),
+                half.bytes() as u64,
                 Category::Workspace,
-                "target vocabulary head cuBLAS workspace",
+                "half of the target vocabulary logits and their winners",
             ));
+        }
+        if gpu == head {
+            if !split_head {
+                owners.push((
+                    "nemochonk.head.blas".into(),
+                    cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64,
+                    Category::Workspace,
+                    "target vocabulary head cuBLAS workspace",
+                ));
+            }
             owners.push((
                 "nemochonk.head.logits".into(),
                 s.decode_rows * cfg.vocab_size as u64 * 4,

@@ -5653,6 +5653,10 @@ mod tests {
         let rtx_int8 = "rtx:int8".parse::<fitq_decode::Request>().unwrap().opt_in();
         assert_eq!(resolved_exact.fitq_decode, fitq_decode::Decode::EXACT);
         assert_eq!(resolved_int8.fitq_decode, rtx_int8);
+        // The core, and with it the split of the vocabulary head over 2 RTX, does not depend on the routed decode (#1127).
+        for resolved in [&resolved_exact, &resolved_int8] {
+            assert!(cuteafd_loader_nemochonk::families::nemochonk::weights::splits_head(&cfg, 2, resolved.core_mode));
+        }
 
         // 1. Wiring selects Int8 + RtxSelectionPolicy::Int8Decode for rtx:int8, Exact + CanonicalDecode for exact.
         let (exact_progs, exact_sel) = rtx_routed_decode_wiring(&resolved_exact);

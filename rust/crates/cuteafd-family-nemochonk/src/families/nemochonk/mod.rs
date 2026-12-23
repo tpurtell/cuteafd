@@ -18,6 +18,7 @@ pub mod programs;
 pub mod ready;
 pub mod scheduler;
 pub mod serve;
+pub mod split_head;
 pub mod startup;
 pub mod state;
 pub mod weights;

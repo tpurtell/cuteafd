@@ -391,7 +391,7 @@ pub enum Share {
 /// TP1/TP2 coordinator weight distribution:
 /// - 1 RTX: every core/MTP tensor whole on GPU 0.
 /// - 2 RTX:
-///   - Embedding on GPU 0, LM head + MTP on GPU 1 (`head_rank`).
+///   - Embedding on GPU 0, MTP on GPU 1 (`head_rank`); the LM head too, unless [`share_for_mode`] splits it.
 ///   - GDP heads split 50/50 across both GPUs (all 13 tensors, including `[H*v_dim]` `o_norm`).
 ///   - DSA projections + indexer whole on alternating GPU owner (`dsa_owner`), zero replication.
 ///   - Dense FFN and shared experts split 50/50 along intermediate width.
@@ -418,15 +418,20 @@ pub fn share(cfg: &NemoChonkConfig, p: Part, ranks: usize) -> Option<Share> {
 }
 
 /// Mode-aware TP1/TP2 coordinator weight distribution:
-/// matches [`share`] everywhere except TP2 `SharedExpert` under H128-aligned
-/// `Exl3Compact` / `Fitq2Native` / `Fp8Block128` cores when `shared_w / ranks`
-/// is not divisible by 128, alternating whole blocks across ranks (`block % ranks`).
+/// matches [`share`] everywhere except at TP2, where
+/// - a trellis LM head whose halves are whole H128 blocks is split by outputs: both cards then work
+///   on one head pass, which reads 1.1 GB of weights on Flash, four times per step with the drafter;
+/// - `SharedExpert` under H128-aligned `Exl3Compact` / `Fitq2Native` / `Fp8Block128` cores alternates
+///   whole blocks across ranks (`block % ranks`) when `shared_w / ranks` is not divisible by 128.
 pub fn share_for_mode(
     cfg: &NemoChonkConfig,
     p: Part,
     ranks: usize,
     mode: CoreNumericsMode,
 ) -> Option<Share> {
+    if ranks > 1 && p == Part::Head && mode.is_trellis() && core::head_splits_h128(cfg, ranks) {
+        return Some(Share::Split);
+    }
     if ranks > 1 && (mode.is_trellis() || mode.is_block_fp8()) {
         if let Part::SharedExpert { block } = p {
             if !core::shared_expert_splits_h128(cfg, ranks) {
@@ -435,6 +440,20 @@ pub fn share_for_mode(
         }
     }
     share(cfg, p, ranks)
+}
+
+/// Whether the vocabulary head runs as one half per card ([`share_for_mode`]).
+pub fn splits_head(cfg: &NemoChonkConfig, ranks: usize, mode: CoreNumericsMode) -> bool {
+    share_for_mode(cfg, Part::Head, ranks, mode) == Some(Share::Split)
+}
+
+/// Owner name of a vocabulary head allocation: plain on the card that selects, with the rank on the other.
+pub fn head_owner(rank: usize, ranks: usize, what: &str) -> String {
+    if rank == head_rank(ranks) {
+        format!("nemochonk.head.{what}")
+    } else {
+        format!("nemochonk.r{rank}.head.{what}")
+    }
 }
 
 /// Exact resident device bytes of one core/MTP tensor under Ask #301:

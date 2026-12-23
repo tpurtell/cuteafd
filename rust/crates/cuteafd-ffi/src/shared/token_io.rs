@@ -81,6 +81,28 @@ impl NativeLibrary {
         Ok(())
     }
 
+    /// [`Self::cuda_logits_greedy_f32_async`] over rows whose vocabulary lies in two parts, from the winners
+    /// `(ids, scores)` of [`Self::cuda_logits_argmax_checked_f32_async`] per part. Part 1 starts at token `split`.
+    /// Statuses are the whole rows', and tokens too where the status is 0. A row with status 1 gets some token of
+    /// the row, valid to embed but never a selection.
+    ///
+    /// # Safety
+    /// Every pointer is live device memory of `rows` 4-byte values on `stream`'s device; the outputs
+    /// overlap nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cuda_greedy_join_f32_async(&self, parts: [(*const c_void, *const c_void); 2], rows: usize,
+        split: usize, ids: *mut c_void, status: *mut c_void, stream: *mut c_void) -> Result<()> {
+        type F = unsafe extern "C" fn(*const u32, *const f32, *const u32, *const f32, usize, usize, *mut u32,
+            *mut u32, *mut c_void) -> i32;
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_cuda_greedy_join_f32_async") }?;
+        let [(ids0, scores0), (ids1, scores1)] = parts;
+        // SAFETY: the caller's contract.
+        let code = unsafe { f(ids0.cast(), scores0.cast(), ids1.cast(), scores1.cast(), rows, split, ids.cast(),
+            status.cast(), stream) };
+        ensure!(code == 0, "joining the greedy winners of {rows} rows failed with {code}");
+        Ok(())
+    }
+
     /// Zero-waste `*live_rows_ptr` variant of [`Self::cuda_logits_greedy_f32_async`].
     ///
     /// # Safety

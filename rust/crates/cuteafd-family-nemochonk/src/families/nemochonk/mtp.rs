@@ -26,6 +26,7 @@ use super::{
         run_dsa_records_only, CompactOverrides, DsaBatch, LocalLatentCoord, SLOT_EH_IN,
     },
     programs::{MtpPrograms, PhasePrograms},
+    split_head::{HeadInput, SplitHead},
     state::{indexer_page_slices, KvRows},
     weights::{LinearWeight, MtpCoreWeights, RankWeights},
     workspace::{MtpDraftStaging, Workspace},
@@ -378,6 +379,14 @@ pub enum TargetEmbed<'r, 'a> {
     },
 }
 
+/// The target's vocabulary head, which the drafter borrows.
+pub enum TargetHead<'r, 'a> {
+    /// Whole on the head GPU, with room for its logits.
+    Whole { weight: LinearWeight, logits: Buffer },
+    /// Half on each GPU.
+    Split(SplitHead<'r, 'a>),
+}
+
 /// Target resources borrowed by one MTP call on the head GPU (`0` on 1×RTX, `1` on 2×RTX).
 pub struct Target<'r, 'a> {
     pub library: &'a NativeLibrary,
@@ -385,8 +394,7 @@ pub struct Target<'r, 'a> {
     pub decode_phase: &'r PhasePrograms<'a>,
     pub target_weights: &'r RankWeights<'a>,
     pub embedding: TargetEmbed<'r, 'a>,
-    pub head_weight: LinearWeight,
-    pub logits: Buffer,
+    pub head: TargetHead<'r, 'a>,
     pub vocab: usize,
     /// Target decode workspace final-normed hidden rows (`x`) from the last verify/decode step.
     pub verify: Buffer,
@@ -898,7 +906,8 @@ impl<'a> NemoChonkMtp<'a> {
 
     /// Rank-local MTP step body: `glue -> DSA+indexer -> add_rmsnorm -> LatentMoE (MtpExperts) ->
     /// add_rmsnorm_extra -> lm_head -> cuda_logits_greedy_f32_async` into fixed `draft.argmax` /
-    /// `draft.argmax_status` planes so ALL 3 draft steps share ONE `DraftStep` CUDA graph per `(rows, width)`.
+    /// `draft.argmax_status` planes (after the body, in [`SplitHead`], when the head is split) so ALL 3 draft steps
+    /// share ONE `DraftStep` CUDA graph per `(rows, width)`.
     fn forward_body(
         &self,
         t: &Target<'_, 'a>,
@@ -1036,15 +1045,17 @@ impl<'a> NemoChonkMtp<'a> {
             )?;
         }
 
+        // A split head runs after this body: its halves are graphs of their own on both cards.
+        let TargetHead::Whole { weight, logits } = t.head else { return Ok(()) };
         ensure!(
-            t.logits.bytes >= rows * t.vocab * 4,
+            logits.bytes >= rows * t.vocab * 4,
             "NemoChonk MTP logits buffer smaller than {rows} x {}",
             t.vocab
         );
         let draft_argmax = self.ws.rows("draft.argmax", 0, rows, 1, 4)?;
         let draft_status = self.ws.rows("draft.argmax_status", 0, rows, 1, 4)?;
-        // SAFETY: `t.logits.bytes >= rows * t.vocab * 4` was checked above; `x`, `draft_argmax`,
-        // and `draft_status` are live bounds-checked views in `self.ws` and `t.head_weight` is
+        // SAFETY: `logits.bytes >= rows * t.vocab * 4` was checked above; `x`, `draft_argmax`,
+        // and `draft_status` are live bounds-checked views in `self.ws` and `weight` is
         // resident on `stream`'s device.
         unsafe {
             project_head(
@@ -1052,13 +1063,13 @@ impl<'a> NemoChonkMtp<'a> {
                 t.target_weights,
                 &self.ws,
                 rows,
-                t.head_weight,
+                weight,
                 x,
-                t.logits,
+                logits,
                 stream,
             )?;
             t.library.cuda_logits_greedy_f32_async(
-                t.logits.ptr,
+                logits.ptr,
                 rows,
                 t.vocab,
                 t.vocab,
@@ -1104,14 +1115,22 @@ impl<'a> NemoChonkMtp<'a> {
         }
         let argmax = self.ws.plane("draft.argmax")?;
         let status = self.ws.plane("draft.argmax_status")?;
-        Ok(DeviceLogits {
-            ptr: t.logits.ptr,
-            rows,
-            vocab: t.vocab,
-            stride: t.vocab,
-            stream,
-            greedy: Some((argmax.ptr, status.ptr)),
-        })
+        match &t.head {
+            TargetHead::Whole { logits, .. } => Ok(DeviceLogits {
+                ptr: logits.ptr,
+                rows,
+                vocab: t.vocab,
+                stride: t.vocab,
+                stream,
+                greedy: Some((argmax.ptr.cast_const(), status.ptr.cast_const()).into()),
+            }),
+            TargetHead::Split(head) => {
+                let x = self.ws.rows("x", 0, rows, self.cfg.dim, 2)?;
+                // SAFETY: the body above ordered `x` on `stream`, the head card's lane stream; this step's
+                // embedding exchange released both decode-lane slots.
+                unsafe { head.run(HeadInput::Draft, rows, x, Some([argmax, status])) }
+            }
+        }
     }
 
     /// Startup capture-only prewarm for head-rank MTP `DraftRecords` and `DraftStep`.

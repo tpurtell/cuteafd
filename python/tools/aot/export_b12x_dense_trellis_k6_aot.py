@@ -336,6 +336,7 @@ NEMOCHONK_SHAPES = (
     ("nemochonk_flash_shared_down", 7168, 5632, 1),
     ("nemochonk_flash_shared_down_tp2", 3584, 5632, 2),
     ("nemochonk_flash_lm_head", 5632, 262144, 1),
+    ("nemochonk_flash_lm_head_tp2", 5632, 131072, 1),
     # Nano TP1 / TP2
     ("nemochonk_nano_gdp_q", 3072, 3072, 1),
     ("nemochonk_nano_gdp_q_tp2", 3072, 1536, 1),
@@ -355,6 +356,7 @@ NEMOCHONK_SHAPES = (
     ("nemochonk_nano_shared_up_tp2", 3072, 2048, 1),
     ("nemochonk_nano_shared_down_tp2", 2048, 3072, 2),
     ("nemochonk_nano_lm_head", 3072, 262144, 1),
+    ("nemochonk_nano_lm_head_tp2", 3072, 131072, 1),
 )
 # Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 core (#1074): H=6656, I=19968,
 # Q/attn.gate=4096, KV=256 (52 dense layers; vocab=202048 stays native BF16
@@ -373,7 +375,9 @@ GLIMMER_SHAPES = (
     ("glimmer_mlp_down_tp2", 9984, 6656, 2),
 )
 FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES, "glimmer": GLIMMER_SHAPES}
-F32_OUTPUTS = (262144, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320, 129280, 64640)
+# Vocabulary heads by name: whole, and one card's half of a head split over two.
+LM_HEADS = ("_lm_head", "_lm_head_tp2")
+F32_OUTPUTS = (262144, 131072, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320, 129280, 64640)
 F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2), (16384, 8192, 2), (2048, 6656, 2), (9984, 6656, 2)})
 
 
@@ -693,7 +697,7 @@ def _mul1_lm_head_specs(families):
             continue
         for item in FAMILY_SHAPES[family]:
             name, k, n, side = item[:4]
-            if not (name.endswith("_lm_head") or name.endswith("_lm_head_tp2")):
+            if not name.endswith(LM_HEADS):
                 continue
             dtype = output_dtype(k, n, side)
             if dtype != "f32" or side != 1:
@@ -750,7 +754,7 @@ FITQ_A8_MAX_ROWS = 4096
 
 def _a8_books(name, bits, shared=None):
     """FITQ codebooks of `name` at `bits` with A8 prefill programs (never the LM head)."""
-    if name.endswith("_lm_head"):
+    if name.endswith(LM_HEADS):
         return ()
     books = tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
     if not books or not _fitq_a8():
@@ -1136,7 +1140,7 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None):
     shared = shared_codebooks(families)
     policies = {(row["shape"], row["codebook"], row.get("bits", 6)): row for row in family_manifest["row_policies"]}
     needed = {(_key(item), book) for item in shapes_for(active)
-              if not item[0].endswith("_lm_head")
+              if not item[0].endswith(LM_HEADS)
               for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
     cores = [(item, book) for item in shapes_for(tuple(f for f in families if f != "ergo"))
              for book in _codebooks(item[0], _bits(item), shared) if (_key(item), book) in needed]

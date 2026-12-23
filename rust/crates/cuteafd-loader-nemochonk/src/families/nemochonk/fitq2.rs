@@ -2614,10 +2614,10 @@ pub fn verify_fitq2_program_bank(
             if !is_mtp && !weights::is_trunk_core(p) {
                 continue;
             }
-            if (is_mtp || is_head) && rank != head_gpu {
+            if is_mtp && rank != head_gpu {
                 continue;
             }
-            let (k, n, side) = if is_mtp || is_head {
+            let (k, n, side) = if is_mtp {
                 (proj.shape[1], proj.stored_outputs, 1usize)
             } else {
                 let Some(sh) = weights::share_for_mode(cfg, p, req.rtx_gpus, catalog.core_mode)

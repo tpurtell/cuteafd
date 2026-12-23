@@ -326,6 +326,21 @@ impl Fixture {
         Ok(())
     }
 
+    /// CPU values for a split vocabulary head's winners, their join and its row copies, queued with the peer
+    /// operations of [`Self::peer_ordering_model`].
+    pub fn split_head_model(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: private fixture hook enables only its host-memory queue model.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_split_head_model")?(); }
+        Ok(())
+    }
+
+    /// Lets `stream` run as far as it can before any other stream takes a step ([`Self::peer_ordering_model`]).
+    pub fn peer_runs_ahead(&self, library: &NativeLibrary, stream: *mut std::ffi::c_void) -> Result<()> {
+        // SAFETY: private fixture hook; it only orders the host-memory queue model.
+        unsafe { library.lib.get::<unsafe extern "C" fn(*mut std::ffi::c_void)>(b"fixture_peer_model_first")?(stream); }
+        Ok(())
+    }
+
     /// Execute peer push/signal/wait and cross-device copies immediately on host memory
     /// (for end-to-end TP2 CPU numerical tests).
     pub fn peer_immediate(&self, library: &NativeLibrary) -> Result<()> {

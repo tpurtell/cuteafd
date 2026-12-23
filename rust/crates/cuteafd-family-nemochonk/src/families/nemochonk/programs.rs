@@ -440,10 +440,10 @@ pub fn compact_core_plan_for_rank(
                 if !is_mtp && !weights::is_trunk_core(p) {
                     continue;
                 }
-                if (is_mtp || is_head) && rank != head_gpu {
+                if is_mtp && rank != head_gpu {
                     continue;
                 }
-                let (k, n, side) = if is_mtp || is_head {
+                let (k, n, side) = if is_mtp {
                     (proj.shape[1], proj.stored_outputs, 1usize)
                 } else {
                     let Some(sh) = weights::share_for_mode(cfg, p, ranks, resolved.core_mode)
@@ -596,7 +596,8 @@ fn trellis_key(w: &CoreWeights<'_>) -> TrellisKey {
 }
 
 /// Bound dense EXL3/FITQ compact core programs & packed scratch owners
-/// (`nemochonk.r0.trellis.scratch`, `nemochonk.head.trellis.scratch`, or `nemochonk.mtp.trellis.scratch`).
+/// (`nemochonk.r0.trellis.scratch`, `nemochonk.head.trellis.scratch`, or `nemochonk.mtp.trellis.scratch`;
+/// a split head has one on each card).
 pub struct TrellisPrograms<'a> {
     body: BTreeMap<TrellisKey, Projection<'a>>,
     body_scratch: Option<ProjectionScratch<'a>>,
@@ -630,8 +631,9 @@ impl<'a> TrellisPrograms<'a> {
                     TrellisDType::F32,
                 )?;
                 let layout = ProjectionLayout::new(&proj.program, head_rows)?;
+                let owner = weights::head_owner(rank, weights.ranks, "trellis.scratch");
                 let scratch =
-                    layout.allocate_packed(device, Tag::workspace("nemochonk.head.trellis.scratch"))?;
+                    layout.allocate_packed(device, Tag::workspace(cuteafd_ffi::memory_ledger::intern(&owner)))?;
                 head = Some((proj, scratch));
             } else if !body.contains_key(&k) {
                 let proj = Projection::load_geometry_bits(
@@ -1682,7 +1684,7 @@ mod tests {
                 let p = weights::part(&cfg, &format!("{stem}.weight")).unwrap();
                 let is_mtp = p == weights::Part::MtpCore;
                 let is_head = stem == "output";
-                let (k, n, side) = if is_mtp || is_head {
+                let (k, n, side) = if is_mtp {
                     (proj.shape[1], proj.stored_outputs, 1usize)
                 } else {
                     match weights::share_for_mode(
@@ -1790,11 +1792,10 @@ mod tests {
                     "{label} r{rank}: expected {book} program in {names:?}"
                 );
                 assert!(scratch.body > 0, "{label} r{rank}: body scratch must be positive");
+                assert!(scratch.head > 0, "{label} r{rank}: every rank projects the head or its half");
                 if rank == head_gpu {
-                    assert!(scratch.head > 0, "{label} r{rank}: head rank must own head scratch");
                     assert!(scratch.mtp > 0, "{label} r{rank}: head rank must own MTP scratch");
                 } else {
-                    assert_eq!(scratch.head, 0, "{label} r{rank}: non-head rank has no head scratch");
                     assert_eq!(scratch.mtp, 0, "{label} r{rank}: non-head rank has no MTP scratch");
                 }
             }
@@ -1969,7 +1970,7 @@ mod tests {
             let p = weights::part(&cfg, &format!("{stem}.weight")).unwrap();
             let is_mtp = p == weights::Part::MtpCore;
             let is_head = stem == "output";
-            let (k, n, side) = if is_mtp || is_head {
+            let (k, n, side) = if is_mtp {
                 (proj.shape[1], proj.stored_outputs, 1usize)
             } else {
                 match weights::share_for_mode(

@@ -2623,7 +2623,7 @@ impl<'a> GlmEngine<'a> {
         let status_offset = select_status_offset(w.rows);
         DeviceLogits { ptr: w.logits.buffer.ptr, rows, vocab, stride: vocab, stream: self.stream,
             greedy: greedy.then(|| (w.select.buffer.ptr.cast_const(), Self::region(w.select.buffer, status_offset, rows * 4).ptr
-                .cast_const())) }
+                .cast_const()).into()) }
     }
 
     /// [`Self::replay`] on rank `rank`'s stream (its own graphs): a hit launches the

@@ -139,6 +139,12 @@ pub const fn shared_expert_splits_h128(cfg: &NemoChonkConfig, ranks: usize) -> b
     ranks <= 1 || (shared_w % ranks == 0 && (shared_w / ranks) % 128 == 0)
 }
 
+/// Whether the vocabulary head splits over `ranks` cards into whole H128 output blocks, so each
+/// card's half gives the same logits as the same columns of the whole head.
+pub const fn head_splits_h128(cfg: &NemoChonkConfig, ranks: usize) -> bool {
+    ranks <= 1 || (cfg.vocab_size % ranks == 0 && (cfg.vocab_size / ranks) % 128 == 0)
+}
+
 /// Logical `[out, in]` shape and TP split rule for `stem` when it is on the NemoChonk MC
 /// compact keep-list; `None` for tensors that stay native BF16/F32 in every view. `mtp_linear`
 /// has its geometry here; whether a package keeps it on the list is its [`MtpLinear`] form.
@@ -153,7 +159,8 @@ pub fn compact_core_shape_and_split(
     let shared_w = cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts;
 
     if stem == "output" {
-        return Some(([cfg.vocab_size, d], CoreSplit::Whole));
+        let split = if head_splits_h128(cfg, ranks) { CoreSplit::Output } else { CoreSplit::Whole };
+        return Some(([cfg.vocab_size, d], split));
     }
     if let Some(mtp) = &cfg.mtp {
         if stem == "mtp_linear" {
