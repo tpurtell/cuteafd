@@ -630,15 +630,28 @@ mod tests {
     use cuteafd_loader_io::formats::fitq2::{fixture::generate_every_form, Kind};
     use serde_json::json;
 
-    /// A package with every form opens for Hy4-flash only.
+    /// Hy4-flash takes every form, the others refuse each one for its own reason.
     #[test]
     fn fitq2_forms_are_stated_per_family() {
-        let open = |config: Value| {
+        const FORMS: [(&str, &str); 4] = [
+            ("model.embed_tokens.weight", "storage kind int8row is not supported"),
+            ("lm_head.weight", "rot_in=128 rot_out=1"),
+            ("vit.layers.0.mlp.fc1.weight", "N = 144 must be a positive multiple of 128"),
+            ("VIT.in.fc2", "invalid signs block or length"), // of a rotation of 16
+        ];
+        const FC2: &str = "vit.layers.0.mlp.fc2.weight"; // refused for both vision reasons
+        // The package with every form, or with `form` alone.
+        let open = |config: &Value, form: Option<&str>| {
             let dir = tempfile::tempdir().unwrap();
-            generate_every_form(dir.path(), config, |_| {});
+            generate_every_form(dir.path(), config.clone(), |root| {
+                let Some(form) = form else { return };
+                root["tensors"].as_object_mut().unwrap()
+                    .retain(|name, _| name == form || name != FC2 && FORMS.iter().all(|(other, _)| name != other));
+            });
             CheckpointView::select(dir.path(), CoreView::Original)
         };
-        let view = open(json!({"model_type":"hy_v4_flash"})).unwrap();
+        let hy4_flash = json!({"model_type":"hy_v4_flash"});
+        let view = open(&hy4_flash, None).unwrap();
         assert_eq!(view.fitq2().unwrap().records["model.embed_tokens.weight"].kind, Kind::Int8Row);
         for config in [
             json!({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}),
@@ -648,9 +661,16 @@ mod tests {
             json!({"hybrid_layer_pattern":"A","gdp":{},"residual":{"wide_residual":{}},"moe":{"expert_latent_dim":128}}),
         ] {
             assert_eq!(fitq2_forms(&config), Forms::default(), "{config}");
-            let error = format!("{:#}", open(config.clone()).err().unwrap());
-            assert!(["is not supported", "rot_out=1", "invalid signs block", "multiple of 128"].iter()
-                .any(|reason| error.contains(reason)), "{config}: {error}");
+            for (form, reason) in FORMS {
+                let error = format!("{:#}", open(&config, Some(form)).err().unwrap());
+                assert!(error.contains(form) && error.contains(reason), "{config} {form}: {error}");
+            }
+        }
+        // Hy4-flash reads the same records; only the parts of the removed ones then have no owner. Such signs it
+        // takes only with their matrix, so from the whole package above.
+        for (form, _) in &FORMS[..3] {
+            let error = format!("{:#}", open(&hy4_flash, Some(form)).err().unwrap());
+            assert!(error.contains("orphan weight_map entry"), "{form}: {error}");
         }
     }
 }

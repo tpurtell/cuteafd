@@ -1174,6 +1174,19 @@ fn signs_shared_with_a_used_matrix_stay_signs() {
     assert_eq!(manifest.records["vit.layers.0.q_proj.weight"].kind, Kind::Unused);
 }
 
+/// An unused matrix may have no input rotation. Its record then says `"sign_in": null`.
+#[test]
+fn an_unused_matrix_without_input_rotation_links_to_no_signs() {
+    const NAME: &str = "vit.layers.0.mlp.fc2.weight";
+    let dir = tempfile::tempdir().unwrap();
+    write_package(dir.path(), json!({}), vec![(NAME, -1, linear_record("fq6", [128, 144], [1, 128], "ignored", 7))], |root| {
+        assert_eq!(root["tensors"][NAME].get("sign_in"), Some(&Value::Null));
+    });
+    let manifest = open_package(dir.path(), EVERY_FORM).unwrap();
+    assert_eq!((&manifest.records[NAME].kind, manifest.records.len()), (&Kind::Unused, 1));
+    assert_eq!(manifest.records[NAME].parts["streams"].shape, [9, 8, 48]);
+}
+
 /// Every form has its own switch, and is refused by name without it.
 #[test]
 fn a_form_is_taken_only_where_it_is_stated() {

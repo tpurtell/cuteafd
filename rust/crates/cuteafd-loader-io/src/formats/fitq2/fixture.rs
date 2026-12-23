@@ -526,7 +526,8 @@ pub fn signs_record(n: usize, block: usize, seed: u32) -> (Value, Vec<PartSpec>)
     (json!({"kind":"signs","role":"signs","n":n,"block":block,"shape":[n]}), vec![part])
 }
 
-/// A linear record of any rotation; `code` is a FITQ 2.0 name or `plain8`.
+/// A linear record of any rotation; `code` is a FITQ 2.0 name or `plain8`. Without an input rotation it links
+/// to no signs.
 pub fn linear_record(
     code_name: &str,
     [n, k]: [usize; 2],
@@ -534,7 +535,8 @@ pub fn linear_record(
     sign_in: &str,
     seed: u32,
 ) -> (Value, Vec<PartSpec>) {
-    let mut record = json!({"role":"proj","shape":[n,k],"rot_in":rot_in,"rot_out":rot_out,"sign_in":sign_in});
+    let mut record = json!({"role":"proj","shape":[n,k],"rot_in":rot_in,"rot_out":rot_out,
+        "sign_in":(rot_in > 1).then_some(sign_in)});
     let mut parts = vec![PartSpec("s_row", "F32", vec![n], (0..n).flat_map(|i| payload_scale(i).to_le_bytes()).collect())];
     if rot_out > 1 {
         let (_, mut signs) = signs_record(n, rot_out, seed + 1);

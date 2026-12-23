@@ -14,11 +14,14 @@ fn bf16(bytes: &[u8]) -> Vec<u16> {
     bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
 }
 
+fn read(source: &Bf16Rows, range: Range<usize>) -> Result<Vec<u8>> {
+    let mut out = vec![0; range.len() * source.shape()[1] * 2];
+    source.read_into(range, &mut out)?;
+    Ok(out)
+}
+
 fn all(source: &Bf16Rows) -> Vec<u8> {
-    let [rows, cols] = source.shape();
-    let mut out = vec![0; rows * cols * 2];
-    source.read_into(0..rows, &mut out).unwrap();
-    out
+    read(source, 0..source.shape()[0]).unwrap()
 }
 
 fn head(code: &str, shape: [usize; 2]) -> (tempfile::TempDir, Bf16Rows) {
@@ -40,7 +43,7 @@ fn plain_head(rows: usize, u8s: Vec<u8>, s_row: Vec<f32>) -> Result<Vec<u8>> {
         vec![PartSpec("s_row", "F32", vec![rows], s_row.into_iter().flat_map(f32::to_le_bytes).collect()),
             PartSpec("u8", "U8", vec![rows, 128], u8s)]);
     write_package(dir.path(), json!({}), vec![("HEAD.in", -1, signs), (HEAD, -1, record)], |_| {});
-    Ok(all(&Bf16Rows::open(dir.path(), &open_package(dir.path(), EVERY_FORM)?, HEAD)?))
+    read(&Bf16Rows::open(dir.path(), &open_package(dir.path(), EVERY_FORM)?, HEAD)?, 0..rows)
 }
 
 fn embedding_rows(shape: [usize; 2], scales: &[u16], u8s: &[u8]) -> Result<(tempfile::TempDir, Bf16Rows)> {
@@ -99,6 +102,45 @@ fn head_input_rotation_matches_hand_computed_values() {
         let error = plain_head(128, u8s.clone(), s_row.clone()).unwrap_err().to_string();
         assert!(error.contains(HEAD) && error.contains("scale of row 5"), "{scale}: {error}");
     }
+}
+
+/// A normal row scale whose values, or only their rounding, leave BF16.
+#[test]
+fn values_outside_bf16_are_refused_by_row() {
+    let refused = |result: Result<Vec<u8>>, row: usize| {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains(HEAD) && error.contains(&format!("row {row} has values outside the range of BF16")), "{error}");
+    };
+    // plain8, row 5. One value overflows to infinity; two of them cancel to NaN in the rotation.
+    for values in [&[255u8][..], &[255, 255]] {
+        let (mut u8s, mut s_row) = (vec![128u8; 128 * 128], vec![1f32; 128]);
+        u8s[5 * 128..][..values.len()].copy_from_slice(values);
+        s_row[5] = f32::MAX;
+        refused(plain_head(128, u8s, s_row), 5);
+    }
+    // Every input 1: output 0 is the scale times sqrt(128). 3.38e38 rounds to a finite BF16, 3.40e38 does not.
+    let sum = |value: f32| {
+        let (mut u8s, mut s_row) = (vec![128u8; 128 * 128], vec![1f32; 128]);
+        u8s[7 * 128..][..128].fill(129);
+        s_row[7] = value / 128f32.sqrt();
+        plain_head(128, u8s, s_row)
+    };
+    assert_eq!(bf16(&sum(3.38e38).unwrap())[7 * 128], 0x7f7e);
+    refused(sum(3.40e38), 7);
+
+    // Packed, row 37 of a range that starts at 32.
+    let dir = tempfile::tempdir().unwrap();
+    let (record, mut parts) = linear_record("fq6", [128, 128], [128, 1], "HEAD.in", 22);
+    parts[0].3[37 * 4..][..4].copy_from_slice(&f32::MAX.to_le_bytes());
+    write_package(dir.path(), json!({}), vec![
+        ("HEAD.in", -1, signs_record(128, 128, 21)), (HEAD, -1, (record, parts)),
+    ], |_| {});
+    let source = Bf16Rows::open(dir.path(), &open_package(dir.path(), EVERY_FORM).unwrap(), HEAD).unwrap();
+    refused(read(&source, 32..64), 37);
+    read(&source, 48..64).unwrap();
+
+    // int8row cannot overflow: the largest F16 scale times -128 is far inside BF16.
+    assert_eq!(bf16(&embedding([1, 1], &[0x7bff], &[0]).unwrap()), [0xcb00]);
 }
 
 /// Every head code against MCQ's reference decoder (`quantization/tests/test_mcq_fitq2.py` writes the file).

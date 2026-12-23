@@ -143,6 +143,19 @@ fn words(bytes: &[u8]) -> Vec<u32> {
     bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
 
+/// Write one row of the matrix. A scale can be finite and its values, or their BF16 rounding, still not be.
+fn write_row(row: usize, values: impl Iterator<Item = f32>, out: &mut [u8]) -> Result<()> {
+    const INFINITE: u16 = 0x7f80;
+    let mut overflow = false;
+    for (value, out) in values.zip(out.chunks_exact_mut(2)) {
+        let half = to_bf16(value);
+        overflow |= half & INFINITE == INFINITE;
+        out.copy_from_slice(&half.to_le_bytes());
+    }
+    ensure!(!overflow, "row {row} has values outside the range of BF16");
+    Ok(())
+}
+
 #[derive(Debug)]
 enum Form {
     Int8Row { u8: u64, scales: Vec<f32> },
@@ -240,25 +253,25 @@ impl Bf16Rows {
             self.file.read_exact_at(&mut bytes, offset + (range.start * cols) as u64)?;
             Ok(bytes)
         };
-        let put = |out: &mut [u8], value: f32| out.copy_from_slice(&to_bf16(value).to_le_bytes());
+        let rows = range.clone();
         match &self.form {
             Form::Int8Row { u8, scales } => {
                 let bytes = read_u8(*u8)?;
-                for ((row, out), scale) in bytes.chunks_exact(cols).zip(out.chunks_exact_mut(cols * 2)).zip(&scales[range]) {
-                    for (u, out) in row.iter().zip(out.chunks_exact_mut(2)) {
-                        put(out, scale * (f32::from(*u) - 128.0));
-                    }
+                let scaled = rows.zip(&scales[range]).zip(bytes.chunks_exact(cols));
+                for (((row, scale), bytes), out) in scaled.zip(out.chunks_exact_mut(cols * 2)) {
+                    write_row(row, bytes.iter().map(|u| scale * (f32::from(*u) - 128.0)), out)?;
                 }
             }
             Form::Plain8 { u8, s_row, flips } => {
                 let bytes = read_u8(*u8)?;
                 let mut values = vec![0f64; cols];
-                for ((row, out), scale) in bytes.chunks_exact(cols).zip(out.chunks_exact_mut(cols * 2)).zip(&s_row[range]) {
-                    for (value, u) in values.iter_mut().zip(row) {
+                let scaled = rows.zip(&s_row[range]).zip(bytes.chunks_exact(cols));
+                for (((row, scale), bytes), out) in scaled.zip(out.chunks_exact_mut(cols * 2)) {
+                    for (value, u) in values.iter_mut().zip(bytes) {
                         *value = f64::from(scale * (f32::from(*u) - 128.0));
                     }
                     unrotate_input(&mut values, flips);
-                    values.iter().zip(out.chunks_exact_mut(2)).for_each(|(v, out)| put(out, *v as f32));
+                    write_row(row, values.iter().map(|v| *v as f32), out)?;
                 }
             }
             Form::Packed { streams, code, unit, s_row, flips } => {
@@ -281,9 +294,10 @@ impl Bf16Rows {
                             values[row * cols + k] = f64::from((f32::from(q) - code.centre) * unit * scales[row]);
                         }
                     }
-                    for (values, out) in values.chunks_exact_mut(cols).zip(out.chunks_exact_mut(cols * 2)) {
+                    let rows = (range.start + band * TILE..).zip(values.chunks_exact_mut(cols));
+                    for ((row, values), out) in rows.zip(out.chunks_exact_mut(cols * 2)) {
                         unrotate_input(values, flips);
-                        values.iter().zip(out.chunks_exact_mut(2)).for_each(|(v, out)| put(out, *v as f32));
+                        write_row(row, values.iter().map(|v| *v as f32), out)?;
                     }
                 }
             }
