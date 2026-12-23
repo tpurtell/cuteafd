@@ -337,6 +337,81 @@ mod tests {
             validate_packed_inventories(&unlisted_fused_decode).is_err(),
             "unlisted fused-decode program must fail Kimi packed inventory validation"
         );
+
+        // Union coordinator manifest with Qwen4MoE dense FITQ A8 decode + stacks + joined act,
+        // Glimmer FITQ A8 decode + #1147 *_a8_decode_live twins, and #1127 NemoChonk split head
+        // passes full programs-check validation, and fails closed if metadata declarations drift.
+        let mut with_a8_decode = union.clone();
+        {
+            let policies = with_a8_decode["families"]["dense_trellis_k6"]["row_policies"]
+                .as_array_mut().context("row_policies mut")?;
+            policies.push(serde_json::json!({
+                "shape": "glimmer_q", "input_features": 6656, "output_features": 4096,
+                "sharded_side": 1, "codebook": "fitq_q4k6",
+                "native_input": "trellis_input_k6656_bf16_fitq2",
+                "native_program": "trellis_glimmer_q_fitq_q4k6",
+                "output_program": "trellis_output_n4096_bf16",
+                "a8_decode_input": "trellis_input_k6656_fitq_q4k6_a8_decode",
+                "a8_decode_program": "trellis_glimmer_q_fitq_q4k6_a8_decode"
+            }));
+            policies.push(serde_json::json!({
+                "shape": "nemochonk_flash_lm_head_tp2", "input_features": 5632, "output_features": 131072,
+                "sharded_side": 1, "codebook": "fitq_q4k6",
+                "native_input": "trellis_input_k5632_bf16_fitq2",
+                "native_program": "trellis_nemochonk_flash_lm_head_tp2_fitq_q4k6",
+                "output_program": "trellis_output_n131072_f32"
+            }));
+        }
+        with_a8_decode["families"]["dense_trellis_k6"]["a8_decode_stacks"] = serde_json::json!([
+            {
+                "stack": "shared_gate_up", "input_features": 2048, "output_widths": [512, 512],
+                "bits": 6, "codebook": "fitq_q4k6",
+                "input_program": "trellis_input_k2048_fitq_q4k6_a8_decode", "input_owner": 8192,
+                "core_program": "trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode",
+                "output_program": "trellis_output_qwen4moe_shared_gate_up"
+            },
+            {
+                "stack": "qkv_index", "input_features": 2048, "output_widths": [8192, 512, 512, 640],
+                "bits": 6, "codebook": "fitq_q4k6",
+                "input_program": "trellis_input_qwen4moe_qkv_index_fitq_q4k6_a8_decode", "input_owner": 9856,
+                "core_program": "trellis_qwen4moe_qkv_index_fitq_q4k6_a8_decode",
+                "output_program": "trellis_output_qwen4moe_qkv_index"
+            }
+        ]);
+        let extra_entries = [
+            ("dense_trellis_k6_trellis_input_k6656_bf16_fitq2", serde_json::json!({"features": 6656, "exact_row_cap": 2147483647})),
+            ("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6", serde_json::json!({"bits": 6, "decode_route_thresholds": []})),
+            ("dense_trellis_k6_trellis_input_k6656_fitq_q4k6_a8_decode", serde_json::json!({"max_rows": 64, "exact_row_cap": 64})),
+            ("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode", serde_json::json!({"bits": 6, "max_rows": 64, "exact_row_cap": 64, "decode_route_thresholds": []})),
+            ("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live", serde_json::json!({"bits": 6, "max_rows": 64, "exact_row_cap": 64, "decode_route_thresholds": [], "live_rows": true})),
+            ("dense_trellis_k6_trellis_nemochonk_flash_lm_head_tp2_fitq_q4k6", serde_json::json!({"bits": 6, "decode_route_thresholds": []})),
+            ("dense_trellis_k6_trellis_output_n131072_f32", serde_json::json!({"features": 131072, "output_dtype": "f32", "exact_row_cap": 2147483647})),
+            ("dense_trellis_k6_trellis_input_k2048_fitq_q4k6_a8_decode", serde_json::json!({"max_rows": 64, "exact_row_cap": 64})),
+            ("dense_trellis_k6_trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode", serde_json::json!({"bits": 6, "max_rows": 64, "exact_row_cap": 64, "decode_route_thresholds": []})),
+            ("dense_trellis_k6_trellis_output_qwen4moe_shared_gate_up", serde_json::json!({"features": 1024, "output_dtype": "bf16", "max_rows": 64, "exact_row_cap": 64})),
+            ("dense_trellis_k6_trellis_input_qwen4moe_qkv_index_fitq_q4k6_a8_decode", serde_json::json!({"max_rows": 64, "exact_row_cap": 64})),
+            ("dense_trellis_k6_trellis_qwen4moe_qkv_index_fitq_q4k6_a8_decode", serde_json::json!({"bits": 6, "max_rows": 64, "exact_row_cap": 64, "decode_route_thresholds": []})),
+            ("dense_trellis_k6_trellis_output_qwen4moe_qkv_index", serde_json::json!({"features": 9856, "output_dtype": "bf16", "max_rows": 64, "exact_row_cap": 64})),
+            (cuteafd_ffi::dense_trellis::SHARED_GATE_UP_JOINED_ACT, serde_json::json!({"hidden": 2048, "inter": 512})),
+        ];
+        let existing_names: BTreeSet<String> = with_a8_decode["programs"].as_array().unwrap().iter()
+            .filter_map(|p| p["name"].as_str().map(str::to_owned)).collect();
+        for (name, geometry) in extra_entries {
+            if !existing_names.contains(name) {
+                with_a8_decode["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                    "name": name,
+                    "geometry": geometry,
+                }));
+            }
+        }
+        validate_packed_inventories(&with_a8_decode)?;
+
+        let mut dropped_stacks = with_a8_decode.clone();
+        dropped_stacks["families"]["dense_trellis_k6"].as_object_mut().unwrap().remove("a8_decode_stacks");
+        assert!(
+            validate_packed_inventories(&dropped_stacks).is_err(),
+            "dropping a8_decode_stacks while stack/joined programs remain exported must fail closed"
+        );
         Ok(())
     }
 

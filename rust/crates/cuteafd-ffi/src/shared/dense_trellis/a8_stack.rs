@@ -49,6 +49,46 @@ fn output_pointers(count: usize) -> Vec<String> {
     ["input".to_owned()].into_iter().chain(numbered("svh", count)).chain(["output".to_owned()]).collect()
 }
 
+/// Joined shared-expert activation exported beside the `shared_gate_up` stack
+/// (`export_b12x_dense_trellis_k6_aot.py::QWEN4MOE_JOINED_ACT`).
+pub const SHARED_GATE_UP_JOINED_ACT: &str = "dense_trellis_k6_qwen4moe_shared_act_joined";
+
+/// Every full `dense_trellis_k6_*` program name declared by `families.dense_trellis_k6.a8_decode_stacks`
+/// (each stack's `input_program`, `core_program`, `output_program`, plus [`SHARED_GATE_UP_JOINED_ACT`]
+/// when any stack is `"shared_gate_up"`). Absent `a8_decode_stacks` yields an empty set; malformed
+/// or duplicate stack records fail closed.
+pub fn declared_programs(family: &serde_json::Value) -> Result<std::collections::BTreeSet<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    let Some(stacks) = family.get("a8_decode_stacks") else { return Ok(names) };
+    let rows = stacks.as_array().ok_or(BAD)?;
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for row in rows {
+        let stack = row["stack"].as_str().filter(|s| !s.is_empty()).ok_or(BAD)?;
+        let input = row["input_features"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
+        let widths = row["output_widths"].as_array().ok_or(BAD)?.iter()
+            .map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD))
+            .collect::<Result<Vec<_>>>()?;
+        let bits = row["bits"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
+        let codebook = row["codebook"].as_str().ok_or(BAD)?;
+        let key = A8StackKey::new(input, widths, bits, codebook).ok_or(BAD)?;
+        if !seen_keys.insert(key) {
+            return Err(DenseTrellisError::Invalid("duplicate stacked FITQ INT8 decode record"));
+        }
+        let owner = row["input_owner"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
+        if owner == 0 || owner % 128 != 0 {
+            return Err(BAD);
+        }
+        for field in ["input_program", "core_program", "output_program"] {
+            let stem = row[field].as_str().filter(|s| !s.is_empty()).ok_or(BAD)?;
+            names.insert(format!("dense_trellis_k6_{stem}"));
+        }
+        if stack == "shared_gate_up" {
+            names.insert(SHARED_GATE_UP_JOINED_ACT.to_owned());
+        }
+    }
+    Ok(names)
+}
+
 /// The stack's row in the package's `a8_decode_stacks`: its three program names and the input step's owner width.
 fn record(family: &serde_json::Value, key: &A8StackKey) -> Result<Option<([String; 3], usize)>> {
     let Some(stacks) = family.get("a8_decode_stacks") else { return Ok(None) };
@@ -312,5 +352,71 @@ mod tests {
             assert!(run(rows, bad).is_err(), "{rows}");
         }
         assert!(run(1, A8StackBuffers { svhs: &[svhs[0]; 2], ..b }).is_ok(), "matrices may share their signs");
+    }
+
+    #[test]
+    fn declared_programs_lists_stacks_joined_act_and_fails_closed_on_malformed() {
+        use std::collections::BTreeSet;
+        assert!(declared_programs(&json!({})).unwrap().is_empty());
+        assert!(declared_programs(&Value::Null).unwrap().is_empty());
+        assert!(declared_programs(&json!({"a8_decode_stacks": []})).unwrap().is_empty());
+
+        let qkv = json!({
+            "stack": "qkv_index",
+            "input_features": 2048,
+            "output_widths": [8192, 512, 512, 640],
+            "bits": 6,
+            "codebook": "fitq_q4k6",
+            "input_program": "trellis_input_qwen4moe_qkv_index_fitq_q4k6_a8_decode",
+            "input_owner": 9856,
+            "core_program": "trellis_qwen4moe_qkv_index_fitq_q4k6_a8_decode",
+            "output_program": "trellis_output_qwen4moe_qkv_index",
+        });
+        let only_qkv = declared_programs(&json!({"a8_decode_stacks": [qkv]})).unwrap();
+        assert_eq!(only_qkv, BTreeSet::from([
+            "dense_trellis_k6_trellis_input_qwen4moe_qkv_index_fitq_q4k6_a8_decode".to_owned(),
+            "dense_trellis_k6_trellis_qwen4moe_qkv_index_fitq_q4k6_a8_decode".to_owned(),
+            "dense_trellis_k6_trellis_output_qwen4moe_qkv_index".to_owned(),
+        ]));
+        assert!(!only_qkv.contains(SHARED_GATE_UP_JOINED_ACT));
+
+        let shared = json!({
+            "stack": "shared_gate_up",
+            "input_features": 2048,
+            "output_widths": [512, 512],
+            "bits": 6,
+            "codebook": "fitq_q4k6",
+            "input_program": "trellis_input_k2048_fitq_q4k6_a8_decode",
+            "input_owner": 8192,
+            "core_program": "trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode",
+            "output_program": "trellis_output_qwen4moe_shared_gate_up",
+        });
+        let both = declared_programs(&json!({"a8_decode_stacks": [shared, qkv]})).unwrap();
+        assert!(both.contains(SHARED_GATE_UP_JOINED_ACT));
+        assert!(both.contains("dense_trellis_k6_trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode"));
+        assert!(both.contains("dense_trellis_k6_trellis_output_qwen4moe_shared_gate_up"));
+
+        for bad in [
+            json!({"a8_decode_stacks": null}),
+            json!({"a8_decode_stacks": {}}),
+            json!({"a8_decode_stacks": "bad"}),
+            json!({"a8_decode_stacks": [shared, shared]}),
+        ] {
+            assert!(declared_programs(&bad).is_err(), "{bad}");
+        }
+        for (field, bad_val) in [
+            ("stack", json!("")),
+            ("input_program", json!("")),
+            ("core_program", json!("")),
+            ("output_program", json!("")),
+            ("input_owner", json!(0)),
+            ("input_owner", json!(100)),
+            ("codebook", json!("mul1")),
+            ("output_widths", json!([512])),
+        ] {
+            let mut row = shared.clone();
+            row[field] = bad_val;
+            assert!(declared_programs(&json!({"a8_decode_stacks": [row]})).is_err(), "{field}");
+        }
     }
 }
