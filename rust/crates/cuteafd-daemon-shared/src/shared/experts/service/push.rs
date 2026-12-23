@@ -1005,7 +1005,7 @@ mod engram_dispatch_tests {
             library: PathBuf::from("/native.so"),
             exl3_aot_dir: None,
             exl3_schedule: Default::default(),
-            fitq_prefill: Default::default(),
+            fitq_programs: Default::default(),
             fp8_package: None,
             snapshot,
             exlr8_manifest: None,

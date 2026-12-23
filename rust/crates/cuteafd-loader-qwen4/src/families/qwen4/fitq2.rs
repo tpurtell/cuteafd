@@ -1822,10 +1822,23 @@ pub fn spark_census_workspace_bound(
     routed: Fitq2RoutedPrograms,
     part: &Qwen4Fitq2RankPartition,
     executions: &cuteafd_core::SparkExecutions,
-    spark_prefill: Policy,
+    programs: impl Into<RoutedPrograms>,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
-    fitq_bank::spark_workspace_bound(ExpertGeometry::QWEN4_MOE, executions, |caps| {
-        spark_offline_manifests(routed, part, caps, spark_prefill)
+    let programs = programs.into();
+    fitq_bank::spark_program_workspace_bound(ExpertGeometry::QWEN4_MOE, executions, programs, |caps| {
+        // The paired A16 census has m80, not m64. INT8 decode uses the packed
+        // buffer recipe at its own capacities, including the EP-local expert count.
+        let split = caps.partition_point(|&cap| programs.a8_decode(cap));
+        let recipe = match routed {
+            Fitq2RoutedPrograms::Paired(_) => OfflineRecipe::SparkPair,
+            Fitq2RoutedPrograms::Slots(_) => OfflineRecipe::Slots { spark: true },
+        };
+        let mut manifests: Vec<_> = caps[..split].iter().map(|&cap|
+            offline_capacity_manifest(recipe, part.width, part.expert_count, cap, false)).collect();
+        if split < caps.len() {
+            manifests.extend(spark_offline_manifests(routed, part, &caps[split..], programs.prefill)?);
+        }
+        Ok(manifests)
     })
 }
 

@@ -1,6 +1,7 @@
 //! Startup-only, coordinator-authoritative Spark weight selection.
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::{BufRead, BufReader, Read, Write}, net::{SocketAddr, TcpStream},
     path::Path, sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
@@ -148,7 +149,10 @@ pub struct WorkerSelection {
     /// Routed prefill of a FITQ checkpoint's Spark ranks, as the coordinator's plan resolved and
     /// priced it. The worker runs exactly this; it never resolves the mode from its own package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    fitq_prefill: Option<cuteafd_loader_placement::plan::fitq_prefill::Policy>,
+    fitq_prefill: Option<Policy>,
+    /// Only INT8 changes the seal. Existing A16 selections keep their wire bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fitq_int8_decode: bool,
 }
 
 /// The same immutable placement seal also fixes every persistent endpoint.
@@ -268,6 +272,7 @@ impl WorkerSelection {
             expected_worker_sessions: None,
             remote_engram: None,
             fitq_prefill: None,
+            fitq_int8_decode: false,
         };
         selection.validate()?;
         Ok(selection)
@@ -284,6 +289,18 @@ impl WorkerSelection {
     pub fn expected_worker_sessions(&self) -> Option<&[u64]> { self.expected_worker_sessions.as_deref() }
     pub fn remote_engram(&self) -> Option<RemoteEngramSelection> { self.remote_engram }
     pub fn fitq_prefill(&self) -> Option<cuteafd_loader_placement::plan::fitq_prefill::Policy> { self.fitq_prefill }
+    pub fn fitq_programs(&self) -> Option<RoutedPrograms> {
+        self.fitq_prefill.map(|prefill| RoutedPrograms {
+            prefill, decode: if self.fitq_int8_decode { Policy::Int8 } else { Policy::Exact }, c6_decode: false,
+        })
+    }
+    pub fn with_fitq_programs(mut self, programs: RoutedPrograms) -> Result<Self> {
+        ensure!(!programs.c6_decode, "Spark selection cannot carry a C6 decode program");
+        self.fitq_prefill = Some(programs.prefill);
+        self.fitq_int8_decode = programs.decode == Policy::Int8;
+        self.validate()?;
+        Ok(self)
+    }
     pub fn with_push_weights(mut self) -> Self { self.push_weights = true; self }
     pub fn with_fitq_prefill(mut self, resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> Self {
         self.fitq_prefill = Some(resolved);
@@ -312,6 +329,11 @@ impl WorkerSelection {
 
     fn validate(&self) -> Result<()> {
         check_version(u64::from(self.version), self.identity.version())?;
+        if self.fitq_int8_decode {
+            let model = self.model().context("Spark INT8 decode requires model admission")?;
+            self.fitq_programs().context("Spark INT8 decode requires sealed prefill")?
+                .check_spark_executions(&model.executions)?;
+        }
         if let Some(source) = &self.identity.pmul1x {
             let g = cuteafd_core::ExpertGeometry::KIMI_K3;
             ensure!(source.abi_version == cuteafd_core::expert_geometry::Pmul1xSlice::ABI_VERSION
@@ -621,6 +643,10 @@ impl InstalledExpertGrouping {
         ensure!(self.variants.windows(2).all(|pair| pair[0].capacity < pair[1].capacity),
             "installed expert capacities must be distinct and ascending");
         let capacities: Vec<_> = self.variants.iter().map(|variant| variant.capacity).collect();
+        if self.loaded.fitq_int8_decode {
+            ensure!(self.selector == ExpertGroupingSelector::Exl3Nearest,
+                "Spark INT8 decode requires nearest EXL3 grouping");
+        }
         let expected = match &self.selector {
             ExpertGroupingSelector::Native { exports } => {
                 exports.validate().map_err(anyhow::Error::msg)?;
@@ -647,7 +673,8 @@ impl InstalledExpertGrouping {
                 let policy = if self.selector == ExpertGroupingSelector::Exl3Nearest {
                     cuteafd_core::Exl3RowPolicy::Nearest
                 } else { cuteafd_core::Exl3RowPolicy::GlmFlashK64 };
-                policy.capacities(self.capacity)?.into_iter().map(|c| c as usize).collect()
+                let programs = self.loaded.fitq_programs().unwrap_or_else(|| Policy::Exact.into());
+                programs.capacities(policy, self.capacity)?.into_iter().map(|c| c as usize).collect()
             }
             ExpertGroupingSelector::Exl3Banks { capacities } => {
                 let widest = *capacities.last().context("EXL3 class banks list no exports")?;
@@ -2490,6 +2517,31 @@ mod tests {
         acknowledge_model_admission(&mut stream, 0, &received, Some(&report))?;
         assert_eq!(pending.wait()?, [report]);
         assert_eq!(peer_selection_digest(peer)?, Some(selection.digest()?));
+        Ok(())
+    }
+
+    #[test]
+    fn spark_int8_decode_seals_the_ladder_and_installed_grouping() -> Result<()> {
+        let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
+        let mut selection = admission_selection().with_fitq_prefill(Policy::Exact);
+        assert!(serde_json::to_value(&selection)?.get("fitq_int8_decode").is_none());
+        assert!(selection.clone().with_fitq_programs(programs).is_err(), "80 decode rows");
+        let caps = programs.capacities(cuteafd_core::Exl3RowPolicy::GlmFlashK64, 4096)?;
+        let model = selection.model.as_mut().unwrap();
+        model.executions = SparkExecutions::admit(&[16, 64], 4096, 4096, 1, &caps)?;
+        let exact = selection.digest()?;
+        let seal = selection.with_fitq_programs(programs)?;
+        assert_ne!(exact, seal.digest()?);
+        let mut received: WorkerSelection = serde_json::from_slice(&serde_json::to_vec(&seal)?)?;
+        received.validate_for(seal.identity())?;
+        assert_eq!(received.fitq_programs(), Some(programs));
+        let variants = caps.into_iter().map(|cap| InstalledExpertVariant::from_queries(cap as usize, |_| Ok(8)))
+            .collect::<Result<Vec<_>>>()?;
+        InstalledExpertGrouping::new(received.clone(), 0, 4096, ExpertGroupingSelector::Exl3Nearest, variants.clone())?;
+        assert!(InstalledExpertGrouping::new(received.clone(), 0, 4096,
+            ExpertGroupingSelector::Exl3GlmFlashK64, variants).is_err());
+        received.model.as_mut().unwrap().executions.decode[1].compiled_capacity = 80;
+        assert!(received.validate_for(seal.identity()).is_err());
         Ok(())
     }
 

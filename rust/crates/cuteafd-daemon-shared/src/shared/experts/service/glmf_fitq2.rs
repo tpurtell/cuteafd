@@ -77,11 +77,12 @@ pub fn mount<'a>(
         "GLM Flash FITQ Spark requires original local weights"
     );
     let model = selection.model().context("missing Spark model admission")?;
-    let policy = selection
-        .fitq_prefill()
+    let programs = selection
+        .fitq_programs()
         .context("missing FITQ Spark prefill policy")?;
+    let policy = programs.prefill;
     let manifest = view.fitq2().context("missing FITQ checkpoint")?;
-    if policy.routed() {
+    if policy.routed() || programs.decode.routed() {
         manifest.a8.require_a8()?;
     }
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
@@ -111,7 +112,7 @@ pub fn mount<'a>(
         1,
         rank,
         package,
-        policy,
+        programs,
         plan.tile_order,
         &plan.residencies,
     )?;
@@ -144,6 +145,7 @@ pub fn mount<'a>(
     )?;
     let exports = Exl3Exports {
         prefill: policy.into(),
+        int8_decode: programs.decode.routed(),
         ..Default::default()
     };
     let format = Exl3Worker::input_format(Some(model))?;

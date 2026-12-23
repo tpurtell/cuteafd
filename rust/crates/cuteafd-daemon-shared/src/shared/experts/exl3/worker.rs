@@ -183,7 +183,7 @@ pub struct Exl3Worker<'a> {
 /// How a call selects its execution and that execution's layer binding.
 enum Exl3Selection {
     /// One homogeneous package's capacity ladder, frozen to the m1 reduction.
-    Ladder { row_policy: Exl3RowPolicy, reduction_plan: Exl3ReductionPlan },
+    Ladder { row_policy: Exl3RowPolicy, reduction_plan: Exl3ReductionPlan, exact_prefill: bool },
     /// Ling class banks: the layer's bank at the smallest installed program that covers the rows.
     Banks(Exl3Banks),
 }
@@ -192,7 +192,13 @@ impl Exl3Selection {
     /// `(execution, layer binding inside it)` for `rows` rows of resident layer `resident`.
     fn select(&self, resident: usize, rows: usize, capacities: impl Iterator<Item = usize>) -> Result<(usize, usize)> {
         match self {
-            Self::Ladder { row_policy, reduction_plan } => {
+            Self::Ladder { row_policy, reduction_plan, exact_prefill } => {
+                if *exact_prefill {
+                    // On the prefill owner even a one-row prompt must use a 16-bit prefill program.
+                    let index = capacities.enumerate().find(|&(_, cap)| cap > super::execution::Exl3Prefill::DECODE_ROWS as usize
+                        && cap >= rows).context("missing exact prefill capacity")?.0;
+                    return Ok((index, resident));
+                }
                 let required = row_policy.required_capacity(rows);
                 Ok((reduction_plan.execution_index(rows, required, capacities)?, resident))
             }
@@ -450,17 +456,13 @@ impl<'a> Exl3Worker<'a> {
         Ok(())
     }
 
-    fn capacities(capacity: u32) -> Result<Vec<u32>> {
-        Ok(Exl3RowPolicy::active().capacities(capacity as usize)?)
-    }
-
     /// Validate every capacity before allocating or reading resident weights,
     /// including that each export carries the requested decode schedule.
     pub fn validate_exports(directory: &Path, capacity: u32, rank: usize, exports: Exl3Exports)
         -> Result<()> {
         ensure!(rank < 8, "EXL3 worker rank must be 0..7");
         exports.validate(Exl3RowPolicy::active())?;
-        for c in Self::capacities(capacity)? {
+        for c in exports.capacities(capacity)? {
             exports.check_export(directory, c)?;
             Exl3Execution::validate_artifact(&exports.directory(directory, c))?;
         }
@@ -470,7 +472,7 @@ impl<'a> Exl3Worker<'a> {
     pub fn validate_planned_residency(directory: &Path, capacity: u32,
         exports: Exl3Exports, layout: &cuteafd_loader_placement::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
-        for c in Self::capacities(capacity)? {
+        for c in exports.capacities(capacity)? {
             Exl3Execution::validate_planned_residency(&exports.directory(directory, c), layout, geometry)?;
         }
         Ok(())
@@ -511,7 +513,7 @@ impl<'a> Exl3Worker<'a> {
 
     pub fn plan_for_input(directory: &Path, capacity: u32, exports: Exl3Exports,
         epilogue: Exl3Epilogue, format: Exl3InputFormat) -> Result<usize> {
-        let directories: Vec<_> = Self::capacities(capacity)?.into_iter()
+        let directories: Vec<_> = exports.capacities(capacity)?.into_iter()
             .map(|c| exports.directory(directory, c)).collect();
         Exl3ReductionPlan::new(&directories)?;
         Exl3Workspace::plan(&directories, format, epilogue)?
@@ -534,7 +536,7 @@ impl<'a> Exl3Worker<'a> {
         let Some((seg_dir, ext, seg_rows, staged)) = segments else {
             return Self::plan_for_input(directory, capacity, exports, epilogue, format);
         };
-        let directories: Vec<_> = Self::capacities(capacity)?.into_iter()
+        let directories: Vec<_> = exports.capacities(capacity)?.into_iter()
             .map(|c| exports.directory(directory, c)).collect();
         Exl3ReductionPlan::new(&directories)?;
         let combined = Exl3Workspace::plan_with_segment(&directories, format, epilogue, &seg_dir, seg_rows)?;
@@ -694,8 +696,11 @@ impl<'a> Exl3Worker<'a> {
             "EXL3 worker workspace exceeds device budget"
         );
         let mut executions = Vec::new();
-        let row_policy = Exl3RowPolicy::active();
-        let capacities = Self::capacities(capacity)?;
+        let row_policy = if exports.int8_decode { Exl3RowPolicy::Nearest } else { Exl3RowPolicy::active() };
+        let capacities = exports.capacities(capacity)?;
+        let exact_prefill = extent.is_some_and(|e| e.owner == cuteafd_core::ExecutionOwner::Prefill)
+            && exports.programs().short_prefill_capacity(1).is_some_and(|floor|
+                capacities.iter().any(|&c| c as usize >= floor));
         let directories: Vec<_> = capacities.iter().map(|&c| exports.directory(directory, c)).collect();
         let reduction_plan = Exl3ReductionPlan::new(&directories)?;
         let segments_directory = Self::segments_directory_for_input(directory, epilogue, input_format, exports.prefill);
@@ -744,7 +749,7 @@ impl<'a> Exl3Worker<'a> {
             executions.push(execution);
         }
         let fused_replies = epilogue == Exl3Epilogue::Sum && !cuteafd_core::expert_geometry().fp32_combined_reply();
-        Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Ladder { row_policy, reduction_plan },
+        Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Ladder { row_policy, reduction_plan, exact_prefill },
             arena, segment_slab, budget, post_wave_bytes, capacity, input_rows, input_format, epilogue, fused_replies, segments_directory)
     }
 

@@ -66,7 +66,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
         library: args.native_lib,
         exl3_aot_dir: args.exl3_aot_dir,
         exl3_schedule: args.exl3_schedule,
-        fitq_prefill: None,
+        fitq_programs: None,
         fp8_package: args.fp8_package,
         snapshot: args.snapshot,
         exlr8_manifest: args.exlr8_manifest,
@@ -101,9 +101,8 @@ pub struct NativeExpertServiceConfig {
     /// Decode schedule of the EXL3 exports (`m<capacity>` or, for GB10,
     /// the GLM 5.3 Flash `m<capacity>-gb10` siblings; the same bits).
     pub exl3_schedule: crate::shared::experts::exl3::execution::Exl3Schedule,
-    /// FITQ routed prefill the coordinator's plan sealed into its selection: `int8` runs a FITQ
-    /// checkpoint's units above 128 rows on the `m<capacity>-a8` FITQ WS A8 exports.
-    pub fitq_prefill: Option<cuteafd_loader_placement::plan::fitq_prefill::Policy>,
+    /// Routed prefill and decode programs sealed by coordinator admission.
+    pub fitq_programs: Option<cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms>,
     /// FP8 package layout directory (default `<libdir>/fp8/fp8-<family>/tp<world>`).
     pub fp8_package: Option<PathBuf>,
     pub snapshot: PathBuf,
@@ -522,9 +521,7 @@ impl Fitq2SparkSource {
 
         let (ep_groups, routed_tp) = self.ep_tp(config.world)?;
         let exports = config.exl3_exports(Exl3Codebook::FitqF32)?;
-        let prefill = config
-            .fitq_prefill
-            .context("FITQ 2.0 Spark worker requires coordinator-sealed FITQ prefill policy")?;
+        let programs = config.fitq_programs.context("FITQ 2.0 Spark worker requires coordinator-sealed FITQ prefill policy")?;
         ensure!(
             Exl3Worker::segments_directory(directory, Exl3Epilogue::Sum, exports.prefill).is_none(),
             "FITQ 2.0 Spark rank {} package {} contains unsupported row-addressed segments; \
@@ -538,7 +535,7 @@ impl Fitq2SparkSource {
             "bf16"
         };
         let row_policy = Exl3RowPolicy::for_geometry(self.geometry);
-        let caps = row_policy.capacities(config.capacity as usize)?;
+        let caps = programs.capacities(row_policy, config.capacity as usize)?;
         ensure!(
             !caps.is_empty(),
             "FITQ 2.0 Spark worker resolved zero capacities for capacity={}",
@@ -547,7 +544,7 @@ impl Fitq2SparkSource {
 
         let mut tile_order: Option<ExpertTileOrder> = None;
         for cap in caps {
-            let meta = routed_capacity_manifest(directory, Exl3Codebook::FitqF32, cap, prefill)?;
+            let meta = routed_capacity_manifest(directory, Exl3Codebook::FitqF32, cap, programs)?;
             let order = match meta.get("fitq2_routed_layout").and_then(serde_json::Value::as_str) {
                 Some("option_c_input_major") => ExpertTileOrder::InputMajor,
                 Some("option_c_n64_major") => ExpertTileOrder::N64Major,
@@ -606,10 +603,8 @@ impl Fitq2SparkSource {
         let (ep_groups, routed_tp) = self.ep_tp(config.world)?;
         let ep_rank = config.rank / routed_tp;
         let tp_rank = config.rank % routed_tp;
-        let prefill = config
-            .fitq_prefill
-            .context("FITQ 2.0 Spark worker requires coordinator-sealed FITQ prefill policy")?;
-        let a8 = prefill.routed();
+        let programs = config.fitq_programs.context("FITQ 2.0 Spark worker requires coordinator-sealed FITQ prefill policy")?;
+        let a8 = programs.prefill.routed();
         let layers = config.resident_layers(self.geometry.layers as usize)?;
         ensure!(
             !layers.is_empty(),
@@ -755,6 +750,8 @@ impl Experts {
     /// Install the coordinator's selection: routed bounds and the launched topology.
     fn admit_selection(&self, config: &mut NativeExpertServiceConfig,
         selection: &cuteafd_transport::worker_selection::WorkerSelection) -> Result<()> {
+        ensure!(matches!(self, Self::Fitq2(_)) || !selection.fitq_programs().is_some_and(|p| p.decode.routed()),
+            "Spark INT8 decode requires a native FITQ 2.0 checkpoint");
         match self {
             Self::Catalog(catalog) => local::admit_worker_selection(config, selection, catalog),
             Self::Qwen4Moe(sources) => {
@@ -795,21 +792,19 @@ impl Experts {
                     "FITQ 2.0 Spark worker forbids EXLR8 options"
                 );
                 if !layers.is_empty() {
-                    let prefill = config.fitq_prefill.context(
+                    let programs = config.fitq_programs.context(
                         "FITQ 2.0 Spark selection must seal FITQ routed prefill policy",
                     )?;
-                    if prefill.routed() {
-                        ensure!(
-                            source.family != "nemochonk",
-                            "NemoChonk native FITQ 2.0 routed experts run A16 only; refusing A8 prefill"
-                        );
+                    ensure!(!programs.prefill.routed() || source.family != "nemochonk",
+                        "NemoChonk native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
+                    if programs.prefill.routed() || programs.decode.routed() {
                         source
                             .view
                             .fitq2()
                             .context("FITQ 2.0 manifest missing")?
                             .a8
                             .require_a8()
-                            .context("FITQ 2.0 Spark A8 prefill rejected by checkpoint manifest")?;
+                            .context("FITQ 2.0 Spark INT8 rejected by checkpoint manifest")?;
                     }
                 }
                 Ok(())
@@ -1483,7 +1478,7 @@ mod tests {
             library: PathBuf::from("/native.so"),
             exl3_aot_dir: None,
             exl3_schedule: Default::default(),
-            fitq_prefill: Default::default(),
+            fitq_programs: Default::default(),
             fp8_package: None,
             snapshot: PathBuf::from("/model"),
             exlr8_manifest: None,
@@ -2813,16 +2808,16 @@ impl NativeExpertServiceConfig {
         })
     }
 
-    /// The export sibling each capacity of a `codebook` checkpoint runs: the prefill mode the
+    /// The export sibling each capacity of a `codebook` checkpoint runs: the programs the
     /// coordinator's plan priced, never one this rank resolves from its own package. FITQ's plan always
     /// seals one; any other checkpoint's only when it is int8 (`SparkAdmission::with_fitq_prefill`).
     pub fn exl3_exports(&self, codebook: cuteafd_loader_io::Exl3Codebook)
         -> Result<crate::shared::experts::exl3::execution::Exl3Exports> {
-        ensure!(self.fitq_prefill.is_some() || !codebook.is_fitq(),
+        ensure!(self.fitq_programs.is_some() || !codebook.is_fitq(),
             "the coordinator's Spark selection names no FITQ routed prefill");
-        let policy = self.fitq_prefill.unwrap_or(cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact);
+        let programs = self.fitq_programs.unwrap_or_else(|| cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact.into());
         Ok(crate::shared::experts::exl3::execution::Exl3Exports { schedule: self.exl3_schedule,
-            prefill: policy.into() })
+            prefill: programs.prefill.into(), int8_decode: programs.decode.routed() })
     }
 
     fn exl3_directory(&self, catalog: &OfficialV41Catalog) -> Result<PathBuf> {
@@ -2885,7 +2880,7 @@ mod fitq2_service_tests {
             library,
             exl3_aot_dir,
             exl3_schedule: crate::shared::experts::exl3::execution::Exl3Schedule::Default,
-            fitq_prefill: None,
+            fitq_programs: None,
             fp8_package: None,
             snapshot,
             exlr8_manifest: None,
@@ -3108,7 +3103,7 @@ mod fitq2_service_tests {
                 let experts = Experts::open(&config, &view, "qwen4_moe")?;
                 let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
                 config.selected_layers = Some(vec![0, 1]);
-                config.fitq_prefill = Some(Policy::Exact);
+                config.fitq_programs = Some(Policy::Exact.into());
                 let admitted = source.package_directory(&config)?;
                 let (package, layouts) = checked.iter().next().context("no Spark package to check")?;
                 assert_eq!(admitted.join("m1"), root.path().join(package).join(&layouts[rank]));
