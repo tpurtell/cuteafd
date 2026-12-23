@@ -473,8 +473,9 @@ def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fu
 
 
 def _glmf_build(monkeypatch):
-    """Every dense family but Ergo (static) and the other FITQ core families (Qwen4 MoE, NemoChonk, Glimmer)."""
-    return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f not in ("ergo", "qwen4moe", "nemochonk", "glimmer"))
+    """Every dense family but Ergo (static) and the other FITQ core families (Qwen4 MoE, NemoChonk, Glimmer, Hy4-flash)."""
+    return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"]
+                 if f not in ("ergo", "qwen4moe", "nemochonk", "glimmer", "hy4f"))
 
 
 def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=True):
@@ -495,6 +496,36 @@ def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=True):
     transforms.compile_trellis_output_aot = lambda **params: params
     monkeypatch.setitem(sys.modules, transforms.__name__, transforms)
     return module
+
+
+def test_hy4f_fitq_adds_programs_for_the_encodable_matrices_only(monkeypatch):
+    whole = {"q_a", "q_b_dsa", "q_b_swa", "kv_b_dsa", "kv_b_swa", "gate_dsa", "gate_swa", "o_dsa", "o_swa",
+             "dense_gate_up", "dense_down", "shared_gate_up", "shared_down"}
+    split = {f"{name}_tp2" for name in whole - {"q_a"}}
+    build = lambda fitq: _fitq_exporter(monkeypatch, fitq, fused=True, a8=True)
+    before, module = build(False), build(True)
+    # Sizes shared with another family are owned by the first, so the test takes them from the shape table.
+    sizes = {name: tuple(rest) for name, *rest in module["HY4F_SHAPES"]}
+    expected = {sizes[f"hy4f_{name}"] for name in whole | split if f"hy4f_{name}" in sizes}
+    for families in (("hy4f",), ("hy4", "hy4f"), ("hy4f", "hy4", "ernie55f")):
+        base_programs = [p[:3] for p in before["programs"](families=families, input_dtype="bf16")]
+        programs = [p[:3] for p in module["programs"](families=families, input_dtype="bf16")]
+        policies = module["row_policies"](families)
+        # MUL1 exports and rows do not move.
+        assert [p for p in programs if "_fitq_" not in p[0] and not p[0].endswith("_fitq2")] == base_programs
+        assert [p for p in policies if not p["codebook"].startswith("fitq")] == before["row_policies"](families)
+        names = {p[0] for p in programs}
+        fitq = [p for p in policies if p["codebook"].startswith("fitq")]
+        for bits, code in ((6, "fitq_q4k6"), (8, "fitq_plain8")):
+            rows = [p for p in fitq if p["codebook"] == code]
+            assert all(p.get("bits", 6) == bits for p in rows)
+            keys = [(p["input_features"], p["output_features"], p["sharded_side"]) for p in rows]
+            assert len(keys) == len(set(keys)) and set(keys) == expected, (families, code)
+        for policy in fitq:
+            assert policy["native_program"] in names and policy["native_input"].endswith("_fitq2")
+            # kv_b is decoded once at load, so only the matrices a prefill runs have INT8 programs.
+            assert ("a8_program" in policy) == ("kv_b" not in policy["shape"]), policy["shape"]
+            assert policy.get("a8_program", policy["native_program"]) in names
 
 
 def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):

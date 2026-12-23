@@ -199,10 +199,10 @@ HY4F_SHAPES = (
     ("hy4f_lm_head_tp2", 3072, 60416, 1),
 )
 # The matrices a native FITQ 2.0 Hy4-flash package can encode (#1159). The rest have no FITQ programs: kv_a
-# stores 576 outputs, no multiple of the 128-row rotation, and the drafter runs BF16 or MUL1.
-# kv_b runs once, at load: absorbed MLA reads it as BF16.
+# stores 576 outputs, no multiple of the 128-row rotation; the drafter runs BF16 or MUL1; and the engine
+# decodes the head to BF16 on the host. kv_b runs once, at load: absorbed MLA reads it as BF16.
 HY4F_FITQ_STEMS = frozenset(name for name, *_ in HY4F_SHAPES
-                            if name != "hy4f_kv_a_padded" and not name.startswith("hy4f_draft_"))
+                            if name != "hy4f_kv_a_padded" and not name.startswith(("hy4f_draft_", "hy4f_lm_head")))
 # Hy4 (H=6144, q_lora=2048, kv_a=576 padded to 640, uniform DSA 64h,
 # dense layer 0 / DFly2 I=18432, shared I=2048, vocab=120832):
 # every TP1 and TP2 dimension is an exact multiple of 128; MUL1 codebook only.
