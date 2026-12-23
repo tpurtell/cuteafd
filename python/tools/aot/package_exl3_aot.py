@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_TARGETS,
     FITQ_CLAMPED_PAIR_A8_GEOMETRIES, FITQ_K4_PAIR,
     FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES,
     FITQ_SLOT_CLASS_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_a8_decode, fitq_slot_arguments,
@@ -1395,25 +1395,28 @@ A8_DECODE_SCHEDULE = 'a8-decode'
 
 def supports_a8_decode(geometry: str, role: str, bits) -> bool:
     """Native INT8 programs for one rank. SM121 supports the slot kernels on ungated experts too."""
+    if role not in FITQ_A8_DECODE_TARGETS:
+        return False
     slot = fitq_slot_class('fitq', bits)
     if slot is None:
         return geometry in FITQ_A8_DECODE_GEOMETRIES and tuple(bits) in FITQ_A8_DECODE_PAIRS
-    if role == 'spark':
-        return geometry in FITQ_A8_DECODE_GEOMETRIES and slot in FITQ_SLOT_A8_DECODE_CLASSES
-    return fitq_slot_a8_decode(geometry, slot)
+    return fitq_slot_a8_decode(geometry, slot, role=role)
 
 
 def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
     """Packed routes of 8 rows, FP32 row scales, the A16 decode's FC2 rows and a role-specific top-k sum."""
-    spark = manifest['role'] == 'spark'
+    target = FITQ_A8_DECODE_TARGETS.get(manifest['role'])
+    if target is None:
+        return False
+    compute, reply = target
     return (meta.get('a8_decode') is True and variant.get('schedule') == A8_DECODE_SCHEDULE
-            and meta.get('activations') == 'a8' and manifest['role'] in ('coordinator', 'spark')
-            and meta.get('compute') == [12, int(spark)] and meta.get('codebook') == 'fitq'
+            and meta.get('activations') == 'a8' and meta.get('codebook') == 'fitq'
+            and meta.get('compute') == list(compute) and meta.get('output_dtype') == reply
             and supports_a8_decode(manifest['geometry'], manifest['role'], meta['bits'])
             and meta.get('fitq_abi') == 1
             and meta['capacity'] in FITQ_A8_DECODE_CAPACITIES
             and meta.get('decode_capacity') is True
-            and meta['output_dtype'] == ('bf16' if spark else 'fp32') and meta.get('direct') is False
+            and meta.get('direct') is False
             and meta.get('requires_route_preparation') is True and 'route_block' not in meta
             and not any(meta.get(key) for key in ('warp_specialized', 'token_major_rotation', 'row_addresses',
                                                   'fitq_ws_a8', 'a8_form', 'decode_schedule'))
@@ -1470,7 +1473,7 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         if not ungated:
             exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
                                              **({'shared_fc1_rotation': True} if role == 'spark' else {})}))
-    if a8_decode and slot_class in FITQ_SLOT_A8_DECODE_CLASSES:
+    if a8_decode and fitq_slot_a8_decode(geometry, slot_class, role=role):
         exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
                     for capacity in FITQ_A8_DECODE_CAPACITIES]
     return exports
@@ -1550,7 +1553,7 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     if (role not in FITQ_WS_A8_ROLES or codebook != 'fitq' or compact
             or not options.get('warp_specialized')):
         return False
-    # Ungated FITQ Spark routed experts run A16 only (no Spark A8 kernel, #31367).
+    # Ungated FITQ Spark prefill runs A16 only (#31367).
     if role == 'spark' and options.get('activation') in UNGATED_ACTIVATIONS:
         return False
     return _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8()
@@ -2413,7 +2416,7 @@ def build(args: argparse.Namespace) -> None:
     if q_a8 and args.role == 'spark' and activation(geometry) in UNGATED_ACTIVATIONS:
         raise ValueError(
             f'--fitq-q-a8 is unsupported on Spark for ungated {geometry} '
-            '(ungated FITQ Spark routed experts run A16 only, #31367)'
+            '(ungated FITQ Spark prefill runs A16 only, #31367)'
         )
     if q:
         caps = _sparkinfer_capabilities_module()
@@ -2427,17 +2430,23 @@ def build(args: argparse.Namespace) -> None:
         if getattr(args, 'loopback', False) or tiles:
             raise ValueError('FITQ 2.0 slot packages take no --loopback or --tile')
         _sparkinfer_capabilities_module().require_routed_fitq2_slots()
+    # Loopback compiles Spark layouts for SM120 and cannot carry native INT8 decode.
+    expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
     a8_decode = getattr(args, 'fitq_a8_decode', False)
     if a8_decode:
         if (getattr(args, 'loopback', False) or codebook != 'fitq'
                 or not supports_a8_decode(geometry, args.role, args.bits)):
             raise ValueError(f'--fitq-a8-decode requires a native FITQ pair without fq5 of '
                              f'{FITQ_A8_DECODE_GEOMETRIES} or slot class {FITQ_SLOT_A8_DECODE_CLASSES} of '
-                             f'{FITQ_A8_DECODE_GEOMETRIES if args.role == "spark" else FITQ_SLOT_A8_DECODE_GEOMETRIES}')
+                             f'{FITQ_SLOT_A8_DECODE_GEOMETRIES.get(args.role, ())}')
+        # Bind the role to the export target before a cache lookup or worker
+        # dispatch, then recheck each manifest in a8_decode_contract.
+        target = FITQ_A8_DECODE_TARGETS[args.role]
+        for profile, _, _, _, dtype, _ in profiles:
+            if (expected_compute, dtype) != target:
+                raise ValueError(f'INT8 decode for {args.role} requires {target}, '
+                                 f'got {(expected_compute, dtype)} on {profile}')
         _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
-    # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
-    # the manifest records compute 12.0, so no Spark takes it.
-    expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.build_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.exl3-package-', dir=args.output.parent) as temporary:

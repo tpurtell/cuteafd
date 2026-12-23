@@ -265,6 +265,8 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
   endif()
+  # Mirror FITQ_A8_DECODE_GEOMETRIES and FITQ_SLOT_A8_DECODE_GEOMETRIES in python/tools/lib/_fitq_aot.py.
+  # The selection list can also include dense-only families.
   # SM121 ships both the paired and slot INT8 decode programs. The coordinator
   # uses slot INT8 decode only for Qwen4 MoE. Neither kernel supports fq5/fq5p5.
   if(CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE

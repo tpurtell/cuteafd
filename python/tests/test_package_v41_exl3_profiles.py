@@ -2719,6 +2719,27 @@ class PackageProfileTests(unittest.TestCase):
                     self.build_fixture(Path(root), role, bits, geometry='qwen4moe', capacities=(1,), codebook=codebook,
                                        fitq_a8_decode=True)
 
+    def test_int8_decode_refuses_mismatched_role_before_export(self):
+        for role, wrong in (('spark', 'fp32'), ('coordinator', 'bf16')):
+            profile, width, experts, topk, _, destinations = package.build_profiles(role, 'qwen4moe')[0]
+            profiles = [(profile, width, experts, topk, wrong, destinations)]
+            for bits in ((10325, 10235), package.FITQ_SLOT_CLASSES['L']):
+                with self.subTest(role=role, bits=bits), tempfile.TemporaryDirectory() as root:
+                    with patch.object(package, 'build_profiles', return_value=profiles), self.assertRaisesRegex(
+                            ValueError, f'INT8 decode for {role} requires'):
+                        self.build_fixture(Path(root), role, bits, geometry='qwen4moe', codebook='fitq',
+                                           fitq_a8_decode=True)
+                    self.caps.require_routed_fitq_a8_decode.assert_not_called()
+
+    def test_slot_int8_decode_support_by_role(self):
+        self.assertFalse(package.fitq_slot_a8_decode('nemochonk_nano', 'H'), 'inventory uses the coordinator')
+        for role in ('spark', 'coordinator'):
+            for geometry in ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f'):
+                for cls, bits in package.FITQ_SLOT_CLASSES.items():
+                    with self.subTest(role=role, geometry=geometry, cls=cls):
+                        allowed = cls != 'X' and (geometry == 'qwen4moe' or role == 'spark' and geometry != 'hy4f')
+                        self.assertEqual(package.supports_a8_decode(geometry, role, bits), allowed)
+
     def test_spark_int8_decode_adds_native_bf16_siblings_to_every_layout(self):
         for geometry in ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash'):
             with self.subTest(geometry=geometry), tempfile.TemporaryDirectory() as root:
@@ -2733,6 +2754,7 @@ class PackageProfileTests(unittest.TestCase):
                 for variant in decode:
                     meta = json.loads((out / variant['directory'] / 'v41_exl3.json').read_text())
                     self.assertTrue(package.a8_decode_contract(manifest, variant, meta))
+                    self.assertFalse(package.a8_decode_contract({**manifest, 'role': 'coordinator'}, variant, meta))
                     self.assertEqual(meta.get('activation', 'silu'), package.activation(geometry))
                     self.assertEqual(meta['swiglu_limit'], package.swiglu_limit(geometry))
                     for bad in ({'compute': [12, 0]}, {'output_dtype': 'fp32'}):
@@ -3508,7 +3530,7 @@ class PackageProfileTests(unittest.TestCase):
     def test_nemochonk_flash_and_nano_fitq2_packaging_and_fail_closed_pin_guard(self):
         # #993 Phase 3: NemoChonk Flash (1536, 7168, 512, 10) and Nano (768, 4096, 512, 10)
         # ungated clamped_relu2(16.0) FITQ 2.0 packages,
-        # SM120 coordinator A16 & opt-in --fitq-q-a8 broadcast_suh, SM121 Spark A16-only (#31367),
+        # SM120 coordinator A16 & opt-in --fitq-q-a8 broadcast_suh, SM121 Spark A16-only prefill (#31367),
         # m16 canonical decode tile pinning, zero segments, and fail-closed old-pin refusal.
         self.assertEqual(package.GEOMETRIES['nemochonk_flash'], (1536, 7168, 512, 10))
         self.assertEqual(package.GEOMETRIES['nemochonk_nano'], (768, 4096, 512, 10))
@@ -3603,7 +3625,7 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertFalse(meta['fitq_ws_a8'].get('shared_fc1_rotation', False))
             self.assertEqual(package.verify(out)['fitq_abi'], 1)
 
-        # SM121 Spark runs A16 only (cooperative decode + WS A16 prefill, zero -a8 siblings, zero segments),
+        # With INT8 decode off, Spark runs A16 only (cooperative decode + WS A16 prefill, zero -a8 siblings),
         # and refuses --fitq-q-a8 fail-closed (#31367).
         for bits in ((10325, 10235), (4, 1046)):
             with self.subTest(spark_bits=bits), tempfile.TemporaryDirectory() as root:
