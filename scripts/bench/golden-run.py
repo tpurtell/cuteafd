@@ -66,7 +66,8 @@ invalidates the session. Container wall times include setup and are never scored
 With --sm121-host also declare --sm121-cuda-bytes N for each simultaneously
 resident CUDA worker. The runner adds these budgets to the host container cap,
 checks fresh MemAvailable and takes an exclusive lease on LAN seeds. An enclosing
-lease must also be exclusive there. Without --spark-timing runs are unscored.
+lease must be a verifiable PeerSwarm --exclusive ticket on both seed locks.
+Without --spark-timing runs are unscored.
 
 Placeholders in ARGS and in --env/--arm-env values: {snapshot} (the checkpoint's
 container path), {hub} (the resolved host hub path), {out} (the run's writable output directory, e.g.
@@ -1033,6 +1034,33 @@ def copy_back(host, remote, local):
     if code or sink.returncode:
         return f'could not copy {host}:{remote} back (ssh {code}, tar {sink.returncode})'
     return None
+
+
+def require_exclusive_parent(locks):
+    """A lock name alone cannot distinguish a shared build slot from an exclusive seed."""
+    ticket = os.environ.get('PEERSWARM_RESOURCE_TICKET', '')
+    hint = f'timed Spark run needs a verified enclosing --exclusive lease for {",".join(locks)} or no outer locks'
+    if not re.fullmatch(r'[1-9][0-9]*', ticket):
+        raise ValueError(hint)
+    try:
+        result = run([hwlock.peerswarm_bin(), '--root', str(hwlock.repo_root()), '--json', 'resource', 'status'],
+                     timeout=30)
+        resources = {row['name']: row for row in json.loads(result.stdout)['resources']}
+        # resource exec owns the ticket while its command (possibly wrapped
+        # in a shell) runs. Reject ticket IDs belonging to unrelated processes.
+        parents = set()
+        pid = os.getppid()
+        while pid > 1 and pid not in parents:
+            parents.add(pid)
+            pid = int(Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[-1].split()[1])
+        for lock in locks:
+            row = resources[lock]
+            holder, = row['holders']
+            if (str(holder['seq']) != ticket or holder['pid'] not in parents or holder['exclusive'] is not True
+                    or row['capacity'] < 1 or sorted(holder['slots']) != list(range(row['capacity']))):
+                raise ValueError(f'ticket {ticket} does not exclusively hold {lock} for this process')
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError) as error:
+        raise ValueError(f'{hint} ({error})') from error
 
 
 def timed_memory(hosts, limits, samples=None):
@@ -2746,6 +2774,8 @@ def main(argv=None):
     code = 0
     try:
         if set(state['locks']) <= held:
+            if exclusive:
+                require_exclusive_parent(state['locks'])
             body()  # an enclosing hwlock already holds our locks
         else:
             with hwlock.hold(state['locks'], args.wait, f'golden-run {args.task}', preflight=args.preflight,

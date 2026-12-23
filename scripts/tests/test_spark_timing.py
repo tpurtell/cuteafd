@@ -201,3 +201,46 @@ def test_hy4f_screen_requires_stable_base(capsys):
     assert exc.value.code != 0
     report = capsys.readouterr().out
     assert '"screen": "inconclusive"' in report and 'speedup' not in report
+
+
+def test_pin_error_reports_expected_affinity(monkeypatch):
+    def denied(*args):
+        raise PermissionError('denied')
+
+    monkeypatch.setattr(timing.os, 'sched_setaffinity', denied)
+    with pytest.raises(ValueError, match='5-9,15-19') as error:
+        timing.pin_process()
+    assert isinstance(error.value.__cause__, PermissionError)
+
+
+@pytest.mark.parametrize('issue', ['no-ticket', 'shared', 'wrong-ticket', 'partial', 'unrelated', 'no-gpu', None])
+def test_timed_lease_must_be_exclusive_and_ours(session, monkeypatch, issue):
+    monkeypatch.setenv('CUTEAFD_HW_LOCKS_HELD', 'kakapo,kakapo-gpu')
+    # Deterministic even if pytest is a direct child of the container init.
+    monkeypatch.setattr(golden.os, 'getppid', golden.os.getpid)
+    monkeypatch.delenv('PEERSWARM_RESOURCE_TICKET', raising=False)
+    if issue != 'no-ticket':
+        monkeypatch.setenv('PEERSWARM_RESOURCE_TICKET', '42')
+    monkeypatch.setattr(golden.hwlock, 'peerswarm_bin', lambda: 'peerswarm')
+
+    def status(argv, **kwargs):
+        assert argv[-3:] == ['--json', 'resource', 'status']
+        holder = dict(seq=42, exclusive=True, pid=golden.os.getppid())
+        seed = dict(holder, slots=[0, 1, 2])
+        if issue == 'shared':
+            seed['exclusive'] = False
+        elif issue == 'wrong-ticket':
+            seed['seq'] = 43
+        elif issue == 'partial':
+            seed['slots'] = [0, 1]
+        elif issue == 'unrelated':
+            seed['pid'] = 0
+        rows = [dict(name='kakapo', capacity=3, holders=[seed])]
+        if issue != 'no-gpu':
+            rows.append(dict(name='kakapo-gpu', capacity=1, holders=[dict(holder, slots=[0])]))
+        return SimpleNamespace(stdout=json.dumps(dict(resources=rows)))
+
+    monkeypatch.setattr(golden, 'run', status)
+    assert session.run(*session.timed) == (2 if issue else 0)
+    assert not session.leases
+    assert len(session.launches) == (0 if issue else 3)

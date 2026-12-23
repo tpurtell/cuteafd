@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 import re
 
-CPUSET = '5-9,15-19'
-FAST_CORES = frozenset(range(5, 10)) | frozenset(range(15, 20))
+FAST_RANGES = ((5, 9), (15, 19))
+CPUSET = ','.join(f'{lo}-{hi}' for lo, hi in FAST_RANGES)
+FAST_CORES = frozenset(cpu for lo, hi in FAST_RANGES for cpu in range(lo, hi + 1))
 BASE_LIMIT_PERCENT = 0.3
 
 # Read the effective mask inside Docker, before the payload starts. Docker's
@@ -18,8 +19,11 @@ exec "$@"'''
 
 def pin_process():
     """Pin before importing libraries that create helper threads."""
-    os.sched_setaffinity(0, FAST_CORES)
-    actual = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, FAST_CORES)
+        actual = os.sched_getaffinity(0)
+    except OSError as error:
+        raise ValueError(f'cannot pin and verify Spark CPU affinity {CPUSET}: {error}') from error
     if actual != FAST_CORES:
         raise ValueError(f'Spark CPU affinity {sorted(actual)}, expected {CPUSET}')
     return sorted(actual)
