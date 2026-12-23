@@ -370,7 +370,7 @@ wip_native_key() {
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
-    [[ "${fitq_a8_decode-qwen4moe}" == qwen4moe || "$role" != coordinator ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$fitq_a8_decode")"
+    [[ "${fitq_a8_decode-qwen4moe}" == qwen4moe ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$fitq_a8_decode")"
     [[ -z "${fitq_dense_codes:-}" || "$role" != coordinator ]] || printf 'fitq-dense-codes %s\n' "$(_wip_sorted_tokens "$fitq_dense_codes")"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
     if [[ "$exlr8_aot" == ON ]]; then

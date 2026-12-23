@@ -122,7 +122,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                         stamp = (build / f'exl3_{family}_kfq2fq3_fitq_config.stamp').read_text()
                         self.assertEqual('|fitq-q-a8' in stamp, enabled)
 
-    def test_fitq_int8_decode_is_an_option_of_paired_and_qwen4_slot_coordinator_packages(self):
+    def test_fitq_int8_decode_export_selection_by_role_and_geometry(self):
         slot_l = package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']]
         families = ';'.join([
             'qwen4moe:exl3-kq3k2p5q2k3p5-fitq',
@@ -157,11 +157,13 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 for named in (every[:1], every):
                     on, stamps = commands(arch, f'-DCUTEAFD_FITQ_A8_DECODE={";".join(named)}')
                     asked = [line for line in on if '--fitq-a8-decode' in line]
-                    self.assertEqual(len(asked), len(named) if arch == '120' else 0)
-                    self.assertTrue(all('--bits 10325 10235' in line for line in asked))
-                    self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text},
-                                     {f'exl3_{family}_kq3k2p5q2k3p5_fitq_config.stamp' for family in named}
-                                     if arch == '120' else set())
+                    expected = {f'exl3_{family}_kq3k2p5q2k3p5_fitq_config.stamp' for family in named}
+                    if arch == '121':
+                        expected.update(f'exl3_{family}_k{slot_l}_fitq_config.stamp'
+                                        for family in named if family.startswith('nemochonk_'))
+                    self.assertEqual(len(asked), len(expected))
+                    self.assertEqual(sum('--bits 10325 10235' in line for line in asked), len(named))
+                    self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text}, expected)
 
     def test_default_keeps_disjoint_export(self):
         for architecture in ('120', '121'):
@@ -496,7 +498,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertIn(f'--require-layout {layouts}', command)
                             self.assertNotIn('--fitq-q-a8', command)
                             self.assertEqual('--fitq-a8-decode' in command,
-                                             a8_decode and architecture == '120' and geometry == 'qwen4moe')
+                                             a8_decode and (geometry == 'qwen4moe' or (architecture == '121'
+                                                 and geometry != 'hy4f' and slot_class != 'X')))
                             self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (

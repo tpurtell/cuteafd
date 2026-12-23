@@ -146,7 +146,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 contract = meta.get('fitq_ws_a8') or {}
                 # The two forms of one input rotation: the coordinator's INT8 row per FC1 projection,
                 # the Spark's single row for both (#830). Ungated clamped_relu2 ships SM120 coordinator
-                # broadcast_suh only (never Spark shared_fc1_rotation; Spark runs A16 only, #31367).
+                # broadcast_suh only (never Spark shared_fc1_rotation; Spark prefill runs A16 only, #31367).
                 spark = manifest['role'] == 'spark'
                 act = meta.get('activation', 'silu')
                 valid_act = (
@@ -239,10 +239,11 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                     or meta.get('direct') is not False
                     or meta.get('input_format', 'bf16') != 'bf16'
                     or meta.get('row_addresses', False)
-                    or (manifest['role'] == 'spark' and meta.get('activations', 'a16') != 'a16')):
+                    or (manifest['role'] == 'spark' and meta.get('activations', 'a16') != 'a16'
+                        and meta.get('a8_decode') is not True)):
                 raise ValueError(
                     'NemoChonk EXL3 variant must preserve ungated packed clamped_relu2(16.0) BF16-input FP16-FC2 '
-                    f'contract (and A16-only on Spark): {directory}'
+                    f'contract (and A16-only prefill on Spark): {directory}'
                 )
         elif meta_fc2 != 'fp16' or meta.get('activation') == 'relu2':
             raise ValueError(f'non-Ergo EXL3 variant cannot carry Ergo relu2/bf16 fc2_dtype: {directory}')
@@ -535,6 +536,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             a8_decode=layout in a8_decode_capacities)}
         if wanted != {(v['capacity'], v.get('schedule')) for v in shipped}:
             raise ValueError(f'EXL3 slot package does not hold the programs of its capacities: {layout}')
+    if manifest['role'] == 'spark' and a8_decode_capacities:
+        if missing := {directory.split('/', 1)[0] for directory in seen} - a8_decode_capacities.keys():
+            raise ValueError(f'EXL3 Spark layouts missing FITQ INT8 decode programs: {sorted(missing)}')
     for layout, shipped in a8_decode_capacities.items():
         if shipped != set(FITQ_A8_DECODE_CAPACITIES):
             raise ValueError(f'EXL3 FITQ INT8 decode requires capacities {FITQ_A8_DECODE_CAPACITIES}: {layout}')
@@ -1384,26 +1388,32 @@ PURE_EVICT_FIRST = 'l2=2,pf1=0,pf2=0,pdl=1'
 FITQ_WS_A8_ROLES = ('coordinator', 'spark')
 
 
-# The opt-in INT8 decode siblings `m<c>-a8-decode` of a FITQ coordinator package (#1057), at the kernel's own
+# The opt-in INT8 decode siblings `m<c>-a8-decode` of a FITQ package (#1057, #1105), at the kernel's own
 # capacities. Never `m<c>-a8`: that suffix is the prefill sibling of a capacity above 128 rows.
 A8_DECODE_SCHEDULE = 'a8-decode'
 
 
+def supports_a8_decode(geometry: str, role: str, bits) -> bool:
+    """Native INT8 programs for one rank. SM121 supports the slot kernels on ungated experts too."""
+    slot = fitq_slot_class('fitq', bits)
+    if slot is None:
+        return geometry in FITQ_A8_DECODE_GEOMETRIES and tuple(bits) in FITQ_A8_DECODE_PAIRS
+    if role == 'spark':
+        return geometry in FITQ_A8_DECODE_GEOMETRIES and slot in FITQ_SLOT_A8_DECODE_CLASSES
+    return fitq_slot_a8_decode(geometry, slot)
+
+
 def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
-    """Whether a variant is an INT8 decode sibling the engine runs (`fitq_decode::manifest_a8_decode`): SM120
-    coordinator, FP32 row scales, packed routes of 8 rows, the A16 decode's FC2 rows and separate sum, FP32 replies."""
-    slot = fitq_slot_class('fitq', meta['bits'])
-    geometry_ok = (fitq_slot_a8_decode(manifest['geometry'], slot) if slot is not None
-                   else manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES)
+    """Packed routes of 8 rows, FP32 row scales, the A16 decode's FC2 rows and a role-specific top-k sum."""
+    spark = manifest['role'] == 'spark'
     return (meta.get('a8_decode') is True and variant.get('schedule') == A8_DECODE_SCHEDULE
-            and meta.get('activations') == 'a8' and manifest['role'] == 'coordinator'
-            and meta.get('compute') == [12, 0] and meta.get('codebook') == 'fitq'
-            and geometry_ok
+            and meta.get('activations') == 'a8' and manifest['role'] in ('coordinator', 'spark')
+            and meta.get('compute') == [12, int(spark)] and meta.get('codebook') == 'fitq'
+            and supports_a8_decode(manifest['geometry'], manifest['role'], meta['bits'])
             and meta.get('fitq_abi') == 1
-            and (tuple(meta['bits']) in FITQ_A8_DECODE_PAIRS or slot is not None)
             and meta['capacity'] in FITQ_A8_DECODE_CAPACITIES
             and meta.get('decode_capacity') is True
-            and meta['output_dtype'] == 'fp32' and meta.get('direct') is False
+            and meta['output_dtype'] == ('bf16' if spark else 'fp32') and meta.get('direct') is False
             and meta.get('requires_route_preparation') is True and 'route_block' not in meta
             and not any(meta.get(key) for key in ('warp_specialized', 'token_major_rotation', 'row_addresses',
                                                   'fitq_ws_a8', 'a8_form', 'decode_schedule'))
@@ -1434,8 +1444,8 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
     """(capacity, schedule, export options) of every program a slot package holds for one rank width (#1053).
 
     Every capacity has a 16-bit program: the generic decode kernel up to 128 rows, the warp-specialized prefill kernel
-    above. INT8 prefill comes beside each prefill program, except for ungated experts, whose engine runs at 16 bits
-    only. INT8 decode is opt-in, on the coordinator only (#1057). All decode programs of a layout use one
+    above. Gated experts also have INT8 prefill programs. INT8 decode is selected independently for the
+    coordinator and Spark packages (#1057, #1105). All decode programs of a layout use one
     tile, so that all of them reduce alike."""
     hidden = GEOMETRIES[geometry][0]
     ungated = activation(geometry) in UNGATED_ACTIVATIONS
@@ -2419,13 +2429,11 @@ def build(args: argparse.Namespace) -> None:
         _sparkinfer_capabilities_module().require_routed_fitq2_slots()
     a8_decode = getattr(args, 'fitq_a8_decode', False)
     if a8_decode:
-        geometry_ok = (fitq_slot_a8_decode(geometry, slot_class) if slot_class is not None
-                       else geometry in FITQ_A8_DECODE_GEOMETRIES)
-        if (args.role != 'coordinator' or not geometry_ok or codebook != 'fitq'
-                or slot_class is None and tuple(args.bits) not in FITQ_A8_DECODE_PAIRS):
-            raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 of '
+        if (getattr(args, 'loopback', False) or codebook != 'fitq'
+                or not supports_a8_decode(geometry, args.role, args.bits)):
+            raise ValueError(f'--fitq-a8-decode requires a native FITQ pair without fq5 of '
                              f'{FITQ_A8_DECODE_GEOMETRIES} or slot class {FITQ_SLOT_A8_DECODE_CLASSES} of '
-                             f'{FITQ_SLOT_A8_DECODE_GEOMETRIES}')
+                             f'{FITQ_A8_DECODE_GEOMETRIES if args.role == "spark" else FITQ_SLOT_A8_DECODE_GEOMETRIES}')
         _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
@@ -2725,7 +2733,7 @@ def main() -> None:
     create.add_argument('--fitq-q-a8', action='store_true',
                         help='include the INT8 prefill siblings of a FITQ Q pair')
     create.add_argument('--fitq-a8-decode', action='store_true',
-                        help='include the opt-in INT8 decode siblings of a coordinator FITQ pair')
+                        help='include the INT8 decode siblings of a native FITQ pair or slot package')
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
     create.add_argument('--codebook', choices=CODEBOOKS, default='mcg',
                         help='EXL3 routed-expert codebook (default: mcg)')

@@ -265,11 +265,12 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
   endif()
-  # The routed INT8 decode kernel has no fq5 or fq5p5 form. Slot packages have it for Qwen4 MoE only (NemoChonk's
-  # wait on paired 2x RTX whole-step measurements).
-  if(CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
+  # SM121 ships both the paired and slot INT8 decode programs. The coordinator
+  # uses slot INT8 decode only for Qwen4 MoE. Neither kernel supports fq5/fq5p5.
+  if(CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE
+     AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|nemochonk_nano|nemochonk_flash)$"
      AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)"
-     AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe" OR tier_count EQUAL 2))
+     AND (CUTEAFD_EXL3_ROLE STREQUAL "spark" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe" OR tier_count EQUAL 2))
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-a8-decode)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-a8-decode")
   endif()

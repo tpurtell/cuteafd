@@ -611,13 +611,12 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         import _sparkinfer_capabilities as caps
     if a8_decode:
         if (activations != "a8" or codebook != "fitq" or tuple(bits) not in FITQ_A8_DECODE_PAIRS
-                or output_dtype != "fp32"
                 or capacity not in FITQ_A8_DECODE_CAPACITIES or routing != "packed" or route_block != 8
                 or any((warp_specialized, token_major_rotation, wire_input, compact_weights, row_addresses,
                         shared_fc1_rotation, broadcast_suh, live_sum, live_core))
                 or blocks_per_sm is not None or decode_schedule is not None):
             raise ValueError("EXL3 INT8 decode requires a FITQ pair without fq5, "
-                             f"FP32 output, capacities {FITQ_A8_DECODE_CAPACITIES} and packed cooperative "
+                             f"capacities {FITQ_A8_DECODE_CAPACITIES} and packed cooperative "
                              f"routes of 8 rows, got tiers {tuple(bits)} at capacity {capacity} "
                              f"and {output_dtype} output")
         caps.require_routed_fitq_a8_decode()
@@ -821,9 +820,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise RuntimeError("Ling EXL3 offline target has initialized CUDA")
     if (props.major, props.minor) not in ((12, 0), (12, 1)):
         raise ValueError("V4.1 export requires native SM120 or SM121")
-    if a8_decode and (props.major, props.minor) != (12, 0):
-        raise ValueError("EXL3 INT8 decode exports are SM120 coordinator programs")
-    if fitq_q and activations == "a8" and not shared_fc1_rotation and (props.major, props.minor) != (12, 0):
+    if a8_decode and output_dtype != ("bf16" if props.minor == 1 else "fp32"):
+        raise ValueError("EXL3 INT8 decode requires SM120 FP32 or SM121 BF16 output")
+    if fitq_q and activations == "a8" and not a8_decode and not shared_fc1_rotation and (props.major, props.minor) != (12, 0):
         raise ValueError("FITQ Q WS A8 with separate FC1 rows requires SM120")
     override = mul1_decode_override((props.major, props.minor), sm120=mul1_routed_decode,
                                     sm121=qualify_sm121_mul1_routed_decode, compiler=compile_mixed_trellis)
@@ -1090,8 +1089,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     if path == "a8_decode" and slot_class not in FITQ_SLOT_A8_DECODE_CLASSES:
         raise ValueError(f"FITQ 2.0 slot class {slot_class} has no INT8 decode program")
     # As the paired INT8 decode (#1057).
-    if path == "a8_decode" and (capacity not in FITQ_A8_DECODE_CAPACITIES or output_dtype != "fp32"):
-        raise ValueError(f"FITQ 2.0 slot INT8 decode requires FP32 output and capacities {FITQ_A8_DECODE_CAPACITIES}")
+    if path == "a8_decode" and capacity not in FITQ_A8_DECODE_CAPACITIES:
+        raise ValueError(f"FITQ 2.0 slot INT8 decode requires capacities {FITQ_A8_DECODE_CAPACITIES}")
     low, high = (129, 4096) if prefill else (1, 128)
     if not low <= capacity <= high or not 1 <= topk <= 16 or experts < topk or experts > 1024:
         raise ValueError(f"FITQ 2.0 slot {path} exports take {low}..{high} rows, top-k 1..16, up to 1024 experts")
@@ -1113,8 +1112,10 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     props = torch.cuda.get_device_properties(0)
     if (props.major, props.minor) not in ((12, 0), (12, 1)):
         raise ValueError("V4.1 export requires native SM120 or SM121")
-    if (path == "a8_decode" or slot_kernel == "c6") and (props.major, props.minor) != (12, 0):
-        raise ValueError("FITQ 2.0 slot INT8 and C6 decode exports are SM120 coordinator programs")
+    if path == "a8_decode" and output_dtype != ("bf16" if props.minor == 1 else "fp32"):
+        raise ValueError("EXL3 INT8 decode requires SM120 FP32 or SM121 BF16 output")
+    if slot_kernel == "c6" and (props.major, props.minor) != (12, 0):
+        raise ValueError("FITQ 2.0 slot C6 decode exports are SM120 coordinator programs")
     workspace_sms = EXL3_AOT_MAX_SMS[(props.major, props.minor)]
     if props.multi_processor_count > workspace_sms:
         raise ValueError("EXL3 device exceeds the declared AOT workspace SM capacity")

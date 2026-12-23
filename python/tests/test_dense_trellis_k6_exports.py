@@ -815,7 +815,7 @@ def test_int8_decode_exports_require_supported_tiers_replies_and_rows(monkeypatc
     common = ["--output-dir", "/unused", "--fitq-a8-decode"]
     assert dense.parse_args(common).fitq_a8_decode
     options = dict(codebook="fitq", activations="a8", a8_decode=True, output_dtype="fp32")
-    for change in (dict(output_dtype="bf16"), dict(capacity=80), dict(bits=(4, 1035))):
+    for change in (dict(capacity=80), dict(bits=(4, 1035))):
         asked = {**dict(capacity=16, bits=(10325, 10235)), **options, **change}
         with pytest.raises(ValueError, match="EXL3 INT8 decode requires"):
             routed.export(Path("/unused"), 512, 256, routing="packed", **asked)
