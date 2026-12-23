@@ -371,3 +371,24 @@ def test_unmatched_archive_does_not_warn_about_lock(world, busy):
         assert not items and not warnings
         (w.deleted / 'slots/old').mkdir()
         assert plan(w, w.deleted / 'slots/other') == ([], [])
+
+
+def test_unreadable_lockless_parent_keeps_other_candidates(world, monkeypatch):
+    w = world
+    other = w.builds / 'wip-other'
+    unreadable = w.nest / 'other'
+    unreadable.mkdir()
+    for local in (w.deleted, other):
+        (local / 'slots/old').mkdir(parents=True)
+    original = Path.iterdir
+
+    def scan(path):
+        if path == unreadable:
+            raise PermissionError(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, 'iterdir', scan)
+    warnings = []
+    items, _ = gc._nest_wip_plan(w.root, {w.deleted: (1, 2), other: (3, 4)}, warnings)
+    assert [item['target'] for item in items] == [str(w.target)]
+    assert len(warnings) == 1 and f'{unreadable}: unavailable writer lock' in warnings[0]

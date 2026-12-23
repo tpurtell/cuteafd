@@ -9590,7 +9590,12 @@ def _nest_wip_plan(root, local_inodes, warnings, *, deleted_slots=None):
                         raise ValueError(f'invalid WIP lock: {lock}')
                     fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except (OSError, ValueError) as error:
-                if any(_nest_matching_targets(parent, state, slot, local_slots)):
+                try:
+                    matched = any(_nest_matching_targets(parent, state, slot, local_slots))
+                except OSError:
+                    # This scan only suppresses warnings for known unrelated archives.
+                    matched = True
+                if matched:
                     warnings.append(f'SparkNest keeping {parent}: unavailable writer lock {lock}: {error}')
                 continue
             for target in sorted(_nest_matching_targets(parent, state, slot, local_slots)):
