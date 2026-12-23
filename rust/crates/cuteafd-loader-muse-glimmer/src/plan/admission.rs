@@ -1120,12 +1120,18 @@ impl p::Recipe for Prepared {
     }
 }
 
-/// Resolve the logical coordinator rank before measuring its CUDA modules.
-/// Both unpinned modes keep Glimmer's existing primary-device default.
+const TEXT_MODULES: u64 = 82 << 20;
+const VISION_MODULES: u64 = 2 << 20;
+
+pub fn choose_vision_rank(mode: MediaMode, world: usize) -> bool {
+    world == 2 && matches!(mode, MediaMode::Auto | MediaMode::Rtx(None))
+}
+
+// Only used once the TP2 choice has been resolved.
 pub fn vision_owner(mode: MediaMode, replicas: usize, world: usize) -> Result<Option<usize>> {
     let gpu = match mode {
         MediaMode::Off => return Ok(None),
-        MediaMode::Auto | MediaMode::Rtx(None) => 0,
+        MediaMode::Auto | MediaMode::Rtx(None) if world == 1 => 0,
         MediaMode::Rtx(Some(gpu)) => gpu,
         _ => anyhow::bail!("Glimmer needs a local RTX vision tower"),
     };
@@ -1147,7 +1153,62 @@ pub fn solve(
     let sms: Vec<u64> = (0..opts.rtx_bytes.len())
         .map(|rank| u64::from(opts.coordinator_sms(rank)))
         .collect();
-    solve_with_sms(source, opts, prefill_rows, vision, budgets, &sms)
+    forecast(source, opts, prefill_rows, vision, &budgets, &sms)
+}
+
+// Input budgets include the text modules only. Direct automatic starts
+// replace this forecast with a measured admission after the winning preload.
+pub fn forecast(
+    source: &Checkpoint,
+    opts: &mut LayoutOptions,
+    prefill_rows: u64,
+    vision: MediaMode,
+    budgets: &[p::Budget],
+    sms: &[u64],
+) -> Result<Admission> {
+    let world = opts.rtx_bytes.len();
+    let mut candidate = |mode| {
+        let mut trial = budgets.to_vec();
+        if let Some(rank) = vision_owner(mode, opts.vision_replicas, world)? {
+            match &mut trial.get_mut(rank).context("missing RTX budget")?.baseline {
+                p::Baseline::Forecast { occupied, .. } => *occupied += VISION_MODULES,
+                p::Baseline::Sampled { free, .. } => *free = free.saturating_sub(VISION_MODULES),
+            }
+        }
+        solve_with_sms(source, opts, prefill_rows, mode, trial, sms)
+    };
+    if !choose_vision_rank(vision, world) {
+        return candidate(vision);
+    }
+    // Compare the grown pools. For pinned or capped pools, maximize
+    // remaining space on the tighter RTX across serving phases.
+    let score = |a: &Admission| {
+        let slack = a
+            .plan
+            .phases
+            .iter()
+            .filter(|p| {
+                p.budget != "host"
+                    && matches!(
+                        p.phase,
+                        p::Phase::Warmup | p::Phase::Ready | p::Phase::Growth
+                    )
+            })
+            .map(|p| p.available - p.owned - p.opaque)
+            .min()
+            .unwrap_or(0);
+        (a.plan.pool_tokens, slack)
+    };
+    match (
+        candidate(MediaMode::Rtx(Some(0))),
+        candidate(MediaMode::Rtx(Some(1))),
+    ) {
+        (Ok(a), Ok(b)) => Ok(if score(&b) > score(&a) { b } else { a }),
+        (Ok(a), Err(_)) | (Err(_), Ok(a)) => Ok(a),
+        (Err(a), Err(b)) => Err(a.context(format!(
+            "Glimmer vision failed on RTX 0 and RTX 1 (RTX 1: {b:#})"
+        ))),
+    }
 }
 
 pub fn solve_with_sms(
@@ -1878,17 +1939,7 @@ pub(super) fn layout(
     let (total, free) = layout::recipe_host_memory(opts)?;
     let host_headroom = placement::reserve::host(total, placement::reserve::DEFAULT_HOST_FLOOR);
     let mut budgets = Vec::new();
-    // Offline BF16 TP1 forecast from SM120 stage 1 (#1073), excluding
-    // context and allocation tails. Live PreWeight samples all selected
-    // programs together, including the full/windowed tower on the selected rank.
-    let owner = vision_owner(report.vision, opts.vision_replicas, opts.rtx_bytes.len())?;
-    let modules = |rank| {
-        if owner == Some(rank) {
-            88_080_384
-        } else {
-            85_983_232
-        }
-    };
+    // SM120 stage 1 (#1073). The forecast adds tower modules per candidate.
     let context = cuteafd_core::serving_capacity::SM120_CUDA_CONTEXT_BYTES;
     for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
         budgets.push(p::Budget {
@@ -1898,7 +1949,7 @@ pub(super) fn layout(
             logical_bytes: capacity,
             headroom: placement::reserve::gpu(ID),
             baseline: p::Baseline::Forecast {
-                occupied: context + modules(rank),
+                occupied: context + TEXT_MODULES,
                 source: "SM120 context and modules".into(),
                 assumed: true,
             },
@@ -1917,6 +1968,10 @@ pub(super) fn layout(
         },
     });
     let admitted = solve(input.checkpoint(), opts, rows, report.vision, budgets)?;
+    let owner = match admitted.encoder.kind {
+        EncoderKind::Rtx { gpu } => Some(gpu),
+        _ => None,
+    };
     let plan = admitted.plan;
     let mut devices = Vec::new();
     for rank in 0..opts.rtx_bytes.len() {
@@ -1932,7 +1987,12 @@ pub(super) fn layout(
             Category::Runtime,
             "CUDA modules",
             "sm_120",
-            modules(rank),
+            TEXT_MODULES
+                + if owner == Some(rank) {
+                    VISION_MODULES
+                } else {
+                    0
+                },
             Basis::Estimated,
         ));
         items.extend(placement::reserve::gpu_item(ID));

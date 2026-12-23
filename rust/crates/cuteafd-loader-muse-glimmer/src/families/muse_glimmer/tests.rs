@@ -171,7 +171,7 @@ fn deployment(path: &Path, fitq: bool) -> Result<()> {
             assert_eq!(bytes("Glimmer vision AOT modules"), 0);
             assert_eq!(
                 bytes("CUDA modules"),
-                if device.index == 0 {
+                if device.index as usize == ranks - 1 {
                     84 << 20
                 } else {
                     82 << 20
@@ -386,10 +386,12 @@ fn vision_owner_matches_tp2_admission() -> Result<()> {
     let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
     let mut opts = SimCluster::zero_spark(2).context(32768).plan_options();
     let checkpoint = Checkpoint::open(dir.path())?;
+    let mut pools = [0; 2];
     for owner in [0, 1] {
         opts.vision = MediaMode::Rtx(Some(owner));
         let report = input.plan(&opts)?;
         assert!(report.executable(), "{:?}", report.hints);
+        pools[owner] = report.memory_layout.as_ref().unwrap().pool_tokens;
         let encoder = report.encoder.unwrap();
         assert_eq!(encoder.kind, EncoderKind::Rtx { gpu: owner });
         assert_eq!(encoder.weights, 3_843_691_616);
@@ -420,6 +422,23 @@ fn vision_owner_matches_tp2_admission() -> Result<()> {
             );
         }
     }
+    assert!(pools[1] > pools[0], "{pools:?}");
+    for mode in [MediaMode::Auto, MediaMode::Rtx(None)] {
+        opts.vision = mode;
+        let report = input.plan(&opts)?;
+        assert_eq!(report.encoder.unwrap().kind, EncoderKind::Rtx { gpu: 1 });
+        assert_eq!(report.memory_layout.unwrap().pool_tokens, pools[1]);
+    }
+    // A small free-memory lead must not override the asymmetric text
+    // footprint, even when the requested pool fits on either rank.
+    let layout = opts.layout.as_mut().unwrap();
+    layout.pool_tokens = Some(2_097_152);
+    layout.rtx_bytes[1] -= 12 << 20;
+    let report = input.plan(&opts)?;
+    assert_eq!(report.encoder.unwrap().kind, EncoderKind::Rtx { gpu: 1 });
+    opts.layout.as_mut().unwrap().rtx_bytes[1] -= 12 << 30;
+    let report = input.plan(&opts)?;
+    assert_eq!(report.encoder.unwrap().kind, EncoderKind::Rtx { gpu: 0 });
     Ok(())
 }
 
