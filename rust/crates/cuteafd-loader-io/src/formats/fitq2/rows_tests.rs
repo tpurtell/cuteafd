@@ -203,12 +203,17 @@ fn only_the_embedding_and_the_head_are_decoded() {
     }
 }
 
-/// The planned host memory: the scales, then the bytes and the BF16 rows of at most 16 x 1024 rows.
+/// The planned host memory: the scales, then the bytes and the BF16 rows of at most 16 x 1024 rows. For a tall and
+/// narrow matrix, reading the scales takes more.
 #[test]
-fn host_bytes_stop_growing_at_all_threads() {
+fn host_bytes_cover_opening_and_decoding() {
     let bytes = |rows| Bf16Rows::host_bytes(&Kind::Int8Row, [rows, 4096]).unwrap();
     assert_eq!(bytes(100), 100 * 4 + 100 * 4096 * 3);
     assert_eq!(bytes(154_880), 154_880 * 4 + 16_384 * 4096 * 3);
+    let narrow = |rows| Bf16Rows::host_bytes(&Kind::Int8Row, [rows, 4]).unwrap();
+    assert_eq!(narrow(98_304), 98_304 * 6); // where both take the same
+    assert_eq!(narrow(98_303), 98_303 * 4 + 16_384 * 4 * 3);
+    assert_eq!(narrow(98_305), 98_305 * 6);
     assert!(Bf16Rows::host_bytes(&Kind::Int8Row, [usize::MAX, 2]).is_err());
     assert!(Bf16Rows::host_bytes(&Kind::Exact, [128, 128]).is_err());
 }

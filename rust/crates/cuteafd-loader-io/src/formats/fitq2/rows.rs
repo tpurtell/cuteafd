@@ -222,15 +222,18 @@ impl Bf16Rows {
         Ok(Self { name: name.to_owned(), rows, cols, file, form })
     }
 
-    /// The most host memory that loading a `rows` x `cols` matrix of this kind takes: its scales, the bytes read and
-    /// the BF16 rows of every thread. It needs the header only.
+    /// The most host memory that loading a `rows` x `cols` matrix of this kind takes: while opening it the stored and
+    /// the FP32 scales, then the FP32 scales with the bytes read and the BF16 rows of every thread. It needs the
+    /// header only.
     pub fn host_bytes(kind: &Kind, [rows, cols]: [usize; 2]) -> Result<usize> {
         let at_once = rows.min(DECODE_THREADS * DECODE_ROWS);
-        let bytes = match kind {
-            Kind::Int8Row => rows.checked_mul(4).zip(at_once.checked_mul(cols).and_then(|n| n.checked_mul(3))),
+        let (stored, buffers) = match kind {
+            Kind::Int8Row => (rows.checked_mul(2), at_once.checked_mul(cols).and_then(|n| n.checked_mul(3))),
             kind => bail!("{kind:?} is not decoded to BF16 rows"),
         };
-        bytes.and_then(|(scales, buffers)| scales.checked_add(buffers)).context("BF16 row buffers overflow")
+        stored.zip(buffers).zip(rows.checked_mul(4))
+            .and_then(|((stored, buffers), scales)| scales.checked_add(stored.max(buffers)))
+            .context("BF16 row buffers overflow")
     }
 
     pub fn shape(&self) -> [usize; 2] {

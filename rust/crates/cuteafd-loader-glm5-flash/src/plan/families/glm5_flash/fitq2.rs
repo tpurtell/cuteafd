@@ -256,17 +256,27 @@ fn is_fp32(name: &str) -> bool {
     })
 }
 
+/// Whether `source` widens to FP32 while loading. The engine takes no other type for these operands.
+fn widens(source: &ExactTensorStaging) -> Result<bool> {
+    let name = &source.record_name;
+    match source.dtype {
+        _ if !is_fp32(name) => Ok(false),
+        DType::F32 => Ok(false),
+        DType::Bf16 => Ok(true),
+        _ => anyhow::bail!("{name}: expected BF16 or FP32, found {:?}", source.dtype),
+    }
+}
+
 /// Take the BF16 ones out of `exact`: they widen while loading, into an FP32 view with the tensor's name.
 fn widen_fp32(exact: &mut Vec<ExactTensorStaging>) -> Result<Vec<PackedView>> {
     let mut views = Vec::new();
     let mut kept = Vec::with_capacity(exact.len());
     for source in exact.drain(..) {
-        if !is_fp32(&source.record_name) || source.dtype == DType::F32 {
+        if !widens(&source)? {
             kept.push(source);
             continue;
         }
         let name = source.record_name.clone();
-        ensure!(source.dtype == DType::Bf16, "{name}: expected BF16 or FP32, found {:?}", source.dtype);
         let bytes = usize::try_from(source.part.byte_length)?.checked_mul(2).context("FP32 operand size overflow")?;
         views.push(PackedView {
             name,
@@ -894,8 +904,10 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         "GLM Flash FITQ exact tensor bytes mismatch"
     );
     // An operand widened while loading is resident as FP32.
-    for tensor in exact.iter().filter(|t| is_fp32(&t.record_name) && t.dtype == DType::Bf16) {
-        accounting.set_resident_exact_bytes(accounting.exact_bytes + tensor.part.byte_length)?;
+    for tensor in &exact {
+        if widens(tensor)? {
+            accounting.set_resident_exact_bytes(accounting.exact_bytes + tensor.part.byte_length)?;
+        }
     }
     // A matrix decoded while loading is resident as BF16, not at its size in the package.
     for matrix in decoded_rows(&cfg, ctx.view)? {
@@ -1631,6 +1643,8 @@ mod tests {
         add_fp32_operands(dir.path(), "F16");
         let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
         let error = DenseRank::prepared(input.checkpoint().view.as_ref().unwrap(), 0, 1, None, 0).err().context("accepted F16")?;
+        assert!(format!("{error:#}").contains("hc_attn_fn: expected BF16 or FP32"), "{error:#}");
+        let error = input.plan_spark_count(&opts, 2, Some(0)).err().context("planned F16")?;
         assert!(format!("{error:#}").contains("hc_attn_fn: expected BF16 or FP32"), "{error:#}");
         Ok(())
     }

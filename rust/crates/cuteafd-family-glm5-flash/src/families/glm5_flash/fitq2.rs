@@ -715,14 +715,15 @@ mod tests {
         use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
             EMBEDDING, generate_fixture_with_codes, store_embedding,
         };
+        use cuteafd_loader_io::formats::fitq2::{DECODE_ROWS, DECODE_THREADS};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         for id in 0..2 {
             fixture.configure_memory(&library, id, 1 << 30)?;
         }
         fixture.immediate_copies(&library)?;
-        // Two full decode chunks and a part of a third.
-        const VOCAB: usize = 2560;
+        // More rows than all threads decode at once, and a short last batch for any number of threads.
+        const VOCAB: usize = DECODE_THREADS * DECODE_ROWS + 1152;
         let dirs = [tempfile::tempdir_in(fixture.directory())?, tempfile::tempdir_in(fixture.directory())?];
         let mut rows = Vec::new();
         for (dir, int8row) in dirs.iter().zip([false, true]) {
