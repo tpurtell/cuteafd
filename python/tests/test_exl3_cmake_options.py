@@ -796,6 +796,50 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
             self.assertEqual(default.returncode, 0, default.stdout + default.stderr)
             self.assertIn('|fitq_abi=1', (build / 'exl3_glmf_k4q4k6_fitq_config.stamp').read_text())
 
+    def test_fitq_a8_decode_accepts_glimmer_dense_family_token(self):
+        dsv4_rules = RULES.parent / 'dsv4_programs.cmake'
+        script = f'''
+cmake_minimum_required(VERSION 3.24)
+project(dsv4_glimmer_a8 NONE)
+set(CUTEAFD_ENABLE_CUDA ON)
+set(CUTEAFD_CUDA_ARCHITECTURES 120 CACHE STRING "test architecture")
+set(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT ON CACHE BOOL "")
+set(CUTEAFD_ENABLE_QWEN4_MOE_AOT ON CACHE BOOL "")
+set(CUTEAFD_ENABLE_DSV4_AOT ON CACHE BOOL "")
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF CACHE STRING "")
+set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glimmer" CACHE STRING "")
+set(Python3_EXECUTABLE python3)
+set(CUTEAFD_SPARKINFER_EXPORT_INPUTS "")
+add_custom_target(cuteafd_verify_sparkinfer_source)
+set(CMAKE_CURRENT_SOURCE_DIR "{RULES.parents[2]}")
+include("{dsv4_rules}")
+'''
+        for raw, expect_flag, expect_fams in (
+            ('', False, None),
+            ('qwen4moe', True, None),
+            ('glimmer', True, 'glimmer'),
+            ('qwen4moe;glimmer', True, 'qwen4moe,glimmer'),
+        ):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(script)
+                result = self.cmake(root, build, [f'-DCUTEAFD_FITQ_A8_DECODE={raw}'])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rules = (build / 'build.ninja').read_text()
+                cmd = next(line for line in rules.splitlines()
+                           if 'COMMAND =' in line and 'export_b12x_dsv4_aot.py' in line)
+                self.assertEqual('--fitq-a8-decode' in cmd, expect_flag, cmd)
+                if expect_fams is None:
+                    self.assertNotIn('--fitq-a8-decode-families', cmd)
+                else:
+                    self.assertIn(f'--fitq-a8-decode-families {expect_fams}', cmd)
+                stamp = (build / 'dsv4_programs.stamp').read_text()
+                self.assertEqual('--fitq-a8-decode' in stamp, expect_flag, stamp)
+                if expect_fams is None:
+                    self.assertNotIn('--fitq-a8-decode-families', stamp)
+                else:
+                    self.assertIn(f'--fitq-a8-decode-families;{expect_fams}', stamp)
+
 
 if __name__ == '__main__':
     unittest.main()

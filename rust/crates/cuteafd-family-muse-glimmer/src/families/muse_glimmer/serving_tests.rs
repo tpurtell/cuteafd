@@ -26,6 +26,47 @@ fn console_text_accepts_both_launcher_settings() {
 }
 
 #[test]
+fn decode_graph_buckets_cli_parses_auto_on_off_and_rejects_unknown() {
+    use crate::shared::decode_graph::DecodeGraphBuckets;
+    let default = Command::try_parse_from([
+        "serve-muse-glimmer",
+        "--snapshot",
+        ".",
+        "--native-lib",
+        "libcuteafd_native.so",
+    ])
+    .unwrap();
+    assert_eq!(default.serve.decode_graph_buckets, DecodeGraphBuckets::Auto);
+    for (raw, expected) in [
+        ("auto", DecodeGraphBuckets::Auto),
+        ("on", DecodeGraphBuckets::On),
+        ("off", DecodeGraphBuckets::Off),
+    ] {
+        let parsed = Command::try_parse_from([
+            "serve-muse-glimmer",
+            "--snapshot",
+            ".",
+            "--native-lib",
+            "libcuteafd_native.so",
+            "--decode-graph-buckets",
+            raw,
+        ])
+        .unwrap();
+        assert_eq!(parsed.serve.decode_graph_buckets, expected, "{raw}");
+    }
+    assert!(Command::try_parse_from([
+        "serve-muse-glimmer",
+        "--snapshot",
+        ".",
+        "--native-lib",
+        "libcuteafd_native.so",
+        "--decode-graph-buckets",
+        "bogus",
+    ])
+    .is_err());
+}
+
+#[test]
 fn exl3_prefill_cli_parses_default_and_explicit_modes() {
     use cuteafd_loader_placement::plan::fitq_prefill::{Mode, Request};
     let default = Command::try_parse_from([

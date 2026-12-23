@@ -326,21 +326,28 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
             push(NemoChonk, nemo_values);
         }
         push(Inkling2, (0..ranks).map(|rank| cuteafd_loader_inkling2::serving_capacity::inkling2_graphs::policy(rank, ranks, true, false).unwrap().bytes).collect());
-        let glimmer_values = (0..ranks)
-            .map(|rank| {
-                cuteafd_loader_muse_glimmer::plan::admission::graph_policy(
-                    ranks,
-                    rank,
-                    52,
-                    cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
-                    true,
-                    cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
-                )
-                .unwrap()
-                .bytes
-            })
-            .collect::<Vec<_>>();
-        push(MuseGlimmer, glimmer_values);
+        for is_fitq in [false, true] {
+            for bucketed in [false, true] {
+                let glimmer_values = (0..ranks)
+                    .map(|rank| {
+                        cuteafd_loader_muse_glimmer::plan::admission::graph_policy(
+                            ranks,
+                            rank,
+                            52,
+                            true,
+                            bucketed,
+                            64,
+                            is_fitq,
+                            cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
+                        )
+                        .unwrap()
+                        .0
+                        .bytes
+                    })
+                    .collect::<Vec<_>>();
+                push(MuseGlimmer, glimmer_values);
+            }
+        }
     }
     for (gpus, attention, wire) in [(1, AttentionPlacement::Heads, None), (2, AttentionPlacement::Heads, None),
         (2, AttentionPlacement::Layers, Some(cuteafd_loader_minimax_m3::families::minimax_m3::execution::WirePrecision::F32))] {
@@ -422,31 +429,41 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                     cuteafd_loader_ergo::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, false).unwrap(),
                     disabled(rank),
                 );
-                assert!(
-                    cuteafd_loader_muse_glimmer::plan::admission::graph_policy(
-                        ranks,
-                        rank,
-                        52,
-                        cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
-                        true,
-                        cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
-                    )
-                    .unwrap()
-                    .bytes
-                        > 0
-                );
-                assert_eq!(
-                    cuteafd_loader_muse_glimmer::plan::admission::graph_policy(
-                        ranks,
-                        rank,
-                        52,
-                        cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
-                        false,
-                        cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
-                    )
-                    .unwrap(),
-                    disabled(rank),
-                );
+                for is_fitq in [false, true] {
+                    for bucketed in [false, true] {
+                        assert!(
+                            cuteafd_loader_muse_glimmer::plan::admission::graph_policy(
+                                ranks,
+                                rank,
+                                52,
+                                true,
+                                bucketed,
+                                64,
+                                is_fitq,
+                                cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
+                            )
+                            .unwrap()
+                            .0
+                            .bytes
+                                > 0
+                        );
+                    }
+                    assert_eq!(
+                        cuteafd_loader_muse_glimmer::plan::admission::graph_policy(
+                            ranks,
+                            rank,
+                            52,
+                            false,
+                            false,
+                            64,
+                            is_fitq,
+                            cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
+                        )
+                        .unwrap()
+                        .0,
+                        disabled(rank),
+                    );
+                }
                 for sparks in [false, true] {
                     assert!(
                         cuteafd_loader_nemochonk::serving_capacity::nemochonk_graphs::reserve_policy(

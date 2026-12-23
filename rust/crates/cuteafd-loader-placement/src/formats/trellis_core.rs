@@ -305,6 +305,44 @@ impl ProjectionScratchLayout {
         layout.with_a8(a8_bytes)
     }
 
+    /// Scratch for a shared prefill+decode slot whose prefill runs fused FITQ A8 at up to
+    /// `prefill_rows` and whose decode/verify runs FITQ A8 decode (`trellis_linear_fitq_a8_decode`)
+    /// in 64-row stripes up to `decode_rows`:
+    /// - `rotated` is sized to `decode_rows.min(64)` (stripes 1 & 2 reuse offset 0 serially).
+    /// - `a8_decode` is sized to `a8_decode_bytes` and shares `"route arena"` at offset 0 with
+    ///   `partial` (sized to `decode_rows.min(64)`, strictly `<= a8_decode_bytes` when compiled at 64).
+    /// - `accumulator` is sized to `prefill_rows` (A8 prefill and TP2 reduce egress write up to `prefill_rows`).
+    /// - `a8` is sized to `a8_bytes` (the bound A8 prefill program's compiled capacity scratch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_a8_prefill_a8_decode(
+        k: usize,
+        n: usize,
+        decode_rows: usize,
+        prefill_rows: usize,
+        fused: bool,
+        codebook: &str,
+        bits: usize,
+        a8_bytes: usize,
+        a8_decode_bytes: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=prefill_rows).contains(&decode_rows) && prefill_rows <= 4096,
+            "dense trellis A8 prefill / A8 decode row geometry"
+        );
+        let stripe_rows = decode_rows.min(cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS);
+        Self::for_a8_prefill_exact_decode(
+            k,
+            n,
+            stripe_rows,
+            prefill_rows,
+            fused,
+            codebook,
+            bits,
+            a8_bytes,
+        )?
+        .with_a8_decode(a8_decode_bytes)
+    }
+
     /// Add the FITQ INT8 scratch (`"a8"`) of the slot's phase: the bound programs' capacity extent, which
     /// is fixed by their compiled row capacity rather than these live rows.
     pub fn with_a8(mut self, bytes: usize) -> Result<Self> {
@@ -324,6 +362,15 @@ impl ProjectionScratchLayout {
         }
         self.bytes()?;
         Ok(())
+    }
+    /// Add the FITQ A8 decode scratch (`"a8_decode"`): shares the mutually exclusive
+    /// `"route arena"` at offset 0 with `"partial"` (and `"fused"` when present).
+    pub fn with_a8_decode(mut self, bytes: usize) -> Result<Self> {
+        ensure!(bytes > 0 && bytes % 256 == 0 && self.extents.contains_key("partial"),
+            "FITQ A8 decode scratch extent");
+        self.extents.insert("a8_decode", bytes);
+        self.bytes()?;
+        Ok(self)
     }
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         ensure!(self.rows == other.rows, "dense trellis scratch row capacities differ");
@@ -361,10 +408,14 @@ impl ProjectionScratchLayout {
         ensure!(!owners.contains_key("static accumulator"), "mixed static and row-selected trellis scratch");
         let partial = owners.remove("partial").context("dense trellis native partial absent")?;
         let fused = owners.remove("fused");
-        let arena = fused.map_or(partial, |bytes| partial.max(bytes));
+        let a8_decode = owners.remove("a8_decode");
+        let arena = [Some(partial), fused, a8_decode].into_iter().flatten().max().unwrap_or(partial);
         let mut route_offsets = BTreeMap::from([("partial", 0)]);
         if fused.is_some() {
             route_offsets.insert("fused", 0);
+        }
+        if a8_decode.is_some() {
+            route_offsets.insert("a8_decode", 0);
         }
         owners.insert("route arena", arena);
         Ok(ProjectionStorageLayout { owners, route_offsets })

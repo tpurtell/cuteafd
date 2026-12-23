@@ -1013,7 +1013,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         )
 
 
-def test_cli_accepts_muse_glimmer_and_fails_closed_on_missing_manifest(tmp_path: Path) -> None:
+def test_cli_accepts_muse_glimmer_and_fails_closed_on_missing_manifest(tmp_path: Path, monkeypatch) -> None:
     missing = tmp_path / "missing-PROGRAMS.json"
     result = _run_cli("--family", "muse_glimmer", "--check-programs", str(missing))
     assert result.returncode == 2
@@ -1021,10 +1021,53 @@ def test_cli_accepts_muse_glimmer_and_fails_closed_on_missing_manifest(tmp_path:
     assert "WIP AOT: cannot seal coordinator slot for muse_glimmer:" in result.stderr
     assert "CUTEAFD_WIP_MUSE_GLIMMER_AOT=ON" in result.stderr
 
+    # Dense-only Stage A manifest without Stage B glimmer/glimmer2 attention fails closed.
+    incomplete = tmp_path / "incomplete-PROGRAMS.json"
+    incomplete.write_text(json.dumps({"programs": [{"name": "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6"}]}))
+    bad = _run_cli("--family", "muse_glimmer", "--check-programs", str(incomplete))
+    assert bad.returncode == 2
+    assert "Stage B attention/BMS programs" in bad.stderr
+
+    # Full Stage B exact manifest passes; adding all 68 live twins also passes; partial twins fail closed.
+    import importlib.util
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/aot"))
+    aot_spec = importlib.util.spec_from_file_location(
+        "glimmer_aot_for_wip_test", ROOT / "python/tools/aot/export_b12x_muse_glimmer_aot.py"
+    )
+    glimmer_aot = importlib.util.module_from_spec(aot_spec)
+    aot_spec.loader.exec_module(glimmer_aot)
+    live_spec = importlib.util.spec_from_file_location(
+        "glimmer_live_for_wip_test", ROOT / "python/tools/aot/live_programs/glimmer.py"
+    )
+    glimmer_live = importlib.util.module_from_spec(live_spec)
+    live_spec.loader.exec_module(glimmer_live)
+
+    work = []
+    families = {}
+    for tp, fam in ((1, "glimmer"), (2, "glimmer2")):
+        families[fam] = glimmer_aot.family_metadata(tp)
+        work.extend((fam, *item) for item in glimmer_aot.programs(tp))
+    exact_entries = [
+        {"family": fam, "name": f"{fam}_{suf}", "op": op, "params": params}
+        for fam, suf, op, params, _ in work
+    ]
     manifest = tmp_path / "PROGRAMS.json"
-    manifest.write_text(json.dumps({"programs": [{"name": "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6"}]}))
+    manifest.write_text(json.dumps({"families": families, "programs": exact_entries}))
     ok = _run_cli("--family", "muse_glimmer", "--check-programs", str(manifest))
     assert ok.returncode == 0, ok.stderr
+
+    twins = glimmer_live.glimmer_live_twins(work)
+    live_entries = [
+        {"family": fam, "name": f"{fam}_{suf}", "op": op, "params": params}
+        for fam, suf, op, params, _ in twins
+    ]
+    manifest.write_text(json.dumps({"families": families, "programs": exact_entries + live_entries}))
+    ok_live = _run_cli("--family", "muse_glimmer", "--check-programs", str(manifest))
+    assert ok_live.returncode == 0, ok_live.stderr
+
+    manifest.write_text(json.dumps({"families": families, "programs": exact_entries + live_entries[:-1]}))
+    bad_partial = _run_cli("--family", "muse_glimmer", "--check-programs", str(manifest))
+    assert bad_partial.returncode == 2
 
 
 def test_muse_glimmer_wip_scopes_bf16_fitq2_vision_and_spark_refusal(tmp_path: Path, monkeypatch) -> None:
@@ -1131,10 +1174,33 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/scope.txt" "${{CUTEAFD_PROGRAM_GEOMETRY}}|${{C
 """)
     build = src_sm120 / "build"
     subprocess.run(["cmake", "-S", str(src_sm120), "-B", str(build)], check=True, timeout=60)
-    assert (build / "scope.txt").read_text() == "dense_trellis_k6,nvfp4_w4a16,expert_reply|glimmer"
+    assert (build / "scope.txt").read_text() == "dense_trellis_k6,nvfp4_w4a16,glimmer,glimmer2,expert_reply|glimmer"
     argv = (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
     assert argv[argv.index("--dense-trellis-families") + 1] == "glimmer"
     assert "--fitq-srow-bytes" not in argv
+    assert "--fitq-a8-decode" not in argv
+    assert "--live-rows" not in argv
+
+    # Opt-in CUTEAFD_LIVE_ROW_FAMILIES=glimmer activates --live-rows glimmer for glimmer/glimmer2,
+    # and CUTEAFD_FITQ_A8_DECODE=glimmer activates --fitq-a8-decode --fitq-a8-decode-families glimmer.
+    src_live = tmp_path / "sm120_live"
+    src_live.mkdir()
+    (src_live / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.24)
+project(muse_glimmer_wip_live NONE)
+set(CUTEAFD_CUDA_ARCHITECTURES 120)
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
+set(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT ON)
+set(CUTEAFD_LIVE_ROW_FAMILIES glimmer)
+set(CUTEAFD_FITQ_A8_DECODE glimmer)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{shared / 'dsv4_programs.cmake'}")
+""")
+    build_live = src_live / "build"
+    subprocess.run(["cmake", "-S", str(src_live), "-B", str(build_live)], check=True, timeout=60)
+    argv_live = (build_live / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
+    assert argv_live[argv_live.index("--live-rows") + 1] == "glimmer"
+    assert "--fitq-a8-decode" in argv_live
+    assert argv_live[argv_live.index("--fitq-a8-decode-families") + 1] == "glimmer"
 
     # SM121 and context-split ONLY fail closed when CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON.
     for label, arch, split, extra_cmake, needle in (

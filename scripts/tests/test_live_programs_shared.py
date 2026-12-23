@@ -151,6 +151,43 @@ def test_shared_live_twins_follow_the_family_selection(exporter, trellis, shared
     assert shared.live_twins(work, lambda entry: False) == []
 
 
+def test_shared_live_twins_cover_fitq_a16_and_fitq2_input(monkeypatch, shared):
+    """Exact FITQ `trellis_linear` receives a `_live` twin capped at 64 rows and triggers its
+    matching `fitq2_order` `trellis_input_*_fitq2_live` transform while `#1111` prequant A8
+    decode entries stay untwinned."""
+    a16_params = {
+        "input_features": 6656,
+        "output_features": 4096,
+        "bits": 6,
+        "codebook": "fitq_q4k6",
+        "sharded_side": 1,
+        "rotation_count": 1,
+        "max_rows": 4096,
+        "input_dtype": "bf16",
+    }
+    a8d_params = {**a16_params, "max_rows": 64, "counter_owner": False}
+    work = [
+        ("dense_trellis_k6", "trellis_glimmer_q_fitq_q4k6", "trellis_linear", a16_params, lambda: None),
+        ("dense_trellis_k6", "trellis_glimmer_q_fitq_q4k6_a8_decode", "trellis_linear_fitq_a8_decode_prequant", a8d_params, lambda: None),
+        ("dense_trellis_k6", "trellis_input_k6656_bf16_fitq2", "trellis_input",
+         {"features": 6656, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "fitq2_order": True}, lambda: None),
+        ("dense_trellis_k6", "trellis_input_k6656_bf16", "trellis_input",
+         {"features": 6656, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}, lambda: None),
+        ("dense_trellis_k6", "trellis_output_n4096_bf16", "trellis_output",
+         {"features": 4096, "output_dtype": "bf16", "max_rows": 4096}, lambda: None),
+    ]
+    twins = shared.live_twins(work, lambda entry: True)
+    by_name = {f"{fam}_{suf}": (op, params, factory) for fam, suf, op, params, factory in twins}
+    assert set(by_name) == {
+        "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_live",
+        "dense_trellis_k6_trellis_input_k6656_bf16_fitq2_live",
+        "dense_trellis_k6_trellis_output_n4096_bf16_live",
+    }
+    op, params, factory = by_name["dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_live"]
+    assert op == "trellis_linear" and params == {**a16_params, "max_rows": 64, "live_rows": True}
+    assert factory.func is shared.compile_trellis_linear_live and factory.keywords == params
+
+
 def test_shared_live_helpers_are_private_and_hashed_for_placement(shared):
     import live_programs
 

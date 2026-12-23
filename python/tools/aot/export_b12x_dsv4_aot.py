@@ -3496,11 +3496,12 @@ def dense_family_scopes(families, exlr8_family):
 
 
 NEMOCHONK_GEOMETRIES = ("nemochonk_nano", "nemochonk_flash", "nemochonk_flash2")
+GLIMMER_GEOMETRIES = ("glimmer", "glimmer2")
 
 VALID_GEOMETRIES = frozenset((
     "flash", "flash2", "pro", "pro2", "glm", "glm2", "mimo", "mimo2", "mimop",
     "mimop2", "mimof", "mimof2", "glmf", "glmf2", "qwen4", "qwen42", "qwen35", "qwen38",
-    "step5", "step52", "muse", "muse2", "ml4", "expert_partial", "expert_reply", *ERGO_AOT_FAMILIES,
+    "step5", "step52", "muse", "muse2", *GLIMMER_GEOMETRIES, "ml4", "expert_partial", "expert_reply", *ERGO_AOT_FAMILIES,
     "native_experts", "exlr8", "exlr8_dense", "minimax", "inkling2", "inkling2_mini",
     "qwen4moe", "qwen4moe_fp8",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glmf_stage",
@@ -3956,6 +3957,22 @@ def build_worklist(args, props):
             manifest["families"][name] = {"heads": heads, "kv_heads": heads // 8, "head_dim": 64,
                                            "hidden": 8192, "window": 2048}
             work += [(name, *item) for item in muse_programs(heads, args.prefill_rows, p3c_k3_kv=getattr(args, "p3c_k3_kv", False))]
+            continue
+        if name in GLIMMER_GEOMETRIES:
+            if (props.major, props.minor) != (12, 0):
+                raise SystemExit("Muse-Glimmer attention exports require the SM120 RTX coordinator")
+            from export_b12x_muse_glimmer_aot import (
+                family_metadata as glimmer_family_metadata,
+                programs as glimmer_programs,
+                validate_export_capacities as validate_glimmer_capacities,
+            )
+            try:
+                validate_glimmer_capacities(decode_rows=args.decode_rows, prefill_rows=args.prefill_rows)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            tp = 1 if name == "glimmer" else 2
+            manifest["families"][name] = glimmer_family_metadata(tp)
+            work += [(name, *item) for item in glimmer_programs(tp, args.prefill_rows)]
             continue
         if name == "ml4":
             from b12x.integration.cuteafd.mistral_large4 import ML4, ML4_TP2
@@ -4580,7 +4597,9 @@ def build_worklist(args, props):
         if props.minor != 0 or "dense_trellis_k6" not in manifest["families"]:
             raise SystemExit("--fitq-a8-decode requires an SM120 dense_trellis_k6 export")
         from export_b12x_dense_trellis_k6_aot import add_fitq_a8_decode
-        add_fitq_a8_decode(work, manifest["families"]["dense_trellis_k6"], dense_families)
+        raw_a8_families = getattr(args, "fitq_a8_decode_families", None)
+        a8_families = tuple(name.strip() for name in raw_a8_families.split(",") if name.strip()) if raw_a8_families else None
+        add_fitq_a8_decode(work, manifest["families"]["dense_trellis_k6"], dense_families, a8_families=a8_families)
     if "dense_trellis_k6" in manifest["families"]:
         from export_b12x_dense_trellis_k6_aot import bind_fitq_abi
         bind_fitq_abi(work, manifest["families"]["dense_trellis_k6"])
@@ -4798,9 +4817,13 @@ def parse_args(argv=None):
                              "glmf_stage/glmf2_stage (full/TP2 GLM Flash primitive boundaries), "
                              "dense_trellis_k6 (native K6 core projections), "
                              "native_attention (block-128 FP8 projection stages), "
+                             "nvfp4_w4a16 (ModelOpt W4A16_NVFP4 dense linear), "
+                             "glimmer/glimmer2 (Muse-Glimmer full/TP2 D128 attention), "
                              "nemochonk_nano, nemochonk_flash, nemochonk_flash2 (64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs)")
     parser.add_argument("--fitq-a8-decode", action="store_true",
                         help="add the opt-in INT8 decode cores of the FITQ dense projections (SM120)")
+    parser.add_argument("--fitq-a8-decode-families",
+                        help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe; takes qwen4moe,glimmer)")
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")
@@ -4873,7 +4896,7 @@ def main() -> None:
         raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
+                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, glimmer, glimmer2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     if args.allow_nondeterministic_dsa_topk:

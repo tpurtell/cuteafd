@@ -781,8 +781,8 @@ pub struct MuseKvFormats {
 }
 
 pub const GLIMMER_DEFAULT_KV: MuseKvFormats = MuseKvFormats {
-    full: GqaRowServingLayout::Bf16,
-    sliding: GqaRowServingLayout::Bf16,
+    full: GqaRowServingLayout::I8,
+    sliding: GqaRowServingLayout::I8,
 };
 
 impl From<GqaRowKvLayout> for MuseKvFormats {

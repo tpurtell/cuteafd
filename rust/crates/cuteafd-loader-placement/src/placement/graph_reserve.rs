@@ -159,9 +159,10 @@ const MIB: u64 = 1 << 20;
 ///   the measured padded/live maximum (`ergo_graphs`).
 /// - NemoChonk: RTX SM120 working-set census (#989, 2026-12-18), max across Nano/Flash
 ///   1× and 2× RTX layouts (`nemochonk_graphs`).
-/// - Muse-Glimmer: 1× RTX SM120 BF16 D64 whole-graph census (#1073, 2026-12-21: 2 MiB
-///   chunk + 2 MiB capped extra = 4 MiB); 2× RTX provisional segmented-capture envelope
-///   (`(2*52 + 1) * 149_712 = 15_719_760` B/rank until TP2 captures are measured).
+/// - Muse-Glimmer: 1× RTX SM120 bucketed D64 census (#1085, 2026-12-22: FITQ2-K6
+///   W1=46 MiB, 7 execs / 14,476 nodes -> soft 142 MiB / hard 158 MiB; BF16 W1=14 MiB,
+///   7 execs / 5,740 nodes -> soft 110 MiB / hard 114 MiB); 2× RTX provisional
+///   segmented-capture envelope (104 MiB BF16, 158 MiB FITQ2 floor until TP2 census).
 pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Muse, 1, &[1_559_061_760]),
     (GraphFamily::Muse, 2, &[1_789_748_480, 1_804_428_544]),
@@ -201,8 +202,8 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Ergo, 2, &[362 * MIB, 364 * MIB]),
     (GraphFamily::NemoChonk, 1, &[592 * MIB]),
     (GraphFamily::NemoChonk, 2, &[750 * MIB, 700 * MIB]),
-    (GraphFamily::MuseGlimmer, 1, &[4 * MIB]),
-    (GraphFamily::MuseGlimmer, 2, &[15_719_760, 15_719_760]),
+    (GraphFamily::MuseGlimmer, 1, &[158 * MIB]),
+    (GraphFamily::MuseGlimmer, 2, &[158 * MIB, 158 * MIB]),
 ];
 
 /// The envelope for `rank` of a `ranks`-GPU layout: the same rank count's row,

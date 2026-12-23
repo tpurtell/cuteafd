@@ -2,8 +2,7 @@
 //! acceptance. The only mutable model frontier is Placement::len.
 pub(super) use super::startup::worker;
 use super::{
-    engine::{Engine, StepRow},
-    graphs::Key,
+    engine::{Engine, Stage, StepRow},
     prefix::{Placement, Prefix},
 };
 use crate::shared::{
@@ -51,6 +50,88 @@ pub struct Glimmer<'a, M> {
     packing: PackingMode,
 }
 
+/// Graphed step cycle: restricted at the type level to serving decode/verify so
+/// `Cycle::Other` can never enter the serving graph bank from `backend.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeCycle {
+    Decode,
+    Verify,
+}
+
+impl DecodeCycle {
+    const fn into_cycle(self) -> Cycle {
+        match self {
+            Self::Decode => Cycle::Decode,
+            Self::Verify => Cycle::Verify,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepMode {
+    Prefill,
+    Graphed(DecodeCycle),
+    ScoreEager,
+}
+
+impl StepMode {
+    const fn verify(speculative: bool) -> Self {
+        Self::Graphed(if speculative {
+            DecodeCycle::Verify
+        } else {
+            DecodeCycle::Decode
+        })
+    }
+
+    const fn score() -> Self {
+        Self::ScoreEager
+    }
+
+    #[cfg(test)]
+    const fn uses_graph_bank(self) -> bool {
+        matches!(self, Self::Graphed(_))
+    }
+
+    const fn advances_frontier(self) -> bool {
+        !matches!(self, Self::Graphed(DecodeCycle::Verify))
+    }
+}
+
+/// Fail-closed BMS open-page guard for decode, verify, and direct `score_device`
+/// calls: each sequence must remain within its single 64-token open page
+/// (`scheduler::score_appended` splits multi-page scoring via `bms_seal::append_pieces`
+/// and seals between pieces), and concurrent sequences must own distinct slots
+/// and distinct physical open pages.
+fn validate_bms_step(sequences: &[(&mut Placement, &[u32])], bms: bool) -> Result<()> {
+    if !bms {
+        return Ok(());
+    }
+    for (idx, (p, t)) in sequences.iter().enumerate() {
+        ensure!(
+            p.len % 64 + t.len() <= 64,
+            "Glimmer BMS decode/score crossed its 64-token open page (len={}, tokens={}); \
+             split with bms_seal::append_pieces and seal between pieces",
+            p.len,
+            t.len()
+        );
+        let page = *p
+            .pages
+            .get(p.len / 64)
+            .context("Glimmer BMS step lacks an open page")?;
+        for (other, _) in &sequences[..idx] {
+            let other_page = *other
+                .pages
+                .get(other.len / 64)
+                .context("Glimmer BMS step lacks an open page")?;
+            ensure!(
+                other.slot != p.slot && other_page != page,
+                "Glimmer BMS decode/score requires distinct staged slots and open pages"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl<'a, M> Glimmer<'a, M> {
     pub fn new(
         engine: Engine<'a>,
@@ -75,13 +156,24 @@ impl<'a, M> Glimmer<'a, M> {
         self.engine.borrow().finish()
     }
 
+    pub(super) fn keys_per_step(&self) -> usize {
+        self.engine.borrow().keys_per_step()
+    }
+
     pub(super) fn require_decode_graphs_resident(&self) -> Result<usize> {
         self.engine.borrow().require_decode_graphs_resident()
     }
+
+    pub(super) fn require_decode_graph_bucket_resident(&self, bucket_rows: usize) -> Result<usize> {
+        self.engine
+            .borrow()
+            .require_decode_graph_bucket_resident(bucket_rows)
+    }
+
     fn step(
         &self,
         sequences: &mut [(&mut Placement, &[u32])],
-        cycle: Cycle,
+        mode: StepMode,
         pool: &RefPagePool,
         logit_rows: usize,
         segments: Vec<UnitSegment>,
@@ -89,12 +181,9 @@ impl<'a, M> Glimmer<'a, M> {
     ) -> Result<Option<DeviceLogits>> {
         let mut engine = self.engine.borrow_mut();
         let vocab = engine.config().vocab_size;
-        let prefill = matches!(cycle, Cycle::Prefill);
-        if !prefill && engine.ranks()[0].kv.layout.open_page.is_some() {
-            ensure!(
-                sequences.iter().all(|(p, t)| p.len % 64 + t.len() <= 64),
-                "Glimmer BMS verify crossed its open page"
-            );
+        let prefill = matches!(mode, StepMode::Prefill);
+        if !prefill {
+            validate_bms_step(sequences, engine.ranks()[0].kv.layout.open_page.is_some())?;
         }
         let mut rows = Vec::new();
         for (placement, tokens) in sequences.iter() {
@@ -119,31 +208,84 @@ impl<'a, M> Glimmer<'a, M> {
             count > 0 && logit_rows <= count.min(engine.width()),
             "invalid Glimmer step geometry"
         );
-        if prefill {
-            let mut unit = Unit::single(0..count, engine.layers());
-            unit.segments = segments;
-            let heads = if !unit.segments.is_empty() {
-                ensure!(
-                    logit_rows == unit.segments.len(),
-                    "packed Glimmer head count"
-                );
-                unit.segments.iter().map(|s| s.rows.end - 1).collect()
-            } else {
-                (count - logit_rows..count).collect::<Vec<_>>()
-            };
-            let mut hooks = Prefill {
-                engine: &mut engine,
-                rows: &rows,
-                heads: &heads,
-                taps,
-            };
-            prefill_pipeline::run_prefill_units(&mut hooks, &[unit], 1)?;
-        } else {
-            // SAFETY: the scheduler reserved every page and slot. step_rows
-            // checked write ownership, and prior copies join the lane stream.
-            unsafe { engine.enqueue(&rows, cycle)? };
+        match mode {
+            StepMode::Prefill => {
+                let bms = engine.ranks()[0].kv.layout.open_page.is_some();
+                let call_ends: Vec<(usize, usize)> = sequences
+                    .iter()
+                    .map(|(p, t)| (p.slot, p.len + t.len()))
+                    .collect();
+                if !segments.is_empty() {
+                    let chunks: Vec<_> = sequences
+                        .iter()
+                        .map(|(p, t)| (p.len, t.len()))
+                        .collect();
+                    ensure!(
+                        !bms || crate::shared::bms_seal::packable(&chunks),
+                        "Glimmer packed BMS members {chunks:?} are not each one legal BMS unit"
+                    );
+                    let mut unit = Unit::single(0..count, engine.layers());
+                    unit.segments = segments;
+                    ensure!(
+                        logit_rows == unit.segments.len(),
+                        "packed Glimmer head count"
+                    );
+                    let packed_heads: Vec<usize> =
+                        unit.segments.iter().map(|s| s.rows.end - 1).collect();
+                    let mut hooks = Prefill {
+                        engine: &mut engine,
+                        rows: &rows,
+                        call_ends: &call_ends,
+                        packed_heads: &packed_heads,
+                        logit_start: count,
+                        call_taps: taps,
+                    };
+                    prefill_pipeline::run_prefill_units(&mut hooks, &[unit], 1)?;
+                } else {
+                    ensure!(
+                        sequences.len() == 1,
+                        "unpacked Glimmer prefill requires one sequence"
+                    );
+                    let start = sequences[0].0.len;
+                    let units = crate::shared::bms_seal::call_units(
+                        bms,
+                        start,
+                        count,
+                        self.prefill,
+                        1,
+                        engine.layers(),
+                    )?;
+                    let unpacked_taps: Vec<(usize, usize, usize)> = if !taps.is_empty() {
+                        taps.to_vec()
+                    } else if engine.draft().is_some() {
+                        let n = count.min(TAP_ROWS);
+                        (n > 0).then_some((count - n, n, 0)).into_iter().collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut hooks = Prefill {
+                        engine: &mut engine,
+                        rows: &rows,
+                        call_ends: &call_ends,
+                        packed_heads: &[],
+                        logit_start: count - logit_rows,
+                        call_taps: &unpacked_taps,
+                    };
+                    prefill_pipeline::run_prefill_units(&mut hooks, &units, 1)?;
+                }
+            }
+            StepMode::Graphed(cycle) => {
+                // SAFETY: the scheduler reserved every page and slot. step_rows
+                // checked write ownership, and prior copies join the lane stream.
+                unsafe { engine.enqueue(&rows, cycle.into_cycle())? };
+            }
+            StepMode::ScoreEager => {
+                // SAFETY: same ownership contract; runs eager at exact live_rows
+                // without touching the serving graph bank (`Backend::score_device`).
+                unsafe { engine.score_eager(&rows)? };
+            }
         }
-        if !matches!(cycle, Cycle::Verify) {
+        if mode.advances_frontier() {
             for (placement, tokens) in sequences {
                 placement.len += tokens.len();
             }
@@ -239,11 +381,32 @@ fn step_rows<'p>(
     Ok(rows)
 }
 
+/// Project call-relative tap descriptors `(call_first, n, tap_dst)` onto one
+/// prefill unit's call row range `unit_rows`, yielding unit-local tuples
+/// `(unit_local_first, overlap_n, adjusted_tap_dst)`.
+fn unit_tap_slices(
+    unit_rows: std::ops::Range<usize>,
+    call_taps: &[(usize, usize, usize)],
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for &(call_first, n, tap_dst) in call_taps {
+        let call_end = call_first + n;
+        let lo = call_first.max(unit_rows.start);
+        let hi = call_end.min(unit_rows.end);
+        if lo < hi {
+            out.push((lo - unit_rows.start, hi - lo, tap_dst + (lo - call_first)));
+        }
+    }
+    out
+}
+
 struct Prefill<'r, 'a> {
-    heads: &'r [usize],
-    taps: &'r [(usize, usize, usize)],
     engine: &'r mut Engine<'a>,
     rows: &'r [StepRow<'r>],
+    call_ends: &'r [(usize, usize)],
+    packed_heads: &'r [usize],
+    logit_start: usize,
+    call_taps: &'r [(usize, usize, usize)],
 }
 impl PrefillHooks for Prefill<'_, '_> {
     type Ticket = std::convert::Infallible;
@@ -252,29 +415,18 @@ impl PrefillHooks for Prefill<'_, '_> {
     }
     fn begin_unit(&mut self, u: &Unit) -> Result<()> {
         for r in self.engine.ranks() {
-            r.upload(&self.rows[u.rows.clone()], u.rows.len())?;
+            r.upload_prefill(&self.rows[u.rows.clone()], self.call_ends)?;
         }
         Ok(())
     }
-    fn attention(&mut self, l: usize, _: &Unit) -> Result<()> {
-        self.engine.dispatch(
-            Key::Attention(l),
-            Cycle::Prefill,
-            false,
-            self.rows,
-            self.heads,
-            self.taps,
-        )
+    fn attention(&mut self, l: usize, u: &Unit) -> Result<()> {
+        let unit_taps = unit_tap_slices(u.rows.clone(), self.call_taps);
+        self.engine
+            .dispatch_prefill(Stage::Attention(l), u.rows.len(), &[], 0, &unit_taps)
     }
-    fn local_ffn(&mut self, l: usize, _: &Unit) -> Result<()> {
-        self.engine.dispatch(
-            Key::FeedForward(l),
-            Cycle::Prefill,
-            false,
-            self.rows,
-            self.heads,
-            self.taps,
-        )
+    fn local_ffn(&mut self, l: usize, u: &Unit) -> Result<()> {
+        self.engine
+            .dispatch_prefill(Stage::FeedForward(l), u.rows.len(), &[], 0, &[])
     }
     fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
         anyhow::bail!("Glimmer has no routed layers")
@@ -282,18 +434,30 @@ impl PrefillHooks for Prefill<'_, '_> {
     fn land_experts(&mut self, _: usize, _: &Unit, t: Self::Ticket) -> Result<()> {
         match t {}
     }
-    fn end_unit(&mut self, _: &Unit) -> Result<()> {
-        if self.heads.is_empty() && !self.engine.taps_last_layer() {
+    fn end_unit(&mut self, u: &Unit) -> Result<()> {
+        let unit_taps = unit_tap_slices(u.rows.clone(), self.call_taps);
+        if !self.packed_heads.is_empty() {
+            return self.engine.dispatch_prefill(
+                Stage::Head,
+                u.rows.len(),
+                self.packed_heads,
+                0,
+                &unit_taps,
+            );
+        }
+        let lo = u.rows.start.max(self.logit_start);
+        let hi = u.rows.end;
+        let heads: Vec<usize> = if lo < hi {
+            (lo - u.rows.start..hi - u.rows.start).collect()
+        } else {
+            Vec::new()
+        };
+        if heads.is_empty() && (!self.engine.taps_last_layer() || unit_taps.is_empty()) {
             return Ok(());
         }
-        self.engine.dispatch(
-            Key::Head,
-            Cycle::Prefill,
-            false,
-            self.rows,
-            self.heads,
-            self.taps,
-        )
+        let dst_row = lo.saturating_sub(self.logit_start);
+        self.engine
+            .dispatch_prefill(Stage::Head, u.rows.len(), &heads, dst_row, &unit_taps)
     }
     fn commit_unit(&mut self, _: &Unit) -> Result<()> {
         Ok(())
@@ -467,7 +631,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         }
         self.step(
             &mut [(p, tokens)],
-            Cycle::Prefill,
+            StepMode::Prefill,
             pool,
             logit_rows,
             Vec::new(),
@@ -511,7 +675,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             .map(|s| (&mut *s.placement, s.tokens))
             .collect::<Vec<_>>();
         let logits = self
-            .step(&mut inputs, Cycle::Prefill, pool, members, segments, &taps)?
+            .step(&mut inputs, StepMode::Prefill, pool, members, segments, &taps)?
             .context("missing Glimmer packed logits")?;
         if let Some(draft) = draft {
             commit_prefill_packed_draft(sequences, &planned, |rows| draft.update_batch(rows))?;
@@ -556,7 +720,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             let logits = self
                 .step(
                     &mut [(p, strip)],
-                    Cycle::Prefill,
+                    StepMode::Prefill,
                     pool,
                     strip.len(),
                     Vec::new(),
@@ -584,27 +748,29 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         let rows = sequences.iter().map(|(_, t)| t.len()).sum();
         self.step(
             sequences,
-            if speculative {
-                Cycle::Verify
-            } else {
-                Cycle::Decode
-            },
+            StepMode::verify(speculative),
             pool,
             rows,
             Vec::new(),
             &[],
         )
     }
+    /// Teacher-forced probe scoring and decode-shaped cold replay: runs eagerly
+    /// at exact `live_rows` without capturing or replaying serving graphs
+    /// (`Backend::score_device` contract).
     fn score_device(
         &self,
         sequences: &mut [(&mut Placement, &[u32])],
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
         let rows = sequences.iter().map(|(_, t)| t.len()).sum();
-        self.step(sequences, Cycle::Other, pool, rows, Vec::new(), &[])
+        self.step(sequences, StepMode::score(), pool, rows, Vec::new(), &[])
     }
-    fn verify_bucket_rows(&self, _: usize, _: bool) -> usize {
-        self.engine.borrow().width()
+    fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
+        self.engine.borrow().verify_bucket_rows(rows)
+    }
+    fn verify_explore_bucket(&self, rows: usize) -> Option<usize> {
+        Some(self.engine.borrow().verify_bucket_rows(rows))
     }
     fn verify_attention_trace(
         &self,
@@ -1233,5 +1399,128 @@ mod tests {
         assert!(!d0.ready && d0.valid_from == 999 && d0.anchor.is_none());
         assert!(!d2.ready && d2.valid_from == 200 && d2.anchor.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn multi_unit_prefill_tap_slices_preserve_call_relative_offsets() -> Result<()> {
+        // 1. Unpacked BMS split <= TAP_ROWS (start=60, count=2000 -> units 0..4 and 4..2000):
+        //    unit 0 writes tap rows 0..4, unit 1 writes tap rows 4..2000 (NEVER offset 0!).
+        let units_small = crate::shared::bms_seal::call_units(true, 60, 2000, 4096, 1, 52)?;
+        assert_eq!(units_small.len(), 2);
+        assert_eq!(units_small[0].rows, 0..4);
+        assert_eq!(units_small[1].rows, 4..2000);
+        let call_taps_small = [(0usize, 2000usize, 0usize)];
+        assert_eq!(
+            unit_tap_slices(units_small[0].rows.clone(), &call_taps_small),
+            vec![(0, 4, 0)]
+        );
+        assert_eq!(
+            unit_tap_slices(units_small[1].rows.clone(), &call_taps_small),
+            vec![(0, 1996, 4)]
+        );
+
+        // 2. Unpacked BMS split > TAP_ROWS (start=60, count=3000 -> units 0..4 and 4..3000;
+        //    call_taps = [(952, 2048, 0)]): unit 0 is skipped, unit 1 taps local 948..2996 -> 0..2048.
+        let units_large = crate::shared::bms_seal::call_units(true, 60, 3000, 4096, 1, 52)?;
+        assert_eq!(units_large.len(), 2);
+        let call_taps_large = [(3000 - TAP_ROWS, TAP_ROWS, 0)];
+        assert_eq!(
+            unit_tap_slices(units_large[0].rows.clone(), &call_taps_large),
+            Vec::<(usize, usize, usize)>::new()
+        );
+        assert_eq!(
+            unit_tap_slices(units_large[1].rows.clone(), &call_taps_large),
+            vec![(948, TAP_ROWS, 0)]
+        );
+
+        // 3. Three-unit split straddling tap_start (0..4, 4..1024, 1024..3000; tap_start=952):
+        //    reconstructs exact call rows 952..3000 into tap rows 0..2048 with zero gap/overlap.
+        let mut reconstructed = vec![usize::MAX; TAP_ROWS];
+        for unit_rows in [0..4, 4..1024, 1024..3000] {
+            for (local_first, n, tap_dst) in unit_tap_slices(unit_rows.clone(), &call_taps_large) {
+                for i in 0..n {
+                    assert_eq!(reconstructed[tap_dst + i], usize::MAX, "tap row overwrite");
+                    reconstructed[tap_dst + i] = unit_rows.start + local_first + i;
+                }
+            }
+        }
+        assert_eq!(reconstructed, (952..3000).collect::<Vec<_>>());
+
+        // 4. Packed multi-member tap slices split across units preserve distinct member offsets.
+        let packed_taps = [(0usize, 512usize, 0usize), (512, 1024, 512)];
+        assert_eq!(
+            unit_tap_slices(0..600, &packed_taps),
+            vec![(0, 512, 0), (512, 88, 512)]
+        );
+        assert_eq!(
+            unit_tap_slices(600..1536, &packed_taps),
+            vec![(0, 936, 600)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bms_step_guard_rejects_page_crossing_duplicate_slots_and_shared_pages() -> Result<()> {
+        let mut a = Placement {
+            slot: 0,
+            pages: vec![1, 2],
+            len: 60,
+            media: None,
+        };
+        let mut b = Placement {
+            slot: 1,
+            pages: vec![3, 4],
+            len: 62,
+            media: None,
+        };
+        // Exact fill to 64 succeeds on BMS and non-BMS.
+        validate_bms_step(&[(&mut a, &[10, 11, 12, 13]), (&mut b, &[20, 21])], true)?;
+        // Crossing the 64-token page boundary fails closed on BMS, succeeds on non-BMS.
+        let cross = validate_bms_step(&[(&mut a, &[10, 11, 12, 13, 14])], true).unwrap_err();
+        assert!(cross.to_string().contains("open page"), "{cross}");
+        validate_bms_step(&[(&mut a, &[10, 11, 12, 13, 14])], false)?;
+
+        // Splitting the same crossing span via `bms_seal::append_pieces` keeps every piece legal.
+        let tokens = [10u32, 11, 12, 13, 14, 15, 16];
+        let start = a.len;
+        for piece in crate::shared::bms_seal::append_pieces(start..start + tokens.len(), true) {
+            a.len = piece.start;
+            let slice = &tokens[piece.start - start..piece.end - start];
+            validate_bms_step(&[(&mut a, slice)], true)?;
+        }
+        a.len = 60;
+
+        // Duplicate slot in the same BMS step fails closed.
+        b.slot = 0;
+        assert!(validate_bms_step(&[(&mut a, &[10]), (&mut b, &[20])], true).is_err());
+        b.slot = 1;
+
+        // Shared physical open page across two sequences fails closed on BMS.
+        b.pages[0] = 1;
+        assert!(validate_bms_step(&[(&mut a, &[10]), (&mut b, &[20])], true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn step_mode_routing_keeps_score_device_eager_and_restricts_graphed_cycles() {
+        let decode = StepMode::verify(false);
+        let verify = StepMode::verify(true);
+        let score = StepMode::score();
+        let prefill = StepMode::Prefill;
+
+        assert_eq!(decode, StepMode::Graphed(DecodeCycle::Decode));
+        assert_eq!(verify, StepMode::Graphed(DecodeCycle::Verify));
+        assert_eq!(score, StepMode::ScoreEager);
+
+        assert!(decode.uses_graph_bank() && verify.uses_graph_bank());
+        assert!(!score.uses_graph_bank() && !prefill.uses_graph_bank());
+
+        assert!(decode.advances_frontier() && score.advances_frontier() && prefill.advances_frontier());
+        assert!(!verify.advances_frontier());
+
+        assert_eq!(DecodeCycle::Decode.into_cycle(), Cycle::Decode);
+        assert_eq!(DecodeCycle::Verify.into_cycle(), Cycle::Verify);
+        assert_ne!(DecodeCycle::Decode.into_cycle(), Cycle::Other);
+        assert_ne!(DecodeCycle::Verify.into_cycle(), Cycle::Other);
     }
 }

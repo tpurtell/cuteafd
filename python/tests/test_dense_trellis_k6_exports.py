@@ -802,6 +802,22 @@ def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks_of_qwen4_moe(mo
     assert {stem for stem, abi in bound.items() if abi == 1} == {item[1] for item in cores} | {s["core_program"] for s in stacks}, \
         "cores read the checkpoint's row scales"
 
+    # Opt-in `glimmer` family token adds Muse-Glimmer's 10 #1111 prequant cores + 5 input steps
+    # (K in {2048, 4096, 6656, 9984, 19968}; K=6656 owner N=19968) without altering default Qwen4 MoE-only exports.
+    glimmer_work = [("dense_trellis_k6", *item) for item in module["programs"](families=("glimmer",), input_dtype="bf16")]
+    glimmer_manifest = {"row_policies": module["row_policies"](("glimmer",))}
+    glimmer_exact = list(glimmer_work)
+    module["add_fitq_a8_decode"](glimmer_work, glimmer_manifest, ("glimmer",), a8_families=("glimmer",))
+    g_added = glimmer_work[len(glimmer_exact):]
+    g_inputs = {item[1]: item for item in g_added if item[2] == "trellis_input_fitq_a8_decode"}
+    g_cores = [item for item in g_added if item[2] == "trellis_linear_fitq_a8_decode_prequant"]
+    assert len(g_inputs) == 5 and len(g_cores) == 10
+    assert g_inputs["trellis_input_k6656_fitq_q4k6_a8_decode"][3]["output_features"] == 19968
+    assert glimmer_manifest["a8_decode_stacks"] == []
+    module["bind_fitq_abi"](glimmer_work, glimmer_manifest)
+    g_bound = {item[1]: item[3].get("fitq_abi") for item in glimmer_work[len(glimmer_exact):]}
+    assert {stem for stem, abi in g_bound.items() if abi == 1} == {item[1] for item in g_cores}
+
 
 QWEN4MOE_GEOMETRIES = {(2048, 8192, 1), (2048, 4096, 1), (4096, 2048, 1), (2048, 512, 1), (2048, 640, 1),
                        (512, 2048, 1), (2048, 248320, 1)}
