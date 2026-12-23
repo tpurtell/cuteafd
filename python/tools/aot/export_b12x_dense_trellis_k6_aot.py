@@ -1083,8 +1083,8 @@ A8_DECODE_STACKS = {
     "glmf": (
         # KDA and FFN read the same H-wide rows. MLA q_a -> kv_a uses
         # the shared input step instead, including in the NextN layer.
-        ("kda_qkv_stack", 4096, (8192, 8192, 8192), True),
-        ("kda_qkv_stack_tp2", 4096, (4096, 4096, 4096), True),
+        ("kda_qk_stack", 4096, (8192, 8192), False),
+        ("kda_qk_stack_tp2", 4096, (4096, 4096), False),
         ("dense_gate_up_stack", 4096, (12288, 12288), True),
         ("dense_gate_up_stack_tp2", 4096, (6144, 6144), True),
         ("shared_gate_up_stack", 4096, (2048, 2048), False),

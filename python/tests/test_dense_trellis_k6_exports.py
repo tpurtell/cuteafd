@@ -2088,6 +2088,16 @@ def _stack_exporter(monkeypatch):
     return plain
 
 
+def test_fitq_a8_decode_stack_geometries_match_native_compiler(monkeypatch):
+    # Both compile_trellis_linear_a8_decode_stacked_aot and
+    # compile_trellis_output_stacked_aot accept only two or four whole matrices.
+    module = _stack_exporter(monkeypatch)
+    for family, stacks in module["A8_DECODE_STACKS"].items():
+        for stem, k, widths, _ in stacks:
+            assert len(widths) in (2, 4), (family, stem, widths)
+            assert all(n > 0 and n % 128 == 0 for n in (k, *widths)), (family, stem, k, widths)
+
+
 @pytest.mark.parametrize("families", [("glmf",), ("hy4f", "glmf", "qwen4moe", "nemochonk")])
 def test_glmf_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch, families):
     module = _stack_exporter(monkeypatch)
@@ -2106,13 +2116,13 @@ def test_glmf_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch, familie
     stacks = manifest["a8_decode_stacks"]
     assert len(stacks) == 12
     assert {(s["input_features"], tuple(s["output_widths"]), s["codebook"], s["bits"]) for s in stacks} == {
-        (4096, (width // ranks,) * count, book, bits)
-        for ranks in (1, 2) for width, count in ((8192, 3), (12288, 2), (2048, 2))
+        (4096, (width // ranks,) * 2, book, bits)
+        for ranks in (1, 2) for width in (8192, 12288, 2048)
         for book, bits in (("fitq_q4k6", 6), ("fitq_plain8", 8))
     }
     for s in stacks:
         widths = tuple(s["output_widths"])
-        counters = widths[0] > 2048
+        counters = widths[0] in (12288, 6144)
         assert added[s["core_program"]]["counter_owner"] == counters
         assert added[s["input_program"]]["output_features"] == s["input_owner"] == (sum(widths) if counters else 12288)
         assert added[s["output_program"]] == dict(widths=widths, max_rows=64)
@@ -2120,6 +2130,13 @@ def test_glmf_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch, familie
     rows = {(p["input_features"], p["output_features"], p["sharded_side"], p["codebook"]): p
             for p in manifest["row_policies"] if "a8_decode_program" in p}
     assert len(rows) == 2 * (len(module["GLMF_SHAPES"]) - 1)
+    for s in stacks:
+        n = s["output_widths"][0]
+        if n in (8192, 4096):
+            assert s["stack"] == ("kda_qk_stack" if n == 8192 else "kda_qk_stack_tp2")
+            v = rows[4096, n, 1, s["codebook"]]
+            assert v["a8_decode_input"] == s["input_program"]
+            assert not added[v["a8_decode_program"]]["counter_owner"]
     for book in ("fitq_q4k6", "fitq_plain8"):
         q, kv = (rows[4096, n, 1, book] for n in (1536, 512))
         assert q["a8_decode_input"] == kv["a8_decode_input"]

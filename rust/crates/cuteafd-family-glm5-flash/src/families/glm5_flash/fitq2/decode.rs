@@ -32,12 +32,19 @@ pub(crate) fn bind<'a>(
     Ok(())
 }
 
+pub(crate) struct Stack<'a> {
+    programs: A8Stack<'a>,
+    /// A non-counter V may consume the preceding QK activation only if
+    /// this is also its own input program.
+    pub(crate) input_program: String,
+}
+
 /// Distinct layers share programs by geometry. An ordered list of resident
 /// payloads identifies a bound group without reading signs during decode.
 #[derive(Default)]
 pub(crate) struct Stacks<'a> {
-    programs: BTreeMap<A8StackKey, A8Stack<'a>>,
-    groups: BTreeMap<Vec<usize>, A8StackKey>,
+    programs: BTreeMap<A8StackKey, Stack<'a>>,
+    groups: BTreeMap<[usize; 2], A8StackKey>,
 }
 
 impl<'a> Stacks<'a> {
@@ -64,43 +71,57 @@ impl<'a> Stacks<'a> {
         let Some(key) = stack_key(&matrices)? else {
             return Ok(());
         };
-        let payloads = weights
-            .iter()
-            .map(|w| w.payload.buffer.ptr as usize)
-            .collect();
+        let payloads = [0, 1].map(|i| weights[i].payload.buffer.ptr as usize);
         self.groups.insert(payloads, key.clone());
         if let std::collections::btree_map::Entry::Vacant(entry) = self.programs.entry(key.clone())
         {
-            entry.insert(A8Stack::load(programs, key, rows.min(STRIPE))?);
+            let stack = A8Stack::load(programs, key, rows.min(STRIPE))?;
+            // A8Stack::load validated this unique record and its three linked programs.
+            // The single-matrix policy need not name the stack's input program.
+            let key = stack.key();
+            let widths = serde_json::json!(key.widths());
+            let input = programs.family_metadata("dense_trellis_k6")?["a8_decode_stacks"]
+                .as_array()
+                .and_then(|stacks| {
+                    stacks.iter().find(|s| {
+                        s["input_features"] == key.input()
+                            && s["output_widths"] == widths
+                            && s["bits"] == weights[0].width()
+                            && s["codebook"] == key.codebook()
+                    })
+                })
+                .and_then(|s| s["input_program"].as_str())
+                .context("GLM Flash INT8 stack input program")?;
+            entry.insert(Stack {
+                programs: stack,
+                input_program: format!("dense_trellis_k6_{input}"),
+            });
         }
         Ok(())
     }
 
     pub(crate) fn cover(&self, layout: &mut ProjectionScratchLayout) -> Result<()> {
         for (key, stack) in &self.programs {
-            cover_stack(layout, key, stack.scratch_bytes())?;
+            cover_stack(layout, key, stack.programs.scratch_bytes())?;
         }
         Ok(())
     }
 
-    pub(crate) fn get(&self, group: &[(&CoreWeights<'_>, Buffer)]) -> Option<&A8Stack<'a>> {
-        let mut payloads = [0; 3];
-        let ordered = payloads.get_mut(..group.len())?;
-        for (slot, (weight, _)) in ordered.iter_mut().zip(group) {
-            *slot = weight.payload.buffer.ptr as usize;
-        }
-        self.programs.get(self.groups.get(&*ordered)?)
+    pub(crate) fn get(&self, pair: [&CoreWeights<'_>; 2]) -> Option<&Stack<'a>> {
+        let ordered = pair.map(|w| w.payload.buffer.ptr as usize);
+        self.programs.get(self.groups.get(&ordered)?)
     }
 }
 
 pub(crate) fn launch(
-    stack: &A8Stack<'_>,
-    matrices: &[(&CoreWeights<'_>, Buffer)],
+    stack: &Stack<'_>,
+    matrices: &[(&CoreWeights<'_>, Buffer); 2],
     rows: usize,
     input: Buffer,
     scratch: &ProjectionScratch<'_>,
     stream: *mut c_void,
 ) -> Result<()> {
+    let stack = &stack.programs;
     let key = stack.key();
     let pitch = key.output() * 2;
     let input_pitch = key.input() * 2;
@@ -112,12 +133,8 @@ pub(crate) fn launch(
         "GLM Flash INT8 stack row or input extent"
     );
     let joined = view(scratch.buffers["rotated"], 0, rows * pitch)?;
-    let mut payloads = [Buffer::default(); 3];
-    let mut svhs = [Buffer::default(); 3];
-    ensure!(
-        matrices.len() <= payloads.len(),
-        "unexpected GLM Flash stack"
-    );
+    let mut payloads = [Buffer::default(); 2];
+    let mut svhs = [Buffer::default(); 2];
     for (i, (&(w, dst), &width)) in matrices.iter().zip(key.widths()).enumerate() {
         ensure!(
             w.shape == [width, key.input()]
@@ -138,8 +155,8 @@ pub(crate) fn launch(
             A8StackBuffers {
                 input: view(input, start * input_pitch, count * input_pitch)?,
                 suh: first.suh.buffer,
-                payloads: &payloads[..matrices.len()],
-                svhs: &svhs[..matrices.len()],
+                payloads: &payloads,
+                svhs: &svhs,
                 scratch: scratch.buffers["a8_decode"],
                 accumulator: scratch.buffers["accumulator"],
                 output: view(joined, start * pitch, count * pitch)?,

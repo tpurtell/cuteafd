@@ -31,7 +31,7 @@ impl CoreInventory {
 }
 
 pub const STACK_GROUPS: [&[&str]; 3] = [
-    &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+    &["self_attn.q_proj", "self_attn.k_proj"],
     &["mlp.gate_proj", "mlp.up_proj"],
     &["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"],
 ];
@@ -42,7 +42,8 @@ pub const STACK_GROUPS: [&[&str]; 3] = [
 /// sign_in record into each suh. The engine rechecks the resident bytes and
 /// program identity with input_classes before binding the stack.
 pub fn stack_key<T: Eq>(matrices: &[([usize; 2], usize, &str, Option<T>)]) -> Result<Option<A8StackKey>> {
-    let &(shape, bits, book, ref class) = matrices.first().context("empty GLM Flash stack")?;
+    ensure!(matrices.len() == 2, "GLM Flash INT8 decode stacks are pairs");
+    let (shape, bits, book, ref class) = matrices[0];
     if matrices.iter().any(|&(_, b, c, _)| (b, c) != (bits, book)) {
         return Ok(None);
     }

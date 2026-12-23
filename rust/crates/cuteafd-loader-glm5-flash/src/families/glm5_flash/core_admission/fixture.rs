@@ -78,7 +78,10 @@ pub fn package(
             .iter()
             .map(|(k, widths)| (*k, widths.iter().sum(), 1, Some(widths))),
     ) {
-        let owner = if group.is_some() {
+        // Only the dense gate/up pair gets a dedicated input program.
+        // KDA QK and the shared expert use the same input as single projections.
+        let dedicated = group.is_some() && k == 4096 && matches!(n, 24576 | 12288);
+        let owner = if dedicated {
             n
         } else {
             shapes
@@ -93,7 +96,7 @@ pub fn package(
         } else {
             format!("k{k}_n{n}_s{side}")
         };
-        let input = if group.is_some() {
+        let input = if dedicated {
             format!("input_{stem}")
         } else {
             format!("a8_input_{k}")
@@ -108,21 +111,18 @@ pub fn package(
             "activation_precision":"int8_k128","codebook":book}),
             json!({"scratch":fitq_a8_decode_scratch_bytes(64,k,owner)?}),
         );
+        let counters = dedicated || (group.is_none() && owner == n);
         let mut geometry = json!({"abi_version":1,"fitq_abi":1,"input_features":k,"output_features":n,
             "bits":6,"codebook":book,"sharded_side":side,"rotation_count":1,"max_rows":64,
             "exact_row_cap":64,"input_dtype":"bf16","activation_precision":"int8_k128",
-            "prequant_input":true,"counter_owner":owner==n});
+            "prequant_input":true,"counter_owner":counters});
         let pointers = if let Some(widths) = group {
             let output = format!("output_{stem}");
             geometry["output_widths"] = json!(widths);
-            let outputs = if widths.len() == 3 {
-                vec!["input", "svh_0", "svh_1", "svh_2", "output"]
-            } else {
-                vec!["input", "svh_0", "svh_1", "output"]
-            };
+            ensure!(widths.len() == 2, "expected a GLM Flash pair");
             add(
                 output.clone(),
-                outputs,
+                vec!["input", "svh_0", "svh_1", "output"],
                 2,
                 64,
                 json!({"max_rows":64,"exact_row_cap":64,
@@ -131,11 +131,7 @@ pub fn package(
             );
             stacks.push(json!({"stack":stem,"input_features":k,"output_widths":widths,"bits":6,"codebook":book,
                 "input_program":input,"input_owner":owner,"core_program":core,"output_program":output}));
-            if widths.len() == 3 {
-                vec!["payload_0", "payload_1", "payload_2", "scratch", "output"]
-            } else {
-                vec!["payload_0", "payload_1", "scratch", "output"]
-            }
+            vec!["payload_0", "payload_1", "scratch", "output"]
         } else {
             vec!["payload", "scratch", "output"]
         };
@@ -145,7 +141,7 @@ pub fn package(
             2,
             64,
             geometry,
-            json!({"scratch":fitq_a8_decode_core_scratch_bytes(64,k,n,owner==n)?}),
+            json!({"scratch":fitq_a8_decode_core_scratch_bytes(64,k,n,counters)?}),
         );
     }
     for ranks in [1, 2] {
@@ -247,12 +243,58 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
                 ));
             }
         }
-        for (n, count) in [(8192, 3), (12288, 2), (2048, 2)] {
-            groups.push((4096, vec![n / ranks; count]));
+        for n in [8192, 12288, 2048] {
+            groups.push((4096, vec![n / ranks; 2]));
         }
     }
     let manifest = package(&cfg, &shapes, Some((4096, 154880)), &groups)?;
+    // Isolate the KDA ingress so the wider dense gate/up allocation cannot
+    // mask a stale QKV or missing QK reservation. V writes its own output.
+    let mut kda = core.clone();
+    kda.projections.retain(|stem, _| {
+        ["q", "k", "v"]
+            .iter()
+            .any(|p| stem.ends_with(&format!("self_attn.{p}_proj")))
+    });
+    assert_eq!(kda.projections.len(), 3);
+    // W = 8192 / ranks. QK joins 2W BF16 columns across R rows, the
+    // accumulator holds 64 * 2W F32, and V needs at most R * W F32.
+    // Add 65536 + 8 + 64 fixed bytes and max(4 * 4 * R * W split bytes,
+    // 12_862_208 bytes of K4096, N12288 shared input scratch).
+    for (ranks, rows, joined, accumulator, bytes) in [
+        (1, 64, 2_097_152, 4_194_304, 19_219_272),
+        (1, 128, 4_194_304, 4_194_304, 25_231_432),
+        (2, 64, 1_048_576, 2_097_152, 16_073_544),
+        (2, 128, 2_097_152, 2_097_152, 17_122_120),
+    ] {
+        let charges = CoreCharges::from_package(
+            &cfg,
+            &kda,
+            cfg.layers,
+            ranks,
+            None,
+            64,
+            1,
+            rows,
+            None,
+            false,
+            CorePrecision {
+                fitq_decode: Policy::Int8,
+                ..CorePrecision::EXACT
+            },
+            &[188, 188],
+            &manifest,
+        )?;
+        for rank in charges.ranks {
+            let decoded = rank.decode.unwrap();
+            assert_eq!(decoded.extents["rotated"], joined);
+            assert_eq!(decoded.extents["accumulator"], accumulator);
+            assert_eq!(decoded.extents["a8_decode"], 12_862_208);
+            assert_eq!(decoded.bytes()?, bytes);
+        }
+    }
     for suffix in [
+        Some("self_attn.k_proj.weight"),
         Some("self_attn.v_proj.weight"),
         Some("mlp.up_proj.weight"),
         Some("mlp.shared_experts.up_proj.weight"),
@@ -286,6 +328,11 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
                 )
             };
             plan(Policy::Exact)?;
+            if suffix == Some("self_attn.v_proj.weight") {
+                // V can always quantize its own input, even if Q and K stack.
+                plan(Policy::Int8)?;
+                continue;
+            }
             let err = plan(Policy::Int8).unwrap_err();
             assert!(
                 format!("{err:#}").contains("sign_in"),
@@ -335,7 +382,7 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
             }
             // Independent per-rank byte totals for this two-layer fixture. Per
             // rank H = 16384 / ranks (MLA q_b and o), N = 24576 / ranks
-            // (KDA QKV and dense gate/up). Fixed overhead = 65536 alignment
+            // (dense gate/up). Fixed overhead = 65536 alignment
             // + 8 table + 2 * H/128 scales. At R rows, exact uses 2*R*H
             // rotated, 4*R*H accumulator and 4*R*4096*(H/1024) split totals.
             // SparkInfer _fitq_a8_decode.a8d_scratch_layout(64,4096,N)

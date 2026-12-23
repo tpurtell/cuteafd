@@ -303,8 +303,16 @@ impl<'a> GlmfEngine<'a> {
             for layer in layers.iter().filter(|l| !l.core.is_empty()) {
                 core_matrices += layer.core.len();
                 for group in same_input(layer) {
-                    reused += reused_rotations(&group.iter().map(|name| self.rotated_class(rank, layer, name, 1, "m64"))
-                        .collect::<Result<Vec<_>>>()?);
+                    let mut classes = group.iter().map(|name| self.rotated_class(rank, layer, name, 1, "m64"))
+                        .collect::<Result<Vec<_>>>()?;
+                    // A stack always rotates once. Its input can differ from
+                    // the one its members would use as individual projections.
+                    if let (Some(a), Some(b)) = (layer.core.get(&group[0]), layer.core.get(&group[1])) {
+                        if let Some(stack) = self.core_rank(rank)?.stacks.get([a, b]) {
+                            for (_, input) in classes[..2].iter_mut().flatten() { *input = &stack.input_program; }
+                        }
+                    }
+                    reused += reused_rotations(&classes);
                 }
             }
         }
@@ -437,26 +445,26 @@ impl<'a> GlmfEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn core_linears(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, matrices: &[(&str, Buffer)],
         input: Buffer, rows: usize, plane: usize, cap: &str) -> Result<()> {
-        let ordered = || {
-            let &(first, out) = matrices.first()?;
-            let mut members = [(layer.core.get(first)?, out); 3];
-            for (slot, &(name, dst)) in members.get_mut(..matrices.len())?.iter_mut().zip(matrices) {
-                *slot = (layer.core.get(name)?, dst);
-            }
-            Some(members)
+        let mut held = None;
+        let mut singles = matrices;
+        let ordered_pair = || {
+            let [first, second, ..] = matrices else { return None; };
+            Some([(layer.core.get(first.0)?, first.1), (layer.core.get(second.0)?, second.1)])
         };
-        if is_decode(cap) {
-            if let Some(members) = ordered() {
-                let group = &members[..matrices.len()];
-                if let Some(stack) = self.core_rank(rank)?.stacks.get(group) {
-                    ensure!(self.active_step_header(rank).is_none(), "GLM Flash INT8 stack requires exact rows");
-                    let scratch = w.core.as_ref().context("GLM Flash INT8 slot")?.scratch.chain()?;
-                    return self.on(rank, || decode::launch(stack, group, rows, input, scratch, self.stream_of(rank)));
-                }
+        if let Some(pair) = ordered_pair().filter(|_| is_decode(cap)) {
+            if let Some(stack) = self.core_rank(rank)?.stacks.get(pair.map(|(w, _)| w)) {
+                ensure!(self.active_step_header(rank).is_none(), "GLM Flash INT8 stack requires exact rows");
+                let scratch = w.core.as_ref().context("GLM Flash INT8 slot")?.scratch.chain()?;
+                self.on(rank, || decode::launch(stack, &pair, rows, input, scratch, self.stream_of(rank)))?;
+                singles = &matrices[2..];
+                if singles.is_empty() { return Ok(()); }
+                // KDA V runs separately. The second stripe overwrites the first
+                // stripe's A8 scratch, so rotated_class returns None above 64 rows.
+                held = self.rotated_class(rank, layer, matrices[1].0, rows, cap)?
+                    .filter(|&(_, input)| input == stack.input_program);
             }
         }
-        let mut held = None;
-        for &(name, output) in matrices {
+        for &(name, output) in singles {
             // A matrix on the MUL1 prefill programs rotates its own rows and leaves none for a neighbour.
             let routed = layer.core.get(name).is_some_and(|weights| self.mul1_runs(rank, w, weights, rows));
             let class = if routed { None } else { self.rotated_class(rank, layer, name, rows, cap)? };
@@ -937,7 +945,7 @@ mod tests {
         let (qkv, mla) = (["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], ["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"]);
         let ffn = ["mlp.gate_proj", "mlp.up_proj"];
 
-        let mut manifest = package(&cfg,&[(K,N,1),(K,12288,1)],None,&[(K,vec![N;3]),(K,vec![N;2])])?;
+        let mut manifest = package(&cfg,&[(K,N,1),(K,12288,1)],None,&[(K,vec![N;2])])?;
         let entries = manifest["programs"].as_array_mut().unwrap();
         // The step programs a workspace's sizes come from.
         for name in ["mhc_pre", "mhc_post_pre_m4096", "kda_m4096", "mla_producer_m4096", "sparse_mla_prefill_m4096", "o_m4096",
@@ -945,9 +953,13 @@ mod tests {
             entries.push(json!({"name": format!("glmf_{name}"), "capacity_rows": 4096, "geometry": {}, "pointers": [], "scalars": [],
                 "scratch_bytes_at_capacity": {}}));
         }
+        // A valid alternative input program with identical scratch geometry.
+        // Reuse must still require the actual QK and V input programs to match.
+        let mut other = entries.iter().find(|p| p["name"] == format!("dense_trellis_k6_a8_input_{K}")).unwrap().clone();
+        other["name"] = json!("dense_trellis_k6_a8_input_other");
+        entries.push(other);
         fixture.register_programs(&library, entries)?;
         fixture.accept_program_launches(&library)?;
-        let programs = library.programs()?.with_manifest_value(manifest.clone())?;
         let mut core = CoreInventory::default();
         for name in qkv.into_iter().chain(mla).chain(ffn) {
             let stem = format!("model.language_model.layers.0.{name}");
@@ -955,7 +967,12 @@ mod tests {
             core.projections.insert(stem.clone(), CoreProjection {stem, bits:FITQ_Q4K6,
                 codebook:Exl3Codebook::FitqF32,shape:[N,K],stored_outputs:N,split:CoreSplit::Output,source_bytes:0});
         }
-        for flipped in [None,Some(mla[1]),Some(qkv[2])] {
+        for (flipped, other_input) in [(None,false),(Some(mla[1]),false),(Some(qkv[1]),false),(Some(qkv[2]),false),(None,true)] {
+            let mut manifest = manifest.clone();
+            if other_input {
+                manifest["families"]["dense_trellis_k6"]["a8_decode_stacks"][0]["input_program"] = json!("a8_input_other");
+            }
+            let programs = library.programs()?.with_manifest_value(manifest.clone())?;
             let matrices = qkv.into_iter().chain(mla).chain(ffn).map(|name|(name,Some(name)==flipped)).collect::<Vec<_>>();
             let layers = vec![layer(device,GlmNextAttention::Kda,FITQ_Q4K6,&matrices)?];
             let head = GlmfHead::Bf16(DeviceAllocation::from_allocation(Allocation::new(device,256,TEST)?));
@@ -968,7 +985,7 @@ mod tests {
             let charges = CoreCharges::from_package(&cfg,&core,1,1,None,64,1,ROWS,None,
                 false,CorePrecision { fitq_decode: Policy::Int8, ..CorePrecision::EXACT },&[188],&manifest)?;
             let startup = engine.bind_core(Some(charges));
-            if flipped==Some(qkv[2]) {
+            if flipped==Some(qkv[1]) {
                 assert!(format!("{:#}",startup.unwrap_err()).contains("suh"));
                 continue;
             }
@@ -987,41 +1004,54 @@ mod tests {
             let layer = &engine.weights.layers[0];
             let group = [0, 1, 2].map(|i| (qkv[i], outputs[i].buffer));
             let stacks = &engine.core_rank(0)?.stacks;
-            let [q, k, v] = group.map(|(name, dst)| (&layer.core[name], dst));
-            assert!(stacks.get(&[q, k, v]).is_some());
-            assert!(stacks.get(&[q, v, k]).is_none());
-            assert!(stacks.get(&[q, k]).is_none());
-            // Incomplete or permuted groups keep the single-projection path.
+            let [q, k, v] = qkv.map(|name| &layer.core[name]);
+            assert!(stacks.get([q, k]).is_some());
+            assert!(stacks.get([q, v]).is_none());
+            assert!(stacks.get([k, q]).is_none());
+            let v_differs = flipped == Some(qkv[2]);
+            assert_eq!(engine.input_rotations()?.reused, if v_differs || other_input { 2 } else { 3 });
+            // A permuted group keeps the single-projection path.
             let permuted = [group[0], group[2], group[1]];
-            for singles in [&group[..2], &permuted[..]] {
-                fixture.record_program_launches(&library)?;
-                engine.core_linears(0, &w, layer, singles, input.buffer, 1, 0, decode_cap(1))?;
-                assert_eq!(fixture.program_launches(&library)?.len(), 1 + 2 * singles.len());
-            }
+            fixture.record_program_launches(&library)?;
+            engine.core_linears(0, &w, layer, &permuted, input.buffer, 1, 0, decode_cap(1))?;
+            assert_eq!(fixture.program_launches(&library)?.len(), if v_differs { 9 } else { 7 });
             // The recorder leaves the stack output untouched. A different byte in each row
-            // and column checks all three subsequent 2D copies, including the second stripe.
+            // and column checks both 2D copies, including the second stripe.
             let pattern = (0..rotated.bytes).map(|i|((i/(2*N))%251) as u8).collect::<Vec<_>>();
             library.copy_h2d(rotated,&pattern)?;
             for rows in [1,32,64,96,128] {
                 fixture.record_program_launches(&library)?;
                 engine.core_linears(0,&w,layer,&group,input.buffer,rows,0,decode_cap(rows))?;
                 let launches = fixture.program_launches(&library)?;
-                assert_eq!(launches.len(),3*rows.div_ceil(64));
-                let [q,k,v] = qkv.map(|name|&layer.core[name]);
-                for (stripe,calls) in launches.chunks_exact(3).enumerate() {
+                let stripes = rows.div_ceil(64);
+                let reuse_v = stripes == 1 && !v_differs && !other_input;
+                let (stack, single) = launches.split_at(3*stripes);
+                assert_eq!(single.len(), if reuse_v { 2 } else { 2*stripes+1 });
+                for (stripe,calls) in stack.chunks_exact(3).enumerate() {
                     let start = stripe*64;
                     assert!(calls.iter().all(|c| c.scalars[0] as usize==(rows-start).min(64)));
                     assert_eq!(calls[0].ptrs,[input.buffer.ptr as usize+start*K*2,q.suh.buffer.ptr as usize,scratch]);
                     assert_eq!(calls[1].ptrs,[q.payload.buffer.ptr as usize,k.payload.buffer.ptr as usize,
-                        v.payload.buffer.ptr as usize,scratch,accumulator]);
+                        scratch,accumulator]);
                     assert_eq!(calls[2].ptrs,[accumulator,q.svh.buffer.ptr as usize,k.svh.buffer.ptr as usize,
-                        v.svh.buffer.ptr as usize,rotated.ptr as usize+start*N*3*2]);
+                        rotated.ptr as usize+start*N*2*2]);
+                    let core = if reuse_v { 0 } else {
+                        let rotate = &single[2*stripe];
+                        assert_eq!(rotate.ptrs,[input.buffer.ptr as usize+start*K*2,v.suh.buffer.ptr as usize,scratch]);
+                        assert_eq!(rotate.scalars[0] as usize,(rows-start).min(64));
+                        2*stripe+1
+                    };
+                    assert_eq!(single[core].ptrs,[v.payload.buffer.ptr as usize,scratch,accumulator+start*N*4]);
+                    assert_eq!(single[core].scalars[0] as usize,(rows-start).min(64));
                 }
-                for (column,output) in outputs.iter().enumerate() {
+                let egress = single.last().unwrap();
+                assert_eq!(egress.ptrs,[accumulator,v.svh.buffer.ptr as usize,outputs[2].buffer.ptr as usize]);
+                assert_eq!(egress.scalars[0] as usize,rows);
+                for (column,output) in outputs[..2].iter().enumerate() {
                     let mut got = vec![0;output.buffer.bytes];
                     library.copy_d2h_quiescent(&mut got,output.buffer)?;
                     for (row,data) in got.chunks_exact(2*N).take(rows).enumerate() {
-                        assert!(data.iter().all(|&b|b==((3*row+column)%251) as u8),"{row} {column}");
+                        assert!(data.iter().all(|&b|b==((2*row+column)%251) as u8),"{row} {column}");
                     }
                 }
                 fixture.record_program_launches(&library)?;
@@ -1033,7 +1063,7 @@ mod tests {
                 let pair = [0,1].map(|i|(mla[i],outputs[i].buffer));
                 engine.core_linears(0,&w,layer,&pair,input.buffer,rows,0,decode_cap(rows))?;
                 let calls = fixture.program_launches(&library)?;
-                assert_eq!(calls.len(),if rows>64 {10} else if flipped.is_some() {6} else {5});
+                assert_eq!(calls.len(),if rows>64 {10} else if flipped==Some(mla[1]) {6} else {5});
                 if rows<=64 {
                     assert_eq!(calls[calls.len()-2].ptrs[0],layer.core[mla[1]].payload.buffer.ptr as usize);
                 }
@@ -1043,7 +1073,7 @@ mod tests {
             engine.core_slot(0,&mut prefill,false,0)?;
             fixture.record_program_launches(&library)?;
             engine.core_linears(0,&prefill,layer,&group,input.buffer,3,0,PREFILL_CAP)?;
-            assert_eq!(fixture.program_launches(&library)?.len(),7);
+            assert_eq!(fixture.program_launches(&library)?.len(),if v_differs {8} else {7});
         }
         Ok(())
     }

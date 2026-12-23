@@ -688,7 +688,7 @@ impl InputLane<'_, '_> {
     ) -> Result<()> {
         let [g, u, _] = self.weights.shared;
         let group = [(g, gate), (u, up)];
-        if let Some(stack) = self.stacks.get(&group) {
+        if let Some(stack) = self.stacks.get([g, u]) {
             return decode::launch(stack, &group, rows, x, &self.scratch, stream.raw);
         }
         self.project(&self.shared[0], g, rows, x, gate, stream, InputStep::Rotate)?;

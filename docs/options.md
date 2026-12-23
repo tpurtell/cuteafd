@@ -1961,11 +1961,11 @@ the routed experts. GLM Flash FITQ 2.0 serving is still pending (`#1133`). On de
   do the attention's `q`, `k`, `v` and `index_qk`. On NemoChonk (`#1148`), every GDP layer's four ingress matrices
   (`wq`, `wk`, `wv`, `wo_gate`) run together as one 4-matrix stacked INT8 launch (zero-copy directly into contiguous
   `[mixed_qkv | gate]` at 1 row, or into `scratch` + 2 strided D2Ds above 1 row), while DSA's `(wq, wk, wv)` reuse
-  `wq`'s rotated+quantized INT8 scratch across `wk` and `wv`. GLM 5.3 Flash stacks KDA `q`, `k`, `v` and each
-  dense or shared gate/up pair. MLA `kv_a` reuses `q_a`'s rotated input for a single stripe when the signs and
-  input program match. On Qwen4 MoE and GLM Flash, a group with mixed codes runs one matrix at a time.
-  NemoChonk's FITQ 2.0 core uses a
-  single uniform code (`fq6` or `plain8`) across all core matrices, so mixed-code cores are refused at load. Matrices
+  `wq`'s rotated+quantized INT8 scratch across `wk` and `wv`. GLM 5.3 Flash stacks the KDA `q`/`k` pair
+  and each dense or shared gate/up pair. KDA `v` runs separately. For up to 64 rows it reuses the pair's INT8
+  input when the signs and input program match. MLA `kv_a` can reuse `q_a`'s input under the same conditions.
+  On Qwen4 MoE and GLM Flash, a group with mixed codes runs one matrix at a time.
+  NemoChonk's FITQ 2.0 core uses a single uniform code (`fq6` or `plain8`) across all core matrices, so mixed-code cores are refused at load. Matrices
   that run as one launch must name the same `sign_in` record in the checkpoint, as they do in every FITQ 2.0 checkpoint
   so far; if they don't, `auto` decodes at 16 bits and `int8` / `core:int8` is refused. On Qwen4 MoE, the start-up line
   `Qwen4 trellis input rotations` counts the groups that run as one launch (`int8_decode_stacks`).

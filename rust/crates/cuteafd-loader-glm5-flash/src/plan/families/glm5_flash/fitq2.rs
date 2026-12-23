@@ -628,8 +628,8 @@ pub(crate) fn routed_layers<'a>(
     Ok(Some(layers))
 }
 
-/// Only stacks share one input unconditionally. MLA checks the actual
-/// resident inputs and can always rotate both separately.
+/// Only stacks share one input unconditionally. KDA V and MLA kv_a
+/// check the resident inputs and can always rotate separately.
 fn check_stack_signs(dense: &[DenseProjectionStaging]) -> Result<()> {
     use crate::families::glm5_flash::core_admission::STACK_GROUPS;
     let mut groups = BTreeMap::new();
