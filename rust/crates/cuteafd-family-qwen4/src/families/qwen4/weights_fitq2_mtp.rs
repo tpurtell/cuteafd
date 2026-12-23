@@ -14,7 +14,8 @@ use cuteafd_loader_placement::{
     plan::{checkpoint::CheckpointView, fitq_decode::{Decode, RoutedPrograms}, fitq_prefill::Policy},
 };
 use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative;
-use cuteafd_loader_qwen4::families::qwen4::fitq2::{package_name, package_root_beside};
+use cuteafd_loader_plan::plan::fitq_bank::package_root_beside;
+use cuteafd_loader_qwen4::families::qwen4::fitq2::package_name;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 

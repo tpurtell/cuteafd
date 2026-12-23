@@ -18,11 +18,7 @@
 use super::{check_draft_target, engine, weights::fitq2_mtp::{DraftExecution, mount_load}, EngineArgs};
 use crate::shared::{
     experts::{
-        exl3::{
-            execution::{Exl3Execution, Exl3Prefill},
-            fitq2 as shared_exl3_fitq2,
-        },
-        rtx::exl3::fitq2::fitq2_rtx_workspace_requests,
+        rtx::exl3::fitq2::RtxRoutedPreflight,
     },
     placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission},
     prefix::HostBudget,
@@ -40,7 +36,7 @@ use cuteafd_loader_io::formats::{
     mapped_preload::{host_memory_before_process, MappedPlacement},
 };
 use cuteafd_loader_placement::{
-    formats::fitq2::{RoutedLayerStaging, RtxWorkspace},
+    formats::fitq2::RoutedLayerStaging,
     placement::{
         attention,
         planner::{
@@ -48,15 +44,14 @@ use cuteafd_loader_placement::{
         },
         reserve, AttentionPlacement, Onboard, SparkWorkingSet,
     },
-    plan::{checkpoint::{Checkpoint, CheckpointTensor, CheckpointView, CoreView}, fitq_decode, fitq_prefill::Policy},
-    V41Exl3Layer,
+    plan::{checkpoint::{Checkpoint, CheckpointTensor, CheckpointView, CoreView}, fitq_decode},
 };
-use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
+use cuteafd_loader_plan::plan::{fitq_bank::package_root_beside, spark_executions::SparkBackend};
 use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
         fitq2::{
-            build_fitq2_qwen_host, fitq2_ple_table_info_from_checkpoint, package_root_beside,
+            build_fitq2_qwen_host, fitq2_ple_table_info_from_checkpoint,
             solve_fitq2_memory_layout_with_draft, spark_census_workspace_bound,
             resolve_decode, Fitq2DraftAdmission,
             Fitq2ExternalDraftBank, Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample,
@@ -342,36 +337,6 @@ pub struct OpenedFitq2 {
     pub spark_reply: SparkReplyFormat,
 }
 
-/// Preflighted Option-C RTX routed-expert plan for one coordinator rank (`Whole` or `Tp2`),
-/// verified via [`fitq2_rtx_workspace_requests`], single rank-wide [`rank_arena_layout`], and
-/// [`Exl3Execution::validate_planned_residencies`] BEFORE any GPU allocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fitq2RtxRoutedPreflight {
-    pub rank: usize,
-    pub package: PathBuf,
-    pub arena_bytes: usize,
-    pub workspace: RtxWorkspace,
-    pub required_budget_bytes: usize,
-    pub layer_ids: Vec<usize>,
-}
-
-impl Fitq2RtxRoutedPreflight {
-    pub(super) fn verify_mount(
-        &self,
-        rank: usize,
-        rows: usize,
-        policy: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
-        layers: &[usize],
-    ) -> Result<()> {
-        ensure!(
-            self.rank == rank && self.workspace.rows == rows
-                && self.workspace.policy == policy && self.layer_ids == layers,
-            "Qwen4 FITQ 2.0 RTX rank {rank} mount differs from preflight rank, rows, policy or layers"
-        );
-        Ok(())
-    }
-}
-
 /// Bind each live package to the exact two workspace requests and packed arena admitted
 /// for this rank. An equal total cannot compensate for a change in either allocation.
 pub(super) fn preflight_admitted_rtx(
@@ -379,7 +344,7 @@ pub(super) fn preflight_admitted_rtx(
     table: &Qwen4Fitq2MemoryTable,
     manifest: &Path,
     device_ids: &[i32],
-) -> Result<Vec<Fitq2RtxRoutedPreflight>> {
+) -> Result<Vec<RtxRoutedPreflight>> {
     ensure!(table.topology == fitq2.topology, "Qwen4 FITQ 2.0 RTX admission topology changed");
     let budgets = table.rtx_ranks.iter()
         .map(|rank| rank.routed_budget_bytes())
@@ -413,7 +378,7 @@ pub fn preflight_fitq2_rtx_routed(
     manifest_path: &Path,
     device_ids: &[i32],
     rtx_routed_budgets: &[usize],
-) -> Result<Vec<Fitq2RtxRoutedPreflight>> {
+) -> Result<Vec<RtxRoutedPreflight>> {
     staging.verify_binding(view, catalog, topology, bank)?;
     ensure!(
         device_ids.len() == topology.rtx_ranks && rtx_routed_budgets.len() == topology.rtx_ranks,
@@ -426,27 +391,12 @@ pub fn preflight_fitq2_rtx_routed(
         return Ok(Vec::new());
     }
 
-    let geometry = ExpertGeometry::QWEN4_MOE;
-    let row_policy = Exl3RowPolicy::for_geometry(geometry);
-    let max_rows = topology.bound_rows();
     let policy = topology.routed_programs(catalog.routed, bank.resolved_prefill.rtx_routed);
     let pkg_root = package_root_beside(manifest_path, &catalog.package_name())?;
-    let capacities = policy.capacities(row_policy, max_rows)?;
 
     let mut out = Vec::with_capacity(topology.rtx_ranks);
     for rank in 0..topology.rtx_ranks {
         let part = topology.rtx_partition(&catalog.geometry, rank)?;
-        let package = pkg_root.join(&part.layout_name);
-        let requests = fitq2_rtx_workspace_requests(
-            geometry,
-            &package,
-            topology.rtx_ranks,
-            max_rows,
-            policy,
-            bank.tile_order,
-        )?;
-        let workspace_bytes = requests[0].checked_add(requests[1])
-            .context("Qwen4 FITQ 2.0 RTX workspace overflow")?;
         let rank_layers = &staging.rtx_routed[rank];
         ensure!(
             rank_layers.len() == topology.onboard_layers,
@@ -454,58 +404,18 @@ pub fn preflight_fitq2_rtx_routed(
             rank_layers.len(),
             topology.onboard_layers
         );
-        let mut residencies = Vec::with_capacity(rank_layers.len());
-        let mut plan_refs = Vec::with_capacity(rank_layers.len());
-        let mut layer_ids = Vec::with_capacity(rank_layers.len());
-        for (layer, layer_plan) in rank_layers {
-            ensure!(
-                !layer_plan.spark,
-                "Qwen4 FITQ 2.0 RTX rank {rank} layer {layer} ({}) requires spark=false staging plan",
-                layer_plan.layer_prefix
-            );
-            shared_exl3_fitq2::verify_fitq2_layer_identity(
-                V41Exl3Layer::Backbone(*layer),
-                layer_plan,
-                Some(view),
-            )?;
-            residencies.push(shared_exl3_fitq2::residency_for_fitq2_layer(
-                V41Exl3Layer::Backbone(*layer),
-                layer_plan,
-            )?);
-            plan_refs.push(layer_plan);
-            layer_ids.push(*layer);
-        }
-        let arena = shared_exl3_fitq2::rank_arena_layout(device_ids[rank], "fitq2", &plan_refs)?;
-        let residency_refs: Vec<&_> = residencies.iter().collect();
-        for &cap in &capacities {
-            Exl3Execution::validate_planned_residencies(
-                &package.join(policy.export(cap)),
-                &residency_refs,
-                geometry,
-            )
-            .with_context(|| format!("Qwen4 FITQ 2.0 RTX rank {rank} m{cap} routed program"))?;
-        }
-        let required_budget_bytes = arena
-            .bytes()
-            .checked_add(workspace_bytes)
-            .context("Qwen4 FITQ 2.0 RTX routed budget overflow")?;
-        ensure!(
-            required_budget_bytes <= rtx_routed_budgets[rank],
-            "Qwen4 FITQ 2.0 RTX rank {rank} routed arena ({}) + workspace ({workspace_bytes}) = \
-             {required_budget_bytes} bytes exceeds admitted budget {} bytes",
-            arena.bytes(),
-            rtx_routed_budgets[rank]
-        );
-        out.push(Fitq2RtxRoutedPreflight {
-            rank,
-            package,
-            arena_bytes: arena.bytes(),
-            workspace: RtxWorkspace {
-                rows: max_rows, policy, requests,
-            },
-            required_budget_bytes,
-            layer_ids,
-        });
+        out.push(RtxRoutedPreflight::check(
+            view,
+            ExpertGeometry::QWEN4_MOE,
+            [rank, topology.rtx_ranks],
+            device_ids[rank],
+            pkg_root.join(&part.layout_name),
+            topology.bound_rows(),
+            policy,
+            bank.tile_order,
+            rank_layers,
+            rtx_routed_budgets[rank],
+        )?);
     }
     Ok(out)
 }
@@ -1362,7 +1272,9 @@ pub(super) mod tests {
         fitq2::{fixture::generate as generate_io_fitq2_fixture, A8Block, MANIFEST},
         mapped_table::table_reactor_workspace_bytes,
     };
+    use crate::shared::experts::exl3::{execution::Exl3Execution, fitq2 as shared_exl3_fitq2};
     use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Policy};
+    use cuteafd_loader_placement::V41Exl3Layer;
     use cuteafd_loader_qwen4::{
         families::qwen4::fitq2::{
             test_fixture::{
@@ -3636,7 +3548,7 @@ pub(super) mod tests {
             }
         }
         for world in [1usize, 2, 4, 8] {
-            assert!(!cuteafd_loader_qwen4::families::qwen4::fitq2::pkg_root_has_spark_layouts(
+            assert!(!cuteafd_loader_plan::plan::fitq_bank::pkg_root_has_spark_layouts(
                 &pkg_root, world
             )?);
         }

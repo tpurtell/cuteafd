@@ -14,6 +14,7 @@ pub mod family;
 pub mod family_policy;
 pub mod files;
 pub mod fitq2;
+pub mod fitq_bank;
 pub mod fp8_prefill;
 pub mod layout;
 pub mod rope;

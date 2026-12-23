@@ -301,7 +301,7 @@ pub const V41_INT8_SPARKS: [usize; 3] = [2, 3, 6];
 /// The codebook whose experts `family` can prefill in int8. `None`: it has no int8 prefill path.
 pub fn int8_codebook(family: &str) -> Option<cuteafd_loader_io::Exl3Codebook> {
     match family {
-        "glm5_flash" | "qwen4_moe" => Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+        "glm5_flash" | "hy4_flash" | "qwen4_moe" => Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
         "deepseek_v41" => Some(cuteafd_loader_io::Exl3Codebook::Mul1),
         _ => None,
     }

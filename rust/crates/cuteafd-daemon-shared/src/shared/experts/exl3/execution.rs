@@ -1501,6 +1501,17 @@ fn layer_pointers(
     Ok(bound)
 }
 
+/// Where the sum reads: an INT8 core that does not finalize leaves its rows in the workspace, not in `fc2`.
+fn bind_sum_input(contract: &super::fitq_ws_a8::Contract, pointers: &mut BTreeMap<String, CuteafdDeviceBuffer>) -> Result<()> {
+    if contract.in_kernel_finalize { return Ok(()); }
+    let workspace = *pointers.get("workspace").context("missing FITQ WS A8 workspace")?;
+    let offset = super::fitq_ws_a8::SUM_INPUT_OFFSET;
+    pointers.insert("fc2_ptr".into(), CuteafdDeviceBuffer {
+        ptr: workspace.ptr.cast::<u8>().wrapping_add(offset).cast(),
+        bytes: workspace.bytes - offset, ..workspace });
+    Ok(())
+}
+
 /// The shared guard every absent slot binds: 64 bytes, 128-byte aligned, zero except the fp32 Q
 /// unit header in bytes 12..16 (`slot_sentinel`), so `guard + 16` reads a valid header.
 fn slot_sentinel(library: &NativeLibrary) -> Result<DeviceAllocation<'_>> {
@@ -2524,13 +2535,7 @@ impl<'a> Exl3Execution<'a> {
                 let bound = weight.fitq_ws_a8_bound(library, meta.hidden, &meta.bits)?;
                 values.insert("accum_shift".into(), super::fitq_ws_a8::accum_shift(meta.intermediate, meta.top_k,
                     contract.accum_bits, bound)?);
-                if !contract.in_kernel_finalize {
-                    let workspace = *pointers.get("workspace").context("missing FITQ WS A8 workspace")?;
-                    let offset = super::fitq_ws_a8::SUM_INPUT_OFFSET;
-                    pointers.insert("fc2_ptr".into(), CuteafdDeviceBuffer {
-                        ptr: workspace.ptr.cast::<u8>().wrapping_add(offset).cast(),
-                        bytes: workspace.bytes - offset, ..workspace });
-                }
+                bind_sum_input(contract, &mut pointers)?;
             }
             // Only the objects this epilogue runs are bound; a partial-reply family never
             // builds the weighted sum, and a fused-sum core has none.
@@ -5014,6 +5019,109 @@ mod tests {
                             assert_eq!((pointer("w13_global"), pointer("w2_global")), (0x10_0010, 0x10_0010));
                         }
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Hy4-flash (#1173): each layer of a package binds the exported launch tables, entry by entry and in the exported
+    /// order, in the slots of its own codes. Layer 1 has three codes; layer 7 has one matrix in fq5 and one expert in fq6.
+    #[test]
+    fn hy4_flash_layers_bind_the_exported_launch_tables_in_order() -> Result<()> {
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+        use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, Catalog, ExpertRank};
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, FITQ2_CODE_LADDER};
+        use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, plan::checkpoint::{CheckpointView, CoreView},
+            V41Exl3Layer};
+        let rare = |name: &str| -> Option<&'static str> {
+            let tail = name.strip_prefix("model.layers.7.mlp.experts.")?;
+            Some(match tail { "300.gate_up" | "300.down" => "fq6", "511.down" => "fq5", _ => "fq1p5" })
+        };
+        let root = tempfile::tempdir()?;
+        fixture::write_with(root.path(), rare, |_| {});
+        let view = CheckpointView::select(root.path(), CoreView::Original)?;
+        let catalog = Catalog::open(&view)?;
+        let geometry = cuteafd_core::ExpertGeometry::HY4_FLASH;
+        // Codes by slot, with how many gate, up and down matrices each has.
+        let expected = [
+            (1, vec![("fq0p75", [171, 171, 170]), ("fq1", [171, 171, 171]), ("fq1p25", [170, 170, 171])]),
+            (7, vec![("fq1p5", [511, 511, 510]), ("fq5", [0, 0, 1]), ("fq6", [1, 1, 1])]),
+        ];
+        for (world, spark) in [(1, false), (2, false), (1, true), (2, true), (4, true)] {
+            for (kernel, capacity) in [(SlotKernel::A16Decode, 80), (SlotKernel::A16Prefill, 256), (SlotKernel::A8Prefill, 256)] {
+                let (compute, dtype) = if spark { ([12, 1], "bf16") } else { ([12, 0], "fp32") };
+                let meta: Manifest = serde_json::from_value(slot_export_manifest(geometry, world, 1, SlotClass::H, kernel,
+                    ExpertTileOrder::InputMajor, compute, dtype, capacity))?;
+                meta.validate_native_contract()?;
+                for (layer, codes) in &expected {
+                    let plan = catalog.routed_layer(&view, *layer, ExpertRank { rank: world - 1, world, spark },
+                        kernel.a8(), ExpertTileOrder::InputMajor)?;
+                    let residency = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(*layer), &plan)?;
+                    meta.validate_residency(&residency, geometry)?;
+                    let address = |name: &str| -> Result<CuteafdDeviceBuffer> {
+                        let index = residency.buffers.iter().position(|buffer| buffer.name == name)
+                            .with_context(|| format!("missing buffer {name}"))?;
+                        Ok(fake(0x1000 * (index + 1), residency.buffers[index].bytes))
+                    };
+                    let owners: Vec<String> = meta.buffers.keys().cloned().chain(["trellis_lut_ptr".into()]).collect();
+                    let owner = |name: &str| owners.iter().position(|owner| owner == name).map(|i| 0x2000_0000 + 0x1000 * i);
+                    let workspace = owners.iter().map(|name| (name.clone(),
+                        fake(owner(name).unwrap(), meta.buffers.get(name).map_or(16, |buffer| buffer.bytes)))).collect();
+                    let down_svh = meta.dispatch(Exl3Epilogue::Sum)?.down_svh;
+                    let (mut pointers, mut values) = meta.layer_bindings(Exl3Epilogue::Sum, down_svh, &workspace, &residency, address,
+                        Some(fake(0x10_0000, 64)))?;
+                    // Certified from the layer's scales when it is mounted.
+                    if kernel.a8() { values.insert("accum_shift".into(), 9); }
+                    if let Some(contract) = meta.fitq_ws_a8()? { bind_sum_input(contract, &mut pointers)?; }
+                    let label = format!("layer {layer} rank {} of {world} spark {spark} {kernel:?}", world - 1);
+                    let pointer = |name: &str| -> Result<usize> {
+                        let region = |name: &str| -> Result<usize> { Ok(address(name)?.ptr as usize) };
+                        if let Some((slot, field)) = name.strip_prefix('t').and_then(|name| name.split_once('_'))
+                            .and_then(|(slot, field)| Some((slot.parse::<usize>().ok()?, field.strip_suffix("_ptr")?))) {
+                            return Ok(match (codes.get(slot), field) {
+                                (Some(_), "w13" | "w2") => region(&format!("tier{slot}_{field}"))?,
+                                (Some(_), "w13_scales" | "w2_scales") => region("dummy_scales")?,
+                                // The scales follow the 16 bytes of the code's unit; fq6 has none.
+                                (Some((code, _)), "w13_global" | "w2_global") => {
+                                    let matrix = field.strip_suffix("_global").unwrap();
+                                    region(&format!("tier{slot}_{matrix}_srow"))? + if *code == "fq6" { 0 } else { 16 }
+                                }
+                                (None, "w13_global" | "w2_global") => 0x10_0010,
+                                (None, "w13" | "w2" | "w13_scales" | "w2_scales") => 0x10_0000,
+                                other => anyhow::bail!("{other:?}"),
+                            });
+                        }
+                        Ok(match name {
+                            "rotation_input_ptr" | "raw_topk_ids" | "topk_weights_ptr" | "route_expert_ids_ptr" => 0,
+                            "descriptor_map_ptr" => region("descriptor_map")?,
+                            "global_to_combined_ptr" | "expert_map_ptr" => region("global_to_combined")?,
+                            "intermediate_rotations_ptr" => region("intermediate_rotations")?,
+                            "svh_ptr" | "down_svh_ptr" => region("down_svh")?,
+                            // On cards the INT8 core leaves the rows to sum 1536 bytes into its workspace.
+                            "fc2_ptr" if kernel.a8() && !spark => owner("workspace").unwrap() + 1536,
+                            "gate_suh_ptr" => region("gate_suh")?,
+                            "up_suh_ptr" => region("up_suh")?,
+                            name => owner(name).or_else(|| owner(name.strip_suffix("_ptr")?)).with_context(|| name.to_owned())?,
+                        })
+                    };
+                    let core = Table::build(&meta.objects[0], &pointers, &values)?;
+                    let sum = Table::build(&meta.objects[1], &pointers, &values)?;
+                    for (object, table) in [(&meta.objects[0], &core), (&meta.objects[1], &sum)] {
+                        for ((name, &bound), index) in object.pointer_slots.iter().zip(&table.pointers).zip(0..) {
+                            assert_eq!(bound as usize, pointer(name)?, "{label}: {} pointer {index} {name}", object.label);
+                        }
+                        assert_eq!(object.pointer_slots.len(), table.pointers.len(), "{label}");
+                    }
+                    // Scalars in exported order: experts, rows and SMs per call, then four slots of each kind.
+                    let marker = |code: &str| FITQ2_CODE_LADDER.iter().find(|(name, _)| *name == code).unwrap().1 as i32;
+                    let slots = |field: &dyn Fn(&(&str, [i32; 3])) -> i32| (0..4).map(|slot| codes.get(slot).map_or(0, field))
+                        .collect::<Vec<_>>();
+                    let tables = [slots(&|(code, _)| marker(code)), slots(&|(_, n)| n[0]), slots(&|(_, n)| n[1]), slots(&|(_, n)| n[2])].concat();
+                    assert_eq!(core.scalars[0], 512, "{label}");
+                    assert_eq!(core.scalars[3..19], tables[..], "{label}");
+                    assert_eq!(core.scalars[19], 512, "{label}");
+                    assert_eq!(core.scalars[20..], if kernel.a8() { vec![9] } else { vec![] }, "{label}");
                 }
             }
         }

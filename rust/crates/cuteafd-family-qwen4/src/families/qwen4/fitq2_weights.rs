@@ -3487,7 +3487,7 @@ mod tests {
         use crate::shared::experts::rtx::{exl3::Exl3Tp2Weights, RtxShard};
         use cuteafd_core::ExpertGeometry;
         use cuteafd_loader_placement::V41Exl3Layer;
-        use cuteafd_loader_qwen4::families::qwen4::fitq2::package_root_beside;
+        use cuteafd_loader_plan::plan::fitq_bank::package_root_beside;
 
         let geom = ExpertGeometry::QWEN4_MOE;
         cuteafd_core::set_expert_geometry(geom).map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;

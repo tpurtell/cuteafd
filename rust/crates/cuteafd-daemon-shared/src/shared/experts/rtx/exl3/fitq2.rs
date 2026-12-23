@@ -24,7 +24,7 @@ use cuteafd_loader_placement::{
     placement::rtx_onboard::routed_capacity_manifest,
     plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms, fitq_prefill::Policy},
 };
-use std::{path::Path, rc::Rc};
+use std::{path::{Path, PathBuf}, rc::Rc};
 
 /// Validate every required capacity manifest in `package` against `(geometry, tp,
 /// policy, tile_order)` (SM120, FP32 sums, Option-C `fitq2_routed_layout`,
@@ -86,6 +86,80 @@ pub fn fitq2_rtx_workspace_requests(
         Exl3Prefill::from(policy.prefill),
         Exl3WorkspaceAlign::for_rtx_geometry(geometry),
     )
+}
+
+/// One RTX rank's routed experts, checked against its installed programs before any GPU allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtxRoutedPreflight {
+    pub rank: usize,
+    pub package: PathBuf,
+    pub arena_bytes: usize,
+    pub workspace: RtxWorkspace,
+    pub required_budget_bytes: usize,
+    pub layer_ids: Vec<usize>,
+}
+
+impl RtxRoutedPreflight {
+    /// `rank` of `tp` cards holds `layers` and binds up to `rows` rows of `package` (the rank layout's directory),
+    /// inside `budget`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check(
+        view: &CheckpointView,
+        geometry: ExpertGeometry,
+        [rank, tp]: [usize; 2],
+        device: i32,
+        package: PathBuf,
+        rows: usize,
+        policy: RoutedPrograms,
+        tile_order: ExpertTileOrder,
+        layers: &[(usize, RoutedLayerStaging)],
+        budget: usize,
+    ) -> Result<Self> {
+        let family = geometry.key();
+        let requests = fitq2_rtx_workspace_requests(geometry, &package, tp, rows, policy, tile_order)?;
+        let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
+        let mut residencies = Vec::with_capacity(layers.len());
+        for (layer, plan) in layers {
+            ensure!(
+                !plan.spark,
+                "{family} FITQ 2.0 RTX rank {rank} layer {layer} ({}) requires spark=false staging plan",
+                plan.layer_prefix
+            );
+            staging::verify_fitq2_layer_identity(V41Exl3Layer::Backbone(*layer), plan, Some(view))?;
+            residencies.push(staging::residency_for_fitq2_layer(V41Exl3Layer::Backbone(*layer), plan)?);
+        }
+        let plans: Vec<&_> = layers.iter().map(|(_, plan)| plan).collect();
+        let arena_bytes = staging::rank_arena_layout(device, "fitq2", &plans)?.bytes();
+        let residencies: Vec<&_> = residencies.iter().collect();
+        for capacity in policy.capacities(Exl3RowPolicy::for_geometry(geometry), rows)? {
+            Exl3Execution::validate_planned_residencies(&package.join(policy.export(capacity)), &residencies, geometry)
+                .with_context(|| format!("{family} FITQ 2.0 RTX rank {rank} m{capacity} routed program"))?;
+        }
+        let required_budget_bytes = arena_bytes.checked_add(workspace_bytes).context("FITQ 2.0 RTX routed budget overflow")?;
+        ensure!(
+            required_budget_bytes <= budget,
+            "{family} FITQ 2.0 RTX rank {rank} routed arena ({arena_bytes}) + workspace ({workspace_bytes}) = \
+             {required_budget_bytes} bytes exceeds admitted budget {budget} bytes"
+        );
+        Ok(Self {
+            rank,
+            package,
+            arena_bytes,
+            workspace: RtxWorkspace { rows, policy, requests },
+            required_budget_bytes,
+            layer_ids: layers.iter().map(|(layer, _)| *layer).collect(),
+        })
+    }
+
+    /// A mount binds exactly what this check saw.
+    pub fn verify_mount(&self, rank: usize, rows: usize, policy: RoutedPrograms, layers: &[usize]) -> Result<()> {
+        ensure!(
+            self.rank == rank && self.workspace.rows == rows
+                && self.workspace.policy == policy && self.layer_ids == layers,
+            "FITQ 2.0 RTX rank {rank} mount differs from preflight rank, rows, policy or layers"
+        );
+        Ok(())
+    }
 }
 
 /// Preload every Option-C FITQ 2.0 routed-expert capacity module on `device` inside
@@ -546,7 +620,8 @@ pub mod fixture {
                 "exclusive_owner": true,
                 "prefill_only": true,
                 "prerotate": true,
-                "broadcast_suh": true,
+                // An export records the one form of its FC1 rows: two per token, or one for both matrices.
+                "broadcast_suh": !spark,
                 "shared_fc1_rotation": spark
             }));
         } else {
