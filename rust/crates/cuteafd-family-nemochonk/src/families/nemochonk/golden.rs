@@ -2899,16 +2899,31 @@ mod tests {
     #[test]
     #[ignore = "requires installed Flash TP1 snapshot, manifest and prompts, no CUDA"]
     fn flash_target_preflight() -> Result<()> {
-        with_kv_request(KvMode::FlashDevice, |_, _| Ok(()))
+        for hosted in [false, true] {
+            with_kv_request(KvMode::Flash { hosted }, |_, _| Ok(()))?;
+        }
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires CUDA, Flash TP1 K1/BMS package and two live Spark workers"]
     fn flash_device_cache_exact() -> Result<()> {
-        with_kv_runtime(KvMode::FlashDevice, |harness, prompts| {
+        flash_cache_exact(false)
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, Flash TP1 K1/BMS package, host cache and two live Spark workers"]
+    fn flash_host_cache_exact() -> Result<()> {
+        flash_cache_exact(true)
+    }
+
+    fn flash_cache_exact(hosted: bool) -> Result<()> {
+        with_kv_runtime(KvMode::Flash { hosted }, |harness, prompts| {
             let layout = target_layout()?;
-            ensure!(harness.adapter.shape().kv.dsa == layout);
-            ensure!(harness.adapter.shape().host_prefix_bytes == 0 && harness.cache.host_config().is_none());
+            let shape = harness.adapter.shape();
+            ensure!(shape.kv.dsa == layout && shape.mtp == 0);
+            ensure!((shape.host_prefix_bytes > 0) == hosted);
+            ensure!(harness.cache.host_config().is_some() == hosted);
             let report = run_cache_exact(harness, prompts)?;
             ensure!(report.all_passed);
             for name in ["exact_aligned_64", "exact_unaligned_100_partial_page", "exact_long_sparse_2113", "markless_cold_len0"] {
@@ -2922,7 +2937,7 @@ mod tests {
     }
 
     enum KvMode {
-        FlashDevice,
+        Flash { hosted: bool },
         Target { hosted: bool },
         I8Draft { hosted: bool },
     }
@@ -2992,16 +3007,16 @@ mod tests {
             "expected text-only model with two cache slots and a 2200-token window"
         );
         // Only these ignored tests override public resolution for integer KV.
-        if matches!(mode, KvMode::FlashDevice) {
+        if matches!(mode, KvMode::Flash { .. }) {
             ensure!(cfg.n_heads == 32 && args.peers.len() == 2 && resolved.ranks() == 1,
                 "Flash requires TP1 and two Spark workers");
             ensure!(resolved.mtp == 0 && !matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8),
-                "Flash device test requires K1 or BMS with MTP off");
+                "Flash cache test requires K1 or BMS with MTP off");
         } else {
             ensure!(cfg.n_heads == 16 && args.peers.is_empty(), "expected local Nano");
         }
         let hosted = match mode {
-            KvMode::FlashDevice => false,
+            KvMode::Flash { hosted } => hosted,
             KvMode::Target { hosted } => {
                 ensure!(resolved.mtp == 0, "target-only tests require MTP off");
                 ensure!(!hosted || layout.bms_layout().is_some(), "target-only host promotion requires BMS");
