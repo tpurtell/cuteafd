@@ -15,7 +15,7 @@ use crate::shared::peer_split::RankDevice;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{TargetSamplingError, TargetSamplingParams};
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdV41SamplerRow, NativeLibrary};
-use cuteafd_loader_io::SafetensorsTensorMetadata;
+use cuteafd_loader_io::{formats::fitq2::Bf16Rows, SafetensorsTensorMetadata};
 use std::ffi::c_void;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -132,13 +132,30 @@ impl EmbedSource {
     }
 }
 
+/// Where the BF16 rows of a table come from, for the rows the host needs after loading.
+enum TableRows {
+    /// The shard is kept open: an open through the sparknest mount costs more than the row reads.
+    Shard { source: EmbedSource, file: std::fs::File },
+    /// A FITQ 2.0 `int8row` table. The checkpoint has no BF16 bytes of it.
+    Decoded(Bf16Rows),
+}
+
+impl TableRows {
+    fn read(&self, rows: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Shard { source, file } =>
+                Ok(file.read_exact_at(out, source.offset + (rows.start * source.hidden * 2) as u64)?),
+            Self::Decoded(table) => table.read_into(rows, out),
+        }
+    }
+}
+
 /// The token embedding table: one device-local or mapped pinned copy.
 pub struct TokenEmbedding<'a> {
     library: &'a NativeLibrary,
-    source: EmbedSource,
-    /// The shard, kept open: an open through the sparknest mount costs more
-    /// than the row reads.
-    file: std::fs::File,
+    vocab: usize,
+    hidden: usize,
+    rows: TableRows,
     table: ResidentWeight<'a>,
     /// An EXLR8 checkpoint's row-FP8 table (the rank-0 vocabulary owner, shared
     /// with its head): gathers decode `bf16(e4m3 * scale)` per row and
@@ -285,7 +302,18 @@ impl<'a> TokenEmbedding<'a> {
         tracing::info!(vocab = source.vocab, hidden = source.hidden, gib = source.bytes() as f64 / (1u64 << 30) as f64,
             ?placement, device_bytes = table.device_bytes(), pinned_bytes = if table.is_host() { source.bytes() } else { 0 },
             elapsed_ms = started.elapsed().as_millis() as u64, "token embedding placement (single residency)");
-        Ok((Self { library, source, file, table, row_fp8: None, host_landing }, result))
+        Ok((Self { library, vocab: source.vocab, hidden: source.hidden, rows: TableRows::Shard { source, file }, table,
+            row_fp8: None, host_landing }, result))
+    }
+
+    /// Decode a FITQ 2.0 `int8row` table to BF16 into `owner`, on the owner's device.
+    pub fn decoded(rows: Bf16Rows, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
+        let _memory_scope = cuteafd_ffi::memory_ledger::scope("embedding");
+        let (device, [vocab, hidden]) = (owner.device, rows.shape());
+        ensure!(rows.row_step() == 1, "an embedding is read row by row");
+        crate::shared::fitq2_staging::upload_bf16_rows(device, &rows, 0..vocab, owner.buffer)?;
+        Ok(Self { library: device.library, vocab, hidden, rows: TableRows::Decoded(rows),
+            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
     }
 
     /// The row-FP8 table of an EXLR8 checkpoint's vocabulary owner (`source`
@@ -317,7 +345,8 @@ impl<'a> TokenEmbedding<'a> {
             && table.buffer().device_id == library.cuda_get_device()? && !table.buffer().ptr.is_null(),
             "native embedding placeholder differs from request");
         tracing::info!(vocab = source.vocab, hidden = source.hidden, "token embedding: checkpoint row-FP8 (single residency)");
-        Ok(Self { library, source, file, table, row_fp8: Some(owner), host_landing: None })
+        Ok(Self { library, vocab: source.vocab, hidden: source.hidden, rows: TableRows::Shard { source, file }, table,
+            row_fp8: Some(owner), host_landing: None })
     }
 
     pub fn placement(&self) -> EmbedPlacement {
@@ -396,39 +425,39 @@ impl<'a> TokenEmbedding<'a> {
     pub fn device_gather(&self) -> bool { true }
 
     pub fn vocab(&self) -> usize {
-        self.source.vocab
+        self.vocab
     }
 
     pub fn hidden(&self) -> usize {
-        self.source.hidden
+        self.hidden
     }
 
     pub fn check(&self, tokens: &[u32]) -> Result<(), TokenIoError> {
-        match tokens.iter().find(|&&t| t as usize >= self.source.vocab) {
-            Some(&token) => Err(TokenIoError::TokenOutOfRange { token, vocab: self.source.vocab }),
+        match tokens.iter().find(|&&t| t as usize >= self.vocab) {
+            Some(&token) => Err(TokenIoError::TokenOutOfRange { token, vocab: self.vocab }),
             None => Ok(()),
         }
     }
 
-    /// The rows of `tokens` read from the shard (BF16 `[tokens, hidden]`):
+    /// The rows of `tokens` read from the checkpoint (BF16 `[tokens, hidden]`):
     /// the bytes every placement reproduces.
     pub fn host_rows(&self, tokens: &[u32]) -> Result<Vec<u8>> {
         self.check(tokens)?;
         ensure!(self.host_landing.as_ref().is_none_or(|landing|
             landing.ready.load(std::sync::atomic::Ordering::Acquire)),
             "host embedding is recorded but not committed");
-        let row = self.source.hidden * 2;
+        let row = self.hidden * 2;
         let mut out = vec![0u8; tokens.len() * row];
         if let Some(owner) = &self.row_fp8 {
             for (slot, &token) in out.chunks_exact_mut(row).zip(tokens) {
-                owner.embedding.host_row(self.library, token as usize, self.source.hidden, slot)?;
+                owner.embedding.host_row(self.library, token as usize, self.hidden, slot)?;
             }
             return Ok(out);
         }
         for (slot, &token) in out.chunks_exact_mut(row).zip(tokens) {
             match &self.table {
                 ResidentWeight::Host { storage, .. } => slot.copy_from_slice(&storage.bytes()[token as usize * row..(token as usize + 1) * row]),
-                ResidentWeight::Device(_) => self.file.read_exact_at(slot, self.source.offset + u64::from(token) * row as u64)?,
+                ResidentWeight::Device(_) => self.rows.read(token as usize..token as usize + 1, slot)?,
             }
         }
         Ok(out)
@@ -438,13 +467,17 @@ impl<'a> TokenEmbedding<'a> {
     pub fn checkpoint_rows(&self, tokens: &[u32]) -> Result<Vec<u8>> {
         if self.row_fp8.is_some() { return self.host_rows(tokens); }
         self.check(tokens)?;
-        let row = self.source.hidden * 2;
+        let row = self.hidden * 2;
         let mut out = vec![0; tokens.len() * row];
         for (&token, bytes) in tokens.iter().zip(out.chunks_exact_mut(row)) {
-            crate::shared::experts::rtx::dense::Rect {
-                name: self.source.tensor_name.clone(), path: self.source.path.clone(), base: self.source.offset,
-                row_bytes: row, rows: token as usize..token as usize + 1, cols: 0..row,
-            }.read(bytes)?;
+            let rows = token as usize..token as usize + 1;
+            match &self.rows {
+                TableRows::Shard { source, .. } => crate::shared::experts::rtx::dense::Rect {
+                    name: source.tensor_name.clone(), path: source.path.clone(), base: source.offset,
+                    row_bytes: row, rows, cols: 0..row,
+                }.read(bytes)?,
+                TableRows::Decoded(table) => table.read_into(rows, bytes)?,
+            }
         }
         Ok(out)
     }
@@ -455,7 +488,7 @@ impl<'a> TokenEmbedding<'a> {
         if copies == 1 {
             return Ok(rows);
         }
-        let row = self.source.hidden * 2;
+        let row = self.hidden * 2;
         let mut out = Vec::with_capacity(rows.len() * copies);
         for r in rows.chunks_exact(row) {
             for _ in 0..copies {
@@ -471,7 +504,7 @@ impl<'a> TokenEmbedding<'a> {
     /// on the device from either the local or mapped pinned table.
     pub fn embed(&self, tokens: &[u32], ids: CuteafdDeviceBuffer, copies: usize, out: CuteafdDeviceBuffer,
         stream: *mut c_void) -> Result<()> {
-        ensure!(!tokens.is_empty() && out.bytes >= tokens.len() * copies * self.source.hidden * 2,
+        ensure!(!tokens.is_empty() && out.bytes >= tokens.len() * copies * self.hidden * 2,
             "embedding of {} rows x {copies} exceeds its output", tokens.len());
         self.check(tokens)?;
         ensure!(ids.bytes >= tokens.len() * 4, "token id buffer of {} bytes for {} ids", ids.bytes, tokens.len());
@@ -505,7 +538,7 @@ impl<'a> TokenEmbedding<'a> {
         if let Some(owner) = &self.row_fp8 {
             ensure!(index.is_null() && fallback.is_null(),
                 "the row-FP8 embedding gathers plain ids (no index or fallback)");
-            return gather_row_fp8_copies(rows, self.source.hidden, copies, out, scratch, device, |op| {
+            return gather_row_fp8_copies(rows, self.hidden, copies, out, scratch, device, |op| {
                 match op {
                     // SAFETY: the caller retains ids, output and optional scratch through this stream.
                     EmbeddingOp::Gather(output) => unsafe { owner.embed(ids.cast_mut(), output, rows, stream) },
@@ -518,7 +551,7 @@ impl<'a> TokenEmbedding<'a> {
         }
         let table = self.table.buffer();
         // SAFETY: the caller's contract; the table is a live [vocab, hidden] BF16 buffer.
-        unsafe { self.library.cuda_embed_gather_bf16_async(table.ptr, self.source.vocab, self.source.hidden,
+        unsafe { self.library.cuda_embed_gather_bf16_async(table.ptr, self.vocab, self.hidden,
             ids, index, rows, copies, fallback, out, stream) }
     }
 
@@ -539,11 +572,11 @@ impl<'a> TokenEmbedding<'a> {
         let table = self.table.buffer();
         if live_rows_ptr.is_null() {
             // SAFETY: forwarded from caller contract.
-            return unsafe { self.library.cuda_embed_gather_bf16_async(table.ptr, self.source.vocab, self.source.hidden,
+            return unsafe { self.library.cuda_embed_gather_bf16_async(table.ptr, self.vocab, self.hidden,
                 ids, index, rows, copies, fallback, out, producer.stream) };
         }
         // SAFETY: table, ids, out and live_rows_ptr are live on `producer.device` and ordered on `producer.stream`.
-        unsafe { self.library.cuda_embed_gather_bf16_live_async(table.ptr, self.source.vocab, self.source.hidden,
+        unsafe { self.library.cuda_embed_gather_bf16_live_async(table.ptr, self.vocab, self.hidden,
             ids, index, rows, copies, fallback, out, live_rows_ptr, producer.stream) }
     }
 
@@ -569,13 +602,14 @@ impl<'a> TokenEmbedding<'a> {
     pub fn verify_resident(&self) -> Result<usize> {
         ensure!(self.row_fp8.is_none(), "the row-FP8 table is verified by its owner's checksummed load");
         let table = self.table.buffer();
-        let chunk = 64usize << 20;
+        let row = self.hidden * 2;
+        let chunk = (64usize << 20).div_ceil(row) * row;
         let (mut host, mut device) = (vec![0u8; chunk], vec![0u8; chunk]);
-        let total = self.source.bytes();
+        let total = self.vocab * row;
         let mut at = 0;
         while at < total {
             let n = chunk.min(total - at);
-            self.file.read_exact_at(&mut host[..n], self.source.offset + at as u64)?;
+            self.rows.read(at / row..(at + n) / row, &mut host[..n])?;
             // SAFETY: `at + n` lies inside the table.
             let ptr = unsafe { table.ptr.cast::<u8>().add(at) }.cast();
             self.library.copy_d2h_quiescent(&mut device[..n], CuteafdDeviceBuffer { ptr, bytes: n, ..table })?;

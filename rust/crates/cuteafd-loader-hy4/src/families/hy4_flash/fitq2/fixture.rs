@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
-use cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER;
+use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, FITQ2_CODE_LADDER};
 use serde_json::{json, Value};
 
 use super::*;
@@ -152,4 +152,171 @@ pub fn write_with(dir: &Path, code: impl Fn(&str) -> Option<&'static str>, edit:
         records.push((name, -1, record));
     }
     write_package(dir, config, records, edit);
+}
+
+/// The dense shapes with FITQ programs: name, inputs, outputs, and 2 for split inputs.
+pub const PROGRAM_SHAPES: [(&str, usize, usize, usize); 22] = [
+    ("q_a", 3072, 1024, 1),
+    ("q_b_dsa", 1024, 8192, 1),
+    ("q_b_dsa_tp2", 1024, 4096, 1),
+    ("q_b_swa", 1024, 16384, 1),
+    ("kv_b_dsa", 512, 14336, 1),
+    ("kv_b_dsa_tp2", 512, 7168, 1),
+    ("kv_b_swa", 512, 28672, 1),
+    ("gate_dsa", 3072, 8192, 1),
+    ("gate_dsa_tp2", 3072, 4096, 1),
+    ("gate_swa", 3072, 16384, 1),
+    ("o_dsa", 8192, 3072, 1),
+    ("o_dsa_tp2", 4096, 3072, 2),
+    ("o_swa", 16384, 3072, 1),
+    ("o_swa_tp2", 8192, 3072, 2),
+    ("dense_gate_up", 3072, 13824, 1),
+    ("dense_gate_up_tp2", 3072, 6912, 1),
+    ("dense_down", 13824, 3072, 1),
+    ("dense_down_tp2", 6912, 3072, 2),
+    ("shared_gate_up", 3072, 1536, 1),
+    ("shared_gate_up_tp2", 3072, 768, 1),
+    ("shared_down", 1536, 3072, 1),
+    ("shared_down_tp2", 768, 3072, 2),
+];
+
+/// The dense part of `PROGRAMS.json` as the exporter writes it for [`PROGRAM_SHAPES`]: `fq6` and `plain8`, INT8
+/// prefill for all but `kv_b`, and a fused decode program for `plain8`. `edit` changes it.
+pub fn programs(edit: impl Fn(&mut Value)) -> Value {
+    let pointers = |names: &[&str]| names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>();
+    let mut programs = BTreeMap::<String, Value>::new();
+    let mut add = |name: &str, rows: usize, points: &[&str], scalars: usize, scratch: Value, mut geometry: Value| {
+        let name = format!("dense_trellis_k6_{name}");
+        geometry["max_rows"] = json!(rows);
+        programs.insert(name.clone(), json!({"name":name,"capacity_rows":rows,"geometry":geometry,
+            "pointers":pointers(points),"scalars":vec![json!({"type":"int32"}); scalars],"scratch_bytes_at_capacity":scratch}));
+    };
+    let mut policies = Vec::new();
+    for (shape, k, n, side) in PROGRAM_SHAPES {
+        for (book, bits, suffix) in [("fitq_q4k6", 6, ""), ("fitq_plain8", 8, "_k8")] {
+            let native = format!("trellis_hy4f_{shape}_{book}{suffix}");
+            let (input, output) = (format!("trellis_input_k{k}_bf16_fitq2"), format!("trellis_output_n{n}_bf16"));
+            let splits = k.div_ceil(1024);
+            let geometry = json!({"abi_version":1,"input_features":k,"output_features":n,"bits":bits,"codebook":book,
+                "sharded_side":side,"split_k_blocks":8,"splits":splits,"input_dtype":"bf16","ctas_per_sm":4,"fitq_abi":1});
+            let with = |more: Value| {
+                let mut geometry = geometry.clone();
+                geometry.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                geometry
+            };
+            add(&input, 4096, &["input", "suh", "rotated", "input_block_scales"], 2, json!({}),
+                json!({"features":k,"input_dtype":"bf16","output_dtype":"bf16","k_order":"fitq2"}));
+            add(&output, 4096, &["input", "svh", "output"], 2, json!({}), json!({"features":n,"output_dtype":"bf16"}));
+            add(&native, 4096, &["rotated_inputs", "payload", "input_block_scales", "partial", "output"], 3,
+                json!({"partial":4096 * splits * n * 4}), with(json!({"rotation_count":1})));
+            let mut policy = json!({"shape":format!("hy4f_{shape}"),"input_features":k,"output_features":n,
+                "sharded_side":side,"codebook":book,"bits":bits,"native_program":native,"native_input":input,
+                "output_program":output});
+            if bits == 8 {
+                let name = format!("{native}_fused");
+                let (points, dtype): (&[&str], _) = if side == 2 { (&["x", "payload", "suh", "scratch", "output"], "raw_f32") }
+                    else { (&["x", "payload", "suh", "svh", "scratch", "output"], "bf16") };
+                add(&name, 129, points, 2, json!({"scratch":129 * (splits * n * 4 + k * 2)}),
+                    with(json!({"fused_transform":true,"output_dtype":dtype,"exact_row_cap":129})));
+                policy["fused_program"] = json!(name);
+            }
+            if !shape.starts_with("kv_b") {
+                let name = format!("{native}_a8");
+                // INT8 rows, a scale per 128 inputs, a bias per row, and the partial sums of up to 160 tiles.
+                let splits = if k >= 1024 { 4 } else { 2 };
+                let scratch = 4096 * k + 4096 * (k / 128) * 4 + 4096 * 4 + 160 * splits * 64 * 64 * 4;
+                add(&name, 4096, &["x", "suh", "payload", "scratch", "output"], 2, json!({"scratch":scratch}),
+                    with(json!({"rotation_count":1,"activation_precision":"int8_k128","fused_h128_ingress":true,"exact_row_cap":4096})));
+                policy["a8_program"] = json!(name);
+            }
+            policies.push(policy);
+        }
+    }
+    let mut out = json!({"families":{"dense_trellis_k6":{"abi_version":1,"fitq_abi":1,"row_policies":policies}},
+        "programs":programs.into_values().collect::<Vec<_>>()});
+    edit(&mut out);
+    out
+}
+
+/// Buffers of the exports of SparkInfer 36ae6875 for Hy4-flash, one row per program.
+#[derive(serde::Deserialize)]
+pub struct RecordedExports {
+    pub buffers: Vec<String>,
+    pub programs: Vec<RecordedExport>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct RecordedExport {
+    /// `slots`, or a two-code package: `pair`, and `k4` for `[4, q4k6]`.
+    pub package: String,
+    pub spark: bool,
+    pub width: usize,
+    pub capacity: u32,
+    pub path: String,
+    /// By [`RecordedExports::buffers`].
+    pub bytes: Vec<u64>,
+    /// The buffers that live in another one.
+    pub aliased: Vec<String>,
+}
+
+pub fn recorded_exports() -> RecordedExports {
+    serde_json::from_str(include_str!("export_buffers.json")).unwrap()
+}
+
+/// Install the programs of `routed` for `cards` and for every rank of `sparks`, with the recorded buffers. Returns the
+/// path of `PROGRAMS.json`, which is empty: only the experts' package is written.
+pub fn write_programs(dir: &Path, routed: Fitq2RoutedPrograms, cards: &[usize], sparks: &[usize]) -> std::path::PathBuf {
+    let programs = dir.join("PROGRAMS.json");
+    std::fs::write(&programs, b"{\"programs\":[]}").unwrap();
+    let package = dir.join("exl3").join(routed::package_name(routed));
+    let layouts = cards.iter().map(|&cards| (format!("rtx-tp{cards}"), cards, false))
+        .chain(sparks.iter().flat_map(|&world| (0..world).map(move |rank| (format!("tp{world}-rank{rank}"), world, true))));
+    for (layout, world, spark) in layouts {
+        for capacity in [1, 16, 80, 128, 256, 1024, 2048, 2752, 4096] {
+            for (suffix, kernel) in [("", if capacity <= 128 { SlotKernel::A16Decode } else { SlotKernel::A16Prefill }),
+                ("-c6", SlotKernel::C6Decode), ("-a8", SlotKernel::A8Prefill)] {
+                let Some(manifest) = export(routed, 1536 / world, spark, capacity, kernel) else { continue };
+                let dir = package.join(&layout).join(format!("m{capacity}{suffix}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            }
+        }
+    }
+    programs
+}
+
+/// The record of one export, or `None` where the exporter makes none.
+fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32, kernel: SlotKernel) -> Option<Value> {
+    let package = match routed {
+        Fitq2RoutedPrograms::Slots(_) => "slots",
+        Fitq2RoutedPrograms::Paired([4, FITQ_Q4K6]) => "k4",
+        Fitq2RoutedPrograms::Paired(_) => "pair",
+    };
+    let c6 = kernel == SlotKernel::C6Decode;
+    if kernel.prefill() != (capacity > 128) || c6 && (spark || package != "slots" || capacity > 80) { return None; }
+    static RECORDED: std::sync::OnceLock<RecordedExports> = std::sync::OnceLock::new();
+    let recorded = RECORDED.get_or_init(recorded_exports);
+    let row = recorded.programs.iter().find(|row| (row.package.as_str(), row.spark, row.width, row.capacity, row.path.as_str())
+        == (package, spark, width, capacity, kernel.path()))?;
+    let buffers: serde_json::Map<_, _> = recorded.buffers.iter().zip(&row.bytes).map(|(name, bytes)| {
+        (name.clone(), json!({"bytes":bytes,"dtype":if name.contains("scratch") { "torch.float32" } else { "torch.float16" },
+            "allocation":if row.aliased.contains(name) { "rotation_gate" } else { name }, "zero_on_create":name == "workspace"}))
+    }).collect();
+    let mut manifest = json!({
+        "capacity":capacity, "hidden":1536, "intermediate":width, "experts":512, "top_k":16, "swiglu_limit":10.0,
+        "compute":[12, u8::from(spark)], "sms":if spark { 48 } else { 188 }, "output_dtype":if spark { "bf16" } else { "fp32" },
+        "codebook":"fitq", "fitq_abi":1, "fitq2_routed_layout":"option_c_input_major", "bits":routed.bits(),
+        "decode_capacity":capacity <= 128, "direct":false, "trellis_lut":{"bytes":4096}, "buffers":buffers
+    });
+    if kernel.a8() {
+        manifest["activations"] = "a8".into();
+        manifest["fitq_ws_a8"] = json!({"shared_fc1_rotation":spark});
+    }
+    if let Fitq2RoutedPrograms::Slots(SlotPrograms { class, .. }) = routed {
+        manifest["native_info_version"] = cuteafd_ffi::SLOT_NATIVE_INFO_VERSION.into();
+        manifest["fitq2_slots"] = json!({"abi_version":1, "slot_count":4, "slot_class":class.name(), "menu":kernel.menu(class),
+            "fitq_code_menu":kernel.menu_mask(class), "tile_order":"input_major", "path":kernel.path()});
+        if let Some(name) = kernel.kernel() { manifest["fitq2_slots"]["kernel"] = name.into(); }
+    }
+    Some(manifest)
 }

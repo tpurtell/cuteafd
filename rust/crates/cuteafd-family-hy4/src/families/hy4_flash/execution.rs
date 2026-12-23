@@ -47,7 +47,7 @@ use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_hy4::{placement::families::hy4_flash::DECODE_ROWS, placement::families::hy4_flash::WIDE_DECODE_ROWS};
 use cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig;
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
+use cuteafd_loader_hy4::families::hy4_flash::{fitq2::dense::DensePrograms, records::KvFormats};
 use cuteafd_loader_io::formats::mapped_table::ReadPriority;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
@@ -2308,6 +2308,7 @@ impl<'a> Hy4Engine<'a> {
         skip_routed_experts: bool,
         onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
         target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
+        fitq2: Option<&DensePrograms>,
     ) -> Result<Self> {
         let context_split = devices.len() == 2 && attention == AttentionPlacement::Context;
         let max_context = crate::families::hy4_common::served_context_tokens(
@@ -2335,6 +2336,7 @@ impl<'a> Hy4Engine<'a> {
             None,
             false,
             target_prefill,
+            fitq2,
         )
     }
 
@@ -2361,6 +2363,7 @@ impl<'a> Hy4Engine<'a> {
         onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
         draft_peer_rows: usize,
         media: crate::shared::vision::push::Contribution,
+        fitq2: Option<&DensePrograms>,
     ) -> Result<Self> {
         Self::new_serving_with_engram(
             devices,
@@ -2385,6 +2388,7 @@ impl<'a> Hy4Engine<'a> {
             None,
             false,
             None,
+            fitq2,
         )
     }
 
@@ -2414,6 +2418,7 @@ impl<'a> Hy4Engine<'a> {
         engram_session: Option<crate::shared::remote_arena_session::SparkEngramServingSession>,
         engram_warm: bool,
         target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
+        fitq2: Option<&DensePrograms>,
     ) -> Result<Self> {
         ensure!((1..=WIDE_DECODE_ROWS as usize).contains(&decode_rows),
             "Hy4-flash split-K decode exports cover at most {WIDE_DECODE_ROWS} rows; got {decode_rows}");
@@ -2448,7 +2453,7 @@ impl<'a> Hy4Engine<'a> {
         // configured decode-row budget.
         let head_rows = max_rows.min(DECODE_ROWS as usize);
         let weights_all =
-            Hy4RankWeights::load_all(devices, programs, checkpoint, &cfg, max_rows, decode_rows, head_rows, media)?;
+            Hy4RankWeights::load_all(devices, programs, checkpoint, &cfg, max_rows, decode_rows, head_rows, fitq2, media)?;
         // SAFETY: checkpoint shard files remain immutable for the duration of the engine.
         let engram = unsafe {
             Hy4EngramHost::open_with_options(

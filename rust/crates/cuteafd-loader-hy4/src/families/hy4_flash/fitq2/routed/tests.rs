@@ -1,0 +1,457 @@
+use super::super::fixture::{recorded_exports, write_programs, write_with};
+use super::*;
+use cuteafd_core::ExecutionOwner;
+use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5};
+use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
+use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
+use std::sync::OnceLock;
+
+struct Package {
+    _dir: tempfile::TempDir,
+    view: CheckpointView,
+    catalog: Catalog,
+}
+
+/// A package whose expert matrices `code` names.
+fn package(code: impl Fn(&str) -> Option<&'static str>) -> Package {
+    let dir = tempfile::tempdir().unwrap();
+    write_with(dir.path(), code, |_| {});
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let catalog = Catalog::open(&view).unwrap();
+    Package { _dir: dir, view, catalog }
+}
+
+/// Every expert's gate/up and down matrix has one of two codes, the second one in every third expert.
+fn pair(codes: [&'static str; 2]) -> impl Fn(&str) -> Option<&'static str> {
+    move |name| {
+        let (_, tail) = name.split_once(".mlp.experts.")?;
+        let expert: usize = tail.split('.').next()?.parse().ok()?;
+        Some(codes[usize::from((expert + usize::from(tail.ends_with(".down"))) % 3 == 0)])
+    }
+}
+
+/// Every code a program decodes: class H without the C6 decode.
+fn mixed() -> &'static Package {
+    static PACKAGE: OnceLock<Package> = OnceLock::new();
+    PACKAGE.get_or_init(|| package(|_| None))
+}
+
+fn paired() -> &'static Package {
+    static PACKAGE: OnceLock<Package> = OnceLock::new();
+    PACKAGE.get_or_init(|| package(pair(["fq3", "fq3p5"])))
+}
+
+fn launch(programs: &Path) -> RoutedRequest<'_> {
+    RoutedRequest { programs, cards: 1, sparks: 0, rows: 4096, decode_rows: 64, prefill: Request::Auto,
+        prefill_reply: SparkReplyFormat::Bf16 }
+}
+
+fn refusal(package: &Package, launch: RoutedRequest<'_>) -> String {
+    format!("{:#}", RoutedBank::open(&package.view, &package.catalog, &launch).unwrap_err())
+}
+
+/// The size recipes against the buffers of the real exports, on both chips and in every width, capacity and path.
+#[test]
+fn recipes_give_the_buffers_of_every_recorded_export() {
+    let recorded = recorded_exports();
+    let mut seen = std::collections::BTreeMap::new();
+    for row in &recorded.programs {
+        let recipe = match (row.package.as_str(), row.spark) {
+            ("slots", spark) => OfflineRecipe::Slots { spark },
+            ("pair", true) => OfflineRecipe::SparkPair,
+            (package, false) => OfflineRecipe::RtxPair { k4: package == "k4" },
+            other => panic!("{other:?}"),
+        };
+        let label = format!("{} spark {} width {} m{} {}", row.package, row.spark, row.width, row.capacity, row.path);
+        let made = offline_capacity_manifest(GEOMETRY, recipe, row.width, 512, row.capacity, row.path == "a8_prefill");
+        let buffers = made["buffers"].as_object().unwrap();
+        assert_eq!(buffers.len(), recorded.buffers.len(), "{label}");
+        let bytes: Vec<_> = recorded.buffers.iter().map(|name| buffers[name]["bytes"].as_u64().unwrap()).collect();
+        assert_eq!(bytes, row.bytes, "{label}: {:?}", recorded.buffers);
+        let aliased: Vec<_> = recorded.buffers.iter().filter(|name| buffers[*name]["allocation"] != ***name).cloned().collect();
+        assert_eq!(aliased, row.aliased, "{label}");
+        *seen.entry((row.package.as_str(), row.spark)).or_insert(0) += 1;
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(),
+        [(("k4", false), 28), (("pair", false), 28), (("pair", true), 27), (("slots", false), 28), (("slots", true), 42)]);
+}
+
+/// The totals are sums over the exported files, made outside this code.
+#[test]
+fn cards_allocate_what_the_exports_record() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (package, routed) in [(mixed(), mixed().catalog.routed_programs()?), (paired(), paired().catalog.routed_programs()?)] {
+        write_programs(dir.path(), routed, &[1, 2], &[]);
+        assert_eq!(package.catalog.routed_programs()?, routed);
+    }
+    let programs = dir.path().join("PROGRAMS.json");
+    for (package, cards, rows, prefill, scratch) in [
+        (mixed(), 1, 4096, Request::Auto, 263_822_948), (mixed(), 1, 4096, Request::Exact, 992_418_876),
+        (mixed(), 2, 4096, Request::Auto, 204_054_116), (mixed(), 2, 4096, Request::Exact, 690_428_988),
+        (mixed(), 1, 2752, Request::Auto, 187_025_444), (mixed(), 2, 2752, Request::Auto, 144_803_876),
+        (paired(), 1, 4096, Request::Auto, 263_822_372), (paired(), 2, 4096, Request::Exact, 690_428_412),
+    ] {
+        let bank = RoutedBank::open(&package.view, &package.catalog,
+            &RoutedRequest { cards, rows, prefill, ..launch(&programs) })?;
+        assert_eq!(bank.programs.prefill, if prefill == Request::Auto { Policy::Int8 } else { Policy::Exact });
+        assert_eq!(bank.card_workspace()?, [scratch, rows * 1536 * 4], "{cards} cards, {rows} rows, {prefill}");
+    }
+    Ok(())
+}
+
+fn executions(rows: u64, waves: u64) -> SparkExecutions {
+    let exports = SparkBackend::Exl3(Exl3RowPolicy::for_geometry(GEOMETRY)).exports();
+    admit_family("hy4_flash", &exports, Some(64), rows, waves).unwrap()
+}
+
+/// Scratch of a Spark's executions of up to `rows` rows, summed outside this code from the exported files.
+fn spark_scratch(slots: bool, sparks: usize, rows: u32, int8: bool) -> u64 {
+    match (slots, sparks, rows, int8) {
+        (true, 1, 80, _) => 26_488_044, (true, 2, 80, _) => 20_589_804, (true, 4, 80, _) => 17_640_684,
+        (true, 1, 128, _) => 38_584_372, (true, 2, 128, _) => 29_147_188, (true, 4, 128, _) => 24_428_596,
+        (true, 1, 4096, false) => 862_375_292, (true, 2, 4096, false) => 560_385_404, (true, 4, 4096, false) => 409_390_460,
+        (true, 1, 4096, true) => 184_908_644, (true, 2, 4096, true) => 125_139_812, (true, 4, 4096, true) => 95_779_684,
+        (false, 1, 80, _) => 26_487_852, (false, 2, 80, _) => 20_589_612, (false, 4, 80, _) => 17_640_492,
+        (false, 1, 128, _) => 38_584_116, (false, 2, 128, _) => 29_146_932, (false, 4, 128, _) => 24_428_340,
+        (false, 1, 4096, false) => 862_374_716, (false, 2, 4096, false) => 560_384_828, (false, 4, 4096, false) => 409_389_884,
+        other => panic!("no recorded total for {other:?}"),
+    }
+}
+
+/// The same bytes with the Sparks' layouts in this build and without them.
+#[test]
+fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> Result<()> {
+    let [with, without] = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let executions = executions(4096, 1);
+    for (package, slots) in [(mixed(), true), (paired(), false)] {
+        let routed = package.catalog.routed_programs()?;
+        write_programs(with.path(), routed, &[1], &SPARK_WORLDS);
+        write_programs(without.path(), routed, &[1], &[]);
+        for sparks in SPARK_WORLDS {
+            for prefill in [Request::Auto, Request::Int8] {
+                if !slots && prefill == Request::Int8 { continue; }
+                let int8 = prefill == Request::Int8;
+                let mut expected = SparkWorkspaceBytes::default();
+                for owner in executions.owners() {
+                    let compiled = if owner.owner == ExecutionOwner::Prefill { 4096 } else { owner.capacity.max(80) };
+                    // A row is 1536 values and 48 scales in FP8 and 16 routes of 8 bytes.
+                    expected.device_bytes += spark_scratch(slots, sparks, compiled, int8) + u64::from(owner.capacity) * (1584 + 128);
+                    expected.pinned_bytes += u64::from(owner.staging_rows) * 128 * u64::from(owner.buffered_units);
+                }
+                for dir in [&with, &without] {
+                    let programs = dir.path().join("PROGRAMS.json");
+                    let bank = RoutedBank::open(&package.view, &package.catalog,
+                        &RoutedRequest { sparks, prefill, ..launch(&programs) })?;
+                    assert_eq!(bank.sparks_installed, std::ptr::eq(dir, &with));
+                    assert_eq!(bank.spark_prefill, if int8 { Policy::Int8 } else { Policy::Exact });
+                    for rank in 0..sparks {
+                        assert_eq!(bank.spark_workspace(rank, &executions)?, expected, "{sparks} Sparks, rank {rank}, {prefill}");
+                    }
+                    assert!(bank.spark_workspace(sparks, &executions).is_err());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cards prefill in INT8 unless told otherwise, Sparks in 16 bits; decode stays at 16 bits, with the C6 kernel where
+/// it knows every code.
+#[test]
+fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let c6 = package(pair(["fq2", "fq1p5"]));
+    let slots = Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true });
+    assert_eq!(c6.catalog.routed_programs()?, slots);
+    assert_eq!(mixed().catalog.routed_programs()?,
+        Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::X, c6_decode: false }));
+    assert_eq!(paired().catalog.routed_programs()?, Fitq2RoutedPrograms::Paired([FITQ_FQ3, FITQ_Q2K3P5]));
+    for (package, name, decode) in [
+        (&c6, "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5-fitq", SlotKernel::C6Decode),
+        (mixed(), "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq", SlotKernel::A16Decode),
+        (paired(), "exl3-hy4f-kfq3q2k3p5-fitq", SlotKernel::A16Decode),
+    ] {
+        let programs = write_programs(dir.path(), package.catalog.routed_programs()?, &[1, 2], &[2]);
+        for (cards, sparks) in [(1, 0), (2, 0), (1, 2), (2, 2)] {
+            let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { cards, sparks, ..launch(&programs) })?;
+            assert_eq!(bank.package, dir.path().join("exl3").join(name));
+            assert_eq!(bank.card_dir(), bank.package.join(format!("rtx-tp{cards}")));
+            assert_eq!(bank.spark_dir(1), bank.package.join(format!("tp{sparks}-rank1")));
+            assert_eq!((bank.programs.prefill, bank.programs.decode, bank.spark_prefill), (Policy::Int8, Policy::Exact, Policy::Exact));
+            assert_eq!(bank.tile_order, ExpertTileOrder::InputMajor);
+            assert_eq!([1, 80, 128, 256].map(|rows| bank.programs.slot_kernel(rows)),
+                [decode, decode, SlotKernel::A16Decode, SlotKernel::A8Prefill]);
+        }
+        // Prefill in decode batches of over 128 rows would run decode in INT8.
+        let wide = RoutedRequest { decode_rows: 129, ..launch(&programs) };
+        assert_eq!(RoutedBank::open(&package.view, &package.catalog, &wide)?.programs.prefill, Policy::Exact);
+        assert!(refusal(package, RoutedRequest { prefill: Request::Int8, ..wide }).contains("DECODE_ROWS"));
+    }
+    Ok(())
+}
+
+/// What a launch cannot run is refused from files alone.
+#[test]
+fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
+    let refused = |package: &Package, change: &dyn Fn(&Path), launched: &dyn Fn(RoutedRequest<'_>) -> String, says: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        let routed = package.catalog.routed_programs().unwrap();
+        let programs = write_programs(dir.path(), routed, &[1, 2], &[1, 2, 4]);
+        change(&dir.path().join("exl3").join(package_name(routed)));
+        let error = launched(launch(&programs));
+        for part in says { assert!(error.contains(part), "{error:?} lacks {part:?}"); }
+    };
+    let remove = |path: &'static str| move |package: &Path| std::fs::remove_dir_all(package.join(path)).unwrap();
+    let edit = |path: &'static str, key: &'static str, value: Value| move |package: &Path| {
+        let path = package.join(path).join("v41_exl3.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest[key] = value.clone();
+        std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    };
+    let on = |package: &'static Package, cards: usize, sparks: usize, prefill: Request| move |launch: RoutedRequest<'_>|
+        refusal(package, RoutedRequest { cards, sparks, prefill, ..launch });
+    let (auto, int8) = (Request::Auto, Request::Int8);
+    let keep = |_: &Path| {};
+
+    refused(mixed(), &|package| std::fs::remove_dir_all(package).unwrap(), &on(mixed(), 1, 0, auto),
+        &["no expert programs exl3-hy4f-k", "is missing"]);
+    refused(mixed(), &remove("rtx-tp2"), &on(mixed(), 2, 0, auto), &["2 cards", "rtx-tp2"]);
+    refused(mixed(), &remove("rtx-tp1/m2048"), &on(mixed(), 1, 0, auto), &["rtx-tp1/m2048"]);
+    refused(mixed(), &remove("rtx-tp1/m16"), &on(mixed(), 1, 4, auto), &["rtx-tp1/m16"]);
+    refused(mixed(), &remove("tp4-rank3"), &on(mixed(), 1, 4, auto), &["one of 4 Sparks", "tp4-rank3"]);
+    refused(mixed(), &remove("tp4-rank2/m80"), &on(mixed(), 1, 4, auto), &["Spark program", "tp4-rank2/m80"]);
+    for sparks in [3, 5, 8] {
+        refused(mixed(), &keep, &on(mixed(), 1, sparks, auto), &["[1, 2, 4] Sparks", &format!("not on {sparks}")]);
+    }
+    for cards in [0, 3] { refused(mixed(), &keep, &on(mixed(), cards, 0, auto), &["1 or 2 cards"]); }
+
+    // The C6 programs a package decodes with are needed too, and no other kernel takes their place.
+    let c6 = package(pair(["fq2", "fq1p5"]));
+    let on_c6 = |launch: RoutedRequest<'_>| refusal(&c6, launch);
+    refused(&c6, &remove("rtx-tp1/m80-c6"), &on_c6, &["RTX program", "rtx-tp1/m80-c6"]);
+    refused(&c6, &|package| {
+        std::fs::copy(package.join("rtx-tp1/m80/v41_exl3.json"), package.join("rtx-tp1/m80-c6/v41_exl3.json")).unwrap();
+    }, &on_c6, &["rtx-tp1/m80-c6"]);
+
+    // INT8 that is asked for never becomes 16 bits.
+    let remove_int8 = |layouts: &'static [&'static str]| move |package: &Path| for layout in layouts {
+        for capacity in [256, 1024, 2048, 2752, 4096] {
+            std::fs::remove_dir_all(package.join(layout).join(format!("m{capacity}-a8"))).unwrap();
+        }
+    };
+    refused(mixed(), &remove_int8(&["rtx-tp1"]), &on(mixed(), 1, 0, int8), &["EXL3_PREFILL=int8", "has none"]);
+    refused(mixed(), &remove_int8(&["tp2-rank0", "tp2-rank1"]), &on(mixed(), 1, 2, int8), &["EXL3_PREFILL=int8", "slot package"]);
+    // Nor does a build that lacks some of them, whether they are asked for or not.
+    for prefill in [auto, int8] {
+        for (path, sparks) in [("rtx-tp1/m1024-a8", 0), ("tp2-rank1/m4096-a8", 2)] {
+            refused(mixed(), &remove(path), &on(mixed(), 1, sparks, prefill), &["only some", path, "EXL3_PREFILL=exact"]);
+        }
+        refused(mixed(), &remove_int8(&["tp2-rank1"]), &on(mixed(), 1, 2, prefill), &["only some", "tp2-rank1/m256-a8"]);
+    }
+    refused(paired(), &keep, &on(paired(), 1, 2, int8), &["Spark routed experts run A16 only"]);
+
+    // Programs of another shape, chip, code set or capacity.
+    for (path, key, value, says) in [
+        ("rtx-tp2/m80", "intermediate", 1536.into(), "geometry mismatch"),
+        ("rtx-tp2/m80", "capacity", 128.into(), "capacity mismatch"),
+        ("rtx-tp2/m80", "swiglu_limit", Value::Null, "SwiGLU limit"),
+        ("rtx-tp2/m80", "compute", serde_json::json!([12, 1]), "compute target"),
+        ("rtx-tp2/m80", "output_dtype", "bf16".into(), "output_dtype"),
+        ("rtx-tp2/m80", "bits", serde_json::json!([4, 5]), "class X"),
+        ("tp2-rank1/m80", "fitq2_routed_layout", "option_c_n64_major".into(), "tile order"),
+        ("tp2-rank1/m256", "row_addresses", true.into(), "row_addresses"),
+    ] {
+        refused(mixed(), &edit(path, key, value), &on(mixed(), 2, 2, auto), &[path, says]);
+    }
+    // The INT8 programs of a Spark read one FC1 row for both matrices.
+    refused(mixed(), &edit("tp2-rank1/m256-a8", "fitq_ws_a8", serde_json::json!({"shared_fc1_rotation":false})),
+        &on(mixed(), 1, 2, int8), &["tp2-rank1/m256-a8", "shared_fc1_rotation"]);
+    // Row-addressed programs cannot read a FITQ 2.0 package.
+    for (layout, suffix) in [("rtx-tp1", "segments"), ("tp2-rank1", "segments-a8")] {
+        refused(mixed(), &|package| {
+            let segments = package.join(layout).join(format!("m{}-{suffix}", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS));
+            std::fs::create_dir_all(&segments).unwrap();
+            std::fs::write(segments.join("v41_exl3.json"), "{}").unwrap();
+        }, &on(mixed(), 1, 2, auto), &[layout, "row-addressed", suffix]);
+    }
+    refused(paired(), &edit("rtx-tp1/m1", "bits", serde_json::json!([2020, 2030])), &on(paired(), 1, 0, auto), &["tier pair"]);
+    refused(paired(), &edit("tp1-rank0/m1", "fitq2_routed_layout", "option_c_n64_major".into()), &on(paired(), 1, 1, auto),
+        &["tile order"]);
+
+    // A Spark's prefill replies hold sums, so no format that needs the experts' rows.
+    refused(mixed(), &keep, &|launch| refusal(mixed(), RoutedRequest { sparks: 2, prefill_reply: SparkReplyFormat::Nvfp4, ..launch }),
+        &["SPARK_PREFILL_REPLY_FORMAT"]);
+    refused(mixed(), &keep, &|launch| refusal(mixed(), RoutedRequest { rows: 64, decode_rows: 80, ..launch }), &["80 decode rows"]);
+    Ok(())
+}
+
+/// Without any INT8 programs auto prefills in 16 bits, and `exact` does not ask for them.
+#[test]
+fn a_build_without_int8_programs_prefills_in_16_bits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let programs = write_programs(dir.path(), mixed().catalog.routed_programs()?, &[1], &[2]);
+    let package = dir.path().join("exl3").join(package_name(mixed().catalog.routed_programs()?));
+    let open = |prefill| -> Result<_> {
+        let bank = RoutedBank::open(&mixed().view, &mixed().catalog, &RoutedRequest { sparks: 2, prefill, ..launch(&programs) })?;
+        Ok((bank.programs.prefill, bank.spark_prefill))
+    };
+    std::fs::remove_dir_all(package.join("rtx-tp1/m1024-a8"))?;
+    assert_eq!(open(Request::Exact)?, (Policy::Exact, Policy::Exact));
+    for capacity in [256, 2048, 2752, 4096] { std::fs::remove_dir_all(package.join(format!("rtx-tp1/m{capacity}-a8")))?; }
+    for capacity in [256, 1024, 2048, 2752, 4096] {
+        for rank in 0..2 { std::fs::remove_dir_all(package.join(format!("tp2-rank{rank}/m{capacity}-a8")))?; }
+    }
+    assert_eq!(open(Request::Auto)?, (Policy::Exact, Policy::Exact));
+    Ok(())
+}
+
+/// A package made for other activation blocks prefills in 16 bits, and INT8 that is asked for is refused.
+#[test]
+fn activations_that_rule_out_int8_are_respected() -> Result<()> {
+    for (block, allowed) in [(128.into(), true), (64.into(), false), (Value::Null, false)] {
+        let dir = tempfile::tempdir()?;
+        super::super::fixture::write(dir.path(), |manifest| manifest["meta"]["a8_block_size"] = block.clone());
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Catalog::open(&view)?;
+        let programs = write_programs(dir.path(), catalog.routed_programs()?, &[1], &[]);
+        let bank = |prefill| RoutedBank::open(&view, &catalog, &RoutedRequest { sparks: 2, prefill, ..launch(&programs) });
+        let auto = bank(Request::Auto)?;
+        assert_eq!(auto.programs.prefill, if allowed { Policy::Int8 } else { Policy::Exact }, "{block}");
+        assert_eq!(auto.spark_prefill, Policy::Exact, "{block}");
+        match bank(Request::Int8) {
+            Ok(bank) => assert!(allowed && (bank.programs.prefill, bank.spark_prefill) == (Policy::Int8, Policy::Int8), "{block}"),
+            Err(error) => assert!(!allowed && format!("{error:#}").contains("a8_block_size=128"), "{block}: {error:#}"),
+        }
+    }
+    Ok(())
+}
+
+/// Other families prefill this pair in INT8 on Sparks. Hy4-flash does not, even with such programs in the build.
+#[test]
+fn an_fq2_fq3_pair_prefills_in_16_bits_on_sparks() -> Result<()> {
+    let k2 = package(pair(["fq2", "fq3"]));
+    let routed = k2.catalog.routed_programs()?;
+    assert_eq!(routed, Fitq2RoutedPrograms::Paired([FITQ_FQ2, FITQ_FQ3]));
+    let dir = tempfile::tempdir()?;
+    let programs = write_programs(dir.path(), routed, &[1], &[2]);
+    for rank in 0..2 {
+        for capacity in [256, 1024, 2048, 2752, 4096] {
+            let int8 = dir.path().join("exl3").join(package_name(routed)).join(format!("tp2-rank{rank}/m{capacity}-a8"));
+            std::fs::create_dir_all(&int8)?;
+            std::fs::write(int8.join("v41_exl3.json"), "{}")?;
+        }
+    }
+    let launch = RoutedRequest { sparks: 2, ..launch(&programs) };
+    let bank = RoutedBank::open(&k2.view, &k2.catalog, &launch)?;
+    assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, Policy::Exact));
+    assert!(refusal(&k2, RoutedRequest { prefill: Request::Int8, ..launch }).contains("EXL3_PREFILL=int8"));
+    Ok(())
+}
+
+#[test]
+fn an_fq4_fq6_pair_runs_on_cards_only() -> Result<()> {
+    let k4 = package(pair(["fq4", "fq6"]));
+    let dir = tempfile::tempdir()?;
+    let programs = write_programs(dir.path(), k4.catalog.routed_programs()?, &[1, 2], &[]);
+    for cards in [1, 2] {
+        RoutedBank::open(&k4.view, &k4.catalog, &RoutedRequest { cards, ..launch(&programs) })?;
+        let error = refusal(&k4, RoutedRequest { cards, sparks: 2, ..launch(&programs) });
+        assert!(error.contains("fq4 and fq6 has no Spark programs; it runs on RTX cards"), "{error}");
+    }
+    Ok(())
+}
+
+/// The codes of one layer and how often each is a gate/up and a down matrix, by the fixture's rule or by `code`.
+fn uses(layer: usize, code: impl Fn(&str) -> Option<&'static str>) -> std::collections::BTreeMap<&'static str, [u64; 2]> {
+    let mut uses = std::collections::BTreeMap::<_, [u64; 2]>::new();
+    for expert in 0..512 {
+        for (down, matrix) in [(false, "gate_up"), (true, "down")] {
+            let name = format!("model.layers.{layer}.mlp.experts.{expert}.{matrix}");
+            let code = code(&name).unwrap_or(super::super::fixture::expert_code(layer, expert, down));
+            uses.entry(code).or_default()[usize::from(down)] += 1;
+        }
+    }
+    uses
+}
+
+/// Bytes of a layer on one of `world` ranks, from the format: 1536 x 1536 / `world` weights per matrix, an F32 scale per
+/// output row, F16 signs, an expert table; every region starts at a multiple of 256, and the scales come last.
+fn layer_bytes(uses: &std::collections::BTreeMap<&'static str, [u64; 2]>, world: u64) -> u64 {
+    let quarter_bits = |code: &str| match code {
+        "fq0p5" => 2, "fq0p75" => 3, "fq1" => 4, "fq1p25" => 5, "fq1p5" => 6, "fq1p75" => 7, "fq2" => 8, "fq2p5" => 10,
+        "fq3" => 12, "fq3p5" => 14, "fq4" => 16, "fq4p5" => 18, "fq5" => 20, "fq5p5" => 22, "fq6" => 24, other => panic!("{other}"),
+    };
+    let (weights, rows) = (1536 * 1536 / world, 1536 / world);
+    let (mut regions, mut scales) = (Vec::new(), Vec::new());
+    for (code, &[gate_up, down]) in uses {
+        let matrix = weights * quarter_bits(code) / 32;
+        // fq4 and fq6 have their unit in the scales; every other code has it in 16 bytes before them.
+        let header = if matches!(*code, "fq4" | "fq6") { 0 } else { 16 };
+        // A code without a matrix of one kind keeps 16 bytes in their place.
+        regions.extend([2 * gate_up * matrix, down * matrix].map(|bytes| bytes.max(16)));
+        scales.extend([2 * gate_up * rows * 4, down * 1536 * 4].map(|bytes| header + bytes.max(16)));
+    }
+    // Signs of gate, up and down inputs and outputs; then the table of three matrices per expert, the expert map, one
+    // empty scale and the unit scales.
+    regions.extend([512 * 1536 * 2; 3]);
+    regions.extend([512 * rows * 3 * 2, 512 * 3 * 4, 512 * 4, 4, 512 * 4]);
+    let last = scales.pop().unwrap();
+    regions.into_iter().chain(scales).map(|bytes: u64| bytes.next_multiple_of(256)).sum::<u64>() + last
+}
+
+/// Every rank holds its share of every expert in that expert's code, and nothing else.
+#[test]
+fn ranks_hold_hand_computed_bytes_in_the_codes_of_their_experts() -> Result<()> {
+    // Layer 7 has one expert in fq6 and one with only its down matrix in fq5; every other matrix is fq1p5.
+    let rare = |name: &str| -> Option<&'static str> {
+        let (layer, tail) = name.split_once(".mlp.experts.")?;
+        Some(match (layer, tail) {
+            ("model.layers.7", "300.gate_up" | "300.down") => "fq6",
+            ("model.layers.7", "511.down") => "fq5",
+            ("model.layers.7", _) => "fq1p5",
+            _ => return None,
+        })
+    };
+    let package = package(rare);
+    let dir = tempfile::tempdir()?;
+    let programs = write_programs(dir.path(), package.catalog.routed_programs()?, &[1, 2], &[]);
+    let markers = |codes: &[&str]| -> Vec<u32> {
+        codes.iter().map(|code| cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER.iter()
+            .find(|(name, _)| name == code).unwrap().1 as u32).collect()
+    };
+    for (cards, sparks) in [(1, 1), (2, 2), (1, 4)] {
+        let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { cards, sparks, ..launch(&programs) })?;
+        for (world, spark) in [(cards, false), (sparks, true)] {
+            for rank in 0..world {
+                let layers = if spark { bank.spark_layers(&package.view, &package.catalog, rank, &[1, 7, 41])? }
+                    else { bank.card_layers(&package.view, &package.catalog, rank, &[1, 7, 41])? };
+                for ((layer, staged), codes) in layers.iter().zip([&["fq0p75", "fq1", "fq1p25"][..], &["fq1p5", "fq5", "fq6"],
+                    &["fq4p5", "fq5", "fq5p5"]]) {
+                    let label = format!("layer {layer} rank {rank} of {world} spark {spark}");
+                    assert_eq!((staged.rank, staged.world, staged.spark), (rank, world, spark), "{label}");
+                    assert_eq!((staged.local_intermediate, staged.intermediate_start), (1536 / world, rank * 1536 / world), "{label}");
+                    assert_eq!(staged.arena_bytes, layer_bytes(&uses(*layer, rare), world as u64), "{label}");
+                    let tiers: Vec<_> = staged.tiers.iter().map(|tier| tier.marker).collect();
+                    assert_eq!(tiers, markers(codes), "{label}");
+                    // The table the program reads: gate, up and down of every expert as slot and place in it.
+                    let mut placed = vec![[0; 3]; tiers.len()];
+                    for expert in 0..512 {
+                        for (matrix, suffix) in [(0, "gate_up"), (1, "gate_up"), (2, "down")] {
+                            let name = format!("model.layers.{layer}.mlp.experts.{expert}.{suffix}");
+                            let code = rare(&name).unwrap_or(super::super::fixture::expert_code(*layer, expert, matrix == 2));
+                            let slot = codes.iter().position(|slot| *slot == code).unwrap();
+                            assert_eq!(staged.descriptor_map[matrix * 512 + expert], (slot << 9 | placed[slot][matrix]) as i32,
+                                "{label} expert {expert} {suffix}");
+                            placed[slot][matrix] += 1;
+                        }
+                    }
+                }
+                assert!(bank.card_layers(&package.view, &package.catalog, cards, &[1]).is_err());
+                assert!(bank.spark_layers(&package.view, &package.catalog, sparks, &[1]).is_err());
+                assert!(bank.card_layers(&package.view, &package.catalog, 0, &[0]).is_err(), "layer 0 has no experts");
+            }
+        }
+    }
+    Ok(())
+}

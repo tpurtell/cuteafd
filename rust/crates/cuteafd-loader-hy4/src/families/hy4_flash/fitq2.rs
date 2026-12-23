@@ -6,7 +6,8 @@
 //!
 //! The memory plan, the dense engine and the experts all take their records from here:
 //! [`Catalog::core`] goes into `weight_layout::target_arenas`, [`Catalog::dense_rank`] says what one card
-//! stages, and [`Catalog::routed_layer`] what one rank holds of a layer's experts.
+//! stages, and [`Catalog::routed_layer`] what one rank holds of a layer's experts. [`routed::RoutedBank`] finds the
+//! installed programs that run them.
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -414,13 +415,7 @@ impl Catalog {
 
     /// Refuse the package by name if any part of it has no program.
     pub fn require_programs(&self) -> Result<()> {
-        const SHOWN: usize = 8;
-        if self.refusals.is_empty() { return Ok(()); }
-        let shown = self.refusals.iter().take(SHOWN).map(|refusal| format!("{}: {}", refusal.tensor, refusal.reason))
-            .collect::<Vec<_>>().join("; ");
-        let more = self.refusals.len().saturating_sub(SHOWN);
-        bail!("this Hy4-flash FITQ 2.0 package cannot run: {shown}{}",
-            if more > 0 { format!("; and {more} more") } else { String::new() })
+        refuse(&self.refusals, "cannot run")
     }
 
     /// The package by component, for `cuteafd plan`.
@@ -536,6 +531,19 @@ impl Catalog {
             a8, tile_order, self.routed_programs()?.abi())
     }
 }
+
+/// An error that names the first refused tensors, if any.
+fn refuse(refusals: &[Refusal], why: &str) -> Result<()> {
+    const SHOWN: usize = 8;
+    if refusals.is_empty() { return Ok(()); }
+    let shown = refusals.iter().take(SHOWN).map(|refusal| format!("{}: {}", refusal.tensor, refusal.reason))
+        .collect::<Vec<_>>().join("; ");
+    let more = refusals.len().saturating_sub(SHOWN);
+    bail!("this Hy4-flash FITQ 2.0 package {why}: {shown}{}", if more > 0 { format!("; and {more} more") } else { String::new() })
+}
+
+pub mod dense;
+pub mod routed;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;

@@ -18,7 +18,7 @@ use cuteafd_engine::prefix::PrefixFamily;
 use cuteafd_loader_hy4::{families::hy4_flash::admission, families::hy4_flash::admission::Coordinator, families::hy4_flash::admission::FactsRequest, families::hy4_flash::second_source, families::hy4_flash::Hy4FlashConfig, placement::families::hy4_flash as hy4_place, placement::families::hy4_flash::AdmittedHy4, placement::families::hy4_flash::Hy4Inputs};
 use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::PrefillShape, placement::planner::Phase, placement::planner::Receipt, placement::planner::Recipe, placement::planner::ResolvedPlan, placement::ArchContext, placement::AttentionPlacement, placement::Onboard, plan::Checkpoint};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
+use cuteafd_loader_hy4::families::hy4_flash::{fitq2::dense::DenseRows, records::KvFormats};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -51,6 +51,9 @@ pub struct ServeArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
+    /// `EXL3_PREFILL`: what the dense core of a FITQ 2.0 package prefills with (`auto`: INT8). Decode runs at 16 bits.
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     #[arg(long, default_value_t = 0)]
     pub device: i32,
     #[arg(long)]
@@ -312,6 +315,36 @@ fn select_source(args: &ServeArgs, view: cuteafd_loader_placement::plan::checkpo
     let (_, no_vision) = second_source::vision_mode(&view, vision)?;
     if let Some(reason) = no_vision { tracing::warn!("VISION=auto serves text only: {reason}"); }
     Ok((view, no_vision))
+}
+
+/// What the coordinator sends every Spark: FP8 K32 rows in batches of up to `rows`, for the programs of `backend`.
+pub(super) fn spark_model(
+    backend: &cuteafd_loader_plan::plan::spark_executions::SparkBackend,
+    rows: usize,
+    decode_rows: usize,
+    prefill_rows: u64,
+    prefill_waves: u64,
+) -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
+    use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
+    let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
+        "hy4_flash",
+        &backend.exports(),
+        Some(decode_rows as u32),
+        prefill_rows,
+        prefill_waves,
+    )?;
+    cuteafd_transport::worker_selection::ModelAdmission::for_clients(
+        ExpertGeometry::HY4_FLASH,
+        SparkEndpoint {
+            ring_depth: None,
+            capacity: u32::try_from(rows)?,
+            ingress: SparkIngress::Fp8K32,
+            partial_reply_bytes: None,
+        },
+        crate::shared::placement::spark_rings(cuteafd_transport::TcpTransportConfig::default().max_frame_bytes)?,
+        1,
+        executions,
+    )
 }
 
 fn publish_provenance(
@@ -676,6 +709,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .enumerate()
                 .map(|(rank, sample)| pending_code_allowance(sample, rank, gpus == 2))
                 .collect();
+            let fitq2 = super::fitq2::dense::resolve(&checkpoint, &worker_args.manifest, gpus,
+                DenseRows { prefill: unit_rows, decode: decode_rows }, worker_args.exl3_prefill)?;
             let peer_strings: Vec<String> = worker_args.peers.iter().map(ToString::to_string).collect();
             let spark_bytes = if peer_strings.is_empty() {
                 Vec::new()
@@ -826,10 +861,9 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let engram_active = engram_plan.is_spark();
             let tcp = cuteafd_transport::TcpTransportConfig::default();
             if need_spark_experts || engram_active {
-                use crate::shared::placement::{spark_rings, SparkAdmission};
-                use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
+                use crate::shared::placement::SparkAdmission;
+                use cuteafd_core::ExpertGeometry;
                 use cuteafd_loader_placement::placement::SparkWorkingSet;
-                use cuteafd_transport::worker_selection::ModelAdmission;
 
                 let admission_peers: &[SocketAddr] = if need_spark_experts {
                     &worker_args.peers
@@ -842,27 +876,12 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     spark_ranks: admission_peers.len(),
                     prefill_lanes: hy4_place::LANES,
                 };
-                let endpoint = SparkEndpoint {
-                    ring_depth: None,
-                    capacity: u32::try_from(capacity_rows)?,
-                    ingress: SparkIngress::Fp8K32,
-                    partial_reply_bytes: None,
-                };
-                let backend_exec =
-                    cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
-                let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
-                    "hy4_flash",
-                    &backend_exec.exports(),
-                    Some(decode_rows as u32),
+                let model_adm = spark_model(
+                    &cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?,
+                    capacity_rows,
+                    decode_rows,
                     prefill.unit_rows,
                     prefill.waves,
-                )?;
-                let model_adm = ModelAdmission::for_clients(
-                    ExpertGeometry::HY4_FLASH,
-                    endpoint,
-                    spark_rings(tcp.max_frame_bytes)?,
-                    1,
-                    executions,
                 )?;
                 let mut admission = SparkAdmission::plan_view(
                     &view,
@@ -1042,6 +1061,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 engram_session,
                 effective_engram_warm,
                 inputs.target_prefill.as_ref(),
+                fitq2.as_ref(),
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
                 let config = cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?

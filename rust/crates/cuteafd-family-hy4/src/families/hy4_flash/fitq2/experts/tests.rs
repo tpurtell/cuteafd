@@ -1,0 +1,170 @@
+use super::*;
+use crate::shared::{
+    experts::rtx::exl3::fitq2::fixture::{write_rtx_package, write_rtx_slot_package},
+    placement::fitq2_fixture::{write_spark_fitq2_package, write_spark_fitq2_slot_package},
+};
+use cuteafd_core::{Exl3RowPolicy, SparkReplyFormat};
+use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{package_name, RoutedRequest}};
+use cuteafd_loader_placement::{
+    formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms},
+    plan::{checkpoint::CoreView, fitq_prefill::{Policy, Request}},
+};
+use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
+use std::path::{Path, PathBuf};
+
+const ORDER: ExpertTileOrder = ExpertTileOrder::InputMajor;
+const LAYERS: [usize; 2] = [1, 41];
+
+struct Package {
+    dir: tempfile::TempDir,
+    view: CheckpointView,
+    catalog: Catalog,
+}
+
+fn package(code: impl Fn(&str) -> Option<&'static str>) -> Package {
+    let dir = tempfile::tempdir().unwrap();
+    fixture::write_with(dir.path(), code, |_| {});
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let catalog = Catalog::open(&view).unwrap();
+    Package { dir, view, catalog }
+}
+
+impl Package {
+    /// Install this package's programs for one and two cards and, if asked, for every number of Sparks.
+    fn install(&self, name: &str, sparks: bool, rows: usize) -> PathBuf {
+        let root = self.dir.path().join(name);
+        let routed = self.catalog.routed_programs().unwrap();
+        let package = root.join("exl3").join(package_name(routed));
+        let caps = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(rows).unwrap();
+        for cards in [1, 2] {
+            let layout = package.join(format!("rtx-tp{cards}"));
+            match routed {
+                Fitq2RoutedPrograms::Slots(slots) => write_rtx_slot_package(&layout, GEOMETRY, cards, slots.class, ORDER,
+                    [12, 0], "fp32", &caps, true, true).unwrap(),
+                Fitq2RoutedPrograms::Paired(pair) =>
+                    write_rtx_package(&layout, GEOMETRY, cards, pair, ORDER, [12, 0], "fp32", true).unwrap(),
+            }
+        }
+        for (world, rank) in [1, 2, 4].into_iter().filter(|_| sparks).flat_map(|world| (0..world).map(move |rank| (world, rank))) {
+            let layout = package.join(format!("tp{world}-rank{rank}"));
+            match routed {
+                Fitq2RoutedPrograms::Slots(slots) => write_spark_fitq2_slot_package(&layout, GEOMETRY, world, 1, slots.class,
+                    ORDER, &caps, "bf16", true).unwrap(),
+                Fitq2RoutedPrograms::Paired(pair) => write_spark_fitq2_package(&layout, GEOMETRY, world, 1, pair, ORDER, &caps,
+                    "bf16", None, None).unwrap(),
+            }
+        }
+        let programs = root.join("PROGRAMS.json");
+        std::fs::write(&programs, b"{}").unwrap();
+        programs
+    }
+
+    fn bank(&self, programs: &Path, cards: usize, sparks: usize, rows: usize, prefill: Request) -> RoutedBank {
+        RoutedBank::open(&self.view, &self.catalog, &RoutedRequest { programs, cards, sparks, rows, decode_rows: 64,
+            prefill, prefill_reply: SparkReplyFormat::Bf16 }).unwrap()
+    }
+}
+
+fn half(name: &str) -> Option<&'static str> {
+    let (_, tail) = name.split_once(".mlp.experts.")?;
+    Some(if tail.split('.').next()?.parse::<usize>().ok()? % 3 == 0 { "fq3p5" } else { "fq3" })
+}
+
+/// Arena of layers 1 and 41 on one of `world` ranks: matrices, scales, signs and tables, summed outside this code.
+fn arena(world: usize) -> usize {
+    match world { 1 => 2_755_460_368, 2 => 1_385_606_416, 4 => 700_679_440, _ => unreachable!() }
+}
+
+#[test]
+fn cards_bind_the_planned_programs_and_bytes() -> Result<()> {
+    let package = package(|_| None);
+    let programs = package.install("programs", false, 4096);
+    for (cards, scratch) in [(1, 263_822_948), (2, 204_054_116)] {
+        let bank = package.bank(&programs, cards, 0, 4096, Request::Auto);
+        let requests = [scratch, 4096 * 1536 * 4];
+        let need = arena(cards) + requests[0] + requests[1];
+        let devices: Vec<i32> = (0..cards as i32).collect();
+        let check = |budget: usize| check_cards(&package.view, &package.catalog, &bank, &LAYERS, &devices, &vec![budget; cards]);
+        let checked = check(need)?;
+        assert_eq!(checked.len(), cards);
+        for (rank, card) in checked.iter().enumerate() {
+            assert_eq!((card.check.rank, &card.check.package), (rank, &bank.package.join(format!("rtx-tp{cards}"))));
+            assert_eq!((card.check.arena_bytes, card.check.workspace.requests), (arena(cards), requests));
+            assert_eq!(card.check.required_budget_bytes, need);
+            assert_eq!((card.check.workspace.rows, card.check.workspace.policy), (4096, bank.programs));
+            for (layer, plan) in &card.layers {
+                assert_eq!((plan.rank, plan.world, plan.spark), (rank, cards, false), "layer {layer}");
+                assert_eq!(plan.intermediate_start, rank * 1536 / cards);
+            }
+            assert_eq!(card.check.layer_ids, LAYERS);
+        }
+        let error = format!("{:#}", check(need - 1).unwrap_err());
+        assert!(error.contains("exceeds admitted budget"), "{error}");
+        assert!(check_cards(&package.view, &package.catalog, &bank, &LAYERS, &devices[1..], &vec![need; cards]).is_err());
+        assert!(check_cards(&package.view, &package.catalog, &bank, &LAYERS, &devices, &vec![need; cards + 1]).is_err());
+        assert!(check_cards(&package.view, &package.catalog, &bank, &[], &devices, &vec![0; cards])?.is_empty());
+        assert!(mount_cards(&[], &package.view, &bank, checked).is_err());
+    }
+    assert_eq!([shard(1, 0), shard(2, 0), shard(2, 1)], [RtxShard::Whole, RtxShard::Tp2 { rank: 0 }, RtxShard::Tp2 { rank: 1 }]);
+    Ok(())
+}
+
+/// A two-code package binds its own programs.
+#[test]
+fn a_pair_package_runs_on_cards_and_sparks() -> Result<()> {
+    let package = package(half);
+    let programs = package.install("programs", true, 1024);
+    for (cards, sparks) in [(1, 1), (2, 2), (1, 4)] {
+        let bank = package.bank(&programs, cards, sparks, 1024, Request::Auto);
+        assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, Policy::Exact));
+        let devices: Vec<i32> = (0..cards as i32).collect();
+        let checked = check_cards(&package.view, &package.catalog, &bank, &LAYERS, &devices, &vec![96 << 30; cards])?;
+        assert!(checked.iter().all(|card| card.layers.iter().all(|(_, plan)| plan.tiers.len() == 2)));
+        admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(1024)?, &vec![110 << 30; sparks])?;
+        // Batches between two compiled sizes.
+        let bank = package.bank(&programs, cards, sparks, 1000, Request::Auto);
+        admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(1000)?, &vec![110 << 30; sparks])?;
+    }
+    Ok(())
+}
+
+fn working(sparks: usize) -> SparkWorkingSet {
+    SparkWorkingSet { rtx_layers: vec![2, 3], spark_layers: LAYERS.to_vec(), spark_ranks: sparks, prefill_lanes: 1 }
+}
+
+fn model(rows: usize) -> Result<ModelAdmission> {
+    crate::families::hy4_flash::serve::spark_model(&SparkBackend::Exl3(Exl3RowPolicy::for_geometry(GEOMETRY)), rows, 64, rows as u64, 1)
+}
+
+/// The admission is the same with the Sparks' layouts in this build and without them.
+#[test]
+fn sparks_are_admitted_with_hand_computed_bytes() -> Result<()> {
+    let package = package(|_| None);
+    let (installed, remote) = (package.install("installed", true, 4096), package.install("remote", false, 4096));
+    for sparks in [1, 2, 4] {
+        for prefill in [Request::Auto, Request::Int8] {
+            let mut owners = Vec::new();
+            for (programs, here) in [(&installed, true), (&remote, false)] {
+                let bank = package.bank(programs, 1, sparks, 4096, prefill);
+                assert_eq!(bank.sparks_installed, here);
+                let admit = |working: &SparkWorkingSet, rows, budgets: &[usize]|
+                    admit_sparks(&package.view, &package.catalog, &bank, working, model(rows)?, budgets);
+                let budgets = vec![110 << 30; sparks];
+                let admission = admit(&working(sparks), 4096, &budgets)?;
+                assert_eq!(admission.execution_owners_are_upper_bounds(), !here);
+                assert_eq!(admission.assignments_for_test().len(), sparks);
+                for assignment in admission.assignments_for_test() {
+                    assert_eq!(assignment.resident_bytes, arena(sparks) as u64, "rank {} of {sparks}", assignment.rank);
+                }
+                owners.push(admission.execution_owners().unwrap().to_vec());
+                // The wrong Sparks, rows or memory.
+                assert!(admit(&working(sparks + 1), 4096, &budgets).is_err());
+                assert!(admit(&working(sparks), 2752, &budgets).is_err());
+                assert!(admit(&working(sparks), 4096, &budgets[1..]).is_err());
+                assert!(admit(&working(sparks), 4096, &vec![arena(sparks); sparks]).is_err());
+            }
+            assert_eq!(owners[0], owners[1], "{sparks} Sparks, {prefill}");
+        }
+    }
+    Ok(())
+}
