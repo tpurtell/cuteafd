@@ -28,6 +28,7 @@ pub enum Action {
     #[command(name = "diagnose-full-1214")]
     Diagnose1214(diagnose_1214::Inputs),
     /// Check Standard-v2 estimator agreement from a durable NemoChonk full capture. Diagnostic only.
+    /// Exit 0 means diagnostics completed, even when estimators disagree.
     DiagnoseNemochonk {
         /// Directory containing full-JOB-probes.
         #[arg(long)] captures: PathBuf,

@@ -72,14 +72,19 @@ fn fixed_server(server: &Value, routed: bool) -> Result<Value> {
                 "unexpected decode request"
             );
         }
-        if setting["name"] == "CUTEAFD_EXL3_DECODE" || setting["name"] == "exl3-decode" {
+        // INT8 scratch changes the automatically sized KV pool. Keep its source
+        // and default fixed, and check the actual value within each launch below.
+        if matches!(
+            setting["name"].as_str(),
+            Some("CUTEAFD_EXL3_DECODE" | "exl3-decode" | "pool-tokens")
+        ) {
             setting["value"] = Value::Null;
         }
     }
     Ok(fixed)
 }
 
-fn standard(panel: &Panel, path: &str, verified: &VerifiedFull) -> Result<[Run; 2]> {
+fn verified_runs(panel: &Panel, path: &str, verified: &VerifiedFull) -> Result<[Run; 2]> {
     let c = &verified.capture;
     let windows = panel.windows.iter().collect::<Vec<_>>();
     dataset::validate_standard(&windows, dataset::scored_positions)?;
@@ -107,45 +112,55 @@ fn standard(panel: &Panel, path: &str, verified: &VerifiedFull) -> Result<[Run; 
     let mut identity = c.dataset.clone();
     identity["standard_subset"] = json!({"version":dataset::STANDARD_TIER,
         "sha256":dataset::STANDARD_SPLIT_SHA256,"mode":"38 decode / 38 prefill","decode":decode,"prefill":prefill});
-    let make = |kind: &str, scored: &Fidelity| -> Result<Run> {
+    let metadata = Run {
+        schema: "cuteafd.fidelity.run/2".into(),
+        arm: c.arm.clone(),
+        checkpoint: c.checkpoint.clone(),
+        family: Some(c.engine.clone()),
+        set_sha256: c.set_sha256.clone(),
+        reference_sha256: c.reference_sha256.clone(),
+        tier: dataset::STANDARD_TIER.into(),
+        path_shape: c.path_shape.clone(),
+        kl_kind: String::new(),
+        verify_rows: None,
+        dataset: Some(identity),
+        reference_selection: Some(selection),
+        standard_balance: None,
+        engine: c.engine.clone(),
+        settings: c.server.clone(),
+        seconds: 0.,
+        score: Fidelity::default(),
+        floor_top1: verified.expect.top1_min,
+        floor_kl: verified.expect.kl_max,
+        precision: Some(precision),
+        tripwire_expect: verified.expect.tripwires.clone(),
+    };
+    standard(metadata, &verified.generated, &verified.compact, ids, expected)
+}
+
+fn standard(
+    mut run: Run,
+    original: &Fidelity,
+    compact: &Fidelity,
+    ids: &[String],
+    expected: usize,
+) -> Result<[Run; 2]> {
+    let select = |scored: &Fidelity| -> Result<Fidelity> {
         let records = scored
             .records
             .iter()
-            .filter(|p| ids.contains(&p.window))
+            .filter(|p| p.role == "gen" && ids.contains(&p.window))
             .cloned()
             .collect::<Vec<_>>();
-        ensure!(
-            records.len() == expected && records.iter().all(|p| p.role == "gen"),
-            "wrong generated subset"
-        );
-        Ok(Run {
-            schema: "cuteafd.fidelity.run/2".into(),
-            arm: c.arm.clone(),
-            checkpoint: c.checkpoint.clone(),
-            family: Some(c.engine.clone()),
-            set_sha256: c.set_sha256.clone(),
-            reference_sha256: c.reference_sha256.clone(),
-            tier: dataset::STANDARD_TIER.into(),
-            path_shape: c.path_shape.clone(),
-            kl_kind: kind.into(),
-            verify_rows: None,
-            dataset: Some(identity.clone()),
-            reference_selection: Some(selection.clone()),
-            standard_balance: None,
-            engine: c.engine.clone(),
-            settings: c.server.clone(),
-            seconds: 0.,
-            score: Fidelity::from_records(records),
-            floor_top1: verified.expect.top1_min,
-            floor_kl: verified.expect.kl_max,
-            precision: Some(precision.clone()),
-            tripwire_expect: verified.expect.tripwires.clone(),
-        })
+        ensure!(records.len() == expected, "wrong generated subset");
+        Ok(Fidelity::from_records(records))
     };
-    Ok([
-        make("full-vocabulary", &verified.generated)?,
-        make("reference-top1024-plus-tail", &verified.compact)?,
-    ])
+    run.kl_kind = "full-vocabulary".into();
+    let mut estimate = run.clone();
+    estimate.kl_kind = "reference-top1024-plus-tail".into();
+    run.score = select(original)?;
+    estimate.score = select(compact)?;
+    Ok([run, estimate])
 }
 
 fn compare(base: &[Run; 2], arm: &[Run; 2]) -> Result<Value> {
@@ -159,8 +174,8 @@ fn compare(base: &[Run; 2], arm: &[Run; 2]) -> Result<Value> {
             PAIRED_SEED,
         )
     };
-    let original = paired(0)?;
-    let compact = paired(1)?;
+    let mut original = paired(0)?;
+    let mut compact = paired(1)?;
     let delta = compact.kl_delta - original.kl_delta;
     let bound = compact.kl_upper95 - original.kl_upper95;
     let agree = super::comparison_1214::agrees(
@@ -168,6 +183,11 @@ fn compare(base: &[Run; 2], arm: &[Run; 2]) -> Result<Value> {
         bound,
         original.decision.is_some() && original.decision == compact.decision,
     );
+    // Preserve the diagnostic verdict, but never expose a qualification pass.
+    for comparison in [&mut original, &mut compact] {
+        comparison.pass = false;
+        comparison.decision = Some(fidelity::Decision::Unqualified);
+    }
     Ok(json!({"original":original,"compact":compact,"delta_difference":delta,
         "bound_difference":bound,"estimators_agree":agree}))
 }
@@ -230,11 +250,30 @@ pub(crate) fn run(cache: &Path, source: &Path, root: &Path, job: u64, log: &str)
                 fixed.get_or_insert_with(|| identity.clone()) == &identity,
                 "server or reference changed"
             );
-            runs.push(standard(&panel, path, &verified)?);
+            runs.push(verified_runs(&panel, path, &verified)?);
         }
     }
+    report(job, &hashes, &runs)
+}
+
+fn report(job: u64, hashes: &[&str], runs: &[[Run; 2]]) -> Result<Value> {
+    let pool = |i: usize| -> Result<Value> {
+        let server = &runs[i][0].settings;
+        ensure!(
+            *server == runs[i + 1][0].settings,
+            "server changed between paths within a launch"
+        );
+        Ok(server["settings"]
+            .as_array()
+            .context("missing settings")?
+            .iter()
+            .find(|s| s["name"] == "pool-tokens")
+            .map_or(Value::Null, |s| s["value"].clone()))
+    };
     Ok(
         json!({"schema":"cuteafd.fidelity.nemochonk-diagnostics/1","decision":"unqualified",
+        "reference_note":"Agreement compares the published F16 top-1024 plus tail against the full F16 archive. It does not establish agreement with the F32 teacher.",
+        "pool_tokens":{"exact":pool(0)?,"routed":pool(2)?},
         "job":job,"receipt_sha256":hashes,"server_commit":SERVER,"client_sha256":CLIENT,
         "model":NEMO.model,"snapshot":NEMO.snapshot,"manifest_sha256":NEMO.manifest,
         "validation_sha256":NEMO.validation,"dataset":runs[0][0].dataset,
@@ -247,6 +286,115 @@ pub(crate) fn run(cache: &Path, source: &Path, root: &Path, job: u64, log: &str)
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    // Launch metadata only. No fake reference, capture or job receipt.
+    fn server(routed: bool) -> Value {
+        let settings: Vec<_> = [
+            ("exl3-decode", if routed { "core:exact,rtx:int8" } else { "exact" }),
+            ("ranks", "2"),
+            ("decode-rows", "64"),
+            ("mtp", "3"),
+            ("prefill-scoring", "streamed"),
+            ("pool-tokens", if routed { "999424" } else { "1000448" }),
+            ("prefill-rows", "4096"),
+        ]
+        .into_iter()
+        .map(|(name, value)| json!({"name":name,"value":value,"source":"resolved"}))
+        .collect();
+        json!({"build":{"commit":SERVER,"dirty":false},"settings":settings})
+    }
+
+    #[test]
+    fn only_decode_and_derived_pool_may_change() -> Result<()> {
+        let exact = server(false);
+        let mut routed = server(true);
+        assert!(fixed_server(&exact, true).is_err());
+        assert!(fixed_server(&routed, false).is_err());
+        let base = fixed_server(&exact, false)?;
+        assert_eq!(base, fixed_server(&routed, true)?);
+        routed["settings"][6]["value"] = "2048".into();
+        assert_ne!(base, fixed_server(&routed, true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_preserves_direction_tail_and_unqualified_status() -> Result<()> {
+        let sample = crate::sample::full_report();
+        let panel = sample.panel("fidelity_full").unwrap().latest().unwrap();
+        let measured = |path: &str, routed: bool| -> Result<[Run; 2]> {
+            let mut run: Run = serde_json::from_value(panel[path].clone())?;
+            run.arm = if routed { "routed" } else { "exact" }.into();
+            run.settings = server(routed);
+            run.tier = dataset::STANDARD_TIER.into();
+            let mut compact = std::mem::take(&mut run.score);
+            let is_decode = path == "decode";
+            let ids: [String; 2] = if is_decode {
+                ["a00".into(), "a01".into()]
+            } else {
+                ["a32".into(), "a33".into()]
+            };
+            for p in &mut compact.records {
+                if p.position == 0 {
+                    p.role = "ctx".into();
+                    p.kl += 1.;
+                } else if routed && !is_decode {
+                    p.kl += 0.00499;
+                }
+            }
+            // Perturb the sample generator's scores only. Redistributing equal
+            // tail bins by factors (1-e,1+e) adds -mass/2 * ln(1-e²) to full
+            // KL while leaving the compact tail total unchanged.
+            let mut original = compact.clone();
+            if routed {
+                let e: f64 = if is_decode { 0.05 } else { 0.01 };
+                for p in &mut original.records {
+                    p.kl -= (1. - (-p.ref_nll).exp()) * 0.5 * (1. - e * e).ln();
+                }
+            }
+            let pair = standard(run, &original, &compact, &ids, 14)?;
+            for r in &pair {
+                assert!(r
+                    .score
+                    .records
+                    .iter()
+                    .all(|p| p.role == "gen" && ids.contains(&p.window)));
+            }
+            Ok(pair)
+        };
+        let mut runs = [
+            measured("decode", false)?,
+            measured("prefill", false)?,
+            measured("decode", true)?,
+            measured("prefill", true)?,
+        ];
+        let out = report(1, &[], &runs)?;
+        assert_eq!(out["decision"], "unqualified");
+        assert_eq!(out["pool_tokens"], json!({"exact":"1000448","routed":"999424"}));
+        for path in ["decode", "prefill"] {
+            let stats = &out[path];
+            assert_eq!(stats["estimators_agree"], false);
+            for estimator in ["original", "compact"] {
+                let result = &stats[estimator];
+                assert_eq!(result["pass"], false);
+                assert_eq!(result["decision"], "unqualified");
+                assert_eq!(result["diagnostic_pass"], path == "decode" || estimator == "compact");
+                assert_eq!(result["positions"], 14);
+                assert_eq!(result["candidate_arm"], "routed");
+                assert_eq!(result["baseline_arm"], "exact");
+            }
+        }
+        let delta = out["decode"]["original"]["kl_delta"].as_f64().unwrap();
+        assert!(delta > dataset::MAX_ESTIMATOR_DIFFERENCE);
+        assert_eq!(out["decode"]["compact"]["kl_delta"], 0.0);
+        assert_eq!(out["decode"]["delta_difference"], -delta);
+        assert_eq!(out["decode"]["bound_difference"], -delta);
+        // Prefill differs only by a sub-tolerance amount across the decision boundary.
+        assert!(out["prefill"]["delta_difference"].as_f64().unwrap().abs() < dataset::MAX_ESTIMATOR_DIFFERENCE);
+        assert_eq!(compare(&runs[0], &runs[0])?["estimators_agree"], true);
+        runs[1][0].settings["settings"][5]["value"] = "999424".into();
+        assert!(report(1, &[], &runs).is_err());
+        Ok(())
+    }
 
     #[test]
     fn missing_or_ambiguous_receipts_are_rejected() {
