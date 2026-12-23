@@ -349,3 +349,46 @@ def test_slot_disappeared_before_root_removal(world):
     warnings = []
     assert not gc._apply_nest_wip(w.root, {w.deleted: (1, 2)}, set(), reviewed, warnings, None)
     assert not w.calls and warnings
+
+
+def test_missing_root_descriptor_ignores_cwd_slots(world, monkeypatch):
+    monkeypatch.chdir(world.root)
+    Path('slots/old').mkdir(parents=True)
+    assert gc._nest_deleted_slots(world.deleted, 'wip_root', None) == set()
+
+
+@pytest.mark.parametrize('busy', [False, True])
+def test_unmatched_archive_does_not_warn_about_lock(world, busy):
+    w = world
+    (w.deleted / 'slots/other').mkdir(parents=True)
+    with w.lock.open('r+b') as lock:
+        if busy:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            w.lock.unlink()
+        warnings = []
+        items, _ = gc._nest_wip_plan(w.root, {w.deleted: (1, 2)}, warnings)
+        assert not items and not warnings
+        (w.deleted / 'slots/old').mkdir()
+        assert plan(w, w.deleted / 'slots/other') == ([], [])
+
+
+def test_unreadable_lockless_parent_keeps_other_candidates(world, monkeypatch):
+    w = world
+    other = w.builds / 'wip-other'
+    unreadable = w.nest / 'other'
+    unreadable.mkdir()
+    for local in (w.deleted, other):
+        (local / 'slots/old').mkdir(parents=True)
+    original = Path.iterdir
+
+    def scan(path):
+        if path == unreadable:
+            raise PermissionError(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, 'iterdir', scan)
+    warnings = []
+    items, _ = gc._nest_wip_plan(w.root, {w.deleted: (1, 2), other: (3, 4)}, warnings)
+    assert [item['target'] for item in items] == [str(w.target)]
+    assert len(warnings) == 1 and f'{unreadable}: unavailable writer lock' in warnings[0]

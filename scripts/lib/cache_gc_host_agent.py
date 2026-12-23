@@ -9537,6 +9537,8 @@ def _nest_deleted_slots(local, kind, target_fd):
     """Capture matching real slots under GC's open descriptor before local removal."""
     if kind == 'wip_slot':
         return {local}
+    if target_fd is None:
+        return set()
     try:
         fd = os.open('slots', _DIR_OPEN_FLAGS, dir_fd=target_fd)
     except FileNotFoundError:
@@ -9546,6 +9548,12 @@ def _nest_deleted_slots(local, kind, target_fd):
                 if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)}
     finally:
         os.close(fd)
+
+
+def _nest_matching_targets(parent, state, slot, local_slots):
+    return (target for target in parent.iterdir()
+            if (slot is None or target.name == slot)
+            and state / 'slots' / target.name in local_slots)
 
 
 def _nest_wip_plan(root, local_inodes, warnings, *, deleted_slots=None):
@@ -9582,13 +9590,15 @@ def _nest_wip_plan(root, local_inodes, warnings, *, deleted_slots=None):
                         raise ValueError(f'invalid WIP lock: {lock}')
                     fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except (OSError, ValueError) as error:
-                warnings.append(f'SparkNest keeping {parent}: unavailable writer lock {lock}: {error}')
+                try:
+                    matched = any(_nest_matching_targets(parent, state, slot, local_slots))
+                except OSError:
+                    # This scan only suppresses warnings for known unrelated archives.
+                    matched = True
+                if matched:
+                    warnings.append(f'SparkNest keeping {parent}: unavailable writer lock {lock}: {error}')
                 continue
-            for target in sorted(parent.iterdir()):
-                if state / 'slots' / target.name not in local_slots:
-                    continue
-                if slot is not None and target.name != slot:
-                    continue
+            for target in sorted(_nest_matching_targets(parent, state, slot, local_slots)):
                 if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', target.name):
                     continue
                 if any(not owner.is_relative_to(local) for owner in refs.get(target, ())):
