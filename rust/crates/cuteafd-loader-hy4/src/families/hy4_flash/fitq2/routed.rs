@@ -91,8 +91,9 @@ impl RoutedBank {
                 // A Spark without local layouts here checks its own INT8 programs when it loads.
                 Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true,
                     !sparks_installed || spark_dirs().all(|dir| layout_ships_a8(&dir, &capacities)))?,
-                Fitq2RoutedPrograms::Paired(pair) => prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true,
-                    sparks_installed && spark_dirs().all(|dir| layout_ships_a8(&dir, &capacities)))?,
+                // The two-code packages have no INT8 programs for Sparks.
+                Fitq2RoutedPrograms::Paired(pair) =>
+                    prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, false)?,
             }
         };
 

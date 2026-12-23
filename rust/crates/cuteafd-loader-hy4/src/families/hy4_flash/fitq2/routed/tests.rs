@@ -1,7 +1,7 @@
 use super::super::fixture::{recorded_exports, write_programs, write_with};
 use super::*;
 use cuteafd_core::ExecutionOwner;
-use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ3, FITQ_Q2K3P5};
+use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5};
 use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
 use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
@@ -226,6 +226,14 @@ fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
     }
     for cards in [0, 3] { refused(mixed(), &keep, &on(mixed(), cards, 0, auto), &["1 or 2 cards"]); }
 
+    // The C6 programs a package decodes with are needed too, and no other kernel takes their place.
+    let c6 = package(pair(["fq2", "fq1p5"]));
+    let on_c6 = |launch: RoutedRequest<'_>| refusal(&c6, launch);
+    refused(&c6, &remove("rtx-tp1/m80-c6"), &on_c6, &["RTX program", "rtx-tp1/m80-c6"]);
+    refused(&c6, &|package| {
+        std::fs::copy(package.join("rtx-tp1/m80/v41_exl3.json"), package.join("rtx-tp1/m80-c6/v41_exl3.json")).unwrap();
+    }, &on_c6, &["rtx-tp1/m80-c6"]);
+
     // INT8 that is asked for never becomes 16 bits.
     refused(mixed(), &remove("rtx-tp1/m1024-a8"), &on(mixed(), 1, 0, int8), &["EXL3_PREFILL=int8", "has none"]);
     refused(mixed(), &remove("tp2-rank1/m4096-a8"), &on(mixed(), 1, 2, int8), &["EXL3_PREFILL=int8", "slot package"]);
@@ -273,6 +281,28 @@ fn activations_that_rule_out_int8_are_respected() -> Result<()> {
             Err(error) => assert!(!allowed && format!("{error:#}").contains("a8_block_size=128"), "{block}: {error:#}"),
         }
     }
+    Ok(())
+}
+
+/// Other families prefill this pair in INT8 on Sparks. Hy4-flash does not, even with such programs in the build.
+#[test]
+fn an_fq2_fq3_pair_prefills_in_16_bits_on_sparks() -> Result<()> {
+    let k2 = package(pair(["fq2", "fq3"]));
+    let routed = k2.catalog.routed_programs()?;
+    assert_eq!(routed, Fitq2RoutedPrograms::Paired([FITQ_FQ2, FITQ_FQ3]));
+    let dir = tempfile::tempdir()?;
+    let programs = write_programs(dir.path(), routed, &[1], &[2]);
+    for rank in 0..2 {
+        for capacity in [256, 1024, 2048, 2752, 4096] {
+            let int8 = dir.path().join("exl3").join(package_name(routed)).join(format!("tp2-rank{rank}/m{capacity}-a8"));
+            std::fs::create_dir_all(&int8)?;
+            std::fs::write(int8.join("v41_exl3.json"), "{}")?;
+        }
+    }
+    let launch = RoutedRequest { sparks: 2, ..launch(&programs) };
+    let bank = RoutedBank::open(&k2.view, &k2.catalog, &launch)?;
+    assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, Policy::Exact));
+    assert!(refusal(&k2, RoutedRequest { prefill: Request::Int8, ..launch }).contains("EXL3_PREFILL=int8"));
     Ok(())
 }
 
