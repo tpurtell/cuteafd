@@ -3586,7 +3586,7 @@ mod tests {
     #[test]
     fn inventory_takes_a_two_code_layer_of_a_slot_package() -> Result<()> {
         use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3};
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q3K5P5};
         let layers = |layers: &[&[(&str, &str)]]| -> Result<BTreeMap<String, Layer>> {
             let dir = tempfile::tempdir()?;
             write_routed_code_fixture(dir.path(), 256, 256, layers)?;
@@ -3597,9 +3597,13 @@ mod tests {
         let plan = layers(&[&[("fq2", "fq3"), ("fq4", "fq6")], two])?;
         assert_eq!(plan["model.layers.0.mlp"].codes, [FITQ_FQ2, FITQ_FQ3, 4, FITQ_Q4K6]);
         assert_eq!(plan["model.layers.1.mlp"].codes, [FITQ_FQ2, FITQ_Q4K6]);
-        // fq5p5 has no slot program, so nothing runs the two-code layer beside it.
-        let error = format!("{:#}", layers(&[&[("fq2", "fq5p5"); 2], two]).map(drop).unwrap_err());
-        assert!(error.contains("decoder pair") || error.contains("1-bit"), "{error}");
+        // The slot programs run the layer beside one with only fq5p5 too.
+        let plan = layers(&[two, &[("fq5p5", "fq5p5"); 2]])?;
+        assert_eq!(plan["model.layers.1.mlp"].codes, [FITQ_Q3K5P5]);
+        // No slot program runs a layer with five codes, so nothing runs the two-code layer beside it.
+        let five: &[(&str, &str)] = &[("fq2", "fq3"), ("fq4", "fq5"), ("fq6", "fq2")];
+        let error = format!("{:#}", layers(&[two, five]).map(drop).unwrap_err());
+        assert!(error.contains("decoder pair"), "{error}");
         Ok(())
     }
 
