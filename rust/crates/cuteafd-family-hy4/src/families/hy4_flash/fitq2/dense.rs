@@ -1,0 +1,169 @@
+//! The dense part of a FITQ 2.0 package on the cards: the encoded core, `kv_b` and the Engram projections decoded to
+//! BF16 while loading, and the vocabulary decoded on the host. The plain tensors load as for every other checkpoint.
+use super::super::native::{decode_to_bf16, DecodedOrder, Hy4NativeCore, Hy4NativeLinear, HY4_FLASH_NATIVE_TAGS};
+use crate::shared::{
+    dense_trellis::{CoreWeights, Projection},
+    fitq2_staging::{stage_dense_in_combined_arena, stage_dense_projections_to_device_arena, upload_bf16_rows},
+    memory::{device::Device, weight_arena::DeviceWeightArena},
+    prefix::view,
+    token_io::TokenEmbedding,
+};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_ffi::{dense_trellis::TrellisDType, programs::Programs};
+use cuteafd_loader_hy4::{
+    families::hy4_flash::{
+        fitq2::{
+            dense::{DenseCard, DensePrograms, DenseRows, ProgramKey},
+            Catalog, DecodedMatrix, EMBEDDING,
+        },
+        Hy4FlashConfig,
+    },
+    placement::families::hy4_flash::layer_modes,
+};
+use cuteafd_loader_io::{formats::fitq2::{Bf16Rows, Manifest}, Exl3Codebook};
+use cuteafd_loader_placement::{
+    formats::{fitq2::dense_staging_arena_layout, trellis_core::ProjectionScratchLayout},
+    placement::AttentionPlacement,
+    plan::{checkpoint::Checkpoint, fitq_prefill::{Policy, Request}},
+};
+use std::{collections::BTreeMap, ops::Range, path::Path};
+
+/// The programs of the dense part for this launch, from the installed `PROGRAMS.json`. `None` for a checkpoint that
+/// is no FITQ 2.0 package. Call it before any weight is loaded.
+pub(in crate::families::hy4_flash) fn resolve(
+    checkpoint: &Checkpoint,
+    programs: &Path,
+    gpus: usize,
+    rows: DenseRows,
+    prefill: Request,
+) -> Result<Option<DensePrograms>> {
+    let Some((view, manifest)) = checkpoint.view.as_ref().and_then(|view| Some((view, view.fitq2()?))) else { return Ok(None) };
+    prefill.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
+    let catalog = Catalog::open(view)?;
+    let bytes = std::fs::read(programs).with_context(|| format!("reading {}", programs.display()))?;
+    let programs = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", programs.display()))?;
+    // The engine splits every layer over two cards, whatever the attention placement.
+    let modes = layer_modes(&catalog.cfg, gpus, AttentionPlacement::Heads);
+    DensePrograms::resolve(&catalog, manifest, &programs, &modes, gpus, rows, prefill.fitq_core()).map(Some)
+}
+
+/// Where the encoded matrices of a package come from. They fill their arena views after the plain tensors.
+pub(in crate::families::hy4_flash) struct DenseSource<'c> {
+    snapshot: &'c Path,
+    manifest: &'c Manifest,
+    cfg: &'c Hy4FlashConfig,
+    pub(in crate::families::hy4_flash) dense: &'c DensePrograms,
+}
+
+impl<'c> DenseSource<'c> {
+    /// `None` for a checkpoint that is no FITQ 2.0 package.
+    pub(in crate::families::hy4_flash) fn of(checkpoint: &'c Checkpoint, cfg: &'c Hy4FlashConfig, dense: Option<&'c DensePrograms>, gpus: usize,
+        max_rows: usize, decode_rows: usize) -> Result<Option<Self>> {
+        let manifest = checkpoint.view.as_ref().and_then(|view| view.fitq2());
+        let (manifest, dense) = match (manifest, dense) {
+            (None, None) => return Ok(None),
+            (Some(manifest), Some(dense)) => (manifest, dense),
+            (Some(_), None) => bail!("the programs of a FITQ 2.0 package must be resolved before its weights are loaded"),
+            (None, Some(_)) => bail!("resolved FITQ 2.0 programs for a checkpoint that is no FITQ 2.0 package"),
+        };
+        ensure!(dense.cards.len() == gpus && dense.rows.most() == max_rows && dense.rows.decode == decode_rows,
+            "FITQ 2.0 programs were resolved for {} cards and {:?}, not for {gpus} cards, {max_rows} rows and {decode_rows} decode rows",
+            dense.cards.len(), dense.rows);
+        Ok(Some(Self { snapshot: &checkpoint.snapshot, manifest, cfg, dense }))
+    }
+
+    /// The part of its arena view that [`Self::finish`] decodes `tensor` to.
+    pub(in crate::families::hy4_flash) fn decoded(&self, rank: usize, tensor: &str) -> Option<Range<usize>> {
+        let matrix = self.dense.cards[rank].staging.decoded.iter().find(|matrix| matrix.source.record_name == tensor)?;
+        let [n, k] = matrix.source.local_shape;
+        Some(matrix.offset..matrix.offset + n * k * 2)
+    }
+
+    /// Stage the core, decode `kv_b` and the Engram projections on the card and the vocabulary on the host.
+    pub(in crate::families::hy4_flash) fn finish<'a>(&self, device: Device<'a>, rank: usize, arena: &DeviceWeightArena<'a>, programs: &'a Programs<'a>)
+        -> Result<(Hy4NativeCore<'a>, Option<TokenEmbedding<'a>>)> {
+        let card = &self.dense.cards[rank];
+        let (staged, _) = stage_dense_in_combined_arena(device, self.snapshot, arena, &card.staging.native)?;
+        let core = load_core(device, programs, staged, card, self.dense.rows, self.dense.prefill)?;
+        for matrix in &card.staging.decoded {
+            self.decode(device, arena, programs, matrix)
+                .with_context(|| format!("decoding {} to BF16", matrix.source.record_name))?;
+        }
+        let mut embedding = None;
+        for name in &self.dense.host_rows {
+            // The second card has no embedding.
+            let Some(bytes) = arena.layout().view(name).map(|view| view.bytes()) else { continue };
+            let rows = Bf16Rows::open(self.snapshot, self.manifest, name)?;
+            let target = arena.view(name, bytes)?;
+            if name == EMBEDDING {
+                embedding = Some(TokenEmbedding::decoded(rows, target)?);
+            } else {
+                // Two cards have half of the head's outputs each.
+                let share = rows.shape()[0] / self.dense.cards.len();
+                upload_bf16_rows(device, &rows, rank * share..(rank + 1) * share, target.buffer)?;
+            }
+        }
+        Ok((core, embedding))
+    }
+
+    /// Decode one matrix to its place in the arena. Its records and scratch are freed on return.
+    fn decode<'a>(&self, device: Device<'a>, arena: &DeviceWeightArena<'a>, programs: &Programs<'_>, matrix: &DecodedMatrix)
+        -> Result<()> {
+        let source = &matrix.source;
+        let [n, k] = source.local_shape;
+        let order = if source.stem.ends_with(".self_attn.kv_b_proj") {
+            DecodedOrder::Absorbed { nope: self.cfg.qk_nope_dim, v_dim: self.cfg.v_head_dim }
+        } else {
+            DecodedOrder::Rows
+        };
+        let bytes = arena.layout().view(&matrix.view).with_context(|| format!("no arena view {}", matrix.view))?.bytes();
+        let target = arena.view(&matrix.view, bytes)?;
+        let plans = std::slice::from_ref(source);
+        let layout = dense_staging_arena_layout("hy4_flash/decoded", plans)?;
+        let records = DeviceWeightArena::new(device, layout, ArenaTag::weights(HY4_FLASH_NATIVE_TAGS.transient_kv_b))?;
+        let (weights, _) = stage_dense_projections_to_device_arena(device, self.snapshot, &records, plans)?;
+        decode_to_bf16(device, programs, &weights[&source.stem], &ProgramKey::new(source).decode_scratch()?, order,
+            HY4_FLASH_NATIVE_TAGS, view(target.buffer, matrix.offset, n * k * 2)?)
+    }
+}
+
+/// The core of a FITQ 2.0 package, from its staged weights. Each matrix loads the programs of its own code.
+/// Together they must need exactly the scratch `card` was resolved with.
+fn load_core<'a>(
+    device: Device<'a>,
+    programs: &'a Programs<'a>,
+    mut weights: BTreeMap<String, CoreWeights<'a>>,
+    card: &DenseCard,
+    rows: DenseRows,
+    prefill: Policy,
+) -> Result<Hy4NativeCore<'a>> {
+    let mut linears = BTreeMap::new();
+    let mut scratch = None::<ProjectionScratchLayout>;
+    for source in &card.staging.native {
+        let stem = &source.stem;
+        let weights = weights.remove(stem).with_context(|| format!("{stem}: not staged"))?;
+        let key = ProgramKey::new(source);
+        let projection = device.run(|| {
+            let mut projection = Projection::load_geometry_bits(programs, key.input, key.output, key.side,
+                key.width, key.codebook, rows.most(), TrellisDType::Bf16)?;
+            if prefill.dense() {
+                projection.program.bind_a8(programs)?;
+            }
+            Ok(projection)
+        }).with_context(|| format!("{stem}: loading the programs of {key}"))?;
+        let one = key.scratch(rows, projection.program.has_fused(), projection.program.a8_scratch_bytes())?;
+        match &mut scratch {
+            Some(all) => all.merge(&one)?,
+            None => scratch = Some(one),
+        }
+        linears.insert(stem.clone(), Hy4NativeLinear::Trellis { weights, projection });
+    }
+    ensure!(weights.is_empty(), "staged matrices without a place: {:?}", weights.keys());
+    ensure!(scratch == card.scratch, "the loaded FITQ 2.0 programs need other scratch than was resolved: {scratch:?}, not {:?}",
+        card.scratch);
+    Ok(Hy4NativeCore { linears, fitq2_scratch: scratch })
+}
+
+#[cfg(test)]
+mod tests;

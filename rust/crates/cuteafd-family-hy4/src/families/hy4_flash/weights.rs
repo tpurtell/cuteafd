@@ -1,6 +1,6 @@
 //! Header-admitted packed target weight arena and host-resident FP8 Engram tables
 //! with earliest-possible look-ahead and background pinned staging for Hy4-flash.
-use super::fitq2::DenseSource;
+use super::fitq2::dense::DenseSource;
 use super::native::{dequant_kv_b_trellis_absorbed, load_native_core, Hy4NativeCore};
 pub(super) use crate::families::hy4_common::weights::{
     inv_freq_bytes, kv_b_absorbed_ptrs, pack_kv_b_absorbed, read_tensor_bytes,

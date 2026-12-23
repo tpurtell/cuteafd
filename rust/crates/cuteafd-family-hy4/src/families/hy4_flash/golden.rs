@@ -295,7 +295,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             concurrency: if args.resume_at.is_empty() { 1 } else { 2 },
             decode_lanes: 1, rtx_gpus: devices.len(), draft_length: None,
         })? as usize;
-    let fitq2 = super::fitq2::resolve(&checkpoint, &args.manifest, devices.len(),
+    let fitq2 = super::fitq2::dense::resolve(&checkpoint, &args.manifest, devices.len(),
         DenseRows { prefill: unit, decode: decode_rows }, args.exl3_prefill)?;
     let target_prefill = if let Some(precision) = qualification {
         use cuteafd_loader_hy4::{families::hy4_flash::weight_layout, placement::families::hy4_flash::layer_modes};

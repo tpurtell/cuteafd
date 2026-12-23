@@ -652,7 +652,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .enumerate()
                 .map(|(rank, sample)| pending_code_allowance(sample, rank, gpus == 2))
                 .collect();
-            let fitq2 = super::fitq2::resolve(&checkpoint, &worker_args.manifest, gpus,
+            let fitq2 = super::fitq2::dense::resolve(&checkpoint, &worker_args.manifest, gpus,
                 DenseRows { prefill: unit_rows, decode: decode_rows }, worker_args.exl3_prefill)?;
             let peer_strings: Vec<String> = worker_args.peers.iter().map(ToString::to_string).collect();
             let spark_bytes = if peer_strings.is_empty() {

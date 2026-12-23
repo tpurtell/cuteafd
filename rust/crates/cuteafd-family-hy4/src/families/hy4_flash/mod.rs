@@ -12,7 +12,7 @@ mod draft;
 mod engram;
 pub mod execution;
 mod expert_routes;
-mod fitq2;
+pub mod fitq2;
 pub mod golden;
 mod graph_sites;
 pub mod graphs;
