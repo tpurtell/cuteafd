@@ -91,6 +91,7 @@ CAPACITY_INDEPENDENT_LIVE_OPS = frozenset({
 })
 
 EXACT_ONLY_OPS = frozenset({
+    "bf16_pair",
     "gdp_commit",
 })
 

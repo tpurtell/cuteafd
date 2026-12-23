@@ -402,9 +402,8 @@ def max_pages_for_context(max_context: int, page_size: int = PAGE_SIZE) -> int:
 def bf16_projection_shapes(geometry: str) -> tuple[tuple[int, int, str], ...]:
     """Return sorted deduplicated ``(K, N, output)`` BF16 core projection shapes.
 
-    Covers every BF16 projection across trunk GDP, trunk/MTP DSA, indexer
-    (including Nano ``weights_proj N=4`` and Flash ``N=8``), dense & shared FFN,
-    LatentMoE down/up, F32 router gate, F32 ``lm_head``, and ``mtp_linear [D, 2*D]``.
+    Covers every BF16 projection across trunk GDP, trunk/MTP DSA, indexer, dense & shared FFN,
+    LatentMoE up, F32 ``lm_head``, and ``mtp_linear [D, 2*D]`` that ``bf16_pairs`` does not run.
     TP2 geometries also include rank-local halves and F32 partial outputs on
     input-sharded projections (``wo``, dense ``w2``, shared ``w2``) while staying
     self-contained for whole-DSA owners and the head-rank MTP drafter.
@@ -413,11 +412,9 @@ def bf16_projection_shapes(geometry: str) -> tuple[tuple[int, int, str], ...]:
     d = spec.hidden
     shapes: set[tuple[int, int, str]] = set()
 
-    # GDP projections (rank-local heads): wqkv, wo_gate, w_decay, w_beta, wo.
+    # GDP projections (rank-local heads): wqkv, wo_gate, wo.
     shapes.add((d, spec.gdp_conv_width, "bf16"))
     shapes.add((d, spec.gdp_value_width, "bf16"))
-    shapes.add((d, spec.gdp_heads, "bf16"))
-    shapes.add((d, spec.gdp_beta_width, "bf16"))
     shapes.add((spec.gdp_value_width, d, "bf16"))
     if spec.tp == 2:
         shapes.add((spec.gdp_value_width, d, "f32"))
@@ -431,10 +428,9 @@ def bf16_projection_shapes(geometry: str) -> tuple[tuple[int, int, str], ...]:
             shapes.add((q_dim, d, "f32"))
     shapes.add((d, MQA_KV_HEADS * MQA_HEAD_DIM, "bf16"))  # wk, wv
 
-    # DSA FP8 Indexer projections: wq_b, wk, weights_proj (N=4 Nano, N=8 Flash).
+    # DSA FP8 indexer projections: wq_b, and wk alone for the KV-only unit.
     shapes.add((d, spec.index_heads * INDEX_HEAD_DIM, "bf16"))
     shapes.add((d, INDEX_HEAD_DIM, "bf16"))
-    shapes.add((d, spec.index_heads, "bf16"))
 
     # Dense & shared FFN projections (rank-local; TP2 adds F32 partial on w2 and keeps full MTP shared).
     shapes.add((d, spec.dense_inter, "bf16"))
@@ -447,18 +443,30 @@ def bf16_projection_shapes(geometry: str) -> tuple[tuple[int, int, str], ...]:
         shapes.add((d, spec.full_shared_inter, "bf16"))
         shapes.add((spec.full_shared_inter, d, "bf16"))
 
-    # LatentMoE bottleneck projections (replicated on TP2).
-    shapes.add((d, spec.latent_dim, "bf16"))
+    # LatentMoE up projection (replicated on TP2).
     shapes.add((spec.latent_dim, d, "bf16"))
 
-    # Router gate (FP32 logits) & LM head (FP32 logits, unemb_logits_in_fp32=true).
-    shapes.add((d, NUM_EXPERTS, "f32"))
+    # LM head (FP32 logits, unemb_logits_in_fp32=true).
     shapes.add((d, VOCAB_SIZE, "f32"))
 
     # Native MTP linear projection [D, 2*D] (on head rank).
     shapes.add((2 * d, d, "bf16"))
 
     return tuple(sorted(shapes))
+
+
+def bf16_pairs(geometry: str) -> tuple[tuple[int, tuple[int, int], tuple[str, str], str], ...]:
+    """Return ``(K, (N0, N1), outputs, reduction)`` of the BF16 projections of the same rows that share a launch.
+
+    GDP ``w_decay`` + ``w_beta`` and indexer ``wk`` + ``weights_proj`` have few outputs and split K over threads;
+    the router gate + LatentMoE ``down_proj`` keep the ordered K16 chain.
+    """
+    spec = GEOMETRY_SPECS[canonical_geometry(geometry)]
+    return (
+        (spec.hidden, (spec.gdp_heads, spec.gdp_beta_width), ("bf16", "bf16"), "split_k"),
+        (spec.hidden, (INDEX_HEAD_DIM, spec.index_heads), ("bf16", "bf16"), "split_k"),
+        (spec.hidden, (NUM_EXPERTS, spec.latent_dim), ("f32", "bf16"), "ordered_k16"),
+    )
 
 
 def mxfp8_projection_shapes(geometry: str) -> tuple[tuple[int, int], ...]:
@@ -649,6 +657,11 @@ def bf16_projection_suffix(k: int, n: int, output: str = "bf16", *, live_rows: b
     out_tag = "_f32" if output == "f32" else ""
     live = "_live" if live_rows else ""
     return f"bf16_projection_k{k}_n{n}{out_tag}{live}"
+
+
+def bf16_pair_suffix(k: int, widths: Sequence[int], outputs: Sequence[str]) -> str:
+    columns = "".join(f"_n{n}" + ("_f32" if output == "f32" else "") for n, output in zip(widths, outputs))
+    return f"bf16_pair_k{k}{columns}"
 
 
 def mxfp8_projection_suffix(k: int, n: int, *, live_rows: bool = False) -> str:
@@ -1149,6 +1162,20 @@ def plan_programs(
                     },
                     include_live=(include_live and not is_lm_head),
                 )
+            for k, widths, outputs, reduction in bf16_pairs(g_name):
+                _add_descriptor(
+                    by_name,
+                    bf16_pair_suffix(k, widths, outputs),
+                    "bf16_pair",
+                    {
+                        # Prefill runs this program too: 128 rows is where its joined kernel ends, not its row limit.
+                        "max_rows": prefill_rows,
+                        "input_features": k,
+                        "output_features": list(widths),
+                        "outputs": list(outputs),
+                        "reduction": reduction,
+                    },
+                )
 
             if has_fp8_compact:
                 mxfp8_shapes = mxfp8_projection_shapes(g_name)
@@ -1267,6 +1294,10 @@ OP_BUILDER_SYMBOLS: dict[str, tuple[str, str]] = {
     "bf16_projection": (
         "b12x.integration.cuteafd.native_projection",
         "compile_bf16_projection_aot",
+    ),
+    "bf16_pair": (
+        "b12x.integration.cuteafd.native_projection",
+        "compile_bf16_joined_projection_aot",
     ),
     "dense_mxfp8": (
         "b12x.integration.cuteafd.dense_mxfp8",
@@ -1575,6 +1606,15 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
             output_features=int(p["output_features"]),
             output=str(p["output"]),
             live_rows=live,
+        )
+
+    if op == "bf16_pair":
+        return partial(
+            builder,
+            input_features=int(p["input_features"]),
+            output_features=tuple(p["output_features"]),
+            outputs=tuple(p["outputs"]),
+            reduction=str(p["reduction"]),
         )
 
     if op == "dense_mxfp8":
