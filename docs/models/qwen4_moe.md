@@ -263,8 +263,8 @@ FITQ 2.0 uses FP32 row scales. Dense and routed programs declare `fitq_abi = 1`.
 FITQ 2.0 checkpoints decode in INT8 by default when every expert is on RTX cards and the package has the INT8 decode
 programs; with experts on Sparks they decode at 16 bits. `EXL3_DECODE=exact` keeps 16 bits
 ([FITQ INT8 decode](../options.md#fitq-int8-decode)). The release images do not have the FITQ 2.0 expert packages yet
-(#1170). A WIP slot gets them when `CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES` names them, and the INT8 decode
-programs with them by default.
+(#1170). A WIP slot built for a config gets the package of its checkpoint, by default with the INT8 decode programs.
+Packages with routed `fq5` or `fq5p5` codes have none, and their checkpoints decode at 16 bits.
 
 Every FITQ code's `suh` holds the input signs alone (+-1): FITQ stores no input-channel scales,
 and the FITQ loaders refuse any other value. INT8 prefill shares the FC1 rotation across the
