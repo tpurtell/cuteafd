@@ -130,19 +130,6 @@ fn placement() -> Result<(Contract, startup::StillQualification)> {
         )? == uploads.capacity_bytes()? as u64,
         "pinned upload charge mismatch"
     );
-    for rank in 0..2 {
-        let gpu = p::Location::coordinator(rank);
-        let budget = plan
-            .budgets
-            .iter()
-            .find(|b| b.locations.contains(&gpu))
-            .expect("missing RTX budget");
-        ensure!(
-            matches!(budget.baseline, p::Baseline::Sampled { phase: p::Phase::Load, free, .. } if free > 0),
-            "missing pre-weight CUDA sample for rank {rank}"
-        );
-        eprintln!("{} {:?}", budget.id, budget.baseline);
-    }
     Ok((contract, qualified))
 }
 

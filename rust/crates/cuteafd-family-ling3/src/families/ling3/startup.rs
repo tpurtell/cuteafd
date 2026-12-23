@@ -419,6 +419,21 @@ fn startup_inventory<T>(cfg: &Ling3Config, input: &PlanInput, ranks: usize, spar
     Ok(facts)
 }
 
+// The solver moves sampled occupancy from the budget into a named resident allowance.
+fn check_still_samples(plan: &p::ResolvedPlan, devices: &[i32], samples: &[cuteafd_core::RuntimeSample]) -> Result<()> {
+    ensure!(devices.len() == 2 && samples.len() == devices.len(),
+        "Ling still requires two coordinator samples, got {} for devices {devices:?}", samples.len());
+    for (rank, gpu) in samples.iter().enumerate() {
+        let location = p::Location::coordinator(rank as u8);
+        ensure!(gpu.device == devices[rank] && gpu.free_bytes > 0 && gpu.free_bytes < gpu.total_bytes
+            && placement::sampled_baseline::charged_once(plan, location, gpu.total_bytes, gpu.free_bytes),
+            "Ling still rank {rank} pre-weight CUDA sample missing or differs from plan for device {}: {gpu:?}",
+            devices[rank]);
+        eprintln!("rtx{rank} pre-weight CUDA sample {gpu:?}");
+    }
+    Ok(())
+}
+
 fn still_owners(facts: &recipe::Inventory, args: &ServeArgs, revision: &str)
     -> Result<(p::Location, super::media::StillProcessor, crate::shared::vision::TowerSpec)> {
     let (location, plan) = facts.vision.as_ref().context("missing Ling still plan")?;
@@ -531,6 +546,7 @@ fn start<T>(request: Request<'_>, prefetch: Option<&crate::shared::l2_prefetch::
     let run = match startup {
         Startup::Runtime(run) => run,
         Startup::Still { revision, finish } => {
+            check_still_samples(&solved, &physical, &inventory.gpus)?;
             let (location, processor, tower) = still_owners(&facts, args, revision)?;
             return Ok(finish(StillQualification { plan: solved, location, processor, tower }));
         }
@@ -722,7 +738,8 @@ mod tests {
     #[test]
     #[ignore = "requires CUTEAFD_LING_VISION_SNAPSHOT and CUTEAFD_VISION_LIBRARY, no GPU"]
     fn installed_still_startup_charges_the_bundled_tower_only_for_qualification() -> Result<()> {
-        let (mut args, _) = launch(&["--split-device", "1", "--max-sequences", "16"], 6)?;
+        // Keep physical device IDs distinct from the plan's coordinator ranks.
+        let (mut args, _) = launch(&["--device", "1", "--split-device", "0", "--max-sequences", "16"], 6)?;
         args.snapshot = std::env::var("CUTEAFD_LING_VISION_SNAPSHOT")?.into();
         args.native_lib = std::env::var("CUTEAFD_VISION_LIBRARY")?.into();
         let input = PlanInput::open_with_families(&args.snapshot, cuteafd_loader_ling3::FAMILIES)?;
@@ -739,8 +756,15 @@ mod tests {
         let (location, processor, tower) = still_owners(&facts, &args, revision)?;
         assert_eq!(location.device, p::Device::Spark(0));
         assert_eq!(processor.preparer().config().max_image_tokens, tower.native.max_tokens as usize);
-        let (solved, _, _) = place(&cfg, &facts, &request, budgets(&[rtx6000(0), rtx6000(1)],
+        let mut samples = [rtx6000(1), rtx6000(0)];
+        let (solved, _, _) = place(&cfg, &facts, &request, budgets(&samples,
             &[115 * GIB; 6], (256 * GIB, 200 * GIB), 0))?;
+        check_still_samples(&solved, &resolved.devices, &samples)?;
+        assert!(check_still_samples(&solved, &resolved.devices, &samples[..1]).is_err());
+        assert!(check_still_samples(&solved, &resolved.devices[..1], &samples[..1]).is_err());
+        assert!(check_still_samples(&solved, &[0, 1], &samples).is_err());
+        samples[1].free_bytes -= 1;
+        assert!(check_still_samples(&solved, &resolved.devices, &samples).is_err());
         let owner = |id: &str| solved.facts.allocations.iter().filter(|a| a.id == id)
             .map(|a| (a.location, a.bytes)).collect::<Vec<_>>();
         let (_, plan) = facts.vision.as_ref().unwrap();
