@@ -2,7 +2,8 @@
 //! INT8 weight codes. It takes the form of [`EXL3_PREFILL`](super::fitq_prefill) and is independent of it. The dense
 //! core switches by phase: its decode slot binds an INT8 core of at most [`MAX_ROWS`] rows. The routed experts switch
 //! by row count, as they always did: the `m<capacity>-a8-decode` exports serve steps of up to [`MAX_ROWS`] rows and
-//! the prefill exports the wider ones.
+//! the prefill exports the wider ones. With 16-bit prefill a short prefill step runs a prefill export too
+//! ([`RoutedPrograms::short_prefill_capacity`]).
 //!
 //! A launch asks for a [`Request`]; [`Request::resolve`] makes it the [`Decode`] that is priced and bound, once per
 //! launch. `auto` runs int8 where the launch can (#1128) and 16 bits elsewhere, `int8` is refused where it can't run,
@@ -202,6 +203,15 @@ impl RoutedPrograms {
     /// steps up to 64 by live `rows`.)
     pub fn required_capacity(self, ladder: cuteafd_core::Exl3RowPolicy, rows: usize) -> usize {
         if self.decode == Policy::Int8 { rows } else { ladder.required_capacity(rows) }
+    }
+
+    /// The least capacity a prefill step of `rows` rows needs where its row count would pick an INT8 decode program and
+    /// the launch prefills at 16 bits: the first prefill capacity. A prompt's rows then get the same bits alone and
+    /// beside other prompts. `None` leaves the step to its row count, and so does an executor of at most [`MAX_ROWS`]
+    /// rows, which binds no prefill capacity: all its steps run the INT8 decode programs.
+    pub fn short_prefill_capacity(self, rows: usize) -> Option<usize> {
+        (self.decode == Policy::Int8 && self.prefill == Policy::Exact && rows <= MAX_ROWS as usize)
+            .then_some(ROUTED_DECODE_ROWS as usize + 1)
     }
 
     /// The capacities an executor of `rows` rows binds, by ascending rows. With INT8 decode, steps above [`MAX_ROWS`]

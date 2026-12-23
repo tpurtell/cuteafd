@@ -1031,10 +1031,22 @@ impl<'a> Pair<'a> {
     ) -> Result<()> {
         let broadcast = (self.source.get() == RouteSource::Broadcast).then_some(Broadcast { source: 0, wire: false });
         // SAFETY: forwarded unchanged; the caller upholds this function's contract.
-        unsafe { self.enqueue_with(rank, layer, lane, rows, input, routes, scratch, shared, out, broadcast, None, abort) }
+        unsafe { self.enqueue_with(false, rank, layer, lane, rows, input, routes, scratch, shared, out, broadcast, None, abort) }
     }
 
-    /// Like [`Self::enqueue`], but runs the elementwise combine in row blocks (`blocks`,
+    /// [`Self::enqueue`] for a prefill step, on the backends' prefill programs.
+    /// # Safety
+    /// As [`Self::enqueue`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_prefill(&self, rank: usize, layer: usize, lane: usize, rows: usize, input: ExpertInput,
+        routes: Routes, scratch: CuteafdDeviceBuffer, shared: SharedHalf, out: *mut c_void,
+        abort: &mut dyn FnMut()) -> Result<()> {
+        let broadcast = (self.source.get() == RouteSource::Broadcast).then_some(Broadcast { source: 0, wire: false });
+        // SAFETY: forwarded unchanged; the caller upholds this function's contract.
+        unsafe { self.enqueue_with(true, rank, layer, lane, rows, input, routes, scratch, shared, out, broadcast, None, abort) }
+    }
+
+    /// Like [`Self::enqueue_prefill`], but runs the elementwise combine in row blocks (`blocks`,
     /// partitioning `0..rows`) and invokes `on_block(block_index, range)` right after each
     /// block's combine is queued on `rank`'s stream so a copy stream can push each completed
     /// block while the remaining blocks combine (#955). The routed backend still executes once
@@ -1067,7 +1079,7 @@ impl<'a> Pair<'a> {
         );
         let broadcast = (self.source.get() == RouteSource::Broadcast).then_some(Broadcast { source: 0, wire: false });
         // SAFETY: forwarded unchanged; the caller upholds this function's contract.
-        unsafe { self.enqueue_with(rank, layer, lane, rows, input, routes, scratch, shared, out, broadcast, Some((blocks, on_block)), abort) }
+        unsafe { self.enqueue_with(true, rank, layer, lane, rows, input, routes, scratch, shared, out, broadcast, Some((blocks, on_block)), abort) }
     }
 
     /// As [`Self::enqueue`], for a layer whose router, routes and input rows
@@ -1096,13 +1108,14 @@ impl<'a> Pair<'a> {
     ) -> Result<()> {
         ensure!(source < 2 && self.wire_row_bytes > 0, "source broadcast needs a wire-capable pair");
         // SAFETY: forwarded unchanged; the caller upholds this function's contract.
-        unsafe { self.enqueue_with(rank, layer, lane, rows, input, routes, scratch, shared, out,
+        unsafe { self.enqueue_with(false, rank, layer, lane, rows, input, routes, scratch, shared, out,
             Some(Broadcast { source, wire: true }), None, abort) }
     }
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn enqueue_with(
         &self,
+        prefill: bool,
         rank: usize,
         layer: usize,
         lane: usize,
@@ -1243,7 +1256,8 @@ impl<'a> Pair<'a> {
             let mut backend = self.ranks[rank].borrow_mut();
             // SAFETY: caller owns stream-ordered input/routes/shared/payload; combine consumes scratch now.
             unsafe {
-                backend.enqueue(layer, rows, input, routes, stream, &mut abort_once)?;
+                if prefill { backend.enqueue_phase(UsagePhase::Prefill, layer, rows, input, routes, stream, &mut abort_once)?; }
+                else { backend.enqueue(layer, rows, input, routes, stream, &mut abort_once)?; }
                 match blocked {
                     None => self.combine_output(&**backend, shared, out, rows, stream)?,
                     Some((blocks, on_block)) => {

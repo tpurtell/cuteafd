@@ -1836,7 +1836,9 @@ by a mean KL of 0.0054 on one fidelity text (512 scored rows), against 0.0088 be
 Flash runs the same INT8 core programs at `k8-compact` and `k6-compact`; for it this is read from the code, not
 measured.
 
-`EXL3_PREFILL=exact` removes both dependences, at lower prefill speed. `PREFILL_PACKING=exact` avoids the first
+With INT8 prefill the wider programs differ among themselves as well: a prompt can get other bits in a step of up to 256
+rows than in one of 1,024. `EXL3_PREFILL=exact` removes both dependences, at lower prefill speed, also beside INT8
+decode on Qwen4 MoE. `PREFILL_PACKING=exact` avoids the first
 case, because it keeps a short prompt out of a larger step: with FITQp K4 on 1 RTX, four prompts sent together then
 all got the same 64 tokens as alone, against none of four with the default. MCG, MUL1 and FP8 checkpoints don't have
 these two dependences. On Qwen4 MoE the recurrent layers have a switch of their own at 64 rows, with every
@@ -1892,7 +1894,9 @@ GLM FITQ 2.0 serving lands, GLM 5.3 Flash), `rtx:int8` is the only INT8 decode m
 - **How a step picks its program:** the dense core goes by phase, so every decode and verify step runs the INT8 core and
   prefill keeps its own. The routed experts go by row count, as at 16 bits: steps of up to 64 rows run the INT8 decode
   exports, so the short last step of a prompt does too, and wider steps run the smallest prefill export that holds them
-  (`m256` and up, also with `PREFILL_ROWS=128`).
+  (`m256` and up, also with `PREFILL_ROWS=128`). With 16-bit prefill (`EXL3_PREFILL=exact`, or `auto` where it resolves
+  to 16 bits) a short prefill step on Qwen4 MoE runs the 16-bit `m256` instead. With `PREFILL_ROWS=64` there is no
+  prefill export, and every prefill step runs the INT8 decode ones.
 - **Stays at 16 bits:** the LM head and an external drafter.
 - **One launch for matrices with the same input:** the shared expert's gate and up run together, and so do the
   attention's `q`, `k`, `v` and `index_qk`. The weights stay as they are and the output bits don't change. A layer whose
