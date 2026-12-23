@@ -385,6 +385,20 @@ pub fn default_program(
 mod tests {
     use super::*;
 
+    /// The binary's header check must take every class and menu a kernel can have, and no other class for it.
+    #[test]
+    fn the_native_header_check_takes_every_class_menu() {
+        assert_eq!(cuteafd_ffi::SLOT_MENU_CODES, FITQ2_CODE_LADDER.len());
+        for kernel in SlotKernel::ALL {
+            for class in SlotClass::ALL.into_iter().filter(|&class| kernel.serves(class)) {
+                let menu = kernel.menu_mask(class);
+                assert!(cuteafd_ffi::slot_class_fits_menu(class.id(), menu), "{kernel:?} {class:?} {menu:#x}");
+                assert_eq!(cuteafd_ffi::slot_class_fits_menu(SlotClass::X.id(), menu), class == SlotClass::X);
+                assert!(!cuteafd_ffi::slot_class_fits_menu(SlotClass::ALL.len() as u32 + 1, menu));
+            }
+        }
+    }
+
     #[test]
     fn classes_nest_in_every_kernel_and_refuse_codes_without_a_body() -> Result<()> {
         let mask = |kernel: SlotKernel| SlotClass::ALL.map(|class| kernel.menu_mask(class));

@@ -34,7 +34,7 @@ pub struct V41Exl3Info {
 pub struct V41Exl3SlotInfo {
     /// ABI slots bound per layer (word 6, always 4).
     pub slot_count: usize,
-    /// Width class: 1 = L, 2 = M, 3 = H (word 11).
+    /// Width class: 1 = L, 2 = M, 3 = H, 4 = X (word 11).
     pub class_id: u32,
     /// One bit per FITQ 2.0 code in ladder order (word 12).
     pub menu_mask: u32,
@@ -46,6 +46,17 @@ pub struct V41Exl3SlotInfo {
 
 /// `native_info_version` of a FITQ 2.0 slot-class binary.
 pub const SLOT_NATIVE_INFO_VERSION: u32 = 4;
+/// Codes a slot menu has bits for (word 12).
+pub const SLOT_MENU_CODES: usize = 15;
+
+/// Whether a binary's class (word 11) can have this code menu (word 12): only class X, the last one, decodes fq5p5.
+/// The loader's class tables are tested against this rule, and the engine compares the exact menu with the manifest.
+pub const fn slot_class_fits_menu(class_id: u32, menu_mask: u32) -> bool {
+    const X: u32 = 4;
+    const FQ5P5: u32 = 1 << 13;
+    class_id >= 1 && class_id <= X && menu_mask != 0 && menu_mask >> SLOT_MENU_CODES == 0
+        && (class_id == X) == (menu_mask & FQ5P5 != 0)
+}
 
 /// Ordered FITQ 2.0 decoder pairs recorded by the native exporter.
 pub const FITQ_ROUTED_PAIRS: &[[usize; 2]] = &[
@@ -150,9 +161,7 @@ impl V41Exl3Info {
         );
         ensure!(
             words[6] == 4
-                && (1..=3).contains(&words[11])
-                && words[12] != 0
-                && words[12] < 1 << 15
+                && slot_class_fits_menu(words[11], words[12])
                 && words[13] <= 1
                 && words[14] == 1,
             "invalid EXL3 slot native header (slots {}, class {}, menu {:#x}, tile order {}, ABI {}): {words:?}",
@@ -605,12 +614,22 @@ mod info_tests {
         assert_eq!((info.tier_count, info.bits), (0, [0; 4]));
         assert_eq!(info.slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 1, menu_mask: 0xff, tile_order: 1,
             abi_version: 1 }));
-        for (word, bad) in [(6, 2), (6, 3), (11, 0), (11, 4), (12, 0), (12, 1 << 15), (13, 2), (14, 0), (14, 2),
+        for (word, bad) in [(6, 2), (6, 3), (11, 0), (11, 4), (11, 5), (12, 0), (12, 1 << 15), (12, 0x20ff), (13, 2), (14, 0), (14, 2),
             (9, 0), (10, 0), (15, 8)] {
             let mut words = base;
             words[word] = bad;
             assert!(V41Exl3Info::from_words_for_geometry(words, cuteafd_core::ExpertGeometry::QWEN4_MOE).is_err(),
                 "word {word} = {bad}");
+        }
+        // The words of a class X program built from SparkInfer 0089dced (hy4f, 1 row).
+        let x = [4, 1536, 1536, 512, 1, 16, 4, 44, 20, 6, 3, 4, 0x7fff, 0, 1, 4];
+        let read = |words| V41Exl3Info::from_words_for_geometry(words, cuteafd_core::ExpertGeometry::HY4_FLASH);
+        assert_eq!(read(x).unwrap().slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 4, menu_mask: 0x7fff,
+            tile_order: 0, abi_version: 1 }));
+        for (word, bad) in [(11, 3), (11, 5), (12, 0x5fff)] {
+            let mut words = x;
+            words[word] = bad;
+            assert!(read(words).is_err(), "word {word} = {bad}");
         }
         // Version 2 and 3 objects never take slot fields.
         let legacy = V41Exl3Info::from_words_for_geometry([2, 2048, 512, 256, 16, 8, 2, 44, 18, 7, 3, 2020, 2030, 0, 0, 2],
