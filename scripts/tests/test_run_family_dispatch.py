@@ -4344,8 +4344,6 @@ def test_ling_one_rtx_accepts_auto_and_heads_attention(tmp_path, placement):
     ("SPECULATOR=mtp\nSPECULATOR_DEPTH=4\n", "Ling SPECULATOR_DEPTH must be 1 to 3"),
     ("VISION=spark\n", "Ling has no bundled media execution owner"),
     ("EMBEDDING=host\n", "ling3 serves GPU token embeddings only"),
-    ("PREFIX_PARTIAL=on\n", "Ling requires exact prefix frontiers"),
-    ("PREFILL_WAVES=4\n", "Ling PREFILL_WAVES must be 1 to 3"),
     ("CORE_VIEW=k8-compact\n", "CORE_VIEW=k8-compact is unsupported for ling3"),
     ("PREFILL_PACKING=exact\n", "PREFILL_PACKING is unsupported for ling3"),
 ])
@@ -6591,6 +6589,17 @@ def test_nemochonk_refuses_invalid_speculator_and_depth(tmp_path, extra, message
     result = _nemochonk_launch(tmp_path, extra)
     assert result.returncode == 2 and message in result.stderr, result.stderr
     assert "serve-nemochonk --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("launch,name", [(_ling_launch, "Ling"), (_nemochonk_launch, "NemoChonk"), (_ergo_launch, "Ergo")])
+@pytest.mark.parametrize("setting,message", [
+    ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
+    ("PREFILL_WAVES=4", "PREFILL_WAVES must be 1 to 3"),
+])
+def test_exact_routed_launch_rejects_before_deployment(tmp_path, launch, name, setting, message):
+    result = launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=2\n{setting}\n")
+    assert result.returncode == 2 and f"{name} {message}" in result.stderr, result.stderr
+    assert "--deployment" not in result.stderr
 
 
 @pytest.mark.parametrize("rtx_layers,waves", [

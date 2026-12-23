@@ -1876,8 +1876,6 @@ if [[ "$family" == ergo ]]; then
     auto:auto|auto:off|off:auto|off:off) vision=off; audio=off ;;
     *) release_die "Ergo has no media execution owner" ;;
   esac
-  [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "Ergo requires exact prefix frontiers (PREFIX_PARTIAL=off)"
-  [[ "$(get PREFILL_WAVES 1)" =~ ^[1-3]$ ]] || release_die "Ergo PREFILL_WAVES must be 1 to 3"
 fi
 if [[ "$family" == qwen3_5 ]]; then
   case "$vision:$audio" in
@@ -1904,11 +1902,6 @@ if [[ "$family" == ling3 ]]; then
   [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||
     release_die "Ling has no FP8 attention tier (ATTENTION_PRECISION=bf16)"
   attention_precision_args=()
-  [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "Ling requires exact prefix frontiers (PREFIX_PARTIAL=off)"
-  [[ "$(get PREFILL_WAVES 1)" =~ ^[1-3]$ ]] || release_die "Ling PREFILL_WAVES must be 1 to 3"
-  ling_local_layers="$(get RTX_EXPERT_LAYERS auto)"
-  [[ "$ling_local_layers" == auto || "$ling_local_layers" == all || "$ling_local_layers" =~ ^[0-9]+$ ]] ||
-    release_die "Ling RTX_EXPERT_LAYERS is auto, all or a fixed routed-layer count, not $ling_local_layers"
 fi
 if [[ "$family" == nemochonk ]]; then
   case "$audio" in
@@ -1918,11 +1911,18 @@ if [[ "$family" == nemochonk ]]; then
   [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||
     release_die "NemoChonk DSA attention has a BF16 tier only (ATTENTION_PRECISION=bf16)"
   attention_precision_args=()
-  [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "NemoChonk requires exact prefix frontiers (PREFIX_PARTIAL=off)"
-  [[ "$(get PREFILL_WAVES 1)" =~ ^[1-3]$ ]] || release_die "NemoChonk PREFILL_WAVES must be 1 to 3"
-  nemochonk_local_layers="$(get RTX_EXPERT_LAYERS auto)"
-  [[ "$nemochonk_local_layers" == auto || "$nemochonk_local_layers" == all || "$nemochonk_local_layers" =~ ^[0-9]+$ ]] ||
-    release_die "NemoChonk RTX_EXPERT_LAYERS is auto, all or a fixed routed-layer count, not $nemochonk_local_layers"
+fi
+# Routed coordinators with exact restores, up to three prefill waves and
+# explicit Spark counts. Keep their KV and drafter choices independent.
+case "$family" in
+  ergo) exact_routed_name=Ergo ;;
+  ling3) exact_routed_name=Ling ;;
+  nemochonk) exact_routed_name=NemoChonk ;;
+  *) exact_routed_name="" ;;
+esac
+if [[ -n "$exact_routed_name" ]]; then
+  [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "$exact_routed_name requires exact prefix frontiers (PREFIX_PARTIAL=off)"
+  [[ "$(get PREFILL_WAVES 1)" =~ ^[1-3]$ ]] || release_die "$exact_routed_name PREFILL_WAVES must be 1 to 3"
 fi
 if [[ "$family" == qwen4_moe ]]; then
   case "$audio" in
@@ -2010,16 +2010,8 @@ if [[ "$family" == lfm3 ]]; then
   ranks=0
   backend=local
 fi
-if [[ "$family" == ergo ]]; then
-  [[ "$ranks" =~ ^[0-8]$ ]] || release_die "Ergo supports 0–8 Spark ranks"
-  count_explicit=1
-fi
-if [[ "$family" == ling3 ]]; then
-  [[ "$ranks" =~ ^[0-8]$ ]] || release_die "Ling supports 0–8 Spark ranks"
-  count_explicit=1
-fi
-if [[ "$family" == nemochonk ]]; then
-  [[ "$ranks" =~ ^[0-8]$ ]] || release_die "NemoChonk supports 0–8 Spark ranks"
+if [[ -n "$exact_routed_name" ]]; then
+  [[ "$ranks" =~ ^[0-8]$ ]] || release_die "$exact_routed_name supports 0–8 Spark ranks"
   count_explicit=1
 fi
 if [[ "$family" == qwen4_moe ]]; then
@@ -2995,8 +2987,7 @@ if [[ $family == ergo ]]; then
   # DRAFT_KV_CACHE (fp8 default, bf16, i8) is the dSpark drafter's paged K/V planes; it is
   # always validated, and with SPECULATOR=off there is no drafter to send it to.
   release_kv_cache ergo_draft_kv DRAFT_KV_CACHE
-  family_args+=(--gqa-kv-cache "$ergo_kv" --swa-kv-cache "$ergo_swa_kv"
-    --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
+  family_args+=(--gqa-kv-cache "$ergo_kv" --swa-kv-cache "$ergo_swa_kv")
   if [[ "$speculator" == dspark ]]; then
     family_args+=(--draft-kv-cache "$ergo_draft_kv")
   elif [[ -n "$(get DRAFT_KV_CACHE)" ]]; then
@@ -3005,12 +2996,16 @@ if [[ $family == ergo ]]; then
 fi
 if [[ $family == ling3 ]]; then
   release_kv_cache ling_kv MLA_KV_CACHE
-  family_args+=(--mla-kv-cache "$ling_kv" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
+  family_args+=(--mla-kv-cache "$ling_kv")
 fi
 if [[ $family == nemochonk ]]; then
   release_kv_cache nemochonk_kv GQA_KV_CACHE
   release_kv_cache nemochonk_draft_kv DRAFT_KV_CACHE
-  family_args+=(--gqa-kv-cache "$nemochonk_kv" --draft-kv-cache "$nemochonk_draft_kv" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
+  family_args+=(--gqa-kv-cache "$nemochonk_kv" --draft-kv-cache "$nemochonk_draft_kv")
+fi
+if [[ -n "$exact_routed_name" ]]; then
+  # release_onboard already validated and normalized the checkpoint layer count.
+  family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
 fi
 if [[ $family == minimax_m3 ]]; then
   release_kv_cache minimax_kv GQA_KV_CACHE
