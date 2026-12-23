@@ -816,6 +816,9 @@ impl SparkAdmission {
         programs: Option<&cuteafd_ffi::pmul1x::RolePrograms>) -> Result<WorkerSelection> {
         ensure!(working.spark_layers.is_empty() || working.spark_ranks == world,
             "Spark admission working-set world differs from launched peers");
+        // A worker opens the checkpoint alone, so it would refuse a fingerprint that also names a companion.
+        ensure!(view.companion().is_none(), "Spark admission needs the checkpoint as its workers open it, without {}",
+            view.companion().map(|companion| companion.label()).unwrap_or_default());
         let identity = WorkerIdentity::from_view_programs(view, geometry,
             crate::shared::spark_topology::world(world)?, manifest, programs)?;
         WorkerSelection::new(identity, &working.spark_layers)?.with_model(model.clone())

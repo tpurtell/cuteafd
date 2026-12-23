@@ -8,7 +8,8 @@ use cuteafd_loader_hy4::families::hy4_flash::fitq2::{
     Catalog,
 };
 use cuteafd_loader_placement::{
-    formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView, V41Exl3Layer,
+    formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::{CheckpointView, CoreView},
+    V41Exl3Layer,
 };
 use cuteafd_transport::worker_selection::ModelAdmission;
 
@@ -66,7 +67,8 @@ fn shard(cards: usize, rank: usize) -> RtxShard {
 }
 
 /// The admission of the Sparks that hold `working.spark_layers`, each inside its budget. Every Spark derives the same
-/// package, sizes and layers from its own copy of the checkpoint.
+/// package, sizes and layers from its own copy of the checkpoint, and knows no second one: the admission names the package
+/// as a Spark opens it, not `view`, whose fingerprint also names the source of the Engram tables and the vision tower.
 pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank, working: &SparkWorkingSet,
     model: ModelAdmission, budgets: &[usize]) -> Result<SparkAdmission> {
     let world = bank.sparks;
@@ -78,12 +80,13 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
         let layers = bank.spark_layers(view, catalog, rank, &working.spark_layers)?;
         Ok(layers.into_iter().map(|(_, plan)| plan).collect())
     }).collect::<Result<Vec<Vec<RoutedLayerStaging>>>>()?;
+    let own = CheckpointView::select(view.snapshot(), CoreView::Original)?;
     let packages: Vec<_> = (0..world).map(|rank| bank.spark_dir(rank)).collect();
     if bank.sparks_installed {
         let ranks: Vec<_> = (0..world).map(|rank| Fitq2SparkRankInput {
             plans: &plans[rank], package: &packages[rank], device_budget: budgets[rank],
         }).collect();
-        return SparkAdmission::plan_fitq2(view, GEOMETRY, working, world, model, bank.spark_prefill, &ranks)
+        return SparkAdmission::plan_fitq2(&own, GEOMETRY, working, world, model, bank.spark_prefill, &ranks)
             .context("Hy4-flash FITQ 2.0 experts on Sparks");
     }
     let ranks = (0..world).map(|rank| Ok(Fitq2RemoteSparkRankInput {
@@ -91,7 +94,7 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
         workspace_bound: bank.spark_workspace(rank, &model.executions)?,
         device_budget: budgets[rank],
     })).collect::<Result<Vec<_>>>()?;
-    SparkAdmission::plan_fitq2_remote_workers(view, GEOMETRY, working, world, model, bank.spark_prefill, &ranks)
+    SparkAdmission::plan_fitq2_remote_workers(&own, GEOMETRY, working, world, model, bank.spark_prefill, &ranks)
         .context("Hy4-flash FITQ 2.0 experts on Sparks")
 }
 
