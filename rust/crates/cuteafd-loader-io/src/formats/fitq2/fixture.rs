@@ -1,5 +1,6 @@
 //! Metadata fixture generator. Sparse files provide extents only, never numeric references.
 use super::*;
+use rayon::prelude::*;
 use serde_json::json;
 pub const VERSION: &str = "2.0";
 use std::{
@@ -572,6 +573,52 @@ pub fn linear_record(
         };
     }
     (record, parts)
+}
+
+/// The rows of outputs `[rows, N]` that [`linear_record`]`(code, shape, [128, 128], signs, seed)` with the input signs
+/// [`signs_record`]`(K, 128, sign_seed)` gives for the inputs `x`, `[rows, K]`. The matrix comes from [`Bf16Rows`], so
+/// from no program of a card. `dir` is an empty folder for its package.
+pub fn linear_outputs(dir: &Path, code: &str, shape: [usize; 2], [sign_seed, seed]: [u32; 2], x: &[f32]) -> Result<Vec<f32>> {
+    const NAME: &str = "lm_head.weight";
+    const BAND: usize = 1024;
+    let [n, k] = shape;
+    ensure!(!x.is_empty() && x.len() % k == 0 && n % 128 == 0, "{} inputs for a [{n}, {k}] matrix", x.len());
+    write_package(dir, json!({}), vec![
+        ("HEAD.in", -1, signs_record(k, 128, sign_seed)),
+        (NAME, -1, linear_record(code, shape, [128, 1], "HEAD.in", seed)),
+    ], |_| {});
+    let matrix = Bf16Rows::open(dir, &open_package(dir, EVERY_FORM)?, NAME)?;
+    let flips = unpack_signs(&signs_record(n, 128, seed + 1).1[0].3, n)?;
+    // One band of outputs, `[outputs, rows]`, before the output rotation.
+    let band = |start: usize| -> Result<Vec<f32>> {
+        let range = start..n.min(start + BAND);
+        let mut bytes = vec![0; range.len() * k * 2];
+        matrix.read_into(range, &mut bytes)?;
+        let weights: Vec<f32> = bytes.chunks_exact(2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect();
+        Ok(weights.chunks_exact(k).flat_map(|w| x.chunks_exact(k).map(|x| {
+            let mut sums = [0f32; 16];
+            for (w, x) in w.chunks_exact(16).zip(x.chunks_exact(16)) {
+                for lane in 0..16 { sums[lane] += w[lane] * x[lane]; }
+            }
+            sums.iter().sum::<f32>()
+        })).collect())
+    };
+    let bands = (0..n).step_by(BAND).collect::<Vec<_>>().into_par_iter().map(band).collect::<Result<Vec<_>>>()?;
+    let (sums, rows) = (bands.concat(), x.len() / k);
+    let mut out = vec![0f32; rows * n];
+    for (row, out) in out.chunks_exact_mut(n).enumerate() {
+        for (block, out) in out.chunks_exact_mut(128).enumerate() {
+            for (i, out) in out.iter_mut().enumerate() {
+                let sum: f32 = (0..128).map(|j| {
+                    let value = sums[(block * 128 + j) * rows + row];
+                    if (i & j).count_ones() % 2 == 0 { value } else { -value }
+                }).sum();
+                *out = sum / 128f32.sqrt() * flips[block * 128 + i] as f32;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Write a one-shard package: part names, 256-byte alignment and padding as a FITQ 2.0 writer lays them out.
