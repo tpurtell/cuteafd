@@ -756,6 +756,40 @@ mod tests {
         Ok(())
     }
 
+    /// Each card gets the BF16 `fn` matrices as FP32, and the operands that are FP32 already unchanged.
+    #[test]
+    fn glmf_fitq2_bf16_operands_mount_as_fp32() -> Result<()> {
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::add_fp32_operands;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for id in 0..2 {
+            fixture.configure_memory(&library, id, 1 << 30)?;
+        }
+        fixture.immediate_copies(&library)?;
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        generate_dense_checkpoint(dir.path())?;
+        let added = add_fp32_operands(dir.path(), "BF16");
+        assert_eq!(added.len(), 14);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+            let device = Device { library: &library, id: rank as i32 };
+            let plan = DenseRank::prepared(&view, rank, ranks, None, 0)?.unwrap();
+            let arena = DeviceWeightArena::new(device, plan.layout().clone(), crate::shared::memory::TEST_ARENA)?;
+            let mounted = load_dense(&plan, device, &arena)?;
+            for (name, stored) in &added {
+                let want: Vec<u8> = if name.ends_with("_fn") {
+                    stored.chunks_exact(2).flat_map(|b| [0, 0, b[0], b[1]]).collect()
+                } else {
+                    stored.clone()
+                };
+                let mut got = vec![0; mounted.exact[name].buffer.bytes];
+                library.copy_d2h_quiescent(&mut got, mounted.exact[name].buffer)?;
+                assert!(got == want, "{name}, card {rank} of {ranks}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn glmf_fitq2_dense_mount() -> Result<()> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;

@@ -245,6 +245,39 @@ fn prepare_mla(
     })
 }
 
+/// The operands of a layer that the engine reads as FP32 whatever the checkpoint stores, besides those KDA packs.
+fn is_fp32(name: &str) -> bool {
+    layer_leaf(name).is_some_and(|(_, leaf)| {
+        leaf == "mlp.gate.e_score_correction_bias"
+            || ["attn", "ffn"].iter().any(|site| {
+                leaf.strip_prefix("hc_").and_then(|leaf| leaf.strip_prefix(site))
+                    .is_some_and(|part| matches!(part, "_fn" | "_scale" | "_base"))
+            })
+    })
+}
+
+/// Take the BF16 ones out of `exact`: they widen while loading, into an FP32 view with the tensor's name.
+fn widen_fp32(exact: &mut Vec<ExactTensorStaging>) -> Result<Vec<PackedView>> {
+    let mut views = Vec::new();
+    let mut kept = Vec::with_capacity(exact.len());
+    for source in exact.drain(..) {
+        if !is_fp32(&source.record_name) || source.dtype == DType::F32 {
+            kept.push(source);
+            continue;
+        }
+        let name = source.record_name.clone();
+        ensure!(source.dtype == DType::Bf16, "{name}: expected BF16 or FP32, found {:?}", source.dtype);
+        let bytes = usize::try_from(source.part.byte_length)?.checked_mul(2).context("FP32 operand size overflow")?;
+        views.push(PackedView {
+            name,
+            parts: vec![PackedPart { source, offset: 0, bytes, widen: true, heads: None }],
+            bytes,
+        });
+    }
+    *exact = kept;
+    Ok(views)
+}
+
 fn prepare_attention(
     config: &serde_json::Value,
     owners: Option<&[u8]>,
@@ -365,7 +398,7 @@ impl<'a> DenseRank<'a> {
         Self::placed(view, rank, ranks, mla_owners, embedding_rank, false)
     }
 
-    /// Replace raw attention sources with native KDA and MLA operands.
+    /// Replace raw attention sources with native KDA and MLA operands, and widen the FP32 operands of each layer.
     pub fn prepared(
         view: &'a CheckpointView,
         rank: usize,
@@ -443,7 +476,10 @@ impl<'a> DenseRank<'a> {
             return Ok(None);
         }
         let (packed, absorptions) = if prepare {
-            prepare_attention(&config, mla_owners, &cfg, rank, ranks, &mut exact)?
+            let (mut packed, absorptions) =
+                prepare_attention(&config, mla_owners, &cfg, rank, ranks, &mut exact)?;
+            packed.extend(widen_fp32(&mut exact)?);
+            (packed, absorptions)
         } else {
             Default::default()
         };
@@ -857,6 +893,10 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         accounting.exact_bytes == inv.exact_bytes,
         "GLM Flash FITQ exact tensor bytes mismatch"
     );
+    // An operand widened while loading is resident as FP32.
+    for tensor in exact.iter().filter(|t| is_fp32(&t.record_name) && t.dtype == DType::Bf16) {
+        accounting.set_resident_exact_bytes(accounting.exact_bytes + tensor.part.byte_length)?;
+    }
     // A matrix decoded while loading is resident as BF16, not at its size in the package.
     for matrix in decoded_rows(&cfg, ctx.view)? {
         accounting.set_resident_exact_bytes(accounting.exact_bytes + matrix.bytes() as u64)?;
@@ -980,6 +1020,34 @@ pub fn store_embedding(dir: &std::path::Path, int8row: bool) -> Vec<u8> {
         records.insert(EMBEDDING.into(), (-1, stored));
     });
     rows
+}
+
+/// Add the hyper-connection operands and router biases of a real checkpoint, `fn_dtype` being the type of the `fn`
+/// matrices. Returns the bytes of every added tensor.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn add_fp32_operands(dir: &std::path::Path, fn_dtype: &'static str) -> BTreeMap<String, Vec<u8>> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, patterned_bytes, PartSpec};
+    let mut added = BTreeMap::new();
+    edit_package(dir, [EMBEDDING, "lm_head.weight"], |records| {
+        for layer in 0..2 {
+            let mut add = |leaf: String, dtype: &'static str, shape: Vec<usize>| {
+                let name = format!("model.language_model.layers.{layer}.{leaf}");
+                let width = if dtype == "F32" { 4 } else { 2 };
+                let bytes = patterned_bytes(added.len() as u64, dtype, shape.iter().product::<usize>() * width);
+                added.insert(name.clone(), bytes.clone());
+                let record = serde_json::json!({"kind":"exact","dtype":dtype,"role":"native","shape":shape});
+                records.insert(name, (layer, (record, vec![PartSpec("data", dtype, shape, bytes)])));
+            };
+            for site in ["attn", "ffn"] {
+                add(format!("hc_{site}_fn"), fn_dtype, vec![24, 1024]);
+                add(format!("hc_{site}_scale"), "F32", vec![3]);
+                add(format!("hc_{site}_base"), "F32", vec![24]);
+            }
+            add("mlp.gate.e_score_correction_bias".into(), "F32", vec![2]);
+        }
+    });
+    added
 }
 
 /// Generate a miniature GLM Flash FITQ 2.0 checkpoint via the repo generator
@@ -1525,6 +1593,45 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The BF16 `fn` matrices are planned at their FP32 size on every card, as if the package stored FP32.
+    #[test]
+    fn glmf_fitq2_plans_the_fp32_size_of_bf16_operands() -> Result<()> {
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        let mut plans = Vec::new();
+        for dtype in ["BF16", "F32"] {
+            let dir = tempfile::tempdir()?;
+            generate_dense_checkpoint(dir.path())?;
+            add_fp32_operands(dir.path(), dtype);
+            let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            let exact = input.plan_spark_count(&opts, 2, Some(0))?.fitq2.unwrap().resident_accounting.unwrap().exact_bytes;
+            let view = input.checkpoint().view.as_ref().unwrap();
+            let mut views = Vec::new();
+            for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+                let plan = DenseRank::prepared(view, rank, ranks, None, 0)?.unwrap();
+                for layer in 0..2 {
+                    let bytes = |leaf: &str| plan.layout().view(&format!("model.language_model.layers.{layer}.{leaf}")).unwrap().bytes();
+                    assert_eq!([bytes("hc_attn_fn"), bytes("hc_ffn_fn")], [24 * 1024 * 4; 2], "{dtype}");
+                    assert_eq!([bytes("hc_attn_scale"), bytes("hc_ffn_base"), bytes("mlp.gate.e_score_correction_bias")], [12, 96, 8]);
+                }
+                views.push(plan.layout().views().iter().map(|(name, view)| (name.clone(), view.bytes())).collect::<Vec<_>>());
+            }
+            plans.push((exact, views));
+        }
+        assert!(plans[0] == plans[1]);
+
+        let dir = tempfile::tempdir()?;
+        generate_dense_checkpoint(dir.path())?;
+        add_fp32_operands(dir.path(), "F16");
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let error = DenseRank::prepared(input.checkpoint().view.as_ref().unwrap(), 0, 1, None, 0).err().context("accepted F16")?;
+        assert!(format!("{error:#}").contains("hc_attn_fn: expected BF16 or FP32"), "{error:#}");
         Ok(())
     }
 
