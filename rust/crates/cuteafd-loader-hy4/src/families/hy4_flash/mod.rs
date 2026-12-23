@@ -9,6 +9,7 @@ pub mod engram_remote;
 pub mod execution;
 pub mod fitq2;
 pub mod records;
+pub mod second_source;
 pub mod weight_layout;
 
 pub use config::{Hy4DflyConfig, Hy4FlashConfig, Hy4VisionConfig};

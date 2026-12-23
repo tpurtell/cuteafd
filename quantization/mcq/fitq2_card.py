@@ -204,9 +204,10 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     package = Package(output)
     repo, revision = package.source["repo"], package.source["revision"]
     try:
-        core = f"`{naming.fitq2_core(name, repo, package.tensors)}`"
+        core_code = naming.fitq2_core(name, repo, package.tensors)
     except ValueError as error:
         raise CardError(str(error)) from None
+    core = f"`{core_code}`"
     title = repo.rsplit("/", 1)[-1]
     if source_snapshot is None:
         raise CardError("the card needs the source snapshot (its README's license and pipeline tag)")
@@ -267,8 +268,11 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     lines += tags
     lines += ["---", "", f"# {name.replace('-FITQ2-', ' FITQ2 ', 1)}", ""]
     if experts is not None:
+        core_desc = ("a mixed FITQ 2.0 core" if core_code == "mixed"
+                     else "an exact BF16 core" if core_code == "exact"
+                     else f"one FITQ 2.0 {core} core")
         lines.append(f"[{title}]({HUB}/{repo}) with its routed experts in FITQ 2.0 at {'exactly ' if exact else ''}"
-                     f"{experts['mean']:.6f} bits per weight, {mix}. The dense core is one FITQ 2.0 {core} core. Weights: "
+                     f"{experts['mean']:.6f} bits per weight, {mix}. The dense core is {core_desc}. Weights: "
                      f"{len(package.shards)} safetensors files, {weight_bytes / 1e9:.2f} GB.")
     else:
         lines.append(f"[{title}]({HUB}/{repo}) with its dense linear layers in FITQ 2.0 ({core}, "
@@ -295,16 +299,56 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
         label = f"Dense core linear layers ({_number(len(dense))} matrices)" if dense else ""
         if head_names:
             label = f"{label} and {_join(head_names)}" if label else _join(head_names)
-        lines.append(f"| {label} | FITQ 2.0 {core}: one core |")
+        if core_code == "mixed":
+            core_counts = Counter(r.get("code", "plain8") if r["kind"] in ("packed", "plain8") else "exact"
+                                  for r in (*dense.values(), *head.values()))
+            parts = _join(f"`{c}` × {_number(n)}" for c, n in sorted(core_counts.items()))
+            lines.append(f"| {label} | FITQ 2.0 mixed: {parts} |")
+        elif core_code == "exact":
+            lines.append(f"| {label} | As in the source |")
+        else:
+            lines.append(f"| {label} | FITQ 2.0 {core}: one core |")
+    int8_embeddings = {n: r for n, r in package.tensors.items() if r["kind"] == "int8row"}
+    exact_embed_role = {n: r for n, r in package.tensors.items()
+                        if r["kind"] == "exact" and r.get("role") == "embedding"}
+    quantized_vision = {n: r for n, r in package.tensors.items()
+                        if r.get("role") == "vision" and r["kind"] in ("packed", "plain8")}
+    exact_vision_role = {n: r for n, r in package.tensors.items()
+                         if r["kind"] == "exact" and r.get("role") == "vision"}
+    if int8_embeddings:
+        lines.append(f"| Token embedding ({_number(len(int8_embeddings))}) | FITQ 2.0 `int8row` (U8 + F16 row scales) |")
+    elif exact_embed_role:
+        lines.append(f"| Token embedding ({_number(len(exact_embed_role))}) | As in the source (`exact`) |")
+    if quantized_vision:
+        vc = Counter(r.get("code", "plain8") for r in quantized_vision.values())
+        vparts = _join(f"`{c}` × {_number(n)}" for c, n in sorted(vc.items()))
+        lines.append(
+            f"| Vision linear layers ({_number(len(quantized_vision))} matrices) | "
+            f"FITQ 2.0 (weight-only, uncalibrated `H = I`): {vparts} |"
+        )
+        if exact_vision_role:
+            lines.append(f"| Remaining vision tensors ({_number(len(exact_vision_role))}) | As in the source (`exact`) |")
+    elif exact_vision_role:
+        lines.append(f"| Vision tower ({_number(len(exact_vision_role))}) | As in the source (`exact`) |")
     natives = package.records("native")
     if natives:
-        lead = "Vision tower, embeddings" if package.vision() else "Embeddings"
+        lead_parts = []
+        if package.vision() and not quantized_vision and not exact_vision_role:
+            lead_parts.append("Vision tower")
+        if not int8_embeddings and not exact_embed_role:
+            lead_parts.append("embeddings" if lead_parts else "Embeddings")
+        lead = ", ".join(lead_parts)
         if experts is not None:
-            lines.append(f"| {lead}, routers, norms and other small tensors ({_number(len(natives))}) | As in the source |")
+            prefix = f"{lead}, routers, norms" if lead else "Routers, norms"
+            lines.append(f"| {prefix} and other small tensors ({_number(len(natives))}) | As in the source |")
         else:
             native_head = any(n == "lm_head.weight" or n.endswith(".lm_head.weight") for n in natives)
-            middle = ", `lm_head`, norms" if native_head else ", norms"
-            lines.append(f"| {lead}{middle} and other native tensors ({_number(len(natives))}) | As in the source |")
+            if lead:
+                middle = ", `lm_head`, norms" if native_head else ", norms"
+                prefix = f"{lead}{middle}"
+            else:
+                prefix = "`lm_head`, norms" if native_head else "Norms"
+            lines.append(f"| {prefix} and other native tensors ({_number(len(natives))}) | As in the source |")
     if tables:
         lines.append(f"| {table_long} ({_number(len(tables))}) | As in the source |")
     rotations = {r.get("rot_in") for r in package.tensors.values() if r.get("kind") in ("packed", "plain8")}
@@ -335,23 +379,52 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
         if row["group"] == "core":
             has_head = any(r.get("role") == "head" for r in here)
             shard_natives = [n for n, r in package.tensors.items() if r["shard"] == index and r.get("role") == "native"]
-            vision = package.vision() and any(re.search(r"visual|vision", n) for n in shard_natives)
-            natives_here = bool(shard_natives)
+            shard_q_vision = [n for n, r in package.tensors.items()
+                              if r["shard"] == index and r.get("role") == "vision" and r["kind"] in ("packed", "plain8")]
+            shard_exact_vision = [n for n, r in package.tensors.items()
+                                  if r["shard"] == index and r.get("role") == "vision" and r["kind"] == "exact"]
+            shard_int8_embed = [n for n, r in package.tensors.items()
+                                if r["shard"] == index and r["kind"] == "int8row"]
+            shard_exact_embed = [n for n, r in package.tensors.items()
+                                 if r["shard"] == index and r.get("role") == "embedding" and r["kind"] == "exact"]
+            vision = (package.vision() and not shard_q_vision
+                      and (bool(shard_exact_vision) or any(re.search(r"visual|vision", n) for n in shard_natives)))
+            natives_here = bool(shard_natives or shard_exact_embed or (shard_exact_vision and not shard_q_vision))
             layers = {r["layer"] for r in here if r.get("role") == "core"}
             if len(core_shards) == 1:
                 text = f"The {core} core" + (" and head" if has_head else "")
                 kept = "every tensor kept as in the source"
-                extras = (["the vision tower"] if vision else []) + ([kept] if natives_here else [])
+                extras = (
+                    (["the `int8row` token embedding"] if shard_int8_embed else [])
+                    + (["quantized vision linear layers (weight-only, `H = I`)"] if shard_q_vision else [])
+                    + (["the vision tower"] if vision else [])
+                    + ([kept] if natives_here else [])
+                )
                 if extras:
                     text = f"{text}, {_join(extras)}"
                 if natives_here and tables:
                     text += f" except the {table_short}"
             elif layers or has_head:
                 text = f"The {core} core" + (f" of {_span(layers)}" if layers else "") + (" and head" if has_head else "")
-                extras = (["the vision tower"] if vision else []) + (["tensors kept as in the source"] if natives_here else [])
+                extras = (
+                    (["the `int8row` token embedding"] if shard_int8_embed else [])
+                    + (["quantized vision linear layers (weight-only, `H = I`)"] if shard_q_vision else [])
+                    + (["the vision tower"] if vision else [])
+                    + (["tensors kept as in the source"] if natives_here else [])
+                )
                 if extras:
                     text = f"{text}, {_join(extras)}"
-            elif vision and all(re.search(r"visual|vision", n) for n in shard_natives):
+            elif shard_q_vision:
+                extras = ["Quantized vision linear layers (weight-only, `H = I`)"]
+                if shard_exact_vision or shard_natives:
+                    extras.append("remaining exact vision/native tensors")
+                text = _join(extras)
+            elif shard_int8_embed:
+                extras = ["The `int8row` token embedding"]
+                if shard_natives:
+                    extras.append("tensors kept as in the source")
+                text = _join(extras)
+            elif vision and (not shard_natives or all(re.search(r"visual|vision", n) for n in shard_natives)):
                 text = "The vision tower (kept as in the source)"
             elif vision:
                 text = "The vision tower and tensors kept as in the source"
@@ -414,7 +487,11 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
                 + (f" at `{dataset['revision'][:8]}`" if dataset.get("revision") else "")
                 + f": {_join(parts)}, {_number(total)} tokens in all.")
         if provenance.get("activations") == "original":
-            text += " Every layer is calibrated on the original model's activations."
+            if quantized_vision:
+                text += (" Every text/decoder/head/MTP layer is calibrated on the original model's activations; "
+                         "quantized vision linear layers are encoded weight-only without calibration (`H = I`).")
+            else:
+                text += " Every layer is calibrated on the original model's activations."
         lines.append(text)
     chat = provenance.get("chat")
     if isinstance(chat, dict):

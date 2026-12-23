@@ -302,21 +302,29 @@ class ProjectionEncoding:
     metrics: dict[int | float, dict]
 
 
-def _encode_width(name, weight, raw, device, codec, width):
+def _encode_width(name, weight, raw, device, codec, width, max_error=None):
     if not codec.supports(width):
         raise ValueError(f"codebook {codec.name} does not support K{width}")
     packed, record = codec.encode(weight, raw, width, device, name=name)
-    return _checked(name, weight, codec, width, packed, record)
+    return _checked(name, weight, codec, width, packed, record, max_error=max_error)
 
 
-def _check_training_error(name, codebook, width, error):
-    if not math.isfinite(error) or error < 0 or (width == 6 and error > ERROR_BARS[6]):
+def _check_training_error(name, codebook, width, error, *, max_error=None):
+    if not math.isfinite(error) or error < 0:
+        raise ValueError(f"{name} {codebook} K{width} training error outside contract: {error}")
+    if isinstance(max_error, dict):
+        if width not in max_error:
+            raise ValueError(f"{name} {codebook} K{width} has no configured training error bar")
+        limit = max_error[width]
+    else:
+        limit = ERROR_BARS[6] if (max_error is None and width == 6) else max_error
+    if limit is not None and error > limit:
         raise ValueError(f"{name} {codebook} K{width} training error outside contract: {error}")
 
 
-def _checked(name, weight, codec, width, packed, record):
+def _checked(name, weight, codec, width, packed, record, *, max_error=None):
     """The training-error contract and the size record of one encoded projection."""
-    _check_training_error(name, codec.name, width, record["hessian_weighted_relative_error"])
+    _check_training_error(name, codec.name, width, record["hessian_weighted_relative_error"], max_error=max_error)
     size = sum(value.numel() * value.element_size() for key, value in packed.items()
                if not key.startswith(PLAIN_PREFIX))
     return packed, dict(record, module=name, bits=width, effective_bits_per_weight=8 * size / weight.numel())
@@ -386,10 +394,19 @@ def _on_stream(device, ready, function, *arguments):
         stream.synchronize()
 
 
+def _capture_widths(modules, widths):
+    """Normalize a capture's width spec (shared tuple or per-module dict) into ``{name: tuple_of_widths}``."""
+    if isinstance(widths, dict):
+        return {name: tuple(widths[name]) for name in modules}
+    shared = tuple(widths)
+    return {name: shared for name in modules}
+
+
 class CoreEncodes:
     """Every encode of a unit's core captures, started together.
 
-    ``captures`` is ``[(modules, raw, widths)]``: each capture's modules share its raw Hessian. Each
+    ``captures`` is ``[(modules, raw, widths)]``: each capture's modules share its raw Hessian; ``widths`` is a
+    sequence of widths shared by every module in the capture or a ``{module_name: widths}`` mapping. Each
     (codebook, module, width) is one encode of the source weight and that Hessian, independent of
     every other, so the schedule never changes a byte. On a device that admits two at once they run on two
     slot threads and CUDA streams from construction, largest first onto the less loaded slot, while the
@@ -397,15 +414,17 @@ class CoreEncodes:
     ``results``. ``results`` yields ``(modules, {codebook: {name: ProjectionEncoding}})`` per capture, in
     capture order, and raises the first failed encode in that order. Encodes running on slots must be
     waited for (``wait``, ``results`` or leaving it as a context manager) before the slots take other work.
-    ``reserve`` is what the caller allocates on the device while they run.
+    ``reserve`` is what the caller allocates on the device while they run. ``max_error`` overrides the
+    training-error ceiling (a scalar or ``{width: limit}`` mapping, e.g. for weight-only vision projections).
     """
 
-    def __init__(self, captures, device, *, codecs, parallel=None, reserve=0):
+    def __init__(self, captures, device, *, codecs, parallel=None, reserve=0, max_error=None):
         self.device = device = torch.device(device)
-        self.captures = [(modules, tuple(widths)) for modules, _, widths in captures]
-        self.jobs = [(index, (name, weight, raw, device, codec, width))
-                     for index, (modules, raw, widths) in enumerate(captures)
-                     for codec in codecs for name, weight in modules.items() for width in widths]
+        normalized = [(modules, raw, _capture_widths(modules, widths)) for modules, raw, widths in captures]
+        self.captures = [(modules, widths) for modules, _, widths in normalized]
+        self.jobs = [(index, (name, weight, raw, device, codec, width, max_error))
+                     for index, (modules, raw, widths) in enumerate(normalized)
+                     for codec in codecs for name, weight in modules.items() for width in widths[name]]
         self.codecs = tuple(codecs)
         if parallel is None:
             weights = [weight for modules, *_ in captures for weight in modules.values()]
@@ -440,7 +459,7 @@ class CoreEncodes:
             self.jobs = self._out = None       # no result is wanted: drop the Hessians
 
     def _cost(self, job):
-        _, (_, weight, _, _, _, _) = self.jobs[job]
+        _, (_, weight, _, _, _, _, _) = self.jobs[job]
         return weight.numel()
 
     def _lane(self, lane, ready):
@@ -474,8 +493,8 @@ class CoreEncodes:
                     raise value
             encoded = [{codec.name: {name: ProjectionEncoding({}, {}) for name in modules} for codec in self.codecs}
                        for modules, _ in self.captures]
-            for (index, (name, _, _, _, codec, width)), (_, (packed, record)) in zip(self.jobs, self._out,
-                                                                                   strict=True):
+            for (index, (name, _, _, _, codec, width, _)), (_, (packed, record)) in zip(self.jobs, self._out,
+                                                                                      strict=True):
                 encoded[index][codec.name][name].packed[width] = packed
                 encoded[index][codec.name][name].metrics[width] = record
         finally:
@@ -504,16 +523,19 @@ def encode_capture(modules, raw, device, *, codecs, widths=(8, 6), parallel=None
 
 @dataclass
 class GatherBuffers:
-    """Reusable device rows for one worker: the FP32 chunk and, for a BF16 bank, its native gather."""
+    """Reusable device rows for one worker: the FP32 chunk, its BF16 native gather, and unit weights for
+    unweighted stage-1 prior capture."""
     gather: torch.Tensor
     native: torch.Tensor | None
+    ones: torch.Tensor | None = None
 
     @classmethod
     def allocate(cls, spec, device):
         gather = torch.empty((spec.chunk_rows, spec.width), dtype=torch.float32, device=device)
         native = (torch.empty((spec.chunk_rows, spec.width), dtype=torch.bfloat16, device=device)
                   if spec.input_dtype == torch.bfloat16 else None)
-        return cls(gather, native)
+        ones = torch.ones((spec.chunk_rows,), dtype=torch.float32, device=device)
+        return cls(gather, native, ones)
 
 
 @dataclass(frozen=True)
@@ -541,7 +563,13 @@ def _empty_fit(experts, targets):
 
 
 def expert_rows(bank, rows, gamma, weights, stage, *, math, buffers, workspace):
-    """Borrow each routed observation chunk until the next gather."""
+    """Borrow each routed observation chunk until the next gather. ``gamma=None`` uses unit weights (unweighted)."""
+    if gamma is None:
+        ones = (buffers.ones if buffers.ones is not None
+                else torch.ones((len(buffers.gather),), dtype=torch.float32, device=bank.inputs.device))
+        for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
+            yield math.capture(stage, chunk, weights, ones[:len(chunk)], workspace)
+        return
     offset = 0
     for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
         count = len(chunk)
@@ -558,31 +586,79 @@ def expert_sum(bank, rows, gamma, weights, stage, width, *, math, contract, buff
 
 
 @torch.inference_mode()
-def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffers, workspace, stop=None):
+def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffers, workspace,
+                  stop=None, shared_prior=None, prior_indices=None):
     """The raw Hessian of one stage of each expert, through the source weights of the stages before it.
+
+    Every routed expert on every stage combines its native linear ``g``-weighted observations
+    ``H_nat = sum_t g_t x_t x_t^T`` (accumulated from ``sqrt(g_t) * x_t``, with ``w_nat = sum_t g_t``)
+    with a smooth unweighted global prior ``H_prior`` via ``combine_expert_hessians`` (zero cutoff cliff):
+    - Stage 0 (``gate_proj``/``up_proj``/``w1``, width ``D``): uses the shared read-only layer-level
+      exact global input covariance ``H_all = X_all^T X_all`` (``prior_count = N``), never mutating it.
+    - Stage 1 (``down_proj``/``w2``, width ``d_ff``): accumulates unweighted ``H_prior = Z^T Z`` over
+      ``s = min(N, expert_prior_samples)`` deterministically strided corpus-uniform rows in bounded chunks.
 
     Returns ``{expert: raw}`` (FP32 ``width**2`` each), or None once ``stop`` is set (checked before
     each expert and after the last)."""
-    from .calibrate import raw_hessian
+    from .calibrate import (combine_expert_hessians, global_input_hessian, prior_rows, prior_samples,
+                            uniform_prior_indices)
     raws = {}
-    for expert in experts:
-        if _stopped(stop):
-            return None
-        if not set(parts) <= weights[expert].keys():
-            raise ValueError("expert source weights differ from the declared stages")
-        rows, gamma, _, identity = bank.selection(expert)
-        try:
-            accumulator = expert_sum(bank, rows, gamma, weights[expert], stage, weights[expert][parts[0]].shape[1],
-                                     math=math, contract=contract, buffers=buffers, workspace=workspace)
-            # On the device a bad chunk shows here. Nobody has seen anything of this Hessian yet.
-            raw = raw_hessian(accumulator, identity_rows=identity)
-        except ValueError as error:
-            raise ValueError(f"the Hessian of {math.name(expert, parts[0])}: {error}") from error
-        del accumulator
-        if raw["count"] < contract.min_expert_rows:
-            raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")
-        raws[expert] = raw
-        del raw
+    stage0_prior = None
+    if stage == 0:
+        if shared_prior is None:
+            stage0_prior = global_input_hessian(bank.inputs, contract=contract)
+            h_stage0, stage0_count = stage0_prior
+        else:
+            h_stage0, stage0_count = shared_prior
+            if (h_stage0.shape != (bank.inputs.shape[1], bank.inputs.shape[1])
+                    or h_stage0.dtype != torch.float32 or stage0_count != len(bank.inputs)):
+                raise ValueError("shared stage-0 global input Hessian differs from the bank geometry")
+    else:
+        if prior_indices is None:
+            prior_indices = uniform_prior_indices(len(bank.inputs), prior_samples(contract), bank.inputs.device)
+        stage1_count = len(prior_indices)
+    try:
+        for expert in experts:
+            if _stopped(stop):
+                return None
+            if not set(parts) <= weights[expert].keys():
+                raise ValueError("expert source weights differ from the declared stages")
+            nat_rows, nat_gamma = bank.natural(expert)
+            width = weights[expert][parts[0]].shape[1]
+            alpha = prior_rows(contract, width)
+            try:
+                n = len(nat_rows)
+                h_nat, w_nat = None, 0.0
+                if n:
+                    acc_nat = expert_sum(bank, nat_rows, nat_gamma, weights[expert], stage, width,
+                                         math=math, contract=contract, buffers=buffers, workspace=workspace)
+                    h_nat = acc_nat.snapshot()
+                    del acc_nat
+                    w_nat = float(nat_gamma.sum(dtype=torch.float64).item())
+                if stage == 0:
+                    h_prior, prior_count = h_stage0, stage0_count
+                else:
+                    acc_prior = expert_sum(bank, prior_indices, None, weights[expert], stage, width,
+                                           math=math, contract=contract, buffers=buffers, workspace=workspace)
+                    h_prior, prior_count = acc_prior.snapshot(), stage1_count
+                    del acc_prior
+                prior_weight = min(alpha, prior_count)
+                identity = max(0, alpha - prior_count)
+                raw = combine_expert_hessians(
+                    h_nat, n, h_prior, prior_count, width=width, device=bank.inputs.device,
+                    prior_weight_rows=prior_weight, weighted=True, w_nat=w_nat,
+                    identity_rows=identity, in_place=True, mutate_prior=(stage > 0))
+                del h_nat
+                if stage > 0:
+                    del h_prior
+            except ValueError as error:
+                raise ValueError(f"the Hessian of {math.name(expert, parts[0])}: {error}") from error
+            if raw["count"] < alpha:
+                raise ValueError(f"routed expert Hessian needs at least {alpha} effective rows")
+            raws[expert] = raw
+            del raw
+    finally:
+        del stage0_prior
     return None if _stopped(stop) else raws
 
 
@@ -633,27 +709,43 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
 
     ``weights`` maps each expert to its source weights by part; ``codecs`` are codecs or
     ``ExpertTarget``s (a codebook at a width other than ``spec.bits``). For each stage the group's
-    Hessians are captured (once per expert) and then encoded for every target (``encode_stage``)
-    and released, so at most one stage's Hessians are held: ``len(experts) * width**2 * 4`` bytes
-    for the widest stage input. Returns, in expert order,
+    Hessians are captured (once per expert, sharing one read-only ``H_all`` across stage 0 and freeing
+    it before stage 1) and then encoded for every target (``encode_stage``) and released, so at most
+    one stage's Hessians are held: ``len(experts) * width**2 * 4`` bytes for the widest stage input.
+    Returns, in expert order,
     ``[(expert, (packed by target and part, metrics by target and part, Hessian witnesses))]``,
     or None once ``stop`` is set (checked on entry, between experts, stages and targets, and before
     returning).
     """
+    from .calibrate import global_input_hessian, prior_samples, uniform_prior_indices
     if _stopped(stop):
         return None
     targets = expert_targets(codecs)
     fitted = _empty_fit(experts, targets)
-    for stage, parts in enumerate(spec.stages if targets else ()):
-        raws = capture_stage(bank, experts, weights, stage, parts, math=math, contract=contract, buffers=buffers,
-                             workspace=workspace, stop=stop)
-        if raws is None:
-            return None
-        if witness:
-            _witness(math, raws, parts, fitted)
-        if not encode_stage(experts, weights, raws, parts, fitted, spec=spec, math=math, targets=targets,
-                            device=bank.inputs.device, stop=stop):
-            return None
+    shared_prior = None
+    prior_indices = None
+    try:
+        for stage, parts in enumerate(spec.stages if targets else ()):
+            if stage == 0:
+                shared_prior = global_input_hessian(bank.inputs, contract=contract)
+            elif prior_indices is None:
+                prior_indices = uniform_prior_indices(len(bank.inputs), prior_samples(contract), bank.inputs.device)
+            raws = capture_stage(bank, experts, weights, stage, parts, math=math, contract=contract, buffers=buffers,
+                                 workspace=workspace, stop=stop,
+                                 shared_prior=shared_prior if stage == 0 else None,
+                                 prior_indices=prior_indices if stage > 0 else None)
+            if stage == 0:
+                shared_prior = None
+            if raws is None:
+                return None
+            if witness:
+                _witness(math, raws, parts, fitted)
+            if not encode_stage(experts, weights, raws, parts, fitted, spec=spec, math=math, targets=targets,
+                                device=bank.inputs.device, stop=stop):
+                return None
+    finally:
+        shared_prior = None
+        prior_indices = None
     return None if _stopped(stop) else [(expert, fitted[expert]) for expert in experts]
 
 
@@ -679,15 +771,31 @@ def batch_bytes(width, intermediate, matrices):
 
 def group_bytes(width, intermediate, *, workers, group_size, chunk_rows, source_bytes=2, row_bytes=None):
     """Device bytes of ``fit_groups`` on ``workers`` slots by owner, for an adapter's ``working_set``: experts of three
-    parts, the batched encode. Per slot two groups' source weights, two stages' Hessians (one encoding, one capturing) and
-    one lockstep encode: at most 16 matrices (``batch_bytes``). The committer's replay has gather buffers of its own.
-    ``source_bytes``: of one source weight on the device (BF16 by default). ``row_bytes``: of one chunk row of a slot's
-    gather buffers and math workspace, by default a BF16 bank's SwiGLU."""
+    parts, the batched encode. Per slot two groups' source weights, two stages' Hessians (one encoding, one capturing)
+    plus smooth global-prior blending on both stages: stage 0 shares ONE read-only layer-level ``H_all``
+    (``width**2 * 4``, NOT per worker), while stage 1 accumulates a per-worker strided ``h_prior``
+    (``intermediate**2 * 4``) over shared ``PRIOR_SAMPLES`` int64 indices (``PRIOR_SAMPLES * 8``) and per-slot
+    unit-weight ``ones`` (``chunk_rows * 4``). Because a slot never encodes and captures the same stage
+    simultaneously, exact worst-case live FP32 Hessians across all slots plus shared ``H_all`` are
+    ``(width**2 + workers * (group_size * (width**2 + intermediate**2) + intermediate**2)) * 4``;
+    bounded FP64 tile blend scratch is ``hessian_blend_scratch_bytes(stage_width)`` (``stage_width = max(width, intermediate)``);
+    and one lockstep encode: at most 16 matrices (``batch_bytes``). The committer's replay has gather buffers of its
+    own. ``source_bytes``: of one source weight on the device (BF16 by default). ``row_bytes``: of one chunk row of a
+    slot's gather buffers and math workspace, by default a BF16 bank's SwiGLU (stage-0/1 ``sqrt(gamma)``
+    scaling reuses the preallocated workspace IO/fused bytes with zero extra chunk allocation)."""
+    from .calibrate import PRIOR_SAMPLES, hessian_blend_scratch_bytes
     if row_bytes is None:
         row_bytes = width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4)
+    stage_width = max(width, intermediate)
+    exact_live = (width * width
+                  + workers * (group_size * (width * width + intermediate * intermediate)
+                               + intermediate * intermediate)) * 4
+    hessians = max(workers * (2 * group_size * stage_width * stage_width + intermediate * intermediate) * 4,
+                   exact_live)
     return dict(weights=2 * workers * group_size * 3 * width * intermediate * source_bytes,
-                hessians=2 * workers * group_size * width * width * 4,
-                workspace=(workers + 1) * chunk_rows * row_bytes + workers * batch_bytes(width, intermediate, 16))
+                hessians=hessians,
+                workspace=(workers + 1) * chunk_rows * (row_bytes + 4) + PRIOR_SAMPLES * 8
+                + workers * (batch_bytes(width, intermediate, 16) + hessian_blend_scratch_bytes(stage_width)))
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
@@ -730,6 +838,27 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     targets = expert_targets(codecs)
     pending = [None] * workers           # each slot's last queued encode: at most one in flight
     encodes = []
+    # Shared read-only layer priors (computed once before dispatching groups, never mutated by workers):
+    # stage-0 exact global H_all (freed as soon as the last group finishes stage 0) and stage-1 strided indices.
+    need_priors = stored is None and (bool(targets) or observer is not None)
+    prior_lock = threading.Lock()
+    shared_prior = None
+    prior_indices = None
+    prior_ready = None
+    stage0_remaining = len(groups)
+    if need_priors and groups:
+        from .calibrate import global_input_hessian, h2d_event, prior_samples, uniform_prior_indices
+        shared_prior = global_input_hessian(bank.inputs, contract=contract)
+        if len(spec.stages) > 1:
+            prior_indices = uniform_prior_indices(len(bank.inputs), prior_samples(contract), bank.inputs.device)
+        prior_ready = h2d_event(device) if device.type == "cuda" else None
+
+    def release_stage0():
+        nonlocal shared_prior, stage0_remaining
+        with prior_lock:
+            stage0_remaining -= 1
+            if stage0_remaining <= 0:
+                shared_prior = None
 
     def encode(index, native, raws, parts, fitted, final, ready):
         """A slot's encode thread: one stage of a group; the group is done after its last stage."""
@@ -753,8 +882,15 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
         kept = {} if observer is None else observer.take(experts, stage)
         missing = [expert for expert in experts if expert not in kept]
         if stored is None:
-            raws = capture_stage(bank, missing, native, stage, parts, math=math, contract=contract,
-                                 buffers=buffers, workspace=workspace, stop=stop)
+            stage_prior = shared_prior if stage == 0 else None
+            try:
+                raws = capture_stage(bank, missing, native, stage, parts, math=math, contract=contract,
+                                     buffers=buffers, workspace=workspace, stop=stop,
+                                     shared_prior=stage_prior,
+                                     prior_indices=prior_indices if stage > 0 else None) if missing else {}
+            finally:
+                if stage == 0:
+                    release_stage0()
         else:
             raws = {}
             for expert in missing:
@@ -768,7 +904,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                 if stop.is_set():
                     return None
                 observer.seen(expert, stage, {part: math.name(expert, part) for part in parts}, native[expert], raw,
-                              uses=bank.selection(expert)[2] if stored is None else receipts[expert]["natural_rows"],
+                              uses=len(bank.natural(expert)[0]) if stored is None else receipts[expert]["natural_rows"],
                               last=stage == len(spec.stages) - 1)
         return None if stop.is_set() else raws | kept
 
@@ -779,6 +915,10 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
         encoding, one capturing) and two groups' source weights."""
         from .calibrate import h2d_event
         try:
+            if device.type == "cuda":
+                torch.cuda.set_device(device)
+                if prior_ready is not None:
+                    torch.cuda.current_stream(device).wait_event(prior_ready)
             if contexts[slot] is None:
                 contexts[slot] = ((GatherBuffers.allocate(spec, device), math.workspace(device))
                                   if stored is None else (None, None))
@@ -905,6 +1045,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
             handle[0].wait()
         for handle in list(encodes):
             handle[0].wait()
+        shared_prior = None
+        prior_indices = None
         if stop.is_set():
             done.put(None)
         thread.join()

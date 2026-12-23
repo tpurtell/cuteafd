@@ -222,7 +222,7 @@ class ReplyRefPass:
             for window, count in _windows(adapter.routes(module, context), self.window_tokens):
                 bank = calibrate.ExpertBank(window, tokens=count, width=spec.width, experts=spec.count,
                                             top_k=spec.top_k, device=device, input_dtype=spec.input_dtype,
-                                            minimum=0)
+                                            prior_weight=0)
                 del window
                 reducer = bank.reducer()
                 for expert in range(spec.count):

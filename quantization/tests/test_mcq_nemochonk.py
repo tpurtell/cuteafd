@@ -158,9 +158,15 @@ def test_expert_math_is_the_reference_expert_on_any_rows(adapter, snapshot):
     ours = torch.cat([math.forward(part.float(), weights, workspace) for part in rows.split(8)])
     assert torch.equal(ours, expected)
     gamma = torch.rand(37, generator=torch.Generator().manual_seed(5))
-    assert torch.equal(math.capture(0, rows.float(), weights, gamma, workspace), rows.float())
-    activation = moe.expert_activation(rows.float(), w1, dtype=torch.bfloat16, routed_act_quant="bf16")
-    assert torch.equal(math.capture(1, rows.float(), weights, gamma, workspace), activation * gamma[:, None])
+    gamma_snap = gamma.clone()
+    scale = gamma.clamp_min(0.0).sqrt()[:, None]
+    rows_f32 = rows.float()
+    rows_snap = rows_f32.clone()
+    assert torch.equal(math.capture(0, rows_f32, weights, gamma, workspace), rows_f32 * scale)
+    assert torch.equal(rows_f32, rows_snap) and torch.equal(gamma, gamma_snap)
+    activation = moe.expert_activation(rows_f32, w1, dtype=torch.bfloat16, routed_act_quant="bf16")
+    assert torch.equal(math.capture(1, rows_f32, weights, gamma, workspace), activation * scale)
+    assert torch.equal(gamma, gamma_snap)
 
 
 def probed(source, root, adapter_class=nemochonk.Adapter, records=None, options=None):
@@ -836,3 +842,155 @@ def test_fitq2_writer_tiny_rust_fixture_is_in_sync(tmp_path):
         shard_headers[fname] = dict(bytes=len(raw), data_offset=8 + hlen, header=raw[8:8 + hlen].decode("ascii"))
     expected_sh = (json.dumps(shard_headers, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     assert expected_sh == (fixture_dir / "shard_headers.json").read_bytes(), "shard_headers.json drifted"
+
+
+def test_nemochonk_stage0_and_stage1_linear_g_oracle_smooth_global_prior_and_working_set(adapter, snapshot, monkeypatch):
+    """NemoChonk fused-w1/w2 expert capture matches exact FP64 linear-g smooth Bayesian shrinkage oracle
+    for warm, cold, and dead experts on BOTH stage 0 (shared read-only H_all) and stage 1 (strided
+    A_down with per-stage alpha = 2*hidden_dim), preserves H_all immutability, bounds capture(0) peak
+    storage, and accounts for exact live Hessians + prior indices + ones/gamma_sqrt buffers in working_set."""
+    from test_mcq_calibrate import _PeakStorageMode
+
+    source = sourcing.SnapshotSource(snapshot)
+    context = calibrate.UnitContext("layer-02", torch.device("cpu"), None, None)
+    plan = adapter.read_plan("layer-02")
+    with source.open(plan[:2], snapshot.parent / "linear-g-oracle-prefetch") as prefetcher:
+        with prefetcher.take(plan[0].id) as lease:
+            module = adapter.build("layer-02", lease.tensors, context)
+        with prefetcher.take(plan[1].id) as lease:
+            math = adapter.expert_math(module, context)
+            weights = {e: {p: v.clone() for p, v in math.weights(lease.tensors, e).items()} for e in range(4)}
+
+    moe = module.block.mlp
+    latent, hidden_dim = moe.moe.expert_latent_dim, moe.moe.expert_hidden_dim
+    alpha0, alpha1 = 2 * latent, 2 * hidden_dim
+    prior_cap = 160  # strictly < tokens to exercise strided A_down subsampling on stage 1
+    tokens = alpha0 + 48
+    g = torch.Generator().manual_seed(1164)
+    x_bank = (torch.randn(tokens, latent, generator=g) * 0.5).to(torch.bfloat16)
+    # Expert 0: warm (n = tokens), expert 1: cold (n = 20), expert 2: dead (n = 0), expert 3: warm (n = tokens - 20).
+    ids = torch.empty((tokens, 2), dtype=torch.int32)
+    ids[:20] = torch.tensor([0, 1], dtype=torch.int32)
+    ids[20:] = torch.tensor([0, 3], dtype=torch.int32)
+    gamma = torch.rand((tokens, 2), generator=g, dtype=torch.float32) * 2.0 + 0.05
+
+    bank = calibrate.ExpertBank(
+        [(x_bank, ids, gamma)], tokens=tokens, width=latent, experts=4, top_k=2,
+        device="cpu", input_dtype=torch.bfloat16, prior_weight=alpha0)
+    spec = calibrate.ExpertSpec(
+        count=4, top_k=2, width=latent, group_size=4, stages=nemochonk.EXPERT_STAGES,
+        input_dtype=torch.bfloat16, chunk_rows=64)
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
+                                         expert_prior_samples=prior_cap)
+    buffers = encode.GatherBuffers.allocate(spec, "cpu")
+    workspace = math.workspace("cpu")
+
+    # Peak storage of capture(0) equals exact scaled chunk size (0 bytes for gamma_sqrt) and leaves caller chunk/gamma untouched.
+    sample = x_bank[:37].float()
+    sample_snap = sample.clone()
+    sample_g = gamma[:37, 0]
+    sample_g_snap = sample_g.clone()
+    tracker = _PeakStorageMode(ignore=(sample, sample_g, workspace.gamma_sqrt, *weights[0].values()))
+    with tracker:
+        out0 = math.capture(0, sample, weights[0], sample_g, workspace)
+    assert tracker.peak == sample.numel() * 4
+    assert torch.equal(sample, sample_snap) and torch.equal(sample_g, sample_g_snap)
+    assert torch.equal(out0, sample * sample_g.clamp_min(0.0).sqrt()[:, None])
+    assert not torch.allclose(out0, sample * sample_g[:, None])
+    # Negative gamma clamps cleanly to zero without NaN.
+    neg_g = torch.tensor([-0.5, 0.0, 0.25, 1.0], dtype=torch.float32)
+    c0_neg = math.capture(0, sample[:4], weights[0], neg_g, workspace)
+    c1_neg = math.capture(1, sample[:4], weights[0], neg_g, workspace)
+    assert bool(torch.isfinite(c0_neg).all()) and bool(torch.isfinite(c1_neg).all())
+    assert torch.equal(c0_neg[:2], torch.zeros_like(c0_neg[:2])) and torch.equal(c1_neg[:2], torch.zeros_like(c1_neg[:2]))
+
+    shared_h_all, shared_count = calibrate.global_input_hessian(bank.inputs, contract=contract)
+    shared_snap = shared_h_all.clone()
+    prior_indices = calibrate.uniform_prior_indices(tokens, prior_cap, torch.device("cpu"))
+    assert shared_count == tokens and len(prior_indices) == prior_cap
+
+    blend_calls = []
+    real_combine = calibrate.combine_expert_hessians
+
+    def spy_combine(*args, **kwargs):
+        blend_calls.append((args[1], args[3], kwargs.get("prior_weight_rows"),
+                            kwargs.get("identity_rows"), kwargs.get("mutate_prior")))
+        return real_combine(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(calibrate, "combine_expert_hessians", spy_combine)
+        stage0 = encode.capture_stage(bank, [0, 1, 2, 3], weights, 0, ("w1",),
+                                      math=math, contract=contract, buffers=buffers, workspace=workspace,
+                                      shared_prior=(shared_h_all, shared_count))
+        stage1 = encode.capture_stage(bank, [0, 1, 2, 3], weights, 1, ("w2",),
+                                      math=math, contract=contract, buffers=buffers, workspace=workspace,
+                                      prior_indices=prior_indices)
+
+    # Shared H_all must stay byte-identical and unaliased across all 4 experts (including dead expert 2!).
+    assert torch.equal(shared_h_all, shared_snap)
+    for e in range(4):
+        assert stage0[e]["H"].data_ptr() != shared_h_all.data_ptr()
+
+    # Smooth global prior blends EVERY expert on BOTH stages (zero cutoff cliff).
+    # Stage 0: mutate_prior=False, prior_count=tokens, prior_weight=alpha0, identity=0.
+    # Stage 1: mutate_prior=True, prior_count=prior_cap, prior_weight=min(alpha1, prior_cap), identity=max(0, alpha1-prior_cap).
+    pw1, id1 = min(alpha1, prior_cap), max(0, alpha1 - prior_cap)
+    assert blend_calls == [
+        (tokens, tokens, alpha0, 0, False),
+        (20, tokens, alpha0, 0, False),
+        (0, tokens, alpha0, 0, False),
+        (tokens - 20, tokens, alpha0, 0, False),
+        (tokens, prior_cap, pw1, id1, True),
+        (20, prior_cap, pw1, id1, True),
+        (0, prior_cap, pw1, id1, True),
+        (tokens - 20, prior_cap, pw1, id1, True),
+    ]
+
+    x_all_f64 = x_bank.float().double()
+    h_all_f64 = x_all_f64.T @ x_all_f64
+    x_prior = x_bank[prior_indices].float()
+    for e in range(4):
+        nat_rows, nat_gamma = bank.natural(e)
+        n = len(nat_rows)
+        w_nat = float(nat_gamma.sum(dtype=torch.float64).item()) if n else 0.0
+        x_nat = x_bank[nat_rows].float()
+
+        h_nat0 = (x_nat.double().T * nat_gamma.double()) @ x_nat.double() if n else None
+        if n == 0:
+            oracle0 = (float(alpha0) / tokens) * h_all_f64
+        else:
+            oracle0 = h_nat0 + (w_nat / n) * (float(alpha0) / tokens) * h_all_f64
+        torch.testing.assert_close(stage0[e]["H"].double(), oracle0, rtol=1e-5, atol=1e-5)
+        assert stage0[e]["count"] == n + alpha0 and stage0[e]["identity_rows"] == 0
+
+        w1_f32 = weights[e]["w1"].float()
+        a_nat = moe.expert_activation(x_nat, w1_f32, dtype=torch.bfloat16, routed_act_quant="bf16") if n else None
+        a_prior = moe.expert_activation(x_prior, w1_f32, dtype=torch.bfloat16, routed_act_quant="bf16")
+        h_nat1 = (a_nat.double().T * nat_gamma.double()) @ a_nat.double() if n else None
+        h_prior1 = a_prior.double().T @ a_prior.double()
+        if n == 0:
+            oracle1 = (float(pw1) / prior_cap) * h_prior1
+            if id1:
+                oracle1 = oracle1 + id1 * torch.eye(hidden_dim, dtype=torch.float64)
+        else:
+            oracle1 = h_nat1 + (w_nat / n) * (float(pw1) / prior_cap) * h_prior1
+            if id1:
+                oracle1 = oracle1 + (w_nat / n) * id1 * torch.eye(hidden_dim, dtype=torch.float64)
+        torch.testing.assert_close(stage1[e]["H"].double(), oracle1, rtol=1e-5, atol=1e-5)
+        assert stage1[e]["count"] == n + alpha1 and stage1[e]["identity_rows"] == id1
+
+    # Verify working_set accounts for shared H_all, stage-1 prior, prior_indices, ones, and gamma_sqrt in both geometries.
+    for lat, hid in ((1536, 7168), (4096, 1024)):
+        sw = max(lat, hid)
+        layer = SimpleNamespace(
+            tokens=lambda unit: 1000, width=4096,
+            config=SimpleNamespace(moe=SimpleNamespace(expert_latent_dim=lat, expert_hidden_dim=hid,
+                                                       num_experts_per_tok=8),
+                                   wide_residual=SimpleNamespace(num_residuals=3)))
+        ws_dev = nemochonk.Adapter.working_set(layer, 2)["device"]
+        exact_live = (lat * lat + 2 * (nemochonk.GROUP_SIZE * (lat * lat + hid * hid) + hid * hid)) * 4
+        assert ws_dev["hessians"] == max(2 * (2 * nemochonk.GROUP_SIZE * sw * sw + hid * hid) * 4, exact_live)
+        expected_chunk = nemochonk.CHUNK_ROWS * (lat * (4 + 2) + 8 + max(lat * 4, hid * 4 * 3))
+        expected_batch = nemochonk.GROUP_SIZE * (3 * 4 * lat * hid + 2 * 4 * hid * hid)
+        assert ws_dev["workspace"] == 3 * expected_chunk + 2 * (
+            expected_batch + calibrate.hessian_blend_scratch_bytes(sw)) + calibrate.PRIOR_SAMPLES * 8

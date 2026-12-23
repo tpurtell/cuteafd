@@ -30,8 +30,8 @@ def test_it_holds_the_full_input_bank_and_a_few_expert_groups_whatever_the_numbe
     recipe, root = prepared
     banks, groups, forwards = [], [], []
     create, fit, stages = calibrate.ExpertBank.__init__, encode.fit_groups, calibrate.CausalPass.captures
-    monkeypatch.setattr(calibrate.ExpertBank, "__init__", lambda self, batches, *, tokens, minimum, **options: (
-        banks.append((tokens, minimum)), create(self, batches, tokens=tokens, minimum=minimum, **options))[1])
+    monkeypatch.setattr(calibrate.ExpertBank, "__init__", lambda self, batches, *, tokens, prior_weight=None, **options: (
+        banks.append((tokens, prior_weight)), create(self, batches, tokens=tokens, prior_weight=prior_weight, **options))[1])
     monkeypatch.setattr(encode, "fit_groups", lambda bank, spec, math, units, *args, **options: (
         groups.append((len(units), options["workers"])), fit(bank, spec, math, units, *args, **options))[1])
 
@@ -42,8 +42,8 @@ def test_it_holds_the_full_input_bank_and_a_few_expert_groups_whatever_the_numbe
     report = cli.probe(recipe, root, device="cpu", workers=1, budgets=tiny.BUDGETS)
     # The corpus as the run holds it: the calibration records alone.
     rows = [len(row["input_ids"]) for row in tiny.records(root, recipe, "calibration")[0]]
-    minimum = recipe.contract().min_expert_rows
-    assert [row for row in banks if row[1]] == [(sum(rows), minimum)]
+    prior_weight = recipe.contract().min_expert_rows
+    assert [row for row in banks if row[1]] == [(sum(rows), prior_weight)]
     count = -(-tiny.EXPERTS // 16)
     assert groups == [(min(probe.EXPERT_ROUNDS, count), 1)]
     kinds = ["layer-00", "layer-03", "layer-04", "head", "layer-05"]
@@ -142,3 +142,12 @@ def test_allocated_memory_that_keeps_growing_or_a_full_card_is_refused(monkeypat
     monkeypatch.setattr(probe.profiles, "_caps", {})
     fake.get_device_properties = lambda device: SimpleNamespace(total_memory=200 * gib)
     assert step([4, 6, 8.1])["reserved_grew"] is False
+
+
+def test_probe_uses_smooth_global_prior_without_cold_scorer_wrappers():
+    """Legacy H_near cold-expert scorer wrappers are removed cleanly across probe, calibrate, and adapters."""
+    from mcq.adapters import _template, glm5_flash, ling3, nemochonk, qwen4_moe
+    assert not hasattr(probe, "_probe_scorer")
+    assert not hasattr(calibrate, "route_cutoff")
+    for mod in (_template, glm5_flash, ling3, nemochonk, qwen4_moe):
+        assert not hasattr(mod.Adapter, "cold_scores"), mod.__name__

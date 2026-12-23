@@ -283,11 +283,15 @@ class _Probe:
         jobs = []
         for _, index, name in largest:
             modules, raw, widths = captures[-index]
-            jobs.append(({name: modules[name]}, raw, widths))
+            width_for = {name: widths[name]} if isinstance(widths, dict) else widths
+            jobs.append(({name: modules[name]}, raw, width_for))
         if not jobs:
             return None
-        reserve = (calibrate.ExpertBank.device_bytes(**self._bank_geometry(self.long.expert_groups(self.widest)))
-                   if beside_bank else 0)
+        if beside_bank:
+            spec = self.long.expert_groups(self.widest)
+            reserve = calibrate.ExpertBank.device_bytes(**self._bank_geometry(spec))
+        else:
+            reserve = 0
         return encode.CoreEncodes(jobs, self.device, codecs=self.causal.codecs, reserve=reserve)
 
     def _experts(self, forward, context, core, groups):
@@ -307,9 +311,11 @@ class _Probe:
                 left -= len(batch[0])
                 if left <= 0:
                     return
+        prior_weight = calibrate.prior_rows(self.contract, spec.width)
+
         with core if core is not None else nullcontext():
             bank = calibrate.ExpertBank(corpus(), experts=spec.count, device=self.device,
-                                        minimum=self.contract.min_expert_rows, **self._bank_geometry(spec))
+                                        prior_weight=prior_weight, **self._bank_geometry(spec))
         for _ in core.results() if core is not None else ():
             pass
         del core

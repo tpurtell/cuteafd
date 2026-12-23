@@ -1,7 +1,7 @@
 //! Routed TP2 halves broadcast from and reduce onto the whole-layer owner.
 use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::NativeLibrary;
+use cuteafd_ffi::{expert_usage::UsagePhase, NativeLibrary};
 use std::ffi::c_void;
 
 #[derive(Debug, Clone, Copy)]
@@ -170,7 +170,18 @@ impl<'a> OwnerTp2<'a> {
     pub unsafe fn enqueue(&mut self, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, shared: *const c_void, output: *mut c_void) -> Result<()> {
         // SAFETY: forwards the retained input/output and ordering contract.
-        unsafe { self.enqueue_destination(owner, layer, rows, input, routes, Destination::Shared { shared, output }) }
+        unsafe { self.enqueue_destination(false, owner, layer, rows, input, routes, Destination::Shared { shared, output }) }
+    }
+
+    /// [`Self::enqueue`] for a prefill step, on the ranks' prefill programs.
+    ///
+    /// # Safety
+    /// As [`Self::enqueue`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_prefill(&mut self, owner: usize, layer: usize, rows: usize, input: *const c_void,
+        routes: crate::shared::experts::rtx::Routes, shared: *const c_void, output: *mut c_void) -> Result<()> {
+        // SAFETY: forwards the retained input/output and ordering contract.
+        unsafe { self.enqueue_destination(true, owner, layer, rows, input, routes, Destination::Shared { shared, output }) }
     }
 
     /// Routed-only reduction; the family owns its single shared add and residual update.
@@ -182,15 +193,15 @@ impl<'a> OwnerTp2<'a> {
     pub unsafe fn enqueue_routed(&mut self, owner: usize, layer: usize, rows: usize,
         input: *const c_void, routes: crate::shared::experts::rtx::Routes, output: *mut c_void) -> Result<()> {
         // SAFETY: forwards the same retained operands without a shared-add operand.
-        unsafe { self.enqueue_destination(owner, layer, rows, input, routes, Destination::Routed(output)) }
+        unsafe { self.enqueue_destination(false, owner, layer, rows, input, routes, Destination::Routed(output)) }
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn enqueue_destination(&mut self, owner: usize, layer: usize, rows: usize, input: *const c_void,
+    unsafe fn enqueue_destination(&mut self, prefill: bool, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, destination: Destination) -> Result<()> {
         self.exchange.require_live()?;
         // SAFETY: caller retains and orders the selected reduction/add destination.
-        let result = unsafe { self.enqueue_live(owner, layer, rows, input, routes, destination) };
+        let result = unsafe { self.enqueue_live(prefill, owner, layer, rows, input, routes, destination) };
         if result.is_err() {
             // Publish independently, but the whole-engine boundary owns drainage.
             crate::shared::decode_graph::fatal_drain(self.exchange.publish_abort(), "owner RTX enqueue abort");
@@ -199,7 +210,7 @@ impl<'a> OwnerTp2<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn enqueue_live(&mut self, owner: usize, layer: usize, rows: usize, input: *const c_void,
+    unsafe fn enqueue_live(&mut self, prefill: bool, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, destination: Destination) -> Result<()> {
         use crate::shared::experts::rtx::PartialDtype;
         ensure!(owner < 2 && (1..=self.max_rows).contains(&rows), "invalid owner TP2 owner/rows");
@@ -225,16 +236,19 @@ impl<'a> OwnerTp2<'a> {
         let peer_ptr = self.exchange.recv(peer, 0)?;
         let peer_input = self.input(peer_ptr);
         let peer_routes = self.routes(peer_ptr, extent);
-        // SAFETY: broadcast is ordered before the peer and owner input packing before local work.
-        // A failed rank launch publishes both abort words from the home device
-        // before returning, so no queued peer wait outlives its producer.
         let exchange = &*self.exchange;
         let home = &self.ranks[0];
         let mut abort = || crate::shared::decode_graph::fatal_drain(home.run(|| exchange.publish_abort()),
             "owner TP2 RTX enqueue abort");
-        unsafe {
-            self.experts[owner].enqueue(layer, rows, local_input, local_routes, stream, &mut abort)?;
-            self.experts[peer].enqueue(layer, rows, peer_input, peer_routes, exchange.stream(peer), &mut abort)?;
+        for (rank, input, routes) in [(owner, local_input, local_routes), (peer, peer_input, peer_routes)] {
+            let (expert, stream) = (&mut self.experts[rank], exchange.stream(rank));
+            // SAFETY: broadcast is ordered before the peer and owner input packing before local work.
+            // A failed rank launch publishes both abort words from the home device
+            // before returning, so no queued peer wait outlives its producer.
+            unsafe {
+                if prefill { expert.enqueue_phase(UsagePhase::Prefill, layer, rows, input, routes, stream, &mut abort)?; }
+                else { expert.enqueue(layer, rows, input, routes, stream, &mut abort)?; }
+            }
         }
         let elems = rows * self.hidden;
         let f32_producer = self.experts[owner].partial() == PartialDtype::F32;

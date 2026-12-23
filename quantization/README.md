@@ -19,14 +19,14 @@ Everything is in `quantization/mcq/`; tests are `quantization/tests/test_mcq_*.p
 | `adapters/` | Family adapters, the only family-specific code (`_template.py`, `glm5_flash.py` the worked example) |
 | `source.py`, `fork.py` | Streaming snapshot reads; the pinned GPTQModel fork import |
 | `panel_corpus.py`, `tekken.py` | The pinned calibration panels: render, prepare, load |
-| `calibrate.py`, `grouped.py`, `kda.py`, `ling3_ops.py` | The causal calibration pass, Hessians, low-row recovery, family block arithmetic |
+| `calibrate.py`, `grouped.py`, `kda.py`, `ling3_ops.py` | The causal calibration pass, Hessians, smooth global expert priors, grouped routing eligibility, family block arithmetic |
 | `encode.py`, `predict.py`, `allocate.py` | Codebook encodes, mixed expert widths |
 | `probe.py`, `heldout.py`, `profiles.py` | The layer probe, held-out bars, memory admission |
 | `journal.py`, `supervise.py` | Identity, sealed-layer resume, restarts |
 | `writer.py`, `file_layout.py`, `mc_package.py`, `plain.py`, `naming.py` | Package files and layout, MC format records, plain packages, names |
 | `reply_ref.py` | The reply-reference sidecar (encode-side sums and the stand-alone pass) |
 | `verify.py`, `fitq_reference.py` | Verification from the packed bytes |
-| `fitq2.py`, `fitq2_verify.py` | FITQ 2.0 packages (`codebook = "fitq2"`, `core_code = "fq6"`): the upstream safetensors container plus `cuteafd.json`, written from the encoder's 2.0 records; `verify-fitq2`. Named `<Model>-FITQ2-<bpw>bpw` for a mix of codes (mean expert bits, `3bpw`, `2.75bpw`, `1.5bpw`) or `<Model>-FITQ2-K<width>` for one code (`K4`, `K1.25`, `K0.5`); never `-MC` or `-REFIT` |
+| `fitq2.py`, `fitq2_verify.py`, `width_map.py` | FITQ 2.0 packages (`codebook = "fitq2"`): the safetensors container plus `cuteafd.json`, written from the encoder's 2.0 records; `verify-fitq2`; external `qf-widthmap/1` per-module allocation (`width_map` / `--width-map`), `int8row` embeddings, and weight-only quantized vision linears. Named `<Model>-FITQ2-<bpw>bpw` for a mix of codes (`3bpw`, `2.75bpw`, `1.5bpw`) or `<Model>-FITQ2-K<width>` for one code (`K4`, `K1.25`, `K0.5`); never `-MC` or `-REFIT` |
 | `publish.py`, `hub_lfs.py`, `hub_requirements.py`, `postpublish_inputs.py`, `mc_postpublish.py`, `release.py` | HTTP LFS publication, SparkNest stage and import, the one-command release |
 
 ## The recipe
@@ -89,6 +89,18 @@ at the run's beam (`python3 -m mcq.distortion`, from `quantization/`); with two 
 ratios decide. A plain entry rides along at its one width. Every (matrix, code) and every core matrix is encoded once and written into
 every package that takes it, and the run ends with `verify-fitq2` on each package (receipt
 `RUN_ROOT/packages/<name>/verify-fitq2.json`); `mcq verify` does not take fitq2 recipes.
+
+For external per-module / per-expert FITQ 2.0 allocations, pass a `qf-widthmap/1` JSON file via
+`width_map = "/path/to/map.json"` in the recipe TOML or `--width-map` on `audit`, `probe` and `run` (strictly mutually
+exclusive with `expert_bits`, `expert_widths`, `expert_target` and `core_code`; optional `package_name` overrides the
+default `<Model>-FITQ2-<bpw>bpw` name). A width map resolves every module's exact code across dense, attention, shared,
+head, MTP (`fq0p5`..`fq6`, `plain8`, `exact`), heterogeneous per-layer / per-expert routed experts (`fq0p5`..`fq6`),
+`embedding` (`exact` or `int8row`), and 128-aligned 2D `vision` linears (`exact`, `plain8`, or `fq0p5`..`fq6`,
+weight-only `H = I`). Resolution fails closed on unknown top-level keys, `:EFFORT` suffixes (MCQ uses pinned
+`FITQ_BEAM=1024`), and any omitted module or checkpoint section unless explicitly covered by `groups`, `role_codes`,
+top-level section keys, or an explicit `default` inside the width map JSON; `mcq audit --width-map` lists every module
+that received a map-declared default vs an explicit override. Single-pass calibration, cold-expert recovery, and
+`Journal` resume safety (content-addressed canonical digest in numeric identity) remain unchanged.
 
 A pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`Recipe.identity` in `mcq/cli.py`).
 
@@ -163,7 +175,7 @@ The calculated working sets, which refuse a run before anything is allocated, ar
 Ling-3.2-flash on a GB10 (cap 95.8 GiB, 1.95 million tokens), expert bank and groups, the larger of MUL1 and FITQ: 69.3 GiB
 with 1 worker (the `gb10` default), 75.9 with 2, 84.9 with 4; calculated 71.8, 78.7 and 92.6 GiB (#873).
 
-It does not replace real text: made-up input has flat Hessians and no real routing. For that the run carries a few held-out records beside the calibration ones, in forwards, expert banks and expert chunks of their own, so no calibration byte changes. At the first layer of each kind it saves what every quantized matrix sees of them (`heldout/<unit>`), checks the packed bytes against the bars before the layer is sealed, and stops on a miss. `verify` measures against the same rows without another forward.
+It does not replace real text: made-up input has flat Hessians and no real routing. For that the run carries a few held-out records beside the calibration ones, in forwards, expert banks and expert chunks of their own, so no calibration byte changes. At the first layer of each kind it saves what every quantized matrix sees of them (`heldout/<unit>`), checks the packed bytes against the bars before the layer is sealed, and stops on a miss. `verify` measures against the same rows without another forward. Routed held-out error (`gate`/`up`/`w1` and `down`/`w2`) is linear `g`-weighted (`sqrt(g)` row scaling -> `sum g_t ||x_t dW^T||^2`) to match calibration and is not directly comparable to pre-`#1171` `g^2`-weighted or pre-`#1162` unweighted stage-0 held-out numbers.
 
 A probe of single layers cannot promise that no later layer runs out of memory. The restart covers that.
 

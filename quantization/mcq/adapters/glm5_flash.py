@@ -160,10 +160,23 @@ class _Workspace:
     def __init__(self, width, intermediate, device, rows=CHUNK_ROWS):
         def bank(features, dtype):
             return torch.empty((rows, features), dtype=dtype, device=device)
-        self.inputs, self.fused = bank(width, torch.bfloat16), bank(intermediate * 2, torch.bfloat16)
+        # Stage-0 FP32 sqrt(gamma)-scaled inputs reuse the exact bytes of BF16 inputs + outputs
+        # (two disjoint halves); stage 0 never touches inputs/outputs, and stage 1/replay never
+        # touch scaled_in. FP32 sqrt(gamma) row weights reuse the leading rows of ``fused``
+        # (unused during stage 0 and dead once ``activate`` writes ``activated`` during stage 1):
+        # 0 extra workspace bytes and 0-byte capture allocation.
+        self.scaled_in = bank(width, torch.float32)
+        io = self.scaled_in.view(torch.bfloat16).view(2, rows, width)
+        self.inputs, self.outputs = io[0], io[1]
+        self.fused = bank(intermediate * 2, torch.bfloat16)
+        self.gamma_sqrt = self.fused.view(torch.float32).reshape(-1)[:rows]
         self.activated, self.scaled = bank(intermediate, torch.bfloat16), bank(intermediate, torch.float32)
-        self.outputs = bank(width, torch.bfloat16)
         self._owner = self._gate_up = None
+
+    def scale(self, gamma):
+        weights = self.gamma_sqrt[:len(gamma)]
+        torch.clamp_min(gamma, 0.0, out=weights)
+        return weights.sqrt_()
 
     def activate(self, chunk, weights, limit):
         if self._owner is not weights["gate_proj"]:
@@ -197,13 +210,17 @@ class _Experts:
         return {part: tensors[self.name(expert, part) + ".weight"] for part in PARTS}
 
     def capture(self, stage, chunk, weights, gamma, workspace):
+        # All routed-expert stages (gate_proj/up_proj and down_proj) scale observations by
+        # sqrt(gamma) so H_nat = sum_t g_t x_t x_t^T (stage-1 prior passes unit ones).
         if stage == 0:
-            return chunk
-        # The linear down output is route weighted. Its Hessian observations carry the same
-        # weight, including the hypothetical candidate routes of low-row recovery.
+            scale = workspace.scale(gamma)
+            scaled = workspace.scaled_in[:len(chunk)]
+            torch.mul(chunk, scale[:, None], out=scaled)
+            return scaled
         activation = workspace.activate(chunk, weights, self.limit)
+        scale = workspace.scale(gamma)
         scaled = workspace.scaled[:len(chunk)]
-        torch.mul(activation, gamma[:, None], out=scaled)
+        torch.mul(activation, scale[:, None], out=scaled)
         return scaled
 
     def down_input(self, chunk, weights, workspace):
@@ -609,16 +626,12 @@ class Adapter:
             chunk_rows=CHUNK_ROWS)
 
     def routes(self, module, context):
-        """The native unsorted top eight, then candidates ranked with the same correction bias."""
+        """The native unsorted top eight and their FP32 routing weights."""
         gate = module.mlp.gate
         for _, record in context.state["mlp"].records("normalized", device=context.device):
             hidden = record["normalized"].reshape(-1, self.width)
-            logits, gamma, ids = gate(hidden)
-            scores = logits.sigmoid()
-            near, near_gamma = calibrate.candidate_routes(
-                scores, scores + gate.e_score_correction_bias, ids, groups=1, topk_group=1,
-                norm_topk_prob=True, scale=self.config["routed_scaling_factor"])
-            yield hidden, ids, gamma, near, near_gamma
+            _, gamma, ids = gate(hidden)
+            yield hidden, ids, gamma
 
     def expert_math(self, module, context):
         return _Experts(self._layer_prefix(self._index(context.unit)), self.width,

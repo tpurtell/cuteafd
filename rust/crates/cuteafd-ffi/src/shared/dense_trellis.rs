@@ -28,7 +28,11 @@ const FUSED_EGRESS: &[&str] = &["x", "payload", "suh", "svh", "scratch", "output
 const FUSED_RAW: &[&str] = &["x", "payload", "suh", "scratch", "output"];
 const A8_FUSED: &[&str] = &["x", "suh", "payload", "scratch", "output"];
 mod a8_stack;
-pub use a8_stack::{package_a8_stack, A8Stack, A8StackBuffers, A8StackBundle, A8StackKey};
+pub use a8_stack::{
+    declared_programs as a8_stack_declared_programs, package_a8_stack, package_a8_stack_live,
+    A8Stack, A8StackBuffers, A8StackBundle, A8StackKey, SHARED_GATE_UP_INPUT,
+    SHARED_GATE_UP_JOINED_ACT, SHARED_GATE_UP_STACK, SHARED_GATE_UP_WIDTHS,
+};
 
 /// Split-K partial tiles the FITQ A8 GEMM keeps (`_fitq_a8._A8_SK_MAX_TILES`).
 const A8_SPLIT_K_MAX_TILES: usize = 160;
@@ -1234,6 +1238,13 @@ fn validate_fused_live_manifest(live_spec: &ProgramSpec, base_spec: &ProgramSpec
         return Err(DenseTrellisError::Invalid("fused K8 _live decode_route_thresholds differs from base"));
     }
     Ok(live_max_rows)
+}
+
+fn parse_manifest_spec_optional(entries: &[serde_json::Value], name: &str) -> Result<Option<ProgramSpec>> {
+    if !entries.iter().any(|p| p["name"].as_str() == Some(name)) {
+        return Ok(None);
+    }
+    parse_manifest_spec(entries, name).map(Some)
 }
 
 fn parse_manifest_spec(entries: &[serde_json::Value], name: &str) -> Result<ProgramSpec> {
@@ -2567,6 +2578,40 @@ impl DenseTrellisPolicy {
         }
         Ok(())
     }
+    /// Every full `dense_trellis_k6_*` program name referenced by this row policy
+    /// (excluding grouped siblings, which live under [`GroupedPolicy`]).
+    pub fn program_names(&self) -> Vec<String> {
+        // Destructure exhaustively so adding a new program field to DenseTrellisPolicy
+        // requires accounting for it here at compile time.
+        let Self {
+            shape: _,
+            input: _,
+            output: _,
+            side: _,
+            bits: _,
+            codebook: _,
+            native,
+            native_input,
+            output_program,
+            fused_program,
+            fused_f32_program,
+            a8_program,
+            a8_decode,
+        } = self;
+        let mut names = vec![
+            format!("dense_trellis_k6_{native_input}"),
+            format!("dense_trellis_k6_{native}"),
+            format!("dense_trellis_k6_{output_program}"),
+        ];
+        for stem in [fused_program, fused_f32_program, a8_program].into_iter().flatten() {
+            names.push(format!("dense_trellis_k6_{stem}"));
+        }
+        if let Some(a8) = a8_decode {
+            names.push(format!("dense_trellis_k6_{}", a8.input));
+            names.push(format!("dense_trellis_k6_{}", a8.core));
+        }
+        names
+    }
     /// Fused K8 decode program matching this policy's sharded side and requested output dtype.
     pub fn fused_program_for(&self, output_dtype: TrellisDType) -> Option<&str> {
         if self.bits != 8 { return None; }
@@ -2700,8 +2745,19 @@ pub struct DenseTrellisBuffers {
 /// The bound FITQ INT8 prefill program of one projection and its capacity scratch
 /// (region offsets follow the compiled row capacity).
 struct A8Route<'a> { program: Program<'a>, max_rows: usize, scratch: usize }
-/// A projection's bound INT8 decode: the input step, the core, and what the pair needs.
-struct A8Decode<'a> { input: Program<'a>, core: Program<'a>, pair: A8DecodePair }
+/// Bound `*_live` twins of a projection's `#1111` INT8 decode pair (`#1147`).
+struct A8DecodeLive<'a> {
+    input: Program<'a>,
+    core: Program<'a>,
+}
+/// A projection's bound INT8 decode: the input step, the core, what the pair needs,
+/// and optional `*_live` twins bound during bucketed decode-graph admission.
+struct A8Decode<'a> {
+    input: Program<'a>,
+    core: Program<'a>,
+    pair: A8DecodePair,
+    live: Option<A8DecodeLive<'a>>,
+}
 
 /// Validate the A8 prefill record of a projection; returns its compiled row capacity. BF16 in, F32 out
 /// (the exact core's accumulator), whole-capacity scratch.
@@ -2788,6 +2844,50 @@ pub struct A8Bundle {
     pub capacity_rows: usize, pub scratch: usize,
 }
 
+/// Every full `dense_trellis_k6_*` non-`_live` program name declared in
+/// `families.dense_trellis_k6` metadata (`row_policies`, `static_row_policies`,
+/// `a8_decode_stacks` plus the `shared_gate_up` joined activation, `v41_programs`,
+/// and `mul1_programs`). Standalone alternate-dtype egress without a matching row
+/// policy is classified separately from per-program geometry (`shared_trellis_egress_role`).
+/// Fails closed on missing or malformed policy/stack metadata.
+pub fn declared_manifest_programs(
+    core: &serde_json::Value,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    use anyhow::{ensure, Context};
+    let mut names = std::collections::BTreeSet::new();
+    let policies = core["row_policies"]
+        .as_array()
+        .context("dense_trellis_k6 row_policies missing")?;
+    for value in policies {
+        let policy = DenseTrellisPolicy::parse(value)?;
+        names.extend(policy.program_names());
+        if let Some(grouped) = GroupedPolicy::parse(value)? {
+            names.extend([grouped.native_input, grouped.native, grouped.output_program]);
+        }
+    }
+    if let Some(static_policies) = core.get("static_row_policies") {
+        let static_policies = static_policies
+            .as_array()
+            .context("dense_trellis_k6 static_row_policies must be an array")?;
+        for value in static_policies {
+            let policy = DenseTrellisPolicy::parse(value)?;
+            ensure!(
+                policy.fused_program.is_none()
+                    && policy.fused_f32_program.is_none()
+                    && policy.a8_program.is_none()
+                    && policy.a8_decode.is_none()
+                    && GroupedPolicy::parse(value)?.is_none(),
+                "dense_trellis_k6 static_row_policies cannot declare fused, a8, a8_decode, or grouped programs"
+            );
+            names.extend(policy.program_names());
+        }
+    }
+    names.extend(a8_stack::declared_programs(core)?);
+    names.extend(crate::v41_core::only_v41(core)?);
+    names.extend(crate::mul1_dense::only_mul1(core)?);
+    Ok(names)
+}
+
 /// Offline admission view of a FITQ projection's A8 prefill program, or `None` when its row
 /// policy names none (a package exported before the A8 ABI).
 pub fn validate_package_a8(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
@@ -2819,6 +2919,67 @@ pub fn validate_package_a8_decode(manifest: &serde_json::Value, input: usize, ou
     if rows == 0 || rows > pair.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
     Ok(Some(A8Bundle { programs: vec![names.input.clone(), names.core.clone()], capacity_rows: pair.max_rows,
         scratch: pair.scratch }))
+}
+
+/// Offline admission view of a FITQ projection's `#1111` INT8 decode `*_live` twins (`#1147`):
+/// - `Ok(None)` when the row policy has no `a8_decode`, or this projection's core `*_live` twin is
+///   absent (pre-`#1147` package, or another family's shared input-step twin such as `K2048`/`K4096`
+///   is present without this projection's core twin).
+/// - `Err(...)` when this projection's core `*_live` twin is present without its input-step twin,
+///   any twin fails `validate_live_twin`, exact `a8_decode` specs are malformed, or `rows` exceeds
+///   capacity.
+fn validate_package_a8_decode_live_impl(
+    manifest: &serde_json::Value,
+    input: usize,
+    output: usize,
+    side: usize,
+    bits: usize,
+    codebook: &str,
+    rows: usize,
+    striped: bool,
+) -> Result<Option<A8Bundle>> {
+    let family = &manifest["families"]["dense_trellis_k6"];
+    let policy = DenseTrellisPolicy::from_geometry_metadata(family, input, output, side, bits, codebook)?;
+    let Some(names) = &policy.a8_decode else { return Ok(None) };
+    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let (input_spec, core_spec) = (parse_manifest_spec(entries, &names.input)?, parse_manifest_spec(entries, &names.core)?);
+    require_fitq_abi(family)?;
+    require_fitq_abi(&core_spec.geometry)?;
+    let pair = validate_a8_decode_manifests(&input_spec, &core_spec, &policy)?;
+    let limit = if striped { a8_decode_max_bucket(pair.max_rows) } else { pair.max_rows };
+    if rows == 0 || rows > limit {
+        return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity"));
+    }
+    let input_live_name = crate::live_program_name(&names.input);
+    let core_live_name = crate::live_program_name(&names.core);
+    let Some(core_live) = parse_manifest_spec_optional(entries, &core_live_name)? else {
+        // A shared input-step *_live twin exported for another family (e.g. K2048/K4096 for
+        // qwen4moe) without this projection's core *_live twin means this projection has no live twin.
+        return Ok(None);
+    };
+    let Some(in_live) = parse_manifest_spec_optional(entries, &input_live_name)? else {
+        return Err(DenseTrellisError::Invalid("partial FITQ INT8 decode _live manifest"));
+    };
+    crate::validate_live_twin(&input_spec, &in_live, &[])?;
+    crate::validate_live_twin(&core_spec, &core_live, &[])?;
+    Ok(Some(A8Bundle {
+        programs: vec![in_live.name, core_live.name],
+        capacity_rows: pair.max_rows,
+        scratch: pair.scratch,
+    }))
+}
+
+/// Single-stripe (`1..=64`) offline admission view of a FITQ projection's INT8 decode `*_live` twins (`#1147`).
+pub fn validate_package_a8_decode_live(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+    bits: usize, codebook: &str, rows: usize) -> Result<Option<A8Bundle>> {
+    validate_package_a8_decode_live_impl(manifest, input, output, side, bits, codebook, rows, false)
+}
+
+/// Striped (`64 + 64`, up to `128` rows) offline admission view of a FITQ projection's `#1111` INT8 decode
+/// `*_live` input-step + prequant-core twins (`#1147`, used by Muse-Glimmer Stage B).
+pub fn validate_package_a8_decode_live_striped(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+    bits: usize, codebook: &str, decode_rows: usize) -> Result<Option<A8Bundle>> {
+    validate_package_a8_decode_live_impl(manifest, input, output, side, bits, codebook, decode_rows, true)
 }
 
 /// Striped (`64 + 64`, up to `128` rows) offline admission view of a FITQ projection's `#1111` INT8 decode
@@ -3048,39 +3209,43 @@ impl<'a> DenseTrellisDispatch<'a> {
         }
 
         if need_output {
-            let out_live_name = crate::live_program_name(&self.policy.output_program);
-            if let Some(out_prog) = &self.native.unfused_live.output {
-                if let Some(max_b) = max_any_bucket.filter(|&b| b > out_prog.spec().capacity_rows as usize) {
-                    issues.push(format!(
-                        "{out_live_name} (capacity {} below required bucket {max_b})",
-                        out_prog.spec().capacity_rows
-                    ));
-                }
-            } else {
-                match programs.spec_optional(&out_live_name) {
-                    Ok(None) => issues.push(out_live_name),
-                    Err(err) => issues.push(format!("{out_live_name} (spec error: {err:#})")),
-                    Ok(Some(live_spec)) => match crate::validate_live_twin(self.native.output.spec(), live_spec, &[]) {
-                        Err(err) => issues.push(format!("{out_live_name} (ABI mismatch: {err:#})")),
-                        Ok(()) => {
-                            if let Some(max_b) = max_any_bucket.filter(|&b| b > live_spec.capacity_rows as usize) {
-                                issues.push(format!(
-                                    "{out_live_name} (capacity {} below required bucket {max_b})",
-                                    live_spec.capacity_rows
-                                ));
-                            } else {
-                                match programs.program(&out_live_name, &with_live_pointer(OUTPUT)) {
-                                    Ok(output) => self.native.unfused_live.output = Some(output),
-                                    Err(err) => issues.push(format!("{out_live_name} (load failed: {err:#})")),
-                                }
-                            }
-                        }
-                    },
-                }
-            }
+            self.bind_output_live(programs, max_any_bucket, &mut issues);
         }
 
         issues
+    }
+
+    fn bind_output_live(&mut self, programs: &'a Programs<'a>, max_bucket: Option<usize>, issues: &mut Vec<String>) {
+        let out_live_name = crate::live_program_name(&self.policy.output_program);
+        if let Some(out_prog) = &self.native.unfused_live.output {
+            if let Some(max_b) = max_bucket.filter(|&b| b > out_prog.spec().capacity_rows as usize) {
+                issues.push(format!(
+                    "{out_live_name} (capacity {} below required bucket {max_b})",
+                    out_prog.spec().capacity_rows
+                ));
+            }
+        } else {
+            match programs.spec_optional(&out_live_name) {
+                Ok(None) => issues.push(out_live_name),
+                Err(err) => issues.push(format!("{out_live_name} (spec error: {err:#})")),
+                Ok(Some(live_spec)) => match crate::validate_live_twin(self.native.output.spec(), live_spec, &[]) {
+                    Err(err) => issues.push(format!("{out_live_name} (ABI mismatch: {err:#})")),
+                    Ok(()) => {
+                        if let Some(max_b) = max_bucket.filter(|&b| b > live_spec.capacity_rows as usize) {
+                            issues.push(format!(
+                                "{out_live_name} (capacity {} below required bucket {max_b})",
+                                live_spec.capacity_rows
+                            ));
+                        } else {
+                            match programs.program(&out_live_name, &with_live_pointer(OUTPUT)) {
+                                Ok(output) => self.native.unfused_live.output = Some(output),
+                                Err(err) => issues.push(format!("{out_live_name} (load failed: {err:#})")),
+                            }
+                        }
+                    }
+                },
+            }
+        }
     }
     pub fn load_static(programs: &'a Programs<'a>, policy: DenseTrellisPolicy, rows: usize,
         output_dtype: TrellisDType) -> Result<Self> {
@@ -3284,7 +3449,11 @@ impl<'a> DenseTrellisDispatch<'a> {
     /// single-stripe up to 64 rows in live graphs). `live`: for a launch with a step header.
     pub fn local_rotates_first(&self, rows: usize, live: bool, dispatch: DispatchStep) -> bool {
         if self.policy.side == 2 || self.native.static_prefill { return false; }
-        if dispatch == DispatchStep::Prefill || self.a8_decode.is_some() { return !live; }
+        if dispatch == DispatchStep::Prefill { return !live; }
+        if let Some(a8) = &self.a8_decode {
+            if !live { return true; }
+            return rows <= a8.pair.max_rows && self.a8_decode_live_covers(TrellisRoute::Local, rows);
+        }
         if self.native.can_fused_local(rows) { return false; }
         !live || (rows <= TRELLIS_LIVE_MAX_ROWS && self.live_covers(TrellisRoute::Local, rows))
     }
@@ -3301,8 +3470,8 @@ impl<'a> DenseTrellisDispatch<'a> {
             return Err(DenseTrellisError::Invalid("step header requires Decode dispatch step"));
         }
         if let Some(a8) = self.a8_decode.as_ref().filter(|_| dispatch == DispatchStep::Decode) {
-            if step_header.is_some() {
-                return Err(DenseTrellisError::Invalid("FITQ INT8 decode runs exact-row graphs only"));
+            if let Some(header) = step_header {
+                return self.launch_local_a8_decode_live(a8, rows, b, step, output, header, stream);
             }
             self.launch_local_a8_decode(a8, rows, b, step, stream)?;
             return self.output(rows, b.accumulator, b.svh, output, stream);
@@ -3413,7 +3582,7 @@ impl<'a> DenseTrellisDispatch<'a> {
         let pair = validate_a8_decode_manifests(input, core, &self.policy)?;
         if rows == 0 || rows > pair.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
         self.a8_decode = Some(A8Decode { input: programs.program(&names.input, A8_DECODE_INPUT)?,
-            core: programs.program(&names.core, A8_DECODE_CORE)?, pair });
+            core: programs.program(&names.core, A8_DECODE_CORE)?, pair, live: None });
         Ok(())
     }
     /// Capacity scratch the bound INT8 decode programs need.
@@ -3457,6 +3626,72 @@ impl<'a> DenseTrellisDispatch<'a> {
         unsafe { a8.core.launch(&[b.payload.ptr, b.a8.ptr, b.accumulator.ptr], &scalars, stream)?; }
         Ok(())
     }
+    /// Live-row single-stripe (`1..=64`) variant of [`Self::launch_local_a8_decode`] + live egress
+    /// (for Qwen4-style `b.a8` decode slots supporting [`InputStep::Reuse`] for non-counter-owners).
+    /// Validates ALL core, egress, and 16-byte `header` preconditions BEFORE launching any kernel,
+    /// failing closed when `a8_decode` `*_live` twins or `output_live` are unbound.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_local_a8_decode_live(
+        &self,
+        a8: &A8Decode<'a>,
+        rows: usize,
+        b: DenseTrellisBuffers,
+        step: InputStep,
+        output: Buffer,
+        header: crate::DecodeStepHeaderDeviceRef,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let a8_live = a8.live.as_ref()
+            .ok_or(DenseTrellisError::Invalid("FITQ INT8 decode _live twins not bound"))?;
+        if rows > a8.pair.max_rows {
+            return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity"));
+        }
+        let output_prog = self.native.validate_output_live(
+            "local_a8_decode_live", rows, b.accumulator, b.svh, output, header,
+        )?;
+        let p = &self.policy;
+        buffers("INT8 decode core live", &[
+            ("payload", b.payload, self.native.payload_bytes()),
+            ("a8", b.a8, a8.pair.scratch),
+            ("accumulator", b.accumulator, rows * p.output * 4),
+        ])?;
+        disjoint(&[b.payload, b.a8, b.accumulator])?;
+        disjoint(&[b.payload, b.a8, output])?;
+        match step {
+            InputStep::Rotate => {
+                buffers("INT8 decode input live", &[
+                    ("input", b.input, rows * p.input * 2),
+                    ("suh", b.suh, p.input * 2),
+                ])?;
+                if b.input.device_id != b.accumulator.device_id {
+                    return Err(DenseTrellisError::Invalid("INT8 decode input and core buffers on different devices"));
+                }
+                disjoint(&[b.input, b.suh, b.a8])?;
+                disjoint(&[b.suh, output])?;
+                let all_bufs = [b.input, b.suh, b.payload, b.a8, b.accumulator, b.svh, output];
+                validate_step_header("local_a8_decode_live", header, b.input.device_id, &all_bufs)?;
+            }
+            InputStep::Reuse if a8.pair.counter_owner => {
+                return Err(DenseTrellisError::Invalid("this INT8 decode core needs an input step of its own"));
+            }
+            InputStep::Reuse => {
+                let all_bufs = [b.payload, b.a8, b.accumulator, b.svh, output];
+                validate_step_header("local_a8_decode_live", header, b.accumulator.device_id, &all_bufs)?;
+            }
+        }
+        let live_ptr = header.live_rows_ptr().cast_mut().cast();
+        let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.native.ctas)];
+        // SAFETY: all operands, extents, devices, nonaliasing, and 16-byte `header` validated above;
+        // `*live_rows_ptr` stays constant across input, core, and egress on this serialized stream.
+        unsafe {
+            if matches!(step, InputStep::Rotate) {
+                a8_live.input.launch(&[b.input.ptr, b.suh.ptr, b.a8.ptr, live_ptr], &scalars, stream)?;
+            }
+            a8_live.core.launch(&[b.payload.ptr, b.a8.ptr, b.accumulator.ptr, live_ptr], &scalars, stream)?;
+            output_prog.launch(&[b.accumulator.ptr, b.svh.ptr, output.ptr, live_ptr], &scalars, stream)?;
+        }
+        Ok(())
+    }
     /// [`Self::core_a8`] then the projection's svh/H128 egress (side 1 only).
     pub fn local_a8(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer, stream: *mut c_void) -> Result<()> {
         if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
@@ -3478,36 +3713,125 @@ impl<'a> DenseTrellisDispatch<'a> {
             input: programs.program(&names.input, A8_DECODE_INPUT)?,
             core: programs.program(&names.core, A8_DECODE_CORE)?,
             pair,
+            live: None,
         });
         Ok(())
     }
 
-    /// Report missing `*_live` twins for `#1111` prequant FITQ A8 decode: SparkInfer `36ae6875`
-    /// exports no `live_rows` wrappers for `trellis_input_fitq_a8_decode` or
-    /// `trellis_linear_fitq_a8_decode_prequant`, so bucketed live decode fails closed cleanly.
+    /// Validate and load the `*_live` twins for `#1111` prequant FITQ A8 decode (`#1147`),
+    /// plus `output_live` when `require_output_live` or `route == TrellisRoute::Local`.
+    /// Returns one entry per missing, malformed, undersized, or unloadable required twin;
+    /// failed twins remain unbound so live launch stays strictly fail-closed.
     pub fn bind_a8_decode_live(
         &mut self,
-        _programs: &'a Programs<'a>,
+        programs: &'a Programs<'a>,
         route: TrellisRoute,
-        _buckets: &[usize],
-        _require_output_live: bool,
+        buckets: &[usize],
+        require_output_live: bool,
     ) -> Vec<String> {
         if route == TrellisRoute::Local && self.policy.side == 2 {
             return vec![format!("{}: K-split projections have no local route", self.policy.native)];
         }
-        let Some(names) = &self.policy.a8_decode else {
-            return vec![format!("{}: FITQ INT8 decode programs absent from the row policy", self.policy.native)];
+        if self.native.static_prefill {
+            return vec![format!("{}: static trellis dispatch has no live route", self.policy.native)];
+        }
+        if buckets.contains(&0) {
+            return vec![format!("{}: invalid live bucket width 0", self.policy.native)];
+        }
+        let Some(a8) = self.a8_decode.as_mut() else {
+            return vec![format!("{}: FITQ INT8 decode base pair not bound", self.policy.native)];
         };
-        vec![
-            format!("{} (#1111 prequant INT8 decode has no _live twin)", crate::live_program_name(&names.input)),
-            format!("{} (#1111 prequant INT8 decode has no _live twin)", crate::live_program_name(&names.core)),
-        ]
+        let mut issues = Vec::new();
+        let max_bucket = buckets.iter().copied().max();
+        let admitted_max = a8_decode_max_bucket(a8.pair.max_rows).min(self.native.geometry.rows);
+        let in_live_name = crate::live_program_name(&a8.input.spec().name);
+        let core_live_name = crate::live_program_name(&a8.core.spec().name);
+
+        if a8.live.is_some() {
+            if let Some(max_b) = max_bucket.filter(|&b| b > admitted_max) {
+                issues.push(format!("{core_live_name} (capacity {admitted_max} below required bucket {max_b})"));
+            }
+        } else {
+            let in_spec = match programs.spec_optional(&in_live_name) {
+                Ok(Some(spec)) => Some(spec),
+                Ok(None) => {
+                    issues.push(in_live_name.clone());
+                    None
+                }
+                Err(err) => {
+                    issues.push(format!("{in_live_name} (spec error: {err:#})"));
+                    None
+                }
+            };
+            let core_spec = match programs.spec_optional(&core_live_name) {
+                Ok(Some(spec)) => Some(spec),
+                Ok(None) => {
+                    issues.push(core_live_name.clone());
+                    None
+                }
+                Err(err) => {
+                    issues.push(format!("{core_live_name} (spec error: {err:#})"));
+                    None
+                }
+            };
+            if let (Some(in_spec), Some(core_spec)) = (in_spec, core_spec) {
+                let mut valid = true;
+                if let Err(err) = crate::validate_live_twin(a8.input.spec(), in_spec, &[]) {
+                    issues.push(format!("{in_live_name} (ABI mismatch: {err:#})"));
+                    valid = false;
+                }
+                if let Err(err) = crate::validate_live_twin(a8.core.spec(), core_spec, &[]) {
+                    issues.push(format!("{core_live_name} (ABI mismatch: {err:#})"));
+                    valid = false;
+                }
+                if valid {
+                    if let Some(max_b) = max_bucket.filter(|&b| b > admitted_max) {
+                        issues.push(format!("{core_live_name} (capacity {admitted_max} below required bucket {max_b})"));
+                    } else {
+                        let in_prog = programs.program(&in_live_name, &with_live_pointer(A8_DECODE_INPUT));
+                        let core_prog = programs.program(&core_live_name, &with_live_pointer(A8_DECODE_CORE));
+                        match (in_prog, core_prog) {
+                            (Ok(input), Ok(core)) => {
+                                a8.live = Some(A8DecodeLive { input, core });
+                            }
+                            (in_r, core_r) => {
+                                if let Err(err) = in_r {
+                                    issues.push(format!("{in_live_name} (load failed: {err:#})"));
+                                }
+                                if let Err(err) = core_r {
+                                    issues.push(format!("{core_live_name} (load failed: {err:#})"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if require_output_live || route == TrellisRoute::Local {
+            self.bind_output_live(programs, max_bucket, &mut issues);
+        }
+
+        issues
     }
 
     /// Whether [`Self::bind_a8_decode`] or [`Self::bind_a8_decode_core`] bound the FITQ INT8 decode pair.
     pub fn has_a8_decode(&self) -> bool { self.a8_decode.is_some() }
-    /// Whether FITQ INT8 decode `*_live` twins are bound (always `false` under `#1111` prequant ABI).
-    pub fn has_a8_decode_live(&self) -> bool { false }
+    /// Whether FITQ INT8 decode `*_live` twins are bound (`#1147`).
+    pub fn has_a8_decode_live(&self) -> bool { self.a8_decode.as_ref().is_some_and(|a8| a8.live.is_some()) }
+    /// Whether bound FITQ INT8 decode `*_live` twins (plus `output_live` for `Local`) cover `rows`.
+    pub fn a8_decode_live_covers(&self, route: TrellisRoute, rows: usize) -> bool {
+        if rows == 0 || rows > self.native.geometry.rows {
+            return false;
+        }
+        if route == TrellisRoute::Local && self.policy.side == 2 {
+            return false;
+        }
+        let core_ok = self.a8_decode.as_ref().is_some_and(|a8| {
+            a8.live.is_some() && rows <= a8_decode_max_bucket(a8.pair.max_rows)
+        });
+        core_ok && (route == TrellisRoute::Core || self.native.output_live_covers(rows))
+    }
     /// Compiled single-launch row ceiling (`<= 64`) of the bound FITQ INT8 decode pair.
     pub fn a8_decode_max_rows(&self) -> Option<usize> { self.a8_decode.as_ref().map(|a| a.pair.max_rows) }
 
@@ -3534,16 +3858,17 @@ impl<'a> DenseTrellisDispatch<'a> {
         step_header: Option<crate::DecodeStepHeaderDeviceRef>,
     ) -> Result<&'b A8Decode<'a>> {
         self.native.rows(rows)?;
-        if step_header.is_some() {
-            return Err(DenseTrellisError::Invalid("FITQ INT8 decode runs exact-row graphs only"));
-        }
         let a8 = self.a8_decode.as_ref()
             .ok_or(DenseTrellisError::Invalid("FITQ A8 decode program not bound"))?;
+        if step_header.is_some() && a8.live.is_none() {
+            return Err(DenseTrellisError::Invalid("FITQ A8 decode _live twins not bound"));
+        }
         let max_bucket = a8_decode_max_bucket(a8.pair.max_rows);
         if rows > max_bucket {
             return Err(DenseTrellisError::Invalid("FITQ A8 decode row capacity"));
         }
         let p = &self.policy;
+        let core_bufs = [b.input, b.suh, b.payload, b.a8_decode, b.accumulator];
         buffers("A8 decode core", &[
             ("input", b.input, rows * p.input * 2),
             ("suh", b.suh, p.input * 2),
@@ -3551,7 +3876,10 @@ impl<'a> DenseTrellisDispatch<'a> {
             ("a8_decode", b.a8_decode, a8.pair.scratch),
             ("accumulator", b.accumulator, rows * p.output * 4),
         ])?;
-        disjoint(&[b.input, b.suh, b.payload, b.a8_decode, b.accumulator])?;
+        disjoint(&core_bufs)?;
+        if let Some(header) = step_header {
+            validate_step_header("A8 decode core live", header, b.input.device_id, &core_bufs)?;
+        }
         Ok(a8)
     }
 
@@ -3560,10 +3888,49 @@ impl<'a> DenseTrellisDispatch<'a> {
         a8: &A8Decode<'a>,
         rows: usize,
         b: DenseTrellisBuffers,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>,
         stream: *mut c_void,
     ) -> Result<()> {
         let p = &self.policy;
         let ctas = self.native.ctas;
+        if let Some(header) = step_header {
+            let live = a8.live.as_ref()
+                .ok_or(DenseTrellisError::Invalid("FITQ A8 decode _live twins not bound"))?;
+            let live_lo: *mut c_void = header.live_rows_ptr().cast_mut().cast();
+            if rows <= a8.pair.max_rows {
+                let scalars = [Scalar::I32(rows as i32), Scalar::I32(ctas)];
+                // SAFETY: all operands, extents, devices, nonaliasing, and 16-byte `header` validated above.
+                unsafe {
+                    live.input.launch(&[b.input.ptr, b.suh.ptr, b.a8_decode.ptr, live_lo], &scalars, stream)?;
+                    live.core.launch(&[b.payload.ptr, b.a8_decode.ptr, b.accumulator.ptr, live_lo], &scalars, stream)?;
+                }
+                return Ok(());
+            }
+            debug_assert_eq!(a8.pair.max_rows, FITQ_A8_DECODE_MAX_ROWS);
+            debug_assert!(rows <= FITQ_A8_DECODE_STRIPED_MAX_ROWS);
+            let s1 = FITQ_A8_DECODE_MAX_ROWS;
+            let s2 = rows - s1;
+            let input_hi_offset = s1.checked_mul(p.input).and_then(|v| v.checked_mul(2))
+                .ok_or(DenseTrellisError::Invalid("striped A8 decode input offset overflow"))?;
+            let acc_hi_offset = s1.checked_mul(p.output).and_then(|v| v.checked_mul(4))
+                .ok_or(DenseTrellisError::Invalid("striped A8 decode accumulator offset overflow"))?;
+            let input_hi = b.input.ptr.cast::<u8>().wrapping_add(input_hi_offset).cast::<c_void>();
+            let acc_hi = b.accumulator.ptr.cast::<u8>().wrapping_add(acc_hi_offset).cast::<c_void>();
+            let live_hi: *mut c_void = header.stripe2_live_rows_ptr().cast_mut().cast();
+            let sc1 = [Scalar::I32(s1 as i32), Scalar::I32(ctas)];
+            let sc2 = [Scalar::I32(s2 as i32), Scalar::I32(ctas)];
+            // SAFETY: Option A2-a two-stripe `64 + (rows - 64)` over exact 64-row `*_live` twins:
+            // Stripe 1 uses `&header.live_rows` (+0, clamped to 64), Stripe 2 uses `&header.stripe2_live_rows`
+            // (+12, `live.saturating_sub(64)` — `ingress` zeroes counters and skips reads on `0`, and `core`
+            // leaves padded rows untouched); both stripes serialize on `stream` reusing `a8_decode` from 0.
+            unsafe {
+                live.input.launch(&[b.input.ptr, b.suh.ptr, b.a8_decode.ptr, live_lo], &sc1, stream)?;
+                live.core.launch(&[b.payload.ptr, b.a8_decode.ptr, b.accumulator.ptr, live_lo], &sc1, stream)?;
+                live.input.launch(&[input_hi, b.suh.ptr, b.a8_decode.ptr, live_hi], &sc2, stream)?;
+                live.core.launch(&[b.payload.ptr, b.a8_decode.ptr, acc_hi, live_hi], &sc2, stream)?;
+            }
+            return Ok(());
+        }
         if rows <= a8.pair.max_rows {
             let scalars = [Scalar::I32(rows as i32), Scalar::I32(ctas)];
             // SAFETY: all operands, extents, devices, and nonaliasing validated above.
@@ -3604,8 +3971,10 @@ impl<'a> DenseTrellisDispatch<'a> {
         self.core_a8_decode_live(rows, b, None, stream)
     }
 
-    /// Step-header checked variant of [`Self::core_a8_decode`]: `None` dispatches exact-row
-    /// `a8_decode`; `Some(_)` fails closed cleanly without falling back to A16 or exact-row.
+    /// Zero-waste step-header variant of [`Self::core_a8_decode`]: `None` dispatches exact-row
+    /// `a8_decode`; `Some(header)` dispatches `*_live` twins (`1..=64` single stripe; `65..=128`
+    /// Option A2-a two-stripe `64 + (rows - 64)` via `header.live_rows_ptr` / `stripe2_live_rows_ptr`)
+    /// and fails closed when `*_live` twins are unbound, device mismatches, or `header` overlaps.
     pub fn core_a8_decode_live(
         &self,
         rows: usize,
@@ -3614,8 +3983,8 @@ impl<'a> DenseTrellisDispatch<'a> {
         stream: *mut c_void,
     ) -> Result<()> {
         let a8 = self.validate_a8_decode_core_operands(rows, b, step_header)?;
-        // SAFETY: all operands, extents, devices, and nonaliasing validated above.
-        unsafe { self.launch_a8_decode_core_checked(a8, rows, b, stream) }
+        // SAFETY: all operands, extents, devices, nonaliasing, and optional 16-byte `header` validated above.
+        unsafe { self.launch_a8_decode_core_checked(a8, rows, b, step_header, stream) }
     }
 
     /// [`Self::core_a8_decode`] then svh/H128 egress (side 1 only).
@@ -3624,7 +3993,8 @@ impl<'a> DenseTrellisDispatch<'a> {
     }
 
     /// Atomic checked variant of [`Self::local_a8_decode`]: validates ALL core AND egress operands
-    /// BEFORE enqueuing any stripe, failing closed on `Some(step_header)`.
+    /// (including `*_live` twin presence, `output_live`, and 16-byte `step_header` disjointness)
+    /// BEFORE enqueuing any stripe, failing closed without silent fallback to A16 or exact-row.
     pub fn local_a8_decode_live(
         &self,
         rows: usize,
@@ -3635,12 +4005,19 @@ impl<'a> DenseTrellisDispatch<'a> {
     ) -> Result<()> {
         if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
         let a8 = self.validate_a8_decode_core_operands(rows, b, step_header)?;
-        self.preflight_output_live(rows, b.accumulator, b.svh, output, None)?;
-        let all_bufs = [b.input, b.suh, b.payload, b.a8_decode, b.accumulator, b.svh, output];
-        disjoint(&all_bufs)?;
-        // SAFETY: all core + egress operands, extents, devices, and nonaliasing validated above.
-        unsafe { self.launch_a8_decode_core_checked(a8, rows, b, stream)?; }
-        self.output(rows, b.accumulator, b.svh, output, stream)
+        self.preflight_output_live(rows, b.accumulator, b.svh, output, step_header)?;
+        // In-place `output == b.input` is legal because core stripes finish reading `b.input`
+        // before egress runs, but `output` must stay disjoint from weights, input/output signs,
+        // INT8 scratch, and accumulator across both exact and live-row launches.
+        disjoint(&[b.suh, b.payload, b.a8_decode, b.accumulator, b.svh, output])?;
+        if let Some(header) = step_header {
+            let all_bufs = [b.input, b.suh, b.payload, b.a8_decode, b.accumulator, b.svh, output];
+            validate_step_header("local_a8_decode_live", header, b.input.device_id, &all_bufs)?;
+        }
+        // SAFETY: all core + egress operands, extents, devices, stage nonaliasing, and optional 16-byte
+        // `step_header` validated above before launching any kernel.
+        unsafe { self.launch_a8_decode_core_checked(a8, rows, b, step_header, stream)?; }
+        self.output_live(rows, b.accumulator, b.svh, output, step_header, stream)
     }
 }
 
@@ -5621,15 +5998,251 @@ mod a8_tests {
             assert_eq!(l96[0].ptrs[2], b.a8_decode.ptr as usize);
             assert_eq!(l96[2].ptrs[2], b.a8_decode.ptr as usize);
 
-            // Bucketed live step header must fail closed on #1111 prequant A8 decode.
+            // Without *_live twins in manifest, bucketed live step header must fail closed.
             let header = crate::DecodeStepHeaderDeviceRef::from_buffer(buf(16)).unwrap();
+            assert!(!d.has_a8_decode_live());
             assert!(d.core_a8_decode_live(32, b, Some(header), std::ptr::null_mut()).is_err());
             if side == 1 {
                 assert!(d.local_a8_decode_live(32, b, out, Some(header), std::ptr::null_mut()).is_err());
             }
             let route = if side == 1 { TrellisRoute::Local } else { TrellisRoute::Core };
             let missing = d.bind_a8_decode_live(&programs, route, &[1, 64], side == 1);
-            assert!(!missing.is_empty() && missing[0].contains("has no _live twin"), "{missing:?}");
+            assert!(
+                missing.iter().any(|m| m == "int8_in_live")
+                    && missing.iter().any(|m| m == "int8_live"),
+                "{missing:?}"
+            );
+            assert!(!d.has_a8_decode_live());
+        }
+    }
+
+    #[test]
+    fn fitq_a8_decode_live_validates_binds_and_launches_single_and_two_stripe() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        fixture.accept_program_launches(&library).unwrap();
+        let (k, n) = (128usize, 256usize);
+        let exact = |name: &str, pointers: &[&str], scalars: usize, scratch: serde_json::Value, geometry: serde_json::Value| {
+            json!({"name": name, "capacity_rows": 4096, "scratch_bytes_at_capacity": scratch, "geometry": geometry,
+                "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": vec![json!({"type": "int32"}); scalars]})
+        };
+        let make_live = |spec: &serde_json::Value| {
+            let mut live = spec.clone();
+            live["name"] = json!(crate::live_program_name(spec["name"].as_str().unwrap()));
+            live["pointers"].as_array_mut().unwrap().push(json!({"name": crate::LIVE_ROWS_POINTER}));
+            live["geometry"]["live_rows"] = json!(true);
+            live
+        };
+
+        for side in [1usize, 2] {
+            let policy = DenseTrellisPolicy {
+                shape: "glimmer_proj".into(), input: k, output: n, side, bits: 6,
+                codebook: "fitq_q4k6".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
+                fused_program: None, fused_f32_program: None, a8_program: None,
+                a8_decode: Some(A8DecodeNames { input: "int8_in".into(), core: "int8".into() }),
+            };
+            let record = json!({"input_features": k, "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": side});
+            let out_spec = exact("out", OUTPUT, 2, json!({}), json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}));
+            let out_live = make_live(&out_spec);
+            let base = vec![
+                exact("in", INPUT, 2, json!({}), json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"})),
+                exact("core", CORE, 3, json!({"partial": 4096 * n * 4}), json!({"abi_version": 1, "fitq_abi": 1, "input_features": k,
+                    "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
+                    "max_rows": 4096, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4})),
+                out_spec,
+                out_live,
+            ];
+            let a8 = decode_entries(&record, ["int8_in", "int8"], 64, n);
+            let a8_live = [make_live(&a8[0]), make_live(&a8[1])];
+            let entries = [base, a8.into(), a8_live.clone().into()].concat();
+            let build_manifest = |progs: &[serde_json::Value]| {
+                json!({
+                    "families": {"dense_trellis_k6": {"abi_version": 1, "fitq_abi": 1, "row_policies": [{
+                        "shape": "glimmer_proj", "input_features": k, "output_features": n, "sharded_side": side,
+                        "bits": 6, "codebook": "fitq_q4k6", "native_program": "core", "native_input": "in",
+                        "output_program": "out", "a8_decode_input": "int8_in", "a8_decode_program": "int8",
+                    }]}},
+                    "programs": progs.iter().map(|e| {
+                        let mut c = e.clone();
+                        c["name"] = json!(format!("dense_trellis_k6_{}", c["name"].as_str().unwrap()));
+                        c
+                    }).collect::<Vec<_>>(),
+                })
+            };
+
+            // Offline manifest validation: complete, absent, partial, ABI-mismatched, and bounds.
+            let full_m = build_manifest(&entries);
+            let b64 = validate_package_a8_decode_live(&full_m, k, n, side, 6, "fitq_q4k6", 64).unwrap().unwrap();
+            assert_eq!(b64.programs, ["dense_trellis_k6_int8_in_live", "dense_trellis_k6_int8_live"]);
+            assert!(validate_package_a8_decode_live(&full_m, k, n, side, 6, "fitq_q4k6", 0).is_err());
+            assert!(validate_package_a8_decode_live(&full_m, k, n, side, 6, "fitq_q4k6", 65).is_err());
+            let b128 = validate_package_a8_decode_live_striped(&full_m, k, n, side, 6, "fitq_q4k6", 128).unwrap().unwrap();
+            assert_eq!(b128.scratch, fitq_a8_decode_scratch_bytes(64, k, n).unwrap());
+            assert!(validate_package_a8_decode_live_striped(&full_m, k, n, side, 6, "fitq_q4k6", 129).is_err());
+
+            // Absent both -> Ok(None).
+            let without_live: Vec<_> = entries.iter()
+                .filter(|e| !e["name"].as_str().unwrap().starts_with("int8") || !e["name"].as_str().unwrap().ends_with("_live"))
+                .cloned().collect();
+            assert_eq!(validate_package_a8_decode_live_striped(&build_manifest(&without_live), k, n, side, 6, "fitq_q4k6", 128).unwrap(), None);
+
+            // Core twin without input twin -> fail closed (partial export);
+            // shared input twin without core twin -> Ok(None) (no live twin for this projection).
+            let core_only: Vec<_> = entries.iter().filter(|e| e["name"] != "int8_in_live").cloned().collect();
+            assert!(validate_package_a8_decode_live_striped(&build_manifest(&core_only), k, n, side, 6, "fitq_q4k6", 64).is_err());
+            let input_only: Vec<_> = entries.iter().filter(|e| e["name"] != "int8_live").cloned().collect();
+            assert_eq!(validate_package_a8_decode_live_striped(&build_manifest(&input_only), k, n, side, 6, "fitq_q4k6", 64).unwrap(), None);
+
+            // Malformed live twin (missing live_rows_ptr / live_rows flag / wrong scratch) -> fail closed.
+            for (target, edit) in [
+                ("int8_in_live", Box::new(|e: &mut serde_json::Value| { e["geometry"]["live_rows"] = json!(false); }) as Box<dyn Fn(&mut serde_json::Value)>),
+                ("int8_live", Box::new(|e: &mut serde_json::Value| { e["pointers"].as_array_mut().unwrap().pop(); })),
+                ("int8_live", Box::new(|e: &mut serde_json::Value| { e["scratch_bytes_at_capacity"]["scratch"] = json!(256); })),
+                ("int8_live", Box::new(|e: &mut serde_json::Value| { e["geometry"]["counter_owner"] = json!(false); })),
+            ] {
+                let mut bad = entries.clone();
+                edit(bad.iter_mut().find(|e| e["name"] == target).unwrap());
+                assert!(validate_package_a8_decode_live_striped(&build_manifest(&bad), k, n, side, 6, "fitq_q4k6", 64).is_err());
+            }
+
+            // Runtime binding & dispatch.
+            fixture.register_programs(&library, &entries).unwrap();
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+            let mut d = DenseTrellisDispatch::load_base_only(&programs, policy, 128, TrellisDType::Bf16).unwrap();
+            let route = if side == 1 { TrellisRoute::Local } else { TrellisRoute::Core };
+            // Must fail closed before base a8_decode pair is bound.
+            assert!(!d.bind_a8_decode_live(&programs, route, &[1, 64], side == 2).is_empty());
+            d.bind_a8_decode_core(&programs).unwrap();
+            // Invalid bucket widths (0 or >128) fail closed without binding.
+            assert!(!d.bind_a8_decode_live(&programs, route, &[0, 64], side == 2).is_empty());
+            assert!(!d.bind_a8_decode_live(&programs, route, &[1, 129], side == 2).is_empty());
+            assert!(!d.has_a8_decode_live());
+            // Valid buckets 1..=128 bind cleanly.
+            let issues = d.bind_a8_decode_live(&programs, route, &[1, 4, 8, 16, 32, 48, 64, 96, 128], side == 2);
+            assert!(issues.is_empty(), "side={side} issues={issues:?}");
+            assert!(d.has_a8_decode_live());
+            assert!(d.a8_decode_live_covers(route, 1) && d.a8_decode_live_covers(route, 64) && d.a8_decode_live_covers(route, 128));
+            assert!(!d.a8_decode_live_covers(route, 0) && !d.a8_decode_live_covers(route, 129));
+            assert_eq!(d.has_output_live(), true);
+
+            let mut base_addr = 0x3000_0000usize;
+            let mut buf = |bytes: usize| {
+                let b = Buffer { ptr: std::ptr::without_provenance_mut(base_addr), bytes, device_id: 0, flags: 0 };
+                base_addr += (bytes + 0xfff) & !0xfff;
+                b
+            };
+            let rows = 128;
+            let b = DenseTrellisBuffers { input: buf(rows * k * 2), suh: buf(k * 2), rotated: buf(rows * k * 2),
+                pointer_table: buf(8), payload: buf(d.native.payload_bytes()), scales: buf(d.workspace().block_scales),
+                partial: buf(d.native.partial_bytes(rows)), accumulator: buf(rows * n * 4), svh: buf(n * 2), fused: buf(64),
+                a8: buf(b128.scratch), a8_decode: buf(b128.scratch) };
+            let out = buf(rows * n * 2);
+            let hdr_buf = buf(16);
+            let header = crate::DecodeStepHeaderDeviceRef::from_buffer(hdr_buf).unwrap();
+
+            // Single stripe (bucket 48): input_live + core_live (+ output_live on side 1), all with live_rows_ptr.
+            fixture.record_program_launches(&library).unwrap();
+            if side == 1 {
+                d.local_a8_decode_live(48, b, out, Some(header), std::ptr::null_mut()).unwrap();
+            } else {
+                d.core_a8_decode_live(48, b, Some(header), std::ptr::null_mut()).unwrap();
+            }
+            let l48 = fixture.program_launches(&library).unwrap();
+            assert_eq!(l48.len(), if side == 1 { 3 } else { 2 });
+            for launch in &l48 {
+                assert_eq!(launch.scalars[0], 48);
+                assert_eq!(launch.ptrs[3], header.live_rows_ptr() as usize);
+            }
+
+            // Two stripes (bucket 96 = 64 + 32): Stripe 1 gets live_rows_ptr, Stripe 2 gets stripe2_live_rows_ptr,
+            // egress gets full 96 rows + live_rows_ptr.
+            fixture.record_program_launches(&library).unwrap();
+            if side == 1 {
+                d.local_a8_decode_live(96, b, out, Some(header), std::ptr::null_mut()).unwrap();
+            } else {
+                d.core_a8_decode_live(96, b, Some(header), std::ptr::null_mut()).unwrap();
+            }
+            let l96 = fixture.program_launches(&library).unwrap();
+            assert_eq!(l96.len(), if side == 1 { 5 } else { 4 });
+            assert_eq!((l96[0].scalars[0], l96[1].scalars[0]), (64, 64));
+            assert_eq!((l96[2].scalars[0], l96[3].scalars[0]), (32, 32));
+            assert_eq!(l96[0].ptrs[3], header.live_rows_ptr() as usize);
+            assert_eq!(l96[1].ptrs[3], header.live_rows_ptr() as usize);
+            assert_eq!(l96[2].ptrs[3], header.stripe2_live_rows_ptr() as usize);
+            assert_eq!(l96[3].ptrs[3], header.stripe2_live_rows_ptr() as usize);
+            assert_eq!(l96[2].ptrs[0] - l96[0].ptrs[0], 64 * k * 2);
+            assert_eq!(l96[3].ptrs[2] - l96[1].ptrs[2], 64 * n * 4);
+            if side == 1 {
+                assert_eq!(l96[4].scalars[0], 96);
+                assert_eq!(l96[4].ptrs[3], header.live_rows_ptr() as usize);
+                // Qwen4-style local_from with Some(header) supports 1..=64 and refuses >64 or counter_owner Reuse.
+                assert!(d.local_rotates_first(64, true, DispatchStep::Decode));
+                assert!(!d.local_rotates_first(65, true, DispatchStep::Decode));
+                fixture.record_program_launches(&library).unwrap();
+                d.local_from(32, b, InputStep::Rotate, DispatchStep::Decode, out, Some(header), std::ptr::null_mut()).unwrap();
+                let lf = fixture.program_launches(&library).unwrap();
+                assert_eq!(lf.len(), 3);
+                assert!(lf.iter().all(|l| l.ptrs[3] == header.live_rows_ptr() as usize && l.scalars[0] == 32));
+                assert!(d.local_from(32, b, InputStep::Reuse, DispatchStep::Decode, out, Some(header), std::ptr::null_mut()).is_err());
+                assert!(d.local_from(65, b, InputStep::Rotate, DispatchStep::Decode, out, Some(header), std::ptr::null_mut()).is_err());
+                // In-place output aliasing b.input is valid across serialized core -> output stages
+                // on both exact and live-row paths.
+                d.local_a8_decode_live(32, b, b.input, None, std::ptr::null_mut()).unwrap();
+                d.local_a8_decode_live(32, b, b.input, Some(header), std::ptr::null_mut()).unwrap();
+                d.local_from(32, b, InputStep::Rotate, DispatchStep::Decode, b.input, Some(header), std::ptr::null_mut()).unwrap();
+
+                // Output overlapping payload, input signs (suh), INT8 scratch, accumulator, or svh
+                // must fail closed with zero launches for BOTH exact (None) and live (Some) paths.
+                for (label, alias_ptr) in [
+                    ("payload", b.payload.ptr),
+                    ("suh", b.suh.ptr),
+                    ("a8_decode", b.a8_decode.ptr),
+                    ("accumulator", b.accumulator.ptr),
+                    ("svh", b.svh.ptr),
+                ] {
+                    let bad_out = Buffer { ptr: alias_ptr, bytes: out.bytes, device_id: 0, flags: 0 };
+                    for hdr in [None, Some(header)] {
+                        fixture.record_program_launches(&library).unwrap();
+                        let err = d.local_a8_decode_live(32, b, bad_out, hdr, std::ptr::null_mut()).unwrap_err();
+                        assert!(
+                            matches!(err, DenseTrellisError::Invalid("overlapping buffers")),
+                            "{label} hdr={}: unexpected err {err:?}", hdr.is_some()
+                        );
+                        assert!(fixture.program_launches(&library).unwrap().is_empty(), "{label}");
+                    }
+                }
+                for (label, alias_ptr) in [
+                    ("payload", b.payload.ptr),
+                    ("suh", b.suh.ptr),
+                    ("a8", b.a8.ptr),
+                    ("accumulator", b.accumulator.ptr),
+                    ("svh", b.svh.ptr),
+                ] {
+                    let bad_out = Buffer { ptr: alias_ptr, bytes: out.bytes, device_id: 0, flags: 0 };
+                    fixture.record_program_launches(&library).unwrap();
+                    let err = d.local_from(32, b, InputStep::Rotate, DispatchStep::Decode, bad_out, Some(header), std::ptr::null_mut()).unwrap_err();
+                    assert!(
+                        matches!(err, DenseTrellisError::Invalid("overlapping buffers")),
+                        "local_from {label}: unexpected err {err:?}"
+                    );
+                    assert!(fixture.program_launches(&library).unwrap().is_empty(), "local_from {label}");
+                }
+            }
+
+            // Header overlap and wrong device fail closed with zero launches.
+            let overlap_hdr = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer {
+                ptr: out.ptr, bytes: 16, device_id: 0, flags: 0,
+            }).unwrap();
+            let wrong_dev_hdr = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer {
+                device_id: 1, ..hdr_buf
+            }).unwrap();
+            fixture.record_program_launches(&library).unwrap();
+            assert!(d.core_a8_decode_live(32, b, Some(wrong_dev_hdr), std::ptr::null_mut()).is_err());
+            if side == 1 {
+                assert!(d.local_a8_decode_live(32, b, out, Some(overlap_hdr), std::ptr::null_mut()).is_err());
+            }
+            assert!(fixture.program_launches(&library).unwrap().is_empty());
         }
     }
 
@@ -5665,6 +6278,127 @@ mod a8_tests {
             let exact = manifest(row(book, bits, side, false), vec![]);
             assert_eq!(validate_package_a8(&exact, 4096, 1024, side, bits, book, 64).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn declared_manifest_programs_collects_every_dense_section_and_fails_closed() {
+        use std::collections::BTreeSet;
+        let core = json!({
+            "row_policies": [
+                {
+                    "shape": "kda_qkvg_tp2", "input_features": 7168, "output_features": 6144,
+                    "sharded_side": 1, "codebook": "mcg",
+                    "native_input": "trellis_input_k7168_bf16",
+                    "native_program": "trellis_kda_qkvg_tp2_mcg",
+                    "output_program": "trellis_output_n6144_bf16",
+                    "grouped": {
+                        "groups": 4, "max_rows": 4096,
+                        "native_input": "trellis_input_k7168_bf16_g4",
+                        "native_program": "trellis_kda_qkvg_tp2_mcg_g4",
+                        "output_program": "trellis_output_n6144_bf16_g4"
+                    }
+                },
+                {
+                    "shape": "glimmer_q", "input_features": 6656, "output_features": 4096,
+                    "sharded_side": 1, "codebook": "fitq_q4k6",
+                    "native_input": "trellis_input_k6656_bf16_fitq2",
+                    "native_program": "trellis_glimmer_q_fitq_q4k6",
+                    "output_program": "trellis_output_n4096_bf16",
+                    "a8_program": "trellis_glimmer_q_fitq_q4k6_a8",
+                    "a8_decode_input": "trellis_input_k6656_fitq_q4k6_a8_decode",
+                    "a8_decode_program": "trellis_glimmer_q_fitq_q4k6_a8_decode"
+                },
+                {
+                    "shape": "qwen4moe_kv_shared_gate_up", "input_features": 2048, "output_features": 512,
+                    "sharded_side": 1, "bits": 8, "codebook": "fitq_plain8",
+                    "native_input": "trellis_input_k2048_bf16_fitq2",
+                    "native_program": "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8",
+                    "output_program": "trellis_output_n512_bf16",
+                    "fused_program": "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_fused",
+                    "fused_f32_program": "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_fused_f32",
+                    "a8_decode_input": "trellis_input_k2048_fitq_plain8_a8_decode",
+                    "a8_decode_program": "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_a8_decode"
+                }
+            ],
+            "static_row_policies": [
+                {
+                    "shape": "ergo_qkv", "input_features": 8192, "output_features": 10240,
+                    "sharded_side": 1, "bits": 6, "codebook": "mul1",
+                    "native_input": "trellis_input_k8192_bf16",
+                    "native_program": "trellis_ergo_qkv_mul1_static",
+                    "output_program": "trellis_output_n10240_bf16"
+                }
+            ],
+            "a8_decode_stacks": [
+                {
+                    "stack": "shared_gate_up", "input_features": 2048, "output_widths": [512, 512],
+                    "bits": 6, "codebook": "fitq_q4k6",
+                    "input_program": "trellis_input_k2048_fitq_q4k6_a8_decode",
+                    "input_owner": 8192,
+                    "core_program": "trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode",
+                    "output_program": "trellis_output_qwen4moe_shared_gate_up"
+                },
+                {
+                    "stack": "qkv_index", "input_features": 2048, "output_widths": [8192, 512, 512, 640],
+                    "bits": 8, "codebook": "fitq_plain8",
+                    "input_program": "trellis_input_qwen4moe_qkv_index_fitq_plain8_a8_decode",
+                    "input_owner": 9856,
+                    "core_program": "trellis_qwen4moe_qkv_index_fitq_plain8_k8_a8_decode",
+                    "output_program": "trellis_output_qwen4moe_qkv_index"
+                }
+            ],
+            "v41_programs": ["v41_h128_ingress_bf16"],
+            "mul1_programs": ["mul1_decode_k6_s1_i2048_o248320_f32"]
+        });
+        let declared = declared_manifest_programs(&core).unwrap();
+        let expected: BTreeSet<String> = [
+            "trellis_input_k7168_bf16",
+            "trellis_kda_qkvg_tp2_mcg",
+            "trellis_output_n6144_bf16",
+            "trellis_input_k7168_bf16_g4",
+            "trellis_kda_qkvg_tp2_mcg_g4",
+            "trellis_output_n6144_bf16_g4",
+            "trellis_input_k6656_bf16_fitq2",
+            "trellis_glimmer_q_fitq_q4k6",
+            "trellis_output_n4096_bf16",
+            "trellis_glimmer_q_fitq_q4k6_a8",
+            "trellis_input_k6656_fitq_q4k6_a8_decode",
+            "trellis_glimmer_q_fitq_q4k6_a8_decode",
+            "trellis_input_k2048_bf16_fitq2",
+            "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8",
+            "trellis_output_n512_bf16",
+            "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_fused",
+            "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_fused_f32",
+            "trellis_input_k2048_fitq_plain8_a8_decode",
+            "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_a8_decode",
+            "trellis_input_k8192_bf16",
+            "trellis_ergo_qkv_mul1_static",
+            "trellis_output_n10240_bf16",
+            "trellis_input_k2048_fitq_q4k6_a8_decode",
+            "trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode",
+            "trellis_output_qwen4moe_shared_gate_up",
+            "trellis_input_qwen4moe_qkv_index_fitq_plain8_a8_decode",
+            "trellis_qwen4moe_qkv_index_fitq_plain8_k8_a8_decode",
+            "trellis_output_qwen4moe_qkv_index",
+            "qwen4moe_shared_act_joined",
+            "v41_h128_ingress_bf16",
+            "mul1_decode_k6_s1_i2048_o248320_f32",
+        ]
+        .into_iter()
+        .map(|stem| format!("dense_trellis_k6_{stem}"))
+        .collect();
+        assert_eq!(declared, expected);
+
+        // Fail closed on missing row_policies, static_row_policies carrying a8_decode, or bad stacks.
+        assert!(declared_manifest_programs(&json!({})).is_err());
+        let mut static_a8_decode = core.clone();
+        static_a8_decode["static_row_policies"][0]["codebook"] = json!("fitq_q4k6");
+        static_a8_decode["static_row_policies"][0]["a8_decode_input"] = json!("in_a8d");
+        static_a8_decode["static_row_policies"][0]["a8_decode_program"] = json!("core_a8d");
+        assert!(declared_manifest_programs(&static_a8_decode).is_err());
+        let mut bad_stacks = core.clone();
+        bad_stacks["a8_decode_stacks"] = json!("not_an_array");
+        assert!(declared_manifest_programs(&bad_stacks).is_err());
     }
 }
 

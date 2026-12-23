@@ -843,7 +843,7 @@ mod fitq_a8_tests {
                     let in_scratch =
                         cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, k, owner)
                             .unwrap();
-                    entries.push(json!({
+                    let in_spec = json!({
                         "name": a8d_in_name,
                         "capacity_rows": 64,
                         "pointers": [{"name": "x"}, {"name": "suh"}, {"name": "scratch"}],
@@ -853,7 +853,11 @@ mod fitq_a8_tests {
                             "input_features": k, "output_features": owner, "codebook": "fitq_q4k6",
                             "max_rows": 64, "exact_row_cap": 64, "activation_precision": "int8_k128"
                         }
-                    }));
+                    });
+                    if with_live {
+                        push_live(&mut entries, &mut tags, &in_spec, b'q');
+                    }
+                    entries.push(in_spec);
                     tags.push(b'Q');
                 }
                 let core_scratch = cuteafd_ffi::dense_trellis::fitq_a8_decode_core_scratch_bytes(
@@ -863,7 +867,7 @@ mod fitq_a8_tests {
                     counter_owner,
                 )
                 .unwrap();
-                entries.push(json!({
+                let a8d_spec = json!({
                     "name": format!("dense_trellis_k6_{a8d}"),
                     "capacity_rows": 64,
                     "pointers": [{"name": "payload"}, {"name": "scratch"}, {"name": "output"}],
@@ -878,7 +882,11 @@ mod fitq_a8_tests {
                         "decode_route_thresholds": [],
                         "input_dtype": "bf16", "fitq_abi": 1
                     }
-                }));
+                });
+                if with_live {
+                    push_live(&mut entries, &mut tags, &a8d_spec, b'd');
+                }
+                entries.push(a8d_spec);
                 tags.push(b'D');
             }
             policies.push(policy);
@@ -1037,7 +1045,6 @@ mod fitq_a8_tests {
             (fitq_prefill::Policy::Int8, fitq_decode::Policy::Exact, &i8_pre_exact_dec),
             (fitq_prefill::Policy::Int8, fitq_decode::Policy::Int8, &i8_both),
         ] {
-            let live_arg = (!dec_policy.is_int8()).then_some(buckets.as_slice());
             let (programs, mut scratch, missing_live) = bind_dense_projections(
                 device,
                 &package,
@@ -1046,32 +1053,16 @@ mod fitq_a8_tests {
                 capacity,
                 pre_policy,
                 dec_policy,
-                live_arg,
+                Some(&buckets),
                 Some(admitted),
             )?;
             assert!(missing_live.is_empty(), "pre={pre_policy} dec={dec_policy}: {missing_live:?}");
-            if dec_policy.is_int8() {
-                let (_, _, a8d_missing) = bind_dense_projections(
-                    device,
-                    &package,
-                    &dense,
-                    decode_width,
-                    capacity,
-                    pre_policy,
-                    dec_policy,
-                    Some(&buckets),
-                    Some(admitted),
-                )?;
-                assert!(
-                    !a8d_missing.is_empty(),
-                    "#1111 prequant INT8 decode must report missing *_live twins"
-                );
-            }
             let scratch_ref = scratch.as_mut().unwrap();
             assert_eq!(scratch_ref.buffers.contains_key("a8"), pre_policy.dense());
             assert_eq!(scratch_ref.buffers.contains_key("a8_decode"), dec_policy.is_int8());
             assert!(programs.values().all(|p| p.has_a8() == pre_policy.dense()));
             assert!(programs.values().all(|p| p.has_a8_decode() == dec_policy.is_int8()));
+            assert!(programs.values().all(|p| p.has_a8_decode_live() == dec_policy.is_int8()));
             device.run(|| library.copy_h2d(scratch_ref.buffers["accumulator"], &7u32.to_ne_bytes()))?;
             let table_word = (scratch_ref.buffers["rotated"].ptr as usize as u32).max(1);
             for (idx, &tag) in tags.iter().enumerate() {
@@ -1125,13 +1116,12 @@ mod fitq_a8_tests {
                 call()?;
                 Ok(fixture.events()?[before..]
                     .chars()
-                    .filter(|c| matches!(c, 'I' | 'i' | 'C' | 'c' | 'Q' | 'D' | 'O' | 'o' | 'A' | '+'))
+                    .filter(|c| matches!(c, 'I' | 'i' | 'C' | 'c' | 'Q' | 'q' | 'D' | 'd' | 'O' | 'o' | 'A' | '+'))
                     .collect())
             };
 
-            // Side 1 decode: exact (None) across 64 rows (1-stripe) and 128 rows (2-stripe for
-            // #1111 A8 decode; 1-shot for exact A16); live (Some(step_header)) works for exact A16
-            // and fails closed under #1111 prequant A8 decode.
+            // Side 1 decode: exact (None) and live (Some(step_header)) across 64 rows (1-stripe)
+            // and 128 rows (2-stripe for #1111/#1147 A8 decode and live A16; 1-shot for exact A16).
             let dec_s1_64 = events_for(&mut || {
                 weights.project(
                     "layer0.self_attn.q_proj",
@@ -1170,54 +1160,43 @@ mod fitq_a8_tests {
                 "decode side=1 rows=128 pre={pre_policy} dec={dec_policy}"
             );
 
-            if dec_policy.is_int8() {
-                assert!(
-                    weights
-                        .project(
-                            "layer0.self_attn.q_proj",
-                            64,
-                            clear(x_bf16.buffer),
-                            clear(y_bf16.buffer),
-                            256,
-                            128,
-                            false,
-                            Some(step_header),
-                            std::ptr::null_mut(),
-                        )
-                        .is_err(),
-                    "#1111 prequant A8 decode must fail closed on Some(step_header)"
-                );
-            } else {
-                let dec_s1_live_64 = events_for(&mut || {
-                    weights.project(
-                        "layer0.self_attn.q_proj",
-                        64,
-                        clear(x_bf16.buffer),
-                        clear(y_bf16.buffer),
-                        256,
-                        128,
-                        false,
-                        Some(step_header),
-                        std::ptr::null_mut(),
-                    )
-                })?;
-                assert_eq!(dec_s1_live_64, "ico", "decode live side=1 rows=64");
+            let dec_s1_live_64 = events_for(&mut || {
+                weights.project(
+                    "layer0.self_attn.q_proj",
+                    64,
+                    clear(x_bf16.buffer),
+                    clear(y_bf16.buffer),
+                    256,
+                    128,
+                    false,
+                    Some(step_header),
+                    std::ptr::null_mut(),
+                )
+            })?;
+            assert_eq!(
+                dec_s1_live_64,
+                if dec_policy.is_int8() { "qdo" } else { "ico" },
+                "decode live side=1 rows=64 dec={dec_policy}"
+            );
 
-                let dec_s1_live_128 = events_for(&mut || {
-                    weights.project(
-                        "layer0.self_attn.q_proj",
-                        128,
-                        clear(x_bf16.buffer),
-                        clear(y_bf16.buffer),
-                        256,
-                        128,
-                        false,
-                        Some(step_header),
-                        std::ptr::null_mut(),
-                    )
-                })?;
-                assert_eq!(dec_s1_live_128, "icico", "decode live side=1 rows=128");
-            }
+            let dec_s1_live_128 = events_for(&mut || {
+                weights.project(
+                    "layer0.self_attn.q_proj",
+                    128,
+                    clear(x_bf16.buffer),
+                    clear(y_bf16.buffer),
+                    256,
+                    128,
+                    false,
+                    Some(step_header),
+                    std::ptr::null_mut(),
+                )
+            })?;
+            assert_eq!(
+                dec_s1_live_128,
+                if dec_policy.is_int8() { "qdqdo" } else { "icico" },
+                "decode live side=1 rows=128 dec={dec_policy}"
+            );
 
             // Decode beyond decode_width fails closed.
             assert!(weights
@@ -1256,8 +1235,8 @@ mod fitq_a8_tests {
                 );
             }
 
-            // Side 2 TP2 decode partial: exact across 64 and 128 rows; live works for exact A16
-            // and fails closed under #1111 prequant A8 decode.
+            // Side 2 TP2 decode partial: exact and live across 64 rows (1-stripe) and 128 rows
+            // (2-stripe for #1111/#1147 A8 decode and live A16; 1-shot for exact A16).
             let dec_s2_64 = events_for(&mut || {
                 weights.partial(
                     "layer0.self_attn.o_proj",
@@ -1296,39 +1275,43 @@ mod fitq_a8_tests {
                 "decode side=2 rows=128 dec={dec_policy}"
             );
 
-            if dec_policy.is_int8() {
-                assert!(
-                    weights
-                        .partial(
-                            "layer0.self_attn.o_proj",
-                            128,
-                            clear(x_bf16.buffer),
-                            clear(y_f32.buffer),
-                            128,
-                            256,
-                            false,
-                            Some(step_header),
-                            std::ptr::null_mut(),
-                        )
-                        .is_err(),
-                    "#1111 prequant A8 decode side=2 must fail closed on Some(step_header)"
-                );
-            } else {
-                let dec_s2_live_128 = events_for(&mut || {
-                    weights.partial(
-                        "layer0.self_attn.o_proj",
-                        128,
-                        clear(x_bf16.buffer),
-                        clear(y_f32.buffer),
-                        128,
-                        256,
-                        false,
-                        Some(step_header),
-                        std::ptr::null_mut(),
-                    )
-                })?;
-                assert_eq!(dec_s2_live_128, "icic", "decode live side=2 rows=128");
-            }
+            let dec_s2_live_64 = events_for(&mut || {
+                weights.partial(
+                    "layer0.self_attn.o_proj",
+                    64,
+                    clear(x_bf16.buffer),
+                    clear(y_f32.buffer),
+                    128,
+                    256,
+                    false,
+                    Some(step_header),
+                    std::ptr::null_mut(),
+                )
+            })?;
+            assert_eq!(
+                dec_s2_live_64,
+                if dec_policy.is_int8() { "qd" } else { "ic" },
+                "decode live side=2 rows=64 dec={dec_policy}"
+            );
+
+            let dec_s2_live_128 = events_for(&mut || {
+                weights.partial(
+                    "layer0.self_attn.o_proj",
+                    128,
+                    clear(x_bf16.buffer),
+                    clear(y_f32.buffer),
+                    128,
+                    256,
+                    false,
+                    Some(step_header),
+                    std::ptr::null_mut(),
+                )
+            })?;
+            assert_eq!(
+                dec_s2_live_128,
+                if dec_policy.is_int8() { "qdqd" } else { "icic" },
+                "decode live side=2 rows=128 dec={dec_policy}"
+            );
 
             // Side 2 decode beyond decode_width fails closed.
             assert!(weights
@@ -1555,7 +1538,6 @@ mod fitq_a8_tests {
                     decode_width,
                     true,
                 );
-                let live_arg = (!dec_policy.is_int8()).then_some(rungs.as_slice());
                 let (_programs, scratch, missing_live) = bind_dense_projections(
                     device,
                     &package,
@@ -1564,7 +1546,7 @@ mod fitq_a8_tests {
                     4096,
                     pre_policy,
                     dec_policy,
-                    live_arg,
+                    Some(rungs.as_slice()),
                     Some(&admitted),
                 )?;
                 assert!(
@@ -1653,6 +1635,31 @@ mod fitq_a8_tests {
         .context("expected fail-closed refusal when a8_decode_program is absent")?;
         let msg_dec = format!("{err_dec:#}");
         assert!(msg_dec.contains("EXL3_DECODE=exact") && msg_dec.contains("glimmer_q_test"), "{msg_dec}");
+
+        // Exact a8_decode WITHOUT *_live twins reports missing *_a8_decode_live twins and stays unbound.
+        let (a8_exact_m, a8_exact_entries, _) = build_manifest(shapes, false, true, false, true);
+        fixture.register_programs(&library, &a8_exact_entries)?;
+        let a8_exact_path = dir.path().join("A8_EXACT_PROGRAMS.json");
+        std::fs::write(&a8_exact_path, serde_json::to_vec(&a8_exact_m)?)?;
+        let a8_exact_pkg = library.programs()?.with_manifest(&a8_exact_path)?;
+        let a8d_bytes = cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, 256, 128)?;
+        let a8d_admitted = exact_admitted.with_a8_decode(a8d_bytes)?;
+        let (a8_progs, _, a8_missing) = bind_dense_projections(
+            device,
+            &a8_exact_pkg,
+            &dense,
+            64,
+            4096,
+            fitq_prefill::Policy::Exact,
+            fitq_decode::Policy::Int8,
+            Some(&[1, 64]),
+            Some(&a8d_admitted),
+        )?;
+        assert!(
+            a8_missing.iter().any(|m| m.ends_with("_a8_decode_live")),
+            "exact-only a8_decode manifest must report missing *_a8_decode_live twins: {a8_missing:?}"
+        );
+        assert!(a8_progs.values().all(|p| p.has_a8_decode() && !p.has_a8_decode_live()));
         Ok(())
     }
 

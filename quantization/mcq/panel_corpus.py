@@ -84,6 +84,9 @@ V4_PREPARED_SCHEMA = "private-panel-1103-inventory-v1"
 V4_INVENTORY_SHA256 = "2997b536b4409270fae6a5a271014b6fce39ec0ea2fd09cd88c67aba599882f2"
 V4_COMPONENT_ORDER = ("exam", "creative", "long_context", "tools", "tail")
 
+V5_PREPARED_SCHEMA = "cuteafd-panel-corpus-v5"
+V5_COMPONENTS = frozenset({"code", "tools", "chat", "structured", "exam", "long_context", "multilingual", "raw"})
+
 LongContextMode = Literal["windowed", "full"]
 LONG_CONTEXT_MODES: tuple[str, ...] = ("windowed", "full")
 # Windowed mode: consecutive fixed windows of the rendered stream. A final
@@ -1122,6 +1125,8 @@ def load_token_records(
             raise ValueError("v4 does not support full=False")
         prefixes = _v4_prefixes(root, manifest, raw_manifest, require_components)
 
+    if manifest.get("schema") == V5_PREPARED_SCHEMA:
+        raise ValueError("v5 calibration requires load_v5_token_records")
     if manifest.get("schema") == _LOCAL_SCHEMA:
         raise ValueError("local calibration requires load_local_token_records")
     result = _load_split_records(root, manifest, split, prefixes=prefixes)
@@ -1131,11 +1136,10 @@ def load_token_records(
     return result
 
 
-def _load_split_records(root, manifest, split, *, prefixes):
+def _verified_rows(root, split, report, vocab):
     import torch
     from safetensors.torch import load_file
 
-    report = manifest["splits"][split]
     path = root / report["file"]
     if report.get("file") != split + ".safetensors" or sha256_file(path) != report["sha256"]:
         raise ValueError("prepared split file or hash differs")
@@ -1148,11 +1152,61 @@ def _load_split_records(root, manifest, split, *, prefixes):
             or any(a >= b for a, b in zip(offsets, offsets[1:])) or len({r["id"] for r in records}) != len(records)):
         raise ValueError("invalid token offsets or record identities")
 
-    stream, result, vocab = hashlib.sha256(), [], manifest["tokenizer"]["vocab_size"]
-    for idx, (row, start, stop) in enumerate(zip(records, offsets, offsets[1:], strict=False)):
+    if report["tokens"] != flat.numel():
+        raise ValueError("prepared split token summary differs")
+    for row, start, stop in zip(records, offsets[:-1], offsets[1:], strict=True):
         ids = flat[start:stop].tolist()
         if len(ids) != row["tokens"] or ids_sha256(ids) != row["input_ids_sha256"] or any(not 0 <= t < vocab for t in ids):
             raise ValueError("prepared record token identity differs")
+        yield row, start, ids
+
+
+def load_v5_token_records(
+    root: Path | str, *, checkpoint: str, revision: str, manifest_sha256: str,
+) -> list[dict[str, Any]]:
+    """Load a complete v5 prepared directory in file order, one whole document per row.
+
+    Pin manifest.json independently of the prepared files and supply the source
+    checkpoint repo ID and commit from the calibration recipe.
+    """
+    root = Path(root)
+    manifest = _pinned_json(root / "manifest.json", manifest_sha256)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("tokenizer"), dict):
+        raise ValueError("v5 calibration contract differs")
+    vocab = manifest["tokenizer"].get("vocab_size")
+    records = manifest.get("records")
+    if (manifest.get("schema") != V5_PREPARED_SCHEMA or manifest.get("status") != "passed"
+            or not isinstance(checkpoint, str) or not checkpoint or manifest.get("checkpoint") != checkpoint
+            or not isinstance(revision, str) or not _HEX40.fullmatch(revision) or manifest.get("revision") != revision
+            or type(vocab) is not int or vocab <= 0 or manifest.get("private", False) is not False
+            or type(manifest.get("tokens")) is not int or not isinstance(manifest.get("sha256"), str)
+            or not isinstance(records, list) or not records):
+        raise ValueError("v5 calibration contract differs")
+
+    # Check identities before the shared verifier indexes and hashes them.
+    for row in records:
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+                or not isinstance(row.get("component"), str) or not isinstance(row.get("input_ids_sha256"), str)
+                or type(row.get("offset")) is not int or type(row.get("tokens")) is not int
+                or row.get("local", False) is not False or row.get("split", "calibration") != "calibration"):
+            raise ValueError("v5 calibration record differs")
+    if {r["component"] for r in records} != V5_COMPONENTS:
+        raise ValueError("v5 calibration components differ")
+
+    report = dict(manifest, file="calibration.safetensors")
+    result = []
+    for row, start, ids in _verified_rows(root, "calibration", report, vocab):
+        if row["offset"] != start:
+            raise ValueError("v5 calibration offset differs")
+        result.append(dict(row, input_ids=ids))
+    return result
+
+
+def _load_split_records(root, manifest, split, *, prefixes):
+    report = manifest["splits"][split]
+    records = report["records"]
+    stream, result = hashlib.sha256(), []
+    for idx, (row, _, ids) in enumerate(_verified_rows(root, split, report, manifest["tokenizer"]["vocab_size"])):
         stream.update(canonical({"id": row["id"], "input_ids": ids}) + b"\n")
         if prefixes:
             if idx + 1 in prefixes and stream.hexdigest() != prefixes[idx + 1]:
@@ -1165,7 +1219,7 @@ def _load_split_records(root, manifest, split, *, prefixes):
                 entry[key] = row[key]
         result.append(entry)
 
-    if (report["count"] != len(records) or report["tokens"] != flat.numel()
+    if (report["count"] != len(records)
             or report["shortest"] != min(r["tokens"] for r in records)
             or report["longest"] != max(r["tokens"] for r in records)
             or report["token_stream_sha256"] != stream.hexdigest()):
@@ -1181,7 +1235,7 @@ _LOCAL_BUDGETS = (("D", 500_000), ("E", 300_000))
 def _pinned_json(path, digest):
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
-        raise ValueError("local calibration input hash differs")
+        raise ValueError("calibration input hash differs")
     return json.loads(raw)
 
 

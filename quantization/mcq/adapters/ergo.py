@@ -155,21 +155,6 @@ def feed_forward_from_inputs(module, residual, inputs, routed=None):
     return module.feedforward_residual_gate(module.post_feedforward_layernorm(output.float()), residual)
 
 
-def candidates(gate, logits, ids, branch_dtype):
-    """The next eight experts by the corrected ranking, each substituted for the lowest-ranked native
-    route (native slot order kept), with the vendor's normalization and BF16 route weight."""
-    scores = logits.sigmoid()
-    ranking = scores + gate.e_score_correction_bias
-    weakest = ranking.gather(1, ids).argsort(dim=1, descending=True, stable=True)[:, -1:]
-    near = ranking.scatter_(1, ids, -torch.inf).topk(gate.top_k, dim=1, sorted=True).indices
-    probabilities = scores.gather(1, near)
-    native = scores.gather(1, ids)
-    hypothetical = native[:, None, :].expand(-1, gate.top_k, -1).clone()
-    hypothetical.scatter_(2, weakest[:, None, :].expand(-1, gate.top_k, -1), probabilities[:, :, None])
-    gamma = probabilities / (hypothetical.sum(-1) + 1e-20) * gate.routed_scaling_factor
-    return near.to(torch.int32), gamma.to(branch_dtype).float()
-
-
 class _Workspace:
     def __init__(self, width, intermediate, device, rows=CHUNK_ROWS):
         self.inputs = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
@@ -344,13 +329,12 @@ class Adapter:
                                     chunk_rows=CHUNK_ROWS)
 
     def routes(self, module, context):
-        """The vendor's native unsorted top eight, then the next eight by the corrected ranking."""
+        """The vendor's native unsorted top eight and their FP32 routing weights."""
         gate = module.layer.mlp.gate
         for _, record in context.state["mlp"].records("normalized", device=context.device):
             hidden = record["normalized"].reshape(-1, self.width)
-            logits, gamma, ids = gate(hidden)
-            near, near_gamma = candidates(gate, logits, ids, hidden.dtype)
-            yield hidden, ids, gamma, near, near_gamma
+            _, gamma, ids = gate(hidden)
+            yield hidden, ids, gamma
 
     def expert_math(self, module, context):
         return _Experts(f"layers.{module.index}.", self.width, self.intermediate,

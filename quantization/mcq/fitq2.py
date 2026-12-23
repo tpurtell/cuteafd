@@ -19,6 +19,9 @@ tensors) follow at the unit's end, written when the unit seals. Files are number
 Hashes: the format requires ``tensor_sha256``, the shard ``sha256``, ``weights_sha256`` and ``signature``. They are
 written here, from the bytes in hand (shards once, at ``finalize``), and never checked by CuteAFD (TJ: no
 tensor-content hash checks anywhere; metadata checks only).
+
+The FITQ 2.0 ``int8row`` per-row table encoding and zero-scale FP16 floor (``SCALE_FLOOR = 2^-14``) follow the public
+Apache-2.0 ``Morrowmake/fitq`` repository (revision ``231bc88e``; see ``THIRD_PARTY_NOTICES.md``).
 """
 from __future__ import annotations
 
@@ -69,7 +72,8 @@ def has_routed_experts(adapter):
     return any(module.expert for unit in adapter.units() for module in adapter.modules(unit))
 ITEM_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "U16": 2, "I16": 2, "F16": 2, "BF16": 2,
               "U32": 4, "I32": 4, "F32": 4, "U64": 8, "I64": 8, "F64": 8}
-NUMPY = {"U32": (np.uint32, np.int32), "F32": (np.float32,), "U8": (np.uint8,)}
+NUMPY = {"U32": (np.uint32, np.int32), "F32": (np.float32,), "F16": (np.float16,), "U8": (np.uint8,)}
+SCALE_FLOOR = 2.0 ** -14       # fallback FP16 scale when fp16(absmax / 127) underflows to 0
 # A record's parts: field -> (safetensors suffix, dtype, shape from (N, K, words per tile)).
 PARTS = {
     "packed": {"streams": (".streams", "U32", lambda n, k, w: [k // 16, n // 16, w]),
@@ -78,6 +82,10 @@ PARTS = {
     "plain8": {"u8": (".q", "U8", lambda n, k, w: [n, k]),
                "s_row": (".s_row", "F32", lambda n, k, w: [n]),
                "out_signs": (".out_signs", "U32", lambda n, k, w: [n // 32])},
+}
+TABLE_PARTS = {
+    "int8row": {"scale": (".scales", "F16", lambda r, d: [r]),
+                "u8": (".q", "U8", lambda r, d: [r, d])},
 }
 NAME_KEYS = ("embedding", "experts", "head", "layers")
 TORCH_DTYPES = {"bfloat16": "BF16", "float16": "F16", "float32": "F32", "int32": "I32", "int16": "I16",
@@ -103,6 +111,53 @@ def check_matrix(name, shape):
     """Our kernels walk N and K in 128 blocks and run 128-wide rotations: no N or K tail (C1: none exists)."""
     if len(shape) != 2 or any(type(d) is not int or d <= 0 or d % 128 for d in shape):
         raise ValueError(f"{name}: FITQ 2.0 matrices here are [N, K] with N and K multiples of 128, not {list(shape)}")
+
+
+def encode_int8row(tensor, *, name="table", chunk_rows=4096):
+    """Encode a 2D table ``[R, d]`` into FITQ 2.0 ``int8row`` (``scale`` F16 ``[R]``, ``u8`` U8 ``[R, d]``).
+
+    Per-row scale is ``fp16(absmax / 127)``; positive subnormal FP16 scales in ``(0, 2^-14)`` are preserved,
+    while any row whose FP16 scale is exact zero (all-zero rows or rows whose ``absmax / 127`` underflows to
+    ``0.0`` in FP16) gets ``SCALE_FLOOR = 2^-14`` and all ``u = 128`` so it decodes to exact ``0.0``. Quantized
+    values use round-to-nearest-even clamped to ``[-127, 127]`` stored as ``u = q + 128`` in ``uint8``. Processes
+    rows in chunks so peak FP32 scratch stays bounded.
+    """
+    is_torch = hasattr(tensor, "detach") and hasattr(tensor, "to")
+    shape = tuple(int(d) for d in tensor.shape)
+    if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
+        raise ValueError(f"{name}: int8row expects 2D [R, d] with positive dims, got {list(shape)}")
+    rows, cols = shape
+    scales = np.empty((rows,), dtype="<f2")
+    u8 = np.empty((rows, cols), dtype=np.uint8)
+    step = max(1, int(chunk_rows))
+    floor32 = np.float32(SCALE_FLOOR)
+    zero32 = np.float32(0.0)
+    for r0 in range(0, rows, step):
+        r1 = min(rows, r0 + step)
+        if is_torch:
+            ef = tensor[r0:r1].detach().to(device="cpu", dtype=tensor.dtype).float().numpy()
+        else:
+            ef = np.asarray(tensor[r0:r1], dtype=np.float32)
+        if not bool(np.all(np.isfinite(ef))):
+            raise ValueError(f"{name}: row scale not representable in fp16 (nonfinite input)")
+        amax = np.abs(ef).max(axis=1, keepdims=True)
+        with np.errstate(over="ignore", invalid="ignore"):
+            s = (amax / np.float32(127.0)).astype(np.float16).astype(np.float32)
+        s = np.where(s == zero32, floor32, s)
+        bad = ~np.isfinite(s) | (s <= zero32)
+        if np.any(bad):
+            raise ValueError(f"{name}: row scale not representable in fp16 for {int(bad.sum())} row(s)")
+        q = np.clip(np.rint(ef / s), np.float32(-127.0), np.float32(127.0)) + zero32
+        scales[r0:r1] = s.reshape(-1).astype("<f2")
+        u8[r0:r1] = (q + np.float32(128.0)).astype(np.uint8)
+    return scales, u8
+
+
+def decode_int8row(scale, u8):
+    """Decode FITQ 2.0 ``int8row`` (``scale`` F16 ``[R]``, ``u8`` U8 ``[R, d]``) into FP32 ``[R, d]``."""
+    s = np.asarray(scale, dtype=np.float32)[:, None]
+    q = np.asarray(u8, dtype=np.float32) - np.float32(128.0)
+    return s * q
 
 
 # What the encoder hands over (C2, #1035).
@@ -144,6 +199,17 @@ class Exact:
 
 
 @dataclass(frozen=True)
+class Int8Row:
+    """A 2D lookup table stored row-by-row as FITQ 2.0 ``int8row`` (F16 ``.scales`` + U8 ``.q``)."""
+    name: str
+    shape: tuple
+    unit: str
+    layer: int
+    stack: str = "native"
+    role: str = "embedding"
+
+
+@dataclass(frozen=True)
 class Linear:
     """A quantized matrix: record name (``<module>.weight``), code and ``[N, K]``. ``open``: a mix decides its code
     with the layer (``Plan.decide``); until then it stands at its planned code."""
@@ -177,7 +243,7 @@ class Slot:
 
 def _aligned(part):
     """Spec: every streams / q / s_row / scales tensor and every tensor of 256 bytes or more starts on 256 bytes."""
-    return part.nbytes >= ALIGN or part.field in ("streams", "u8", "s_row")
+    return part.nbytes >= ALIGN or part.field in ("streams", "u8", "s_row", "scale")
 
 
 class Plan:
@@ -222,6 +288,11 @@ class Plan:
                 self._add(item.name, dict(kind="plain8" if item.code == "plain8" else "packed", code=item.code,
                                           shape=list(item.shape), layer=item.layer, role=item.role, unit=item.unit,
                                           stack=item.stack, open=item.open, sign_in=group))
+            elif isinstance(item, Int8Row):
+                if len(item.shape) != 2 or any(type(d) is not int or d <= 0 for d in item.shape):
+                    raise ValueError(f"{item.name}: invalid int8row shape {list(item.shape)}")
+                self._add(item.name, dict(kind="int8row", shape=list(item.shape), layer=item.layer,
+                                          role=item.role, unit=item.unit, stack=item.stack))
             else:
                 if item.dtype not in ITEM_BYTES or not item.shape or math.prod(item.shape) < 1:
                     raise ValueError(f"{item.name}: invalid exact tensor {item.dtype}{list(item.shape)}")
@@ -233,7 +304,7 @@ class Plan:
         # numbering in stack order. Core is everything that is neither a routed expert nor a table, so a unit's exact
         # tensors (norms, router, a drafter's projections, the embedding) share its core file with its core matrices;
         # routed experts (``experts``, a drafter's ``mtp``) and each table keep files of their own.
-        self.place = {name: "core" if r["kind"] == "exact" and r["stack"] in ("native", "mtp") else r["stack"]
+        self.place = {name: "core" if r["kind"] in ("exact", "int8row") and r["stack"] in ("native", "mtp") else r["stack"]
                       for name, r in self.records.items()}
         stacks, keys = {}, {}
         for name in self.order:
@@ -243,7 +314,11 @@ class Plan:
                 keys[name] = ("table", name)
             elif r["layer"] >= 0:
                 keys[name] = ("layer", ("", r["layer"]))
-            elif split_outer_vision and r["kind"] == "exact" and _OUTER_VISION.search(name):
+            elif split_outer_vision and (
+                r["role"] == "vision"
+                or (r["kind"] == "signs" and r["unit"] == "embed")
+                or (r["kind"] == "exact" and _OUTER_VISION.search(name))
+            ):
                 keys[name] = ("outer", f"{r['unit']}:vision")
             else:
                 keys[name] = ("outer", r["unit"])
@@ -283,6 +358,10 @@ class Plan:
             return [("data", name, r["dtype"], _nbytes(r["dtype"], r["shape"]), list(r["shape"]))]
         if r["kind"] == "signs":
             return [("bits", name + ".signs", "U32", r["n"] // 8, [r["n"] // 32])]
+        if r["kind"] == "int8row":
+            rows, cols = r["shape"]
+            return [(f, name + suffix, dtype, _nbytes(dtype, shape(rows, cols)), shape(rows, cols))
+                    for f, (suffix, dtype, shape) in TABLE_PARTS["int8row"].items()]
         n, k = r["shape"]
         words = CODES[r["code"]]["words"] if r["kind"] == "packed" else 0
         return [(f, name + suffix, dtype, _nbytes(dtype, shape(n, k, words)), shape(n, k, words))
@@ -425,6 +504,14 @@ class Plan:
             raise KeyError(f"{name} is not a planned matrix")
         return r
 
+    def deferred_exact_bytes(self):
+        """Maximum per-unit bytes of exact tensors buffered in host RAM until unit seal."""
+        by_unit = {}
+        for name in self.deferred:
+            r = self.records[name]
+            by_unit[r["unit"]] = by_unit.get(r["unit"], 0) + _nbytes(r["dtype"], r["shape"])
+        return max(by_unit.values(), default=0)
+
     def manifest_records(self):
         """The manifest's ``tensors``: every record with its shard index and part names, no bookkeeping keys."""
         index = {f: i for i, f in enumerate(self.files)}
@@ -437,6 +524,8 @@ class Plan:
                 row["dtype"] = r["dtype"]
             elif r["kind"] == "signs":
                 row.update(n=r["n"], block=r["block"])
+            elif r["kind"] == "int8row":
+                pass
             else:
                 row.update(rot_in=ROTATION, rot_out=ROTATION, sign_in=r["sign_in"])
                 if r["kind"] == "packed":
@@ -446,12 +535,20 @@ class Plan:
         return tensors
 
     @classmethod
-    def from_adapter(cls, adapter, *, core_code=DEFAULT_CORE_CODE, mix=None, split_outer_vision=None, **bounds):
+    def from_adapter(cls, adapter, *, core_code=DEFAULT_CORE_CODE, mix=None, width_map=None,
+                     split_outer_vision=None, **bounds):
         """The plan of one adapter's pass: its native tensors exact, its core modules at ``core_code``, its routed
         experts at their width (a drafter's in the ``mtp`` stack), or with ``mix`` (``allocate.Split``) at the widths
-        it lays out until ``decide``. MoE adapters take ``CORE_CODES`` (``fq6`` or ``plain8``); dense-only adapters
-        (zero routed experts) take any single code in ``DENSE_CORE_CODES`` and no ``mix``. Outer vision exact tensors
-        stay in their unit unless the adapter explicitly opts in with ``split_outer_vision = True``."""
+        it lays out until ``decide``, or driven by a resolved ``width_map`` (``width_map.ResolvedWidthMap``) with
+        per-module core/expert/vision widths and optional ``int8row`` embedding. MoE adapters without ``width_map``
+        take ``CORE_CODES`` (``fq6`` or ``plain8``); dense-only adapters take any single code in ``DENSE_CORE_CODES``
+        and no ``mix``. Outer vision tensors stay in their unit unless ``split_outer_vision = True``."""
+        if width_map is not None:
+            if mix is not None:
+                raise ValueError("width_map and mix are mutually exclusive")
+            if hasattr(width_map, "resolve"):
+                width_map = width_map.resolve(adapter)
+            return cls._from_adapter_width_map(adapter, width_map, split_outer_vision=split_outer_vision, **bounds)
         routed = has_routed_experts(adapter)
         allowed_codes = CORE_CODES if routed else DENSE_CORE_CODES
         if core_code not in allowed_codes:
@@ -526,6 +623,87 @@ class Plan:
         return cls(items, names=names_for(adapter, items), model_type=model_type,
                    split_outer_vision=split_outer_vision, **bounds)
 
+    @classmethod
+    def _from_adapter_width_map(cls, adapter, resolved, *, split_outer_vision=None, **bounds):
+        """Plan one FITQ 2.0 package driven by a resolved ``qf-widthmap/1`` allocation."""
+        stored = getattr(adapter, "stored", lambda name: None)
+        extras = getattr(adapter, "extras", lambda unit: {})
+        drafter_units = [u for u in adapter.units() if any(m.drafter for m in adapter.modules(u))]
+        quantized_vision = resolved.quantized_vision
+        items, seen, sources = [], set(), set()
+        for unit in adapter.units():
+            layer = unit_layer(adapter, unit, drafter_units)
+            modules = adapter.modules(unit)
+            by_source = {m.source: m for m in modules if not m.expert}
+            native_stack = "mtp" if unit in drafter_units else "native"
+            unit_vision_linears = []
+            for name, tensor in extras(unit).items():
+                if name in adapter.inventory or name in seen:
+                    raise ValueError(f"an extra package tensor repeats a source tensor: {name}")
+                seen.add(name)
+                dtype = TORCH_DTYPES[str(tensor.dtype).removeprefix("torch.")]
+                items.append(Exact(name, dtype, tuple(tensor.shape), unit, layer, native_stack))
+            reads = adapter.read_plan(unit)
+            for extent in (extent for read in reads if read is reads[0] or read.native or read.keep_original
+                           for extent in read.extents):
+                if extent.name in seen:
+                    continue
+                seen.add(extent.name)
+                role = adapter.role(extent.name)
+                if role == "expert":
+                    raise ValueError(f"routed expert in a core read unit: {extent.name}")
+                if role in ("core", "drafter"):
+                    sources.add(extent.name)
+                    mod = by_source.get(extent.name)
+                    if mod is not None and resolved.code_of(mod.name) == "exact":
+                        items.append(Exact(extent.name, extent.dtype, tuple(extent.shape), unit, layer,
+                                           native_stack, "head" if unit == "head" else "core"))
+                    continue
+                if extent.name == resolved.embedding_name and resolved.embedding == "int8row":
+                    items.append(Int8Row(extent.name, tuple(extent.shape), unit, layer, native_stack, "embedding"))
+                    continue
+                if extent.name in quantized_vision:
+                    unit_vision_linears.append((extent.name, quantized_vision[extent.name], tuple(extent.shape)))
+                    continue
+                kept = stored(extent.name)
+                dtype, shape = (extent.dtype, tuple(extent.shape)) if kept is None else (kept.dtype, tuple(kept.shape))
+                if kept is None and dtype.startswith("F8") and "quantization_config" in adapter.document:
+                    raise ValueError(f"{extent.name}: a native FP8 tensor of a quantized source loses its block-scale "
+                                     "declaration in a FITQ 2.0 config")
+                stack = "tables" if file_layout.is_table(extent.name) else native_stack
+                rec_role = ("table" if stack == "tables" else
+                            "vision" if _OUTER_VISION.search(extent.name) else
+                            "embedding" if extent.name == resolved.embedding_name else "native")
+                items.append(Exact(extent.name, dtype, shape, unit, layer, stack, rec_role))
+            for vname, vcode, vshape in unit_vision_linears:
+                items.append(Linear(vname, vcode, vshape, unit, layer, "core", "vision", open=False))
+            for module in modules:
+                if not module.expert and module.source not in sources:
+                    raise ValueError(f"module source is never read: {module.name}")
+                code = resolved.code_of(module.name)
+                if code == "exact":
+                    if module.expert:
+                        raise ValueError(f"{module.name}: routed experts cannot be stored exact")
+                    continue
+                if module.expert:
+                    if code not in CODES:
+                        raise ValueError(f"{module.name}: routed experts take trellis codes only, not {code!r}")
+                    stack, rec_role = "mtp" if module.drafter else "experts", "expert"
+                else:
+                    stack, rec_role = "core", "head" if unit == "head" else "core"
+                items.append(Linear(module.name + ".weight", code, (module.out_features, module.in_features),
+                                    unit, layer, stack, rec_role, open=False))
+        core_sources = {m.source for u in adapter.units() for m in adapter.modules(u) if not m.expert}
+        if stray := sorted(n for n in sources if adapter.role(n) == "core" and n not in core_sources):
+            raise ValueError(f"core tensors that no quantized module stores: {stray[:4]}")
+        document = adapter.document
+        model_type = (document.get("model_type") or document.get("text_config", {}).get("model_type")
+                      or getattr(adapter, "name", None))
+        if split_outer_vision is None:
+            split_outer_vision = bool(getattr(adapter, "split_outer_vision", False))
+        return cls(items, names=names_for(adapter, items), model_type=model_type,
+                   split_outer_vision=split_outer_vision, **bounds)
+
 
 def unit_layer(adapter, unit, drafter_units=()):
     """A record's ``layer``: the adapter's ``record_layer(unit)`` hook when present, else the decoder layer of
@@ -547,7 +725,7 @@ def names_for(adapter, items):
     if given is not None:
         return dict(given)
     names = {}
-    exact = [i for i in items if isinstance(i, Exact)]
+    exact = [i for i in items if isinstance(i, (Exact, Int8Row))]
     linears = [i for i in items if isinstance(i, Linear)]
     embed = [i.name for i in exact if i.unit == "embed"]
     names["embedding"] = next((n for n in embed if n.endswith(("embed_tokens.weight", "tok_embeddings.weight"))),
@@ -736,6 +914,21 @@ class Writer:
         self._digest(unit, name, {"data": data})
         self._put(unit, name, data)
 
+    def int8row(self, unit, name, scale, u8):
+        """One ``int8row`` table record (F16 ``scale`` [R] and U8 ``u8`` [R, d])."""
+        r = self.plan.records.get(name)
+        if r is None or r["kind"] != "int8row" or r["unit"] != unit:
+            raise ValueError(f"{name} is not an int8row tensor of {unit}")
+        rows, cols = r["shape"]
+        scale_arr = _array(scale, NUMPY["F16"], [rows], f"{name}.scales")
+        if not bool(np.all(np.isfinite(scale_arr) & (scale_arr > np.float16(0.0)))):
+            raise ValueError(f"{name}: every int8row scale must be finite positive FP16 (> 0)")
+        u8_arr = _array(u8, NUMPY["U8"], [rows, cols], f"{name}.q")
+        parts = {"scale": scale_arr, "u8": u8_arr}
+        self._digest(unit, name, parts)
+        for f, (suffix, _, _) in TABLE_PARTS["int8row"].items():
+            self._put(unit, name + suffix, parts[f])
+
     def original(self, unit, lease):
         """The native tensors of one lease, in plan order; the unit's extra tensors before its first lease."""
         from .journal import tensor_bytes
@@ -745,8 +938,14 @@ class Writer:
                 self.exact(unit, name, tensor_bytes(tensor))
         for extent in lease.unit.extents:
             r = self.plan.records.get(extent.name)
-            if r is None or r["kind"] != "exact" or r["unit"] != unit:
+            if r is None or r["unit"] != unit:
                 continue          # a quantized module's source, or a tensor another unit writes
+            if r["kind"] == "int8row":
+                scale, u8 = encode_int8row(lease.tensors[extent.name], name=extent.name)
+                self.int8row(unit, extent.name, scale, u8)
+                continue
+            if r["kind"] != "exact":
+                continue
             kept = self._stored(extent.name)
             if kept is None:
                 self.exact(unit, extent.name, lease.raw(extent.name))
@@ -852,9 +1051,6 @@ class Writer:
                 raise ValueError(f"{name}: an encode without its metrics row")
             row = rows.get(name, {})
             self.linear(unit, name + ".weight", self._record(name + ".weight", row.get("bits"), record, row))
-        contract = getattr(self.adapter, "candidate_gamma_contract", None)
-        if contract is not None:
-            metrics = [dict(row, candidate_gamma_contract=contract) for row in metrics]
         self._rows.setdefault(unit, []).extend(metrics)
 
     def seal(self, unit):
@@ -973,9 +1169,24 @@ class Writer:
             documents[asset] = (adapter.source.snapshot / asset).read_bytes()
         if documents.keys() & set(plan.files):
             raise ValueError("a metadata file would replace a weight file")
+        has_int8_emb = any(r["kind"] == "int8row" for r in plan.records.values())
+        has_quant_vision = any(r["role"] == "vision" and r["kind"] in ("packed", "plain8")
+                               for r in plan.records.values())
+        extra_encoding = {}
+        if has_int8_emb or has_quant_vision or "width_map" in self.provenance:
+            has_any_vision = has_quant_vision or any(
+                r["role"] == "vision" or _OUTER_VISION.search(name)
+                for name, r in plan.records.items()
+            )
+            extra_encoding["embedding_encoding"] = "int8row" if has_int8_emb else "exact"
+            extra_encoding["vision_encoding"] = (
+                "weight_only_uncalibrated_H_I" if has_quant_vision
+                else ("exact" if has_any_vision else "none")
+            )
         provenance = dict(self.provenance, format=dict(container=2, snapshot=SNAPSHOT, rotation=ROTATION),
                           codes=sorted({r["code"] for r in plan.records.values() if "code" in r}),
-                          dead_outputs=dict(sorted(dead.items())))
+                          dead_outputs=dict(sorted(dead.items())),
+                          **extra_encoding)
         source = dict(repo=adapter.source.repo, revision=adapter.source.revision)
         last = addendum(source=source, weights=weights, provenance=provenance,
                         family=getattr(adapter, "name", None), reply_ref=entry)

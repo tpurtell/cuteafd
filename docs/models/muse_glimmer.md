@@ -33,10 +33,11 @@ matched-power C1–C16 cards (BF16 C1 `2.95×` / C16 **`0.86×`**; matched locke
 tracked in `#1113`). Defaults on Muse-Glimmer are
 **`GQA_KV_CACHE=i8` / `SWA_KV_CACHE=i8`**, **`DECODE_GRAPH_BUCKETS=auto`
 (resolving `on` on 1× RTX TP1 and `off` on 2× RTX TP2 until `#1086` passes, or
-`off` when opt-in `EXL3_DECODE=int8` is selected)**, **`SPECULATOR=dflash2`**
+`off` when opt-in `EXL3_DECODE=int8` runs against a package lacking `#1147`
+`*_a8_decode_live` twins)**, **`SPECULATOR=dflash2`**
 (native `W4A16_NVFP4` assistant), **`EXL3_PREFILL=auto` (`int8` on FITQ2-K6)**,
 and **`EXL3_DECODE=auto` (`exact` default; opt-in `int8`/`core:int8` via
-`#1111` prequant input-step + core on exact-row graphs)**. **Gate C
+`#1111`/`#1147` prequant input-step + core with `*_live` bucketed graphs)**. **Gate C
 end-to-end 50-layer vision-tower FP32 yardstick parity did not pass** and
 remains open under `#1078` (moving-video group 1 `1.2032` and landscape still
 `1.4357` vs the `1.10` limit; see
@@ -100,14 +101,15 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
     hardware verification pending). `EXL3_PREFILL` defaults to `auto` (fused
     H128+INT8 `trellis_glimmer_*_fitq_q4k6_a8`), while `EXL3_DECODE` defaults
     to `auto` -> `exact` (16-bit decode with bucketed `*_live` decode graphs)
-    with opt-in `EXL3_DECODE=int8` / `core:int8` (`#1111` prequant input step
-    `trellis_input_k*_fitq_q4k6_a8_decode` + core
-    `trellis_glimmer_*_fitq_q4k6_a8_decode`, built opt-in by adding `glimmer`
+    with opt-in `EXL3_DECODE=int8` / `core:int8` (`#1111`/`#1147` prequant input step
+    `trellis_input_k*_fitq_q4k6_a8_decode[_live]` + core
+    `trellis_glimmer_*_fitq_q4k6_a8_decode[_live]`, built opt-in by adding `glimmer`
     to `CUTEAFD_FITQ_A8_DECODE` / `CUTEAFD_WIP_FITQ_A8_DECODE`,
     `A8D_MAX_ROWS=64` per launch tiled in exact 64-row stripes up to
-    `DECODE_ROWS=128` on exact-row decode graphs — `DECODE_GRAPH_BUCKETS=auto`
-    drops to single-graph mode and `on` is refused because `#1111` prequant has
-    no `*_live` twins on SparkInfer `36ae6875`).
+    `DECODE_ROWS=128` on bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs
+    when `*_live` twins are exported, failing closed on `on` and dropping `auto`
+    to single-graph mode on older packages lacking `*_live` twins; bucketed
+    INT8 decode with these kernels has not run on hardware yet).
   - Optional vision arena (on the selected RTX — `rtx:0` by default, or `rtx:1`
     on TP2): `3.580 GiB` weights + `0.923 GiB` scratch (`4.503 GiB` total,
     verified live on 1× RTX PRO 6000).
@@ -141,9 +143,10 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
   prefill on FITQ2-K6 and refuses packages lacking Glimmer A8 prefill programs;
   pass `EXL3_PREFILL=exact` or `core:exact` for exact A16 prefill),
   `EXL3_DECODE=auto` (`exact` default on Muse-Glimmer; opt in via
-  `EXL3_DECODE=int8` or `core:int8` on FITQ2-K6 for dense `#1111` prequant
-  input+core INT8 decode up to 128 rows on exact-row decode graphs; BF16,
-  missing packages, and `DECODE_GRAPH_BUCKETS=on` fail closed), `GPU_GRAPH_RESERVE` (overrides per-rank
+  `EXL3_DECODE=int8` or `core:int8` on FITQ2-K6 for dense `#1111`/`#1147` prequant
+  input+core INT8 decode up to 128 rows on bucketed `DECODE_GRAPH_BUCKETS=auto|on`
+  or exact-row decode graphs; BF16, missing packages, and `DECODE_GRAPH_BUCKETS=on`
+  without `*_a8_decode_live` twins fail closed), `GPU_GRAPH_RESERVE` (overrides per-rank
   graph reserve with plan-time validation against the measured `14 MiB` BF16 /
   `46 MiB` FITQ2 multi-rung and `2 MiB` / `8 MiB` single-graph minimums at D64:
   `auto` drops cleanly to single-graph mode with a plan note when the explicit

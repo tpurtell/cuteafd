@@ -171,14 +171,15 @@ class Adapter:
         raise NotImplementedError
 
     def routes(self, module, context):
-        """Yield ``(hidden, ids, gamma, candidate_ids, candidate_gamma)`` per prompt in corpus
-        order: the native top-k routes and, from ``calibrate.candidate_routes`` with the family's
-        ranking score, the next k candidates for low-row recovery."""
+        """Yield ``(hidden, ids, gamma)`` per prompt in corpus order: the routed inputs, the native
+        top-k route indices, and their native FP32 routing weights."""
         raise NotImplementedError
 
     def expert_math(self, module, context) -> calibrate.ExpertMath:
         """One expert's arithmetic, shared by fitting, replay and held-out rows: ``workspace``,
-        ``name``, ``weights``, ``capture(stage, ...)`` (stage 0 returns the chunk), ``down_input``
+        ``name``, ``weights``, ``capture(stage, ...)`` (every routed-expert stage scales its
+        observations by ``sqrt(gamma)`` so ``H_nat = sum_t g_t x_t x_t^T`` without mutating ``chunk``
+        or ``gamma``), ``down_input``
         (the unweighted down_proj input, ``intermediate`` wide), ``down`` and ``forward``
         (``down(down_input(...))``). The replay computes ``down_input``, whose mean per expert is the
         reply reference, and then ``down``."""

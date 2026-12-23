@@ -350,6 +350,46 @@ mod tests {
     }
 
     #[test]
+    fn minimax_scratch_follows_the_stored_rank_width() -> anyhow::Result<()> {
+        use cuteafd_loader_placement::plan::experts_core::spark_recipe;
+        use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
+
+        // SM121 package_fp8_moe_aot capacity_scratch for both inputs. TP7 shares TP6's
+        // padded 512-column program. The 2048 and 2752 census slots use the 4096 export.
+        let exports = SparkBackend::Fp8.exports();
+        for (world, width, m80, m128, m4096) in [
+            (2, 1536, 76_377_088, 79_289_344, 343_018_496),
+            (3, 1024, 71_547_904, 74_423_296, 333_581_312),
+            (4, 768, 69_133_312, 71_990_272, 328_862_720),
+            (5, 640, 67_926_016, 70_773_760, 326_503_424),
+            (6, 512, 66_718_720, 69_557_248, 324_144_128),
+            (7, 512, 66_718_720, 69_557_248, 324_144_128),
+            (8, 384, 65_511_424, 68_340_736, 321_784_832),
+        ] {
+            let recipe = spark_recipe("minimax:nvfp4", 3072, world)?;
+            assert_eq!(recipe.stored_widths, vec![width; world]);
+            let scratch = |c| group_scratch("minimax_m3", ExpertFormat::Nvfp4, width as u32, c);
+            for rows in CENSUS_CAPACITIES {
+                let compiled = *exports.iter().find(|&&c| c >= rows).unwrap();
+                assert_eq!(scratch(rows)?, scratch(compiled)?);
+            }
+            assert_eq!(scratch(4096)?, m4096);
+            for (rows, compiled, expected) in [(64, 80, m80), (81, 128, m128)] {
+                let decode = cuteafd_core::OwnerExtent {
+                    owner: cuteafd_core::ExecutionOwner::Decode(0), ..extent(rows, compiled)
+                };
+                for wire in [false, true] {
+                    let owner = nvfp4_owner_bytes_for("minimax_m3", cuteafd_core::ExpertGeometry::MINIMAX_M3,
+                        width as u32, decode, wire)?;
+                    assert_eq!(owner.scratch, expected, "TP{world} m{compiled} wire={wire}");
+                }
+            }
+        }
+        assert!(group_scratch("minimax_m3", ExpertFormat::Nvfp4, 896, 80).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn nvfp4_wire_owner_charges_wire_rows_for_the_plane_and_staged_slices() -> anyhow::Result<()> {
         let geometry = cuteafd_core::ExpertGeometry::MINIMAX_M3;
         let hidden = u64::from(geometry.hidden);

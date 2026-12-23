@@ -43,11 +43,12 @@ def reference(snapshot, tmp_path_factory):
     return root
 
 
-def test_reference_run_exercises_recovery_identity_rows_and_every_file(reference):
+def test_reference_run_exercises_smooth_global_prior_and_every_file(reference):
     layers = evidence(reference)
     rows = [row for layer in layers[1:] for row in layer["evidence"]["route_rows"]]
-    assert any(augmented for _, augmented, _ in rows) and any(identity for _, _, identity in rows)
-    assert all(natural + augmented + identity >= 64 for natural, augmented, identity in rows)
+    assert all(prior == 64 and identity == 0 for _, prior, identity in rows)
+    assert all(natural + prior + identity == natural + 64 for natural, prior, identity in rows)
+    assert any(natural < 64 for natural, _, _ in rows) and any(natural > 0 for natural, _, _ in rows)
     assert all(len(data) for data in outputs(reference).values())
     for layer in layers[1:]:
         found = layer["evidence"]

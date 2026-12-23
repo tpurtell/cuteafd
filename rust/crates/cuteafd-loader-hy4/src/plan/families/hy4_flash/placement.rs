@@ -605,6 +605,10 @@ fn layout_for_experts(
         }
     }
 
+    if let Some(Ok((_, Some(reason)))) = input.checkpoint().view.as_ref()
+        .map(|view| crate::families::hy4_flash::second_source::vision_mode(view, report.vision)) {
+        notes.push(format!("VISION=auto serves text only: {reason}"));
+    }
     report.encoder = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
     if let Some(vision) = &inputs.vision {
         notes.push(format!("Hy4-flash bundled ViT: packed arena {:.2} GiB + scratch {:.2} GiB ({} merged rows), owner {:?}",

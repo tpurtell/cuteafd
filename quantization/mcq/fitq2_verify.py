@@ -38,7 +38,7 @@ from . import fitq2, fitq_reference as reference, naming
 META_KEYS = {"names", "partial", "snapshot", "a8_block_size", "model", "shards", "tensor_sha256", "weights_sha256",
              "signature", "required_features", "optional_extensions", "source_files", "trim"}
 KIND_KEYS = {"packed": {"code", "effort", "unit", "rot_in", "rot_out", "sign_in", "tile_order"},
-             "plain8": {"rot_in", "rot_out", "sign_in"}, "exact": {"dtype"}, "signs": {"n", "block"}}
+             "plain8": {"rot_in", "rot_out", "sign_in"}, "int8row": set(), "exact": {"dtype"}, "signs": {"n", "block"}}
 COMMON = {"kind", "layer", "role", "shape", "parts", "shard"}
 SAMPLE_TILES = 8
 PROGRESS_RECORDS = 4096   # records between progress calls in a per-record step
@@ -149,6 +149,10 @@ def _part_spec(name, r):
         return {"data": (name, r["dtype"], list(r["shape"]))}
     if kind == "signs":
         return {"bits": (name + ".signs", "U32", [math.ceil(r["n"] / 32)])}
+    if kind == "int8row":
+        rows, cols = r["shape"]
+        return {f: (name + suffix, dtype, shape(rows, cols))
+                for f, (suffix, dtype, shape) in fitq2.TABLE_PARTS["int8row"].items()}
     n, k = r["shape"]
     words = fitq2.CODES[r["code"]]["words"] if kind == "packed" else 0
     return {f: (name + suffix, dtype, shape(n, k, words)) for f, (suffix, dtype, shape) in fitq2.PARTS[kind].items()}
@@ -186,6 +190,10 @@ def _records(check, tensors):
         elif kind == "signs":
             if not check(type(r["n"]) is int and r["n"] > 0 and r["n"] % 128 == 0 and isinstance(shape, list)
                          and shape == [r["n"]] and r["block"] == fitq2.ROTATION, f"{name}: signs n, block or shape"):
+                continue
+        elif kind == "int8row":
+            if not check(isinstance(shape, list) and len(shape) == 2 and all(type(d) is int and d > 0 for d in shape),
+                         f"{name}: int8row shape {shape}"):
                 continue
         else:
             if not check(isinstance(r["dtype"], str) and r["dtype"] in fitq2.ITEM_BYTES and isinstance(shape, list)
@@ -265,7 +273,7 @@ def _shard(check, path, row, assigned, index):
             claimed.add(key)
             check(entry["dtype"] == dtype and entry["shape"] == shape
                   and nbytes == math.prod(shape) * fitq2.ITEM_BYTES[dtype], f"{path.name}: {key} extent")
-            if nbytes >= fitq2.ALIGN or field in ("streams", "u8", "s_row"):
+            if nbytes >= fitq2.ALIGN or field in ("streams", "u8", "s_row", "scale"):
                 check(start % fitq2.ALIGN == 0, f"{path.name}: {key} is not 256-byte aligned")
     return claimed
 
@@ -375,6 +383,11 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
             s_row = np.frombuffer(_read_part(output, shards[r["shard"]], r["parts"]["s_row"], headers), "<f4")
             check(bool(np.all(np.isfinite(s_row) & (s_row >= np.finfo(np.float32).tiny))),
                   f"{rname}: s_row must hold positive normal FP32 scales")
+        elif r["kind"] == "int8row":
+            scales = np.frombuffer(_read_part(output, shards[r["shard"]], r["parts"]["scale"], headers), "<f2")
+            check(len(scales) == r["shape"][0], f"{rname}: scale length {len(scales)} != rows {r['shape'][0]}")
+            check(bool(np.all(np.isfinite(scales) & (scales > np.float16(0.0)))),
+                  f"{rname}: scale must hold finite positive FP16 scales (> 0)")
     check.done("row scales")
     report = dict(status="passed", output=str(output), weights_sha256=weights, records=len(tensors), shards=count,
                   bytes=sum(row["bytes"] for row in shards), groups=sorted({row["group"] for row in shards}),
@@ -463,13 +476,37 @@ def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle, head
     """Per code, the first ``sample`` records: a few tiles through MCQ's reference and the engine oracle, bit for
     bit; whole matrices through the fork's 2.0 decoder when it has one."""
     chosen, rows = {}, []
+    int8rows = []
     for rname in sorted(tensors):
         r = tensors[rname]
         if r["kind"] in ("packed", "plain8"):
             code = r.get("code", "plain8")
             if len(chosen.setdefault(code, [])) < sample:
                 chosen[code].append(rname)
+        elif r["kind"] == "int8row" and len(int8rows) < sample:
+            int8rows.append(rname)
     oracle_module = _oracle() if oracle else None
+    for rname in int8rows:
+        r = tensors[rname]
+        n_rows, cols = r["shape"]
+        shard = shards[r["shard"]]
+        picks = sorted({0, n_rows - 1, *(i * (n_rows - 1) // max(1, min(SAMPLE_TILES, n_rows) - 1)
+                                         for i in range(min(SAMPLE_TILES, n_rows)))})
+        scales_all = np.frombuffer(_read_part(output, shard, r["parts"]["scale"], headers), "<f2")
+        if scales_all.shape != (n_rows,):
+            raise Problems(f"decode differs: {rname} (int8row) scale shape {scales_all.shape} != {(n_rows,)}")
+        picked_scales = scales_all[picks]
+        if not bool(np.all(np.isfinite(picked_scales) & (picked_scales > np.float16(0.0)))):
+            raise Problems(f"decode differs: {rname} (int8row) scale must be finite positive FP16 (> 0)")
+        picked_u8 = _read_rows(output, shard, r["parts"]["u8"], picks, cols, headers)
+        if picked_u8.shape != (len(picks), cols) or not bool(np.all(picked_u8 >= 1)):
+            raise Problems(f"decode differs: {rname} (int8row) quantized u8 codes out of [1, 255] symmetric bounds")
+        decoded = fitq2.decode_int8row(picked_scales, picked_u8)
+        golden = (picked_scales.astype(np.float64)[:, None]
+                  * (picked_u8.astype(np.int16) - 128).astype(np.float64)).astype(np.float32)
+        if not bool(np.all(np.isfinite(decoded))) or not np.array_equal(decoded.view(np.uint32), golden.view(np.uint32)):
+            raise Problems(f"decode differs: {rname} (int8row) decoded values disagree with FP16*int8 golden")
+        rows.append(dict(record=rname, code="int8row", rows=picks, comparison="int8row-f16-scale-bounds"))
     for code, names in sorted(chosen.items()):
         for rname in names:
             r = tensors[rname]
@@ -551,6 +588,23 @@ def _read_part(output, shard, name, headers=None):
     if len(data) != end - start:
         raise Problems(f"{path.name}: {name} is truncated")
     return data
+
+
+def _read_rows(output, shard, name, picks, cols, headers=None):
+    """Sampled rows of an ``int8row`` ``.q`` part, each read at its own offset."""
+    path, start, end = _part_extent(output, shard, name, headers)
+    out = np.empty((len(picks), cols), np.uint8)
+    with path.open("rb") as file:
+        for row_idx, row in enumerate(picks):
+            offset = start + row * cols
+            if offset + cols > end:
+                raise Problems(f"{path.name}: row {row} of {name} lies past its extent")
+            file.seek(offset)
+            data = file.read(cols)
+            if len(data) != cols:
+                raise Problems(f"{path.name}: {name} is truncated at row {row}")
+            out[row_idx] = np.frombuffer(data, np.uint8)
+    return out
 
 
 def _read_tiles(output, shard, name, picks, words, headers=None):

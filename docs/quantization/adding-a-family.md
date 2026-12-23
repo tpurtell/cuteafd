@@ -25,7 +25,7 @@ Each method's contract is its docstring in `_template.py`. The calibration types
 5. **Sealing order is the file order.** `modules(unit)` lists core modules in capture order, then experts ascending with their parts in `ExpertSpec.stages` order. The writer plans offsets from it and refuses any other order.
 6. **Leases are borrowed.** A lease's tensors are views of a buffer that is refilled after release. Copy what you keep.
 7. **Scratch is layer-local.** Per-unit intermediates go to `context.scratch(name)` and are deleted when their last reader is done. Only the routed layer's input bank stays in memory across captures.
-8. **Routing.** `routes` yields the native top-k and, from `calibrate.candidate_routes` with the family's own ranking score (bias and correction terms as the reference applies them), the next k candidates. A group-limited router uses `grouped.grouped_candidate_routes` and names its contract. Dense FFNs and shared experts are core modules and take no recovery.
+8. **Routing.** `routes` yields `(hidden, ids, gamma)`: the routed input tensor, native top-k expert ids, and FP32 routing weights. MCQ applies the unified smooth global covariance prior (`calibrate.PRIOR_CONTRACT`) across all routed experts—one shared exact layer-level `H_all = X_all^T X_all` on stage 0 and deterministically strided corpus-uniform `A_down` (`PRIOR_SAMPLES = 32_768`) on stage 1—with no adapter-specific recovery or cold-expert scorer. Dense FFNs and shared experts are core modules and take no expert prior.
 
 ## Checklist before the first pilot
 

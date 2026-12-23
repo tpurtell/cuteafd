@@ -68,7 +68,8 @@ class SourceForward:
         spec = self.spec
         self.bank = calibrate.ExpertBank(
             self.adapter.routes(self.module, self.context), tokens=self.adapter.tokens(self.unit), width=spec.width,
-            experts=spec.count, top_k=spec.top_k, device=self.context.device, input_dtype=spec.input_dtype, minimum=0)
+            experts=spec.count, top_k=spec.top_k, device=self.context.device, input_dtype=spec.input_dtype,
+            prior_weight=0)
         self.reducer = self.bank.reducer()
         if self.captures is not None:
             # The expert with the most real held-out rows.

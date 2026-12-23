@@ -78,6 +78,54 @@ def test_the_saved_rows_are_the_source_forward_of_the_records_alone(carried, sna
         assert up_name.removesuffix("up") == down_name.removesuffix("down") and 0 < len(up[0]) == len(down[0])
 
 
+def test_heldout_routed_stage0_and_stage1_captures_are_g_weighted(carried, snapshot):
+    """Held-out routed captures scale rows by sqrt(gamma) on stage 0 (gate/up) and stage 1 (down),
+    matching linear g-weighted calibration and catching any g^2 or unweighted regression."""
+    from safetensors import safe_open
+    with safe_open(str(snapshot / "model.safetensors"), "pt") as file:
+        tensors = {name: file.get_tensor(name) for name in file.keys()}
+    adapter = synthetic.carried_adapter(sourcing.SnapshotSource(snapshot))
+    hidden = torch.cat([tensors["embed.weight"][ids] for ids in adapter.prompts])
+    for layer_idx in range(synthetic.LAYERS):
+        prefix = f"layers.{layer_idx}."
+        proj, gate = tensors[prefix + "proj.weight"], tensors[prefix + "gate.weight"]
+        w_up, w_down = tensors[prefix + "experts.up"], tensors[prefix + "experts.down"]
+        middle = hidden + torch.tanh(hidden.to(torch.bfloat16) @ proj.T).float()
+        scores = torch.sigmoid(middle @ gate.T)
+        ids = scores.topk(synthetic.TOP_K, dim=1, sorted=False).indices
+        picked = scores.gather(1, ids)
+        gamma = picked / picked.sum(dim=1, keepdim=True)
+        if layer_idx in (0, 2):
+            unit = f"layer-{layer_idx}"
+            _, up_cap, down_cap = heldout.Captures.load(carried / "heldout" / unit, torch.device("cpu"))
+            (up_name, up_w), = up_cap[1].items()
+            expert = int(up_name.split(".")[3])
+            mask = ids == expert
+            token_idx, slot_idx = mask.nonzero(as_tuple=True)
+            exp_x = middle[token_idx]
+            exp_g = gamma[token_idx, slot_idx]
+            assert not torch.allclose(exp_g, torch.ones_like(exp_g))
+            exp_scale = exp_g.clamp_min(0.0).sqrt()[:, None]
+            act = torch.relu(exp_x.to(torch.bfloat16) @ up_w.T).float()
+            expected_stage0 = exp_x * exp_scale
+            expected_stage1 = act * exp_scale
+            torch.testing.assert_close(up_cap[0], expected_stage0, rtol=0, atol=0)
+            torch.testing.assert_close(down_cap[0], expected_stage1, rtol=0, atol=0)
+            # Legacy g^2-weighted and unweighted rows must NOT match the saved held-out captures.
+            assert not torch.allclose(up_cap[0], exp_x * exp_g[:, None], rtol=1e-3, atol=1e-4)
+            assert not torch.allclose(down_cap[0], act * exp_g[:, None], rtol=1e-3, atol=1e-4)
+            assert not torch.allclose(up_cap[0], exp_x, rtol=1e-3, atol=1e-4)
+            assert not torch.allclose(down_cap[0], act, rtol=1e-3, atol=1e-4)
+        combined = torch.zeros_like(middle)
+        for e in range(synthetic.EXPERTS):
+            mask = ids == e
+            if mask.any():
+                t_idx, s_idx = mask.nonzero(as_tuple=True)
+                out = (torch.relu(middle[t_idx].to(torch.bfloat16) @ w_up[e].T) @ w_down[e].T).float()
+                combined.index_add_(0, t_idx, out * gamma[t_idx, s_idx][:, None])
+        hidden = middle + combined
+
+
 # Standard tier checks late-layer SIGKILL restart with carried held-out records; layer-0 lives in test_mcq_heldout_dev.py.
 @pytest.mark.parametrize("unit, groups", [("layer-2", 3)])
 def test_a_killed_run_goes_on_with_them(carried, snapshot, tmp_path, unit, groups):

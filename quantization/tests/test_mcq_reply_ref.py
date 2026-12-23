@@ -187,7 +187,7 @@ def whole(snapshot, tmp_path_factory):
 @pytest.mark.parametrize("workers,codecs", [(3, synthetic.TRIPLE)])
 def test_the_encode_writes_the_stand_alone_pass_s_file(tmp_path, snapshot, whole, workers, codecs):
     """Byte for byte, receipt included, for any worker count and any number of packages; the encoded bytes are those of
-    an encode without it. Recovery and identity rows, which this encode has, are in neither."""
+    an encode without it. Global prior and identity rows, which this encode has, are in neither."""
     root, receipt = whole
     assert encode(tmp_path / "with", snapshot, workers=workers, codecs=codecs) == receipt
     for name in (reply_ref.SIDECAR, reply_ref.RECEIPT):
@@ -202,7 +202,7 @@ def test_the_encode_writes_the_stand_alone_pass_s_file(tmp_path, snapshot, whole
             {key: value for key, value in theirs.items() if key != "prefetch"}
     rows = [row for path in (tmp_path / "with/journal/layers").iterdir()
             for row in json.loads(path.read_text())["evidence"].get("route_rows", [])]
-    assert any(augmented for _, augmented, _ in rows) and any(missing for _, _, missing in rows)
+    assert rows and all(prior == 64 and missing == 0 for _, prior, missing in rows)
 
 
 @pytest.mark.parametrize("unit,groups", [("layer-2", 5)])
@@ -365,28 +365,33 @@ def test_ergo_runs_on_the_mcq_adapter_and_the_legacy_pipeline_is_gone():
     assert ergo.Adapter.heldout_length_witness.source_revision == ergo.SOURCE_REVISION
 
 
-def test_ergo_candidate_routes_against_brute_force():
-    """Rank 9-16 by the corrected score, each substituted for the weakest native slot (BF16 gain)."""
+def test_ergo_routes_yield_three_tuple_without_cold_scores():
+    """Ergo routes yield native (hidden, ids, gamma) without legacy route_cutoff or cold_scores."""
     from types import SimpleNamespace
     from mcq.adapters import ergo
+    assert not hasattr(ergo.Adapter, "cold_scores")
     generator = torch.Generator().manual_seed(5)
-    experts, top_k, tokens = 32, 8, 6
-    gate = SimpleNamespace(e_score_correction_bias=torch.randn(experts, generator=generator) * 0.1, top_k=top_k,
-                           routed_scaling_factor=2.5)
-    logits = torch.randn(tokens, experts, generator=generator)
-    ranking = logits.sigmoid() + gate.e_score_correction_bias
-    ids = ranking.topk(top_k, dim=1).indices[:, torch.randperm(top_k, generator=generator)]   # unsorted slots
-    kept = logits.clone()
-    near, gamma = ergo.candidates(gate, logits, ids, torch.bfloat16)
-    assert torch.equal(logits, kept) and near.dtype == torch.int32 and gamma.dtype == torch.float32
-    scores = logits.sigmoid()
-    for t in range(tokens):
-        native = ids[t].tolist()
-        order = sorted((e for e in range(experts) if e not in native), key=lambda e: -float(ranking[t, e]))
-        assert near[t].tolist() == order[:top_k]
-        weakest = min(native, key=lambda e: float(ranking[t, e]))
-        for rank, expert in enumerate(order[:top_k]):
-            total = sum(float(scores[t, e]) for e in native if e != weakest) + float(scores[t, expert])
-            expected = torch.tensor(float(scores[t, expert]) / total * gate.routed_scaling_factor)
-            assert float(gamma[t, rank]) == pytest.approx(float(expected.bfloat16()), rel=1e-2)
+    experts, top_k, tokens, width = 32, 8, 6, 16
+    weight = torch.randn(experts, width, generator=generator)
+    bias = torch.randn(experts, generator=generator) * 0.1
+    hidden = torch.randn(tokens, width, generator=generator, dtype=torch.bfloat16)
+    logits = torch.nn.functional.linear(hidden.float(), weight.float())
+    ranking = logits.sigmoid() + bias
+    ids_ref = ranking.topk(top_k, dim=1).indices
+    picked = logits.sigmoid().gather(1, ids_ref)
+    gamma_ref = picked / picked.sum(dim=1, keepdim=True) * 2.5
+
+    def fake_gate(x):
+        assert torch.equal(x, hidden)
+        return logits, gamma_ref, ids_ref
+
+    adapter = object.__new__(ergo.Adapter)
+    adapter.width = width
+    module = SimpleNamespace(layer=SimpleNamespace(mlp=SimpleNamespace(gate=fake_gate)))
+    store = SimpleNamespace(records=lambda key, device: [(0, {"normalized": hidden.unsqueeze(0)})])
+    context = SimpleNamespace(state={"mlp": store}, device=torch.device("cpu"))
+    batches = list(adapter.routes(module, context))
+    assert len(batches) == 1 and len(batches[0]) == 3
+    h_out, ids_out, gamma_out = batches[0]
+    assert torch.equal(h_out, hidden) and torch.equal(ids_out, ids_ref) and torch.equal(gamma_out, gamma_ref)
 

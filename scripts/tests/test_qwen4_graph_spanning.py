@@ -41,7 +41,12 @@ def test_qwen4_peer_operations_stay_outside_replay():
     experts = (shared_dir(ROOT) / "experts/rtx/owner_tp2.rs").read_text()
     enqueue = experts.split("unsafe fn enqueue_live(", 1)[1].split("impl Drop", 1)[0]
     assert enqueue.index("self.exchange.push(owner, 0") < enqueue.index("self.exchange.wait(peer, 0")
-    assert enqueue.index("self.experts[peer].enqueue(") < enqueue.index("self.exchange.push(peer, 1") < enqueue.index("self.exchange.wait(owner, 1")
+    assert (enqueue.index("self.exchange.wait(peer, 0")
+            < enqueue.index("for (rank, input, routes) in [(owner, local_input, local_routes), (peer, peer_input, peer_routes)]")
+            < enqueue.index("expert.enqueue_phase(UsagePhase::Prefill,")
+            < enqueue.index("expert.enqueue(")
+            < enqueue.index("self.exchange.push(peer, 1")
+            < enqueue.index("self.exchange.wait(owner, 1"))
 
 
 

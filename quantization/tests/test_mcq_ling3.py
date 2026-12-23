@@ -114,7 +114,7 @@ def test_read_plan_reads_every_tensor_once_and_expert_scales_with_their_weights(
     spec = adapter.expert_groups("layer-05")
     assert (spec.count, spec.top_k, spec.stages, spec.input_dtype) == (
         32, 4, (("gate_proj", "up_proj"), ("down_proj",)), torch.float32)
-    assert adapter.candidate_gamma_contract == "group-eligible-last-ranked-topk-substitution-renormalized-v1"
+    assert not hasattr(adapter, "recovery_contract") and not hasattr(adapter, "cold_scores")
     owners = adapter.working_set(2)
     tokens = sum(tiny.PROMPTS)
     assert owners["device"]["input_bank"] == owners["device"]["output_sum"] == tokens * 128 * 4
@@ -427,10 +427,10 @@ def test_router_is_group_limited_and_the_candidates_stay_in_the_tokens_groups(bl
     torch.testing.assert_close(gamma.sum(-1), torch.full((200,), 2.5))
     # Some token's global top-4 leaves its groups: an ungrouped router would route differently.
     assert any(sorted(ids[t].tolist()) != sorted(choice[t].topk(4).indices.tolist()) for t in range(200))
-    near, near_gamma = grouped.grouped_candidate_routes(scores, choice, ids, groups=4, topk_group=2, group_top=2,
-                                                          norm_topk_prob=True, scale=2.5)
-    assert near.shape == (200, 4) and all(
-        set((near[t] // 8).tolist()) <= set(best[t].tolist()) for t in range(200))
+    eligible = grouped.group_eligibility(choice, groups=4, topk_group=2, group_top=2)
+    for t in range(200):
+        admitted = eligible[t].nonzero().reshape(-1)
+        assert set((admitted // 8).tolist()) == set(best[t].tolist())
 
 
 class Recorder:
@@ -495,11 +495,11 @@ def test_worker_count_and_a_repeat_give_the_same_bytes_through_head_and_mtp(snap
         assert all(r["hidden"].dtype == torch.float32 for r in boundaries[unit])
     assert boundaries["head"] == [] == boundaries["layer-06"]
     assert not evidence["layer-00"]["modules"] and not evidence["layer-06"]["modules"] and "routes" not in evidence["layer-06"]
-    # Low-row recovery ran under the grouped contract: candidates, then identity rows up to the minimum.
+    # Unified smooth global prior ran for every routed expert (alpha = 64 prior rows, 0 identity rows).
     rows = evidence["layer-03"]["route_rows"]
     assert len(rows) == tiny.EXPERTS and sum(natural for natural, _, _ in rows) == sum(tiny.PROMPTS) * tiny.TOP_K
-    assert any(augmented for _, augmented, _ in rows) and any(identity for _, _, identity in rows)
-    assert all(sum(row) >= 64 for row in rows)
+    assert all(prior == 64 and identity == 0 for _, prior, identity in rows)
+    assert all(natural + prior + identity == natural + 64 for natural, prior, identity in rows)
     # A provisional switch that reaches a layer changes its bytes from that layer on.
     class Unclamped(ling3.Adapter):
         numerics = ops.Numerics(swiglu_limit="none")
@@ -605,7 +605,7 @@ def test_adapter_keeps_the_template_contract_and_pins_what_it_executes(adapter, 
     import inspect
     public = lambda cls: {name: member for name, member in vars(cls).items() if not name.startswith("_")}
     ours, template = public(ling3.Adapter), public(_template.Adapter)
-    assert ours.keys() - template.keys() == {"numerics", "candidate_gamma_contract", "act_limits"} and template.keys() <= ours.keys()
+    assert ours.keys() - template.keys() == {"numerics", "act_limits"} and template.keys() <= ours.keys()
     for name, member in template.items():
         if inspect.isfunction(member):
             assert list(inspect.signature(member).parameters) == list(inspect.signature(ours[name]).parameters), name
@@ -616,8 +616,7 @@ def test_adapter_keeps_the_template_contract_and_pins_what_it_executes(adapter, 
     lock = json.loads((fork.REPOSITORY / "third_party/transformers.lock.json").read_text())
     assert adapter.pins() == dict(
         transformers=dict(revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"]),
-        numerics=ops.Numerics().as_dict(),
-        candidate_gamma_contract="group-eligible-last-ranked-topk-substitution-renormalized-v1")
+        numerics=ops.Numerics().as_dict())
 
     class Rounded(ling3.Adapter):
         numerics = ops.Numerics(kda_beta="bf16")
@@ -688,11 +687,11 @@ def test_the_package_keeps_every_native_byte_and_drops_the_routed_fp8_scales(ref
     source_config = tiny.document()
     assert declaration["native_quantization_config"] == source_config.pop("quantization_config")
     assert config == source_config and declaration["bits"] == 4 and "core_bits" not in declaration
-    # Every expert's selection is recorded under the grouped recovery contract.
+    # Every expert's selection is recorded under the unified smooth global prior contract.
     import csv
     rows = list(csv.DictReader((output / "per-module-errors.csv").read_text().splitlines()))
-    assert len(rows) == 5 * 32 * 3 and {row["candidate_gamma_contract"] for row in rows} == {
-        grouped.CANDIDATE_GAMMA_CONTRACT}
+    assert len(rows) == 5 * 32 * 3 and {row["prior_contract"] for row in rows} == {
+        calibrate.PRIOR_CONTRACT}
     assert sorted(path.name for path in output.iterdir() if path.suffix != ".safetensors") == sorted(
         [*tiny.ASSETS, "config.json", "model.safetensors.index.json", "quantize_config.json", "per-module-errors.csv"])
     monkeypatch.setattr(encode.fork, "codebook", Decode)
@@ -735,19 +734,18 @@ def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_
                         for path in sorted((r / "journal/layers").iterdir())]
     assert layers(root) == layers(reference_root)
     # Provenance across the restart: every persisted selection record (the journal's per-unit metrics,
-    # read back on resume, and the package CSV built from them) names the grouped contract, for the
-    # layers sealed before the kill and after it alike. The pass's default label is persisted nowhere:
-    # not in the journal's layer manifests, events, frontier or metrics, nor in the package.
-    default, ours = calibrate.CANDIDATE_GAMMA_CONTRACT.encode(), grouped.CANDIDATE_GAMMA_CONTRACT
+    # read back on resume, and the package CSV built from them) names the unified smooth global prior
+    # contract, for layers sealed before the kill and after it alike. Legacy H_near strings appear nowhere.
+    legacy, ours = b"margin-top-deficit", calibrate.PRIOR_CONTRACT
     for run_root, run_output in ((root, tmp_path / "output" / name), (reference_root, reference_output)):
         metrics = {path.stem: json.loads(path.read_text()) for path in (run_root / "journal/metrics" / name).iterdir()}
         routed = [f"layer-{index:02d}" for index in range(1, 6)]
         assert all(len(metrics[name]) == 3 * 32 for name in routed) and target_unit in routed
-        assert {row["candidate_gamma_contract"] for name in routed for row in metrics[name]} == {ours}
+        assert {row["prior_contract"] for name in routed for row in metrics[name]} == {ours}
         assert ours in (run_output / "per-module-errors.csv").read_text()
         persisted = [path for base in (run_root, run_output) for path in base.rglob("*")
                      if path.is_file() and path.suffix != ".safetensors"]
-        assert len(persisted) > 20 and not any(default in path.read_bytes() for path in persisted)
+        assert len(persisted) > 20 and not any(legacy in path.read_bytes() for path in persisted)
 
 
 def test_a_pilot_over_the_leading_layers_is_not_a_package_and_an_mc_recipe_is_refused(reference, snapshot, tmp_path,
@@ -780,5 +778,7 @@ def test_the_calculated_working_set_covers_the_measured_peaks():
     for workers, peak in measured.items():
         device = ling3.Adapter.working_set(layer, workers)["device"]
         assert 1 <= sum(device.values()) / peak < 1.1, workers
-    # Per slot what the encoder can hold: two groups' FP32 weights and two stages' Hessians.
-    assert (device["weights"], device["hessians"]) == (int(7.5 * 2**30), 8 << 30)
+    # Per slot what the encoder can hold: two groups' FP32 weights and two stages' Hessians plus one
+    # extra stage-1 prior FP32 down_proj snapshot (intermediate=1280); shared stage-0 H_all fits inside
+    # the alternating-stage budget.
+    assert (device["weights"], device["hessians"]) == (int(7.5 * 2**30), (8 << 30) + 4 * 1280 * 1280 * 4)

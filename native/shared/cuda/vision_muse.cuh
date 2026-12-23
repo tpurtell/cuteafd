@@ -60,6 +60,35 @@ __global__ void muse_rgb_patches(const uint8_t* rgb,const float* lut,uint16_t* o
   }
 }
 
+// Moving frames can cancel within the temporal projection. BF16 products
+// fit in FP32 here. Recover the rounding error of each add with TwoSum,
+// including the warp reduction, before rounding the dot to BF16.
+__device__ inline void muse_accumulate(float& sum,float& residual,float term) {
+  float next=__fadd_rn(sum,term);
+  float b=__fsub_rn(next,sum);
+  float a=__fsub_rn(next,b);
+  residual+=__fadd_rn(__fsub_rn(sum,a),__fsub_rn(term,b));
+  sum=next;
+}
+
+__global__ void muse_temporal_projection(const uint16_t* patches,const uint16_t* weights,
+                                         uint16_t* projected) {
+  // Eight warps per block, one warp per output, 1536 channels per patch.
+  int lane=threadIdx.x%32;
+  size_t out=size_t(blockIdx.x)*(blockDim.x/32)+threadIdx.x/32;
+  const auto* x=patches+(out/1536)*1176;
+  const auto* w=weights+(out%1536)*1176;
+  float sum=0.f,residual=0.f;
+  for(int k=lane;k<1176;k+=32)
+    muse_accumulate(sum,residual,from_bf16(x[k])*from_bf16(w[k]));
+  for(int d=16;d;d/=2) {
+    float term=__shfl_down_sync(0xffffffff,sum,d);
+    residual+=__shfl_down_sync(0xffffffff,residual,d);
+    muse_accumulate(sum,residual,term);
+  }
+  if(lane==0)projected[out]=bf16_bits(__fadd_rn(sum,residual));
+}
+
 // Spark samples the transposed grid. Glimmer uses raster-order interpolation.
 // Both use swapped +1 coordinates for axial RoPE after window permutation.
 struct MusePositionGrid {
@@ -149,7 +178,12 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   MUSE_RUN(observe(o,cb,ctx,-1,o->patches,n,1176,false));
   MUSE_RUN(observe(o,cb,ctx,-2,o->muse_cos,n,96,false));
   MUSE_RUN(observe(o,cb,ctx,-3,o->muse_sin,n,96,false));
-  MUSE_RUN(muse_program(o,"vision_projection_h1176_o1536",{o->patches,o->weights+s.patch,o->muse_x},{uint64_t(n)}));
+  if(pair) {
+    MUSE_LAUNCH((muse_temporal_projection<<<size_t(n)*(1536/8),256,0,stream>>>(
+      o->patches,reinterpret_cast<const uint16_t*>(o->weights+s.patch),o->muse_x)));
+  } else {
+    MUSE_RUN(muse_program(o,"vision_projection_h1176_o1536",{o->patches,o->weights+s.patch,o->muse_x},{uint64_t(n)}));
+  }
   MUSE_RUN(muse_program(o,"vision_position_gather_h1536",{o->weights+s.pos_embed,o->pos_indices,
     o->pos_weights,o->muse_x,o->muse_xt},{uint64_t(n)}));
   MUSE_RUN(observe(o,cb,ctx,0,o->muse_xt,n,1536,false));

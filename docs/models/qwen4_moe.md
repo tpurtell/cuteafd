@@ -260,8 +260,11 @@ tier pair, so K2 is unchanged and K4 still resolves [4, 5]. RTX-only, like MCG/M
 The FITQp K4 routed package uses the `fitq_t4` and `fitq_q4k6` marker pair (4 and 1046).
 The `k6-compact` core uses `fitq_q4k6`, and `k8-compact` uses `fitq_plain8`.
 FITQ 2.0 uses FP32 row scales. Dense and routed programs declare `fitq_abi = 1`.
-FITQ 2.0 checkpoints decode in INT8 by default when every expert is on RTX cards and the package has the INT8 decode
-programs, which release builds export; with experts on Sparks they decode at 16 bits. `EXL3_DECODE=exact` keeps 16 bits
+Full release builds include all Qwen4 MoE FITQ 2.0 expert packages in the build registry.
+A WIP build selects the package from the checkpoint named in its config.
+With all experts on RTX, decode defaults to INT8 when the package includes INT8 decode programs.
+Packages with routed `fq5` or `fq5p5` codes lack those programs and use 16-bit decode.
+Spark experts also use 16-bit decode. Set `EXL3_DECODE=exact` to keep 16-bit decode on RTX
 ([FITQ INT8 decode](../options.md#fitq-int8-decode)).
 
 Every FITQ code's `suh` holds the input signs alone (+-1): FITQ stores no input-channel scales,

@@ -109,6 +109,7 @@ def _generic_dependencies(request):
     if owner == "nemochonk":
         for kernel in ("_nemochonk_gdp_kernels", "_nemochonk_k1", "nemochonk_attn", "nemochonk_gdp", "nemochonk_router"):
             yield "b12x.integration.cuteafd." + kernel
+        yield "b12x.gemm.bf16_gemv._joined"
     if owner == "native_attention":
         yield "b12x.integration.cuteafd.native_projection"
 

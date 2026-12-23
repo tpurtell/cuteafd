@@ -59,6 +59,11 @@ pub const KIMI_K31_DSPARK_REVISION: &str = "c197a09072916cf63172df2d9d4baef0b77e
 pub const V41_ENGRAM: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
 pub const V41_ENGRAM_REVISION: &str = "8108c1f477ea07125394e8be834696f6f9b13cfe";
 
+/// Where a Hy4-flash FITQ 2.0 package takes FP8 Engram tables from, and the vision tower when it
+/// stores its own encoded (`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`).
+pub const HY4_FLASH_ENGRAM: &str = "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC";
+pub const HY4_FLASH_ENGRAM_REVISION: &str = "cc72179113573d751ed3245e3e58d3640694378d";
+
 pub const KIMI_K3_DFLASH2: &str = "lightseekorg/kimi-k3-dflash2";
 pub const KIMI_K3_DFLASH2_REVISION: &str = "e77935fb4804e17eb55085bffd045eae1d779769";
 

@@ -16,7 +16,7 @@ use crate::shared::experts::{
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Event, Stream};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{expert_geometry, ExpertGeometry};
-use cuteafd_ffi::CuteafdDeviceBuffer;
+use cuteafd_ffi::{expert_usage::UsagePhase, CuteafdDeviceBuffer};
 use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Policy};
 use std::{
     ffi::c_void,
@@ -242,6 +242,14 @@ fn select_group_rows_index(
         capacities.iter().position(|&capacity| capacity >= required)
     }
     .context("no EXL3 TP2 capacity for this many rows")
+}
+
+/// The execution of a prefill step whose row count alone would pick an INT8 decode program, where the launch prefills at
+/// 16 bits and the executor binds a prefill capacity ([`RoutedPrograms::short_prefill_capacity`]).
+fn short_prefill_index(mut capacities: impl Iterator<Item = usize>, phase: UsagePhase, rows: usize,
+    programs: RoutedPrograms) -> Option<usize> {
+    let least = programs.short_prefill_capacity(rows).filter(|_| phase == UsagePhase::Prefill)?;
+    capacities.position(|capacity| capacity >= least)
 }
 
 fn selected_capacities(
@@ -1046,12 +1054,16 @@ impl<'a> Exl3Tp2<'a> {
         Ok(weight.budget.resident_bytes / weight.layout.experts)
     }
 
-    fn execution_index(&self, rows: usize) -> Result<usize> {
-        let required = programs(self.selection, self.prefill).required_capacity(self.row_policy, rows);
+    fn execution_index(&self, phase: UsagePhase, rows: usize) -> Result<usize> {
+        let programs = programs(self.selection, self.prefill);
+        let required = programs.required_capacity(self.row_policy, rows);
         let executions = self
             .executions
             .as_ref()
             .context("uninitialized EXL3 rank")?;
+        if let Some(index) = short_prefill_index(executions.iter().map(|execution| execution.capacity()), phase, rows, programs) {
+            return Ok(index);
+        }
         self.selection.execution_index(
             rows,
             required,
@@ -1101,7 +1113,7 @@ impl Exl3Tp2<'_> {
         let inputs = [buffer(wire, self.geometry.hidden as usize * 33 / 32),
             buffer(routes.ids, self.geometry.topk as usize * 4), buffer(routes.weights, self.geometry.topk as usize * 4)];
         let ids = inputs[1];
-        let selected = self.execution_index(rows)?;
+        let selected = self.execution_index(UsagePhase::Decode, rows)?;
         let resident = super::resident_index(&self.layers, layer)?;
         let (topk, width) = (self.geometry.topk as usize, self.geometry.hidden as usize);
         self.device.run(|| {
@@ -1183,6 +1195,12 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         // SAFETY: the trait contract retains inputs and our owned output.
         unsafe { self.enqueue_sum_into(layer, rows, input, routes, output, stream, abort) }
     }
+    unsafe fn enqueue_phase(&mut self, phase: UsagePhase, layer: usize, rows: usize, input: ExpertInput,
+        routes: Routes, stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<()> {
+        let output = self.output.as_ref().expect("initialized EXL3 output").buffer;
+        // SAFETY: the trait contract retains inputs and our owned output.
+        unsafe { self.submit(phase, layer, rows, input, routes, output, stream, abort) }
+    }
 }
 
 impl Exl3Tp2<'_> {
@@ -1192,7 +1210,7 @@ impl Exl3Tp2<'_> {
             || !(2..=80).contains(&rows) || rows > self.max_rows {
             return Ok(false);
         }
-        let selected = self.execution_index(rows)?;
+        let selected = self.execution_index(UsagePhase::Decode, rows)?;
         Ok(self.executions.as_ref().context("uninitialized Hy4 rank")?[selected].hy4_header_ready())
     }
 
@@ -1206,7 +1224,7 @@ impl Exl3Tp2<'_> {
         let result = (|| {
             ensure!(self.geometry == ExpertGeometry::HY4_FLASH && (2..=bucket).contains(&rows)
                 && bucket <= 80 && bucket <= self.max_rows, "invalid Hy4 m80 header launch");
-            let selected = self.execution_index(rows)?;
+            let selected = self.execution_index(UsagePhase::Decode, rows)?;
             let index = super::resident_index(&self.layers, layer)?;
             let output = self.output.as_ref().context("missing Hy4 output")?.buffer;
             let execution = &mut self.executions.as_mut().context("missing Hy4 execution")?[selected];
@@ -1236,6 +1254,17 @@ impl Exl3Tp2<'_> {
         stream: *mut c_void,
         abort: &mut dyn FnMut(),
     ) -> Result<()> {
+        // SAFETY: forwarded caller obligations.
+        unsafe { self.submit(UsagePhase::Decode, layer, rows, input, routes, output, stream, abort) }
+    }
+
+    /// [`Self::enqueue_sum_into`] on the program a step of `phase` runs.
+    ///
+    /// # Safety
+    /// As [`Self::enqueue_sum_into`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn submit(&mut self, phase: UsagePhase, layer: usize, rows: usize, input: ExpertInput, routes: Routes,
+        output: CuteafdDeviceBuffer, stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<()> {
         let result = (|| {
             ensure!(
                 self.layers.contains(&layer) && (1..=self.max_rows).contains(&rows),
@@ -1263,7 +1292,7 @@ impl Exl3Tp2<'_> {
                 buffer(routes.ids, self.geometry.topk as usize * 4),
                 buffer(routes.weights, self.geometry.topk as usize * 4),
             ];
-            let selected = self.execution_index(rows)?;
+            let selected = self.execution_index(phase, rows)?;
             self.device.run(|| {
                 let executions = self.executions.as_mut().expect("initialized EXL3 rank");
                 let execution = &mut executions[selected];
@@ -1723,6 +1752,32 @@ mod tests {
                 Vec::new(), pkg, 2752, ExpertGeometry::QWEN4_MOE, RtxSelectionPolicy::CanonicalDecode, prefill,
             ).err().expect("empty preload set must fail closed");
             assert!(err.to_string().contains("missing export"), "{err:#}");
+        }
+        Ok(())
+    }
+
+    /// EXL3_PREFILL=exact beside INT8 decode (#1128): a prefill step runs one 16-bit program class whatever its rows.
+    #[test]
+    fn short_prefill_steps_leave_the_int8_decode_programs_only_for_16_bit_prefill() -> Result<()> {
+        use RtxSelectionPolicy::{C6Decode, CanonicalDecode, FirstCapacity, FixedCapacity, Int8Decode};
+        for policy in [Exl3RowPolicy::Nearest, Exl3RowPolicy::GlmFlashK64] {
+            for selection in [CanonicalDecode, C6Decode, Int8Decode, FirstCapacity, FixedCapacity] {
+                for prefill in [Exl3Prefill::A16, Exl3Prefill::A8] {
+                    for max_rows in [64, 128, 1024, 4096] {
+                        let capacities: Vec<usize> = selected_capacities(max_rows, policy, selection)?.into_iter().map(|c| c as usize).collect();
+                        for rows in 1..=max_rows {
+                            let index = |phase| short_prefill_index(capacities.iter().copied(), phase, rows, programs(selection, prefill));
+                            assert_eq!(index(UsagePhase::Decode), None, "decode goes by its rows");
+                            let short = selection == Int8Decode && prefill == Exl3Prefill::A16 && rows <= 64 && max_rows > 64;
+                            assert_eq!(index(UsagePhase::Prefill).map(|i| capacities[i]), short.then_some(256),
+                                "{policy:?} {selection:?} {prefill:?} max_rows {max_rows} rows {rows}");
+                            if let Some(i) = index(UsagePhase::Prefill) {
+                                assert_eq!(programs(selection, prefill).export(capacities[i] as u32), "m256");
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

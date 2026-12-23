@@ -27,6 +27,11 @@ impl A8StackKey {
     pub fn codebook(&self) -> &str { &self.codebook }
     /// Outputs of all matrices together.
     pub fn output(&self) -> usize { self.output }
+    /// Whether this key has the exact Qwen4MoE `shared_gate_up` geometry paired with
+    /// [`SHARED_GATE_UP_JOINED_ACT`].
+    pub fn is_shared_gate_up(&self) -> bool {
+        self.input == SHARED_GATE_UP_INPUT && self.widths.as_slice() == SHARED_GATE_UP_WIDTHS
+    }
 }
 
 /// A package's programs of one stack ([`package_a8_stack`]).
@@ -49,18 +54,95 @@ fn output_pointers(count: usize) -> Vec<String> {
     ["input".to_owned()].into_iter().chain(numbered("svh", count)).chain(["output".to_owned()]).collect()
 }
 
+/// Stack label and exact geometry of the Qwen4MoE `shared_gate_up` stack paired with
+/// [`SHARED_GATE_UP_JOINED_ACT`] (`export_b12x_dense_trellis_k6_aot.py::A8_DECODE_STACKS`).
+pub const SHARED_GATE_UP_STACK: &str = "shared_gate_up";
+pub const SHARED_GATE_UP_INPUT: usize = 2048;
+pub const SHARED_GATE_UP_WIDTHS: [usize; 2] = [512, 512];
+
+/// Joined shared-expert activation exported beside the `shared_gate_up` stack
+/// (`export_b12x_dense_trellis_k6_aot.py::QWEN4MOE_JOINED_ACT`).
+pub const SHARED_GATE_UP_JOINED_ACT: &str = "dense_trellis_k6_qwen4moe_shared_act_joined";
+
+/// Whether a stack record's label and geometry admit [`SHARED_GATE_UP_JOINED_ACT`].
+/// Fails closed if a record is labeled [`SHARED_GATE_UP_STACK`] without matching
+/// `([SHARED_GATE_UP_INPUT], [SHARED_GATE_UP_WIDTHS])`.
+fn admits_shared_gate_up_joined_act(stack: &str, key: &A8StackKey) -> Result<bool> {
+    if stack != SHARED_GATE_UP_STACK {
+        return Ok(false);
+    }
+    if !key.is_shared_gate_up() {
+        return Err(DenseTrellisError::Invalid("shared_gate_up stack geometry mismatch"));
+    }
+    Ok(true)
+}
+
+struct StackRecord {
+    key: A8StackKey,
+    programs: [String; 3],
+    owner: usize,
+    admits_joined_act: bool,
+}
+
+/// Parses and validates every row in `families.dense_trellis_k6.a8_decode_stacks`.
+/// Returns `Ok(None)` when `a8_decode_stacks` is absent; malformed, duplicate, or mislabeled
+/// records fail closed.
+fn parse_records(family: &serde_json::Value) -> Result<Option<Vec<StackRecord>>> {
+    let Some(stacks) = family.get("a8_decode_stacks") else { return Ok(None) };
+    let rows = stacks.as_array().ok_or(BAD)?;
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let mut parsed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let stack = row["stack"].as_str().filter(|s| !s.is_empty()).ok_or(BAD)?;
+        let input = row["input_features"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
+        let widths = row["output_widths"].as_array().ok_or(BAD)?.iter()
+            .map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD))
+            .collect::<Result<Vec<_>>>()?;
+        let bits = row["bits"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
+        let codebook = row["codebook"].as_str().ok_or(BAD)?;
+        let key = A8StackKey::new(input, widths, bits, codebook).ok_or(BAD)?;
+        let admits_joined_act = admits_shared_gate_up_joined_act(stack, &key)?;
+        if !seen_keys.insert(key.clone()) {
+            return Err(DenseTrellisError::Invalid("duplicate stacked FITQ INT8 decode record"));
+        }
+        let owner = row["input_owner"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
+        if owner == 0 || owner % 128 != 0 {
+            return Err(BAD);
+        }
+        let name = |field: &str| {
+            row[field]
+                .as_str()
+                .filter(|stem| !stem.is_empty())
+                .map(|stem| format!("dense_trellis_k6_{stem}"))
+                .ok_or(BAD)
+        };
+        let programs = [name("input_program")?, name("core_program")?, name("output_program")?];
+        parsed.push(StackRecord { key, programs, owner, admits_joined_act });
+    }
+    Ok(Some(parsed))
+}
+
+/// Every full `dense_trellis_k6_*` program name declared by `families.dense_trellis_k6.a8_decode_stacks`
+/// (each stack's `input_program`, `core_program`, `output_program`, plus [`SHARED_GATE_UP_JOINED_ACT`]
+/// when a `"shared_gate_up"` stack matches the exact `shared_gate_up` geometry). Absent
+/// `a8_decode_stacks` yields an empty set; malformed, duplicate, or mislabeled stack records fail
+/// closed.
+pub fn declared_programs(family: &serde_json::Value) -> Result<std::collections::BTreeSet<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    let Some(records) = parse_records(family)? else { return Ok(names) };
+    for rec in records {
+        names.extend(rec.programs);
+        if rec.admits_joined_act {
+            names.insert(SHARED_GATE_UP_JOINED_ACT.to_owned());
+        }
+    }
+    Ok(names)
+}
+
 /// The stack's row in the package's `a8_decode_stacks`: its three program names and the input step's owner width.
 fn record(family: &serde_json::Value, key: &A8StackKey) -> Result<Option<([String; 3], usize)>> {
-    let Some(stacks) = family.get("a8_decode_stacks") else { return Ok(None) };
-    let mut rows = stacks.as_array().ok_or(BAD)?.iter().filter(|row| row["input_features"].as_u64() == Some(key.input as u64)
-        && row["output_widths"] == serde_json::json!(key.widths) && row["bits"].as_u64() == Some(key.bits as u64)
-        && row["codebook"].as_str() == Some(&key.codebook));
-    let Some(row) = rows.next() else { return Ok(None) };
-    if rows.next().is_some() { return Err(DenseTrellisError::Invalid("duplicate stacked FITQ INT8 decode record")); }
-    let name = |field: &str| row[field].as_str().filter(|name| !name.is_empty())
-        .map(|name| format!("dense_trellis_k6_{name}")).ok_or(BAD);
-    let owner = row["input_owner"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
-    Ok(Some(([name("input_program")?, name("core_program")?, name("output_program")?], owner)))
+    let Some(records) = parse_records(family)? else { return Ok(None) };
+    Ok(records.into_iter().find(|rec| &rec.key == key).map(|rec| (rec.programs, rec.owner)))
 }
 
 /// Checks the three program records against the stack and each other; returns their row capacity and scratch.
@@ -100,6 +182,11 @@ fn validate([input, core, output]: [&ProgramSpec; 3], key: &A8StackKey, owner: u
     Ok((rows, scratch))
 }
 
+fn with_live_ptr(mut pointers: Vec<String>) -> Vec<String> {
+    pointers.push(crate::LIVE_ROWS_POINTER.to_owned());
+    pointers
+}
+
 /// Offline admission view of a stack's programs, or `None` when the package lists none for it.
 pub fn package_a8_stack(manifest: &serde_json::Value, key: &A8StackKey, rows: usize) -> Result<Option<A8StackBundle>> {
     let Some((programs, owner)) = record(&manifest["families"]["dense_trellis_k6"], key)? else { return Ok(None) };
@@ -110,6 +197,32 @@ pub fn package_a8_stack(manifest: &serde_json::Value, key: &A8StackKey, rows: us
     Ok(Some(A8StackBundle { programs, capacity_rows, scratch }))
 }
 
+/// Offline admission view of a stack's `*_live` twins (`#1147`):
+/// - `Ok(None)` when the package lists no exact stack, OR neither core nor output `*_live` twin
+///   exists (pre-`#1147` package, or only a shared input-step twin was exported for another family).
+/// - `Err(...)` on partial live exports (core or output present without all three), ABI mismatch
+///   against the exact stack, or invalid `rows`.
+pub fn package_a8_stack_live(manifest: &serde_json::Value, key: &A8StackKey, rows: usize) -> Result<Option<A8StackBundle>> {
+    let Some((programs, owner)) = record(&manifest["families"]["dense_trellis_k6"], key)? else { return Ok(None) };
+    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let [input, core, output] = [0, 1, 2].map(|i| parse_manifest_spec(entries, &programs[i]));
+    let (input, core, output) = (input?, core?, output?);
+    let (capacity_rows, scratch) = validate([&input, &core, &output], key, owner)?;
+    if rows == 0 || rows > capacity_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
+    let live_names = programs.map(|n| crate::live_program_name(&n));
+    let [in_live, core_live, out_live] = [0, 1, 2].map(|i| parse_manifest_spec_optional(entries, &live_names[i]));
+    match (in_live?, core_live?, out_live?) {
+        (None, None, None) | (Some(_), None, None) => Ok(None),
+        (Some(in_l), Some(core_l), Some(out_l)) => {
+            crate::validate_live_twin(&input, &in_l, &[])?;
+            crate::validate_live_twin(&core, &core_l, &[])?;
+            crate::validate_live_twin(&output, &out_l, &[])?;
+            Ok(Some(A8StackBundle { programs: live_names, capacity_rows, scratch }))
+        }
+        _ => Err(DenseTrellisError::Invalid("partial stacked FITQ INT8 decode _live manifest")),
+    }
+}
+
 /// One launch's device ranges. `payloads` and `svhs`: every matrix's own, in row order.
 #[derive(Debug, Clone, Copy)]
 pub struct A8StackBuffers<'b> {
@@ -117,9 +230,16 @@ pub struct A8StackBuffers<'b> {
     pub scratch: Buffer, pub accumulator: Buffer, pub output: Buffer,
 }
 
-/// A stack's bound programs.
+struct A8StackLive<'a> {
+    input: Program<'a>,
+    core: Program<'a>,
+    output: Program<'a>,
+}
+
+/// A stack's bound programs (exact, plus optional `*_live` twins bound via [`Self::bind_live`]).
 pub struct A8Stack<'a> {
     key: A8StackKey, input: Program<'a>, core: Program<'a>, output: Program<'a>,
+    live: Option<A8StackLive<'a>>,
     max_rows: usize, scratch: usize, ctas: i32,
 }
 
@@ -134,16 +254,94 @@ impl<'a> A8Stack<'a> {
         let bind = |name: &str, pointers: &[String]| programs.program(name, &pointers.iter().map(String::as_str).collect::<Vec<_>>());
         let count = key.widths.len();
         Ok(Self { input: programs.program(input, A8_DECODE_INPUT)?, core: bind(core, &core_pointers(count))?,
-            output: bind(output, &output_pointers(count))?, max_rows, scratch, key,
+            output: bind(output, &output_pointers(count))?, live: None, max_rows, scratch, key,
             ctas: programs.library().sm_count()?.checked_mul(4).and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
                 .ok_or(DenseTrellisError::Invalid("runtime SM count"))? })
     }
     pub fn key(&self) -> &A8StackKey { &self.key }
     /// The INT8 scratch every launch needs, whatever its rows.
     pub fn scratch_bytes(&self) -> usize { self.scratch }
+    /// Whether all three `*_live` twins of this stack are bound (`#1147`).
+    pub fn has_live(&self) -> bool { self.live.is_some() }
 
-    /// `output[rows, sum(widths)]`: the BF16 rows of every matrix, side by side. `accumulator` holds as many F32.
-    pub fn launch(&self, rows: usize, b: A8StackBuffers<'_>, stream: *mut c_void) -> Result<()> {
+    /// Validate and load all three `*_live` twins (`input`, `core`, `output`) on the caller's current
+    /// device for bucket widths in `buckets` (`1..=self.max_rows`). Returns one entry per missing,
+    /// malformed, undersized, or unloadable required twin; failed binds stay strictly unbound.
+    pub fn bind_live(&mut self, programs: &'a Programs<'a>, buckets: &[usize]) -> Vec<String> {
+        let mut issues = Vec::new();
+        if buckets.contains(&0) {
+            issues.push(format!("{}: invalid live bucket width 0", self.core.spec().name));
+            return issues;
+        }
+        let max_bucket = buckets.iter().copied().max();
+        let in_live_name = crate::live_program_name(&self.input.spec().name);
+        let core_live_name = crate::live_program_name(&self.core.spec().name);
+        let out_live_name = crate::live_program_name(&self.output.spec().name);
+        if self.live.is_some() {
+            if let Some(max_b) = max_bucket.filter(|&b| b > self.max_rows) {
+                issues.push(format!("{core_live_name} (capacity {} below required bucket {max_b})", self.max_rows));
+            }
+            return issues;
+        }
+        let probe = |name: &str, issues: &mut Vec<String>| -> Option<&'a ProgramSpec> {
+            match programs.spec_optional(name) {
+                Ok(Some(spec)) => Some(spec),
+                Ok(None) => {
+                    issues.push(name.to_owned());
+                    None
+                }
+                Err(err) => {
+                    issues.push(format!("{name} (spec error: {err:#})"));
+                    None
+                }
+            }
+        };
+        let in_spec = probe(&in_live_name, &mut issues);
+        let core_spec = probe(&core_live_name, &mut issues);
+        let out_spec = probe(&out_live_name, &mut issues);
+        let (Some(in_spec), Some(core_spec), Some(out_spec)) = (in_spec, core_spec, out_spec) else {
+            return issues;
+        };
+        let mut valid = true;
+        for (base, live, name) in [
+            (self.input.spec(), in_spec, &in_live_name),
+            (self.core.spec(), core_spec, &core_live_name),
+            (self.output.spec(), out_spec, &out_live_name),
+        ] {
+            if let Err(err) = crate::validate_live_twin(base, live, &[]) {
+                issues.push(format!("{name} (ABI mismatch: {err:#})"));
+                valid = false;
+            }
+        }
+        if !valid {
+            return issues;
+        }
+        if let Some(max_b) = max_bucket.filter(|&b| b > self.max_rows) {
+            issues.push(format!("{core_live_name} (capacity {} below required bucket {max_b})", self.max_rows));
+            return issues;
+        }
+        let count = self.key.widths.len();
+        let bind = |name: &str, pointers: Vec<String>| {
+            let refs = pointers.iter().map(String::as_str).collect::<Vec<_>>();
+            programs.program(name, &refs)
+        };
+        let in_prog = programs.program(&in_live_name, &with_live_pointer(A8_DECODE_INPUT));
+        let core_prog = bind(&core_live_name, with_live_ptr(core_pointers(count)));
+        let out_prog = bind(&out_live_name, with_live_ptr(output_pointers(count)));
+        match (in_prog, core_prog, out_prog) {
+            (Ok(input), Ok(core), Ok(output)) => {
+                self.live = Some(A8StackLive { input, core, output });
+            }
+            (in_r, core_r, out_r) => {
+                if let Err(err) = in_r { issues.push(format!("{in_live_name} (load failed: {err:#})")); }
+                if let Err(err) = core_r { issues.push(format!("{core_live_name} (load failed: {err:#})")); }
+                if let Err(err) = out_r { issues.push(format!("{out_live_name} (load failed: {err:#})")); }
+            }
+        }
+        issues
+    }
+
+    fn validate_launch_buffers(&self, rows: usize, b: A8StackBuffers<'_>) -> Result<Vec<Buffer>> {
         // The kernels skip row counts above their compiled capacity without an error.
         if rows == 0 || rows > self.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
         let (k, n, count) = (self.key.input, self.key.output, self.key.widths.len());
@@ -161,6 +359,12 @@ impl<'a> A8Stack<'a> {
                 if other != written { disjoint(&[items[written].1, item.1])?; }
             }
         }
+        Ok(items.into_iter().map(|(_, buf, _)| buf).collect())
+    }
+
+    /// `output[rows, sum(widths)]`: the BF16 rows of every matrix, side by side. `accumulator` holds as many F32.
+    pub fn launch(&self, rows: usize, b: A8StackBuffers<'_>, stream: *mut c_void) -> Result<()> {
+        self.validate_launch_buffers(rows, b)?;
         let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.ctas)];
         let core = b.payloads.iter().map(|p| p.ptr).chain([b.scratch.ptr, b.accumulator.ptr]).collect::<Vec<_>>();
         let output = [b.accumulator.ptr].into_iter().chain(b.svhs.iter().map(|s| s.ptr)).chain([b.output.ptr]).collect::<Vec<_>>();
@@ -173,6 +377,43 @@ impl<'a> A8Stack<'a> {
         }
         Ok(())
     }
+
+    /// Zero-waste step-header variant of [`Self::launch`] (`#1147`): `None` delegates to exact-row
+    /// [`Self::launch`]; `Some(header)` requires bound `*_live` twins, validates ALL operands and
+    /// 16-byte `header` disjointness before launching, and forwards `header.live_rows_ptr` to all
+    /// three stacked programs (`input`, `core`, `output`).
+    pub fn launch_live(
+        &self,
+        rows: usize,
+        b: A8StackBuffers<'_>,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(header) = step_header else {
+            return self.launch(rows, b, stream);
+        };
+        let live = self.live.as_ref()
+            .ok_or(DenseTrellisError::Invalid("stacked FITQ INT8 decode _live twins not bound"))?;
+        let all_bufs = self.validate_launch_buffers(rows, b)?;
+        validate_step_header("stacked INT8 decode live", header, b.input.device_id, &all_bufs)?;
+        let live_ptr = header.live_rows_ptr().cast_mut().cast();
+        let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.ctas)];
+        let core = b.payloads.iter().map(|p| p.ptr)
+            .chain([b.scratch.ptr, b.accumulator.ptr, live_ptr])
+            .collect::<Vec<_>>();
+        let output = [b.accumulator.ptr].into_iter()
+            .chain(b.svhs.iter().map(|s| s.ptr))
+            .chain([b.output.ptr, live_ptr])
+            .collect::<Vec<_>>();
+        // SAFETY: extents, devices, nonaliasing, and 16-byte `header` checked and rows within the
+        // compiled capacity; `*live_rows_ptr` stays constant across input, core, and output on `stream`.
+        unsafe {
+            live.input.launch(&[b.input.ptr, b.suh.ptr, b.scratch.ptr, live_ptr], &scalars, stream)?;
+            live.core.launch(&core, &scalars, stream)?;
+            live.output.launch(&output, &scalars, stream)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -180,7 +421,9 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
-    fn key() -> A8StackKey { A8StackKey::new(2048, vec![512, 512], 6, "fitq_q4k6").unwrap() }
+    fn key() -> A8StackKey {
+        A8StackKey::new(SHARED_GATE_UP_INPUT, SHARED_GATE_UP_WIDTHS.to_vec(), 6, "fitq_q4k6").unwrap()
+    }
 
     /// Every size of a launch is checked once, where the key is made.
     #[test]
@@ -312,5 +555,309 @@ mod tests {
             assert!(run(rows, bad).is_err(), "{rows}");
         }
         assert!(run(1, A8StackBuffers { svhs: &[svhs[0]; 2], ..b }).is_ok(), "matrices may share their signs");
+    }
+
+    #[test]
+    fn declared_programs_lists_stacks_joined_act_and_fails_closed_on_malformed() {
+        use std::collections::BTreeSet;
+        assert!(declared_programs(&json!({})).unwrap().is_empty());
+        assert!(declared_programs(&Value::Null).unwrap().is_empty());
+        assert!(declared_programs(&json!({"a8_decode_stacks": []})).unwrap().is_empty());
+
+        let qkv = json!({
+            "stack": "qkv_index",
+            "input_features": 2048,
+            "output_widths": [8192, 512, 512, 640],
+            "bits": 6,
+            "codebook": "fitq_q4k6",
+            "input_program": "trellis_input_qwen4moe_qkv_index_fitq_q4k6_a8_decode",
+            "input_owner": 9856,
+            "core_program": "trellis_qwen4moe_qkv_index_fitq_q4k6_a8_decode",
+            "output_program": "trellis_output_qwen4moe_qkv_index",
+        });
+        let only_qkv = declared_programs(&json!({"a8_decode_stacks": [qkv]})).unwrap();
+        assert_eq!(only_qkv, BTreeSet::from([
+            "dense_trellis_k6_trellis_input_qwen4moe_qkv_index_fitq_q4k6_a8_decode".to_owned(),
+            "dense_trellis_k6_trellis_qwen4moe_qkv_index_fitq_q4k6_a8_decode".to_owned(),
+            "dense_trellis_k6_trellis_output_qwen4moe_qkv_index".to_owned(),
+        ]));
+        assert!(!only_qkv.contains(SHARED_GATE_UP_JOINED_ACT));
+
+        let shared = json!({
+            "stack": "shared_gate_up",
+            "input_features": 2048,
+            "output_widths": [512, 512],
+            "bits": 6,
+            "codebook": "fitq_q4k6",
+            "input_program": "trellis_input_k2048_fitq_q4k6_a8_decode",
+            "input_owner": 8192,
+            "core_program": "trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode",
+            "output_program": "trellis_output_qwen4moe_shared_gate_up",
+        });
+        let both = declared_programs(&json!({"a8_decode_stacks": [shared, qkv]})).unwrap();
+        assert!(both.contains(SHARED_GATE_UP_JOINED_ACT));
+        assert!(both.contains("dense_trellis_k6_trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode"));
+        assert!(both.contains("dense_trellis_k6_trellis_output_qwen4moe_shared_gate_up"));
+
+        for bad in [
+            json!({"a8_decode_stacks": null}),
+            json!({"a8_decode_stacks": {}}),
+            json!({"a8_decode_stacks": "bad"}),
+            json!({"a8_decode_stacks": [shared, shared]}),
+        ] {
+            assert!(declared_programs(&bad).is_err(), "{bad}");
+        }
+        for (field, bad_val) in [
+            ("stack", json!("")),
+            ("input_program", json!("")),
+            ("core_program", json!("")),
+            ("output_program", json!("")),
+            ("input_owner", json!(0)),
+            ("input_owner", json!(100)),
+            ("codebook", json!("mul1")),
+            ("output_widths", json!([512])),
+        ] {
+            let mut row = shared.clone();
+            row[field] = bad_val;
+            assert!(declared_programs(&json!({"a8_decode_stacks": [row]})).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn mislabeled_shared_gate_up_stack_fails_closed() {
+        let qkv_key = A8StackKey::new(2048, vec![8192, 512, 512, 640], 6, "fitq_q4k6").unwrap();
+        assert!(!qkv_key.is_shared_gate_up());
+        assert!(key().is_shared_gate_up());
+
+        // A qkv_index record relabeled "shared_gate_up" must fail closed rather than admitting SHARED_GATE_UP_JOINED_ACT.
+        let relabeled_qkv = json!({
+            "stack": SHARED_GATE_UP_STACK,
+            "input_features": 2048,
+            "output_widths": [8192, 512, 512, 640],
+            "bits": 6,
+            "codebook": "fitq_q4k6",
+            "input_program": "trellis_input_qwen4moe_qkv_index_fitq_q4k6_a8_decode",
+            "input_owner": 9856,
+            "core_program": "trellis_qwen4moe_qkv_index_fitq_q4k6_a8_decode",
+            "output_program": "trellis_output_qwen4moe_qkv_index",
+        });
+        let err = declared_programs(&json!({"a8_decode_stacks": [relabeled_qkv]})).unwrap_err();
+        assert!(err.to_string().contains("shared_gate_up stack geometry mismatch"), "{err}");
+
+        // Runtime lookup via package_a8_stack also rejects a mislabeled "shared_gate_up" record.
+        let mut mislabeled_pkg = manifest(&qkv_key, 9856);
+        mislabeled_pkg["families"]["dense_trellis_k6"]["a8_decode_stacks"][0]["stack"] =
+            json!(SHARED_GATE_UP_STACK);
+        let err = package_a8_stack(&mislabeled_pkg, &qkv_key, 64).unwrap_err();
+        assert!(err.to_string().contains("shared_gate_up stack geometry mismatch"), "{err}");
+
+        // Other geometry mismatches claiming "shared_gate_up" (wrong input_features or output_widths) fail closed.
+        for (input, widths) in [
+            (4096usize, vec![512usize, 512]),
+            (SHARED_GATE_UP_INPUT, vec![512, 640]),
+            (SHARED_GATE_UP_INPUT, vec![512, 512, 512]),
+            (SHARED_GATE_UP_INPUT, vec![1024, 1024]),
+        ] {
+            let row = json!({
+                "stack": SHARED_GATE_UP_STACK,
+                "input_features": input,
+                "output_widths": widths,
+                "bits": 6,
+                "codebook": "fitq_q4k6",
+                "input_program": "in_prog",
+                "input_owner": 8192,
+                "core_program": "core_prog",
+                "output_program": "out_prog",
+            });
+            let err = declared_programs(&json!({"a8_decode_stacks": [row]})).unwrap_err();
+            assert!(
+                err.to_string().contains("shared_gate_up stack geometry mismatch"),
+                "K={input} widths={widths:?}: {err}"
+            );
+        }
+
+        // Exact shared_gate_up geometry under another label does not admit SHARED_GATE_UP_JOINED_ACT.
+        let other_label = json!({
+            "stack": "other_stack",
+            "input_features": SHARED_GATE_UP_INPUT,
+            "output_widths": SHARED_GATE_UP_WIDTHS,
+            "bits": 6,
+            "codebook": "fitq_q4k6",
+            "input_program": "in_prog",
+            "input_owner": 8192,
+            "core_program": "core_prog",
+            "output_program": "out_prog",
+        });
+        let names = declared_programs(&json!({"a8_decode_stacks": [other_label]})).unwrap();
+        assert!(!names.contains(SHARED_GATE_UP_JOINED_ACT));
+    }
+
+    #[test]
+    fn runtime_package_a8_stack_rejects_missing_non_string_or_empty_stack_label() {
+        let key = key();
+        let ok = manifest(&key, 8192);
+        assert!(package_a8_stack(&ok, &key, 64).unwrap().is_some());
+        assert!(!declared_programs(&ok["families"]["dense_trellis_k6"]).unwrap().is_empty());
+
+        // Missing `stack` field.
+        let mut missing = ok.clone();
+        missing["families"]["dense_trellis_k6"]["a8_decode_stacks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("stack");
+        assert!(
+            package_a8_stack(&missing, &key, 64).is_err(),
+            "missing stack label must fail closed in package_a8_stack"
+        );
+        assert!(
+            declared_programs(&missing["families"]["dense_trellis_k6"]).is_err(),
+            "missing stack label must fail closed in declared_programs"
+        );
+
+        // Non-string (null, integer, bool, array, object) and empty `""` `stack` labels.
+        for bad_label in [json!(null), json!(42), json!(true), json!(["s"]), json!({}), json!("")] {
+            let mut bad = ok.clone();
+            bad["families"]["dense_trellis_k6"]["a8_decode_stacks"][0]["stack"] = bad_label.clone();
+            assert!(
+                package_a8_stack(&bad, &key, 64).is_err(),
+                "stack={bad_label} must fail closed in package_a8_stack"
+            );
+            assert!(
+                declared_programs(&bad["families"]["dense_trellis_k6"]).is_err(),
+                "stack={bad_label} must fail closed in declared_programs"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stack_live_validates_binds_launches_and_fails_closed() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        fixture.accept_program_launches(&library).unwrap();
+        let make_live = |spec: &Value| {
+            let mut live = spec.clone();
+            live["name"] = json!(crate::live_program_name(spec["name"].as_str().unwrap()));
+            live["pointers"].as_array_mut().unwrap().push(json!({"name": crate::LIVE_ROWS_POINTER}));
+            live["geometry"]["live_rows"] = json!(true);
+            live
+        };
+
+        for (k_stack, owner) in [
+            (A8StackKey::new(2048, vec![512, 512], 6, "fitq_q4k6").unwrap(), 8192usize),
+            (A8StackKey::new(2048, vec![8192, 512, 512, 640], 6, "fitq_q4k6").unwrap(), 9856usize),
+        ] {
+            let exact_m = manifest(&k_stack, owner);
+            // Absent all 3 live twins -> Ok(None).
+            assert_eq!(package_a8_stack_live(&exact_m, &k_stack, 64).unwrap(), None);
+
+            let mut full_m = exact_m.clone();
+            let live_progs: Vec<Value> = exact_m["programs"].as_array().unwrap().iter().map(make_live).collect();
+            full_m["programs"].as_array_mut().unwrap().extend(live_progs);
+            let bundle = package_a8_stack_live(&full_m, &k_stack, 64).unwrap().unwrap();
+            assert_eq!(bundle.programs, ["in_live", "core_live", "out_live"].map(|n| format!("dense_trellis_k6_{n}")));
+            assert_eq!((bundle.capacity_rows, bundle.scratch), (64, fitq_a8_decode_scratch_bytes(64, 2048, owner).unwrap()));
+            assert!(package_a8_stack_live(&full_m, &k_stack, 0).is_err());
+            assert!(package_a8_stack_live(&full_m, &k_stack, 65).is_err());
+
+            // Shared input-step twin alone (no stack core/output twins) -> Ok(None).
+            let mut input_only = exact_m.clone();
+            input_only["programs"].as_array_mut().unwrap().push(make_live(&exact_m["programs"][0]));
+            assert_eq!(package_a8_stack_live(&input_only, &k_stack, 64).unwrap(), None);
+
+            // Partial live exports (drop any 1 of 3) fail closed.
+            for drop_idx in 3..6 {
+                let mut partial = full_m.clone();
+                partial["programs"].as_array_mut().unwrap().remove(drop_idx);
+                assert!(package_a8_stack_live(&partial, &k_stack, 64).is_err());
+            }
+            // Malformed live twin (missing live_rows_ptr / flag / wrong scratch) fails closed.
+            for (idx, edit) in [
+                (3, Box::new(|e: &mut Value| { e["geometry"]["live_rows"] = json!(false); }) as Box<dyn Fn(&mut Value)>),
+                (4, Box::new(|e: &mut Value| { e["pointers"].as_array_mut().unwrap().pop(); })),
+                (5, Box::new(|e: &mut Value| { e["capacity_rows"] = json!(32); })),
+            ] {
+                let mut bad = full_m.clone();
+                edit(&mut bad["programs"][idx]);
+                assert!(package_a8_stack_live(&bad, &k_stack, 64).is_err());
+            }
+
+            // Runtime: without live twins -> bind_live reports missing, launch_live fails closed.
+            fixture.register_programs(&library, exact_m["programs"].as_array().unwrap()).unwrap();
+            let exact_programs = library.programs().unwrap().with_manifest_value(exact_m.clone()).unwrap();
+            let mut stack_exact = A8Stack::load(&exact_programs, k_stack.clone(), 64).unwrap();
+            let missing = stack_exact.bind_live(&exact_programs, &[1, 64]);
+            assert_eq!(missing.len(), 3, "{missing:?}");
+            assert!(!stack_exact.has_live());
+
+            // Runtime: with live twins -> bind_live succeeds and launch_live forwards live_rows_ptr.
+            fixture.register_programs(&library, full_m["programs"].as_array().unwrap()).unwrap();
+            let full_programs = library.programs().unwrap().with_manifest_value(full_m.clone()).unwrap();
+            let mut stack = A8Stack::load(&full_programs, k_stack.clone(), 64).unwrap();
+            assert!(!stack.bind_live(&full_programs, &[0, 64]).is_empty());
+            assert!(!stack.bind_live(&full_programs, &[1, 65]).is_empty());
+            assert!(!stack.has_live());
+            assert!(stack.bind_live(&full_programs, &[1, 4, 8, 16, 32, 48, 64]).is_empty());
+            assert!(stack.has_live());
+
+            let mut base = 0x4000_0000usize;
+            let mut buf = |bytes: usize| {
+                let b = Buffer { ptr: std::ptr::without_provenance_mut(base), bytes, device_id: 0, flags: 0 };
+                base += (bytes + 0xfff) & !0xfff;
+                b
+            };
+            let payloads: Vec<_> = k_stack.payloads.iter().map(|&bytes| buf(bytes)).collect();
+            let svhs: Vec<_> = k_stack.widths.iter().map(|&w| buf(w * 2)).collect();
+            let b = A8StackBuffers {
+                input: buf(64 * k_stack.input * 2),
+                suh: buf(k_stack.input * 2),
+                payloads: &payloads,
+                svhs: &svhs,
+                scratch: buf(stack.scratch_bytes()),
+                accumulator: buf(64 * k_stack.output * 4),
+                output: buf(64 * k_stack.output * 2),
+            };
+            let hdr_buf = buf(16);
+            let header = crate::DecodeStepHeaderDeviceRef::from_buffer(hdr_buf).unwrap();
+
+            // Unbound stack_exact fails closed with zero launches.
+            fixture.record_program_launches(&library).unwrap();
+            assert!(stack_exact.launch_live(16, b, Some(header), std::ptr::null_mut()).is_err());
+            assert!(fixture.program_launches(&library).unwrap().is_empty());
+
+            let live_ptr = header.live_rows_ptr() as usize;
+            let want_ptrs = [
+                vec![b.input.ptr as usize, b.suh.ptr as usize, b.scratch.ptr as usize, live_ptr],
+                payloads.iter().map(|p| p.ptr as usize)
+                    .chain([b.scratch.ptr as usize, b.accumulator.ptr as usize, live_ptr])
+                    .collect::<Vec<_>>(),
+                [b.accumulator.ptr as usize].into_iter()
+                    .chain(svhs.iter().map(|s| s.ptr as usize))
+                    .chain([b.output.ptr as usize, live_ptr])
+                    .collect::<Vec<_>>(),
+            ];
+            for rows in [1usize, 16, 64] {
+                fixture.record_program_launches(&library).unwrap();
+                stack.launch_live(rows, b, Some(header), std::ptr::null_mut()).unwrap();
+                let launches = fixture.program_launches(&library).unwrap();
+                assert_eq!(launches.len(), 3);
+                for (launch, want) in launches.iter().zip(&want_ptrs) {
+                    assert_eq!(launch.scalars[0], rows as u64);
+                    assert_eq!(launch.ptrs, *want);
+                }
+            }
+
+            // Header overlap and wrong device fail closed with zero launches.
+            let overlap = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer {
+                ptr: b.output.ptr, bytes: 16, device_id: 0, flags: 0,
+            }).unwrap();
+            let wrong_dev = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer {
+                device_id: 1, ..hdr_buf
+            }).unwrap();
+            fixture.record_program_launches(&library).unwrap();
+            assert!(stack.launch_live(16, b, Some(overlap), std::ptr::null_mut()).is_err());
+            assert!(stack.launch_live(16, b, Some(wrong_dev), std::ptr::null_mut()).is_err());
+            assert!(stack.launch_live(65, b, Some(header), std::ptr::null_mut()).is_err());
+            assert!(fixture.program_launches(&library).unwrap().is_empty());
+        }
     }
 }

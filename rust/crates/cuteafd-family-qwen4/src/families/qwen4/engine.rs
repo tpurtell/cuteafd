@@ -5795,10 +5795,14 @@ impl<'a> Qwen4Engine<'a> {
                     LocalRouted::Whole(whole) => whole.enqueue_phase(phase, index, t, input, routes,
                         w.live_buffer(&w.shared, h * 2), w.live_buffer(&w.delta, h * 2), self.execution_stream(),
                         &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen whole abort")),
-                    LocalRouted::Tp2(pair) => pair.borrow_mut().enqueue(self.active_owner.get(), index, t,
-                        match input { crate::shared::experts::rtx::ExpertInput::Fp8K32(ptr)
-                            | crate::shared::experts::rtx::ExpertInput::Bf16(ptr) => ptr }, routes,
-                        w.live(&w.shared, h * 2), w.live(&w.delta, h * 2)),
+                    LocalRouted::Tp2(pair) => {
+                        let (mut pair, owner) = (pair.borrow_mut(), self.active_owner.get());
+                        let ptr = match input { crate::shared::experts::rtx::ExpertInput::Fp8K32(ptr)
+                            | crate::shared::experts::rtx::ExpertInput::Bf16(ptr) => ptr };
+                        let (shared, out) = (w.live(&w.shared, h * 2), w.live(&w.delta, h * 2));
+                        if decode { pair.enqueue(owner, index, t, ptr, routes, shared, out) }
+                        else { pair.enqueue_prefill(owner, index, t, ptr, routes, shared, out) }
+                    }
                     LocalRouted::Heads(_) => anyhow::bail!("Qwen head-split experts run through heads_layers"),
                 } };
             }
@@ -7586,6 +7590,11 @@ mod owner_state_tests {
         assert!(front.contains("experts.mtp.as_ref().is_some_and(MtpExperts::wire)"));
         let dispatch = source.split_once("    fn moe_experts(").unwrap().1
             .split_once("    fn remote_front(").unwrap().0;
+        // A prefill step names its phase on every owner of the target's experts.
+        assert!(dispatch.contains("LocalRouted::Whole(whole) => whole.enqueue_phase(phase,"));
+        assert!(dispatch.contains("if decode { pair.enqueue(owner, index, t, ptr, routes, shared, out) }\n                        \
+            else { pair.enqueue_prefill(owner, index, t, ptr, routes, shared, out) }"));
+        assert!(include_str!("engine_heads.rs").contains("else { split.pair.enqueue_prefill("));
         // Whole MTP must select BF16 vs FP8 from uses_fp8_input(), never hardcoding Fp8K32.
         let whole_arm = dispatch.split_once("MtpExperts::Whole(whole) =>").unwrap().1
             .split_once("MtpExperts::Tp2(pair) =>").unwrap().0;

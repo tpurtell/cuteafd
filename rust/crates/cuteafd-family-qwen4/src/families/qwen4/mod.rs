@@ -4325,6 +4325,12 @@ fn score_fidelity(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engi
     Ok(())
 }
 
+/// Whether a step's second graphed run replayed each of the `captured` graphs of its first
+/// run once and captured none itself.
+fn replayed_every_capture(captured: u64, second_captures: u64, second_replays: u64) -> bool {
+    captured > 0 && second_captures == 0 && second_replays == captured
+}
+
 /// Multi-sequence 128-row verify + GDN/PLE commit + graphed replay oracle.
 /// Runs 32 independent sequences (4 verify tokens each = 128 rows) solo (1x4),
 /// batched 32x4 eager, and batched 32x4 graphed (capture + replay), committing
@@ -4389,12 +4395,17 @@ fn score_wide_batch(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4En
     let reserve = engine.configure_graph_cache()?;
     ensure!(reserve.iter().any(|&bytes| bytes > 0), "Qwen4 --wide-batch needs a nonzero graph reserve");
     engine.enable_lazy_graphs_for_golden()?;
-    let graph_counters = || -> (u64, u64) {
+    // A capture is counted once its step has completed and a poll has seen that, so settle
+    // the submitted step first: the difference is then that step's alone.
+    let graph_counters = || -> Result<(u64, u64)> {
+        engine.drain_state()?;
+        engine.poll_graph_cycles()?;
         let snaps = snapshots();
+        ensure!(snaps.iter().all(|s| s.pending_capture == 0), "Qwen4 --wide-batch graph captures not settled");
         let sum = |f: fn(&crate::shared::decode_graph::device::Counters) -> u64| -> u64 {
             snaps.iter().flat_map(|s| [Cycle::Verify, Cycle::Decode].into_iter().filter_map(|c| s.cycles.get(&c))).map(f).sum()
         };
-        (sum(|c| c.captures), sum(|c| c.hits))
+        Ok((sum(|c| c.captures), sum(|c| c.hits)))
     };
 
     let mut allocator = engine::Allocator::new(engine.pages, engine.slots, &opened.cfg);
@@ -4433,7 +4444,7 @@ fn score_wide_batch(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4En
         }
         let starts: Vec<usize> = placements.iter().map(|p| p.len).collect();
         let histories: Vec<_> = placements.iter().map(|p| p.history.clone()).collect();
-        let (caps_before, hits_before) = graph_counters();
+        let (caps_before, hits_before) = graph_counters()?;
         let logits = {
             let mut batch: Vec<(&mut engine::Qwen4Placement, &[u32])> = placements.iter_mut()
                 .zip(&samples).map(|(p, s)| (p, s.verify.as_slice())).collect();
@@ -4444,7 +4455,7 @@ fn score_wide_batch(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4En
             }
         };
         let values = logits.to_host(engine.library)?;
-        let (caps_after, hits_after) = graph_counters();
+        let (caps_after, hits_after) = graph_counters()?;
         ensure!(values.len() == TOTAL_ROWS * vocab, "Qwen4 wide-batch verify logits shape");
         let verify_rows: Vec<Vec<f32>> = values.chunks_exact(vocab).map(|r| r.to_vec()).collect();
         let accepted: Vec<(i32, usize, usize)> = placements.iter().zip(&samples).enumerate()
@@ -4504,8 +4515,9 @@ fn score_wide_batch(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4En
     let out = std::fs::OpenOptions::new().write(true).create_new(true).open(root.join("wide-batch-128.json"))?;
     serde_json::to_writer_pretty(out, &receipt)?;
 
-    ensure!(cap_caps > 0 && rep_caps == 0 && rep_hits > 0 && rep_hits == cap_caps,
-        "Qwen4 128-row graphed replay failed (cap=({cap_caps},{cap_hits}), rep=({rep_caps},{rep_hits}))");
+    ensure!(replayed_every_capture(cap_caps, rep_caps, rep_hits),
+        "Qwen4 128-row graphed replay failed: captures and replays were {cap_caps} and {cap_hits} in the first graphed step, \
+        {rep_caps} and {rep_hits} in the second");
     ensure!(solo_vs_eager_bit == TOTAL_ROWS,
         "Qwen4 rows verified alone and in the 128-row batch differ ({solo_vs_eager_bit}/{TOTAL_ROWS} bit-identical, top1 {solo_vs_eager_top1}, min_cos={solo_vs_eager_cos}, max_abs={solo_vs_eager_max})");
     ensure!(eager_vs_rep_bit == TOTAL_ROWS && cap_vs_rep_bit == TOTAL_ROWS && follow_cap_vs_rep_bit == SEQS,
@@ -4846,7 +4858,16 @@ mod resolved_settings_tests {
 
 #[cfg(test)]
 mod golden_tests {
-    use super::{fidelity_chunks, fidelity_windows, golden_logits};
+    use super::{fidelity_chunks, fidelity_windows, golden_logits, replayed_every_capture};
+
+    #[test]
+    fn wide_batch_replay_needs_every_capture_replayed_once() {
+        assert!(replayed_every_capture(49, 0, 49));
+        // Captures counted late, replay off, no graphs at all, one graph not replayed.
+        for (captured, captures, replays) in [(0, 0, 49), (49, 49, 0), (49, 0, 0), (0, 0, 0), (49, 0, 48)] {
+            assert!(!replayed_every_capture(captured, captures, replays));
+        }
+    }
 
     #[test]
     fn causal_fidelity_chunks_cover_next_token_positions_once() {

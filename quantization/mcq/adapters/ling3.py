@@ -165,8 +165,18 @@ class _Workspace:
         def bank(features):
             return torch.empty((rows, features), dtype=torch.float32, device=device)
         self.fused, self.activated, self.scaled = bank(intermediate * 2), bank(intermediate), bank(intermediate)
+        # FP32 sqrt(gamma) row weights reuse the leading rows of ``fused`` (unused during stage 0
+        # and dead once ``activate`` writes ``activated`` during stage 1): 0 extra workspace bytes.
+        self.gamma_sqrt = self.fused.reshape(-1)[:rows]
         self.outputs = bank(width)
+        # Stage-0 FP32 sqrt(gamma)-scaled inputs reuse ``outputs`` (only used by ``down`` during replay/forward).
+        self.scaled_in = self.outputs
         self._gate = self._gate_up = self._down = self._down_f32 = None
+
+    def scale(self, gamma):
+        weights = self.gamma_sqrt[:len(gamma)]
+        torch.clamp_min(gamma, 0.0, out=weights)
+        return weights.sqrt_()
 
     def activate(self, chunk, weights, limit):
         if self._gate is not weights["gate_proj"]:
@@ -211,13 +221,17 @@ class _Experts:
                 for part in PARTS}
 
     def capture(self, stage, chunk, weights, gamma, workspace):
+        # All routed-expert stages (gate_proj/up_proj and down_proj) scale observations by
+        # sqrt(gamma) so H_nat = sum_t g_t x_t x_t^T (stage-1 prior passes unit ones).
         if stage == 0:
-            return chunk
-        # The linear down output is route weighted. Its Hessian observations carry the same
-        # weight, including the hypothetical candidate routes of low-row recovery.
+            scale = workspace.scale(gamma)
+            scaled = workspace.scaled_in[:len(chunk)]
+            torch.mul(chunk, scale[:, None], out=scaled)
+            return scaled
         activation = workspace.activate(chunk, weights, self.limit)
+        scale = workspace.scale(gamma)
         scaled = workspace.scaled[:len(chunk)]
-        torch.mul(activation, gamma[:, None], out=scaled)
+        torch.mul(activation, scale[:, None], out=scaled)
         return scaled
 
     def down_input(self, chunk, weights, workspace):
@@ -241,14 +255,11 @@ class Adapter:
     whole_documents = False             # windowed calibration only (see _template.Adapter.whole_documents)
     numerics = ops.Numerics()
     """The L1b-frozen switches of the calibration forward; part of the numeric identity."""
-    candidate_gamma_contract = grouped.CANDIDATE_GAMMA_CONTRACT
-    """How low-row recovery picks candidates for this group-limited router; the writer records it
-    with every expert's selection, and it is part of the numeric identity."""
 
     @property
     def numeric_files(self):
-        """This file, the block arithmetic, the grouped recovery, the chunked KDA with the pinned
-        vendor function it runs, and the FP8 dequantization."""
+        """This file, the block arithmetic, the group-limited router eligibility, the chunked KDA
+        with the pinned vendor function it runs, and the FP8 dequantization."""
         return (__file__, ops.__file__, grouped.__file__, kda.__file__, sourcing.__file__,
                 self._vendor_module().__file__)
 
@@ -266,7 +277,7 @@ class Adapter:
         if not Path(module.__file__).resolve().is_relative_to(tree):
             raise ValueError(f"{module.__name__} is not imported from the pinned Transformers source")
         return dict(transformers=dict(revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"]),
-                    numerics=self.numerics.as_dict(), candidate_gamma_contract=self.candidate_gamma_contract)
+                    numerics=self.numerics.as_dict())
 
     def __init__(self, source, prompts, *, core_widths=(), expert_bits=4, units=None):
         """``prompts`` are the calibration token rows in corpus order; ``units`` restricts the pass
@@ -454,14 +465,11 @@ class Adapter:
             yield record["residual"], ops.mlp_input(record["residual"], module.w, self.config)
 
     def routes(self, module, context):
-        """The native group-limited top-k, then candidates from the token's own eligible groups."""
+        """The native group-limited top-k and their FP32 routing weights."""
         c = self.config
         for _, x in self._residuals(module, context):
-            scores, choice, ids, gamma = ops.route(x, module.w, c)
-            near, near_gamma = grouped.grouped_candidate_routes(
-                scores, choice, ids, groups=c.n_group, topk_group=c.topk_group, group_top=ops.GROUP_TOP,
-                norm_topk_prob=True, scale=c.routed_scaling_factor)
-            yield x, ids, gamma, near, near_gamma
+            _, _, ids, gamma = ops.route(x, module.w, c)
+            yield x, ids, gamma
 
     def expert_math(self, module, context):
         index, c = self._index(context.unit), self.config

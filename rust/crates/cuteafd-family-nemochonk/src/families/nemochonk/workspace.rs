@@ -283,6 +283,13 @@ impl<'a> Workspace<'a> {
         crate::shared::prefix::view(self.plane(plane)?, first * stride, rows * stride)
     }
 
+    /// `view`, which starts a plane, with at least `rows` rows of `stride` bytes: for kernels that read whole tiles.
+    pub fn widen(&self, view: Buffer, rows: usize, stride: usize) -> Result<Buffer> {
+        let planes = self.planes.values().filter(|p| p.ptr == view.ptr);
+        let plane = planes.max_by_key(|p| p.bytes).context("NemoChonk view does not start a plane")?;
+        crate::shared::prefix::view(*plane, 0, view.bytes.max(rows * stride))
+    }
+
     pub fn require_scratch(&self, program: &str, needed: usize) -> Result<()> {
         let charged = self.plane("scratch")?.bytes;
         if needed > charged {
@@ -665,6 +672,22 @@ mod tests {
             workspace::mtp_draft_staging_bytes(&cfg, 64, 1_048_576)?
         );
         assert!(step_carved.windows(2).all(|w| w[0].1 + w[0].2 <= w[1].1 && w[1].1 % 256 == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn widened_views_stay_inside_their_plane() -> Result<()> {
+        let cfg = nano_config();
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let ws = Workspace::mtp(Device { library: &library, id: 0 }, &cfg, 256, 64, 64)?;
+        let stride = cfg.dim * 2;
+        let x = ws.rows("x", 0, 4, cfg.dim, 2)?;
+        let wide = ws.widen(x, 16, stride)?;
+        assert_eq!((wide.ptr, wide.bytes), (x.ptr, 16 * stride));
+        assert_eq!(ws.widen(ws.rows("x", 0, 40, cfg.dim, 2)?, 16, stride)?.bytes, 40 * stride);
+        assert!(ws.widen(x, 65, stride).is_err());
+        assert!(ws.widen(ws.rows("x", 1, 4, cfg.dim, 2)?, 16, stride).is_err());
         Ok(())
     }
 

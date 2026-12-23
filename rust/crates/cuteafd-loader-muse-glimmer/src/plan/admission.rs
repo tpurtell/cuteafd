@@ -635,33 +635,175 @@ pub fn fitq_prefill_policy_with_manifest(
     Ok(fitq_prefill::Policy::Int8)
 }
 
-/// Adjust requested `DECODE_GRAPH_BUCKETS` for Wave 117 `#1111` prequant INT8 decode
-/// (`trellis_input_fitq_a8_decode` + `trellis_linear_fitq_a8_decode_prequant`), which has no
-/// `*_live` twins on SparkInfer `36ae6875`:
-/// - `exact` decode leaves `requested` untouched.
-/// - `int8` decode with `BucketsMode::On` fails closed cleanly.
-/// - `int8` decode with `BucketsMode::Auto` drops to `BucketsMode::Off` with an explicit note.
+fn manifest_has_output_live(
+    manifest: &serde_json::Value,
+    output_program: &str,
+    decode_rows: usize,
+) -> Result<bool> {
+    let entries = manifest["programs"]
+        .as_array()
+        .context("Glimmer manifest missing programs array")?;
+    let live_name = cuteafd_ffi::live_program_name(output_program);
+    let mut matches = entries
+        .iter()
+        .filter(|entry| entry["name"].as_str() == Some(live_name.as_str()));
+    let Some(entry) = matches.next() else {
+        return Ok(false);
+    };
+    ensure!(
+        matches.next().is_none(),
+        "Glimmer manifest contains duplicate {live_name} entry"
+    );
+    let has_live_ptr = entry["pointers"]
+        .as_array()
+        .and_then(|ptrs| ptrs.last())
+        .and_then(|p| p["name"].as_str())
+        == Some(cuteafd_ffi::LIVE_ROWS_POINTER);
+    ensure!(
+        entry["geometry"]["live_rows"].as_bool() == Some(true) && has_live_ptr,
+        "Glimmer manifest {live_name} has invalid live_rows ABI"
+    );
+    let cap = entry["capacity_rows"]
+        .as_u64()
+        .with_context(|| format!("Glimmer manifest {live_name} missing capacity_rows"))?
+        as usize;
+    ensure!(
+        cap >= decode_rows,
+        "Glimmer manifest {live_name} capacity {cap} below decode_rows {decode_rows}"
+    );
+    Ok(true)
+}
+
+/// Returns `Ok(None)` when every Muse-Glimmer dense projection has valid `*_a8_decode_live`
+/// (input + core) and `output_live` twins covering `decode_rows`, or `Ok(Some(missing_program))`
+/// when none of Glimmer's dense cores ship `*_a8_decode_live` twins (including manifests that carry
+/// only shared `K2048`/`K4096` input-step twins for another family such as `qwen4moe`) or an
+/// `output_live` twin is absent. Partial core twin sets or ABI mismatches fail closed.
+fn missing_dense_a8_decode_live(
+    manifest: &serde_json::Value,
+    dense: &[DenseProjectionStaging],
+    decode_rows: usize,
+) -> Result<Option<String>> {
+    let geometries = dense_geometries(dense);
+    let mut present = 0usize;
+    let mut first_missing: Option<String> = None;
+    for &(k, n, side) in &geometries {
+        if cuteafd_ffi::dense_trellis::validate_package_a8_decode_live_striped(
+            manifest,
+            k,
+            n,
+            side,
+            6,
+            "fitq_q4k6",
+            decode_rows,
+        )?
+        .is_some()
+        {
+            present += 1;
+        } else if first_missing.is_none() {
+            let policy = cuteafd_ffi::dense_trellis::DenseTrellisPolicy::from_geometry_metadata(
+                &manifest["families"]["dense_trellis_k6"],
+                k,
+                n,
+                side,
+                6,
+                "fitq_q4k6",
+            )?;
+            first_missing = Some(
+                policy
+                    .a8_decode
+                    .as_ref()
+                    .map(|names| cuteafd_ffi::live_program_name(&names.core))
+                    .unwrap_or_else(|| {
+                        format!("*_a8_decode_live (fitq_q4k6 K{k} N{n} side {side})")
+                    }),
+            );
+        }
+    }
+    ensure!(
+        present == 0 || present == geometries.len(),
+        "Muse-Glimmer FITQ2-K6 manifest ships partial A8 decode *_live twins ({present}/{}, missing {})",
+        geometries.len(),
+        first_missing.as_deref().unwrap_or("unknown")
+    );
+    if present == 0 {
+        return Ok(Some(
+            first_missing.unwrap_or_else(|| "*_a8_decode_live".to_owned()),
+        ));
+    }
+    for &(k, n, side) in &geometries {
+        let policy = cuteafd_ffi::dense_trellis::DenseTrellisPolicy::from_geometry_metadata(
+            &manifest["families"]["dense_trellis_k6"],
+            k,
+            n,
+            side,
+            6,
+            "fitq_q4k6",
+        )?;
+        if !manifest_has_output_live(manifest, &policy.output_program, decode_rows)? {
+            return Ok(Some(cuteafd_ffi::live_program_name(&policy.output_program)));
+        }
+    }
+    Ok(None)
+}
+
+/// Offline (`manifest = None`) `DECODE_GRAPH_BUCKETS` check for Muse-Glimmer FITQ decode:
+/// with `#1147` dense INT8 `*_live` twins, `exact` and `int8` both accept `off`/`auto`/`on`
+/// when planning without a manifest (concrete manifests are verified via
+/// [`buckets_for_fitq_decode_with_manifest`]).
 pub fn buckets_for_fitq_decode(
     requested: BucketsMode,
     decode: fitq_decode::Policy,
 ) -> Result<(BucketsMode, Option<String>)> {
-    if !decode.is_int8() {
+    buckets_for_fitq_decode_with_manifest(
+        requested,
+        decode,
+        None,
+        None,
+        FITQ_A8_DECODE_COMPILED_ROWS,
+    )
+}
+
+/// Adjust requested `DECODE_GRAPH_BUCKETS` for Muse-Glimmer FITQ INT8 decode (`#1111` + `#1147`):
+/// - `exact` decode or `BucketsMode::Off` leaves `requested` untouched.
+/// - `int8` decode with a manifest carrying complete, valid `*_a8_decode_live` + `output_live`
+///   twins (or offline without a manifest) leaves `requested` untouched (`auto` and `on` both run
+///   zero-waste bucketed live-row decode graphs across `1..=128` rows).
+/// - `int8` decode with a manifest lacking `*_live` twins fails closed on `BucketsMode::On` and
+///   drops `BucketsMode::Auto` to single fixed-width graphs with an explicit note.
+/// - Partial or ABI-mismatched `*_live` twins always fail closed.
+pub fn buckets_for_fitq_decode_with_manifest(
+    requested: BucketsMode,
+    decode: fitq_decode::Policy,
+    dense: Option<&[DenseProjectionStaging]>,
+    manifest: Option<&serde_json::Value>,
+    decode_rows: usize,
+) -> Result<(BucketsMode, Option<String>)> {
+    if !decode.is_int8() || requested == BucketsMode::Off {
         return Ok((requested, None));
     }
+    let missing = match (manifest, dense) {
+        (Some(manifest), Some(dense)) if !dense.is_empty() => {
+            missing_dense_a8_decode_live(manifest, dense, decode_rows)?
+        }
+        _ => None,
+    };
+    let Some(missing) = missing else {
+        return Ok((requested, None));
+    };
     match requested {
         BucketsMode::Off => Ok((BucketsMode::Off, None)),
         BucketsMode::Auto => Ok((
             BucketsMode::Off,
-            Some(
-                "EXL3_DECODE=int8 uses #1111 prequant input+core kernels without *_live twins; \
+            Some(format!(
+                "EXL3_DECODE=int8: installed manifest lacks {missing} (#1147); \
                  keeping single fixed-width decode graph"
-                    .into(),
-            ),
+            )),
         )),
         BucketsMode::On => anyhow::bail!(
-            "muse_glimmer: DECODE_GRAPH_BUCKETS=on is incompatible with EXL3_DECODE=int8 \
-             (#1111 prequant INT8 decode has no *_live twins on SparkInfer 36ae6875); \
-             set DECODE_GRAPH_BUCKETS=off/auto or EXL3_DECODE=exact"
+            "muse_glimmer: DECODE_GRAPH_BUCKETS=on with EXL3_DECODE=int8 requires {missing} \
+             (#1147), which this manifest lacks; rebuild with a live_rows-capable SparkInfer pin \
+             or set DECODE_GRAPH_BUCKETS=off or EXL3_DECODE=exact"
         ),
     }
 }
@@ -903,13 +1045,8 @@ fn validate_dense_live_manifest(
     manifest: &serde_json::Value,
     dense: &[DenseProjectionStaging],
     decode_policy: fitq_decode::Policy,
+    decode_rows: usize,
 ) -> Result<()> {
-    ensure!(
-        !decode_policy.is_int8(),
-        "muse_glimmer: DECODE_GRAPH_BUCKETS=on is incompatible with EXL3_DECODE=int8 \
-         (#1111 prequant INT8 decode has no *_live twins on SparkInfer 36ae6875); \
-         set DECODE_GRAPH_BUCKETS=off/auto or EXL3_DECODE=exact"
-    );
     let entries = manifest["programs"]
         .as_array()
         .context("Glimmer manifest missing programs array")?;
@@ -929,16 +1066,48 @@ fn validate_dense_live_manifest(
             6,
             "fitq_q4k6",
         )?;
-        for base in [
-            policy.native_input.as_str(),
-            policy.native.as_str(),
-            policy.output_program.as_str(),
-        ] {
+        if decode_policy.is_int8() {
+            cuteafd_ffi::dense_trellis::validate_package_a8_decode_live_striped(
+                manifest,
+                k,
+                n,
+                side,
+                6,
+                "fitq_q4k6",
+                decode_rows,
+            )?
+            .with_context(|| {
+                let missing = policy
+                    .a8_decode
+                    .as_ref()
+                    .map(|names| cuteafd_ffi::live_program_name(&names.core))
+                    .unwrap_or_else(|| {
+                        format!("*_a8_decode_live (fitq_q4k6 K{k} N{n} side {side})")
+                    });
+                format!(
+                    "Muse-Glimmer DECODE_GRAPH_BUCKETS=on with EXL3_DECODE=int8 requires {missing} \
+                     in manifest; set DECODE_GRAPH_BUCKETS=off or EXL3_DECODE=exact"
+                )
+            })?;
             ensure!(
-                has_live(base),
-                "Muse-Glimmer DECODE_GRAPH_BUCKETS=on requires {} in manifest",
-                cuteafd_ffi::live_program_name(base)
+                manifest_has_output_live(manifest, &policy.output_program, decode_rows)?,
+                "Muse-Glimmer DECODE_GRAPH_BUCKETS=on with EXL3_DECODE=int8 requires {} \
+                 (capacity >= {decode_rows}) in manifest; set DECODE_GRAPH_BUCKETS=off or \
+                 EXL3_DECODE=exact",
+                cuteafd_ffi::live_program_name(&policy.output_program)
             );
+        } else {
+            for base in [
+                policy.native_input.as_str(),
+                policy.native.as_str(),
+                policy.output_program.as_str(),
+            ] {
+                ensure!(
+                    has_live(base),
+                    "Muse-Glimmer DECODE_GRAPH_BUCKETS=on requires {} in manifest",
+                    cuteafd_ffi::live_program_name(base)
+                );
+            }
         }
     }
     Ok(())
@@ -1085,8 +1254,13 @@ pub fn solve_with_sms(
         fitq_dense,
         fitq_manifest,
     )?;
-    let (effective_buckets, decode_bucket_note) =
-        buckets_for_fitq_decode(opts.decode_graph_buckets, fitq_decode)?;
+    let (effective_buckets, decode_bucket_note) = buckets_for_fitq_decode_with_manifest(
+        opts.decode_graph_buckets,
+        fitq_decode,
+        fitq_dense,
+        fitq_manifest,
+        rows as usize,
+    )?;
     let graph_plan = resolve_graph_plan(
         effective_buckets,
         world,
@@ -1130,7 +1304,7 @@ pub fn solve_with_sms(
     };
     if decode_graph_buckets {
         if let (Some(manifest), Some(dense)) = (fitq_manifest, fitq_dense) {
-            validate_dense_live_manifest(manifest, dense, fitq_decode)?;
+            validate_dense_live_manifest(manifest, dense, fitq_decode, rows as usize)?;
         }
     }
     let rank_geometry = &kv.geometry.ranks[0];

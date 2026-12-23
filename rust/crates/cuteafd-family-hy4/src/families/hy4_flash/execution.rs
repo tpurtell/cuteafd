@@ -2219,6 +2219,8 @@ pub struct Hy4Engine<'a> {
     pub max_sequences: usize,
     pub max_context: usize,
     pub engram: Hy4EngramHost,
+    /// Digest of the second checkpoint the Engram tables come from, if any.
+    engram_source: Option<[u8; 32]>,
     pub skip_routed_experts: bool,
     pub dump_dir: Option<std::path::PathBuf>,
     max_seq_pages: usize,
@@ -2667,6 +2669,7 @@ impl<'a> Hy4Engine<'a> {
             max_sequences,
             max_context,
             engram,
+            engram_source: checkpoint.view.as_ref().and_then(|view| view.companion()).map(|source| source.digest()),
             skip_routed_experts,
             dump_dir: None,
             max_seq_pages: max_seq_pages.max(16),
@@ -3439,7 +3442,7 @@ impl<'a> Hy4Engine<'a> {
 
     pub fn prefix(&self) -> Result<Hy4Prefix<'a>> {
         let caches: Vec<Rc<Hy4CacheRank<'a>>> = self.ranks.iter().map(|r| r.cache.clone()).collect();
-        Hy4Prefix::new(caches, self.cfg.engram_pad_id, self.context_split)
+        Ok(Hy4Prefix::new(caches, self.cfg.engram_pad_id, self.context_split)?.with_engram_source(self.engram_source))
     }
 
     pub fn dump_state(&self, placement: &Hy4Placement) -> Result<Vec<super::cache::Hy4RankStateSnapshot>> {

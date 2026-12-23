@@ -4344,8 +4344,6 @@ def test_ling_one_rtx_accepts_auto_and_heads_attention(tmp_path, placement):
     ("SPECULATOR=mtp\nSPECULATOR_DEPTH=4\n", "Ling SPECULATOR_DEPTH must be 1 to 3"),
     ("VISION=spark\n", "Ling has no bundled media execution owner"),
     ("EMBEDDING=host\n", "ling3 serves GPU token embeddings only"),
-    ("PREFIX_PARTIAL=on\n", "Ling requires exact prefix frontiers"),
-    ("PREFILL_WAVES=4\n", "Ling PREFILL_WAVES must be 1 to 3"),
     ("CORE_VIEW=k8-compact\n", "CORE_VIEW=k8-compact is unsupported for ling3"),
     ("PREFILL_PACKING=exact\n", "PREFILL_PACKING is unsupported for ling3"),
 ])
@@ -4710,6 +4708,69 @@ def test_v41_validates_and_forwards_engram_placement_to_plan_and_serve(tmp_path:
 
 V41_EXL3_CONFIG = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "exl3"}}
 V41_ENGRAM = ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "8108c1f477ea07125394e8be834696f6f9b13cfe")
+
+
+HY4F_FITQ_CONFIG = {"model_type": "hy_v4_flash", "num_hidden_layers": 42, "mlp_layer_types": ["dense"] + ["sparse"] * 41,
+                    "quantization_config": {"quant_method": "fitq"}}
+HY4F_ENGRAM = ("wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC", "cc72179113573d751ed3245e3e58d3640694378d")
+HY4F_KEYS = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+
+
+def test_hy4_flash_engram_default_is_the_daemons() -> None:
+    settings = (ROOT / "rust/crates/cuteafd-core/src/launch_settings.rs").read_text()
+    common = (ROOT / "scripts/lib/release-common.sh").read_text()
+    for (rust, shell), value in zip((("HY4_FLASH_ENGRAM", "HY4_FLASH_ENGRAM_MODEL"),
+                                     ("HY4_FLASH_ENGRAM_REVISION", "HY4_FLASH_ENGRAM_MODEL_REVISION")), HY4F_ENGRAM):
+        assert f'pub const {rust}: &str = "{value}";' in settings
+        assert f"\n{shell}={value}\n" in common
+
+
+@pytest.mark.parametrize("keys, source", [
+    ("", HY4F_ENGRAM),
+    (f"ENGRAM_MODEL_REVISION={'c' * 40}\n", (HY4F_ENGRAM[0], "c" * 40)),
+    ("ENGRAM_MODEL_ID=test/engram\n", ("test/engram", "d" * 40)),
+])
+def test_hy4_flash_fitq_plans_and_serves_one_engram_source(tmp_path: Path, keys: str, source: tuple[str, str]) -> None:
+    """#1158: a FITQ 2.0 package takes FP8 tables and its vision tower from one snapshot, resolved once."""
+    _snapshot(tmp_path / "hf", source[0], {"model_type": "hy_v4_flash"}, source[1])
+    result = _family_launch_result(tmp_path, HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS + keys)
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan " in line and "--resolve-settings-only" not in line)
+    serve = shlex.join(_coordinator_launches(result.stderr)[0])
+    snapshot = tmp_path / "hf" / "hub" / f"models--{source[0].replace('/', '--')}" / "snapshots" / source[1]
+    assert {_kv_flag(line, "--engram-snapshot") for line in (plan, serve)} == {str(snapshot.resolve())}
+    assert f"Engram tables: {source[0]}@{source[1]}" in result.stdout
+
+
+@pytest.mark.parametrize("config, keys, error", [
+    (HY4F_FITQ_CONFIG, "", f"come from {HY4F_ENGRAM[0]}@{HY4F_ENGRAM[1]}, which is missing: download it (nest hf download "
+                           f"{HY4F_ENGRAM[0]} --revision {HY4F_ENGRAM[1]}) or set ENGRAM_MODEL_ID"),
+    (HY4F_FITQ_CONFIG, "ENGRAM_PLACEMENT=spark\n", "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint"),
+    ({**HY4F_FITQ_CONFIG, "quantization_config": {"quant_method": "exl3"}}, "ENGRAM_MODEL_ID=test/engram\n",
+     "has its own Engram tables; unset ENGRAM_MODEL_ID"),
+])
+def test_hy4_flash_refuses_an_unusable_engram_source_before_planning(tmp_path: Path, config: dict, keys: str, error: str) -> None:
+    result = _family_launch_result(tmp_path, config, "test/hy4f-fitq", HY4F_KEYS + keys)
+    assert result.returncode != 0 and error in result.stderr, result.stderr
+    assert not any("cuteafd plan " in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
+
+
+def test_hy4_flash_keeps_the_requested_vision_when_the_plan_finds_no_tower(tmp_path: Path) -> None:
+    """Off after an Auto request may mean a source without a tower; the daemon then names ENGRAM_MODEL_ID to image requests."""
+    _snapshot(tmp_path / "hf", HY4F_ENGRAM[0], {"model_type": "hy_v4_flash"}, HY4F_ENGRAM[1])
+    plan = {"placement_supported": True, "fits": True, "max_image_tokens": 1024, "encoder_plan_hash": "ab" * 32, "encoder": None}
+    config = {**HY4F_FITQ_CONFIG, "vision_config": {"model_type": "hy_v4_flash"}}
+    result = _family_launch_result(tmp_path, config, "test/hy4f-fitq", HY4F_KEYS.replace("VISION=off", "VISION=auto"), encoder_plan=plan)
+    assert result.returncode == 0, result.stderr
+    serve = shlex.join(_coordinator_launches(result.stderr)[0])
+    assert (_kv_flag(serve, "--vision"), _kv_flag(serve, "--requested-vision")) == ("off", "auto")
+
+
+def test_hy4_flash_spark_engram_refusal_is_the_loaders() -> None:
+    loader = (ROOT / "rust/crates/cuteafd-loader-hy4/src/families/hy4_flash/second_source.rs").read_text()
+    text = loader.split("SPARK_ENGRAM_UNSUPPORTED: &str = \"", 1)[1].split("\";", 1)[0]
+    refusal = "".join(line.lstrip() for line in text.replace("\\\n", "\n").splitlines())
+    assert refusal in (ROOT / "scripts/launch/run-family.sh").read_text()
 
 
 def test_v41_engram_default_is_the_daemons() -> None:
@@ -6591,6 +6652,17 @@ def test_nemochonk_refuses_invalid_speculator_and_depth(tmp_path, extra, message
     result = _nemochonk_launch(tmp_path, extra)
     assert result.returncode == 2 and message in result.stderr, result.stderr
     assert "serve-nemochonk --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("launch,name", [(_ling_launch, "Ling"), (_nemochonk_launch, "NemoChonk"), (_ergo_launch, "Ergo")])
+@pytest.mark.parametrize("setting,message", [
+    ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
+    ("PREFILL_WAVES=4", "PREFILL_WAVES must be 1 to 3"),
+])
+def test_exact_routed_launch_rejects_before_deployment(tmp_path, launch, name, setting, message):
+    result = launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=2\n{setting}\n")
+    assert result.returncode == 2 and f"{name} {message}" in result.stderr, result.stderr
+    assert "--deployment" not in result.stderr
 
 
 @pytest.mark.parametrize("rtx_layers,waves", [

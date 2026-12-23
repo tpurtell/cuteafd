@@ -77,16 +77,52 @@ def fitq2_name_pattern(model):
 
 
 def fitq2_core(name, source_repo, tensors):
-    """Bind the name to the stored core, including packages verified before core suffixes existed."""
+    """Bind the name to the stored core, including packages verified before core suffixes existed
+    and width-map packages with mixed or exact cores."""
     codes = {r["code"] if r["kind"] == "packed" else "plain8" for r in tensors.values()
              if r.get("role") in ("core", "head") and r.get("kind") in ("packed", "plain8")}
-    if len(codes) != 1:
-        raise ValueError(f"expected one FITQ 2.0 core code, got {sorted(codes)}")
-    code = codes.pop()
-    pattern = re.escape(model_name(source_repo)) + FITQ2_SUFFIX + _core_suffix(code)
+    model = re.escape(model_name(source_repo))
+    if len(codes) == 1:
+        code = codes.pop()
+        if code in FITQ2_CORES:
+            pattern = model + FITQ2_SUFFIX + _core_suffix(code)
+            if not re.fullmatch(pattern, name):
+                raise ValueError(f"invalid FITQ2 package name {name!r} for {source_repo} with core {code}")
+            return code
+        pattern = model + FITQ2_SUFFIX + f"(?:-{re.escape(code)})?"
+        if not re.fullmatch(pattern, name):
+            raise ValueError(f"invalid FITQ2 package name {name!r} for {source_repo} with core {code}")
+        return code
+    pattern = model + FITQ2_SUFFIX
     if not re.fullmatch(pattern, name):
-        raise ValueError(f"invalid FITQ2 package name {name!r} for {source_repo} with core {code}")
-    return code
+        kind = "exact" if not codes else f"mixed ({', '.join(sorted(codes))})"
+        raise ValueError(f"invalid FITQ2 package name {name!r} for {source_repo} with {kind} core")
+    return "exact" if not codes else "mixed"
+
+
+def fitq2_width_map_name(source_repo, bpw, *, core_codes=(), package_name=None):
+    """Package name for a width-map FITQ 2.0 run: explicit ``package_name`` or ``<Model>-FITQ2-<bpw>bpw``
+    (with a non-default single core suffix only when all quantized core/head modules share one ``FITQ2_CORES`` code)."""
+    model = model_name(source_repo)
+    codes = sorted(set(core_codes))
+    if package_name is not None:
+        if not isinstance(package_name, str) or not package_name:
+            raise ValueError("package_name must be a non-empty string")
+        if len(codes) == 1 and codes[0] in FITQ2_CORES:
+            pattern = re.escape(model) + FITQ2_SUFFIX + _core_suffix(codes[0])
+        elif len(codes) == 1:
+            pattern = re.escape(model) + FITQ2_SUFFIX + f"(?:-{re.escape(codes[0])})?"
+        else:
+            pattern = re.escape(model) + FITQ2_SUFFIX
+        if not re.fullmatch(pattern, package_name):
+            raise ValueError(
+                f"invalid FITQ2 package_name {package_name!r} for {source_repo} "
+                f"(expected {model}-FITQ2-<bpw>bpw or {model}-FITQ2-K<width> matching core {codes or ['exact']})"
+            )
+        return package_name
+    number = _decimal(bpw)
+    suffix = _core_suffix(codes[0]) if len(codes) == 1 and codes[0] in FITQ2_CORES else ""
+    return f"{model}-FITQ2-{number}bpw{suffix}"
 
 
 def _decimal(bits):

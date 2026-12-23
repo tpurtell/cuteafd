@@ -80,9 +80,10 @@ class Math:
         return {part: tensors[self.name(expert, part)][0] for part in PARTS}
 
     def capture(self, stage, chunk, weights, gamma, workspace):
+        scale = gamma.clamp_min(0.0).sqrt()[:, None]
         if stage == 0:
-            return chunk
-        return torch.relu(chunk.to(torch.bfloat16) @ weights["up"].T).float() * gamma[:, None]
+            return chunk * scale
+        return torch.relu(chunk.to(torch.bfloat16) @ weights["up"].T).float() * scale
 
     def down_input(self, chunk, weights, workspace):
         return torch.relu(chunk.to(torch.bfloat16) @ weights["up"].T)
@@ -203,8 +204,7 @@ class Adapter:
             scores = torch.sigmoid(hidden @ module[prefix + "gate.weight"].T)
             ids = scores.topk(TOP_K, dim=1, sorted=False).indices
             picked = scores.gather(1, ids)
-            near, near_gamma = calibrate.candidate_routes(scores, scores, ids, norm_topk_prob=True, scale=1.0)
-            yield hidden, ids, picked / picked.sum(dim=1, keepdim=True), near, near_gamma
+            yield hidden, ids, picked / picked.sum(dim=1, keepdim=True)
 
     def expert_math(self, module, context):
         return Math(DRAFT if context.unit == "mtp" else TARGET)

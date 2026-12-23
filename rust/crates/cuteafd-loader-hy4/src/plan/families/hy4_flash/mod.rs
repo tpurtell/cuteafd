@@ -210,9 +210,12 @@ impl Model {
             core_contract,
         )?;
 
+        let second_tables = checkpoint.view.as_ref().and_then(|view| view.companion())
+            .is_some_and(|source| source.engram_fp8().is_some());
         // Structural presence check on every target contract member.
         for (stem, contract) in &contracts {
-            if core.contains_key(stem) {
+            // `engram_placement` checks the tables of a second checkpoint; they are in no index.
+            if core.contains_key(stem) || contract.storage == Storage::MappedEngram && second_tables {
                 continue;
             }
             let name = if contract.bare { stem.clone() } else { format!("{stem}.weight") };
