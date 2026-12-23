@@ -28,7 +28,11 @@ const FUSED_EGRESS: &[&str] = &["x", "payload", "suh", "svh", "scratch", "output
 const FUSED_RAW: &[&str] = &["x", "payload", "suh", "scratch", "output"];
 const A8_FUSED: &[&str] = &["x", "suh", "payload", "scratch", "output"];
 mod a8_stack;
-pub use a8_stack::{package_a8_stack, A8Stack, A8StackBuffers, A8StackBundle, A8StackKey};
+pub use a8_stack::{
+    declared_programs as a8_stack_declared_programs, package_a8_stack, A8Stack, A8StackBuffers,
+    A8StackBundle, A8StackKey, SHARED_GATE_UP_INPUT, SHARED_GATE_UP_JOINED_ACT,
+    SHARED_GATE_UP_STACK, SHARED_GATE_UP_WIDTHS,
+};
 
 /// Split-K partial tiles the FITQ A8 GEMM keeps (`_fitq_a8._A8_SK_MAX_TILES`).
 const A8_SPLIT_K_MAX_TILES: usize = 160;
@@ -2567,6 +2571,40 @@ impl DenseTrellisPolicy {
         }
         Ok(())
     }
+    /// Every full `dense_trellis_k6_*` program name referenced by this row policy
+    /// (excluding grouped siblings, which live under [`GroupedPolicy`]).
+    pub fn program_names(&self) -> Vec<String> {
+        // Destructure exhaustively so adding a new program field to DenseTrellisPolicy
+        // requires accounting for it here at compile time.
+        let Self {
+            shape: _,
+            input: _,
+            output: _,
+            side: _,
+            bits: _,
+            codebook: _,
+            native,
+            native_input,
+            output_program,
+            fused_program,
+            fused_f32_program,
+            a8_program,
+            a8_decode,
+        } = self;
+        let mut names = vec![
+            format!("dense_trellis_k6_{native_input}"),
+            format!("dense_trellis_k6_{native}"),
+            format!("dense_trellis_k6_{output_program}"),
+        ];
+        for stem in [fused_program, fused_f32_program, a8_program].into_iter().flatten() {
+            names.push(format!("dense_trellis_k6_{stem}"));
+        }
+        if let Some(a8) = a8_decode {
+            names.push(format!("dense_trellis_k6_{}", a8.input));
+            names.push(format!("dense_trellis_k6_{}", a8.core));
+        }
+        names
+    }
     /// Fused K8 decode program matching this policy's sharded side and requested output dtype.
     pub fn fused_program_for(&self, output_dtype: TrellisDType) -> Option<&str> {
         if self.bits != 8 { return None; }
@@ -2786,6 +2824,50 @@ pub struct A8Bundle {
     /// The programs of one launch, in order.
     pub programs: Vec<String>,
     pub capacity_rows: usize, pub scratch: usize,
+}
+
+/// Every full `dense_trellis_k6_*` non-`_live` program name declared in
+/// `families.dense_trellis_k6` metadata (`row_policies`, `static_row_policies`,
+/// `a8_decode_stacks` plus the `shared_gate_up` joined activation, `v41_programs`,
+/// and `mul1_programs`). Standalone alternate-dtype egress without a matching row
+/// policy is classified separately from per-program geometry (`shared_trellis_egress_role`).
+/// Fails closed on missing or malformed policy/stack metadata.
+pub fn declared_manifest_programs(
+    core: &serde_json::Value,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    use anyhow::{ensure, Context};
+    let mut names = std::collections::BTreeSet::new();
+    let policies = core["row_policies"]
+        .as_array()
+        .context("dense_trellis_k6 row_policies missing")?;
+    for value in policies {
+        let policy = DenseTrellisPolicy::parse(value)?;
+        names.extend(policy.program_names());
+        if let Some(grouped) = GroupedPolicy::parse(value)? {
+            names.extend([grouped.native_input, grouped.native, grouped.output_program]);
+        }
+    }
+    if let Some(static_policies) = core.get("static_row_policies") {
+        let static_policies = static_policies
+            .as_array()
+            .context("dense_trellis_k6 static_row_policies must be an array")?;
+        for value in static_policies {
+            let policy = DenseTrellisPolicy::parse(value)?;
+            ensure!(
+                policy.fused_program.is_none()
+                    && policy.fused_f32_program.is_none()
+                    && policy.a8_program.is_none()
+                    && policy.a8_decode.is_none()
+                    && GroupedPolicy::parse(value)?.is_none(),
+                "dense_trellis_k6 static_row_policies cannot declare fused, a8, a8_decode, or grouped programs"
+            );
+            names.extend(policy.program_names());
+        }
+    }
+    names.extend(a8_stack::declared_programs(core)?);
+    names.extend(crate::v41_core::only_v41(core)?);
+    names.extend(crate::mul1_dense::only_mul1(core)?);
+    Ok(names)
 }
 
 /// Offline admission view of a FITQ projection's A8 prefill program, or `None` when its row
@@ -5665,6 +5747,127 @@ mod a8_tests {
             let exact = manifest(row(book, bits, side, false), vec![]);
             assert_eq!(validate_package_a8(&exact, 4096, 1024, side, bits, book, 64).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn declared_manifest_programs_collects_every_dense_section_and_fails_closed() {
+        use std::collections::BTreeSet;
+        let core = json!({
+            "row_policies": [
+                {
+                    "shape": "kda_qkvg_tp2", "input_features": 7168, "output_features": 6144,
+                    "sharded_side": 1, "codebook": "mcg",
+                    "native_input": "trellis_input_k7168_bf16",
+                    "native_program": "trellis_kda_qkvg_tp2_mcg",
+                    "output_program": "trellis_output_n6144_bf16",
+                    "grouped": {
+                        "groups": 4, "max_rows": 4096,
+                        "native_input": "trellis_input_k7168_bf16_g4",
+                        "native_program": "trellis_kda_qkvg_tp2_mcg_g4",
+                        "output_program": "trellis_output_n6144_bf16_g4"
+                    }
+                },
+                {
+                    "shape": "glimmer_q", "input_features": 6656, "output_features": 4096,
+                    "sharded_side": 1, "codebook": "fitq_q4k6",
+                    "native_input": "trellis_input_k6656_bf16_fitq2",
+                    "native_program": "trellis_glimmer_q_fitq_q4k6",
+                    "output_program": "trellis_output_n4096_bf16",
+                    "a8_program": "trellis_glimmer_q_fitq_q4k6_a8",
+                    "a8_decode_input": "trellis_input_k6656_fitq_q4k6_a8_decode",
+                    "a8_decode_program": "trellis_glimmer_q_fitq_q4k6_a8_decode"
+                },
+                {
+                    "shape": "qwen4moe_kv_shared_gate_up", "input_features": 2048, "output_features": 512,
+                    "sharded_side": 1, "bits": 8, "codebook": "fitq_plain8",
+                    "native_input": "trellis_input_k2048_bf16_fitq2",
+                    "native_program": "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8",
+                    "output_program": "trellis_output_n512_bf16",
+                    "fused_program": "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_fused",
+                    "fused_f32_program": "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_fused_f32",
+                    "a8_decode_input": "trellis_input_k2048_fitq_plain8_a8_decode",
+                    "a8_decode_program": "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_a8_decode"
+                }
+            ],
+            "static_row_policies": [
+                {
+                    "shape": "ergo_qkv", "input_features": 8192, "output_features": 10240,
+                    "sharded_side": 1, "bits": 6, "codebook": "mul1",
+                    "native_input": "trellis_input_k8192_bf16",
+                    "native_program": "trellis_ergo_qkv_mul1_static",
+                    "output_program": "trellis_output_n10240_bf16"
+                }
+            ],
+            "a8_decode_stacks": [
+                {
+                    "stack": "shared_gate_up", "input_features": 2048, "output_widths": [512, 512],
+                    "bits": 6, "codebook": "fitq_q4k6",
+                    "input_program": "trellis_input_k2048_fitq_q4k6_a8_decode",
+                    "input_owner": 8192,
+                    "core_program": "trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode",
+                    "output_program": "trellis_output_qwen4moe_shared_gate_up"
+                },
+                {
+                    "stack": "qkv_index", "input_features": 2048, "output_widths": [8192, 512, 512, 640],
+                    "bits": 8, "codebook": "fitq_plain8",
+                    "input_program": "trellis_input_qwen4moe_qkv_index_fitq_plain8_a8_decode",
+                    "input_owner": 9856,
+                    "core_program": "trellis_qwen4moe_qkv_index_fitq_plain8_k8_a8_decode",
+                    "output_program": "trellis_output_qwen4moe_qkv_index"
+                }
+            ],
+            "v41_programs": ["v41_h128_ingress_bf16"],
+            "mul1_programs": ["mul1_decode_k6_s1_i2048_o248320_f32"]
+        });
+        let declared = declared_manifest_programs(&core).unwrap();
+        let expected: BTreeSet<String> = [
+            "trellis_input_k7168_bf16",
+            "trellis_kda_qkvg_tp2_mcg",
+            "trellis_output_n6144_bf16",
+            "trellis_input_k7168_bf16_g4",
+            "trellis_kda_qkvg_tp2_mcg_g4",
+            "trellis_output_n6144_bf16_g4",
+            "trellis_input_k6656_bf16_fitq2",
+            "trellis_glimmer_q_fitq_q4k6",
+            "trellis_output_n4096_bf16",
+            "trellis_glimmer_q_fitq_q4k6_a8",
+            "trellis_input_k6656_fitq_q4k6_a8_decode",
+            "trellis_glimmer_q_fitq_q4k6_a8_decode",
+            "trellis_input_k2048_bf16_fitq2",
+            "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8",
+            "trellis_output_n512_bf16",
+            "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_fused",
+            "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_fused_f32",
+            "trellis_input_k2048_fitq_plain8_a8_decode",
+            "trellis_qwen4moe_kv_shared_gate_up_fitq_plain8_k8_a8_decode",
+            "trellis_input_k8192_bf16",
+            "trellis_ergo_qkv_mul1_static",
+            "trellis_output_n10240_bf16",
+            "trellis_input_k2048_fitq_q4k6_a8_decode",
+            "trellis_qwen4moe_shared_gate_up_fitq_q4k6_a8_decode",
+            "trellis_output_qwen4moe_shared_gate_up",
+            "trellis_input_qwen4moe_qkv_index_fitq_plain8_a8_decode",
+            "trellis_qwen4moe_qkv_index_fitq_plain8_k8_a8_decode",
+            "trellis_output_qwen4moe_qkv_index",
+            "qwen4moe_shared_act_joined",
+            "v41_h128_ingress_bf16",
+            "mul1_decode_k6_s1_i2048_o248320_f32",
+        ]
+        .into_iter()
+        .map(|stem| format!("dense_trellis_k6_{stem}"))
+        .collect();
+        assert_eq!(declared, expected);
+
+        // Fail closed on missing row_policies, static_row_policies carrying a8_decode, or bad stacks.
+        assert!(declared_manifest_programs(&json!({})).is_err());
+        let mut static_a8_decode = core.clone();
+        static_a8_decode["static_row_policies"][0]["codebook"] = json!("fitq_q4k6");
+        static_a8_decode["static_row_policies"][0]["a8_decode_input"] = json!("in_a8d");
+        static_a8_decode["static_row_policies"][0]["a8_decode_program"] = json!("core_a8d");
+        assert!(declared_manifest_programs(&static_a8_decode).is_err());
+        let mut bad_stacks = core.clone();
+        bad_stacks["a8_decode_stacks"] = json!("not_an_array");
+        assert!(declared_manifest_programs(&bad_stacks).is_err());
     }
 }
 
