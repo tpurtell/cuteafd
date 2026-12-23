@@ -708,3 +708,53 @@ def test_local_loader_rejects_repinned_inconsistency(tmp_path, monkeypatch, faul
     error = "another calibration panel" if fault == "panel" else "duplicate or misplaced"
     with pytest.raises(ValueError, match=error):
         pc.load_local_token_records(local, inventory_sha256=pin, public_root=tmp_path)
+
+
+def test_v5_pinned_whole_calibration(tmp_path, monkeypatch):
+    assert pc.V5_COMPONENTS == {"code", "tools", "chat", "structured", "exam", "long_context", "multilingual", "raw"}
+    items = _pack_tool_tiers(tmp_path, monkeypatch)
+    root = tmp_path / "C"
+    path = root / "manifest.json"
+    report = json.loads(path.read_bytes())["splits"]["calibration"]
+    pins = dict(checkpoint="Qwen/Qwen4-35B-A3B", revision="c93e56b88723044caa5fb44d752795e41f7a0cc8")
+    manifest = dict(schema=pc.V5_PREPARED_SCHEMA, status="passed", **pins, tokenizer=dict(vocab_size=256),
+                    **{key: report[key] for key in ("tokens", "records", "sha256")})
+    path.write_bytes(pc.canonical(manifest))
+    pins["manifest_sha256"] = pc.sha256_file(path)
+    with pytest.raises(ValueError, match="components"):
+        pc.load_v5_token_records(root, **pins)
+    monkeypatch.setattr(pc, "V5_COMPONENTS", {"tools"})
+    rows = pc.load_v5_token_records(root, **pins)
+    assert [(r["id"], r["component"], r["input_ids"]) for r in rows] == items
+    for schema in (None, pc.PREPARED_SCHEMA, pc.V5_PREPARED_SCHEMA):
+        with pytest.raises(ValueError):
+            pc.load_token_records(root, schema=schema)
+    for key, value in (("checkpoint", "zai-org/GLM-5.3-Flash-BF16"), ("revision", pc.V3_PANEL.revision),
+                       ("revision", None), ("manifest_sha256", pc.V4_INVENTORY_SHA256)):
+        with pytest.raises(ValueError):
+            pc.load_v5_token_records(root, **{**pins, key: value})
+
+    def rejects_repinned(corrupted):
+        path.write_bytes(pc.canonical(corrupted))
+        with pytest.raises(ValueError):
+            pc.load_v5_token_records(root, **dict(pins, manifest_sha256=pc.sha256_file(path)))
+
+    for target, key, bad in (("row", "offset", 1), ("row", "split", "heldout"),
+                             ("row", "input_ids_sha256", report["sha256"]),
+                             ("manifest", "sha256", pins["manifest_sha256"]),
+                             ("manifest", "tokens", report["tokens"] - 1),
+                             ("manifest", "tokenizer", dict(vocab_size=1))):
+        corrupted = deepcopy(manifest)
+        (corrupted["records"][0] if target == "row" else corrupted)[key] = bad
+        rejects_repinned(corrupted)
+
+    # Validate shape before indexing nested fields or hashing record identities.
+    for malformed in (None, [], dict(manifest, tokenizer=[]), dict(manifest, records={}),
+                      dict(manifest, sha256=[]), dict(manifest, records=[None])):
+        rejects_repinned(malformed)
+    for key in manifest:
+        rejects_repinned({k: v for k, v in manifest.items() if k != key})
+    row = manifest["records"][0]
+    for key in ("id", "component", "input_ids_sha256", "offset", "tokens"):
+        for bad_row in ({k: v for k, v in row.items() if k != key}, dict(row, **{key: []})):
+            rejects_repinned(dict(manifest, records=[bad_row, *manifest["records"][1:]]))
