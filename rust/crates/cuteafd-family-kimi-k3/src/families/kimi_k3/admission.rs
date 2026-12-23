@@ -3882,11 +3882,13 @@ pub(super) mod tests {
                 .collect()
         };
 
-        // Prefix ending at layer 59 has one portable mapping (64 MiB H2D staging).
-        // Compute its SM120 charge independently of the planner. Pin the other
-        // owners, including DECODE_STEP_HEADER, separately from both table rows.
-        let mapped = (64_u64 << 20).div_ceil(512);
-        let tables = mapped.next_multiple_of(2 << 20);
+        // At Ready, the 64-row selector has a device output and an equally
+        // sized portable landing alongside the 64 MiB H2D staging buffer.
+        // Charge the mappings separately before rounding their combined slab.
+        let selector_output = 64_u64 * 12;
+        let landing = selector_output.div_ceil(512);
+        let staging = (64_u64 << 20).div_ceil(512);
+        let tables = (landing + staging).next_multiple_of(2 << 20);
         for (adm, non_table_bytes) in [
             (&admitted_decode_eager, 93_338_387_244),
             (&admitted_prefill, 93_338_452_780),
@@ -3897,8 +3899,8 @@ pub(super) mod tests {
                 .filter(|item| item.category == Category::Runtime
                     && item.group == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
                 .map(|item| item.bytes).collect::<Vec<_>>();
-            assert_eq!(charges, [mapped, tables - mapped]);
-            assert_eq!(total_bytes(adm), non_table_bytes + tables);
+            assert_eq!(charges, [landing, staging, tables - landing - staging]);
+            assert_eq!(total_bytes(adm), non_table_bytes + selector_output + tables);
         }
 
         // The 65,536 B (64 KiB) difference between prefill and decode_eager
