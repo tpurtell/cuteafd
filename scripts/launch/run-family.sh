@@ -449,7 +449,7 @@ if [[ -n $idle_park ]]; then
 fi
 shared_env_args+=("${wait_env_args[@]}")
 shared_worker_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill" -e "CUTEAFD_THERMAL=$(get THERMAL on)"
-  "${wait_env_args[@]}")
+  "${wait_env_args[@]}" "${spark_graph_env[@]}")
 # A Spark worker binds its reply kernels from the same selection as the coordinator's plan.
 if [[ -n $spark_prefill_reply_format ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT=$spark_prefill_reply_format")
@@ -617,8 +617,24 @@ release_profile_spark_wrapper "$(get PROFILE_SPARK)" "$(get PROFILE_SPARK_RANKS)
 spark_profile_wrapper=(${RELEASE_PROFILE_WRAPPER[@]+"${RELEASE_PROFILE_WRAPPER[@]}"})
 spark_profile_wrapper_args=(${RELEASE_PROFILE_WRAPPER_DOCKER_ARGS[@]+"${RELEASE_PROFILE_WRAPPER_DOCKER_ARGS[@]}"})
 }
+# Both deployment paths have already called release_reject_unused_keys. The
+# family registry decides which reserves are supported. Build each device's
+# arguments once so the plan charges exactly what the launch requests.
+shared_graph_reserve_args() {
+  local key value
+  gpu_graph_env=()
+  for key in GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP; do
+    value="$(get "$key")"
+    [[ -z "$value" ]] || gpu_graph_env+=(-e "CUTEAFD_$key=$value")
+  done
+  spark_graph_env=()
+  value="$(get SPARK_GRAPH_RESERVE)"
+  [[ -z "$value" ]] || spark_graph_env+=(-e "CUTEAFD_SPARK_GRAPH_RESERVE=$value")
+  plan_profile_env=("${gpu_graph_env[@]}" "${spark_graph_env[@]}")
+}
 shared_graph_census_args() {
-graph_census_args=()
+local graph_trace
+graph_census_args=("${gpu_graph_env[@]}")
 graph_policy_args=()
 case "$(get GRAPH_PREWARM on)" in
   on) ;;
@@ -638,16 +654,10 @@ if [[ "$graph_donor_cold_lag" =~ [1-9] ]]; then
   [[ "$graph_donor_always" == on ]] || release_die 'GRAPH_DONOR_COLD_LAG requires GRAPH_DONOR_ALWAYS=on when non-zero'
   graph_policy_args+=(--graph-donor-cold-lag "$graph_donor_cold_lag")
 fi
-if [[ "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5 || "$family" == glm5_flash || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == deepseek_v4 || "$family" == deepseek_v41 || "$family" == qwen3_5 || "$family" == muse_spark || "$family" == step5 || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash || "$family" == lfm3 || "$family" == muse_glimmer || "$family" == ergo || "$family" == ling3 || "$family" == nemochonk ]]; then
-  local key graph_trace
-  for key in GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP; do
-    [[ -z "$(get "$key")" ]] || graph_census_args+=(-e "CUTEAFD_$key=$(get "$key")")
-  done
-  graph_trace="$(get GRAPH_TRACE)"
-  if [[ -n "$graph_trace" ]]; then
-    [[ "$graph_trace" == /* && -d "$(dirname "$graph_trace")" ]] || { printf '%s\n' 'GRAPH_TRACE needs an absolute path in an existing directory' >&2; exit 2; }
-    graph_census_args+=(-v "$(dirname "$graph_trace"):/run/cuteafd-graph-trace" -e "CUTEAFD_GRAPH_TRACE=/run/cuteafd-graph-trace/$(basename "$graph_trace")")
-  fi
+graph_trace="$(get GRAPH_TRACE)"
+if [[ -n "$graph_trace" ]]; then
+  [[ "$graph_trace" == /* && -d "$(dirname "$graph_trace")" ]] || { printf '%s\n' 'GRAPH_TRACE needs an absolute path in an existing directory' >&2; exit 2; }
+  graph_census_args+=(-v "$(dirname "$graph_trace"):/run/cuteafd-graph-trace" -e "CUTEAFD_GRAPH_TRACE=/run/cuteafd-graph-trace/$(basename "$graph_trace")")
 fi
 if [[ "${CUTEAFD_GRAPH_CENSUS:-}" == 1 ]]; then
   [[ -n "$wip_layout" ]] || { printf '%s\n' 'Graph census requires a WIP build' >&2; exit 2; }
@@ -664,17 +674,6 @@ if [[ -n "${CUTEAFD_GRAPH_EAGER:-}" ]]; then
   [[ "$CUTEAFD_GRAPH_EAGER" == layer_row ]] || { printf '%s\n' 'Graph eager override must be layer_row' >&2; exit 2; }
   [[ "${CUTEAFD_GRAPH_CENSUS:-}" != 1 ]] || { printf '%s\n' 'Graph eager A/B requires census timing disabled' >&2; exit 2; }
   graph_census_args+=(-e CUTEAFD_GRAPH_EAGER=layer_row)
-fi
-}
-# The graph reserve keys for the plan container (plan_profile_env), so it charges what the server will hold.
-shared_plan_graph_env_args() {
-plan_profile_env=()
-if [[ "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5 || "$family" == glm5_flash || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == deepseek_v4 || "$family" == deepseek_v41 || "$family" == qwen3_5 || "$family" == muse_spark || "$family" == step5 || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash || "$family" == lfm3 || "$family" == muse_glimmer || "$family" == ergo || "$family" == ling3 || "$family" == nemochonk ]]; then
-  local key
-  for key in GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP SPARK_GRAPH_RESERVE; do
-    [[ "$family" != kimi_k3 || "$key" != SPARK_GRAPH_RESERVE ]] || continue
-    [[ -z "$(get "$key")" ]] || plan_profile_env+=(-e "CUTEAFD_$key=$(get "$key")")
-  done
 fi
 }
 # API keys, the live console and usage records: arguments for the serve command
@@ -1098,7 +1097,7 @@ fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
 readiness_args=(--require-ready)
 [[ -z "$wip_slot" ]] || readiness_args=()
-shared_plan_graph_env_args
+shared_graph_reserve_args
 count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
   --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
@@ -2193,9 +2192,6 @@ if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
 fi
 # Docker options only the Spark expert workers take (their environment and mounts).
 spark_worker_env=""
-if [[ ( "$family" == mimo_v2 || "$family" == glm5 || "$family" == glm5_flash || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == deepseek_v41 ) && -n "$(get SPARK_GRAPH_RESERVE)" ]]; then
-  spark_worker_env+=" -e $(printf '%q' "CUTEAFD_SPARK_GRAPH_RESERVE=$(get SPARK_GRAPH_RESERVE)")"
-fi
 # Options only the Spark expert workers take.
 spark_worker_args=""
 # Snapshot of a model id (and optional revision) inside the containers.
@@ -3829,7 +3825,7 @@ audio_encoder_hash=""
   # Only the environment switches are forwarded: the plan writes no reports, so
   # it neither needs nor creates PROFILE_DIR (shared_profile_args owns that, and
   # it still runs after the Spark profile validation below).
-  shared_plan_graph_env_args
+  shared_graph_reserve_args
   plan_profile_env+=("${ring_profile_env[@]}")
   release_profile_docker_args "$(get PROFILE)" "$(get PROFILE_DIR)" "$(hostname -s)" "$(get PROFILE_SPARK)"
   plan_profile_mount=0
