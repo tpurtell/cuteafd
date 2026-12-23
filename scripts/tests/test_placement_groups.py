@@ -126,10 +126,10 @@ def test_archive_dense_rejects_changed_recipe():
         _archive_dense(header, pin)
 
 
-def _measurements(archives, layout, reference):
+def _measurements(archives, layout, reference, jobs=JOBS):
     for kind, (root, metadata) in archives.items():
         observed = set()
-        for job, context in zip(JOBS[kind], metadata["exports"], strict=True):
+        for job, context in zip(jobs[kind], metadata["exports"], strict=True):
             name, exporter, args = job
             assert [context["exporter"], context["args"]] == [exporter, args]
             raw = {k.removeprefix(name + "/"): v for k, v in metadata["program_records"].items()
@@ -162,18 +162,18 @@ def _measurements(archives, layout, reference):
             k for k in metadata["program_records"] if not k.startswith("pmul/")}
 
 
-def _command(scope):
-    entries = JOBS["all" if scope == "all" else "v4"]
+def _command(scope, jobs=JOBS):
+    entries = jobs["all" if scope == "all" else "v4"]
     lookup = "programs" if scope == "all" else scope
     (command,) = [(exporter, args) for name, exporter, args in entries if name == lookup]
     return command
 
 
-def _evidence_request(name, owner, context, raw, data):
+def _evidence_request(name, owner, context, raw, data, jobs=JOBS):
     # Scope these test jobs to recorded compiler inputs. They are never live discovery declarations.
     reads = {path: digest for record in raw.values() for path, digest in record["source_reads_sha256"].items()}
     if "catalog.json" in data:
-        recipe = normalizer.recipe(identity.parse(data["catalog.json"]), *_command(name.split("/", 1)[0]))
+        recipe = normalizer.recipe(identity.parse(data["catalog.json"]), *_command(name.split("/", 1)[0], jobs))
     else:
         recipe = [context["exporter"], context["args"], name.split("/", 1)[1]]
     return store.Job.request(owner, name, recipe,
@@ -309,6 +309,78 @@ def _check_reader_snapshot(reference, archives, selection, groups, snapshot):
         batch=reference["batch"], root=str(snapshot.directory.parents[2]), selection=selection.selection_xxh128,
         set=set_id, receipt=snapshot.receipt_xxh128,
         receipt_bytes=snapshot.receipt_bytes, max_index_bytes=records.MAX_INDEX_BYTES, views_sha256=views)).decode())
+
+
+# Independent of cutover pins. Supply CUTEAFD_GROUP_TEST_B{121,122}_{ALL,V4}
+# in a checkout containing the reviewed engine commits and their shared fork pin.
+ADDITIVE_PAIR = (
+    {
+        "batch": 121,
+        "jobs": "42f4fe513ecb44b2ebb06b6679ff680a91b6b0e888cd0d5c70e0cbb625e65185",
+        "all": "5cd0530cff7d25db75c15f935b3318bb7fe145da4af1da92ad84175d7c9610ae",
+        "v4": "1b299f7c70fe1682a1cbeaa71c776e7e646bb4ef0c4fe7a61f1e87dff2d52c19",
+        "dense_recipe_sha256": "929cfc8295432e65a7b630af9b07b6bd68bb524625ba183c6e2424dfaba0507e",
+        "groups": "bb883dd38ad43c79bafd635051fa34e995bcbaf12d94e775e76afc12d9ee5450",
+    },
+    {
+        "batch": 122,
+        "jobs": "1c2e86ea15d1a4865adceb98388cb643ffadc639e0320cb24eaf99266744695e",
+        "all": "bb6356cd69e89d0981c7b5b714bdd7c09cb282d7c748d9ae72aa267cff50bcb0",
+        "v4": "b2272351a5c2447a1aae099724f37222d060237de8df2c3d9649c3f946eed027",
+        "dense_recipe_sha256": "9c576ea1486653f71b47d6909fe70c2a8da0b9e0aaaf436bb90f9cc83db5cc70",
+        "groups": "cffeb86f0442103646eada8989179b87abcfc1579e38d069f68ff6702f263571",
+    },
+)
+
+
+def test_retained_additive_group_transition(tmp_path):
+    """Replay the pre-Ergo and Ergo measurements through the real group store."""
+    if not any(os.getenv(f"CUTEAFD_GROUP_TEST_B{ref['batch']}_{kind}")
+               for ref in ADDITIVE_PAIR for kind in ("ALL", "V4")):
+        pytest.skip("requires retained waves 121 and 122")
+    root = tmp_path / "placement-offline"
+    root.mkdir()
+    receipts = {}
+    previous = {}
+    for ref in ADDITIVE_PAIR:
+        archives = {}
+        for kind in ("all", "v4"):
+            path = Path(os.environ[f"CUTEAFD_GROUP_TEST_B{ref['batch']}_{kind.upper()}"])
+            archives[kind] = path, _archive(path, ref[kind])
+        commit, = {meta["engine_commit"] for _, meta in archives.values()}
+        raw = subprocess.check_output(["git", "show", f"{commit}:scripts/build/placement-jobs.json"], cwd=ROOT)
+        assert hashlib.sha256(raw).hexdigest() == ref["jobs"]
+        jobs = json.loads(raw)
+        rows = _measurements(archives, {"packages": []}, ref, jobs)
+        workers = {}
+        current = {}
+        for row in rows:
+            job = _evidence_request(*row, jobs=jobs)
+            assert job.name not in current
+            current[job.name] = job
+            workers[job] = row[2:]
+        assert hashlib.sha256(identity.canonical(sorted(current))).hexdigest() == ref["groups"]
+        if previous:
+            assert previous.keys() < current.keys()
+            assert current.keys() - previous.keys() == {"all/programs/ergo"}
+            assert all(current[name].reads_xxh128 != job.reads_xxh128 for name, job in previous.items())
+        report = store.plan_reuse(root, workers, receipts)
+        assert report["counts"] == dict(build=len(current), reuse=0, blocked=0, verify=0)
+        calls = []
+
+        def worker(job):
+            calls.append(job.name)
+            return workers[job]
+
+        groups = [store.produce(root, job, worker) for job in workers]
+        assert calls == list(current)
+        receipts = {group.job.identity(): group.receipt_xxh128 for group in groups}
+        assert len(receipts) == len(current)
+        assert store.plan_reuse(root, workers, receipts)["reusable"] == receipts
+        print(f"Wave {ref['batch']} rebuilt {len(previous)}, new {len(current)-len(previous)}, "
+              f"verified reusable {len(receipts)}")
+        previous = current
+        del archives, workers
 
 
 def test_retained_pair_reuse(tmp_path):
