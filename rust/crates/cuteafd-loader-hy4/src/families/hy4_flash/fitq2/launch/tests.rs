@@ -224,3 +224,30 @@ fn a_measured_start_admits_the_plan() -> Result<()> {
     }
     Ok(())
 }
+
+/// A report without a layout opens the launch and solves the memory too, and is refused without the programs.
+#[test]
+fn a_report_without_a_layout_is_checked_as_well() -> Result<()> {
+    let input = PlanInput::open_view_with_families(&installed().view, crate::FAMILIES)?;
+    let report = |programs: &std::path::Path| {
+        let host = SimulatedHost::raptor();
+        input.plan(&PlanOptions { coordinator_budget_bytes: host.gpu_bytes, coordinator_gpu_budget_bytes: host.gpu_bytes,
+            placement: ExpertPlacement::from_spark_ranks(0), draft_ownership: Some(DraftOwnership::BundledDfly2),
+            inventory_host_memory: host.layout().host_memory, inventory_workspace_manifest: Some(programs.to_owned()), ..Default::default() })
+    };
+    let checked = report(&installed().programs)?;
+    assert!(checked.memory_layout.is_none() && checked.executable(), "{:?}", checked.hints);
+    assert!(checked.fitq2.as_ref().unwrap().resident_accounting.is_some());
+
+    // A build without the experts' programs, and no build at all.
+    let other = tempfile::tempdir()?;
+    let alone = other.path().join("PROGRAMS.json");
+    std::fs::copy(&installed().programs, &alone)?;
+    for (programs, says) in [(alone, "no expert programs"), (other.path().join("missing.json"), "missing.json")] {
+        let refused = report(&programs)?;
+        assert!(!refused.fits && !refused.placement_supported && !refused.executable() && !refused.wip_launchable());
+        assert!(refused.fitq2.as_ref().unwrap().resident_accounting.is_none());
+        assert!(refused.hints.iter().any(|hint| hint.what.contains(says)), "{says}: {:?}", refused.hints);
+    }
+    Ok(())
+}

@@ -917,6 +917,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     prefill.waves,
                 )?;
                 let mut admission = match &launch {
+                    // Only for expert layers on the Sparks: the tables of a FITQ 2.0 package stay on the coordinator.
                     Some(launch) => {
                         let budgets = spark_bytes.iter().map(|&bytes| Ok(usize::try_from(bytes)?)).collect::<Result<Vec<_>>>()?;
                         super::fitq2::experts::admit_sparks(&view, &launch.catalog, &launch.bank, &working, model_adm, &budgets)?

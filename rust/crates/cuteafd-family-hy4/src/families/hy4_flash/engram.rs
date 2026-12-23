@@ -820,6 +820,27 @@ mod tests {
         Ok(())
     }
 
+    /// Sparks cannot open the second checkpoint that a FITQ 2.0 package takes its tables from. With peers for the
+    /// tables alone, `auto` keeps the tables on the coordinator, so the start asks no Spark for expert layers.
+    #[test]
+    fn peers_for_the_tables_alone_leave_a_fitq2_package_local() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let view = cuteafd_loader_hy4::families::hy4_flash::fitq2::fixture::install(dir.path(), |_| None).view;
+        let checkpoint = Checkpoint::open_view(&view)?;
+        let cfg = Hy4FlashConfig::from_hf(&checkpoint.config)?;
+        let resolve = |placement| {
+            let args = parse_serve(&["--engram-peers", "127.0.0.1:19441,127.0.0.1:19442", "--engram-placement", placement])?;
+            assert!(args.peers.is_empty());
+            resolve_runtime_engram_plan_with(&args, &checkpoint, &cfg, 1, Some(&[64 << 30, 64 << 30]), None, None, |_| Ok(()))
+        };
+        let plan = resolve("auto")?;
+        assert!(plan.table_only && !plan.is_spark() && plan.coordinator_plan.is_none());
+        assert!(plan.decision.reason.contains("second checkpoint"), "{}", plan.decision.reason);
+        let error = format!("{:#}", resolve("spark").err().context("Sparks got the tables")?);
+        assert!(error.contains("second checkpoint"), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn runtime_startup_lifecycle_handles_4_layer_spark_attach_spot_check_auto_decline_reconcile_and_warm() -> Result<()> {
         let _lock = reconcile::test_remote_arena_lock();
