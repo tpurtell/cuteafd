@@ -1408,13 +1408,7 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
                                     )));
                                 }
                                 match entry.kind.as_str() {
-                                    "int8row" if entry.layer != -1 => {
-                                        return Err(M::Error::custom(format!(
-                                            "{MANIFEST}: {name} int8row tensor belongs to no layer, not to layer {}",
-                                            entry.layer
-                                        )));
-                                    }
-                                    "exact" | "signs" | "int8row" => {
+                                    "exact" | "signs" => {
                                         if entry.code.is_some() {
                                             return Err(M::Error::custom(format!(
                                                 "{MANIFEST}: {name} {} tensor cannot declare packed code",
@@ -3622,19 +3616,30 @@ mod tests {
         let mut missing = tensors.clone();
         missing.as_object_mut().unwrap().remove("model.layers.0.mlp.experts.1.down");
         assert!(resolve(&cfg, missing).is_err());
-        let mut coded = tensors;
+        let mut coded = tensors.clone();
         coded["in.model.layers.0.mlp.experts.0.down"]["code"] = json!("fq6");
         assert!(resolve(&cfg, coded).is_err());
+        // Nor does an 8-bit table, whatever layer it states.
+        for layer in [0, -1] {
+            let mut table = tensors.clone();
+            table["model.layers.0.mlp.experts.0.down"] =
+                json!({"kind": "int8row", "layer": layer, "role": "embedding", "shape": [512, 256]});
+            assert!(resolve(&cfg, table).is_err(), "layer {layer}");
+        }
 
-        // A dense model may store its embedding the same way, but no layer's weights.
+        // The loader takes 8-bit tables from no dense family (`fitq2_forms`): not as the embedding, and not
+        // as a layer's weights that claim to belong to no layer.
         let dense = fitq2_dense_config("future_dense", 1);
         let core = json!({"kind": "packed", "code": "fq6", "layer": 0, "role": "core", "shape": [512, 256]});
         let table = |name: &str, layer: i64| json!({
             "model.layers.0.mlp.down_proj.weight": core.clone(),
             name: {"kind": "int8row", "layer": layer, "role": "embedding", "shape": [1024, 256]}
         });
-        assert_eq!(resolve(&dense, table("model.embed_tokens.weight", -1)).unwrap().expert_bpw, 6.0);
-        assert!(resolve(&dense, table("model.layers.0.mlp.up_proj.weight", 0)).is_err());
+        for (name, layer) in [("model.embed_tokens.weight", -1), ("model.layers.0.mlp.up_proj.weight", -1),
+            ("model.layers.0.mlp.up_proj.weight", 0)] {
+            let error = resolve(&dense, table(name, layer)).unwrap_err().to_string();
+            assert!(error.contains(&format!("{name} unsupported dense tensor kind int8row")), "{error}");
+        }
     }
 
     #[test]

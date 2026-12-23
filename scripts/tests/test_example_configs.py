@@ -1709,7 +1709,7 @@ HY4F_FITQ2 = "wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw"
 
 
 def test_hy4_flash_fitq2_configs_are_unpinned_until_the_package_is_published() -> None:
-    """#1184: without a pin, the installed sweeps skip an absent package (budget_cli.rs draft_config_exemption).
+    """#1184: without a pin, the installed sweep skips an absent package (budget_cli.rs draft_config_exemption).
 
     When it is published, pin MODEL_REVISION in all three configs and drop FAMILY.
     """

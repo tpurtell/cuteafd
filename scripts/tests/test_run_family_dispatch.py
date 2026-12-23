@@ -4778,18 +4778,26 @@ def test_hy4_flash_fitq_plan_without_programs_says_how_to_build_them(
 
 
 @pytest.mark.parametrize("wip", [False, True])
-def test_hy4_flash_fitq_on_an_older_image_says_how_to_build_a_slot(tmp_path: Path, wip: bool) -> None:
-    """#1184: an image from before the package format fails while planning, with a message about something else."""
+@pytest.mark.parametrize("message, status, shown", [
+    ("Error: /snap takes no separate Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION", 1, True),
+    ("error: unexpected argument '--engram-snapshot' found", 2, True),
+    ("docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock.", 125, False),
+    ("Error: fitq_manifest.json: duplicate tensor record lm_head.weight", 1, False),
+])
+def test_hy4_flash_fitq_failed_plan_keeps_its_error_and_names_a_slot_only_for_an_old_image(
+        tmp_path: Path, message: str, status: int, shown: bool, wip: bool) -> None:
+    """#1184: only an image from before the package format gets the build hint."""
     _snapshot(tmp_path / "hf", HY4F_ENGRAM[0], {"model_type": "hy_v4_flash"}, HY4F_ENGRAM[1])
-    planner = tmp_path / "old_planner.py"
+    planner = tmp_path / "failing_planner.py"
     planner.write_text("import sys\nif '--resolve-settings-only' in sys.argv: print('{}')\n"
-                       "else: sys.exit('takes no separate Engram tables')\n")
+                       f"else: print({message!r}, file=sys.stderr); sys.exit({status})\n")
     result = _family_launch_result(tmp_path, HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS,
                                    extra_args=("--wip", "hy4f-test") if wip else (),
                                    extra_env={"STUB_DEPLOYMENT": str(planner)})
-    assert result.returncode != 0 and "takes no separate Engram tables" in result.stderr, result.stderr
-    assert (HY4F_BUILD_HINT in result.stderr) == (not wip), result.stderr
+    assert result.returncode == status and result.stderr.count(message) == 1, (result.returncode, result.stderr)
+    assert (HY4F_BUILD_HINT in result.stderr) == shown, result.stderr
     assert "docker run -d" not in result.stderr
+    assert not list(tmp_path.rglob("plan-errors.*"))
 
 
 def test_hy4_flash_keeps_the_requested_vision_when_the_plan_finds_no_tower(tmp_path: Path) -> None:

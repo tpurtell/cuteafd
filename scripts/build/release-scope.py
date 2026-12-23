@@ -169,6 +169,11 @@ def _scoped_hf_environ(environ):
                 os.environ[key] = previous
 
 
+# Packages (and their family) whose expert programs only a WIP slot has. Their example configs select no
+# programs for the shared placement inputs, installed or not. budget_cli.rs exempts them for the same reason.
+BUILT_ON_REQUEST = {'wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw': 'hy4_flash'}
+
+
 def entry_scopes(repo, entry, environ=None):
     wip = scopes_module(repo)
     if 'fitq_packages' in entry:
@@ -183,10 +188,9 @@ def entry_scopes(repo, entry, environ=None):
     # Resource reservations do not override smoke's config/set topology.
     if entry.get('family'):
         values['FAMILY'] = entry['family']
-    # The config inventory (export-placement-inputs.py) passes bare configs. A draft without a pinned
-    # checkpoint selects no programs there: they would depend on what is installed on the host.
-    if 'name' not in entry and not values.get('MODEL_REVISION'):
-        return wip.config_family(values), values, wip.family_scopes([], wip.read_config)
+    # The config inventory (export-placement-inputs.py) passes bare configs, release entries have a name.
+    if 'name' not in entry and values.get('MODEL_ID') in BUILT_ON_REQUEST:
+        return BUILT_ON_REQUEST[values['MODEL_ID']], values, wip.family_scopes([], wip.read_config)
     with _scoped_hf_environ(environ):
         # The pinned local Nano qualification profiles also feed offline placement
         # inventories. Only this exact checkpoint can supply a missing config.

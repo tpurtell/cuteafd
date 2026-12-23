@@ -3849,15 +3849,27 @@ audio_encoder_hash=""
     done < <(compgen -e CUTEAFD_DIAG_)
   fi
   nest_snapshots_available "$snapshot" ${draft_snapshot:+"$draft_snapshot"}
-  plan_json="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
-    "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
-    "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
-    --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}")" || {
+  deployment_plan() {
+    docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
+      "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
+      "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
+      --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
+  }
+  if [[ -z "${build_hint:-}" ]]; then
+    plan_json="$(deployment_plan)"
+  else
+    # An image from before the package format fails with a message about something else. Its error stays
+    # as it is, and so does the exit status; only such an image gets the hint.
+    plan_errors="$(mktemp "$plan_config_dir/plan-errors.XXXXXX")"
+    plan_json="$({ deployment_plan 2>&1 >&3 3>&- | tee "$plan_errors" >&2; exit "${PIPESTATUS[0]}"; } 3>&1)" || {
       plan_status=$?
-      # An older image does not know the package at all; its own message names another cause.
-      [[ -z "${build_hint:-}" || -n "$wip_slot" ]] || echo "cuteafd release: $build_hint" >&2
+      ! grep -qE "takes no separate Engram tables; unset ENGRAM_MODEL_ID|unexpected argument '--engram-snapshot'" "$plan_errors" ||
+        echo "cuteafd release: $build_hint" >&2
+      rm -f "$plan_errors"
       exit "$plan_status"
     }
+    rm -f "$plan_errors"
+  fi
   if [[ -n "${build_hint:-}" ]] && jq -e 'any(.report.hints[]?; tostring | contains("no expert programs"))' <<<"$plan_json" >/dev/null; then
     echo "cuteafd release: $build_hint" >&2
   fi
