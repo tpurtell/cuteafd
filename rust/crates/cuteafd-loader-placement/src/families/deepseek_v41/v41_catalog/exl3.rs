@@ -3,10 +3,14 @@
 //! EXL3 modules; they carry no Engram tables, which come from a companion checkpoint.
 use super::*;
 use crate::formats::trellis_core::{read_projections, CoreContract, CoreProjection, CoreSplit, CoreWeightLayout};
-use crate::plan::checkpoint::{companion::hub_source, Checkpoint, CheckpointTensor, CheckpointView, Companion, CoreView};
+use crate::plan::checkpoint::{companion::without_engram_source, Checkpoint, CheckpointTensor, CheckpointView, Companion,
+    CoreView, EngramSource};
 
 pub const FAMILY: &str = "deepseek_v41";
 const TABLES: &str = "Engram tables (ENGRAM_MODEL_ID, ENGRAM_MODEL_REVISION)";
+/// The official checkpoint the EXL3 ones were quantized from.
+pub static SOURCE: EngramSource = EngramSource { purpose: TABLES,
+    model: cuteafd_core::launch_settings::V41_ENGRAM, revision: cuteafd_core::launch_settings::V41_ENGRAM_REVISION };
 /// `attn.wo_a` is eight independent groups; EXL3 stores each as its own module.
 const GROUPED: &str = ".attn.wo_a";
 const GROUPS: usize = 8;
@@ -66,17 +70,10 @@ fn refuse_own_tables(view: &CheckpointView) -> Result<()> {
 /// Select `view`'s Engram source. `explicit` is the snapshot the launcher resolved; without one an EXL3
 /// checkpoint takes the pinned official checkpoint of its own hub cache. Any other checkpoint takes none.
 pub fn with_engram_source(view: CheckpointView, explicit: Option<&Path>) -> Result<CheckpointView> {
-    if !needs_engram_source(&view)? {
-        ensure!(explicit.is_none(), "{} takes no separate Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION",
-            view.snapshot().display());
-        return Ok(view);
-    }
+    if !needs_engram_source(&view)? { return without_engram_source(view, explicit); }
     refuse_own_tables(&view)?;
     let layers = engram_layers(&view.config()?);
-    let snapshot = match explicit {
-        Some(snapshot) => snapshot.to_path_buf(),
-        None => default_engram_snapshot(view.snapshot())?,
-    };
+    let snapshot = SOURCE.select(view.snapshot(), explicit)?;
     let companion = Companion::open(&snapshot, TABLES,
         |name| engram_tensor(&layers, name, "embed.") || engram_tensor(&layers, name, "wkv."))?;
     view.with_companion(companion, |name| engram_tensor(&layers, name, "wkv."))
@@ -156,24 +153,6 @@ pub fn check_engram_projections(view: &CheckpointView) -> Result<()> {
         })?;
     }
     Ok(())
-}
-
-fn default_engram_snapshot(checkpoint: &Path) -> Result<PathBuf> {
-    // A hub snapshot is HF_HOME/hub/models--ORG--NAME/snapshots/REVISION.
-    let home = hub_source(checkpoint).and_then(|_| checkpoint.ancestors().nth(4)).map(Path::to_path_buf);
-    resolve_engram_snapshot(None, None, home.as_deref())
-}
-
-/// The downloaded snapshot `ENGRAM_MODEL_ID` and `ENGRAM_MODEL_REVISION` name. The pinned revision
-/// belongs to the default model only; another model without a revision takes its `main`.
-pub fn resolve_engram_snapshot(model: Option<&str>, revision: Option<&str>, hf_home: Option<&Path>) -> Result<PathBuf> {
-    use cuteafd_core::launch_settings::{V41_ENGRAM, V41_ENGRAM_REVISION};
-    let model = model.unwrap_or(V41_ENGRAM);
-    let revision = revision.or((model == V41_ENGRAM).then_some(V41_ENGRAM_REVISION));
-    cuteafd_loader_io::resolve_snapshot_at_revision(model, hf_home, revision)
-        .and_then(|found| found.snapshot_path.context("no such snapshot"))
-        .with_context(|| format!("{TABLES}: {model}{} is not downloaded; run `nest hf download {model}{}`",
-            revision.map_or(String::new(), |r| format!("@{r}")), revision.map_or(String::new(), |r| format!(" --revision {r}"))))
 }
 
 /// The V4.1 configuration of an EXL3 checkpoint: the official contract it declares it was

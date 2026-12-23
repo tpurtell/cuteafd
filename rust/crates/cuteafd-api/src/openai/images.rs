@@ -78,7 +78,7 @@ fn guard_part(
         )?;
     } else {
         if is_image && !loaded.vision {
-            return Err("this deployment has no image input; launch with VISION=auto");
+            return Err(loaded.vision_refusal.unwrap_or("this deployment has no image input; launch with VISION=auto"));
         }
         if is_audio && !loaded.audio {
             return Err("this deployment has no audio input; launch with AUDIO=auto");
@@ -531,13 +531,18 @@ mod guard_tests {
             assert_eq!(body["data"][0]["capabilities"],
                 json!({"vision":false,"audio":false,"json_schema":true,"strict_tools":true}));
         }
+        // A checkpoint without a tower says so: VISION=auto would not help.
+        let refused = ModelProfile::default().without_vision(Some("no tower here")).capabilities;
+        let image = || json!({"messages":[{"content":[{"type":"image_url"}]}]});
+        assert!(guard_content(&mut image(), MediaCapabilities { vision: false, ..refused }).unwrap_err().contains("no tower here"));
+        assert!(guard_content(&mut image(), MediaCapabilities::default()).unwrap_err().contains("VISION=auto"));
         let v41 = ModelProfile::default();
         assert!(v41.capabilities.vision);
         assert!(!v41.capabilities.audio);
         assert!(guard_content(&mut json!({"messages":[{"content":[{"type":"image_url"}]}]}), v41.capabilities).is_ok());
         assert!(guard_content(&mut json!({"messages":[{"content":[{"type":"input_audio"}]}]}), v41.capabilities).is_err());
         // Extra media-trigger keys with real values on non-owning parts must be rejected even when encoders are loaded.
-        let both = MediaCapabilities { vision: true, audio: true };
+        let both = MediaCapabilities { vision: true, audio: true, vision_refusal: None };
         for key in ["image", "image_url", "video", "video_url", "audio", "audio_url", "input_audio"] {
             for real in [json!("https://example.com/m"), json!({"url":"https://example.com/m"}), json!(true), json!([1]), json!(0)] {
                 let mut text_part = json!({"messages":[{"content":[{"type":"text","text":"hi", key: real.clone()}]}]});
@@ -564,7 +569,7 @@ mod guard_tests {
     #[test]
     fn unset_non_owning_media_keys_are_stripped_and_nested_output_media_reports_clear_error() {
         let none = MediaCapabilities::default();
-        let both = MediaCapabilities { vision: true, audio: true };
+        let both = MediaCapabilities { vision: true, audio: true, vision_refusal: None };
         let empty_values = [json!(null), json!(""), json!({}), json!([]), json!(false)];
         let media_keys = ["image", "image_url", "video", "video_url", "audio", "audio_url", "input_audio"];
 

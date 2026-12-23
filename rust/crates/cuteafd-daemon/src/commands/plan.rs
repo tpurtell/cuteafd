@@ -1867,8 +1867,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let role_inventory = args.files || args.fetch || args.role.is_some();
     // A role's file list names the source as its own snapshot (`attach_snapshots`).
     let view = if role_inventory { view } else {
-        let engram = engram_source(&args, &view)?;
-        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::with_engram_source(view, engram.as_deref())?
+        with_engram_source(&args, view)?
     };
     let input = if role_inventory { None } else { Some(cuteafd_loader::plan::open_view(&view)?) };
     let inventory;
@@ -2107,21 +2106,40 @@ fn launch_config(path: Option<&std::path::Path>) -> Result<std::collections::BTr
 /// The Engram source a coordinator of `view` opens: `--engram-snapshot`, the config's, or the pinned default in
 /// `--hf-home`. None leaves the default to the checkpoint's own hub cache.
 fn engram_source(args: &PlanArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<Option<PathBuf>> {
-    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::{needs_engram_source, resolve_engram_snapshot};
     if args.engram_snapshot.is_some() { return Ok(args.engram_snapshot.clone()); }
-    let configured = configured_engram(args, &launch_config(args.config.as_deref())?)?;
+    let (source, needed) = engram_source_of(view)?;
+    let configured = configured_engram(source, args, &launch_config(args.config.as_deref())?)?;
     if configured.is_some() { return Ok(configured); }
     let Some(home) = &args.hf_home else { return Ok(None) };
-    needs_engram_source(view)?.then(|| resolve_engram_snapshot(None, None, Some(home))).transpose()
+    needed.then(|| source.resolve(None, None, Some(home))).transpose()
+}
+
+/// Where `view`'s family takes Engram tables from, and whether this checkpoint needs them.
+fn engram_source_of(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView)
+    -> Result<(&'static cuteafd_loader_placement::plan::checkpoint::EngramSource, bool)> {
+    use cuteafd_loader_hy4::families::hy4_flash::second_source;
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
+    Ok(if second_source::is_hy4_flash(view)? { (&second_source::SOURCE, second_source::needs_source(view)?) }
+        else { (&exl3::SOURCE, exl3::needs_engram_source(view)?) })
+}
+
+/// `view` with the second checkpoint its family needs; any other checkpoint takes none.
+fn with_engram_source(args: &PlanArgs, view: cuteafd_loader_placement::plan::checkpoint::CheckpointView)
+    -> Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
+    use cuteafd_loader_hy4::families::hy4_flash::second_source;
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
+    let snapshot = engram_source(args, &view)?;
+    if second_source::is_hy4_flash(&view)? { second_source::with_source(view, snapshot.as_deref(), args.vision) }
+    else { exl3::with_engram_source(view, snapshot.as_deref()) }
 }
 
 /// The Engram source a config names; None leaves the pinned default to the checkpoint.
-fn configured_engram(args: &PlanArgs, cfg: &std::collections::BTreeMap<String, String>) -> Result<Option<PathBuf>> {
+fn configured_engram(source: &cuteafd_loader_placement::plan::checkpoint::EngramSource, args: &PlanArgs, cfg: &std::collections::BTreeMap<String, String>) -> Result<Option<PathBuf>> {
     let key = |name: &str| cfg.get(name).filter(|value| !value.is_empty()).map(String::as_str);
     let (model, revision) = (key("ENGRAM_MODEL_ID"), key("ENGRAM_MODEL_REVISION"));
     if model.is_none() && revision.is_none() { return Ok(None); }
     let home = args.hf_home.clone().unwrap_or_else(default_hf_home);
-    cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::resolve_engram_snapshot(model, revision, Some(&home)).map(Some)
+    source.resolve(model, revision, Some(&home)).map(Some)
 }
 
 fn spark_hosts_count(cfg: &std::collections::BTreeMap<String, String>) -> Result<Option<usize>> {
@@ -2694,10 +2712,10 @@ fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifes
         if let Some(path) = path.as_ref().filter(|_| enabled) { manifest.additional_snapshots.push(manifest_standalone(path, role)?); }
     }
     if coordinator {
-        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::with_engram_source;
-        if let Some(companion) = with_engram_source(view.clone(), engram_source(args, view)?.as_deref())?.companion() {
-            let files = companion.shards().into_iter().map(|shard| Ok(std::path::Path::new(shard)
-                .strip_prefix(companion.snapshot())?.to_string_lossy().into_owned())).collect::<Result<_>>()?;
+        if let Some(companion) = with_engram_source(args, view.clone())?.companion() {
+            let mut files = companion.shards().into_iter().map(|shard| Ok(std::path::Path::new(shard)
+                .strip_prefix(companion.snapshot())?.to_string_lossy().into_owned())).collect::<Result<std::collections::BTreeSet<_>>>()?;
+            if companion.engram_fp8().is_some() { files.insert(cuteafd_loader_placement::plan::checkpoint::mc::MC_MANIFEST.into()); }
             manifest.additional_snapshots.push(cuteafd_loader_plan::plan::files::manifest_from_files(
                 companion.snapshot(), "engram".into(), files)?);
         }
@@ -6327,7 +6345,8 @@ mod tests {
         assert_eq!(shards, ["model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"]);
 
         // A config names another source once; its revision is not the default model's.
-        let configured = |text: &str| configured_engram(&args, &text.lines().filter_map(|line| line.split_once('='))
+        let v41 = &cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::SOURCE;
+        let configured = |text: &str| configured_engram(v41, &args, &text.lines().filter_map(|line| line.split_once('='))
             .map(|(key, value)| (key.to_owned(), value.to_owned())).collect());
         assert_eq!(configured("ENGRAM_MODEL_ID=\nENGRAM_MODEL_REVISION=").unwrap(), None);
         let pinned = home.path().join(format!("hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/{V41_ENGRAM_REVISION}"));
@@ -6356,6 +6375,46 @@ mod tests {
         assert!(pinned.starts_with(home.path()) && pinned.ends_with(V41_ENGRAM_REVISION), "{}", pinned.display());
         args.hf_home = None;
         assert_eq!(engram_source(&args, &original_view(local.path())).unwrap(), None);
+    }
+
+    #[test]
+    fn hy4_flash_takes_the_same_settings_with_its_own_default() {
+        use cuteafd_core::launch_settings::{HY4_FLASH_ENGRAM, HY4_FLASH_ENGRAM_REVISION};
+        use cuteafd_loader_hy4::families::hy4_flash::{engram_remote::test_fixture::{hy4_config_with_primes,
+            write_hy4_fp8_engram_source, LAYER_PRIMES}, second_source::SOURCE};
+        assert_eq!((SOURCE.model, SOURCE.revision), (HY4_FLASH_ENGRAM, HY4_FLASH_ENGRAM_REVISION));
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = home.path().join("hub/models--someone--hy4/snapshots/abc");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        write_hy4_fp8_engram_source(&snapshot, &hy4_config_with_primes(&LAYER_PRIMES), 1, &[]).unwrap();
+        let mut args = args(&snapshot, 0, false);
+        args.hf_home = Some(home.path().into());
+        // A checkpoint with FP8 tables needs no source, and one named for it is refused.
+        let view = original_view(&snapshot);
+        assert_eq!(engram_source(&args, &view).unwrap(), None);
+        assert!(with_engram_source(&args, view.clone()).unwrap().companion().is_none());
+        args.engram_snapshot = Some(snapshot.clone());
+        let error = with_engram_source(&args, view.clone()).unwrap_err().to_string();
+        args.engram_snapshot = None;
+        assert!(error.contains("takes no separate Engram tables; unset ENGRAM_MODEL_ID"), "{error}");
+        // The settings resolve against Hy4-flash's default, not V4.1's.
+        let config = home.path().join("launch.env");
+        args.config = Some(config.clone());
+        std::fs::write(&config, "ENGRAM_MODEL_ID=someone/hy4\nENGRAM_MODEL_REVISION=abc\n").unwrap();
+        assert_eq!(engram_source(&args, &view).unwrap(), Some(snapshot));
+        std::fs::write(&config, "ENGRAM_MODEL_REVISION=def\n").unwrap();
+        let error = format!("{:#}", engram_source(&args, &view).unwrap_err());
+        assert!(error.contains(&format!("{HY4_FLASH_ENGRAM}@def is not downloaded")), "{error}");
+        // The plan's vision policy decides about the source's tower, as serving's does.
+        use cuteafd_loader_hy4::families::hy4_flash::second_source::test_fixture::{package, source, tower_shapes, Vit};
+        let (dir, broken) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        package(dir.path(), Vit::Encoded);
+        source(broken.path(), &tower_shapes()[1..]);
+        args.engram_snapshot = Some(broken.path().into());
+        args.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+        assert!(with_engram_source(&args, original_view(dir.path())).unwrap().companion().is_some());
+        args.vision = cuteafd_loader_plan::plan::MediaMode::Auto;
+        assert!(format!("{:#}", with_engram_source(&args, original_view(dir.path())).unwrap_err()).contains("vit.* tensors"));
     }
 
     #[test]

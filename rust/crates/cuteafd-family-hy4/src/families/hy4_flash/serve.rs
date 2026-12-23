@@ -15,7 +15,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{chat::hy4_flash::Hy4Encoding, ModelEncoding, ModelProfile, NativeRequest};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_engine::prefix::PrefixFamily;
-use cuteafd_loader_hy4::{families::hy4_flash::admission, families::hy4_flash::admission::Coordinator, families::hy4_flash::admission::FactsRequest, families::hy4_flash::Hy4FlashConfig, placement::families::hy4_flash as hy4_place, placement::families::hy4_flash::AdmittedHy4, placement::families::hy4_flash::Hy4Inputs};
+use cuteafd_loader_hy4::{families::hy4_flash::admission, families::hy4_flash::admission::Coordinator, families::hy4_flash::admission::FactsRequest, families::hy4_flash::second_source, families::hy4_flash::Hy4FlashConfig, placement::families::hy4_flash as hy4_place, placement::families::hy4_flash::AdmittedHy4, placement::families::hy4_flash::Hy4Inputs};
 use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::PrefillShape, placement::planner::Phase, placement::planner::Receipt, placement::planner::Recipe, placement::planner::ResolvedPlan, placement::ArchContext, placement::AttentionPlacement, placement::Onboard, plan::Checkpoint};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
@@ -40,6 +40,13 @@ pub struct ServeArgs {
     pub attention: crate::cli::CoreViewArgs,
     #[arg(long)]
     pub snapshot: PathBuf,
+    /// Checkpoint a FITQ 2.0 package takes FP8 Engram tables and an unencoded vision tower from
+    /// (default: the pinned one).
+    #[arg(long)]
+    pub engram_snapshot: Option<PathBuf>,
+    /// Original operator vision policy, when the launcher selected a concrete placement.
+    #[arg(long, hide = true)]
+    pub requested_vision: Option<cuteafd_loader_plan::plan::MediaMode>,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")]
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
@@ -288,6 +295,23 @@ pub fn flash_buckets_charged(args: &ServeArgs, gpus: usize, decode_rows: usize) 
         cuteafd_loader_hy4::families::hy4_common::live_twins_proof(
             Some(&args.manifest), ["hy4f", "hy4f2"][usize::from(gpus == 2)]).is_ok(),
     ))
+}
+
+/// Select the second checkpoint of a FITQ 2.0 package and log what comes from it. Also returns why images are
+/// off, if neither checkpoint has a tower. Both follow the operator's vision policy, as the plan did: the
+/// launcher's `--vision off` may only mean that the plan found no tower.
+fn select_source(args: &ServeArgs, view: cuteafd_loader_placement::plan::checkpoint::CheckpointView)
+    -> Result<(cuteafd_loader_placement::plan::checkpoint::CheckpointView, Option<&'static str>)> {
+    let vision = args.requested_vision.unwrap_or(args.media.vision);
+    let view = second_source::with_source(view, args.engram_snapshot.as_deref(), vision)?;
+    if let Some(source) = view.companion() {
+        tracing::info!(checkpoint = %view.snapshot().display(), engram_source = source.label(),
+            vision_tower = ?second_source::tower(&view)?, "Hy4-flash FP8 Engram tables come from a second checkpoint");
+        cuteafd_bench::context::set_resolved("engram-source", &source.label());
+    }
+    let (_, no_vision) = second_source::vision_mode(&view, vision)?;
+    if let Some(reason) = no_vision { tracing::warn!("VISION=auto serves text only: {reason}"); }
+    Ok((view, no_vision))
 }
 
 fn publish_provenance(
@@ -561,7 +585,9 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     );
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
     let worker_stats = stats.clone();
-    type Vision = (Option<Arc<cuteafd_api::openai::media::MediaPreparer>>, Option<Arc<std::sync::atomic::AtomicBool>>);
+    // The loaded tower's preparer and health, or why there is none to load.
+    type Vision = (Option<Arc<cuteafd_api::openai::media::MediaPreparer>>, Option<Arc<std::sync::atomic::AtomicBool>>,
+        Option<&'static str>);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(usize, Vision)>>();
     let worker_args = args.clone();
 
@@ -575,6 +601,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .map(Ok)
                 .unwrap_or_else(|| worker_args.attention.select(&worker_args.snapshot))?;
             worker_args.attention.validate_view(&view)?;
+            let (view, no_vision) = select_source(&worker_args, view)?;
             crate::cli::publish_core_view(&view);
             let checkpoint = Checkpoint::open_view(&view)?;
             let cfg = Hy4FlashConfig::from_hf(&checkpoint.config)?;
@@ -941,7 +968,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             // The bundled ViT owner starts on its admitted device before the target
             // load, so its deferred arena lands in the same dense push group.
             let vision_placement = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
-            let mut media = crate::shared::vision::still::Ready::load(&worker_args.media, &worker_args.snapshot,
+            let mut media = crate::shared::vision::still::Ready::load(&worker_args.media, second_source::tower_snapshot(&view)?,
                 &worker_args.native_lib, &library, &device_ids, vision_placement,
                 cuteafd_loader_io::media::ImageFamily::Hy4Flash,
                 inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?;
@@ -1130,7 +1157,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     RuntimeInventory::measure(&library, &device_ids, InventoryPhase::PostLoad, |_| Ok(()))?
                         .record("hy4_flash-serving-loaded", &[]);
                     if let Some(ready) = ready.take() {
-                        let _ = ready.send(Ok((served_context, (image.take(), health.take()))));
+                        let _ = ready.send(Ok((served_context, (image.take(), health.take(), no_vision))));
                     }
                     Ok(())
                 },
@@ -1153,7 +1180,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         )
     });
 
-    let (context, (image, health)) = ready_rx
+    let (context, (image, health, no_vision)) = ready_rx
         .await
         .context("Hy4-flash worker exited before readiness")??;
     // Vision is advertised only once the tower owner reported ready.
@@ -1163,7 +1190,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             profile.vision_health = health;
             profile
         }
-        None => profile,
+        None => profile.without_vision(no_vision),
     };
     let limits = args.prefix.reserve.limits(context)?;
     let snapshot = args.snapshot.clone();
@@ -1197,6 +1224,28 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    #[test]
+    fn a_plan_without_a_tower_keeps_the_reason_for_images() -> anyhow::Result<()> {
+        use cuteafd_loader_hy4::families::hy4_flash::second_source::{test_fixture::{package, source, Vit}, NO_TOWER};
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        let (dir, tables) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        package(dir.path(), Vit::Encoded);
+        source(tables.path(), &[]);
+        let reason = |vision: &[&str]| -> anyhow::Result<Option<&'static str>> {
+            let argv = ["cuteafd", "serve-hy4f", "--snapshot", dir.path().to_str().unwrap(), "--native-lib", "/not-opened.so",
+                "--engram-snapshot", tables.path().to_str().unwrap()];
+            let crate::cli::Commands::ServeHy4f(mut args) = crate::cli::Cli::try_parse_from(argv.iter().chain(vision))?.command
+                else { anyhow::bail!("not serve-hy4f") };
+            // The launcher passes the planned mode.
+            args.media.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+            Ok(super::select_source(&args, CheckpointView::select(dir.path(), CoreView::Original)?)?.1)
+        };
+        assert_eq!(reason(&["--requested-vision", "auto"])?, Some(NO_TOWER));
+        assert_eq!(reason(&["--requested-vision", "off"])?, None);
+        assert_eq!(reason(&[])?, None);
+        Ok(())
+    }
 
     #[test]
     fn serve_hy4f_cli_and_resolved_seam_match() -> anyhow::Result<()> {

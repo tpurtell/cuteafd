@@ -15,7 +15,7 @@ pub use unique::unique_map;
 pub use routed::Exlr8Codec;
 pub mod mc;
 pub mod view;
-pub use companion::{Companion, CompanionSource};
+pub use companion::{Companion, CompanionSource, EngramSource};
 pub use mc::CoreView;
 pub use view::{CheckpointView, SelectedConfig};
 
@@ -548,6 +548,18 @@ impl Checkpoint {
                     }
                     tensors.push(CheckpointTensor { shard: record.shard.clone(), meta: meta.clone() });
                 }
+            }
+            // The manifest lists the package alone; a companion's shards have headers of their own.
+            let mut supplied = BTreeMap::<&String, BTreeSet<&str>>::new();
+            for (name, shard) in view.companion().into_iter().flat_map(|companion| companion.tensors()) {
+                if needed(name) { supplied.entry(shard).or_default().insert(name); }
+            }
+            for (shard, names) in supplied {
+                let headers = read_safetensors_metadata(Path::new(shard))?;
+                validate_index_headers(shard, &names, &headers)?;
+                shard_bytes += Path::new(shard).metadata()?.len();
+                tensors.extend(headers.into_iter().filter(|meta| names.contains(meta.name.as_str()))
+                    .map(|meta| CheckpointTensor { shard: shard.clone(), meta }));
             }
             tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
             return Ok(Self { view: Some(view.clone()), snapshot: snapshot.into(), config,
