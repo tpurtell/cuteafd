@@ -1166,6 +1166,26 @@ capture_resolver_config_parity_batch(
         cases.len(), workers, String::from_utf8_lossy(&output.stderr));
 }
 
+/// A paired kit binds its own union manifest. Never replace the validated
+/// publication for another family, or search WIP slots for a substitute.
+fn installed_qwen4_moe_companion(root: &std::path::Path, programs: &std::path::Path,
+    private: &tempfile::TempDir) -> Option<std::path::PathBuf> {
+    let store = cuteafd_core::paths::builds_root().expect("builds root").join("qwen4moe-placement-inputs");
+    if !store.try_exists().unwrap() {
+        eprintln!("Qwen4 MoE companion absent at {}. Missing opt-in programs remain exempt.", store.display());
+        return None;
+    }
+    let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON").expect("gate venv Python");
+    let directory = private.path().join("companion");
+    let output = launcher_command(interpreter, private).args(["-I", "-B"])
+        .arg(root.join("scripts/build/qwen4moe-placement-inputs.py"))
+        .arg("--store").arg(store).args(["resolve", "--programs"]).arg(programs)
+        .arg("--output").arg(&directory).output().unwrap();
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "failed to verify Qwen4 MoE placement companion");
+    directory.try_exists().unwrap().then(|| directory.join("PROGRAMS.json"))
+}
+
 fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
     programs_override: Option<std::path::PathBuf>, home: &std::path::Path,
     root: &std::path::Path) {
@@ -1173,6 +1193,8 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         "installed_example_deployments_publish_executable_prefill_shapes", hf_home);
     let programs = installed_example_programs(programs_override, home);
     eprintln!("installed example PROGRAMS: {}", programs.display());
+    let private = tempfile::tempdir().unwrap();
+    let companion = installed_qwen4_moe_companion(root, &programs, &private);
     let matrix: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(root.join("benchmarks/current-matrix.json")).unwrap()).unwrap();
     let retired = retired_configs(&matrix);
@@ -1192,7 +1214,13 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         let config = raw.lines().filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
         let name = example.file_name().unwrap().to_str().unwrap();
-        if let Some(reason) = draft_config_exemption(&config, &hf_home, Some(programs.as_path())) {
+        let qwen = companion.as_ref().filter(|_| {
+            installed_example_snapshot(config["MODEL_ID"], config.get("MODEL_REVISION").copied(), &hf_home)
+                .is_some_and(|snapshot| installed_checkpoint_family(&snapshot) == "qwen4_moe")
+        });
+        let manifest = qwen.unwrap_or(&programs);
+        if let Some(reason) = draft_config_exemption(&config, &hf_home, Some(manifest)) {
+            assert!(qwen.is_none(), "{name}: verified companion cannot be exempt: {reason}");
             eprintln!("{name}: exempt: {reason}");
             exempt.lock().unwrap().push(name.to_owned());
             return;
@@ -1282,7 +1310,7 @@ if args[1].name == "qwen38-exl3-min.config":
             ("EXLR8_MANIFEST", "--exlr8-manifest")] {
             if let Some(value) = config.get(key) { command.args([flag, value]); }
         }
-        command.arg("--workspace-manifest").arg(&programs)
+        command.arg("--workspace-manifest").arg(manifest)
             .args(installed_launcher_memory_args(root, config.get("GPU_MEMORY_CAP").copied().unwrap_or(""),
                 installed_checkpoint_family(&snapshot)));
         let start = std::time::Instant::now();
@@ -1294,6 +1322,12 @@ if args[1].name == "qwen38-exl3-min.config":
         let limit = cuteafd_loader_placement::plan::testing::PLAN_CPU_LIMIT;
         assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
         let deployment = release_accepts_prefill(&output.stdout);
+        if qwen.is_some() {
+            let report = &deployment["report"];
+            assert_eq!(deployment["family"], "qwen4_moe", "{name}");
+            assert!(report["placement_supported"] == true && report["fits"] == true
+                && deployment["wip_launchable"] == true, "{name}: {}", report["hints"]);
+        }
         assert_unique_deployment_devices(&deployment, name);
         if let Some(items) = deployment["report"]["host_ledger"]["items"].as_array() {
             for item in items {
