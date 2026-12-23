@@ -116,6 +116,13 @@ def entries_for(repo, matrix, scope):
     if scope == 'explicit':
         return []
     if scope == 'all':
+        # Package coverage belongs to this release matrix, independent of any
+        # checkpoint or timed card. Older matrices and selectors stay narrow.
+        if payload.get('export_qwen4_moe_fitq') is True:
+            packages = qwen4_fitq_packages(repo)
+            for world in fitq_worlds(spark_packages_module(), 'qwen4moe'):
+                entries.append(dict(name=f'qwen4-moe-fitq-export-tp{world}', family='qwen4_moe',
+                                    fitq_packages=packages, set={'RTX_GPUS': '2', 'SPARK_COUNT': str(world)}))
         # Card retirement does not drop previously released programs. Preserve
         # the v6 export recipes for retired checkpoints in complete releases.
         floor = matrix.with_name(Path(V6_MATRIX).name)
@@ -164,6 +171,13 @@ def _scoped_hf_environ(environ):
 
 def entry_scopes(repo, entry, environ=None):
     wip = scopes_module(repo)
+    if 'fitq_packages' in entry:
+        scopes = wip.family_scopes([], wip.read_config)
+        scopes['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
+        experts = ';'.join(sorted(entry['fitq_packages']))
+        scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = experts
+        scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = experts
+        return entry['family'], entry['set'], scopes
     values = wip.read_config(repo / entry.get('config', 'cuteafd.config'))
     values.update({key: str(value) for key, value in entry['set'].items()})
     # Resource reservations do not override smoke's config/set topology.
@@ -198,6 +212,28 @@ def entry_scopes(repo, entry, environ=None):
 
 def tokens(value):
     return set(filter(None, value.split(';')))
+
+
+def qwen4_fitq_packages(repo):
+    # Carry the build revision's marker tuples and INT8 capabilities to the
+    # inventory checker, which also runs over stdin without a checkout.
+    registry = scopes_module(repo)._load_fitq_aot_registry()
+    tiers = dict(registry.FITQ_NATIVE_TAGS)
+    if 'qwen4moe' in registry.FITQ_SLOT_GEOMETRIES:
+        tiers.update(registry.FITQ_SLOT_TAGS)
+    packages = {}
+    for bits, tag in tiers.items():
+        decode = (bits in registry.FITQ_A8_DECODE_PAIRS and 'qwen4moe' in registry.FITQ_A8_DECODE_GEOMETRIES
+                  or bits in registry.FITQ_SLOT_TAGS and 'qwen4moe' in registry.FITQ_SLOT_A8_DECODE_GEOMETRIES)
+        packages[f'qwen4moe:exl3-k{tag}-fitq'] = dict(
+            bits=list(bits), a8=list(registry.FITQ_A8_DECODE_CAPACITIES) if decode else [])
+    return packages
+
+
+def fitq_worlds(packages, family):
+    # FITQ has no compact storage. Only even splits of H128 blocks are legal.
+    blocks = packages.package_entry(family, 'exl3')['intermediate'] // 128
+    return [world for world in packages.package_worlds(family, 'exl3') if blocks % world == 0]
 
 
 def derive(repo, matrix, scope='all', environ=None):
@@ -264,10 +300,7 @@ def derive(repo, matrix, scope='all', environ=None):
             formats = (format, 'nvfp4a4') if format == 'nvfp4' and family != 'step5' else (format,)
             worlds = [6] if family == 'ergo' and format == 'exl3' else packages.package_worlds(family, format)
             if kind.endswith('-fitq'):
-                # FITQ experts have no compact storage: its packages take only the worlds that split
-                # the H128 blocks evenly, named apart from the family's other EXL3 packages.
-                blocks = packages.package_entry(family, format)['intermediate'] // 128
-                formats, worlds = ('fitq',), [world for world in worlds if blocks % world == 0]
+                formats, worlds = ('fitq',), fitq_worlds(packages, family)
             counts.update(f'{family}:{alias}={world}' for alias in formats
                           for world in worlds)
         result[PREFIX + 'EXPERT_FAMILIES'] = ';'.join(sorted(experts))
@@ -341,6 +374,8 @@ def requirements(repo, matrix, scope):
             programs = {'qwen4'}
         elif family == 'qwen4_moe':
             programs = {'qwen4moe'}
+            if 'fitq_packages' in entry:
+                programs.add('dense_trellis_k6')
         elif family == 'qwen3_5':
             programs = {'qwen35' if '9b' in values['MODEL_ID'].lower() else 'qwen38'}
         elif family == 'step5':
@@ -414,6 +449,8 @@ def requirements(repo, matrix, scope):
             entry_record['ling_spark_contract'] = ling_spark_contract(repo)
         if family == 'qwen4_moe':
             entry_record['qwen4_moe_kit'] = scopes_module(repo).qwen4_moe_kit_contract()
+        if 'fitq_packages' in entry:
+            entry_record['fitq_packages'] = entry['fitq_packages']
         result.append(entry_record)
     if scope == 'all':
         result.append(dict(name='v2.0.0-export-floor', family='release_floor', programs=sorted(PREVIOUS_RELEASE_FLOOR['MIMO_GEOMETRIES']),
@@ -693,6 +730,19 @@ def check_ling_bank_symbols(root, kit, role):
             require(not missing, f'missing Ling {role} symbols in {directory / library}: {sorted(missing)}')
 
 
+def check_fitq_package(package, metadata, contract, layouts, role):
+    variants = metadata['variants']
+    require(metadata.get('geometry') == 'qwen4moe' and metadata.get('codebook') == 'fitq'
+            and all(v.get('bits') == contract['bits'] for v in variants),
+            f'{package}: wrong Qwen4 FITQ tiers')
+    if role == 'coordinator':
+        shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
+                   and v.get('activations') == 'a8' and v.get('fitq_abi') == 1
+                   and v['directory'] + '/libcuteafd_exl3.so' in metadata['files']}
+        wanted = {f'{layout}/m{capacity}-a8-decode' for layout in layouts for capacity in contract['a8']}
+        require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
+
+
 def check_inventory(root, role, wanted, symbols=None):
     symbols = native_symbols(root) if symbols is None else symbols
     share = root / 'share'
@@ -712,6 +762,13 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(dense.get('fitq_abi') == 1,
                             'PROGRAMS.json FITQ ABI mismatch')
                 programs = manifest.get('programs', [])
+                if 'fitq_packages' in entry:
+                    names = {p['name'] for p in programs if p.get('family') == 'dense_trellis_k6'}
+                    stacks = [stack for stack in dense.get('a8_decode_stacks', [])
+                              if stack['core_program'].startswith('trellis_qwen4moe_')]
+                    require(stacks and all('dense_trellis_k6_' + stack[key] in names for stack in stacks
+                                           for key in ('input_program', 'core_program', 'output_program')),
+                            'PROGRAMS.json missing Qwen4 FITQ dense INT8 decode programs')
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
                 require(not missing, f'PROGRAMS.json missing program families {sorted(missing)}')
@@ -815,6 +872,8 @@ def check_inventory(root, role, wanted, symbols=None):
                         metadata = read_json(root / 'lib' / package / 'manifest.json')
                         require(metadata.get('fitq_abi') == 1,
                                 f'{package}: FITQ ABI mismatch')
+                        if 'fitq_packages' in entry:
+                            check_fitq_package(package, metadata, entry['fitq_packages'][item], layouts, role)
                 elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item in (
                         'step5:bf16', 'nemochonk_nano:mxfp4', 'nemochonk_flash:mxfp4'):
                     suffix = '-bf16-weights' if item == 'step5:bf16' else '' if kind in ('fp8', 'mxfp4') else '-' + kind

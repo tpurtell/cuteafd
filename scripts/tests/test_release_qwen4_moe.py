@@ -78,6 +78,7 @@ def test_kit_contract_is_the_packagers_inventory(release, packager):
 def grown(release, tmp_path_factory):
     """Release scopes before Qwen4 MUL1, as shipped, and without Ergo."""
     payload = json.loads(MATRIX.read_text())
+    payload.pop("export_qwen4_moe_fitq")
     folder = tmp_path_factory.mktemp("matrix") / "scripts/bench"
     folder.mkdir(parents=True)
     folder.joinpath("release-smoke-v6.json").write_bytes(MATRIX.with_name("release-smoke-v6.json").read_bytes())
@@ -98,6 +99,42 @@ def _added(release, before, after):
     gained = lambda a, b: release.tokens(a) - release.tokens(b)
     return {key.removeprefix(PREFIX): (gained(new[key], old[key]), gained(old[key], new[key]))
             for key in new if new[key] != old[key]}, {name: wanted[name] for name in wanted if name not in old_wanted}
+
+
+def test_full_release_exports_qwen4_fitq_without_checkpoints(release, grown, monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    complete = (release.derive(ROOT, MATRIX, "all", {})[0],
+                {e["name"]: e for e in release.requirements(ROOT, MATRIX, "all")})
+    changed, added = _added(release, grown[1], complete)
+    registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
+    experts = {f"qwen4moe:exl3-k{tag}-fitq" for tag in
+               (*registry.FITQ_NATIVE_TAGS.values(), *registry.FITQ_SLOT_TAGS.values())}
+    assert changed == {
+        "EXPERT_FAMILIES": (experts, set()),
+        "GENERIC_SPARK_COUNTS": ({f"qwen4moe:fitq={tp}" for tp in (1, 2, 4)}, set()),
+    }
+    assert {e["spark_tp"] for e in added.values()} == {1, 2, 4}
+    for entry in added.values():
+        assert entry["dual"] and entry["experts"] == entry["spark_experts"] == sorted(experts)
+        assert entry["qwen4_moe_kit"] == release.scopes_module(ROOT).qwen4_moe_kit_contract()
+        assert entry["programs"] == ["dense_trellis_k6", "qwen4moe"]
+        for item, contract in entry["fitq_packages"].items():
+            assert contract["a8"] == ([] if 1035 in contract["bits"] else [1, 16, 64])
+            assert len(entry["spark_layouts"][item]) == entry["spark_tp"]
+    for scope in ("explicit", "qwen4_moe"):
+        assert not any("fitq_packages" in e for e in release.entries_for(ROOT, MATRIX, scope))
+
+
+def test_fitq_inventory_checks_tiers_and_int8_siblings(release):
+    contracts = release.qwen4_fitq_packages(ROOT)
+    package = "qwen4moe:exl3-kfq2fq3-fitq"
+    contract = contracts[package]
+    metadata = dict(geometry="qwen4moe", codebook="fitq", files={}, variants=[{"bits": contract["bits"]}])
+    with pytest.raises(ValueError, match="missing INT8 decode"):
+        release.check_fitq_package(package, metadata, contract, ["rtx-tp1"], "coordinator")
+    release.check_fitq_package(package, metadata, contract, ["tp1-rank0"], "expert")
+    with pytest.raises(ValueError, match="wrong Qwen4 FITQ tiers"):
+        release.check_fitq_package(package, metadata, contracts["qwen4moe:exl3-kfq34-fitq"], ["tp1-rank0"], "expert")
 
 
 def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):
