@@ -1348,8 +1348,8 @@ def test_native_panel_v5_inplace_publish_and_release(native_v5_run, capsys):
 
 
 @pytest.mark.parametrize("failure", [
-    "tool-dirty", "run-prov-mismatch", "run-identity-mismatch", "missing-decode",
-    "missing-card", "wrong-card-dataset", "legacy-with-fake-run-json",
+    "tool-dirty", "run-prov-mismatch", "run-identity-mismatch", "run-packages-list", "run-packages-str",
+    "missing-decode", "missing-card", "wrong-card-dataset", "legacy-with-fake-run-json",
     "spoofed-v3-dataset", "wrong-repo-suffix", "tampered-addendum",
 ])
 def test_native_panel_v5_inplace_refuses_tampered_run_or_provenance(native_v5_run, failure):
@@ -1373,6 +1373,10 @@ def test_native_panel_v5_inplace_refuses_tampered_run_or_provenance(native_v5_ru
         edit_json(w.run_root / "run.json", lambda d: d["provenance"]["dataset"].update(revision="e" * 40))
     elif failure == "run-identity-mismatch":
         edit_json(w.run_root / "run.json", lambda d: d.update(identity="0" * 32))
+    elif failure == "run-packages-list":
+        edit_json(w.run_root / "run.json", lambda d: d.update(packages=[w.name]))
+    elif failure == "run-packages-str":
+        edit_json(w.run_root / "run.json", lambda d: d.update(packages=w.name))
     elif failure == "missing-decode":
         edit_json(w.root / publish.FITQ2_RECEIPT, lambda d: d.update(decode=[dict(note="skipped")]))
     elif failure == "missing-card":
@@ -1399,7 +1403,8 @@ def test_native_panel_v5_inplace_refuses_tampered_run_or_provenance(native_v5_ru
         p = w.output / "cuteafd.json"
         raw = p.read_text()
         p.write_text(raw[:-1] + " " + raw[-1:])  # alters sha256 without changing parsed JSON
-    with pytest.raises(ValueError):
+    match = "not a complete run with this package" if failure in ("run-packages-list", "run-packages-str") else None
+    with pytest.raises(ValueError, match=match):
         publish.require_verified(w.root, w.output, w.baseline, repo=repo)
 
 
@@ -1468,9 +1473,9 @@ def test_native_panel_v5_relocated_publish_dry_run_keeps_original_receipts(nativ
 
 
 @pytest.mark.parametrize("failure", [
-    "orig-run-dirty", "orig-run-identity", "orig-run-output-dir", "orig-row-receipts",
-    "orig-verify-failed", "orig-inventory-diff", "stage-same-output", "complete-instead-of-run",
-    "decode-missing", "weight-corrupted", "stage-has-run-json",
+    "orig-run-dirty", "orig-run-identity", "orig-run-packages-list", "orig-run-packages-str",
+    "orig-run-output-dir", "orig-row-receipts", "orig-verify-failed", "orig-inventory-diff",
+    "stage-same-output", "complete-instead-of-run", "decode-missing", "weight-corrupted", "stage-has-run-json",
 ])
 def test_native_panel_v5_relocated_refuses_tampering(native_v5_relocated, failure):
     w = native_v5_relocated
@@ -1486,6 +1491,10 @@ def test_native_panel_v5_relocated_refuses_tampering(native_v5_relocated, failur
         edit_json(orig_run / "run.json", lambda d: d["provenance"]["tool"].update(dirty=True))
     elif failure == "orig-run-identity":
         edit_json(orig_run / "run.json", lambda d: d.update(identity="0" * 32))
+    elif failure == "orig-run-packages-list":
+        edit_json(orig_run / "run.json", lambda d: d.update(packages=[package.name]))
+    elif failure == "orig-run-packages-str":
+        edit_json(orig_run / "run.json", lambda d: d.update(packages=package.name))
     elif failure == "orig-run-output-dir":
         edit_json(orig_run / "run.json", lambda d: d.update(output="/wrong"))
     elif failure == "orig-row-receipts":
@@ -1512,5 +1521,6 @@ def test_native_panel_v5_relocated_refuses_tampering(native_v5_relocated, failur
         shard.write_bytes(b"x" * shard.stat().st_size)
     elif failure == "stage-has-run-json":
         (w["root"].parent.parent / "run.json").write_text("{}")
-    with pytest.raises(ValueError):
+    match = "original run.json has no package row" if failure in ("orig-run-packages-list", "orig-run-packages-str") else None
+    with pytest.raises(ValueError, match=match):
         publish.publish(**w, api=object())

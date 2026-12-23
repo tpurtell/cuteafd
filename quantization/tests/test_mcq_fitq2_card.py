@@ -413,3 +413,15 @@ def test_native_panel_v5_rejects_unpinned_or_dirty_provenance(tmp_path, failure)
     with pytest.raises(fitq2_card.CardError, match="pinned Qwen4"):
         fitq2_card.render(package, name=name, source_snapshot=snapshot,
                           publication_repo="wrldsuksgo2mars/" + name + "-cal-v5")
+
+
+@pytest.mark.parametrize("bad_packages", [[NAME], NAME])
+def test_fitq2_card_cli_refuses_non_dict_packages(tmp_path, bad_packages):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "run.json").write_text(json.dumps(dict(status="complete", packages=bad_packages)))
+    recipe = tmp_path / "recipe.toml"
+    recipe.write_text('source = "/nonexistent"\n')
+    with pytest.raises(fitq2_card.CardError, match="complete run with the package"):
+        cli.main(["fitq2-card", "--recipe", str(recipe), "--root", str(root), "--package", NAME,
+                  "--card", str(tmp_path / "card.md")])
