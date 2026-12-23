@@ -1398,6 +1398,20 @@ def validate_golden_cli(state, arm, text):
         if device is not None and not 0 <= device < len(state['gpus']):
             raise ValueError(f'{flag} must name a container-visible logical ordinal '
                              f'0..{len(state["gpus"]) - 1}; the GPU selection option names physical GPUs')
+    if state['family'] == 'qwen35' and has_flag(argv, '--exact-head-sweep'):
+        flag = '--exact-head-sweep'
+        if sum(has_flag([arg], flag) for arg in argv) != 1:
+            raise ValueError(f'{flag} may only be used once')
+        if not re.fullmatch(r'\+?[0-9]+', options[flag]) or number(flag) not in (64, 128):
+            raise ValueError(f'{flag} requires 64 or 128 rows')
+        if not options.get('--golden') or options.get('--decode-graphs') == 'false':
+            raise ValueError(f'{flag} requires --golden and enabled decode graphs')
+        for conflict in ('--check-headers', '--packed-check', '--spec-decode', '--draft',
+                         '--mtp-golden', '--split-device'):
+            if has_flag(argv, conflict):
+                raise ValueError(f'{flag} cannot be used with {conflict}')
+        if arm.get('env', {}).get('CUTEAFD_TARGET_HEAD', '').strip() != 'exact':
+            raise ValueError(f'{flag} requires CUTEAFD_TARGET_HEAD=exact in the arm environment')
     count = number('--rtx-gpus')
     if count is not None and not 1 <= count <= len(state['gpus']):
         raise ValueError('--rtx-gpus exceeds the container-visible GPU count')
@@ -1485,6 +1499,13 @@ def check_sealed_headers(state, name, arm, slot):
     golden = list(run_args(state, arm))
     if state.get('sparks'):
         golden += spark_plan.policy_args(spark_plan.options(golden), state['sparks']['config'])
+    if golden[0] == 'qwen35-golden':
+        # The full invocation was validated above. Clap disallows the sweep
+        # argument on the CPU-only header probe.
+        for index, arg in enumerate(golden[1:], start=1):
+            if has_flag([arg], '--exact-head-sweep'):
+                del golden[index:index + (1 if '=' in arg else 2)]
+                break
     if not has_flag(golden[1:], '--check-headers'):
         golden.append('--check-headers')
     mounts = coordinator_mounts(state, slot, packages=None, fixtures_writable=False)

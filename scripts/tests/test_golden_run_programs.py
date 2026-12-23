@@ -119,3 +119,62 @@ def test_bad_program_inputs_identify_arm_slot_and_path(check, tmp_path, relative
             path.write_text(contents)
         with pytest.raises(ValueError, match=f'arm B: test:cand cannot read .*{path.name}'):
             runner.check_flash_next_programs('B', slot, {'--snapshot': str(tmp_path / 'flash')}, {})
+
+
+QWEN35_HELP = """Usage: cuteafd qwen35-golden
+Options:
+      --snapshot <SNAPSHOT>
+      --golden <GOLDEN>
+      --exact-head-sweep <ROWS>
+      --check-headers
+      --decode-graphs <DECODE_GRAPHS> [default: true] [possible values: true, false]
+"""
+
+
+@pytest.fixture
+def qwen35_sweep():
+    return dict(mode='golden', family='qwen35', hub='/hub', snapshot_container='/model',
+                golden=['qwen35-golden', '--snapshot', '/model', '--golden', '/reference'])
+
+
+@pytest.mark.parametrize('sweep', [('--exact-head-sweep', '64'), ('--exact-head-sweep=64',)])
+def test_qwen35_header_probe_omits_only_exact_head_sweep(monkeypatch, qwen35_sweep, sweep):
+    arm = dict(args=[*sweep, '--decode-graphs', 'true'], env={'CUTEAFD_TARGET_HEAD': 'exact'})
+    run = runner.run_args(qwen35_sweep, arm)
+    runner.validate_golden_cli(qwen35_sweep, arm, QWEN35_HELP)
+    monkeypatch.setattr(runner, 'coordinator_mounts', lambda *args, **kwargs: [])
+    monkeypatch.setattr(runner, 'coordinator_env', lambda *args, **kwargs: {})
+
+    def probe(cmd, **kwargs):
+        assert cmd[cmd.index('qwen35-golden'):] == [
+            *qwen35_sweep['golden'], '--decode-graphs', 'true', '--check-headers',
+        ]
+        return runner.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(runner.subprocess, 'run', probe)
+    runner.check_sealed_headers(qwen35_sweep, 'exact', arm, {'image_id': 'image'})
+    assert runner.run_args(qwen35_sweep, arm) == run
+
+
+@pytest.mark.parametrize('sweep', [
+    ('--exact-head-sweep',),
+    ('--exact-head-sweep=',),
+    ('--exact-head-sweep=65',),
+    ('--exact-head-sweep=garbage',),
+    ('--exact-head-sweep=64', '--exact-head-sweep', '128'),
+    ('--exact-head-sweep=64', '--decode-graphs', 'false'),
+    ('--exact-head-sweep=64', '--check-headers'),
+])
+def test_qwen35_header_preflight_rejects_invalid_sweep(qwen35_sweep, sweep):
+    with pytest.raises(ValueError, match='--exact-head-sweep'):
+        runner.validate_golden_cli(qwen35_sweep, dict(args=list(sweep), env={'CUTEAFD_TARGET_HEAD': 'exact'}), QWEN35_HELP)
+
+
+@pytest.mark.parametrize('mode', [None, '', 'tensor', 'EXACT'])
+def test_qwen35_sweep_requires_exact_head(qwen35_sweep, mode):
+    env = {} if mode is None else {'CUTEAFD_TARGET_HEAD': mode}
+    arm = dict(args=['--exact-head-sweep=64'], env=env)
+    with pytest.raises(ValueError, match='CUTEAFD_TARGET_HEAD=exact'):
+        runner.validate_golden_cli(qwen35_sweep, arm, QWEN35_HELP)
+    env['CUTEAFD_TARGET_HEAD'] = ' exact '
+    runner.validate_golden_cli(qwen35_sweep, arm, QWEN35_HELP)
