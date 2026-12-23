@@ -21,7 +21,9 @@ use super::{
     },
     mtp::{Catchup, MtpPages, NemoChonkMtp, Propose, Source, Target, TargetEmbed, TargetHead},
     options::Resolved,
-    plan::{JoinOp, LocalOp, PeerPayload, PeerSlot, Section, StepChunk, StepPlan},
+    plan::{
+        prefill_start, JoinOp, LocalOp, PeerPayload, PeerSlot, PrefillStart, Section, StepChunk, StepPlan,
+    },
     prefix::Placement,
     programs::{self, MtpPrograms, PhasePrograms},
     scheduler::{Execution, Kept, PackedSegmentRef, Step, VerifyMode},
@@ -88,6 +90,8 @@ struct UnitSegmentLayout {
 }
 
 struct UnitState {
+    /// From attention to the immediately following send hook, in this unit's slot.
+    early: Option<Ticket>,
     staged: Option<bms::Batch>,
     rows: usize,
     pages: usize,
@@ -1028,40 +1032,16 @@ impl<'a> NemoChonkExecution<'a> {
         Ok(())
     }
 
-    fn gdp_batch(
-        &self,
-        rank_idx: usize,
-        block_idx: usize,
-        decode: bool,
-        unit_slot: usize,
-        speculative: bool,
-    ) -> Result<GdpBatch> {
+    fn prefill_gdp_batch(&self, rank_idx: usize, block_idx: usize, slot: usize) -> Result<GdpBatch> {
         let rank = &self.ranks[rank_idx];
         let layer = rank.gdp.layer(block_idx)?;
-        let replay = if decode {
-            let buf = match layer.replay {
-                Some(r) => r,
-                None if speculative => {
-                    bail!("NemoChonk speculative verify requires GDP replay buffer")
-                }
-                None => rank.decode_ws.plane("gdp.replay")?,
-            };
-            Some(buf)
-        } else {
-            None
-        };
-        let scratch = if decode {
-            rank.gdp_scratch.buffer
-        } else {
-            rank.units[unit_slot].plane("scratch")?
-        };
         Ok(GdpBatch {
             state: layer.state,
             conv_state: layer.conv,
-            replay,
-            scratch,
+            replay: None,
+            scratch: rank.units[slot].plane("scratch")?,
             state_slots: rank.gdp.layout().slots(),
-            speculative,
+            speculative: false,
         })
     }
 
@@ -1118,20 +1098,12 @@ impl<'a> NemoChonkExecution<'a> {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_mixer_all(
-        &self,
-        block_idx: usize,
-        decode: bool,
-        unit_slot: usize,
-        lane: usize,
-        rows: usize,
-        table_batch: usize,
-        table_width: usize,
-        table_stride: usize,
-        segments: &[UnitSegmentLayout],
-        speculative: bool,
-    ) -> Result<()> {
+    /// After early dispatch, rank 0 has already read its inputs and, when rank 1 owns
+    /// DSA, signalled it. All other paths keep their reads with the mixer.
+    fn run_prefill_mixer(&self, block_idx: usize, unit: &Unit, sent: bool) -> Result<()> {
+        let st = self.unit_info(unit)?;
+        let unit_slot = unit.slot;
+        let rows = st.rows;
         let block = self
             .cfg
             .blocks
@@ -1139,12 +1111,12 @@ impl<'a> NemoChonkExecution<'a> {
             .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
         if self.ranks.len() == 1 {
             let dsa_segs = match block.mixer {
-                BlockMixer::Dsa { .. } => self.dsa_segments_for_rank(0, segments)?,
+                BlockMixer::Dsa { .. } => self.dsa_segments_for_rank(0, &st.segments)?,
                 BlockMixer::Gdp => Vec::new(),
             };
             let (gdp, dsa) = match block.mixer {
                 BlockMixer::Gdp => (
-                    Some(self.gdp_batch(0, block_idx, decode, unit_slot, speculative)?),
+                    Some(self.prefill_gdp_batch(0, block_idx, unit_slot)?),
                     None,
                 ),
                 BlockMixer::Dsa { has_indexer, .. } => (
@@ -1153,38 +1125,45 @@ impl<'a> NemoChonkExecution<'a> {
                         0,
                         block_idx,
                         has_indexer,
-                        table_batch,
-                        table_width,
-                        table_stride,
+                        1,
+                        st.pages,
+                        0,
                         &dsa_segs,
                     )?),
                 ),
             };
-            let ctx = self.step_ctx(0, decode, unit_slot, rows);
+            let ctx = self.step_ctx(0, false, unit_slot, rows);
             return self.ranks[0].stream.device.run(|| {
                 // SAFETY: `device.run` selects rank 0; `ctx` bundles rank-0 workspace, weights,
                 // stream, and bounds-checked GDP/DSA batches retained until `Drop` drains.
-                unsafe { ctx.run_mixer(block_idx, gdp, dsa) }
+                unsafe {
+                    if !sent {
+                        ctx.wide_read_mixer(block_idx)?;
+                    }
+                    ctx.finish_mixer(block_idx, gdp, dsa)
+                }
             });
         }
 
         let peer = self.peer.as_ref().context("TP2 mixer without PeerExchange")?;
-        let attn = Self::attn_slot(lane);
+        let attn = Self::attn_slot(unit_slot);
         let d = self.cfg.dim;
         match block.mixer {
             BlockMixer::Gdp => {
                 let f32_bytes = rows * d * 4;
                 let mut partials = [Buffer::default(); 2];
                 for r in 0..2 {
-                    let b = self.gdp_batch(r, block_idx, decode, unit_slot, speculative)?;
-                    let ctx = self.step_ctx(r, decode, unit_slot, rows);
+                    let b = self.prefill_gdp_batch(r, block_idx, unit_slot)?;
+                    let ctx = self.step_ctx(r, false, unit_slot, rows);
                     let partial = ctx.ws.rows("partial", 0, rows, d, 4)?;
                     partials[r] = partial;
                     self.ranks[r].stream.device.run(|| {
                         // SAFETY: `device.run` selects rank `r`; `partial`, `b`, and `ctx`
                         // workspace/weights live on rank `r`'s device and execute on `ctx.stream`.
                         unsafe {
-                            ctx.wide_read_mixer(block_idx)?;
+                            if r != 0 || !sent {
+                                ctx.wide_read_mixer(block_idx)?;
+                            }
                             ctx.run_gdp_body(block_idx, b, partial, true)
                         }
                     })?;
@@ -1192,7 +1171,7 @@ impl<'a> NemoChonkExecution<'a> {
                 }
                 for r in 0..2 {
                     peer.wait(r, attn)?;
-                    let ctx = self.step_ctx(r, decode, unit_slot, rows);
+                    let ctx = self.step_ctx(r, false, unit_slot, rows);
                     let peer_f32 = view(peer.recv_buffer(r, attn)?, 0, f32_bytes)?;
                     let delta = ctx.ws.rows("delta", 0, rows, d, 2)?;
                     let wo = ctx.weights.gdp(&self.cfg, block.mixer_sublayer)?.wo;
@@ -1226,35 +1205,37 @@ impl<'a> NemoChonkExecution<'a> {
                 let has_shortcut =
                     matches!(block.ffn, BlockFfn::Moe { .. }) && self.cfg.moe.shortcut_moe_pos1;
 
-                // Non-owner rank prepares pre-attention shortcut (identical dual-read kernel) and
-                // signals `attn` immediately, completely hidden behind the owner's full DSA pass.
-                if has_shortcut {
-                    let other_ctx = self.step_ctx(other, decode, unit_slot, rows);
-                    self.ranks[other].stream.device.run(|| {
-                        // SAFETY: `device.run` selects rank `other`; `other_ctx` owns its workspace
-                        // and weights on that device and runs on `other`'s stream.
-                        unsafe { other_ctx.wide_read_mixer(block_idx) }
-                    })?;
+                // An early send from the non-owner already signalled the owner.
+                if other != 0 || !sent {
+                    if has_shortcut {
+                        let other_ctx = self.step_ctx(other, false, unit_slot, rows);
+                        self.ranks[other].stream.device.run(|| {
+                            // SAFETY: the non-owner's workspace and weights live on this stream.
+                            unsafe { other_ctx.wide_read_mixer(block_idx) }
+                        })?;
+                    }
+                    peer.signal(other, attn)?;
                 }
-                peer.signal(other, attn)?;
 
-                let dsa_segs = self.dsa_segments_for_rank(owner, segments)?;
+                let dsa_segs = self.dsa_segments_for_rank(owner, &st.segments)?;
                 let dsa = self.prefill_dsa_batch(
                     owner,
                     block_idx,
                     has_indexer,
-                    table_batch,
-                    table_width,
-                    table_stride,
+                    1,
+                    st.pages,
+                    0,
                     &dsa_segs,
                 )?;
-                let owner_ctx = self.step_ctx(owner, decode, unit_slot, rows);
+                let owner_ctx = self.step_ctx(owner, false, unit_slot, rows);
                 let owner_delta = owner_ctx.ws.rows("delta", 0, rows, d, 2)?;
                 self.ranks[owner].stream.device.run(|| {
                     // SAFETY: `device.run` selects DSA `owner`; `owner_delta`, `dsa` caches, and
                     // `owner_ctx` workspace/weights reside on `owner` and execute on its stream.
                     unsafe {
-                        owner_ctx.wide_read_mixer(block_idx)?;
+                        if owner != 0 || !sent {
+                            owner_ctx.wide_read_mixer(block_idx)?;
+                        }
                         owner_ctx.run_dsa_body(block_idx, dsa, owner_delta)
                     }
                 })?;
@@ -1267,7 +1248,7 @@ impl<'a> NemoChonkExecution<'a> {
                 })?;
 
                 peer.wait(other, attn)?;
-                let other_ctx = self.step_ctx(other, decode, unit_slot, rows);
+                let other_ctx = self.step_ctx(other, false, unit_slot, rows);
                 let other_recv = view(peer.recv_buffer(other, attn)?, 0, bf16_bytes)?;
                 self.ranks[other].stream.device.run(|| {
                     // SAFETY: `peer.wait` fenced `other_recv` (`bf16_bytes`) on `other`'s stream;
@@ -1348,7 +1329,7 @@ impl<'a> NemoChonkExecution<'a> {
     }
 
     /// Finish a TP2 Spark-hosted MoE layer after both ranks have already reduced `shared_out`
-    /// into `stage[1]` (shared between prefill `land_experts` and decode/bisect `run_local_ffn_all`).
+    /// into `stage[1]` in the prefill send hook.
     #[allow(clippy::too_many_arguments)]
     fn finish_spark_tp2(
         &mut self,
@@ -1651,59 +1632,36 @@ impl<'a> NemoChonkExecution<'a> {
                 peer.wait(1, ffn)?;
                 Ok(())
             }
-            BlockFfn::Moe { sublayer } => {
-                // Spark-hosted TP2 MoE layer (decode / verify / bisect single-block path):
-                // 1. Rank 0 launches Spark RDMA immediately; both ranks overlap split shared experts!
-                let shortcut = self.cfg.moe.shortcut_moe_pos1;
-                let routed_in_0 = {
-                    let ctx0 = self.step_ctx(0, decode, unit_slot, rows);
-                    if shortcut {
-                        ctx0.ws.rows("update", 0, rows, d, 2)?
-                    } else {
-                        self.ranks[0].stream.device.run(|| {
-                            // SAFETY: `device.run` selects rank 0; `ctx0` workspace/weights live on rank 0.
-                            unsafe { ctx0.run_moe_wide_read(sublayer) }
-                        })?
-                    }
-                };
-                let (latent_down, ids, weights, wire_quant) = {
-                    let ctx0 = self.step_ctx(0, decode, unit_slot, rows);
-                    self.ranks[0].stream.device.run(|| {
-                        // SAFETY: `device.run` selects rank 0; `routed_in_0` and `ctx0` live on rank 0.
-                        unsafe { ctx0.run_moe_route_and_down(sublayer, routed_in_0) }
-                    })?
-                };
-                let r0_stream = self.ranks[0].stream.raw;
-                let r0_sm = self.ranks[0].sm_count;
-                let quant0 = &self.ranks[0].phase(decode).expert_input_quant;
-                let wave = self.ranks[0].stream.device.run(|| {
-                    // SAFETY: `device.run` selects rank 0; `latent_down`, `ids`, `weights`,
-                    // and `wire_quant` are disjoint stage views on rank 0 retained until landing.
-                    unsafe {
-                        self.experts.dispatch_spark(
-                            quant0,
-                            r0_sm,
-                            sublayer,
-                            rows,
-                            kind,
-                            slot,
-                            latent_down,
-                            (ids, weights),
-                            wire_quant,
-                            r0_stream,
-                        )
-                    }
-                })?;
-
-                if let Err(err) =
-                    self.run_tp2_shared_all(sublayer, decode, unit_slot, lane, rows, !shortcut)
-                {
-                    self.experts.abort_spark(wave);
-                    return Err(err);
-                }
-                self.finish_spark_tp2(block_idx, sublayer, decode, unit_slot, lane, rows, wave)
-            }
+            BlockFfn::Moe { .. } => bail!("Spark block {block_idx} routed to local FFN"),
         }
+    }
+
+    fn dispatch_prefill(&mut self, block_idx: usize, unit: &Unit, signal: bool) -> Result<SparkWave> {
+        let rows = self.unit_info(unit)?.rows;
+        let origins = unit.reply_origins()?;
+        let ctx0 = StepCtx {
+            cfg: &self.cfg,
+            phase: &self.ranks[0].prefill,
+            weights: &self.ranks[0].weights,
+            ws: &self.ranks[0].units[unit.slot],
+            library: self.library,
+            stream: self.ranks[0].stream.raw,
+            rows,
+            sm_count: self.ranks[0].sm_count,
+        };
+        self.ranks[0].stream.device.run(|| {
+            if self.cfg.moe.shortcut_moe_pos1 {
+                // SAFETY: rank 0 owns the slot's x and shortcut planes on this lane stream.
+                unsafe { ctx0.wide_read_mixer(block_idx)? };
+                if signal {
+                    self.peer.as_ref().context("TP2 mixer without PeerExchange")?
+                        .signal(0, Self::attn_slot(unit.slot))?;
+                }
+            }
+            // SAFETY: `device.run` selects rank 0; `ctx0` owns unit `unit.slot`'s workspace on
+            // rank 0 and `self.experts` retains the Spark link until `land_experts`/teardown.
+            unsafe { ctx0.send_spark_ffn(block_idx, unit.slot, origins, &mut self.experts) }
+        })
     }
 
     fn unit_info(&self, unit: &Unit) -> Result<&UnitState> {
@@ -2497,13 +2455,18 @@ impl<'a> NemoChonkExecution<'a> {
             rows > 0 && rows <= self.ranks[0].units[0].rows,
             "bisect rows {rows} out of unit range"
         );
-        let tables = Tables::prefill(p.slot, p.len, &p.pages, rows)?;
-        self.upload_tables(false, 0, &tables)?;
-        self.embed_wide(false, 0, 0, tokens, &MediaChunk::default())?;
+        let unit = Unit::single(0..rows, self.cfg.blocks.len());
+        self.begin_prefill_unit(&unit, p, p.len + rows, tokens, &MediaChunk::default())?;
         let head = self.head_rank();
-        for block_idx in 0..self.cfg.blocks.len() {
-            self.run_mixer_all(block_idx, false, 0, 0, rows, 1, tables.table_width, 0, &[], false)?;
-            self.run_ffn_all(block_idx, false, 0, 0, rows, ExpertV2SourceKind::Prefill)?;
+        for block_idx in unit.layers.clone() {
+            self.attention(block_idx, &unit)?;
+            match self.route(block_idx) {
+                FfnRoute::Local => self.local_ffn(block_idx, &unit)?,
+                FfnRoute::Spark => {
+                    let ticket = self.send_experts(block_idx, &unit)?;
+                    self.land_experts(block_idx, &unit, ticket)?;
+                }
+            }
             if let Some(hook) = on_block.as_deref_mut() {
                 self.drain_and_check_spark()?;
                 let wr = self.ranks[head].units[0].rows(
@@ -2528,6 +2491,7 @@ impl<'a> NemoChonkExecution<'a> {
             peer.wait(0, Self::attn_slot(0))?;
         }
         self.drain_and_check_spark()?;
+        self.commit_unit(&unit)?;
         logits.row_host(self.library, 0)
     }
 
@@ -2732,18 +2696,22 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
 
     fn attention(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
         let st = self.unit_info(unit)?;
-        self.run_mixer_all(
-            block_idx,
-            false,
-            unit.slot,
-            unit.slot,
-            st.rows,
-            1,
-            st.pages,
-            0,
-            &st.segments,
-            false,
-        )
+        ensure!(st.early.is_none(), "NemoChonk previous Spark send hook was skipped");
+        let PrefillStart::Spark { signal } = prefill_start(
+            &self.cfg, block_idx, self.ranks.len(), self.route(block_idx) == FfnRoute::Spark,
+        ) else {
+            return self.run_prefill_mixer(block_idx, unit, false);
+        };
+        // The executor schedules Attention and Send together in one admitted slot.
+        // Publish all KV/recurrent state here. Only the ticket crosses into Send.
+        let wave = self.dispatch_prefill(block_idx, unit, signal)?;
+        if let Err(err) = self.run_prefill_mixer(block_idx, unit, true) {
+            self.experts.abort_spark(wave);
+            return Err(err);
+        }
+        self.unit_state[unit.slot].as_mut().expect("live unit").early =
+            Some(Ticket { slot: unit.slot, block_idx, wave });
+        Ok(())
     }
 
     fn local_ffn(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
@@ -2760,22 +2728,18 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
 
     fn send_experts(&mut self, block_idx: usize, unit: &Unit) -> Result<Ticket> {
         let rows = self.unit_info(unit)?.rows;
-        let origins = unit.reply_origins()?;
-        let ctx0 = StepCtx {
-            cfg: &self.cfg,
-            phase: &self.ranks[0].prefill,
-            weights: &self.ranks[0].weights,
-            ws: &self.ranks[0].units[unit.slot],
-            library: self.library,
-            stream: self.ranks[0].stream.raw,
-            rows,
-            sm_count: self.ranks[0].sm_count,
+        let wave = if self.cfg.moe.shortcut_moe_pos1 {
+            let ticket = self.unit_state[unit.slot].as_mut().and_then(|st| st.early.take())
+                .context("missing early NemoChonk Spark dispatch")?;
+            if ticket.block_idx != block_idx || ticket.slot != unit.slot {
+                self.experts.abort_spark(ticket.wave);
+                bail!("early NemoChonk Spark dispatch belongs to another block or slot");
+            }
+            ticket.wave
+        } else {
+            // Without a shortcut, the router needs the post-mixer residual.
+            self.dispatch_prefill(block_idx, unit, false)?
         };
-        let wave = self.ranks[0].stream.device.run(|| {
-            // SAFETY: `device.run` selects rank 0; `ctx0` owns unit `unit.slot`'s workspace on
-            // rank 0 and `self.experts` retains the Spark link until `land_experts`/teardown.
-            unsafe { ctx0.send_spark_ffn(block_idx, unit.slot, origins, &mut self.experts) }
-        })?;
         if self.ranks.len() == 2 {
             let BlockFfn::Moe { sublayer } = self.cfg.blocks[block_idx].ffn else {
                 self.experts.abort_spark(wave);
@@ -3166,6 +3130,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             }
         }
         self.unit_state[unit.slot] = Some(UnitState {
+            early: None,
             staged,
             rows,
             pages: tables.table_width,
@@ -3212,6 +3177,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             batch.upload_interior(&self.ranks, unit.slot)?;
         }
         self.unit_state[unit.slot] = Some(UnitState {
+            early: None,
             staged,
             rows,
             pages: 0,
@@ -3956,7 +3922,8 @@ pub(super) mod tests {
                 });
                 if is_spark {
                     // Exact `run_prefill_units` 2-wave Spark interleaving:
-                    // attn(W0) + send(W0)[shared W0] -> attn(W1) + send(W1)[shared W1] -> land(W0) -> land(W1)
+                    // Spark dispatch has no peer payload. Mixer and shared exchanges stay
+                    // in the same order on each lane before either wave lands.
                     for lane in 0..2 {
                         sim.emit_mixer(&flash, b, lane);
                         let ffn = NemoChonkExecution::ffn_slot(lane);
