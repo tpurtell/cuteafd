@@ -90,16 +90,12 @@ fn check_references(value: &Value, quant_names: &[String], index: &str) -> Resul
     Ok(())
 }
 
-/// `manifest` without the records `replaced` names and the input signs only those link to, and the stored
-/// parts of both: name -> shard.
+/// `manifest` without the records `replaced` names and those nothing reads (the input signs of encoded matrices
+/// a companion stands in for), and the stored parts of both: name -> shard.
 fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) -> (fitq2::Manifest, BTreeMap<String, String>) {
-    let signs = |taken: bool| manifest.records.iter().filter(|(name, _)| replaced(name) == taken)
-        .filter_map(|(_, record)| match &record.kind { fitq2::Kind::Linear { sign_in, .. } => Some(sign_in), _ => None })
-        .collect::<std::collections::BTreeSet<_>>();
-    let (theirs, kept) = (signs(true), signs(false));
     let (mut records, mut parts) = (BTreeMap::new(), BTreeMap::new());
     for (name, record) in &manifest.records {
-        if replaced(name) || theirs.contains(name) && !kept.contains(name) {
+        if replaced(name) || record.kind == fitq2::Kind::Unused {
             parts.extend(record.parts.values().map(|part| (part.name.clone(), record.shard.clone())));
         } else {
             records.insert(name.clone(), fitq2::Record { kind: record.kind.clone(), shape: record.shape.clone(),

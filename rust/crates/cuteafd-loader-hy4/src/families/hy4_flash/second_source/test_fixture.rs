@@ -12,7 +12,12 @@ pub const TABLE_SHARD: &str = "model-00002-of-00003.safetensors";
 pub const TOWER_SHARD: &str = "model-00003-of-00003.safetensors";
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Vit { Encoded, Plain }
+pub enum Vit {
+    Encoded,
+    /// Encoded, and a text matrix uses the same input signs.
+    SharedSigns,
+    Plain,
+}
 
 fn merge(into: &mut Value, from: &Value) {
     match (into, from) {
@@ -87,7 +92,13 @@ pub fn package(dir: &Path, vit: Vit) {
     exacts.extend(tower.iter().map(|(name, shape)| (name.as_str(), "BF16", shape.clone(), -1, "vision", 2)));
     let encoded = FixtureLinearSpec { record_name: "vit.layers.0.self_attn.q_proj.weight".into(), layer: 0, role: "q_proj".into(),
         shape: [1152, 1152], code: "fq6".into(), sign_in: "vision_signs".into(), shard: 2 };
-    let (signs, linears) = if vit == Vit::Encoded { (vec![("vision_signs", 1152, 0, 2)], vec![encoded]) } else { (vec![], vec![]) };
+    let text = FixtureLinearSpec { record_name: "model.layers.0.mlp.down_proj.weight".into(), role: "down_proj".into(), shard: 0,
+        ..encoded.clone() };
+    let (signs, linears) = match vit {
+        Vit::Encoded => (vec![("vision_signs", 1152, 0, 2)], vec![encoded]),
+        Vit::SharedSigns => (vec![("vision_signs", 1152, 0, 2)], vec![encoded, text]),
+        Vit::Plain => (vec![], vec![]),
+    };
     generate_sparse_checkpoint(dir, 3, 42, None, &signs, &linears, &exacts);
     if vit == Vit::Plain { name_tower_parts(dir); }
     let mut full = config();

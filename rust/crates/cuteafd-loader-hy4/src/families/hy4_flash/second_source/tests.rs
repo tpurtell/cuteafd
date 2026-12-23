@@ -231,3 +231,22 @@ fn with_vision_off_a_broken_tower_of_the_source_stops_nothing() {
     std::fs::remove_file(other.path().join("engram-fp8-layer-21-part-00001.safetensors")).unwrap();
     assert!(format!("{:#}", select(MediaMode::Off).unwrap_err()).contains("lacks engram-fp8-layer-21-part-00001.safetensors"));
 }
+
+/// The reader marks the input signs of the encoded tower as unused; they leave with it, unless a kept matrix needs them.
+#[test]
+fn input_signs_leave_with_the_encoded_tower_unless_a_kept_matrix_uses_them() {
+    use cuteafd_loader_io::formats::fitq2::Kind;
+    let other = tempfile::tempdir().unwrap();
+    source(other.path(), &tower_shapes());
+    for (vit, marked, left) in [(Vit::Encoded, Kind::Unused, &["model.norm.weight"][..]),
+        (Vit::SharedSigns, Kind::Signs, &["model.layers.0.mlp.down_proj.weight", "model.norm.weight", "vision_signs"][..])] {
+        let dir = tempfile::tempdir().unwrap();
+        package(dir.path(), vit);
+        let alone = select(dir.path());
+        assert_eq!(alone.fitq2().unwrap().records["vision_signs"].kind, marked);
+        let view = with_source(alone, Some(other.path()), MediaMode::Auto).unwrap();
+        assert_eq!(view.fitq2().unwrap().records.keys().collect::<Vec<_>>(), left);
+        let opened = Checkpoint::open_view(&view).unwrap().tensors.iter().filter(|tensor| tensor.shard == TOWER_SHARD).count();
+        assert_eq!(opened, left.len() / 3);
+    }
+}
