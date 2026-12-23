@@ -710,7 +710,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
     if !process.encoders.is_empty() {
         use cuteafd_loader_plan::plan::encoder::EncoderKind;
         let variable = contract.variables.len();
-        contract.variables.push(p::Variable::Encoder(process.encoders.iter().map(cuteafd_loader_plan::plan::encoder::EncoderPlacement::vision_on).collect()));
+        contract.variables.push(p::Variable::Encoder(cuteafd_loader_plan::plan::encoder::solver_options(process.encoders.iter().map(|tower| [tower]))));
         for (option, encoder) in process.encoders.iter().enumerate() {
             let locations = match &encoder.kind {
                 EncoderKind::Off => vec![],

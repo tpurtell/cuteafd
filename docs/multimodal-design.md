@@ -80,9 +80,9 @@ cuteafd-ffi      shared/vision.rs
 | Hardware | Default `VISION=auto` | Fallback |
 |---|---|---|
 | 1× PRO 6000 + Sparks | Spark (rule above) | GPU0 if the 2M-token KV target holds with tower + scratch charged; else off + shortfall |
-| 2× PRO 6000 + Sparks | Spark | GPU1 (typically 60–80 GiB free for the generic families per the 2026-10-03 ledger); else off |
+| 2× PRO 6000 + Sparks | Spark | The GPU that keeps the most free memory once everything is planned, GPU1 on a tie (GPU0 for V4.1); else off |
 | 5090 (32 GB) + Sparks | Spark | GPU0 only if the 1M target holds (rarely); else off + shortfall |
-| RTX only (e.g. Qwen maximum, one PRO 6000) | GPU1 / GPU0 if the KV target holds | off + shortfall |
+| RTX only (e.g. Qwen maximum, one PRO 6000) | Same GPU rule if the KV target holds | off + shortfall |
 | V4.1 (any) | RTX, unchanged | — (WP‑11 adds Spark) |
 
 D1 resolved: `auto` remains Spark-first, including on 2× PRO 6000. An explicit `rtx:1` placement remains available when trading RTX memory for lower image latency is preferred.

@@ -55,6 +55,19 @@ impl Activation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DraftHomeAlternative { pub gpu: u8, pub traffic_bytes_per_cycle: u64 }
 
+/// One bundled-media candidate. The lowest preference wins; candidates that
+/// differ only in the coordinator GPU share one value, so the memory left free
+/// decides between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderOption { pub vision_on: bool, pub preference: usize }
+#[cfg(test)]
+impl EncoderOption {
+    /// Candidates that never tie, in this order.
+    pub(super) fn ordered(vision_on: &[bool]) -> Vec<Self> {
+        vision_on.iter().enumerate().map(|(preference, &vision_on)| Self { vision_on, preference }).collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Variable {
     /// A small family-declared list of correlated attention assignments.
@@ -78,9 +91,9 @@ pub enum Variable {
     HeadHome(Vec<u8>),
     /// Ordered coordinator homes for the single Spark intake owner.
     IntakeHome(Vec<u8>),
-    /// Ordered bundled-media candidates, by whether the vision tower is on.
-    /// The option index is the family recipe's placement index.
-    Encoder(Vec<bool>),
+    /// Bundled-media candidates; the option index is the family recipe's
+    /// placement index and breaks a full tie.
+    Encoder(Vec<EncoderOption>),
     /// Fallback rank set for this routed group, after the selected ordered
     /// onboarding prefixes have claimed their local layers. No per-layer
     /// optional local home is introduced.

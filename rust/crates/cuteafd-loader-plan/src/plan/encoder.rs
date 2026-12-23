@@ -43,6 +43,22 @@ impl EncoderPlacement {
         }
     }
 }
+
+/// The solver's options for an ordered candidate list; a recipe that places the vision and audio
+/// towers together lists both, vision first. Candidates that differ only in their RTX share one
+/// preference: the solver takes the RTX that leaves the most memory free, and the list order on a tie.
+pub fn solver_options<'a, const N: usize>(candidates: impl IntoIterator<Item = [&'a EncoderPlacement; N]>)
+    -> Vec<cuteafd_loader_placement::placement::planner::EncoderOption> {
+    let mut homes = Vec::new();
+    candidates.into_iter().enumerate().map(|(index, towers)| {
+        homes.push(towers.map(|tower| (match &tower.kind {
+            EncoderKind::Rtx { .. } => EncoderKind::Rtx { gpu: 0 },
+            kind => kind.clone(),
+        }, tower.replicas.clone())));
+        cuteafd_loader_placement::placement::planner::EncoderOption { vision_on: towers[0].vision_on(),
+            preference: homes.iter().position(|home| *home == homes[index]).expect("own home") }
+    }).collect()
+}
 #[derive(Clone, Debug)]
 pub struct EncoderGpuBudget {
     pub free_bytes: u64,
@@ -79,21 +95,19 @@ pub fn rtx_encoder_gpu(mode: MediaMode, v41: bool, gpus: usize) -> usize {
     }
 }
 
-/// Rank only RTX choices; Auto's existing Spark-first policy is unchanged.
-/// Signed headroom preserves the closest shortfall if no RTX can fit. Historical
-/// device preference breaks exact ties, so balanced layouts keep stable owners.
-fn rtx_candidates(mode: MediaMode, hardware: &EncoderHardware, required: u64) -> Vec<usize> {
-    if let MediaMode::Rtx(Some(gpu)) = mode {
-        return hardware.gpus.get(gpu).map_or_else(Vec::new, |_| vec![gpu]);
-    }
+/// The RTX the tower can run on, in the fixed order that breaks ties. It never looks at free memory.
+fn rtx_order(mode: MediaMode, hardware: &EncoderHardware) -> Vec<usize> {
     let preferred = rtx_encoder_gpu(mode, hardware.v41, hardware.gpus.len());
-    let mut indices: Vec<_> = (0..hardware.gpus.len()).collect();
-    indices.sort_by_key(|&gpu| {
-        let budget = &hardware.gpus[gpu];
-        let headroom = i128::from(budget.free_bytes)-i128::from(budget.kv_target_bytes)-i128::from(required);
-        (std::cmp::Reverse(headroom),gpu != preferred,gpu)
-    });
+    let mut indices: Vec<_> = (0..hardware.gpus.len())
+        .filter(|&gpu| !matches!(mode, MediaMode::Rtx(Some(chosen)) if chosen != gpu)).collect();
+    indices.sort_by_key(|&gpu| (gpu != preferred, gpu));
     indices
+}
+
+/// The RTX with the most memory left when everything but the tower is planned.
+fn emptiest_rtx(mode: MediaMode, hardware: &EncoderHardware) -> Option<usize> {
+    rtx_order(mode, hardware).into_iter().min_by_key(|&gpu| std::cmp::Reverse(
+        i128::from(hardware.gpus[gpu].free_bytes) - i128::from(hardware.gpus[gpu].kv_target_bytes)))
 }
 
 pub fn encoder_placement(mode: MediaMode, hardware: &EncoderHardware, weights: u64, scratch: u64, copies: usize) -> EncoderPlacement {
@@ -132,10 +146,10 @@ pub fn encoder_placement(mode: MediaMode, hardware: &EncoderHardware, weights: u
             return off("requested Spark encoder/replicas unavailable", spark_required.saturating_add(GIB).saturating_sub(room));
         }
     }
-    if let Some(preferred) = rtx_candidates(mode,hardware,required).first().copied() {
-        let gpu = &hardware.gpus[preferred];
+    if let Some(index) = emptiest_rtx(mode, hardware) {
+        let gpu = &hardware.gpus[index];
         if gpu.free_bytes >= required.saturating_add(gpu.kv_target_bytes) {
-            return make(EncoderKind::Rtx { gpu: preferred }, vec![], "RTX: KV target preserved after tower + scratch admission");
+            return make(EncoderKind::Rtx { gpu: index }, vec![], "RTX: KV target preserved after tower + scratch admission");
         }
         return off("tower would reduce the requested KV target", required.saturating_add(gpu.kv_target_bytes).saturating_sub(gpu.free_bytes));
     }
@@ -184,7 +198,7 @@ pub fn candidates(request: &EncoderRequest, hardware: &EncoderHardware) -> Vec<E
     }
     if matches!(request.mode, MediaMode::Auto | MediaMode::Rtx(_)) {
         let required = request.weights.saturating_add(request.scratch);
-        for gpu in rtx_candidates(request.mode,hardware,required) {
+        for gpu in rtx_order(request.mode, hardware) {
             if request.mode != MediaMode::Auto
                 || hardware.gpus[gpu].free_bytes >= required.saturating_add(hardware.gpus[gpu].kv_target_bytes) {
                 result.push(make(EncoderKind::Rtx { gpu }, Vec::new(),
@@ -254,8 +268,7 @@ pub fn admit_encoders<T>(requests: &[EncoderRequest], hardware: &EncoderHardware
             shortfalls.push(("requested Spark encoder/replicas unavailable", deficit.unwrap_or(spark_required)));
         }
         if matches!(request.mode, MediaMode::Auto | MediaMode::Rtx(_)) {
-            let gpu = rtx_candidates(request.mode,&hardware,required).first().copied()
-                .and_then(|index| hardware.gpus.get(index));
+            let gpu = emptiest_rtx(request.mode, &hardware).map(|index| &hardware.gpus[index]);
             shortfalls.push(gpu.map_or(("requested RTX device absent", required), |gpu|
                 ("tower would reduce the requested KV target",
                     required.saturating_add(gpu.kv_target_bytes).saturating_sub(gpu.free_bytes))));
@@ -374,14 +387,14 @@ mod tests {
         let request = EncoderRequest {mode:MediaMode::Auto,weights:2*GIB,scratch:GIB,copies:1};
         let choices = candidates(&request,&h);
         assert_eq!(choices.iter().map(|c| c.kind.clone()).collect::<Vec<_>>(),
-            vec![EncoderKind::Spark {rank:0},EncoderKind::Rtx {gpu:0},EncoderKind::Rtx {gpu:1}]);
+            vec![EncoderKind::Spark {rank:0},EncoderKind::Rtx {gpu:1},EncoderKind::Rtx {gpu:0}]);
         assert!(choices.iter().all(|c| c.admitted_bytes()==3*GIB && c.replicas.is_empty()));
         let explicit = EncoderRequest {mode:MediaMode::Rtx(Some(1)),..request.clone()};
         assert_eq!(candidates(&explicit,&h).len(),1);
         let (selected,()) = admit_encoders(&[request],&h,|selected| {
-            anyhow::ensure!(selected[0].kind==EncoderKind::Rtx {gpu:1},"retry preferred device");Ok(())
+            anyhow::ensure!(selected[0].kind==EncoderKind::Rtx {gpu:0},"retry preferred device");Ok(())
         }).unwrap();
-        assert_eq!(selected[0].kind,EncoderKind::Rtx {gpu:1});
+        assert_eq!(selected[0].kind,EncoderKind::Rtx {gpu:0});
     }
 
     #[test]
@@ -452,6 +465,65 @@ mod tests {
         assert_eq!(selected[1].kind, EncoderKind::Spark { rank: 0 });
         let failure = admit_encoders::<()>(&requests, &hardware, |_| anyhow::bail!("no capacity"));
         assert!(failure.unwrap_err().to_string().contains("no capacity"));
+    }
+
+    #[test]
+    fn rtx_candidates_ignore_free_memory_and_share_one_preference() {
+        let mut h = hw(2, 1, 96);
+        let request = |mode| EncoderRequest { mode, weights: 2 * GIB, scratch: GIB, copies: 1 };
+        for free in [[96, 96], [97, 96], [96, 97], [20, 96]] {
+            for (gpu, gib) in free.into_iter().enumerate() { h.gpus[gpu].free_bytes = gib * GIB; }
+            let auto = candidates(&request(MediaMode::Auto), &h);
+            assert_eq!(auto.iter().map(|c| c.kind.clone()).collect::<Vec<_>>(),
+                vec![EncoderKind::Spark { rank: 0 }, EncoderKind::Rtx { gpu: 1 }, EncoderKind::Rtx { gpu: 0 }]);
+            assert_eq!(solver_options(auto.iter().map(|c| [c])).iter().map(|o| o.preference).collect::<Vec<_>>(),
+                vec![0, 1, 1]);
+            for gpu in 0..2 {
+                assert_eq!(candidates(&request(MediaMode::Rtx(Some(gpu))), &h).into_iter().map(|c| c.kind)
+                    .collect::<Vec<_>>(), vec![EncoderKind::Rtx { gpu }]);
+            }
+        }
+        assert!(candidates(&request(MediaMode::Rtx(Some(2))), &h).is_empty());
+    }
+
+    #[test]
+    fn v41_prefers_spark_then_either_rtx_with_gpu_zero_breaking_ties() {
+        let mut h = hw(2, 1, 96);
+        h.v41 = true;
+        let request = |mode| EncoderRequest { mode, weights: 2 * GIB, scratch: GIB, copies: 1 };
+        let kinds = |mode, hw: &EncoderHardware| candidates(&request(mode), hw).into_iter()
+            .map(|c| c.kind).collect::<Vec<_>>();
+        let rtx = |gpu| EncoderKind::Rtx { gpu };
+        let auto = candidates(&request(MediaMode::Auto), &h);
+        assert_eq!(kinds(MediaMode::Auto, &h), vec![EncoderKind::Spark { rank: 0 }, rtx(0), rtx(1)]);
+        assert_eq!(solver_options(auto.iter().map(|c| [c])).iter().map(|o| o.preference).collect::<Vec<_>>(),
+            vec![0, 1, 1]);
+        assert_eq!(kinds(MediaMode::Rtx(None), &h), vec![rtx(0), rtx(1)]);
+        assert_eq!(encoder_placement(MediaMode::Rtx(None), &h, 2 * GIB, GIB, 1).kind, rtx(0));
+        assert!(kinds(MediaMode::Rtx(Some(2)), &h).is_empty());
+
+        h.sparks.clear();
+        let tower = request(MediaMode::Auto);
+        let target = h.gpus[0].kv_target_bytes + tower.weights + tower.scratch;
+        for gpu in 0..2 {
+            h.gpus[gpu].free_bytes = target;
+            h.gpus[1 - gpu].free_bytes = target - 1;
+            assert_eq!(kinds(MediaMode::Auto, &h), vec![rtx(gpu)]);
+            assert_eq!(default_encoder_placement(&h, 2 * GIB, GIB).kind, rtx(gpu));
+            // Explicit pins stay with the requested GPU for the full solver to admit or reject.
+            let pin = MediaMode::Rtx(Some(1 - gpu));
+            assert_eq!(kinds(pin, &h), vec![rtx(1 - gpu)]);
+            assert_eq!(encoder_placement(pin, &h, 2 * GIB, GIB, 1).shortfall, 1);
+        }
+    }
+
+    #[test]
+    fn towers_placed_together_keep_the_order_of_their_different_homes() {
+        let place = |kind| EncoderPlacement { kind, weights: 1, scratch: 0, replicas: vec![], reason: String::new(), shortfall: 0 };
+        let (spark, first, second) = (place(EncoderKind::Spark { rank: 0 }),
+            place(EncoderKind::Rtx { gpu: 0 }), place(EncoderKind::Rtx { gpu: 1 }));
+        let options = solver_options([[&second, &spark], [&first, &spark], [&second, &second], [&first, &second]]);
+        assert_eq!(options.iter().map(|o| o.preference).collect::<Vec<_>>(), vec![0, 0, 2, 2]);
     }
 
 }
