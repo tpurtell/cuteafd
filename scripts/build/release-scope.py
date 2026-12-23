@@ -174,6 +174,16 @@ def _scoped_hf_environ(environ):
 BUILT_ON_REQUEST = {'wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw': 'hy4_flash'}
 
 
+# Offline release and placement inventories may lack the retired v9 snapshot
+# and the v10 calibration snapshot. Use only the recorded immutable revisions.
+QWEN4_MOE_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', '037120cc1c8e7da51d4e30f6d0073008990ee775'):
+        'qwen4moe:exl3-k45-mul1',
+    ('wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5', '20df8664d80b3b835c69abedce838dc501358ecf'):
+        'qwen4moe:exl3-kfq2fq3-fitq',
+}
+
+
 def entry_scopes(repo, entry, environ=None):
     wip = scopes_module(repo)
     if 'fitq_packages' in entry:
@@ -192,6 +202,18 @@ def entry_scopes(repo, entry, environ=None):
     if 'name' not in entry and values.get('MODEL_ID') in BUILT_ON_REQUEST:
         return BUILT_ON_REQUEST[values['MODEL_ID']], values, wip.family_scopes([], wip.read_config)
     with _scoped_hf_environ(environ):
+        package = QWEN4_MOE_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
+        if package and wip.checkpoint_snapshot(values) is None:
+            require(values.get('FAMILY', 'qwen4_moe') == 'qwen4_moe', 'conflicting pinned Qwen4 family')
+            scopes = wip.family_scopes([], wip.read_config)
+            scopes['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
+            scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
+            count = int(values.get('SPARK_COUNT', '0'))
+            if count:
+                require(count in (1, 2, 4), 'Qwen4 MoE expert packages require Spark TP 1, 2 or 4')
+                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe={count}'
+                scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
+            return 'qwen4_moe', values, scopes
         # The pinned local Nano qualification profiles also feed offline placement
         # inventories. Only this exact checkpoint can supply a missing config.
         if ((values.get('MODEL_ID'), values.get('MODEL_REVISION')) ==

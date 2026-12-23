@@ -456,3 +456,16 @@ def test_dense_glimmer_fitq_requires_abi_without_experts(release, tmp_path):
     manifest["families"]["dense_trellis_k6"]["fitq_abi"] = 1
     path.write_text(json.dumps(manifest))
     release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
+
+
+def test_cal_v5_offline_placement_matches_release_registry(release, tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    config = "examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config"
+    family, _, scopes = release.entry_scopes(ROOT, {"config": config, "set": {}})
+    assert family == "qwen4_moe"
+    package = scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]
+    assert package == "qwen4moe:exl3-kfq2fq3-fitq"
+    assert package in release.qwen4_fitq_packages(ROOT)
+    with pytest.raises(ValueError, match="config.json is missing"):
+        release.entry_scopes(ROOT, {"config": config, "set": {"MODEL_REVISION": "a" * 40}})
