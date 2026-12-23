@@ -2211,7 +2211,7 @@ impl Recipe for GlmRecipe<'_> {
         if !self.encoders.is_empty() {
             use cuteafd_loader_plan::plan::encoder::EncoderKind;
             let variable = contract.variables.len();
-            contract.variables.push(Variable::Encoder(self.encoders.iter().map(cuteafd_loader_plan::plan::encoder::EncoderPlacement::vision_on).collect()));
+            contract.variables.push(Variable::Encoder(cuteafd_loader_plan::plan::encoder::solver_options(self.encoders.iter().map(|tower| [tower]))));
             for (option, encoder) in self.encoders.iter().enumerate() {
                 let when = Choice { variable, option };
                 let locations = match &encoder.kind {

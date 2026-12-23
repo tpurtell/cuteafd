@@ -151,7 +151,7 @@ fn allocation_granularity_preserves_activation_lifetimes_serde_search_and_fixed_
     let owner = granular_owner("weights", "payload", vec![3 << 20, 24 << 10], lifetime);
     let payload = owner.requests().iter().sum();
     let option = contract.variables.len();
-    contract.variables.push(Variable::Encoder(vec![true, true]));
+    contract.variables.push(Variable::Encoder(EncoderOption::ordered(&[true, true])));
     let mut allocation = Component::allocation(Allocation::buffer("payload", owner.location,
         payload, lifetime, Category::Weights, "weights"), ByteCurve::fixed(payload, maximum), false, maximum);
     allocation.activation = Activation::choice(option, 0);
@@ -249,7 +249,7 @@ fn driver_page_tables_preserve_backings_aliases_activation_and_lifetimes() {
     let mut component = Component::allocation(backing.clone(), ByteCurve::linear(1, 513, maximum), true, maximum);
     component.byte_extent(ByteCurve::linear(1, 513, maximum)).unwrap();
     let option = contract.variables.len();
-    contract.variables.push(Variable::Encoder(vec![true, true]));
+    contract.variables.push(Variable::Encoder(EncoderOption::ordered(&[true, true])));
     component.activation = Activation::choice(option, 0);
     contract.components.push(component);
     backing.id = "prefix.alias".into();
@@ -393,7 +393,7 @@ fn driver_models_preserve_physical_backings_opaque_costs_and_fixed_replay() {
     let spark = Location { device: Device::Spark(0), domain: Domain::Managed };
     let mut contract = Linear { maximum: maximum * 64, ..Linear::new() }.prepare(&request()).unwrap();
     let option = contract.variables.len();
-    contract.variables.push(Variable::Encoder(vec![true, true]));
+    contract.variables.push(Variable::Encoder(EncoderOption::ordered(&[true, true])));
     let curve = ByteCurve::linear(1, 4097, maximum);
     let arena = Allocation::buffer("arena", spark, 1, Lifetime::RESIDENT, Category::Experts, "experts");
     let mut owner = Component::allocation(arena.clone(), curve.clone(), false, maximum);
@@ -3491,7 +3491,7 @@ fn automatic_vision_checks_minimum_before_maximizing_pool() {
             base.maximum = 256;
             let mut contract = base.prepare(request)?;
             let variable = contract.variables.len();
-            contract.variables.push(Variable::Encoder(vec![true, true, false, false]));
+            contract.variables.push(Variable::Encoder(EncoderOption::ordered(&[true, true, false, false])));
             let mut tower = Component::allocation(allocation("tower", 64),
                 ByteCurve::fixed(64, 4), false, 4);
             tower.activation = Activation { clauses: (0..2).map(|option| vec![Choice { variable, option }]).collect() };
@@ -3532,7 +3532,7 @@ fn encoder_priority_follows_pool_and_onboarding_before_slack() {
             base.onboard = 1;
             let mut contract = base.prepare(request)?;
             let variable = contract.variables.len();
-            contract.variables.push(Variable::Encoder(vec![true, true]));
+            contract.variables.push(Variable::Encoder(EncoderOption::ordered(&[true, true])));
             let mut tower = Component::allocation(allocation("tower", 64),
                 ByteCurve::fixed(64, 2), false, 2);
             tower.activation = Activation::choice(variable, 0);
@@ -3552,6 +3552,115 @@ fn encoder_priority_follows_pool_and_onboarding_before_slack() {
     let tighter = solve(request(), vec![budget(128)], &WithEncoder).unwrap();
     assert_eq!(tighter.pool_tokens, 128, "pool wins over optional encoder");
     assert_eq!(tighter.decisions.encoder, Some(1));
+}
+
+/// A model with KV on two GPUs, `model` MiB of other weights on each, and a
+/// 1600 MiB tower that runs on either; GPU 1 comes first in the fixed order.
+fn two_gpu_tower(model: [u64; 2]) -> Prepared {
+    const MIB: u64 = 1 << 20;
+    let maximum = 8192;
+    let mut contract = Linear { maximum: maximum * 64, ..Linear::new() }.prepare(&request()).unwrap();
+    contract.gpus = 2;
+    contract.set_byte_extent("kv", ByteCurve::linear(MIB, MIB, maximum)).unwrap();
+    let on = |id: String, gpu, bytes| Allocation { location: Location::coordinator(gpu), ..allocation(&id, bytes) };
+    let mut kv = Component::allocation(on("kv.1".into(), 1, MIB), ByteCurve::linear(MIB, MIB, maximum), true, maximum);
+    kv.byte_extent(ByteCurve::linear(MIB, MIB, maximum)).unwrap();
+    contract.components.push(kv);
+    for (gpu, mib) in model.into_iter().enumerate() {
+        contract.components.push(Component::allocation(on(format!("model.{gpu}"), gpu as u8, mib * MIB),
+            ByteCurve::fixed(mib * MIB, maximum), false, maximum));
+    }
+    let variable = contract.variables.len();
+    contract.variables.push(Variable::Encoder(vec![EncoderOption { vision_on: true, preference: 0 }; 2]));
+    for (option, gpu) in [1u8, 0].into_iter().enumerate() {
+        let mut tower = Component::allocation(on(format!("tower.{gpu}"), gpu, 1600 * MIB),
+            ByteCurve::fixed(1600 * MIB, maximum), false, maximum);
+        tower.activation = Activation::choice(variable, option);
+        contract.components.push(tower);
+    }
+    Prepared(contract)
+}
+
+/// The GPU of the tower and the KV tokens with this many MiB free on each GPU.
+fn tower_gpu(model: [u64; 2], free: [u64; 2], target: u64) -> (usize, u64) {
+    let budgets = vec![gpu_budget(0, free[0] << 20), gpu_budget(1, free[1] << 20)];
+    let plan = cuteafd_core::memory_policy::MemoryPolicy { kv_target: Some(target * 64), ..Default::default() }
+        .scoped(|| solve(request(), budgets, &two_gpu_tower(model))).unwrap();
+    (1 - plan.decisions.encoder.unwrap(), plan.pool_tokens / 64)
+}
+
+#[test]
+fn tower_goes_to_the_emptier_gpu_and_leaves_more_kv() {
+    // Growth past the target takes what the fuller GPU has left.
+    assert_eq!(tower_gpu([3000, 1000], [8000, 8000], 256), (1, 5000));
+    assert_eq!(tower_gpu([1000, 3000], [8000, 8000], 256), (0, 5000));
+    // Below the target the pool itself decides, with the same result.
+    assert_eq!(tower_gpu([3000, 1000], [8000, 8000], 8192), (1, 5000));
+    // A GPU with much more memory is the emptier one.
+    assert_eq!(tower_gpu([1000, 1000], [8000, 6000], 256), (0, 5000));
+}
+
+#[test]
+fn a_small_difference_in_free_memory_keeps_the_layout_of_equal_gpus() {
+    for (model, gpu) in [([3000, 1000], 1), ([1000, 3000], 0), ([2000, 2000], 1), ([2010, 2000], 1), ([2000, 2010], 0)] {
+        assert_eq!(tower_gpu(model, [8000, 8000], 256).0, gpu, "{model:?}");
+        for free in [[8011, 8000], [8000, 8011], [8200, 8000], [8000, 8200]] {
+            assert_eq!(tower_gpu(model, free, 256).0, gpu, "{model:?} {free:?}");
+        }
+    }
+}
+
+/// Adds a text choice: `mib` MiB with this lifetime on GPU 0 or on GPU 1.
+fn with_text_choice(Prepared(mut contract): Prepared, mib: u64, lifetime: Lifetime) -> Prepared {
+    contract.variables[0] = Variable::Attention { layer: 0,
+        values: (0..2).map(|gpu| LayerMode::Whole { gpu, ffn: FfnMode::Owner }).collect() };
+    for gpu in 0..2 {
+        let owner = Allocation { location: Location::coordinator(gpu), lifetime, ..allocation(&format!("text.{gpu}"), mib << 20) };
+        let mut text = Component::allocation(owner, ByteCurve::fixed(mib << 20, contract.maximum_pages), false, contract.maximum_pages);
+        text.activation = Activation::choice(0, gpu as usize);
+        contract.components.push(text);
+    }
+    Prepared(contract)
+}
+
+/// The option of the text choice and of the tower with this many MiB free on each GPU.
+fn text_gpu(contract: &Prepared, free: [u64; 2]) -> (usize, Option<usize>) {
+    let budgets = vec![gpu_budget(0, free[0] << 20), gpu_budget(1, free[1] << 20)];
+    let plan = cuteafd_core::memory_policy::MemoryPolicy { kv_target: Some(256 * 64), ..Default::default() }
+        .scoped(|| solve(request(), budgets, contract)).unwrap();
+    let LayerMode::Whole { gpu, .. } = plan.decisions.attention[0] else { panic!("whole layer") };
+    (usize::from(gpu), plan.decisions.encoder)
+}
+
+#[test]
+fn text_layouts_compare_real_bytes_without_a_choice_of_tower_gpu() {
+    let text = |encoders: Option<Vec<EncoderOption>>| {
+        let mut contract = with_text_choice(two_gpu_tower([0, 0]), 1000, Lifetime::TARGET);
+        contract.0.components.retain(|component| !matches!(&component.kind,
+            ComponentKind::Allocation { template, .. } if template.id.starts_with("tower.")));
+        contract.0.variables.pop();
+        contract.0.variables.extend(encoders.map(Variable::Encoder));
+        contract
+    };
+    let option = |preference| EncoderOption { vision_on: true, preference };
+    // No tower, a tower on one named GPU, and a Spark ahead of both GPUs.
+    for encoders in [None, Some(vec![option(0)]), Some(vec![option(0), option(1), option(1)])] {
+        let tower = encoders.is_some().then_some(0);
+        let contract = text(encoders);
+        assert_eq!(text_gpu(&contract, [8000, 8000]), (0, tower));
+        assert_eq!(text_gpu(&contract, [8011, 8000]), (0, tower));
+        assert_eq!(text_gpu(&contract, [8000, 8011]), (1, tower));
+    }
+}
+
+#[test]
+fn startup_room_compares_real_bytes_beside_a_choice_of_tower_gpu() {
+    // The tower balances the GPUs; the text choice only takes memory during startup.
+    let startup = Lifetime { first: Phase::PostTargetKv, last: Phase::PostTargetKv };
+    let contract = with_text_choice(two_gpu_tower([1600, 0]), 1000, startup);
+    assert_eq!(text_gpu(&contract, [8000, 8000]), (0, Some(0)));
+    assert_eq!(text_gpu(&contract, [8100, 8000]), (0, Some(0)));
+    assert_eq!(text_gpu(&contract, [8000, 8100]), (1, Some(0)));
 }
 
 #[test]

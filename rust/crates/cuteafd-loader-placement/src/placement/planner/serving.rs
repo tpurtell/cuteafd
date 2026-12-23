@@ -356,7 +356,7 @@ mod tests {
             sequential: vec![], reservations: vec![], allowances: vec![],
             resident_weights: vec![], allocation_granularity: vec![], driver_page_tables: vec![] };
         let mut contract = Contract::fixed(64, 1, 1, empty);
-        contract.variables = vec![Variable::Encoder(vec![true, true]),
+        contract.variables = vec![Variable::Encoder(EncoderOption::ordered(&[true, true])),
             Variable::Prefill(vec![PrefillShape { rows: 64, waves: 1 }]), Variable::Lanes(vec![1])];
         contract.components = blas_components("sm_120", &owners, 1, order).unwrap();
         for selected in [0, 1] {

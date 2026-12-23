@@ -757,7 +757,7 @@ mod tests {
         let mut optional = owner("optional", 1 << 18);
         optional.activation = Activation::choice(1, 1);
         let components = vec![owner("step", step.iter().sum()), list, optional];
-        let variables = [Variable::Lanes(vec![1]), Variable::Encoder(vec![false, true])];
+        let variables = [Variable::Lanes(vec![1]), Variable::Encoder(EncoderOption::ordered(&[false, true]))];
         let tails = pooled_small_request_selections(&components, &variables, PhaseOrder::TARGET_THEN_DRAFT, 8)?;
         assert_eq!(tails.len(), 12, "two selections x six phases");
         for tail in &tails {
@@ -943,7 +943,7 @@ mod tests {
                 Variable::Attention { layer: 0, values: vec![LayerMode::Whole { gpu: 0, ffn: crate::placement::FfnMode::Owner }] },
                 Variable::Prefill(vec![PrefillShape { rows: 64, waves: 1 }]),
                 Variable::Lanes((1..=65).collect()),
-                Variable::Encoder(vec![false; 65]),
+                Variable::Encoder(EncoderOption::ordered(&[false; 65])),
             ],
             requires: vec![],
             components: vec![

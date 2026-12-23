@@ -629,7 +629,7 @@ pub mod native_attention;
 pub mod serving;
 pub use contract::{
     Activation, ByteCurve, BytePiece, Choice, Component, ComponentKind, Contract, Requires,
-    Variable, DraftHomeAlternative,
+    Variable, DraftHomeAlternative, EncoderOption,
 };
 pub use search::{solve, solve_prepared};
 

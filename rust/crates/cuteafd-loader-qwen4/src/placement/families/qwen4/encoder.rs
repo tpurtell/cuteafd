@@ -195,7 +195,7 @@ impl QwenEncoders {
         }
         let variable = variables.len();
         if !self.candidates.is_empty() {
-            variables.push(Variable::Encoder(self.candidates.iter().map(EncoderPlacement::vision_on).collect()));
+            variables.push(Variable::Encoder(cuteafd_loader_plan::plan::encoder::solver_options(self.candidates.iter().map(|tower| [tower]))));
         }
         for (option, encoder) in self.candidates.iter().enumerate() {
             let mut owners = Vec::new();

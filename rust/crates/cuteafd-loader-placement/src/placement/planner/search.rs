@@ -770,6 +770,22 @@ fn propagate(
         }
     }
 }
+/// Coordinator GPUs whose budgets differ by at most this much count as equal
+/// when free memory chooses the GPU of a vision tower. A few MB in another
+/// process then never move it away from its place in the plan for equal cards.
+const EQUAL_GPU_BYTES: u64 = 256 << 20;
+
+/// Bytes added to each coordinator GPU's free memory for that choice: what it
+/// lacks to the largest one if all are equal by `EQUAL_GPU_BYTES`, else nothing.
+fn gpu_differences(budgets: &[Budget]) -> Result<BTreeMap<&str, u64>, Refusal> {
+    let gpus = budgets.iter()
+        .filter(|budget| budget.locations.iter().any(|l| matches!(l.device, Device::Coordinator(_))))
+        .map(|budget| Ok((budget.id.as_str(), budget.available()?))).collect::<Result<Vec<_>, Refusal>>()?;
+    let largest = gpus.iter().map(|gpu| gpu.1).max().unwrap_or(0);
+    let equal = gpus.iter().all(|gpu| largest - gpu.1 <= EQUAL_GPU_BYTES);
+    Ok(gpus.into_iter().map(|(id, bytes)| (id, if equal { largest - bytes } else { 0 })).collect())
+}
+
 fn remaining(phases: &[PhaseBudget]) -> u64 {
     phases
         .iter()
@@ -778,7 +794,9 @@ fn remaining(phases: &[PhaseBudget]) -> u64 {
         .unwrap_or(0)
 }
 
-fn coordinator_slack(phases: &[PhaseBudget], budgets: &[Budget]) -> u64 {
+/// The smallest free amount on a coordinator GPU while serving, with the
+/// `differences` between the GPUs added.
+fn coordinator_slack(phases: &[PhaseBudget], budgets: &[Budget], differences: Option<&BTreeMap<&str, u64>>) -> u64 {
     phases
         .iter()
         .filter(|phase| {
@@ -786,7 +804,8 @@ fn coordinator_slack(phases: &[PhaseBudget], budgets: &[Budget]) -> u64 {
                 && budgets.iter().any(|budget| budget.id == phase.budget
                     && budget.locations.iter().any(|l| matches!(l.device, Device::Coordinator(_))))
         })
-        .map(|p| p.available - p.owned - p.opaque)
+        .map(|p| p.available - p.owned - p.opaque
+            + differences.and_then(|bytes| bytes.get(p.budget.as_str())).copied().unwrap_or(0))
         .min()
         .unwrap_or(0)
 }
@@ -816,6 +835,7 @@ struct Search<'a> {
     costs: &'a Compiled,
     budgets: &'a [Budget],
     exact: Option<u64>,
+    gpu_differences: BTreeMap<&'a str, u64>,
     assignments: u64,
     last: Refusal,
 }
@@ -917,7 +937,7 @@ impl Search<'_> {
         &mut self,
         mut domains: Vec<Vec<usize>>,
         pages: u64,
-        best: &mut Option<((u64, std::cmp::Reverse<u64>, u64, u64, u64), Vec<usize>)>,
+        best: &mut Option<((u64, std::cmp::Reverse<u64>, std::cmp::Reverse<usize>, u64, std::cmp::Reverse<usize>, u64), Vec<usize>)>,
     ) -> Result<(), Refusal> {
         if !self.restrict(&mut domains, pages, pages)? {
             return Ok(());
@@ -959,15 +979,21 @@ impl Search<'_> {
             .map(|(v, &o)| v.onboard(o))
             .sum();
         let phases = self.costs.phases(self.budgets, &assignment, pages)?;
-        let encoder_preference = self.contract.variables.iter().zip(&assignment).find_map(|(variable, &option)|
-            if let Variable::Encoder(values) = variable { Some((values.len() - option) as u64) } else { None }).unwrap_or(0);
+        // Only a tower that can also run on another GPU sets their differences aside.
+        let (encoder_preference, encoder_option, gpu_choice) = self.contract.variables.iter().zip(&assignment)
+            .find_map(|(variable, &option)| if let Variable::Encoder(values) = variable {
+                let preference = values[option].preference;
+                Some((preference, option, values.iter().filter(|value| value.preference == preference).count() > 1))
+            } else { None }).unwrap_or((0, 0, false));
         let draft_traffic = self.contract.variables.iter().zip(&assignment).try_fold(0u64,|sum,(variable,&option)|
             sum.checked_add(variable.draft_traffic(option)).ok_or(Refusal::Overflow("drafter traffic objective")))?;
         let score = (
             layers,
             std::cmp::Reverse(draft_traffic),
-            encoder_preference,
-            coordinator_slack(&phases, self.budgets),
+            std::cmp::Reverse(encoder_preference),
+            coordinator_slack(&phases, self.budgets, gpu_choice.then_some(&self.gpu_differences)),
+            // The GPU order settles a tie before the real bytes below can.
+            std::cmp::Reverse(encoder_option),
             remaining(&phases),
         );
         if best
@@ -1177,26 +1203,27 @@ pub fn solve_prepared(
         costs: &costs,
         budgets: &budgets,
         exact,
+        gpu_differences: gpu_differences(&budgets)?,
         assignments: 0,
         last: Refusal::Unsupported,
     };
     // Automatic vision is decided at the minimum viable pool (or the exact
     // pin). Once enabled, choose its placement and maximize the pool normally.
     // Explicit modes have no competing on/off candidates.
-    if let Some((variable, Variable::Encoder(vision_on))) = contract.variables.iter().enumerate()
+    if let Some((variable, Variable::Encoder(candidates))) = contract.variables.iter().enumerate()
         .find(|(_, variable)| matches!(variable, Variable::Encoder(_)))
     {
         let domain = &domains[variable];
-        if domain.iter().any(|&option| vision_on[option])
-            && domain.iter().any(|&option| !vision_on[option])
+        if domain.iter().any(|&option| candidates[option].vision_on)
+            && domain.iter().any(|&option| !candidates[option].vision_on)
         {
             let mut preferred = domains.clone();
-            preferred[variable].retain(|&option| vision_on[option]);
+            preferred[variable].retain(|&option| candidates[option].vision_on);
             let floor = if matches!(request.pool, Pin::Exact(_)) { wanted } else { minimum.max(multiple) };
             if search.feasible(preferred.clone(), floor)? {
                 domains = preferred;
             } else {
-                domains[variable].retain(|&option| !vision_on[option]);
+                domains[variable].retain(|&option| !candidates[option].vision_on);
             }
         }
     }
@@ -1273,9 +1300,9 @@ pub fn solve_prepared(
     // show the shortfall at the admission floor, not at the larger text pool.
     let mut encoder_diagnostics = Vec::new();
     for (variable, domain) in contract.variables.iter().enumerate() {
-        let Variable::Encoder(vision_on) = domain else { continue; };
+        let Variable::Encoder(candidates) = domain else { continue; };
         for option in 0..selected[variable] {
-            let diagnostic_pages = if vision_on[option] && !vision_on[selected[variable]]
+            let diagnostic_pages = if candidates[option].vision_on && !candidates[selected[variable]].vision_on
                 && matches!(request.pool, Pin::Auto) { minimum.max(multiple) } else { pages };
             let mut alternative = selected.clone();
             alternative[variable] = option;

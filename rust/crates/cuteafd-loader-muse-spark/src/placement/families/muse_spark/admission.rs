@@ -955,7 +955,7 @@ impl Recipe for MuseRecipe<'_> {
             }
         }
         let encoder = contract.variables.len();
-        contract.variables.push(Variable::Encoder(self.encoders.iter().map(|(vision, _)| vision.vision_on()).collect()));
+        contract.variables.push(Variable::Encoder(cuteafd_loader_plan::plan::encoder::solver_options(self.encoders.iter().map(|(vision, audio)| [vision, audio]))));
         // The DFlash2 drafter reads the target head, its embedding and its
         // taps, so the head GPU is its only home; declaring the domain keeps
         // the owner charged and named by the shared solve.

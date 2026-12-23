@@ -3564,7 +3564,7 @@ impl Recipe for V41Recipe<'_> {
             encoder_choice = Some(variable);
             contract
                 .variables
-                .push(Variable::Encoder(self.encoders.iter().map(cuteafd_loader_plan::plan::encoder::EncoderPlacement::vision_on).collect()));
+                .push(Variable::Encoder(cuteafd_loader_plan::plan::encoder::solver_options(self.encoders.iter().map(|tower| [tower]))));
             for (option, encoder) in self.encoders.iter().enumerate() {
                 let when = Choice { variable, option };
                 let locations = match &encoder.kind {
