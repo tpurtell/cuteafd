@@ -133,7 +133,7 @@ impl Family for MuseGlimmer {
         _: AttentionPlacement,
     ) -> Result<Option<plan::fitq2::DenseSlices>> {
         let cfg = Config::parse(&view.config()?)?;
-        fitq2::dense_slices(view, ranks, &weights::inventory(&cfg), weights::split).map(Some)
+        fitq2::dense_slices(view, ranks, &weights::inventory(&cfg), weights::CORE_WIDTHS, weights::split).map(Some)
     }
     fn fitq2_dense_accounting(
         &self,

@@ -566,7 +566,7 @@ mod tests {
         let baseline = CheckpointView::select(dir.path(), CoreView::Original)?;
         let target = DenseRank::prepared(&baseline, 0, 1, None, 0)?.unwrap();
         assert!(DenseRank::mtp(&baseline, order).is_err());
-        for code in ["fq4", "fq6", "bf16"] {
+        for code in ["fq3", "fq4", "fq4p5", "fq5", "fq5p5", "plain8", "fq6", "bf16"] {
             generate_mtp_checkpoint(dir.path(), code)?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let backbone = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
@@ -577,7 +577,7 @@ mod tests {
                 2
             );
             let plan = DenseRank::mtp(&view, order);
-            if code == "fq4" {
+            if code == "fq3" {
                 assert!(plan.err().unwrap().to_string().contains("eh_proj"));
                 continue;
             }

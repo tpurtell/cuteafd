@@ -210,7 +210,7 @@ fn glm_flash_unsupported_native_core_width_is_actionable() {
     let reasons = rejected(&report, Component::Attention);
     assert!(reasons.iter().any(|reason| reason.contains(stem)
         && reason.contains("unsupported dense core width K5")
-        && reason.contains("shipping widths [4, 6, 8]")
+        && reason.contains("shipping widths [4, 6, 8, fq4p5, fq5, fq5p5]")
         && reason.contains("trellis_linear exporter program and family dispatch")), "{reasons:?}");
 }
 
@@ -239,7 +239,8 @@ fn glm_and_ml4_planner_native_core_widths_equal_loader_contracts() {
                 global_scale: None, input_scale: None, companions: vec![], expert_scale: None };
             model.accepts(&role, stem, &mut operand).is_ok()
         }).collect::<Vec<_>>();
-        assert_eq!(accepted, widths, "{}", family.id());
+        // EXL3 has no codebook in the FITQ codes with a width of their own.
+        assert_eq!(accepted, widths.iter().copied().filter(|&width| width <= 8).collect::<Vec<_>>(), "{}", family.id());
     }
 }
 

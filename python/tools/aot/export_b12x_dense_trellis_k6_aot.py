@@ -1155,6 +1155,21 @@ def _a8_decode_input(k, book):
     return f"trellis_input_k{k}_{book}_a8_decode"
 
 
+def _a8_decode_stack_core(family, stem, book, bits):
+    return f"trellis_{family}_{stem}_{book}{'_k8' if bits == 8 else ''}_a8_decode"
+
+
+def _a8_decode_keys(families, extra):
+    """The geometries and codebooks that INT8 decode of `families` runs: every FITQ matrix but the LM head, and each
+    fq6 one also in the `extra` (codebook, bits)."""
+    keys = {(_key(item), book) for item in shapes_for(families) if not item[0].endswith(LM_HEADS)
+            for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
+    for item in shapes_for(tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)):
+        if (_key(item), "fitq_q4k6") in keys:
+            keys.update(((*item[1:4], bits), book) for book, bits in extra)
+    return keys
+
+
 def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
     """Append one launch per stack of `A8_DECODE_STACKS` and FITQ codebook all its matrices have, and list them in the
     manifest's `a8_decode_stacks`.
@@ -1175,8 +1190,7 @@ def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
         books = [(book, bits) for ck, cn, side, bits, book in sorted(have) if (ck, cn, side) == (k, widths[0], 1)
                  and all((k, w, 1, bits, book) in have for w in widths)]
         for book, bits in books:
-            suffix = "" if bits == 6 else f"_k{bits}"
-            core = f"trellis_{family}_{stem}_{book}{suffix}_a8_decode"
+            core = _a8_decode_stack_core(family, stem, book, bits)
             step = f"trellis_input_{family}_{stem}_{book}_a8_decode" if counters else _a8_decode_input(k, book)
             owner = n if counters else owners[(k, book)]
             if counters:
@@ -1214,8 +1228,7 @@ def _add_fitq_a8_decode_stacks_live(work, cores, families, existing):
         books = [(book, bits) for ck, cn, side, bits, book in sorted(have) if (ck, cn, side) == (k, widths[0], 1)
                  and all((k, w, 1, bits, book) in have for w in widths)]
         for book, bits in books:
-            suffix = "" if bits == 6 else f"_k{bits}"
-            core = f"trellis_{family}_{stem}_{book}{suffix}_a8_decode_live"
+            core = f"{_a8_decode_stack_core(family, stem, book, bits)}_live"
             if counters:
                 step = f"trellis_input_{family}_{stem}_{book}_a8_decode_live"
                 if ("dense_trellis_k6", step) not in existing:
@@ -1255,6 +1268,7 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
     scratch and writes the exact core's F32 rows, so the policy's output program serves it unchanged. The input step
     resets the arrival counters of the widest output's core, the only one that may use them. Existing programs and
     policies keep their bytes. Matrices that read the same rows get one launch besides (`add_fitq_a8_decode_stacks`).
+    The codes of `add_fitq_extra_codes`, if the build has any, get the same programs.
 
     When ``live_families`` intersects the active dense INT8 families and the pinned SparkInfer tree supports
     ``live_rows`` on the dense INT8 decode kernels (#1147), appends deduplicated ``*_live`` twins after all exact
@@ -1277,11 +1291,13 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
     active = tuple(f for f in families if f in selected)
     shared = shared_codebooks(families)
     policies = {(row["shape"], row["codebook"], row.get("bits", 6)): row for row in family_manifest["row_policies"]}
-    needed = {(_key(item), book) for item in shapes_for(active)
-              if not item[0].endswith(LM_HEADS)
-              for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
+    extra = [codes for codes in FITQ_EXTRA_CODES.values() if any(policy[1:] == codes for policy in policies)]
+    needed = _a8_decode_keys(active, extra)
     cores = [(item, book) for item in shapes_for(tuple(f for f in families if f != "ergo"))
              for book in _codebooks(item[0], _bits(item), shared) if (_key(item), book) in needed]
+    cores += [(item, book) for (name, book, bits), row in policies.items() if (book, bits) in extra
+              for item in [(name, row["input_features"], row["output_features"], row["sharded_side"], bits)]
+              if (_key(item), book) in needed]
     owners = {}
     for (_, k, n, *_), book in cores:
         owners[(k, book)] = max(n, owners.get((k, book), 0))
@@ -1292,19 +1308,18 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
     for item, book in cores:
         name, k, n, side = item[:4]
         bits = _bits(item)
-        stem = f"trellis_{name}_{book}{_suffix(item)}_a8_decode"
+        policy = policies[(name, book, bits)]
+        stem = f"{policy['native_program']}_a8_decode"
         params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
                       max_rows=FITQ_A8_DECODE_MAX_ROWS, input_dtype="bf16", counter_owner=owners[(k, book)] == n)
-        policies[(name, book, bits)].update(a8_decode_input=_a8_decode_input(k, book), a8_decode_program=stem)
+        policy.update(a8_decode_input=_a8_decode_input(k, book), a8_decode_program=stem)
         work.append(("dense_trellis_k6", stem, "trellis_linear_fitq_a8_decode_prequant", params,
                      partial(compile_trellis_linear_a8_decode_prequant_aot, **params)))
     add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, active)
 
     live_active = tuple(f for f in active if f in live_families)
     if live_active and _probed("supports_fitq_a8_decode_live"):
-        live_needed = {(_key(item), book) for item in shapes_for(live_active)
-                       if not item[0].endswith(LM_HEADS)
-                       for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
+        live_needed = _a8_decode_keys(live_active, extra)
         live_cores = [(item, book) for item, book in cores if (_key(item), book) in live_needed]
         live_input_keys = sorted({(item[1], book) for item, book in live_cores})
         existing = {(family, suffix) for family, suffix, *_ in work}
@@ -1319,7 +1334,7 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
         for item, book in live_cores:
             name, k, n, side = item[:4]
             bits = _bits(item)
-            stem = f"trellis_{name}_{book}{_suffix(item)}_a8_decode_live"
+            stem = f"{policies[(name, book, bits)]['native_program']}_a8_decode_live"
             if ("dense_trellis_k6", stem) not in existing:
                 existing.add(("dense_trellis_k6", stem))
                 params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,

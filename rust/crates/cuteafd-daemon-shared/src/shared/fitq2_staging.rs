@@ -1265,7 +1265,7 @@ mod tests {
             // ---- A. Dense staging across TP1 & TP2, both Output and Input sides ----
             for ranks in [1usize, 2] {
                 for rank in 0..ranks {
-                    let plans = plan_dense_staging(&view, &expected, rank, ranks, |stem| {
+                    let plans = plan_dense_staging(&view, &expected, &[4, 6, 8], rank, ranks, |stem| {
                         Some(if stem.ends_with("k_proj") {
                             CoreSplit::Input
                         } else {
@@ -1579,7 +1579,7 @@ mod tests {
             ("model.layers.0.self_attn.q_proj.weight".into(), vec![256, 256]),
             ("model.layers.0.self_attn.k_proj.weight".into(), vec![128, 256]),
         ]);
-        let dense_plans = plan_dense_staging(&view, &expected, 0, 1, |_| Some(CoreSplit::Whole))?;
+        let dense_plans = plan_dense_staging(&view, &expected, &[4, 6, 8], 0, 1, |_| Some(CoreSplit::Whole))?;
         let dense_layout = dense_staging_arena_layout("test/fitq2-dense", &dense_plans)?;
         let mut host_dense = HostArenaSink::new(dense_layout.clone());
         stage_dense_projections(d, &dense_plans, &mut host_dense)?;
@@ -1676,7 +1676,7 @@ mod tests {
             ("model.layers.0.self_attn.q_proj.weight".to_owned(), vec![128usize, 128]),
             ("model.layers.0.self_attn.v_proj.weight".to_owned(), vec![128usize, 128]),
         ]);
-        let dense = plan_dense_staging(&view, &expected, 0, 1, |_| Some(CoreSplit::Whole))?;
+        let dense = plan_dense_staging(&view, &expected, &[4, 6, 8], 0, 1, |_| Some(CoreSplit::Whole))?;
         let mut dense_sink = HostArenaSink::new(dense_staging_arena_layout("dense", &dense)?);
         stage_dense_projections(d, &dense, &mut dense_sink)?;
         dense_sink.verify_complete()?;
@@ -1832,7 +1832,7 @@ mod tests {
             ("model.layers.1.self_attn.b_proj.weight".into(), vec![128, 1024]),
             ("model.layers.1.self_attn.c_proj.weight".into(), vec![128, 1024]),
         ]);
-        let dense_plans = plan_dense_staging(&view, &expected, 0, 1, |_| Some(CoreSplit::Whole))?;
+        let dense_plans = plan_dense_staging(&view, &expected, &[4, 6, 8], 0, 1, |_| Some(CoreSplit::Whole))?;
         let mut dense_sink = HostArenaSink::new(dense_staging_arena_layout("dense", &dense_plans)?);
         let dense_stats = stage_dense_projections(d, &dense_plans, &mut dense_sink)?;
         dense_sink.verify_complete()?;

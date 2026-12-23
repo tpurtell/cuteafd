@@ -61,11 +61,11 @@ impl Family for Qwen4Moe {
         ranks: usize, _attention: cuteafd_loader_placement::placement::AttentionPlacement)
         -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
         use cuteafd_loader_placement::formats::fitq2::dense_slices;
-        use crate::families::qwen4::core::expected;
+        use crate::families::qwen4::core::{expected, COMPACT_CORE_WIDTHS};
         use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
         let cfg = crate::families::qwen4::Qwen4Config::from_moe_hf(&view.config()?)?;
         // A whole-layer owner keeps each dense matrix intact.
-        dense_slices(view, ranks, &expected(&cfg), |_| Some(CoreSplit::Whole)).map(Some)
+        dense_slices(view, ranks, &expected(&cfg), COMPACT_CORE_WIDTHS, |_| Some(CoreSplit::Whole)).map(Some)
     }
 
     fn fitq2_executable_plan(

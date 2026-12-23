@@ -739,7 +739,7 @@ mod tests {
                 "model.layers.0.self_attn.q_proj.weight".to_owned(),
                 vec![256usize, 256],
             )]);
-            let dense = plan_dense_staging(ctx.view, &expected, 0, ctx.rtx_gpus, |_| {
+            let dense = plan_dense_staging(ctx.view, &expected, &[6, 8], 0, ctx.rtx_gpus, |_| {
                 Some(CoreSplit::Whole)
             })?;
             let routed = plan_routed_staging(

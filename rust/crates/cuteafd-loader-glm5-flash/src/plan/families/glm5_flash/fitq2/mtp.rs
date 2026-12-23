@@ -1,9 +1,7 @@
 //! The optional prediction layer is a whole, independently retired RTX weight set.
 //! It shares the target embedding and vocabulary projection, never its expert bank.
 use super::*;
-use cuteafd_loader_io::formats::{
-    dense_trellis::TrellisSide, exl3_storage::FITQ_Q4K6, fitq2::Kind,
-};
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, fitq2::Kind};
 use cuteafd_loader_placement::formats::fitq2::{
     Fitq2RoutedPrograms, PhysicalPart, fitq2_routed_tiers, plan_dense_projection,
     plan_routed_layer_staging_abi,
@@ -69,11 +67,9 @@ impl<'a> DenseRank<'a> {
                     native_eh = true;
                 } else {
                     let plan =
-                        plan_dense_projection(manifest, name, TrellisSide::Output, 0, 1, None)?;
-                    ensure!(
-                        plan.marker as usize == FITQ_Q4K6 && plan.global_shape == shape,
-                        "{name}: expected fq6 {shape:?}"
-                    );
+                        plan_dense_projection(manifest, name, TrellisSide::Output, 0, 1, None)
+                            .with_context(|| name.clone())?;
+                    ensure!(plan.global_shape == shape, "{name}: expected {shape:?}");
                     projections.push(plan);
                     continue;
                 }

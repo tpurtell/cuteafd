@@ -751,14 +751,17 @@ impl DenseProjectionStaging {
     }
 }
 
-/// The build option for programs of the dense codes in `markers` that a default build lacks, with all of them:
-/// `CUTEAFD_FITQ_DENSE_CODES="fq5;fq5p5"`. `None` if it lacks none.
-pub fn dense_codes_option(markers: impl IntoIterator<Item = usize>) -> Option<String> {
+/// Which build option adds the programs of the dense codes in `markers`, if the build whose `dense_trellis_k6` family
+/// record is `family` has none in one of them. The option names every code of `markers` a default build lacks.
+pub fn dense_codes_hint(family: &serde_json::Value, markers: impl IntoIterator<Item = usize>) -> Option<String> {
     let codes = markers.into_iter().filter(|code| fitq_dense_code(*code) && !matches!(*code, 8 | FITQ_Q4K6))
         .collect::<BTreeSet<_>>();
+    let built = |code: usize| family["row_policies"].as_array().is_some_and(|policies| policies.iter()
+        .any(|policy| policy["codebook"] == Exl3Codebook::FitqF32.native_name(code)));
+    if codes.iter().all(|&code| built(code)) { return None; }
     let mut names = codes.into_iter().filter_map(code_kind).collect::<Vec<_>>();
     names.sort_unstable();
-    (!names.is_empty()).then(|| format!("CUTEAFD_FITQ_DENSE_CODES=\"{}\"", names.join(";")))
+    Some(format!("A build with CUTEAFD_FITQ_DENSE_CODES=\"{}\" has the programs of these codes", names.join(";")))
 }
 
 /// Build the exact staged-weight descriptor for one FITQ 2.0 dense linear record.
@@ -891,10 +894,12 @@ pub fn plan_dense_projection(
     Ok(plan)
 }
 
-/// Plan staged dense FITQ 2.0 descriptors for every active core projection on `rank` of `ranks`.
+/// Plan staged dense FITQ 2.0 descriptors for every active core projection on `rank` of `ranks`. `widths` are the
+/// program widths (`core_width`) the family runs; a matrix in another code is refused by name.
 pub fn plan_dense_staging(
     view: &CheckpointView,
     expected: &BTreeMap<String, Vec<usize>>,
+    widths: &'static [usize],
     rank: usize,
     ranks: usize,
     split: impl Fn(&str) -> Option<CoreSplit>,
@@ -912,7 +917,7 @@ pub fn plan_dense_staging(
         |stem| {
             split(stem).map(|split| CoreContract {
                 family: "FITQ 2.0",
-                widths: &[4, 6, 8],
+                widths,
                 split,
                 padded_outputs: false,
                 view_varying: false,
@@ -2566,11 +2571,12 @@ pub struct DenseSlice {
 }
 
 /// Use the same per-family geometry and loader layout as a staged projection.
-/// No layout is inferred from a physical part name.
+/// No layout is inferred from a physical part name. `widths` as for [`plan_dense_staging`].
 pub fn dense_slices(
     view: &CheckpointView,
     ranks: usize,
     expected: &BTreeMap<String, Vec<usize>>,
+    widths: &'static [usize],
     split: impl Fn(&str) -> Option<CoreSplit>,
 ) -> Result<BTreeMap<String, DenseSlice>> {
     let manifest = view.fitq2().context("missing FITQ manifest")?;
@@ -2582,7 +2588,7 @@ pub fn dense_slices(
         |stem| {
             split(stem).map(|split| CoreContract {
                 family: "FITQ 2.0",
-                widths: &[6, 8],
+                widths,
                 split,
                 padded_outputs: false,
                 view_varying: false,
@@ -2812,7 +2818,7 @@ mod tests {
                 },
             )?;
             assert_eq!(core.len(), 2);
-            let slices = dense_slices(&view, 2, &expected, |_| Some(CoreSplit::Input))?;
+            let slices = dense_slices(&view, 2, &expected, &[6, 8], |_| Some(CoreSplit::Input))?;
             for p in core.values() {
                 for ranks in [1, 2] {
                     let layout = CoreWeightLayout::new(p, TrellisSide::Input, 0, ranks)?;
@@ -3010,7 +3016,7 @@ mod tests {
                 ("model.layers.0.self_attn.k_proj.weight".into(), vec![128, 256]),
                 ("model.layers.0.self_attn.v_proj.weight".into(), vec![256, 256]),
             ]);
-            let dense = plan_dense_staging(&view, &expected, 0, 2, |stem| {
+            let dense = plan_dense_staging(&view, &expected, &[4, 6, 8], 0, 2, |stem| {
                 Some(if stem.ends_with("k_proj") {
                     CoreSplit::Input
                 } else {
