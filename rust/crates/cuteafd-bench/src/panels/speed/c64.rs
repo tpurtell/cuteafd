@@ -20,6 +20,7 @@ struct Seen {
 
 fn capture(
     client: &Client,
+    info: &ServerInfo,
     wave: usize,
     seen: &mut Seen,
 ) -> Result<(Vec<common::Timed>, Vec<Value>)> {
@@ -89,7 +90,29 @@ fn capture(
         completed.push(request);
     }
     ensure!(rows.len() == WIDTH, "incomplete C64 wave");
-    ensure!(drafted, "no speculative drafts across the C64 wave");
+    if !drafted {
+        // Sum validated receipts only on failure. Draft evidence still requires
+        // proposals and cycles on the same request.
+        let total = |key: &str| {
+            rows.iter()
+                .map(|row| u128::from(row["speculation"][key].as_u64().unwrap()))
+                .sum::<u128>()
+        };
+        anyhow::bail!(
+            "no speculative drafts across the C64 wave (completed={}, completion_tokens={}, \
+             proposed={}, accepted={}, cycles={}, admitted_slots={}, decode_rows={})",
+            completed.len(),
+            completed
+                .iter()
+                .map(|r| r.chat.timing.completion_tokens)
+                .sum::<u64>(),
+            total("proposed"),
+            total("accepted"),
+            total("cycles"),
+            common::concurrency(info),
+            common::setting(info, &["decode-rows"]).unwrap_or("unknown"),
+        );
+    }
     Ok((completed, rows))
 }
 
@@ -115,14 +138,14 @@ pub(super) fn run(client: &Client, info: &ServerInfo) -> Result<Value> {
     );
     let mut seen = Seen::default();
     let (ready, rejects) = boundary(client)?;
-    let (_, warmup) = capture(client, 1, &mut seen).context("C64 warm-up")?;
+    let (_, warmup) = capture(client, info, 1, &mut seen).context("C64 warm-up")?;
     let (before, warmed) = boundary(client)?;
     ensure!(
         rejects == warmed,
         "HTTP queue rejected requests during C64 warm-up"
     );
     let mark = client.fabric_mark();
-    let (requests, timed) = capture(client, 0, &mut seen).context("C64 timed")?;
+    let (requests, timed) = capture(client, info, 0, &mut seen).context("C64 timed")?;
     let fabric = client.fabric_since(mark, "concurrency/0", true);
     let (after, finished) = boundary(client)?;
     ensure!(
@@ -170,6 +193,7 @@ mod tests {
         RejectWarm,
         RejectTimed,
         NoDrafts,
+        NoTimedDrafts,
     }
 
     // Exercise real distinct-v2 prompts and the streaming client. The loopback
@@ -231,10 +255,14 @@ mod tests {
                     prompt_sha256(prompt),
                     format!("{:016x}", prompt_token_hash(&ids)),
                 );
-                let drafts = u64::from(!matches!(fault, Some(Fault::NoDrafts)));
+                let drafts = u64::from(match fault {
+                    Some(Fault::NoDrafts) => false,
+                    Some(Fault::NoTimedDrafts) => turn <= WIDTH,
+                    _ => true,
+                });
                 let event = json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens":ids.len(),"completion_tokens":2,
-                        "speculation":{"request_id":id,"proposed":drafts,"accepted":drafts,"cycles":drafts}}});
+                        "speculation":{"request_id":id,"proposed":drafts,"accepted":drafts,"cycles":1}}});
                 let end = if !matches!(fault, Some(Fault::Truncated)) {
                     "data: [DONE]\n\n"
                 } else {
@@ -271,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_queue_rejections_and_waves_without_drafts() {
+    fn refuses_queue_rejections() {
         for (fault, count, reason) in [
             (
                 Fault::RejectWarm,
@@ -283,11 +311,38 @@ mod tests {
                 2 * WIDTH + 3,
                 "rejected requests during C64 measurement",
             ),
-            (Fault::NoDrafts, WIDTH + 1, "no speculative drafts"),
         ] {
             let (client, worker) = transport(count, Some(fault));
             let error = run(&client, &server(WIDTH, "mtp")).unwrap_err();
             assert!(format!("{error:#}").contains(reason), "{error:#}");
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn reports_observed_counts_and_capacity_for_the_failed_wave() {
+        for (fault, count, phase, rows) in [
+            (Fault::NoDrafts, WIDTH + 1, "warm-up", Some("64")),
+            (Fault::NoTimedDrafts, 2 * WIDTH + 2, "timed", None),
+        ] {
+            let mut info = server(WIDTH, "mtp");
+            if let Some(value) = rows {
+                info.configuration.settings.push(crate::report::Setting {
+                    name: "decode-rows".into(),
+                    value: Some(value.into()),
+                    ..Default::default()
+                });
+            }
+            let (client, worker) = transport(count, Some(fault));
+            let error = run(&client, &info).unwrap_err();
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "C64 {phase}: no speculative drafts across the C64 wave (completed=64, \
+                     completion_tokens=128, proposed=0, accepted=0, cycles=64, admitted_slots=64, decode_rows={})",
+                    rows.unwrap_or("unknown")
+                )
+            );
             worker.join().unwrap();
         }
     }
