@@ -174,17 +174,59 @@ int muse_norm(Owner* o,uint16_t* x,uint64_t weight,uint64_t bias,uint16_t* out,i
 int muse_gather(Owner* o,uint16_t* x,int32_t* indices,uint16_t* out,int rows) {
   return muse_program(o,"vision_row_gather_h1536",{x,indices,out},{uint64_t(rows),1,0});
 }
+
+int muse_patch_projection(Owner* o,int n,bool pair) {
+  const auto& s=o->spec;
+  if(pair) {
+    muse_temporal_projection<<<size_t(n)*(1536/8),256,0,o->stream>>>(
+      o->patches,reinterpret_cast<const uint16_t*>(o->weights+s.patch),
+      reinterpret_cast<const uint16_t*>(o->weights+s.pos_embed),o->pos_indices,o->pos_weights,o->muse_xt);
+    return cudaGetLastError();
+  }
+  int rc=muse_program(o,"vision_projection_h1176_o1536",{o->patches,o->weights+s.patch,o->muse_x},{uint64_t(n)});
+  if(rc)return rc;
+  return muse_program(o,"vision_position_gather_h1536",{o->weights+s.pos_embed,o->pos_indices,
+    o->pos_weights,o->muse_x,o->muse_xt},{uint64_t(n)});
+}
+
+int time_muse_projection(Owner* o,int n,float* timing) {
+  struct Event {
+    cudaEvent_t handle=nullptr;
+    ~Event(){if(handle)cudaEventDestroy(handle);}
+  } start,stop;
+  int rc=cudaEventCreate(&start.handle);if(rc)return rc;
+  rc=cudaEventCreate(&stop.handle);if(rc)return rc;
+  // Warm both arms (including lazy AOT setup), then alternate first arm.
+  // Only projection through position addition is inside the stream events.
+  for(int batch=-1;batch<6;++batch) {
+    for(int j=0;j<2;++j) {
+      int arm=j^(batch>0 && batch%2);
+      rc=cudaEventRecord(start.handle,o->stream);if(rc)return rc;
+      for(int i=0;i<32;++i) {
+        rc=muse_patch_projection(o,n,arm==1);if(rc)return rc;
+      }
+      rc=cudaEventRecord(stop.handle,o->stream);if(rc)return rc;
+      rc=cudaEventSynchronize(stop.handle);if(rc)return rc;
+      if(batch>=0) {
+        float ms;
+        rc=cudaEventElapsedTime(&ms,start.handle,stop.handle);if(rc)return rc;
+        timing[2*batch+arm]=ms*1000.f/32;
+      }
+    }
+  }
+  return 0;
+}
 #endif
 
 int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,int gh,int gw,
-  uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx) {
+  uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx,float* timing=nullptr) {
 #ifndef CUTEAFD_HAVE_VISION_ATTENTION_AOT
   return cudaErrorNotSupported;
 #else
   const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
   const uint64_t frame_bytes=uint64_t(count)*14*14*3;
   const bool pair=(s.geometry_reserved & MUSE_RASTER_POSITION) && rgb_bytes==2*frame_bytes;
-  if(!o->uploaded || !rgb || !lut || !output || gh<2 || gw<2 || gh%2 || gw%2 ||
+  if((timing && !pair) || !o->uploaded || !rgb || !lut || !output || gh<2 || gw<2 || gh%2 || gw%2 ||
      count>int64_t(s.max_tokens)*4 || (!pair && rgb_bytes!=frame_bytes) ||
      output_bytes!=uint64_t(count/4)*s.output_width*2)return cudaErrorInvalidValue;
   int e=device_ok(o);if(e)return e;
@@ -216,15 +258,9 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   MUSE_RUN(observe(o,cb,ctx,-1,o->patches,n,1176,false));
   MUSE_RUN(observe(o,cb,ctx,-2,o->muse_cos,n,96,false));
   MUSE_RUN(observe(o,cb,ctx,-3,o->muse_sin,n,96,false));
-  if(pair) {
-    MUSE_LAUNCH((muse_temporal_projection<<<size_t(n)*(1536/8),256,0,stream>>>(
-      o->patches,reinterpret_cast<const uint16_t*>(o->weights+s.patch),
-      reinterpret_cast<const uint16_t*>(o->weights+s.pos_embed),o->pos_indices,o->pos_weights,o->muse_xt)));
-  } else {
-    MUSE_RUN(muse_program(o,"vision_projection_h1176_o1536",{o->patches,o->weights+s.patch,o->muse_x},{uint64_t(n)}));
-    MUSE_RUN(muse_program(o,"vision_position_gather_h1536",{o->weights+s.pos_embed,o->pos_indices,
-      o->pos_weights,o->muse_x,o->muse_xt},{uint64_t(n)}));
-  }
+  // Timing reuses x/xt scratch. Always rerun the production path afterwards.
+  if(timing)MUSE_RUN(time_muse_projection(o,n,timing));
+  MUSE_RUN(muse_patch_projection(o,n,pair));
   MUSE_RUN(observe(o,cb,ctx,0,o->muse_xt,n,1536,false));
   MUSE_RUN(muse_norm(o,o->muse_xt,s.merger_extra[0],s.merger_extra[1],o->norm,n));
   auto* initial=pair ? o->output : o->muse_x;

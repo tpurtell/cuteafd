@@ -405,6 +405,15 @@ extern "C" int32_t cuteafd_vision_commit_weights(void* owner) {
 extern "C" int32_t cuteafd_vision_get_ledger(void* owner, cuteafd_vision_ledger* out) {
   if(!owner || !out)return cudaErrorInvalidValue; *out=static_cast<Owner*>(owner)->ledger;return 0;
 }
+extern "C" int32_t cuteafd_vision_time_glimmer_pair(void* owner,const uint8_t* rgb,uint64_t rgb_bytes,
+  const float* lut,int32_t gh,int32_t gw,uint16_t* output,uint64_t output_bytes,
+  cuteafd_vision_observer cb,void* ctx,float* timing) {
+  if(!owner || !timing)return cudaErrorInvalidValue;
+  auto* o=static_cast<Owner*>(owner);
+  const auto& s=o->spec;
+  if(s.tower || s.perception || s.abi_version!=2 || s.reserved!=5)return cudaErrorInvalidValue;
+  return encode_muse(o,rgb,rgb_bytes,lut,gh,gw,output,output_bytes,cb,ctx,timing);
+}
 extern "C" int32_t cuteafd_vision_encode_ling_pair(void* owner,const uint8_t* rgb,uint64_t rgb_bytes,
   const float* lut,int32_t gh,int32_t gw,uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx) {
   if(!owner || !rgb || !lut || !output)return cudaErrorInvalidValue;

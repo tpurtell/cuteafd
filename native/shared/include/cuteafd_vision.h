@@ -108,6 +108,12 @@ int32_t cuteafd_vision_encode(void* owner, const uint8_t* rgb, uint64_t rgb_byte
                              const float* lut, int32_t grid_h, int32_t grid_w,
                              uint16_t* output, uint64_t output_bytes,
                              cuteafd_vision_observer observer, void* observer_context);
+/* Private Glimmer qualification. Encode a pair as usual and fill host
+ * timing[6][2] with microseconds per projection including position, columns
+ * AOT and compensated. One warmup and six measured batches of 32 per arm. */
+int32_t cuteafd_vision_time_glimmer_pair(void* owner,const uint8_t* rgb,uint64_t rgb_bytes,
+  const float* lut,int32_t gh,int32_t gw,uint16_t* output,uint64_t output_bytes,
+  cuteafd_vision_observer cb,void* ctx,float* timing);
 /* Private Ling qualification. One temporal patch per call, two consecutive
  * resized RGB8 HWC canvases in time order. Repeat the last frame for odd
  * lengths. Output is one merged grid, through the external projector. */
