@@ -68,8 +68,11 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(CUTEAFD_EXL3_GEOMETRY STREQUAL "ergo" AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator")
     continue()
   endif()
-  if((CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ernie55f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ergo" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "v41" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "v41_dspark") AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-mul1")
+  if((CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ernie55f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ergo" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "v41" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "v41_dspark") AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-mul1")
     message(FATAL_ERROR "EXL3 expert family ${entry} requires -mul1 (${CUTEAFD_EXL3_GEOMETRY} ships MUL1 only)")
+  endif()
+  if(CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f" AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX MATCHES "^-(mul1|fitq)$")
+    message(FATAL_ERROR "EXL3 expert family ${entry} requires -mul1 or -fitq (hy4f ships MUL1 and FITQ only)")
   endif()
   if(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "2p53"
      AND NOT entry STREQUAL "v41:exl3-k2p53-mul1")
@@ -77,8 +80,8 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   endif()
   set(native_tiers)
   if(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^(q|4q|fq)")
-    if(NOT entry MATCHES "^(glmf|qwen4moe|nemochonk_nano|nemochonk_flash):.*-fitq$")
-      message(FATAL_ERROR "Native FITQ pairs require glmf, qwen4moe, nemochonk_nano or nemochonk_flash FITQ")
+    if(NOT entry MATCHES "^(glmf|qwen4moe|nemochonk_nano|nemochonk_flash|hy4f):.*-fitq$")
+      message(FATAL_ERROR "Native FITQ pairs require glmf, qwen4moe, nemochonk_nano, nemochonk_flash or hy4f FITQ")
     endif()
     execute_process(COMMAND "${Python3_EXECUTABLE}" "${fitq_registry}" "${CUTEAFD_EXL3_FAMILY_TAG}"
       OUTPUT_VARIABLE native_tiers OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
@@ -249,14 +252,14 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   # INT8 prefill programs its engine runs.
   list(LENGTH CUTEAFD_EXL3_FAMILY_TIERS tier_count)
   # Pre-C6 pins register the same tier markers but decode a different weight layout.
-  # Only add GLM Flash's clamped A8 siblings with the native routed decoder and
+  # Only add the clamped A8 siblings of GLM Flash and Hy4-flash with the native routed decoder and
   # FP32 row scales. The package retains A16 for exact prefill and decode.
   if(CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
      AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
      AND NOT CUTEAFD_EXL3_FAMILY_TAG STREQUAL "4q4k6"
      AND tier_count EQUAL 2
      AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"
-          OR (CUTEAFD_EXL3_GEOMETRY STREQUAL "glmf"
+          OR (CUTEAFD_EXL3_GEOMETRY MATCHES "^(glmf|hy4f)$"
               AND "${CUTEAFD_SPARKINFER_SOURCE_DIR}/b12x/moe/_shared/kernels/w4a16/fitq2_routed.py"
                   IN_LIST CUTEAFD_SPARKINFER_EXPORT_INPUTS)))
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)

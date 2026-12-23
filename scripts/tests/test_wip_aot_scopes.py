@@ -384,6 +384,48 @@ def _write_fitq2_snapshot(
         for e, code in enumerate(glmf_draft_codes):
             name = f"model.language_model.layers.2.mlp.experts.{e}.down_proj.weight"
             tensors[name] = _fitq2_packed_record(name, code, [4096, 2048], 2, "expert", "L1.in.experts.k2048", shard=2)
+    elif family == "hy4_flash":
+        config = {
+            "model_type": "hy_v4_flash",
+            "text_config": {
+                "hidden_size": 3072,
+                "moe_intermediate_size": 1536,
+                "num_hidden_layers": 2,
+                "mlp_layer_types": ["dense", "sparse"],
+            },
+            "quantization_config": dict(_FITQ2_QUANT),
+        }
+        names = {
+            "embedding": "model.embed_tokens.weight",
+            "experts": "mlp.experts",
+            "head": "lm_head.weight",
+            "layers": "model.layers.",
+        }
+        tensors = {
+            "L0.in.core.k3072": _fitq2_signs_record("L0.in.core.k3072", 3072, 0),
+            "L1.in.experts.k1536": _fitq2_signs_record("L1.in.experts.k1536", 1536, 1, shard=1),
+        }
+        linear = _fitq2_plain8_record if core_code == "plain8" else (
+            lambda name, *rest: _fitq2_packed_record(name, core_code, *rest))
+        for name, shape, layer in (
+            ("model.layers.0.self_attn.linear_gate.weight", [8192, 3072], 0),
+            ("model.layers.0.mlp.gate_up_proj.weight", [27648, 3072], 0),
+            ("lm_head.weight", [120832, 3072], -1),
+        ):
+            tensors[name] = linear(name, shape, layer, "core", "L0.in.core.k3072")
+        # The head has no output rotation, so it has no output signs either.
+        tensors["lm_head.weight"]["rot_out"] = 1
+        del tensors["lm_head.weight"]["parts"]["out_signs"]
+        # Vision is stored but not run from this checkpoint: its MLP is not a multiple of 128.
+        name = "vit.layers.0.mlp.dense_h_to_4h.weight"
+        tensors[name] = _fitq2_packed_record(name, "fq6", [4304, 1152], 0, "core", "vit.signs")
+        for e, code in enumerate(routed_codes):
+            for proj, shape in (("gate_up_proj", [3072, 1536]), ("down_proj", [1536, 1536])):
+                tname = f"model.layers.1.mlp.experts.{e}.{proj}.weight"
+                tensors[tname] = _fitq2_packed_record(tname, code, shape, 1, "expert", "L1.in.experts.k1536", shard=1)
+        if mtp_code is not None:
+            tname = "model.dfly_layers.0.mlp.down_proj.weight"
+            tensors[tname] = _fitq2_packed_record(tname, mtp_code, [3072, 13824], 0, "core", "dfly.signs", shard=2)
     else:
         raise ValueError(f"unexpected test family {family}")
 
@@ -528,6 +570,81 @@ def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path
         assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"qwen4moe:exl3-k{tag}-fitq"
 
 
+def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_hy4f", SCRIPT)
+    fitq_aot = _load_module("fitq_aot_registry_hy4f", ROOT / "python/tools/lib/_fitq_aot.py")
+    classes = {name: fitq_aot.FITQ_SLOT_TAGS[menu] for name, menu in fitq_aot.FITQ_SLOT_CLASSES.items()}
+
+    for idx, (codes, tag) in enumerate((
+        # One exported pair or a single code keeps the pair program; every other mix takes the smallest class.
+        (("fq3", "fq3p5"), "fq3q2k3p5"),
+        (("fq6",), "4q4k6"),
+        (("fq0p5", "fq1", "fq1p5"), classes["L"]),
+        (("fq1p5", "fq2p5", "fq3"), classes["M"]),
+        (("fq1p25", "fq3", "fq4p5", "fq6"), classes["H"]),
+        (("fq2", "fq5"), classes["H"]),
+    )):
+        # The directory name says nothing, so only the manifest can choose.
+        snap = _write_fitq2_snapshot(tmp_path / f"opaque-{idx}", family="hy4_flash", routed_codes=codes,
+                                     core_code=("fq6", "plain8")[idx % 2])
+        package = f"hy4f:exl3-k{tag}-fitq"
+        for gpus in ("1", "2"):
+            for sparks in (0, 1, 2, 4):
+                family, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": gpus, "SPARK_COUNT": str(sparks)})
+                assert family == "hy4_flash"
+                assert scopes["CUTEAFD_WIP_HY4F_AOT"] == "ON"
+                assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == package, codes
+                assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == (package if sparks else "")
+                assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (f"hy4f:fitq={sparks}" if sparks else "")
+        assert wip.exl3_spark_layouts(package, 4) == [f"tp4-rank{r}/m1" for r in range(4)]
+        for sparks in (3, 5, 6, 8):
+            with pytest.raises(ValueError, match="Hy4-flash FITQ 2.0 Spark experts need 1, 2 or 4 Sparks"):
+                wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(sparks)})
+
+    # Core codes without a dense program are refused by name, and only this family may leave the head unrotated.
+    for code in ("fq4", "fq4p5", "fq5", "fq5p5"):
+        snap = _write_fitq2_snapshot(tmp_path / f"core-{code}", family="hy4_flash", routed_codes=("fq2",), core_code=code)
+        with pytest.raises(ValueError, match=f"Hy4-flash core linear .* has code '{code}'"):
+            wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    for label, family, name in (
+        ("core", "hy4_flash", "model.layers.0.self_attn.linear_gate.weight"),
+        ("expert", "hy4_flash", "model.layers.1.mlp.experts.0.down_proj.weight"),
+        ("other-family", "qwen4_moe", "lm_head.weight"),
+    ):
+        snap = _write_fitq2_snapshot(tmp_path / f"unrotated-{label}", family=family, routed_codes=("fq2",))
+        path = snap / "fitq_manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        record = manifest["tensors"].setdefault(name, _fitq2_packed_record(name, "fq6", [2048, 2048], 0, "core", "s"))
+        record["rot_out"] = 1
+        del record["parts"]["out_signs"]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(ValueError, match="requires rot_in=rot_out=128"):
+            wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+
+
+def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) -> None:
+    """slots.rs lists the codes with a routed kernel body. A code added there needs its scope entry here."""
+    wip = _load_module("wip_aot_scopes_fitq2_slot_codes", SCRIPT)
+    fitq_aot = _load_module("fitq_aot_registry_slot_codes", ROOT / "python/tools/lib/_fitq_aot.py")
+    mirror = _load_module("fitq2_slots_mirror_tables", ROOT / "scripts/tests/test_fitq2_slots_mirror.py")
+    ladder, kernels, _ = mirror._rust_tables()
+    decoded = {code for classes in kernels.values() for menu in classes.values() for code in menu}
+    assert {"fq1", "fq2", "fq5"} <= decoded <= set(ladder)
+    for code in ladder:
+        # Three codes never fit a pair, so this always asks for a slot class.
+        routed = tuple(dict.fromkeys((code, "fq1", "fq2", "fq1p5")))
+        snap = _write_fitq2_snapshot(tmp_path / code, family="hy4_flash", routed_codes=routed)
+        card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
+        if code not in decoded:
+            with pytest.raises(ValueError, match=f"unsupported FITQ 2.0 routed expert code.*'{code}'"):
+                wip.config_scopes(card)
+            continue
+        package = wip.config_scopes(card)[1]["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]
+        name = next(name for name, menu in fitq_aot.FITQ_SLOT_CLASSES.items()
+                    if package == f"hy4f:exl3-k{fitq_aot.FITQ_SLOT_TAGS[menu]}-fitq")
+        assert set(routed) <= set(kernels["a16_decode generic"][name]), code
+
+
 def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_nemochonk", SCRIPT)
 
@@ -666,8 +783,13 @@ def test_fitq2_wip_scopes_configure_exl3_cmake_for_coordinator_and_spark(tmp_pat
     qwen_snap = _write_fitq2_snapshot(tmp_path / "qwen-3bpw", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
     nemo_snap = _write_fitq2_snapshot(tmp_path / "nemo-2p75", family="nemochonk", variant="flash", routed_codes=("fq2p5", "fq3p5"))
     glmf_snap = _write_fitq2_snapshot(tmp_path / "glmf-2p5", family="glm5_flash", routed_codes=("fq2", "fq3"))
+    hy4f_snap = _write_fitq2_snapshot(tmp_path / "hy4f-slots", family="hy4_flash", routed_codes=("fq1p5", "fq2p5", "fq3"))
+    fitq_aot = _load_module("fitq_aot_registry_cmake", ROOT / "python/tools/lib/_fitq_aot.py")
+    class_m = fitq_aot.FITQ_SLOT_CLASSES["M"]
 
     cases = (
+        ("hy4f_slots", hy4f_snap, "4", f"exl3_hy4f_k{fitq_aot.FITQ_SLOT_TAGS[class_m]}_fitq_config.stamp",
+         ";".join(map(str, class_m)), "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3"),
         ("qwen4_3bpw", qwen_snap, "2", "exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp", "10325;10235", "tp2-rank0,tp2-rank1"),
         ("nemo_flash", nemo_snap, "7", "exl3_nemochonk_flash_kq3k2p5q2k3p5_fitq_config.stamp", "10325;10235", ",".join(f"tp7-rank{r}" for r in range(7))),
         ("glmf_fq23", glmf_snap, "4", "exl3_glmf_kfq2fq3_fitq_config.stamp", "2020;2030", "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3"),
@@ -936,6 +1058,8 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         ("glmf-five-codes", "glm5_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
         ("dense-only-fq5p5", "qwen4_moe", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
         ("glmf-dense-only-fq5p5", "glm5_flash", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
+        ("hy4f-dense-only-fq5p5", "hy4_flash", ("fq2", "fq5p5"), r"unsupported FITQ 2.0 routed expert code\(s\) \['fq5p5'\]"),
+        ("hy4f-five-codes", "hy4_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
         ("unknown-code", "qwen4_moe", ("fq99",), "unsupported FITQ 2.0 routed expert code"),
     ):
         snap = _write_fitq2_snapshot(tmp_path / f"codes-{label}", family=family, routed_codes=codes, mtp_code=None)
@@ -959,7 +1083,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
 
     # 7. Unsupported families fail closed for FITQ 2.0 (never silently degrade to fp8/mxfp8/exl3).
     for bad_family in ("glm5", "deepseek_v41", "deepseek_v4", "mimo_v2", "qwen4", "step5", "inkling2", "ergo", "ernie55_flash", "qwen3_5", "lfm3"):
-        with pytest.raises(ValueError, match="GLM 5.3 Flash, Qwen4 MoE, NemoChonk and Muse-Glimmer only"):
+        with pytest.raises(ValueError, match="GLM 5.3 Flash, Qwen4 MoE, NemoChonk, Hy4-flash and Muse-Glimmer only"):
             wip.family_scopes(
                 [{"family": bad_family, "resolved_values": {"MODEL_ID": str(valid), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],
                 None,

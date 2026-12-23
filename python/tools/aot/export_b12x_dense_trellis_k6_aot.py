@@ -165,7 +165,8 @@ INKLING_SHAPES = (
 INKLING_TARGET_SHAPES = INKLING_SHAPES[:8] + INKLING_SHAPES[-3:]
 # Hy4-flash (H=3072, q_lora=1024, kv_a=576 padded to 640, DSA 32h / SWA 64h,
 # dense layer 0 I=13824, shared I=1536, LatentMoE H_latent=1536, vocab=120832):
-# every TP1 and TP2 dimension is an exact multiple of 128; MUL1 codebook only.
+# every TP1 and TP2 dimension is an exact multiple of 128; MUL1, and FITQ 2.0
+# for HY4F_FITQ_STEMS.
 HY4F_SHAPES = (
     ("hy4f_q_a", 3072, 1024, 1),
     ("hy4f_kv_a_padded", 3072, 640, 1),
@@ -197,6 +198,11 @@ HY4F_SHAPES = (
     ("hy4f_lm_head", 3072, 120832, 1),
     ("hy4f_lm_head_tp2", 3072, 60416, 1),
 )
+# The matrices a native FITQ 2.0 Hy4-flash package can encode (#1159). The rest have no FITQ programs: kv_a
+# stores 576 outputs, no multiple of the 128-row rotation; the drafter runs BF16 or MUL1; and the engine
+# decodes the head to BF16 on the host. kv_b runs once, at load: absorbed MLA reads it as BF16.
+HY4F_FITQ_STEMS = frozenset(name for name, *_ in HY4F_SHAPES
+                            if name != "hy4f_kv_a_padded" and not name.startswith(("hy4f_draft_", "hy4f_lm_head")))
 # Hy4 (H=6144, q_lora=2048, kv_a=576 padded to 640, uniform DSA 64h,
 # dense layer 0 / DFly2 I=18432, shared I=2048, vocab=120832):
 # every TP1 and TP2 dimension is an exact multiple of 128; MUL1 codebook only.
@@ -556,11 +562,12 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 )
 
 
-# GLM 5.3 Flash and Qwen4 MoE MC-FITQ cores: width-bound FITQ codes (K6 q4k6, K8 plain8),
+# GLM 5.3 Flash, Qwen4 MoE and Hy4-flash FITQ cores: width-bound FITQ codes (K6 q4k6, K8 plain8),
 # each exported once the pinned SparkInfer tree decodes it. K8 plain8 rows take the
 # fused K8 program (and its live twin) once the pinned tree compiles it, exactly
 # as MCG/MUL1 do; until then they run the unfused three-program path.
 FITQ_DENSE_CODES = {6: ("fitq_q4k6",), 8: ("fitq_plain8",)}
+# Families whose every shape has them; Hy4-flash names its own (HY4F_FITQ_STEMS).
 FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe", "nemochonk", "glimmer")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 
@@ -753,8 +760,9 @@ FITQ_A8_MAX_ROWS = 4096
 
 
 def _a8_books(name, bits, shared=None):
-    """FITQ codebooks of `name` at `bits` with A8 prefill programs (never the LM head)."""
-    if name.endswith(LM_HEADS):
+    """FITQ codebooks of `name` at `bits` with A8 prefill programs (never the LM head, nor Hy4-flash's kv_b,
+    which only runs at load; Hy4 owns the geometry they share)."""
+    if name.endswith(LM_HEADS) or name.startswith(("hy4f_kv_b_", "hy4_kv_b_")):
         return ()
     books = tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
     if not books or not _fitq_a8():
@@ -780,6 +788,8 @@ def _codebooks(name, bits=6, shared=None):
         return ("mcg",)
     if name.startswith("glimmer_"):
         return _fitq_dense(bits)
+    if name in HY4F_FITQ_STEMS:
+        return ("mul1", *_fitq_dense(bits))
     if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_", "v41_")):
         return ("mul1",)
     return ("mcg", "mul1", *(_fitq_dense(bits) if name.startswith(FITQ_DENSE_PREFIXES) else ()))
