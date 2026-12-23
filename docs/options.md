@@ -1998,10 +1998,10 @@ programs of `fq6` and `plain8`. Those of `fq4`, `fq4p5`, `fq5` and `fq5p5` are a
   `EXL3_PREFILL`, as for `fq6`. The memory plan counts each matrix at the size of its own code.
 - **Missing programs:** the launch is refused before any weight is loaded. The message names the matrices and the
   option with every code the package needs.
-- **Speed, calculated and not measured:** `fq4p5`, `fq5` and `fq5p5` run general kernels, without the tuned RTX decode
-  and wide prefill kernels of `fq4`, `fq6` and `plain8`. A 16384x3072 matrix costs about 19 us to read in `fq5p5` and 21
-  us in `fq6`; decoding it takes about 8 instead of 6 us for up to 16 rows, and 15 instead of 10 us for 64 (#1183). On
-  paper two such matrices add at most 8 us to a decode step of about 12 ms (one RTX, no drafts).
+- **Speed:** `fq4p5`, `fq5` and `fq5p5` run general kernels, without the tuned RTX decode and wide prefill kernels of
+  `fq4`, `fq6` and `plain8`. One 16-bit decode launch of a 16384x3072 matrix takes 41 us in `fq5p5` and 30 us in `fq6`
+  for 1 or 16 rows, and 72 and 41 us for 64 rows (one RTX PRO 6000, #1183). Two such matrices in `fq5p5` therefore add
+  about 20 us to a decode step with up to 16 rows and about 60 us with 64. `fq4p5`, `fq5` and prefill were not timed.
 - **Check a build before a package uses it:** the ignored test `fitq2_dense_programs_match_the_host_decoder` in
   `cuteafd-daemon-shared` compares every program of the codes in `CUTEAFD_DENSE_CODES` with a decoder on the host, at the
   shapes the build has. It needs one RTX.
