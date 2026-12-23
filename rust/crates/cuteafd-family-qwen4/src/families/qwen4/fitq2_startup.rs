@@ -1502,6 +1502,29 @@ pub(super) mod tests {
         ] {
             assert_eq!(entry.items.iter().filter(|i| i.group == name).map(|i| i.bytes).collect::<Vec<_>>(), [bytes as u64]);
         }
+        // The target may use another package and a different GPU order. Only the
+        // entry rank owns the draft, and the solver already priced both backing tails.
+        use crate::shared::draft::report::{Kind as DraftKind, Placement as DraftPlacement, Rank as DraftRank};
+        let report = |layout| crate::families::qwen4::admission::fitq2_drafter_report(
+            &[1, 0], layout, Fitq2DraftAdmission::NativeMtp(memory), &live.bank.core_charges,
+        );
+        let whole = report(&combined)?;
+        assert_eq!(whole.kind, DraftKind::Mtp);
+        assert_eq!(whole.placement, Some(DraftPlacement::Whole));
+        assert_eq!(whole.lead, Some(DraftRank::CudaRank(1)));
+        assert_eq!(whole.ranks, [DraftRank::CudaRank(1)]);
+        let expected = entry.items.iter().filter(|i| matches!(i.group.as_str(),
+            "MTP core arena" | "MTP routed arena" | "MTP routed workspace 0" | "MTP routed workspace 1"
+            | "MTP prefill workspace" | "MTP terminal streams" | "MTP stash" | "MTP index tails"
+            | "MTP deferred draft IDs" | "MTP independent backing tails" | "MTP KV record pool"
+            | "MTP prefill maps and KV backing tail"
+        )).map(|i| i.bytes).sum::<u64>();
+        assert_eq!(whole.arena_bytes, [expected]);
+        assert!(report(&target).is_err());
+        let mut misplaced = combined.clone();
+        let core = entry.items.iter().find(|i| i.group == "MTP core arena").unwrap();
+        misplaced.devices[1].items.push(core.clone());
+        assert!(report(&misplaced).is_err());
         let required = entry.used_bytes() - ctx - code;
         solve(required, Some(memory))?;
         solve(required - 1, None)?;
@@ -4584,7 +4607,7 @@ pub(super) mod tests {
             })?;
         }
 
-        // 3. Live GPU admission + coordinator host admission + `fitq2_dflash_report` +
+        // 3. Live GPU admission + coordinator host admission + `fitq2_drafter_report` +
         //    reconciliation inputs across 1x RTX and 2x RTX.
         let total = 101_973_491_712u64;
         let preweight_free = 101_315_772_416u64;
@@ -4687,11 +4710,11 @@ pub(super) mod tests {
             )?;
             let pool = usize::try_from(layout.devices[0].kv_tokens)?;
 
-            // Verify `fitq2_dflash_report` matches exact rank-0 DrafterLayout + backing slack.
-            let report = crate::families::qwen4::admission::fitq2_dflash_report(
+            // Verify `fitq2_drafter_report` matches exact rank-0 DrafterLayout + backing slack.
+            let report = crate::families::qwen4::admission::fitq2_drafter_report(
                 &device_ids,
                 &layout,
-                &drafter,
+                Fitq2DraftAdmission::ExternalDflash(&drafter),
                 &live.bank.core_charges,
             )?;
             assert_eq!(report.kind, DraftKind::Dflash2, "{label}");
@@ -4867,8 +4890,8 @@ pub(super) mod tests {
             "FITQ 2.0 startup must install DFlash2 after bind_compact_core + prepare_prefill_units and before release_load_staging"
         );
         assert!(
-            fitq2_fn.contains("admission::fitq2_dflash_report("),
-            "FITQ 2.0 startup must publish DrafterLayout via admission::fitq2_dflash_report"
+            fitq2_fn.contains("admission::fitq2_drafter_report("),
+            "FITQ 2.0 startup must publish DrafterLayout via admission::fitq2_drafter_report"
         );
     }
 
