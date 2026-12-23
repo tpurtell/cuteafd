@@ -109,6 +109,7 @@ CONFOUNDING_PAIR_FIELDS = (
     'unmatched_prompt_repeats',
     'unverifiable_prompt_repeats',
     'contaminated_repeats',
+    'power_limit_mismatch_repeats',
     'asymmetric_retry_repeats',
     'throttle_excluded_repeats',
     'empty_clean_window_repeats',
@@ -290,6 +291,41 @@ def record_window_health(row, metric, point):
     row.setdefault('window_health', {})[metric] = entry
 
 
+def _sweep_metric(point):
+    phase = point.get('phase', 'levels')
+    c = point.get('c')
+    return (f'sustained C{c}' if phase == 'sustained' else
+            'post-load C1' if phase == 'post_load' else f'sweep C{c}')
+
+
+def _power_limits(row, metric, matched):
+    """Selected final-pass samples by window and physical GPU, never the governor snapshot."""
+    point = next((p for p in reversed(row.get('sweep') or []) if _sweep_metric(p) == metric), None)
+    if not point:
+        return {}
+    limits = {}
+    for i, window in enumerate(point.get('windows') or [point], 1):
+        number = window.get('window', i)
+        if number not in matched:
+            continue
+        for gpu in (window.get('thermal') or {}).get('gpus') or []:
+            uuid = gpu.get('uuid')
+            watts = gpu.get('power_limit_w') or {}
+            lo, hi = watts.get('min'), watts.get('max')
+            if (uuid and all(type(v) in (int, float) and math.isfinite(v) for v in (lo, hi))
+                    and 0 < lo <= hi):
+                limits[number, uuid] = lo, hi
+    return limits
+
+
+def _power_limit_mismatch(base, cand, metric, wp):
+    # Overlapping ranges are inconclusive. Different draws or mean caps alone
+    # can reflect workload variation under the same dynamic governor.
+    matched = {w['window'] for w in wp['attempt_windows'] if w['matched']} if wp else {1}
+    a, b = (_power_limits(row, metric, matched) for row in (base, cand))
+    return any(a[k][1] < b[k][0] or b[k][1] < a[k][0] for k in a.keys() & b.keys())
+
+
 def sweep_window_rows(sweep):
     """Extract per-timed-window audit rows across all passes of a sweep.json."""
     rows = []
@@ -304,8 +340,7 @@ def sweep_window_rows(sweep):
                 continue
             phase = point.get('phase', 'levels')
             c = point.get('c')
-            metric = (f'sustained C{c}' if phase == 'sustained' else
-                      'post-load C1' if phase == 'post_load' else f'sweep C{c}')
+            metric = _sweep_metric(point)
             band = f'{phase} C{c}'
             windows = point.get('windows') or []
             attempts = point.get('attempts') or []
@@ -3582,8 +3617,7 @@ def summarize_job(job, exit_code):
                                      for p in [*one.get('points', []), *one.get('prefill', [])] if p.get('fabric'))
             row['sweep'] = sweep.get('points', [])
             for point in row['sweep']:
-                key = (f"sustained C{point['c']}" if point['phase'] == 'sustained' else
-                       'post-load C1' if point['phase'] == 'post_load' else f"sweep C{point['c']}")
+                key = _sweep_metric(point)
                 row[key] = point['aggregate_tok_s']
                 if point['phase'] != 'sustained':
                     record_prompt_identity(row, key, point.get('prompt_sha256'), sweep.get('decode_prompts'))
@@ -4133,11 +4167,15 @@ def summary_math(rows, arm_names, metrics=METRICS):
                 deltas, percentages, repeat_percents, unmatched, unverifiable, throttled_pairs = [], [], {}, [], [], []
                 output_differs, contaminated_pairs, asymmetric, rematched = [], [], [], {}
                 clean_subset_repeats, empty_clean_repeats, count_mismatch_repeats, clean_subsets = [], [], [], {}
+                power_mismatches = []
                 clean_ratios, window_subset_adjusted = [], False
                 for repeat in sorted({r['repeat'] for r in rows}):
                     pair = {r['arm']: r for r in rows if r['card'] == card and r['repeat'] == repeat and r['status'] == 'pass' and not r['simulated']}
                     a, b = _metric_raw_value(pair.get(baseline), m), _metric_raw_value(pair.get(candidate), m)
                     if a is not None and b is not None:
+                        wp = matched_window_pair(pair[baseline], pair[candidate], m)
+                        if decode and _power_limit_mismatch(pair[baseline], pair[candidate], m, wp):
+                            power_mismatches.append(repeat)
                         # Either arm's cell ran throttled: the pair compares power caps, not builds.
                         if throttled(pair[baseline], m) or throttled(pair[candidate], m):
                             throttled_pairs.append(repeat)
@@ -4165,7 +4203,6 @@ def summary_math(rows, arm_names, metrics=METRICS):
                             ((pair[baseline].get('window_health') or {}).get(m) or {}).get('contaminated')
                             or ((pair[candidate].get('window_health') or {}).get(m) or {}).get('contaminated')
                         )
-                        wp = matched_window_pair(pair[baseline], pair[candidate], m)
                         if wp is None:
                             if band_contaminated:
                                 contaminated_pairs.append(repeat)
@@ -4235,6 +4272,8 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         extra['unverifiable_medians'] = True
                 # Only cells that could have entered a median count: a failed or
                 # simulated row's throttle record never switches the Ratio.
+                if power_mismatches:
+                    extra['power_limit_mismatch_repeats'] = power_mismatches
                 if window_subset_adjusted:
                     # Clean-window subset mismatch or empty clean intersection left the
                     # arms' headlines on different prompt subsets: Ratio compares only
@@ -5308,6 +5347,8 @@ def write_summary(state, rows, arms, early_stop=None, *, qualification=None):
                     empty_clean = len(pair.get('empty_clean_window_repeats') or [])
                     count_mis = len(pair.get('window_count_mismatch_repeats') or [])
                     notes = []
+                    if pair.get('power_limit_mismatch_repeats'):
+                        notes.append("CONFOUNDED power limits r" + "/r".join(map(str, pair['power_limit_mismatch_repeats'])))
                     if skipped:
                         notes.append(f'+{skipped} throttle-excluded')
                     if empty_clean:
