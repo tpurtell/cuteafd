@@ -104,48 +104,124 @@ def publication(programs, release, fingerprints):
         raise ValueError(f"{programs}: placement pin mismatch")
 
 
-def dense_rows(path, shapes):
-    # The native union deduplicates equal shapes under the first contributing
-    # family. Symbols and object hashes depend on that label, planner ABI does not.
-    rows, live = [], []
-    widths = {width for shape in shapes for width in shape}
-    for row in document(path)["programs"]:
-        if row["family"] != "dense_trellis_k6":
+def dense_rows(path, dense):
+    # Bind by the same policy keys as CompactCore. A multi-family union may
+    # deduplicate a shape under another family's symbol (e.g. GLM's TP2 Q).
+    manifest = document(path)
+    family = manifest["families"]["dense_trellis_k6"]
+    architectures = family["architectures"]
+    for key in ("abi_version", "fitq_abi"):
+        if type(family.get(key)) is not int or family[key] != 1:
+            raise ValueError(f"{path}: unsupported dense_trellis_k6 {key}")
+    if not isinstance(architectures, list) or "qwen4moe" not in architectures:
+        raise ValueError(f"{path}: missing dense_trellis_k6 Qwen4 MoE architecture")
+
+    programs = {}
+    for row in manifest["programs"]:
+        if row["family"] == "dense_trellis_k6":
+            name = row["name"]
+            if name in programs:
+                raise ValueError(f"{path}: duplicate dense program {name}")
+            programs[name] = row
+
+    def abi(item):
+        return {k: v for k, v in item.items() if k not in ("name", "entry", "object_sha256")}
+
+    def program(stem, op, **params):
+        name = "dense_trellis_k6_" + stem
+        row = programs.get(name)
+        if not row or row.get("op") != op:
+            raise ValueError(f"{path}: missing or incorrect {op} program {name}")
+        for key, value in params.items():
+            if canonical(row["params"].get(key)) != canonical(value):
+                raise ValueError(f"{path}: {name} ({op}) needs params.{key}={value}")
+        # The WIP union can also include a live-row transform. Its only
+        # differences are the live flag and the final live-rows pointer.
+        exact = abi(row)
+        if op in ("trellis_input", "trellis_output") and name + "_live" in programs:
+            live = abi(programs[name + "_live"])
+            twin = dict(exact, params=dict(row["params"], live_rows=True),
+                        geometry=dict(row["geometry"], live_rows=True),
+                        pointers=[*row["pointers"], dict(name="live_rows_ptr", dtype="int32", shape="[1]", role="in")])
+            if canonical(live) != canonical(twin):
+                raise ValueError(f"{path}: live-row dense transform differs from {name}")
+        return exact
+
+    def shape(p):
+        return p["input_features"], p["output_features"], p["sharded_side"]
+
+    # Qwen owns side-1 geometries only. Follow input and output transforms
+    # independently through each policy, even when their widths overlap.
+    shapes = {shape(p) for p in dense["row_policies"](("qwen4moe",))}
+    policies = [p for p in family["row_policies"] if shape(p) in shapes]
+    # Regenerate aliases in this union's order before comparing ABIs across
+    # unions. The placement exporter does not request optional FITQ A8 decode.
+    base = [{k: v for k, v in p.items() if k not in ("a8_decode_input", "a8_decode_program")} for p in policies]
+    recipe = [p for p in dense["row_policies"](architectures) if shape(p) in shapes]
+    if canonical(base) != canonical(recipe):
+        raise ValueError(f"{path}: invalid Qwen4 MoE dense_trellis_k6 row_policies")
+
+    rows = []
+    decode_rows = dense["FITQ_A8_DECODE_MAX_ROWS"]
+    for p in policies:
+        k, n, side = shape(p)
+        book, bits = p["codebook"], p.get("bits", 6)
+        projection = dict(input_features=k, output_features=n, sharded_side=side)
+        steps = [program(p["native_input"], "trellis_input", features=k),
+                 program(p["output_program"], "trellis_output", features=n),
+                 program(p["native_program"], "trellis_linear", **projection)]
+        for field, op in (("fused_program", "trellis_linear_fused"), ("a8_program", "trellis_linear_fitq_h128_a8")):
+            if field in p:
+                steps.append(program(p[field], op, **projection))
+        rows.append(canonical([k, n, side, bits, book, steps]))
+        if "a8_decode_input" in p or "a8_decode_program" in p:
+            program(p["a8_decode_input"], "trellis_input_fitq_a8_decode",
+                    input_features=k, codebook=book, max_rows=decode_rows)
+            program(p["a8_decode_program"], "trellis_linear_fitq_a8_decode_prequant",
+                    **projection, bits=bits, codebook=book, fitq_abi=family["fitq_abi"], max_rows=decode_rows)
+
+    # These WIP-only stacks have vector output widths, and the joined activation
+    # has no projection parameters. They are separate from the MUL1 price table.
+    stacks = {stem: (k, list(widths), counters)
+              for stem, k, widths, counters in dense["A8_DECODE_STACKS"]["qwen4moe"]}
+    for stack in family.get("a8_decode_stacks", []):
+        if stack["stack"] not in stacks:
             continue
-        params = row["params"]
-        if row["op"] == "v41_core":
-            continue
-        transform = row["op"] in {"trellis_input", "trellis_output"}
-        fields = ("features",) if transform else ("input_features", "output_features")
-        for field in fields:
-            if type(params.get(field)) is not int or params[field] <= 0:
-                raise ValueError(f"{path}: {row['name']} ({row['op']}) needs positive params.{field}")
-        if not (params["features"] in widths if transform else tuple(params[k] for k in fields) in shapes):
-            continue
-        abi = {k: v for k, v in row.items() if k not in ("name", "entry", "object_sha256")}
-        # The WIP union also exports live-row transforms. Verify the extra
-        # pointer and require the entire remaining ABI to match a static row.
-        if params.get("live_rows") is True:
-            abi["params"] = dict(params)
-            abi["geometry"] = dict(row["geometry"])
-            abi["pointers"] = list(row["pointers"])
-            del abi["params"]["live_rows"]
-            if (abi["geometry"].pop("live_rows") is not True or abi["pointers"].pop() !=
-                    {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}):
-                raise ValueError("invalid live-row dense transform")
-            live.append(canonical(abi))
-        else:
-            rows.append(canonical(abi))
-    if not set(live) <= set(rows):
-        raise ValueError("live-row dense transform differs from static ABI")
+        k, widths, counters = stacks[stack["stack"]]
+        if stack["output_widths"] != widths or stack["input_features"] != k:
+            raise ValueError(f"{path}: incorrect Qwen4 MoE A8 stack widths")
+        program(stack["input_program"], "trellis_input_fitq_a8_decode", input_features=k,
+                output_features=stack["input_owner"], codebook=stack["codebook"], max_rows=decode_rows)
+        program(stack["core_program"], "trellis_linear_fitq_a8_decode_stacked", input_features=k,
+                output_widths=widths, codebook=stack["codebook"], counter_owner=counters,
+                fitq_abi=family["fitq_abi"], max_rows=decode_rows)
+        program(stack["output_program"], "trellis_output_stacked", widths=widths, max_rows=decode_rows)
+        if stack["stack"] == "shared_gate_up":
+            program(dense["QWEN4MOE_JOINED_ACT"], "qwen4moe_shared_act_joined")
+
+    for field, op, stems in (
+        ("v41_programs", "v41_core", dense["v41_program_names"](("qwen4moe",), 120)),
+        ("mul1_programs", "mul1_decode", dense["mul1_program_names"](("qwen4moe",), 120)),
+    ):
+        if not stems or not isinstance(family.get(field), list):
+            raise ValueError(f"{path}: missing {field} for Qwen4 MoE")
+        for name in stems:
+            if family[field].count(name) != 1:
+                raise ValueError(f"{path}: expected {name} once in {field}")
+            rows.append(canonical([name, program(name, op)]))
     return sorted(rows)
 
 
 def check_dense(selected, candidate):
     dense = runpy.run_path(str(ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py"))
-    shapes = {(i, o) for _, i, o, _ in (*dense["QWEN4MOE_SHAPES"], dense["QWEN4MOE_MTP_FC"])}
-    expected = dense_rows(selected, shapes)
-    if not expected or dense_rows(candidate, shapes) != expected:
+
+    def read(path):
+        try:
+            return dense_rows(path, dense)
+        except (KeyError, TypeError, IndexError) as error:
+            raise ValueError(f"{path}: malformed Qwen4 MoE dense_trellis_k6 record: {error}") from error
+
+    if read(selected) != read(candidate):
         raise ValueError(f"{candidate}: Qwen4 MoE dense_trellis_k6 differs from {selected}")
 
 
@@ -179,8 +255,9 @@ def producer(slot, role, source=None):
         meta = document(slot / "META.json")
         if meta.get("role") != ("spark-expert" if role == "spark" else "coordinator") or not meta.get("build_key"):
             raise ValueError(f"{slot}: wrong WIP role or missing key")
-        runpy.run_path(str(BUILD / "wip-slot-reuse.py"))["verify"](slot, meta["build_key"])
         source = slot / "workspace"
+        store._directory(source)
+        runpy.run_path(str(BUILD / "wip-slot-reuse.py"))["verify"](slot, meta["build_key"])
         # Full native closure at production, scoped Qwen identity at consumption.
         subprocess.run([sys.executable, "-I", BUILD / "verify-sparkinfer-source.py",
                         "--source", source / "third_party/sparkinfer", "--lock", ROOT / LOCK],
