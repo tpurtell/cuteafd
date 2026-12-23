@@ -172,19 +172,34 @@ fn block_errors_name_the_row_and_output_of_the_largest_error() {
 
 /// The FITQ 2.0 dense codes CUTEAFD_DENSE_CODES lists, with their markers.
 fn asked_codes() -> Result<Vec<(String, usize)>> {
+    dense_codes(&std::env::var("CUTEAFD_DENSE_CODES").context("CUTEAFD_DENSE_CODES is not set")?)
+}
+
+fn dense_codes(list: &str) -> Result<Vec<(String, usize)>> {
     use cuteafd_loader_io::formats::{exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6}, fitq2::slots::code_kind};
-    std::env::var("CUTEAFD_DENSE_CODES").context("CUTEAFD_DENSE_CODES is not set")?.split([';', ',']).filter(|name| !name.is_empty())
-        .map(|name| {
-            let marker = [4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8].into_iter()
-                .find(|&marker| code_kind(marker) == Some(name)).with_context(|| format!("{name} is no FITQ 2.0 dense code"))?;
-            Ok((name.to_owned(), marker))
-        }).collect()
+    list.split([';', ',']).filter(|name| !name.is_empty()).map(|name| {
+        // plain8 is a code of the core only, so the routed names don't have it.
+        let marker = if name == "plain8" { Some(8) } else {
+            [4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6].into_iter().find(|&marker| code_kind(marker) == Some(name))
+        };
+        Ok((name.to_owned(), marker.with_context(|| format!("{name} is no FITQ 2.0 dense code"))?))
+    }).collect()
+}
+
+#[test]
+fn dense_codes_takes_every_code_a_core_can_have() {
+    use cuteafd_loader_io::formats::exl3_storage::fitq_dense_code;
+    let codes = dense_codes("fq4;fq4p5,fq5;fq5p5;fq6;plain8").unwrap();
+    assert_eq!(codes.len(), 6);
+    assert!(codes.iter().all(|&(_, marker)| fitq_dense_code(marker)), "{codes:?}");
+    for name in ["fq3", "packed", "8"] { assert!(dense_codes(name).is_err(), "{name}"); }
 }
 
 /// Every FITQ 2.0 dense program of a build in the codes CUTEAFD_DENSE_CODES (such as `fq5p5;fq5`), at the shapes its
-/// manifest lists, from staged package bytes to outputs: 16-bit decode and prefill, live rows, INT8 prefill and INT8
-/// decode. The expected rows come from the host decoder. Both halves of a matrix with split inputs run on the one card.
-/// A program that differs is reported with its largest error, and the others still run.
+/// manifest lists, from staged package bytes to outputs: decode with 16 bits and INT8, both also with live rows where the
+/// build has those programs, and both prefills. The expected rows come from the host decoder. Both halves of a matrix
+/// with split inputs run on the one card. A program that differs is reported with its largest error, and the others
+/// still run.
 /// Run it with 24 GB of free host memory and one build's CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAM_MANIFEST.
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_PROGRAM_MANIFEST, CUTEAFD_DENSE_CODES and one CUDA GPU"]
@@ -239,15 +254,24 @@ fn fitq2_dense_programs_match_the_host_decoder() -> Result<()> {
                 let expected = linear_outputs(reference.path(), name, shape, SEEDS, &x)?;
 
                 let dtype = if head { TrellisDType::F32 } else { TrellisDType::Bf16 };
-                let mut projection = Projection::load_geometry_bits(&programs, k, n, cards, width, book, rows, dtype)?;
+                let load = || Projection::load_geometry_bits(&programs, k, n, cards, width, book, rows, dtype);
+                let mut projection = load()?;
                 let route = if cards == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
                 let live = projection.bind_live(&programs, route, &[DECODE_ROWS], cards == 2).is_empty();
                 let mut scratch = ProjectionScratchLayout::for_exact_core(k, n, rows, projection.program.has_fused(), book, width)?;
-                let (int8, int8_decode) = (policy.a8_program.is_some(), policy.a8_decode.is_some());
-                if int8_decode {
-                    projection.bind_a8_decode(&programs)?;
-                    scratch = scratch.with_a8_decode(projection.program.a8_decode_scratch_bytes().context("no INT8 decode scratch")?)?;
-                }
+                let int8 = policy.a8_program.is_some();
+                // Once bound, INT8 decode serves every decode launch of its projection: 16-bit decode needs one without it.
+                let int8_decode = policy.a8_decode.as_ref().map(|_| -> Result<_> {
+                    let mut int8 = load()?;
+                    int8.bind_a8_decode(&programs)?;
+                    let live = int8.bind_a8_decode_live(&programs, route, &[DECODE_ROWS], cards == 2).is_empty();
+                    let (exact, int8_input) = (projection.program.input_program(DispatchStep::Decode), int8.program.input_program(DispatchStep::Decode));
+                    ensure!(exact == projection.program.policy().native_input
+                        && int8.program.policy().a8_decode.as_ref().is_some_and(|names| int8_input == names.input),
+                        "decode runs the wrong programs: {exact} at 16 bits, {int8_input} in INT8");
+                    scratch = scratch.clone().with_a8_decode(int8.program.a8_decode_scratch_bytes().context("no INT8 decode scratch")?)?;
+                    Ok((int8, live))
+                }).transpose()?;
                 if int8 {
                     projection.program.bind_a8(&programs)?;
                     scratch = scratch.with_a8(projection.program.a8_scratch_bytes().context("no INT8 scratch")?)?;
@@ -282,13 +306,14 @@ fn fitq2_dense_programs_match_the_host_decoder() -> Result<()> {
                         anyhow::Ok(DecodeStepHeaderDeviceRef::from_buffer(header.buffer)?)
                     }).transpose()?;
                     let mut actual = vec![0; rows * output.buffer.bytes / scratch.rows];
+                    let projection = match (step, &int8_decode) { (Step::Int8Decode, Some((int8, _))) => int8, _ => &projection };
                     if let [(weights, input, ..)] = shares.as_slice() {
                         let (input, output) = (input.buffer, output.buffer);
                         device.run(|| match step {
                             Step::Decode => projection.local_live(bucket, input, weights, &scratch, output, header, stream.raw),
                             Step::Prefill => projection.local_prefill(bucket, input, weights, &scratch, output, stream.raw),
                             Step::Int8Prefill => projection.local_a8(bucket, input, weights, &scratch, output, stream.raw),
-                            Step::Int8Decode => projection.local_a8_decode(bucket, input, weights, &scratch, output, stream.raw),
+                            Step::Int8Decode => projection.local_a8_decode_live(bucket, input, weights, &scratch, output, header, stream.raw),
                         })?;
                     } else {
                         // The sum of both halves, as the cards exchange it, then the output step.
@@ -301,7 +326,7 @@ fn fitq2_dense_programs_match_the_host_decoder() -> Result<()> {
                                         projection.core_into_live(bucket, input.buffer, weights, &scratch, plane.buffer, header, stream.raw)?,
                                     Step::Int8Prefill => projection.core_a8_into(bucket, input.buffer, weights, &scratch, plane.buffer, stream.raw)?,
                                     Step::Int8Decode =>
-                                        projection.core_a8_decode_into(bucket, input.buffer, weights, &scratch, plane.buffer, stream.raw)?,
+                                        projection.core_a8_decode_into_live(bucket, input.buffer, weights, &scratch, plane.buffer, header, stream.raw)?,
                                 }
                                 stream.copy_d2h(&mut part, Buffer { bytes: rows * n * 4, ..plane.buffer })
                             })?;
@@ -350,16 +375,21 @@ fn fitq2_dense_programs_match_the_host_decoder() -> Result<()> {
                 }
                 if !head { check("16-bit prefill", &launch(rows, None, Step::Prefill)?, EXACT_BAR); }
                 if int8 { check("INT8 prefill", &launch(rows, None, Step::Int8Prefill)?, INT8_BAR); }
-                if int8_decode {
+                if let Some((_, live)) = int8_decode {
                     // Above DECODE_ROWS the launch has a second stripe.
                     let decoded = launch(2 * DECODE_ROWS, None, Step::Int8Decode)?;
                     check("INT8 decode", &decoded, INT8_BAR);
                     for few in [1, 4, 8, 16, 32, 48, DECODE_ROWS, 96] {
                         same(format!("INT8 decode of {few} rows"), &launch(few, None, Step::Int8Decode)?, &decoded[..few * row]);
+                        if live && few <= DECODE_ROWS {
+                            same(format!("INT8 decode of {few} live rows"), &launch(DECODE_ROWS, Some(few), Step::Int8Decode)?, &decoded[..few * row]);
+                        }
                     }
                 }
                 let state = |checked: bool| if checked { "checked" } else { "not in this build" };
-                println!("{label}: live rows {}, INT8 prefill {}, INT8 decode {}", state(live), state(int8), state(int8_decode));
+                println!("{label}: 16-bit decode ran {}, live rows {}, INT8 prefill {}, INT8 decode {}, its live rows {}", policy.native,
+                    state(live), state(int8), policy.a8_decode.as_ref().map_or("not in this build", |names| &names.core),
+                    state(int8_decode.is_some_and(|(_, live)| live)));
                 Ok(())
             };
             if let Err(error) = run() { report(format!("did not run: {error:#}")); }

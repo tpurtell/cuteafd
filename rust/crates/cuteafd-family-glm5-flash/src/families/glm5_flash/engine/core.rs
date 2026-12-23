@@ -991,9 +991,13 @@ mod tests {
             let mut engine = GlmfEngine::new(&library, &programs, cfg.clone(), weights, Rc::new(Stream::new(device)?), 1024, 64, 1,
                 64, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, ROWS, None, None, false, &execution,
                 StepExperts { local_fp8: false, spark: false, tp2: false })?;
-            let charges = CoreCharges::from_package(&cfg,&core,1,1,None,64,1,ROWS,None,
-                false,CorePrecision { fitq_decode: Policy::Int8, ..CorePrecision::EXACT },&[188],&manifest)?;
-            let startup = engine.bind_core(Some(charges));
+            let charges = |precision| CoreCharges::from_package(&cfg,&core,1,1,None,64,1,ROWS,None,false,precision,&[188],&manifest);
+            // 16-bit decode binds no INT8 program, though this package has them all.
+            engine.bind_core(Some(charges(CorePrecision::EXACT)?))?;
+            assert!(!engine.core_rank(0)?.projections.values().any(Projection::has_a8_decode));
+            engine.core.clear();
+            engine.core_admission = None;
+            let startup = engine.bind_core(Some(charges(CorePrecision { fitq_decode: Policy::Int8, ..CorePrecision::EXACT })?));
             if flipped==Some(qkv[1]) {
                 assert!(format!("{:#}",startup.unwrap_err()).contains("suh"));
                 continue;
@@ -1014,6 +1018,19 @@ mod tests {
             let group = [0, 1, 2].map(|i| (qkv[i], outputs[i].buffer));
             let stacks = &engine.core_rank(0)?.stacks;
             let [q, k, v] = qkv.map(|name| &layer.core[name]);
+            // INT8 decode has no live rows: it rules live graphs out at the start, and a launch in one runs nothing.
+            assert_eq!(engine.core_rank(0)?.live_decode_requirements(ROWS).ineligible,
+                ["GLM Flash dense INT8 decode requires exact-row graphs"]);
+            let header = Allocation::new(device, 16, TEST)?;
+            fixture.record_program_launches(&library)?;
+            {
+                let _live = engine.enter_live_rows(0, cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header.buffer)?);
+                for matrices in [&group[..], &group[2..]] {
+                    let refused = engine.core_linears(0,&w,layer,matrices,input.buffer,64,0,decode_cap(64)).unwrap_err();
+                    assert!(format!("{refused:#}").contains("requires exact rows"),"{refused:#}");
+                }
+            }
+            assert!(fixture.program_launches(&library)?.is_empty());
             if marker != kv {
                 // Q and K run one by one. V takes K's input step, but only for a single stripe.
                 assert!(stacks.get([q, k]).is_none());
