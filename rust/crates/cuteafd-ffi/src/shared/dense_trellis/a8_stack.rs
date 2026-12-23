@@ -182,6 +182,11 @@ fn validate([input, core, output]: [&ProgramSpec; 3], key: &A8StackKey, owner: u
     Ok((rows, scratch))
 }
 
+fn with_live_ptr(mut pointers: Vec<String>) -> Vec<String> {
+    pointers.push(crate::LIVE_ROWS_POINTER.to_owned());
+    pointers
+}
+
 /// Offline admission view of a stack's programs, or `None` when the package lists none for it.
 pub fn package_a8_stack(manifest: &serde_json::Value, key: &A8StackKey, rows: usize) -> Result<Option<A8StackBundle>> {
     let Some((programs, owner)) = record(&manifest["families"]["dense_trellis_k6"], key)? else { return Ok(None) };
@@ -192,6 +197,32 @@ pub fn package_a8_stack(manifest: &serde_json::Value, key: &A8StackKey, rows: us
     Ok(Some(A8StackBundle { programs, capacity_rows, scratch }))
 }
 
+/// Offline admission view of a stack's `*_live` twins (`#1147`):
+/// - `Ok(None)` when the package lists no exact stack, OR neither core nor output `*_live` twin
+///   exists (pre-`#1147` package, or only a shared input-step twin was exported for another family).
+/// - `Err(...)` on partial live exports (core or output present without all three), ABI mismatch
+///   against the exact stack, or invalid `rows`.
+pub fn package_a8_stack_live(manifest: &serde_json::Value, key: &A8StackKey, rows: usize) -> Result<Option<A8StackBundle>> {
+    let Some((programs, owner)) = record(&manifest["families"]["dense_trellis_k6"], key)? else { return Ok(None) };
+    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let [input, core, output] = [0, 1, 2].map(|i| parse_manifest_spec(entries, &programs[i]));
+    let (input, core, output) = (input?, core?, output?);
+    let (capacity_rows, scratch) = validate([&input, &core, &output], key, owner)?;
+    if rows == 0 || rows > capacity_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
+    let live_names = programs.map(|n| crate::live_program_name(&n));
+    let [in_live, core_live, out_live] = [0, 1, 2].map(|i| parse_manifest_spec_optional(entries, &live_names[i]));
+    match (in_live?, core_live?, out_live?) {
+        (None, None, None) | (Some(_), None, None) => Ok(None),
+        (Some(in_l), Some(core_l), Some(out_l)) => {
+            crate::validate_live_twin(&input, &in_l, &[])?;
+            crate::validate_live_twin(&core, &core_l, &[])?;
+            crate::validate_live_twin(&output, &out_l, &[])?;
+            Ok(Some(A8StackBundle { programs: live_names, capacity_rows, scratch }))
+        }
+        _ => Err(DenseTrellisError::Invalid("partial stacked FITQ INT8 decode _live manifest")),
+    }
+}
+
 /// One launch's device ranges. `payloads` and `svhs`: every matrix's own, in row order.
 #[derive(Debug, Clone, Copy)]
 pub struct A8StackBuffers<'b> {
@@ -199,9 +230,16 @@ pub struct A8StackBuffers<'b> {
     pub scratch: Buffer, pub accumulator: Buffer, pub output: Buffer,
 }
 
-/// A stack's bound programs.
+struct A8StackLive<'a> {
+    input: Program<'a>,
+    core: Program<'a>,
+    output: Program<'a>,
+}
+
+/// A stack's bound programs (exact, plus optional `*_live` twins bound via [`Self::bind_live`]).
 pub struct A8Stack<'a> {
     key: A8StackKey, input: Program<'a>, core: Program<'a>, output: Program<'a>,
+    live: Option<A8StackLive<'a>>,
     max_rows: usize, scratch: usize, ctas: i32,
 }
 
@@ -216,16 +254,94 @@ impl<'a> A8Stack<'a> {
         let bind = |name: &str, pointers: &[String]| programs.program(name, &pointers.iter().map(String::as_str).collect::<Vec<_>>());
         let count = key.widths.len();
         Ok(Self { input: programs.program(input, A8_DECODE_INPUT)?, core: bind(core, &core_pointers(count))?,
-            output: bind(output, &output_pointers(count))?, max_rows, scratch, key,
+            output: bind(output, &output_pointers(count))?, live: None, max_rows, scratch, key,
             ctas: programs.library().sm_count()?.checked_mul(4).and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
                 .ok_or(DenseTrellisError::Invalid("runtime SM count"))? })
     }
     pub fn key(&self) -> &A8StackKey { &self.key }
     /// The INT8 scratch every launch needs, whatever its rows.
     pub fn scratch_bytes(&self) -> usize { self.scratch }
+    /// Whether all three `*_live` twins of this stack are bound (`#1147`).
+    pub fn has_live(&self) -> bool { self.live.is_some() }
 
-    /// `output[rows, sum(widths)]`: the BF16 rows of every matrix, side by side. `accumulator` holds as many F32.
-    pub fn launch(&self, rows: usize, b: A8StackBuffers<'_>, stream: *mut c_void) -> Result<()> {
+    /// Validate and load all three `*_live` twins (`input`, `core`, `output`) on the caller's current
+    /// device for bucket widths in `buckets` (`1..=self.max_rows`). Returns one entry per missing,
+    /// malformed, undersized, or unloadable required twin; failed binds stay strictly unbound.
+    pub fn bind_live(&mut self, programs: &'a Programs<'a>, buckets: &[usize]) -> Vec<String> {
+        let mut issues = Vec::new();
+        if buckets.contains(&0) {
+            issues.push(format!("{}: invalid live bucket width 0", self.core.spec().name));
+            return issues;
+        }
+        let max_bucket = buckets.iter().copied().max();
+        let in_live_name = crate::live_program_name(&self.input.spec().name);
+        let core_live_name = crate::live_program_name(&self.core.spec().name);
+        let out_live_name = crate::live_program_name(&self.output.spec().name);
+        if self.live.is_some() {
+            if let Some(max_b) = max_bucket.filter(|&b| b > self.max_rows) {
+                issues.push(format!("{core_live_name} (capacity {} below required bucket {max_b})", self.max_rows));
+            }
+            return issues;
+        }
+        let probe = |name: &str, issues: &mut Vec<String>| -> Option<&'a ProgramSpec> {
+            match programs.spec_optional(name) {
+                Ok(Some(spec)) => Some(spec),
+                Ok(None) => {
+                    issues.push(name.to_owned());
+                    None
+                }
+                Err(err) => {
+                    issues.push(format!("{name} (spec error: {err:#})"));
+                    None
+                }
+            }
+        };
+        let in_spec = probe(&in_live_name, &mut issues);
+        let core_spec = probe(&core_live_name, &mut issues);
+        let out_spec = probe(&out_live_name, &mut issues);
+        let (Some(in_spec), Some(core_spec), Some(out_spec)) = (in_spec, core_spec, out_spec) else {
+            return issues;
+        };
+        let mut valid = true;
+        for (base, live, name) in [
+            (self.input.spec(), in_spec, &in_live_name),
+            (self.core.spec(), core_spec, &core_live_name),
+            (self.output.spec(), out_spec, &out_live_name),
+        ] {
+            if let Err(err) = crate::validate_live_twin(base, live, &[]) {
+                issues.push(format!("{name} (ABI mismatch: {err:#})"));
+                valid = false;
+            }
+        }
+        if !valid {
+            return issues;
+        }
+        if let Some(max_b) = max_bucket.filter(|&b| b > self.max_rows) {
+            issues.push(format!("{core_live_name} (capacity {} below required bucket {max_b})", self.max_rows));
+            return issues;
+        }
+        let count = self.key.widths.len();
+        let bind = |name: &str, pointers: Vec<String>| {
+            let refs = pointers.iter().map(String::as_str).collect::<Vec<_>>();
+            programs.program(name, &refs)
+        };
+        let in_prog = programs.program(&in_live_name, &with_live_pointer(A8_DECODE_INPUT));
+        let core_prog = bind(&core_live_name, with_live_ptr(core_pointers(count)));
+        let out_prog = bind(&out_live_name, with_live_ptr(output_pointers(count)));
+        match (in_prog, core_prog, out_prog) {
+            (Ok(input), Ok(core), Ok(output)) => {
+                self.live = Some(A8StackLive { input, core, output });
+            }
+            (in_r, core_r, out_r) => {
+                if let Err(err) = in_r { issues.push(format!("{in_live_name} (load failed: {err:#})")); }
+                if let Err(err) = core_r { issues.push(format!("{core_live_name} (load failed: {err:#})")); }
+                if let Err(err) = out_r { issues.push(format!("{out_live_name} (load failed: {err:#})")); }
+            }
+        }
+        issues
+    }
+
+    fn validate_launch_buffers(&self, rows: usize, b: A8StackBuffers<'_>) -> Result<Vec<Buffer>> {
         // The kernels skip row counts above their compiled capacity without an error.
         if rows == 0 || rows > self.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
         let (k, n, count) = (self.key.input, self.key.output, self.key.widths.len());
@@ -243,6 +359,12 @@ impl<'a> A8Stack<'a> {
                 if other != written { disjoint(&[items[written].1, item.1])?; }
             }
         }
+        Ok(items.into_iter().map(|(_, buf, _)| buf).collect())
+    }
+
+    /// `output[rows, sum(widths)]`: the BF16 rows of every matrix, side by side. `accumulator` holds as many F32.
+    pub fn launch(&self, rows: usize, b: A8StackBuffers<'_>, stream: *mut c_void) -> Result<()> {
+        self.validate_launch_buffers(rows, b)?;
         let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.ctas)];
         let core = b.payloads.iter().map(|p| p.ptr).chain([b.scratch.ptr, b.accumulator.ptr]).collect::<Vec<_>>();
         let output = [b.accumulator.ptr].into_iter().chain(b.svhs.iter().map(|s| s.ptr)).chain([b.output.ptr]).collect::<Vec<_>>();
@@ -252,6 +374,43 @@ impl<'a> A8Stack<'a> {
             self.input.launch(&[b.input.ptr, b.suh.ptr, b.scratch.ptr], &scalars, stream)?;
             self.core.launch(&core, &scalars, stream)?;
             self.output.launch(&output, &scalars, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-waste step-header variant of [`Self::launch`] (`#1147`): `None` delegates to exact-row
+    /// [`Self::launch`]; `Some(header)` requires bound `*_live` twins, validates ALL operands and
+    /// 16-byte `header` disjointness before launching, and forwards `header.live_rows_ptr` to all
+    /// three stacked programs (`input`, `core`, `output`).
+    pub fn launch_live(
+        &self,
+        rows: usize,
+        b: A8StackBuffers<'_>,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(header) = step_header else {
+            return self.launch(rows, b, stream);
+        };
+        let live = self.live.as_ref()
+            .ok_or(DenseTrellisError::Invalid("stacked FITQ INT8 decode _live twins not bound"))?;
+        let all_bufs = self.validate_launch_buffers(rows, b)?;
+        validate_step_header("stacked INT8 decode live", header, b.input.device_id, &all_bufs)?;
+        let live_ptr = header.live_rows_ptr().cast_mut().cast();
+        let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.ctas)];
+        let core = b.payloads.iter().map(|p| p.ptr)
+            .chain([b.scratch.ptr, b.accumulator.ptr, live_ptr])
+            .collect::<Vec<_>>();
+        let output = [b.accumulator.ptr].into_iter()
+            .chain(b.svhs.iter().map(|s| s.ptr))
+            .chain([b.output.ptr, live_ptr])
+            .collect::<Vec<_>>();
+        // SAFETY: extents, devices, nonaliasing, and 16-byte `header` checked and rows within the
+        // compiled capacity; `*live_rows_ptr` stays constant across input, core, and output on `stream`.
+        unsafe {
+            live.input.launch(&[b.input.ptr, b.suh.ptr, b.scratch.ptr, live_ptr], &scalars, stream)?;
+            live.core.launch(&core, &scalars, stream)?;
+            live.output.launch(&output, &scalars, stream)?;
         }
         Ok(())
     }
@@ -567,6 +726,138 @@ mod tests {
                 declared_programs(&bad["families"]["dense_trellis_k6"]).is_err(),
                 "stack={bad_label} must fail closed in declared_programs"
             );
+        }
+    }
+
+    #[test]
+    fn a_stack_live_validates_binds_launches_and_fails_closed() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        fixture.accept_program_launches(&library).unwrap();
+        let make_live = |spec: &Value| {
+            let mut live = spec.clone();
+            live["name"] = json!(crate::live_program_name(spec["name"].as_str().unwrap()));
+            live["pointers"].as_array_mut().unwrap().push(json!({"name": crate::LIVE_ROWS_POINTER}));
+            live["geometry"]["live_rows"] = json!(true);
+            live
+        };
+
+        for (k_stack, owner) in [
+            (A8StackKey::new(2048, vec![512, 512], 6, "fitq_q4k6").unwrap(), 8192usize),
+            (A8StackKey::new(2048, vec![8192, 512, 512, 640], 6, "fitq_q4k6").unwrap(), 9856usize),
+        ] {
+            let exact_m = manifest(&k_stack, owner);
+            // Absent all 3 live twins -> Ok(None).
+            assert_eq!(package_a8_stack_live(&exact_m, &k_stack, 64).unwrap(), None);
+
+            let mut full_m = exact_m.clone();
+            let live_progs: Vec<Value> = exact_m["programs"].as_array().unwrap().iter().map(make_live).collect();
+            full_m["programs"].as_array_mut().unwrap().extend(live_progs);
+            let bundle = package_a8_stack_live(&full_m, &k_stack, 64).unwrap().unwrap();
+            assert_eq!(bundle.programs, ["in_live", "core_live", "out_live"].map(|n| format!("dense_trellis_k6_{n}")));
+            assert_eq!((bundle.capacity_rows, bundle.scratch), (64, fitq_a8_decode_scratch_bytes(64, 2048, owner).unwrap()));
+            assert!(package_a8_stack_live(&full_m, &k_stack, 0).is_err());
+            assert!(package_a8_stack_live(&full_m, &k_stack, 65).is_err());
+
+            // Shared input-step twin alone (no stack core/output twins) -> Ok(None).
+            let mut input_only = exact_m.clone();
+            input_only["programs"].as_array_mut().unwrap().push(make_live(&exact_m["programs"][0]));
+            assert_eq!(package_a8_stack_live(&input_only, &k_stack, 64).unwrap(), None);
+
+            // Partial live exports (drop any 1 of 3) fail closed.
+            for drop_idx in 3..6 {
+                let mut partial = full_m.clone();
+                partial["programs"].as_array_mut().unwrap().remove(drop_idx);
+                assert!(package_a8_stack_live(&partial, &k_stack, 64).is_err());
+            }
+            // Malformed live twin (missing live_rows_ptr / flag / wrong scratch) fails closed.
+            for (idx, edit) in [
+                (3, Box::new(|e: &mut Value| { e["geometry"]["live_rows"] = json!(false); }) as Box<dyn Fn(&mut Value)>),
+                (4, Box::new(|e: &mut Value| { e["pointers"].as_array_mut().unwrap().pop(); })),
+                (5, Box::new(|e: &mut Value| { e["capacity_rows"] = json!(32); })),
+            ] {
+                let mut bad = full_m.clone();
+                edit(&mut bad["programs"][idx]);
+                assert!(package_a8_stack_live(&bad, &k_stack, 64).is_err());
+            }
+
+            // Runtime: without live twins -> bind_live reports missing, launch_live fails closed.
+            fixture.register_programs(&library, exact_m["programs"].as_array().unwrap()).unwrap();
+            let exact_programs = library.programs().unwrap().with_manifest_value(exact_m.clone()).unwrap();
+            let mut stack_exact = A8Stack::load(&exact_programs, k_stack.clone(), 64).unwrap();
+            let missing = stack_exact.bind_live(&exact_programs, &[1, 64]);
+            assert_eq!(missing.len(), 3, "{missing:?}");
+            assert!(!stack_exact.has_live());
+
+            // Runtime: with live twins -> bind_live succeeds and launch_live forwards live_rows_ptr.
+            fixture.register_programs(&library, full_m["programs"].as_array().unwrap()).unwrap();
+            let full_programs = library.programs().unwrap().with_manifest_value(full_m.clone()).unwrap();
+            let mut stack = A8Stack::load(&full_programs, k_stack.clone(), 64).unwrap();
+            assert!(!stack.bind_live(&full_programs, &[0, 64]).is_empty());
+            assert!(!stack.bind_live(&full_programs, &[1, 65]).is_empty());
+            assert!(!stack.has_live());
+            assert!(stack.bind_live(&full_programs, &[1, 4, 8, 16, 32, 48, 64]).is_empty());
+            assert!(stack.has_live());
+
+            let mut base = 0x4000_0000usize;
+            let mut buf = |bytes: usize| {
+                let b = Buffer { ptr: std::ptr::without_provenance_mut(base), bytes, device_id: 0, flags: 0 };
+                base += (bytes + 0xfff) & !0xfff;
+                b
+            };
+            let payloads: Vec<_> = k_stack.payloads.iter().map(|&bytes| buf(bytes)).collect();
+            let svhs: Vec<_> = k_stack.widths.iter().map(|&w| buf(w * 2)).collect();
+            let b = A8StackBuffers {
+                input: buf(64 * k_stack.input * 2),
+                suh: buf(k_stack.input * 2),
+                payloads: &payloads,
+                svhs: &svhs,
+                scratch: buf(stack.scratch_bytes()),
+                accumulator: buf(64 * k_stack.output * 4),
+                output: buf(64 * k_stack.output * 2),
+            };
+            let hdr_buf = buf(16);
+            let header = crate::DecodeStepHeaderDeviceRef::from_buffer(hdr_buf).unwrap();
+
+            // Unbound stack_exact fails closed with zero launches.
+            fixture.record_program_launches(&library).unwrap();
+            assert!(stack_exact.launch_live(16, b, Some(header), std::ptr::null_mut()).is_err());
+            assert!(fixture.program_launches(&library).unwrap().is_empty());
+
+            let live_ptr = header.live_rows_ptr() as usize;
+            let want_ptrs = [
+                vec![b.input.ptr as usize, b.suh.ptr as usize, b.scratch.ptr as usize, live_ptr],
+                payloads.iter().map(|p| p.ptr as usize)
+                    .chain([b.scratch.ptr as usize, b.accumulator.ptr as usize, live_ptr])
+                    .collect::<Vec<_>>(),
+                [b.accumulator.ptr as usize].into_iter()
+                    .chain(svhs.iter().map(|s| s.ptr as usize))
+                    .chain([b.output.ptr as usize, live_ptr])
+                    .collect::<Vec<_>>(),
+            ];
+            for rows in [1usize, 16, 64] {
+                fixture.record_program_launches(&library).unwrap();
+                stack.launch_live(rows, b, Some(header), std::ptr::null_mut()).unwrap();
+                let launches = fixture.program_launches(&library).unwrap();
+                assert_eq!(launches.len(), 3);
+                for (launch, want) in launches.iter().zip(&want_ptrs) {
+                    assert_eq!(launch.scalars[0], rows as u64);
+                    assert_eq!(launch.ptrs, *want);
+                }
+            }
+
+            // Header overlap and wrong device fail closed with zero launches.
+            let overlap = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer {
+                ptr: b.output.ptr, bytes: 16, device_id: 0, flags: 0,
+            }).unwrap();
+            let wrong_dev = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer {
+                device_id: 1, ..hdr_buf
+            }).unwrap();
+            fixture.record_program_launches(&library).unwrap();
+            assert!(stack.launch_live(16, b, Some(overlap), std::ptr::null_mut()).is_err());
+            assert!(stack.launch_live(16, b, Some(wrong_dev), std::ptr::null_mut()).is_err());
+            assert!(stack.launch_live(65, b, Some(header), std::ptr::null_mut()).is_err());
+            assert!(fixture.program_launches(&library).unwrap().is_empty());
         }
     }
 }

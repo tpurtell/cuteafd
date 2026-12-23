@@ -2100,8 +2100,13 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         fitq_dense,
         manifest_json.as_ref(),
     )?;
-    let (effective_buckets, decode_bucket_note) =
-        admission::buckets_for_fitq_decode(args.decode_graph_buckets.into(), fitq_decode)?;
+    let (effective_buckets, decode_bucket_note) = admission::buckets_for_fitq_decode_with_manifest(
+        args.decode_graph_buckets.into(),
+        fitq_decode,
+        fitq_dense,
+        manifest_json.as_ref(),
+        width,
+    )?;
     if let Some(note) = &decode_bucket_note {
         tracing::info!("{note}");
     }
@@ -4388,7 +4393,8 @@ mod tests {
             }
         }
         // Explicit --exl3-decode auto resolves to Exact on Muse-Glimmer (opt-in INT8 decode);
-        // --exl3-decode int8 / core:int8 with --decode-graph-buckets on fails closed in check-headers.
+        // with #1147 dense INT8 *_live twins, --exl3-decode int8 + --decode-graph-buckets on is
+        // accepted in manifest-free check-headers for decode_rows <= 128 and refused above 128.
         let args_dec_auto = parse(&[
             "--snapshot",
             snap,
@@ -4404,7 +4410,7 @@ mod tests {
             "true",
         ])?;
         assert!(args_swa_edge.check_swa_window_edge);
-        let args_dec_i8_bucket_on = parse(&[
+        let args_dec_i8_bucket_on_no_graphs = parse(&[
             "--snapshot",
             snap,
             "--check-headers",
@@ -4413,7 +4419,44 @@ mod tests {
             "--decode-graph-buckets",
             "on",
         ])?;
-        assert!(check_headers(&args_dec_i8_bucket_on).is_err());
+        assert!(check_headers(&args_dec_i8_bucket_on_no_graphs)
+            .unwrap_err()
+            .to_string()
+            .contains("requires DECODE_GRAPHS=on"));
+        for decode_rows in ["64", "128"] {
+            let args_dec_i8_bucket_on = parse(&[
+                "--snapshot",
+                snap,
+                "--check-headers",
+                "--check-decode-graphs",
+                "true",
+                "--exl3-decode",
+                "int8",
+                "--decode-graph-buckets",
+                "on",
+                "--decode-rows",
+                decode_rows,
+            ])?;
+            assert_eq!(
+                check_headers(&args_dec_i8_bucket_on)?.fitq_decode,
+                fitq_decode::Policy::Int8,
+                "decode_rows={decode_rows}"
+            );
+        }
+        let args_dec_i8_bucket_on_d129 = parse(&[
+            "--snapshot",
+            snap,
+            "--check-headers",
+            "--check-decode-graphs",
+            "true",
+            "--exl3-decode",
+            "int8",
+            "--decode-graph-buckets",
+            "on",
+            "--decode-rows",
+            "129",
+        ])?;
+        assert!(check_headers(&args_dec_i8_bucket_on_d129).is_err());
         let args_dec_rtx = parse(&[
             "--snapshot",
             snap,
