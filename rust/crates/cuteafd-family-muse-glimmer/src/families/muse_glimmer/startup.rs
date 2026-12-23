@@ -34,7 +34,7 @@ use cuteafd_loader_placement::{
 use cuteafd_loader_plan::{
     draft_physical::GlmDflashConfig,
     draft_representation::GlmDraftRepresentation,
-    plan::layout::LayoutOptions,
+    plan::{encoder::EncoderKind, layout::LayoutOptions, MediaMode},
 };
 use std::{collections::BTreeSet, path::Path, rc::Rc};
 
@@ -236,7 +236,13 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         })
         .transpose()?;
     let mut projections = std::collections::BTreeMap::new();
-    let owner = admission::vision_owner(args.vision.vision, args.vision.vision_replicas, world)?;
+    let mut vision = args.vision.vision;
+    let choose_rank = admission::choose_vision_rank(vision, world);
+    let owner = if choose_rank {
+        None
+    } else {
+        admission::vision_owner(vision, args.vision.vision_replicas, world)?
+    };
     let kv_formats = args.kv_formats()?;
     let kv_ring = cuteafd_loader_muse_glimmer::families::muse_glimmer::KvLayout::new(
         &cfg,
@@ -262,7 +268,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     let attn_filter =
         AttentionProgramFilter::for_rank(world, kv_formats, kv_ring, want_live_programs)?;
     let mut vision_modules = None;
-    let inventory = RuntimeInventory::measure(&lib, &ids, InventoryPhase::PreWeight, |id| {
+    let mut inventory = RuntimeInventory::measure(&lib, &ids, InventoryPhase::PreWeight, |id| {
         let rank = ids
             .iter()
             .position(|&x| x == id)
@@ -388,11 +394,46 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         physical_sms: Some(u32::try_from(sms[0])?),
         ..Default::default()
     };
+    if choose_rank {
+        let forecast = admission::forecast(
+            &checkpoint.source,
+            &mut opts,
+            prefill as u64,
+            vision,
+            &budgets,
+            &sms,
+        )?;
+        let EncoderKind::Rtx { gpu } = forecast.encoder.kind else {
+            anyhow::bail!("expected a local Glimmer vision tower");
+        };
+        vision = MediaMode::Rtx(Some(gpu));
+        // Sample the selected modules before final admission. Retain the
+        // attribution from the first (text) window on both devices.
+        let mut measured =
+            RuntimeInventory::measure(&lib, &ids, InventoryPhase::ExpertModulesPreWeight, |id| {
+                if id == ids[gpu] {
+                    vision_modules = Some(lib.preload_muse_vision()?);
+                }
+                Ok(())
+            })?;
+        for ((sample, prior), budget) in measured
+            .gpus
+            .iter_mut()
+            .zip(&inventory.gpus)
+            .zip(&mut budgets)
+        {
+            sample.module_bytes += prior.module_bytes;
+            if let p::Baseline::Sampled { free, .. } = &mut budget.baseline {
+                *free = sample.free_bytes;
+            }
+        }
+        inventory = measured;
+    }
     let admitted = admission::solve_with_sms(
         &checkpoint.source,
         &mut opts,
         prefill as u64,
-        args.vision.vision,
+        vision,
         budgets,
         &sms,
     )?;

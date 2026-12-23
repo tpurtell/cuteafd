@@ -94,7 +94,9 @@ minimum cleanly falls back to single-graph mode with a plan note if it still
 fits single-graph mode (or fails closed naming the required MiB if smaller);
 under explicit `DECODE_GRAPH_BUCKETS=on`, a reserve below the multi-rung
 minimum fails closed at plan time naming the required MiB.
-`VISION=auto` and `VISION=rtx` place the bundled tower on the first selected RTX.
+`VISION=auto` and `VISION=rtx` place the bundled tower on the selected RTX.
+With TP2, the planner tries both cards and chooses the larger feasible KV pool.
+For equal pools it prefers the placement with more free space on the tighter card.
 A local RTX tower accepts `video_url` parts with MP4 or WebM clips via
 `data:video/…` or the image URL fetch policy. FFmpeg samples up to 600 frames
 at a target of 2 fps. Each temporal pair contributes up to 256 vision tokens.
