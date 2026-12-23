@@ -1803,6 +1803,45 @@ mod tests {
         Ok(())
     }
 
+    /// Without the NextN drafter the target never reads its layer, whatever is encoded there. The drafter itself
+    /// still refuses an encoded `kv_b` and indexer.
+    #[test]
+    fn glmf_fitq2_target_ignores_an_encoded_drafter_layer() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, linear_record, signs_record};
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+        generate_dense_checkpoint(dirs[0].path())?;
+        generate_mtp_checkpoint(dirs[1].path(), "fq6")?;
+        edit_package(dirs[1].path(), [EMBEDDING, HEAD], |records| {
+            records.insert("drafter.sign_in".into(), (2, signs_record(256, 128, 41)));
+            for (leaf, outputs) in [("kv_b_proj", 512), ("indexer.wq_b", 256), ("indexer.wk", 128)] {
+                let record = linear_record("fq6", [outputs, 256], [128, 128], "drafter.sign_in", 42);
+                let old = records.insert(format!("model.language_model.layers.2.self_attn.{leaf}.weight"), (2, record));
+                assert_eq!(old.unwrap().1.0["kind"], "exact", "{leaf}");
+            }
+        });
+        let open = |dir: &tempfile::TempDir| PlanInput::open_with_families(dir.path(), crate::FAMILIES);
+        let [without, with] = [open(&dirs[0])?, open(&dirs[1])?];
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        for sparks in [0, 2] {
+            let [a, b] = [&without, &with].map(|input| {
+                input.plan_spark_count(&opts, 2, Some(sparks)).unwrap().fitq2.unwrap().resident_accounting.unwrap()
+            });
+            assert_eq!(a, b, "{sparks} Sparks");
+        }
+        let [without, with] = [&without, &with].map(|input| input.checkpoint().view.as_ref().unwrap());
+        for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+            let [a, b] = [without, with].map(|view| DenseRank::prepared(view, rank, ranks, None, 0).unwrap().unwrap());
+            assert_eq!(a.layout(), b.layout(), "card {rank} of {ranks}");
+        }
+        let error = DenseRank::mtp(with, ExpertTileOrder::InputMajor).err().context("planned the NextN drafter")?;
+        assert!(format!("{error:#}").contains("unexpected MTP projection"), "{error:#}");
+        Ok(())
+    }
+
     #[test]
     fn glmf_fitq2_refuses_an_int8row_embedding_of_another_shape() -> Result<()> {
         let dir = tempfile::tempdir()?;
