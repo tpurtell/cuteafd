@@ -153,3 +153,87 @@ pub fn write_with(dir: &Path, code: impl Fn(&str) -> Option<&'static str>, edit:
     }
     write_package(dir, config, records, edit);
 }
+
+/// The dense shapes with FITQ programs: name, inputs, outputs, and 2 for split inputs.
+pub const PROGRAM_SHAPES: [(&str, usize, usize, usize); 22] = [
+    ("q_a", 3072, 1024, 1),
+    ("q_b_dsa", 1024, 8192, 1),
+    ("q_b_dsa_tp2", 1024, 4096, 1),
+    ("q_b_swa", 1024, 16384, 1),
+    ("kv_b_dsa", 512, 14336, 1),
+    ("kv_b_dsa_tp2", 512, 7168, 1),
+    ("kv_b_swa", 512, 28672, 1),
+    ("gate_dsa", 3072, 8192, 1),
+    ("gate_dsa_tp2", 3072, 4096, 1),
+    ("gate_swa", 3072, 16384, 1),
+    ("o_dsa", 8192, 3072, 1),
+    ("o_dsa_tp2", 4096, 3072, 2),
+    ("o_swa", 16384, 3072, 1),
+    ("o_swa_tp2", 8192, 3072, 2),
+    ("dense_gate_up", 3072, 13824, 1),
+    ("dense_gate_up_tp2", 3072, 6912, 1),
+    ("dense_down", 13824, 3072, 1),
+    ("dense_down_tp2", 6912, 3072, 2),
+    ("shared_gate_up", 3072, 1536, 1),
+    ("shared_gate_up_tp2", 3072, 768, 1),
+    ("shared_down", 1536, 3072, 1),
+    ("shared_down_tp2", 768, 3072, 2),
+];
+
+/// The dense part of `PROGRAMS.json` as the exporter writes it for [`PROGRAM_SHAPES`]: `fq6` and `plain8`, INT8
+/// prefill for all but `kv_b`, and a fused decode program for `plain8`. `edit` changes it.
+pub fn programs(edit: impl Fn(&mut Value)) -> Value {
+    let pointers = |names: &[&str]| names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>();
+    let mut programs = BTreeMap::<String, Value>::new();
+    let mut add = |name: &str, rows: usize, points: &[&str], scalars: usize, scratch: Value, mut geometry: Value| {
+        let name = format!("dense_trellis_k6_{name}");
+        geometry["max_rows"] = json!(rows);
+        programs.insert(name.clone(), json!({"name":name,"capacity_rows":rows,"geometry":geometry,
+            "pointers":pointers(points),"scalars":vec![json!({"type":"int32"}); scalars],"scratch_bytes_at_capacity":scratch}));
+    };
+    let mut policies = Vec::new();
+    for (shape, k, n, side) in PROGRAM_SHAPES {
+        for (book, bits, suffix) in [("fitq_q4k6", 6, ""), ("fitq_plain8", 8, "_k8")] {
+            let native = format!("trellis_hy4f_{shape}_{book}{suffix}");
+            let (input, output) = (format!("trellis_input_k{k}_bf16_fitq2"), format!("trellis_output_n{n}_bf16"));
+            let splits = k.div_ceil(1024);
+            let geometry = json!({"abi_version":1,"input_features":k,"output_features":n,"bits":bits,"codebook":book,
+                "sharded_side":side,"split_k_blocks":8,"splits":splits,"input_dtype":"bf16","ctas_per_sm":4,"fitq_abi":1});
+            let with = |more: Value| {
+                let mut geometry = geometry.clone();
+                geometry.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                geometry
+            };
+            add(&input, 4096, &["input", "suh", "rotated", "input_block_scales"], 2, json!({}),
+                json!({"features":k,"input_dtype":"bf16","output_dtype":"bf16","k_order":"fitq2"}));
+            add(&output, 4096, &["input", "svh", "output"], 2, json!({}), json!({"features":n,"output_dtype":"bf16"}));
+            add(&native, 4096, &["rotated_inputs", "payload", "input_block_scales", "partial", "output"], 3,
+                json!({"partial":4096 * splits * n * 4}), with(json!({"rotation_count":1})));
+            let mut policy = json!({"shape":format!("hy4f_{shape}"),"input_features":k,"output_features":n,
+                "sharded_side":side,"codebook":book,"bits":bits,"native_program":native,"native_input":input,
+                "output_program":output});
+            if bits == 8 {
+                let name = format!("{native}_fused");
+                let (points, dtype): (&[&str], _) = if side == 2 { (&["x", "payload", "suh", "scratch", "output"], "raw_f32") }
+                    else { (&["x", "payload", "suh", "svh", "scratch", "output"], "bf16") };
+                add(&name, 129, points, 2, json!({"scratch":129 * (splits * n * 4 + k * 2)}),
+                    with(json!({"fused_transform":true,"output_dtype":dtype,"exact_row_cap":129})));
+                policy["fused_program"] = json!(name);
+            }
+            if !shape.starts_with("kv_b") {
+                let name = format!("{native}_a8");
+                // INT8 rows, a scale per 128 inputs, a bias per row, and the partial sums of up to 160 tiles.
+                let splits = if k >= 1024 { 4 } else { 2 };
+                let scratch = 4096 * k + 4096 * (k / 128) * 4 + 4096 * 4 + 160 * splits * 64 * 64 * 4;
+                add(&name, 4096, &["x", "suh", "payload", "scratch", "output"], 2, json!({"scratch":scratch}),
+                    with(json!({"rotation_count":1,"activation_precision":"int8_k128","fused_h128_ingress":true,"exact_row_cap":4096})));
+                policy["a8_program"] = json!(name);
+            }
+            policies.push(policy);
+        }
+    }
+    let mut out = json!({"families":{"dense_trellis_k6":{"abi_version":1,"fitq_abi":1,"row_policies":policies}},
+        "programs":programs.into_values().collect::<Vec<_>>()});
+    edit(&mut out);
+    out
+}

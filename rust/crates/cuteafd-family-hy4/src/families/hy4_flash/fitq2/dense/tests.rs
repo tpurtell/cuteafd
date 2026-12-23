@@ -1,0 +1,417 @@
+use super::super::super::{native::allocate_native_scratch, weights::plain_parts};
+use crate::families::hy4_common::StepPhase;
+use super::*;
+use crate::shared::fitq2_staging::{stage_dense_projections, HostArenaSink};
+use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_loader_hy4::families::hy4_flash::{fitq2::fixture, weight_layout::{target_arenas, CoordinatorWeights}};
+use cuteafd_loader_io::formats::fitq2::fixture::{open_package, payload_scale, payload_word, write_package, PartSpec, EVERY_FORM};
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, os::unix::fs::FileExt};
+
+const ROWS: DenseRows = DenseRows { prefill: 2048, decode: 64 };
+/// fq6, outputs split over two cards.
+const Q_B: &str = "model.layers.1.self_attn.q_b_proj";
+/// fq6 and plain8, inputs split over two cards.
+const O_PROJ: &str = "model.layers.1.self_attn.o_proj";
+const SHARED_DOWN: &str = "model.layers.1.mlp.shared_experts.down_proj";
+const KV_B: &str = "model.layers.1.self_attn.kv_b_proj";
+const KEY_PROJ: &str = "model.layers.11.engram_layer.key_projs.3";
+const KEY_PROJS: &str = "model.layers.11.engram_layer.key_projs.packed.weight";
+
+struct Package {
+    dir: tempfile::TempDir,
+    checkpoint: Checkpoint,
+    cfg: Hy4FlashConfig,
+}
+
+/// The full-size package. The matrices the tests load have invented bytes, all others are holes.
+fn package() -> Package {
+    let dir = tempfile::tempdir().unwrap();
+    fixture::write(dir.path(), |_| {});
+    let checkpoint = Checkpoint::open(dir.path()).unwrap();
+    let cfg = Hy4FlashConfig::from_hf(&fixture::config()).unwrap();
+    let manifest = checkpoint.view.as_ref().unwrap().fitq2().unwrap();
+    for (seed, stem) in [Q_B, O_PROJ, SHARED_DOWN, KV_B, KEY_PROJ].into_iter().enumerate() {
+        let record = &manifest.records[&format!("{stem}.weight")];
+        let signs = &manifest.records[&format!("in.{stem}")];
+        for (index, (record, field, part)) in record.parts.iter().map(|(field, part)| (record, field, part))
+            .chain(signs.parts.iter().map(|(field, part)| (signs, field, part))).enumerate() {
+            let words = part.byte_length as usize / 4;
+            let bytes: Vec<u8> = if field == "s_row" { (0..words).flat_map(|i| payload_scale(i).to_le_bytes()).collect() }
+                else { (0..words as u32).flat_map(|i| payload_word((8 * seed + index) as u32, i).to_le_bytes()).collect() };
+            std::fs::OpenOptions::new().write(true).open(dir.path().join(&record.shard)).unwrap()
+                .write_all_at(&bytes, part.byte_offset).unwrap();
+        }
+    }
+    Package { dir, checkpoint, cfg }
+}
+
+impl Package {
+    fn manifest(&self) -> &Manifest {
+        self.checkpoint.view.as_ref().unwrap().fitq2().unwrap()
+    }
+
+    fn resolve(&self, programs: &Value, gpus: usize, prefill: &str) -> Result<DensePrograms> {
+        let path = self.dir.path().join("PROGRAMS.json");
+        std::fs::write(&path, programs.to_string())?;
+        Ok(resolve(&self.checkpoint, &path, gpus, ROWS, prefill.parse().map_err(anyhow::Error::msg)?)?.unwrap())
+    }
+
+    /// [`Self::resolve`] with `stems` alone.
+    fn only(&self, programs: &Value, gpus: usize, prefill: &str, stems: &[&str]) -> DensePrograms {
+        let mut dense = self.resolve(programs, gpus, prefill).unwrap();
+        dense.host_rows.clear();
+        for card in &mut dense.cards {
+            card.staging.native.retain(|source| stems.contains(&source.stem.as_str()));
+            card.staging.decoded.retain(|matrix| stems.contains(&matrix.source.stem.as_str()));
+            card.scratch = None;
+            for source in &card.staging.native {
+                let key = ProgramKey::new(source);
+                // The scratch the invented INT8 programs of the fixture state.
+                let a8 = 4096 * key.input + 4096 * key.input / 128 * 4 + 4096 * 4
+                    + 160 * if key.input >= 1024 { 4 } else { 2 } * 64 * 64 * 4;
+                let one = key.scratch(ROWS, key.width == 8, (prefill != "exact").then_some(a8)).unwrap();
+                match &mut card.scratch {
+                    Some(all) => all.merge(&one).unwrap(),
+                    None => card.scratch = Some(one),
+                }
+            }
+        }
+        dense
+    }
+
+    fn arenas(&self, dense: &DensePrograms) -> Vec<CoordinatorWeights> {
+        let gpus = dense.cards.len();
+        target_arenas(&self.checkpoint, &self.cfg, &dense.core, &layer_modes(&self.cfg, gpus, AttentionPlacement::Heads), gpus).unwrap()
+    }
+
+    fn source<'c>(&'c self, dense: &'c DensePrograms) -> DenseSource<'c> {
+        DenseSource::of(&self.checkpoint, &self.cfg, Some(dense), dense.cards.len(), 2048, 64).unwrap().unwrap()
+    }
+}
+
+/// The CPU stand-in for the card library, with `programs` installed.
+fn installed(programs: &Value) -> (Fixture, NativeLibrary) {
+    let fixture = Fixture::build_for_tests().unwrap();
+    let library = fixture.load().unwrap();
+    for device in 0..2 { fixture.configure_memory(&library, device, 8 << 30).unwrap(); }
+    fixture.configure_device_flags(&library, 0).unwrap();
+    fixture.immediate_copies(&library).unwrap();
+    fixture.register_programs(&library, programs["programs"].as_array().unwrap()).unwrap();
+    fixture.accept_program_launches(&library).unwrap();
+    (fixture, library)
+}
+
+fn index(programs: &Value, name: &str) -> usize {
+    programs["programs"].as_array().unwrap().iter().position(|entry| entry["name"] == name).unwrap_or_else(|| panic!("{name}"))
+}
+
+fn read(library: &NativeLibrary, buffer: Buffer) -> Vec<u8> {
+    let mut bytes = vec![0; buffer.bytes];
+    library.copy_d2h_quiescent(&mut bytes, buffer).unwrap();
+    bytes
+}
+
+/// Value `[c, j]` of an invented transposed matrix; no two neighbours in either direction are equal.
+fn transposed(c: usize, j: usize) -> u16 {
+    (c * 40503 + j * 7 + 1) as u16
+}
+
+fn transposed_bytes(k: usize, n: usize) -> &'static [u8] {
+    Vec::leak((0..k).flat_map(|c| (0..n).flat_map(move |j| transposed(c, j).to_le_bytes())).collect())
+}
+
+/// The core, kv_b and an Engram projection go to their own views on every card, and each step launches the program of
+/// its own matrix, code and phase on that card.
+#[test]
+fn a_card_holds_and_launches_its_own_matrices() -> Result<()> {
+    let package = package();
+    let manifest = fixture::programs(|_| {});
+    for gpus in [1, 2] {
+        for prefill in ["auto", "exact"] {
+            let (native, library) = installed(&manifest);
+            let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+            let dense = package.only(&manifest, gpus, prefill, &[Q_B, O_PROJ, SHARED_DOWN, KV_B, KEY_PROJ]);
+            let layouts = package.arenas(&dense);
+            let source = package.source(&dense);
+            for rank in 0..gpus {
+                let device = Device { library: &library, id: rank as i32 };
+                let case = format!("{gpus} cards, {prefill}, card {rank}");
+                let mut names: BTreeSet<String> = [format!("{KV_B}.weight"), KEY_PROJS.to_owned()].into();
+                names.extend([Q_B, O_PROJ, SHARED_DOWN].iter().flat_map(|stem| ["trellis", "suh", "svh"].map(|end| format!("{stem}.{end}"))));
+                let views: Vec<_> = names.iter().map(|name| (name.clone(), layouts[rank].arena.view(name).unwrap().bytes())).collect();
+                let arena = DeviceWeightArena::new(device, WeightArenaLayout::new("test", views)?, ArenaTag::weights("hy4_flash/target"))?;
+                let whole = arena.allocation().buffer;
+                device.run(|| library.copy_h2d(whole, &vec![0xA5; whole.bytes]))?;
+                let kv_b_rows = 14336 / gpus;
+                native.write_on_launch(&library, index(&manifest, &format!("dense_trellis_k6_trellis_output_n{kv_b_rows}_bf16")), 2,
+                    transposed_bytes(512, kv_b_rows))?;
+                native.write_on_launch(&library, index(&manifest, "dense_trellis_k6_trellis_output_n3072_bf16"), 2,
+                    transposed_bytes(1536, 3072))?;
+                native.record_program_launches(&library)?;
+                let (core, embedding) = source.finish(device, rank, &arena, &programs)?;
+                assert!(embedding.is_none());
+
+                // Loading launched the 16-bit programs of the two decoded matrices only, one row per input.
+                let shape = if gpus == 1 { "kv_b_dsa" } else { "kv_b_dsa_tp2" };
+                let launched: Vec<_> = native.program_launches(&library)?.into_iter()
+                    .map(|launch| (manifest["programs"][launch.index as usize]["name"].as_str().unwrap().replace("dense_trellis_k6_trellis_", ""),
+                        launch.scalars[0], launch.device)).collect();
+                let at = |name: &str, rows: u64| (name.to_owned(), rows, rank as i32);
+                let mut want = vec![at("input_k512_bf16_fitq2", 512), at(&format!("hy4f_{shape}_fitq_q4k6"), 512), at(&format!("output_n{kv_b_rows}_bf16"), 512),
+                    at("input_k1536_bf16_fitq2", 1536), at("hy4f_shared_down_fitq_plain8_k8", 1536), at("output_n3072_bf16", 1536)];
+                let mut got = launched.clone();
+                (want.sort(), got.sort());
+                assert_eq!(got, want, "{case}");
+
+                // kv_b: 448 rows a head (192 of W_UK, 256 of W_UV), and 32 heads over the cards.
+                let words = |name: &str| -> Vec<u16> {
+                    read(&library, arena.view(name, arena.layout().view(name).unwrap().bytes()).unwrap().buffer)
+                        .chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+                };
+                let (heads, kv_b) = (32 / gpus, words(&format!("{KV_B}.weight")));
+                assert_eq!((package.cfg.qk_nope_dim, package.cfg.v_head_dim, kv_b.len()), (192, 256, heads * 448 * 512));
+                for (h, c, d) in [(0, 0, 0), (0, 0, 191), (0, 1, 0), (1, 0, 5), (heads - 1, 511, 191)] {
+                    assert_eq!(kv_b[(h * 512 + c) * 192 + d], transposed(c, h * 448 + d), "{case}: W_UK {h} {c} {d}");
+                }
+                for (h, v, c) in [(0, 0, 0), (0, 0, 511), (0, 1, 0), (1, 7, 3), (heads - 1, 255, 511)] {
+                    assert_eq!(kv_b[heads * 512 * 192 + (h * 256 + v) * 512 + c], transposed(c, h * 448 + 192 + v), "{case}: W_UV {h} {v} {c}");
+                }
+                // The fourth of the Engram projections, row by row; its neighbours are untouched.
+                let (packed, one) = (words(KEY_PROJS), 3072 * 1536);
+                assert_eq!(packed.len(), 4 * one);
+                assert!(packed[..3 * one].iter().all(|word| *word == 0xA5A5), "{case}");
+                assert!(packed[3 * one..].iter().enumerate().all(|(i, word)| *word == transposed(i % 1536, i / 1536)), "{case}");
+
+                // The core: the bytes of the reference staging of this card's part.
+                let catalog = Catalog::open(package.checkpoint.view.as_ref().unwrap())?;
+                let modes = layer_modes(&package.cfg, gpus, AttentionPlacement::Heads);
+                let mut plans = catalog.dense_rank(package.manifest(), &modes, gpus, rank)?.native;
+                plans.retain(|plan| [Q_B, O_PROJ, SHARED_DOWN].contains(&plan.stem.as_str()));
+                let mut host = HostArenaSink::new(dense_staging_arena_layout("reference", &plans)?);
+                stage_dense_projections(package.dir.path(), &plans, &mut host)?;
+                let pointer = |name: &str| arena.view(name, arena.layout().view(name).unwrap().bytes()).unwrap().buffer;
+                for name in names.iter().filter(|name| !name.ends_with(".weight")) {
+                    assert_eq!(read(&library, pointer(name)), host.view_bytes(name)?, "{case}: {name}");
+                }
+
+                launches(&native, &library, &manifest, device, &core, &pointer, gpus, prefill == "auto", &case)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launches(native: &Fixture, library: &NativeLibrary, manifest: &Value, device: Device<'_>, core: &Hy4NativeCore<'_>,
+    pointer: &dyn Fn(&str) -> Buffer, gpus: usize, int8: bool, case: &str) -> Result<()> {
+    let layout = core.scratch_layout(2048)?.unwrap();
+    assert!(core.scratch_layout(64).unwrap_err().to_string().contains("resolved for 2048 rows"));
+    let scratch = allocate_native_scratch(device, Some(&layout), None)?;
+    let scratch = scratch.scratch.as_ref().unwrap();
+    let plane = |bytes| crate::shared::memory::device::Allocation::new(device, bytes,
+        crate::shared::memory::Tag::workspace("hy4_flash/transient-eye"));
+    let planes = (plane(2048 * 8192 * 2)?, plane(2048 * 8192 * 4)?);
+    let (input, output) = (planes.0.buffer, planes.1.buffer);
+    let run = |stem: &str, phase, rows: usize| -> Result<Vec<String>> {
+        native.record_program_launches(library)?;
+        let linear = &core.linears[stem];
+        let split = gpus == 2 && stem != Q_B;
+        device.run(|| if split { linear.partial(rows, phase, input, output, scratch, std::ptr::null_mut()) }
+            else { linear.launch(rows, phase, input, output, scratch, std::ptr::null_mut()) })?;
+        let launches = native.program_launches(library)?;
+        let suffix = |name: &str| pointer(&format!("{stem}.{name}")).ptr as usize;
+        let mut names = Vec::new();
+        for launch in &launches {
+            let program = &manifest["programs"][launch.index as usize];
+            assert_eq!((launch.scalars[0], launch.device), (rows as u64, device.id), "{case}: {stem}");
+            for (at, field) in program["pointers"].as_array().unwrap().iter().enumerate() {
+                let want = match field["name"].as_str().unwrap() { "payload" => "trellis", "suh" => "suh", "svh" => "svh", _ => continue };
+                assert_eq!(launch.ptrs[at], suffix(want), "{case}: {stem} {want}");
+            }
+            names.push(program["name"].as_str().unwrap().replace("dense_trellis_k6_trellis_", ""));
+        }
+        Ok(names)
+    };
+    let tp2 = if gpus == 2 { "_tp2" } else { "" };
+    let (q_out, o_in, down_in) = (8192 / gpus, 8192 / gpus, 1536 / gpus);
+    let (q_b, o, down) = (format!("hy4f_q_b_dsa{tp2}_fitq_q4k6"), format!("hy4f_o_dsa{tp2}_fitq_q4k6"), format!("hy4f_shared_down{tp2}_fitq_plain8_k8"));
+    // Split inputs end in the F32 sum of this card; the output step follows the reduction.
+    let end = |outputs: usize, split: bool| (!split).then(|| format!("output_n{outputs}_bf16"));
+    let chain = |input: usize, name: &str, end: Option<String>|
+        [format!("input_k{input}_bf16_fitq2"), name.to_owned()].into_iter().chain(end).collect::<Vec<_>>();
+    let split = gpus == 2;
+    for rows in [1, 64, 130, 2048] {
+        // A prefill unit of few rows runs the prefill program too.
+        let prefill = |input, name: &str, end: Option<String>| if int8 { std::iter::once(format!("{name}_a8")).chain(end).collect() }
+            else { chain(input, name, end) };
+        assert_eq!(run(Q_B, StepPhase::Prefill, rows)?, prefill(1024, &q_b, end(q_out, false)), "{case}: {rows}");
+        assert_eq!(run(O_PROJ, StepPhase::Prefill, rows)?, prefill(o_in, &o, end(3072, split)), "{case}: {rows}");
+        if int8 || !split {
+            assert_eq!(run(SHARED_DOWN, StepPhase::Prefill, rows)?, prefill(down_in, &down, end(3072, split)), "{case}: {rows}");
+        }
+    }
+    for rows in [1, 64] {
+        assert_eq!(run(Q_B, StepPhase::Decode, rows)?, chain(1024, &q_b, end(q_out, false)), "{case}: {rows}");
+        assert_eq!(run(O_PROJ, StepPhase::Decode, rows)?, chain(o_in, &o, end(3072, split)), "{case}: {rows}");
+        assert_eq!(run(SHARED_DOWN, StepPhase::Decode, rows)?, [format!("{down}_fused")], "{case}: {rows}");
+    }
+    // o_proj has the most partial sums, so its 64 decode rows fill their scratch: one more is an error, not a launch
+    // past it. A core that prefills at 16 bits has the room.
+    assert_eq!(run(O_PROJ, StepPhase::Decode, 65).is_err(), int8, "{case}");
+    if split {
+        native.record_program_launches(library)?;
+        device.run(|| core.linears[O_PROJ].egress(64, output, input, std::ptr::null_mut()))?;
+        let egress = &native.program_launches(library)?[0];
+        assert_eq!(manifest["programs"][egress.index as usize]["name"], "dense_trellis_k6_trellis_output_n3072_bf16");
+        assert_eq!(egress.ptrs[1], pointer(&format!("{O_PROJ}.svh")).ptr as usize, "{case}");
+    }
+    Ok(())
+}
+
+/// A small head and embedding with hand-computed rows: each card gets its half of the head, the first one the embedding.
+#[test]
+fn head_and_embedding_are_the_decoded_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bytes = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    // Row r of the head is 1 at input 0 before the rotation, and its scale is 2^(r / 32), negative for odd rows. The
+    // rotation spreads it to scale / sqrt(128) at every input.
+    let head: Vec<u8> = (0..256 * 128).map(|i| if i % 128 == 0 { 129 } else { 128 }).collect();
+    let scale: Vec<f32> = (0..256).map(|r| [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0][r / 32] * if r % 2 == 1 { -1.0 } else { 1.0 }).collect();
+    let signs = (json!({"kind":"signs","role":"signs","n":128,"block":128,"shape":[128]}), vec![PartSpec("bits", "U32", vec![4], vec![0; 16])]);
+    // Row r of the embedding is (r, -r, 127) * 2^-r.
+    let table: Vec<u8> = (0..4u8).flat_map(|r| [128 + r, 128 - r, 255]).collect();
+    let scales: Vec<u8> = [0x3c00u16, 0x3800, 0x3400, 0x3000].iter().flat_map(|s| s.to_le_bytes()).collect();
+    write_package(dir.path(), json!({}), vec![
+        ("HEAD.in", -1, signs),
+        ("lm_head.weight", -1, (json!({"kind":"plain8","role":"head","shape":[256,128],"rot_in":128,"rot_out":1,"sign_in":"HEAD.in"}),
+            vec![PartSpec("s_row", "F32", vec![256], bytes(&scale)), PartSpec("u8", "U8", vec![256, 128], head)])),
+        (EMBEDDING, -1, (json!({"kind":"int8row","role":"embedding","shape":[4,3]}),
+            vec![PartSpec("scale", "F16", vec![4], scales), PartSpec("u8", "U8", vec![4, 3], table)])),
+    ], |_| {});
+    let manifest = open_package(dir.path(), EVERY_FORM)?;
+    let cfg = Hy4FlashConfig::from_hf(&fixture::config())?;
+    let entries = fixture::programs(|_| {});
+    let (_native, library) = installed(&entries);
+    let programs = library.programs()?.with_manifest_value(entries.clone())?;
+    let words = |values: &[u16]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    // 1 / sqrt(128) = 0.08838835, its multiples up to 11.3137, and the sign.
+    let head_row = |r: usize| words(&[[0x3db5, 0x3e35, 0x3eb5, 0x3f35, 0x3fb5, 0x4035, 0x40b5, 0x4135][r / 32] | (r as u16 % 2) << 15; 128]);
+    let table = [[0x0000, 0x0000, 0x42fe], [0x3f00, 0xbf00, 0x427e], [0x3f00, 0xbf00, 0x41fe], [0x3ec0, 0xbec0, 0x417e]];
+    for gpus in [1, 2] {
+        let card = DenseCard { staging: Default::default(), scratch: None, load_bytes: 0 };
+        let dense = DensePrograms { core: BTreeMap::new(), host_rows: BTreeSet::from(["lm_head.weight".to_owned(), EMBEDDING.to_owned()]),
+            cards: vec![card; gpus], rows: ROWS, prefill: Policy::Int8, programs: BTreeSet::new() };
+        let source = DenseSource { snapshot: dir.path(), manifest: &manifest, cfg: &cfg, dense: &dense };
+        for rank in 0..gpus {
+            let device = Device { library: &library, id: rank as i32 };
+            let mut views = vec![("lm_head.weight".to_owned(), 256 / gpus * 256)];
+            if rank == 0 { views.push((EMBEDDING.to_owned(), 24)); }
+            let arena = DeviceWeightArena::new(device, WeightArenaLayout::new("test", views)?, ArenaTag::weights("hy4_flash/target"))?;
+            let (_, embedding) = source.finish(device, rank, &arena, &programs)?;
+            let rows = if gpus == 1 { 0..256 } else { 128 * rank..128 * rank + 128 };
+            let want: Vec<u8> = rows.flat_map(head_row).collect();
+            assert_eq!(read(&library, arena.view("lm_head.weight", want.len())?.buffer), want, "{gpus} cards, card {rank}");
+            assert_eq!(embedding.is_some(), rank == 0);
+            let Some(embedding) = embedding else { continue };
+            assert_eq!(read(&library, arena.view(EMBEDDING, 24)?.buffer), words(table.as_flattened()));
+            // The host also reads single rows, which are not in the checkpoint as BF16.
+            let picked = words(&[table[3], table[0], table[3]].concat());
+            assert_eq!(embedding.host_rows(&[3, 0, 3])?, picked);
+            assert_eq!(embedding.checkpoint_rows(&[3, 0, 3])?, picked);
+            assert!(embedding.host_rows(&[4]).is_err());
+            assert_eq!((embedding.vocab(), embedding.hidden(), embedding.verify_resident()?), (4, 3, 24));
+        }
+    }
+    Ok(())
+}
+
+/// Every view of both cards has one source: staged core, decoded matrix, decoded vocabulary or plain tensors.
+#[test]
+fn every_view_is_filled_once() -> Result<()> {
+    let package = package();
+    let programs = fixture::programs(|_| {});
+    for gpus in [1, 2] {
+        let mut dense = package.resolve(&programs, gpus, "auto")?;
+        for (rank, layout) in package.arenas(&dense).iter().enumerate() {
+            let source = package.source(&dense);
+            let staged: BTreeMap<String, usize> = dense.cards[rank].staging.native.iter().flat_map(|plan| plan.arena_regions()).collect();
+            let (mut decoded_views, mut found) = (0, 0);
+            for (name, view) in layout.arena.views() {
+                if let Some(bytes) = staged.get(name) {
+                    assert_eq!(*bytes, view.bytes(), "{name}");
+                    found += 1;
+                    continue;
+                }
+                if name.starts_with("rope") || name.contains("inv_freq") || dense.host_rows.contains(name) { continue; }
+                let (lands, decoded) = plain_parts(&package.checkpoint, &package.cfg, name, rank, gpus, view.bytes(), Some(&source))?;
+                assert_eq!(lands.is_empty(), decoded, "{name}");
+                let mut end = 0;
+                for (rect, start) in &lands {
+                    assert_eq!(*start, end, "{name}");
+                    end += rect.bytes();
+                }
+                decoded_views += usize::from(decoded);
+            }
+            assert_eq!(found, staged.len());
+            // 42 kv_b, and for each of the four Engram layers the value projection and the packed key projections.
+            assert_eq!(decoded_views, 42 + 8, "card {rank} of {gpus}");
+        }
+        // One of the packed projections that is neither decoded nor in the package is an error; a plain one lies
+        // between the decoded ones.
+        let name = "model.layers.11.engram_layer.key_projs.1.weight";
+        for card in &mut dense.cards { card.staging.decoded.retain(|matrix| matrix.source.record_name != name); }
+        let bytes = 4 * 3072 * 1536 * 2;
+        let error = plain_parts(&package.checkpoint, &package.cfg, KEY_PROJS, 0, gpus, bytes, Some(&package.source(&dense))).unwrap_err();
+        assert!(error.to_string().contains(name), "{error}");
+        let mut mixed = Checkpoint::open(package.dir.path())?;
+        let mut plain = mixed.tensors.iter().find(|tensor| tensor.meta.name.ends_with("engram_layer.norm_key.1.weight")).unwrap().clone();
+        (plain.meta.name, plain.meta.shape, plain.meta.byte_length) = (name.to_owned(), vec![3072, 1536], 3072 * 1536 * 2);
+        mixed.weight_map.insert(name.to_owned(), plain.shard.clone());
+        mixed.tensors.push(plain);
+        mixed.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        let (lands, decoded) = plain_parts(&mixed, &package.cfg, KEY_PROJS, 0, gpus, bytes, Some(&package.source(&dense)))?;
+        assert_eq!((decoded, lands.len(), lands[0].1, lands[0].0.bytes()), (true, 1, 3072 * 1536 * 2, 3072 * 1536 * 2));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_package_and_its_resolved_programs_belong_together() -> Result<()> {
+    let package = package();
+    let programs = fixture::programs(|_| {});
+    assert_eq!(package.resolve(&programs, 1, "auto")?.prefill, Policy::Int8);
+    assert_eq!(package.resolve(&programs, 1, "core:int8")?.prefill, Policy::Int8);
+    assert_eq!(package.resolve(&programs, 1, "exact")?.prefill, Policy::Exact);
+    let dense = package.resolve(&programs, 2, "auto")?;
+    let of = |checkpoint: &Checkpoint, dense: Option<&DensePrograms>, gpus, rows, decode|
+        DenseSource::of(checkpoint, &package.cfg, dense, gpus, rows, decode).map(|source| source.is_some()).map_err(|error| error.to_string());
+    assert_eq!(of(&package.checkpoint, Some(&dense), 2, 2048, 64), Ok(true));
+    assert!(of(&package.checkpoint, None, 2, 2048, 64).unwrap_err().contains("must be resolved before"));
+    for (gpus, rows, decode) in [(1, 2048, 64), (2, 1024, 64), (2, 2048, 128)] {
+        assert!(of(&package.checkpoint, Some(&dense), gpus, rows, decode).unwrap_err().contains("were resolved for 2 cards"));
+    }
+    let mut other = Checkpoint::open(package.dir.path())?;
+    other.view = None;
+    assert_eq!(of(&other, None, 2, 2048, 64), Ok(false));
+    assert!(of(&other, Some(&dense), 2, 2048, 64).unwrap_err().contains("no FITQ 2.0 package"));
+    Ok(())
+}
+
+/// The engine allocates what was planned: programs that need other scratch are refused.
+#[test]
+fn loaded_programs_must_need_the_resolved_scratch() -> Result<()> {
+    let package = package();
+    let manifest = fixture::programs(|_| {});
+    let (_native, library) = installed(&manifest);
+    let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+    let mut dense = package.only(&manifest, 1, "auto", &[Q_B]);
+    *dense.cards[0].scratch.as_mut().unwrap().extents.get_mut("a8").unwrap() -= 4;
+    let layout = WeightArenaLayout::new("test", dense.cards[0].staging.native[0].arena_regions())?;
+    let device = Device { library: &library, id: 0 };
+    let arena = DeviceWeightArena::new(device, layout, ArenaTag::weights("hy4_flash/target"))?;
+    let error = package.source(&dense).finish(device, 0, &arena, &programs).err().unwrap();
+    assert!(format!("{error:#}").contains("need other scratch than was resolved"), "{error:#}");
+    Ok(())
+}

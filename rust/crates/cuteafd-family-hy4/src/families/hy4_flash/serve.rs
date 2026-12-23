@@ -18,7 +18,7 @@ use cuteafd_engine::prefix::PrefixFamily;
 use cuteafd_loader_hy4::{families::hy4_flash::admission, families::hy4_flash::admission::Coordinator, families::hy4_flash::admission::FactsRequest, families::hy4_flash::second_source, families::hy4_flash::Hy4FlashConfig, placement::families::hy4_flash as hy4_place, placement::families::hy4_flash::AdmittedHy4, placement::families::hy4_flash::Hy4Inputs};
 use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::PrefillShape, placement::planner::Phase, placement::planner::Receipt, placement::planner::Recipe, placement::planner::ResolvedPlan, placement::ArchContext, placement::AttentionPlacement, placement::Onboard, plan::Checkpoint};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
+use cuteafd_loader_hy4::families::hy4_flash::{fitq2::dense::DenseRows, records::KvFormats};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -51,6 +51,9 @@ pub struct ServeArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
+    /// `EXL3_PREFILL`: what the dense core of a FITQ 2.0 package prefills with (`auto`: INT8). Decode runs at 16 bits.
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     #[arg(long, default_value_t = 0)]
     pub device: i32,
     #[arg(long)]
@@ -676,6 +679,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .enumerate()
                 .map(|(rank, sample)| pending_code_allowance(sample, rank, gpus == 2))
                 .collect();
+            let fitq2 = super::fitq2::dense::resolve(&checkpoint, &worker_args.manifest, gpus,
+                DenseRows { prefill: unit_rows, decode: decode_rows }, worker_args.exl3_prefill)?;
             let peer_strings: Vec<String> = worker_args.peers.iter().map(ToString::to_string).collect();
             let spark_bytes = if peer_strings.is_empty() {
                 Vec::new()
@@ -1042,6 +1047,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 engram_session,
                 effective_engram_warm,
                 inputs.target_prefill.as_ref(),
+                fitq2.as_ref(),
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
                 let config = cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?

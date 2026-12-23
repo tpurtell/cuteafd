@@ -14,7 +14,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_hy4::families::hy4_flash::{second_source::with_source, Hy4FlashConfig};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
+use cuteafd_loader_hy4::families::hy4_flash::{fitq2::dense::DenseRows, records::KvFormats};
 use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView};
 use cuteafd_loader_hy4::plan::families::hy4_flash as hy4_plan;
 use sha2::{Digest, Sha256};
@@ -40,6 +40,9 @@ pub struct GoldenArgs {
     pub native_lib: Option<PathBuf>,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
+    /// `EXL3_PREFILL`: what the dense core of a FITQ 2.0 package prefills with (`auto`: INT8). Decode runs at 16 bits.
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     /// Directory containing `tokens.bin` (and optional `logits.bin` reference export).
     #[arg(long)]
     pub golden: Option<PathBuf>,
@@ -300,6 +303,8 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             concurrency: if args.resume_at.is_empty() { 1 } else { 2 },
             decode_lanes: 1, rtx_gpus: devices.len(), draft_length: None,
         })? as usize;
+    let fitq2 = super::fitq2::dense::resolve(&checkpoint, &args.manifest, devices.len(),
+        DenseRows { prefill: unit, decode: decode_rows }, args.exl3_prefill)?;
     let target_prefill = if let Some(precision) = qualification {
         use cuteafd_loader_hy4::{families::hy4_flash::weight_layout, placement::families::hy4_flash::layer_modes};
         let model = hy4_plan::Model::open(&checkpoint)?;
@@ -401,6 +406,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             onboarded,
             if draft_tp == 2 { 2 * 6 } else { 0 },
             Default::default(),
+            fitq2.as_ref(),
         )?
     } else {
         Hy4Engine::new_golden(
@@ -417,6 +423,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             args.skip_routed_experts,
             onboarded,
             target_prefill.as_ref(),
+            fitq2.as_ref(),
         )?
     };
 

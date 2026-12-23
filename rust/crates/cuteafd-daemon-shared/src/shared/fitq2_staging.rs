@@ -20,7 +20,7 @@ use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     fitq2::{
         restage_expert_k16_row_n64_major_into, retile_plain8_tile_from_rows,
-        stage_tile_words_into, unpack_signs_f16_range_into, SignUnpackCache,
+        stage_tile_words_into, unpack_signs_f16_range_into, Bf16Rows, SignUnpackCache,
         FITQ2_PLAIN8_TILE_BYTES,
     },
 };
@@ -35,6 +35,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -1107,6 +1108,37 @@ pub fn stage_routed_layer_to_device_arena<'a>(
     })
 }
 
+/// Rows [`upload_bf16_rows`] gives one thread at once: whole tiles of every code.
+const DECODE_ROWS: usize = 1024;
+
+/// Decode `range` of a vocabulary matrix on the host and upload it to `destination`, which holds exactly those rows.
+/// Host memory is bounded by one chunk of rows per thread.
+pub fn upload_bf16_rows(device: Device<'_>, rows: &Bf16Rows, range: Range<usize>, destination: CuteafdDeviceBuffer)
+    -> Result<()> {
+    let row_bytes = rows.shape()[1] * 2;
+    ensure!(range.start < range.end && destination.bytes == range.len() * row_bytes && destination.device_id == device.id,
+        "BF16 rows {range:?} of {row_bytes} bytes do not fill {} bytes on device {}", destination.bytes, destination.device_id);
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
+    let mut host = vec![0u8; range.len().min(threads * DECODE_ROWS) * row_bytes];
+    let mut start = range.start;
+    while start < range.end {
+        let count = (range.end - start).min(threads * DECODE_ROWS);
+        let host = &mut host[..count * row_bytes];
+        std::thread::scope(|scope| {
+            let decoders: Vec<_> = host.chunks_mut(DECODE_ROWS * row_bytes).enumerate().map(|(index, out)| {
+                let first = start + index * DECODE_ROWS;
+                scope.spawn(move || rows.read_into(first..first + out.len() / row_bytes, out))
+            }).collect();
+            decoders.into_iter().try_for_each(|decoder|
+                decoder.join().map_err(|_| anyhow::anyhow!("decoding BF16 rows panicked"))?)
+        })?;
+        let target = crate::shared::prefix::view(destination, (start - range.start) * row_bytes, host.len())?;
+        device.run(|| device.library.copy_h2d(target, host))?;
+        start += count;
+    }
+    Ok(())
+}
+
 /// Stream active `Kind::Exact` tensors zero-transform into their preplanned arena views
 /// using a bounded [`EXACT_STREAM_CHUNK_BYTES`] host buffer.
 pub fn stage_exact_tensors(
@@ -1135,12 +1167,13 @@ pub fn stage_exact_tensors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::memory::TEST_ARENA;
+    use crate::shared::memory::{Tag, TEST_ARENA};
+    use serde_json::json;
     use cuteafd_loader_io::formats::{
         dense_trellis::validate_fitq_input_signs,
         exl3_storage::{fitq_fixed_factor, FITQ_FQ2, FITQ_FQ3, FITQ_Q4K6, FITQ_Q_SROW_HEADER_BYTES},
         fitq2::{
-            fixture::{generate_custom_checkpoint, FixtureLinearSpec},
+            fixture::{generate_custom_checkpoint, open_package, write_package, FixtureLinearSpec, PartSpec, EVERY_FORM},
             restage_expert_n64_major_into, restage_expert_n64_major_to_input_major_into,
             stage_dense_packed_shard_into, stage_dense_plain8_shard_into, stage_fq4_tiles_into,
             stage_fq6_tiles_into, unpack_signs_f16, unstage_fq4_tiles_into, unstage_fq6_tiles_into,
@@ -1478,6 +1511,37 @@ mod tests {
                 exact_sink.view_bytes("model.norm.weight")?,
                 raw_parts[&exacts[0].part.tensor_name].as_slice()
             );
+        }
+        Ok(())
+    }
+
+    /// More rows than all threads decode at once, and a range that starts inside a chunk.
+    #[test]
+    fn uploaded_rows_keep_their_places() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 1 };
+        let (dir, rows) = (tempfile::tempdir_in(fixture.directory())?, 40_000usize);
+        // Row r is (r % 101, r / 1000) with scale 1.
+        write_package(dir.path(), json!({}), vec![("model.embed_tokens.weight", -1,
+            (json!({"kind":"int8row","role":"embedding","shape":[rows,2]}), vec![
+                PartSpec("scale", "F16", vec![rows], [0x00u8, 0x3c].repeat(rows)),
+                PartSpec("u8", "U8", vec![rows, 2], (0..rows).flat_map(|r| [128 + (r % 101) as u8, 128 + (r / 1000) as u8]).collect())])),
+        ], |_| {});
+        let table = Bf16Rows::open(dir.path(), &open_package(dir.path(), EVERY_FORM)?, "model.embed_tokens.weight")?;
+        for range in [0..rows, 1500..rows - 7, 3..4] {
+            let target = Allocation::new(device, range.len() * 4, Tag::workspace("test"))?;
+            upload_bf16_rows(device, &table, range.clone(), target.buffer)?;
+            let mut got = vec![0; target.buffer.bytes];
+            library.copy_d2h_quiescent(&mut got, target.buffer)?;
+            // A whole number below 128 is exact in BF16: the upper half of its FP32 bits.
+            let want: Vec<u8> = range.clone().flat_map(|r| [r % 101, r / 1000])
+                .flat_map(|value| ((value as f32).to_bits() >> 16).to_le_bytes()[..2].to_vec()).collect();
+            assert!(got == want, "{range:?}");
+            assert!(upload_bf16_rows(device, &table, range.start..range.end - 1, target.buffer).is_err());
+            assert!(upload_bf16_rows(Device { library: &library, id: 0 }, &table, range, target.buffer).is_err());
         }
         Ok(())
     }

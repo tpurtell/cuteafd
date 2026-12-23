@@ -1,5 +1,6 @@
 //! Header-admitted packed target weight arena and host-resident FP8 Engram tables
 //! with earliest-possible look-ahead and background pinned staging for Hy4-flash.
+use super::fitq2::dense::DenseSource;
 use super::native::{dequant_kv_b_trellis_absorbed, load_native_core, Hy4NativeCore};
 pub(super) use crate::families::hy4_common::weights::{
     inv_freq_bytes, kv_b_absorbed_ptrs, pack_kv_b_absorbed, read_tensor_bytes,
@@ -31,6 +32,7 @@ use cuteafd_loader_io::formats::mapped_warm::TableWarm;
 use crate::shared::remote_arena_session::SparkEngramServingSession;
 use cuteafd_transport::remote_arena::{NativeRemoteArenaBackend, RemoteArenaBackend};
 use cuteafd_loader_hy4::{families::hy4_flash::weight_layout::core_split, families::hy4_flash::weight_layout::target_arenas, families::hy4_flash::weight_layout::CoordinatorWeights, families::hy4_flash::weight_layout::ROPE_INV_FREQ_DSA, families::hy4_flash::weight_layout::ROPE_INV_FREQ_SWA};
+use cuteafd_loader_hy4::families::hy4_flash::fitq2::{dense::DensePrograms, EMBEDDING};
 use cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig;
 use cuteafd_loader_hy4::families::hy4_flash::engram::engram_placement;
 use cuteafd_loader_io::{formats::mapped_table::lookahead::LookaheadHandle, formats::mapped_table::lookahead::UnitPlan};
@@ -610,25 +612,25 @@ pub struct Hy4RankWeights<'a> {
     pub local_vocab: usize,
 }
 
-fn packed_engram_rects(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig, name: &str) -> Result<Option<Vec<Rect>>> {
-    for (packed, source, count, suffix) in [
+/// The tensors a packed Engram view holds, in order. `None` for any other view.
+fn packed_engram_tensors(cfg: &Hy4FlashConfig, name: &str) -> Option<Vec<String>> {
+    [
         (".lookup_per_head_norms.packed", ".lookup_per_head_norms", cfg.engram_total_heads(), ".weight"),
         (".key_projs.packed.weight", ".key_projs", cfg.hc_mult, ".weight"),
         (".key_projs.packed.bias", ".key_projs", cfg.hc_mult, ".bias"),
         (".norm_key.packed", ".norm_key", cfg.hc_mult, ".weight"),
         (".norm_query.packed", ".norm_query", cfg.hc_mult, ".weight"),
         (".unified_per_hc_scales.packed", ".unified_per_hc_scales", cfg.hc_mult, ""),
-    ] {
-        if let Some(prefix) = name.strip_suffix(packed) {
-            return (0..count).map(|i| {
-                let tensor = format!("{prefix}{source}.{i}{suffix}");
-                ensure!(checkpoint.header(&tensor).is_some_and(|h| h.dtype == DType::Bf16),
-                    "Hy4-flash Engram tensor {tensor} must be BF16");
-                Rect::tensor(checkpoint, &tensor, None, None)
-            }).collect::<Result<Vec<_>>>().map(Some);
-        }
-    }
-    Ok(None)
+    ].into_iter().find_map(|(packed, source, count, suffix)| {
+        let prefix = name.strip_suffix(packed)?;
+        Some((0..count).map(|i| format!("{prefix}{source}.{i}{suffix}")).collect())
+    })
+}
+
+fn packed_engram_rect(checkpoint: &Checkpoint, tensor: &str) -> Result<Rect> {
+    ensure!(checkpoint.header(tensor).is_some_and(|h| h.dtype == DType::Bf16),
+        "Hy4-flash Engram tensor {tensor} must be BF16");
+    Rect::tensor(checkpoint, tensor, None, None)
 }
 
 fn dense_rect(checkpoint: &Checkpoint, name: &str, rank: usize, gpus: usize) -> Result<Rect> {
@@ -679,6 +681,30 @@ fn pack_kv_b_absorbed_from_transposed(
     Ok(out)
 }
 
+/// The plain tensors that fill the view `name` of `bytes`, with their offsets, and whether [`DenseSource::finish`]
+/// decodes the rest of it.
+pub(super) fn plain_parts(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig, name: &str, rank: usize, gpus: usize, bytes: usize,
+    fitq2: Option<&DenseSource<'_>>) -> Result<(Vec<(Rect, usize)>, bool)> {
+    let packed = packed_engram_tensors(cfg, name);
+    let (mut end, mut lands, mut decoded) = (0, Vec::new(), false);
+    for tensor in packed.as_deref().unwrap_or(&[name.to_owned()]) {
+        if let Some(part) = fitq2.and_then(|source| source.decoded(rank, tensor)) {
+            ensure!(part.start == end, "{tensor}: decoded to byte {} of {name}, not {end}", part.start);
+            end = part.end;
+            decoded = true;
+            continue;
+        }
+        let rect = if packed.is_some() { packed_engram_rect(checkpoint, tensor)? } else {
+            dense_rect(checkpoint, name, rank, gpus)?
+        };
+        let start = end;
+        end += rect.bytes();
+        lands.push((rect, start));
+    }
+    ensure!(end == bytes, "Hy4-flash {name}: source and arena sizes differ");
+    Ok((lands, decoded))
+}
+
 impl<'a> Hy4RankWeights<'a> {
     pub fn load_all(
         devices: &[Device<'a>],
@@ -688,13 +714,18 @@ impl<'a> Hy4RankWeights<'a> {
         max_rows: usize,
         decode_rows: usize,
         max_head_rows: usize,
+        fitq2: Option<&DensePrograms>,
         media: crate::shared::vision::push::Contribution,
     ) -> Result<Vec<Self>> {
         let gpus = devices.len();
         ensure!(matches!(gpus, 1 | 2), "Hy4-flash supports 1 or 2 coordinator GPUs, not {gpus}");
-        let model = hy4_plan::Model::open(checkpoint)?;
+        let fitq2 = DenseSource::of(checkpoint, cfg, fitq2, gpus, max_rows, decode_rows)?;
+        let core = match &fitq2 {
+            Some(source) => source.dense.core.clone(),
+            None => hy4_plan::Model::open(checkpoint)?.core,
+        };
         let modes = hy4_placement::layer_modes(cfg, gpus, AttentionPlacement::Heads);
-        let layouts = target_arenas(checkpoint, cfg, &model.core, &modes, gpus)?;
+        let layouts = target_arenas(checkpoint, cfg, &core, &modes, gpus)?;
         ensure!(layouts.len() == gpus, "target_arenas rank count mismatch");
 
         let library = devices[0].library;
@@ -707,7 +738,7 @@ impl<'a> Hy4RankWeights<'a> {
             ("hy4_flash/dense-mount-tables", 2 * mount.pinned_tables)];
         admit_host_memory(0, &mount_owners, 0, 0)?;
         dense.admit_mount(mount)?;
-        let ranks = crate::shared::experts::rtx::push::load_alone_with_media(&checkpoint.snapshot, devices, media, || {
+        let mut ranks = crate::shared::experts::rtx::push::load_alone_with_media(&checkpoint.snapshot, devices, media, || {
             let mut ranks = Vec::with_capacity(gpus);
             for (rank, layout) in layouts.into_iter().enumerate() {
                 let device = devices[rank];
@@ -718,7 +749,11 @@ impl<'a> Hy4RankWeights<'a> {
                 )?;
 
                 // Load compact-core EXL3/FP8 projections directly into their preplanned arena views.
-                let native = load_native_core(device, programs, checkpoint, &layout, max_rows, decode_rows, &arena)?;
+                // A FITQ 2.0 package is staged once the recorded load has landed ([`DenseSource::finish`]).
+                let native = match &fitq2 {
+                    Some(_) => Hy4NativeCore::default(),
+                    None => load_native_core(device, programs, checkpoint, &layout, max_rows, decode_rows, &arena)?,
+                };
                 let claimed_by_native = |name: &str| -> bool {
                     for suffix in [".trellis", ".suh", ".svh"] {
                         if let Some(stem) = name.strip_suffix(suffix) {
@@ -758,7 +793,13 @@ impl<'a> Hy4RankWeights<'a> {
                         *view = Some(alloc);
                         continue;
                     }
-                    if name == "model.embed_tokens.weight" {
+                    if fitq2.as_ref().is_some_and(|source| source.dense.host_rows.contains(name)) {
+                        if name != EMBEDDING {
+                            views.insert(name.clone(), arena.view(name, view_meta.bytes())?);
+                        }
+                        continue;
+                    }
+                    if name == EMBEDDING {
                         let entry = checkpoint
                             .tensors
                             .iter()
@@ -776,7 +817,7 @@ impl<'a> Hy4RankWeights<'a> {
                                 source,
                                 EmbedPlacement::Gpu,
                                 || Ok(()),
-                                |_, bytes| arena.view("model.embed_tokens.weight", bytes),
+                                |_, bytes| arena.view(EMBEDDING, bytes),
                             )
                         })?;
                         embedding = Some(emb);
@@ -786,7 +827,10 @@ impl<'a> Hy4RankWeights<'a> {
                     let alloc = arena.view(name, view_meta.bytes())?;
                     let stem = name.strip_suffix(".weight").unwrap_or(name);
                     if stem.ends_with(".self_attn.kv_b_proj") {
-                        if !model.core.contains_key(stem) {
+                        let decoded = fitq2.as_ref().and_then(|source| source.decoded(rank, name));
+                        if let Some(part) = decoded {
+                            ensure!(part == (0..alloc.buffer.bytes), "{name}: the decoded matrix does not fill its view");
+                        } else if !core.contains_key(stem) {
                             let header = checkpoint.header(name).context("Hy4 BF16 KV-B header missing")?;
                             ensure!(header.dtype == DType::Bf16 && header.shape.len() == 2,
                                 "bad BF16 KV-B shape for {name}");
@@ -807,18 +851,17 @@ impl<'a> Hy4RankWeights<'a> {
                             }] }, std::ptr::null_mut())?;
                         }
                     } else {
-                        let rects = match packed_engram_rects(checkpoint, cfg, name)? {
-                            Some(rects) => rects,
-                            None => vec![dense_rect(checkpoint, name, rank, gpus)?],
-                        };
-                        let mut bytes = 0;
-                        let lands = rects.into_iter().map(|rect| {
-                            let start = bytes;
-                            bytes += rect.bytes();
-                            (rect, start)
-                        }).collect();
-                        ensure!(bytes == alloc.buffer.bytes, "Hy4-flash {name}: source and arena sizes differ");
-                        dense.operand(Operand { device: device.id, buffer: alloc.buffer, lands, bytes })?;
+                        let (lands, decoded) = plain_parts(checkpoint, cfg, name, rank, gpus, alloc.buffer.bytes, fitq2.as_ref())?;
+                        if !decoded {
+                            dense.operand(Operand { device: device.id, buffer: alloc.buffer, lands, bytes: alloc.buffer.bytes })?;
+                        } else {
+                            // Plain tensors beside decoded ones: an operand covers its whole buffer.
+                            for (rect, start) in lands {
+                                let bytes = rect.bytes();
+                                let buffer = crate::shared::prefix::view(alloc.buffer, start, bytes)?;
+                                dense.operand(Operand { device: device.id, buffer, lands: vec![(rect, 0)], bytes })?;
+                            }
+                        }
                     }
                     views.insert(name.clone(), alloc);
                 }
@@ -865,6 +908,12 @@ impl<'a> Hy4RankWeights<'a> {
             Ok(ranks)
         })?;
         dense.release();
+        if let Some(source) = &fitq2 {
+            for rank in &mut ranks {
+                (rank.native, rank.embedding) = source.finish(rank.device, rank.rank, &rank.arena, programs)?;
+            }
+            return Ok(ranks);
+        }
         // Keep at most one quantized KV-B conversion live. The push group
         // publishes regular weights first; a failed conversion never exposes
         // the uninitialized absorbed view to execution. Only target arena
@@ -874,7 +923,7 @@ impl<'a> Hy4RankWeights<'a> {
                 let Some(stem) = name.strip_suffix(".weight").filter(|stem| stem.ends_with(".self_attn.kv_b_proj")) else {
                     continue;
                 };
-                let Some(proj) = model.core.get(stem) else { continue };
+                let Some(proj) = core.get(stem) else { continue };
                 let local_heads = proj.shape[0] / gpus / (cfg.qk_nope_dim + cfg.v_head_dim);
                 dequant_kv_b_trellis_absorbed(r.device, programs, checkpoint, proj, r.rank, gpus, local_heads,
                     cfg.qk_nope_dim, cfg.v_head_dim, cfg.kv_lora_rank, dst.buffer)?;
@@ -1030,9 +1079,9 @@ mod tests {
                             continue;
                         }
                         if name.ends_with(".packed") || name.ends_with(".packed.weight") || name.ends_with(".packed.bias") {
-                            let packed = packed_engram_rects(&checkpoint, &cfg, name)?
-                                .with_context(|| format!("missing packed handler for {name}"))?;
-                            assert_eq!(packed.iter().map(Rect::bytes).sum::<usize>(), view_meta.bytes(), "view={view} rank {rank}/{gpus} {name}");
+                            let (packed, decoded) = plain_parts(&checkpoint, &cfg, name, rank, gpus, view_meta.bytes(), None)?;
+                            assert!(!decoded && packed.len() > 1, "missing packed handler for {name}");
+                            assert_eq!(packed.iter().map(|(rect, _)| rect.bytes()).sum::<usize>(), view_meta.bytes(), "view={view} rank {rank}/{gpus} {name}");
                             continue;
                         }
                         let stem = name.strip_suffix(".weight").unwrap_or(name);
