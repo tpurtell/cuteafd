@@ -164,10 +164,17 @@ class _Taps:
 
 
 class _Workspace:
-    """One worker's FP32 copies of the expert in hand (the reference multiplies FP32 weights)."""
+    """One worker's FP32 copies of the expert in hand (the reference multiplies FP32 weights)
+    and reusable ``sqrt(gamma)`` row weights."""
 
-    def __init__(self):
+    def __init__(self, device, rows=CHUNK_ROWS):
+        self.gamma_sqrt = torch.empty((rows,), dtype=torch.float32, device=device)
         self.owner = self.w1 = self.w2 = None
+
+    def scale(self, gamma):
+        weights = self.gamma_sqrt[:len(gamma)]
+        torch.clamp_min(gamma, 0.0, out=weights)
+        return weights.sqrt_()
 
     def fp32(self, weights):
         if self.owner is not weights["w1"]:
@@ -180,14 +187,15 @@ class _Experts:
 
     ``weights`` dequantizes the MXFP4 source to BF16 (exact: E2M1 times a power of two). The Hessian rows are BF16:
     ``w1`` sees the latent input and ``w2`` sees the W4A16 activation (the reference's ``routed_act_quant="bf16"``),
-    both route weighted. The replay is W4A8: MXFP8 activations into the source weights, as the vendor computes the layer."""
+    both scaled by ``sqrt(gamma)`` so ``H_nat = sum_t g_t x_t x_t^T``. The replay is W4A8: MXFP8 activations into
+    the source weights, as the vendor computes the layer."""
 
     def __init__(self, prefix, moe, ops):
         self.prefix, self.moe, self.ops = prefix, moe, ops
         self.intermediate = moe.moe.expert_hidden_dim
 
     def workspace(self, device):
-        return _Workspace()
+        return _Workspace(device)
 
     def name(self, expert, part):
         return f"{self.prefix}experts.{expert}.{part}"
@@ -199,11 +207,14 @@ class _Experts:
                 for part in PARTS}
 
     def capture(self, stage, chunk, weights, gamma, workspace):
+        # All routed-expert stages (w1 and w2) scale observations by sqrt(gamma) so
+        # H_nat = sum_t g_t x_t x_t^T (stage-1 prior passes unit ones).
+        scale = workspace.scale(gamma)
         if stage == 0:
-            return torch.mul(chunk.float(), gamma[:, None])
+            return torch.mul(chunk.float(), scale[:, None])
         w1, _ = workspace.fp32(weights)
         activation = self.moe.expert_activation(chunk, w1, dtype=torch.bfloat16, routed_act_quant="bf16")
-        return activation.mul_(gamma[:, None])
+        return activation.mul_(scale[:, None])
 
     def down_input(self, chunk, weights, workspace):
         w1, _ = workspace.fp32(weights)
@@ -455,7 +466,7 @@ class Adapter:
         moe, tokens, width = self.config.moe, self.tokens("embed"), self.width
         latent, hidden, top_k = moe.expert_latent_dim, moe.expert_hidden_dim, moe.num_experts_per_tok
         stage_width = max(latent, hidden)
-        chunk = CHUNK_ROWS * (latent * (4 + 2) + 4 + max(latent * 4, hidden * 4 * 3))
+        chunk = CHUNK_ROWS * (latent * (4 + 2) + 4 + 4 + max(latent * 4, hidden * 4 * 3))
         batch = GROUP_SIZE * (3 * 4 * latent * hidden + 2 * 4 * hidden * hidden)
         exact_live_hessians = (latent * latent
                                + workers * (GROUP_SIZE * (latent * latent + hidden * hidden) + hidden * hidden)) * 4

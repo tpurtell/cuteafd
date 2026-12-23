@@ -32,8 +32,8 @@ PRIOR_SAMPLES = 32_768
 K128 = "fp32-products-k128-fp64-sum-fp32-storage-v1"
 ROW_ORDER = "natural-corpus-with-global-prior-v4"
 SUM_ORDER = "expert-ascending-index-add-fp32-v1"
-HESSIAN_BLEND = "smooth-bayesian-global-prior-all-stages-v4"
-EXPERT_WEIGHTING = "native-gamma-sq-all-stages-v1"
+HESSIAN_BLEND = "smooth-bayesian-global-prior-all-stages-v5"
+EXPERT_WEIGHTING = "native-gamma-linear-all-stages-v2"
 PRIOR_CONTRACT = "smooth-global-h-all-strided-down-bayesian-v4"
 IDENTITY_CONTRACT = "raw-XTX-missing-times-I-equivalent-to-normalized-2I"
 # Every unit is calibrated on the original (source) model's activations: the boundary a unit
@@ -252,8 +252,8 @@ def hessian_blend_scratch_bytes(width: int) -> int:
 @torch.inference_mode()
 def combine_expert_hessians(h_nat, n, h_prior, prior_count, *, width, device, prior_weight_rows,
                             weighted=True, w_nat=0.0, identity_rows=0, in_place=False, mutate_prior=False):
-    """Combine natural ``g^2``-weighted ``H_nat`` and unweighted global prior ``H_prior`` via smooth
-    Bayesian shrinkage (zero cutoff cliff).
+    """Combine natural linear ``g``-weighted ``H_nat`` (accumulated from ``sqrt(gamma) * x``) and
+    unweighted global prior ``H_prior`` via smooth Bayesian shrinkage (zero cutoff cliff).
 
     Let ``alpha = prior_weight_rows`` (positive effective prior weight in rows, e.g. ``2 * width`` or
     ``min(2 * width, prior_count)`` on tiny corpora):
@@ -261,7 +261,7 @@ def combine_expert_hessians(h_nat, n, h_prior, prior_count, *, width, device, pr
       - ``scale = (w_nat / n) * (alpha / prior_count)`` when ``weighted``, else ``alpha / prior_count``.
       - ``H = H_nat + scale * H_prior`` with ``count = n + alpha + identity_rows``.
       - Dividing by ``n + alpha`` yields exact smooth Bayesian shrinkage at the expert's own
-        ``mean(gamma_nat^2)`` scale:
+        ``mean(gamma_nat)`` scale (where ``w_nat = sum(gamma_nat)``):
         ``H / (n + alpha) = (w_nat / n) * [(n / (n + alpha)) * (H_nat / w_nat) + (alpha / (n + alpha)) * (H_prior / prior_count)]``.
       - If extreme near-zero ``gamma_nat`` would underflow ``diag_mean`` below ``1e-20`` while
         ``prior_diag_mean >= 1e-20``, promotes to unit-weight normalized shrinkage
@@ -294,7 +294,7 @@ def combine_expert_hessians(h_nat, n, h_prior, prior_count, *, width, device, pr
     if h_prior is not None and (h_prior.shape != (width, width) or h_prior.dtype != torch.float32):
         raise ValueError("prior Hessian must be FP32 with shape (width, width)")
     if not isinstance(w_nat, (int, float)) or isinstance(w_nat, bool) or not math.isfinite(w_nat) or w_nat < 0:
-        raise ValueError("natural squared-weight sum must be finite and nonnegative")
+        raise ValueError("natural weight sum must be finite and nonnegative")
 
     eff_n = n if (n > 0 and (not weighted or w_nat > 0.0)) else 0
     if eff_n + prior_weight_rows + identity_rows <= 0:
@@ -431,11 +431,11 @@ def _group(ids, weights, experts):
 class ExpertBank:
     """One device input bank. The same native route selections drive calibration and replay.
 
-    Routed expert Hessians combine native ``g^2``-weighted observations with a smooth global prior
-    of strength ``prior_weight`` rows (default ``2 * width``): exact shared layer-level
-    ``H_all = X_all^T X_all`` on stage 0 and deterministically strided corpus-uniform ``A_down``
-    on stage 1. Isotropic identity rows apply only if the corpus has fewer than ``prior_weight``
-    rows total.
+    Routed expert Hessians combine native linear ``g``-weighted observations (``sqrt(gamma) * x``)
+    with a smooth global prior of strength ``prior_weight`` rows (default ``2 * width``): exact shared
+    layer-level ``H_all = X_all^T X_all`` on stage 0 and deterministically strided corpus-uniform
+    ``A_down`` on stage 1. Isotropic identity rows apply only if the corpus has fewer than
+    ``prior_weight`` rows total.
     """
 
     @staticmethod
@@ -678,10 +678,10 @@ class ExpertSpec:
 class ExpertMath(Protocol):
     """One family's expert arithmetic, shared by fitting and replay, always over source weights.
 
-    ``capture(stage, chunk, weights, gamma, workspace)`` returns the ``gamma``-weighted FP32
+    ``capture(stage, chunk, weights, gamma, workspace)`` returns the ``sqrt(gamma)``-scaled FP32
     observation rows for every routed-expert stage (stage 0 ``gate_proj``/``up_proj``/``w1`` and
-    stage 1 ``down_proj``/``w2``), without mutating ``chunk``; it may return a reusable workspace
-    buffer valid until the next call. ``forward`` is ``down(down_input(...))``. ``down_input`` is
+    stage 1 ``down_proj``/``w2``, so ``X^T X = sum_t g_t x_t x_t^T``), without mutating ``chunk``
+    or ``gamma``; it may return a reusable workspace buffer valid until the next call. ``forward`` is ``down(down_input(...))``. ``down_input`` is
     the unweighted down_proj input (the activated intermediate, ``[rows, intermediate]``) that the
     reply-reference mean accumulates; it may return a workspace buffer valid until the next call.
     """

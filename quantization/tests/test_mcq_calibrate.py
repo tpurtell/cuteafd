@@ -59,8 +59,8 @@ def test_contract_fields_are_pinned_and_in_the_identity():
     identity = CONTRACT.identity()
     assert identity["covariance"] == "fp32-products-k128-fp64-sum-fp32-storage-v1"
     assert identity["row_order"] == "natural-corpus-with-global-prior-v4"
-    assert identity["hessian_blend"] == "smooth-bayesian-global-prior-all-stages-v4"
-    assert identity["expert_weighting"] == "native-gamma-sq-all-stages-v1"
+    assert identity["hessian_blend"] == "smooth-bayesian-global-prior-all-stages-v5"
+    assert identity["expert_weighting"] == "native-gamma-linear-all-stages-v2"
     assert identity["expert_prior_samples"] == calibrate.PRIOR_SAMPLES == 32_768
     assert calibrate.PRIOR_CONTRACT == "smooth-global-h-all-strided-down-bayesian-v4"
     assert not hasattr(calibrate, "RECOVERY_CONTRACT")
@@ -85,7 +85,9 @@ def test_contract_fields_are_pinned_and_in_the_identity():
                 dict(covariance=calibrate.K128, hessian_blend="raw-gamma-v1"),
                 dict(covariance=calibrate.K128, hessian_blend="normalized-sample-fraction-v2"),
                 dict(covariance=calibrate.K128, hessian_blend="normalized-sample-fraction-all-stages-v3"),
+                dict(covariance=calibrate.K128, hessian_blend="smooth-bayesian-global-prior-all-stages-v4"),
                 dict(covariance=calibrate.K128, expert_weighting="down-proj-only-v1"),
+                dict(covariance=calibrate.K128, expert_weighting="native-gamma-sq-all-stages-v1"),
                 dict(covariance=calibrate.K128, expert_prior_samples=0),
                 dict(covariance=calibrate.K128, expert_prior_samples=-1),
                 dict(covariance=calibrate.K128, expert_prior_samples=True),
@@ -681,16 +683,16 @@ def test_smooth_bayesian_shrinkage_eliminates_cliff_swamping_and_small_g_identit
     alpha = 2 * dim  # 64
     prior_count = 400
 
-    # 1. Exact 50/50 at n == alpha on orthogonal subspaces with small g = 0.12 (mean(g^2) = 0.0144):
+    # 1. Exact 50/50 at n == alpha on orthogonal subspaces with small g = 0.12 (mean(g) = 0.12):
     a_nat = torch.zeros(alpha, dim)
     a_nat[:, :16] = torch.randn(alpha, 16, generator=g)
     a_prior = torch.zeros(prior_count, dim)
     a_prior[:, 16:] = torch.randn(prior_count, 16, generator=g)
     gamma_nat = torch.full((alpha,), 0.12, dtype=torch.float32)
-    w_nat = float(gamma_nat.double().square().sum().item())
+    w_nat = float(gamma_nat.sum(dtype=torch.float64).item())
 
     acc_nat = CONTRACT.accumulator(dim, "cpu")
-    acc_nat.add(a_nat * gamma_nat[:, None])
+    acc_nat.add(a_nat * gamma_nat.clamp_min(0.0).sqrt()[:, None])
     h_nat = acc_nat.snapshot()
     acc_prior = CONTRACT.accumulator(dim, "cpu")
     acc_prior.add(a_prior)
@@ -712,7 +714,7 @@ def test_smooth_bayesian_shrinkage_eliminates_cliff_swamping_and_small_g_identit
     weight = torch.randn(dim, dim, generator=g) / 4
     warm_energy = predict.output_energy(weight, dict(H=h_nat, count=alpha, identity_rows=0, finalized=False))
     blended_energy = predict.output_energy(weight, raw)
-    assert 0.3 < blended_energy / warm_energy < 3.0  # preserves natural O(gamma^2) scale!
+    assert 0.3 < blended_energy / warm_energy < 3.0  # preserves natural O(gamma) scale!
 
     # 2. Zero cutoff cliff across n = alpha - 1, alpha, alpha + 1, and smooth convergence as n >> alpha:
     n_max = 16 * alpha
@@ -726,8 +728,9 @@ def test_smooth_bayesian_shrinkage_eliminates_cliff_swamping_and_small_g_identit
             h_n, w_n, nat_cov = None, 0.0, None
         else:
             x_n = a_seq[:n_cur]
-            h_n = ((x_n * g_const).double().T @ (x_n * g_const).double()).float()
-            w_n = float(n_cur) * (g_const ** 2)
+            s_const = g_const ** 0.5
+            h_n = ((x_n * s_const).double().T @ (x_n * s_const).double()).float()
+            w_n = float(n_cur) * g_const
             nat_cov = h_n.double() / w_n
         res = calibrate.combine_expert_hessians(h_n, n_cur, h_prior_big, prior_count, width=dim, device="cpu",
                                                 prior_weight_rows=alpha, weighted=True, w_nat=w_n,
@@ -741,7 +744,7 @@ def test_smooth_bayesian_shrinkage_eliminates_cliff_swamping_and_small_g_identit
         else:
             weight_nat = n_cur / (n_cur + alpha)
             weight_pri = alpha / (n_cur + alpha)
-            expected_cov = (g_const ** 2) * (weight_nat * nat_cov + weight_pri * prior_cov)
+            expected_cov = g_const * (weight_nat * nat_cov + weight_pri * prior_cov)
             torch.testing.assert_close(cov, expected_cov, rtol=1e-5, atol=1e-6)
         if n_cur in (alpha, alpha + 1):
             # Continuous transition across alpha-1 -> alpha -> alpha+1 (no cliff!).
@@ -749,33 +752,33 @@ def test_smooth_bayesian_shrinkage_eliminates_cliff_swamping_and_small_g_identit
             assert rel_step < 0.05
         prev_cov = cov
 
-    # 3. NIT #1: small g (g = 0.125, w_nat/n = 1/64) with identity_rows > 0 scales diagonal guard by w_nat/n
+    # 3. Small g (g = 1/64, w_nat/n = 1/64) with identity_rows > 0 scales diagonal guard by w_nat/n
     # so identity_rows does NOT swamp H_nat by 64x; rescue / n==0 / w_nat==0 / unweighted keep 1.0!
     n_id = 16
     p_cnt_small = 20
     id_rows = alpha - p_cnt_small  # 44
-    g_small = 0.125
-    w_small = float(n_id) * (g_small ** 2)
+    g_small = 1.0 / 64.0
+    w_small = float(n_id) * g_small
     x_unit = torch.randn(n_id, dim, generator=g)
-    h_nat_small = ((x_unit * g_small).double().T @ (x_unit * g_small).double()).float()
+    h_nat_small = ((x_unit * (g_small ** 0.5)).double().T @ (x_unit * (g_small ** 0.5)).double()).float()
     x_pri_small = torch.randn(p_cnt_small, dim, generator=g)
     h_pri_small = (x_pri_small.double().T @ x_pri_small.double()).float()
     raw_id = calibrate.combine_expert_hessians(
         h_nat_small, n_id, h_pri_small, p_cnt_small, width=dim, device="cpu",
         prior_weight_rows=p_cnt_small, weighted=True, w_nat=w_small, identity_rows=id_rows)
-    expected_id = (h_nat_small.double() + (g_small ** 2) * h_pri_small.double()
-                   + (g_small ** 2) * id_rows * torch.eye(dim, dtype=torch.float64))
+    expected_id = (h_nat_small.double() + g_small * h_pri_small.double()
+                   + g_small * id_rows * torch.eye(dim, dtype=torch.float64))
     torch.testing.assert_close(raw_id["H"].double(), expected_id, rtol=1e-6, atol=1e-7)
     # Without w_nat/n scaling on identity_rows, trace would be inflated by ~64x!
-    assert float(raw_id["H"].trace()) / (raw_id["count"] * dim) == pytest.approx(g_small ** 2, rel=0.3)
+    assert float(raw_id["H"].trace()) / (raw_id["count"] * dim) == pytest.approx(g_small, rel=0.3)
 
-    # Rescue mode (g = 1e-12): promoted to unit weight so identity_rows uses unscaled 1.0.
-    g_tiny = 1e-12
-    h_nat_tiny = ((x_unit * g_tiny).double().T @ (x_unit * g_tiny).double()).float()
+    # Rescue mode (g = 1e-24 -> sqrt(g) = 1e-12): promoted to unit weight so identity_rows uses unscaled 1.0.
+    g_tiny = 1e-24
+    h_nat_tiny = ((x_unit * (g_tiny ** 0.5)).double().T @ (x_unit * (g_tiny ** 0.5)).double()).float()
     raw_rescue = calibrate.combine_expert_hessians(
         h_nat_tiny, n_id, h_pri_small, p_cnt_small, width=dim, device="cpu",
-        prior_weight_rows=p_cnt_small, weighted=True, w_nat=float(n_id) * (g_tiny ** 2), identity_rows=id_rows)
-    expected_rescue = ((float(n_id) / (float(n_id) * (g_tiny ** 2))) * h_nat_tiny.double()
+        prior_weight_rows=p_cnt_small, weighted=True, w_nat=float(n_id) * g_tiny, identity_rows=id_rows)
+    expected_rescue = ((float(n_id) / (float(n_id) * g_tiny)) * h_nat_tiny.double()
                        + h_pri_small.double() + id_rows * torch.eye(dim, dtype=torch.float64))
     torch.testing.assert_close(raw_rescue["H"].double(), expected_rescue, rtol=1e-5, atol=1e-5)
 
@@ -824,11 +827,12 @@ def test_dead_expert_zero_natural_encodes_through_real_fitq2_ldlq(monkeypatch):
         intermediate = inter
         def name(self, e, p): return f"layer.0.mlp.experts.{e}.{p}"
         def capture(self, stage, chunk, w, gam, ws):
+            scale = gam.clamp_min(0.0).sqrt()[:, None]
             if stage == 0:
-                return chunk * gam[:, None]
+                return chunk * scale
             x = chunk.bfloat16()
             act = torch.nn.functional.silu(x @ w["gate_proj"].T) * (x @ w["up_proj"].T)
-            return act.float() * gam[:, None]
+            return act.float() * scale
 
     spec = calibrate.ExpertSpec(count=experts, top_k=top_k, width=width, group_size=4,
                                 stages=(("gate_proj", "up_proj"), ("down_proj",)),
@@ -855,10 +859,10 @@ def test_dead_expert_zero_natural_encodes_through_real_fitq2_ldlq(monkeypatch):
         assert "streams" in packed
 
 
-def test_curve_store_v4_refuses_legacy_schemas_and_corrupt_prior_metadata(tmp_path):
+def test_curve_store_v5_refuses_legacy_schemas_and_corrupt_prior_metadata(tmp_path):
     from mcq import curve, journal as journaling
-    assert curve.CurveStore.schema == "mcq-panel-curve-v4"
-    for legacy_schema in ("mcq-panel-curve-v1", "mcq-panel-curve-v2", "mcq-panel-curve-v3"):
+    assert curve.CurveStore.schema == "mcq-panel-curve-v5"
+    for legacy_schema in ("mcq-panel-curve-v1", "mcq-panel-curve-v2", "mcq-panel-curve-v3", "mcq-panel-curve-v4"):
         sub = tmp_path / legacy_schema
         store = curve.CurveStore(sub / "curve")
         journal = journaling.Journal(sub / "journal", store.root, dict(test=legacy_schema), store.files)
@@ -870,7 +874,7 @@ def test_curve_store_v4_refuses_legacy_schemas_and_corrupt_prior_metadata(tmp_pa
             store.index("layer-00")
         journal.close()
 
-    # Legacy v2 and v3 contracts inside a v4-schema CurveStore also fail closed.
+    # Legacy v2, v3, and v4 (g^2) contracts inside a v5-schema CurveStore also fail closed.
     for tag, legacy_contract in (
         ("v2-contract", {k: v for k, v in CONTRACT.identity().items()
                          if k not in ("expert_weighting", "expert_prior_samples")}
@@ -878,7 +882,11 @@ def test_curve_store_v4_refuses_legacy_schemas_and_corrupt_prior_metadata(tmp_pa
                 hessian_blend="normalized-sample-fraction-v2")),
         ("v3-contract", {k: v for k, v in CONTRACT.identity().items() if k != "expert_prior_samples"}
          | dict(row_order="natural-corpus-then-margin-top-deficit-v2",
-                hessian_blend="normalized-sample-fraction-all-stages-v3")),
+                hessian_blend="normalized-sample-fraction-all-stages-v3",
+                expert_weighting="native-gamma-sq-all-stages-v1")),
+        ("v4-g2-contract", CONTRACT.identity()
+         | dict(hessian_blend="smooth-bayesian-global-prior-all-stages-v4",
+                expert_weighting="native-gamma-sq-all-stages-v1")),
     ):
         sub_c = tmp_path / tag
         store_c = curve.CurveStore(sub_c / "curve")
@@ -892,7 +900,7 @@ def test_curve_store_v4_refuses_legacy_schemas_and_corrupt_prior_metadata(tmp_pa
             store_c.index("layer-00")
         journal_c.close()
 
-        # Legacy v2/v3 journals also fail closed on v4 resume.
+        # Legacy v2/v3/v4 (g^2) journals also fail closed on v5 resume.
         old_id = journaling.numeric_identity(
             source=dict(repo="test"), corpus="c", recipe=dict(adapter="synthetic"), fork_pin=dict(rev="1"),
             numeric_files=[], contract=legacy_contract)
@@ -905,8 +913,8 @@ def test_curve_store_v4_refuses_legacy_schemas_and_corrupt_prior_metadata(tmp_pa
         with pytest.raises(journaling.IdentityMismatch, match="different numeric identity"):
             journaling.Journal(jdir / "journal", jdir / "output", new_id, [])
 
-    # Unweighted routed group or bad prior metadata in v4 CurveStore fails closed in finish() and raw().
-    sub_u = tmp_path / "unweighted-v4"
+    # Unweighted routed group or bad prior metadata in v5 CurveStore fails closed in finish() and raw().
+    sub_u = tmp_path / "unweighted-v5"
     store_u = curve.CurveStore(sub_u / "curve")
     journal_u = journaling.Journal(sub_u / "journal", store_u.root, dict(test="unweighted"), store_u.files)
     store_u.resume(journal_u, CONTRACT)
@@ -925,7 +933,7 @@ def test_curve_store_v4_refuses_legacy_schemas_and_corrupt_prior_metadata(tmp_pa
         store_u.raw("layer-00", "e0.gate_proj", "A")
     journal_u.close()
 
-    # Tampered prior_weight_rows or missing stage0_prior fails closed in raw().
+    # Tampered prior_weight_rows or legacy weight_sq_sum without weight_sum fails closed in raw().
     sub_p = tmp_path / "tampered-prior"
     store_p = curve.CurveStore(sub_p / "curve")
     journal_p = journaling.Journal(sub_p / "journal", store_p.root, dict(test="tampered"), store_p.files)
@@ -939,6 +947,22 @@ def test_curve_store_v4_refuses_legacy_schemas_and_corrupt_prior_metadata(tmp_pa
     with pytest.raises(journaling.JournalCorrupt, match="curve prior weight differs"):
         store_p.raw("layer-00", "e0.gate_proj", "A")
     journal_p.close()
+
+    sub_w = tmp_path / "legacy-weight-sq"
+    store_w = curve.CurveStore(sub_w / "curve")
+    journal_w = journaling.Journal(sub_w / "journal", store_w.root, dict(test="legacy-weight-sq"), store_w.files)
+    store_w.resume(journal_w, CONTRACT)
+    store_w.slice("layer-00", {"e0.gate_proj": None}, "A", h, 4, routes)
+    store_w.set_stage0_prior("A", h, 4)
+    store_w.set_routed_meta({"e0.gate_proj": None}, stage=0, prior_weight_rows=8, weighted=True)
+    store_w.groups["e0.gate_proj"]["slices"]["A"]["weight_sq_sum"] = store_w.groups["e0.gate_proj"]["slices"]["A"].pop("weight_sum")
+    bad_wt_index = dict(schema=curve.CurveStore.schema, panel="p", contract=CONTRACT.identity(),
+                        lengths=dict(A=4), variants=["A"], modules={"e0.gate_proj": "e0.gate_proj"},
+                        groups=store_w.groups, stage0_prior=store_w.stage0_prior)
+    journal_w.seal("layer-00", dict(curve=dict(index=bad_wt_index, checksum=journaling.digest(bad_wt_index))))
+    with pytest.raises(journaling.JournalCorrupt, match="missing linear weight_sum"):
+        store_w.raw("layer-00", "e0.gate_proj", "A")
+    journal_w.close()
 
 
 def test_causal_pass_uses_default_2d_prior_end_to_end(tmp_path):
@@ -1100,12 +1124,13 @@ def test_stage0_and_stage1_smooth_global_prior_analytical_oracle_across_adapters
             return torch.empty((128, width), dtype=torch.float32, device=device)
         def name(self, e, p): return f"ungated.experts.{e}.{p}"
         def capture(self, stage, chunk, w, gam, ws):
+            scale = gam.clamp_min(0.0).sqrt()[:, None]
             if stage == 0:
                 out = ws[:len(chunk)]
-                torch.mul(chunk, gam[:, None], out=out)
+                torch.mul(chunk, scale, out=out)
                 return out
             act = torch.relu(chunk.bfloat16() @ w["up_proj"].T).square().float()
-            return act * gam[:, None]
+            return act * scale
         def down_input(self, chunk, w, ws):
             return torch.relu(chunk.bfloat16() @ w["up_proj"].T).square()
         def down(self, act, w, ws):
@@ -1162,19 +1187,33 @@ def test_stage0_and_stage1_smooth_global_prior_analytical_oracle_across_adapters
         buffers = encode.GatherBuffers.allocate(spec, "cpu")
         workspace = make_ws()
 
-        # 1. Verify capture(0) never mutates caller's chunk and workspace reuse has zero aliasing across all ops.
+        # 1. Verify capture(0/1) never mutate caller's chunk or gamma, apply sqrt(clamp_min(gamma, 0)),
+        #    and workspace reuse has zero aliasing across all ops.
         probe_x = hidden[:17].float()
         probe_snap = probe_x.clone()
         probe_g = gamma[:17, 0]
+        probe_g_snap = probe_g.clone()
         c0 = math.capture(0, probe_x, weights[0], probe_g, workspace).clone()
-        assert same_bits(probe_x, probe_snap), kind
-        assert same_bits(c0, probe_x * probe_g[:, None]), kind
+        assert same_bits(probe_x, probe_snap) and same_bits(probe_g, probe_g_snap), kind
+        assert same_bits(c0, probe_x * probe_g.clamp_min(0.0).sqrt()[:, None]), kind
+        assert not torch.allclose(c0, probe_x * probe_g[:, None]), kind
         c1 = math.capture(1, probe_x, weights[0], probe_g, workspace).clone()
+        assert same_bits(probe_g, probe_g_snap), kind
         fwd_reused = math.forward(probe_x, weights[0], workspace).clone()
         fwd_fresh = math.forward(probe_x, weights[0], make_ws()).clone()
         assert same_bits(fwd_reused, fwd_fresh), kind
         c1_fresh = math.capture(1, probe_x, weights[0], probe_g, make_ws()).clone()
         assert same_bits(c1, c1_fresh), kind
+        # Negative gamma clamps cleanly to zero without NaN or mutating gamma.
+        neg_g = torch.tensor([-0.5, 0.0, 0.25, 1.0], dtype=torch.float32)
+        neg_g_snap = neg_g.clone()
+        c0_neg = math.capture(0, probe_x[:4], weights[0], neg_g, workspace).clone()
+        c1_neg = math.capture(1, probe_x[:4], weights[0], neg_g, workspace).clone()
+        assert same_bits(neg_g, neg_g_snap), kind
+        assert bool(torch.isfinite(c0_neg).all()) and bool(torch.isfinite(c1_neg).all()), kind
+        assert torch.equal(c0_neg[:2], torch.zeros_like(c0_neg[:2])), kind
+        assert torch.equal(c1_neg[:2], torch.zeros_like(c1_neg[:2])), kind
+        assert same_bits(c0_neg[2], probe_x[2] * 0.5) and same_bits(c0_neg[3], probe_x[3]), kind
 
         # 2. Test BOTH N <= expert_prior_samples (full corpus) and N > expert_prior_samples (strided A_down).
         for prior_cap in (32_768, 96):
@@ -1205,23 +1244,23 @@ def test_stage0_and_stage1_smooth_global_prior_analytical_oracle_across_adapters
                 nat_rows, nat_gamma = bank.natural(e)
                 n = len(nat_rows)
                 x_nat = hidden[nat_rows].float()
-                w_nat = float(nat_gamma.double().square().sum().item()) if n else 0.0
+                w_nat = float(nat_gamma.sum(dtype=torch.float64).item()) if n else 0.0
 
-                # Stage 0 exact FP64 smooth Bayesian shrinkage oracle:
-                h_nat0 = (x_nat.double().T * nat_gamma.double().square()) @ x_nat.double() if n else None
+                # Stage 0 exact FP64 linear-g smooth Bayesian shrinkage oracle:
+                h_nat0 = (x_nat.double().T * nat_gamma.double()) @ x_nat.double() if n else None
                 oracle0 = ((float(alpha0) / tokens) * h_all_f64 if n == 0
                            else h_nat0 + (w_nat / n) * (float(alpha0) / tokens) * h_all_f64)
                 assert stage0[e]["count"] == n + alpha0 and stage0[e]["identity_rows"] == 0
                 torch.testing.assert_close(stage0[e]["H"].double(), oracle0, rtol=5e-5, atol=5e-5)
 
-                # Stage 1 exact FP64 strided A_down smooth Bayesian shrinkage oracle:
+                # Stage 1 exact FP64 linear-g strided A_down smooth Bayesian shrinkage oracle:
                 def down_inputs(rows_x):
                     ws_ref = make_ws()
                     return torch.cat([math.down_input(part, weights[e], ws_ref).float().clone()
                                       for part in rows_x.split(64)])
                 a_nat = down_inputs(x_nat) if n else None
                 a_prior = down_inputs(x_prior)
-                h_nat1 = (a_nat.double().T * nat_gamma.double().square()) @ a_nat.double() if n else None
+                h_nat1 = (a_nat.double().T * nat_gamma.double()) @ a_nat.double() if n else None
                 h_prior1 = a_prior.double().T @ a_prior.double()
                 oracle1 = ((float(alpha1) / p_count1) * h_prior1 if n == 0
                            else h_nat1 + (w_nat / n) * (float(alpha1) / p_count1) * h_prior1)
@@ -1248,7 +1287,8 @@ def test_stage0_and_stage1_zero_slack_peak_memory_and_workspace_accounting(monke
                   down_proj=torch.randn(width, inter, generator=g).bfloat16())
     w_f32 = {k: v.float() for k, v in w_bf16.items()}
 
-    # 1. Exact workspace bytes & 0-byte capture(0) allocation across all three SwiGLU adapters.
+    # 1. Exact workspace bytes & 0-byte capture(0/1) allocation across all three SwiGLU adapters.
+    gam_snap = gam.clone()
     for cls_ws, math, weights, expected_ws_bytes in (
         (glm5_flash._Workspace, glm5_flash._Experts("p.", width, inter, limit=5.0), w_bf16,
          rows * (width * (2 + 2) + inter * (4 + 2 + 4))),
@@ -1267,7 +1307,17 @@ def test_stage0_and_stage1_zero_slack_peak_memory_and_workspace_accounting(monke
         with cap_tracker:
             out = math.capture(0, chunk, weights, gam, ws)
         assert cap_tracker.peak == 0, (cls_ws, cap_tracker.peak)
-        assert same_bits(out, chunk * gam[:, None])
+        assert same_bits(gam, gam_snap)
+        assert same_bits(out, chunk * gam.clamp_min(0.0).sqrt()[:, None])
+        # Warm _gate_up cache once, then prove capture(1) also allocates 0 bytes on steady-state chunks.
+        _ = math.capture(1, chunk, weights, gam, ws)
+        cap1_tracker = _PeakStorageMode(ignore=(chunk, gam, ws.scaled_in, ws.fused, ws.activated, ws.scaled,
+                                                ws._gate_up, *weights.values()))
+        with cap1_tracker:
+            out1 = math.capture(1, chunk, weights, gam, ws)
+        assert cap1_tracker.peak == 0, (cls_ws, cap1_tracker.peak)
+        assert same_bits(gam, gam_snap)
+        assert same_bits(out1, math.down_input(chunk, weights, ws).float() * gam.clamp_min(0.0).sqrt()[:, None])
 
     # 2. Zero-slack blend & capture peak checks on BOTH stage 0 (shared H_all) and stage 1 (strided A_down).
     for w_dim in (128, 131, 300):
@@ -1414,7 +1464,9 @@ def test_all_routed_adapters_working_set_admits_on_rtx_and_gb10(tmp_path):
         ("v2_row.toml", 'row_order = "natural-corpus-then-margin-top-deficit-v2"\n'),
         ("v2_blend.toml", 'hessian_blend = "normalized-sample-fraction-v2"\n'),
         ("v3_blend.toml", 'hessian_blend = "normalized-sample-fraction-all-stages-v3"\n'),
+        ("v4_blend.toml", 'hessian_blend = "smooth-bayesian-global-prior-all-stages-v4"\n'),
         ("ew.toml", 'expert_weighting = "down-proj-only"\n'),
+        ("v1_ew.toml", 'expert_weighting = "native-gamma-sq-all-stages-v1"\n'),
         ("bad_samples.toml", 'expert_prior_samples = 0\n'),
     ):
         recipe = cli.Recipe.load(write_recipe(tmp_path / fname, bad_line))

@@ -302,12 +302,12 @@ def _analytical_hessians(snapshot: Path, prompts: list[torch.Tensor], work_dir: 
                         w_up = weights_here[e]["up_proj"]
                         w_down = weights_here[e]["down_proj"]
 
-                        # Stage 0 (gate_proj, up_proj): g^2-weighted natural H_nat + smooth global prior H_all.
+                        # Stage 0 (gate_proj, up_proj): linear g-weighted natural H_nat + smooth global prior H_all.
                         x_nat = bank.inputs[nat_rows]
                         if n:
-                            weighted_x0 = (x_nat.float() * nat_gamma[:, None].float()).double()
-                            h0_nat_64 = weighted_x0.T @ weighted_x0
-                            w_nat = float(nat_gamma.double().square().sum().item())
+                            x0_64 = x_nat.float().double()
+                            h0_nat_64 = (x0_64.T * nat_gamma.double()) @ x0_64
+                            w_nat = float(nat_gamma.sum(dtype=torch.float64).item())
                         else:
                             h0_nat_64 = None
                             w_nat = 0.0
@@ -315,7 +315,7 @@ def _analytical_hessians(snapshot: Path, prompts: list[torch.Tensor], work_dir: 
                         for part in ("gate_proj", "up_proj"):
                             expert_h[emath.name(e, part)] = (h0, count0, id0)
 
-                        # Stage 1 (down_proj): g^2-weighted natural SwiGLU H_nat + smooth strided global prior A_down.
+                        # Stage 1 (down_proj): linear g-weighted natural SwiGLU H_nat + smooth strided global prior A_down.
                         def _swiglu(x, _wg=w_gate, _wu=w_up, _lim=limit):
                             xb = x.to(torch.bfloat16)
                             gate = (xb @ _wg.T).clamp(max=_lim)
@@ -326,8 +326,8 @@ def _analytical_hessians(snapshot: Path, prompts: list[torch.Tensor], work_dir: 
                         alpha1 = min_expert_rows if min_expert_rows is not None else 2 * width1
                         if n:
                             act_nat = _swiglu(x_nat)
-                            weighted_nat = (act_nat.float() * nat_gamma[:, None].float()).double()
-                            h1_nat_64 = weighted_nat.T @ weighted_nat
+                            a1_64 = act_nat.float().double()
+                            h1_nat_64 = (a1_64.T * nat_gamma.double()) @ a1_64
                             reducer.add(e, [(act_nat @ w_down.T).to(torch.bfloat16)])
                         else:
                             h1_nat_64 = None
