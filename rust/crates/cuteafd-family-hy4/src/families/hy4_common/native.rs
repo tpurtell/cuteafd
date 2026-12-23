@@ -179,6 +179,10 @@ impl<'a> Hy4NativeLinear<'a> {
             StepPhase::Prefill => DispatchStep::Prefill,
         };
         match self {
+            // Bound for INT8 prefill, every prefill launch runs it, however few rows it has.
+            Self::Trellis { weights, projection } if phase == StepPhase::Prefill && projection.has_a8() => {
+                projection.local_a8(rows, input, weights, scratch, output, stream)
+            }
             Self::Trellis { weights, projection } => {
                 projection.local_from(rows, input, weights, scratch, InputStep::Rotate, dispatch, output, None, stream)
             }
@@ -222,6 +226,9 @@ impl<'a> Hy4NativeLinear<'a> {
             "Hy4 K-split native partial geometry mismatch"
         );
         match self {
+            Self::Trellis { weights, projection } if phase == StepPhase::Prefill && projection.has_a8() => {
+                projection.core_a8_into(rows, input, weights, scratch, output_f32, stream)
+            }
             Self::Trellis { weights, projection } => {
                 projection.core_into(rows, input, weights, scratch, output_f32, stream)
             }
@@ -393,7 +400,9 @@ impl<'a> Hy4NativeLinear<'a> {
 /// All compact-core projections owned by one coordinator rank, keyed by checkpoint stem (no `.weight`).
 #[derive(Default)]
 pub struct Hy4NativeCore<'a> {
-    linears: BTreeMap<String, Hy4NativeLinear<'a>>,
+    pub(crate) linears: BTreeMap<String, Hy4NativeLinear<'a>>,
+    /// The scratch a FITQ 2.0 core was resolved with. Every other core derives its own from the row count.
+    pub(crate) fitq2_scratch: Option<ProjectionScratchLayout>,
 }
 
 impl<'a> Hy4NativeCore<'a> {
@@ -595,10 +604,14 @@ impl<'a> Hy4NativeCore<'a> {
             );
         }
 
-        Ok(Self { linears })
+        Ok(Self { linears, fitq2_scratch: None })
     }
 
     pub fn scratch_layout(&self, rows: usize) -> Result<Option<ProjectionScratchLayout>> {
+        if let Some(layout) = &self.fitq2_scratch {
+            ensure!(layout.rows == rows, "the FITQ 2.0 core was resolved for {} rows, not {rows}", layout.rows);
+            return Ok(Some(layout.clone()));
+        }
         let mut merged: Option<ProjectionScratchLayout> = None;
         for (stem, linear) in &self.linears {
             if stem == HEAD_STEM {
@@ -839,55 +852,92 @@ pub fn dequant_kv_b_trellis_absorbed_with(
             weight_allocation(device, None, name, bytes, ArenaTag::weights(tags.transient_kv_b))
         })
     })?;
-    let projection = device.run(|| {
-        Projection::load_geometry_bits(
-            programs,
-            local_k,
-            local_n,
-            1,
-            core_layout.bits,
-            codebook(&weights),
-            local_k,
-            TrellisDType::Bf16,
-        )
-    })?;
-    let scratch_layout = ProjectionScratchLayout::new(local_k, local_n, local_k)?;
-    let scratch = Hy4NativeScratch::allocate_with(device, tags, Some(&scratch_layout), None)?;
+    let scratch = ProjectionScratchLayout::new(local_k, local_n, local_k)?;
+    decode_to_bf16(device, programs, &weights, &scratch, DecodedOrder::Absorbed { nope, v_dim }, tags, destination)
+        .with_context(|| proj.stem.clone())
+}
 
-    // Upload [kv_lora, kv_lora] BF16 identity matrix I; local(I) produces Y = I @ W^T = W^T [kv_lora, local_n].
+/// How [`decode_to_bf16`] lays out the matrix it decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodedOrder {
+    /// `kv_b_proj` as attention reads it: W_UK of every head, then W_UV of every head.
+    Absorbed { nope: usize, v_dim: usize },
+    /// Row by row, as a checkpoint stores a matrix.
+    Rows,
+}
+
+impl DecodedOrder {
+    /// Heads, W_UK rows and W_UV rows of a head, for `n` rows. A row-major matrix is one head: W_UK takes its first
+    /// row, and W_UV the rest, right behind it.
+    fn heads(self, n: usize) -> Result<[usize; 3]> {
+        match self {
+            Self::Absorbed { nope, v_dim } => {
+                let rows = nope + v_dim;
+                ensure!(nope > 0 && v_dim > 0 && n >= rows && n % rows == 0, "{n} kv_b rows are not whole heads of {rows}");
+                Ok([n / rows, nope, v_dim])
+            }
+            Self::Rows => {
+                ensure!(n > 1, "a matrix of {n} rows");
+                Ok([1, 1, n - 1])
+            }
+        }
+    }
+}
+
+/// Decode an encoded matrix to BF16 once, on the card: its programs multiply an identity matrix, which gives the
+/// transposed matrix, and `order` says how that goes into `destination`. `weights` hold whole rows (no split inputs).
+/// Everything but `destination` is free again on return.
+pub fn decode_to_bf16(
+    device: Device<'_>,
+    programs: &Programs<'_>,
+    weights: &CoreWeights<'_>,
+    scratch: &ProjectionScratchLayout,
+    order: DecodedOrder,
+    tags: Hy4NativeTags,
+    destination: Buffer,
+) -> Result<()> {
+    let [n, k] = weights.shape;
+    let [heads, nope, v_dim] = order.heads(n)?;
+    ensure!(weights.side == TrellisSide::Output, "a matrix with split inputs cannot be decoded alone");
+    ensure!(
+        destination.device_id == device.id && destination.bytes == k * n * 2,
+        "a decoded [{n}, {k}] BF16 matrix does not fill {} bytes on device {}",
+        destination.bytes,
+        destination.device_id
+    );
+    let projection = device.run(|| {
+        Projection::load_geometry_bits(programs, k, n, 1, weights.width(), codebook(weights), k, TrellisDType::Bf16)
+    })?;
+    let scratch = Hy4NativeScratch::allocate_with(device, tags, Some(scratch), None)?;
+
+    // Upload [k, k] BF16 identity matrix I; local(I) produces Y = I @ W^T = W^T [k, n].
     let one_bf16: u16 = 0x3F80;
-    let mut eye_bytes = vec![0u8; local_k * local_k * 2];
-    for i in 0..local_k {
-        let off = (i * local_k + i) * 2;
+    let mut eye_bytes = vec![0u8; k * k * 2];
+    for i in 0..k {
+        let off = (i * k + i) * 2;
         eye_bytes[off..off + 2].copy_from_slice(&one_bf16.to_le_bytes());
     }
     let eye = Allocation::new(device, eye_bytes.len(), Tag::workspace(tags.transient_eye))?;
-    let out = Allocation::new(device, local_k * local_n * 2, Tag::workspace(tags.transient_kv_b_out))?;
+    let out = Allocation::new(device, k * n * 2, Tag::workspace(tags.transient_kv_b_out))?;
     let stream = Stream::new(device)?;
-    let uk_bytes = local_heads * kv_lora * nope * 2;
-    ensure!(
-        destination.device_id == device.id && destination.bytes == local_k * local_n * 2,
-        "{}: absorbed KV-B arena extent mismatch",
-        proj.stem
-    );
     let submitted = device.run(|| {
         device.library.copy_h2d(eye.buffer, &eye_bytes)?;
-        projection.local_prefill(local_k, eye.buffer, &weights, scratch.scratch.as_ref().unwrap(), out.buffer, stream.raw)?;
+        projection.local_prefill(k, eye.buffer, weights, scratch.scratch.as_ref().unwrap(), out.buffer, stream.raw)?;
         // SAFETY: W^T is produced on this stream; the disjoint UK/UV views
         // exhaust the validated destination and the stream drains before return.
         unsafe {
             device.library.load_kvb_absorb_transposed(
                 out.buffer.ptr,
                 destination.ptr,
-                destination.ptr.wrapping_byte_add(uk_bytes),
-                local_heads,
+                destination.ptr.wrapping_byte_add(heads * k * nope * 2),
+                heads,
                 nope,
                 v_dim,
-                kv_lora,
+                k,
                 stream.raw,
             )
         }
     });
-    stream.drain_or_abort("Hy4 KV-B dequant/absorb");
+    stream.drain_or_abort("Hy4 load-time BF16 decode");
     submitted
 }

@@ -34,6 +34,8 @@ static struct { uint32_t ready; char event; } program_replies[FIXTURE_PROGRAM_CA
 static uint32_t draft_program_count;
 /* A launch of this program only writes `floats` ones through pointer `pointer`. */
 static struct { uint32_t pointer, floats; } program_fills[FIXTURE_PROGRAM_CAPACITY];
+/* The next launch of this program also writes `bytes` of `data` through pointer `pointer`. `data` outlives it. */
+static struct { uint32_t pointer; const void *data; size_t bytes; } program_writes[FIXTURE_PROGRAM_CAPACITY];
 /* Off unless a test records loads: then each loaded index is kept. Nothing else changes. */
 static int record_program_loads;
 static uint8_t program_loaded[FIXTURE_PROGRAM_CAPACITY];
@@ -93,6 +95,7 @@ int fixture_register_program(uint32_t index, const char *name, uint32_t pointers
     memset(info, 0, sizeof(*info));
     memset(&program_replies[index], 0, sizeof(program_replies[index]));
     program_fills[index].floats = 0;
+    program_writes[index].data = NULL;
     program_load_fail_status[index] = 0;
     program_load_fail_device[index] = -1;
     memcpy(info->name, name, strlen(name));
@@ -127,6 +130,14 @@ int fixture_fill_on_launch(uint32_t index, uint32_t pointer, uint32_t floats) {
     if (index >= draft_program_count || pointer >= draft_programs[index].pointers || !floats) return 1;
     program_fills[index].pointer = pointer;
     program_fills[index].floats = floats;
+    return 0;
+}
+
+int fixture_write_on_launch(uint32_t index, uint32_t pointer, const void *data, size_t bytes) {
+    if (index >= draft_program_count || pointer >= draft_programs[index].pointers || !data || !bytes) return 1;
+    program_writes[index].pointer = pointer;
+    program_writes[index].data = data;
+    program_writes[index].bytes = bytes;
     return 0;
 }
 
@@ -199,6 +210,12 @@ int32_t cuteafd_kernels_program_launch(uint32_t index, void *const *ptrs,
         for (uint32_t i = 0; i < np; ++i) rec->ptrs[i] = (uint64_t)(uintptr_t)ptrs[i];
         for (uint32_t i = 0; i < ns; ++i) rec->scalars[i] = scalars[i];
         if (trace_program_launches && host_emit_event) host_emit_event('k');
+    }
+    if (program_writes[index].data) {
+        void *out = ptrs[program_writes[index].pointer];
+        if (!out) return 1;
+        memcpy(out, program_writes[index].data, program_writes[index].bytes);
+        program_writes[index].data = NULL;
     }
     if (execute_bf16_linear && draft_programs[index].pointers >= 3 && draft_programs[index].scalars >= 1) {
         unsigned int k = 0, n = 0;

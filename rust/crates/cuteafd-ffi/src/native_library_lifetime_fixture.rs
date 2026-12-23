@@ -495,6 +495,19 @@ impl Fixture {
         Ok(())
     }
 
+    /// Make the next launch of registered program `index` also write `data` through its pointer `pointer`: the result
+    /// a card would leave there.
+    pub fn write_on_launch(&self, library: &NativeLibrary, index: usize, pointer: usize, data: &'static [u8]) -> Result<()> {
+        let kernels = self.kernels_lib(library)?;
+        // SAFETY: the fixture validates the index and keeps the address of data that is never freed.
+        let status = unsafe {
+            kernels.raw_library().get::<unsafe extern "C" fn(u32, u32, *const c_void, usize) -> i32>(b"fixture_write_on_launch")?(
+                u32::try_from(index)?, u32::try_from(pointer)?, data.as_ptr().cast(), data.len())
+        };
+        anyhow::ensure!(status == 0, "fixture rejected the output of program {index}");
+        Ok(())
+    }
+
     /// Start (or reset) capturing program launch arguments (pointers and scalars) on the fixture.
     pub fn record_program_launches(&self, library: &NativeLibrary) -> Result<()> {
         let kernels = self.kernels_lib(library)?;

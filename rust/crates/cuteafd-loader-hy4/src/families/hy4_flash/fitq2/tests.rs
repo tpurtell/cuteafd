@@ -9,7 +9,7 @@ use super::*;
 use crate::placement::families::hy4_flash::layer_modes;
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 
-fn package() -> &'static CheckpointView {
+pub(super) fn package() -> &'static CheckpointView {
     static PACKAGE: OnceLock<(tempfile::TempDir, CheckpointView)> = OnceLock::new();
     &PACKAGE.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
@@ -19,7 +19,7 @@ fn package() -> &'static CheckpointView {
     }).1
 }
 
-fn catalog() -> &'static Catalog {
+pub(super) fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| Catalog::open(package()).unwrap())
 }

@@ -179,6 +179,19 @@ extern "C" int32_t cuteafd_load_kvb_absorb(const void* kv_b, void* uk, void* uv,
   return 0;
 }
 
+// The rule of `absorb_transposed_kernel` in fp8_load_quant.cu.
+extern "C" int32_t cuteafd_load_kvb_absorb_transposed(const void* kv_b, void* uk, void* uv, int64_t heads,
+                                                      int64_t nope, int64_t v, int64_t lat, void* stream) {
+  (void)stream;
+  const auto* source = static_cast<const uint16_t*>(kv_b);
+  for (int64_t h = 0; h < heads; ++h) for (int64_t c = 0; c < lat; ++c) for (int64_t r = 0; r < nope + v; ++r) {
+    const uint16_t value = source[c * heads * (nope + v) + h * (nope + v) + r];
+    if (r < nope) static_cast<uint16_t*>(uk)[(h * lat + c) * nope + r] = value;
+    else static_cast<uint16_t*>(uv)[(h * v + r - nope) * lat + c] = value;
+  }
+  return 0;
+}
+
 extern "C" int32_t cuteafd_load_kvb_split_fp8(const void* kv_b, const void* grid, void* uk, void* uk_scale, void* uv,
                                               void* uv_scale, int64_t row0, int64_t heads, int64_t nope, int64_t v,
                                               int64_t lat, void* stream) {

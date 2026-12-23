@@ -269,7 +269,7 @@ impl Request {
         check.and_then(|()| match self {
             Self::Parts { core: Mode::Int8, .. } if !dense_int8(family, codebook) => Err(anyhow::anyhow!(
                 "{KEY}={self} needs an int8 dense core, and CuteAFD has one only for the FITQ and MUL1 checkpoints of \
-                 glm5_flash and qwen4_moe and the FITQ checkpoints of muse_glimmer, not for this {} checkpoint of {family}; \
+                 glm5_flash and qwen4_moe and the FITQ checkpoints of muse_glimmer and hy4_flash, not for this {} checkpoint of {family}; \
                  leave the core part at auto or set it to exact",
                 codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()))),
             _ => Ok(()),
@@ -283,12 +283,12 @@ fn dense_only_int8(family: &str) -> bool {
 }
 
 /// Whether `family` runs a dense core of a checkpoint in `codebook` with int8 prefill: FITQ's core and MUL1's dense
-/// core of GLM 5.3 Flash and Qwen4 MoE, and the FITQ2-K6 dense core of Muse-Glimmer.
+/// core of GLM 5.3 Flash and Qwen4 MoE, and FITQ's of Muse-Glimmer (FITQ2-K6) and Hy4-flash.
 pub fn dense_int8(family: &str, codebook: Option<cuteafd_loader_io::Exl3Codebook>) -> bool {
     use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
     match family {
         "glm5_flash" | "qwen4_moe" => codebook.is_some_and(|book| matches!(book, FitqF32 | Mul1)),
-        "muse_glimmer" => codebook.is_some_and(|book| book == FitqF32),
+        "muse_glimmer" | "hy4_flash" => codebook.is_some_and(|book| book == FitqF32),
         _ => false,
     }
 }
@@ -556,15 +556,16 @@ mod tests {
     }
 
     /// Of a per-part request, the routed part takes the plain check and `core:int8` needs a dense int8 core: FITQ's or
-    /// MUL1's, of GLM 5.3 Flash and Qwen4 MoE.
+    /// MUL1's, of GLM 5.3 Flash and Qwen4 MoE, or FITQ's of Hy4-flash.
     #[test]
     fn parts_are_checked_against_the_checkpoint_each() {
         use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
         use Mode as M;
         let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
-        for family in ["glm5_flash", "qwen4_moe", "deepseek_v41", "kimi_k3"] {
+        for family in ["glm5_flash", "qwen4_moe", "hy4_flash", "deepseek_v41", "kimi_k3"] {
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
-                let dense = matches!(family, "glm5_flash" | "qwen4_moe") && matches!(codebook, Some(FitqF32 | Mul1));
+                let dense = matches!(family, "glm5_flash" | "qwen4_moe") && matches!(codebook, Some(FitqF32 | Mul1))
+                    || family == "hy4_flash" && codebook == Some(FitqF32);
                 assert_eq!(dense_int8(family, codebook), dense, "{family} {codebook:?}");
                 for routed in [M::Auto, M::Exact] {
                     let asked = Request::Parts { core: M::Int8, routed }.check_checkpoint(snapshot, family, codebook);
