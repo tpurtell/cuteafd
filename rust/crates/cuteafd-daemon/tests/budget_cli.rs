@@ -689,6 +689,8 @@ const OPT_IN_PROGRAMS: &[(&str, &[&str])] =
 
 /// Why the installed sweeps cannot exercise an example config yet, if they cannot:
 /// - it pins no `MODEL_REVISION` (an unpublished draft) and no snapshot is installed;
+/// - it is an unpinned Hy4-flash FITQ 2.0 draft: the placement inputs have no programs for its expert
+///   codes, because an unpinned config selects none (release-scope.py), installed or not;
 /// - `programs` (when the sweep plans against one) lacks an opt-in program family its
 ///   installed checkpoint needs. The planner refuses such a launch; the reason names
 ///   what is missing.
@@ -702,6 +704,13 @@ fn draft_config_exemption(config: &std::collections::BTreeMap<&str, &str>, hf_ho
         return revision.is_none().then(|| format!("{model}: unpinned draft checkpoint is not installed"));
     };
     let family = installed_checkpoint_detect(&snapshot);
+    if revision.is_none() && family.id() == "hy4_flash" {
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(snapshot.join("config.json")).unwrap()).unwrap();
+        if config["quantization_config"]["quant_method"] == "fitq" {
+            return Some(format!("{model}: unpinned FITQ 2.0 draft has no programs in the placement inputs"));
+        }
+    }
     let (_, required) = OPT_IN_PROGRAMS.iter().find(|(id, _)| *id == family.id())?;
     let programs = programs?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(programs).unwrap()).unwrap();
@@ -721,6 +730,28 @@ fn draft_config_exemption_covers_an_absent_checkpoint_only_when_unpinned() {
     // A pinned checkpoint that is missing stays a failure, never an exemption.
     assert!(draft_config_exemption(&config(&[("MODEL_ID", "test/live"), ("MODEL_REVISION", "abc")]),
         home.path(), None).is_none());
+}
+
+#[test]
+fn hy4_flash_fitq_draft_is_exempt_only_until_it_is_pinned() {
+    let home = tempfile::tempdir().unwrap();
+    let (model, revision) = ("test/Hy4-flash-draft", "0123456789abcdef0123456789abcdef01234567");
+    let cache = cuteafd_loader_io::model_cache_dir(home.path(), model);
+    let snapshot = cache.join("snapshots").join(revision);
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::create_dir_all(cache.join("refs")).unwrap();
+    std::fs::write(cache.join("refs/main"), revision).unwrap();
+    let write = |method: &str| std::fs::write(snapshot.join("config.json"), serde_json::json!({
+        "model_type": "hy_v4_flash", "architectures": ["HYV4FlashForConditionalGeneration"],
+        "quantization_config": {"quant_method": method}}).to_string()).unwrap();
+    let draft = [("MODEL_ID", model)].into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    let pinned = [("MODEL_ID", model), ("MODEL_REVISION", revision)].into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    write("fitq");
+    assert!(draft_config_exemption(&draft, home.path(), None).unwrap().contains("unpinned FITQ 2.0 draft"));
+    assert!(draft_config_exemption(&pinned, home.path(), None).is_none());
+    write("exl3");
+    assert!(draft_config_exemption(&draft, home.path(), None).is_none());
 }
 
 #[test]

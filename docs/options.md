@@ -777,7 +777,12 @@ Hy4-flash (`hy4_flash`, `hy_v4_flash`) exposes `cuteafd serve --family hy4_flash
 Spark expert peers (#2478). `DECODE_ROWS=auto` resolves to 64; plan and serve
 refuse larger budgets because the Hy4-flash split-K decode exports cover at
 most 64 rows on either topology. Scratch is charged for the resolved budget.
-Routed LatentMoE layers use MUL1 EXL3 (`hy4f:exl3-k45-mul1`).
+Routed LatentMoE layers use MUL1 EXL3 (`hy4f:exl3-k45-mul1`), or the native FITQ 2.0 slot programs for the
+codes of a FITQ 2.0 package (`hy4f:exl3-k<codes>-fitq`). Default and release builds do not have the FITQ 2.0
+programs for packages with a 5.5-bit expert code (`q3k5p5`): `./wip.sh --config CONFIG` picks them from the package,
+and `CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES` / `CUTEAFD_WIP_EXPERT_FAMILIES` name them by hand
+([how to start one](models/hy4_flash.md#fitq-20-package)). FITQ 2.0 experts run on 1 or 2 RTX with 0, 1, 2 or 4
+Sparks and always decode in 16 bits.
 `EXPERT_USAGE=on` (default) counts the canonical rank-0 routes, including Spark
 routes but excluding graph startup and TP2 replicas; `off` omits its owners.
 `CONSOLE_TEXT=off` disables console token text even for unlocked viewers.
@@ -1930,8 +1935,8 @@ Flash (once GLM FITQ 2.0 serving lands), `rtx:int8` is the only INT8 decode mode
     reason.
 - **Checkpoints with three or more expert codes,** or two codes that no pair program decodes, run general programs that
   read each layer's codes at launch, up to four codes in a layer. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0
-  checkpoints. Qwen4 MoE and NemoChonk have these programs; GLM 5.3 Flash has its 3–4 code slot programs prepared, but
-  GLM Flash FITQ 2.0 cannot be launched yet (`#1133`) and has no INT8 decode on slot packages; other families refuse
+  checkpoints. Qwen4 MoE, NemoChonk and Hy4-flash (16-bit decode only) have these programs; GLM 5.3 Flash has its
+  3–4 code slot programs prepared, but GLM Flash FITQ 2.0 cannot be launched yet (`#1133`) and has no INT8 decode on slot packages; other families refuse
   such a checkpoint by name. On Qwen4 MoE they have the same choices for `EXL3_DECODE`. On
   NemoChonk slot packages accept `EXL3_DECODE=core:int8` for the dense core while routed experts stay at 16 bits until
   paired 2× RTX whole-step measurements complete. A bundled MTP drafter picks its

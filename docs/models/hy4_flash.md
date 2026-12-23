@@ -11,7 +11,7 @@ A FITQ 2.0 package stores its Engram tables in BF16 and may store its vision tow
 engine runs neither. Both come from a second checkpoint, by default the one above
 (`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be downloaded too. Its FP8 tables are
 61.5 GiB of page cache, as when that checkpoint is served itself. `ENGRAM_PLACEMENT=spark` is
-refused. Loading the FITQ 2.0 weights themselves is not supported yet.
+refused. How to start such a package: [FITQ 2.0 package](#fitq-20-package).
 
 On two RTX GPUs, `ATTENTION_PLACEMENT=auto` (default) resolves to mixed
 placement through the family resolver: ContextSplit (`context`) on the 12
@@ -35,6 +35,37 @@ the [benchmarks index](../../benchmarks/README.md#hy4-flash). The
 from the active published matrix (#1008); Spark serving support, starting
 configs, and archived reports stay in the
 [benchmarks index](../../benchmarks/README.md#hy4-flash).
+
+## FITQ 2.0 package
+
+`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw` (native FITQ 2.0 experts and core, #1155) is not published yet, and
+its speed and quality are not measured yet. Its starting configs are for qualification:
+
+| Layout | Starting config |
+|---|---|
+| 1 RTX PRO 6000, no Sparks | [Min](../../examples/configs/hy4-flash-fitq2-4bpw-min.config) |
+| 2 RTX PRO 6000, no Sparks | [Max](../../examples/configs/hy4-flash-fitq2-4bpw-max.config) |
+| 1 RTX PRO 6000 + 1, 2 or 4 Sparks | [One Spark](../../examples/configs/hy4-flash-fitq2-4bpw-1rtx-1spark.config) (set `SPARK_COUNT` and the hosts) |
+
+Three Sparks are refused. With two RTX every expert layer fits on the cards, so the planner uses no Sparks
+unless `RTX_EXPERT_LAYERS` moves layers to them.
+
+Two things have to be there before the first start:
+
+1. The second checkpoint with the FP8 Engram tables and the vision tower. The launcher names the exact
+   revision and the download command if it is missing.
+2. A build with the package's expert programs. Release images have none for this package: the programs with
+   a 5.5-bit expert code (`q3k5p5`) are only built on request. `wip.sh` reads the package's codes and
+   chooses the programs itself; leave out `--role coordinator` for a layout with Sparks:
+
+```bash
+./wip.sh --slot SLOT --role coordinator --config examples/configs/hy4-flash-fitq2-4bpw-min.config
+./run.sh --config examples/configs/hy4-flash-fitq2-4bpw-min.config --wip SLOT --dry-run
+./run.sh --config examples/configs/hy4-flash-fitq2-4bpw-min.config --wip SLOT
+```
+
+Prefill runs in INT8 on the RTX cards and in 16 bits on Sparks (`EXL3_PREFILL=auto`); `EXL3_PREFILL=exact`
+runs all of it in 16 bits. Decode always runs in 16 bits: `EXL3_DECODE` is not a key of this family.
 
 ## Vision
 

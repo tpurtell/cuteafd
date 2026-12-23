@@ -1779,6 +1779,8 @@ if [[ "$family" == hy4_flash ]]; then
     [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
       release_die "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
     engram_source_select "$model" "$HY4_FLASH_ENGRAM_MODEL" "$HY4_FLASH_ENGRAM_MODEL_REVISION"
+    # Release images have no FITQ 2.0 programs for Hy4-flash.
+    build_hint="$model needs expert programs that release images do not have: build a slot that has them (./wip.sh --slot SLOT --config CONFIG, which reads the checkpoint's codes), then start with ./run.sh --config CONFIG --wip SLOT"
   else
     engram_source_refuse "$model"
   fi
@@ -3850,7 +3852,15 @@ audio_encoder_hash=""
   plan_json="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
     "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
     "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
-    --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}")"
+    --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}")" || {
+      plan_status=$?
+      # An older image does not know the package at all; its own message names another cause.
+      [[ -z "${build_hint:-}" || -n "$wip_slot" ]] || echo "cuteafd release: $build_hint" >&2
+      exit "$plan_status"
+    }
+  if [[ -n "${build_hint:-}" ]] && jq -e 'any(.report.hints[]?; tostring | contains("no expert programs"))' <<<"$plan_json" >/dev/null; then
+    echo "cuteafd release: $build_hint" >&2
+  fi
   release_validate_deployment "$plan_json" "$checkpoint_family" ||
     { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }
   RELEASE_RECLAIM_ARGS=()

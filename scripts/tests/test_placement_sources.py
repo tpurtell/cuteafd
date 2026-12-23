@@ -116,6 +116,23 @@ def test_placement_job_specs_match_what_the_exporters_derive():
             assert has_p3c_flag == expects_p3c, (kind, name, extra)
 
 
+def test_an_unpinned_draft_config_selects_no_programs(tmp_path, monkeypatch):
+    """#1184: the job list must not depend on whether an unpublished package is installed on the host."""
+    publisher = _publisher()
+    scope = publisher.load('placement_scope', ROOT / 'scripts/build/release-scope.py')
+    monkeypatch.setenv('HF_HOME', str(tmp_path))
+    monkeypatch.setenv('HF_HUB_OFFLINE', '1')
+    config = 'examples/configs/hy4-flash-fitq2-4bpw-min.config'
+    assert config in publisher.live_configs()
+    family, _, scopes = scope.entry_scopes(ROOT, {'config': config, 'set': {}})
+    assert family == 'hy4_flash' and not scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES']
+    # A release entry still has to know its programs, and a pinned config its checkpoint.
+    for entry in ({'name': 'card', 'config': config, 'set': {}},
+                  {'config': config, 'set': {'MODEL_REVISION': 'a' * 40}}):
+        with pytest.raises(ValueError, match='fitq_manifest.json is missing'):
+            scope.entry_scopes(ROOT, entry)
+
+
 def test_ernie55f_ordinary_and_target_candidate_placement_are_exact():
     publisher = _publisher()
     ordinary = {name: (exporter, args) for name, exporter, args in JOBS['all']}

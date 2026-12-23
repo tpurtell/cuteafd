@@ -47,6 +47,7 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-flash-exl3-k4-mc-k8-max.config", "hy4-flash-exl3-k4-mc-k6-max.config",
                  "hy4-flash-exl3-k4-mc-fp8-max.config", "hy4-flash-exl3-k4-mc-1rtx-1spark.config",
                  "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
+                 *(f"hy4-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
                  "hy4-exl3-k4-mc-fp8-max.config",
@@ -1702,6 +1703,36 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
             for rank in range(int(sparks)):
                 assert values[f"SPARK_{rank}_HOST"] == f"REPLACE-ME-spark-{rank}"
                 assert values[f"SPARK_{rank}_LANE_A"] == f"192.0.2.{rank + 1}"
+
+
+HY4F_FITQ2 = "wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw"
+
+
+def test_hy4_flash_fitq2_configs_are_unpinned_until_the_package_is_published() -> None:
+    """#1184: without a pin, the installed sweeps skip an absent package (budget_cli.rs draft_config_exemption).
+
+    When it is published, pin MODEL_REVISION in all three configs and drop FAMILY.
+    """
+    profiles = {"min": ("1", "0", "local"), "max": ("2", "0", "local"), "1rtx-1spark": ("1", "1", "spark")}
+    readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
+    guide = (ROOT / "docs/models/hy4_flash.md").read_text()
+    assert {path.name for path in EXAMPLES.glob("*.config") if keys(path)["MODEL_ID"] == HY4F_FITQ2} == {
+        f"hy4-flash-fitq2-4bpw-{size}.config" for size in profiles}
+    for size, (rtx, sparks, backend) in profiles.items():
+        name = f"hy4-flash-fitq2-4bpw-{size}.config"
+        values = keys(EXAMPLES / name)
+        assert "MODEL_REVISION" not in values and values["FAMILY"] == "hy4_flash", name
+        assert (values["RTX_GPUS"], values["SPARK_COUNT"], values["EXPERT_BACKEND"]) == (rtx, sparks, backend), name
+        # Its Engram source is the launcher's default; decode has no INT8 choice in this family.
+        assert not {"ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys(), name
+        # Never a revision that exists only locally.
+        text = (EXAMPLES / name).read_text()
+        assert "0" * 24 not in text and "not measured yet" in " ".join(text.replace("#", " ").split()), name
+        assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
+        for token in PRIVATE:
+            assert token not in text, f"{name} contains private token {token}"
+    # Nothing is listed as released before it is published.
+    assert HY4F_FITQ2 not in (ROOT / "benchmarks/current-matrix.json").read_text()
 
 
 def qwen4_moe_k4_config(codebook: str, size: str) -> str:

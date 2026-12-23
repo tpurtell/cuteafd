@@ -1236,6 +1236,15 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
                                     continue;
                                 }
                                 let entry: FitqTensorEntry = map.next_value()?;
+                                // Hy4-flash names an expert's input signs like the expert itself.
+                                if entry.kind == "signs" {
+                                    if entry.code.is_some() {
+                                        return Err(M::Error::custom(format!(
+                                            "{MANIFEST}: {name} signs tensor cannot declare packed code"
+                                        )));
+                                    }
+                                    continue;
+                                }
                                 if entry.layer < 0
                                     || (entry.layer as usize) >= expected.backbone_layers
                                 {
@@ -1399,7 +1408,13 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
                                     )));
                                 }
                                 match entry.kind.as_str() {
-                                    "exact" | "signs" => {
+                                    "int8row" if entry.layer != -1 => {
+                                        return Err(M::Error::custom(format!(
+                                            "{MANIFEST}: {name} int8row tensor belongs to no layer, not to layer {}",
+                                            entry.layer
+                                        )));
+                                    }
+                                    "exact" | "signs" | "int8row" => {
                                         if entry.code.is_some() {
                                             return Err(M::Error::custom(format!(
                                                 "{MANIFEST}: {name} {} tensor cannot declare packed code",
@@ -3575,6 +3590,51 @@ mod tests {
         let p = config_precision_in(&cfg, Some(plain8_dir.path())).unwrap();
         assert_eq!(p.expert_bpw, 8.0);
         assert_eq!(p.tier, Tier::Strict);
+    }
+
+    /// The record forms of a Hy4-flash package: fused `gate_up`, one shared sign record per layer, one sign
+    /// record per expert that is named like the expert, and an 8-bit table for the embedding.
+    #[test]
+    fn fitq2_expert_signs_and_int8_rows_do_not_count_as_weights() {
+        let cfg = fitq2_qwen_config(1, 2);
+        let tensors = json!({
+            "in.lm_head": {"kind": "signs", "layer": -1, "role": "signs", "shape": [512]},
+            "lm_head.weight": {"kind": "packed", "code": "fq6", "layer": -1, "role": "proj", "shape": [1024, 512]},
+            "model.embed_tokens.weight": {"kind": "int8row", "layer": -1, "role": "embedding", "shape": [1024, 512]},
+            "in.model.layers.0.mlp.experts.gate_up": {"kind": "signs", "layer": 0, "role": "signs", "shape": [512]},
+            "in.model.layers.0.mlp.experts.0.down": {"kind": "signs", "layer": 0, "role": "signs", "shape": [256]},
+            "in.model.layers.0.mlp.experts.1.down": {"kind": "signs", "layer": 0, "role": "signs", "shape": [256]},
+            "model.layers.0.mlp.experts.0.gate_up": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "proj", "shape": [512, 512]},
+            "model.layers.0.mlp.experts.0.down": {"kind": "packed", "code": "fq5p5", "layer": 0, "role": "proj", "shape": [512, 256]},
+            "model.layers.0.mlp.experts.1.gate_up": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "proj", "shape": [512, 512]},
+            "model.layers.0.mlp.experts.1.down": {"kind": "packed", "code": "fq5p5", "layer": 0, "role": "proj", "shape": [512, 256]}
+        });
+        let resolve = |config: &Value, tensors: Value| {
+            let dir = tempfile::tempdir().unwrap();
+            write_fitq2_precision_fixture(dir.path(), config, &fitq2_manifest(tensors));
+            config_precision_in(config, Some(dir.path()))
+        };
+        // Two thirds of the expert weights at 3.5 bits, one third at 5.5.
+        let bits = resolve(&cfg, tensors.clone()).unwrap().expert_bpw;
+        assert!((bits - 12.5 / 3.0).abs() < 1e-12, "got {bits}");
+
+        // A sign record never stands in for the expert's weights, and has no code.
+        let mut missing = tensors.clone();
+        missing.as_object_mut().unwrap().remove("model.layers.0.mlp.experts.1.down");
+        assert!(resolve(&cfg, missing).is_err());
+        let mut coded = tensors;
+        coded["in.model.layers.0.mlp.experts.0.down"]["code"] = json!("fq6");
+        assert!(resolve(&cfg, coded).is_err());
+
+        // A dense model may store its embedding the same way, but no layer's weights.
+        let dense = fitq2_dense_config("future_dense", 1);
+        let core = json!({"kind": "packed", "code": "fq6", "layer": 0, "role": "core", "shape": [512, 256]});
+        let table = |name: &str, layer: i64| json!({
+            "model.layers.0.mlp.down_proj.weight": core.clone(),
+            name: {"kind": "int8row", "layer": layer, "role": "embedding", "shape": [1024, 256]}
+        });
+        assert_eq!(resolve(&dense, table("model.embed_tokens.weight", -1)).unwrap().expert_bpw, 6.0);
+        assert!(resolve(&dense, table("model.layers.0.mlp.up_proj.weight", 0)).is_err());
     }
 
     #[test]

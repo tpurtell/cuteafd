@@ -183,6 +183,10 @@ def entry_scopes(repo, entry, environ=None):
     # Resource reservations do not override smoke's config/set topology.
     if entry.get('family'):
         values['FAMILY'] = entry['family']
+    # The config inventory (export-placement-inputs.py) passes bare configs. A draft without a pinned
+    # checkpoint selects no programs there: they would depend on what is installed on the host.
+    if 'name' not in entry and not values.get('MODEL_REVISION'):
+        return wip.config_family(values), values, wip.family_scopes([], wip.read_config)
     with _scoped_hf_environ(environ):
         # The pinned local Nano qualification profiles also feed offline placement
         # inventories. Only this exact checkpoint can supply a missing config.
