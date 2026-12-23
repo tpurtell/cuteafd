@@ -406,14 +406,8 @@ impl SparkAdmission {
                 .require_a8()
                 .context("FITQ 2.0 Spark INT8 rejected by checkpoint manifest")?;
         }
-        if programs.decode.routed() {
-            // The slot class spans the whole backbone, even when the offending layer
-            // lives on RTX. Paired plans also carry any empty sibling tier.
-            let mut tiers: BTreeSet<_> = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?
-                .into_values().flatten().collect();
-            tiers.extend(ranks.iter().flat_map(|r| r.plans).flat_map(|p| &p.tiers).map(|t| t.marker as usize));
-            programs.check_decode_tiers(&tiers.into_iter().collect::<Vec<_>>())?;
-        }
+        fitq2::check_spark_decode_tiers(view, programs,
+            ranks.iter().flat_map(|r| r.plans).flat_map(|p| &p.tiers).map(|t| t.marker as usize))?;
         model.validate(geometry)?;
         let selection = Self::selection(view, geometry, working, world, &model, None, None)?
             .with_fitq_programs(programs)?;

@@ -773,6 +773,25 @@ impl Experts {
                         source.family
                     );
                 }
+                if !layers.is_empty() {
+                    let programs = selection.fitq_programs().context(
+                        "FITQ 2.0 Spark selection must seal FITQ routed program policy",
+                    )?;
+                    ensure!(!programs.prefill.routed() || source.family != "nemochonk",
+                        "NemoChonk native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
+                    crate::shared::experts::exl3::fitq2::check_spark_decode_tiers(
+                        &source.view, programs, source.tiers.iter().copied(),
+                    )?;
+                    if programs.staging_policy().routed() {
+                        source
+                            .view
+                            .fitq2()
+                            .context("FITQ 2.0 manifest missing")?
+                            .a8
+                            .require_a8()
+                            .context("FITQ 2.0 Spark INT8 rejected by checkpoint manifest")?;
+                    }
+                }
                 local::apply_worker_selection(
                     config,
                     selection,
@@ -791,23 +810,6 @@ impl Experts {
                             == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
                     "FITQ 2.0 Spark worker forbids EXLR8 options"
                 );
-                if !layers.is_empty() {
-                    let programs = config.fitq_programs.context(
-                        "FITQ 2.0 Spark selection must seal FITQ routed program policy",
-                    )?;
-                    ensure!(!programs.prefill.routed() || source.family != "nemochonk",
-                        "NemoChonk native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
-                    programs.check_decode_tiers(&source.tiers)?;
-                    if programs.staging_policy().routed() {
-                        source
-                            .view
-                            .fitq2()
-                            .context("FITQ 2.0 manifest missing")?
-                            .a8
-                            .require_a8()
-                            .context("FITQ 2.0 Spark INT8 rejected by checkpoint manifest")?;
-                    }
-                }
                 Ok(())
             }
         }
@@ -3246,6 +3248,29 @@ mod fitq2_service_tests {
             let err = crate::shared::placement::SparkAdmission::plan_fitq2_remote_workers(
                 &view, geometry, &working, 2, model.clone(), programs, &[]).err().context("unsupported code admitted")?;
             assert!(err.is::<NoInt8>(), "{err:#}");
+            if code == "fq5" {
+                use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q3K5, fitq2::slots::SlotClass};
+
+                let mut cfg = test_service_config(dir.path().to_owned(), dir.path().join("libcuteafd_native.so"), None, 2, 0)?;
+                let experts = Experts::open(&cfg, &view, "nemochonk")?;
+                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected native FITQ") };
+                assert_eq!(source.tiers, SlotClass::H.menu());
+                assert!(!source.tiers.contains(&FITQ_Q3K5));
+                let id = WorkerIdentity::from_view_programs(&view, geometry, cfg.spark_world()?, None, None)?;
+                let selection = WorkerSelection::new(id, &[1])?;
+                let int8 = selection.clone().with_model(model.clone())?.with_fitq_programs(programs)?;
+                let err = experts.admit_selection(&mut cfg, &int8).unwrap_err();
+                assert!(err.is::<NoInt8>(), "{err:#}");
+                assert!(cfg.fitq_programs.is_none() && cfg.selected_layers.is_none());
+
+                let exact = selection.with_model(ModelAdmission {
+                    executions: cuteafd_core::SparkExecutions::admit(&[64], 64, 64, 1, &cuteafd_core::EXL3_CAPACITIES)?,
+                    ..model.clone()
+                })?.with_fitq_prefill(Policy::Exact);
+                experts.admit_selection(&mut cfg, &exact)?;
+                let (layers, _) = source.plan_rank_staging(&cfg, ExpertTileOrder::InputMajor)?;
+                assert!(layers[0].1.tiers.iter().any(|t| t.marker as usize == FITQ_Q3K5));
+            }
         }
         Ok(())
     }
