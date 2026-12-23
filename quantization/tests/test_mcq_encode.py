@@ -401,10 +401,16 @@ def routed_layer(*, tranches=None, selected=slice(None)):
     scores = torch.sigmoid(torch.randn(300, synthetic.EXPERTS, generator=g))
     ids = scores.topk(synthetic.TOP_K, dim=1, sorted=False).indices
     gamma = scores.gather(1, ids)
-    near, near_gamma = calibrate.candidate_routes(scores, scores, ids, norm_topk_prob=False, scale=1.0)
-    batch = tuple(t[selected] for t in (hidden, ids, gamma, near, near_gamma))
+    cutoff = calibrate.route_cutoff(scores, ids)
+    batch = tuple(t[selected] for t in (hidden, ids, gamma, cutoff))
+    selected_scores = scores[selected]
+
+    def scorer(inputs, cold):
+        for chunk in selected_scores[:, cold].split(48):
+            yield chunk
     bank = calibrate.ExpertBank([batch], tokens=len(batch[0]), width=synthetic.HIDDEN, tranches=tranches,
-                                experts=synthetic.EXPERTS, top_k=synthetic.TOP_K, device="cpu", minimum=64)
+                                experts=synthetic.EXPERTS, top_k=synthetic.TOP_K, device="cpu", minimum=64,
+                                scorer=scorer)
     math = synthetic.Math(0)
     tensors = {}
     for expert in range(synthetic.EXPERTS):
@@ -482,10 +488,9 @@ def test_panel_curve_matches_independent_expert_captures(tmp_path):
                 if recovery is None:
                     assert region.start == region.stop
                 else:
-                    rows, scales, ranks = recovery
+                    rows, margins = recovery
                     assert torch.equal(rows, selected[near.rows[region]])
-                    assert torch.equal(scales, near.gamma[region])
-                    assert torch.equal(ranks, near.ranks[region])
+                    assert torch.equal(margins, near.margins[region])
 
 
 def fit_layer(workers, codecs=None, commit=None):

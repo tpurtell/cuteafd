@@ -609,16 +609,24 @@ class Adapter:
             chunk_rows=CHUNK_ROWS)
 
     def routes(self, module, context):
-        """The native unsorted top eight, then candidates ranked with the same correction bias."""
+        """The native unsorted top eight and per-token rank-k cutoff in the bias-corrected score space."""
         gate = module.mlp.gate
         for _, record in context.state["mlp"].records("normalized", device=context.device):
             hidden = record["normalized"].reshape(-1, self.width)
             logits, gamma, ids = gate(hidden)
-            scores = logits.sigmoid()
-            near, near_gamma = calibrate.candidate_routes(
-                scores, scores + gate.e_score_correction_bias, ids, groups=1, topk_group=1,
-                norm_topk_prob=True, scale=self.config["routed_scaling_factor"])
-            yield hidden, ids, gamma, near, near_gamma
+            choice = logits.sigmoid() + gate.e_score_correction_bias
+            yield hidden, ids, gamma, calibrate.route_cutoff(choice, ids)
+
+    def cold_scores(self, module, context):
+        """Score only cold experts in GLM Flash's bias-corrected sigmoid ranking space."""
+        gate = module.mlp.gate
+
+        def score(inputs, cold):
+            weight = gate.weight[cold].float()
+            bias = gate.e_score_correction_bias[cold].float()
+            for chunk in inputs.split(CHUNK_ROWS):
+                yield F.linear(chunk.float(), weight).sigmoid() + bias
+        return score
 
     def expert_math(self, module, context):
         return _Experts(self._layer_prefix(self._index(context.unit)), self.width,

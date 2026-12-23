@@ -1023,14 +1023,12 @@ class Adapter:
                 hook.remove()
 
     def _route(self, gate, normalized):
-        """The vendor router's top-k and BF16 routing weights, then the next k by the same softmax:
-        ``(ids, gamma, near, near_gamma)`` of one record's MoE input. Calls the gate's ``forward``, which
+        """The vendor router's top-k, FP32 native weights, and per-token rank-k logit cutoff:
+        ``(ids, gamma, cutoff)`` of one record's MoE input. Calls the gate's ``forward``, which
         the recorder's stop hook on the gate module does not see."""
         logits, gamma, ids = gate.forward(normalized.reshape(-1, self.width))
-        probs = F.softmax(logits, dtype=torch.float, dim=-1)       # the router's own probabilities
-        near, near_gamma = calibrate.candidate_routes(probs, probs, ids,
-                                                      norm_topk_prob=self.config.norm_topk_prob, scale=1.0)
-        return ids, gamma.float(), near, near_gamma
+        cutoff = calibrate.route_cutoff(logits.float(), ids)
+        return ids, gamma.float(), cutoff
 
     def _recorded(self, module, context, stores, keys, feed=None):
         """Every record's recording forward, two at once (``calibrate.ordered_streams``), in corpus
@@ -1148,7 +1146,7 @@ class Adapter:
             stages=EXPERT_STAGES, bits=self.expert_bits, input_dtype=torch.bfloat16, chunk_rows=CHUNK_ROWS)
 
     def routes(self, module, context):
-        """The vendor router's top-k and BF16 routing weights, then the next k by the same softmax."""
+        """The vendor router's native top-k, FP32 routing weights, and per-token rank-k logit cutoff."""
         # Computed in the recording forward (``_route``); ``_recorded`` appends a record's routes and its MoE
         # input together, so both are in corpus order. Each record's routes are dropped once yielded.
         routes, inputs = context.state.pop("routes"), context.state["mlp"]
@@ -1157,6 +1155,16 @@ class Adapter:
         routes.reverse()
         for _, record in inputs.records("normalized", device=context.device):
             yield record["normalized"].reshape(-1, self.width), *routes.pop()
+
+    def cold_scores(self, module, context):
+        """Score only cold experts in the router's native logit space (``log(p_e / p_(k))`` margin)."""
+        gate = module.block.mlp.gate
+
+        def score(inputs, cold):
+            weight = gate.weight[cold]
+            for chunk in inputs.split(CHUNK_ROWS):
+                yield F.linear(chunk.to(weight.dtype), weight).float()
+        return score
 
     def expert_math(self, module, context):
         c = self.config

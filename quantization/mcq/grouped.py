@@ -1,17 +1,15 @@
-"""Low-row recovery for a group-limited router, under its own candidate contract.
+"""Low-row recovery for a group-limited router, under its own recovery contract.
 
-Additive to ``calibrate``: an adapter whose router keeps only some expert groups per token calls
-``grouped_candidate_routes`` where an ungrouped family calls ``calibrate.candidate_routes``, and
-names ``CANDIDATE_GAMMA_CONTRACT`` as its ``candidate_gamma_contract``. Nothing here changes the
-ungrouped contract, its code path or its bytes.
+Additive to ``calibrate``: an adapter whose router keeps only some expert groups per token uses
+``group_eligibility`` / ``group_eligible_choice`` inside its ``cold_scores`` scorer so cold-expert
+margin recovery admits only tokens where the expert's group is kept, and names ``RECOVERY_CONTRACT``
+as its ``recovery_contract``. Nothing here changes the ungrouped contract, its code path or its bytes.
 """
 from __future__ import annotations
 
 import torch
 
-from .calibrate import candidate_routes
-
-CANDIDATE_GAMMA_CONTRACT = "group-eligible-last-ranked-topk-substitution-renormalized-v1"
+RECOVERY_CONTRACT = "group-eligible-router-margin-top-deficit-normalized-blend-v2"
 
 
 def group_eligibility(choice, *, groups, topk_group, group_top):
@@ -31,26 +29,12 @@ def group_eligibility(choice, *, groups, topk_group, group_top):
     return valid.repeat_interleave(experts // groups, dim=1)
 
 
-def grouped_candidate_routes(scores, choice, ids, *, groups, topk_group, group_top, norm_topk_prob, scale):
-    """``calibrate.candidate_routes`` for a group-limited router (``CANDIDATE_GAMMA_CONTRACT``).
+def group_eligible_choice(choice, *, groups, topk_group, group_top, ids=None):
+    """Mask ``choice`` to ``-inf`` outside each token's eligible router groups (``RECOVERY_CONTRACT``).
 
-    A candidate is admitted only from the token's own eligible groups (``group_eligibility``):
-    the next k experts by ranking score among them, each substituted at native rank k. Such a
-    route is one the router itself emits when only the candidate's score rises: its group is
-    already kept, and a higher score in a kept group never evicts a group. An expert of any other
-    group is never a candidate, however high its score. The coefficient is the router's own: the
-    candidate's uncorrected score over the sum of the k-1 kept native scores and itself, times
-    ``scale`` (the routed scaling factor), so every hypothetical route sums to ``scale`` like a
-    native one. A shared expert is outside the routed sum: it is neither a candidate nor part of
-    the normalization or the scaling.
-
-    Fails closed on a native route outside its token's eligible groups and on a geometry whose
-    eligible groups hold fewer than 2k experts (no documented rule fills the missing ranks).
+    When ``ids`` is provided, fails closed if any native route lies outside its token's eligible groups.
     """
     eligible = group_eligibility(choice, groups=groups, topk_group=topk_group, group_top=group_top)
-    if not bool(eligible.gather(1, ids.long()).all()):
+    if ids is not None and not bool(eligible.gather(1, ids.long()).all()):
         raise ValueError("a native route lies outside its token's eligible router groups")
-    if scores.shape[1] // groups * topk_group < 2 * ids.shape[1]:
-        raise ValueError("the eligible router groups hold fewer than 2k experts")
-    return candidate_routes(scores, choice.masked_fill(~eligible, -torch.inf), ids, groups=groups,
-                            topk_group=topk_group, norm_topk_prob=norm_topk_prob, scale=scale)
+    return choice.masked_fill(~eligible, -torch.inf)

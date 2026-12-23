@@ -852,9 +852,9 @@ class Writer:
                 raise ValueError(f"{name}: an encode without its metrics row")
             row = rows.get(name, {})
             self.linear(unit, name + ".weight", self._record(name + ".weight", row.get("bits"), record, row))
-        contract = getattr(self.adapter, "candidate_gamma_contract", None)
+        contract = getattr(self.adapter, "recovery_contract", None)
         if contract is not None:
-            metrics = [dict(row, candidate_gamma_contract=contract) for row in metrics]
+            metrics = [dict(row, recovery_contract=contract) for row in metrics]
         self._rows.setdefault(unit, []).extend(metrics)
 
     def seal(self, unit):

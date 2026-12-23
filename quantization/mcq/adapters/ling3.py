@@ -241,8 +241,8 @@ class Adapter:
     whole_documents = False             # windowed calibration only (see _template.Adapter.whole_documents)
     numerics = ops.Numerics()
     """The L1b-frozen switches of the calibration forward; part of the numeric identity."""
-    candidate_gamma_contract = grouped.CANDIDATE_GAMMA_CONTRACT
-    """How low-row recovery picks candidates for this group-limited router; the writer records it
+    recovery_contract = grouped.RECOVERY_CONTRACT
+    """How low-row recovery picks rows for this group-limited router; the writer records it
     with every expert's selection, and it is part of the numeric identity."""
 
     @property
@@ -266,7 +266,7 @@ class Adapter:
         if not Path(module.__file__).resolve().is_relative_to(tree):
             raise ValueError(f"{module.__name__} is not imported from the pinned Transformers source")
         return dict(transformers=dict(revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"]),
-                    numerics=self.numerics.as_dict(), candidate_gamma_contract=self.candidate_gamma_contract)
+                    numerics=self.numerics.as_dict(), recovery_contract=self.recovery_contract)
 
     def __init__(self, source, prompts, *, core_widths=(), expert_bits=4, units=None):
         """``prompts`` are the calibration token rows in corpus order; ``units`` restricts the pass
@@ -454,14 +454,24 @@ class Adapter:
             yield record["residual"], ops.mlp_input(record["residual"], module.w, self.config)
 
     def routes(self, module, context):
-        """The native group-limited top-k, then candidates from the token's own eligible groups."""
+        """The native group-limited top-k and per-token rank-k cutoff in the bias-corrected score space."""
         c = self.config
         for _, x in self._residuals(module, context):
-            scores, choice, ids, gamma = ops.route(x, module.w, c)
-            near, near_gamma = grouped.grouped_candidate_routes(
-                scores, choice, ids, groups=c.n_group, topk_group=c.topk_group, group_top=ops.GROUP_TOP,
-                norm_topk_prob=True, scale=c.routed_scaling_factor)
-            yield x, ids, gamma, near, near_gamma
+            _, choice, ids, gamma = ops.route(x, module.w, c)
+            yield x, ids, gamma, calibrate.route_cutoff(choice, ids)
+
+    def cold_scores(self, module, context):
+        """Score cold experts with group-limited admission (ineligible token/expert pairs masked to ``-inf``)."""
+        c, w = self.config, module.w
+        weight, bias = w["mlp.gate.weight"], w["mlp.gate.expert_bias"]
+
+        def score(inputs, cold):
+            for chunk in inputs.split(CHUNK_ROWS):
+                choice = ops.linear(chunk, weight).sigmoid() + bias
+                masked = grouped.group_eligible_choice(choice, groups=c.n_group, topk_group=c.topk_group,
+                                                       group_top=ops.GROUP_TOP)
+                yield masked[:, cold]
+        return score
 
     def expert_math(self, module, context):
         index, c = self._index(context.unit), self.config

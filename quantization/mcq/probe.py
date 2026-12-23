@@ -307,9 +307,27 @@ class _Probe:
                 left -= len(batch[0])
                 if left <= 0:
                     return
+        base_scorer = self.long.cold_scores(forward.module, context)
+
+        def probe_scorer(inputs, cold):
+            left = self.tokens
+            while left > 0:
+                yielded = 0
+                for chunk in base_scorer(inputs, cold):
+                    take = chunk[:left]
+                    yield take
+                    left -= len(take)
+                    yielded += len(take)
+                    if left <= 0:
+                        return
+                if yielded == 0:
+                    return
+
+        minimum = calibrate.min_expert_rows(self.contract, spec.width)
         with core if core is not None else nullcontext():
             bank = calibrate.ExpertBank(corpus(), experts=spec.count, device=self.device,
-                                        minimum=self.contract.min_expert_rows, **self._bank_geometry(spec))
+                                        minimum=minimum, scorer=probe_scorer if minimum else None,
+                                        **self._bank_geometry(spec))
         for _ in core.results() if core is not None else ():
             pass
         del core

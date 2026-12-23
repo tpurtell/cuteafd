@@ -1,4 +1,4 @@
-"""Low-row recovery for a group-limited router: eligibility, candidates and their coefficients (CPU)."""
+"""Low-row recovery for a group-limited router: eligibility, margin admission and contract (CPU)."""
 from pathlib import Path
 import sys
 
@@ -17,7 +17,9 @@ def grouped_batch(tokens=400, groups=8, per_group=16, top_k=8, topk_group=4, see
     choice = scores + torch.randn(experts, generator=g) * 0.05
     eligible = grouped.group_eligibility(choice, groups=groups, topk_group=topk_group, group_top=2)
     ids = choice.masked_fill(~eligible, -torch.inf).topk(top_k, dim=1, sorted=False).indices
-    return scores, choice, eligible, ids
+    picked = scores.gather(1, ids)
+    gamma = picked / (picked.sum(dim=1, keepdim=True) + 1e-20) * 2.5
+    return scores, choice, eligible, ids, gamma
 
 
 def test_group_eligibility_keeps_the_groups_with_the_best_top_two_sums():
@@ -36,57 +38,57 @@ def test_group_eligibility_keeps_the_groups_with_the_best_top_two_sums():
             grouped.group_eligibility(choice, **bad)
 
 
-def test_grouped_candidates_stay_in_the_tokens_groups_and_carry_the_routers_coefficient():
-    scores, choice, eligible, ids = grouped_batch()
-    arguments = dict(groups=8, topk_group=4, group_top=2, norm_topk_prob=True, scale=2.5)
-    near, gamma = grouped.grouped_candidate_routes(scores, choice, ids, **arguments)
-    assert near.dtype == torch.int32 and near.shape == ids.shape == gamma.shape
-    assert bool(eligible.gather(1, near.long()).all())
+def test_grouped_margin_recovery_admits_only_eligible_tokens_and_ranks_by_margin():
+    scores, choice, eligible, ids, gamma = grouped_batch()
+    hidden = torch.randn(len(scores), 16, generator=torch.Generator().manual_seed(2))
+    cutoff = calibrate.route_cutoff(choice, ids)
+    masked_choice = grouped.group_eligible_choice(choice, groups=8, topk_group=4, group_top=2, ids=ids)
+    assert torch.equal(masked_choice.isneginf(), ~eligible)
+
+    def grouped_scorer(inputs, cold):
+        for chunk in masked_choice[:, cold].split(64):
+            yield chunk
+
+    def ungrouped_scorer(inputs, cold):
+        for chunk in choice[:, cold].split(64):
+            yield chunk
+
+    bank = calibrate.ExpertBank([(hidden, ids, gamma, cutoff)], tokens=len(scores), width=16, experts=128, top_k=8,
+                                device="cpu", minimum=64, scorer=grouped_scorer,
+                                recovery_contract=grouped.RECOVERY_CONTRACT)
+    ungrouped = calibrate.ExpertBank([(hidden, ids, gamma, cutoff)], tokens=len(scores), width=16, experts=128, top_k=8,
+                                     device="cpu", minimum=64, scorer=ungrouped_scorer)
     escaped = 0
-    for token in range(len(scores)):
-        native = set(ids[token].tolist())
-        pool = [e for e in range(128) if eligible[token, e] and e not in native]
-        ranked = sorted(pool, key=lambda e: -float(choice[token, e]))[:8]
-        assert near[token].tolist() == ranked
-        # Each candidate replaces the last-ranked native route; the route still sums to the scale.
-        order = sorted(native, key=lambda e: -float(choice[token, e]))
-        kept = scores[token, order[:-1]].sum()
-        for slot, expert in enumerate(ranked):
-            expected = scores[token, expert] / (kept + scores[token, expert] + 1e-20) * 2.5
-            torch.testing.assert_close(gamma[token, slot], expected)
-            renormalized = scores[token, order[:-1]] / (kept + scores[token, expert] + 1e-20) * 2.5
-            torch.testing.assert_close(renormalized.sum() + gamma[token, slot], torch.tensor(2.5))
-        outside = [e for e in range(128) if not eligible[token, e]]
-        escaped += max(float(choice[token, e]) for e in outside) > float(choice[token, ranked[-1]])
-    # The rule matters: for some tokens an expert of an unkept group outranks an admitted candidate,
-    # and the ungrouped contract would have taken it.
-    assert escaped
-    ungrouped, _ = calibrate.candidate_routes(scores, choice, ids, norm_topk_prob=True, scale=2.5)
-    assert not bool(eligible.gather(1, ungrouped.long()).all())
-    plain = grouped.grouped_candidate_routes(scores, choice, ids, **dict(arguments, norm_topk_prob=False, scale=1.0))
-    assert torch.equal(plain[0], near) and torch.equal(plain[1], scores.gather(1, near.long()))
+    for expert in range(128):
+        nat_rows, _, rec_rows, identity = bank.selection(expert)
+        rec_r, rec_m = bank.recovered(expert)
+        assert torch.equal(rec_r, rec_rows)
+        if len(rec_rows):
+            # Every recovered token must keep this expert's group and not be a native hit.
+            assert bool(eligible[rec_rows, expert].all())
+            assert not bool((ids[rec_rows] == expert).any())
+            expected_margins = choice[rec_rows, expert] - cutoff[rec_rows]
+            torch.testing.assert_close(rec_m, expected_margins, rtol=0, atol=0)
+            # Check exact brute-force ordering of eligible unrouted tokens.
+            nat_set = set(nat_rows.tolist())
+            pool = [t for t in range(len(scores)) if eligible[t, expert] and t not in nat_set]
+            ranked = sorted(pool, key=lambda t: (-float(choice[t, expert] - cutoff[t]), t))
+            deficit = 64 - len(nat_rows)
+            assert rec_rows.tolist() == ranked[:deficit]
+            assert identity == max(0, deficit - len(pool))
+            # Check whether ungrouped recovery would have picked an ineligible token for this expert.
+            u_rows, _ = ungrouped.recovered(expert)
+            escaped += int((~eligible[u_rows, expert]).sum())
+    assert escaped > 0
 
 
-def test_grouped_candidates_reduce_to_the_ungrouped_contract_for_one_group_and_fail_closed():
-    g = torch.Generator().manual_seed(3)
-    for count in (300, 250, 150):
-        scores = torch.sigmoid(torch.randn(count, 40, generator=g) + torch.linspace(3, -6, 40))
-        choice = scores + torch.randn(40, generator=g) * 0.05
-        ids = choice.topk(8, dim=1, sorted=False).indices
-        ours = grouped.grouped_candidate_routes(scores, choice, ids, groups=1, topk_group=1, group_top=2,
-                                                  norm_topk_prob=True, scale=2.5)
-        theirs = calibrate.candidate_routes(scores, choice, ids, norm_topk_prob=True, scale=2.5)
-        assert torch.equal(ours[0], theirs[0]) and torch.equal(ours[1], theirs[1])
-    scores, choice, eligible, ids = grouped_batch()
-    arguments = dict(groups=8, topk_group=4, group_top=2, norm_topk_prob=True, scale=2.5)
+def test_grouped_choice_reduces_to_ungrouped_for_one_group_and_fails_closed():
+    scores, choice, eligible, ids, _ = grouped_batch()
+    one_group = grouped.group_eligible_choice(choice, groups=1, topk_group=1, group_top=2, ids=ids)
+    assert torch.equal(one_group, choice)
     stray = ids.clone()
     stray[5, 0] = int((~eligible[5]).nonzero()[0])
     with pytest.raises(ValueError, match="outside its token's eligible router groups"):
-        grouped.grouped_candidate_routes(scores, choice, stray, **arguments)
-    # Eight routes from one kept group of sixteen leave eight candidates; from one of eight, none.
-    narrow = grouped_batch(groups=8, per_group=8, top_k=8, topk_group=1)
-    with pytest.raises(ValueError, match="fewer than 2k experts"):
-        grouped.grouped_candidate_routes(narrow[0], narrow[1], narrow[3], groups=8, topk_group=1, group_top=2,
-                                           norm_topk_prob=True, scale=2.5)
-    assert grouped.CANDIDATE_GAMMA_CONTRACT == "group-eligible-last-ranked-topk-substitution-renormalized-v1"
-    assert grouped.CANDIDATE_GAMMA_CONTRACT != calibrate.CANDIDATE_GAMMA_CONTRACT
+        grouped.group_eligible_choice(choice, groups=8, topk_group=4, group_top=2, ids=stray)
+    assert grouped.RECOVERY_CONTRACT == "group-eligible-router-margin-top-deficit-normalized-blend-v2"
+    assert grouped.RECOVERY_CONTRACT != calibrate.RECOVERY_CONTRACT

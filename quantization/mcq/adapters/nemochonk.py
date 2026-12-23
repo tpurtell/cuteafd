@@ -617,20 +617,34 @@ class Adapter:
                                     group_size=GROUP_SIZE, stages=EXPERT_STAGES, bits=self.expert_bits,
                                     input_dtype=torch.bfloat16, chunk_rows=CHUNK_ROWS)
 
-    def routes(self, module, context):
-        """The reference's top-k and weights from its FP32 router, the candidates ranked by its own key, and the BF16
-        latent rows the experts read."""
-        block, moe = module.block, module.block.mlp
+    def _routed_inputs(self, module, context):
+        block = module.block
         if module.index == self.layers:
-            inputs = (record["routed"] for _, record in context.state["kept"].records("routed", device=context.device))
-        else:
-            inputs = (block.shortcut_input(record["hidden"]) for _, record in context.edge("hidden"))
-        for routed in inputs:
-            logits, key, gamma, ids = moe.route(routed)
+            return (record["routed"] for _, record in context.state["kept"].records("routed", device=context.device))
+        return (block.shortcut_input(record["hidden"]) for _, record in context.edge("hidden"))
+
+    def routes(self, module, context):
+        """The reference's top-k, weights, per-token rank-k key cutoff, and the BF16 latent rows the experts read."""
+        moe = module.block.mlp
+        for routed in self._routed_inputs(module, context):
+            _, key, gamma, ids = moe.route(routed)
             latent, _ = moe.latent_input(routed, routed_act_quant="bf16")
-            near, near_gamma = calibrate.candidate_routes(logits.sigmoid(), key, ids, norm_topk_prob=True,
-                                                          scale=self.config.moe.routed_scale)
-            yield latent, ids, gamma, near, near_gamma
+            yield latent, ids, gamma, calibrate.route_cutoff(key, ids)
+
+    def cold_scores(self, module, context):
+        """Score only cold experts on NemoChonk's pre-latent router input in its exact ranking-key space."""
+        moe, ops = module.block.mlp, self._r.ops
+        bias_space = moe.moe.router_bias_space
+
+        def score(inputs, cold):
+            weight = moe.gate.weight[cold].float()
+            bias = None if moe.router_biases is None else moe.router_biases[cold].float()
+            for routed in self._routed_inputs(module, context):
+                for chunk in routed.split(CHUNK_ROWS):
+                    logits = ops._linear(chunk.float(), weight)
+                    _, key = ops.sigmoid_bias_keys(logits, bias, bias_space)
+                    yield key
+        return score
 
     def expert_math(self, module, context):
         return _Experts(self._expert_prefix(context.unit), module.block.mlp, self._r.ops)

@@ -563,24 +563,47 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
 
     Returns ``{expert: raw}`` (FP32 ``width**2`` each), or None once ``stop`` is set (checked before
     each expert and after the last)."""
-    from .calibrate import raw_hessian
+    from .calibrate import combine_expert_hessians, min_expert_rows, raw_hessian
     raws = {}
+    required = min_expert_rows(contract, bank.inputs.shape[1])
     for expert in experts:
         if _stopped(stop):
             return None
         if not set(parts) <= weights[expert].keys():
             raise ValueError("expert source weights differ from the declared stages")
-        rows, gamma, _, identity = bank.selection(expert)
+        nat_rows, nat_gamma, rec_rows, identity = bank.selection(expert)
+        width = weights[expert][parts[0]].shape[1]
         try:
-            accumulator = expert_sum(bank, rows, gamma, weights[expert], stage, weights[expert][parts[0]].shape[1],
-                                     math=math, contract=contract, buffers=buffers, workspace=workspace)
-            # On the device a bad chunk shows here. Nobody has seen anything of this Hessian yet.
-            raw = raw_hessian(accumulator, identity_rows=identity)
+            if not len(rec_rows) and not identity:
+                accumulator = expert_sum(bank, nat_rows, nat_gamma, weights[expert], stage, width,
+                                         math=math, contract=contract, buffers=buffers, workspace=workspace)
+                # On the device a bad chunk shows here. Nobody has seen anything of this Hessian yet.
+                raw = raw_hessian(accumulator)
+                del accumulator
+            else:
+                n, m = len(nat_rows), len(rec_rows)
+                h_nat, w_nat = None, 0.0
+                if n:
+                    acc_nat = expert_sum(bank, nat_rows, nat_gamma, weights[expert], stage, width,
+                                         math=math, contract=contract, buffers=buffers, workspace=workspace)
+                    h_nat = acc_nat.snapshot()
+                    del acc_nat
+                    if stage > 0:
+                        w_nat = float(nat_gamma.double().square().sum().item())
+                h_rec = None
+                if m:
+                    ones = torch.ones(m, dtype=torch.float32, device=bank.inputs.device)
+                    acc_rec = expert_sum(bank, rec_rows, ones, weights[expert], stage, width,
+                                         math=math, contract=contract, buffers=buffers, workspace=workspace)
+                    h_rec = acc_rec.snapshot()
+                    del acc_rec, ones
+                raw = combine_expert_hessians(h_nat, n, h_rec, m, width=width, device=bank.inputs.device,
+                                              weighted=stage > 0, w_nat=w_nat, identity_rows=identity)
+                del h_nat, h_rec
         except ValueError as error:
             raise ValueError(f"the Hessian of {math.name(expert, parts[0])}: {error}") from error
-        del accumulator
-        if raw["count"] < contract.min_expert_rows:
-            raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")
+        if raw["count"] < required:
+            raise ValueError(f"routed expert Hessian needs at least {required} effective rows")
         raws[expert] = raw
         del raw
     return None if _stopped(stop) else raws
@@ -768,7 +791,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                 if stop.is_set():
                     return None
                 observer.seen(expert, stage, {part: math.name(expert, part) for part in parts}, native[expert], raw,
-                              uses=bank.selection(expert)[2] if stored is None else receipts[expert]["natural_rows"],
+                              uses=len(bank.natural(expert)[0]) if stored is None else receipts[expert]["natural_rows"],
                               last=stage == len(spec.stages) - 1)
         return None if stop.is_set() else raws | kept
 

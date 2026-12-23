@@ -8,7 +8,7 @@ import threading
 import torch
 import xxhash
 
-from . import encode, journal as journaling
+from . import calibrate, encode, journal as journaling
 
 
 class _Core:
@@ -35,16 +35,9 @@ class _Core:
             self.active = None
 
 
-def _recover(tranches, expert, variant, deficit):
-    """Stable rank sort preserves corpus order within ties. Row indices refer to the full source bank."""
-    parts = []
-    for name in variant:
-        _, group = tranches[name]
-        region = group.part(expert)
-        parts.append((group.rows[region], group.gamma[region], group.ranks[region]))
-    rows, gamma, ranks = (torch.cat(fields) for fields in zip(*parts))
-    order = ranks.argsort(stable=True)[:deficit]
-    return rows[order], gamma[order], ranks[order]
+def _recover(tranches, expert, variant, deficit, total_tokens):
+    """Merge per-tranche recovery candidates by (margin desc, corpus row asc). Row indices refer to the full source bank."""
+    return calibrate.merge_recovery(tranches, expert, variant, deficit, total_tokens)
 
 
 class PanelCurve:
@@ -53,7 +46,7 @@ class PanelCurve:
     The sink consumes borrowed tensors synchronously on the caller's stream (possibly concurrent
     expert workers). slice(unit, modules, tranche, H, count, routes) gets natural FP32 sums, even
     for empty experts. routes is (source rows, gamma) or None. variant(unit, modules, name, raw,
-    recovery) gets encoder-ready raw Hessians and the selected (source rows, gamma, ranks) or None.
+    recovery) gets encoder-ready raw Hessians and the selected (source rows, margins) or None.
     Core sums are staged on CPU. Each variant owns its matrix and can be normalized independently.
     """
 
@@ -130,16 +123,18 @@ class PanelCurve:
 
     @torch.inference_mode()
     def experts(self, unit, bank, spec, math, contract, experts, native, buffers, workspace, stop=None):
+        total_tokens = len(bank.inputs)
         for expert in experts:
             rows, gamma = bank.natural(expert)
             for stage, parts in enumerate(spec.stages):
                 if stop is not None and stop.is_set():
                     return
+                weighted = stage > 0
                 modules = {math.name(expert, part): native[expert][part] for part in parts}
                 accumulate = partial(encode.expert_sum, bank, weights=native[expert], stage=stage,
                                      width=native[expert][parts[0]].shape[1], math=math, contract=contract,
                                      buffers=buffers, workspace=workspace)
-                sums = {}
+                sums, weights_sq = {}, {}
                 start = 0
                 for name, (counts, _) in bank.tranches.items():
                     end = start + counts[expert]
@@ -147,42 +142,54 @@ class PanelCurve:
                     acc = accumulate(*routes)
                     sums[name] = acc.snapshot(), acc.count
                     del acc
+                    if weighted:
+                        weights_sq[name] = float(routes[1].double().square().sum().item())
                     self.sink.slice(unit, modules, name, *sums[name], routes)
                     if self.store is not None:
                         del sums[name]
                     start = end
                 if self.store is None:
-                    self._compose(unit, modules, sums, bank, expert, accumulate)
+                    self._compose(unit, modules, sums, bank, expert, accumulate,
+                                  weighted=weighted, weights_sq=weights_sq)
                     continue
+                self.store.set_routed_meta(modules, target=bank.minimum, weighted=weighted)
                 for variant in self.variants:
                     deficit = bank.minimum - sum(bank.tranches[key][0][expert] for key in variant)
                     if deficit > 0:
-                        selection = _recover(bank.tranches, expert, variant, deficit)
-                        chunks = encode.expert_rows(bank, *selection[:2], native[expert], stage, math=math,
+                        selection = _recover(bank.tranches, expert, variant, deficit, total_tokens)
+                        ones = torch.ones(len(selection[0]), dtype=torch.float32, device=bank.inputs.device)
+                        chunks = encode.expert_rows(bank, selection[0], ones, native[expert], stage, math=math,
                                                     buffers=buffers, workspace=workspace)
                         self.store.recovery(modules, variant, selection, chunks, deficit)
 
-    def _compose(self, unit, modules, sums, bank=None, expert=None, accumulate=None):
+    def _compose(self, unit, modules, sums, bank=None, expert=None, accumulate=None, *,
+                 weighted=False, weights_sq=None):
         for variant in self.variants:
             first, count = sums[variant[0]]
             matrix = first.clone()
             for name in variant[1:]:
                 matrix.add_(sums[name][0])
                 count += sums[name][1]
-            recovery, identity = None, 0
+            recovery = None
             if bank is not None and count < bank.minimum:
-                recovery = _recover(bank.tranches, expert, variant, bank.minimum - count)
-                rows, gamma, _ = recovery
-                if len(rows):
-                    matrix.add_(accumulate(rows, gamma).snapshot())
-                    count += len(rows)
-                identity = bank.minimum - count
-                matrix.diagonal().add_(identity)
-            if count + identity <= 0:
-                raise ValueError("expected a positive effective Hessian row count")
-            if not bool(torch.isfinite(matrix).all()):
-                raise ValueError(f"nonfinite panel Hessian for {variant}")
-            raw = dict(H=matrix, count=count + identity, identity_rows=identity, finalized=False)
+                recovery = _recover(bank.tranches, expert, variant, bank.minimum - count, len(bank.inputs))
+                rows, _ = recovery
+                h_rec, m = None, len(rows)
+                if m:
+                    ones = torch.ones(m, dtype=torch.float32, device=bank.inputs.device)
+                    h_rec = accumulate(rows, ones).snapshot()
+                identity = bank.minimum - count - m
+                w_nat = sum(weights_sq[name] for name in variant) if weighted else 0.0
+                raw = calibrate.combine_expert_hessians(
+                    matrix if count else None, count, h_rec, m,
+                    width=len(matrix), device=matrix.device, weighted=weighted,
+                    w_nat=w_nat, identity_rows=identity)
+            else:
+                if count <= 0:
+                    raise ValueError("expected a positive effective Hessian row count")
+                if not bool(torch.isfinite(matrix).all()):
+                    raise ValueError(f"nonfinite panel Hessian for {variant}")
+                raw = dict(H=matrix, count=count, identity_rows=0, finalized=False)
             self.sink.variant(unit, modules, variant, raw, recovery)
 
 
@@ -195,7 +202,7 @@ class CurveStore:
     """
 
     files = ("curve.bin",)
-    schema = "mcq-panel-curve-v1"
+    schema = "mcq-panel-curve-v2"
 
     def __init__(self, root):
         self.root = Path(root)
@@ -224,13 +231,23 @@ class CurveStore:
                                                      routed=routes is not None))
         if matrix.dtype != torch.float32 or name in group["slices"]:
             raise ValueError("invalid or duplicate curve slice")
-        group["slices"][name] = dict(count=count, matrix=self._write(matrix))
+        entry = dict(count=count, matrix=self._write(matrix))
+        if routes is not None:
+            entry["weight_sq_sum"] = float(routes[1].double().square().sum().item())
+        group["slices"][name] = entry
+
+    def set_routed_meta(self, modules, *, target, weighted):
+        key = next(iter(modules))
+        with self.lock:
+            group = self.groups[key]
+            group["target"] = int(target)
+            group["weighted"] = bool(weighted)
 
     def recovery(self, modules, variant, selection, chunks, deficit):
-        rows, gamma, ranks = selection
+        rows, margins = selection
         extra = dict(identity_rows=deficit - len(rows), chunks=[])
         if len(rows):
-            extra.update(rows=self._write(rows.long()), gamma=self._write(gamma), ranks=self._write(ranks.long()))
+            extra.update(rows=self._write(rows.long()), margins=self._write(margins.float()))
             for chunk in chunks:
                 if not bool(torch.isfinite(chunk).all()):
                     raise ValueError("nonfinite recovery input")
@@ -244,8 +261,11 @@ class CurveStore:
             raise ValueError("incomplete curve projection inventory")
         for group in self.groups.values():
             if group["routed"]:
+                target = group.get("target")
+                if target is None or "weighted" not in group:
+                    raise ValueError("incomplete curve routed metadata")
                 needed = {variant for variant in variants
-                          if sum(group["slices"][key]["count"] for key in variant) < self.contract.min_expert_rows}
+                          if sum(group["slices"][key]["count"] for key in variant) < target}
                 if needed != set(group["recovery"]):
                     raise ValueError("incomplete curve recovery inventory")
         index = dict(schema=self.schema, panel=panel, contract=self.contract.identity(), lengths=lengths,
@@ -277,7 +297,7 @@ class CurveStore:
 
     @torch.inference_mode()
     def raw(self, unit, module_name, variant, device="cpu"):
-        """Own one composite at a time. Recreate the selected recovery sum, then add identity once."""
+        """Own one composite at a time. Recreate the selected unweighted recovery sum, blend and add identity once."""
         index = self.index(unit)
         if variant not in index["variants"]:
             raise ValueError("unknown panel variant")
@@ -287,24 +307,28 @@ class CurveStore:
         for name in variant[1:]:
             matrix.add_(self._read(slices[name]["matrix"], device))
         count = sum(slices[name]["count"] for name in variant)
-        identity = 0
-        if group["routed"] and count < self.contract.min_expert_rows:
+        if group["routed"] and count < group["target"]:
             extra = group["recovery"][variant]
+            h_rec, m = None, 0
             if extra["chunks"]:
                 acc = self.contract.accumulator(len(matrix), device, defer_status=True)
                 for chunk in extra["chunks"]:
                     acc.add(self._read(chunk, device))
-                matrix.add_(acc.snapshot())
-                count += acc.count
+                h_rec, m = acc.snapshot(), acc.count
             identity = extra["identity_rows"]
-            if count + identity != self.contract.min_expert_rows:
+            if count + m + identity != group["target"]:
                 raise journaling.JournalCorrupt("invalid curve recovery count")
-            matrix.diagonal().add_(identity)
-        if count + identity <= 0:
+            weighted = group["weighted"]
+            w_nat = sum(slices[name]["weight_sq_sum"] for name in variant) if weighted else 0.0
+            return calibrate.combine_expert_hessians(
+                matrix if count else None, count, h_rec, m,
+                width=len(matrix), device=device, weighted=weighted,
+                w_nat=w_nat, identity_rows=identity)
+        if count <= 0:
             raise ValueError("expected a positive effective Hessian row count")
         if not bool(torch.isfinite(matrix).all()):
             raise ValueError("nonfinite composite panel Hessian")
-        return dict(H=matrix, count=count + identity, identity_rows=identity, finalized=False)
+        return dict(H=matrix, count=count, identity_rows=0, finalized=False)
 
 
 class CurveVariant:
@@ -363,11 +387,14 @@ class CurveVariant:
 
     def receipts(self, unit, math, spec):
         index = self.store.index(unit)
+        expected_target = calibrate.min_expert_rows(self.store.contract, spec.width)
         for expert in range(spec.count):
             name = math.name(expert, spec.stages[0][0])
             group = index["groups"][index["modules"][name]]
+            if group["target"] != expected_target:
+                raise journaling.JournalCorrupt("curve target floor differs from numeric contract")
             natural = sum(group["slices"][t]["count"] for t in self.variant)
-            effective = max(natural, self.store.contract.min_expert_rows)
+            effective = max(natural, expected_target)
             extra = group["recovery"].get(self.variant)
             augmented = identity = 0
             if extra is not None:

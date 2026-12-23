@@ -782,7 +782,8 @@ else:
             return
         bank = calibrate.ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit),
                                     experts=spec.count, width=spec.width, top_k=spec.top_k, device="cpu",
-                                    minimum=contract.min_expert_rows, input_dtype=spec.input_dtype)
+                                    minimum=calibrate.min_expert_rows(contract, spec.width),
+                                    scorer=adapter.cold_scores(module, context), input_dtype=spec.input_dtype)
         math = adapter.expert_math(module, context)
         weights = {}
         experts = module.block.mlp.experts
@@ -883,10 +884,8 @@ else:
                     flat = seen["normalized"].reshape(-1, tiny.WIDTH)
                     logits, weights, chosen = mlp.gate(flat)
                     # The record's routes are the router's on its MoE input, as routes() computed them.
-                    probs = F.softmax(logits, dtype=torch.float, dim=-1)
-                    near, near_gamma = calibrate.candidate_routes(
-                        probs, probs, chosen, norm_topk_prob=adapter.config.norm_topk_prob, scale=1.0)
-                    for ours, theirs in zip(seen["routes"], (chosen, weights.float(), near, near_gamma), strict=True):
+                    cutoff = calibrate.route_cutoff(logits.float(), chosen)
+                    for ours, theirs in zip(seen["routes"], (chosen, weights.float(), cutoff), strict=True):
                         assert ours.dtype == theirs.dtype and torch.equal(ours, theirs), unit
                     routed = mlp.experts(flat, chosen, weights)
                     ours = adapter._forward(layer, hidden, ids, {key: seen[key] for key in ("attention", "normalized")},
