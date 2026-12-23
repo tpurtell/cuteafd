@@ -62,7 +62,7 @@ __global__ void muse_rgb_patches(const uint8_t* rgb,const float* lut,uint16_t* o
 
 // Moving frames can cancel within the temporal projection. BF16 products
 // fit in FP32 here. Recover the rounding error of each add with TwoSum,
-// including the warp reduction, before rounding the dot to BF16.
+// including the warp reduction, before adding position and rounding once.
 __device__ inline void muse_accumulate(float& sum,float& residual,float term) {
   float next=__fadd_rn(sum,term);
   float b=__fsub_rn(next,sum);
@@ -72,7 +72,8 @@ __device__ inline void muse_accumulate(float& sum,float& residual,float term) {
 }
 
 __global__ void muse_temporal_projection(const uint16_t* patches,const uint16_t* weights,
-                                         uint16_t* projected) {
+                                         const uint16_t* positions,const int32_t* indices,
+                                         const float* taps,uint16_t* projected) {
   // Eight warps per block, one warp per output, 1536 channels per patch.
   int lane=threadIdx.x%32;
   size_t out=size_t(blockIdx.x)*(blockDim.x/32)+threadIdx.x/32;
@@ -86,7 +87,13 @@ __global__ void muse_temporal_projection(const uint16_t* patches,const uint16_t*
     residual+=__shfl_down_sync(0xffffffff,residual,d);
     muse_accumulate(sum,residual,term);
   }
-  if(lane==0)projected[out]=bf16_bits(__fadd_rn(sum,residual));
+  if(lane==0) {
+    for(int t=0;t<4;++t) {
+      size_t i=(out/1536)*4+t;
+      muse_accumulate(sum,residual,from_bf16(positions[indices[i]*1536+out%1536])*taps[i]);
+    }
+    projected[out]=bf16_bits(__fadd_rn(sum,residual));
+  }
 }
 
 // Paired frames accumulate in FP32 across all 100 residual adds. Normalize
@@ -211,12 +218,13 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   MUSE_RUN(observe(o,cb,ctx,-3,o->muse_sin,n,96,false));
   if(pair) {
     MUSE_LAUNCH((muse_temporal_projection<<<size_t(n)*(1536/8),256,0,stream>>>(
-      o->patches,reinterpret_cast<const uint16_t*>(o->weights+s.patch),o->muse_x)));
+      o->patches,reinterpret_cast<const uint16_t*>(o->weights+s.patch),
+      reinterpret_cast<const uint16_t*>(o->weights+s.pos_embed),o->pos_indices,o->pos_weights,o->muse_xt)));
   } else {
     MUSE_RUN(muse_program(o,"vision_projection_h1176_o1536",{o->patches,o->weights+s.patch,o->muse_x},{uint64_t(n)}));
+    MUSE_RUN(muse_program(o,"vision_position_gather_h1536",{o->weights+s.pos_embed,o->pos_indices,
+      o->pos_weights,o->muse_x,o->muse_xt},{uint64_t(n)}));
   }
-  MUSE_RUN(muse_program(o,"vision_position_gather_h1536",{o->weights+s.pos_embed,o->pos_indices,
-    o->pos_weights,o->muse_x,o->muse_xt},{uint64_t(n)}));
   MUSE_RUN(observe(o,cb,ctx,0,o->muse_xt,n,1536,false));
   MUSE_RUN(muse_norm(o,o->muse_xt,s.merger_extra[0],s.merger_extra[1],o->norm,n));
   auto* initial=pair ? o->output : o->muse_x;
