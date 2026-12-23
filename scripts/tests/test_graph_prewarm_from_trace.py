@@ -2096,12 +2096,17 @@ def test_dense_qwen_engine_graph_lifetime_reconciliation_contract():
     assert "cycles.complete()" in graph
     assert "cache_ticket" in graph and "cache_commit" in graph
     assert "GraphOwner" in graph and "struct Executable" not in graph
-    assert "golden_decode_graphs" in graph
-    assert "off_digest == on_digest" in graph
-    assert "off_digest == warm_digest" in graph
-    assert graph.index("let (_, warm_digest) = score(true)?") < graph.index("let before = replay_hits()")
-    assert graph.index("let before = replay_hits()") < graph.index("let (on, on_digest) = score(true)?")
-    assert "after > before" in graph
+    decode = graph[graph.index("pub fn golden_decode_graphs("):]
+    warm = decode.index("let (_, warm_digest) = score(self, true, speculative, schedule)?")
+    before = decode.index("let (captures, before) = counts(self)?")
+    measured = decode.index("let (on, on_digest) = score(self, true, speculative, schedule)?")
+    after = decode.index("let (after_captures, after) = counts(self)?")
+    assert warm < decode.index("off_digest == warm_digest") < before < measured < after
+    assert "off_digest == on_digest" in decode[after:]
+    assert "let replays = after.checked_sub(before)" in decode[after:]
+    assert "ensure!(replays > 0," in decode[after:]
+    assert "ensure!(replays == schedule.len() as u64 * layers," in decode[after:]
+    assert "ensure!(captures == after_captures," in decode[after:]
     golden = (root / "rust/crates/cuteafd-family-qwen3-5/src/families/qwen3_5/mod.rs").read_text()
     assert "published_reference(golden, cfg.hidden, cfg.vocab)?" in golden
     assert 'let consumer = crate::shared::probe::CallbackRows::new(' in golden

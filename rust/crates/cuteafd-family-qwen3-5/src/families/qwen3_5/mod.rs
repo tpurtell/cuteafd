@@ -32,6 +32,11 @@ pub struct GoldenArgs {
     /// Bounded rank-local decode/verify graph replay (serving's default).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Compare every decode and committed verify width with eager singleton logits.
+    /// Requires CUTEAFD_TARGET_HEAD=exact and the requested engine row capacity.
+    #[arg(long, value_name = "ROWS", requires = "golden", conflicts_with_all = [
+        "check_headers", "packed_check", "spec_decode", "draft", "mtp_golden", "split_device"])]
+    pub exact_head_sweep: Option<usize>,
     #[arg(long)]
     pub snapshot: PathBuf,
     /// Hugging Face identity for a snapshot outside the standard hub layout.
@@ -111,6 +116,14 @@ impl GoldenArgs {
 }
 
 pub async fn run_golden(args: GoldenArgs) -> Result<()> {
+    if let Some(width) = args.exact_head_sweep {
+        use crate::shared::target_head::TargetHead;
+        ensure!(args.decode_graphs && matches!(width, 64 | 128) && args.kv_cache.bms_layout().is_none(),
+            "--exact-head-sweep requires 64 or 128 rows, decode graphs and non-BMS KV");
+        let mode = std::env::var("CUTEAFD_TARGET_HEAD").context("--exact-head-sweep requires CUTEAFD_TARGET_HEAD=exact")?;
+        ensure!(TargetHead::parse(Some(&mode))? == TargetHead::Exact && TargetHead::configured() == TargetHead::Exact,
+            "--exact-head-sweep requires CUTEAFD_TARGET_HEAD=exact");
+    }
     let header = Qwen35Checkpoint::read(&args.snapshot)?;
     let cfg = &header.config;
     let ranks = 1 + usize::from(args.split_device.is_some());
@@ -251,7 +264,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     if args.prefix_check { engine::prefix::check(&engine, &tokens)?; }
     let mut engine = engine.into_inner();
     if let Some(window) = graph_window {
-        let (off_nll, on_nll) = engine.golden_decode_graphs(&tokens, &positions, args.prefill_chunk)?
+        let (off_nll, on_nll) = engine.golden_decode_graphs(&tokens, &positions, args.prefill_chunk, args.exact_head_sweep)?
             .context("compact dense graph oracle requires an enabled graph cache")?;
         ensure!(off_nll.to_bits() == on_nll.to_bits(), "dense graph-on/off NLL differs");
         println!("dense graph NLL: window {}, {} scored rows, off {off_nll:.8}, measured-on {on_nll:.8}; external top-1024 quality is qualified separately by the standard card",
@@ -292,7 +305,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     ensure!(recorded == tokens.len() && metrics.rows == positions.len(), "dense scoring rows incomplete");
     let nll = metrics.nll / metrics.rows as f64;
     let reference_nll = metrics.reference_nll / metrics.rows as f64;
-    if let Some((off_nll, on_nll)) = engine.golden_decode_graphs(&tokens, &positions, args.prefill_chunk)? {
+    if let Some((off_nll, on_nll)) = engine.golden_decode_graphs(&tokens, &positions, args.prefill_chunk, args.exact_head_sweep)? {
         ensure!(off_nll.to_bits() == on_nll.to_bits(), "dense graph-on/off NLL differs");
         println!("dense graph NLL: off {off_nll:.8}, on {on_nll:.8}, evaluate {nll:.8}, reference {reference_nll:.8}; decode minus evaluate {:.8}", off_nll - nll);
         ensure!((on_nll - reference_nll).abs() <= args.nll_tolerance,
@@ -410,6 +423,20 @@ mod tests {
         assert!(super::published_reference(root.path(), 4096, 248320).unwrap_err()
             .to_string().contains("unsupported dense published reference"));
         Ok(())
+    }
+
+    #[test]
+    fn exact_head_sweep_cannot_skip_graph_oracle() {
+        #[derive(clap::Parser)]
+        struct Cli { #[command(flatten)] args: super::GoldenArgs }
+        let base = ["test", "--snapshot", "model", "--golden", "gold"];
+        assert_eq!(Cli::try_parse_from(base).unwrap().args.exact_head_sweep, None);
+        let sweep = || base.into_iter().chain(["--exact-head-sweep", "64"]);
+        assert_eq!(Cli::try_parse_from(sweep()).unwrap().args.exact_head_sweep, Some(64));
+        assert!(Cli::try_parse_from(sweep().chain(["--check-headers"])).is_err());
+        for flag in ["--packed-check", "--split-device", "--spec-decode", "--draft", "--mtp-golden"] {
+            assert!(Cli::try_parse_from(sweep().chain([flag, "2"])).is_err());
+        }
     }
 
     #[test]
