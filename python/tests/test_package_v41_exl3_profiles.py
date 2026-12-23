@@ -145,6 +145,14 @@ class PackageProfileTests(unittest.TestCase):
     # How many ranks share one export per width, from the layout contract.
     expected_rank_count = {'tp2-rank': 2, 'tp3-rank': 3}
 
+    @staticmethod
+    def cuda_image(compute):
+        image = bytearray(64)
+        image[:6] = b'\x7fELF\x02\x01'
+        struct.pack_into('<H', image, 18, 190)
+        struct.pack_into('<I', image, 48, (10 * compute[0] + compute[1]) << 8)
+        return image
+
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False, fitq_q_a8=False,
@@ -204,10 +212,7 @@ class PackageProfileTests(unittest.TestCase):
         jobs = ModuleType('_export_jobs')
         jobs.export_jobs = lambda: 1
         jobs.export_slot = nullcontext
-        image = bytearray(64)
-        image[:6] = b'\x7fELF\x02\x01'
-        struct.pack_into('<H', image, 18, 190)
-        struct.pack_into('<I', image, 48, (10 * compute[0] + compute[1]) << 8)
+        image = self.cuda_image(compute)
 
         def export(raw, width, experts, capacity, tiers, routing, topk, dtype, **options):
             expected_routing = (
@@ -3320,6 +3325,31 @@ class PackageProfileTests(unittest.TestCase):
             self.assertEqual(by_dir['rtx-tp2/m16']['tile'], [64, 128, 64, 128])
             self.assertNotIn('tile_requested', by_dir['rtx-tp2/m16'])
             self.assertEqual(package.verify(out)['codebook'], 'mul1')
+
+    def test_verify_rejects_raw_sm121_mul1_routed_decode(self):
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(
+                Path(root), 'coordinator', (3, 4), geometry='v41_dspark',
+                capacities=(80,), codebook='mul1')
+            self.assertTrue(all(v['mul1_routed_decode'] for v in manifest['variants']))
+
+            # Keep the admitted coordinator role so only the compute guard
+            # separates this raw qualification target from a shippable package.
+            manifest['compute'] = [12, 1]
+            for name, spec in manifest['files'].items():
+                path = out / name
+                if path.suffix == '.so':
+                    path.write_bytes(self.cuda_image(manifest['compute']))
+                elif path.name == 'v41_exl3.json':
+                    meta = json.loads(path.read_text())
+                    meta['compute'] = manifest['compute']
+                    path.write_text(json.dumps(meta))
+                else:
+                    continue
+                spec.update(bytes=path.stat().st_size, sha256=package.digest(path))
+            (out / 'manifest.json').write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, 'invalid mul1_routed_decode contract'):
+                package.verify(out)
 
     def test_v41_dspark_k34_sm120_persistent_decode_admission_and_verify_contract(self):
         # Stage 1 (#912): admit SM120 persistent MUL1 routed decode strictly for v41_dspark (3, 4)

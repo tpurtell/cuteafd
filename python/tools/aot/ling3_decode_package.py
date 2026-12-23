@@ -111,6 +111,9 @@ class LingDecodeIdentity:
                 0 if self.once else 0x41200000, 1, 64] + [0] * 7 + [0x3f800000, 0]
 
     def exl3_options(self):
+        # Only Spark registers wide prefill banks. For TP1/TP2 the same widths
+        # use identical packed BF16 routing, class clamp and tile on SM120, so
+        # qualify_ling3_mul1_prefill shares these options and sets compute separately.
         if self.format != FORMATS[0]:
             raise ValueError("not an EXL3 class")
         return dict(hidden=4096, intermediate=self.width, experts=512, topk=8, bits=(4, 5),
