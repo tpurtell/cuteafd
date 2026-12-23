@@ -28,7 +28,10 @@ LOCK = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
 # Generic partitioning is fixed by the reviewed taxonomy. Packages follow the
 # checked-in invocation inventory.
 PACKAGES = len(JOBS["all"]) - 1 + len(JOBS["v4"]) - len(catalog.CONTEXTS)
-GENERIC_GROUPS = 38
+# Historical parity projects the reviewed pre-Ergo job inventory into the checkout.
+PROGRAM_ARGS = JOBS["all"][0][2]
+PROGRAM_GEOMETRIES = PROGRAM_ARGS[PROGRAM_ARGS.index("--geometry") + 1].split(",")
+GENERIC_GROUPS = 39 if "ergo_attention" in PROGRAM_GEOMETRIES else 38
 GROUPS = GENERIC_GROUPS + PACKAGES
 
 
@@ -51,8 +54,11 @@ def test_dense_union_and_package_owners():
     dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")
     assert dsv4.dense_family_scopes(",".join(families), None)[0] == tuple(families)
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 13 and len(dense.shapes_for(families)) == 356
-    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 84
+    assert len(families) == 14 and len(dense.shapes_for(families)) == 370
+    assert len(recipe["static_row_policies"]) == 20
+    assert {p["codebook"] for p in recipe["static_row_policies"]} == {"mul1"}
+    assert set(catalog.FAMILIES["ergo"]) <= set(PROGRAM_GEOMETRIES)
+    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 90
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     assert dense.output_dtype(5632, 262144, 1) == "f32"
     assert dense.output_dtype(3072, 262144, 1) == "f32"
@@ -103,6 +109,8 @@ def _archive_dense(manifest, reference):
     # transform changed between waves even though the fork stayed fixed.
     header = manifest["families"]["dense_trellis_k6"]
     recipe = {key: header[key] for key in ("architectures", "row_policies", "v41_programs", "mul1_programs")}
+    if "static_row_policies" in header:
+        recipe["static_row_policies"] = header["static_row_policies"]
     if hashlib.sha256(identity.canonical(recipe)).hexdigest() != reference["dense_recipe_sha256"]:
         raise ValueError("wrong archived dense recipe")
     return recipe
@@ -447,9 +455,9 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     expected_owners = set(catalog.FAMILIES)
     if "fp8/fp8-nemochonk_nano" not in {j[0] for j in JOBS["all"][1:]}:
         expected_owners.remove("nemochonk")
-    args = JOBS["all"][0][2]
-    if {"ling3", "ling32"}.isdisjoint(args[args.index("--geometry") + 1].split(",")):
-        expected_owners.remove("ling3")
+    for owner in ("ling3", "ergo"):
+        if set(catalog.FAMILIES[owner]).isdisjoint(PROGRAM_GEOMETRIES):
+            expected_owners.remove(owner)
     assert {g.job.owner for g in groups} == expected_owners
     selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,
                                 identity.key("selection", {k: m["selection_sources_sha256"]
@@ -946,6 +954,13 @@ def test_every_program_a_dense_policy_names_is_in_the_catalog():
     # A package that states programs its recipe doesn't: an export of another pin.
     with pytest.raises(ValueError, match="V4.1's dense programs differ"):
         split(names, {key: value for key, value in dense.items() if key != "v41_programs"})
+
+    ergo = dict(architectures=["ergo"], row_policies=[], static_row_policies=[policy])
+    split(names[:3], ergo, ergo)
+    with pytest.raises(ValueError, match="missing dense program core"):
+        split(names[1:3], ergo, ergo)
+    with pytest.raises(ValueError, match="Ergo static policies differ"):
+        split(names[:3], dict(architectures=["ergo"], row_policies=[]), ergo)
 
     # Non-V4.1 fused MUL1 dense decode programs (`mul1_programs`) obey the exact same bijection.
     dense_mul1 = dict(

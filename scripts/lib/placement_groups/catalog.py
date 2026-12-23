@@ -19,6 +19,7 @@ FAMILIES = {
     "hy4": ("hy4", "hy42", "hy4f", "hy4f2"),
     "minimax": ("minimax",),
     "inkling2": ("inkling2", "inkling2_mini", "inkling_draft"),
+    "ergo": ("ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp"),
     "ernie55f": ("ernie55", "ernie55f"),
     "lfm3": ("lfm3",),
     "ling3": ("ling3", "ling32"),
@@ -77,7 +78,9 @@ def dense_recipe(dense, families):
         raise ValueError("invalid dense family order")
     shared = dense.shared_codebooks(families)
     policies = dense.row_policies(families)
-    for item in dense.shapes_for(families):
+    # Ergo shares transforms, but has a separate static MUL1 projection policy.
+    static = dense.static_row_policies(families) if "ergo" in families else []
+    for item in dense.shapes_for(tuple(f for f in families if f != "ergo")):
         name, bits = item[0], dense._bits(item)
         actual = [p["codebook"] for p in policies if p["shape"] == name and p.get("bits", 6) == bits]
         if actual != list(dense._codebooks(name, bits, shared)):
@@ -88,6 +91,7 @@ def dense_recipe(dense, families):
     return {
         "architectures": families,
         "row_policies": policies,
+        **({"static_row_policies": static} if static else {}),
         **({"v41_programs": v41} if v41 else {}),
         **({"mul1_programs": mul1} if mul1 else {}),
     }

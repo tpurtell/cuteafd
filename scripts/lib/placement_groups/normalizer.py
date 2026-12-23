@@ -130,7 +130,10 @@ def split(scope, manifest, revision, tree, dense=None):
         )
         if header.get("mul1_programs", []) != stated_mul1 or present_mul1 != {prefix + name for name in stated_mul1}:
             raise ValueError("MUL1 fused dense programs differ from the shared recipe")
-        for row in dense["row_policies"]:
+        static = dense.get("static_row_policies", [])
+        if bool(static) != ("ergo" in dense["architectures"]) or header.get("static_row_policies", []) != static:
+            raise ValueError("Ergo static policies differ from the shared recipe")
+        for row in [*dense["row_policies"], *static]:
             for field in ("native_program", "native_input", "output_program", "input_mix_program", "a8_program",
                           "a8_input_program", "fused_program", "fused_f32_program"):
                 if field in row and prefix + row[field] not in names:

@@ -684,8 +684,7 @@ fn require_installed_snapshot(scope: &str, model_id: &str, revision: Option<&str
 
 /// Program families that only a family's opt-in AOT scope exports
 /// (`CUTEAFD_ENABLE_<FAMILY>_AOT`, off in the stock roles and the placement inputs).
-const OPT_IN_PROGRAMS: &[(&str, &[&str])] =
-    &[("ergo", &["ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp"]), ("qwen4_moe", &["qwen4moe"])];
+const OPT_IN_PROGRAMS: &[(&str, &[&str])] = &[("qwen4_moe", &["qwen4moe"])];
 
 /// Why the installed sweeps cannot exercise an example config yet, if they cannot:
 /// - it pins no `MODEL_REVISION` (an unpublished draft) and no snapshot is installed;
@@ -1259,6 +1258,13 @@ if args[1].name == "qwen38-exl3-min.config":
         assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
         let deployment = release_accepts_prefill(&output.stdout);
         assert_unique_deployment_devices(&deployment, name);
+        // A refusal can still carry a valid prefill shape. Both installed Ergo
+        // formats must bind their union programs on the simulated host.
+        if deployment["family"] == "ergo" {
+            let report = &deployment["report"];
+            assert!(report["placement_supported"] == true && report["fits"] == true
+                && deployment["wip_launchable"] == true, "{name}: {}", report["hints"]);
+        }
         if let Some(items) = deployment["report"]["host_ledger"]["items"].as_array() {
             for item in items {
                 let group = item["group"].as_str().unwrap_or_default().to_ascii_lowercase();
