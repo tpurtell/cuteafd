@@ -2391,15 +2391,18 @@ run `scripts/dev/graph-prewarm-from-trace.py --family ling3 --ranks 1 --trace
 trace.json --output census.json` on a settled `GRAPH_TRACE` snapshot.
 The reported physical charge is specific to that run.
 
-Ling-3.2-flash EXL3 K4 reserves 538 MiB for exact-row decode on one RTX
-PRO 6000 with four Sparks hosting all routed layers. This covers 16 sequences,
+Ling-3.2-flash EXL3 K4 uses measured graph reserves on one RTX PRO 6000
+with four Sparks hosting all routed layers, exact rows, 16 sequences,
 64 decode rows, 3 × 2,752 prefill rows, 262,144 context tokens, FP8 MLA,
-FP32 KDA, BF16 Spark transfers and `TARGET_HEAD=tensor`, with vision and
-speculation off. The full ladder held 402 MiB through 32K C1 and C16 traffic.
-Adding the shared 100 MB floor and rounding up to 2 MiB gives a 498 MiB
-soft limit. The measured capture margin adds 40 MiB. Use `GPU_GRAPH_RESERVE`
-for an explicit total. This layout rejects both extra keys. Other layouts
-retain 1,536 MiB on one RTX or 1,792 MiB per RTX on two and accept extras.
+FP32 KDA, BF16 Spark transfers, `TARGET_HEAD=tensor` and vision off.
+With three NextN drafts, decode and verify held 1,790 MiB. The 20% allowance
+sets the soft limit at 2,148 MiB and the measured 44 MiB capture margin
+brings the reserve to 2,192 MiB. With speculation off, decode held 402 MiB.
+The shared 100 MB floor and 2 MiB rounding give a 498 MiB soft limit and
+the 40 MiB capture margin brings the reserve to 538 MiB. Both layouts
+accept an explicit `GPU_GRAPH_RESERVE` total and reject both extra keys.
+Other layouts retain 1,536 MiB on one RTX or 1,792 MiB per RTX on two
+and accept extras.
 
 `MLA_KV_CACHE=i4m`/`i4m:i8` and `GQA_KV_CACHE=i4m`/`i8:i4m` name the Design B
 block-mean (BMS) page formats: K1 `i4` token records plus one `sealkv_i4` mean header

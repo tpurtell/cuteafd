@@ -73,8 +73,8 @@ pub struct Settings {
     pub record: cuteafd_core::MlaKvLayout,
     pub state: KdaState,
     pub onboard: p::Pin<u64>,
-    /// Native NextN drafting (and with it KDA replay records).
-    pub mtp: bool,
+    /// Resolved NextN depth determines the verify prewarm ladder. Zero disables drafting.
+    pub mtp_depth: usize,
     pub vision: bool,
     pub graphs: bool,
     pub graph_buckets: cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode,
@@ -90,7 +90,16 @@ pub struct Settings {
 /// Keep placement and the daemon's Auto decision synchronized.
 pub const BUCKETS_QUALIFIED: bool = false;
 
-pub(crate) fn measured_graph_layout(cfg: &Ling3Config, gpus: usize, sparks: usize, k4: bool, s: &Settings) -> bool {
+/// #767, SM120 K4 revision 42ac67f2. Decode only (#27431, #27433): 3,056 startup
+/// captures held 402 MiB from Ready through short and 32K C1 and C4/C16.
+/// No decode step added captures. The 40 MiB adaptive margin already
+/// includes doubling the 20 MiB largest observed growth.
+/// With three drafts (#33799, #33807), 560 steps installed 13,360 graphs.
+/// The unclamped 44 MiB adaptive margin bounds twice the settlement growth,
+/// so the 20% term wins (2,148 MiB soft, 2,192 MiB hard).
+pub(crate) fn measured_graph_layout(cfg: &Ling3Config, gpus: usize, sparks: usize, k4: bool, s: &Settings)
+    -> Option<placement::graph_reserve::WorkingSet> {
+    use placement::graph_reserve::WorkingSet;
     use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
     let exact = match s.graph_buckets {
         BucketsMode::On => false,
@@ -99,8 +108,8 @@ pub(crate) fn measured_graph_layout(cfg: &Ling3Config, gpus: usize, sparks: usiz
     };
     // The head program is captured. Token selection follows the head, and retained
     // marks only size prefix storage. Neither enters execution::section_key.
-    s.graphs && exact && s.target_head.lt() && gpus == 1 && sparks == 4 && k4
-        && !s.mtp && !s.vision && s.prefill.rows == 2752 && s.prefill.waves == 3
+    let matches = s.graphs && exact && s.target_head.lt() && gpus == 1 && sparks == 4 && k4
+        && !s.vision && s.prefill.rows == 2752 && s.prefill.waves == 3
         && s.slots == 16 && s.decode_rows == 64 && s.context.maximum == 262_144
         && s.record == cuteafd_core::MlaKvLayout::Fp8 && s.state == KdaState::F32
         && s.spark_ingress == cuteafd_core::SparkIngress::Bf16 && !s.replies.can_compress()
@@ -108,20 +117,24 @@ pub(crate) fn measured_graph_layout(cfg: &Ling3Config, gpus: usize, sparks: usiz
         && cfg.layers == 72 && cfg.hidden == 4096
         && cfg.vocab == 157_184 && cfg.heads == 64 && cfg.experts == 512 && cfg.topk == 8
         && cfg.q_lora_rank == 1536 && cfg.kv_lora_rank == 512 && cfg.kda_head_dim == 128
-        && cfg.first_dense == 4 && cfg.mla_layers().into_iter().eq((7..72).step_by(8))
+        && cfg.first_dense == 4 && cfg.mla_layers().into_iter().eq((7..72).step_by(8));
+    if !matches { return None; }
+    match s.mtp_depth {
+        0 => Some(WorkingSet { w1: 402 << 20, step_growth: 0, capture_growth: 20 << 20 }),
+        3 => Some(WorkingSet { w1: 1790 << 20, step_growth: 22 << 20, capture_growth: 22 << 20 }),
+        _ => None,
+    }
 }
 
-/// #767, SM120 K4 revision 42ac67f2, jobs #27431 and #27433. The 3,056 startup
-/// captures held 402 MiB from Ready through short and 32K C1 and C4/C16.
-/// No decode step added captures. The 40 MiB adaptive margin already
-/// includes doubling the 20 MiB largest observed growth.
 pub fn graph_policy(cfg: &Ling3Config, inv: &Inventory, s: &Settings, gpu: usize, onboard: usize)
     -> Result<placement::graph_reserve::Resolved, placement::graph_reserve::Error> {
-    use placement::graph_reserve::{current_envelope_bytes, current_working_set, disabled, WorkingSet};
+    use placement::graph_reserve::{current_envelope_bytes, current_working_set, disabled};
 
     if !s.graphs { return Ok(disabled(gpu)); }
-    if onboard == 0 && measured_graph_layout(cfg, inv.gpus, inv.sparks, inv.spark_k4, s) {
-        return current_working_set(gpu, WorkingSet { w1: 402 << 20, step_growth: 0, capture_growth: 20 << 20 });
+    if onboard == 0 {
+        if let Some(measured) = measured_graph_layout(cfg, inv.gpus, inv.sparks, inv.spark_k4, s) {
+            return current_working_set(gpu, measured);
+        }
     }
     current_envelope_bytes(gpu, PROVISIONAL_GRAPHS[inv.gpus - 1])
 }
@@ -153,7 +166,7 @@ pub fn mla_curve(page_bytes: u64, backings: u64, maximum: u64) -> ByteCurve {
 /// Pool bytes per page on `gpu`: its target MLA layers plus the MTP layer on the head.
 pub fn page_bytes(cfg: &Ling3Config, s: &Settings, gpu: usize, gpus: usize) -> u64 {
     let mla = MlaPages::new(cfg, gpu, gpus, s.record);
-    let mtp = if s.mtp && gpu == head_rank(gpus) { cache::mtp_page_bytes(cfg, s.record) } else { 0 };
+    let mtp = if s.mtp_depth > 0 && gpu == head_rank(gpus) { cache::mtp_page_bytes(cfg, s.record) } else { 0 };
     mla.page_bytes() + mtp
 }
 
@@ -173,7 +186,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     }
     cache::check_record(s.record, s.decode_rows).map_err(refusal)?;
     let members = s.prefill_members.count();
-    if members > s.slots || (members > 1 && (s.mtp || s.vision || s.record.is_bms())) {
+    if members > s.slots || (members > 1 && (s.mtp_depth > 0 || s.vision || s.record.is_bms())) {
         return Err(invalid("Ling packed prefill requires one slot per member and plain text without NextN or BMS"));
     }
     let head = head_rank(gpus);
@@ -193,7 +206,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         let kda = KdaLayout::new(cfg, gpus, s.state).map_err(refusal)?;
         let mla = MlaPages::new(cfg, gpu, gpus, s.record);
         let step = RankStep { cfg, kda, ranks: gpus as u64, mla: mla.layers > 0, context: s.context.maximum,
-            drafter: s.mtp };
+            drafter: s.mtp_depth > 0 };
         let slot = kda.slot_bytes().map_err(refusal)?;
         let mul = |a: u64, b: u64, what| a.checked_mul(b).ok_or(Refusal::Overflow(what));
         let mut owners = vec![
@@ -209,7 +222,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             (at("decode"), step.decode_bytes(s.decode_rows).map_err(refusal)?, Category::Workspace,
                 "decode/verify step planes and program scratch"),
         ];
-        if s.mtp {
+        if s.mtp_depth > 0 {
             owners.push((at("kda.replay"), kda.replay_bytes(s.decode_rows).map_err(refusal)?, Category::Kv,
                 "KDA verify replay records (DECODE_ROWS)"));
         }
@@ -280,7 +293,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     let spark = |rank: usize| Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
     // Native NextN drafter: its own arena, MLA pages, scratch and 512 routed experts, whole on
     // the head GPU. They stay FP8 beside a K4 backbone, whose Spark banks do not decode them.
-    if let Some((arena, experts)) = inv.mtp.as_ref().filter(|_| s.mtp) {
+    if let Some((arena, experts)) = inv.mtp.as_ref().filter(|_| s.mtp_depth > 0) {
         variables.push(Variable::DraftHome(vec![head as u8]));
         let location = Location::coordinator(head as u8);
         let draft = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
@@ -356,7 +369,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             match s.onboard {
                 // Never resolve the working-set policy for a pinned nonzero count.
                 p::Pin::Exact(n) => charge(policy(n as usize)?, Activation::always()),
-                p::Pin::Auto if measured_graph_layout(cfg, gpus, inv.sparks, inv.spark_k4, s) => {
+                p::Pin::Auto if measured_graph_layout(cfg, gpus, inv.sparks, inv.spark_k4, s).is_some() => {
                     charge(policy(0)?, Activation::choice(onboard, 0));
                     let clauses = (1..counts.len()).map(|option| vec![p::Choice { variable: onboard, option }]).collect();
                     charge(policy(1)?, Activation { clauses });
@@ -601,7 +614,7 @@ pub fn execution(cfg: &Ling3Config, inv: &Inventory, s: &Settings, solved: &p::R
         hops: placement::plan_hops(&modes, &spec).map_err(|error| invalid(format!("ling3 hops: {error}")))?,
         tp2: (pair && count > 0).then(|| placement::Tp2Range { first: local[0], layers: count,
             peak_bytes: [packed.bytes(); 2] }),
-        draft_experts: inv.mtp.as_ref().filter(|_| s.mtp).map(|(_, experts)| {
+        draft_experts: inv.mtp.as_ref().filter(|_| s.mtp_depth > 0).map(|(_, experts)| {
             let gpu = head_rank(gpus) as u8;
             placement::DraftExpertPlacement { mode: LayerMode::Whole { gpu, ffn: if pair { FfnMode::Split } else { FfnMode::Owner } },
                 experts: ExpertHome::RtxWhole { gpu }, layers: vec![cfg.mtp_layer()], arena_bytes: experts.bytes() as u64,
