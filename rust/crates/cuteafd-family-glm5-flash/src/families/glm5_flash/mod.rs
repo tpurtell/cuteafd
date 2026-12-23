@@ -3043,8 +3043,7 @@ impl Opened {
         if self.native { return Ok(None); }
         let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &self.view, false, false)?;
         let core = CoreInventory::from_checkpoint(&self.cfg, &headers)?;
-        ensure!(!args.fitq_decode.opt_in().core.dense() || core.runs_fitq(),
-            "EXL3_DECODE=core:int8 requires a FITQ dense body; set EXL3_DECODE=exact");
+        core.check_decode_body(args.fitq_decode.opt_in().core)?;
         if core.projections.is_empty() && core.native.is_empty() { return Ok(None); }
         ensure!(args.kda_state == engine::KdaState::F32, "native K6 requires F32 KDA state programs");
         let owners = (attention.mode == cuteafd_loader_placement::placement::AttentionPlacement::Layers).then(|| {
@@ -3064,7 +3063,9 @@ impl Opened {
             .run(|| self.library.sm_count())).collect::<Result<Vec<_>>>()?;
         Ok(Some(CoreCharges::from_package(&self.cfg, &core, layers, devices.len(), owners.as_deref(),
             args.prefill_rows, args.prefill_waves, args.program_decode_rows(), draft_rows, args.kda_output_shard,
-            args.fitq_prefill.core_prefill(), args.fitq_decode.opt_in().core, &sms, manifest)?))
+            cuteafd_loader_placement::plan::fitq_prefill::CorePrecision {
+                fitq_decode: args.fitq_decode.opt_in().core, ..args.fitq_prefill.core_prefill()
+            }, &sms, manifest)?))
     }
 
     fn admission_inventory(&self, args: &EngineArgs, programs: &cuteafd_ffi::programs::Programs<'_>,

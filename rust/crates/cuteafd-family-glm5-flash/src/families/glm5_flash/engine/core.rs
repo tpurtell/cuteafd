@@ -437,17 +437,21 @@ impl<'a> GlmfEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn core_linears(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, matrices: &[(&str, Buffer)],
         input: Buffer, rows: usize, plane: usize, cap: &str) -> Result<()> {
+        let ordered = || {
+            let &(first, out) = matrices.first()?;
+            let mut members = [(layer.core.get(first)?, out); 3];
+            for (slot, &(name, dst)) in members.get_mut(..matrices.len())?.iter_mut().zip(matrices) {
+                *slot = (layer.core.get(name)?, dst);
+            }
+            Some(members)
+        };
         if is_decode(cap) {
-            if let Some(first) = matrices.first().and_then(|&(name, _)| layer.core.get(name)) {
-                if let Some(stack) = self.core_rank(rank)?.stacks.get(first) {
+            if let Some(members) = ordered() {
+                let group = &members[..matrices.len()];
+                if let Some(stack) = self.core_rank(rank)?.stacks.get(group) {
                     ensure!(self.active_step_header(rank).is_none(), "GLM Flash INT8 stack requires exact rows");
                     let scratch = w.core.as_ref().context("GLM Flash INT8 slot")?.scratch.chain()?;
-                    let mut group = [(first, matrices[0].1); 3];
-                    ensure!(matrices.len() <= group.len(), "unexpected GLM Flash stack width");
-                    for (slot, &(name, dst)) in group.iter_mut().zip(matrices) {
-                        *slot = (layer.core.get(name).context("missing GLM Flash stack member")?, dst);
-                    }
-                    return self.on(rank, || decode::launch(stack, &group[..matrices.len()], rows, input, scratch, self.stream_of(rank)));
+                    return self.on(rank, || decode::launch(stack, group, rows, input, scratch, self.stream_of(rank)));
                 }
             }
         }
@@ -947,6 +951,7 @@ mod tests {
         let mut core = CoreInventory::default();
         for name in qkv.into_iter().chain(mla).chain(ffn) {
             let stem = format!("model.language_model.layers.0.{name}");
+            core.sign_in.insert(stem.clone(), "hidden".into());
             core.projections.insert(stem.clone(), CoreProjection {stem, bits:FITQ_Q4K6,
                 codebook:Exl3Codebook::FitqF32,shape:[N,K],stored_outputs:N,split:CoreSplit::Output,source_bytes:0});
         }
@@ -961,7 +966,7 @@ mod tests {
                 64, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, ROWS, None, None, false, &execution,
                 StepExperts { local_fp8: false, spark: false, tp2: false })?;
             let charges = CoreCharges::from_package(&cfg,&core,1,1,None,64,1,ROWS,None,
-                false,CorePrecision::EXACT,Policy::Int8,&[188],&manifest)?;
+                false,CorePrecision { fitq_decode: Policy::Int8, ..CorePrecision::EXACT },&[188],&manifest)?;
             let startup = engine.bind_core(Some(charges));
             if flipped==Some(qkv[2]) {
                 assert!(format!("{:#}",startup.unwrap_err()).contains("suh"));
@@ -981,6 +986,18 @@ mod tests {
             let outputs = [0, 1, 2].map(|_| Allocation::new(device, ROWS * N * 2, TEST).unwrap());
             let layer = &engine.weights.layers[0];
             let group = [0, 1, 2].map(|i| (qkv[i], outputs[i].buffer));
+            let stacks = &engine.core_rank(0)?.stacks;
+            let [q, k, v] = group.map(|(name, dst)| (&layer.core[name], dst));
+            assert!(stacks.get(&[q, k, v]).is_some());
+            assert!(stacks.get(&[q, v, k]).is_none());
+            assert!(stacks.get(&[q, k]).is_none());
+            // Incomplete or permuted groups keep the single-projection path.
+            let permuted = [group[0], group[2], group[1]];
+            for singles in [&group[..2], &permuted[..]] {
+                fixture.record_program_launches(&library)?;
+                engine.core_linears(0, &w, layer, singles, input.buffer, 1, 0, decode_cap(1))?;
+                assert_eq!(fixture.program_launches(&library)?.len(), 1 + 2 * singles.len());
+            }
             // The recorder leaves the stack output untouched. A different byte in each row
             // and column checks all three subsequent 2D copies, including the second stripe.
             let pattern = (0..rotated.bytes).map(|i|((i/(2*N))%251) as u8).collect::<Vec<_>>();

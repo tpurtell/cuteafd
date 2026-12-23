@@ -230,8 +230,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             "glm5_flash",
             catalog.exl3().map(|exl3| exl3.codebook()),
         )?;
-        anyhow::ensure!(!options.fitq_decode.opt_in().core.dense() || core.runs_fitq(),
-            "EXL3_DECODE=core:int8 requires a FITQ dense body; set EXL3_DECODE=exact");
+        core.check_decode_body(options.fitq_decode.opt_in().core)?;
         if options.fitq_decode.int8() {
             anyhow::ensure!(
                 exlr8.is_none(),
@@ -355,7 +354,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             });
             Some(crate::families::glm5_flash::core_admission::CoreCharges::from_package(&cfg, &core,
                 cfg.layers, ranks, owners.as_deref(), rows as usize, lanes as usize,
-                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard, options.fitq_prefill.core_prefill(), options.fitq_decode.opt_in().core,
+                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard, cuteafd_loader_placement::plan::fitq_prefill::CorePrecision {
+                fitq_decode: options.fitq_decode.opt_in().core, ..options.fitq_prefill.core_prefill()
+            },
                 &(0..ranks).map(|rank| options.coordinator_sms(rank) as usize).collect::<Vec<_>>(),
                 manifest.ok_or_else(|| anyhow::anyhow!("Flash K6 requires PROGRAMS.json with native exports"))?)?)
         } else { None };

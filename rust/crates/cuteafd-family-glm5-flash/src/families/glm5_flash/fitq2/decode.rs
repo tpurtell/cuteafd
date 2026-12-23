@@ -32,13 +32,12 @@ pub(crate) fn bind<'a>(
     Ok(())
 }
 
-/// Distinct layers share programs by geometry. A launch is selected by its
-/// first resident payload, so no sign comparisons or metadata reads occur
-/// on the device during decode.
+/// Distinct layers share programs by geometry. An ordered list of resident
+/// payloads identifies a bound group without reading signs during decode.
 #[derive(Default)]
 pub(crate) struct Stacks<'a> {
     programs: BTreeMap<A8StackKey, A8Stack<'a>>,
-    groups: BTreeMap<usize, A8StackKey>,
+    groups: BTreeMap<Vec<usize>, A8StackKey>,
 }
 
 impl<'a> Stacks<'a> {
@@ -51,21 +50,25 @@ impl<'a> Stacks<'a> {
     ) -> Result<()> {
         let matrices = weights
             .iter()
-            .map(|w| (w.shape, w.width(), codebook(w)))
+            .map(|w| {
+                (
+                    w.shape,
+                    w.width(),
+                    codebook(w),
+                    classes
+                        .get(&(w.suh.buffer.ptr as usize))
+                        .filter(|_| w.side == TrellisSide::Output),
+                )
+            })
             .collect::<Vec<_>>();
         let Some(key) = stack_key(&matrices)? else {
             return Ok(());
         };
-        let class = classes
-            .get(&(weights[0].suh.buffer.ptr as usize))
-            .context("missing GLM Flash input class")?;
-        ensure!(
-            weights.iter().all(|w| w.side == TrellisSide::Output
-                && classes.get(&(w.suh.buffer.ptr as usize)) == Some(class)),
-            "GLM Flash stacked INT8 decode requires identical input signs (suh) and program, set EXL3_DECODE=exact"
-        );
-        self.groups
-            .insert(weights[0].payload.buffer.ptr as usize, key.clone());
+        let payloads = weights
+            .iter()
+            .map(|w| w.payload.buffer.ptr as usize)
+            .collect();
+        self.groups.insert(payloads, key.clone());
         if let std::collections::btree_map::Entry::Vacant(entry) = self.programs.entry(key.clone())
         {
             entry.insert(A8Stack::load(programs, key, rows.min(STRIPE))?);
@@ -80,9 +83,13 @@ impl<'a> Stacks<'a> {
         Ok(())
     }
 
-    pub(crate) fn get(&self, first: &CoreWeights<'_>) -> Option<&A8Stack<'a>> {
-        self.programs
-            .get(self.groups.get(&(first.payload.buffer.ptr as usize))?)
+    pub(crate) fn get(&self, group: &[(&CoreWeights<'_>, Buffer)]) -> Option<&A8Stack<'a>> {
+        let mut payloads = [0; 3];
+        let ordered = payloads.get_mut(..group.len())?;
+        for (slot, (weight, _)) in ordered.iter_mut().zip(group) {
+            *slot = weight.payload.buffer.ptr as usize;
+        }
+        self.programs.get(self.groups.get(&*ordered)?)
     }
 }
 

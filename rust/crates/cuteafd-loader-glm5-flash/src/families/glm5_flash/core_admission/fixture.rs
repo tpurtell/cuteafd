@@ -165,27 +165,59 @@ pub fn package(
 #[cfg(test)]
 #[test]
 fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result<()> {
-    use super::super::core::{CoreProjection, expected, split};
-    use cuteafd_loader_io::{Exl3Codebook, formats::exl3_storage::FITQ_Q4K6};
+    use super::super::core::expected;
+    use cuteafd_loader_io::formats::fitq2::fixture::{
+        FixtureLinearSpec, generate_sparse_checkpoint,
+    };
+    use cuteafd_loader_placement::plan::Checkpoint;
     let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
     hf["text_config"]["vocab_size"] = json!(154880);
     let cfg = GlmNextConfig::from_hf(&hf)?;
-    let mut core = CoreInventory::default();
-    for (name, shape) in expected(&cfg) {
-        let stem = name.strip_suffix(".weight").unwrap();
-        core.projections.insert(
-            stem.into(),
-            CoreProjection {
-                stem: stem.into(),
-                bits: FITQ_Q4K6,
-                codebook: Exl3Codebook::FitqF32,
+    // Read the sign identities through the same manifest and inventory as placement.
+    // The sparse generator writes real FITQ headers without materializing large weights.
+    let inventory = |different: Option<&str>| -> Result<CoreInventory> {
+        let dir = tempfile::tempdir()?;
+        let mut signs = BTreeMap::new();
+        let mut linears = Vec::new();
+        for (name, shape) in expected(&cfg) {
+            let layer = crate::plan::families::glm5_flash::fitq2::layer_leaf(&name)
+                .map_or(-1, |(layer, _)| layer as i64);
+            let mut sign_in = format!("input_{layer}_{}", shape[1]);
+            if different.is_some_and(|suffix| name.ends_with(suffix)) {
+                sign_in.push_str("_other");
+            }
+            signs.insert(sign_in.clone(), (shape[1], layer));
+            linears.push(FixtureLinearSpec {
+                record_name: name,
+                layer,
+                role: "proj".into(),
                 shape: [shape[0], shape[1]],
-                stored_outputs: shape[0],
-                split: split(&cfg, stem).unwrap(),
-                source_bytes: 0,
-            },
+                code: "fq6".into(),
+                sign_in,
+                shard: 0,
+            });
+        }
+        let signs = signs
+            .iter()
+            .map(|(name, &(width, layer))| (name.as_str(), width, layer, 0))
+            .collect::<Vec<_>>();
+        generate_sparse_checkpoint(
+            dir.path(),
+            1,
+            cfg.layers,
+            Some(Some(128)),
+            &signs,
+            &linears,
+            &[],
         );
-    }
+        let config = dir.path().join("config.json");
+        let generated: Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+        let mut config_glm = hf.clone();
+        config_glm["quantization_config"] = generated["quantization_config"].clone();
+        std::fs::write(&config, serde_json::to_vec(&config_glm)?)?;
+        CoreInventory::from_checkpoint(&cfg, &Checkpoint::open(dir.path())?)
+    };
+    let core = inventory(None)?;
     let mut shapes = vec![];
     let mut groups = vec![];
     for ranks in [1, 2] {
@@ -203,8 +235,54 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
         }
     }
     let manifest = package(&cfg, &shapes, Some((4096, 154880)), &groups)?;
+    for suffix in [
+        Some("self_attn.v_proj.weight"),
+        Some("mlp.up_proj.weight"),
+        Some("mlp.shared_experts.up_proj.weight"),
+        None,
+    ] {
+        let mut split = inventory(suffix)?;
+        // Missing class evidence cannot be treated as a match, even when
+        // all members lack it.
+        if suffix.is_none() {
+            split.sign_in.clear();
+        }
+        for ranks in [1, 2] {
+            let plan = |fitq_decode| {
+                CoreCharges::from_package(
+                    &cfg,
+                    &split,
+                    cfg.layers,
+                    ranks,
+                    None,
+                    64,
+                    1,
+                    64,
+                    None,
+                    false,
+                    CorePrecision {
+                        fitq_decode,
+                        ..CorePrecision::EXACT
+                    },
+                    &[188, 188],
+                    &manifest,
+                )
+            };
+            plan(Policy::Exact)?;
+            let err = plan(Policy::Int8).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("sign_in"),
+                "{suffix:?} TP{ranks}: {err:#}"
+            );
+        }
+    }
     for ranks in [1, 2] {
-        for (unit, draft) in [(64, None), (64, Some(32)), (4096, Some(32))] {
+        for (unit, rows, draft) in [
+            (64, 64, None),
+            (64, 64, Some(32)),
+            (4096, 64, Some(32)),
+            (64, 128, Some(32)),
+        ] {
             let plan = |request: Request, m: &Value| {
                 CoreCharges::from_package(
                     &cfg,
@@ -214,11 +292,13 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
                     None,
                     unit,
                     1,
-                    64,
+                    rows,
                     draft,
                     false,
-                    CorePrecision::EXACT,
-                    request.opt_in().core,
+                    CorePrecision {
+                        fitq_decode: request.opt_in().core,
+                        ..CorePrecision::EXACT
+                    },
                     &[188, 188],
                     m,
                 )
@@ -229,7 +309,9 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
             let after = int8.workspace(cfg.hidden, "selected native core")?;
             assert_eq!(after.len(), ranks);
             assert_eq!(plan(Request::AUTO, &manifest)?, exact);
-            assert_eq!(plan(Request::INT8, &manifest)?, int8);
+            if rows == 64 {
+                assert_eq!(plan(Request::INT8, &manifest)?, int8);
+            }
             let n = 24576 / ranks;
             let expected_scratch = fitq_a8_decode_scratch_bytes(64, 4096, n)?;
             for rank in 0..ranks {
@@ -240,15 +322,22 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
                 assert_eq!(a.target_head, b.target_head);
                 let old = &a.decode.as_ref().unwrap().extents;
                 let new = &b.decode.as_ref().unwrap().extents;
-                assert_eq!(new["rotated"], 64 * n * 2);
-                assert_eq!(new["accumulator"], 64 * n * 4);
+                // Joined output spans all rows. The accumulator and INT8 scratch
+                // only need one stripe, overlaid with the existing exact owners.
+                let joined = (rows * n * 2).max(old["rotated"]);
+                let accumulator = (64 * n * 4).max(old["accumulator"]);
+                let route = expected_scratch.max(old["partial"]);
+                assert_eq!(new["rotated"], joined);
+                assert_eq!(new["accumulator"], accumulator);
                 assert_eq!(new["a8_decode"], expected_scratch);
-                let delta = 64 * n * 6 - old["rotated"] - old["accumulator"] + expected_scratch
-                    - old["partial"];
-                assert!(delta > 0);
+                let delta = joined as i128 - old["rotated"] as i128 + accumulator as i128
+                    - old["accumulator"] as i128
+                    + route as i128
+                    - old["partial"] as i128;
+                assert!(delta > 0, "rows={rows} ranks={ranks} delta={delta}");
                 assert_eq!(
-                    after[rank].demand.bytes - before[rank].demand.bytes,
-                    delta as u64
+                    i128::from(after[rank].demand.bytes) - i128::from(before[rank].demand.bytes),
+                    delta
                 );
                 assert_eq!(
                     after[rank].requests.iter().sum::<u64>(),

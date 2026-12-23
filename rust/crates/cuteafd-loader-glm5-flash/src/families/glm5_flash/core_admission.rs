@@ -21,20 +21,35 @@ pub fn check_decode(request: Request, rows: usize, sparks: bool) -> Result<()> {
     Ok(())
 }
 
+impl CoreInventory {
+    /// Check before the no-body fast path in both layout selection and admission.
+    pub fn check_decode_body(&self, policy: Policy) -> Result<()> {
+        ensure!(!policy.dense() || self.runs_fitq(),
+            "EXL3_DECODE=core:int8 requires a FITQ dense body; set EXL3_DECODE=exact");
+        Ok(())
+    }
+}
+
 pub const STACK_GROUPS: [&[&str]; 3] = [
     &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
     &["mlp.gate_proj", "mlp.up_proj"],
     &["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"],
 ];
 
-/// Mixed codes run the single-matrix INT8 programs. Every homogeneous
-/// group must have a matching stack in both the package and the engine.
-pub fn stack_key(matrices: &[([usize; 2], usize, &str)]) -> Result<Option<A8StackKey>> {
-    let &([_, k], bits, book) = matrices.first().context("empty GLM Flash stack")?;
-    if matrices.iter().any(|&(_, b, c)| (b, c) != (bits, book)) {
+/// Mixed codes run as singles. A homogeneous group must prove one input class.
+/// All GLM stack members are output shards with the same local geometry, hence
+/// the same single-projection input program. Staging unpacks the entire shared
+/// sign_in record into each suh. The engine rechecks the resident bytes and
+/// program identity with input_classes before binding the stack.
+pub fn stack_key<T: Eq>(matrices: &[([usize; 2], usize, &str, Option<T>)]) -> Result<Option<A8StackKey>> {
+    let &(shape, bits, book, ref class) = matrices.first().context("empty GLM Flash stack")?;
+    if matrices.iter().any(|&(_, b, c, _)| (b, c) != (bits, book)) {
         return Ok(None);
     }
-    ensure!(matrices.iter().all(|m| m.0[1] == k), "GLM Flash stack input widths differ");
+    let k = shape[1];
+    ensure!(matrices.iter().all(|m| m.0 == shape), "GLM Flash stack shapes differ");
+    ensure!(class.is_some() && matrices.iter().all(|m| &m.3 == class),
+        "GLM Flash stacked INT8 decode requires one sign_in record and matching suh and program, set EXL3_DECODE=exact");
     let widths = matrices.iter().map(|m| m.0[0]).collect();
     Ok(Some(A8StackKey::new(k, widths, bits, book).context("invalid GLM Flash INT8 stack geometry")?))
 }
@@ -138,17 +153,17 @@ impl CoreCharges {
     #[allow(clippy::too_many_arguments)]
     pub fn from_package(cfg: &GlmNextConfig, core: &CoreInventory, layers: usize, ranks: usize,
         owners: Option<&[u8]>, unit: usize, slots: usize, decode_rows: usize,
-        draft_rows: Option<usize>, output_shard: bool, prefill: CorePrecision, decode_core: Policy, sms: &[usize],
+        draft_rows: Option<usize>, output_shard: bool, core_precision: CorePrecision, sms: &[usize],
         manifest: &serde_json::Value) -> Result<Self> {
-        let fitq_prefill = prefill.fitq;
+        let fitq_prefill = core_precision.fitq;
         ensure!(sms.len() >= ranks && sms[..ranks].iter().all(|&sms| sms > 0), "Flash K6 admission needs each rank's SM count");
         ensure!(layers > 0 && layers <= cfg.layers && matches!(ranks, 1 | 2)
             && (1..=4096).contains(&unit) && (1..=4).contains(&slots)
             && (1..=128).contains(&decode_rows)
             && owners.is_none_or(|o| ranks == 2 && o.len() == layers), "Flash K6 admission geometry");
         let owned = owned_mla(cfg, layers, ranks, owners.is_some());
-        let int8 = decode_core == Policy::Int8;
-        ensure!(!int8 || core.runs_fitq(), "EXL3_DECODE=core:int8 requires a FITQ dense body; set EXL3_DECODE=exact");
+        core.check_decode_body(core_precision.fitq_decode)?;
+        let int8 = core_precision.fitq_decode.dense();
         let mut stacks = vec![BTreeSet::new(); ranks];
         let mut bodies = vec![Vec::new(); ranks];
         let mut native_names = vec![[BTreeSet::new(), BTreeSet::new()]; ranks];
@@ -161,8 +176,12 @@ impl CoreCharges {
                 if int8 {
                     for group in STACK_GROUPS {
                         if let Some(matrices) = group.iter().map(|&name| weights.get(name).map(|w|
-                            (w.shape, w.width(), w.codebook.native_name(w.bits)))).collect::<Option<Vec<_>>>() {
-                            if let Some(key) = stack_key(&matrices)? { stacks[rank].insert(key); }
+                            (w.shape, w.width(), w.codebook.native_name(w.bits),
+                                core.sign_in.get(&w.stem).filter(|_| w.side == TrellisSide::Output)))).collect::<Option<Vec<_>>>() {
+                            if let Some(key) = stack_key(&matrices)
+                                .with_context(|| format!("GLM Flash layer {layer} group {group:?}"))? {
+                                stacks[rank].insert(key);
+                            }
                         }
                     }
                 }
@@ -294,7 +313,9 @@ impl CoreCharges {
                 };
                 let layout = if int8 && !prefill {
                     let side = if w.side == TrellisSide::Input { 2 } else { 1 };
-                    layout.with_a8_decode(decode_bytes[&(w.shape[1], w.shape[0], side, w.width(), book)])?
+                    let key = (w.shape[1], w.shape[0], side, w.width(), book);
+                    let bytes = *decode_bytes.get(&key).context("missing GLM Flash INT8 decode scratch")?;
+                    layout.with_a8_decode(bytes)?
                 } else { layout };
                 if let Some(result) = &mut result { result.merge(&layout)?; } else { result = Some(layout); }
             }
@@ -329,7 +350,7 @@ impl CoreCharges {
         // package without them keeps the exact chain at 16 bits; INT8 has no such fallback.
         // Of those, the matrices some prefill unit routes ([`Dense::routes`]). At 16 bits the exact chain still serves
         // every matrix in the shorter units, so the slot keeps its whole chain; INT8 routes every matrix at every width.
-        let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
+        let precision = if core_precision.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
         let routed = |w: &CoreWeightLayout| -> Result<Option<Dense>> {
             let matrix = if w.side == TrellisSide::Input {
                 Dense::new(w.shape[1], w.shape[0], w.width(), 2, Output::RawF32)?
@@ -581,7 +602,7 @@ mod tests {
                     source_bytes: 0,
                 },
             )]),
-            native: BTreeMap::new(),
+            ..CoreInventory::default()
         };
         let ptrs = |ps: &[&str]| ps.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
         let legacy_manifest = |bits: usize, book: &str| {
@@ -668,8 +689,8 @@ mod tests {
             let base = legacy_manifest(bits, "mul1");
             let fused_manifest = with_mul1(base.clone(), bits);
             for (decode_rows, min_saving_mib) in [(64usize, 189.0), (128, 378.0)] {
-                let before = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, decode_rows, None, false, exact, Policy::Exact, &[188, 188], &base)?;
-                let after = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, decode_rows, None, false, exact, Policy::Exact, &[188, 188], &fused_manifest)?;
+                let before = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, decode_rows, None, false, exact, &[188, 188], &base)?;
+                let after = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, decode_rows, None, false, exact, &[188, 188], &fused_manifest)?;
                 let head = after.ranks[0].target_head.as_ref().unwrap();
                 assert!(head.is_mul1_fused());
                 assert_eq!(after.programs, vec![mul1_decode_full_name(k, n, bits, 1, Mul1Output::F32)]);
@@ -685,13 +706,13 @@ mod tests {
             // MCG head stays strictly on the legacy path even when mul1_programs is present.
             let mcg_core = head_core(bits, Exl3Codebook::Mcg);
             let mcg_manifest = with_mul1(legacy_manifest(bits, "mcg"), bits);
-            let mcg = CoreCharges::from_package(&cfg, &mcg_core, cfg.layers, 1, None, 4096, 1, 64, None, false, exact, Policy::Exact, &[188, 188], &mcg_manifest)?;
+            let mcg = CoreCharges::from_package(&cfg, &mcg_core, cfg.layers, 1, None, 4096, 1, 64, None, false, exact, &[188, 188], &mcg_manifest)?;
             assert!(!mcg.ranks[0].target_head.as_ref().unwrap().is_mul1_fused());
 
             // Drifted mul1_programs entry fails closed (never disguised as a miss).
             let mut bad = fused_manifest.clone();
             bad["programs"].as_array_mut().unwrap().last_mut().unwrap()["geometry"]["mma_mode"] = json!("f16_f16_k128");
-            assert!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, 64, None, false, exact, Policy::Exact, &[188, 188], &bad).is_err());
+            assert!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, 64, None, false, exact, &[188, 188], &bad).is_err());
         }
         Ok(())
     }

@@ -119,6 +119,8 @@ pub fn expected(cfg: &GlmNextConfig) -> BTreeMap<String, Vec<usize>> {
 #[derive(Debug, Default, Clone)]
 pub struct CoreInventory {
     pub projections: BTreeMap<String, CoreProjection>,
+    /// FITQ 2.0 input-sign record names keyed by the same stems as projections.
+    pub sign_in: BTreeMap<String, String>,
     pub native: BTreeMap<String, NativeProjection>,
 }
 
@@ -153,7 +155,18 @@ impl CoreInventory {
         let expected = expected(cfg);
         let projections = read_projections(checkpoint, &expected, selected,
             |stem| split(cfg, stem).map(|split| CoreContract { family: "GLM Flash", widths: NATIVE_CORE_WIDTHS, split, view_varying: true, padded_outputs: false }))?;
-        let mut inventory = Self { projections, native: BTreeMap::new() };
+        let mut inventory = Self { projections, ..Self::default() };
+        if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
+            use cuteafd_loader_io::formats::fitq2::Kind;
+            for stem in inventory.projections.keys() {
+                let record = manifest.records.get(&format!("{stem}.weight")).or_else(|| manifest.records.get(stem))
+                    .with_context(|| format!("{stem}: missing FITQ dense projection"))?;
+                let Kind::Linear { sign_in, .. } = &record.kind else {
+                    anyhow::bail!("{stem}: expected a FITQ linear record");
+                };
+                inventory.sign_in.insert(stem.clone(), sign_in.clone());
+            }
+        }
         // Stage complete native MLA/FFN groups whenever a member is BF16.
         // KDA's packed BF16 path already preserves its source precision.
         for (name, shape) in &expected {
@@ -288,7 +301,6 @@ impl CoreInventory {
 
 #[cfg(test)]
 mod tests {
-    use cuteafd_loader_placement::plan::fitq_prefill::Policy as DecodePolicy;
     const EXACT: cuteafd_loader_placement::plan::fitq_prefill::CorePrecision = cuteafd_loader_placement::plan::fitq_prefill::CorePrecision::EXACT;
     use super::*;
     use cuteafd_loader_io::SafetensorsTensorMetadata;
@@ -317,7 +329,7 @@ mod tests {
         assert!(core.scratch_mask(&cfg, cfg.layers).mla);
         let mut manifest = executable_package(&cfg, &core)?;
         assert!(CoreCharges::from_package(&cfg, &core, cfg.layers, 2,
-            Some(&vec![0; cfg.layers]), 4096, 3, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &manifest).is_err(),
+            Some(&vec![0; cfg.layers]), 4096, 3, 64, None, false, EXACT, &[188, 188], &manifest).is_err(),
             "BF16 requires row-invariant exports before weight allocation");
         for layout in core.layer_native(&cfg, 3, 2, Some(0))?[0].values() {
             let [n, k] = layout.shape;
@@ -329,7 +341,7 @@ mod tests {
                     "reduction":"ordered_k16","tiles_by_rows":[[16,1,4,16,64,6]]} }));
         }
         let charges = CoreCharges::from_package(&cfg, &core, cfg.layers, 2,
-            Some(&vec![0; cfg.layers]), 4096, 3, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &manifest)?;
+            Some(&vec![0; cfg.layers]), 4096, 3, 64, None, false, EXACT, &[188, 188], &manifest)?;
         assert_eq!(charges.programs.iter().filter(|n| n.starts_with("draft_bf16_")).count(), 2);
         for rank in &charges.ranks {
             for stage in rank.stages.as_ref().unwrap() { assert_eq!(stage.extents["scratch"], 4096); }
@@ -401,7 +413,7 @@ mod tests {
                     if name.starts_with("glmf2_stage_fp8_linear_") { 8192 } else { 4096 }}
             })).collect::<Vec<_>>()});
             let charges = CoreCharges::from_package(&cfg, &core, 4, 2, Some(&vec![owner; 4]),
-                4096, 3, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &manifest)?;
+                4096, 3, 64, None, false, EXACT, &[188, 188], &manifest)?;
             assert_eq!(charges.programs.into_iter().collect::<BTreeSet<_>>(), names);
             for rank in charges.ranks {
                 for stage in rank.stages.unwrap() { assert_eq!(stage.extents["scratch"], 8192); }
@@ -724,22 +736,22 @@ mod tests {
         for ranks in [1, 2] {
             for unit in [64, 512, 2048] {
                 let before = CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                    unit, 3, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &old_capacity)?;
+                    unit, 3, 64, None, false, EXACT, &[188, 188], &old_capacity)?;
                 let after = CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                    unit, 3, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &manifest)?;
+                    unit, 3, 64, None, false, EXACT, &[188, 188], &manifest)?;
                 assert_eq!(before, after, "export capacity is not a workspace multiplier");
             }
             assert!(CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                4096, 3, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &old_capacity).is_err());
+                4096, 3, 64, None, false, EXACT, &[188, 188], &old_capacity).is_err());
             let inactive = CoreInventory::default();
             let before = CoreCharges::from_package(&cfg, &inactive, cfg.layers, ranks, None,
-                4096, 3, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &old_capacity)?;
+                4096, 3, 64, None, false, EXACT, &[188, 188], &old_capacity)?;
             let after = CoreCharges::from_package(&cfg, &inactive, cfg.layers, ranks, None,
-                4096, 3, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &manifest)?;
+                4096, 3, 64, None, false, EXACT, &[188, 188], &manifest)?;
             assert_eq!(before, after);
             assert_eq!(after.bytes(cfg.hidden)?, vec![0; ranks]);
             let charges = CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                4096, 3, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &manifest)?;
+                4096, 3, 64, None, false, EXACT, &[188, 188], &manifest)?;
             for rank in &charges.ranks {
                 assert!(rank.body.is_empty() && rank.decode.is_none() && rank.prefill.is_none());
                 assert!(rank.stages.is_some() && rank.retained_rows == 64 + 3 * 4096);
@@ -764,7 +776,7 @@ mod tests {
         for (ranks, decode_rows) in [(1, 64), (1, 128), (2, 64)] {
             for unit in [1, 64, 512, 4096] {
                 let charges = CoreCharges::from_package(&cfg, &core, cfg.layers, ranks, None,
-                    unit, 3, decode_rows, Some(64), false, EXACT, DecodePolicy::Exact, &[188, 188], &manifest)?;
+                    unit, 3, decode_rows, Some(64), false, EXACT, &[188, 188], &manifest)?;
                 let target = ProjectionScratchLayout::new(head.shape[1], head.shape[0], decode_rows)?;
                 let draft = ProjectionScratchLayout::new(head.shape[1], head.shape[0], 64)?;
                 assert_eq!(charges.ranks[0].target_head.as_ref(), Some(&target));
@@ -787,7 +799,7 @@ mod tests {
         let manifest = executable_package(&cfg, &core)?;
         for layers in 1..=4 {
             let owners = vec![0; layers];
-            let charges = CoreCharges::from_package(&cfg,&core,layers,2,Some(&owners),4096,3,64,None, false, EXACT, DecodePolicy::Exact, &[188, 188], &manifest)?;
+            let charges = CoreCharges::from_package(&cfg,&core,layers,2,Some(&owners),4096,3,64,None, false, EXACT, &[188, 188], &manifest)?;
             for (rank, requests) in charges.ranks.iter().zip(charges.requests()) {
                 assert_eq!(rank.owned_bytes(cfg.hidden)?, requests.iter().sum::<u64>());
                 assert_eq!(rank.owned_bytes(cfg.hidden)?, rank.allocations.iter().sum::<u64>());
@@ -802,7 +814,7 @@ mod tests {
             cfg.attention[layer] == GlmNextAttention::Kda && name.starts_with(&format!("{PREFIX}{layer}.self_attn."))));
         assert!(!core.scratch_mask(&cfg,cfg.layers).kda);
         for output_shard in [false,true] {
-            let charges = CoreCharges::from_package(&cfg,&core,cfg.layers,2,None,4096,3,64,None, output_shard, EXACT, DecodePolicy::Exact, &[188, 188], &manifest)?;
+            let charges = CoreCharges::from_package(&cfg,&core,cfg.layers,2,None,4096,3,64,None, output_shard, EXACT, &[188, 188], &manifest)?;
             let expected = receive_suffix_bytes(4096,cfg.hidden,3,output_shard)?;
             assert_eq!(expected,if output_shard { 6 } else { 4 } * 3 * 4096 * cfg.hidden * 2);
             assert!(charges.ranks.iter().all(|r| r.receive_suffix == expected));
@@ -1213,9 +1225,9 @@ mod tests {
 
             for ranks in [1usize, 2] {
                 let mcg_charges = CoreCharges::from_package(&cfg, &mcg_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &dual_manifest)?;
+                    4096, 1, 64, None, false, EXACT, &[188, 188], &dual_manifest)?;
                 let mul1_charges = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &dual_manifest)?;
+                    4096, 1, 64, None, false, EXACT, &[188, 188], &dual_manifest)?;
 
                 let mcg_trellis = trellis_programs(&mcg_charges);
                 let mul1_trellis = trellis_programs(&mul1_charges);
@@ -1228,10 +1240,10 @@ mod tests {
 
                 // Missing the checkpoint's own codebook must fail closed, never fall back to the other codebook.
                 assert!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &mcg_only).is_err(),
+                    4096, 1, 64, None, false, EXACT, &[188, 188], &mcg_only).is_err(),
                     "MUL1 dense core must refuse an MCG-only manifest");
                 assert!(CoreCharges::from_package(&cfg, &mcg_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, EXACT, DecodePolicy::Exact, &[188, 188], &mul1_only).is_err(),
+                    4096, 1, 64, None, false, EXACT, &[188, 188], &mul1_only).is_err(),
                     "MCG dense core must refuse a MUL1-only manifest");
             }
         }
@@ -1264,7 +1276,7 @@ mod tests {
             routed["families"]["dense_trellis_k6"]["v41_programs"] = serde_json::json!(names);
             for ranks in [1usize, 2] {
                 let charge = |manifest: &serde_json::Value, request: Request| CoreCharges::from_package(&cfg, &core,
-                    cfg.layers, ranks, None, 4096, 1, 64, None, false, request.core_prefill(), DecodePolicy::Exact, &[188, 188], manifest);
+                    cfg.layers, ranks, None, 4096, 1, 64, None, false, request.core_prefill(), &[188, 188], manifest);
                 let (before, after) = (charge(&chain, Request::Auto)?, charge(&routed, Request::Auto)?);
                 for (old, new) in before.ranks.iter().zip(&after.ranks) {
                     assert!(old.mul1_prefill.is_none() && old.prefill.is_some());
