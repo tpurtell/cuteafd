@@ -463,8 +463,10 @@ if(CUTEAFD_LIVE_ROW_FAMILIES AND NOT context_split_aot STREQUAL "only")
       elseif(_ns STREQUAL "ergo" AND (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)ergo_"
              OR (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)" AND "ergo" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES)))
         set(_ns_active ON)
-      elseif(_ns STREQUAL "nemochonk" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)nemochonk_(nano|flash2?)(,|$)")
-        set(_ns_active ON)
+      elseif(_ns STREQUAL "nemochonk")
+        if(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)nemochonk_(nano|flash2?)(,|$)")
+          set(_ns_active ON)
+        endif()
       elseif(_ns STREQUAL "qwen4moe" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(qwen4moe|qwen4moe_fp8)(,|$)")
         set(_ns_active ON)
       elseif(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(${_ns}|${_ns}2|${_ns}_stage|${_ns}2_stage)(,|$)"
@@ -491,6 +493,12 @@ if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
       list(APPEND _fitq_a8_dense_families "${_f}")
     endif()
   endforeach()
+  if("nemochonk" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES
+     AND ("nemochonk" IN_LIST CUTEAFD_FITQ_A8_DECODE
+          OR "nemochonk_nano" IN_LIST CUTEAFD_FITQ_A8_DECODE
+          OR "nemochonk_flash" IN_LIST CUTEAFD_FITQ_A8_DECODE))
+    list(APPEND _fitq_a8_dense_families nemochonk)
+  endif()
   if(_fitq_a8_dense_families)
     list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --fitq-a8-decode)
     if(NOT _fitq_a8_dense_families STREQUAL "qwen4moe")

@@ -896,9 +896,16 @@ impl<'a> Projection<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn local_a8_decode_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
+        self.local_a8_decode_from_live(rows,input,weights,scratch,InputStep::Rotate,output,step_header,stream)
+    }
+    /// [`Self::local_a8_decode_live`] with explicit [`InputStep`] (`Rotate` vs `Reuse` for
+    /// single-stripe non-`counter_owner` projections sharing one rotated+quantized INT8 input).
+    #[allow(clippy::too_many_arguments)]
+    pub fn local_a8_decode_from_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        step:InputStep,output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
         self.check_a8_decode(rows,weights,scratch)?;
         ensure!(self.program.policy().side!=2,"K-split output requires F32 peer reduction before egress");
-        self.program.local_a8_decode_live(rows,scratch.buffers(input,weights),output,step_header,stream)?;Ok(())
+        self.program.local_a8_decode_from_live(rows,scratch.buffers(input,weights),step,output,step_header,stream)?;Ok(())
     }
     /// Exact-row FITQ A8 decode form of [`Self::local`].
     pub fn local_a8_decode(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,

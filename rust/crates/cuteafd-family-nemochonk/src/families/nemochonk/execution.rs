@@ -595,6 +595,9 @@ impl<'a> NemoChonkExecution<'a> {
             let sm_count = device.run(|| library.sm_count())? as usize;
             let drafter = gdp.commit_operands().is_ok();
             let (decode, prefill, commit) = device.run(|| {
+                let dense_a8_decode = resolved.core_mode.is_fitq2_native()
+                    && resolved.fitq_decode.core
+                        == cuteafd_loader_placement::plan::fitq_decode::Policy::Int8;
                 let trellis = resolved
                     .core_mode
                     .is_trellis()
@@ -603,9 +606,11 @@ impl<'a> NemoChonkExecution<'a> {
                             rank_idx,
                             device,
                             programs,
+                            cfg,
                             &weights,
                             body_rows,
                             decode_rows,
+                            dense_a8_decode,
                         )
                         .map(Rc::new)
                     })
@@ -4788,5 +4793,658 @@ pub(super) mod tests {
             drop_body.contains("fatal_drain(") && drop_body.contains("self.shutdown()"),
             "Drop must route through shutdown under fatal_drain"
         );
+    }
+
+    #[test]
+    fn fitq2_dense_a8_decode_startup_binding_gdp_stack_and_dsa_reuse_launches() -> Result<()> {
+        use crate::families::nemochonk::{
+            layers::{
+                carve_dsa_stage, run_dsa_attention, run_dsa_records_only, CompactOverrides,
+                DsaBatch, DsaKv, GdpBatch, StepCtx,
+            },
+            options,
+            programs::{
+                self, tests::build_complete_nano_fitq2_manifest, MtpPrograms, PhasePrograms,
+                TrellisPrograms,
+            },
+            state::{DsaPageLayout, GdpStateLayout},
+            weights::{LinearWeight, RankWeights},
+            workspace::Workspace,
+        };
+        use crate::shared::memory::device::Device;
+        use clap::Parser;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{config::CoreNumericsMode, weights::RoutedBackend},
+            plan::families::nemochonk::tests::{
+                nano_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+            },
+            serving_capacity::nemochonk_graphs,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: options::Args,
+        }
+
+        // Minimal 2-block Nano-geometry FITQ 2.0 checkpoint (`M-*E`: block 0 = GDP + Dense FFN,
+        // block 1 = Full DSA + indexer + 1 MoE so `Fitq2Catalog::open` accepts the checkpoint,
+        // plus full MTP layer 0) with small vocab so `NemoChonkExecution::new` + `MtpPrograms::bind`
+        // run in milliseconds on CPU.
+        let mut params = nano_params_json();
+        params["vocab_size"] = json!(512);
+        params["n_layers"] = json!(4);
+        params["hybrid_layer_pattern"] = json!("M-*E");
+        params["dsa"]["sharing"] = json!("off,off,full,off");
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 2usize << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        fixture.accept_program_launches(&library)?;
+        let device = Device { library: &library, id: 0 };
+
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let ckpt_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &params,
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                include_mtp: true,
+                populate_payloads: false,
+                ..Default::default()
+            },
+            &sha,
+        );
+        // Execution view without routed MoE blocks so `NemoChonkExecution::new` mounts cleanly on
+        // the CPU fixture without needing an installed routed expert package on disk.
+        let mut cfg = ckpt_cfg.clone();
+        for b in &mut cfg.blocks {
+            if matches!(b.ffn, BlockFfn::Moe { .. }) {
+                b.ffn = BlockFfn::None;
+            }
+        }
+        let cp_view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let checkpoint = Checkpoint::open_view(&cp_view)?;
+        let mode = CoreNumericsMode::Fitq2Native { bits: 6 };
+        let fitq2_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+        };
+        let decode_rows = 128usize;
+        let (manifest, entries) =
+            build_complete_nano_fitq2_manifest(&ckpt_cfg, &cp_view, decode_rows, true)?;
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(manifest)?;
+        let prog_name = |index: u32| entries[index as usize]["name"].as_str().unwrap();
+
+        let make_resolved = |exl3_decode: &str| -> Result<options::Resolved> {
+            let args = Cli::try_parse_from([
+                "nemochonk",
+                "--host-cache-bytes",
+                "0",
+                "--device",
+                "0",
+                "--exl3-decode",
+                exl3_decode,
+                "--max-sequences",
+                "32",
+                "--decode-rows",
+                "128",
+            ])?
+            .args;
+            let mut r = options::resolve_for_checkpoint_view(
+                &args,
+                &ckpt_cfg,
+                &cp_view,
+                true,
+                0,
+                &fitq2_backend,
+            )?;
+            r.context = 2048;
+            r.decode_graphs = false;
+            r.prefill.unit_rows = 64;
+            r.prefill.waves = 1;
+            Ok(r)
+        };
+        let resolved_int8 = make_resolved("core:int8")?;
+        let resolved_exact = make_resolved("exact")?;
+        let geom = programs::geometry(&cfg, 1)?;
+        let graph_reserve =
+            nemochonk_graphs::reserve_policy_for_rows(1, false, 0, true, decode_rows)?;
+
+        let make_exec = |resolved: &options::Resolved| -> Result<NemoChonkExecution<'_>> {
+            let stream = Rc::new(Stream::new(device)?);
+            let gdp_layout = GdpStateLayout::new(&cfg, 1, 2, 0, decode_rows, true)?;
+            let gdp = Rc::new(gdp_layout.allocate(0, device, vec![stream.clone()])?);
+            let dsa_layout = DsaPageLayout::new(&cfg, 0, 1, resolved.kv.dsa, 4)?;
+            let dsa = Rc::new(dsa_layout.allocate(0, device, &gdp_layout)?);
+            let weights = RankWeights::load(device, &checkpoint, &ckpt_cfg, mode, 0, 1)?;
+            NemoChonkExecution::new(
+                &cfg,
+                resolved,
+                vec![Mount {
+                    programs: &programs,
+                    weights,
+                    gdp,
+                    dsa,
+                    stream,
+                    graph_reserve,
+                }],
+                RoutedExperts {
+                    trunk: None,
+                    spark: None,
+                    mtp: None,
+                },
+                vec![],
+            )
+        };
+
+        // 1. Startup wiring: `NemoChonkExecution::new` genuinely binds INT8 for target under
+        //    `core:int8` (and 16-bit under `exact`), and verifies stacked output fits in `scratch`.
+        let exec_exact = make_exec(&resolved_exact)?;
+        let exact_trellis = exec_exact.ranks[0]
+            .decode
+            .trellis
+            .as_deref()
+            .expect("exact trellis");
+        assert!(!exact_trellis.has_a8_decode());
+        assert!(!exact_trellis.has_gdp_stack());
+        assert!(!exec_exact.ranks[0]
+            .decode
+            .scratch_needs()
+            .iter()
+            .any(|(n, _)| *n == "gdp_qkvg_stack_out"));
+        drop(exec_exact);
+
+        let exec = make_exec(&resolved_int8)?;
+        let rank = &exec.ranks[0];
+        let target_trellis = rank.decode.trellis.as_deref().expect("target INT8 trellis");
+        assert!(
+            target_trellis.has_a8_decode(),
+            "NemoChonkExecution::new must bind dense INT8 decode for target under EXL3_DECODE=core:int8"
+        );
+        assert!(
+            target_trellis.has_gdp_stack(),
+            "NemoChonkExecution::new must bind 4-matrix GDP stack for target under EXL3_DECODE=core:int8"
+        );
+        let conv_w = cfg.gdp.conv_dim();
+        let out_w = cfg.gdp.out_dim();
+        let total_w = conv_w + out_w;
+        assert!(
+            rank.decode
+                .scratch_needs()
+                .contains(&("gdp_qkvg_stack_out", decode_rows * total_w * 2)),
+            "PhasePrograms::scratch_needs must check stacked GDP output against scratch at startup"
+        );
+        assert!(
+            rank.decode_ws
+                .require_scratch("gdp_qkvg_stack_out", rank.decode_ws.plane("scratch")?.bytes + 256)
+                .is_err(),
+            "oversized stacked GDP output must fail workspace scratch check"
+        );
+
+        // 2. Startup wiring: `MtpPrograms::bind` genuinely binds INT8 for drafter under `core:int8`
+        //    and 16-bit under `exact`.
+        let mtp_rw = RankWeights::load_mtp(device, &checkpoint, &ckpt_cfg, mode, 1)?;
+        let mtp_exact = MtpPrograms::bind(device, &programs, geom, &resolved_exact, &mtp_rw)?;
+        assert!(!mtp_exact.trellis.as_ref().expect("mtp exact trellis").has_a8_decode());
+        drop(mtp_exact);
+
+        let mtp_progs = MtpPrograms::bind(device, &programs, geom, &resolved_int8, &mtp_rw)?;
+        let mtp_trellis = mtp_progs.trellis.as_ref().expect("mtp INT8 trellis");
+        assert!(
+            mtp_trellis.has_a8_decode(),
+            "MtpPrograms::bind must bind dense INT8 decode for drafter under EXL3_DECODE=core:int8"
+        );
+
+        // 3. `StepCtx::run_gdp_body` at 1, 32, and 96 rows:
+        //    - 1 row: zero-copy directly into contiguous `[mixed_qkv | gate]`
+        //    - 32 rows: stacked launch into `scratch`, then exact 2D copies verifying EVERY byte
+        //      of `mixed_qkv` (`[0..qkv_pitch)`) and `gate` (`[qkv_pitch..total_pitch)`)
+        //    - 96 rows: 2-stripe stacked launch checking exact stripe-1 (64 rows) & stripe-2
+        //      (32 rows) input/output pointers and row counts + exact byte-by-byte `mixed_qkv` & `gate`!
+        let d = cfg.dim;
+        let qkv_pitch = conv_w * 2;
+        let gate_pitch = out_w * 2;
+        let total_pitch = total_w * 2;
+        let gdp_state = rank.gdp.layer(0)?;
+        let gdp_batch = GdpBatch {
+            state: gdp_state.state,
+            conv_state: gdp_state.conv,
+            replay: gdp_state.replay,
+            scratch: rank.gdp_scratch.buffer,
+            state_slots: rank.gdp.layout().slots(),
+            speculative: false,
+        };
+        let gdp_out_buf = rank.decode_ws.rows("delta", 0, decode_rows, d, 2)?;
+        let x_base = rank.decode_ws.plane("x")?.ptr as usize;
+        let scratch_buf = rank.decode_ws.plane("scratch")?;
+        let scratch_base = scratch_buf.ptr as usize;
+
+        for rows in [1usize, 32, 96] {
+            let st = rank.decode_ws.stage(
+                rows,
+                &[
+                    conv_w * 2,
+                    out_w * 2,
+                    out_w * 2,
+                    cfg.gdp.n_qk_heads * cfg.gdp.num_householder * 2,
+                    cfg.gdp.n_qk_heads * 2,
+                ],
+            )?;
+            let (mixed_qkv, gate) = (st[0], st[1]);
+            let mut seeded = Vec::new();
+            if rows > 1 {
+                seeded.resize(rows * total_pitch, 0u8);
+                for r in 0..rows {
+                    for c in 0..total_w {
+                        // Distinct non-zero 16-bit tag encoding both row and column (and distinguishing
+                        // QKV columns `[0..conv_w)` from gate columns `[conv_w..total_w)`).
+                        let tag: u16 = if c < conv_w {
+                            0x1000u16 ^ ((r as u16 & 0x7f) << 5) ^ ((c as u16).wrapping_mul(17) & 0x0fff)
+                        } else {
+                            0xa000u16 ^ ((r as u16 & 0x7f) << 5) ^ (((c - conv_w) as u16).wrapping_mul(29) & 0x0fff)
+                        };
+                        let off = r * total_pitch + c * 2;
+                        seeded[off..off + 2].copy_from_slice(&tag.to_le_bytes());
+                    }
+                }
+                library.copy_h2d(view(scratch_buf, 0, seeded.len())?, &seeded)?;
+                library.cuda_zero_bytes(mixed_qkv, mixed_qkv.bytes)?;
+                library.cuda_zero_bytes(gate, gate.bytes)?;
+            }
+
+            let out_view = view(gdp_out_buf, 0, rows * d * 2)?;
+            let ctx = StepCtx {
+                cfg: &cfg,
+                phase: &rank.decode,
+                weights: &rank.weights,
+                ws: &rank.decode_ws,
+                library: &library,
+                stream: rank.stream.raw,
+                rows,
+                sm_count: rank.sm_count,
+            };
+            fixture.record_program_launches(&library)?;
+            // SAFETY: fake CPU device buffers and weights belong to `rank.stream` and remain live.
+            unsafe { ctx.run_gdp_body(0, gdp_batch, out_view, false)? };
+            let launches = fixture.program_launches(&library)?;
+
+            if rows == 1 {
+                assert_eq!(
+                    launches.len(),
+                    8,
+                    "1-row GDP INT8 decode must emit 3 stack + gdp_scalars + gdp_core + 3 wo"
+                );
+                assert!(prog_name(launches[0].index).contains("trellis_input_nemochonk_gdp_"));
+                assert!(prog_name(launches[1].index).contains("trellis_nemochonk_gdp_"));
+                assert!(prog_name(launches[2].index).contains("trellis_output_nemochonk_gdp_"));
+                assert_eq!(launches[0].ptrs[0], x_base);
+                assert_eq!(
+                    launches[2].ptrs[5], mixed_qkv.ptr as usize,
+                    "1-row GDP stack must write zero-copy directly into contiguous [mixed_qkv | gate]"
+                );
+                assert_eq!(mixed_qkv.ptr as usize + qkv_pitch, gate.ptr as usize);
+                for l in &launches[0..3] {
+                    assert_eq!(l.scalars[0], 1);
+                }
+                assert!(prog_name(launches[3].index).starts_with("nemochonk_bf16_pair_"));
+                assert!(prog_name(launches[4].index).contains("gdp_core"));
+                assert!(prog_name(launches[5].index).contains("trellis_input_k") && prog_name(launches[5].index).ends_with("_a8_decode"));
+                assert!(prog_name(launches[6].index).ends_with("_a8_decode"));
+                assert!(prog_name(launches[7].index).contains("trellis_output_n"));
+            } else if rows == 32 {
+                assert_eq!(launches.len(), 8, "32-row GDP INT8 decode launch count");
+                assert!(prog_name(launches[0].index).contains("trellis_input_nemochonk_gdp_"));
+                assert!(prog_name(launches[1].index).contains("trellis_nemochonk_gdp_"));
+                assert!(prog_name(launches[2].index).contains("trellis_output_nemochonk_gdp_"));
+                assert_eq!(launches[0].ptrs[0], x_base);
+                assert_eq!(launches[2].ptrs[5], scratch_base);
+                for l in &launches[0..3] {
+                    assert_eq!(l.scalars[0], 32);
+                }
+                assert!(prog_name(launches[5].index).ends_with("_a8_decode"));
+                assert!(prog_name(launches[6].index).ends_with("_a8_decode"));
+            } else {
+                // 96 rows: 6 stack (2 stripes x 3) + gdp_scalars + gdp_core + 5 wo (2 stripes x 2 + 1 egress) = 13!
+                assert_eq!(launches.len(), 13, "96-row GDP INT8 decode launch count");
+                // Stripe 1: rows 0..64
+                assert!(prog_name(launches[0].index).contains("trellis_input_nemochonk_gdp_"));
+                assert!(prog_name(launches[1].index).contains("trellis_nemochonk_gdp_"));
+                assert!(prog_name(launches[2].index).contains("trellis_output_nemochonk_gdp_"));
+                for l in &launches[0..3] {
+                    assert_eq!(l.scalars[0], 64, "96-row GDP stack stripe 1 must run 64 rows");
+                }
+                assert_eq!(launches[0].ptrs[0], x_base, "stripe 1 input ptr");
+                assert_eq!(launches[2].ptrs[5], scratch_base, "stripe 1 output ptr");
+                // Stripe 2: rows 64..96
+                assert!(prog_name(launches[3].index).contains("trellis_input_nemochonk_gdp_"));
+                assert!(prog_name(launches[4].index).contains("trellis_nemochonk_gdp_"));
+                assert!(prog_name(launches[5].index).contains("trellis_output_nemochonk_gdp_"));
+                for l in &launches[3..6] {
+                    assert_eq!(l.scalars[0], 32, "96-row GDP stack stripe 2 must run 32 rows");
+                }
+                assert_eq!(
+                    launches[3].ptrs[0],
+                    x_base + 64 * d * 2,
+                    "stripe 2 input ptr must advance by 64*D*2"
+                );
+                assert_eq!(
+                    launches[5].ptrs[5],
+                    scratch_base + 64 * total_pitch,
+                    "stripe 2 output ptr must advance by 64*(conv_w+out_w)*2"
+                );
+                assert!(prog_name(launches[6].index).starts_with("nemochonk_bf16_pair_"));
+                assert!(prog_name(launches[7].index).contains("gdp_core"));
+                // `wo` runs 2 INT8 core stripes (64 + 32) plus one 96-row egress!
+                assert_eq!(launches[8].scalars[0], 64);
+                assert_eq!(launches[10].scalars[0], 32);
+                assert_eq!(launches[12].scalars[0], 96);
+            }
+
+            if rows > 1 {
+                // Verify exact byte-by-byte column demux of BOTH `mixed_qkv` and `gate`!
+                let mut got_qkv = vec![0u8; rows * qkv_pitch];
+                let mut got_gate = vec![0u8; rows * gate_pitch];
+                library.copy_d2h_quiescent(&mut got_qkv, mixed_qkv)?;
+                library.copy_d2h_quiescent(&mut got_gate, gate)?;
+                for r in 0..rows {
+                    let row_src = &seeded[r * total_pitch..(r + 1) * total_pitch];
+                    assert_eq!(
+                        &got_qkv[r * qkv_pitch..(r + 1) * qkv_pitch],
+                        &row_src[..qkv_pitch],
+                        "rows={rows} row={r}: mixed_qkv slice mismatch"
+                    );
+                    assert_eq!(
+                        &got_gate[r * gate_pitch..(r + 1) * gate_pitch],
+                        &row_src[qkv_pitch..total_pitch],
+                        "rows={rows} row={r}: gate column slice mismatch"
+                    );
+                }
+            }
+        }
+
+        // Prefill phase control: `run_gdp_body` in Prefill mode must NOT launch INT8 decode!
+        {
+            let prefill_out = rank.units[0].rows("delta", 0, 32, d, 2)?;
+            let prefill_ctx = StepCtx {
+                cfg: &cfg,
+                phase: &rank.prefill,
+                weights: &rank.weights,
+                ws: &rank.units[0],
+                library: &library,
+                stream: rank.stream.raw,
+                rows: 32,
+                sm_count: rank.sm_count,
+            };
+            fixture.record_program_launches(&library)?;
+            // SAFETY: fake CPU device buffers belong to `rank.stream` and remain live.
+            unsafe { prefill_ctx.run_gdp_body(0, gdp_batch, prefill_out, false)? };
+            let launches = fixture.program_launches(&library)?;
+            assert!(
+                !launches.iter().any(|l| prog_name(l.index).contains("_a8_decode")),
+                "Prefill run_gdp_body must stay 16-bit (no _a8_decode launches)"
+            );
+        }
+
+        // 4. `run_dsa_attention` on trunk DSA block 1 (full DSA + indexer):
+        //    - 32 rows, matching signs: `wq` Rotate (3), `wk` Reuse (2), `wv` Reuse (2), `wo` Rotate (3)
+        //    - 96 rows: all three (`wq`, `wk`, `wv`) take 2-stripe Rotate (6 each, zero Reuse)
+        //    - 32 rows, `wk.suh` mutated (sign mismatch): `wk` and `wv` fall back to Rotate (3 each)!
+        let dsa_block = 1usize;
+        let dsa_sub = cfg.blocks[dsa_block].mixer_sublayer;
+        let dsa_w = rank.weights.dsa(&cfg, dsa_sub, true)?;
+        let dsa_pages = rank.dsa.layer(dsa_block)?;
+        let (kv_writer, kv_reader) = rank.decode.row_attention.as_ref().expect("row attention");
+        let dsa_kv = DsaKv::rows(dsa_pages.kv, kv_writer, kv_reader)?;
+        let dsa_out = rank.decode_ws.rows("delta", 0, decode_rows, d, 2)?;
+        let dsa_st_32 = carve_dsa_stage(&rank.decode_ws, &cfg, cfg.dsa.n_heads, 32)?;
+
+        let run_dsa_at = |phase: &PhasePrograms<'_>, rows: usize| -> Result<Vec<cuteafd_ffi::native_library_lifetime_fixture::RecordedProgramLaunch>> {
+            rank.decode_ws.reset_step_state();
+            let batch = DsaBatch {
+                kv: dsa_kv,
+                indexer_cache: dsa_pages.indexer,
+                table_batch: rows,
+                table_width: 4,
+                table_stride: 4,
+                segments: &[],
+            };
+            fixture.record_program_launches(&library)?;
+            // SAFETY: fake CPU device buffers and weights belong to `rank.stream` and remain live.
+            unsafe {
+                run_dsa_attention(
+                    &cfg,
+                    phase,
+                    &rank.weights,
+                    CompactOverrides::default(),
+                    &rank.decode_ws,
+                    &dsa_w,
+                    batch,
+                    dsa_block,
+                    dsa_block,
+                    cfg.dsa.n_heads,
+                    cfg.dsa.norm_eps as f32,
+                    cfg.dsa.topk,
+                    rows,
+                    rank.sm_count,
+                    view(dsa_out, 0, rows * d * 2)?,
+                    rank.stream.raw,
+                )?;
+            }
+            fixture.program_launches(&library)
+        };
+
+        // 4a. 32 rows matching signs: wq(3) + wk(2 Reuse) + wv(2 Reuse) -> kv_write at index 7!
+        let dsa_32 = run_dsa_at(&rank.decode, 32)?;
+        assert!(prog_name(dsa_32[0].index).contains("trellis_input_k") && prog_name(dsa_32[0].index).ends_with("_a8_decode"));
+        assert_eq!(dsa_32[0].ptrs[0], x_base);
+        assert!(prog_name(dsa_32[1].index).ends_with("_a8_decode"));
+        assert!(prog_name(dsa_32[2].index).contains("trellis_output_n"));
+        assert_eq!(dsa_32[2].ptrs[2], dsa_st_32[0].ptr as usize, "wq output -> q");
+        // wk: Reuse (2 launches: core + output, NO a8_decode_input!)
+        assert!(prog_name(dsa_32[3].index).ends_with("_a8_decode") && !prog_name(dsa_32[3].index).contains("trellis_input_"));
+        assert!(prog_name(dsa_32[4].index).contains("trellis_output_n"));
+        assert_eq!(dsa_32[4].ptrs[2], dsa_st_32[1].ptr as usize, "wk output -> k");
+        // wv: Reuse (2 launches: core + output, NO a8_decode_input!)
+        assert!(prog_name(dsa_32[5].index).ends_with("_a8_decode") && !prog_name(dsa_32[5].index).contains("trellis_input_"));
+        assert!(prog_name(dsa_32[6].index).contains("trellis_output_n"));
+        assert_eq!(dsa_32[6].ptrs[2], dsa_st_32[2].ptr as usize, "wv output -> v");
+        assert!(prog_name(dsa_32[7].index).contains("kv_cache_write"));
+
+        // 4b. 96 rows (> 64): wq(5) + wk(5) + wv(5) -> kv_write at index 15 (zero Reuse above 64 rows)!
+        let dsa_96 = run_dsa_at(&rank.decode, 96)?;
+        assert!(prog_name(dsa_96[15].index).contains("kv_cache_write"), "96-row DSA must run 3 x 5-launch 2-stripe Rotate");
+        for start in [0usize, 5, 10] {
+            assert!(prog_name(dsa_96[start].index).contains("trellis_input_k"));
+            assert_eq!(dsa_96[start].scalars[0], 64);
+            assert!(prog_name(dsa_96[start + 2].index).contains("trellis_input_k"));
+            assert_eq!(dsa_96[start + 2].scalars[0], 32);
+            assert!(prog_name(dsa_96[start + 4].index).contains("trellis_output_n"));
+            assert_eq!(dsa_96[start + 4].scalars[0], 96);
+        }
+
+        // 4c. Sign mismatch on `wk.suh`: `wk` and `wv` MUST both fall back to Rotate (3 launches each)!
+        let LinearWeight::Trellis { index: wk_idx, .. } = dsa_w.wk else {
+            panic!("expected trellis dsa wk");
+        };
+        let wk_core = rank.weights.trellis_weight(wk_idx)?;
+        let mut orig_wk_suh = vec![0u8; wk_core.suh.buffer.bytes];
+        library.copy_d2h_quiescent(&mut orig_wk_suh, wk_core.suh.buffer)?;
+        let mut bad_wk_suh = orig_wk_suh.clone();
+        bad_wk_suh[0] ^= 0xff;
+        library.copy_h2d(wk_core.suh.buffer, &bad_wk_suh)?;
+        let mismatch_trellis = Rc::new(TrellisPrograms::bind_trunk(
+            0, device, &programs, &cfg, &rank.weights, decode_rows, decode_rows, true,
+        )?);
+        let mismatch_phase = PhasePrograms::bind(
+            &programs,
+            &cfg,
+            geom,
+            &resolved_int8,
+            &rank.weights,
+            Some(mismatch_trellis),
+            cuteafd_ffi::nemochonk::NemoChonkMqaMode::Decode,
+        )?;
+        let dsa_mismatch = run_dsa_at(&mismatch_phase, 32)?;
+        // wq(3) + wk(3 Rotate!) + wv(3 Rotate!) -> kv_write at index 9!
+        assert!(
+            prog_name(dsa_mismatch[3].index).contains("trellis_input_k")
+                && prog_name(dsa_mismatch[3].index).ends_with("_a8_decode"),
+            "DSA wk with mismatched suh must Rotate (launch a8_decode_input), got {}",
+            prog_name(dsa_mismatch[3].index)
+        );
+        assert!(
+            prog_name(dsa_mismatch[6].index).contains("trellis_input_k")
+                && prog_name(dsa_mismatch[6].index).ends_with("_a8_decode"),
+            "DSA wv after mismatched wk must Rotate (launch a8_decode_input), got {}",
+            prog_name(dsa_mismatch[6].index)
+        );
+        assert!(prog_name(dsa_mismatch[9].index).contains("kv_cache_write"));
+        library.copy_h2d(wk_core.suh.buffer, &orig_wk_suh)?;
+
+        // 5. `run_dsa_records_only` on MTP drafter (`CompactOverrides` with `mtp_progs.trellis`):
+        //    - `wk` MUST Rotate its own input (3 launches: a8_in + a8_core + output), NEVER reusing stale scratch!
+        //    - `wv` Reuses `wk`'s rotated scratch (2 launches: a8_core + output) when signs match,
+        //      and falls back to Rotate (3 launches) when `wv.suh` differs!
+        let mtp_ws = Workspace::mtp(device, &cfg, resolved_int8.context, decode_rows, 64)?;
+        let mtp_core = mtp_rw.mtp_core(&cfg)?;
+        let mtp_pages = crate::families::nemochonk::mtp::MtpPages::new(
+            &cfg,
+            resolved_int8.kv.draft,
+            4,
+            2,
+            resolved_int8.context,
+            decode_rows,
+            rank.stream.clone(),
+        )?;
+        let mtp_kv = DsaKv::rows(
+            crate::families::nemochonk::state::KvRows::new(
+                mtp_progs.kv_write.layout.kv_format,
+                mtp_pages.pages(),
+                view(
+                    mtp_pages.owner().buffer,
+                    0,
+                    mtp_pages.pages() * mtp_progs.kv_write.layout.page_bytes,
+                )?,
+            )?,
+            &mtp_progs.kv_write,
+            &mtp_progs.sparse_mqa,
+        )?;
+        let mtp_batch = DsaBatch {
+            kv: mtp_kv,
+            indexer_cache: Some(mtp_pages.indexer_cache()?),
+            table_batch: 32,
+            table_width: 4,
+            table_stride: 4,
+            segments: &[],
+        };
+        let mtp_dsa_cfg = &cfg.mtp.as_ref().expect("mtp").dsa;
+        let mtp_x_ptr = mtp_ws.plane("x")?.ptr as usize;
+        let mtp_st = carve_dsa_stage(&mtp_ws, &cfg, mtp_dsa_cfg.n_heads, 32)?;
+        let LinearWeight::Trellis { index: mtp_wk_idx, .. } = mtp_core.dsa.wk else {
+            panic!("expected trellis mtp wk");
+        };
+        let LinearWeight::Trellis { index: mtp_wv_idx, .. } = mtp_core.dsa.wv else {
+            panic!("expected trellis mtp wv");
+        };
+        let mtp_wk_core = mtp_rw.trellis_weight(mtp_wk_idx)?;
+        let mtp_wv_core = mtp_rw.trellis_weight(mtp_wv_idx)?;
+
+        fixture.record_program_launches(&library)?;
+        // SAFETY: fake CPU device buffers and MTP weights belong to `rank.stream` and remain live.
+        unsafe {
+            run_dsa_records_only(
+                &cfg,
+                &rank.decode,
+                &mtp_rw,
+                CompactOverrides {
+                    trellis: Some(mtp_trellis),
+                    block_fp8: None,
+                },
+                &mtp_ws,
+                &mtp_core.dsa,
+                mtp_batch,
+                mtp_dsa_cfg.n_heads,
+                mtp_dsa_cfg.norm_eps as f32,
+                32,
+                rank.sm_count,
+                rank.stream.raw,
+            )?;
+        }
+        let rec_launches = fixture.program_launches(&library)?;
+        // wk (3 Rotate!) + wv (2 Reuse) + kv_write + idx_wk + index_k_write = 8 launches!
+        assert_eq!(
+            rec_launches.len(),
+            8,
+            "MTP run_dsa_records_only must emit wk(3 Rotate) + wv(2 Reuse) + kv_write + idx_wk + index_k_write"
+        );
+        assert!(
+            prog_name(rec_launches[0].index).contains("trellis_input_k")
+                && prog_name(rec_launches[0].index).ends_with("_a8_decode"),
+            "drafter wk in run_dsa_records_only MUST rotate its own input, got {}",
+            prog_name(rec_launches[0].index)
+        );
+        assert_eq!(rec_launches[0].ptrs[0], mtp_x_ptr, "drafter wk must read mtp_ws.x");
+        assert_eq!(rec_launches[0].ptrs[1], mtp_wk_core.suh.buffer.ptr as usize);
+        assert!(prog_name(rec_launches[1].index).ends_with("_a8_decode"));
+        assert!(prog_name(rec_launches[2].index).contains("trellis_output_n"));
+        assert_eq!(rec_launches[2].ptrs[2], mtp_st[1].ptr as usize, "drafter wk output -> k");
+        // wv: Reuse (no input launch!)
+        assert!(
+            prog_name(rec_launches[3].index).ends_with("_a8_decode")
+                && !prog_name(rec_launches[3].index).contains("trellis_input_"),
+            "drafter wv in run_dsa_records_only should Reuse wk's rotated scratch, got {}",
+            prog_name(rec_launches[3].index)
+        );
+        assert!(prog_name(rec_launches[4].index).contains("trellis_output_n"));
+        assert_eq!(rec_launches[4].ptrs[2], mtp_st[2].ptr as usize, "drafter wv output -> v");
+        assert!(prog_name(rec_launches[5].index).contains("kv_cache_write"));
+
+        // Mutate MTP `wv.suh`: `wv` in `run_dsa_records_only` must fall back to Rotate (9 launches)!
+        let mut orig_mtp_wv_suh = vec![0u8; mtp_wv_core.suh.buffer.bytes];
+        library.copy_d2h_quiescent(&mut orig_mtp_wv_suh, mtp_wv_core.suh.buffer)?;
+        let mut bad_mtp_wv_suh = orig_mtp_wv_suh.clone();
+        bad_mtp_wv_suh[0] ^= 0xff;
+        library.copy_h2d(mtp_wv_core.suh.buffer, &bad_mtp_wv_suh)?;
+        let mtp_progs_mismatch =
+            MtpPrograms::bind(device, &programs, geom, &resolved_int8, &mtp_rw)?;
+        fixture.record_program_launches(&library)?;
+        // SAFETY: fake CPU device buffers and MTP weights belong to `rank.stream` and remain live.
+        unsafe {
+            run_dsa_records_only(
+                &cfg,
+                &rank.decode,
+                &mtp_rw,
+                CompactOverrides {
+                    trellis: mtp_progs_mismatch.trellis.as_ref(),
+                    block_fp8: None,
+                },
+                &mtp_ws,
+                &mtp_core.dsa,
+                mtp_batch,
+                mtp_dsa_cfg.n_heads,
+                mtp_dsa_cfg.norm_eps as f32,
+                32,
+                rank.sm_count,
+                rank.stream.raw,
+            )?;
+        }
+        let rec_mismatch = fixture.program_launches(&library)?;
+        assert_eq!(rec_mismatch.len(), 9, "mismatched MTP wv.suh must Rotate (3+3+3=9 launches)");
+        assert!(
+            prog_name(rec_mismatch[3].index).contains("trellis_input_k")
+                && prog_name(rec_mismatch[3].index).ends_with("_a8_decode")
+        );
+        library.copy_h2d(mtp_wv_core.suh.buffer, &orig_mtp_wv_suh)?;
+        Ok(())
     }
 }

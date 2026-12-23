@@ -4833,7 +4833,7 @@ def parse_args(argv=None):
     parser.add_argument("--fitq-a8-decode", action="store_true",
                         help="add the opt-in INT8 decode cores of the FITQ dense projections (SM120)")
     parser.add_argument("--fitq-a8-decode-families",
-                        help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe; takes qwen4moe,glimmer)")
+                        help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe; takes qwen4moe,glimmer,nemochonk)")
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")

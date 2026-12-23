@@ -212,17 +212,19 @@ pub fn check_fitq2_prefill(
     Ok(policy)
 }
 
-/// Resolve and validate `EXL3_DECODE` for NemoChonk (`#1115`):
+/// Resolve and validate `EXL3_DECODE` for NemoChonk (`#1115`, `#1148`):
 /// - `auto` (default) and `exact` decode at 16 bits.
+/// - `core:int8` (`core:int8,rtx:exact`) is accepted for native FITQ 2.0 checkpoints on 1 or 2
+///   RTX GPUs with or without Sparks, paired or slot routed packages, any routed tiers,
+///   `decode_rows` in `1..=128` (striped in 64-row chunks above 64), and `a8_block_size` compatible
+///   with 128 (`Default` or `Block(128)`).
 /// - `rtx:int8` (`core:exact,rtx:int8`) is accepted for native FITQ 2.0 paired routed packages
 ///   on 1 or 2 RTX GPUs (`sparks == 0`, `decode_rows <= 64`, `a8_block_size` compatible with 128,
 ///   non-`fq5` paired trunk and active MTP tiers).
-/// - `int8` and `core:int8` are refused (NemoChonk dense-core INT8 decode waits on `#1119`
-///   stacked-launch measurements).
-/// - Slot packages (`!is_paired` on either trunk or active MTP drafter) are refused for now
-///   (deferred pending paired 2x RTX whole-step measurements).
-/// - Non-FITQ 2.0 checkpoints, any Spark rank (`sparks > 0`, including vision-only Sparks),
-///   `decode_rows > 64`, and `fq5`/`fq5p5` tiers fail closed.
+/// - `int8` (`core:int8,rtx:int8`) runs both stacked dense-core INT8 and paired routed INT8
+///   under all routed INT8 preconditions (`sparks == 0`, `decode_rows <= 64`, paired trunk +
+///   active MTP, non-`fq5` tiers, `a8_block_size` compatible with 128).
+/// - Non-FITQ 2.0 checkpoints fail closed for any explicit INT8 selection.
 #[allow(clippy::too_many_arguments)]
 pub fn check_fitq2_decode(
     request: fitq_decode::Request,
@@ -250,25 +252,6 @@ pub fn check_fitq2_decode(
         fitq_decode::KEY
     );
     let decode = request.opt_in();
-    decode.check_shape(decode_rows, false)?;
-    anyhow::ensure!(
-        sparks == 0,
-        "NemoChonk FITQ 2.0 {}={request} refused: requires 0 Sparks (got {sparks}; any Spark rank, \
-         including a vision-only Spark, is refused); omit Sparks (set SPARK_COUNT=0 and place vision \
-         on RTX or off) or set {}=exact",
-        fitq_decode::KEY,
-        fitq_decode::KEY
-    );
-    let routed_slot = matches!(routed, RoutedBackend::Exl3 { tiers, .. } if is_slot_tiers(tiers));
-    let mtp_slot = mtp_tiers.is_some_and(is_slot_tiers);
-    anyhow::ensure!(
-        !is_slot_package && !routed_slot && !mtp_slot,
-        "NemoChonk FITQ 2.0 {}={request} refused: slot-package INT8 decode is deferred pending \
-         paired 2x RTX whole-step measurements (both trunk and active MTP drafter must use paired \
-         packages); set {}=exact",
-        fitq_decode::KEY,
-        fitq_decode::KEY
-    );
     if let Some(a8) = a8_block {
         a8.require_a8().map_err(|err| {
             anyhow::anyhow!(
@@ -278,11 +261,38 @@ pub fn check_fitq2_decode(
             )
         })?;
     }
-    if let RoutedBackend::Exl3 { tiers, .. } = routed {
-        decode.check_tiers(tiers)?;
+    if decode.core == fitq_decode::Policy::Int8 {
+        decode.check_dense_rows(decode_rows)?;
     }
-    if let Some(draft_tiers) = mtp_tiers {
-        decode.check_tiers(draft_tiers)?;
+    if decode.routed == fitq_decode::Policy::Int8 {
+        decode.check_shape(decode_rows, false)?;
+        anyhow::ensure!(
+            sparks == 0,
+            "NemoChonk FITQ 2.0 {}={request} refused: requires 0 Sparks (got {sparks}; any Spark rank, \
+             including a vision-only Spark, is refused); set {}=core:int8 for dense-core-only INT8 \
+             decode with Sparks, omit Sparks (set SPARK_COUNT=0 and place vision on RTX or off), or \
+             set {}=exact",
+            fitq_decode::KEY,
+            fitq_decode::KEY,
+            fitq_decode::KEY
+        );
+        let routed_slot = matches!(routed, RoutedBackend::Exl3 { tiers, .. } if is_slot_tiers(tiers));
+        let mtp_slot = mtp_tiers.is_some_and(is_slot_tiers);
+        anyhow::ensure!(
+            !is_slot_package && !routed_slot && !mtp_slot,
+            "NemoChonk FITQ 2.0 {}={request} refused: slot-package INT8 decode is deferred pending \
+             paired 2x RTX whole-step measurements (both trunk and active MTP drafter must use paired \
+             packages); set {}=core:int8 for dense-core-only INT8 decode or {}=exact",
+            fitq_decode::KEY,
+            fitq_decode::KEY,
+            fitq_decode::KEY
+        );
+        if let RoutedBackend::Exl3 { tiers, .. } = routed {
+            decode.check_tiers(tiers)?;
+        }
+        if let Some(draft_tiers) = mtp_tiers {
+            decode.check_tiers(draft_tiers)?;
+        }
     }
     Ok(decode)
 }
@@ -446,7 +456,7 @@ pub struct Settings {
     pub mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
     /// `EXL3_PREFILL` request (`auto`, `int8`, `exact`); `auto` picks Spark A16 for NemoChonk.
     pub fitq_prefill: fitq_prefill::Request,
-    /// `EXL3_DECODE` request (`exact` default, or `rtx:int8` for paired FITQ 2.0 routed experts on RTX).
+    /// `EXL3_DECODE` selection (`exact` default; opt-in `core:int8`, `rtx:int8`, or `int8` on native FITQ 2.0).
     pub fitq_decode: fitq_decode::Decode,
     /// Optional per-GPU exact dense trellis body scratch overrides (`nemochonk.r{g}.trellis.scratch`).
     pub trellis_scratch: Option<Vec<u64>>,
@@ -765,7 +775,9 @@ pub fn contract(
             ));
         }
         if inv.core_mode.is_trellis() {
-            let computed = workspace::trellis_scratch_bytes(
+            let dense_a8_decode =
+                inv.core_mode.is_fitq2_native() && s.fitq_decode.core == fitq_decode::Policy::Int8;
+            let computed = workspace::trellis_scratch_bytes_for_decode(
                 cfg,
                 &inv.compact_core,
                 gpu,
@@ -774,6 +786,7 @@ pub fn contract(
                     .map_err(|_| Refusal::Overflow("nemochonk trellis rows"))?,
                 usize::try_from(s.decode_rows)
                     .map_err(|_| Refusal::Overflow("nemochonk trellis decode rows"))?,
+                dense_a8_decode,
             )
             .map_err(refusal)?;
             let body_bytes = s
@@ -1094,9 +1107,11 @@ pub fn contract(
             }
         }
         if inv.core_mode.is_trellis() {
+            let dense_a8_decode =
+                inv.core_mode.is_fitq2_native() && s.fitq_decode.core == fitq_decode::Policy::Int8;
             let mtp_trellis = match s.mtp_trellis_scratch {
                 Some(bytes) => bytes,
-                None => workspace::trellis_scratch_bytes(
+                None => workspace::trellis_scratch_bytes_for_decode(
                     cfg,
                     &inv.compact_core,
                     head,
@@ -1105,6 +1120,7 @@ pub fn contract(
                         .map_err(|_| Refusal::Overflow("nemochonk MTP trellis rows"))?,
                     usize::try_from(s.decode_rows)
                         .map_err(|_| Refusal::Overflow("nemochonk MTP trellis decode rows"))?,
+                    dense_a8_decode,
                 )
                 .map_err(refusal)?
                 .mtp,

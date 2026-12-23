@@ -20,7 +20,7 @@ pub const KEY: &str = "EXL3_DECODE";
 
 /// The row cap of the INT8 decode kernels, dense and routed.
 pub const MAX_ROWS: u32 = 64;
-/// Maximum dense decode/verify rows supported via 2-stripe (`64 + 64`) execution on dense-only families (Muse-Glimmer).
+/// Maximum dense decode/verify rows supported via 2-stripe (`64 + 64`) execution (Muse-Glimmer and NemoChonk dense core).
 pub const STRIPED_MAX_ROWS: usize = (MAX_ROWS as usize) * 2;
 /// The routed INT8 decode exports, in place of the 16-bit ones up to [`ROUTED_DECODE_ROWS`].
 pub const ROUTED_CAPACITIES: [u32; 3] = [1, 16, MAX_ROWS];
@@ -66,7 +66,7 @@ impl Request {
         }
     }
 
-    /// Dense-only row cap check for opt-in dense families (Muse-Glimmer: `auto` resolves to `exact`).
+    /// Striped dense-core row cap check for opt-in families (`auto` resolves to `exact`; Muse-Glimmer and NemoChonk).
     pub fn check_dense_rows(self, decode_rows: usize) -> Result<()> {
         self.opt_in().check_dense_rows(decode_rows)
     }
@@ -84,19 +84,22 @@ impl Request {
             );
             return Ok(());
         }
-        if matches!(family, "glm5_flash" | "nemochonk") && codebook == Some(Exl3Codebook::FitqF32) {
+        if family == "nemochonk" && codebook == Some(Exl3Codebook::FitqF32) {
+            return Ok(());
+        }
+        if family == "glm5_flash" && codebook == Some(Exl3Codebook::FitqF32) {
             ensure!(self.core != Mode::Int8,
                 "{model}: {KEY}={self} needs int8 decode programs for the dense core, which CuteAFD has for \
-                 qwen4_moe and muse_glimmer only (not {family}; dense-core int8 decode for {family} waits on \
+                 qwen4_moe, muse_glimmer and nemochonk only (not {family}; dense-core int8 decode for {family} waits on \
                  stacked-launch measurements); set {KEY}=rtx:int8 for routed-only int8 decode or {KEY}=exact to \
                  decode at 16 bits");
             return Ok(());
         }
         ensure!(family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
             "{model}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
-             qwen4_moe (core and routed), muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash / \
-             nemochonk (routed-only via {KEY}=rtx:int8), not for this {} checkpoint of {family}; set {KEY} to exact \
-             to decode at 16 bits",
+             qwen4_moe (core and routed), nemochonk (core and/or routed via {KEY}=core:int8, rtx:int8, or int8), \
+             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash (routed-only via {KEY}=rtx:int8), \
+             not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
     }
@@ -120,7 +123,7 @@ impl Decode {
     /// Whether any part runs int8.
     pub fn int8(self) -> bool { self != Self::EXACT }
 
-    /// Dense-only row cap check for Muse-Glimmer (single-stripe `1..=64` or two-stripe `65..=128`).
+    /// Striped dense-core row cap check (single-stripe `1..=64` or two-stripe `65..=128`; Muse-Glimmer and NemoChonk).
     pub fn check_dense_rows(self, decode_rows: usize) -> Result<()> {
         if self.core != Policy::Int8 {
             return Ok(());
@@ -421,9 +424,9 @@ mod tests {
                 for request in [INT8, CORE, ROUTED] {
                     let asked = request.check_checkpoint(snapshot, family, codebook);
                     if codebook == Some(FitqF32)
-                        && (family == "qwen4_moe"
+                        && (matches!(family, "qwen4_moe" | "nemochonk")
                             || (family == "muse_glimmer" && matches!(request, INT8 | CORE))
-                            || (matches!(family, "glm5_flash" | "nemochonk") && request == ROUTED))
+                            || (family == "glm5_flash" && request == ROUTED))
                     {
                         asked.unwrap();
                         continue;
@@ -435,7 +438,7 @@ mod tests {
                     }
                     assert!(error.starts_with(&format!("org/Model: EXL3_DECODE={request} needs int8 decode programs"))
                         && error.contains(family), "{error}");
-                    if matches!(family, "glm5_flash" | "nemochonk") && codebook == Some(FitqF32) {
+                    if family == "glm5_flash" && codebook == Some(FitqF32) {
                         assert!(error.contains("EXL3_DECODE=rtx:int8") && error.contains("EXL3_DECODE=exact"), "{error}");
                     } else {
                         assert!(error.contains(&format!("checkpoint of {family}")) && error.contains("set EXL3_DECODE to exact"), "{error}");

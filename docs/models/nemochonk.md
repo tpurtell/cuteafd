@@ -32,14 +32,20 @@ SM120 programs. Live qualification and release cards are pending.
 The recipes use the original BF16 core, FP8 trunk DSA cache, BF16 draft
 cache. Auto speculation selects three MTP steps when the
 checkpoint contains the weights. Keep `PREFIX_PARTIAL=off` for exact GDP
-frontiers. Native FITQ 2.0 paired checkpoints on 1 or 2 RTX cards (0 Sparks,
-`DECODE_ROWS <= 64`, no `fq5` tiers) also accept opt-in routed-only INT8 decode
-via `EXL3_DECODE=rtx:int8` (the default `auto` decodes at 16 bits; INT8 covers
-trunk and paired native FITQ 2.0 MTP routed experts; both trunk and active MTP
-drafter must use paired packages) from a coordinator build with
-`nemochonk_nano` or `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`; dense-core INT8 decode waits on stacked-launch
-measurements and slot-package INT8 decode waits on paired 2× RTX whole-step
-measurements. See [launch options](../options.md#nemochonk-nano) and
+frontiers. Native FITQ 2.0 checkpoints default to 16-bit decode (`EXL3_DECODE=auto`)
+and accept opt-in INT8 decode:
+- `EXL3_DECODE=core:int8` (`#1148`): stacked 4-matrix GDP `(wq, wk, wv, wo_gate)`
+  + single-matrix dense-core INT8 decode (with DSA `wq -> wk -> wv` shared input-rotation
+  reuse) on 1 or 2 RTX cards with or without Sparks, paired or slot routed packages,
+  and `DECODE_ROWS <= 128` (striped in 64-row chunks above 64) from a coordinator build
+  with `nemochonk`, `nemochonk_nano`, or `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`.
+- `EXL3_DECODE=rtx:int8` (`#1115`): paired routed experts on 1 or 2 RTX cards (0 Sparks,
+  `DECODE_ROWS <= 64`, no `fq5` tiers; trunk and paired native FITQ 2.0 MTP) from a
+  coordinator build with `nemochonk_nano` or `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`
+  (slot-package routed INT8 decode waits on paired 2× RTX whole-step measurements).
+- `EXL3_DECODE=int8`: stacked dense-core INT8 + paired routed INT8 (0 Sparks, paired
+  trunk + active MTP, `DECODE_ROWS <= 64`, no `fq5` tiers).
+See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).
 
 ## Shared gates

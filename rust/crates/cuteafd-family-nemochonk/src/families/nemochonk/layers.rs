@@ -18,6 +18,7 @@ use crate::shared::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::{
+    dense_trellis::InputStep,
     nemochonk::{
         self, GdpCoreBatch, GdpCoreWeights, IndexTopKBatch, KvCacheWriteBatch,
         Mxfp8ProjectionBatch, NemoChonkClampedRelu2, NemoChonkIndexQQuant, NemoChonkKvCacheWrite,
@@ -264,6 +265,50 @@ pub unsafe fn project_linear(
     reuse_quantized_records: bool,
     stream: *mut c_void,
 ) -> Result<()> {
+    // SAFETY: caller upholds `project_linear_with_prev` buffer/stream invariants.
+    unsafe {
+        project_linear_with_prev(
+            phase,
+            weights,
+            compact,
+            ws,
+            rows,
+            sm_count,
+            linear,
+            input,
+            input_slot,
+            out,
+            reuse_quantized_records,
+            None,
+            stream,
+        )
+    }
+}
+
+/// [`project_linear`] with an optional immediately preceding sibling projection over the exact
+/// same `input` buffer so FITQ INT8 decode can pass [`InputStep::Reuse`] when both matrices
+/// share identical stored input signs (`suh`) and input program without counter ownership.
+///
+/// # Safety
+/// All operand buffers are live on `stream`'s device and retained until stream drain; if
+/// `prev_same_input` is `Some(_)`, the caller guarantees the immediately preceding launch on
+/// `stream` projected the exact same `input` buffer without overwriting the trellis scratch.
+#[allow(clippy::too_many_arguments)]
+unsafe fn project_linear_with_prev(
+    phase: &PhasePrograms<'_>,
+    weights: &RankWeights<'_>,
+    compact: CompactOverrides<'_, '_>,
+    ws: &Workspace<'_>,
+    rows: usize,
+    sm_count: usize,
+    linear: LinearWeight,
+    input: Buffer,
+    input_slot: usize,
+    out: Buffer,
+    reuse_quantized_records: bool,
+    prev_same_input: Option<LinearWeight>,
+    stream: *mut c_void,
+) -> Result<()> {
     match linear {
         LinearWeight::Bf16 { weight, k, n } => {
             let prog = phase.bf16(k, n, NemoChonkProjectionOutput::Bf16)?;
@@ -346,7 +391,18 @@ pub unsafe fn project_linear(
                 .context("Trellis linear weight mounted without bound TrellisPrograms")?;
             let w = weights.trellis_weight(index)?;
             let decode = phase.mode == NemoChonkMqaMode::Decode;
-            trellis.launch_body(w, rows, input, out, decode, stream)
+            let step = match prev_same_input {
+                Some(LinearWeight::Trellis { index: prev_idx, .. }) => {
+                    let prev_w = weights.trellis_weight(prev_idx)?;
+                    if trellis.can_reuse_input(prev_w, w, rows, decode) {
+                        InputStep::Reuse
+                    } else {
+                        InputStep::Rotate
+                    }
+                }
+                _ => InputStep::Rotate,
+            };
+            trellis.launch_body_from(w, rows, input, step, out, decode, stream)
         }
     }
 }
@@ -473,7 +529,8 @@ pub unsafe fn project_linear_f32(
                 .as_deref()
                 .context("Trellis K-split linear weight mounted without bound TrellisPrograms")?;
             let w = weights.trellis_weight(index)?;
-            trellis.launch_body_core_f32(w, rows, input, out_f32, stream)
+            let decode = phase.mode == NemoChonkMqaMode::Decode;
+            trellis.launch_body_core_f32(w, rows, input, out_f32, decode, stream)
         }
         LinearWeight::BlockFp8 { .. } => {
             bail!("NemoChonk TP2 FP32 partial projection is not yet implemented for BlockFp8 core")
@@ -646,8 +703,8 @@ pub unsafe fn run_dsa_records_only(
     // SAFETY: `x`, `slots`, and carved stage slices (`k`, `v`, `idx_k`) are disjoint bounds-checked
     // views in `ws`; caller guarantees `dsa_w` weights and `dsa_batch` caches are live on `stream`'s device.
     unsafe {
-        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wk, x, SLOT_X, k, false, stream)?;
-        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wv, x, SLOT_X, v, true, stream)?;
+        project_linear_with_prev(phase, weights, compact, ws, rows, sm_count, dsa_w.wk, x, SLOT_X, k, false, None, stream)?;
+        project_linear_with_prev(phase, weights, compact, ws, rows, sm_count, dsa_w.wv, x, SLOT_X, v, true, Some(dsa_w.wk), stream)?;
         kv_write.launch(
             KvCacheWriteBatch {
                 rows,
@@ -771,10 +828,11 @@ pub unsafe fn run_dsa_attention(
     // `topk_indices`, and `scratch` are bounds-checked views of `ws`; `check_dsa_indexer_reuse` gates
     // `topk_indices` provenance fail-closed; caller guarantees weights, caches, and `out` live on `stream`.
     unsafe {
-        // Q, K, V share input `x` (`SLOT_X`); under `fp8-compact` only `wq` runs `mxfp8_quant`.
-        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wq, x, SLOT_X, q, false, stream)?;
-        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wk, x, SLOT_X, k, true, stream)?;
-        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wv, x, SLOT_X, v, true, stream)?;
+        // Q, K, V share input `x` (`SLOT_X`); under `fp8-compact` only `wq` runs `mxfp8_quant`,
+        // and under FITQ INT8 decode `wk` and `wv` reuse `wq`'s rotated+quantized INT8 scratch.
+        project_linear_with_prev(phase, weights, compact, ws, rows, sm_count, dsa_w.wq, x, SLOT_X, q, false, None, stream)?;
+        project_linear_with_prev(phase, weights, compact, ws, rows, sm_count, dsa_w.wk, x, SLOT_X, k, true, Some(dsa_w.wq), stream)?;
+        project_linear_with_prev(phase, weights, compact, ws, rows, sm_count, dsa_w.wv, x, SLOT_X, v, true, Some(dsa_w.wk), stream)?;
         if let DsaKv::Rows(RowAttention { pool: kv_cache, writer, .. }) = dsa_batch.kv {
             writer.launch(
                 KvCacheWriteBatch {
@@ -1493,6 +1551,7 @@ impl<'a> StepCtx<'_, 'a> {
         // disjoint bounds-checked views of `self.ws`; caller guarantees `gw`, GDP state `b`, and
         // `out` live on `self.stream`'s device and outlive queued work.
         unsafe {
+            let mut gate_done = false;
             match gw.qkv {
                 GdpQkv::Fused(wqkv) => {
                     self.phase
@@ -1501,7 +1560,96 @@ impl<'a> StepCtx<'_, 'a> {
                 }
                 GdpQkv::Split { wq, wk, wv } => {
                     let (q_dim, k_dim, v_dim) = (g.q_dim() / ranks, g.k_dim() / ranks, g.v_dim() / ranks);
-                    if self.rows == 1 {
+                    let stacked = match (self.phase.mode, self.phase.trellis.as_deref(), wq, wk, wv, gw.wo_gate) {
+                        (
+                            NemoChonkMqaMode::Decode,
+                            Some(trellis),
+                            LinearWeight::Trellis { index: iq, .. },
+                            LinearWeight::Trellis { index: ik, .. },
+                            LinearWeight::Trellis { index: iv, .. },
+                            LinearWeight::Trellis { index: ig, .. },
+                        ) if trellis.has_gdp_stack() => {
+                            let matrices = [
+                                self.weights.trellis_weight(iq)?,
+                                self.weights.trellis_weight(ik)?,
+                                self.weights.trellis_weight(iv)?,
+                                self.weights.trellis_weight(ig)?,
+                            ];
+                            let total_w = conv_w + out_w;
+                            if self.rows == 1
+                                && (mixed_qkv.ptr as usize).checked_add(conv_w * 2) == Some(gate.ptr as usize)
+                            {
+                                // `conv_w * 2` is an exact multiple of 256 B across all NemoChonk
+                                // TP1/TP2 geometries, so `ws.stage(1, ...)` places `gate` right
+                                // after `mixed_qkv`: zero-copy 4-matrix stacked INT8 decode!
+                                let joined = view(self.ws.plane("stage")?, 0, total_w * 2)?;
+                                ensure!(
+                                    joined.ptr == mixed_qkv.ptr,
+                                    "GDP mixed_qkv stage[0] does not start at stage offset 0"
+                                );
+                                trellis.launch_gdp_qkvg_stack(
+                                    matrices,
+                                    1,
+                                    x,
+                                    joined,
+                                    self.stream,
+                                )?
+                            } else {
+                                let total_pitch = total_w * 2;
+                                let needed = self
+                                    .rows
+                                    .checked_mul(total_pitch)
+                                    .context("GDP stacked output extent overflow")?;
+                                let scratch = self.ws.plane("scratch")?;
+                                ensure!(
+                                    scratch.bytes >= needed,
+                                    "GDP stacked output ({needed} B for {} rows) exceeds workspace scratch ({} B)",
+                                    self.rows,
+                                    scratch.bytes
+                                );
+                                let stacked_out = view(scratch, 0, needed)?;
+                                let ran = trellis.launch_gdp_qkvg_stack(
+                                    matrices,
+                                    self.rows,
+                                    x,
+                                    stacked_out,
+                                    self.stream,
+                                )?;
+                                if ran {
+                                    let qkv_pitch = conv_w * 2;
+                                    let gate_pitch = out_w * 2;
+                                    self.library.copy_d2d_2d_async(
+                                        mixed_qkv,
+                                        qkv_pitch,
+                                        stacked_out,
+                                        total_pitch,
+                                        qkv_pitch,
+                                        self.rows,
+                                        self.stream,
+                                    )?;
+                                    let gate_src = view(
+                                        stacked_out,
+                                        qkv_pitch,
+                                        stacked_out.bytes - qkv_pitch,
+                                    )?;
+                                    self.library.copy_d2d_2d_async(
+                                        gate,
+                                        gate_pitch,
+                                        gate_src,
+                                        total_pitch,
+                                        gate_pitch,
+                                        self.rows,
+                                        self.stream,
+                                    )?;
+                                }
+                                ran
+                            }
+                        }
+                        _ => false,
+                    };
+                    if stacked {
+                        gate_done = true;
+                    } else if self.rows == 1 {
                         let q_out = view(mixed_qkv, 0, q_dim * 2)?;
                         let k_out = view(mixed_qkv, q_dim * 2, k_dim * 2)?;
                         let v_out = view(mixed_qkv, (q_dim + k_dim) * 2, v_dim * 2)?;
@@ -1535,20 +1683,22 @@ impl<'a> StepCtx<'_, 'a> {
                     }
                 }
             }
-            project_linear(
-                self.phase,
-                self.weights,
-                compact,
-                self.ws,
-                self.rows,
-                self.sm_count,
-                gw.wo_gate,
-                x,
-                SLOT_X,
-                gate,
-                false,
-                self.stream,
-            )?;
+            if !gate_done {
+                project_linear(
+                    self.phase,
+                    self.weights,
+                    compact,
+                    self.ws,
+                    self.rows,
+                    self.sm_count,
+                    gw.wo_gate,
+                    x,
+                    SLOT_X,
+                    gate,
+                    false,
+                    self.stream,
+                )?;
+            }
             self.phase.gdp_scalars.launch(
                 self.rows,
                 x,
