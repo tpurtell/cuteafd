@@ -943,6 +943,10 @@ pub fn admit_fitq2_live_memory_with_host_memory(
         layout_opts.mimo_prefix_mark_bytes = rule.budget_bytes;
     } else if let Some((prefix, _)) = &args.planner_host_prefix {
         layout_opts.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
+    } else {
+        // Golden and direct engine runs never construct serve::prefix_cache.
+        // LayoutOptions defaults would reserve an unallocated device mark arena.
+        layout_opts.mimo_prefix_entries = 0;
     }
     let (memory_layout, fits, hints) = solve_fitq2_memory_layout_with_draft(
         &live_fitq2.catalog,
@@ -1489,6 +1493,10 @@ pub(super) mod tests {
         };
         let target = solve(free, None)?;
         let combined = solve(free, Some(memory))?;
+        for layout in [&target, &combined] {
+            assert!(layout.devices.iter().flat_map(|device| &device.items)
+                .all(|item| item.group != "prefix mark arena"));
+        }
         assert_eq!(combined.devices[1], target.devices[1]);
         let entry = &combined.devices[0];
         for (name, bytes) in [
@@ -2992,6 +3000,7 @@ pub(super) mod tests {
             state_slots: Some(args1.slots.max(1) as u64),
             decode_graphs: args1.decode_graphs,
             qwen_kv: args1.kv_format,
+            mimo_prefix_entries: 0, // Direct engine run without a prefix cache.
             host_cache_bytes: Some(0),
             workspace_manifest: Some(args1.manifest.clone()),
             ..Default::default()
