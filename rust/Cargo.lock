@@ -1404,6 +1404,8 @@ name = "cuteafd-family-muse-glimmer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.22.1",
  "clap",
  "cuteafd-api",
  "cuteafd-bench",
@@ -1421,6 +1423,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
 ]
 

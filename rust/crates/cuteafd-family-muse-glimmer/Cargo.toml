@@ -26,6 +26,9 @@ serde.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+base64 = "=0.22.1"
+tower.workspace = true
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
 cuteafd-loader-muse-glimmer = { path = "../cuteafd-loader-muse-glimmer", features = ["test-support"] }
