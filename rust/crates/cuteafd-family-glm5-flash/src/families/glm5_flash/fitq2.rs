@@ -1,6 +1,7 @@
 //! Mount a placed native dense shard independently of serving qualification.
 use super::head::GlmfHead;
 use crate::shared::experts::rtx::exl3::glmf_fitq2::draft::DraftBank;
+pub(crate) mod decode;
 pub mod mtp;
 mod routed;
 use crate::shared::{
@@ -608,7 +609,7 @@ mod tests {
                 let programs = library.programs()?;
                 // The memory fixture has no AOT projection. Reject the absent
                 // program at load time, before the first draft step.
-                let err = mtp::InputProjection::load(&weights, &mounted[0], &cfg, &programs, 3)
+                let err = mtp::InputProjection::load(&weights, &mounted[0], &cfg, &programs, 3, Default::default())
                     .err()
                     .expect("missing BF16 program accepted");
                 assert!(

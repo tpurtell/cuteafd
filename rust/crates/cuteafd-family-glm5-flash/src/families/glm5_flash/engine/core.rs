@@ -1,5 +1,7 @@
 //! Native projections share the neutral K6 owners; only Flash stage wiring lives here.
 use super::*;
+use crate::families::glm5_flash::fitq2::decode;
+use cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::STACK_GROUPS;
 use crate::shared::{dense_trellis::{CoreHead, CoreWeights, Projection, ProjectionLayout, ProjectionScratch, codebook, input_classes, retain_partial},
     memory::{device::{Allocation, Device}, Tag}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::{DispatchStep, InputStep, TrellisDType}, Bf16F32Add, F32Bf16Narrow};
@@ -65,6 +67,7 @@ impl<'a> Scratch<'a> {
     fn stage(&self, name: &str) -> Result<Buffer> { Ok(self.stages.get(name).context("Flash K6 stage")?.buffer) }
 }
 pub(super) struct Rank<'a> {
+    stacks: decode::Stacks<'a>,
     projections: BTreeMap<Key, Projection<'a>>,
     /// [`input_classes`] of the rank's matrices.
     ingress: BTreeMap<usize, usize>,
@@ -85,6 +88,7 @@ impl Slot<'_> {
 impl<'a> Rank<'a> {
     fn new(engine: &GlmfEngine<'a>, rank: usize, admission: &CoreRankLayout, layers: &[GlmfLayer<'_>]) -> Result<Self> {
         let device = Device { library: engine.library, id: if rank == 0 { engine.device } else { engine.peer()?.device } };
+        let int8 = admission.decode.as_ref().is_some_and(|s| s.extents.contains_key("a8_decode"));
         let mut projections = BTreeMap::new();
         for weights in layers.iter().flat_map(|l| l.core.values()) {
             let k = key(weights);
@@ -97,7 +101,26 @@ impl<'a> Rank<'a> {
                 p.program.bind_a8(engine.programs)
                     .with_context(|| format!("int8 prefill for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
             }
+            if int8 { decode::bind(&mut p, engine.programs, engine.decode_rows)?; }
             projections.insert(k, p);
+        }
+        let ingress = if projections.is_empty() { BTreeMap::new() } else {
+            input_classes(engine.library, layers.iter().flat_map(|l| l.core.values())
+                .map(|w| {
+                    let policy = projections[&key(w)].program.policy();
+                    let input = if int8 { &policy.a8_decode.as_ref().expect("bound INT8 decode").input }
+                        else { &policy.native_input };
+                    (w, input.as_str())
+                }))? };
+        let mut stacks = decode::Stacks::default();
+        if int8 {
+            for layer in layers {
+                for group in STACK_GROUPS {
+                    if let Some(weights) = group.iter().map(|&name| layer.core.get(name)).collect::<Option<Vec<_>>>() {
+                        stacks.bind_group(engine.programs, engine.decode_rows, &weights, &ingress)?;
+                    }
+                }
+            }
         }
         let allocate = |index: usize| -> Result<Option<Rc<Scratch<'a>>>> {
             let Some(stages) = &admission.stages else {
@@ -114,17 +137,20 @@ impl<'a> Rank<'a> {
             for weights in layers.iter().flat_map(|l| l.core.values()).filter(|_| chain) {
                 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
                 let program = &projections[&key(weights)].program;
-                // The prefill slot carries the bound A8 programs' capacity scratch (decode never
-                // does) and never runs their exact core; any slot that does run the exact core
-                // holds the split-K partial for every row it writes (every row for FITQ).
+                // A8 prefill owns capacity scratch in the prefill slot. The independent
+                // decode slot overlays its INT8 scratch with the split-K partial.
                 let next = match program.a8_scratch_bytes().filter(|_| index == 1) {
                     Some(bytes) => ProjectionScratchLayout::new_with_fused(
                         weights.shape[1], weights.shape[0], rows, program.has_fused())?.with_a8(bytes)?,
                     None => ProjectionScratchLayout::for_exact_core(weights.shape[1], weights.shape[0], rows,
                         program.has_fused(), &program.policy().codebook, weights.width())?,
                 };
+                let next = if int8 && index == 0 {
+                    next.with_a8_decode(program.a8_decode_scratch_bytes().context("unbound GLM Flash INT8 decode")?)?
+                } else { next };
                 if let Some(actual) = &mut actual { actual.merge(&next)?; } else { actual = Some(next); }
             }
+            if let Some(layout) = actual.as_mut().filter(|_| index == 0) { stacks.cover(layout)?; }
             ensure!(actual.as_ref() == expected, "Flash loaded/admitted projection scratch mismatch");
             let mul1 = owner.map(|owner| -> Result<Mul1Prefill<'a>> {
                 // The matrices, this GPU's SM count and the activations must make the admitted owner, byte for byte.
@@ -168,10 +194,7 @@ impl<'a> Rank<'a> {
             .filter(|w| !w.layout.fp8).map(|w| (w.layout.shape[1], w.layout.shape[0])).collect::<Vec<_>>();
         let bf16 = cuteafd_ffi::draft_projection::DraftProjections::load(engine.programs, &shapes,
             engine.prefill_rows.max(engine.decode_rows))?;
-        let ingress = if projections.is_empty() { BTreeMap::new() } else {
-            input_classes(engine.library, layers.iter().flat_map(|l| l.core.values())
-                .map(|w| (w, projections[&key(w)].program.policy().native_input.as_str())))? };
-        Ok(Self { scratch: [allocate(0)?, allocate(1)?], projections, ingress, bf16,
+        Ok(Self { scratch: [allocate(0)?, allocate(1)?], stacks, projections, ingress, bf16,
             add: engine.library.bf16_f32_add()?, bf16_add: engine.library.bf16_add()?, narrow: engine.library.f32_bf16_narrow()? })
     }
     fn slot(&self, engine: &GlmfEngine<'a>, rank: usize, rows: usize, decode: bool, lane: usize) -> Result<Option<Slot<'a>>> {
@@ -188,7 +211,9 @@ impl<'a> Rank<'a> {
         let mut out = Vec::new();
         for (&(_, _, side, ..), projection) in &self.projections {
             let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
-            for edge in projection.program.decode_route_thresholds(route, max_rows)? {
+            let edges = if projection.has_a8_decode() { projection.program.a8_decode_route_thresholds(max_rows)? }
+                else { projection.program.decode_route_thresholds(route, max_rows)? };
+            for edge in edges {
                 out.push(ProjectionThreshold { name: "dense_trellis", skinny_rows: edge });
             }
         }
@@ -198,6 +223,9 @@ impl<'a> Rank<'a> {
     }
 
     pub(super) fn live_decode_requirements(&self, decode_rows: usize) -> LiveDecodeRequirements {
+        if self.projections.values().any(Projection::has_a8_decode) {
+            return LiveDecodeRequirements::ineligible("GLM Flash dense INT8 decode requires exact-row graphs");
+        }
         let mut missing: Vec<_> = self.projections.values()
             .flat_map(|p| classify_trellis_live_requirements(&p.program, decode_rows)).collect();
         missing.extend(self.bf16.missing_live());
@@ -207,7 +235,7 @@ impl<'a> Rank<'a> {
     /// Whether a fused K8 program or an FP8 projection runs every matrix: the cores whose live graphs are measured.
     pub(super) fn live_route_measured(&self) -> bool {
         self.bf16.program_names().next().is_none()
-            && self.projections.values().all(|p| p.program.policy().fused_program_for(TrellisDType::Bf16).is_some())
+            && self.projections.values().all(|p| !p.has_a8_decode() && p.program.policy().fused_program_for(TrellisDType::Bf16).is_some())
     }
 }
 
@@ -394,6 +422,12 @@ impl<'a> GlmfEngine<'a> {
         let Some(weights) = layer.core.get(name) else { return Ok(None) };
         let core = self.core_rank(rank)?;
         let projection = core.projections.get(&key(weights)).context("Flash K6 unbound geometry")?;
+        if is_decode(cap) && projection.has_a8_decode() {
+            let policy = projection.program.policy();
+            let class = core.ingress.get(&(weights.suh.buffer.ptr as usize)).copied()
+                .filter(|_| policy.side == 1 && rows <= cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS);
+            return Ok(class.zip(policy.a8_decode.as_ref().map(|a| a.input.as_str())));
+        }
         let program = Some(projection.program.policy().native_input.as_str())
             .filter(|_| self.rotates_first(rank, projection, rows, cap));
         Ok(core.ingress.get(&(weights.suh.buffer.ptr as usize)).copied().zip(program))
@@ -403,12 +437,28 @@ impl<'a> GlmfEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn core_linears(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, matrices: &[(&str, Buffer)],
         input: Buffer, rows: usize, plane: usize, cap: &str) -> Result<()> {
+        if is_decode(cap) {
+            if let Some(first) = matrices.first().and_then(|&(name, _)| layer.core.get(name)) {
+                if let Some(stack) = self.core_rank(rank)?.stacks.get(first) {
+                    ensure!(self.active_step_header(rank).is_none(), "GLM Flash INT8 stack requires exact rows");
+                    let scratch = w.core.as_ref().context("GLM Flash INT8 slot")?.scratch.chain()?;
+                    let mut group = [(first, matrices[0].1); 3];
+                    ensure!(matrices.len() <= group.len(), "unexpected GLM Flash stack width");
+                    for (slot, &(name, dst)) in group.iter_mut().zip(matrices) {
+                        *slot = (layer.core.get(name).context("missing GLM Flash stack member")?, dst);
+                    }
+                    return self.on(rank, || decode::launch(stack, &group[..matrices.len()], rows, input, scratch, self.stream_of(rank)));
+                }
+            }
+        }
         let mut held = None;
         for &(name, output) in matrices {
             // A matrix on the MUL1 prefill programs rotates its own rows and leaves none for a neighbour.
             let routed = layer.core.get(name).is_some_and(|weights| self.mul1_runs(rank, w, weights, rows));
             let class = if routed { None } else { self.rotated_class(rank, layer, name, rows, cap)? };
-            let step = if class.is_some() && class == held { InputStep::Reuse } else { InputStep::Rotate };
+            let reuse = class.is_some() && class == held && (!is_decode(cap) || self.core_rank(rank)?
+                .projections[&key(&layer.core[name])].program.reuses_input(DispatchStep::Decode));
+            let step = if reuse { InputStep::Reuse } else { InputStep::Rotate };
             self.core_linear(rank, w, layer, name, input, output, rows, plane, cap, step)?;
             held = class;
         }
@@ -474,12 +524,14 @@ impl<'a> GlmfEngine<'a> {
         let projection = core.projections.get(&key(weights)).context("Flash K6 unbound geometry")?;
         let slot = w.core.as_ref().context("Flash K6 row slot not admitted")?;
         let step_header = self.active_step_header(rank);
+        let int8 = is_decode(cap) && projection.has_a8_decode();
+        ensure!(!int8 || step_header.is_none(), "GLM Flash INT8 decode requires exact rows");
         if step_header.is_some() {
             ensure!(classify_trellis_live_requirements(&projection.program, rows).is_empty(),
                 "bucketed decode capture requires *_live trellis programs covering {rows} rows for {name}");
         }
         // FITQ A8 prefill: chosen by phase (the prefill program capacity), never by row count;
-        // decode, verify and live graphs keep the exact route.
+        // decode and verify independently select their own bound programs.
         let a8 = !is_decode(cap) && step_header.is_none() && projection.has_a8();
         // The shared MUL1 prefill programs, by phase too: the prefill slot holds their owner. They rotate for themselves
         // and leave no rows behind for the next matrix.
@@ -517,7 +569,11 @@ impl<'a> GlmfEngine<'a> {
                         rows, self.cfg.hidden, header.live_rows_ptr(), self.stream_of(rank)) }
                 } else {
                     let scratch = slot.scratch.chain()?;
-                    let result = if a8 { projection.core_a8(rows, input, weights, scratch, self.stream_of(rank))? }
+                    let result = if int8 {
+                        let acc = scratch.buffers["accumulator"];
+                        projection.core_a8_decode_into(rows, input, weights, scratch, acc, self.stream_of(rank))?;
+                        acc
+                    } else if a8 { projection.core_a8(rows, input, weights, scratch, self.stream_of(rank))? }
                         else { projection.core(rows, input, weights, scratch, self.stream_of(rank))? };
                     retain_partial(&self.core_rank(rank)?.narrow, result, slot.retained[plane].buffer,
                         rows * self.cfg.hidden, self.stream_of(rank))
@@ -526,7 +582,8 @@ impl<'a> GlmfEngine<'a> {
                 let scratch = slot.scratch.chain()?;
                 ensure!(!a8 || matches!(step, InputStep::Rotate), "{name}: INT8 prefill has no input step to share");
                 let dispatch = if is_decode(cap) { DispatchStep::Decode } else { DispatchStep::Prefill };
-                if a8 { projection.local_a8(rows, input, weights, scratch, output, self.stream_of(rank)) }
+                if int8 { projection.local_a8_decode_from_live(rows, input, weights, scratch, step, output, None, self.stream_of(rank)) }
+                else if a8 { projection.local_a8(rows, input, weights, scratch, output, self.stream_of(rank)) }
                 else { projection.local_from(rows, input, weights, scratch, step, dispatch, output, step_header, self.stream_of(rank)) }
             }
         })
@@ -820,38 +877,166 @@ mod tests {
         }
     }
 
+    use crate::shared::{memory::{device::Stream, TEST}, placement::layers::AttentionShare, token_io::{EmbedPlacement, EmbedSource}};
+    use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextConfig,
+        serving_capacity::{GlmfCoreScratch, GlmfScratchOptions, GlmfStepShape}};
+    use cuteafd_loader_io::formats::{dense_trellis::{LoadedDenseTrellis, NativeTrellisShard, TrellisSide},
+        exl3_storage::{Exl3Codebook, FITQ_Q4K6}};
+    use cuteafd_loader_placement::{formats::trellis_core::{CoreProjection, CoreSplit}, placement::*};
+    use serde_json::json;
+    const K: usize = 4096;
+    const N: usize = 256;
+    /// A matrix whose signs are all plus, or differ in the last one alone.
+    fn matrix<'a>(device: Device<'a>, stem: &str, bits: usize, flipped: bool) -> Result<CoreWeights<'a>> {
+        let layout = crate::shared::dense_trellis::CoreWeightLayout::new(&CoreProjection { stem: stem.into(), bits,
+            codebook: Exl3Codebook::FitqF32, shape: [N, K], stored_outputs: N, split: CoreSplit::Output, source_bytes: 0 },
+            TrellisSide::Output, 0, 1)?;
+        let plus = |n: usize| 0x3c00u16.to_le_bytes().repeat(n);
+        let mut suh = plus(K);
+        if flipped { suh[2 * K - 1] |= 0x80; }
+        let payload = vec![0; layout.bytes - 2 * (K + N)];
+        layout.upload(device, LoadedDenseTrellis { codebook: Exl3Codebook::FitqF32,
+            shard: NativeTrellisShard { shape: [N, K], side: TrellisSide::Output, payload, suh, svh: plus(N) } })
+    }
+    fn layer<'a>(device: Device<'a>, attention: GlmNextAttention, bits: usize, matrices: &[(&str, bool)]) -> Result<GlmfLayer<'a>> {
+        let mut layer = GlmfLayer::for_live_admission_test(attention, true, false, AttentionShare::Whole, Default::default(), Default::default());
+        for &(name, flipped) in matrices { layer.core.insert(name.into(), matrix(device, name, bits, flipped)?); }
+        Ok(layer)
+    }
+
+    #[test]
+    fn glmf_dense_int8_engine_startup_and_striped_launches() -> Result<()> {
+        use cuteafd_loader_glm5_flash::families::glm5_flash::{core::CoreInventory,core_admission::fixture::package};
+        use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision,Policy};
+        const ROWS: usize = 128;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 40)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {library:&library,id:0};
+
+        let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(1);
+        hf["text_config"]["layer_types"] = json!(["linear_attention"]);
+        let cfg = GlmNextConfig::from_hf(&hf)?;
+        let modes = [LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }];
+        let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: 32, rows: 8, lanes: 1, entry_gpu: 0, head_gpu: 0,
+            terminal: TerminalHome::Replicated };
+        let execution = LayerExecutionPlan::new(&Placement { pool_tokens: 0, pool_limits: PoolLimits(vec![]),
+            attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![], peer_row_bytes: 0, onboard_layers: 0,
+            max_pool_tokens_no_onboard: None, layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Dense }).collect(),
+            movables: vec![], expert_ranges: vec![], residual: residual_homes(&modes, &spec)?, tp2: None, draft_experts: None,
+            items: vec![], hops: plan_hops(&modes, &spec)? }, spec)?;
+        let table = tempfile::NamedTempFile::new()?;
+        table.as_file().set_len((cfg.hidden * 2) as u64)?;
+
+        let (qkv, mla) = (["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], ["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"]);
+        let ffn = ["mlp.gate_proj", "mlp.up_proj"];
+
+        let mut manifest = package(&cfg,&[(K,N,1),(K,12288,1)],None,&[(K,vec![N;3]),(K,vec![N;2])])?;
+        let entries = manifest["programs"].as_array_mut().unwrap();
+        // The step programs a workspace's sizes come from.
+        for name in ["mhc_pre", "mhc_post_pre_m4096", "kda_m4096", "mla_producer_m4096", "sparse_mla_prefill_m4096", "o_m4096",
+            "ffn_i2048_m4096", "ffn_i12288_m4096", "index_producer_m4096", "index_topk_prefill_m4096"] {
+            entries.push(json!({"name": format!("glmf_{name}"), "capacity_rows": 4096, "geometry": {}, "pointers": [], "scalars": [],
+                "scratch_bytes_at_capacity": {}}));
+        }
+        fixture.register_programs(&library, entries)?;
+        fixture.accept_program_launches(&library)?;
+        let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+        let mut core = CoreInventory::default();
+        for name in qkv.into_iter().chain(mla).chain(ffn) {
+            let stem = format!("model.language_model.layers.0.{name}");
+            core.projections.insert(stem.clone(), CoreProjection {stem, bits:FITQ_Q4K6,
+                codebook:Exl3Codebook::FitqF32,shape:[N,K],stored_outputs:N,split:CoreSplit::Output,source_bytes:0});
+        }
+        for flipped in [None,Some(mla[1]),Some(qkv[2])] {
+            let matrices = qkv.into_iter().chain(mla).chain(ffn).map(|name|(name,Some(name)==flipped)).collect::<Vec<_>>();
+            let layers = vec![layer(device,GlmNextAttention::Kda,FITQ_Q4K6,&matrices)?];
+            let head = GlmfHead::Bf16(DeviceAllocation::from_allocation(Allocation::new(device,256,TEST)?));
+            let weights = GlmfWeights { layers, norm: DeviceAllocation::from_allocation(Allocation::new(device, 256, TEST)?), head };
+            let (embedding, ()) = TokenEmbedding::load(&library, EmbedSource { path: table.path().to_owned(), offset: 0, vocab: 1,
+                hidden: cfg.hidden, snapshot: None, tensor_name: "embed".into() }, EmbedPlacement::Gpu, || Ok(()))?;
+            let mut engine = GlmfEngine::new(&library, &programs, cfg.clone(), weights, Rc::new(Stream::new(device)?), 1024, 64, 1,
+                64, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, ROWS, None, None, false, &execution,
+                StepExperts { local_fp8: false, spark: false, tp2: false })?;
+            let charges = CoreCharges::from_package(&cfg,&core,1,1,None,64,1,ROWS,None,
+                false,CorePrecision::EXACT,Policy::Int8,&[188],&manifest)?;
+            let startup = engine.bind_core(Some(charges));
+            if flipped==Some(qkv[2]) {
+                assert!(format!("{:#}",startup.unwrap_err()).contains("suh"));
+                continue;
+            }
+            startup?;
+            assert!(engine.core_rank(0)?.projections.values().all(Projection::has_a8_decode));
+            let plan = StepPlan { library: &library, programs: &programs, cfg: &cfg, scratch: GlmfScratchOptions::default(),
+                native: GlmfCoreScratch::default(), native_head: false, target_head: Default::default(), decode_rows: ROWS, shared_records: 0,
+                shape: GlmfStepShape { lead: true, split: false, tp2_experts: false, local_experts: false, spark: false, partial_bytes: 2,
+                    output_shard: false, table_pages: 1, table_pool_pages: 1 } };
+            let mut w = plan.slots(0, ROWS, 1)?.pop().unwrap();
+            engine.core_slot(0,&mut w,true,0)?;
+            let buffers = &w.core.as_ref().unwrap().scratch.chain()?.buffers;
+            let (rotated, scratch, accumulator) = (buffers["rotated"],buffers["a8_decode"].ptr as usize,buffers["accumulator"].ptr as usize);
+            let input = Allocation::new(device, ROWS * K * 2, TEST)?;
+            let outputs = [0, 1, 2].map(|_| Allocation::new(device, ROWS * N * 2, TEST).unwrap());
+            let layer = &engine.weights.layers[0];
+            let group = [0, 1, 2].map(|i| (qkv[i], outputs[i].buffer));
+            // The recorder leaves the stack output untouched. A different byte in each row
+            // and column checks all three subsequent 2D copies, including the second stripe.
+            let pattern = (0..rotated.bytes).map(|i|((i/(2*N))%251) as u8).collect::<Vec<_>>();
+            library.copy_h2d(rotated,&pattern)?;
+            for rows in [1,32,64,96,128] {
+                fixture.record_program_launches(&library)?;
+                engine.core_linears(0,&w,layer,&group,input.buffer,rows,0,decode_cap(rows))?;
+                let launches = fixture.program_launches(&library)?;
+                assert_eq!(launches.len(),3*rows.div_ceil(64));
+                let [q,k,v] = qkv.map(|name|&layer.core[name]);
+                for (stripe,calls) in launches.chunks_exact(3).enumerate() {
+                    let start = stripe*64;
+                    assert!(calls.iter().all(|c| c.scalars[0] as usize==(rows-start).min(64)));
+                    assert_eq!(calls[0].ptrs,[input.buffer.ptr as usize+start*K*2,q.suh.buffer.ptr as usize,scratch]);
+                    assert_eq!(calls[1].ptrs,[q.payload.buffer.ptr as usize,k.payload.buffer.ptr as usize,
+                        v.payload.buffer.ptr as usize,scratch,accumulator]);
+                    assert_eq!(calls[2].ptrs,[accumulator,q.svh.buffer.ptr as usize,k.svh.buffer.ptr as usize,
+                        v.svh.buffer.ptr as usize,rotated.ptr as usize+start*N*3*2]);
+                }
+                for (column,output) in outputs.iter().enumerate() {
+                    let mut got = vec![0;output.buffer.bytes];
+                    library.copy_d2h_quiescent(&mut got,output.buffer)?;
+                    for (row,data) in got.chunks_exact(2*N).take(rows).enumerate() {
+                        assert!(data.iter().all(|&b|b==((3*row+column)%251) as u8),"{row} {column}");
+                    }
+                }
+                fixture.record_program_launches(&library)?;
+                engine.core_gate_up(0,&w,layer,outputs[0].buffer,outputs[1].buffer,rows,decode_cap(rows))?;
+                let calls = fixture.program_launches(&library)?;
+                assert_eq!(calls.len(),3*rows.div_ceil(64));
+                assert_eq!(calls[1].ptrs[1],layer.core[ffn[1]].payload.buffer.ptr as usize);
+                fixture.record_program_launches(&library)?;
+                let pair = [0,1].map(|i|(mla[i],outputs[i].buffer));
+                engine.core_linears(0,&w,layer,&pair,input.buffer,rows,0,decode_cap(rows))?;
+                let calls = fixture.program_launches(&library)?;
+                assert_eq!(calls.len(),if rows>64 {10} else if flipped.is_some() {6} else {5});
+                if rows<=64 {
+                    assert_eq!(calls[calls.len()-2].ptrs[0],layer.core[mla[1]].payload.buffer.ptr as usize);
+                }
+            }
+            // Decode opt-in must preserve the A16 prefill tail in the other workspace.
+            let mut prefill = plan.slots(0,64,1)?.pop().unwrap();
+            engine.core_slot(0,&mut prefill,false,0)?;
+            fixture.record_program_launches(&library)?;
+            engine.core_linears(0,&prefill,layer,&group,input.buffer,3,0,PREFILL_CAP)?;
+            assert_eq!(fixture.program_launches(&library)?.len(),7);
+        }
+        Ok(())
+    }
+
     /// [`GlmfEngine::core_linears`] on a whole engine over the stub library, K6 and fused K8. Equal stored signs rotate
     /// once, in live graphs too; one differing sign keeps every matrix's own input step; a fused launch rotates inside.
     /// The start-up line counts both GPUs' matrices and exactly the rotations a step leaves out.
     #[test]
     fn core_linears_rotate_once_for_equal_signs_and_the_start_up_line_counts_both_gpus() -> Result<()> {
-        use crate::shared::{memory::{device::Stream, TEST}, placement::layers::AttentionShare, token_io::{EmbedPlacement, EmbedSource}};
-        use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextConfig,
-            serving_capacity::{GlmfCoreScratch, GlmfScratchOptions, GlmfStepShape}};
-        use cuteafd_loader_io::formats::{dense_trellis::{LoadedDenseTrellis, NativeTrellisShard, TrellisSide},
-            exl3_storage::{Exl3Codebook, FITQ_Q4K6}};
-        use cuteafd_loader_placement::{formats::trellis_core::{CoreProjection, CoreSplit}, placement::*};
-        use serde_json::json;
-        const K: usize = 4096;
-        const N: usize = 256;
         const ROWS: usize = 64;
-        /// A matrix whose signs are all plus, or differ in the last one alone.
-        fn matrix<'a>(device: Device<'a>, stem: &str, bits: usize, flipped: bool) -> Result<CoreWeights<'a>> {
-            let layout = crate::shared::dense_trellis::CoreWeightLayout::new(&CoreProjection { stem: stem.into(), bits,
-                codebook: Exl3Codebook::FitqF32, shape: [N, K], stored_outputs: N, split: CoreSplit::Output, source_bytes: 0 },
-                TrellisSide::Output, 0, 1)?;
-            let plus = |n: usize| 0x3c00u16.to_le_bytes().repeat(n);
-            let mut suh = plus(K);
-            if flipped { suh[2 * K - 1] |= 0x80; }
-            let payload = vec![0; layout.bytes - 2 * (K + N)];
-            layout.upload(device, LoadedDenseTrellis { codebook: Exl3Codebook::FitqF32,
-                shard: NativeTrellisShard { shape: [N, K], side: TrellisSide::Output, payload, suh, svh: plus(N) } })
-        }
-        fn layer<'a>(device: Device<'a>, attention: GlmNextAttention, bits: usize, matrices: &[(&str, bool)]) -> Result<GlmfLayer<'a>> {
-            let mut layer = GlmfLayer::for_live_admission_test(attention, true, false, AttentionShare::Whole, Default::default(), Default::default());
-            for &(name, flipped) in matrices { layer.core.insert(name.into(), matrix(device, name, bits, flipped)?); }
-            Ok(layer)
-        }
         fn install<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>, device: Device<'a>, layers: &[GlmfLayer<'_>]) -> Result<Option<Rank<'a>>> {
             let mut projections = BTreeMap::new();
             for w in layers.iter().flat_map(|l| l.core.values()) {
@@ -861,7 +1046,7 @@ mod tests {
             let ingress = device.run(|| input_classes(library, layers.iter().flat_map(|l| l.core.values())
                 .map(|w| (w, projections[&key(w)].program.policy().native_input.as_str()))))?;
             let native = layers.iter().flat_map(|l| l.attention_native.values()).map(|w| (w.layout.shape[1], w.layout.shape[0])).collect::<Vec<_>>();
-            Ok(Some(Rank { projections, ingress, bf16: cuteafd_ffi::draft_projection::DraftProjections::load(programs, &native, ROWS)?,
+            Ok(Some(Rank { stacks: Default::default(), projections, ingress, bf16: cuteafd_ffi::draft_projection::DraftProjections::load(programs, &native, ROWS)?,
                 scratch: [None, None], add: library.bf16_f32_add()?, bf16_add: library.bf16_add()?, narrow: library.f32_bf16_narrow()? }))
         }
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;

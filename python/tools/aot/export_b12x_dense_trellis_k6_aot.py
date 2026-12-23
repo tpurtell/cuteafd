@@ -1065,7 +1065,7 @@ def fitq_a8_programs(shapes, shared):
 FITQ_A8_DECODE_MAX_ROWS = 64
 # The dense families whose engine binds them; default stays qwen4moe alone until another ships by default.
 FITQ_A8_DECODE_DEFAULT_FAMILIES = ("qwen4moe",)
-FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk")
+FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf")
 # Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
 # add "qwen4moe" once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views, and
 # "nemochonk" once NemoChonk bucketed decode graphs wire live-row step headers (part 2 of #1148).
@@ -1079,6 +1079,16 @@ A8_DECODE_STACKS = {
     "qwen4moe": (
         ("shared_gate_up", 2048, (512, 512), False),
         ("qkv_index", 2048, (8192, 512, 512, 640), True),
+    ),
+    "glmf": (
+        # KDA and FFN read the same H-wide rows. MLA q_a -> kv_a uses
+        # the shared input step instead, including in the NextN layer.
+        ("kda_qkv_stack", 4096, (8192, 8192, 8192), True),
+        ("kda_qkv_stack_tp2", 4096, (4096, 4096, 4096), True),
+        ("dense_gate_up_stack", 4096, (12288, 12288), True),
+        ("dense_gate_up_stack_tp2", 4096, (6144, 6144), True),
+        ("shared_gate_up_stack", 4096, (2048, 2048), False),
+        ("shared_gate_up_stack_tp2", 4096, (1024, 1024), False),
     ),
     "nemochonk": (
         ("flash_gdp_qkvg", 5632, (5120, 15360, 7680, 2560), True),

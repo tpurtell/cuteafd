@@ -390,8 +390,9 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         package: &Path,
         rows: usize,
         capacity: usize,
+        request: Request,
     ) -> Result<Self> {
-        let input = InputProjection::load(weights, target, cfg, programs, rows)?;
+        let input = InputProjection::load(weights, target, cfg, programs, rows, request)?;
         ensure!(
             cfg.kv_cache == programs.mla_record() && !cfg.kv_cache.is_bms(),
             "MTP requires matching non-BMS MLA programs"
@@ -793,9 +794,15 @@ impl MlaLane<'_, '_, '_> {
                     stream.raw,
                 )?;
             }
-            self.input
-                .q_b
-                .local(rows, q_resid, w.q_b, &self.input.scratch, q_b, stream.raw)?;
+            self.input.project(
+                &self.input.q_b,
+                w.q_b,
+                rows,
+                q_resid,
+                q_b,
+                stream,
+                InputStep::Rotate,
+            )?;
             // SAFETY: Q-B consumed q_resid and wrote the full active head rows
             // on this stream. UK and the disjoint query match the bound geometry.
             unsafe {
@@ -889,9 +896,15 @@ impl MlaLane<'_, '_, '_> {
                     stream.raw,
                 )?;
             }
-            self.input
-                .o
-                .local(rows, values, w.o, &self.input.scratch, delta, stream.raw)?;
+            self.input.project(
+                &self.input.o,
+                w.o,
+                rows,
+                values,
+                delta,
+                stream,
+                InputStep::Rotate,
+            )?;
             // The join no longer holds live MLA inputs. Reuse its two
             // halves for the sum and normalized FFN input, respectively.
             let residual = normalized;
@@ -918,19 +931,8 @@ impl MlaLane<'_, '_, '_> {
                     stream.raw,
                 )?;
             }
-            let [gate_proj, up_proj, down_proj] = &self.input.shared;
-            for (program, weight, out) in
-                [(gate_proj, w.shared[0], gate), (up_proj, w.shared[1], up)]
-            {
-                program.local(
-                    rows,
-                    normalized,
-                    weight,
-                    &self.input.scratch,
-                    out,
-                    stream.raw,
-                )?;
-            }
+            self.input
+                .project_gate_up(stream, rows, normalized, gate, up)?;
             // SAFETY: the four disjoint views cover the bound program capacity.
             // The gate and up projections initialized the active rows above.
             unsafe {
@@ -940,13 +942,14 @@ impl MlaLane<'_, '_, '_> {
                     stream.raw,
                 )?;
             }
-            down_proj.local(
+            self.input.project(
+                &self.input.shared[2],
+                w.shared[2],
                 rows,
                 hidden,
-                w.shared[2],
-                &self.input.scratch,
                 shared,
-                stream.raw,
+                stream,
+                InputStep::Rotate,
             )?;
             // SparkInfer compile_glmf_expert_input_quant_aot uses wire_rows:
             // scale_mma_ptr is an unused ABI slot with no scale storage.
