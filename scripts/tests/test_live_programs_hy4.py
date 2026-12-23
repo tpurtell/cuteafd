@@ -124,12 +124,13 @@ def test_twins_cover_the_selected_geometry_only(monkeypatch, namespace, geometry
 def test_only_hy4f_twins_fitq_cores(monkeypatch):
     monkeypatch.syspath_prepend(str(LIVE.parent))
     dense = __import__("export_b12x_dense_trellis_k6_aot")
-    _, k, n, side = next(row for row in dense.HY4F_SHAPES if row[0] == "hy4f_o_swa")
-    core = lambda codebook: _entry("dense_trellis_k6", f"trellis_x_{codebook}", dict(
-        input_features=k, output_features=n, sharded_side=side, codebook=codebook, bits=8, max_rows=4096))
-    for namespace, expected in (("hy4f", {"mul1", "fitq_plain8"}), ("hy4", set())):
+    for namespace, shapes, stem, expected in (("hy4f", dense.HY4F_SHAPES, "hy4f_o_swa", {"mul1", "fitq_plain8"}),
+                                              ("hy4", dense.HY4_SHAPES, "hy4_q_a", {"mul1"})):
+        _, k, n, side = next(row for row in shapes if row[0] == stem)
         registry = __import__("live_programs." + namespace, fromlist=["append_live_work"])
-        work = [core(codebook)[:2] + ("trellis_linear",) + core(codebook)[3:] for codebook in ("mul1", "mcg", "fitq_plain8")]
+        work = [("dense_trellis_k6", f"trellis_x_{codebook}", "trellis_linear", dict(
+            input_features=k, output_features=n, sharded_side=side, codebook=codebook, bits=8, max_rows=4096),
+            lambda **options: options) for codebook in ("mul1", "mcg", "fitq_plain8")]
         registry.append_live_work(work, types.SimpleNamespace(geometries=("dense_trellis_k6",), dense_families=(namespace,)))
         assert {name for _, name, *_ in work if name.endswith("_live")} == {f"trellis_x_{c}_live" for c in expected}
 
