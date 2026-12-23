@@ -5,7 +5,6 @@ use crate::shared::{
 };
 use cuteafd_core::{Exl3RowPolicy, SparkReplyFormat};
 use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{package_name, RoutedRequest}};
-use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 use cuteafd_loader_placement::{
     formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms},
     plan::{checkpoint::CoreView, fitq_prefill::{Policy, Request}},
@@ -134,7 +133,7 @@ fn working(sparks: usize) -> SparkWorkingSet {
 }
 
 fn model(rows: usize) -> Result<ModelAdmission> {
-    super::super::serve::spark_model(&SparkBackend::Exl3(Exl3RowPolicy::for_geometry(GEOMETRY)), rows, 64, rows as u64, 1)
+    crate::families::hy4_flash::serve::spark_model(&SparkBackend::Exl3(Exl3RowPolicy::for_geometry(GEOMETRY)), rows, 64, rows as u64, 1)
 }
 
 /// The admission is the same with the Sparks' layouts in this build and without them.
