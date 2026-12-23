@@ -579,6 +579,7 @@ live_row_families="${{live_row_families//,/;}}"
 lfm3_aot="${{CUTEAFD_WIP_LFM3_AOT:-OFF}}"
 ergo_aot="${{CUTEAFD_WIP_ERGO_AOT:-OFF}}"
 qwen4_moe_aot="${{CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}}"
+fitq_dense_codes="${{CUTEAFD_WIP_FITQ_DENSE_CODES:-}}"
 host_isas=(x86-64-v4)
 source "$source_dir/scripts/build/wip-native-store.sh"
 {fn_block}
@@ -647,6 +648,12 @@ def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
     normal = _eval_wip_native_key(src, "coordinator", ergo)
     assert normal == _eval_wip_native_key(src, "coordinator", {**ergo, "CUTEAFD_WIP_ERGO_BMS": "OFF"})
     assert normal != _eval_wip_native_key(src, "coordinator", {**ergo, "CUTEAFD_WIP_ERGO_BMS": "ON"})
+
+    glmf_codes = lambda role, codes: _eval_wip_native_key(src, role, {**small_env, "CUTEAFD_WIP_FITQ_DENSE_CODES": codes})
+    assert glmf_codes("coordinator", "") == _eval_wip_native_key(src, "coordinator", small_env)
+    assert glmf_codes("coordinator", "fq5p5;fq4") == glmf_codes("coordinator", "fq4;fq5p5")
+    assert len({glmf_codes("coordinator", codes) for codes in ("", "fq4", "fq5p5", "fq4;fq5p5")}) == 4
+    assert glmf_codes("expert", "fq5p5") == glmf_codes("expert", "")
 
     key_small_1 = _eval_wip_native_key(src, "coordinator", small_env)
     key_full_1 = _eval_wip_native_key(src, "coordinator", full_env)

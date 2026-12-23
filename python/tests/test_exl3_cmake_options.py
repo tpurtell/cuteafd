@@ -721,6 +721,47 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
                 if value is not None:
                     self.assertEqual((root / 'build/value').read_text(), value)
 
+    def test_extra_dense_fitq_codes_are_an_opt_in_of_hy4_flash_and_glm_flash(self):
+        lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
+        block, = re.findall(r'^set\(CUTEAFD_FITQ_DENSE_CODES .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
+        dsv4_rules = RULES.parent / 'dsv4_programs.cmake'
+
+        def configure(family, option):
+            with tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(f'''
+cmake_minimum_required(VERSION 3.24)
+project(dense_codes_probe NONE)
+{block}
+set(CMAKE_CURRENT_SOURCE_DIR "{RULES.parents[2]}")
+set(CUTEAFD_ENABLE_CUDA ON)
+set(CUTEAFD_CUDA_ARCHITECTURES "120")
+set(CUTEAFD_ENABLE_{family}_AOT ON)
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
+set(Python3_EXECUTABLE python3)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{dsv4_rules}")
+''')
+                result = self.cmake(root, build, option)
+                stamp = build / 'dsv4_programs.stamp'
+                return result.returncode, ' '.join(result.stderr.split()), stamp.read_text() if stamp.is_file() else ''
+
+        for family in ('HY4F', 'GLMF'):
+            code, stderr, default = configure(family, [])
+            self.assertEqual(code, 0, stderr)
+            self.assertNotIn('--fitq-dense-codes', default)
+            self.assertEqual(configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES='])[2], default)
+            code, stderr, stamp = configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES=fq5p5;fq4'])
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(stamp.replace(';--fitq-dense-codes;fq5p5,fq4', ''), default)
+            self.assertNotEqual(stamp, default)
+        for family, option, message in (('HY4F', 'fq5p5;fq3', 'names fq3; it takes fq4;fq4p5;fq5;fq5p5'),
+                                        ('HY4F', 'fq6', 'names fq6'),
+                                        ('QWEN4_MOE', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT or CUTEAFD_ENABLE_GLMF_AOT')):
+            code, stderr, _ = configure(family, [f'-DCUTEAFD_FITQ_DENSE_CODES={option}'])
+            self.assertNotEqual(code, 0)
+            self.assertIn(message, stderr)
+
     def test_nemochonk_fitq2_opt_in_cmake_gate_and_even_spark_worlds(self):
         # SM120 coordinator refuses nemochonk_*:exl3-* unless CUTEAFD_ENABLE_NEMOCHONK_AOT=ON.
         for geom in ('nemochonk_flash', 'nemochonk_nano'):

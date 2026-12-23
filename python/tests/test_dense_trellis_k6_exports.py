@@ -528,6 +528,73 @@ def test_hy4f_fitq_adds_programs_for_the_encodable_matrices_only(monkeypatch):
             assert policy.get("a8_program", policy["native_program"]) in names
 
 
+def _live(monkeypatch, work, families):
+    monkeypatch.syspath_prepend(str(EXPORTER.parent))
+    for family in families:
+        registry = __import__(f"live_programs.{family}", fromlist=["append_live_work"])
+        monkeypatch.setattr(registry, "_bootstrap_pinned_sparkinfer", lambda: None, raising=False)
+        registry.append_live_work(work, SimpleNamespace(geometries=("dense_trellis_k6",), dense_families=families))
+    return [entry[:4] for entry in work]
+
+
+def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch):
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
+    # The fake compilers take what the real ones do.
+    books = {4: "fitq_t4", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5", 10355: "fitq_q3k5p5"}
+    codes = {"fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq5p5": 10355}
+    for families, asked, cores, a8 in ((("hy4f",), ("fq5p5",), 22, 19), (("glmf",), ("fq5p5", "fq4"), 19, 18),
+                                       (("hy4", "glm", "glmf", "hy4f"), tuple(codes), 41, 37)):
+        def build(extra=()):
+            work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
+            manifest = {"row_policies": module["row_policies"](families)}
+            if extra:
+                module["add_fitq_extra_codes"](work, manifest, families, extra)
+            return work, manifest["row_policies"]
+
+        (plain, plain_rows), (work, rows) = build(), build(asked)
+        assert [e[:4] for e in work[:len(plain)]] == [e[:4] for e in plain] and rows[:len(plain_rows)] == plain_rows
+        added = {name: (op, params, thunk) for _, name, op, params, thunk in work[len(plain):]}
+        assert len(added) == len(work) - len(plain) == len(asked) * (cores + a8)
+        assert not added.keys() & {name for _, name, *_ in plain}
+        names = {name for _, name, *_ in work}
+        extra = rows[len(plain_rows):]
+        assert len(extra) == len(asked) * cores and {row["bits"] for row in extra} == {codes[code] for code in asked}
+        key = lambda row: (row["input_features"], row["output_features"], row["sharded_side"])
+        fq6 = {key(row): row for row in plain_rows if row["codebook"] == "fitq_q4k6"}
+        for row in extra:
+            assert row["codebook"] == books[row["bits"]]
+            # Rotations are the matrix's own whatever its code, so the fq6 core's serve it.
+            base = fq6[key(row)]
+            assert (row["native_input"], row["output_program"]) == (base["native_input"], base["output_program"])
+            assert ("a8_program" in row) == ("a8_program" in base) and not row.keys() & {"fused_program", "grouped"}
+            for policy, op, rotation in (("native_program", "trellis_linear", {"rotation_count": 1}),
+                                         ("a8_program", "trellis_linear_fitq_h128_a8", {})):
+                if policy in row:
+                    want = dict(input_features=row["input_features"], output_features=row["output_features"],
+                                bits=row["bits"], codebook=row["codebook"], sharded_side=row["sharded_side"],
+                                max_rows=4096, input_dtype="bf16", **rotation)
+                    assert added[row[policy]][:2] == (op, want) and added[row[policy]][2]() == want
+            assert {row["native_input"], row["output_program"]} <= names
+        # Every matrix a decode graph runs has a live twin for a bucketed graph, as its fq6 core has.
+        live = tuple(family for family in families if family in ("glmf", "hy4f"))
+        before, after = _live(monkeypatch, plain, live), _live(monkeypatch, work, live)
+        names = {entry[1] for entry in after}
+        for row in extra:
+            assert (row["native_program"] + "_live" in names) == (fq6[key(row)]["native_program"] + "_live" in names)
+            assert row["native_program"] + "_live" in names or "kv_b" in row["shape"] or "lm_head" in row["shape"]
+        assert [e for e in after if e[3].get("bits") not in books or e[3].get("codebook") == "mul1"] == before
+
+
+def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
+    module = _fitq_exporter(monkeypatch, True, a8=True)
+    for families, codes, message in ((("hy4f",), ("fq5p5", "fq6"), "no extra dense FITQ code fq6; takes fq4, fq4p5, fq5, fq5p5"),
+                                     (("qwen4moe",), ("fq5",), "need one of the dense families hy4f, glmf")):
+        work, manifest = [], {"row_policies": []}
+        with pytest.raises(ValueError, match=message):
+            module["add_fitq_extra_codes"](work, manifest, families, codes)
+        assert not work and not manifest["row_policies"]
+
+
 def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
     families = _glmf_build(monkeypatch)
     without = _fitq_exporter(monkeypatch, False)
