@@ -76,3 +76,27 @@ def test_reject_leaked_tags(chat, tag):
         part["text"] = tag + part["text"]
     with pytest.raises(ValueError, match="unseparated reasoning"):
         api.tool_stream(events, chat, EXPECTED)
+
+
+@pytest.mark.parametrize("chat", [True, False])
+def test_continuation_requires_full_budget_and_one_call(chat):
+    # Exercise the length terminal on captured tool deltas. The actual
+    # suppressed-stop path needs --stop-controls against a running engine.
+    events = replay(chat)
+    with pytest.raises(ValueError, match="tool completion"):
+        api.tool_stream(events, chat, EXPECTED, length=136)
+    if chat:
+        events[-2]["choices"][0]["finish_reason"] = "length"
+        start = next(e for e in events if e["choices"]
+                     and any(c.get("id") for c in e["choices"][0]["delta"].get("tool_calls", [])))
+    else:
+        events[-1]["type"] = "response.incomplete"
+        events[-1]["response"].update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+        start = next(e for e in events if e["type"] == "response.output_item.added"
+                     and e["item"]["type"] == "function_call")
+    assert api.tool_stream(events, chat, EXPECTED, length=136)["arguments"] == EXPECTED
+    with pytest.raises(ValueError, match="continuation length"):
+        api.tool_stream(events, chat, EXPECTED, length=137)
+    events.insert(-2, start)
+    with pytest.raises(ValueError, match="call identity"):
+        api.tool_stream(events, chat, EXPECTED, length=136)
