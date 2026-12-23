@@ -628,21 +628,22 @@ fn installed_example_inventory_detects_absent_checkpoints_and_revisions() {
         "a broken installed main ref is not an absent-checkpoint skip");
 }
 
+fn installed_builds_root(home: &std::path::Path) -> std::path::PathBuf {
+    let same_home = std::env::var_os("HOME").as_deref() == Some(home.as_os_str());
+    cuteafd_core::paths::builds_root_with(&cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon"), |key| {
+        if key == "HOME" {
+            Some(home.as_os_str().to_os_string())
+        } else if same_home {
+            std::env::var_os(key)
+        } else {
+            None
+        }
+    }).expect("HOME is supplied, so the builds root resolves")
+}
+
 fn installed_example_programs(override_path: Option<std::path::PathBuf>, home: &std::path::Path) -> std::path::PathBuf {
-    let manifest = override_path.unwrap_or_else(|| {
-        let same_home = std::env::var_os("HOME").as_deref() == Some(home.as_os_str());
-        cuteafd_core::paths::builds_root_with(&cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon"), |key| {
-            if key == "HOME" {
-                Some(home.as_os_str().to_os_string())
-            } else if same_home {
-                std::env::var_os(key)
-            } else {
-                None
-            }
-        })
-        .expect("HOME is supplied, so the builds root resolves")
-        .join("placement-inputs/current/share/PROGRAMS.json")
-    });
+    let manifest = override_path.unwrap_or_else(||
+        installed_builds_root(home).join("placement-inputs/current/share/PROGRAMS.json"));
     cuteafd_loader_placement::plan::inputs::validate_placement_inputs(&manifest)
         .unwrap_or_else(|error| panic!("{error:#}"));
     manifest
@@ -703,22 +704,26 @@ fn draft_config_exemption(config: &std::collections::BTreeMap<&str, &str>, hf_ho
     let Some(snapshot) = installed_example_snapshot(model, revision, hf_home) else {
         return revision.is_none().then(|| format!("{model}: unpinned draft checkpoint is not installed"));
     };
-    let family = installed_checkpoint_detect(&snapshot);
-    if family.id() == "hy4_flash" {
+    opt_in_exemption(model, revision, installed_checkpoint_family(&snapshot), &snapshot, programs)
+}
+
+fn opt_in_exemption(model: &str, revision: Option<&str>, family: &str,
+    snapshot: &std::path::Path, programs: Option<&std::path::Path>) -> Option<String> {
+    if family == "hy4_flash" {
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(snapshot.join("config.json")).unwrap()).unwrap();
         if config["quantization_config"]["quant_method"] == "fitq" {
             return Some(format!("{model}: its FITQ 2.0 expert programs are only built on request"));
         }
     }
-    let (_, required) = OPT_IN_PROGRAMS.iter().find(|(id, _)| *id == family.id())?;
+    let (_, required) = OPT_IN_PROGRAMS.iter().find(|(id, _)| *id == family)?;
     let programs = programs?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(programs).unwrap()).unwrap();
     let present = manifest["programs"].as_array().into_iter().flatten()
         .filter_map(|program| program["family"].as_str()).collect::<std::collections::BTreeSet<_>>();
     let missing = required.iter().filter(|name| !present.contains(*name)).collect::<Vec<_>>();
     (!missing.is_empty()).then(|| format!("{model}@{}: {} needs opt-in programs {missing:?} absent from {}",
-        revision.unwrap_or("main"), family.id(), programs.display()))
+        revision.unwrap_or("main"), family, programs.display()))
 }
 
 #[test]
@@ -1169,11 +1174,15 @@ capture_resolver_config_parity_batch(
 /// A paired kit binds its own union manifest. Never replace the validated
 /// publication for another family, or search WIP slots for a substitute.
 fn installed_qwen4_moe_companion(root: &std::path::Path, programs: &std::path::Path,
-    private: &tempfile::TempDir) -> Option<std::path::PathBuf> {
-    let store = cuteafd_core::paths::builds_root().expect("builds root").join("qwen4moe-placement-inputs");
-    if !store.try_exists().unwrap() {
-        eprintln!("Qwen4 MoE companion absent at {}. Missing opt-in programs remain exempt.", store.display());
-        return None;
+    home: &std::path::Path, private: &tempfile::TempDir, required: bool) -> Option<std::path::PathBuf> {
+    let store = installed_builds_root(home).join("qwen4moe-placement-inputs");
+    match store.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(!required, "required Qwen4 MoE companion absent at {}", store.display());
+            eprintln!("Qwen4 MoE companion absent at {}. Missing opt-in programs remain exempt.", store.display());
+            return None;
+        }
+        entry => assert!(entry.unwrap().is_dir(), "invalid Qwen4 MoE store: {}", store.display()),
     }
     let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON").expect("gate venv Python");
     let directory = private.path().join("companion");
@@ -1183,7 +1192,23 @@ fn installed_qwen4_moe_companion(root: &std::path::Path, programs: &std::path::P
         .arg("--output").arg(&directory).output().unwrap();
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "failed to verify Qwen4 MoE placement companion");
-    directory.try_exists().unwrap().then(|| directory.join("PROGRAMS.json"))
+    let present = directory.try_exists().unwrap();
+    assert!(present || !required, "no matching Qwen4 MoE companion for {}", programs.display());
+    present.then(|| directory.join("PROGRAMS.json"))
+}
+
+#[test]
+fn qwen4_moe_companion_respects_private_home_and_rejects_broken_store() {
+    let home = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let store = installed_builds_root(home.path()).join("qwen4moe-placement-inputs");
+    assert!(store.starts_with(home.path()));
+    let resolve = |required| installed_qwen4_moe_companion(home.path(), home.path(), home.path(), &private, required);
+    assert!(resolve(false).is_none());
+    assert!(std::panic::catch_unwind(|| resolve(true)).is_err());
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("missing", &store).unwrap();
+    assert!(std::panic::catch_unwind(|| resolve(false)).is_err());
 }
 
 fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
@@ -1194,7 +1219,8 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
     let programs = installed_example_programs(programs_override, home);
     eprintln!("installed example PROGRAMS: {}", programs.display());
     let private = tempfile::tempdir().unwrap();
-    let companion = installed_qwen4_moe_companion(root, &programs, &private);
+    let companion = installed_qwen4_moe_companion(root, &programs, home, &private,
+        std::env::var_os("CUTEAFD_REQUIRE_QWEN4MOE_COMPANION").is_some());
     let matrix: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(root.join("benchmarks/current-matrix.json")).unwrap()).unwrap();
     let retired = retired_configs(&matrix);
@@ -1214,19 +1240,23 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         let config = raw.lines().filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
         let name = example.file_name().unwrap().to_str().unwrap();
-        let qwen = companion.as_ref().filter(|_| {
-            installed_example_snapshot(config["MODEL_ID"], config.get("MODEL_REVISION").copied(), &hf_home)
-                .is_some_and(|snapshot| installed_checkpoint_family(&snapshot) == "qwen4_moe")
-        });
+        let model = config["MODEL_ID"];
+        let revision = config.get("MODEL_REVISION").copied();
+        let Some(snapshot) = installed_example_snapshot(model, revision, &hf_home) else {
+            assert!(revision.is_none(), "{name}: required checkpoint not installed: {model}@{revision:?}");
+            eprintln!("{name}: exempt: {model} unpinned draft checkpoint is not installed");
+            exempt.lock().unwrap().push(name.to_owned());
+            return;
+        };
+        let family = installed_checkpoint_family(&snapshot);
+        let qwen = companion.as_ref().filter(|_| family == "qwen4_moe");
         let manifest = qwen.unwrap_or(&programs);
-        if let Some(reason) = draft_config_exemption(&config, &hf_home, Some(manifest)) {
+        if let Some(reason) = opt_in_exemption(model, revision, family, &snapshot, Some(manifest)) {
             assert!(qwen.is_none(), "{name}: verified companion cannot be exempt: {reason}");
             eprintln!("{name}: exempt: {reason}");
             exempt.lock().unwrap().push(name.to_owned());
             return;
         }
-        let revision = config.get("MODEL_REVISION").copied();
-        let snapshot = require_installed_snapshot(name, config["MODEL_ID"], revision, &hf_home);
         let capture = [
             (&["step5-fp8-max.config"][..], "capture_step5_real_planner_launch"),
             (&["glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config"][..],
@@ -1311,8 +1341,7 @@ if args[1].name == "qwen38-exl3-min.config":
             if let Some(value) = config.get(key) { command.args([flag, value]); }
         }
         command.arg("--workspace-manifest").arg(manifest)
-            .args(installed_launcher_memory_args(root, config.get("GPU_MEMORY_CAP").copied().unwrap_or(""),
-                installed_checkpoint_family(&snapshot)));
+            .args(installed_launcher_memory_args(root, config.get("GPU_MEMORY_CAP").copied().unwrap_or(""), family));
         let start = std::time::Instant::now();
         let (output, cpu) = output_with_cpu(&mut command);
         let elapsed = start.elapsed();
