@@ -3255,6 +3255,8 @@ def run_cargo_tests(source, root, args, prepared):
     test_filter = getattr(args, 'cargo_filter', None)
     # Installed launcher checks import the same pytest helpers as the script suite.
     # spark_topology.rs otherwise looks for a Python under its own cache root.
+    if getattr(args, 'require_qwen4moe', False):
+        env['CUTEAFD_REQUIRE_QWEN4MOE_COMPANION'] = '1'
     env['CUTEAFD_TEST_PYTHON'] = str(python_for(source))
     if not args.skip_live_planners:
         env.setdefault('CUTEAFD_DEPLOYMENT_TEST_HF_HOME',
@@ -4794,6 +4796,8 @@ def main():
     parser.add_argument('--benches', action='store_true', help='release host-cost bounds (BENCHES), recorded as their own suite')
     parser.add_argument('--skip-live-planners', action='store_true', help='skip live V4 and installed-checkpoint planners (explicitly recorded)')
     parser.add_argument('--base', metavar='REV', help='also gate REV in a detached worktree; fail only on new failing ids')
+    parser.add_argument('--require-qwen4moe', action='store_true',
+                        help='fail --full if the installed sweep lacks a matching paired Qwen4 MoE kit')
     parser.add_argument('--placement-release', metavar='XXH128', help='pin a staged paired release for the head checkout')
     parser.add_argument('--placement-merge-base', help='required on workers for every gate, full merge base computed on raptor')
     parser.add_argument('--placement-advisory', help='worker hint from placement-parity --worker-hint')
@@ -4813,6 +4817,8 @@ def main():
         configure_suites(args, source=args.source.resolve())
     except ValueError as error:
         parser.error(str(error))
+    if args.require_qwen4moe and (not args.full or not args.cargo or args.cargo_filter or args.skip_live_planners):
+        parser.error('--require-qwen4moe requires --full with unfiltered Cargo and live planners')
     if args.jobs < 1:
         parser.error('--jobs must be positive')
     nested_error = check_outer_lease(args)

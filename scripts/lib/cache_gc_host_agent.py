@@ -95,7 +95,7 @@ HEX64_RE = re.compile(r'^[0-9a-fA-F]{64}$')
 # Never trust a CLI flag, reviewed plan or remote payload to opt out of the freeze.
 PLACEMENT_MIGRATION_FREEZE = True
 PLACEMENT_STORES = ('placement-inputs', 'v4-placement-inputs')
-PLACEMENT_ROOTS = frozenset((*PLACEMENT_STORES, 'placement-groups', 'placement-sets'))
+PLACEMENT_ROOTS = frozenset((*PLACEMENT_STORES, 'placement-groups', 'placement-sets', 'qwen4moe-placement-inputs'))
 PROTECTED_BUILDS = frozenset({'compiler-cache', 'codex-runs', *PLACEMENT_ROOTS})
 
 SHARED_CACHE_STORES = frozenset({

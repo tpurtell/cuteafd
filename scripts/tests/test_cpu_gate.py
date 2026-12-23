@@ -717,7 +717,7 @@ def test_installed_deployment_inventory_is_enabled_for_both_tiers(tmp_path, monk
         env['CUTEAFD_DEPLOYMENT_TEST_HF_HOME'] = expected = str(tmp_path / 'selected-inventory')
     if programs_override:
         env['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'] = str(tmp_path / 'PROGRAMS.json')
-    result = gate.cargo(ROOT, tmp_path, SimpleNamespace(**vars(ARGS), full=full), env)
+    result = gate.cargo(ROOT, tmp_path, SimpleNamespace(**vars(ARGS), full=full, require_qwen4moe=full), env)
     assert result['status'] == 'pass'
     assert calls[1].get('CUTEAFD_DEPLOYMENT_TEST_HF_HOME') == expected
     manifest = env.get('CUTEAFD_DEPLOYMENT_TEST_PROGRAMS',
@@ -725,8 +725,19 @@ def test_installed_deployment_inventory_is_enabled_for_both_tiers(tmp_path, monk
     assert all(call['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'] == manifest for call in calls)
     assert result['deployment_test_programs'] == manifest
     assert calls[1].get('CUTEAFD_TEST_PYTHON') == '/gate-venv/bin/python'
+    assert calls[1].get('CUTEAFD_REQUIRE_QWEN4MOE_COMPANION') == ('1' if full else None)
+    assert 'CUTEAFD_REQUIRE_QWEN4MOE_COMPANION' not in env
     assert 'CUTEAFD_TEST_PYTHON' not in env
     assert ('CUTEAFD_DEPLOYMENT_TEST_HF_HOME' in env) == (inventory == 'override')
+
+
+@pytest.mark.parametrize('flags', [[], ['--full', '--skip-live-planners'], ['--full', '--cargo', 'budget_cli']])
+def test_qwen_companion_requirement_cannot_skip_the_installed_sweep(monkeypatch, capsys, flags):
+    monkeypatch.setattr(sys, 'argv', ['cpu-gate', '--task', 'kit-required', '--require-qwen4moe', *flags])
+    with pytest.raises(SystemExit) as stopped:
+        gate.main()
+    assert stopped.value.code == 2
+    assert '--require-qwen4moe requires --full' in capsys.readouterr().err
 
 
 def test_full_tier_adds_only_its_missing_profile_for_an_older_base(tmp_path, monkeypatch):
