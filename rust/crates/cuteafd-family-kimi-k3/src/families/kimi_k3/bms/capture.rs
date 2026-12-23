@@ -498,6 +498,7 @@ fn capture_real_fresh_kimi_layer()->Result<()> {
     runtime.block_on(async {
         let loaded=super::super::startup::load(&library,&programs,&checkpoint,&cfg,&cfg,
             super::super::startup::Options{
+                token_select:crate::shared::token_io::SelectPlacement::Device,
                 media:None,role:super::super::startup::Role::Golden{skip_routed_experts:false},
                 expert_usage:false,expert_usage_reader:Default::default(),cache_format:cuteafd_core::MlaKvLayout::Fp8,
                 devices:[0,1],attention:Some(AttentionPlacement::Context),native_lib:&native,manifest:&manifest,

@@ -737,7 +737,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Ok(bytes) => bytes,
         Err(error) => { report.refuse_placement(error.to_string(), "Use supported scoring dimensions."); return memory; }
     };
-    let landing = match recipe.add_selector(rows.min(decode_rows), cfg.vocab_size) {
+    let (landing, pinned_wave) = match recipe.add_selector(rows.min(decode_rows), cfg.vocab_size, opts.kimi_device_sampling) {
         Ok(bytes) => bytes,
         Err(error) => { report.refuse_placement(error.to_string(), "Use supported selector dimensions."); return memory; }
     };
@@ -772,6 +772,9 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     let mut host_items = vec![cuteafd_core::memory_layout::host_table_item("Kimi host scoring logits", scoring_bytes),
         cuteafd_core::memory_layout::host_table_item("Kimi token selector landing", landing),
         cuteafd_core::memory_layout::host_table_item("Kimi reusable H2D staging (estimated)", kimi::HOST_UPLOAD_BYTES)];
+    if pinned_wave != 0 {
+        host_items.push(cuteafd_core::memory_layout::host_table_item("Kimi target sampler staging", pinned_wave));
+    }
     for (lane, link) in recipe.links.iter().enumerate() {
         for (location, &bytes) in link.envelope() {
             if matches!(*location, cuteafd_loader_placement::placement::planner::Location::HOST | cuteafd_loader_placement::placement::planner::Location::PINNED) {

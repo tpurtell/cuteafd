@@ -1230,7 +1230,7 @@ fn load_target<'a, const RANKS: usize>(args: &GoldenArgs, library: &'a Arc<cutea
     let decode_rows = args.resolved_decode_rows()?;
     ensure!(verify <= decode_rows, "Kimi golden --verify-rows {verify} exceeds resolved --decode-rows {decode_rows}");
     let slots = if args.wide_batch { 16 } else { 1 };
-    super::startup::load_opened(library, opened, checkpoint, full, cfg, super::startup::Options { media: None, role: args.role(), expert_usage: false, expert_usage_reader: Default::default(),
+    super::startup::load_opened(library, opened, checkpoint, full, cfg, super::startup::Options { token_select: crate::shared::token_io::SelectPlacement::Device, media: None, role: args.role(), expert_usage: false, expert_usage_reader: Default::default(),
         cache_format: args.kv_cache, devices,
         attention: cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?,
         native_lib: args.native_lib.as_deref().context("--native-lib required")?,

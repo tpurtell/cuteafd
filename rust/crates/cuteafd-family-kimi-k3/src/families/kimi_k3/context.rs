@@ -880,7 +880,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
             let loaded = super::super::startup::load(&library, &programs, &checkpoint, &full, &cfg,
-                super::super::startup::Options { media: None,
+                super::super::startup::Options { token_select: crate::shared::token_io::SelectPlacement::Device, media: None,
                     role: super::super::startup::Role::Golden { skip_routed_experts: true },
                     expert_usage: false, expert_usage_reader: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Fp8,
                     devices: [0, 1], attention: Some(cuteafd_loader_placement::placement::AttentionPlacement::Context),

@@ -2278,6 +2278,8 @@ head-split with alternating whole MLA layers (`layers`) on two RTX; explicit
 `heads` is accepted on one RTX and refused on two RTX, explicit `layers` is
 accepted on two RTX and refused on one RTX, and `context` is refused.
 
+For Kimi K3, pass the same `--token-select device` (default) or `--token-select host` to `cuteafd plan --layout` and `cuteafd serve-kimi`. Both modes retain a device output and pinned landing at Ready. Device selection also reserves GPU and pinned sampler storage in Growth for the first sampled or masked request.
+
 Token embedding placement (`EMBEDDING`; `cuteafd plan --embedding-placement`):
 
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 | Ling |
