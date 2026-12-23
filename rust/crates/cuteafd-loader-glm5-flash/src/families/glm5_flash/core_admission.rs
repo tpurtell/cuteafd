@@ -56,17 +56,6 @@ pub fn stack_key<T: Eq>(matrices: &[([usize; 2], usize, &str, Option<T>)]) -> Re
     Ok(Some(A8StackKey::new(k, widths, bits, book).context("invalid GLM Flash INT8 stack geometry")?))
 }
 
-/// The BF16 input rotation plane is idle during INT8 decode. Borrow it for
-/// the joined output until the strided copies on this stream have consumed it.
-pub fn cover_stack(layout: &mut ProjectionScratchLayout, key: &A8StackKey, scratch: usize) -> Result<()> {
-    layout.cover_a8_decode_stack(layout.rows.min(FITQ_A8_DECODE_MAX_ROWS), key.output(), scratch)?;
-    let joined = layout.rows.checked_mul(key.output()).and_then(|n| n.checked_mul(2))
-        .context("GLM Flash joined output overflow")?;
-    let rotated = layout.extents.get_mut("rotated").context("missing GLM Flash rotation plane")?;
-    *rotated = (*rotated).max(joined);
-    layout.bytes()?;
-    Ok(())
-}
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,7 +380,8 @@ impl CoreCharges {
             for key in &stacks[rank] {
                 let stack = package_a8_stack(manifest, key, decode_rows.min(FITQ_A8_DECODE_MAX_ROWS))
                     .context(NEED_INT8)?.context(NEED_INT8)?;
-                cover_stack(decode.as_mut().context("missing GLM Flash decode slot")?, key, stack.scratch)?;
+                let slot = decode.as_mut().context("missing GLM Flash decode slot")?;
+                slot.cover_joined_a8_decode_stack(slot.rows, key.output(), stack.scratch)?;
                 programs.extend(stack.programs);
             }
             let prefill = if mul1_prefill.as_ref().is_some_and(|owner| owner.precision == Precision::A8) {
