@@ -302,21 +302,29 @@ class ProjectionEncoding:
     metrics: dict[int | float, dict]
 
 
-def _encode_width(name, weight, raw, device, codec, width):
+def _encode_width(name, weight, raw, device, codec, width, max_error=None):
     if not codec.supports(width):
         raise ValueError(f"codebook {codec.name} does not support K{width}")
     packed, record = codec.encode(weight, raw, width, device, name=name)
-    return _checked(name, weight, codec, width, packed, record)
+    return _checked(name, weight, codec, width, packed, record, max_error=max_error)
 
 
-def _check_training_error(name, codebook, width, error):
-    if not math.isfinite(error) or error < 0 or (width == 6 and error > ERROR_BARS[6]):
+def _check_training_error(name, codebook, width, error, *, max_error=None):
+    if not math.isfinite(error) or error < 0:
+        raise ValueError(f"{name} {codebook} K{width} training error outside contract: {error}")
+    if isinstance(max_error, dict):
+        if width not in max_error:
+            raise ValueError(f"{name} {codebook} K{width} has no configured training error bar")
+        limit = max_error[width]
+    else:
+        limit = ERROR_BARS[6] if (max_error is None and width == 6) else max_error
+    if limit is not None and error > limit:
         raise ValueError(f"{name} {codebook} K{width} training error outside contract: {error}")
 
 
-def _checked(name, weight, codec, width, packed, record):
+def _checked(name, weight, codec, width, packed, record, *, max_error=None):
     """The training-error contract and the size record of one encoded projection."""
-    _check_training_error(name, codec.name, width, record["hessian_weighted_relative_error"])
+    _check_training_error(name, codec.name, width, record["hessian_weighted_relative_error"], max_error=max_error)
     size = sum(value.numel() * value.element_size() for key, value in packed.items()
                if not key.startswith(PLAIN_PREFIX))
     return packed, dict(record, module=name, bits=width, effective_bits_per_weight=8 * size / weight.numel())
@@ -386,10 +394,19 @@ def _on_stream(device, ready, function, *arguments):
         stream.synchronize()
 
 
+def _capture_widths(modules, widths):
+    """Normalize a capture's width spec (shared tuple or per-module dict) into ``{name: tuple_of_widths}``."""
+    if isinstance(widths, dict):
+        return {name: tuple(widths[name]) for name in modules}
+    shared = tuple(widths)
+    return {name: shared for name in modules}
+
+
 class CoreEncodes:
     """Every encode of a unit's core captures, started together.
 
-    ``captures`` is ``[(modules, raw, widths)]``: each capture's modules share its raw Hessian. Each
+    ``captures`` is ``[(modules, raw, widths)]``: each capture's modules share its raw Hessian; ``widths`` is a
+    sequence of widths shared by every module in the capture or a ``{module_name: widths}`` mapping. Each
     (codebook, module, width) is one encode of the source weight and that Hessian, independent of
     every other, so the schedule never changes a byte. On a device that admits two at once they run on two
     slot threads and CUDA streams from construction, largest first onto the less loaded slot, while the
@@ -397,15 +414,17 @@ class CoreEncodes:
     ``results``. ``results`` yields ``(modules, {codebook: {name: ProjectionEncoding}})`` per capture, in
     capture order, and raises the first failed encode in that order. Encodes running on slots must be
     waited for (``wait``, ``results`` or leaving it as a context manager) before the slots take other work.
-    ``reserve`` is what the caller allocates on the device while they run.
+    ``reserve`` is what the caller allocates on the device while they run. ``max_error`` overrides the
+    training-error ceiling (a scalar or ``{width: limit}`` mapping, e.g. for weight-only vision projections).
     """
 
-    def __init__(self, captures, device, *, codecs, parallel=None, reserve=0):
+    def __init__(self, captures, device, *, codecs, parallel=None, reserve=0, max_error=None):
         self.device = device = torch.device(device)
-        self.captures = [(modules, tuple(widths)) for modules, _, widths in captures]
-        self.jobs = [(index, (name, weight, raw, device, codec, width))
-                     for index, (modules, raw, widths) in enumerate(captures)
-                     for codec in codecs for name, weight in modules.items() for width in widths]
+        normalized = [(modules, raw, _capture_widths(modules, widths)) for modules, raw, widths in captures]
+        self.captures = [(modules, widths) for modules, _, widths in normalized]
+        self.jobs = [(index, (name, weight, raw, device, codec, width, max_error))
+                     for index, (modules, raw, widths) in enumerate(normalized)
+                     for codec in codecs for name, weight in modules.items() for width in widths[name]]
         self.codecs = tuple(codecs)
         if parallel is None:
             weights = [weight for modules, *_ in captures for weight in modules.values()]
@@ -440,7 +459,7 @@ class CoreEncodes:
             self.jobs = self._out = None       # no result is wanted: drop the Hessians
 
     def _cost(self, job):
-        _, (_, weight, _, _, _, _) = self.jobs[job]
+        _, (_, weight, _, _, _, _, _) = self.jobs[job]
         return weight.numel()
 
     def _lane(self, lane, ready):
@@ -474,8 +493,8 @@ class CoreEncodes:
                     raise value
             encoded = [{codec.name: {name: ProjectionEncoding({}, {}) for name in modules} for codec in self.codecs}
                        for modules, _ in self.captures]
-            for (index, (name, _, _, _, codec, width)), (_, (packed, record)) in zip(self.jobs, self._out,
-                                                                                   strict=True):
+            for (index, (name, _, _, _, codec, width, _)), (_, (packed, record)) in zip(self.jobs, self._out,
+                                                                                      strict=True):
                 encoded[index][codec.name][name].packed[width] = packed
                 encoded[index][codec.name][name].metrics[width] = record
         finally:

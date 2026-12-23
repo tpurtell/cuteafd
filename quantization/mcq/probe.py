@@ -283,7 +283,8 @@ class _Probe:
         jobs = []
         for _, index, name in largest:
             modules, raw, widths = captures[-index]
-            jobs.append(({name: modules[name]}, raw, widths))
+            width_for = {name: widths[name]} if isinstance(widths, dict) else widths
+            jobs.append(({name: modules[name]}, raw, width_for))
         if not jobs:
             return None
         if beside_bank:

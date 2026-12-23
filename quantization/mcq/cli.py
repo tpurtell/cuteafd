@@ -66,7 +66,8 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # ``expert_widths = [[2.5, 3.5], [3.5, 4.5], [3.5]]`` with ``expert_target = [3, 4, 3.5]``: -FITQ2-3bpw, -FITQ2-4bpw and
 # -FITQ2-K3.5. Each mix is chosen in every layer at exactly its target (``allocate.Ladder``); each (matrix, code) and the
 # core are encoded once for every package that takes them; every finished package runs ``verify-fitq2``.
-OPTIONAL_KEYS = ("refit_scales", "long_context", "rotation", "expert_widths", "expert_target", "core_code")
+OPTIONAL_KEYS = ("refit_scales", "long_context", "rotation", "expert_widths", "expert_target", "core_code",
+                 "width_map", "package_name")
 LONG_CONTEXT = ("full", "windowed")
 
 
@@ -75,7 +76,7 @@ class Recipe:
     adapter: str
     source: Path
     codebooks: tuple
-    expert_bits: int
+    expert_bits: int | float | None
     core_widths: tuple
     panel_revision: str
     numerics: dict
@@ -85,16 +86,47 @@ class Recipe:
     expert_widths: tuple | None = None
     expert_target: int | float | None = None
     core_code: str | None = None
+    width_map: Path | None = None
+    width_map_sha256: str | None = None
+    width_map_canonical_sha256: str | None = None
+    package_name: str | None = None
+
+    @property
+    def is_fitq2(self) -> bool:
+        return self.core_code is not None or self.width_map is not None
 
     @classmethod
-    def load(cls, path):
-        from . import adapters, fitq2
+    def load(cls, path, *, width_map=None):
+        from . import adapters, fitq2, width_map as width_maps
         from .calibrate import NumericContract
         from .mc_package import check_core_widths
-        document = tomllib.loads(Path(path).read_text())
+        recipe_path = Path(path)
+        document = tomllib.loads(recipe_path.read_text())
         refit, mix = document.pop("refit_scales", 0), document.pop("expert_widths", None)
         target = document.pop("expert_target", None)
-        core_code = document.pop("core_code", None)
+        explicit_core_code = document.pop("core_code", None)
+        core_code = explicit_core_code
+        raw_wm = document.pop("width_map", None)
+        package_name = document.pop("package_name", None)
+        if raw_wm is not None:
+            if not isinstance(raw_wm, str) or not raw_wm:
+                raise ValueError("width_map must be a non-empty file path string")
+            wm_from_recipe = Path(raw_wm)
+            if not wm_from_recipe.is_absolute():
+                wm_from_recipe = (recipe_path.parent / wm_from_recipe).resolve()
+            else:
+                wm_from_recipe = wm_from_recipe.resolve()
+        else:
+            wm_from_recipe = None
+        if width_map is not None:
+            wm_from_cli = Path(width_map).resolve()
+            if wm_from_recipe is not None and wm_from_recipe != wm_from_cli:
+                raise ValueError(f"conflicting width_map in recipe ({wm_from_recipe}) and --width-map ({wm_from_cli})")
+            wm_path = wm_from_cli
+        else:
+            wm_path = wm_from_recipe
+        if package_name is not None and (not isinstance(package_name, str) or not package_name):
+            raise ValueError("package_name must be a non-empty string")
         if type(refit) is not int or refit < 0:
             raise ValueError("refit_scales is a number of rounds, 0 or more")
         long_context = document.pop("long_context", "full")
@@ -103,7 +135,14 @@ class Recipe:
         if document.pop("rotation", "128") != "128":
             raise ValueError("MCQ requires rotation 128")
         dense = adapters.is_dense_only(document.get("adapter"))
-        if (dense and "expert_bits" not in document and isinstance(document.get("codebooks"), list)
+        if wm_path is not None:
+            if "expert_bits" in document:
+                raise ValueError(
+                    "width_map is mutually exclusive with expert_bits (specify routed-expert widths in the width map)"
+                )
+            if isinstance(document.get("codebooks"), list) and document["codebooks"] == [fitq2.CODEBOOK]:
+                document["expert_bits"] = 4
+        elif (dense and "expert_bits" not in document and isinstance(document.get("codebooks"), list)
                 and document["codebooks"] == [fitq2.CODEBOOK]):
             inferred = fitq2.DEFAULT_CORE_CODE if core_code is None else core_code
             if not isinstance(inferred, str) or inferred not in fitq2.DENSE_CORE_CODES:
@@ -136,11 +175,33 @@ class Recipe:
         if any(name == "fitq" for name, _ in variants):
             raise ValueError('use codebooks = ["fitq2"] with core_widths = [] for FITQ 2.0')
         check_core_widths(widths)
-        core_code = _core_code([name for name, _ in variants], core_code, widths, refit,
-                               dense=dense, bits=bits)
         allowed = {field.name for field in fields(NumericContract)}
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
+
+        wm_sha = wm_canon_sha = None
+        if wm_path is not None:
+            if set(name for name, _ in variants) != {fitq2.CODEBOOK} or len(codebooks) != 1 or not isinstance(codebooks[0], str):
+                raise ValueError(f"width_map requires codebooks = [{fitq2.CODEBOOK!r}] with one package")
+            if widths or refit:
+                raise ValueError(f"a {fitq2.CODEBOOK} width_map recipe keeps core_widths = [], rotation 128 and no refit_scales")
+            if mix is not None or target is not None:
+                raise ValueError("width_map is mutually exclusive with expert_widths and expert_target")
+            if explicit_core_code is not None:
+                raise ValueError("width_map is mutually exclusive with core_code (specify core/role widths in the width map)")
+            loaded_wm = width_maps.WidthMap.load(wm_path)
+            wm_sha = loaded_wm.sha256
+            wm_canon_sha = loaded_wm.canonical_digest()
+            return cls(document["adapter"], Path(document["source"]),
+                       tuple(codebooks), None, tuple(widths),
+                       document["panel_revision"], dict(numerics), Path(document["output"]),
+                       refit, long_context, None, None, None,
+                       wm_path, wm_sha, wm_canon_sha, package_name)
+
+        core_code = _core_code([name for name, _ in variants], core_code, widths, refit,
+                               dense=dense, bits=bits)
+        if package_name is not None and core_code is None:
+            raise ValueError(f"package_name is supported for {fitq2.CODEBOOK} recipes only")
         if core_code is not None:
             if dense:
                 if mix is not None or target is not None:
@@ -155,6 +216,8 @@ class Recipe:
                                      f"{core_code} ({expected_bits} bits)")
             else:
                 mix, target = _fitq2_outputs(mix, target)
+                if package_name is not None and mix is not None and len(mix) > 1:
+                    raise ValueError("package_name applies to single-package fitq2 recipes only")
                 given = {bits for _, bits in variants} | {bits for entry in mix or () for bits in entry}
                 if bad := sorted(given - set(fitq2.WIDTH_CODES)):
                     raise ValueError(f"FITQ 2.0 has no expert code at {bad} bits: routed experts take "
@@ -178,7 +241,8 @@ class Recipe:
         return cls(document["adapter"], Path(document["source"]),
                    tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
                    document["panel_revision"], dict(numerics), Path(document["output"]),
-                   refit, long_context, mix, target, core_code)
+                   refit, long_context, mix, target, core_code,
+                   None, None, None, package_name)
 
     def contract(self):
         from .calibrate import NumericContract
@@ -198,6 +262,8 @@ class Recipe:
                     long_context=self.long_context,
                     **({"refit_scales": self.refit_scales} if self.refit_scales else {}),
                     **({"core_code": self.core_code} if self.core_code else {}),
+                    **({"width_map_canonical_sha256": self.width_map_canonical_sha256}
+                       if self.width_map is not None else {}),
                     **({"expert_widths": list(map(list, self.expert_widths)),
                         "expert_target": list(self.expert_target) if isinstance(self.expert_target, tuple)
                         else self.expert_target} if self.expert_widths else {}))
@@ -296,23 +362,41 @@ class Package:
         return f"{naming.ORGANIZATION}/{self.name}"
 
 
-def packages(recipe, source, root):
+def packages(recipe, source, root, *, resolved=None, adapter=None):
     """The pass's packages, in recipe order, with both outputs for a refit recipe."""
     mc = bool(recipe.core_widths)
     rows = []
+    if recipe.width_map is not None:
+        from . import adapters
+        codebook = recipe.codebooks[0]
+        if resolved is None:
+            adapter_class = type(adapter) if adapter is not None else adapters.load(recipe.adapter)
+            resolved = _resolve_width_map(recipe, adapter_class, source)
+        bpw = resolved.naming_bpw()
+        core_codes = resolved.core_codes()
+        name = naming.fitq2_width_map_name(source.repo, bpw, core_codes=core_codes,
+                                           package_name=recipe.package_name)
+        return [Package(codebook, bpw, name, recipe.output / name, Path(root) / "packages" / name, None, None)]
     if recipe.core_code is not None and recipe.expert_widths is not None:
         codebook = recipe.codebooks[0]
         for widths, bits in zip(recipe.expert_widths, recipe.expert_target):
             mixed = widths if len(widths) > 1 else None
-            name = naming.package_name(source.repo, codebook, bits, mc=False, widths=mixed, core_code=recipe.core_code)
+            name = (naming.fitq2_width_map_name(source.repo, bits, core_codes=(recipe.core_code,),
+                                                package_name=recipe.package_name)
+                    if recipe.package_name is not None
+                    else naming.package_name(source.repo, codebook, bits, mc=False, widths=mixed,
+                                             core_code=recipe.core_code))
             rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, None,
                                 mixed))
         return rows
     for codebook, bits in recipe.variants():
         refits = (False, True) if recipe.refit_scales else (None,)
         for refit, widths in itertools.product(refits, recipe.expert_widths or (None,)):
-            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit), widths=widths,
-                                       core_code=recipe.core_code)
+            name = (naming.fitq2_width_map_name(source.repo, bits, core_codes=(recipe.core_code,),
+                                                package_name=recipe.package_name)
+                    if recipe.package_name is not None and recipe.core_code is not None
+                    else naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit), widths=widths,
+                                             core_code=recipe.core_code))
             rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, refit,
                                 widths))
     return rows
@@ -394,12 +478,28 @@ def _records(root, recipe, split):
 
 
 def _options(recipe, expert_bits=None):
-    """The adapter's options. A FITQ 2.0 recipe supplies exactly one core width from its code."""
+    """The adapter's options. A FITQ 2.0 recipe supplies a core width so adapters expose all core modules."""
     from . import fitq2
-    code = getattr(recipe, "core_code", None)
-    core = (fitq2.DENSE_CORE_CODES[code],) if code else recipe.core_widths
-    return dict(core_widths=core,
+    core_code = getattr(recipe, "core_code", None)
+    if core_code is not None or getattr(recipe, "width_map", None) is not None:
+        code = core_code or fitq2.DEFAULT_CORE_CODE
+        core = (fitq2.DENSE_CORE_CODES[code],)
+        bits = expert_bits if expert_bits is not None else (recipe.expert_bits if recipe.expert_bits is not None else 4)
+        return dict(core_widths=core, expert_bits=bits)
+    return dict(core_widths=recipe.core_widths,
                 expert_bits=recipe.expert_bits if expert_bits is None else expert_bits)
+
+
+def _resolve_width_map(recipe, adapter_class, source):
+    """Load and resolve ``recipe.width_map`` against the full adapter (so pilots and probes share one complete map)."""
+    if getattr(recipe, "width_map", None) is None:
+        return None
+    from . import width_map as width_maps
+    loaded = width_maps.WidthMap.load(recipe.width_map)
+    if loaded.sha256 != recipe.width_map_sha256:
+        raise ValueError(f"width map {recipe.width_map} changed on disk since recipe load")
+    whole = adapter_class(source, [], **_options(recipe))
+    return loaded.resolve(whole)
 
 
 def _pilot(adapter_class, source, recipe, layers):
@@ -419,6 +519,8 @@ def _output_key(recipe, package):
     when that differs from the recipe's (two packages of one codebook) or the widths of a mix, and ``-refit`` for the
     refitted one of a pair."""
     key = package.codebook
+    if recipe.width_map is not None:
+        return key
     if recipe.core_code is not None and recipe.expert_widths is not None:
         # Every package of a FITQ 2.0 pass by its widths, and a mix by its target too (mixes of the same widths).
         key += f"-k{'-'.join(map(naming.width_tag, package.widths or (package.expert_bits,)))}"
@@ -451,15 +553,21 @@ def _plan(recipe, adapter, codebook, widths=None):
     return plan
 
 
-def _package_plans(recipe, adapter_class, source, adapter, units, rows, codecs):
+def _package_plans(recipe, adapter_class, source, adapter, units, rows, codecs, *, resolved=None):
     """Every package's file plan, and its split of routed-expert widths (None: one width), by package name. A FITQ 2.0
     pass with any mix gives every package a ``Ladder``, a plain one too (one width): the pass then chooses and encodes
-    every layer once for all of them."""
+    every layer once for all of them. A width-map pass plans every module's exact code up front with no ``Ladder``."""
     from . import fitq2
-    if recipe.core_code is None:
+    if not recipe.is_fitq2:
         plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, units, row.expert_bits),
                                  codecs[row.codebook].codebook, row.widths) for row in rows}
         return plans, {name: plan.mix for name, plan in plans.items()}
+    if recipe.width_map is not None:
+        if resolved is None:
+            resolved = _resolve_width_map(recipe, adapter_class, source)
+        plans = {row.name: fitq2.Plan.from_adapter(adapter, width_map=resolved) for row in rows}
+        codecs[fitq2.CODEBOOK].bind(plans.values())
+        return plans, {row.name: None for row in rows}
     routed = fitq2.has_routed_experts(adapter)
     mixed = any(row.widths for row in rows)
     if not routed and (mixed or recipe.expert_widths is not None):
@@ -484,12 +592,13 @@ def _package_plans(recipe, adapter_class, source, adapter, units, rows, codecs):
 def _identity(recipe, root, source, adapter, **scope):
     """Everything that decides the numbers: source, corpus, recipe, contract, the fork and the
     adapter's vendor pins, and the numeric source files. ``scope`` adds a run's unit list."""
-    from . import calibrate, distortion, encode, fitq2, fork, journal as journaling, predict
+    from . import calibrate, distortion, encode, fitq2, fork, journal as journaling, predict, width_map as width_maps
     return journaling.numeric_identity(
         source=source.identity(), corpus=journaling.file_digest(Path(root) / "corpus/manifest.json"),
         recipe=dict(recipe.identity(), pins=adapter.pins(), **scope), fork_pin=fork.pin(),
         numeric_files=[calibrate.__file__, encode.__file__, *adapter.numeric_files,
-                       *([fitq2.__file__] if recipe.core_code is not None else []),
+                       *([fitq2.__file__] if recipe.is_fitq2 else []),
+                       *([width_maps.__file__] if recipe.width_map is not None else []),
                        *([] if recipe.expert_widths is None else [allocate.__file__, predict.__file__])
                        + ([distortion.__file__, distortion.TABLE] if recipe.core_code is not None and recipe.expert_widths else [])],
         contract=recipe.contract().identity())
@@ -524,25 +633,50 @@ def audit(recipe, root, *, layers=None):
     scope = _pilot(adapter_class, source, recipe, layers)
     adapter = adapter_class(source, prompts, units=scope, **_options(recipe))
     report = adapter.audit()
+    resolved = _resolve_width_map(recipe, adapter_class, source)
     rows = {}
-    listed = packages(recipe, source, root)
+    listed = packages(recipe, source, root, resolved=resolved, adapter=adapter)
     plans, _ = _package_plans(recipe, adapter_class, source, adapter, scope, listed,
-                              {package.codebook: package.codec() for package in listed})
+                              {package.codebook: package.codec() for package in listed}, resolved=resolved)
     for package in listed:
         plan = plans[package.name]
         stacks = {}
         for filename in plan.files:
-            row = stacks.setdefault((plan.group if recipe.core_code else plan.stacks)[filename], dict(files=0, bytes=0))
+            row = stacks.setdefault((plan.group if recipe.is_fitq2 else plan.stacks)[filename], dict(files=0, bytes=0))
             row["files"] += 1
             row["bytes"] += plan.sizes[filename]
         rows[package.name] = dict(codebook=package.codebook, expert_bits=package.expert_bits,
                                   output=str(package.output), repo=package.repo,
                                   output_bytes=plan.total_bytes, stacks=stacks)
-    kind = "fitq2" if recipe.core_code else "plain" if plan.plain else "mc"
-    report.update(kind=kind, views=[] if recipe.core_code else list(plan.views), packages=rows,
-                  output_bytes=sum(row["output_bytes"] for row in rows.values()),
+    kind = "fitq2" if recipe.is_fitq2 else "plain" if plan.plain else "mc"
+    output_bytes = sum(row["output_bytes"] for row in rows.values())
+    report.update(kind=kind, views=[] if recipe.is_fitq2 else list(plan.views), packages=rows,
+                  output_bytes=output_bytes,
                   working_set=adapter.working_set(profiles.profile(recipe.contract().host_class).workers)
                   if prompts else None)
+    if resolved is not None:
+        wm_audit = resolved.audit_summary()
+        summary = {
+            "package": listed[0].name,
+            "output_bytes": output_bytes,
+            "expert_bpw": wm_audit["expert_bpw"],
+            "blended_bpw": wm_audit["blended_bpw"],
+            "target_bpw": wm_audit["target_bpw"],
+            "predicted_bpw": wm_audit["predicted_bpw"],
+            "embedding_encoding": wm_audit["embedding_encoding"],
+            "vision_encoding": wm_audit["vision_encoding"],
+            "max_layer_codes": wm_audit["max_layer_codes"],
+            "explicit_override_count": wm_audit["explicit_override_count"],
+            "defaulted_module_count": wm_audit["defaulted_module_count"],
+            "default_source_counts": wm_audit["default_source_counts"],
+            "module_counts": wm_audit["module_counts"],
+            "vision_counts": wm_audit["vision_counts"],
+        }
+        ordered = {"summary": summary}
+        for key in sorted(report):
+            ordered[key] = report[key]
+        ordered["width_map"] = wm_audit
+        return ordered
     return report
 
 
@@ -551,44 +685,57 @@ def _indexed(device):
     return "cuda:0" if str(device) == "cuda" else device
 
 
-def _pass(recipe, root, source, scope):
+def _pass(recipe, root, source, scope, *, resolved=None):
     """What a run holds: the calibration rows and manifest, the packages with one codec per codebook (those with and
     without the refit share it), and the adapter over the calibration rows."""
     import torch
     from . import adapters
     adapter_class = adapters.load(recipe.adapter)
     records, manifest = _records(root, recipe, "calibration")
-    rows = packages(recipe, source, root)
-    codecs = {row.codebook: row.codec(recipe.refit_scales) for row in rows}
+    if resolved is None and getattr(recipe, "width_map", None) is not None:
+        resolved = _resolve_width_map(recipe, adapter_class, source)
     adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in records], units=scope,
                             **_options(recipe))
+    rows = packages(recipe, source, root, resolved=resolved, adapter=adapter)
+    codecs = {row.codebook: row.codec(recipe.refit_scales) for row in rows}
     return records, manifest, rows, codecs, adapter
 
 
-def _outputs(recipe, rows, codecs, sinks, splits=None):
+def _outputs(recipe, rows, codecs, sinks, splits=None, *, resolved=None):
     """The pass's outputs. Only one with a sink is a mix (``splits``, by package name): the probe writes nothing and runs
-    every layer at one width."""
+    every layer at one width. A width-map run passes its fixed per-module and vision widths on every output."""
     from . import calibrate
     if not sinks and recipe.expert_widths is not None:
         rows = rows[:1]
+    widths = None if resolved is None else resolved.module_bits
+    vision_widths = None if (resolved is None or not sinks) else (resolved.vision_bits or None)
     return [calibrate.Output(codecs[row.codebook], sinks.get(row.name),
                              expert_bits=row.expert_bits if recipe.expert_widths is None or not row.widths and sinks
                              else recipe.expert_bits,
                              name=_output_key(recipe, row), scales={None: None, False: "plain", True: "refit"}[row.refit],
-                             mix=(splits or {}).get(row.name) if row.name in sinks else None)
+                             mix=(splits or {}).get(row.name) if row.name in sinks else None,
+                             widths=widths, vision_widths=vision_widths)
             for row in rows]
 
 
 def probe(recipe, root, *, device, workers=None, budgets=None, gpu_share=profiles.GPU_SHARE):
     """The layer probe alone, for every layer kind of the checkpoint; ``run`` then finds its receipt."""
     gpu_memory, source = profiles.limit_gpu(_indexed(device), gpu_share), _source(recipe)
-    _, _, rows, codecs, adapter = _pass(recipe, root, source, None)
+    resolved = None
+    if getattr(recipe, "width_map", None) is not None:
+        from . import adapters
+        resolved = _resolve_width_map(recipe, adapters.load(recipe.adapter), source)
+    _, _, rows, codecs, adapter = (_pass(recipe, root, source, None) if resolved is None
+                                   else _pass(recipe, root, source, None, resolved=resolved))
     adapter.audit()
-    return _probe(recipe, Path(root).resolve(), _indexed(device), workers, budgets, gpu_memory, source, rows, codecs,
-                  adapter)
+    return (_probe(recipe, Path(root).resolve(), _indexed(device), workers, budgets, gpu_memory, source, rows, codecs,
+                   adapter)
+            if resolved is None else
+            _probe(recipe, Path(root).resolve(), _indexed(device), workers, budgets, gpu_memory, source, rows, codecs,
+                   adapter, resolved=resolved))
 
 
-def _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, adapter):
+def _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, adapter, *, resolved=None):
     """The receipt in the run root when it belongs to this source, recipe, contract, corpus, code, worker count and card;
     else the working set admitted from its calculation, then the probe."""
     from . import journal as journaling, probe as probing
@@ -604,8 +751,12 @@ def _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, cod
     # The probe reads a layer of every kind, also where a pilot's adapter stops before it.
     whole = type(adapter)(source, [], **_options(recipe))
     read_plan = [group for unit in whole.units() for group in whole.read_plan(unit)]
-    _admit_memory(adapter, read_plan, profile, workers, device, budgets)
-    return probing.run(type(adapter), source, adapter.prompts, root, outputs=_outputs(recipe, rows, codecs, {}),
+    if resolved is None:
+        _admit_memory(adapter, read_plan, profile, workers, device, budgets)
+    else:
+        _admit_memory(adapter, read_plan, profile, workers, device, budgets, resolved=resolved)
+    return probing.run(type(adapter), source, adapter.prompts, root,
+                       outputs=_outputs(recipe, rows, codecs, {}, resolved=resolved),
                        contract=contract, profile=profile, device=device, workers=workers,
                        options=_options(recipe), binding=binding)
 
@@ -621,24 +772,76 @@ def _budgets(profile, device):
     return budgets
 
 
-def _admit_memory(adapter, read_plan, profile, workers, device, budgets):
+def _embed_width_map_owners(adapter, resolved, read_plan, *, plans=None):
+    """Peak device and host byte owners of the ``embed`` phase when a width map enables ``int8row``
+    embedding or weight-only vision quantization."""
+    from . import fitq2, source as sourcing
+    device_owners, host_owners = {}, {}
+    if read_plan:
+        host_owners["prefetch"] = sourcing.default_ram_window(read_plan)
+    if resolved.embedding_name in adapter.inventory:
+        emb = adapter.inventory[resolved.embedding_name]
+        # Main calibration pass and carried held-out forward each materialize an owned copy of the
+        # embedding table on device during ``embed`` (~2.4 GiB on GLM-5.3-Flash) while int8row
+        # embedding encoding and/or weight-only vision quantization run in the same unit.
+        device_owners["embed_weights"] = 2 * emb.nbytes
+        if resolved.embedding == "int8row":
+            rows, cols = emb.shape
+            # Output u8 + f16 scales + one 4096-row FP32 chunk scratch on host.
+            host_owners["int8row_embed"] = rows * cols + 2 * rows + min(rows, 4096) * cols * 4
+    embed_deferred = max(
+        (sum(fitq2._nbytes(plan.records[n]["dtype"], plan.records[n]["shape"])
+             for n in plan.deferred if plan.records[n]["unit"] == "embed")
+         for plan in (plans or ()) if hasattr(plan, "deferred")),
+        default=0,
+    )
+    if embed_deferred:
+        host_owners["deferred_exact"] = embed_deferred
+    q_vis = resolved.quantized_vision
+    if q_vis:
+        max_k = max_n = src_bytes = enc_bytes = 0
+        for name, code in q_vis.items():
+            ext = adapter.inventory[name]
+            n, k = int(ext.shape[0]), int(ext.shape[1])
+            max_k, max_n = max(max_k, k), max(max_n, n)
+            src_bytes += ext.nbytes
+            bits = 8 if code == "plain8" else fitq2.CODES[code]["bits"]
+            enc_bytes += int(n * k * bits // 8) + 4 * n + n // 8
+        host_owners["vision_stage"] = src_bytes + enc_bytes
+        device_owners["vision_hessian"] = 4 * max_k * max_k
+        device_owners["vision_encode"] = 2 * 4 * max_k * max_n + 4 * 8 * max_k * max_k
+    return device_owners, host_owners
+
+
+def _admit_memory(adapter, read_plan, profile, workers, device, budgets, *, plans=None, resolved=None):
     """Fail closed before anything is allocated: named memory owners, from geometry. Budgets are injectable."""
     from . import source as sourcing
     budgets = _budgets(profile, device) if budgets is None else budgets
     working = adapter.working_set(workers)
-    # Host owners: the prefetch RAM window and what the adapter keeps on the host (e.g. gathered table rows).
+    # Host owners: the prefetch RAM window, adapter host buffers, and any deferred exact tensors held until seal.
     host = dict(working.get("host") or {}, **(dict(prefetch=sourcing.default_ram_window(read_plan)) if read_plan else {}))
+    deferred = max((plan.deferred_exact_bytes() for plan in (plans or ()) if hasattr(plan, "deferred_exact_bytes")),
+                   default=0)
+    if deferred:
+        host["deferred_exact"] = deferred
+    if resolved is not None and (resolved.embedding == "int8row" or resolved.quantized_vision):
+        emb_dev, emb_host = _embed_width_map_owners(adapter, resolved, read_plan, plans=plans)
+        if emb_dev or emb_host:
+            profiles.admit(profile, device_owners=emb_dev, host_owners=emb_host,
+                           mem_available=budgets["mem_available"],
+                           container_remaining=budgets.get("container_remaining"),
+                           device_free=budgets.get("device_free"), device_cap=budgets.get("device_cap"))
     return profiles.admit(profile, device_owners=dict(working["device"]), host_owners=host,
                           mem_available=budgets["mem_available"], container_remaining=budgets.get("container_remaining"),
                           device_free=budgets.get("device_free"), device_cap=budgets.get("device_cap"))
 
 
-def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets):
+def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, *, resolved=None):
     """Fail closed before the probe and layer 0: the memory and the disk peak. Returns the device bytes that
     Hessians may wait in, whether a layer's attention outputs fit in host memory, and whether the device can write a
     boundary while it encodes (``calibrate.CausalPass``)."""
     from . import source as sourcing
-    memory = _admit_memory(adapter, read_plan, profile, workers, device, budgets)
+    memory = _admit_memory(adapter, read_plan, profile, workers, device, budgets, plans=plans, resolved=resolved)
     free_bytes = (budgets or {}).get("disk_free") or {str(path): shutil.disk_usage(path).free
                                                       for path in (root, recipe.output)}
     committed, working = journal.committed(), adapter.working_set(workers)
@@ -759,12 +962,14 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     scope = _pilot(adapter_class, source, recipe, layers)
-    records, manifest, rows, codecs, adapter = _pass(recipe, root, source, scope)
+    resolved = _resolve_width_map(recipe, adapter_class, source)
+    records, manifest, rows, codecs, adapter = (_pass(recipe, root, source, scope) if resolved is None
+                                                else _pass(recipe, root, source, scope, resolved=resolved))
     adapter.audit()
     contract = recipe.contract()
     profile = profiles.profile(contract.host_class)
-    plans, splits = _package_plans(recipe, adapter_class, source, adapter, scope, rows, codecs)
-    fitq = recipe.core_code is not None
+    plans, splits = _package_plans(recipe, adapter_class, source, adapter, scope, rows, codecs, resolved=resolved)
+    fitq = recipe.is_fitq2
     identity = _identity(recipe, root, source, adapter, units=adapter.units())
     provenance = dict(schema="cuteafd-mcq-v1", identity=journaling.digest(identity),
                       source=dict(repo=source.repo, revision=source.revision), fork=identity["fork"],
@@ -772,6 +977,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                       components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"],
                       activations=calibrate.ACTIVATIONS, tool=tool_commit(),
                       **({"chat": dict(adapter.chat)} if getattr(adapter, "chat", None) else {}),
+                      **({"width_map": resolved.summary()} if resolved is not None else {}),
                       **({} if gpu_memory is None else {"gpu_memory": gpu_memory}))
     has_routed = bool(reply_ref.routed_layers(adapter))
     sums = None if (not has_routed or (not fitq and plans[rows[0].name].plain)) else reply_ref.LayerSums(
@@ -818,16 +1024,21 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
         if sums is not None:
             sums.check(journal)
         if read_plan:
-            room, in_memory, beside = _admit(journal, adapter, list(plans.values()), read_plan, profile, workers, recipe,
-                                             root, device, budgets)
-            _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, adapter)
+            if resolved is None:
+                room, in_memory, beside = _admit(journal, adapter, list(plans.values()), read_plan, profile, workers,
+                                                 recipe, root, device, budgets)
+            else:
+                room, in_memory, beside = _admit(journal, adapter, list(plans.values()), read_plan, profile, workers,
+                                                 recipe, root, device, budgets, resolved=resolved)
+            _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, adapter, resolved=resolved)
             watchdog = journaling.Watchdog(
                 journal, lambda progress: (journal.event("stall", **progress),
                                            print(f"mcq: no progress in {progress}", file=sys.stderr, flush=True)),
                 lambda progress: _stop_stalled(journal, progress), overdue=encode.overdue,
                 on_overdue=lambda progress, late: _stop_overdue(journal, progress, late))
             with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
-                calibrate.CausalPass(adapter, prefetcher, journal, _outputs(recipe, rows, codecs, sinks, splits),
+                calibrate.CausalPass(adapter, prefetcher, journal,
+                                     _outputs(recipe, rows, codecs, sinks, splits, resolved=resolved),
                                      contract=contract, profile=profile, device=device, workers=workers,
                                      witness=witness, hooks=dict(hooks or {}, seal=seal),
                                      reply_ref=sums, carried=carried, mix_room=room,
@@ -880,7 +1091,7 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     package = _package(recipe, source, root, codebook)
-    if recipe.core_code is not None:
+    if recipe.is_fitq2:
         raise ValueError("a fitq2 package is verified by its run (verify-fitq2 on every package it finishes); check it "
                          "again with python -m quantization.mcq verify-fitq2 PACKAGE")
     codec = package.codec()
@@ -923,6 +1134,8 @@ def main(argv=None):
     parser.add_argument("command", choices=("audit", "corpus", "fitq2-card", "postpublish-inputs", "probe", "publish",
                                             "release", "run", "verify", "verify-fitq2"))
     parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
+    parser.add_argument("--width-map", type=Path,
+                        help="audit, probe, run: FITQ 2.0 qf-widthmap/1 JSON width map")
     parser.add_argument("--root", type=Path, help="this run's journal, scratch, corpus and receipts (every command but "
                                                   "verify-fitq2)")
     parser.add_argument("--name", help="verify-fitq2: expected name (<Model>-FITQ2-K<width> or "
@@ -1007,9 +1220,11 @@ def main(argv=None):
     if args.command == "postpublish-inputs":
         print(json.dumps(postpublish_inputs.main(args), sort_keys=True), flush=True)
         return
+    if args.width_map is not None and args.command not in ("audit", "probe", "run"):
+        parser.error("--width-map applies to audit, probe, and run only")
     if args.recipe is None:
         parser.error(f"{args.command} needs --recipe")
-    recipe = Recipe.load(args.recipe)
+    recipe = Recipe.load(args.recipe) if args.width_map is None else Recipe.load(args.recipe, width_map=args.width_map)
     args.root.mkdir(parents=True, exist_ok=True)
     if args.command == "corpus":
         if args.panel is None:
@@ -1029,4 +1244,5 @@ def main(argv=None):
         result = verify(recipe, args.root, device=args.device, layers=args.layers, codebook=args.codebook,
                         planner=args.planner, gpu_share=args.gpu_share,
                         plan_arguments=shlex.split(args.plan_args), exhaustive=args.exhaustive, baseline=args.baseline)
-    print(json.dumps(result, sort_keys=True), flush=True)
+    sort_keys = not (args.command == "audit" and isinstance(result, dict) and "summary" in result)
+    print(json.dumps(result, sort_keys=sort_keys), flush=True)

@@ -684,3 +684,32 @@ SPDX-License-Identifier: Apache-2.0
 Codex is distributed under the Apache License, Version 2.0. You may obtain
 the license at <https://www.apache.org/licenses/LICENSE-2.0>. The copied
 metadata contains no Ratatui-derived code.
+
+## FITQ 2.0 width-map format and `int8row` conventions (fitq)
+
+CUTEAFD's MCQ quantizer (`quantization/mcq/width_map.py` and
+`quantization/mcq/fitq2.py`) implements the public `qf-widthmap/1` per-module
+width-map format and validation conventions, as well as the FITQ 2.0 `int8row`
+per-row table encoding and zero-scale FP16 floor (`SCALE_FLOOR = 2^-14`), for
+compatibility with the FITQ specification and reference tools published in
+`Morrowmake/fitq` (<https://github.com/Morrowmake/fitq>, revision `231bc88e`).
+
+Copyright 2026 Morrowmake
+
+SPDX-License-Identifier: Apache-2.0
+
+fitq code and scripts are distributed under the Apache License, Version 2.0.
+You may obtain the license at <https://www.apache.org/licenses/LICENSE-2.0>.
+Applicable attribution notice from upstream `NOTICE` (`Morrowmake/fitq` at
+`231bc88e`):
+
+> FITQ (Fewest-Instruction Trellis Quantization)
+> Copyright 2026 Morrowmake
+>
+> This product includes or is derived from FITQ trellis codebooks,
+> quantization methods, or encoder/decoder software developed by Morrowmake
+> (https://github.com/Morrowmake/fitq).
+>
+> Licensed under the Apache License, Version 2.0 (see LICENSE).
+> The FITQ binary format specification (FORMAT.md) and conformance vectors are
+> separately licensed as noted in FORMAT.md and vectors/README.md.
