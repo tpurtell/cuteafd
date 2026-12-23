@@ -7,7 +7,7 @@ fn archived_panel_and_f32_row_integrity() {
     let cache = PathBuf::from(std::env::var_os("CUTEAFD_FIDELITY_HF_CACHE").unwrap());
     let source = PathBuf::from(std::env::var_os("CUTEAFD_FIDELITY_VALIDATION_DIR").unwrap());
     let diagnostic = PathBuf::from(std::env::var_os("CUTEAFD_FIDELITY_ARMS_DIR").unwrap());
-    let panel = Panel::load(&cache, &source).unwrap();
+    let panel = Panel::load(&cache, &source, &FLASH).unwrap();
     let generated =
         panel.windows.iter().map(|w| w.roles[w.score_from..].iter().filter(|r| *r == "gen").count()).sum::<usize>();
     assert_eq!(generated, 22110);
@@ -25,17 +25,17 @@ fn archived_panel_and_f32_row_integrity() {
     let engine = tensor(&row, "log_probs", "F32", &[VOCAB]).unwrap();
     let reference = &bytes[..VOCAB * 2];
     let pos = w.score_from;
-    let (observed, compact) = score_row(w, pos, reference, engine).unwrap().unwrap();
+    let (observed, compact) = score_row(VOCAB, w, pos, reference, engine).unwrap().unwrap();
     assert!((record["kl"].as_f64().unwrap() - compact.kl).abs() < 1e-12);
     assert_eq!(record["position"], observed.position);
     assert_eq!(record["argmax"], observed.argmax);
     assert_eq!(record["reference_argmax"], observed.reference_argmax);
     assert!((record["nll"].as_f64().unwrap() - observed.nll).abs() < 1e-8);
     assert!(observed.kl.is_finite() && observed.kl >= 0.);
-    assert!(score_row(w, pos, reference, &engine[1..]).is_err());
+    assert!(score_row(VOCAB, w, pos, reference, &engine[1..]).is_err());
     let mut invalid = engine.to_vec();
     invalid[..4].copy_from_slice(&f32::NAN.to_le_bytes());
-    assert!(score_row(w, pos, reference, &invalid).is_err());
+    assert!(score_row(VOCAB, w, pos, reference, &invalid).is_err());
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("full")).unwrap();
     let path = dir.path().join("full").join(&r.path);
@@ -48,7 +48,7 @@ fn archived_panel_and_f32_row_integrity() {
 fn original_teacher_inventory_checks_order_and_labels() {
     let cache = PathBuf::from(std::env::var_os("CUTEAFD_FIDELITY_HF_CACHE").unwrap());
     let source = PathBuf::from(std::env::var_os("CUTEAFD_FIDELITY_VALIDATION_DIR").unwrap());
-    let panel = Panel::load(&cache, &source).unwrap();
+    let panel = Panel::load(&cache, &source, &FLASH).unwrap();
     // Derive only the teacher inventory from the sealed rows index. This has
     // no candidate hashes, provenance or scores and cannot be read as a capture.
     let mut inventory: Vec<_> = panel

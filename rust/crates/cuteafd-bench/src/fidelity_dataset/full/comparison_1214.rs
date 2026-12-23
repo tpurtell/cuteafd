@@ -92,7 +92,7 @@ fn assess(repeats: [Checks; 2], candidates: [Checks; 2]) -> Evidence {
     }
 }
 
-fn agrees(delta: f64, bound: f64, diagnostic_pass_matches: bool) -> bool {
+pub(super) fn agrees(delta: f64, bound: f64, diagnostic_pass_matches: bool) -> bool {
     diagnostic_pass_matches && delta.abs() <= MAX_ESTIMATOR_DIFFERENCE && bound.abs() <= MAX_ESTIMATOR_DIFFERENCE
 }
 

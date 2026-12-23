@@ -1,4 +1,4 @@
-//! Read-only, full-distribution evidence for the 1214 exact/INT8 experiment.
+//! Read-only, full-distribution evidence for pinned exact/INT8 experiments.
 //! No score deserialization, estimator relabeling, or qualification decision.
 use super::{
     cached_manifest, checked, dataset_identity, digest, panel_documents, tensor, REPOSITORY, V41_1214_CONFIG,
@@ -12,11 +12,42 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub mod comparison_1214;
+pub(crate) mod nemochonk;
 
 const VALIDATION: &str = "8ed923d77c6e9c9aa96ee61b19c9aafcde927d147609b78a2083fdb108e00a51";
 const MODEL: &str = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw";
 const SNAPSHOT: &str = "deadcf390b3057d7d4b359ba26dc42fb9a071635";
 const VOCAB: usize = 129280;
+
+struct Experiment {
+    revision: &'static str,
+    config: &'static str,
+    manifest: &'static str,
+    validation: &'static str,
+    model: &'static str,
+    snapshot: &'static str,
+    family: &'static str,
+    candidate: &'static str,
+    precision_setting: &'static str,
+    vocab: usize,
+    windows: usize,
+    generated: usize,
+}
+
+const FLASH: Experiment = Experiment {
+    revision: V41_1214_REVISION,
+    config: V41_1214_CONFIG,
+    manifest: V41_1214_MANIFEST_SHA256,
+    validation: VALIDATION,
+    model: MODEL,
+    snapshot: SNAPSHOT,
+    family: "deepseek_v41",
+    candidate: "int8",
+    precision_setting: "CUTEAFD_EXL3_PREFILL",
+    vocab: VOCAB,
+    windows: 64,
+    generated: 22110,
+};
 
 /// Supply independently retained job evidence, never values copied from the input being checked.
 pub struct Receipt<'a> {
@@ -82,6 +113,7 @@ struct Capture {
 }
 
 struct Panel {
+    experiment: &'static Experiment,
     expect: Expect,
     identity: Value,
     windows: Vec<Window>,
@@ -89,24 +121,28 @@ struct Panel {
 }
 
 impl Panel {
-    fn load(cache: &Path, source: &Path) -> Result<Self> {
-        let (base, _, manifest) = cached_manifest(cache, REPOSITORY, V41_1214_REVISION, V41_1214_CONFIG)?
-            .context("missing pinned 1214 publication")?;
+    fn load(cache: &Path, source: &Path, e: &'static Experiment) -> Result<Self> {
+        let (base, _, manifest) =
+            cached_manifest(cache, REPOSITORY, e.revision, e.config)?.context("missing pinned publication")?;
         let (_, qualification) = panel_documents(&base, &manifest)?;
-        let identity = dataset_identity(&qualification, &manifest, REPOSITORY, V41_1214_REVISION, V41_1214_CONFIG)?;
+        let identity = dataset_identity(&qualification, &manifest, REPOSITORY, e.revision, e.config)?;
         // Use the publication's checked top-1024 tensors, including its tie order
         // and rounded tail mass. Reconstructing them from FP16 would test a different estimator.
         let windows = super::load(&base, &manifest)?.windows;
 
         // The archived validation binds both seals and the rows.json index. The
         // immutable publication independently authenticates each original FP16 file.
-        let validation: Value = serde_json::from_slice(&checked(source, "reference-validation.json", VALIDATION)?)?;
+        let validation: Value = serde_json::from_slice(&checked(source, "reference-validation.json", e.validation)?)?;
         let seal: Value = serde_json::from_slice(&checked(
             source,
             "full.sha256.json",
             validation["full_seal_sha256"].as_str().context("full seal")?,
         )?)?;
-        checked(source, "golden-seal.json", validation["golden_seal_sha256"].as_str().context("golden seal")?)?;
+        checked(
+            source,
+            "golden-seal.json",
+            validation["golden_seal_sha256"].as_str().context("golden seal")?,
+        )?;
         let index = seal["files"]
             .as_array()
             .context("seal inventory")?
@@ -127,12 +163,12 @@ impl Panel {
                 && rows.schema == "cuteafd.fidelity.rows/1"
                 && rows.kind == "log_softmax"
                 && rows.dtype == "<f2"
-                && rows.vocab == VOCAB,
+                && rows.vocab == e.vocab,
             "full archive identity differs"
         );
         let files = manifest["files"].as_array().context("publication files")?;
         ensure!(
-            windows.len() == 64 && rows.windows.len() == windows.len() && files.len() == windows.len(),
+            windows.len() == e.windows && rows.windows.len() == windows.len() && files.len() == windows.len(),
             "full archive coverage differs"
         );
         for ((w, r), f) in windows.iter().zip(&rows.windows).zip(files) {
@@ -141,24 +177,31 @@ impl Panel {
                     && f["window"] == r.id
                     && f["source_full_sha256"] == r.sha256
                     && r.path == PathBuf::from(format!("{}.bin", w.id))
-                    && r.shape == [512, VOCAB]
+                    && r.shape == [512, e.vocab]
                     && r.positions.len() == 512
                     && r.positions.iter().copied().eq(w.score_from..w.tokens.len()),
                 "invalid full reference window {}",
                 w.id
             );
         }
-        Ok(Self { identity, windows, rows, expect: serde_json::from_value(manifest["expect"].clone())? })
+        Ok(Self {
+            experiment: e,
+            identity,
+            windows,
+            rows,
+            expect: serde_json::from_value(manifest["expect"].clone())?,
+        })
     }
 }
 
 impl Capture {
     fn verify(&self, expected: &Receipt<'_>, panel: &Panel) -> Result<()> {
+        let e = panel.experiment;
         ensure!(
             self.schema == "cuteafd.fidelity.capture/1"
                 && self.tier == "full"
                 && self.format == "safetensors/log_probs/f32le/1"
-                && self.vocab == VOCAB
+                && self.vocab == e.vocab
                 && self.job_id > 0
                 && self.job_id == expected.job_id
                 && self.command == expected.command
@@ -172,36 +215,46 @@ impl Capture {
         );
         let snapshot = self.server["snapshot"].as_str().context("missing snapshot")?;
         ensure!(
-            self.checkpoint == MODEL
-                && self.snapshot_revision == SNAPSHOT
-                && self.server["model"] == MODEL
-                && self.engine == "deepseek_v41"
+            self.checkpoint == e.model
+                && self.snapshot_revision == e.snapshot
+                && self.server["model"] == e.model
+                && self.engine == e.family
                 && self.server["family"] == self.engine
-                && snapshot.ends_with(&format!("/models--{}/snapshots/{SNAPSHOT}", MODEL.replace('/', "--"))),
+                && snapshot.ends_with(&format!(
+                    "/models--{}/snapshots/{}",
+                    e.model.replace('/', "--"),
+                    e.snapshot
+                )),
             "unexpected candidate checkpoint"
         );
         let selection = &self.reference_selection;
         ensure!(
-            self.reference_sha256 == V41_1214_MANIFEST_SHA256
+            self.reference_sha256 == e.manifest
                 && self.set_sha256 == panel.rows.set_sha256
                 && self.dataset == panel.identity
                 && selection["reference_root"] == panel.rows.checkpoint
                 && selection["text_checkpoint"] == panel.rows.checkpoint
-                && selection["config"] == V41_1214_CONFIG
-                && selection["revision"] == V41_1214_REVISION
+                && selection["config"] == e.config
+                && selection["revision"] == e.revision
                 && matches!(selection["reference_match"].as_str(), Some("base_model" | "explicit"))
-                && selection["resolved_chain"] == json!([[MODEL, panel.rows.checkpoint]]),
+                && selection["resolved_chain"] == json!([[e.model, panel.rows.checkpoint]]),
             "capture does not bind the pinned teacher"
         );
-        let settings = self.server["settings"].as_array().context("missing resolved settings")?;
+        let settings = self.server["settings"]
+            .as_array()
+            .context("missing resolved settings")?;
         let mut names = std::collections::BTreeSet::new();
         ensure!(
             self.server["settings"] == *expected.settings
-                && settings.iter().all(|s| s["name"].as_str().is_some_and(|n| !n.is_empty() && names.insert(n))
-                    && s.get("value").is_some()
-                    && matches!(s["source"].as_str(), Some("cli" | "env" | "default" | "resolved")))
-                && matches!(expected.precision, "int8" | "exact")
-                && settings.iter().any(|s| s["name"] == "CUTEAFD_EXL3_PREFILL" && s["value"] == expected.precision),
+                && settings
+                    .iter()
+                    .all(|s| s["name"].as_str().is_some_and(|n| !n.is_empty() && names.insert(n))
+                        && s.get("value").is_some()
+                        && matches!(s["source"].as_str(), Some("cli" | "env" | "default" | "resolved")))
+                && (expected.precision == "exact" || expected.precision == e.candidate)
+                && settings
+                    .iter()
+                    .any(|s| s["name"] == e.precision_setting && s["value"] == expected.precision),
             "wrong or unresolved capture settings"
         );
         verify_windows(&self.windows, &panel.windows)
@@ -222,7 +275,11 @@ fn verify_windows(saved: &[Value], windows: &[Window]) -> Result<()> {
             w.id
         );
         let rows = item["rows"].as_array().context("missing inventory")?;
-        ensure!(rows.len() == w.tokens.len() - w.score_from, "wrong row coverage in {}", w.id);
+        ensure!(
+            rows.len() == w.tokens.len() - w.score_from,
+            "wrong row coverage in {}",
+            w.id
+        );
         for (j, row) in rows.iter().enumerate() {
             let pos = w.score_from + j;
             ensure!(
@@ -240,7 +297,10 @@ fn verify_windows(saved: &[Value], windows: &[Window]) -> Result<()> {
 
 fn artifact(dir: &Path, name: &str, hash: &str, cap: u64) -> Result<Vec<u8>> {
     let meta = dir.join(name).symlink_metadata()?;
-    ensure!(!dir.is_symlink() && meta.is_file() && meta.len() <= cap, "invalid capture file {name}");
+    ensure!(
+        !dir.is_symlink() && meta.is_file() && meta.len() <= cap,
+        "invalid capture file {name}"
+    );
     checked(dir, name, hash)
 }
 
@@ -249,26 +309,44 @@ fn reference_bytes(source: &Path, r: &RowsWindow) -> Result<Vec<u8>> {
         &source.join("full"),
         r.path.to_str().context("archive filename")?,
         &r.sha256,
-        (512 * VOCAB * 2) as u64,
+        (512 * r.shape[1] * 2) as u64,
     )?;
-    ensure!(bytes.len() == r.positions.len() * VOCAB * 2, "truncated reference");
+    ensure!(bytes.len() == r.positions.len() * r.shape[1] * 2, "truncated reference");
     Ok(bytes)
 }
 
 /// Read the two complete distributions, including context for integrity only.
 /// Both estimators use the same checked bytes. No network access or saved scores.
 pub fn read(cache: &Path, source: &Path, dump: &Path, receipt: &Receipt<'_>) -> Result<VerifiedFull> {
+    read_panel(&Panel::load(cache, source, &FLASH)?, source, dump, receipt)
+}
+
+fn read_panel(panel: &Panel, source: &Path, dump: &Path, receipt: &Receipt<'_>) -> Result<VerifiedFull> {
+    let vocab = panel.rows.vocab;
     ensure!(!dump.is_symlink(), "symlinked capture directory");
     let capture: Capture = serde_json::from_slice(&artifact(dump, "capture.json", receipt.manifest_sha256, 32 << 20)?)?;
-    let panel = Panel::load(cache, source)?;
-    capture.verify(receipt, &panel)?;
+    capture.verify(receipt, panel)?;
     let mut records = Vec::new();
     let mut compact = Vec::new();
-    for (i, ((w, r), saved)) in panel.windows.iter().zip(&panel.rows.windows).zip(&capture.windows).enumerate() {
+    for (i, ((w, r), saved)) in panel
+        .windows
+        .iter()
+        .zip(&panel.rows.windows)
+        .zip(&capture.windows)
+        .enumerate()
+    {
         let dir = dump.join(format!("window-{i:03}"));
-        let index = artifact(&dir, "manifest.jsonl", saved["index_sha256"].as_str().context("index hash")?, 1 << 20)?;
+        let index = artifact(
+            &dir,
+            "manifest.jsonl",
+            saved["index_sha256"].as_str().context("index hash")?,
+            1 << 20,
+        )?;
         let lines: Vec<_> = std::str::from_utf8(&index)?.lines().collect();
-        ensure!(saved["index_bytes"] == index.len() && lines.len() == r.positions.len(), "wrong row count");
+        ensure!(
+            saved["index_bytes"] == index.len() && lines.len() == r.positions.len(),
+            "wrong row count"
+        );
         let bytes = reference_bytes(source, r)?;
         for (j, (&pos, line)) in r.positions.iter().zip(lines).enumerate() {
             let row = &saved["rows"][j];
@@ -277,39 +355,62 @@ pub fn read(cache: &Path, source: &Path, dump: &Path, receipt: &Receipt<'_>) -> 
             ensure!(
                 entry
                     == json!({"position":pos,"file":name,
-                "tensor":"log_probs","dtype":"F32","vocab_size":VOCAB,"byte_order":"little",
+                "tensor":"log_probs","dtype":"F32","vocab_size":vocab,"byte_order":"little",
                 "sha256":row["sha256"],"bytes":row["bytes"]}),
                 "index differs for {} at {pos}",
                 w.id
             );
-            let file = artifact(&dir, &name, row["sha256"].as_str().context("tensor hash")?, 1 << 20)?;
+            let file = artifact(
+                &dir,
+                &name,
+                row["sha256"].as_str().context("tensor hash")?,
+                (vocab * 4 + 4096) as u64,
+            )?;
             ensure!(row["bytes"] == file.len(), "wrong candidate row length");
-            let raw = tensor(&file, "log_probs", "F32", &[VOCAB])?;
+            let raw = tensor(&file, "log_probs", "F32", &[vocab])?;
             ensure!(
                 file.len() == 8 + u64::from_le_bytes(file[..8].try_into()?) as usize + raw.len(),
                 "unexpected tensor data"
             );
-            let reference = &bytes[j * VOCAB * 2..(j + 1) * VOCAB * 2];
-            if let Some((position, estimate)) = score_row(w, pos, reference, raw)? {
+            let reference = &bytes[j * vocab * 2..(j + 1) * vocab * 2];
+            if let Some((position, estimate)) = score_row(vocab, w, pos, reference, raw)? {
                 records.push(position);
                 compact.push(estimate);
             }
         }
     }
-    ensure!(records.len() == 22110, "generated coverage differs");
+    ensure!(
+        records.len() == panel.experiment.generated,
+        "generated coverage differs"
+    );
     Ok(VerifiedFull {
         capture,
         generated: Fidelity::from_records(records),
         compact: Fidelity::from_records(compact),
-        expect: panel.expect,
+        expect: panel.expect.clone(),
     })
 }
 
-fn score_row(w: &Window, pos: usize, reference: &[u8], engine: &[u8]) -> Result<Option<(Position, Position)>> {
-    ensure!(reference.len() == 2 * VOCAB && engine.len() == 4 * VOCAB, "invalid row size");
+fn score_row(
+    vocab: usize,
+    w: &Window,
+    pos: usize,
+    reference: &[u8],
+    engine: &[u8],
+) -> Result<Option<(Position, Position)>> {
+    ensure!(
+        reference.len() == 2 * vocab && engine.len() == 4 * vocab,
+        "invalid row size"
+    );
     let lut = crate::fidelity_rows::half_table();
-    let mut p: Vec<_> = reference.chunks_exact(2).map(|b| lut[u16::from_le_bytes([b[0], b[1]]) as usize]).collect();
-    let mut q: Vec<_> = engine.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).collect();
+    let mut p: Vec<_> = reference
+        .chunks_exact(2)
+        .map(|b| lut[u16::from_le_bytes([b[0], b[1]]) as usize])
+        .collect();
+    let mut q: Vec<_> = engine
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64)
+        .collect();
     ensure!(p.iter().chain(&q).all(|x| x.is_finite()), "invalid full row");
     if w.roles[pos] != "gen" {
         return Ok(None);
