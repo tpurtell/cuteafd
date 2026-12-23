@@ -367,6 +367,13 @@ void test_vocabulary_head_policy() {
   assert(std::strcmp(cuteafd::vocabulary_head_blas_owner(VocabularyHeadRole::Vocabulary),
                      "shared/blas/vocabulary") == 0);
 
+  assert(cuteafd::vocabulary_head_launch_valid(
+      VocabularyHeadRole::Vocabulary, 0, 5120, 128,
+      VocabularyHeadRole::Vocabulary, 5120, 128, VocabularyHeadLaunch::BatchedPedantic));
+  assert(cuteafd::vocabulary_head_gemm_math(
+             VocabularyHeadRole::Vocabulary, VocabularyHeadLaunch::BatchedPedantic) ==
+         VocabularyHeadGemmMath::PedanticFp32);
+
   // Every admitted vocabulary width (including LFM3/Qwen4 2048 and Qwen3.5 3072)
   // is valid in both mode 0 (Gemm) and mode 1 (TensorLt) and receives pedantic
   // FP32 math on ExactPedantic.
