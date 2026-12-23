@@ -366,7 +366,7 @@ impl Encoder {
         Ok(Self::Local(LocalEncoder::start(
             args.snapshot.clone(),
             args.native_lib.clone(),
-            0,
+            i32::from(args.vision_gpu),
             VisionRuntime::device_bytes(catalog, CAPACITY)?,
         )?))
     }
@@ -377,7 +377,7 @@ impl Encoder {
         if !push || !cuteafd_api::openai::vision_input_enabled() || args.vision_peers.is_some() {
             return Ok((Self::load(args, catalog)?, Default::default()));
         }
-        let (encoder, contribution) = LocalEncoder::start_pushed(args.snapshot.clone(), args.native_lib.clone(), 0,
+        let (encoder, contribution) = LocalEncoder::start_pushed(args.snapshot.clone(), args.native_lib.clone(), i32::from(args.vision_gpu),
             VisionRuntime::device_bytes(catalog, CAPACITY)?)?;
         Ok((Self::Local(encoder), contribution))
     }
