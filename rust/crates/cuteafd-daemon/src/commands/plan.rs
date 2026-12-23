@@ -873,6 +873,12 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     configured!(attention_placement, "ATTENTION_PLACEMENT");
     configured!(concurrency, "CONCURRENCY");
+    if args.embedding_placement.is_none() {
+        if let Some(value) = get("EMBEDDING") {
+            args.embedding_placement = Some(clap::ValueEnum::from_str(value, false)
+                .map_err(|_| anyhow::anyhow!("EMBEDDING must be host or gpu"))?);
+        }
+    }
     configured!(draft_context_window, "DRAFT_CONTEXT_WINDOW");
     configured!(prefill_waves, "PREFILL_WAVES");
     if !args.explicit_settings.contains("qwen4_moe_prefix_draft") {
@@ -7671,6 +7677,34 @@ mod tests {
                 assert_eq!(from_config.chat_template_from, explicit.chat_template_from, "{family} {key}");
             }
         }
+    }
+
+    #[test]
+    fn plan_resolves_embedding_from_flag_then_config() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("launch.config");
+        let resolve = |text: &str, flags: &[&str]| -> Result<_> {
+            std::fs::write(&config, text)?;
+            let cli = crate::cli::Cli::try_parse_from(
+                ["cuteafd", "plan", "/unused", "--layout", "--config", config.to_str().unwrap()]
+                    .into_iter().chain(flags.iter().copied()))?;
+            let crate::cli::Commands::Plan(mut plan) = cli.command else { unreachable!() };
+            let cfg = launch_config(plan.config.as_deref())?;
+            resolve_config(&mut plan, &cfg)?;
+            let layout = options(&plan)?.layout.unwrap();
+            Ok((layout.host_embedding, layout.force_gpu_embedding))
+        };
+        for text in ["", "EMBEDDING="] {
+            assert_eq!(resolve(text, &[]).unwrap(), (false, false));
+        }
+        for (value, other, expected) in [("host", "gpu", (true, false)), ("gpu", "host", (false, true))] {
+            assert_eq!(resolve(&format!("EMBEDDING={value}"), &[]).unwrap(), expected);
+            let flag = ["--embedding-placement", value];
+            assert_eq!(resolve(&format!("EMBEDDING={other}"), &flag).unwrap(), expected);
+            assert_eq!(resolve("EMBEDDING=invalid", &flag).unwrap(), expected);
+        }
+        assert!(resolve("EMBEDDING=auto", &[]).unwrap_err().to_string().contains("EMBEDDING must be host or gpu"));
     }
 
     /// The planner reads the bucket mode serving runs (flag over config key,
