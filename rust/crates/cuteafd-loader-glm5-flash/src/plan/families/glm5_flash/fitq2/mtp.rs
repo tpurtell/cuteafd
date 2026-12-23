@@ -148,6 +148,7 @@ impl<'a> DenseRank<'a> {
         });
         let programs =
             Fitq2RoutedPrograms::resolve(pair, [(routed_prefix.clone(), &codes)], true)
+                .and_then(|programs| programs.for_family("glm5_flash"))
                 .context("GLM Flash FITQ MTP draft experts")?;
         let routed = plan_routed_layer_staging_abi(
             view,

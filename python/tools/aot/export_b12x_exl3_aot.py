@@ -23,7 +23,7 @@ import _pinned_sparkinfer
 from _fitq_aot import (
     FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_CLAMPED_PAIR_A8_GEOMETRIES, FITQ_K4_PAIR, FITQ_Q_BITS,
     FITQ_Q_CODES,
-    FITQ_SLOT_CLASSES, fitq_slot_arguments,
+    FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_CLASSES, fitq_slot_arguments,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -34,8 +34,8 @@ MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 
 # FITQ 2.0 slot ABI (#1053): native info word 11 of a slot-class binary (cuteafd-loader-io
 # `fitq2::slots::SlotClass::id`). A slot export's `bits` name its package (the class menu of the routed INT8
-# decode); its `fitq2_slots.menu` is the compiled program's own, which differs by path and kernel.
-FITQ2_SLOT_CLASS_IDS = {"L": 1, "M": 2, "H": 3}
+# decode, for class X of the 16-bit one); its `fitq2_slots.menu` is the compiled program's own, which differs by path and kernel.
+FITQ2_SLOT_CLASS_IDS = {"L": 1, "M": 2, "H": 3, "X": 4}
 FITQ2_SLOT_TILE_ORDERS = ("input_major", "n64_major")
 FITQ2_SLOT_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
 
@@ -1087,6 +1087,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     if output_dtype not in ("bf16", "fp32"):
         raise ValueError("EXL3 output must be bf16 or fp32")
     prefill, a8 = path.endswith("_prefill"), path.startswith("a8_")
+    if path == "a8_decode" and slot_class not in FITQ_SLOT_A8_DECODE_CLASSES:
+        raise ValueError(f"FITQ 2.0 slot class {slot_class} has no INT8 decode program")
     # As the paired INT8 decode (#1057).
     if path == "a8_decode" and (capacity not in FITQ_A8_DECODE_CAPACITIES or output_dtype != "fp32"):
         raise ValueError(f"FITQ 2.0 slot INT8 decode requires FP32 output and capacities {FITQ_A8_DECODE_CAPACITIES}")

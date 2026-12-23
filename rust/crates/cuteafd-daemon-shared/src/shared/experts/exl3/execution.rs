@@ -4728,7 +4728,7 @@ mod tests {
             Ok(meta)
         };
         for class in SlotClass::ALL {
-            for kernel in SlotKernel::ALL {
+            for kernel in SlotKernel::ALL.into_iter().filter(|kernel| kernel.serves(class)) {
                 let meta = check(slot_program(class, kernel, 256)).with_context(|| format!("{class:?} {kernel:?}"))?;
                 let export = meta.slots()?.unwrap();
                 assert_eq!((export.class, export.kernel), (class, kernel));

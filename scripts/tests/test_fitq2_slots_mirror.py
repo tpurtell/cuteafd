@@ -11,6 +11,7 @@ exported from it).
 from __future__ import annotations
 
 import ast
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -21,13 +22,14 @@ ROOT = Path(__file__).resolve().parents[2]
 SLOTS_RS = ROOT / "rust/crates/cuteafd-loader-io/src/formats/fitq2/slots.rs"
 STORAGE_RS = ROOT / "rust/crates/cuteafd-loader-io/src/formats/exl3_storage.rs"
 W4A16 = Path("b12x/moe/_shared/kernels/w4a16")
-# Every kernel's Rust (L, M, H) menus, and the SparkInfer module and table they copy.
+FITQ_WS_A8_RS = ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/exl3/fitq_ws_a8.rs"
+# Every kernel's Rust (L, M, H, X) menus, and the SparkInfer module and table they copy. The INT8 decode and C6 have no X.
 KERNELS = {
     "a8_decode": (("CLASS_L", "CLASS_M", "CLASS_H"), "fitq2_slots_a8_decode.py", "A8S_CLASSES"),
     "a16_decode c6": (("C6_L", "C6_M", "C6_H"), "fitq2_slots_c6_decode.py", "C6S_CLASSES"),
-    "a16_decode generic": (("CLASS_L", "CLASS_M", "A16_H"), "fitq2_slots_a16_decode.py", "A16G_CLASSES"),
-    "a8_prefill": (("CLASS_L", "WS_M", "A16_H"), "fitq2_slots_ws_a8.py", "WS8S_CLASSES"),
-    "a16_prefill": (("CLASS_L", "WS_M", "A16_H"), "fitq2_slots_ws_a16.py", "WS16S_CLASSES"),
+    "a16_decode generic": (("CLASS_L", "CLASS_M", "A16_H", "CLASS_X"), "fitq2_slots_a16_decode.py", "A16G_CLASSES"),
+    "a8_prefill": (("CLASS_L", "WS_M", "A16_H", "CLASS_X"), "fitq2_slots_ws_a8.py", "WS8S_CLASSES"),
+    "a16_prefill": (("CLASS_L", "WS_M", "A16_H", "CLASS_X"), "fitq2_slots_ws_a16.py", "WS16S_CLASSES"),
 }
 
 
@@ -58,7 +60,7 @@ def _rust_tables() -> tuple[list[str], dict[str, dict[str, list[str]]], set[tupl
     classes = {}
     for kernel, (tables, _, _) in KERNELS.items():
         classes[kernel] = {}
-        for cls, table in zip("LMH", tables):
+        for cls, table in zip("LMHX", tables):
             block = re.search(rf"const {table}: \[usize; \d+\] = \[(.*?)\];", source, re.S)[1]
             classes[kernel][cls] = [by_symbol[s.strip()] for s in block.split(",") if s.strip()]
     count, block = re.search(r"FITQ2_SLOTS_FASTER_CELLS: \[FasterCell; (\d+)\] = \[(.*?)\];", source, re.S).groups()
@@ -78,10 +80,81 @@ def test_rust_tables_are_well_formed() -> None:
     int8 = classes["a8_decode"]
     assert int8["L"] == names[:8] and int8["M"] == names[:10]
     assert int8["H"] == [n for n in names if n not in ("fq5", "fq5p5")]
+    assert all(menus["X"] == names for menus in classes.values() if "X" in menus)
     paths = _rust_paths("SLOT_DISPATCH_PATHS")
     assert len(set(paths)) == 4 and {kernel.split()[0] for kernel in KERNELS} == set(paths)
     assert all(path in paths and len(kinds) <= 2 for path, _, kinds, _, _ in cells)
     assert re.search(r'SPARKINFER_SOURCE: &str = "[0-9a-f]{12}"', SLOTS_RS.read_text(encoding="utf-8"))
+
+
+def _registry():
+    path = ROOT / "python/tools/lib/_fitq_aot.py"
+    spec = importlib.util.spec_from_file_location("fitq_aot_mirror", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _symbols() -> dict[str, int]:
+    """The marker of every FITQ_* name the Rust tables use."""
+    source = STORAGE_RS.read_text(encoding="utf-8")
+    markers = {name: int(value) for name, value in re.findall(r"pub const (FITQ_\w+): usize = (\d+);", source)}
+    fitq2 = (SLOTS_RS.parent / "transform.rs").read_text(encoding="utf-8")
+    low = dict(re.findall(r"pub const (FITQ2_\w+_MARKER): u32 = ([\d_]+);", fitq2))
+    for name, target in re.findall(r"pub const (FITQ_\w+): usize = super::fitq2::(\w+) as usize;", source):
+        markers[name] = int(low[target].replace("_", ""))
+    return markers
+
+
+def test_exporter_registry_has_the_engines_classes_names_and_families() -> None:
+    """The package `bits` and the families of each class (#1160): one table in Python, one in Rust."""
+    registry, source = _registry(), SLOTS_RS.read_text(encoding="utf-8")
+    symbols = {**_symbols(), "4": 4}
+    menu = re.search(r"pub const fn menu\(self\) -> &'static \[usize\] \{(.*?)\n    \}", source, re.S)[1]
+    families = re.search(r"pub const fn families\(self\) .*?\{(.*?)\n    \}", source, re.S)[1]
+    tables, geometries = dict(re.findall(r"Self::(\w) => &(\w+)", menu)), {}
+    for classes, names in re.findall(r"((?:Self::\w(?: \| )?)+) => &\[([^\]]*)\]", families):
+        geometries.update({cls: set(re.findall(r'"(\w+)"', names)) for cls in re.findall(r"Self::(\w)", classes)})
+    assert list(registry.FITQ_SLOT_CLASSES) == list(registry.FITQ_SLOT_CLASS_GEOMETRIES) == sorted(tables, key="LMHX".index)
+    package = {"glmf": "glm5_flash", "qwen4moe": "qwen4_moe", "nemochonk_nano": "nemochonk",
+               "nemochonk_flash": "nemochonk", "hy4f": "hy4_flash"}
+    for cls, bits in registry.FITQ_SLOT_CLASSES.items():
+        block = re.search(rf"const {tables[cls]}: \[usize; \d+\] = \[(.*?)\];", source, re.S)[1]
+        assert tuple(symbols[s.strip()] for s in block.split(",") if s.strip()) == bits, cls
+        assert {package[geometry] for geometry in registry.FITQ_SLOT_CLASS_GEOMETRIES[cls]} == geometries[cls], cls
+    # A name per class: X's INT8 decode menu would be H's.
+    assert len(set(registry.FITQ_SLOT_TAGS.values())) == len(registry.FITQ_SLOT_CLASSES)
+    # The classes of the families without X, whose package lists must not grow with it.
+    for geometry in ("qwen4moe", "nemochonk_nano", "nemochonk_flash"):
+        assert list(registry.fitq_slot_classes(geometry)) == ["L", "M", "H"]
+    int8 = _rust_tables()[1]["a8_decode"]
+    assert registry.FITQ_SLOT_A8_DECODE_CLASSES == tuple(int8)
+
+
+def test_code_centres_and_units_match_the_pinned_sparkinfer() -> None:
+    """The INT8 prefill's overflow bound takes the centre from the engine's own table."""
+    source = _pinned_source()
+    layouts_py = source / "b12x/moe/_shared/trellis_codebooks.py"
+    mixed_py = source / W4A16 / "mixed_trellis.py"
+    if not (source / W4A16 / "fitq2_slots.py").is_file():
+        pytest.skip(f"the pinned SparkInfer tree {source} predates the FITQ 2.0 slot ABI")
+    pinned = {}
+    for table in ("FITQ_A16_LAYOUTS", "FITQ_LOW_LAYOUTS"):
+        value = _assignment(layouts_py, table)
+        pinned.update({key.value: (ast.literal_eval(call.args[0]), ast.literal_eval(call.args[7]))
+                       for key, call in zip(value.keys, value.values)})
+    symbols = _symbols()
+    bound = re.search(r"let centre2 = match bits \{(.*?)_ => bail", FITQ_WS_A8_RS.read_text(encoding="utf-8"), re.S)[1]
+    centres = {symbols[name]: int(value) for names, value in re.findall(r"((?:FITQ_\w+(?: \| )?)+) => (\d+)", bound)
+               for name in names.split(" | ")}
+    assert {key: centres[key] for key in pinned} == {key: centre for key, (_, centre) in pinned.items()}
+    factors = re.search(r"fn fitq_fixed_factor.*?match bits \{(.*?)_ => return None", STORAGE_RS.read_text(encoding="utf-8"),
+                        re.S)[1]
+    units = {symbols[name]: int(value.replace("_", ""), 16)
+             for name, value in re.findall(r"(FITQ_\w+) => (0x[0-9a-f_]+)", factors)}
+    text = mixed_py.read_text(encoding="utf-8")
+    for key, (code, _) in pinned.items():
+        assert units[key] == int(re.search(rf'"{code}": (0x[0-9A-F]+)', text)[1], 16), code
 
 
 def test_slot_tables_match_the_pinned_sparkinfer() -> None:

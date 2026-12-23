@@ -83,7 +83,7 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     if(NOT entry MATCHES "^(glmf|qwen4moe|nemochonk_nano|nemochonk_flash|hy4f):.*-fitq$")
       message(FATAL_ERROR "Native FITQ pairs require glmf, qwen4moe, nemochonk_nano, nemochonk_flash or hy4f FITQ")
     endif()
-    execute_process(COMMAND "${Python3_EXECUTABLE}" "${fitq_registry}" "${CUTEAFD_EXL3_FAMILY_TAG}"
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${fitq_registry}" "${CUTEAFD_EXL3_GEOMETRY}" "${CUTEAFD_EXL3_FAMILY_TAG}"
       OUTPUT_VARIABLE native_tiers OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
   endif()
   if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT native_tiers)

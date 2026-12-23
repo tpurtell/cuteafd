@@ -684,6 +684,11 @@ mod tests {
         };
         for class in SlotClass::ALL {
             for kernel in SlotKernel::ALL {
+                if !kernel.serves(class) {
+                    let error = format!("{:#}", manifest_a8(&program(class, kernel)).unwrap_err());
+                    assert!(error.contains(&format!("slot class X has no {kernel:?} program")), "{error}");
+                    continue;
+                }
                 assert_eq!(manifest_a8(&program(class, kernel)).unwrap(), kernel.a8(), "{class:?} {kernel:?}");
                 let mut other = program(class, kernel);
                 other["activations"] = json!(if kernel.a8() { "a16" } else { "a8" });

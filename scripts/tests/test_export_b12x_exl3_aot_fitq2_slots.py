@@ -40,8 +40,9 @@ _SLOT_SCALARS = ("total_experts", "active_m", "grid_x", *(f"tier{s}_code" for s 
                  *(f"tier{s}_{p}_experts" for p in ("gate", "up", "fc2") for s in range(4)), "route_num_experts")
 _MENUS = {"L": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325),
           "M": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235),
-          "H": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235, 4, 10345, 1046)}
-_MASKS = {"L": 0xFF, "M": 0x3FF, "H": 0x3FF | 1 << 10 | 1 << 11 | 1 << 14}
+          "H": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235, 4, 10345, 1046),
+          "X": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235, 4, 10345, 1035, 10355, 1046)}
+_MASKS = {"L": 0xFF, "M": 0x3FF, "H": 0x3FF | 1 << 10 | 1 << 11 | 1 << 14, "X": 0x7FFF}
 
 
 class _SlotCompiled:
@@ -265,13 +266,18 @@ def test_menus_are_read_from_the_pinned_tables(tmp_path: Path, monkeypatch: pyte
     if not caps.supports_routed_fitq2_slots(pinned):
         pytest.skip("the pinned SparkInfer tree predates the slot kernels of all four paths")
     menus = caps.routed_fitq2_slot_menus(pinned)
-    from _fitq_aot import FITQ_SLOT_CLASSES
-    # The INT8 decode's menu names the class; every other program has fq5 in class H.
-    assert {name: tuple(menu) for name, (menu, _) in menus["a8_decode", None].items()} == FITQ_SLOT_CLASSES
+    from _fitq_aot import FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_CLASSES
+    # The INT8 decode's menu names the class, and the generic 16-bit decode's names X; every other program has fq5 in
+    # class H.
+    int8, generic = menus["a8_decode", None], menus["a16_decode", "generic"]
+    assert tuple(int8) == FITQ_SLOT_A8_DECODE_CLASSES
+    assert {name: tuple((int8.get(name) or generic[name])[0]) for name in generic} == FITQ_SLOT_CLASSES
     for kernel, classes in menus.items():
-        assert list(classes) == ["L", "M", "H"]
+        narrow = kernel[0] == "a8_decode" or kernel[1] == "c6"
+        assert list(classes) == ["L", "M", "H"] + ([] if narrow else ["X"])
         assert all(mask.bit_count() == len(set(menu)) for menu, mask in classes.values())
-        assert (1035 in classes["H"][0]) == (kernel[0] != "a8_decode" and kernel[1] != "c6")
+        assert (1035 in classes["H"][0]) != narrow and 10355 not in classes["H"][0]
+        assert narrow or tuple(classes["X"][0]) == FITQ_SLOT_CLASSES["X"]
 
 
 def _paired_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:

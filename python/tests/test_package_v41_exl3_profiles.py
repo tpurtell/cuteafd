@@ -2721,10 +2721,12 @@ class PackageProfileTests(unittest.TestCase):
         for geometry, role, slot_class, layouts in (
                 ('glmf', 'coordinator', 'L', ('rtx-tp1', 'rtx-tp2')),
                 ('glmf', 'spark', 'H', tuple(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))),
+                ('glmf', 'spark', 'X', tuple(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))),
+                ('hy4f', 'coordinator', 'X', ('rtx-tp1', 'rtx-tp2')),
                 ('qwen4moe', 'coordinator', 'L', ('rtx-tp1', 'rtx-tp2')),
                 ('qwen4moe', 'spark', 'M', ('tp1-rank0', 'tp2-rank0', 'tp2-rank1', *(f'tp4-rank{r}' for r in range(4)))),
                 ('nemochonk_nano', 'coordinator', 'H', None), ('nemochonk_nano', 'spark', 'L', None)):
-            gated = geometry in ('qwen4moe', 'glmf')
+            gated = geometry in ('qwen4moe', 'glmf', 'hy4f')
             menu = package.FITQ_SLOT_CLASSES[slot_class]
             for a8_decode in (False, True) if (geometry, role) == ('qwen4moe', 'coordinator') else (False,):
                 with self.subTest(geometry=geometry, role=role, a8_decode=a8_decode), tempfile.TemporaryDirectory() as root:
@@ -2733,7 +2735,8 @@ class PackageProfileTests(unittest.TestCase):
                         fitq_a8_decode=a8_decode)
                     self.assertFalse(pairs, 'no pair program')
                     names = [f'm{c}' for c in capacities]
-                    names += [f'm{c}-c6' for c in (1, 16, 80)] if role == 'coordinator' and gated else []
+                    c6 = role == 'coordinator' and gated and slot_class != 'X'
+                    names += [f'm{c}-c6' for c in (1, 16, 80)] if c6 else []
                     names += [f'm{c}-a8' for c in prefill] if gated else []
                     names += [f'm{c}-a8-decode' for c in (1, 16, 64)] if a8_decode else []
                     found = {}
@@ -2850,13 +2853,26 @@ class PackageProfileTests(unittest.TestCase):
         for name, menu in menus.items():
             self.assertEqual(package.fitq_slot_class('fitq', list(menu)), name)
             self.assertIsNone(package.fitq_slot_class('mul1', list(menu)))
-            package.check_codebook('qwen4moe', 'fitq', list(menu), 'spark')
+            for geometry in ('qwen4moe', 'nemochonk_nano', 'nemochonk_flash'):
+                if name != 'X':
+                    package.check_codebook(geometry, 'fitq', list(menu), 'spark')
+                    continue
+                with self.assertRaisesRegex(ValueError, f'{geometry} has no loader for FITQ 2.0 slot packages of class X'):
+                    package.check_codebook(geometry, 'fitq', list(menu), 'spark')
             package.check_codebook('glmf', 'fitq', list(menu), 'coordinator')
             package.check_codebook('glmf', 'fitq', list(menu), 'spark')
             package.check_codebook('hy4f', 'fitq', list(menu), 'coordinator')
             package.check_codebook('hy4f', 'fitq', list(menu), 'spark')
             with self.assertRaisesRegex(ValueError, 'glm has no loader for FITQ 2.0 slot packages'):
                 package.check_codebook('glm', 'fitq', list(menu), 'coordinator')
+        names = {package.package_name('hy4f', list(menu), 'fitq') for menu in menus.values()}
+        self.assertEqual(len(names), len(menus), 'every class has its own package name')
+        self.assertIn('exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq', names)
+        # Class X has no INT8 decode, also for a geometry that has it for its other classes.
+        self.assertTrue(package.fitq_slot_a8_decode('qwen4moe', 'H'))
+        self.assertFalse(package.fitq_slot_a8_decode('qwen4moe', 'X'))
+        self.assertFalse(any(schedule == package.A8_DECODE_SCHEDULE for _, schedule, _ in package.slot_exports(
+            'hy4f', 'coordinator', 1536, 'X', (16,), a8_decode=True)))
         with self.assertRaises(ValueError):
             package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
         for change, message in ((dict(fitq_q_a8=True), '--fitq-q-a8 requires'), (dict(loopback=True), 'slot packages take no'),
