@@ -184,7 +184,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             }
         }
         let core = if exlr8.is_some() { crate::families::glm5_flash::core::CoreInventory::default() }
-            else { crate::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, checkpoint)? };
+            else { crate::families::glm5_flash::core::CoreInventory::for_decode(&cfg, checkpoint, options.fitq_decode.opt_in().core)? };
         let native = exlr8.is_some() || !core.projections.is_empty() || !core.native.is_empty();
         let native_mask = if exlr8.is_some() { crate::serving_capacity::GlmfCoreScratch { kda: true, mla: true, ffn: true } }
             else { core.scratch_mask(&cfg, cfg.layers) };

@@ -175,7 +175,7 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
     let cfg = GlmNextConfig::from_hf(&hf)?;
     // Read the sign identities through the same manifest and inventory as placement.
     // The sparse generator writes real FITQ headers without materializing large weights.
-    let inventory = |different: Option<&str>| -> Result<CoreInventory> {
+    let inventory = |different: Option<&str>| -> Result<(CoreInventory, CoreInventory)> {
         let dir = tempfile::tempdir()?;
         let mut signs = BTreeMap::new();
         let mut linears = Vec::new();
@@ -208,16 +208,33 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
             Some(Some(128)),
             &signs,
             &linears,
-            &[],
+            &[(
+                "model.language_model.norm.weight",
+                "BF16",
+                vec![cfg.hidden],
+                -1,
+                "norm",
+                0,
+            )],
         );
         let config = dir.path().join("config.json");
         let generated: Value = serde_json::from_slice(&std::fs::read(&config)?)?;
         let mut config_glm = hf.clone();
         config_glm["quantization_config"] = generated["quantization_config"].clone();
         std::fs::write(&config, serde_json::to_vec(&config_glm)?)?;
-        CoreInventory::from_checkpoint(&cfg, &Checkpoint::open(dir.path())?)
+        let checkpoint = Checkpoint::open(dir.path())?;
+        let plain = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
+        let exact = CoreInventory::for_decode(&cfg, &checkpoint, Policy::Exact)?;
+        let dense = CoreInventory::for_decode(&cfg, &checkpoint, Policy::Int8)?;
+        assert!(plain.sign_in.is_empty() && exact.sign_in.is_empty());
+        assert_eq!(
+            plain.projections.keys().collect::<Vec<_>>(),
+            dense.projections.keys().collect::<Vec<_>>()
+        );
+        assert!(!dense.sign_in.contains_key("model.language_model.norm"));
+        Ok((exact, dense))
     };
-    let core = inventory(None)?;
+    let (exact_core, core) = inventory(None)?;
     let mut shapes = vec![];
     let mut groups = vec![];
     for ranks in [1, 2] {
@@ -241,12 +258,12 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
         Some("mlp.shared_experts.up_proj.weight"),
         None,
     ] {
-        let mut split = inventory(suffix)?;
-        // Missing class evidence cannot be treated as a match, even when
-        // all members lack it.
-        if suffix.is_none() {
-            split.sign_in.clear();
-        }
+        // An exact-only inventory has no classes. Passing it to dense INT8
+        // admission must be rejected even when all members lack evidence.
+        let split = match suffix {
+            Some(_) => inventory(suffix)?.1,
+            None => exact_core.clone(),
+        };
         for ranks in [1, 2] {
             let plan = |fitq_decode| {
                 CoreCharges::from_package(
@@ -286,7 +303,11 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
             let plan = |request: Request, m: &Value| {
                 CoreCharges::from_package(
                     &cfg,
-                    &core,
+                    if request.opt_in().core.dense() {
+                        &core
+                    } else {
+                        &exact_core
+                    },
                     cfg.layers,
                     ranks,
                     None,
@@ -312,29 +333,45 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
             if rows == 64 {
                 assert_eq!(plan(Request::INT8, &manifest)?, int8);
             }
-            let n = 24576 / ranks;
-            let expected_scratch = fitq_a8_decode_scratch_bytes(64, 4096, n)?;
+            // Independent per-rank byte totals for this two-layer fixture. Per
+            // rank H = 16384 / ranks (MLA q_b and o), N = 24576 / ranks
+            // (KDA QKV and dense gate/up). Fixed overhead = 65536 alignment
+            // + 8 table + 2 * H/128 scales. At R rows, exact uses 2*R*H
+            // rotated, 4*R*H accumulator and 4*R*4096*(H/1024) split totals.
+            // SparkInfer _fitq_a8_decode.a8d_scratch_layout(64,4096,N)
+            // gives 262144 activations + 8192 factors + 8192 chain bytes
+            // + 4*64*N*4 split totals + 4*N/64 counters (all 256-aligned).
+            // At 64 rows INT8 owns these totals plus 2*R*N joined BF16 and
+            // 4*64*N F32. At 128 the exact accumulator and split totals
+            // already fit one stripe, so only the joined plane grows.
+            let (exact_bytes, int8_bytes, scratch, joined, accumulator, delta) = match (ranks, rows)
+            {
+                (1, 64) => (
+                    23_134_472, 34_948_872, 25_445_888, 3_145_728, 6_291_456, 11_814_400,
+                ),
+                (1, 128) => (
+                    46_203_144, 48_300_296, 25_445_888, 6_291_456, 8_388_608, 2_097_152,
+                ),
+                (2, 64) => (
+                    11_600_008, 17_646_472, 12_862_208, 1_572_864, 3_145_728, 6_046_464,
+                ),
+                (2, 128) => (
+                    23_134_344, 24_182_920, 12_862_208, 3_145_728, 4_194_304, 1_048_576,
+                ),
+                _ => unreachable!(),
+            };
             for rank in 0..ranks {
                 let (a, b) = (&exact.ranks[rank], &int8.ranks[rank]);
                 assert_eq!(a.prefill, b.prefill);
                 assert_eq!(a.draft_head, b.draft_head);
                 assert_eq!(b.draft_head.is_some(), rank == 0 && draft.is_some());
                 assert_eq!(a.target_head, b.target_head);
-                let old = &a.decode.as_ref().unwrap().extents;
-                let new = &b.decode.as_ref().unwrap().extents;
-                // Joined output spans all rows. The accumulator and INT8 scratch
-                // only need one stripe, overlaid with the existing exact owners.
-                let joined = (rows * n * 2).max(old["rotated"]);
-                let accumulator = (64 * n * 4).max(old["accumulator"]);
-                let route = expected_scratch.max(old["partial"]);
-                assert_eq!(new["rotated"], joined);
-                assert_eq!(new["accumulator"], accumulator);
-                assert_eq!(new["a8_decode"], expected_scratch);
-                let delta = joined as i128 - old["rotated"] as i128 + accumulator as i128
-                    - old["accumulator"] as i128
-                    + route as i128
-                    - old["partial"] as i128;
-                assert!(delta > 0, "rows={rows} ranks={ranks} delta={delta}");
+                assert_eq!(a.decode.as_ref().unwrap().bytes()?, exact_bytes);
+                let decoded = b.decode.as_ref().unwrap();
+                assert_eq!(decoded.bytes()?, int8_bytes);
+                assert_eq!(decoded.extents["rotated"], joined);
+                assert_eq!(decoded.extents["accumulator"], accumulator);
+                assert_eq!(decoded.extents["a8_decode"], scratch);
                 assert_eq!(
                     i128::from(after[rank].demand.bytes) - i128::from(before[rank].demand.bytes),
                     delta

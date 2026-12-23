@@ -140,6 +140,29 @@ impl CoreInventory {
             == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1)
     }
 
+    /// Only dense INT8 admission needs input classes. Plain inventory and
+    /// 16-bit decode never look up signs. FITQ's read_projections selects
+    /// only Kind::Linear, normalizing both bare stems and .weight names.
+    /// A missing class fails closed in stack_key for a homogeneous stack.
+    pub fn for_decode(cfg: &GlmNextConfig, checkpoint: &Checkpoint,
+        policy: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> Result<Self> {
+        use cuteafd_loader_io::formats::fitq2::Kind;
+        let mut core = Self::from_checkpoint(cfg, checkpoint)?;
+        if !policy.dense() { return Ok(core); }
+        if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
+            let signs = |name: &str| match &manifest.records.get(name)?.kind {
+                Kind::Linear { sign_in, .. } => Some(sign_in),
+                _ => None,
+            };
+            for stem in core.projections.keys() {
+                if let Some(sign) = signs(&format!("{stem}.weight")).or_else(|| signs(stem)) {
+                    core.sign_in.insert(stem.clone(), sign.clone());
+                }
+            }
+        }
+        Ok(core)
+    }
+
     pub fn from_checkpoint(cfg: &GlmNextConfig, checkpoint: &Checkpoint) -> Result<Self> {
         checkpoint.validate_fp8_roles("GLM Flash", |name| {
             let stem = name.strip_suffix(".weight").unwrap_or(name);
@@ -156,17 +179,6 @@ impl CoreInventory {
         let projections = read_projections(checkpoint, &expected, selected,
             |stem| split(cfg, stem).map(|split| CoreContract { family: "GLM Flash", widths: NATIVE_CORE_WIDTHS, split, view_varying: true, padded_outputs: false }))?;
         let mut inventory = Self { projections, ..Self::default() };
-        if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
-            use cuteafd_loader_io::formats::fitq2::Kind;
-            for stem in inventory.projections.keys() {
-                let record = manifest.records.get(&format!("{stem}.weight")).or_else(|| manifest.records.get(stem))
-                    .with_context(|| format!("{stem}: missing FITQ dense projection"))?;
-                let Kind::Linear { sign_in, .. } = &record.kind else {
-                    anyhow::bail!("{stem}: expected a FITQ linear record");
-                };
-                inventory.sign_in.insert(stem.clone(), sign_in.clone());
-            }
-        }
         // Stage complete native MLA/FFN groups whenever a member is BF16.
         // KDA's packed BF16 path already preserves its source precision.
         for (name, shape) in &expected {

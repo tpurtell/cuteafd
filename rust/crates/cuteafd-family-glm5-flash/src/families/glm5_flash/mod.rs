@@ -3042,7 +3042,7 @@ impl Opened {
         use cuteafd_loader_glm5_flash::{families::glm5_flash::core::CoreInventory, families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::GlmNextAttention};
         if self.native { return Ok(None); }
         let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &self.view, false, false)?;
-        let core = CoreInventory::from_checkpoint(&self.cfg, &headers)?;
+        let core = CoreInventory::for_decode(&self.cfg, &headers, args.fitq_decode.opt_in().core)?;
         core.check_decode_body(args.fitq_decode.opt_in().core)?;
         if core.projections.is_empty() && core.native.is_empty() { return Ok(None); }
         ensure!(args.kda_state == engine::KdaState::F32, "native K6 requires F32 KDA state programs");
