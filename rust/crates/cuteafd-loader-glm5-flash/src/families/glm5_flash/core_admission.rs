@@ -400,7 +400,7 @@ mod tests {
             let book = policy["codebook"].as_str().unwrap();
             let shape = policy["shape"].as_str().context("row policy shape")?;
             let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(&manifest, k, n, side, bits, book, 4096)?;
-            if shape.ends_with("_lm_head") {
+            if shape.ends_with("_lm_head") || shape.ends_with("_lm_head_tp2") {
                 anyhow::ensure!(bundle.is_none(), "{shape}: the LM head never runs A8 prefill");
                 continue;
             }

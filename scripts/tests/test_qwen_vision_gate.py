@@ -57,9 +57,13 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
     assert ast.literal_eval(cutoff) == 0
     fp8 = (fork / "integration/cuteafd/_fp8_weights.py").read_text()
     # One canonical reduction per load at every width: the thin tile the decode programs run at
-    # C1 is FP8_GEMV_ROWS, the capacity a multi-tile GEMV over the same warps/groups covers is
-    # FP8_DECODE_ROWS, and the registered arithmetic crossover is that capacity (not the tile).
-    assert int(re.search(r"FP8_DECODE_ROWS = (\d+)", fp8).group(1)) == rust("FP8_PROJECTION_SKINNY_ROWS")
+    # C1 is FP8_GEMV_ROWS, the default multi-tile GEMV floor is FP8_DECODE_ROWS (matching the
+    # E4M3 head span FP8_HEAD_ROWS), and decode_gemv_rows(max_rows) keeps one GEMV reduction
+    # across the entire decode budget up to max_rows (#1146) so no FP8 skinny threshold splits it.
+    fp8_decode_rows = int(re.search(r"FP8_DECODE_ROWS = (\d+)", fp8).group(1))
+    assert "def decode_gemv_rows(max_rows: int) -> int:\n" in fp8
+    assert "return max(FP8_DECODE_ROWS, int(max_rows))" in fp8
+    assert "FP8_PROJECTION_SKINNY_ROWS" not in engine
     assert "def __init__(self, n: int, k: int, *, fixed_tma: bool = False, fixed_tiles: tuple = ()):" in fp8
     assert "if fixed_tiles and not fixed_tma:" in fp8
     assert "self.inner = TmaBf16Projection(n, k, tiles_by_rows=fixed_tiles) if fixed_tma else glm_projection(n, k)" in fp8
@@ -74,20 +78,21 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
     assert defaults["wide_rows"] == 0
     for filename, contracts in {
         "qwen4_gdn.py": ("fixed = isinstance(g, Qwen4MoeGeometry)",
-                         ("self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed,\n"
+                         "gemv_rows = decode_gemv_rows(max_rows)",
+                         ("self.in_proj = projection(p, g.hidden, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,\n"
                           "                                      fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ())"),
                          # The head split (#863) keeps the FP32 accumulators of one GPU's half.
                          ("self.o_proj = Fp32Projection(g.hidden, v) if fp32_out else projection(\n"
-                          "                g.hidden, v, self.fp8, fixed_bf16=fixed,\n"
+                          "                g.hidden, v, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,\n"
                           "                fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())")),
-        "qwen4_attention.py": ("self.proj = projection(g.attn_in_width, g.hidden, self.fp8)",
+        "qwen4_attention.py": ("self.proj = projection(g.attn_in_width, g.hidden, self.fp8, decode_rows=decode_gemv_rows(max_rows))",
                                "moe = isinstance(g, Qwen4MoeGeometry)",
-                               ("self.proj = projection(g.attn_in_width, g.hidden, fp8, fixed_bf16=moe,\n"
+                               ("self.proj = projection(g.attn_in_width, g.hidden, fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,\n"
                                 "                               fixed_tiles=qwen4moe_decode_tiles(g.attn_in_width, g.hidden) if moe else ())"),
                                ("self.o_proj = Fp32Projection(g.hidden, g.heads * g.head_dim) if fp32_out else projection(\n"
-                                "            g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=moe,\n"
+                                "            g.hidden, g.heads * g.head_dim, self.fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,\n"
                                 "            fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())")),
-        "glmf.py": ("self.proj = RoutedBf16Projection(e, h, out_dtype=cutlass.Float32)",),
+        "glmf.py": ("self.proj = RoutedBf16Projection(e, h, out_dtype=cutlass.Float32, max_skinny_rows=decode_rows)",),
     }.items():
         source = (fork / "integration/cuteafd" / filename).read_text()
         for contract in contracts:
@@ -96,18 +101,19 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
     for contract in ("if isinstance(geometry, Qwen4MoeGeometry):",
                      "return TmaBf16Projection(n, k, out_dtype=out_dtype, tiles_by_rows=qwen4moe_decode_tiles(n, k))",
                      "if (k // 8) % 32:", "return TmaBf16Projection(n, k, out_dtype=out_dtype)",
-                     "return RoutedBf16Projection(n, k, out_dtype=out_dtype)",
+                     "return RoutedBf16Projection(n, k, out_dtype=out_dtype, max_skinny_rows=decode_rows)",
                      "self.kv = _projection(c + h, g.ple_dim, geometry=g)",
                      "self.di = _projection(self.d_width, c, geometry=g)",
                      "self.up_mix = Qwen4TmaHcUpMix(",
                      "self.rows = _shared_rows(g)",
-                     "self.gate_up = _projection(self.rows, g.hidden, geometry=g)",
+                     "self.gate_up = _projection(self.rows, g.hidden, geometry=g, decode_rows=HC_DECODE_MAX_ROWS)",
                      "self.down = _projection(g.hidden, i, geometry=g)",
+                     "self.down = _projection(g.hidden, i, cutlass.Float32 if fp32_out else cutlass.BFloat16, geometry=g)",
                      "self.fc = _projection(g.hidden, g.hidden, geometry=g)"):
         assert contract in qwen
     assert "QWEN_PLAIN_BUCKETS" not in engine and "QWEN_SPEC_BUCKETS" not in engine
     assert "pad_decode_tables" not in engine
-    assert int(re.search(r"pub(?:\(crate\))? const FP8_HEAD_ROWS: usize = (\d+);", engine).group(1)) == rust("FP8_PROJECTION_SKINNY_ROWS")
+    assert int(re.search(r"pub(?:\(crate\))? const FP8_HEAD_ROWS: usize = (\d+);", engine).group(1)) == fp8_decode_rows
     assert "cap = FP8_DECODE_ROWS if max_rows is None else int(max_rows)" in qwen
     assert "_HeadFp8(vocab, h, max_rows=cap)" in qwen
     tables = {node.targets[0].id: ast.literal_eval(node.value) for node in skinny.body
