@@ -1355,6 +1355,7 @@ pub fn kv_record_owners(
 pub enum KvRegionKind {
     FullSealedPage { page_index: usize },
     FullTailRows { page_index: usize, rows: usize },
+    BmsOpenHeaders { page_index: usize },
     SlidingRingRun { chronological_offset: usize, rows: usize },
     BmsOpenPageStaging { full_ordinal: usize, rows: usize },
 }
@@ -1370,7 +1371,7 @@ pub struct KvRegion {
 /// Exact byte regions of committed KV state for one sequence of length `len` in `(slot, pages)`
 /// on a single rank:
 /// - Every full-attention layer's complete 64-token pages (full `page_bytes`, including BMS
-///   block-mean headers) plus any committed tail rows (`tail_rows * record_bytes`).
+///   block-mean headers) plus committed tail rows and their separately stored BMS headers.
 /// - Every sliding-attention layer's visible chronological window (`min(len, sliding_window)` rows)
 ///   handling ring wrap-around past `sliding_window` and `ring.rows`.
 /// - Every full-attention layer's BMS open-page BF16 staging rows when BMS is active and
@@ -1425,6 +1426,17 @@ pub fn kv_regions_for_sequence(
                         bytes: tail_rows * record_bytes,
                     });
                     if let Some(segment) = layout.open_page {
+                        // read_row consults the matching header even before sealing. Skip
+                        // unwritten records between the committed rows and these headers.
+                        let payload = page_rows * record_bytes;
+                        regions.push(KvRegion {
+                            layer,
+                            kind: KvRegionKind::BmsOpenHeaders { page_index: full_pages },
+                            offset: (phys * page_bytes)
+                                .checked_add(payload)
+                                .context("BMS header offset overflow")?,
+                            bytes: page_bytes.checked_sub(payload).context("short BMS page")?,
+                        });
                         let slot_bytes = segment.bytes();
                         let layer_bytes = slot_bytes / segment.layers;
                         let row_bytes = layer_bytes / page_rows;
@@ -1669,6 +1681,32 @@ fn zero_slot_kv(
     Ok(())
 }
 
+// Simulate allocator reuse with a real sealed page from the cold run. A
+// zeroed fork destination would hide a missing open-page header copy.
+fn reuse_sealed_page(
+    handles: &[(Rc<Stream<'_>>, Rc<Kv<'_>>)],
+    cfg: &Config,
+    sealed: u32,
+    private: u32,
+) -> Result<()> {
+    ensure!(sealed != private, "fork aliases the cold reference");
+    for (stream, kv) in handles {
+        let bytes = usize::try_from(kv.layout.page_bytes)?;
+        let d = stream.device;
+        for (layer, kind) in cfg.layer_types.iter().enumerate() {
+            if matches!(kind, Layer::FullAttention) {
+                let src = view(kv.layers[layer], sealed as usize * bytes, bytes)?;
+                let dst = view(kv.layers[layer], private as usize * bytes, bytes)?;
+                // SAFETY: disjoint rank-local pages remain owned through the drain
+                // before the prefix copier runs on a different stream.
+                d.run(|| unsafe { d.library.copy_d2d_async(dst, src, bytes, stream.raw) })?;
+            }
+        }
+        stream.drain()?;
+    }
+    Ok(())
+}
+
 struct KvComparison {
     full_sha256: String,
     sliding_sha256: String,
@@ -1721,7 +1759,9 @@ fn hash_kv_slot(
         for region in regions {
             read_region(stream, kv, region, &mut buf)?;
             match region.kind {
-                KvRegionKind::FullSealedPage { .. } | KvRegionKind::FullTailRows { .. } => {
+                KvRegionKind::FullSealedPage { .. }
+                | KvRegionKind::FullTailRows { .. }
+                | KvRegionKind::BmsOpenHeaders { .. } => {
                     full_hash.update(&buf);
                 }
                 KvRegionKind::SlidingRingRun { .. } => {
@@ -1775,7 +1815,9 @@ fn compare_kv_slots(
             read_region(stream, kv, l, &mut a_buf)?;
             read_region(stream, kv, r, &mut b_buf)?;
             match l.kind {
-                KvRegionKind::FullSealedPage { .. } | KvRegionKind::FullTailRows { .. } => {
+                KvRegionKind::FullSealedPage { .. }
+                | KvRegionKind::FullTailRows { .. }
+                | KvRegionKind::BmsOpenHeaders { .. } => {
                     full_hash.update(&b_buf);
                     full_bytes += b_buf.len();
                 }
@@ -3000,7 +3042,17 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 zero_slot_kv(&kv_handles, &cfg, 2, private_pages)?;
                 private_pages.len()
             };
+            let reuse_bms = fork.copy.is_some()
+                && total_tokens >= PAGE_ROWS as usize
+                && backend.bms_sealer().is_some();
             let copied_tail_rows = if let Some(copy) = fork.copy {
+                if reuse_bms {
+                    ensure!(
+                        Some(&copy.to) == fork.pages.get(at / PAGE_ROWS as usize),
+                        "invalid private tail"
+                    );
+                    reuse_sealed_page(&kv_handles, &cfg, pages_n1[0], copy.to)?;
+                }
                 let n = copy.rows;
                 family.copy_rows(copy).map_err(anyhow::Error::from_boxed)?;
                 family.drain().map_err(anyhow::Error::from_boxed)?;
@@ -3166,6 +3218,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 "shared_pages": at / PAGE_ROWS as usize,
                 "private_pages": private_page_count,
                 "copied_tail_rows": copied_tail_rows,
+                "reused_sealed_bms_page": reuse_bms,
                 "continuation_rows": total_tokens - at,
                 "cold_n1_checked_rows": cold_n1_checked_rows,
                 "expect_cold_exact": expect_cold_exact,
@@ -4240,6 +4293,10 @@ mod tests {
             (1, 64, GqaRowServingLayout::Bf16, GqaRowServingLayout::Bf16),
             (2, 64, GqaRowServingLayout::Fp8, GqaRowServingLayout::Fp8),
             (1, 128, GqaRowServingLayout::I8, GqaRowServingLayout::Fp8),
+            (1, 64, GqaRowServingLayout::I8I4, GqaRowServingLayout::I8),
+            (2, 64, GqaRowServingLayout::I4, GqaRowServingLayout::I8),
+            (1, 64, GqaRowServingLayout::I8I4m, GqaRowServingLayout::I8),
+            (2, 64, GqaRowServingLayout::I4mr, GqaRowServingLayout::I8),
             (2, 128, GqaRowServingLayout::I8I4mr, GqaRowServingLayout::I8),
             (1, 64, GqaRowServingLayout::I4m, GqaRowServingLayout::Bf16),
         ] {
@@ -4247,7 +4304,7 @@ mod tests {
             let layout = KvLayout::new(&cfg, ranks, formats, width)?;
             let ring_rows = layout.ring.rows as usize;
             let slots = 3usize;
-            for len in [1usize, 17, 64, 65, 2048, 2049, ring_rows, ring_rows + 13] {
+            for len in [1usize, 17, 63, 64, 65, 2048, 2049, ring_rows, ring_rows + 13] {
                 let seq_pages = len.div_ceil(PAGE_ROWS as usize);
                 let total_pages = seq_pages * slots;
                 let pages: Vec<u32> = (seq_pages as u32..(2 * seq_pages) as u32).collect();
@@ -4259,6 +4316,7 @@ mod tests {
 
                 let mut sealed_count = 0usize;
                 let mut tail_count = 0usize;
+                let mut header_count = 0usize;
                 let mut staging_count = 0usize;
                 let mut swa_rows_per_layer = std::collections::BTreeMap::<usize, usize>::new();
 
@@ -4274,6 +4332,15 @@ mod tests {
                             assert_eq!(rows, len % 64);
                             assert_eq!(r.bytes, rows * layout.record_bytes as usize);
                             tail_count += 1;
+                        }
+                        KvRegionKind::BmsOpenHeaders { page_index } => {
+                            assert_eq!(page_index, len / 64);
+                            let page = pages[page_index] as usize;
+                            let stride = layout.page_bytes as usize;
+                            assert_eq!(r.offset, page * stride + 64 * layout.record_bytes as usize);
+                            assert!(r.bytes > 0);
+                            assert_eq!(r.offset + r.bytes, (page + 1) * stride);
+                            header_count += 1;
                         }
                         KvRegionKind::BmsOpenPageStaging { rows, .. } => {
                             assert!(r.offset + r.bytes <= staging_bytes);
@@ -4297,6 +4364,7 @@ mod tests {
                         0
                     }
                 );
+                assert_eq!(header_count, staging_count);
                 assert_eq!(swa_rows_per_layer.len(), 39);
                 for &visible_rows in swa_rows_per_layer.values() {
                     assert_eq!(visible_rows, len.min(2048));
