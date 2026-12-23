@@ -22,6 +22,8 @@ use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_ergo::{families::ergo::ErgoAttention, families::ergo::ErgoConfig, families::ergo::cache::ErgoCacheLayout, families::ergo::cache::ErgoStateLayout, families::ergo::cache::PAGE_ROWS, families::ergo::cache::StateAt};
 use std::rc::Rc;
 
+mod resume;
+
 #[derive(Debug, Clone, Default)]
 pub struct Placement {
     pub slot: usize,
@@ -834,7 +836,7 @@ mod tests {
         for full in [I4m, I8I4m] {
             let layout = ErgoCacheLayout::for_bms_writer(&cfg, full, I8, 2, 64)?;
             let bank = layout.staging.unwrap();
-            let ranks = [RankCache::allocate(device, &cfg, &layout, 2, 4)?];
+            let ranks = [RankCache::allocate(device, &cfg, &layout, 2, 11)?];
             let rank = &ranks[0];
             let readers = vec![vec![Reader { device: 0, stream: stream.raw }]];
             let mut family = ErgoPrefix::new(&cfg, &ranks, readers, 2, PrefixDraft::new(None))?;
@@ -862,7 +864,7 @@ mod tests {
             let tables = cuteafd_loader_ergo::placement::families::ergo::step_tables(128, 64, 256, 1, &layout)?;
             let storage = StepStorage::allocate(device, tables, stream.raw)?;
             let sequence = Sequence { slot: 1, start: 0, rows: 1, pages: &[0], call_end: None };
-            let metadata = Metadata::build(&tables, &[sequence], rank.layout_ring_rows(), 2, 4, 256, true)?;
+            let metadata = Metadata::build(&tables, &[sequence], rank.layout_ring_rows(), 2, rank.pages, 256, true)?;
             let step = storage.upload(0, &metadata, stream.raw)?.unwrap();
             let batch = rank.bms_post_batch(full_layers[1], post, &step, input(5)?)?;
             assert_eq!(batch.staging_slots.ptr, storage.plane(0, "staging_slots")?.ptr);
@@ -927,7 +929,7 @@ mod tests {
             library.copy_h2d(source, &bytes[..source.bytes])?;
             family.copy_rows(TailCopy { from: 1, to: 1, rows: 63, owner: None })?;
             assert_eq!(read(source)?, &bytes[..source.bytes]);
-            assert!(family.copy_rows(TailCopy { from: 4, to: 4, rows: 63, owner: None }).is_err());
+            assert!(family.copy_rows(TailCopy { from: 11, to: 11, rows: 63, owner: None }).is_err());
             for rows in [1, 63, 64] {
                 library.cuda_zero_bytes(target, target.bytes)?;
                 family.copy_rows(TailCopy { from: 1, to: 3, rows, owner: None })?;
@@ -936,6 +938,53 @@ mod tests {
                 expected[rows * layout.record_bytes as usize..records].fill(0);
                 assert_eq!(read(target)?, expected);
             }
+
+            // Golden readback at 576+13 wraps SWA. Share nine complete pages
+            // and copy the tail from physical page 1 to physical page 3.
+            let source = Placement { slot: 0, pages: vec![0, 2, 4, 5, 6, 7, 8, 9, 10, 1], len: 589 };
+            let mut restored = Placement { slot: 1, pages: source.pages.clone(), len: 0 };
+            restored.pages[9] = 3;
+            library.cuda_zero_bytes(rank.rings.buffer, rank.rings.buffer.bytes)?;
+            library.cuda_zero_bytes(rank.pool.buffer, rank.pool.buffer.bytes)?;
+            library.copy_h2d(swa_source, &bytes[..swa_source.bytes])?;
+            let page = prefix::view(pool, layout.page_bytes, layout.page_bytes)?;
+            library.copy_h2d(page, &bytes[..page.bytes])?;
+            let before = family.resume_state(&source)?;
+            family.capture(MarkSlot(1), &source, source.len)?;
+            family.copy_rows(TailCopy { from: 1, to: 3, rows: 13, owner: None })?;
+            family.restore(Some(MarkSlot(1)), &mut restored, source.len)?;
+            let live = 13 * layout.record_bytes as usize;
+            let open = 13 * bank.channels * 2;
+            let checked = family.check_resume_state(&before, &restored)?;
+            assert_eq!(checked.0, cfg.full_layers() * (live + layout.page_bytes - records + open)
+                + cfg.sliding_layers() * cfg.window * swa_source.bytes);
+            assert_eq!(checked.1, cfg.full_layers() * 9 * layout.page_bytes);
+            let change = |buffer, offset| -> Result<_> {
+                let view = prefix::view(buffer, offset, 1)?;
+                let byte = read(view)?[0];
+                library.copy_h2d(view, &[byte ^ 1])?;
+                Ok((view, byte))
+            };
+            // Ignore uncommitted records, stale staging, and SWA append slack.
+            change(target, live)?;
+            change(destination, open)?;
+            change(swa_plane, swa_plane.bytes / 2 + 13 * swa_source.bytes)?;
+            assert_eq!(family.check_resume_state(&before, &restored)?, checked);
+            for (view, offset, region) in [
+                (pool, layout.page_bytes - 1, "complete page"),
+                (target, live - 1, "Records"),
+                (target, records, "Headers"),
+                (destination, bank.layer_bytes()? + open - 1, "Staging"),
+                (swa_target, 0, "Sliding"),
+                (swa_plane, swa_plane.bytes - 1, "Sliding"),
+            ] {
+                let (byte_view, original) = change(view, offset)?;
+                let error = family.check_resume_state(&before, &restored).unwrap_err();
+                assert!(error.to_string().contains(region), "{error}");
+                library.copy_h2d(byte_view, &[original])?;
+            }
+            restored.pages[9] = 1;
+            assert!(family.check_resume_state(&before, &restored).unwrap_err().to_string().contains("aliases"));
         }
         Ok(())
     }
