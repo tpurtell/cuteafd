@@ -83,6 +83,22 @@ fn prewarm_entries(variant: &str, decode: DecodeShape) -> impl Iterator<Item = G
         .filter(move |entry| decode.exact_graph_rows().contains(&entry.rows))
 }
 
+// Pair opposite widths to keep each graph working set bounded. Every
+// schedule consumes the same window with a suffix after its last commit.
+fn head_schedules(rows: usize, width: usize) -> Result<Vec<Vec<usize>>> {
+    ensure!(matches!(width, 64 | 128), "unsupported dense head sweep width {width}");
+    let mut schedules = Vec::new();
+    for start in (1..=width / 2).step_by(13) {
+        let mut steps: Vec<_> = (start..=(start + 12).min(width / 2))
+            .flat_map(|n| [width + 1 - n, n]).collect();
+        let used = steps.iter().sum::<usize>();
+        ensure!(rows > used, "dense head sweep requires more than {used} real window rows");
+        steps.extend((used..rows).step_by(width).map(|i| (rows - i).min(width)));
+        schedules.push(steps);
+    }
+    Ok(schedules)
+}
+
 fn logits_sha256(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -119,6 +135,21 @@ mod tests {
             let decode = DecodeShape::for_rows(budget).unwrap();
             let expected = trace.iter().copied().filter(|entry| entry.rows <= budget);
             assert!(prewarm_entries(variant, decode).eq(expected));
+        }
+    }
+
+    #[test]
+    fn exact_head_sweep_covers_every_width_on_both_published_windows() {
+        for width in [64, 128] {
+            for rows in [2448, 1974] {
+                let passes = head_schedules(rows, width).unwrap();
+                for steps in &passes {
+                    assert_eq!(steps.iter().sum::<usize>(), rows);
+                    assert!(steps.iter().all(|n| (1..=width).contains(n)));
+                }
+                assert!((1..=width).all(|n| passes.iter().any(|steps| steps.contains(&n))));
+            }
+            assert!(head_schedules(13 * (width + 1), width).is_err());
         }
     }
 
@@ -288,24 +319,47 @@ impl DenseEngine<'_> {
 
     /// Qualification only: compare identical decode shapes without changing the
     /// eager evaluate path or rebuilding the engine's captured backing.
-    pub fn golden_decode_graphs(&mut self, tokens: &[u32], positions: &[usize], chunk: usize)
+    pub fn golden_decode_graphs(&mut self, tokens: &[u32], positions: &[usize], chunk: usize, exact_head_sweep: Option<usize>)
         -> Result<Option<(f64, f64)>> {
-        use crate::shared::speculation::target::{VerifyRequest, VerifyRow};
+        use crate::shared::speculation::target::{AcceptedPrefix, BlockVerifyTarget, VerifyRequest, VerifyRow};
         use sha2::{Digest, Sha256};
+        if exact_head_sweep.is_some() {
+            ensure!(self.graphs.enabled && self.peer.is_none() && !self.has_bms()
+                && TargetHead::configured() == TargetHead::Exact,
+                "dense exact head sweep requires single-rank graphs, non-BMS KV and exact target head");
+        }
         if !self.graphs.enabled { return Ok(None); }
         ensure!(chunk > 0, "dense graph golden requires a nonzero chunk");
+        let sweep = exact_head_sweep.is_some();
         let ready = self.graphs.capture_ready.get();
         let id = self.stream.device.id;
-        let replay_hits = || device::snapshots().iter().filter(|row| row.device == id)
-            .flat_map(|row| row.cycles.values()).map(|cycle| cycle.hits).sum::<u64>();
-        let mut score = |capturing: bool| -> Result<(f64, Vec<u8>)> {
-            self.reset_slot(0)?;
-            self.graphs.capture_ready.set(capturing);
+        let counts = |engine: &Self| -> Result<(u64, u64)> {
+            if sweep {
+                let (_, captures, hits, _) = engine.diagnostic_graph_counts()?.into_iter()
+                    .find(|row| row.0 == id).context("missing exact head golden device counters")?;
+                return Ok((captures, hits));
+            }
+            let hits = device::snapshots().iter().filter(|row| row.device == id)
+                .flat_map(|row| row.cycles.values()).map(|cycle| cycle.hits).sum();
+            Ok((0, hits))
+        };
+        let schedules = if let Some(width) = exact_head_sweep {
+            ensure!(self.decode_rows() == width && self.head_rows() == width,
+                "requested width {width}, admitted decode={} head={}", self.decode_rows(), self.head_rows());
+            head_schedules(tokens.len(), width)?
+        } else { vec![Vec::new()] };
+        let layers = self.cfg.attention.len() as u64;
+        let score = |engine: &mut Self, capturing: bool, speculative: bool, schedule: &[usize]| -> Result<(f64, Vec<u8>)> {
+            engine.reset_slot(0)?;
+            engine.graphs.capture_ready.set(capturing);
             let mut nll = 0.0;
             let mut scored = 0;
+            let mut hashed = 0;
             let mut digest = Sha256::new();
-            let vocab = self.cfg.vocab;
+            let vocab = engine.cfg.vocab;
             let consumer = crate::shared::probe::CallbackRows::new(|position, values: &[f32]| {
+                ensure!(position == hashed && values.len() == vocab, "incomplete dense graph logits at row {hashed}");
+                hashed += 1;
                 for value in values { digest.update(value.to_le_bytes()); }
                 if positions.binary_search(&(position + 1)).is_ok() {
                     nll += crate::shared::golden_scores::scored_nll(values, &[tokens[position + 1]], vocab)?;
@@ -314,44 +368,86 @@ impl DenseEngine<'_> {
                 Ok(())
             });
             let mut first = 0;
-            let max_step = chunk.min(64);
+            let mut steps = schedule.iter();
             while first < tokens.len() {
-                let mut n = max_step.min(tokens.len() - first);
-                if self.has_bms() {
+                let mut n = if sweep { *steps.next().context("incomplete head schedule")? }
+                    else { chunk.min(64).min(tokens.len() - first) };
+                if engine.has_bms() {
                     n = n.min(cuteafd_core::max_verify_drafts(first) + 1);
                 }
                 let piece = &tokens[first..first + n];
                 let rows = piece.iter().enumerate().map(|(offset, &token)| VerifyRow {
                     slot: 0, position: first + offset, token: Some(token) }).collect::<Vec<_>>();
-                let logits = self.decode_device(&[0], VerifyRequest { rows: &rows, tap_sites: &[] })?;
-                if self.has_bms() {
+                let request = VerifyRequest { rows: &rows, tap_sites: &[] };
+                let logits = if speculative {
+                    let mark = engine.checkpoint(&[0])?;
+                    let logits = engine.verify(&mark, request)?.logits;
+                    engine.commit(&mark, &[AcceptedPrefix { slot: 0, rows: n }])?;
+                    logits
+                } else { engine.decode_device(&[0], request)? };
+                ensure!(logits.rows == n, "dense graph physical width changed");
+                if engine.has_bms() {
                     let end = first + n;
                     let identity_pages: Vec<u32> = (0..end.div_ceil(64) as u32).collect();
-                    let pages = if self.slots[0].pages.is_empty() { &identity_pages[..] } else { &self.slots[0].pages[..] };
+                    let pages = if engine.slots[0].pages.is_empty() { &identity_pages[..] } else { &engine.slots[0].pages[..] };
                     let seals = crate::shared::bms_seal::commit_seals(0, pages, 64, first, end)?;
-                    if !seals.is_empty() { self.commit_bms(&seals)?; }
+                    if !seals.is_empty() { engine.commit_bms(&seals)?; }
                 }
                 crate::shared::probe::ScoringRows { consumer: &consumer, position: first }
-                    .record(self.stream.device.library, 0, &logits)?;
+                    .record(engine.stream.device.library, 0, &logits)?;
                 first += n;
             }
             drop(consumer);
+            ensure!(hashed == tokens.len(), "incomplete dense graph logit digest");
             ensure!(scored == positions.len() && scored > 0, "dense graph scoring rows incomplete");
             Ok((nll / scored as f64, digest.finalize().to_vec()))
         };
         let result: Result<(f64, f64, u64)> = (|| {
-            let (off, off_digest) = score(false)?;
-            // A short window may touch each stride only once. Warm every shape
-            // before measuring so capture-only execution cannot pass this oracle.
-            let (_, warm_digest) = score(true)?;
-            ensure!(off_digest == warm_digest, "dense graph warm/off decode logits are not byte-identical");
-            let before = replay_hits();
-            let (on, on_digest) = score(true)?;
-            let after = replay_hits();
-            ensure!(off_digest == on_digest, "dense graph-on/off decode logits are not byte-identical");
-            ensure!(after > before, "dense graph golden measured pass did not replay any executable");
-            println!("dense graph golden: logits_sha256={} rows={}", logits_sha256(&on_digest), tokens.len());
-            Ok((off, on, after - before))
+            let singleton = if sweep {
+                let (_, digest) = score(self, false, false, &vec![1; tokens.len()])?;
+                println!("dense exact head singleton: logits_sha256={} rows={}", logits_sha256(&digest), tokens.len());
+                Some(digest)
+            } else { None };
+            let mut reference = None;
+            let mut hits = 0;
+            for speculative in [false, true].into_iter().take(if sweep { 2 } else { 1 }) {
+                for (pass, schedule) in schedules.iter().enumerate() {
+                    // Each independent window starts from a fresh slot. Retaining all
+                    // preceding width/stride/spec keys can evict the very graphs
+                    // being warmed here. Retire only after a completed measurement,
+                    // never between warm-up and replay or before startup prewarm.
+                    if sweep && reference.is_some() {
+                        self.diagnostic_graph_counts()?;
+                        self.graphs.bank.borrow_mut().cache_clear_drained();
+                    }
+                    let (off, off_digest) = score(self, false, speculative, schedule)?;
+                    if let Some(expected) = &singleton {
+                        ensure!(&off_digest == expected, "dense exact head pass {pass} spec={speculative} differs from singleton");
+                    }
+                    // Warm every shape so capture-only execution cannot pass.
+                    let (_, warm_digest) = score(self, true, speculative, schedule)?;
+                    ensure!(off_digest == warm_digest, "dense graph warm/off decode logits are not byte-identical");
+                    let (captures, before) = counts(self)?;
+                    let (on, on_digest) = score(self, true, speculative, schedule)?;
+                    let (after_captures, after) = counts(self)?;
+                    let replays = after.checked_sub(before).context("dense replay counters regressed")?;
+                    ensure!(off_digest == on_digest, "dense graph-on/off decode logits are not byte-identical");
+                    ensure!(replays > 0, "dense graph golden measured pass did not replay any executable");
+                    if sweep {
+                        ensure!(replays == schedule.len() as u64 * layers,
+                            "exact head measured pass {pass} spec={speculative}: {replays} replays for {} steps x {layers} layers",
+                            schedule.len());
+                        ensure!(captures == after_captures,
+                            "exact head measured pass {pass} spec={speculative}: captures changed {captures} -> {after_captures}");
+                        println!("dense exact head pass={pass} spec={speculative} active={schedule:?} hits={replays} captures=0");
+                    }
+                    hits += replays;
+                    reference.get_or_insert((off, on, on_digest));
+                }
+            }
+            let (off, on, digest) = reference.context("empty dense graph schedule")?;
+            println!("dense graph golden: logits_sha256={} rows={}", logits_sha256(&digest), tokens.len());
+            Ok((off, on, hits))
         })();
         self.graphs.capture_ready.set(ready);
         let (off, on, replays) = result?;
