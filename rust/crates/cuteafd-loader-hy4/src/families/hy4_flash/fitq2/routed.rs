@@ -15,7 +15,7 @@ use cuteafd_loader_placement::serving_capacity::{
     exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
 };
 use cuteafd_loader_plan::plan::fitq_bank::{
-    a8_programs, load_installed_manifests, offline_capacity_manifest, package_root_beside,
+    bank_ships_a8, load_installed_manifests, offline_capacity_manifest, package_root_beside,
     pkg_root_has_spark_layouts, spark_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
 };
 use serde_json::Value;
@@ -89,13 +89,13 @@ impl RoutedBank {
         for dir in spark_dirs().filter(|_| sparks_installed) {
             ensure!(dir.is_dir(), "this build has no expert programs for one of {sparks} Sparks: {} is missing", dir.display());
         }
-        let card_a8 = ships_a8(prefill, std::iter::once(card_dir.clone()), &capacities)?;
+        let card_a8 = bank_ships_a8(prefill, std::iter::once(card_dir.clone()), &capacities)?;
         let card_prefill = prefill.routed_for(Some(Exl3Codebook::FitqF32), card_a8)?;
         let spark_prefill = if sparks == 0 { Policy::Exact } else {
             match routed {
                 // A Spark without local layouts here checks its own INT8 programs when it loads.
                 Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true,
-                    !sparks_installed || ships_a8(prefill, spark_dirs(), &capacities)?)?,
+                    !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?)?,
                 // The two-code packages have no INT8 programs for Sparks.
                 Fitq2RoutedPrograms::Paired(pair) =>
                     prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, false)?,
@@ -177,20 +177,6 @@ impl RoutedBank {
             Ok((layer, catalog.routed_layer(view, layer, at, prefill.routed(), self.tile_order)?))
         }).collect()
     }
-}
-
-/// Whether the layouts of `dirs` hold the INT8 programs of these capacities. A build with only some of them is
-/// broken: it is refused, so that it does not prefill in 16 bits unnoticed.
-fn ships_a8(prefill: Request, dirs: impl Iterator<Item = PathBuf>, capacities: &[u32]) -> Result<bool> {
-    if prefill.routed() == Request::Exact { return Ok(false); }
-    let mut programs = Vec::new();
-    for dir in dirs { programs.extend(a8_programs(&dir, capacities)?); }
-    if programs.iter().all(|(_, installed)| !installed) { return Ok(false); }
-    if let Some((missing, _)) = programs.iter().find(|(_, installed)| !installed) {
-        anyhow::bail!("this build has only some of the INT8 prefill programs it needs: {} is missing; {}=exact prefills \
-            in 16 bits", missing.display(), fitq_prefill::KEY);
-    }
-    Ok(true)
 }
 
 /// Refuses the package that has no programs for Sparks. The coordinator and every Spark check it.

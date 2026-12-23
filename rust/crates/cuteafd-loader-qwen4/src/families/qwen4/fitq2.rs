@@ -78,7 +78,7 @@ use cuteafd_loader_placement::{
     },
 };
 use cuteafd_loader_plan::plan::fitq_bank::{
-    self, layout_ships_a8, load_installed_manifests, package_root_beside, pkg_root_has_spark_layouts, OfflineRecipe,
+    self, bank_ships_a8, load_installed_manifests, package_root_beside, pkg_root_has_spark_layouts, OfflineRecipe,
     RoutedLayout, TileOrder,
 };
 use serde_json::Value;
@@ -1829,15 +1829,8 @@ pub fn spark_census_workspace_bound(
     })
 }
 
-/// Shared all-rank A8 availability and prefill policy resolver used identically by BOTH
-/// [`verify_program_bank`] and [`Qwen4Fitq2MemoryTable::build`].
-///
-/// When `pkg_root` is `Some(root)` and exists on disk, A8 prefill is considered available
-/// only when EVERY active RTX/Spark rank ships all required `m<cap>-a8/v41_exl3.json`
-/// manifests (so asymmetric Spark banks where rank 0 has A8 and rank 1 is A16-only
-/// consistently resolve to A16 in Auto mode and refuse forced Int8 in both verification
-/// and memory sizing). When no installed package directory is present on disk, offline
-/// census capabilities are used.
+/// Verification and memory sizing use the same installed programs. Offline
+/// census and coordinator-only packages retain the expected remote capabilities.
 pub(super) fn resolve_bank_prefill_policy(
     catalog: &Qwen4Fitq2Catalog,
     topology: &Qwen4Fitq2Topology,
@@ -1846,55 +1839,30 @@ pub(super) fn resolve_bank_prefill_policy(
     request: Request,
     spark_reply: SparkReplyFormat,
 ) -> Result<ResolvedFitq2Prefill> {
-    let installed_root = pkg_root.filter(|root| root.is_dir());
-
-    let rtx_ships_a8 = if topology.onboard_layers > 0 {
-        match installed_root {
-            Some(root) => {
-                let mut all_have_a8 = true;
-                for rank in 0..topology.rtx_ranks {
-                    let part = topology.rtx_partition(&catalog.geometry, rank)?;
-                    if !layout_ships_a8(&root.join(&part.layout_name), capacities)? {
-                        all_have_a8 = false;
-                        break;
-                    }
-                }
-                all_have_a8
-            }
-            None => true,
-        }
-    } else {
-        false
+    // Only inspect programs the launch can use. This also handles explicit
+    // rtx:exact, wide decode and checkpoint activation restrictions.
+    let eligible = resolve_prefill_policy(catalog, topology, request, true, true, spark_reply)?;
+    let Some(root) = pkg_root.filter(|root| root.is_dir()) else {
+        return Ok(eligible);
     };
 
-    let spark_ships_a8 = if topology.has_spark_layers() {
-        let local_spark_root = match installed_root {
-            Some(root) if pkg_root_has_spark_layouts(root, topology.spark_ranks)? => Some(root),
-            _ => None,
-        };
-        match local_spark_root {
-            Some(root) => {
-                let mut all_have_a8 = true;
-                for rank in 0..topology.spark_ranks {
-                    let part = topology.spark_partition(&catalog.geometry, rank)?;
-                    if !layout_ships_a8(&root.join(&part.layout_name), capacities)? {
-                        all_have_a8 = false;
-                        break;
-                    }
-                }
-                all_have_a8
-            }
-            // Offline census (or SM120-only coordinator build without local SM121
-            // `tp{spark_ranks}-rank*` layouts) carries SM121 A8 manifests only for eligible pairs
-            // and for every slot package.
-            None => catalog.routed.abi() == Fitq2RoutedAbi::Slots
-                || cuteafd_loader_io::formats::exl3_storage::fitq_supports_spark_a8(
-                    catalog.routed.bits(),
-                ),
-        }
-    } else {
-        false
-    };
+    // RTX ranks share one layout. Spark ranks each have their own.
+    let rtx_ships_a8 = !eligible.rtx_routed.is_int8()
+        || bank_ships_a8(
+            request,
+            std::iter::once(root.join(topology.rtx_partition(&catalog.geometry, 0)?.layout_name)),
+            capacities,
+        )?;
+    let spark_ships_a8 = eligible.spark_routed != Some(Policy::Int8)
+        || !pkg_root_has_spark_layouts(root, topology.spark_ranks)?
+        || bank_ships_a8(
+            request,
+            (0..topology.spark_ranks)
+                .map(|rank| Ok(root.join(topology.spark_partition(&catalog.geometry, rank)?.layout_name)))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter(),
+            capacities,
+        )?;
 
     resolve_prefill_policy(
         catalog,
@@ -5532,12 +5500,8 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
         Ok(())
     }
 
-    /// Review #3727 Finding 3: asymmetric Spark ranks (rank 0 ships A8 + A16, another active
-    /// rank ships A16-only) on an eligible legacy pair (`fq2+fq3`) must consistently select A16
-    /// in BOTH `verify_program_bank` and `Qwen4Fitq2MemoryTable::build` in Auto mode, and refuse
-    /// forced `Int8` in both.
     #[test]
-    fn asymmetric_spark_a8_ranks_consistently_select_a16_in_auto_mode() -> Result<()> {
+    fn asymmetric_spark_a8_ranks_name_the_missing_program() -> Result<()> {
         let snap_dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(
             snap_dir.path(),
@@ -5546,7 +5510,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
         let catalog =
             Qwen4Fitq2Catalog::open(&CheckpointView::select(snap_dir.path(), CoreView::Original)?)?;
 
-        for (sparks, stripped_rank) in [(2usize, 1usize), (4usize, 3usize)] {
+        for (sparks, stripped_rank) in [(2usize, 0usize), (4usize, 3usize)] {
             let bank_dir = tempfile::tempdir()?;
             let manifest = install_fitq2_program_bank(
                 bank_dir.path(),
@@ -5557,7 +5521,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
                 true,
             )?;
 
-            // Strip all `m*-a8` directories from `stripped_rank` only (rank 0 still ships A8!).
+            // Strip all `m*-a8` directories from `stripped_rank` only.
             let pkg_root = bank_dir.path().join("exl3").join(catalog.package_name());
             let rank_dir = pkg_root.join(format!("tp{sparks}-rank{stripped_rank}"));
             for entry in fs::read_dir(&rank_dir)? {
@@ -5574,63 +5538,24 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             let topo =
                 Qwen4Fitq2Topology::new(1, sparks, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
 
-            // Auto mode: BOTH verification and memory sizing succeed and select A16 (`Policy::Exact`).
-            let verified = verify_program_bank(
-                &catalog,
-                &topo,
-                &manifest,
-                Request::Auto,
-                SparkReplyFormat::Bf16,
-                &[188],
-            )?;
-            let table = Qwen4Fitq2MemoryTable::build(
-                &catalog,
-                &topo,
-                None,
-                Request::Auto,
-                Some(&manifest),
-                SparkReplyFormat::Bf16,
-            )?;
-            assert_eq!(
-                verified.resolved_prefill.spark_routed,
-                Some(Policy::Exact),
-                "sparks={sparks}: verify_program_bank must fall back to A16 on asymmetric bank"
-            );
-            assert_eq!(
-                table.resolved_prefill.spark_routed,
-                Some(Policy::Exact),
-                "sparks={sparks}: memory table must match verify_program_bank A16 fallback"
-            );
-            assert_eq!(verified.resolved_prefill, table.resolved_prefill);
-            for s in &table.spark_ranks {
-                assert_eq!(s.prefill_policy, Policy::Exact);
+            for request in [Request::Auto, Request::Int8, Request::Exact] {
+                let verified = verify_program_bank(
+                    &catalog, &topo, &manifest, request, SparkReplyFormat::Bf16, &[188],
+                ).map(|v| v.resolved_prefill);
+                let table = Qwen4Fitq2MemoryTable::build(
+                    &catalog, &topo, None, request, Some(&manifest), SparkReplyFormat::Bf16,
+                ).map(|t| t.resolved_prefill);
+                for result in [verified, table] {
+                    if request == Request::Exact {
+                        assert_eq!(result?.spark_routed, Some(Policy::Exact));
+                    } else {
+                        let error = format!("{:#}", result.unwrap_err());
+                        assert!(error.contains(&format!("tp{sparks}-rank{stripped_rank}/m"))
+                            && error.contains("-a8/v41_exl3.json")
+                            && error.contains("EXL3_PREFILL=exact"), "{error}");
+                    }
+                }
             }
-
-            // Forced Int8: BOTH verification and memory sizing refuse the asymmetric bank.
-            assert!(
-                verify_program_bank(
-                    &catalog,
-                    &topo,
-                    &manifest,
-                    Request::Int8,
-                    SparkReplyFormat::Bf16,
-                    &[188],
-                )
-                .is_err(),
-                "sparks={sparks}: verify_program_bank must refuse forced Int8 when rank {stripped_rank} lacks A8"
-            );
-            assert!(
-                Qwen4Fitq2MemoryTable::build(
-                    &catalog,
-                    &topo,
-                    None,
-                    Request::Int8,
-                    Some(&manifest),
-                    SparkReplyFormat::Bf16,
-                )
-                .is_err(),
-                "sparks={sparks}: memory table must refuse forced Int8 when rank {stripped_rank} lacks A8"
-            );
         }
         Ok(())
     }
