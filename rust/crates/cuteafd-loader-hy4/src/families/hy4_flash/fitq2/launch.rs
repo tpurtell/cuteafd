@@ -1,0 +1,116 @@
+//! One launch of a FITQ 2.0 package: its catalog and every program it runs, checked from files.
+//!
+//! The memory plan and the server both open it, so they refuse the same launches, and what the plan prices is what
+//! the server loads.
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{SparkExecutions, SparkReplyFormat};
+use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
+use cuteafd_loader_placement::plan::fitq_prefill::Request;
+
+use super::dense::{DensePrograms, DenseRows};
+use super::routed::{RoutedBank, RoutedRequest};
+use super::{Catalog, Exl3Codebook};
+use crate::families::hy4_flash::weight_layout::CoordinatorWeights;
+use crate::placement::families::hy4_flash::{layer_modes, LocalBacking, LocalPackage};
+
+#[derive(Debug, Clone, Copy)]
+pub struct LaunchRequest<'a> {
+    /// The installed `PROGRAMS.json`; the experts' programs lie beside it.
+    pub programs: &'a Path,
+    pub gpus: usize,
+    pub attention: AttentionPlacement,
+    /// Sparks that share the experts; 0 when the cards hold every layer.
+    pub sparks: usize,
+    pub rows: DenseRows,
+    /// `EXL3_PREFILL`.
+    pub prefill: Request,
+    pub prefill_reply: SparkReplyFormat,
+}
+
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub view: CheckpointView,
+    pub catalog: Arc<Catalog>,
+    pub dense: DensePrograms,
+    pub bank: RoutedBank,
+}
+
+impl Launch {
+    pub fn open(checkpoint: &Checkpoint, catalog: Arc<Catalog>, request: &LaunchRequest<'_>) -> Result<Self> {
+        let LaunchRequest { programs: path, gpus, attention, sparks, rows, prefill, prefill_reply } = *request;
+        ensure!(matches!(gpus, 1 | 2), "Hy4-flash runs on 1 or 2 cards, not on {gpus}");
+        let view = checkpoint.view.as_ref().context("not a FITQ 2.0 package")?;
+        let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
+        prefill.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let programs = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+        let modes = layer_modes(&catalog.cfg, gpus, attention);
+        let dense = DensePrograms::resolve(&catalog, manifest, &programs, &modes, gpus, rows, prefill.fitq_core())?;
+        let bank = RoutedBank::open(view, &catalog, &RoutedRequest { programs: path, cards: gpus, sparks,
+            rows: rows.most(), decode_rows: rows.decode, prefill, prefill_reply })?;
+        Ok(Self { view: view.clone(), catalog, dense, bank })
+    }
+
+    /// What the cards allocate for the experts of the first 0, 1, 2, ... routed layers.
+    pub fn card_backings(&self) -> Result<LocalPackage> {
+        let layers = self.catalog.cfg.routed_layers();
+        let [scratch, output] = self.bank.card_workspace()?;
+        let cards = (0..self.bank.cards).map(|rank| self.bank.card_layers(&self.view, &self.catalog, rank, &layers))
+            .collect::<Result<Vec<_>>>()?;
+        let backings = (0..=layers.len()).map(|count| {
+            if count == 0 { return Ok(Vec::new()); }
+            cards.iter().enumerate().map(|(gpu, staged)| Ok(LocalBacking {
+                gpu,
+                layers: layers[..count].to_vec(),
+                arena: rank_arena_layout(gpu as i32, "fitq2", &plans(&staged[..count]))?,
+                workspace: vec![("scratch.0".into(), scratch as u64), ("output".into(), output as u64)],
+                // The engine adds the halves of two cards in its own scratch, as for every Hy4-flash checkpoint.
+                tp2_rows: None,
+            })).collect()
+        }).collect::<Result<_>>()?;
+        Ok(LocalPackage::Installed { backings })
+    }
+
+    /// The experts' arena on Spark `rank` for the last `n` routed layers, by `n`.
+    pub fn spark_arenas(&self, rank: usize) -> Result<Vec<u64>> {
+        let staged = self.bank.spark_layers(&self.view, &self.catalog, rank, &self.catalog.cfg.routed_layers())?;
+        (0..=staged.len()).map(|n| {
+            if n == 0 { return Ok(0); }
+            Ok(rank_arena_layout(0, "spark-fitq2", &plans(&staged[staged.len() - n..]))?.bytes() as u64)
+        }).collect()
+    }
+
+    /// What the executions of Spark `rank` allocate.
+    pub fn spark_workspace(&self, rank: usize, executions: &SparkExecutions) -> Result<u64> {
+        self.bank.spark_workspace(rank, executions)?.total().context("Spark workspace overflow")
+    }
+
+    /// The weights of the first card, or with no expert layer on it, those of the first Spark beside its dense part.
+    pub fn accounting(&self, target: &CoordinatorWeights, onboard: usize) -> Result<ResidentAccounting> {
+        let layers = self.catalog.cfg.routed_layers();
+        let staged = if onboard == 0 { self.bank.spark_layers(&self.view, &self.catalog, 0, &layers)? }
+            else { self.bank.card_layers(&self.view, &self.catalog, 0, &layers[..onboard])? };
+        let mut accounting = resident_accounting(&[], &self.dense.cards[0].staging.native, &plans(&staged))?;
+        // Everything the arena holds in plain numbers: exact tensors, and matrices decoded while loading.
+        let plain = (target.arena.payload_bytes() as u64).checked_sub(accounting.dense_matrix_bytes.total()?)
+            .context("the target arena is smaller than its encoded matrices")?;
+        let padding = target.arena.padding_bytes() as u64;
+        accounting.total_resident_bytes += plain + padding - accounting.dense_arena_alignment_bytes;
+        accounting.exact_bytes = plain;
+        accounting.dense_arena_alignment_bytes = padding;
+        accounting.validate()?;
+        Ok(accounting)
+    }
+}
+
+fn plans(staged: &[(usize, RoutedLayerStaging)]) -> Vec<&RoutedLayerStaging> {
+    staged.iter().map(|(_, plan)| plan).collect()
+}
+
+#[cfg(test)]
+mod tests;

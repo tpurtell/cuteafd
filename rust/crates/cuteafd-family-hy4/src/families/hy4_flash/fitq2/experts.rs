@@ -96,4 +96,4 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

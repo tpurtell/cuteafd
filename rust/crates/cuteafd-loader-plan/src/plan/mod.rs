@@ -1698,7 +1698,13 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             rtx_gpus,
             attention_placement: report.attention_placement,
         };
-        if let Some(accounting) = family.fitq2_dense_accounting(&ctx)? {
+        if family.fitq2_family_layout() {
+            // A tensor without a program is listed already.
+            if report.components.iter().any(|component| component.status == Status::MissingKernel) { return Ok(report); }
+            report.hints.retain(|h| h.what != fitq2::UNAVAILABLE_HINT);
+            report.placement_supported = true;
+            report.fits = true;
+        } else if let Some(accounting) = family.fitq2_dense_accounting(&ctx)? {
             if inventory.routed_bytes != 0 || inventory.dense_slices.is_none() {
                 return Err(anyhow::anyhow!("dense FITQ admission requires native dense slices and zero experts").into());
             }
@@ -1814,7 +1820,11 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         }),
     }
 
-    let census = input.census.get_or_init(|| report_census(checkpoint, family, model, modelopt));
+    // The family's own catalog has listed the components of such a package.
+    let fitq2_layout = native_fitq.is_some() && family.fitq2_family_layout();
+    let census = input.census.get_or_init(|| if fitq2_layout {
+        ReportCensus { mapped_only: model.mapped_only_table_placement(checkpoint), ..Default::default() }
+    } else { report_census(checkpoint, family, model, modelopt) });
     report.unclassified = census.unclassified.clone();
     let ReportCensus { mapped_names, ref mapped_only, scales, scale_bytes, table_bytes, .. } = *census;
     report.mapped_placement = if let Some(mapped) = mapped_only {
@@ -1893,6 +1903,16 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             rejected,
             rejections,
         });
+    }
+    if fitq2_layout {
+        for part in &mut report.components {
+            if (part.component == Component::Vision && report.vision == MediaMode::Off) || !ownership.includes(part.component) {
+                if part.component == Component::Vision { report.disabled_media_bytes += part.bytes; }
+                (part.status, part.bytes) = (Status::Disabled, 0);
+            } else if part.status == Status::Planned {
+                part.status = Status::Ready;
+            }
+        }
     }
     place(&mut report, options, spec, model, &census.routed_operands);
     if let Some(layout_options) = &options.layout {
@@ -2340,7 +2360,9 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
                 });
             }
             // An inventory-only FITQ plan cannot become executable by retrying other Spark counts.
-            if requested.fitq2.as_ref().is_some_and(|f| f.resident_accounting.is_none()) || requested.wip_launchable() {
+            let inventory_only = requested.fitq2.as_ref().is_some_and(|f| f.resident_accounting.is_none())
+                && !input.family().is_some_and(|family| family.fitq2_family_layout());
+            if inventory_only || requested.wip_launchable() {
                 return Ok(requested);
             }
             Ok(requested)

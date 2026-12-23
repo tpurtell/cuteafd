@@ -476,15 +476,17 @@ fn slices_and_views_have_hand_computed_sizes() -> Result<()> {
     Ok(())
 }
 
-/// `cuteafd plan` shows every part and does not start; what has no program is named.
+/// `cuteafd plan` shows every part, and names what has no program.
 #[test]
-fn the_plan_shows_the_package_and_stays_planned() -> Result<()> {
+fn the_plan_shows_every_part_of_the_package() -> Result<()> {
     use cuteafd_loader_plan::plan::{render, spec::Component, PlanInput, PlanOptions, RuntimeStatus, Status};
     let options = PlanOptions { inventory_host_memory: Some((16 << 30, 8 << 30)), ..Default::default() };
     let input = PlanInput::open_with_families(package().snapshot(), crate::FAMILIES)?;
     let report = input.plan_spark_count(&options, 6, Some(2))?;
-    assert_eq!((report.family.as_deref(), report.runtime), (Some("hy4_flash"), Some(RuntimeStatus::Planned)));
-    assert!(!report.fits && !report.executable() && !report.wip_launchable() && report.config_error.is_none());
+    // Without the second checkpoint the tables are missing.
+    assert_eq!((report.family.as_deref(), report.runtime), (Some("hy4_flash"), Some(RuntimeStatus::Serving)));
+    assert!(!report.fits && !report.executable());
+    assert!(report.config_error.as_ref().is_some_and(|error| error.contains("FP8 Engram")), "{:?}", report.config_error);
     let part = |component| report.components.iter().find(|part| part.component == component).unwrap();
     // The BF16 tables: 160 rows of 96 values at 4 layers.
     let tables = part(Component::MappedTable);
@@ -499,11 +501,9 @@ fn the_plan_shows_the_package_and_stays_planned() -> Result<()> {
     assert_eq!(report.components.iter().map(|part| part.bytes).sum::<u64>(), inventory.stored_bytes);
     assert_eq!(inventory.dense_slices.as_ref().unwrap().len(), 334);
     let text = render(&report);
-    for want in ["native FITQ inventory only", "mapped_table", "int8row x1", "FITQ plain8", "FITQ fq6"] {
+    for want in ["mapped_table", "int8row x1", "FITQ plain8", "FITQ fq6"] {
         assert!(text.contains(want), "{want} not in\n{text}");
     }
-    let error = format!("{:#}", input.family_model().err().unwrap());
-    assert!(error.contains("cannot start from a FITQ 2.0 package yet"), "{error}");
 
     // A layer with more codes than the routed programs take, and an encoded drafter.
     let five = |record: &str| match record { GATE_UP => Some("fq4"), DOWN => Some("fq6"), _ => None };

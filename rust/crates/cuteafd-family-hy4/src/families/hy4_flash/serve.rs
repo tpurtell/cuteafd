@@ -15,10 +15,11 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{chat::hy4_flash::Hy4Encoding, ModelEncoding, ModelProfile, NativeRequest};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_engine::prefix::PrefixFamily;
-use cuteafd_loader_hy4::{families::hy4_flash::admission, families::hy4_flash::admission::Coordinator, families::hy4_flash::admission::FactsRequest, families::hy4_flash::second_source, families::hy4_flash::Hy4FlashConfig, placement::families::hy4_flash as hy4_place, placement::families::hy4_flash::AdmittedHy4, placement::families::hy4_flash::Hy4Inputs};
+use cuteafd_loader_hy4::{families::hy4_flash::admission, families::hy4_flash::admission::Coordinator, families::hy4_flash::admission::Experts, families::hy4_flash::admission::FactsRequest, families::hy4_flash::second_source, families::hy4_flash::Hy4FlashConfig, placement::families::hy4_flash as hy4_place, placement::families::hy4_flash::AdmittedHy4, placement::families::hy4_flash::Hy4Inputs};
 use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::PrefillShape, placement::planner::Phase, placement::planner::Receipt, placement::planner::Recipe, placement::planner::ResolvedPlan, placement::ArchContext, placement::AttentionPlacement, placement::Onboard, plan::Checkpoint};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader_hy4::families::hy4_flash::{fitq2::dense::DenseRows, records::KvFormats};
+use cuteafd_loader_hy4::families::hy4_flash::{fitq2::{dense::DenseRows, launch::{Launch, LaunchRequest}}, records::KvFormats};
+use super::fitq2::experts::CardExperts;
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -51,7 +52,7 @@ pub struct ServeArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// `EXL3_PREFILL`: what the dense core of a FITQ 2.0 package prefills with (`auto`: INT8). Decode runs at 16 bits.
+    /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with on the cards (`auto`: INT8). Sparks and decode run at 16 bits.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     #[arg(long, default_value_t = 0)]
@@ -647,8 +648,29 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 );
             }
 
-            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_hy4::FAMILIES)?;
             let model = cuteafd_loader_hy4::plan::families::hy4_flash::Model::open(&checkpoint)?;
+            let catalog = model.fitq2.is_none().then(|| cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+                &view, cuteafd_loader_hy4::FAMILIES)).transpose()?;
+            let replies = cuteafd_core::spark_reply::requested();
+            // The programs of a FITQ 2.0 package, checked before anything is loaded.
+            let launch = model.fitq2.clone().map(|catalog| {
+                ensure!(worker_args.expert_package.is_none(),
+                    "--expert-package names one EXL3 layout; a FITQ 2.0 package takes its programs from beside --manifest");
+                Launch::open(&checkpoint, catalog, &LaunchRequest {
+                    programs: &worker_args.manifest,
+                    gpus,
+                    attention: attention_placement,
+                    sparks: worker_args.peers.len(),
+                    rows: DenseRows { prefill: usize::try_from(prefill.unit_rows)?, decode: decode_rows },
+                    prefill: worker_args.exl3_prefill,
+                    prefill_reply: replies.prefill(false),
+                })
+            }).transpose()?;
+            let experts = match (&launch, &catalog) {
+                (Some(launch), _) => Experts::Fitq2(launch),
+                (None, Some(catalog)) => Experts::Exl3(catalog),
+                (None, None) => anyhow::bail!("Hy4-flash checkpoint has no routed experts"),
+            };
             let routed_layers = cfg.routed_layers();
             let onboard_req = worker_args.rtx_expert_layers.resolve(routed_layers.len());
             if let Onboard::Layers(n) = onboard_req {
@@ -709,8 +731,6 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .enumerate()
                 .map(|(rank, sample)| pending_code_allowance(sample, rank, gpus == 2))
                 .collect();
-            let fitq2 = super::fitq2::dense::resolve(&checkpoint, &worker_args.manifest, gpus,
-                DenseRows { prefill: unit_rows, decode: decode_rows }, worker_args.exl3_prefill)?;
             let peer_strings: Vec<String> = worker_args.peers.iter().map(ToString::to_string).collect();
             let spark_bytes = if peer_strings.is_empty() {
                 Vec::new()
@@ -723,13 +743,12 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 HostBudget::Bytes(bytes) => Some(bytes),
             };
             let shape = PrefillShape { rows: prefill.unit_rows, waves: prefill.waves };
-            let replies = cuteafd_core::spark_reply::requested();
             let resident_weight_limit = Some(crate::shared::memory::budget::resident_weight_limit());
 
             // Shared contract admission: identical `Hy4Inputs::admit` solver as `cuteafd plan --layout`.
             let facts_req = FactsRequest {
                 checkpoint: &checkpoint,
-                catalog: &catalog,
+                experts,
                 cfg: &cfg,
                 model_core: &model.core,
                 dfly2: worker_args.dfly2 == Some(true),
@@ -740,7 +759,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 coordinator: Coordinator::Measured { samples, loaded_code },
                 attention: attention_placement,
                 spark_ranks: worker_args.peers.len(),
-                spark_bytes,
+                spark_bytes: spark_bytes.clone(),
                 prefill: shape,
                 decode_rows: u32::try_from(decode_rows)?,
                 context_tokens: worker_args.max_context.unwrap_or(0) as u64,
@@ -851,6 +870,16 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let onboarded_layers = routed_layers[..onboard_count].to_vec();
             let spark_layers = routed_layers[onboard_count..].to_vec();
 
+            // The cards' experts, checked against their programs and the admitted memory.
+            let check_cards = |admitted: &AdmittedHy4, layers: &[usize]| -> Result<Vec<CardExperts>> {
+                let Some(launch) = &launch else { return Ok(Vec::new()) };
+                let budgets = (0..gpus).map(|gpu| Ok(usize::try_from(admitted.solved.budgets[gpu].available()?)?))
+                    .collect::<Result<Vec<_>>>()?;
+                super::fitq2::experts::check_cards(&launch.view, &launch.catalog, &launch.bank, layers, &device_ids, &budgets)
+            };
+            let mut card_experts = check_cards(&admitted, &onboarded_layers)?;
+            let checked_layers = onboarded_layers.len();
+
             // Admit and bootstrap Spark workers for non-onboarded routed layers and/or Spark
             // Remote Engram BEFORE logging final host/device budgets or allocating GPU / THP
             // buffers, so pre-commit `auto` `DeclinedAndReleased` cleanly reconciles `(inputs,
@@ -876,22 +905,32 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     spark_ranks: admission_peers.len(),
                     prefill_lanes: hy4_place::LANES,
                 };
+                use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
                 let model_adm = spark_model(
-                    &cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?,
+                    &match &catalog {
+                        Some(catalog) => SparkBackend::for_catalog(catalog)?,
+                        None => SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(ExpertGeometry::HY4_FLASH)),
+                    },
                     capacity_rows,
                     decode_rows,
                     prefill.unit_rows,
                     prefill.waves,
                 )?;
-                let mut admission = SparkAdmission::plan_view(
-                    &view,
-                    ExpertGeometry::HY4_FLASH,
-                    Some(&catalog),
-                    &working,
-                    admission_peers.len(),
-                    model_adm,
-                    None,
-                )?;
+                let mut admission = match &launch {
+                    Some(launch) => {
+                        let budgets = spark_bytes.iter().map(|&bytes| Ok(usize::try_from(bytes)?)).collect::<Result<Vec<_>>>()?;
+                        super::fitq2::experts::admit_sparks(&view, &launch.catalog, &launch.bank, &working, model_adm, &budgets)?
+                    }
+                    None => SparkAdmission::plan_view(
+                        &view,
+                        ExpertGeometry::HY4_FLASH,
+                        catalog.as_ref(),
+                        &working,
+                        admission_peers.len(),
+                        model_adm,
+                        None,
+                    )?,
+                };
                 if let Some(sessions) = engram_plan.engram_sessions.as_deref() {
                     ensure!(
                         sessions.len() == admission_peers.len(),
@@ -941,6 +980,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
 
             let onboard_count = admitted.onboard;
             let onboarded_layers = routed_layers[..onboard_count].to_vec();
+            if onboarded_layers.len() != checked_layers { card_experts = check_cards(&admitted, &onboarded_layers)?; }
             let pool_tokens = admitted.solved.pool_tokens;
             let chosen_pages = usize::try_from(pool_tokens / admitted.solved.pool_page_rows)?;
             let served_context = usize::try_from(admitted.solved.served_context())?;
@@ -997,12 +1037,15 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             // Use the same ordered reduction on singleton decode and multi-row verify.
             let onboarded: Vec<Option<Exl3Tp2<'_>>> = if onboarded_layers.is_empty() {
                 (0..gpus).map(|_| None).collect()
+            } else if let Some(launch) = &launch {
+                super::fitq2::experts::mount_cards(&devices, &launch.view, &launch.bank, card_experts)?
             } else {
+                let catalog = catalog.as_ref().context("Hy4-flash checkpoint has no routed experts")?;
                 let expert_pkg = resolve_expert_package(
                     &worker_args.native_lib,
                     worker_args.expert_package.as_deref(),
                     gpus,
-                    &catalog,
+                    catalog,
                 )?;
                 let avail: Vec<usize> = (0..gpus)
                     .map(|gpu| Ok(usize::try_from(admitted.solved.budgets[gpu].available()?)?))
@@ -1010,7 +1053,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 if gpus == 1 {
                     let w = Exl3Tp2::load_whole_weights(
                         devices[0],
-                        &catalog,
+                        catalog,
                         &expert_pkg,
                         onboarded_layers.clone(),
                         capacity_rows,
@@ -1021,7 +1064,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 } else {
                     let [w0, w1] = Exl3Tp2::load_pair_weights(
                         [devices[0], devices[1]],
-                        &catalog,
+                        catalog,
                         cuteafd_core::ExpertGeometry::HY4_FLASH,
                         [expert_pkg.as_path(), expert_pkg.as_path()],
                         onboarded_layers.clone(),
@@ -1061,7 +1104,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 engram_session,
                 effective_engram_warm,
                 inputs.target_prefill.as_ref(),
-                fitq2.as_ref(),
+                launch.as_ref().map(|launch| &launch.dense),
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
                 let config = cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?
@@ -1520,6 +1563,7 @@ mod tests {
             targets: vec![target],
             fused_mul1_head: false,
             target_prefill: None,
+            fitq2: None,
             target_mount_load: Default::default(),
             draft: None,
             placement: AttentionPlacement::Heads,

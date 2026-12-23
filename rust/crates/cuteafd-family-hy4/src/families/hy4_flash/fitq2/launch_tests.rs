@@ -1,0 +1,102 @@
+//! What `cuteafd plan` counts for a FITQ 2.0 package is what the server binds.
+use super::experts::{admit_sparks, check_cards};
+use crate::families::hy4_flash::serve::spark_model;
+use anyhow::{Context, Result};
+use cuteafd_core::{memory_layout::{Category, DeviceLayout}, Exl3RowPolicy, ExpertGeometry};
+use cuteafd_loader_hy4::families::hy4_flash::fitq2::{dense::DenseRows, fixture::{self, Installed}, launch::{Launch, LaunchRequest}, Catalog};
+use cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_arenas;
+use cuteafd_loader_hy4::placement::families::hy4_flash::layer_modes;
+use cuteafd_loader_placement::{placement::{AttentionPlacement, SparkWorkingSet}, plan::{checkpoint::Checkpoint, fitq_prefill::Request}};
+use cuteafd_loader_plan::plan::{layout::LayoutOptions, spark_executions::SparkBackend, spec::DraftOwnership, testing::SimulatedHost,
+    ExpertPlacement, MediaMode, PlanInput, PlanOptions, PlanReport};
+use std::sync::Arc;
+
+fn plan(installed: &Installed, [gpus, sparks]: [usize; 2]) -> Result<PlanReport> {
+    let mut host = SimulatedHost::raptor();
+    host.gpu_count = gpus;
+    let layout = LayoutOptions { workspace_manifest: Some(installed.programs.clone()), tp2_dflash: gpus == 2, ..host.layout() };
+    Ok(PlanInput::open_view_with_families(&installed.view, cuteafd_loader_hy4::FAMILIES)?.plan(&PlanOptions {
+        coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::from_spark_ranks(sparks),
+        draft_ownership: Some(DraftOwnership::BundledDfly2), decode_rows: Some(64), vision: MediaMode::Auto, layout: Some(layout),
+        ..Default::default() })?)
+}
+
+/// Bytes of the items of `category` whose group contains `group`.
+fn bytes(device: &DeviceLayout, category: Category, group: &str) -> u64 {
+    device.items.iter().filter(|item| item.category == category && item.group.contains(group)).map(|item| item.bytes).sum()
+}
+
+/// Three codes per layer, and layers of different sizes: the cards take the first, the Sparks the last.
+fn three(name: &str) -> Option<&'static str> {
+    let (layer, tail) = name.strip_prefix("model.layers.")?.split_once(".mlp.experts.")?;
+    let low = if layer.parse::<usize>().ok()? < 39 { "fq3" } else { "fq2" };
+    Some([low, "fq4", "fq6"][tail.split('.').next()?.parse::<usize>().ok()? % 3])
+}
+
+#[test]
+fn the_server_binds_what_the_plan_counts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let installed = fixture::install(dir.path(), three);
+    let checkpoint = Checkpoint::open_view(&installed.view)?;
+    let catalog = Arc::new(Catalog::open(&installed.view)?);
+    // The engine opens the programs themselves, so it needs the whole export.
+    let root = installed.programs.parent().unwrap();
+    std::fs::remove_dir_all(root.join("exl3"))?;
+    super::experts::tests::write_expert_programs(root, catalog.routed_programs()?, true, 4096);
+    for [gpus, sparks] in [[1, 0], [1, 1], [1, 2], [1, 4], [2, 0], [2, 2]] {
+        let at = format!("{gpus} RTX, {sparks} Sparks");
+        let report = plan(&installed, [gpus, sparks])?;
+        assert!(report.fits && report.executable(), "{at}: {:?}", report.hints);
+        let memory = report.memory_layout.as_ref().context("no memory layout")?;
+        let (cards, spark_devices) = memory.devices.split_at(gpus);
+        let unit = report.prefill_unit_rows.context("no prefill unit")? as usize;
+        let onboard = report.onboard_layers.context("no onboard count")? as usize;
+        let attention = if gpus == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads };
+        let rows = DenseRows { prefill: unit, decode: 64 };
+        // As `serve-hy4f` opens it.
+        let launch = Launch::open(&checkpoint, catalog.clone(), &LaunchRequest { programs: &installed.programs, gpus, attention,
+            sparks, rows, prefill: Request::Auto, prefill_reply: cuteafd_core::spark_reply::requested().prefill(false) })?;
+
+        let routed = catalog.cfg.routed_layers();
+        let devices: Vec<i32> = (0..gpus as i32).collect();
+        // The rest of the last 2 MiB chunk of an arena is an item of its own.
+        let rounding = |device: &DeviceLayout, category| {
+            let bytes = bytes(device, category, "allocation granularity");
+            assert!(bytes < 2 << 20, "{at}: {bytes}");
+            bytes
+        };
+        let planned: Vec<usize> = cards.iter().map(|card| (bytes(card, Category::Experts, "") - rounding(card, Category::Experts)
+            + bytes(card, Category::Workspace, "RTX expert workspace")) as usize).collect();
+        let checked = check_cards(&launch.view, &launch.catalog, &launch.bank, &routed[..onboard], &devices, &planned)
+            .with_context(|| at.clone())?;
+        assert_eq!(checked.iter().map(|card| card.check.required_budget_bytes).collect::<Vec<_>>(), planned, "{at}");
+
+        let modes = layer_modes(&catalog.cfg, gpus, attention);
+        let targets = target_arenas(&checkpoint, &catalog.cfg, &launch.dense.core, &modes, gpus)?;
+        for (gpu, card) in cards.iter().enumerate() {
+            let other = bytes(card, Category::Weights, "vision") + rounding(card, Category::Weights);
+            assert_eq!(bytes(card, Category::Weights, "") - other, targets[gpu].arena.bytes() as u64, "{at}, card {gpu}");
+            assert_eq!(bytes(card, Category::Workspace, "native compact-core scratch"),
+                launch.dense.cards[gpu].scratch.as_ref().unwrap().packed_bytes()? as u64, "{at}, card {gpu}");
+        }
+
+        // Two cards hold every layer, so the plan starts no Spark.
+        assert_eq!(spark_devices.len(), if gpus == 2 { 0 } else { sparks }, "{at}");
+        assert_eq!(onboard == routed.len(), spark_devices.is_empty(), "{at}");
+        if spark_devices.is_empty() { continue; }
+        let waves = report.prefill_waves.context("no waves")?;
+        let model = || spark_model(&SparkBackend::Exl3(Exl3RowPolicy::for_geometry(ExpertGeometry::HY4_FLASH)), unit.max(64), 64,
+            unit as u64, waves);
+        let working = SparkWorkingSet { rtx_layers: routed[..onboard].to_vec(), spark_layers: routed[onboard..].to_vec(),
+            spark_ranks: sparks, prefill_lanes: 1 };
+        // All that the plan counts on a Spark.
+        let budgets: Vec<usize> = spark_devices.iter().map(|spark| spark.used_bytes() as usize).collect();
+        let admission = admit_sparks(&launch.view, &launch.catalog, &launch.bank, &working, model()?, &budgets).with_context(|| at.clone())?;
+        for (spark, assignment) in spark_devices.iter().zip(admission.assignments_for_test()) {
+            assert_eq!(assignment.resident_bytes, bytes(spark, Category::Experts, ""), "{at}, Spark {}", assignment.rank);
+            let executions = model()?.executions;
+            assert!(bytes(spark, Category::Workspace, "") > launch.spark_workspace(assignment.rank as usize, &executions)?, "{at}");
+        }
+    }
+    Ok(())
+}

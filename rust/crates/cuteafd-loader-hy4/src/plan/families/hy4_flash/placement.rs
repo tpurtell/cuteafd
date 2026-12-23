@@ -5,7 +5,7 @@
 //! Calls the same `families::hy4_flash::admission::gather` + `Hy4Inputs::admit`
 //! path that `serve-hy4f` runs at startup so plan and serve produce the exact
 //! same KV pool, onboarding count, and owner bytes.
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use cuteafd_core::memory_layout::{
     Basis, Category, DRIVER_PAGE_TABLES_GROUP, DeviceKind, DeviceLayout, Item, MemoryLayout,
     SPARK_WORKER_PROCESS_RESIDENT_BYTES, SPARK_WORKER_PROCESS_RESIDENT_GROUP,
@@ -25,7 +25,8 @@ use cuteafd_loader_plan::plan::layout::LayoutOptions;
 use cuteafd_loader_plan::plan::{ExpertPlacement, PlanReport, PlannedEngramPlacement};
 
 use super::Model;
-use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
+use crate::families::hy4_flash::admission::{self, Coordinator, Experts, FactsRequest};
+use crate::families::hy4_flash::fitq2::{dense::DenseRows, launch::{Launch, LaunchRequest}, routed::SPARK_WORLDS};
 use crate::families::hy4_flash::engram_remote::{
     engram_unqualified_warning, hy4_flash_column_map_for_plan,
 };
@@ -335,6 +336,14 @@ pub(super) fn layout(
     let all_onboarded = routed_count > 0 && onboard_setting == Some(Onboard::Layers(routed_count));
     let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
     let remote_world = if all_onboarded { 0 } else { requested.spark_ranks() };
+    // Also in a refused plan: the launcher names the numbers of Sparks from it.
+    if model.fitq2.is_some() { report.experts = model.fitq2_experts(); }
+    // Without this, the plan below would quietly leave the Sparks out.
+    if model.fitq2.is_some() && remote_world > 0 && !SPARK_WORLDS.contains(&remote_world) {
+        let what = format!("a FITQ 2.0 package of Hy4-flash runs its experts on 1, 2 or 4 Sparks, not on {remote_world}");
+        report.refuse_placement(what.clone(), "Use 1, 2 or 4 Sparks (SPARK_COUNT), or none.");
+        return empty(vec![what]);
+    }
     let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
 
     if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
@@ -400,7 +409,7 @@ fn layout_for_experts(
         return empty(notes);
     }
 
-    let catalog = match input.expert_catalog() {
+    let exl3 = match model.fitq2.is_none().then(|| input.expert_catalog()).transpose() {
         Ok(catalog) => catalog,
         Err(error) => {
             report.refuse_placement(
@@ -462,9 +471,35 @@ fn layout_for_experts(
     }
     report.tp2_dflash = Some(tp2_dflash);
 
+    let launch = match &model.fitq2 {
+        None => None,
+        Some(catalog) => {
+            let opened = manifest_path.as_deref().context("a FITQ 2.0 package needs the PROGRAMS.json of the build that runs it")
+                .and_then(|programs| Launch::open(input.checkpoint(), catalog.clone(), &LaunchRequest {
+                    programs, gpus, attention, sparks: ranks,
+                    rows: DenseRows { prefill: shape.rows as usize, decode: report.decode_rows as usize },
+                    prefill: opts.fitq_prefill, prefill_reply: opts.spark_reply_formats.prefill(false),
+                }));
+            match opened {
+                Ok(launch) => Some(launch),
+                Err(error) => {
+                    report.refuse_placement(
+                        format!("Hy4-flash FITQ 2.0 package refused: {error:#}"),
+                        "Use a build with these programs (--manifest), another layout, or EXL3_PREFILL=exact if only INT8 prefill is missing.",
+                    );
+                    return empty(notes);
+                }
+            }
+        }
+    };
+    let experts = match (&launch, exl3) {
+        (Some(launch), _) => Experts::Fitq2(launch),
+        (None, Some(catalog)) => Experts::Exl3(catalog),
+        (None, None) => unreachable!("a checkpoint is a FITQ 2.0 package or has an expert catalog"),
+    };
     let facts_req = FactsRequest {
         checkpoint: input.checkpoint(),
-        catalog,
+        experts,
         cfg,
         model_core: &model.core,
         dfly2: opts.hy4_dfly2,
@@ -528,7 +563,11 @@ fn layout_for_experts(
             };
             report.refuse_placement(
                 detail,
-                "Install exl3-hy4f-k45-mul1 beside PROGRAMS.json, use a compact core view, or add Spark ranks.",
+                if launch.is_some() {
+                    "Add Spark ranks or a card, or lower POOL_TOKENS, PREFILL_ROWS or DECODE_ROWS."
+                } else {
+                    "Install exl3-hy4f-k45-mul1 beside PROGRAMS.json, use a compact core view, or add Spark ranks."
+                },
             );
             return empty(notes);
         }
@@ -627,6 +666,18 @@ fn layout_for_experts(
     };
     let placed = admitted.placement;
     let onboarded = placed.onboard_layers;
+    if let (Some(launch), Some(inventory)) = (&launch, &mut report.fitq2) {
+        match launch.accounting(&inputs.targets[0], onboarded) {
+            Ok(accounting) => {
+                inventory.expert_tile_order = Some(launch.bank.tile_order);
+                inventory.resident_accounting = Some(accounting);
+            }
+            Err(error) => {
+                report.refuse_placement(format!("Hy4-flash FITQ 2.0 weights refused: {error:#}"), "Check the package.");
+                return empty(notes);
+            }
+        }
+    }
     report.bytes_by_owner.insert(
         "coordinator target arenas".into(),
         inputs.targets.iter().map(|t| t.arena.bytes() as u64).sum(),

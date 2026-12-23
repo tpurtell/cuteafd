@@ -708,7 +708,7 @@ fn check_hy4_flash_planned_and_measured_admission_agree(
 
     let gather = |coordinator, available| admission::gather(&FactsRequest {
         checkpoint,
-        catalog,
+        experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog),
         cfg: &model.cfg,
         model_core: &model.core,
         kv_format: MlaKvLayout::Fp8,
@@ -799,7 +799,7 @@ fn check_hy4_flash_admission_refuses_invalid_rtx_expert_layers(
 
     let inputs = admission::gather(&FactsRequest {
         checkpoint,
-        catalog,
+        experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog),
         cfg: &model.cfg,
         model_core: &model.core,
         kv_format: MlaKvLayout::Fp8,
@@ -972,7 +972,7 @@ fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_tab
         let run_arm = |tp2_dflash: bool| -> anyhow::Result<(hy4_place::Hy4Inputs, hy4_place::AdmittedHy4)> {
             let inputs = admission::gather(&FactsRequest {
                 checkpoint: &checkpoint,
-                catalog: &catalog,
+                experts: admission::Experts::Exl3(&catalog),
                 cfg: &model.cfg,
                 model_core: &model.core,
                 kv_format: MlaKvLayout::Fp8,
@@ -1304,7 +1304,7 @@ fn check_hy4_flash_integer_plans_need_both_records_installed_programs(
     ] {
         let err = crate::families::hy4_flash::admission::gather(&crate::families::hy4_flash::admission::FactsRequest {
             checkpoint,
-            catalog,
+            experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog),
             cfg: &model.cfg,
             model_core: &model.core,
             kv_format: formats.dsa,
@@ -1517,7 +1517,7 @@ fn check_hy4_flash_pre_weight_sample_admits_forecast_plan(
     let prefill = PrefillShape { rows: 2048, waves: 3 };
     for (gpus, attention) in [(1usize, AttentionPlacement::Heads), (2, AttentionPlacement::Context)] {
         let planned = admission::gather(&FactsRequest {
-            checkpoint, catalog, cfg: &model.cfg, model_core: &model.core,
+            checkpoint, experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog), cfg: &model.cfg, model_core: &model.core,
             kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, manifest_path: Some(manifest),
             coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
             attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill, dfly2: false, tp2_dflash: false,
@@ -1611,7 +1611,7 @@ fn check_hy4_flash_bms_plans_charge_open_page_staging(
     let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
     let prefill = PrefillShape { rows: 2048, waves: 3 };
     let gather = |kv_format, swa_format, attention| admission::gather(&FactsRequest {
-        checkpoint, catalog, cfg: &model.cfg, model_core: &model.core,
+        checkpoint, experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog), cfg: &model.cfg, model_core: &model.core,
         kv_format, swa_format, dfly2: false, tp2_dflash: false, manifest_path: Some(&manifest),
         coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; 2] }, attention,
         spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill,

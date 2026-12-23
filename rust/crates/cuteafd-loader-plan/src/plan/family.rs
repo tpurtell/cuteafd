@@ -287,6 +287,11 @@ pub trait Family: Sync {
     fn fitq2_dense_accounting(&self, _ctx: &super::fitq2::Fitq2PlanContext<'_>)
         -> anyhow::Result<Option<super::fitq2::ResidentAccounting>> { Ok(None) }
 
+    /// Whether [`FamilyModel::placement`] prices a FITQ 2.0 package too, with its experts. The package then takes the
+    /// family's ordinary path, with the components of [`Self::fitq2_components`]; its layout sets the experts'
+    /// contract and the resident accounting.
+    fn fitq2_family_layout(&self) -> bool { false }
+
     /// What a FITQ 2.0 package holds, by component, with the tensors that have no program as rejections.
     /// An error means the package itself is wrong. A family without a catalog returns nothing.
     fn fitq2_components(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView)
