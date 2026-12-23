@@ -1181,7 +1181,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
     draft: Option<&mut DraftRuntime<'_, 'a, C>>,
     hold: &mut dyn FnMut() -> Result<()>,
 ) -> Result<RetainedScores> {
-    use prefill_target::{V41Prefill, V41PrefillStep, V41PrefillTimes};
+    use prefill_target::{V41Prefill, V41PrefillStep, V41PrefillTimes, V41Unit};
     let PrefillShape { rows: chunk_rows, waves, .. } = shape;
     if let Some(probe) = job.probe.as_ref().filter(|probe| !probe.spec.cold_steps.is_empty()) {
         probe.spec.validate_cold_steps(tokens.len(), tokens.len(), 1)?;
@@ -1214,6 +1214,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                 })();
                 if result.is_err() { pass.discard(&mut batch)?; }
                 scores = Some(result?);
+                probe.prefill_step(chunk.len());
             } else {
                 if index + 1 == probe.spec.cold_steps.len() {
                     requests.record_state(lease, &job.probe, "checkpoint")?;
@@ -1221,6 +1222,8 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                 let (pass, transport) = prefill_slots.slot0();
                 scores = Some(prefill_continuation(lib, runtime, pass, requests, transport, lease,
                     chunk, chunk_rows, job, draft.as_deref_mut(), hold)?);
+                V41Unit::Continuation(previous..cold_step.end).step_rows(chunk_rows, waves)
+                    .for_each(|rows| probe.prefill_step(rows));
             }
             previous = cold_step.end;
         }

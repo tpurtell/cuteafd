@@ -677,6 +677,13 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
     Some((p.placement.len, end - p.placement.len))
 }
 
+/// Ends prompt `p`'s chunk, which ran in a prefill step of `step_rows` rows in all.
+fn finish_chunk(p: &mut Prefill<'_>, step_rows: usize) -> Chunk {
+    probe::prefill_step(&p.job.probe, step_rows);
+    p.chunks += 1;
+    if p.placement.len == p.tokens.len() { Chunk::Done } else { Chunk::More }
+}
+
 fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
     family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
     selector: &mut TokenSelector<'_>, transports: &mut [crate::shared::spark_intake::SparkLink<'_>],
@@ -687,6 +694,7 @@ fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
     }
     let ends = group.iter().map(|p| p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len())).collect::<Vec<_>>();
     let counts = group.iter().zip(&ends).map(|(p, end)| end - p.placement.len).collect::<Vec<_>>();
+    let step_rows = counts.iter().sum();
     let result = (|| {
         let mut sequences = Vec::new();
         let mut outputs = Vec::new();
@@ -735,8 +743,7 @@ fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
                     tracing::warn!("snapshot point {point} not retained: {error:#}");
                 }
             }
-            p.chunks += 1;
-            Ok(if p.placement.len == p.tokens.len() { Chunk::Done } else { Chunk::More })
+            Ok(finish_chunk(p, step_rows))
         }).collect()
 }
 
@@ -986,8 +993,7 @@ fn schedule(
                                 tracing::warn!("snapshot point {point} not retained: {error:#}");
                             }
                         }
-                        p.chunks += 1;
-                        Ok(if p.placement.len == p.tokens.len() { Chunk::Done } else { Chunk::More })
+                        Ok(finish_chunk(p, rows))
                     }).collect()
                 });
             for (mut p, prefilled) in finished {
@@ -1304,5 +1310,30 @@ mod tests {
     fn model_id_from_snapshot_path() {
         let path = std::path::Path::new("/hub/models--deepseek-ai--DeepSeek-V4-Flash-0731/snapshots/abc");
         assert_eq!(super::model_id(path).as_deref(), Some("deepseek-ai/DeepSeek-V4-Flash-0731"));
+    }
+}
+
+#[cfg(test)]
+mod prefill_step_tests {
+    use super::*;
+
+    /// Each probed prompt reports the steps that ran it: alone, packed, split and after a restore.
+    #[test]
+    fn a_probed_prompt_reports_every_prefill_step_that_ran_it() {
+        crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
+            let mut placement = Placement::new(0, Vec::new());
+            placement.len = resume;
+            Prefill { job, constraint: None, tokens, resume, plan, chunks: 0, cancelled: false, placement,
+                capacity: 0, lease, logits: None, first: None, prompt_row: None, started: Instant::now(), busy: 0.0,
+                ticket: console::Ticket::new(0, 0, None) }
+        }, packed_chunk, |p, rows, step_rows| {
+            p.placement.len += rows;
+            finish_chunk(p, step_rows)
+        });
+        // The engine passes themselves: a packed one counts every member, a single one its chunk.
+        let source = include_str!("serve.rs").split_once("\nmod prefill_step_tests").unwrap().0;
+        assert!(source.contains("let step_rows = counts.iter().sum();"));
+        assert_eq!(source.matches("Ok(finish_chunk(p, step_rows))").count(), 1);
+        assert_eq!(source.matches("Ok(finish_chunk(p, rows))").count(), 1);
     }
 }

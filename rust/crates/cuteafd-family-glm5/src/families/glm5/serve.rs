@@ -581,6 +581,13 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
     Some((p.placement.len, p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len()) - p.done))
 }
 
+/// Ends prompt `p`'s chunk, which ran in a prefill step of `step_rows` rows in all.
+fn finish_chunk(p: &mut Prefill<'_>, step_rows: usize) -> Chunk {
+    probe::prefill_step(&p.job.probe, step_rows);
+    p.chunks += 1;
+    if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More }
+}
+
 fn prefill_group(engine: &GlmEngine<'_>, family: &GlmPrefix<'_, '_>,
     cache: &mut PrefixCache<HostCopyEngine<'_>>, selector: &mut TokenSelector<'_>, group: &mut [Prefill<'_>])
     -> Vec<Result<Chunk>> {
@@ -590,6 +597,7 @@ fn prefill_group(engine: &GlmEngine<'_>, family: &GlmPrefix<'_, '_>,
     }
     let ends = group.iter().map(|p| p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len())).collect::<Vec<_>>();
     let counts = group.iter().zip(&ends).map(|(p, end)| end - p.done).collect::<Vec<_>>();
+    let step_rows = counts.iter().sum();
     cuteafd_transport::route_log::step(|| group.iter().zip(&counts).map(|(p, &n)| (p.id, n as u32)).collect());
     let result = (|| -> Result<Vec<Result<()>>> {
         let mut sequences = Vec::new();
@@ -653,8 +661,7 @@ fn prefill_group(engine: &GlmEngine<'_>, family: &GlmPrefix<'_, '_>,
                 tracing::warn!("snapshot point {point} not retained: {error:#}");
             }
         }
-        p.chunks += 1;
-        Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
+        Ok(finish_chunk(p, step_rows))
     }).collect()
 }
 
@@ -1017,9 +1024,10 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                             drafter.update(&(0..n).map(|r| ContextRow { tap_row: r, slot, position: first + r })
                                 .collect::<Vec<_>>())?;
                         }
-                        p.done += chunk.len();
+                        let rows = chunk.len();
+                        p.done += rows;
                         p.busy += timer.elapsed().as_secs_f64();
-                        p.ticket.prefill(chunk.len(), p.chunks, p.plan.chunks.len(), timer);
+                        p.ticket.prefill(rows, p.chunks, p.plan.chunks.len(), timer);
                         // Intermediate snapshot points this chunk ends at (off unless configured).
                         for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
                             cache.capture_session(p.ticket.session());
@@ -1028,8 +1036,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                                 tracing::warn!("snapshot point {point} not retained: {error:#}");
                             }
                         }
-                        p.chunks += 1;
-                        Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
+                        Ok(finish_chunk(p, rows))
                     }).collect()
                 });
             if let Err(stall) = turn.check() {
@@ -1773,5 +1780,31 @@ mod chat_encoding_tests {
             assert_eq!(matches!(encoding, super::ModelEncoding::Mistral(_)), mistral, "{snapshot}");
             assert_eq!(matches!(encoding, super::ModelEncoding::Glm(_)), !mistral, "{snapshot}");
         }
+    }
+}
+
+#[cfg(test)]
+mod prefill_step_tests {
+    use super::*;
+
+    /// Each probed prompt reports the steps that ran it: alone, packed, split and after a restore.
+    #[test]
+    fn a_probed_prompt_reports_every_prefill_step_that_ran_it() {
+        crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
+            let keys = MediaKeys::new(&tokens, 2, &[]).unwrap();
+            let media = RequestMedia::new(Vec::new(), 1, tokens.len()).unwrap();
+            let placement = GlmPlacement { pages: Vec::new(), len: resume, draft_slot: None, bms_slot: None };
+            Prefill { job, constraint: None, tokens, keys, media, done: resume, resume, plan, chunks: 0,
+                cancelled: false, placement, capacity: 0, lease, slot: None, logits: None, first: None,
+                started: Instant::now(), busy: 0.0, id: 0, ticket: console::Ticket::new(0, 0, None) }
+        }, packed_chunk, |p, rows, step_rows| {
+            p.done += rows;
+            finish_chunk(p, step_rows)
+        });
+        // The engine passes themselves: a packed one counts every member, a single one its chunk.
+        let source = include_str!("serve.rs").split_once("\nmod prefill_step_tests").unwrap().0;
+        assert!(source.contains("let step_rows = counts.iter().sum();"));
+        assert_eq!(source.matches("Ok(finish_chunk(p, step_rows))").count(), 1);
+        assert_eq!(source.matches("Ok(finish_chunk(p, rows))").count(), 1);
     }
 }

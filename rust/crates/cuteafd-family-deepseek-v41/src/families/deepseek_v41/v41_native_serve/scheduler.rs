@@ -763,8 +763,19 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
                 }
             }
         }
+        report_packed(admitted, indices, &out);
     }
     Ok(out)
+}
+
+/// Reports a packed pass of the prompts `indices` to the probe of each it left scores for: one
+/// prefill step, with the rows of them all.
+fn report_packed(admitted: &[PackMember<'_>], indices: &[usize],
+    out: &std::collections::BTreeMap<usize, Result<RetainedScores>>) {
+    let step_rows = indices.iter().map(|&i| admitted[i].0.prompt.len()).sum();
+    for i in indices.iter().filter(|&i| matches!(out.get(i), Some(Ok(_)))) {
+        crate::shared::probe::prefill_step(&admitted[*i].0.job.probe, step_rows);
+    }
 }
 
 /// Hardware-only contract check using the serving packer and ordinary singleton prefill.
@@ -3532,6 +3543,27 @@ mod sampling_tests {
             prompt: prompt.to_vec(),
             images: Vec::new(),
         }
+    }
+
+    /// Every prompt a packed pass finished reports one step with the rows of them all; one the
+    /// pass failed, or did not hold, reports none.
+    #[test]
+    fn a_packed_pass_is_one_reported_step_of_all_its_rows() {
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        let probes = [(); 4].map(|()| Probe::new(ProbeSpec::default()));
+        let prompts = [300, 5_000, 200, 70].iter().zip(&probes).map(|(&rows, probe)| {
+            let mut prompt = prepared(&vec![1; rows]);
+            prompt.job.probe = Some(probe.clone());
+            prompt
+        }).collect::<Vec<_>>();
+        let admitted = prompts.iter().enumerate()
+            .map(|(slot, prompt)| (prompt, CacheLease::unbound_for_test(slot), false)).collect::<Vec<_>>();
+        let scores = || RetainedScores::new(1, vec![0; 4]).unwrap();
+        let out = [(0, Ok(scores())), (2, Ok(scores())), (3, Err(anyhow::anyhow!("no scores")))].into_iter().collect();
+        report_packed(&admitted, &[0, 2, 3], &out);
+        assert_eq!(probes.map(|probe| probe.record().prefill_steps), [vec![570], vec![], vec![570], vec![]]);
+        let packer = include_str!("scheduler.rs").split_once("\nfn report_packed(").unwrap().0;
+        assert!(packer.contains("report_packed(admitted, indices, &out);"));
     }
 
     /// A `prefix_waiter` blocked on a donor still in `prefills` is not

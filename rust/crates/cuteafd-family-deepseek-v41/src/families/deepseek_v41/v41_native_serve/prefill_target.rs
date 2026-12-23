@@ -115,6 +115,17 @@ impl V41Unit {
             Self::Continuation(_) => 4,
         }
     }
+
+    /// The rows of each prefill step this unit runs: a stream's calls of `waves` units, any other
+    /// unit's `chunk_rows`. A replay repeats rows that were restored or already ran: no step.
+    pub(super) fn step_rows(&self, chunk_rows: usize, waves: usize) -> impl Iterator<Item = usize> {
+        let (rows, step) = match self {
+            Self::Single(range) | Self::Continuation(range) => (range.len(), chunk_rows),
+            Self::Stream(units) => (units.iter().map(Range::len).sum(), waves * chunk_rows),
+            Self::ReplayChunk(_) | Self::DecoderReplay => (0, chunk_rows),
+        };
+        (0..rows).step_by(step.max(1)).map(move |at| (rows - at).min(step.max(1)))
+    }
 }
 
 fn decoder_replay_rows(tokens: usize) -> usize {
@@ -222,6 +233,9 @@ trait V41Executor {
     type Suffix;
     type Output;
     fn tokens_len(&self) -> usize;
+    fn probe(&self) -> &crate::shared::probe::ProbeRef;
+    /// Rows of a unit, and units of a stream call.
+    fn call_shape(&self) -> (usize, usize);
     fn initialize(&mut self, cursor: &mut V41Prefill<Self::Suffix>) -> Result<()>;
     fn before_unit(&mut self, unit: &V41Unit) -> Result<()>;
     fn run_encoder_part(&mut self, range: &Range<usize>, replay_chunk: bool, suffix: &mut Self::Suffix) -> Result<()>;
@@ -276,6 +290,10 @@ fn execute_v41_unit<E: V41Executor>(
             _ => anyhow::bail!("prefill unit does not match cursor"),
         }
     })?;
+    if let Some(probe) = exec.probe() {
+        let (chunk_rows, waves) = exec.call_shape();
+        unit.work.step_rows(chunk_rows, waves).for_each(|rows| probe.prefill_step(rows));
+    }
     if let Some(scores) = finished {
         return Ok((Some(scores), None));
     }
@@ -570,6 +588,10 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep
     type Output = RetainedScores;
 
     fn tokens_len(&self) -> usize { self.tokens.len() }
+
+    fn probe(&self) -> &crate::shared::probe::ProbeRef { &self.job.probe }
+
+    fn call_shape(&self) -> (usize, usize) { (self.chunk_rows, self.waves) }
 
     fn initialize(&mut self, cursor: &mut V41Prefill<P::Suffix>) -> Result<()> {
         V41PrefillStep::initialize(self, cursor)
@@ -1094,6 +1116,7 @@ mod prefill_tests {
         replay_duration: Duration,
         last_inline_replay: Option<InlineReplayTiming>,
         ops: Vec<RecordedOp>,
+        probe: crate::shared::probe::ProbeRef,
     }
 
     impl TestPrompt {
@@ -1114,6 +1137,7 @@ mod prefill_tests {
                 replay_duration: Duration::ZERO,
                 last_inline_replay: None,
                 ops: Vec::new(),
+                probe: None,
             }
         }
         fn cold(id: usize, tokens: usize) -> Self {
@@ -1138,6 +1162,10 @@ mod prefill_tests {
         type Output = usize;
 
         fn tokens_len(&self) -> usize { self.tokens }
+
+        fn probe(&self) -> &crate::shared::probe::ProbeRef { &self.probe }
+
+        fn call_shape(&self) -> (usize, usize) { (self.chunk_rows, self.waves) }
 
         fn initialize(&mut self, cursor: &mut V41Prefill<Self::Suffix>) -> Result<()> {
             if !matches!(cursor.state, PrefillState::Start) { return Ok(()); }
@@ -1357,6 +1385,50 @@ mod prefill_tests {
                 assert_eq!(turn_order[..4], [(1, 0, 2), (1, 1, 1), (2, 0, 2), (2, 1, 3)]);
             }
         }
+    }
+
+    /// A probed prompt reports the rows of each call, the same whether calls run one per round or
+    /// all at once. Restored rows, the window replayed from them and the decoder replay add none.
+    #[test]
+    fn a_probed_prompt_reports_the_rows_of_each_call() {
+        use crate::shared::prefill_share::{run_to_end, run_unit};
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        let steps = |prompt: fn() -> TestPrompt| {
+            [false, true].map(|whole| {
+                let probe = Probe::new(ProbeSpec::default());
+                let mut prompt = prompt();
+                prompt.probe = Some(probe.clone());
+                let mut cursor = V41Prefill::new();
+                if whole { run_to_end(&mut prompt, &mut cursor).unwrap(); }
+                else { while run_unit(&mut prompt, &mut cursor, ONE_CALL).unwrap().is_none() {} }
+                probe.record().prefill_steps
+            })
+        };
+        // Alone in one unit, in one call of three units, and split over three calls.
+        assert_eq!(steps(|| TestPrompt::cold(0, 900)), [[900]; 2]);
+        assert_eq!(steps(|| TestPrompt::cold(0, 8_256)), [[8_256]; 2]);
+        assert_eq!(steps(|| TestPrompt::cold(0, 20_000)), [[8_256, 8_256, 3_488]; 2]);
+        // After a restore: with an encoder window to replay, without one, and with the whole state.
+        assert_eq!(steps(|| TestPrompt::replay_hit(0, 10_220, 10_000, 9_872)), [[220]; 2]);
+        assert_eq!(steps(|| TestPrompt::encoder_hit(0, 123_000, 120_000)), [[3_000]; 2]);
+        assert_eq!(steps(|| TestPrompt::continuation_hit(0, 5_000, 1_000)), [[2_752, 1_248]; 2]);
+        assert_eq!(steps(|| TestPrompt::replay_hit(0, 10_000, 10_000, 9_872)), [[0usize; 0]; 2]);
+        // A cold replay's later steps run outside the driver and report themselves.
+        let replay = include_str!("../v41_native_serve.rs").split_once("\nfn prefill<").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(replay.contains("probe.prefill_step(chunk.len());"));
+        assert!(replay.contains("V41Unit::Continuation(previous..cold_step.end).step_rows(chunk_rows, waves)"));
+    }
+
+    /// A call that fails is no step.
+    #[test]
+    fn a_failed_call_reports_no_step() {
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        let probe = Probe::new(ProbeSpec::default());
+        let mut prompt = TestPrompt::cold(0, 900);
+        prompt.probe = Some(probe.clone());
+        prompt.closed.set(true);
+        assert!(crate::shared::prefill_share::run_unit(&mut prompt, &mut V41Prefill::new(), ONE_CALL).is_err());
+        assert!(probe.record().prefill_steps.is_empty());
     }
 
     /// Every finishing encoder path (`ReplayChunk` with 0 new tokens, `Single`

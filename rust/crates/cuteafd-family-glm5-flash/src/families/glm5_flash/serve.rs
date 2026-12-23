@@ -1814,15 +1814,22 @@ fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
         tracing::info!(report = %boundary, "GLM Flash first prefill memory boundary");
         memory_boundaries.borrow_mut().push(boundary);
     }
-    p.done += chunk.len();
+    let rows = chunk.len();
+    p.done += rows;
     add_phases(&mut p.phases, phases);
     p.busy += timer.elapsed().as_secs_f64();
-    p.ticket.prefill(chunk.len(), p.chunks, p.plan.chunks.len(), timer);
+    p.ticket.prefill(rows, p.chunks, p.plan.chunks.len(), timer);
     result?;
     prefix_state_probe(engine, family, &p.placement, &p.job.probe, "prefilled")?;
     capture_points(family, cache, p);
+    Ok(finish_chunk(p, rows))
+}
+
+/// Ends prompt `p`'s chunk, which ran in a prefill step of `step_rows` rows in all.
+fn finish_chunk(p: &mut Prefill<'_>, step_rows: usize) -> Chunk {
+    probe::prefill_step(&p.job.probe, step_rows);
     p.chunks += 1;
-    Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
+    if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More }
 }
 
 fn draft_context_end(p: &Prefill<'_>, start: usize) -> usize {
@@ -1887,7 +1894,7 @@ fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
         crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
     }
     let ends: Vec<usize> = group.iter().map(chunk_end).collect();
-    let rows: usize = group.iter().zip(&ends).map(|(p, &end)| end - p.done).sum();
+    let step_rows: usize = group.iter().zip(&ends).map(|(p, &end)| end - p.done).sum();
     let memory_before = first_prefill_sample(cx.first_prefill_seen, false, prefill_memory_sample);
     let (result, phases) = isolated_phases(&engine.profile, || -> Result<Vec<Result<()>>> {
         let draft_ends = group.iter().map(|p| draft_context_end(p, p.done)).collect::<Vec<_>>();
@@ -1949,7 +1956,7 @@ fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
     });
     if let Some(before) = memory_before {
         // The first text prefill's boundary, around the packed pass.
-        let boundary = serde_json::json!({"kind": "first-text-prefill", "rows": rows, "packed_prompts": group.len(),
+        let boundary = serde_json::json!({"kind": "first-text-prefill", "rows": step_rows, "packed_prompts": group.len(),
             "success": result.as_ref().is_ok_and(|outcomes| outcomes.iter().all(Result::is_ok)),
             "before": before, "after": prefill_memory_sample(),
             "scope": "first prefill engine/selection/drafter work on serving thread; no extra synchronization; media encoder preparation precedes this boundary"});
@@ -1971,8 +1978,7 @@ fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
     group.iter_mut().zip(outcomes).map(|(p, outcome)| {
         outcome?;
         capture_points(cx.family, cache, p);
-        p.chunks += 1;
-        Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
+        Ok(finish_chunk(p, step_rows))
     }).collect()
 }
 
@@ -2411,5 +2417,33 @@ mod verify_rows_tests {
         assert!(source.contains("observe_prefill(|| {\n            engine.prefill_packed_draft_ends("));
         assert_eq!(source.matches("probe::prefill_units(&p.job.probe, units)").count(), 2);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod prefill_step_tests {
+    use super::*;
+
+    /// Each probed prompt reports the steps that ran it: alone, packed, split and after a restore.
+    #[test]
+    fn a_probed_prompt_reports_every_prefill_step_that_ran_it() {
+        crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
+            let keys = MediaKeys::new(&tokens, 2, &[]).unwrap();
+            let media = RequestMedia::new(Vec::new(), 1, tokens.len()).unwrap();
+            let mut placement = GlmfPlacement::new(Vec::new(), 0);
+            placement.len = resume;
+            Prefill { job, constraint: None, tokens, keys, media, done: resume, resume, plan, chunks: 0,
+                cancelled: false, placement, capacity: 0, lease, slot: None, logits: None, first: None,
+                prompt_row: None, started: Instant::now(), busy: 0.0, phases: [0.0; 3], packed: 0,
+                ticket: console::Ticket::new(0, 0, None) }
+        }, |p| packs(p).then(|| (p.done, chunk_end(p) - p.done)), |p, rows, step_rows| {
+            p.done += rows;
+            finish_chunk(p, step_rows)
+        });
+        // The engine passes themselves: a packed one counts every member, a single one its chunk.
+        let source = include_str!("serve.rs").split_once("\nmod prefill_step_tests").unwrap().0;
+        assert!(source.contains("let step_rows: usize = group.iter().zip(&ends).map(|(p, &end)| end - p.done).sum();"));
+        assert_eq!(source.matches("Ok(finish_chunk(p, step_rows))").count(), 1);
+        assert_eq!(source.matches("Ok(finish_chunk(p, rows))").count(), 1);
     }
 }
