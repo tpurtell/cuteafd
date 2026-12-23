@@ -100,9 +100,10 @@ class Math:
         return {part: tensors[self.name(expert, part)][0] for part in ("up", "down")}
 
     def capture(self, stage, chunk, weights, gamma, workspace):
+        scale = gamma.clamp_min(0.0).sqrt()[:, None]
         if stage == 0:
-            return chunk * gamma[:, None]
-        return torch.relu(chunk.to(torch.bfloat16) @ weights["up"].T).float() * gamma[:, None]
+            return chunk * scale
+        return torch.relu(chunk.to(torch.bfloat16) @ weights["up"].T).float() * scale
 
     def down_input(self, chunk, weights, workspace):
         return torch.relu(chunk.to(torch.bfloat16) @ weights["up"].T)

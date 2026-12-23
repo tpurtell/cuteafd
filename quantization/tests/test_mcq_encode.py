@@ -927,7 +927,7 @@ def test_group_bytes_accounts_for_smooth_global_prior_peak(monkeypatch):
         for expert in experts:
             assert stage0[expert]["H"].data_ptr() != h_all.data_ptr()
             nat_rows, nat_gamma = bank.natural(expert)
-            w_nat = float(nat_gamma.double().square().sum().item()) if len(nat_rows) else 0.0
+            w_nat = float(nat_gamma.sum(dtype=torch.float64).item()) if len(nat_rows) else 0.0
             h_nat0 = encode.expert_sum(bank, nat_rows, nat_gamma, weights[expert], 0, spec.width,
                                        math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot() if len(nat_rows) else None
             expected0 = calibrate.combine_expert_hessians(
@@ -976,10 +976,11 @@ def test_group_bytes_accounts_for_smooth_global_prior_peak(monkeypatch):
 
 
 @torch.inference_mode()
-def test_panel_curve_v4_smooth_global_prior_stage0_and_stage1(tmp_path):
-    """PanelCurve + CurveStore v4 store per-tranche stage-0 H_all and per-variant strided stage-1
-    A_down, mark ALL routed stages weighted=True, and match exact FP64 smooth Bayesian shrinkage
-    oracles across tiny (N < alpha) and subsampled (N > prior_samples) variants."""
+def test_panel_curve_v5_smooth_global_prior_stage0_and_stage1(tmp_path):
+    """PanelCurve + CurveStore v5 store per-tranche stage-0 H_all, per-variant strided stage-1
+    A_down, and linear weight_sum, mark ALL routed stages weighted=True, and match exact FP64
+    linear-g smooth Bayesian shrinkage oracles across tiny (N < alpha) and subsampled
+    (N > prior_samples) variants."""
     from mcq.curve import CurveStore, PanelCurve
     from mcq import journal as journaling
 
@@ -994,14 +995,16 @@ def test_panel_curve_v4_smooth_global_prior_stage0_and_stage1(tmp_path):
     records = [dict(tranche=name, tokens=n) for name, n in lengths.items()]
 
     store = CurveStore(tmp_path / "curve")
-    journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="curve-v4-prior"), store.files)
+    journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="curve-v5-prior"), store.files)
     store.resume(journal, contract)
     PanelCurve(records, store).experts("layer-0", bank, spec, math, contract, list(weights),
                                        weights, buffers, None)
     assert all(group["weighted"] is True for group in store.groups.values())
+    assert all("weight_sum" in s and "weight_sq_sum" not in s
+               for group in store.groups.values() for s in group["slices"].values())
     assert set(store.stage0_prior) == {"A", "B", "C"}
     journal.seal("layer-0", dict(curve=store.finish(set(tensors), lengths, ("A", "AB", "ABC"), "panel")))
-    assert store.index("layer-0")["schema"] == "mcq-panel-curve-v4"
+    assert store.index("layer-0")["schema"] == "mcq-panel-curve-v5"
 
     slices_idx = dict(zip("ABC", torch.arange(300).split([30, 80, 190])))
     for variant_name in ("A", "AB", "ABC"):
@@ -1018,14 +1021,14 @@ def test_panel_curve_v4_smooth_global_prior_stage0_and_stage1(tmp_path):
         for e in range(spec.count):
             nat_rows, nat_gamma = direct.natural(e)
             n = len(nat_rows)
-            w_nat = float(nat_gamma.double().square().sum().item()) if n else 0.0
+            w_nat = float(nat_gamma.sum(dtype=torch.float64).item()) if n else 0.0
             x_nat = direct.inputs[nat_rows].double()
 
-            # Stage 0 FP64 smooth Bayesian shrinkage oracle:
+            # Stage 0 FP64 linear-g smooth Bayesian shrinkage oracle:
             mod0 = math.name(e, spec.stages[0][0])
             restored0 = store.raw("layer-0", mod0, variant_name)
             assert restored0["count"] == n + alpha and restored0["identity_rows"] == id0
-            h_nat0 = (x_nat.T * nat_gamma.double().square()) @ x_nat if n else None
+            h_nat0 = (x_nat.T * nat_gamma.double()) @ x_nat if n else None
             if n == 0:
                 oracle0 = (float(pw0) / n_total) * h_all_f64 + id0 * torch.eye(spec.width, dtype=torch.float64)
             else:
@@ -1033,14 +1036,14 @@ def test_panel_curve_v4_smooth_global_prior_stage0_and_stage1(tmp_path):
                            + (w_nat / n) * id0 * torch.eye(spec.width, dtype=torch.float64))
             torch.testing.assert_close(restored0["H"].double(), oracle0, rtol=2e-5, atol=2e-5)
 
-            # Stage 1 FP64 strided A_down smooth Bayesian shrinkage oracle:
+            # Stage 1 FP64 linear-g strided A_down smooth Bayesian shrinkage oracle:
             mod1 = math.name(e, spec.stages[1][0])
             restored1 = store.raw("layer-0", mod1, variant_name)
             assert restored1["count"] == n + alpha and restored1["identity_rows"] == id1
             w_up = weights[e]["up"]
             a_nat = torch.relu(direct.inputs[nat_rows].to(torch.bfloat16) @ w_up.T).float().double() if n else None
             a_prior = torch.relu(direct.inputs[p_idx].to(torch.bfloat16) @ w_up.T).float().double()
-            h_nat1 = (a_nat.T * nat_gamma.double().square()) @ a_nat if n else None
+            h_nat1 = (a_nat.T * nat_gamma.double()) @ a_nat if n else None
             h_prior1 = a_prior.T @ a_prior
             if n == 0:
                 oracle1 = (float(pw1) / p_count1) * h_prior1 + id1 * torch.eye(math.intermediate, dtype=torch.float64)

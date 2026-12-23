@@ -169,7 +169,7 @@ class PanelCurve:
                 accumulate = partial(encode.expert_sum, bank, weights=native[expert], stage=stage,
                                      width=width, math=math, contract=contract,
                                      buffers=buffers, workspace=workspace)
-                sums, weights_sq = {}, {}
+                sums, weight_sums = {}, {}
                 start = 0
                 for name, (_, _, counts) in bank.tranches.items():
                     end = start + counts[expert]
@@ -177,13 +177,13 @@ class PanelCurve:
                     acc = accumulate(*routes)
                     sums[name] = acc.snapshot(), acc.count
                     del acc
-                    weights_sq[name] = float(routes[1].to(dtype=torch.float64, copy=True).square_().sum().item())
+                    weight_sums[name] = float(routes[1].sum(dtype=torch.float64).item())
                     self.sink.slice(unit, modules, name, *sums[name], routes)
                     if self.store is not None:
                         del sums[name]
                     start = end
                 if self.store is None:
-                    self._compose_routed(unit, modules, sums, weights_sq, stage=stage, width=width,
+                    self._compose_routed(unit, modules, sums, weight_sums, stage=stage, width=width,
                                          alpha=alpha, stage0_priors=stage0_priors,
                                          stage1_indices=stage1_indices, accumulate=accumulate)
                     continue
@@ -210,7 +210,7 @@ class PanelCurve:
             raw = dict(H=matrix, count=count, identity_rows=0, finalized=False)
             self.sink.variant(unit, modules, variant, raw, None)
 
-    def _compose_routed(self, unit, modules, sums, weights_sq, *, stage, width, alpha,
+    def _compose_routed(self, unit, modules, sums, weight_sums, *, stage, width, alpha,
                         stage0_priors, stage1_indices, accumulate):
         for variant in self.variants:
             first, count = sums[variant[0]]
@@ -229,7 +229,7 @@ class PanelCurve:
                 del acc_prior
             prior_weight = min(alpha, prior_count)
             identity = max(0, alpha - prior_count)
-            w_nat = sum(weights_sq[name] for name in variant)
+            w_nat = sum(weight_sums[name] for name in variant)
             raw = calibrate.combine_expert_hessians(
                 matrix if count else None, count, h_prior, prior_count,
                 width=width, device=matrix.device, prior_weight_rows=prior_weight,
@@ -248,7 +248,7 @@ class CurveStore:
     """
 
     files = ("curve.bin",)
-    schema = "mcq-panel-curve-v4"
+    schema = "mcq-panel-curve-v5"
 
     def __init__(self, root):
         self.root = Path(root)
@@ -280,7 +280,7 @@ class CurveStore:
             raise ValueError("invalid or duplicate curve slice")
         entry = dict(count=count, matrix=self._write(matrix))
         if routes is not None:
-            entry["weight_sq_sum"] = float(routes[1].to(dtype=torch.float64, copy=True).square_().sum().item())
+            entry["weight_sum"] = float(routes[1].sum(dtype=torch.float64).item())
         group["slices"][name] = entry
 
     def set_routed_meta(self, modules, *, stage, prior_weight_rows, weighted):
@@ -406,7 +406,9 @@ class CurveStore:
                 prior_count = entry["count"]
             prior_weight = min(alpha, prior_count)
             identity = max(0, alpha - prior_count)
-            w_nat = sum(slices[name]["weight_sq_sum"] for name in variant)
+            if any("weight_sum" not in slices[name] for name in variant):
+                raise journaling.JournalCorrupt("routed curve slice missing linear weight_sum")
+            w_nat = sum(slices[name]["weight_sum"] for name in variant)
             return calibrate.combine_expert_hessians(
                 matrix if count else None, count, h_prior, prior_count,
                 width=len(matrix), device=device, prior_weight_rows=prior_weight,

@@ -590,8 +590,9 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
                   stop=None, shared_prior=None, prior_indices=None):
     """The raw Hessian of one stage of each expert, through the source weights of the stages before it.
 
-    Every routed expert on every stage combines its native ``g^2``-weighted observations ``H_nat`` with a
-    smooth unweighted global prior ``H_prior`` via ``combine_expert_hessians`` (zero cutoff cliff):
+    Every routed expert on every stage combines its native linear ``g``-weighted observations
+    ``H_nat = sum_t g_t x_t x_t^T`` (accumulated from ``sqrt(g_t) * x_t``, with ``w_nat = sum_t g_t``)
+    with a smooth unweighted global prior ``H_prior`` via ``combine_expert_hessians`` (zero cutoff cliff):
     - Stage 0 (``gate_proj``/``up_proj``/``w1``, width ``D``): uses the shared read-only layer-level
       exact global input covariance ``H_all = X_all^T X_all`` (``prior_count = N``), never mutating it.
     - Stage 1 (``down_proj``/``w2``, width ``d_ff``): accumulates unweighted ``H_prior = Z^T Z`` over
@@ -633,7 +634,7 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
                                          math=math, contract=contract, buffers=buffers, workspace=workspace)
                     h_nat = acc_nat.snapshot()
                     del acc_nat
-                    w_nat = float(nat_gamma.to(dtype=torch.float64, copy=True).square_().sum().item())
+                    w_nat = float(nat_gamma.sum(dtype=torch.float64).item())
                 if stage == 0:
                     h_prior, prior_count = h_stage0, stage0_count
                 else:
@@ -780,8 +781,8 @@ def group_bytes(width, intermediate, *, workers, group_size, chunk_rows, source_
     bounded FP64 tile blend scratch is ``hessian_blend_scratch_bytes(stage_width)`` (``stage_width = max(width, intermediate)``);
     and one lockstep encode: at most 16 matrices (``batch_bytes``). The committer's replay has gather buffers of its
     own. ``source_bytes``: of one source weight on the device (BF16 by default). ``row_bytes``: of one chunk row of a
-    slot's gather buffers and math workspace, by default a BF16 bank's SwiGLU (stage-0 ``gamma`` scaling reuses the
-    preallocated workspace IO bytes with zero extra chunk allocation)."""
+    slot's gather buffers and math workspace, by default a BF16 bank's SwiGLU (stage-0/1 ``sqrt(gamma)``
+    scaling reuses the preallocated workspace IO/fused bytes with zero extra chunk allocation)."""
     from .calibrate import PRIOR_SAMPLES, hessian_blend_scratch_bytes
     if row_bytes is None:
         row_bytes = width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4)

@@ -79,8 +79,8 @@ def test_the_saved_rows_are_the_source_forward_of_the_records_alone(carried, sna
 
 
 def test_heldout_routed_stage0_and_stage1_captures_are_g_weighted(carried, snapshot):
-    """Held-out routed captures apply native gamma on stage 0 (gate/up) as well as stage 1 (down),
-    matching g^2-weighted calibration and catching any unweighted stage-0 regression."""
+    """Held-out routed captures scale rows by sqrt(gamma) on stage 0 (gate/up) and stage 1 (down),
+    matching linear g-weighted calibration and catching any g^2 or unweighted regression."""
     from safetensors import safe_open
     with safe_open(str(snapshot / "model.safetensors"), "pt") as file:
         tensors = {name: file.get_tensor(name) for name in file.keys()}
@@ -105,14 +105,17 @@ def test_heldout_routed_stage0_and_stage1_captures_are_g_weighted(carried, snaps
             exp_x = middle[token_idx]
             exp_g = gamma[token_idx, slot_idx]
             assert not torch.allclose(exp_g, torch.ones_like(exp_g))
-            expected_stage0 = exp_x * exp_g[:, None]
-            expected_stage1 = torch.relu(exp_x.to(torch.bfloat16) @ up_w.T).float() * exp_g[:, None]
+            exp_scale = exp_g.clamp_min(0.0).sqrt()[:, None]
+            act = torch.relu(exp_x.to(torch.bfloat16) @ up_w.T).float()
+            expected_stage0 = exp_x * exp_scale
+            expected_stage1 = act * exp_scale
             torch.testing.assert_close(up_cap[0], expected_stage0, rtol=0, atol=0)
             torch.testing.assert_close(down_cap[0], expected_stage1, rtol=0, atol=0)
-            # Unweighted stage-0 or stage-1 rows must NOT match the saved held-out captures.
+            # Legacy g^2-weighted and unweighted rows must NOT match the saved held-out captures.
+            assert not torch.allclose(up_cap[0], exp_x * exp_g[:, None], rtol=1e-3, atol=1e-4)
+            assert not torch.allclose(down_cap[0], act * exp_g[:, None], rtol=1e-3, atol=1e-4)
             assert not torch.allclose(up_cap[0], exp_x, rtol=1e-3, atol=1e-4)
-            assert not torch.allclose(down_cap[0], torch.relu(exp_x.to(torch.bfloat16) @ up_w.T).float(),
-                                      rtol=1e-3, atol=1e-4)
+            assert not torch.allclose(down_cap[0], act, rtol=1e-3, atol=1e-4)
         combined = torch.zeros_like(middle)
         for e in range(synthetic.EXPERTS):
             mask = ids == e
