@@ -248,3 +248,12 @@ fn linear_outputs_match_the_definition_of_a_matrix() {
     }
     assert!((error / norm).sqrt() < 0.003, "relative error {}", (error / norm).sqrt());
 }
+
+#[test]
+fn linear_outputs_refuse_shapes_without_whole_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    for (shape, inputs) in [([0, 128], 128), ([128, 0], 128), ([128, 0], 0), ([64, 128], 128), ([128, 64], 64), ([128, 128], 0), ([128, 128], 129)] {
+        let error = linear_outputs(dir.path(), "fq6", shape, [21, 22], &vec![1.0; inputs]).unwrap_err().to_string();
+        assert!(error.contains("inputs for a"), "{shape:?}: {error}");
+    }
+}

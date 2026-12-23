@@ -595,6 +595,24 @@ def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
         assert not work and not manifest["row_policies"]
 
 
+def test_extra_fitq_codes_are_checked_whatever_the_geometry(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("cutlass")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    spec = importlib.util.spec_from_file_location("export_b12x_dsv4_aot_dense_codes_under_test",
+                                                  EXPORTER.with_name("export_b12x_dsv4_aot.py"))
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+    props = SimpleNamespace(major=12, minor=0)
+    for geometry, families, codes, message in (("glmf", "glmf", "fq3", "no extra dense FITQ code fq3"),
+                                               ("glmf", "qwen4moe", "fq5", "need one of the dense families"),
+                                               ("glmf", "glmf", "fq5", "needs the geometry dense_trellis_k6")):
+        args = exporter.parse_args(["--output-dir", str(tmp_path), "--geometry", geometry,
+                                    "--dense-trellis-families", families, "--fitq-dense-codes", codes])
+        with pytest.raises(SystemExit, match=f"--fitq-dense-codes.*{message}"):
+            exporter.build_worklist(args, props)
+
+
 def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
     families = _glmf_build(monkeypatch)
     without = _fitq_exporter(monkeypatch, False)

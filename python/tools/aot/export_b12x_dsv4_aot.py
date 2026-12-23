@@ -3788,6 +3788,15 @@ def build_worklist(args, props):
         dense_families, native_families = dense_family_scopes(args.dense_trellis_families, args.exlr8_family)
     except ValueError as error:
         raise SystemExit(str(error)) from error
+    fitq_dense_codes = args.fitq_dense_codes.split(",") if args.fitq_dense_codes else ()
+    if fitq_dense_codes:
+        from export_b12x_dense_trellis_k6_aot import add_fitq_extra_codes, fitq_extra_families
+        try:
+            fitq_extra_families(dense_families, fitq_dense_codes)
+        except ValueError as error:
+            raise SystemExit(f"--fitq-dense-codes: {error}") from error
+        if "dense_trellis_k6" not in geometries:
+            raise SystemExit("--fitq-dense-codes needs the geometry dense_trellis_k6")
     kimi_kda = None
     if any(name in geometries for name in ("kimik3", "kimik31")):
         from b12x.integration.cuteafd import KDAGeometry
@@ -4005,12 +4014,8 @@ def build_worklist(args, props):
             }
             work += [(name, *item) for item in dense_programs(families=dense_families, input_dtype="bf16", arch=arch)]
             work += [(name, *item) for item in v41_programs(dense_families, arch)]
-            if args.fitq_dense_codes:
-                from export_b12x_dense_trellis_k6_aot import add_fitq_extra_codes
-                try:
-                    add_fitq_extra_codes(work, manifest["families"][name], dense_families, args.fitq_dense_codes.split(","))
-                except ValueError as error:
-                    raise SystemExit(f"--fitq-dense-codes: {error}") from error
+            if fitq_dense_codes:
+                add_fitq_extra_codes(work, manifest["families"][name], dense_families, fitq_dense_codes)
             continue
         if name in ("minimax", "inkling2", "inkling2_mini"):
             continue  # appended after existing programs to preserve their indices

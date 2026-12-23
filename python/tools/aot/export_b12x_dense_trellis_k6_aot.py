@@ -1071,16 +1071,22 @@ def fitq_a8_programs(shapes, shared):
     return result
 
 
-def add_fitq_extra_codes(work, family_manifest, families, codes):
-    """Append the 16-bit core and the INT8 prefill program of every FITQ core matrix of `families` in each of `codes`
-    (names of `FITQ_EXTRA_CODES`), and their row policies. The input and output programs are those of the matrix's fq6
-    core. Existing programs and policies keep their bytes."""
+def fitq_extra_families(families, codes):
+    """The dense `families` that can have programs in the extra FITQ `codes`; refuses an unknown code or no family."""
     unknown = sorted(set(codes) - set(FITQ_EXTRA_CODES))
     if unknown:
         raise ValueError(f"no extra dense FITQ code {', '.join(unknown)}; takes {', '.join(FITQ_EXTRA_CODES)}")
     active = tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)
     if not active:
         raise ValueError(f"extra dense FITQ codes need one of the dense families {', '.join(FITQ_EXTRA_FAMILIES)}")
+    return active
+
+
+def add_fitq_extra_codes(work, family_manifest, families, codes):
+    """Append the 16-bit core and the INT8 prefill program of every FITQ core matrix of `families` in each of `codes`
+    (names of `FITQ_EXTRA_CODES`), and their row policies. The input and output programs are those of the matrix's fq6
+    core. Existing programs and policies keep their bytes."""
+    active = fitq_extra_families(families, codes)
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_linear_aot, compile_trellis_linear_h128_a8_aot,
     )

@@ -723,7 +723,7 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
 
     def test_extra_dense_fitq_codes_are_an_opt_in_of_hy4_flash_and_glm_flash(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
-        block, = re.findall(r'^set\(CUTEAFD_FITQ_DENSE_CODES .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
+        block, = re.findall(r'^set\(CUTEAFD_FITQ_DENSE_CODES .*?^endif\(\)\n', lists, flags=re.S | re.M)
         dsv4_rules = RULES.parent / 'dsv4_programs.cmake'
 
         def configure(family, option):
@@ -732,11 +732,11 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
                 (root / 'CMakeLists.txt').write_text(f'''
 cmake_minimum_required(VERSION 3.24)
 project(dense_codes_probe NONE)
+set(CUTEAFD_ENABLE_{family}_AOT ON)
 {block}
 set(CMAKE_CURRENT_SOURCE_DIR "{RULES.parents[2]}")
 set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES "120")
-set(CUTEAFD_ENABLE_{family}_AOT ON)
 set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
 set(Python3_EXECUTABLE python3)
 add_custom_target(cuteafd_verify_sparkinfer_source)
@@ -757,7 +757,9 @@ include("{dsv4_rules}")
             self.assertNotEqual(stamp, default)
         for family, option, message in (('HY4F', 'fq5p5;fq3', 'names fq3; it takes fq4;fq4p5;fq5;fq5p5'),
                                         ('HY4F', 'fq6', 'names fq6'),
-                                        ('QWEN4_MOE', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT or CUTEAFD_ENABLE_GLMF_AOT')):
+                                        ('QWEN4_MOE', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT or CUTEAFD_ENABLE_GLMF_AOT'),
+                                        # No dense family at all.
+                                        ('DSV4', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT or CUTEAFD_ENABLE_GLMF_AOT')):
             code, stderr, _ = configure(family, [f'-DCUTEAFD_FITQ_DENSE_CODES={option}'])
             self.assertNotEqual(code, 0)
             self.assertIn(message, stderr)

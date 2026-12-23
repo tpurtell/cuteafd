@@ -582,7 +582,7 @@ pub fn linear_outputs(dir: &Path, code: &str, shape: [usize; 2], [sign_seed, see
     const NAME: &str = "lm_head.weight";
     const BAND: usize = 1024;
     let [n, k] = shape;
-    ensure!(!x.is_empty() && x.len() % k == 0 && n % 128 == 0, "{} inputs for a [{n}, {k}] matrix", x.len());
+    ensure!(n > 0 && k > 0 && n % 128 == 0 && k % 128 == 0 && !x.is_empty() && x.len() % k == 0, "{} inputs for a [{n}, {k}] matrix", x.len());
     write_package(dir, json!({}), vec![
         ("HEAD.in", -1, signs_record(k, 128, sign_seed)),
         (NAME, -1, linear_record(code, shape, [128, 1], "HEAD.in", seed)),
