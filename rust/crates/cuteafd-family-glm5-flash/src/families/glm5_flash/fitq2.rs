@@ -757,6 +757,28 @@ mod tests {
         Ok(())
     }
 
+    /// The vision tower stays in the package: both cards get the bytes of a package without one.
+    #[test]
+    fn glmf_fitq2_does_not_mount_the_tower() -> Result<()> {
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::add_tower;
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+        for dir in &dirs {
+            generate_dense_checkpoint(dir.path())?;
+        }
+        add_tower(dirs[1].path());
+        for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+            let staged = |dir: &tempfile::TempDir| -> Result<BTreeMap<String, Vec<u8>>> {
+                let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+                let plan = DenseRank::prepared(&view, rank, ranks, None, 0)?.unwrap();
+                let mut sink = HostArenaSink::new(plan.layout().clone());
+                stage(&plan, &mut sink)?;
+                plan.layout().views().keys().map(|name| Ok((name.clone(), sink.view_bytes(name)?.to_vec()))).collect()
+            };
+            assert!(staged(&dirs[0])? == staged(&dirs[1])?, "card {rank} of {ranks}");
+        }
+        Ok(())
+    }
+
     /// Each card gets the BF16 `fn` matrices as FP32, and the operands that are FP32 already unchanged.
     #[test]
     fn glmf_fitq2_bf16_operands_mount_as_fp32() -> Result<()> {

@@ -452,6 +452,9 @@ impl<'a> DenseRank<'a> {
         let mut exact = Vec::new();
         for tensor in plan_exact_staging(view)? {
             let name = tensor.record_name.as_str();
+            if super::is_vision(name) {
+                continue;
+            }
             let local = if let Some((layer, leaf)) = layer_leaf(name) {
                 ensure!(
                     layer < cfg.layers && tensor.layer == layer as i64,
@@ -772,7 +775,9 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         return Ok(None);
     }
     let cfg = GlmNextConfig::from_hf(&ctx.view.config()?)?;
-    let exact = plan_exact_staging(ctx.view)?;
+    let (tower, exact): (Vec<_>, Vec<_>) =
+        plan_exact_staging(ctx.view)?.into_iter().partition(|t| super::is_vision(&t.record_name));
+    let tower_bytes = tower.iter().map(|t| t.part.byte_length).sum::<u64>();
     let dense = DenseRank::placed_projections(
         &cfg,
         ctx.view,
@@ -900,7 +905,7 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     }
     let (mut accounting, _, padding) = representative.context("missing FITQ routed rank")?;
     ensure!(
-        accounting.exact_bytes == inv.exact_bytes,
+        accounting.exact_bytes.checked_add(tower_bytes) == Some(inv.exact_bytes),
         "GLM Flash FITQ exact tensor bytes mismatch"
     );
     // An operand widened while loading is resident as FP32.
@@ -1060,6 +1065,23 @@ pub fn add_fp32_operands(dir: &std::path::Path, fn_dtype: &'static str) -> BTree
         }
     });
     added
+}
+
+/// Add three unencoded tensors of the vision tower. Returns their bytes in the package.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn add_tower(dir: &std::path::Path) -> u64 {
+    use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, patterned_bytes, PartSpec};
+    let mut total = 0;
+    edit_package(dir, [EMBEDDING, "lm_head.weight"], |records| {
+        for (leaf, len) in [("patch_embed.proj.bias", 1024), ("post_layernorm.weight", 1024), ("downsample.bias", 4096)] {
+            let record = serde_json::json!({"kind":"exact","dtype":"BF16","role":"native","shape":[len]});
+            let data = PartSpec("data", "BF16", vec![len], patterned_bytes(len as u64, "BF16", 2 * len));
+            records.insert(format!("model.visual.{leaf}"), (-1, (record, vec![data])));
+            total += 2 * len as u64;
+        }
+    });
+    total
 }
 
 /// Generate a miniature GLM Flash FITQ 2.0 checkpoint via the repo generator
@@ -1604,6 +1626,33 @@ mod tests {
                     assert_eq!(int8.peak_transient_bytes(), bf16.peak_transient_bytes().max(host));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The vision runtime loads the tower, so a package with one has the dense arenas of a package without.
+    #[test]
+    fn glmf_fitq2_leaves_the_tower_out_of_the_dense_arenas() -> Result<()> {
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+        for dir in &dirs {
+            generate_dense_checkpoint(dir.path())?;
+        }
+        let tower = add_tower(dirs[1].path());
+        let open = |dir: &tempfile::TempDir| PlanInput::open_with_families(dir.path(), crate::FAMILIES);
+        let [without, with] = [open(&dirs[0])?, open(&dirs[1])?];
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        let [a, b] = [&without, &with].map(|input| input.plan_spark_count(&opts, 2, Some(0)).unwrap().fitq2.unwrap());
+        assert_eq!(b.exact_bytes - a.exact_bytes, tower); // the inventory of the files
+        assert_eq!(a.resident_accounting.unwrap(), b.resident_accounting.unwrap());
+        let [without, with] = [&without, &with].map(|input| input.checkpoint().view.as_ref().unwrap());
+        for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+            let [a, b] = [without, with].map(|view| DenseRank::prepared(view, rank, ranks, None, 0).unwrap().unwrap());
+            assert_eq!(a.layout(), b.layout(), "card {rank} of {ranks}");
+            assert_eq!(a.exact().len(), b.exact().len());
         }
         Ok(())
     }
