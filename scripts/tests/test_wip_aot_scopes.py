@@ -622,6 +622,29 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path) -> N
             wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
 
 
+def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) -> None:
+    """slots.rs lists the codes with a routed kernel body. A code added there needs its scope entry here."""
+    wip = _load_module("wip_aot_scopes_fitq2_slot_codes", SCRIPT)
+    fitq_aot = _load_module("fitq_aot_registry_slot_codes", ROOT / "python/tools/lib/_fitq_aot.py")
+    mirror = _load_module("fitq2_slots_mirror_tables", ROOT / "scripts/tests/test_fitq2_slots_mirror.py")
+    ladder, kernels, _ = mirror._rust_tables()
+    decoded = {code for classes in kernels.values() for menu in classes.values() for code in menu}
+    assert {"fq1", "fq2", "fq5"} <= decoded <= set(ladder)
+    for code in ladder:
+        # Three codes never fit a pair, so this always asks for a slot class.
+        routed = tuple(dict.fromkeys((code, "fq1", "fq2", "fq1p5")))
+        snap = _write_fitq2_snapshot(tmp_path / code, family="hy4_flash", routed_codes=routed)
+        card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
+        if code not in decoded:
+            with pytest.raises(ValueError, match=f"unsupported FITQ 2.0 routed expert code.*'{code}'"):
+                wip.config_scopes(card)
+            continue
+        package = wip.config_scopes(card)[1]["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]
+        name = next(name for name, menu in fitq_aot.FITQ_SLOT_CLASSES.items()
+                    if package == f"hy4f:exl3-k{fitq_aot.FITQ_SLOT_TAGS[menu]}-fitq")
+        assert set(routed) <= set(kernels["a16_decode generic"][name]), code
+
+
 def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_nemochonk", SCRIPT)
 
