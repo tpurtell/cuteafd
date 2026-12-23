@@ -404,6 +404,10 @@ mod tests {
                 anyhow::ensure!(bundle.is_none(), "{shape}: the LM head never runs A8 prefill");
                 continue;
             }
+            if shape.starts_with("hy4f_kv_b_") || shape.starts_with("hy4_kv_b_") {
+                anyhow::ensure!(bundle.is_none(), "{shape}: absorbed MLA kv_b runs once at load as BF16, never A8 prefill");
+                continue;
+            }
             let bundle = bundle.with_context(|| format!("{shape} {book}: no A8 prefill program"))?;
             anyhow::ensure!(bundle.capacity_rows == 4096
                 && bundle.scratch == cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, k)?, "{shape} {book}");
