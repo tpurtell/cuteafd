@@ -2734,7 +2734,10 @@ fn inspect(
     }
     for layer in result.values_mut() {
         layer.codes.sort_by_key(|k| trellis_width(*k));
-        fitq2_routed_tiers(&layer.codes.iter().copied().collect())?;
+    }
+    if let Some(error) = result.values().find_map(|layer| fitq2_routed_tiers(&layer.codes.iter().copied().collect()).err()) {
+        // No pair program runs one of the layers. The slot programs run any codes of their class together.
+        if !matches!(fitq2_routed_abi(view), Ok(Fitq2RoutedAbi::Slots)) { return Err(error); }
     }
     members.sort_unstable_by_key(|(shard, p, _)| (*shard, p.byte_offset));
     for (shard, part, code) in members {
@@ -3565,6 +3568,28 @@ mod tests {
         assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq5"); 2]])?, Fitq2RoutedAbi::Slots);
         let error = format!("{:#}", abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq5p5"); 2]]).unwrap_err());
         assert!(error.contains("no slot class holds") && error.contains("fq5p5"), "{error}");
+        Ok(())
+    }
+
+    /// The inventory takes what the slot programs run: a layer with exactly two codes that no pair program decodes
+    /// together, beside a layer with three. The same two codes alone still need a pair program.
+    #[test]
+    fn inventory_takes_a_two_code_layer_of_a_slot_package() -> Result<()> {
+        use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3};
+        let layers = |layers: &[&[(&str, &str)]]| -> Result<BTreeMap<String, Layer>> {
+            let dir = tempfile::tempdir()?;
+            write_routed_code_fixture(dir.path(), 256, 256, layers)?;
+            routed_plan(&CheckpointView::select(dir.path(), CoreView::Original)?, 1, false, false)
+        };
+        let two: &[(&str, &str)] = &[("fq2", "fq6"), ("fq6", "fq2")];
+        assert!(fitq2_routed_tiers(&BTreeSet::from([FITQ_FQ2, FITQ_Q4K6])).is_err());
+        let plan = layers(&[&[("fq2", "fq3"), ("fq4", "fq6")], two])?;
+        assert_eq!(plan["model.layers.0.mlp"].codes, [FITQ_FQ2, FITQ_FQ3, 4, FITQ_Q4K6]);
+        assert_eq!(plan["model.layers.1.mlp"].codes, [FITQ_FQ2, FITQ_Q4K6]);
+        // fq5p5 has no slot program, so nothing runs the two-code layer beside it.
+        let error = format!("{:#}", layers(&[&[("fq2", "fq5p5"); 2], two]).map(drop).unwrap_err());
+        assert!(error.contains("decoder pair") || error.contains("1-bit"), "{error}");
         Ok(())
     }
 
