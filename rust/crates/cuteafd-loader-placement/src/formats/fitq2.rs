@@ -19,7 +19,7 @@ use cuteafd_loader_io::{
         },
         fitq2::{
             check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes, is_low_fitq2_marker,
-            is_packed_fitq2_marker, tile_word_transform, Kind, Manifest, Record,
+            is_packed_fitq2_marker, slots::code_kind, tile_word_transform, Kind, Manifest, Record,
             TileWordTransform,
         },
     },
@@ -749,6 +749,16 @@ impl DenseProjectionStaging {
         );
         Ok(())
     }
+}
+
+/// The build option for programs of the dense codes in `markers` that a default build lacks, with all of them:
+/// `CUTEAFD_FITQ_DENSE_CODES="fq5;fq5p5"`. `None` if it lacks none.
+pub fn dense_codes_option(markers: impl IntoIterator<Item = usize>) -> Option<String> {
+    let codes = markers.into_iter().filter(|code| fitq_dense_code(*code) && !matches!(*code, 8 | FITQ_Q4K6))
+        .collect::<BTreeSet<_>>();
+    let mut names = codes.into_iter().filter_map(code_kind).collect::<Vec<_>>();
+    names.sort_unstable();
+    (!names.is_empty()).then(|| format!("CUTEAFD_FITQ_DENSE_CODES=\"{}\"", names.join(";")))
 }
 
 /// Build the exact staged-weight descriptor for one FITQ 2.0 dense linear record.
@@ -2708,7 +2718,7 @@ fn inspect(
         let key = *marker as usize;
         if !routed(name) {
             ensure!(
-                matches!(key, 8 | FITQ_Q4K6),
+                fitq_dense_code(key),
                 "{name}: unsupported FITQ core code"
             );
             continue;

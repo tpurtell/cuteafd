@@ -1,4 +1,4 @@
-use super::super::fixture::{generate_every_form, linear_record, open_package, signs_record, write_package, PartSpec, EVERY_FORM};
+use super::super::fixture::{generate_every_form, linear_outputs, linear_record, payload_scale, payload_word, open_package, signs_record, write_package, PartSpec, EVERY_FORM};
 use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -219,4 +219,41 @@ fn full_size_time() {
         source.read_into(row..row + 1024, &mut out).unwrap();
     }
     println!("decode {:?}", start.elapsed());
+}
+
+/// The outputs of a `plain8` matrix, from its definition: signs, a transform of 128 outputs, row scales, bytes, a
+/// transform of 128 inputs, signs.
+#[test]
+fn linear_outputs_match_the_definition_of_a_matrix() {
+    let (n, k, rows) = (128, 256, 3);
+    let sign = |seed: u32, i: usize| if payload_word(seed, i as u32 / 32) >> (i % 32) & 1 == 1 { -1.0 } else { 1.0 };
+    let hadamard = |i: usize, j: usize| if (i & j).count_ones() % 2 == 0 { 128f64.sqrt().recip() } else { -128f64.sqrt().recip() };
+    let byte = |i: usize| f64::from(payload_word(22, i as u32 / 4) >> (8 * (i % 4)) & 255) - 128.0;
+    let x: Vec<f32> = (0..rows * k).map(|i| (payload_word(5, i as u32) % 255) as f32 - 127.0).collect();
+    let out = linear_outputs(tempfile::tempdir().unwrap().path(), "plain8", [n, k], [21, 22], &x).unwrap();
+    assert_eq!(out.len(), rows * n);
+    let (mut error, mut norm) = (0.0, 0.0);
+    for row in 0..rows {
+        let rotated: Vec<f64> = (0..k).map(|i| (0..128).map(|j| {
+            let j = i / 128 * 128 + j;
+            hadamard(i % 128, j % 128) * sign(21, j) * f64::from(x[row * k + j])
+        }).sum()).collect();
+        let sums: Vec<f64> = (0..n).map(|o| f64::from(payload_scale(o))
+            * (0..k).map(|i| byte(o * k + i) * rotated[i]).sum::<f64>()).collect();
+        for o in 0..n {
+            let want = sign(23, o) * (0..128).map(|j| hadamard(o, j) * sums[j]).sum::<f64>();
+            error += (f64::from(out[row * n + o]) - want).powi(2);
+            norm += want * want;
+        }
+    }
+    assert!((error / norm).sqrt() < 0.003, "relative error {}", (error / norm).sqrt());
+}
+
+#[test]
+fn linear_outputs_refuse_shapes_without_whole_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    for (shape, inputs) in [([0, 128], 128), ([128, 0], 128), ([128, 0], 0), ([64, 128], 128), ([128, 64], 64), ([128, 128], 0), ([128, 128], 129)] {
+        let error = linear_outputs(dir.path(), "fq6", shape, [21, 22], &vec![1.0; inputs]).unwrap_err().to_string();
+        assert!(error.contains("inputs for a"), "{shape:?}: {error}");
+    }
 }

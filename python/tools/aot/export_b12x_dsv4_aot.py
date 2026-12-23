@@ -3788,6 +3788,15 @@ def build_worklist(args, props):
         dense_families, native_families = dense_family_scopes(args.dense_trellis_families, args.exlr8_family)
     except ValueError as error:
         raise SystemExit(str(error)) from error
+    fitq_dense_codes = args.fitq_dense_codes.split(",") if args.fitq_dense_codes else ()
+    if fitq_dense_codes:
+        from export_b12x_dense_trellis_k6_aot import add_fitq_extra_codes, fitq_extra_families
+        try:
+            fitq_extra_families(dense_families, fitq_dense_codes)
+        except ValueError as error:
+            raise SystemExit(f"--fitq-dense-codes: {error}") from error
+        if "dense_trellis_k6" not in geometries:
+            raise SystemExit("--fitq-dense-codes needs the geometry dense_trellis_k6")
     kimi_kda = None
     if any(name in geometries for name in ("kimik3", "kimik31")):
         from b12x.integration.cuteafd import KDAGeometry
@@ -4005,6 +4014,8 @@ def build_worklist(args, props):
             }
             work += [(name, *item) for item in dense_programs(families=dense_families, input_dtype="bf16", arch=arch)]
             work += [(name, *item) for item in v41_programs(dense_families, arch)]
+            if fitq_dense_codes:
+                add_fitq_extra_codes(work, manifest["families"][name], dense_families, fitq_dense_codes)
             continue
         if name in ("minimax", "inkling2", "inkling2_mini"):
             continue  # appended after existing programs to preserve their indices
@@ -4834,6 +4845,9 @@ def parse_args(argv=None):
                         help="add the opt-in INT8 decode cores of the FITQ dense projections (SM120)")
     parser.add_argument("--fitq-a8-decode-families",
                         help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe; takes qwen4moe,glimmer,nemochonk,glmf)")
+    parser.add_argument("--fitq-dense-codes",
+                        help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f and glmf get: "
+                             "fq4,fq4p5,fq5,fq5p5 (default: none)")
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")

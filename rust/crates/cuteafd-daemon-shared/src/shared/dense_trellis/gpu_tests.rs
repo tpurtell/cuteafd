@@ -130,3 +130,197 @@ fn dense_package_rows_match_an_independent_decode() -> Result<()> {
     println!("PASS {} modules in {code}", projections.len());
     Ok(())
 }
+
+/// The relative error of the outputs `[rows, N]` against rows that repeat `expected`, over all of them and in the
+/// worst rotation block of 128 outputs, with that block's start.
+fn block_errors(actual: &[f32], expected: &[f32], n: usize) -> (f64, f64, usize) {
+    let mut blocks = vec![(0f64, 0f64); n / 128];
+    for (actual, expected) in actual.chunks_exact(n).zip(expected.chunks_exact(n).cycle()) {
+        for ((block, a), e) in blocks.iter_mut().zip(actual.chunks_exact(128)).zip(expected.chunks_exact(128)) {
+            for (&a, &e) in a.iter().zip(e) {
+                block.0 += (f64::from(a) - f64::from(e)).powi(2);
+                block.1 += f64::from(e).powi(2);
+            }
+        }
+    }
+    let ratio = |(error, norm): (f64, f64)| (error / norm).sqrt();
+    let all = ratio(blocks.iter().fold((0.0, 0.0), |sum, block| (sum.0 + block.0, sum.1 + block.1)));
+    // A NaN counts as the worst.
+    let (worst, error) = blocks.into_iter().map(ratio).map(|e| if e.is_nan() { f64::INFINITY } else { e }).enumerate()
+        .fold((0, 0.0), |worst, block| if block.1 > worst.1 { block } else { worst });
+    (all, error, worst * 128)
+}
+
+/// Every FITQ 2.0 dense program of a build in the codes CUTEAFD_DENSE_CODES (such as `fq5p5;fq5`), at the shapes its
+/// manifest lists, from staged package bytes to outputs: 16-bit decode and prefill, live rows and INT8 prefill. The
+/// expected rows come from the host decoder. Both halves of a matrix with split inputs run on the one card. A program
+/// that differs is reported with its first wrong values, and the others still run.
+/// Run it with 24 GB of free host memory and one build's CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAM_MANIFEST.
+#[test]
+#[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_PROGRAM_MANIFEST, CUTEAFD_DENSE_CODES and one CUDA GPU"]
+fn fitq2_dense_programs_match_the_host_decoder() -> Result<()> {
+    use crate::shared::{fitq2_staging::stage_dense_projections_to_device_arena, memory::weight_arena::DeviceWeightArena};
+    use cuteafd_ffi::{dense_trellis::TrellisRoute, DecodeStepHeader, DecodeStepHeaderDeviceRef};
+    use cuteafd_loader_io::formats::{exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6},
+        fitq2::{fixture::{linear_outputs, linear_record, open_package, payload_word, signs_record, write_package, EVERY_FORM},
+            slots::code_kind}};
+    use cuteafd_loader_placement::formats::fitq2::{dense_staging_arena_layout, plan_dense_projection};
+    const NAME: &str = "model.layers.0.test.weight";
+    const PREFILL_ROWS: usize = 4096;
+    /// Different input rows; a launch with more repeats them.
+    const ROWS: usize = 72;
+    const SEEDS: [u32; 2] = [21, 22];
+    const MARKERS: [usize; 6] = [4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8];
+
+    let var = |key: &str| std::env::var(key).with_context(|| format!("{key} is not set"));
+    let library = cuteafd_ffi::test_support::load_sealed_library(var("CUTEAFD_NATIVE_LIB")?.as_ref())?;
+    library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
+    let programs = library.programs()?.with_manifest(var("CUTEAFD_PROGRAM_MANIFEST")?.as_ref())?;
+    let policies = programs.family_metadata("dense_trellis_k6")?["row_policies"].as_array().context("no row policies")?
+        .iter().map(DenseTrellisPolicy::parse).collect::<Result<Vec<_>, _>>()?;
+    let device = Device { library: &library, id: 0 };
+    let (mut checked, wrong) = (0, std::cell::RefCell::new(Vec::<String>::new()));
+    for name in var("CUTEAFD_DENSE_CODES")?.split([';', ',']).filter(|name| !name.is_empty()) {
+        let marker = MARKERS.into_iter().find(|&marker| code_kind(marker) == Some(name))
+            .with_context(|| format!("{name} is no FITQ 2.0 dense code"))?;
+        let book = Exl3Codebook::FitqF32.native_name(marker);
+        let width = core_width(marker);
+        let shapes = policies.iter().filter(|p| p.codebook == book && p.bits == width).collect::<Vec<_>>();
+        ensure!(!shapes.is_empty(), "the build has no dense program in {name}");
+        for policy in shapes {
+            let label = format!("{name} {} K{} N{} side {}", policy.shape, policy.input, policy.output, policy.side);
+            let report = |problem: String| {
+                println!("WRONG {label} {problem}");
+                wrong.borrow_mut().push(format!("{label} {problem}"));
+            };
+            let run = || -> Result<()> {
+                let (n, k, cards) = (policy.output, policy.input, policy.side);
+                // The head returns F32 rows and runs only as many as decode does.
+                let head = policy.output_program.ends_with("_f32");
+                let rows = if head { DECODE_ROWS } else { PREFILL_ROWS };
+                let (package, reference) = (tempfile::tempdir()?, tempfile::tempdir()?);
+                let shape = [n, k * cards];
+                write_package(package.path(), serde_json::json!({}), vec![
+                    ("test.in", -1, signs_record(shape[1], 128, SEEDS[0])),
+                    (NAME, 0, linear_record(name, shape, [128, 128], "test.in", SEEDS[1])),
+                ], |_| {});
+                let manifest = open_package(package.path(), EVERY_FORM)?;
+                // Whole numbers below 128: exact in BF16.
+                let x: Vec<f32> = (0..ROWS * shape[1]).map(|i| (payload_word(5, i as u32) % 255) as f32 - 127.0).collect();
+                let expected = linear_outputs(reference.path(), name, shape, SEEDS, &x)?;
+
+                let dtype = if head { TrellisDType::F32 } else { TrellisDType::Bf16 };
+                let mut projection = Projection::load_geometry_bits(&programs, k, n, cards, width, book, rows, dtype)?;
+                let route = if cards == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
+                let live = projection.bind_live(&programs, route, &[DECODE_ROWS], cards == 2).is_empty();
+                let mut scratch = ProjectionScratchLayout::for_exact_core(k, n, rows, projection.program.has_fused(), book, width)?;
+                let int8 = policy.a8_program.is_some();
+                if int8 {
+                    projection.program.bind_a8(&programs)?;
+                    scratch = scratch.with_a8(projection.program.a8_scratch_bytes().context("no INT8 scratch")?)?;
+                }
+                let scratch = ProjectionLayout { rows: scratch.rows, extents: scratch.extents }.allocate(device, TEST)?;
+                let mut shares = Vec::new();
+                for card in 0..cards {
+                    let side = if cards == 2 { TrellisSide::Input } else { TrellisSide::Output };
+                    let plan = [plan_dense_projection(&manifest, NAME, side, card, cards, None)?];
+                    let arena = DeviceWeightArena::new(device, dense_staging_arena_layout("test/dense", &plan)?, ArenaTag::weights("test/dense"))?;
+                    let (mut weights, _) = stage_dense_projections_to_device_arena(device, package.path(), &arena, &plan)?;
+                    let weights = weights.remove(&plan[0].stem).context("the matrix was not staged")?;
+                    let bytes: Vec<u8> = x.chunks_exact(shape[1]).cycle().take(rows).flat_map(|row| &row[card * k..][..k])
+                        .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect();
+                    let (input, plane) = (Allocation::new(device, bytes.len(), TEST)?, Allocation::new(device, rows * n * 4, TEST)?);
+                    device.run(|| library.copy_h2d(input.buffer, &bytes))?;
+                    shares.push((weights, input, plane, arena));
+                }
+                let output = Allocation::new(device, rows * n * if head { 4 } else { 2 }, TEST)?;
+                let header = Allocation::new(device, 16, TEST)?;
+                // Declared after the operands: it drains before any of them is released.
+                let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+
+                // `bucket` rows are launched, of which `live` (if any) count; returns the bytes of those that count.
+                let launch = |bucket: usize, live: Option<usize>, prefill: bool, int8: bool| -> Result<Vec<u8>> {
+                    let rows = live.unwrap_or(bucket);
+                    device.run(|| library.copy_h2d(output.buffer, &vec![0xff; output.buffer.bytes]))?;
+                    let header = live.map(|live| {
+                        let value = DecodeStepHeader::new(live, bucket, false)?;
+                        let words = [value.live_rows, value.bucket_rows, value.flags, value.stripe2_live_rows];
+                        device.run(|| library.copy_h2d(header.buffer, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()))?;
+                        anyhow::Ok(DecodeStepHeaderDeviceRef::from_buffer(header.buffer)?)
+                    }).transpose()?;
+                    let mut actual = vec![0; rows * output.buffer.bytes / scratch.rows];
+                    if let [(weights, input, ..)] = shares.as_slice() {
+                        let (input, output) = (input.buffer, output.buffer);
+                        device.run(|| match (int8, prefill) {
+                            (true, _) => projection.local_a8(bucket, input, weights, &scratch, output, stream.raw),
+                            (false, true) => projection.local_prefill(bucket, input, weights, &scratch, output, stream.raw),
+                            (false, false) => projection.local_live(bucket, input, weights, &scratch, output, header, stream.raw),
+                        })?;
+                    } else {
+                        // The sum of both halves, as the cards exchange it, then the output step.
+                        let mut sum = Vec::<f32>::new();
+                        for (weights, input, plane, _) in &shares {
+                            let mut part = vec![0; rows * n * 4];
+                            device.run(|| {
+                                if int8 { projection.core_a8_into(bucket, input.buffer, weights, &scratch, plane.buffer, stream.raw)?; }
+                                else { projection.core_into_live(bucket, input.buffer, weights, &scratch, plane.buffer, header, stream.raw)?; }
+                                stream.copy_d2h(&mut part, Buffer { bytes: rows * n * 4, ..plane.buffer })
+                            })?;
+                            let part = f32s(&part);
+                            if sum.is_empty() { sum = part; } else { sum.iter_mut().zip(part).for_each(|(sum, part)| *sum += part); }
+                        }
+                        let (weights, _, plane, _) = &shares[0];
+                        let bytes: Vec<u8> = sum.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        device.run(|| {
+                            library.copy_h2d(Buffer { bytes: bytes.len(), ..plane.buffer }, &bytes)?;
+                            projection.program.output_live(bucket, plane.buffer, weights.svh.buffer, output.buffer, header, stream.raw)?;
+                            Ok(())
+                        })?;
+                    }
+                    let bytes = actual.len();
+                    device.run(|| stream.copy_d2h(&mut actual, Buffer { bytes, ..output.buffer }))?;
+                    Ok(actual)
+                };
+                let values = |bytes: &[u8]| -> Vec<f32> {
+                    if head { return f32s(bytes); }
+                    bytes.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect()
+                };
+                let check = |step: &str, actual: &[u8], bar: f64| {
+                    let actual = values(actual);
+                    let (all, worst, block) = block_errors(&actual, &expected, n);
+                    println!("{label} {step} rows={} relative error {all:.5}, worst block {worst:.5} (bar {bar})", actual.len() / n);
+                    if worst > bar {
+                        report(format!("{step}: relative error {worst} over {bar} at outputs {block}..{}; row 0 from there is {:?}, expected {:?}",
+                            block + 128, &actual[block..][..8], &expected[block..][..8]));
+                    }
+                };
+                // Decoded rows against the same rows of the launch with DECODE_ROWS.
+                let same = |step: String, actual: &[u8], want: &[u8]| {
+                    let (actual, want) = (values(actual), values(want));
+                    if let Some(at) = (0..actual.len()).find(|&i| actual[i].to_bits() != want[i].to_bits()) {
+                        report(format!("{step}: other bits from row {} output {}: {:e}, not {:e}", at / n, at % n, actual[at], want[at]));
+                    }
+                };
+                // How many rows a step decodes must not change a bit of any of them.
+                let decoded = launch(DECODE_ROWS, None, false, false)?;
+                check("16-bit decode", &decoded, EXACT_BAR);
+                let row = decoded.len() / DECODE_ROWS;
+                for few in [1, 4, 8, 16, 32, 48] {
+                    same(format!("{few} rows"), &launch(few, None, false, false)?, &decoded[..few * row]);
+                    if live { same(format!("{few} live rows"), &launch(DECODE_ROWS, Some(few), false, false)?, &decoded[..few * row]); }
+                }
+                if !head { check("16-bit prefill", &launch(rows, None, true, false)?, EXACT_BAR); }
+                if int8 { check("INT8 prefill", &launch(rows, None, true, true)?, INT8_BAR); }
+                println!("{label}: live rows {}, INT8 {}", if live { "checked" } else { "not in this build" },
+                    if int8 { "checked" } else { "not in this build" });
+                Ok(())
+            };
+            if let Err(error) = run() { report(format!("did not run: {error:#}")); }
+            checked += 1;
+        }
+    }
+    let wrong = wrong.into_inner();
+    ensure!(wrong.is_empty(), "{} problems in {checked} dense shapes:\n{}", wrong.len(), wrong.join("\n"));
+    println!("PASS {checked} dense shapes");
+    Ok(())
+}

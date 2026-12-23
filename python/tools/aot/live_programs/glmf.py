@@ -368,7 +368,7 @@ def is_core_projection(entry, geometries) -> bool:
     if family != "dense_trellis_k6" or params.get("groups", 1) != 1:
         return False
     if op == "trellis_linear":
-        return params.get("bits", 6) in (6, 8) and \
+        return (params.get("bits", 6) in (6, 8) or str(params.get("codebook")).startswith("fitq_")) and \
             (params["input_features"], params["output_features"], params.get("sharded_side", 1)) in geometries
     if op == "trellis_input":
         return params["features"] in {k for k, _, _ in geometries}

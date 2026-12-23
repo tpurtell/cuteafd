@@ -570,6 +570,11 @@ FITQ_DENSE_CODES = {6: ("fitq_q4k6",), 8: ("fitq_plain8",)}
 # Families whose every shape has them; Hy4-flash names its own (HY4F_FITQ_STEMS).
 FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe", "nemochonk", "glimmer")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
+# Codes a build adds by name (`--fitq-dense-codes`) for the families whose engine binds them, because a package may
+# store any core matrix in any of them: package name -> (SparkInfer codebook, width key).
+FITQ_EXTRA_CODES = {"fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
+                    "fq5p5": ("fitq_q3k5p5", 10355)}
+FITQ_EXTRA_FAMILIES = ("hy4f", "glmf")
 
 
 def shared_codebooks(families):
@@ -759,10 +764,15 @@ def mul1_decode_programs(families=(), *, arch=None):
 FITQ_A8_MAX_ROWS = 4096
 
 
+def _a8_prefills(name):
+    """Whether `name` prefills in INT8: never the LM head, nor Hy4-flash's kv_b, which only runs at load (Hy4 owns
+    the geometry they share)."""
+    return not (name.endswith(LM_HEADS) or name.startswith(("hy4f_kv_b_", "hy4_kv_b_")))
+
+
 def _a8_books(name, bits, shared=None):
-    """FITQ codebooks of `name` at `bits` with A8 prefill programs (never the LM head, nor Hy4-flash's kv_b,
-    which only runs at load; Hy4 owns the geometry they share)."""
-    if name.endswith(LM_HEADS) or name.startswith(("hy4f_kv_b_", "hy4_kv_b_")):
+    """FITQ codebooks of `name` at `bits` with A8 prefill programs."""
+    if not _a8_prefills(name):
         return ()
     books = tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
     if not books or not _fitq_a8():
@@ -1059,6 +1069,47 @@ def fitq_a8_programs(shapes, shared):
             result.append((_a8_policy(name, book, bits, shared)["a8_program"], "trellis_linear_fitq_h128_a8", params,
                            partial(compile_trellis_linear_h128_a8_aot, **params)))
     return result
+
+
+def fitq_extra_families(families, codes):
+    """The dense `families` that can have programs in the extra FITQ `codes`; refuses an unknown code or no family."""
+    unknown = sorted(set(codes) - set(FITQ_EXTRA_CODES))
+    if unknown:
+        raise ValueError(f"no extra dense FITQ code {', '.join(unknown)}; takes {', '.join(FITQ_EXTRA_CODES)}")
+    active = tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)
+    if not active:
+        raise ValueError(f"extra dense FITQ codes need one of the dense families {', '.join(FITQ_EXTRA_FAMILIES)}")
+    return active
+
+
+def add_fitq_extra_codes(work, family_manifest, families, codes):
+    """Append the 16-bit core and the INT8 prefill program of every FITQ core matrix of `families` in each of `codes`
+    (names of `FITQ_EXTRA_CODES`), and their row policies. The input and output programs are those of the matrix's fq6
+    core. Existing programs and policies keep their bytes."""
+    active = fitq_extra_families(families, codes)
+    from b12x.integration.cuteafd.trellis_linear import (
+        compile_trellis_linear_aot, compile_trellis_linear_h128_a8_aot,
+    )
+    shapes = [item for item in shapes_for(active)
+              if _bits(item) == 6 and any(_is_fitq_codebook(book) for book in _codebooks(item[0]))]
+    for code in dict.fromkeys(codes):
+        book, bits = FITQ_EXTRA_CODES[code]
+        for name, k, n, side in shapes:
+            stem, a8 = f"trellis_{name}_{book}", _a8_prefills(name)
+            params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
+                          rotation_count=1, max_rows=4096, input_dtype="bf16")
+            work.append(("dense_trellis_k6", stem, "trellis_linear", params,
+                         partial(compile_trellis_linear_aot, **params)))
+            if a8:
+                params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
+                              max_rows=FITQ_A8_MAX_ROWS, input_dtype="bf16")
+                work.append(("dense_trellis_k6", f"{stem}_a8", "trellis_linear_fitq_h128_a8", params,
+                             partial(compile_trellis_linear_h128_a8_aot, **params)))
+            family_manifest["row_policies"].append(dict(
+                shape=name, input_features=k, output_features=n, sharded_side=side, codebook=book, bits=bits,
+                native_program=stem, native_input=_native_input_name(k, book),
+                output_program=f"trellis_output_n{n}_{output_dtype(k, n, side)}",
+                **({"a8_program": f"{stem}_a8"} if a8 else {})))
 
 
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.

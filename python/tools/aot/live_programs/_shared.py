@@ -41,6 +41,8 @@ WIDE_DECODE_ROWS = 128
 DRAFT_BF16_SUFFIX = re.compile(r"^k(\d+)_n(\d+)(_f32)?$")
 # ``b12x.gemm.trellis_linear._native.LIVE_DECODE_MAX_ROWS``.
 TRELLIS_LIVE_MAX_ROWS = 64
+# The codebooks its ``live_rows_unsupported`` takes.
+TRELLIS_LIVE_CODEBOOKS = ("mcg", "mul1", "fitq_t4", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5", "fitq_q4k6", "fitq_plain8")
 SHARED_LIVE_OPS = frozenset(
     {"attention_projection", "bf16_projection", "trellis_linear", "trellis_input", "trellis_output"})
 MLA_KV_FORMATS = {
@@ -1020,7 +1022,7 @@ def _trellis_core_live_unsupported(params: dict, fused_stems: frozenset[str], st
         return "grouped live trellis decode supports groups in (1, 4)"
     if groups != 1 and params.get("sharded_side", 1) != 1:
         return "grouped live trellis decode requires sharded_side == 1"
-    if params.get("codebook", "e4m3") not in ("mcg", "mul1", "fitq_t4", "fitq_q4k6", "fitq_plain8"):
+    if params.get("codebook", "e4m3") not in TRELLIS_LIVE_CODEBOOKS:
         return "live trellis decode requires the mcg, mul1 or a fitq codebook"
     if params.get("compact_head_shard") or (
             (params["input_features"], params["output_features"], params.get("sharded_side", 1))

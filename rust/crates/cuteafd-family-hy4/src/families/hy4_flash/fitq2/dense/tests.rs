@@ -19,6 +19,14 @@ const KV_B: &str = "model.layers.1.self_attn.kv_b_proj";
 const KEY_PROJ: &str = "model.layers.11.engram_layer.key_projs.3";
 const KEY_PROJS: &str = "model.layers.11.engram_layer.key_projs.packed.weight";
 
+/// The matrices the tests load: the code of each, and the end of its programs' names.
+type Codes = [(&'static str, &'static str, &'static str); 5];
+const USUAL: Codes = [(Q_B, "fq6", "fitq_q4k6"), (O_PROJ, "fq6", "fitq_q4k6"), (SHARED_DOWN, "plain8", "fitq_plain8_k8"),
+    (KV_B, "fq6", "fitq_q4k6"), (KEY_PROJ, "plain8", "fitq_plain8_k8")];
+/// Codes a build adds on request.
+const EXTRA: Codes = [(Q_B, "fq5p5", "fitq_q3k5p5"), (O_PROJ, "fq4", "fitq_t4"), (SHARED_DOWN, "fq5", "fitq_q3k5"),
+    (KV_B, "fq4p5", "fitq_q3k4p5"), (KEY_PROJ, "fq5p5", "fitq_q3k5p5")];
+
 struct Package {
     dir: tempfile::TempDir,
     checkpoint: Checkpoint,
@@ -27,8 +35,12 @@ struct Package {
 
 /// The full-size package. The matrices the tests load have invented bytes, all others are holes.
 fn package() -> Package {
+    package_in(USUAL)
+}
+
+fn package_in(codes: Codes) -> Package {
     let dir = tempfile::tempdir().unwrap();
-    fixture::write(dir.path(), |_| {});
+    fixture::write_with(dir.path(), |name| codes.iter().find(|(stem, ..)| name.strip_suffix(".weight") == Some(*stem)).map(|code| code.1), |_| {});
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
     let cfg = Hy4FlashConfig::from_hf(&fixture::config()).unwrap();
     let manifest = checkpoint.view.as_ref().unwrap().fitq2().unwrap();
@@ -126,8 +138,19 @@ fn transposed_bytes(k: usize, n: usize) -> &'static [u8] {
 /// its own matrix, code and phase on that card.
 #[test]
 fn a_card_holds_and_launches_its_own_matrices() -> Result<()> {
-    let package = package();
-    let manifest = fixture::programs(|_| {});
+    holds_and_launches(USUAL)
+}
+
+/// The same with each matrix in another of the codes a build adds on request.
+#[test]
+fn a_card_runs_every_dense_code() -> Result<()> {
+    holds_and_launches(EXTRA)
+}
+
+fn holds_and_launches(codes: Codes) -> Result<()> {
+    let package = package_in(codes);
+    let manifest = fixture::programs_with(&fixture::EXTRA_CODES, |_| {});
+    let book = |stem: &str| codes.iter().find(|code| code.0 == stem).unwrap().2;
     for gpus in [1, 2] {
         for prefill in ["auto", "exact"] {
             let (native, library) = installed(&manifest);
@@ -159,8 +182,8 @@ fn a_card_holds_and_launches_its_own_matrices() -> Result<()> {
                     .map(|launch| (manifest["programs"][launch.index as usize]["name"].as_str().unwrap().replace("dense_trellis_k6_trellis_", ""),
                         launch.scalars[0], launch.device)).collect();
                 let at = |name: &str, rows: u64| (name.to_owned(), rows, rank as i32);
-                let mut want = vec![at("input_k512_bf16_fitq2", 512), at(&format!("hy4f_{shape}_fitq_q4k6"), 512), at(&format!("output_n{kv_b_rows}_bf16"), 512),
-                    at("input_k1536_bf16_fitq2", 1536), at("hy4f_shared_down_fitq_plain8_k8", 1536), at("output_n3072_bf16", 1536)];
+                let mut want = vec![at("input_k512_bf16_fitq2", 512), at(&format!("hy4f_{shape}_{}", book(KV_B)), 512), at(&format!("output_n{kv_b_rows}_bf16"), 512),
+                    at("input_k1536_bf16_fitq2", 1536), at(&format!("hy4f_shared_down_{}", book(KEY_PROJ)), 1536), at("output_n3072_bf16", 1536)];
                 let mut got = launched.clone();
                 (want.sort(), got.sort());
                 assert_eq!(got, want, "{case}");
@@ -196,7 +219,7 @@ fn a_card_holds_and_launches_its_own_matrices() -> Result<()> {
                     assert_eq!(read(&library, pointer(name)), host.view_bytes(name)?, "{case}: {name}");
                 }
 
-                launches(&native, &library, &manifest, device, &core, &pointer, gpus, prefill == "auto", &case)?;
+                launches(&native, &library, &manifest, device, &core, &pointer, &book, gpus, prefill == "auto", &case)?;
             }
         }
     }
@@ -205,7 +228,7 @@ fn a_card_holds_and_launches_its_own_matrices() -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn launches(native: &Fixture, library: &NativeLibrary, manifest: &Value, device: Device<'_>, core: &Hy4NativeCore<'_>,
-    pointer: &dyn Fn(&str) -> Buffer, gpus: usize, int8: bool, case: &str) -> Result<()> {
+    pointer: &dyn Fn(&str) -> Buffer, book: &dyn Fn(&str) -> &'static str, gpus: usize, int8: bool, case: &str) -> Result<()> {
     let layout = core.scratch_layout(2048)?.unwrap();
     assert!(core.scratch_layout(64).unwrap_err().to_string().contains("resolved for 2048 rows"));
     let scratch = allocate_native_scratch(device, Some(&layout), None)?;
@@ -236,7 +259,10 @@ fn launches(native: &Fixture, library: &NativeLibrary, manifest: &Value, device:
     };
     let tp2 = if gpus == 2 { "_tp2" } else { "" };
     let (q_out, o_in, down_in) = (8192 / gpus, 8192 / gpus, 1536 / gpus);
-    let (q_b, o, down) = (format!("hy4f_q_b_dsa{tp2}_fitq_q4k6"), format!("hy4f_o_dsa{tp2}_fitq_q4k6"), format!("hy4f_shared_down{tp2}_fitq_plain8_k8"));
+    let (q_b, o, down) = (format!("hy4f_q_b_dsa{tp2}_{}", book(Q_B)), format!("hy4f_o_dsa{tp2}_{}", book(O_PROJ)),
+        format!("hy4f_shared_down{tp2}_{}", book(SHARED_DOWN)));
+    // Only plain8 has a fused decode program. With split inputs it also runs small 16-bit prefill units.
+    let fused = down.ends_with("_k8");
     // Split inputs end in the F32 sum of this card; the output step follows the reduction.
     let end = |outputs: usize, split: bool| (!split).then(|| format!("output_n{outputs}_bf16"));
     let chain = |input: usize, name: &str, end: Option<String>|
@@ -248,14 +274,15 @@ fn launches(native: &Fixture, library: &NativeLibrary, manifest: &Value, device:
             else { chain(input, name, end) };
         assert_eq!(run(Q_B, StepPhase::Prefill, rows)?, prefill(1024, &q_b, end(q_out, false)), "{case}: {rows}");
         assert_eq!(run(O_PROJ, StepPhase::Prefill, rows)?, prefill(o_in, &o, end(3072, split)), "{case}: {rows}");
-        if int8 || !split {
+        if int8 || !split || !fused {
             assert_eq!(run(SHARED_DOWN, StepPhase::Prefill, rows)?, prefill(down_in, &down, end(3072, split)), "{case}: {rows}");
         }
     }
     for rows in [1, 64] {
         assert_eq!(run(Q_B, StepPhase::Decode, rows)?, chain(1024, &q_b, end(q_out, false)), "{case}: {rows}");
         assert_eq!(run(O_PROJ, StepPhase::Decode, rows)?, chain(o_in, &o, end(3072, split)), "{case}: {rows}");
-        assert_eq!(run(SHARED_DOWN, StepPhase::Decode, rows)?, [format!("{down}_fused")], "{case}: {rows}");
+        let decode = if fused { vec![format!("{down}_fused")] } else { chain(down_in, &down, end(3072, split)) };
+        assert_eq!(run(SHARED_DOWN, StepPhase::Decode, rows)?, decode, "{case}: {rows}");
     }
     // o_proj has the most partial sums, so its 64 decode rows fill their scratch: one more is an error, not a launch
     // past it. A core that prefills at 16 bits has the room.

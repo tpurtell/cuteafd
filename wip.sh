@@ -87,6 +87,9 @@ CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinato
 namespaces that export zero-waste *_live decode programs for bucketed decode
 graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo,inkling2,glimmer)
 and empty exports none.
+CUTEAFD_WIP_FITQ_DENSE_CODES="fq5p5;fq5" adds the dense core programs of these FITQ
+codes (fq4, fq4p5, fq5, fq5p5) to a Hy4-flash or GLM Flash coordinator, for a package
+that stores a core matrix in one of them; unset builds fq6 and plain8 alone.
 --dry-run prints the resolved hosts, role plan and build invocations without
 touching Docker, SSH or any container.
 
@@ -537,6 +540,7 @@ wip_print_build_key_inputs() {
   [[ -z "${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" ]] || printf 'CUTEAFD_WIP_LING3_SPARK_WORLDS=%s\n' "$CUTEAFD_WIP_LING3_SPARK_WORLDS"
   [[ "${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_HY4F_LIVE_CORE=%s\n' "$CUTEAFD_WIP_HY4F_LIVE_CORE"
   [[ "${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe}" == qwen4moe ]] || printf 'CUTEAFD_WIP_FITQ_A8_DECODE=%s\n' "$CUTEAFD_WIP_FITQ_A8_DECODE"
+  [[ -z "${CUTEAFD_WIP_FITQ_DENSE_CODES:-}" ]] || printf 'CUTEAFD_WIP_FITQ_DENSE_CODES=%s\n' "$CUTEAFD_WIP_FITQ_DENSE_CODES"
   # The immutable slot identifies the pair. Toggling BMS requires a fresh
   # slot even though the Spark role can reuse its ordinary native cache.
   [[ "${CUTEAFD_WIP_NANO_REPLY:-OFF}" != ON ]] || printf 'CUTEAFD_WIP_NANO_REPLY=ON\n'
@@ -2590,6 +2594,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_INKLING2_MINI_AOT=${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF}" \
     -e "CUTEAFD_WIP_HY4F_LIVE_CORE=${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" \
     -e "CUTEAFD_WIP_FITQ_A8_DECODE=${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe}" \
+    -e "CUTEAFD_WIP_FITQ_DENSE_CODES=${CUTEAFD_WIP_FITQ_DENSE_CODES:-}" \
     -e "CUTEAFD_WIP_HY4F_AOT=${CUTEAFD_WIP_HY4F_AOT:-OFF}" \
     -e "CUTEAFD_WIP_HY4_AOT=${CUTEAFD_WIP_HY4_AOT:-OFF}" \
     -e "CUTEAFD_WIP_ERNIE55F_AOT=${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" \

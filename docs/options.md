@@ -1994,6 +1994,29 @@ were 14% apart. On Muse-Glimmer FITQ2-K6 (`#1085`, 1× RTX PRO 6000, 53-window M
 plus post-Wave-117 `#1111` D64/D128 goldens passed), `int8` passed strict fidelity (`98.309%` Top-1, KL `0.003371`),
 while `exact` stays the default (`98.265%` Top-1, lower KL `0.003223`, preserving bucketed `*_live` decode graphs).
 
+### FITQ dense core codes
+
+A FITQ 2.0 package may store every dense core matrix in a code of its own. Every coordinator build has the dense
+programs of `fq6` and `plain8`. Those of `fq4`, `fq4p5`, `fq5` and `fq5p5` are a build option for Hy4-flash:
+`CUTEAFD_FITQ_DENSE_CODES`, or `CUTEAFD_WIP_FITQ_DENSE_CODES` for a WIP slot, lists the codes to add, such as
+`"fq5;fq5p5"`. The default is empty. Other names are refused, and so is a build without Hy4-flash or GLM 5.3 Flash. GLM
+5.3 Flash builds get the same programs, but its engine takes only `fq6` and `plain8` so far.
+
+- **What a code adds:** for each matrix shape of Hy4-flash one 16-bit program with its live-row twin and one INT8
+  prefill program, 41 programs and 19 twins. `kv_b`, which is decoded once while loading, has neither a twin nor an INT8
+  program.
+- **What runs:** decode and verify steps run the 16-bit program at every row count, and prefill follows
+  `EXL3_PREFILL`, as for `fq6`. The memory plan counts each matrix at the size of its own code.
+- **Missing programs:** the launch is refused before any weight is loaded. The message names the matrices and the
+  option with every code the package needs.
+- **Speed:** `fq4p5`, `fq5` and `fq5p5` run general kernels, without the tuned RTX decode and wide prefill kernels of
+  `fq4`, `fq6` and `plain8`. One 16-bit decode launch of a 16384x3072 matrix takes 41 us in `fq5p5` and 30 us in `fq6`
+  for 1 or 16 rows, and 72 and 41 us for 64 rows (one RTX PRO 6000, #1183). Two such matrices in `fq5p5` therefore add
+  about 20 us to a decode step with up to 16 rows and about 60 us with 64. `fq4p5`, `fq5` and prefill were not timed.
+- **Check a build before a package uses it:** the ignored test `fitq2_dense_programs_match_the_host_decoder` in
+  `cuteafd-daemon-shared` compares every program of the codes in `CUTEAFD_DENSE_CODES` with a decoder on the host, at the
+  shapes the build has. It needs one RTX.
+
 ## Media
 
 | Key | Default | Values | Notes |
