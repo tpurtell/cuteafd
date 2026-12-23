@@ -277,7 +277,7 @@ def test_glimmer_live_work_and_prequant_a8_decode_export_on_sm120(monkeypatch, g
     assert dsv4_src.index("live_programs.append_live_programs(") < dsv4_src.index("add_fitq_a8_decode(")
     assert dsv4_src.index("add_fitq_a8_decode(") < dsv4_src.index("bind_fitq_abi(")
     assert "FITQ_A8_DECODE_LIVE_CONSUMERS" in dsv4_src
-    assert dense_mod.FITQ_A8_DECODE_LIVE_CONSUMERS == ("glimmer", "nemochonk")
+    assert dense_mod.FITQ_A8_DECODE_LIVE_CONSUMERS == ("glimmer",)
 
     ctx = types.SimpleNamespace(
         geometries=("dense_trellis_k6",),

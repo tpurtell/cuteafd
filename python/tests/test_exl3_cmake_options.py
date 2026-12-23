@@ -858,7 +858,7 @@ include("{dsv4_rules}")
 
         # dsv4_programs.cmake activates dense --fitq-a8-decode-families nemochonk for any of
         # nemochonk, nemochonk_nano, or nemochonk_flash when CUTEAFD_ENABLE_NEMOCHONK_AOT=ON,
-        # and activates --live-rows nemochonk on dense_trellis_k6 + nemochonk builds.
+        # without adding --live-rows nemochonk on dense-only builds (Part 1 exports exact-row only).
         dsv4_rules = RULES.parent / 'dsv4_programs.cmake'
         script = f'''
 cmake_minimum_required(VERSION 3.24)
@@ -876,13 +876,13 @@ add_custom_target(cuteafd_verify_sparkinfer_source)
 set(CMAKE_CURRENT_SOURCE_DIR "{RULES.parents[2]}")
 include("{dsv4_rules}")
 '''
-        for raw, live_raw, expect_flag, expect_fams, expect_live in (
-            ('', '', False, None, False),
-            ('qwen4moe', '', True, None, False),
-            ('nemochonk', '', True, 'nemochonk', False),
-            ('nemochonk_nano', '', True, 'nemochonk', False),
-            ('nemochonk_flash', 'nemochonk', True, 'nemochonk', True),
-            ('qwen4moe;nemochonk_flash', 'nemochonk', True, 'qwen4moe,nemochonk', True),
+        for raw, live_raw, expect_flag, expect_fams in (
+            ('', '', False, None),
+            ('qwen4moe', '', True, None),
+            ('nemochonk', '', True, 'nemochonk'),
+            ('nemochonk_nano', '', True, 'nemochonk'),
+            ('nemochonk_flash', 'nemochonk', True, 'nemochonk'),
+            ('qwen4moe;nemochonk_flash', 'nemochonk', True, 'qwen4moe,nemochonk'),
         ):
             with self.subTest(raw=raw, live_raw=live_raw), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
@@ -900,7 +900,7 @@ include("{dsv4_rules}")
                     self.assertNotIn('--fitq-a8-decode-families', cmd)
                 else:
                     self.assertIn(f'--fitq-a8-decode-families {expect_fams}', cmd)
-                self.assertEqual('--live-rows nemochonk' in cmd, expect_live, cmd)
+                self.assertNotIn('--live-rows nemochonk', cmd)
 
 
 if __name__ == '__main__':

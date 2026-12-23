@@ -798,19 +798,7 @@ pub struct TrellisScratchBytes {
 /// Exact dense trellis scratch bytes (`ProjectionScratchLayout::for_exact_core`) for
 /// one coordinator rank's trunk compact core (`body`), vocabulary head (`head`, half on each rank when split),
 /// and MTP compact core (`mtp` on `head_rank`). Returns zeroes when `compact_core` is empty.
-pub fn trellis_scratch_bytes(
-    cfg: &NemoChonkConfig,
-    compact_core: &BTreeMap<String, CoreProjection>,
-    rank: usize,
-    ranks: usize,
-    trunk_rows: usize,
-    decode_rows: usize,
-) -> Result<TrellisScratchBytes> {
-    trellis_scratch_bytes_for_decode(cfg, compact_core, rank, ranks, trunk_rows, decode_rows, false)
-}
-
-/// [`trellis_scratch_bytes`] with explicit FITQ 2.0 dense-core INT8 decode sizing (`#1148`):
-/// when `dense_a8_decode` is `true`, charges `"a8_decode"` inside `"route arena"` for every
+/// When `dense_a8_decode` is `true` (`#1148`), charges `"a8_decode"` inside `"route arena"` for every
 /// non-head trunk & MTP projection (at each `K`'s shared input-step arrival-counter owner width)
 /// and covers the 4-matrix GDP stack (`cover_a8_decode_stack`) in `"route arena"` + `"accumulator"`.
 pub fn trellis_scratch_bytes_for_decode(

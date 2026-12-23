@@ -20,7 +20,7 @@ pub const KEY: &str = "EXL3_DECODE";
 
 /// The row cap of the INT8 decode kernels, dense and routed.
 pub const MAX_ROWS: u32 = 64;
-/// Maximum dense decode/verify rows supported via 2-stripe (`64 + 64`) execution on dense-only families (Muse-Glimmer).
+/// Maximum dense decode/verify rows supported via 2-stripe (`64 + 64`) execution (Muse-Glimmer and NemoChonk dense core).
 pub const STRIPED_MAX_ROWS: usize = (MAX_ROWS as usize) * 2;
 /// The routed INT8 decode exports, in place of the 16-bit ones up to [`ROUTED_DECODE_ROWS`].
 pub const ROUTED_CAPACITIES: [u32; 3] = [1, 16, MAX_ROWS];
@@ -66,7 +66,7 @@ impl Request {
         }
     }
 
-    /// Dense-only row cap check for opt-in dense families (Muse-Glimmer: `auto` resolves to `exact`).
+    /// Striped dense-core row cap check for opt-in families (`auto` resolves to `exact`; Muse-Glimmer and NemoChonk).
     pub fn check_dense_rows(self, decode_rows: usize) -> Result<()> {
         self.opt_in().check_dense_rows(decode_rows)
     }
@@ -123,7 +123,7 @@ impl Decode {
     /// Whether any part runs int8.
     pub fn int8(self) -> bool { self != Self::EXACT }
 
-    /// Dense-only row cap check for Muse-Glimmer (single-stripe `1..=64` or two-stripe `65..=128`).
+    /// Striped dense-core row cap check (single-stripe `1..=64` or two-stripe `65..=128`; Muse-Glimmer and NemoChonk).
     pub fn check_dense_rows(self, decode_rows: usize) -> Result<()> {
         if self.core != Policy::Int8 {
             return Ok(());

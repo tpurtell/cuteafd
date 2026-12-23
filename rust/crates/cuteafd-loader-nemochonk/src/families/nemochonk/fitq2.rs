@@ -23,8 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{DType, ExpertActivation};
 use cuteafd_ffi::dense_trellis::{
-    package_a8_stack, package_a8_stack_live, validate_fitq_abi,
-    validate_package_a8_decode_live_striped, validate_package_a8_decode_striped, A8StackKey,
+    package_a8_stack, validate_fitq_abi, validate_package_a8_decode_striped, A8StackKey,
     DenseTrellisPolicy, TrellisDType, FITQ_A8_DECODE_MAX_ROWS,
 };
 use cuteafd_loader_io::{
@@ -2827,24 +2826,6 @@ pub fn verify_fitq2_program_bank(
                 )
             })?;
             verified_dense_programs.extend(bundle.programs);
-            if let Some(live_bundle) = validate_package_a8_decode_live_striped(
-                &manifest,
-                k,
-                n,
-                side,
-                width,
-                book,
-                req.decode_rows,
-            )
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "PROGRAMS.json has invalid or partial NemoChonk FITQ 2.0 dense INT8 decode \
-                     _live twin for [N={n}, K={k}], side={side}, K{width}, {book} (rows={}): {err}",
-                    req.decode_rows
-                )
-            })? {
-                verified_dense_programs.extend(live_bundle.programs);
-            }
         }
     }
     if decode.core == fitq_decode::Policy::Int8 {
@@ -2872,18 +2853,6 @@ pub fn verify_fitq2_program_bank(
                     )
                 })?;
             verified_dense_programs.extend(bundle.programs);
-            if let Some(live_bundle) = package_a8_stack_live(&manifest, &stack_key, stack_rows)
-                .map_err(|err| {
-                    anyhow::anyhow!(
-                        "PROGRAMS.json has invalid or partial NemoChonk FITQ 2.0 stacked GDP INT8 \
-                         decode _live twins for K{} N{:?} ({book}): {err}",
-                        stack_key.input(),
-                        stack_key.widths()
-                    )
-                })?
-            {
-                verified_dense_programs.extend(live_bundle.programs);
-            }
         }
     }
 

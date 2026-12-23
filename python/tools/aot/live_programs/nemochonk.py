@@ -38,7 +38,7 @@ from functools import partial
 import inspect
 from typing import Any
 
-from live_programs import LiveExportContext, _shared
+from live_programs import LiveExportContext
 
 FAMILIES = frozenset({"nemochonk"})
 GEOMETRY_TOKENS = frozenset({
@@ -218,54 +218,10 @@ def nemochonk_live_twins(work, *, wide_decode_rows: int = WIDE_DECODE_ROWS) -> l
     return out
 
 
-def nemochonk_dense_selector():
-    """Selector for ``_shared.append_live_twins`` covering NemoChonk FITQ 2.0 dense decode (#1148).
-
-    Matches by geometry ``(input_features, output_features, sharded_side)`` rather than
-    shape stem so union builds (where an earlier family such as ``hy4f`` owns a shared
-    geometry like ``(3072, 4096, 1)``) still receive the live twins NemoChonk binds.
-    Excludes ``LM_HEADS`` (eager outside bucketed decode graphs).
-    """
-    from export_b12x_dense_trellis_k6_aot import (
-        LM_HEADS,
-        NEMOCHONK_SHAPES,
-        _is_fitq_codebook,
-        output_dtype,
-    )
-
-    body_shapes = tuple(shape for shape in NEMOCHONK_SHAPES if not shape[0].endswith(LM_HEADS))
-    geometries = frozenset((k, n, side) for _, k, n, side in body_shapes)
-    inputs = frozenset(k for _, k, _, _ in body_shapes)
-    outputs = frozenset((n, output_dtype(k, n, side)) for _, k, n, side in body_shapes)
-
-    def select(entry) -> bool:
-        family, _suffix, op, params, _factory = entry
-        if family != "dense_trellis_k6" or params.get("groups", 1) != 1:
-            return False
-        if op == "trellis_linear":
-            return (
-                _is_fitq_codebook(params.get("codebook"))
-                and (
-                    params["input_features"],
-                    params["output_features"],
-                    params.get("sharded_side", 1),
-                )
-                in geometries
-            )
-        if op == "trellis_input":
-            return bool(params.get("fitq2_order")) and params["features"] in inputs
-        if op == "trellis_output":
-            return (params["features"], params["output_dtype"]) in outputs
-        return False
-
-    return select
-
-
 def append_live_work(work: list, ctx: LiveExportContext) -> None:
-    """Append NemoChonk ``*_live`` twins on SM120 exports carrying NemoChonk or dense core."""
+    """Append NemoChonk ``*_live`` twins when an SM120 export carries NemoChonk geometries."""
+    if not any(geom in GEOMETRY_TOKENS for geom in ctx.geometries):
+        return
     if (ctx.props.major, ctx.props.minor) != (12, 0):
         return
-    if any(geom in GEOMETRY_TOKENS for geom in ctx.geometries):
-        work += nemochonk_live_twins(work)
-    if "dense_trellis_k6" in ctx.geometries and "nemochonk" in getattr(ctx, "dense_families", ()):
-        _shared.append_live_twins(work, nemochonk_dense_selector())
+    work += nemochonk_live_twins(work)

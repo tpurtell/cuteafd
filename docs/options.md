@@ -1909,9 +1909,9 @@ Flash (once GLM FITQ 2.0 serving lands), `rtx:int8` is the only INT8 decode mode
       plus single-matrix INT8 decode (with DSA `wq -> wk -> wv` shared input-rotation reuse) on 1 or 2 RTX cards, with
       or without Sparks, paired or slot routed packages, any routed tiers, and `DECODE_ROWS` up to 128 (striped in exact
       64-row chunks above 64), from a coordinator build with `nemochonk`, `nemochonk_nano`, or `nemochonk_flash` in
-      `CUTEAFD_FITQ_A8_DECODE` (exact and `*_live` dense INT8 decode twins exported; `DECODE_GRAPH_BUCKETS=on` waits on
-      NemoChonk bucketed decode graph wiring and `bf16_pair_live`; dense-core INT8 decode has not yet been qualified on
-      hardware).
+      `CUTEAFD_FITQ_A8_DECODE` (exact-row dense INT8 decode and 4-matrix GDP stack programs exported; zero-waste
+      `*_live` twins and `DECODE_GRAPH_BUCKETS=on` wait on NemoChonk bucketed decode graph wiring; dense-core INT8
+      decode has not yet been qualified on hardware).
     - **Routed experts (`EXL3_DECODE=rtx:int8`, `#1115`):** paired FITQ 2.0 checkpoints on 1 or 2 RTX cards with 0
       Sparks, `DECODE_ROWS <= 64`, no `fq5`/`fq5p5` tiers (trunk and paired native FITQ 2.0 MTP; both trunk and active
       MTP drafter must use paired packages) from a coordinator build with `nemochonk_nano` or `nemochonk_flash` in
@@ -1957,10 +1957,11 @@ Flash (once GLM FITQ 2.0 serving lands), `rtx:int8` is the only INT8 decode mode
   (`wq`, `wk`, `wv`, `wo_gate`) run together as one 4-matrix stacked INT8 launch (zero-copy directly into contiguous
   `[mixed_qkv | gate]` at 1 row, or into `scratch` + 2 strided D2Ds above 1 row), while DSA's `(wq, wk, wv)` reuse
   `wq`'s rotated+quantized INT8 scratch across `wk` and `wv`. The weights stay as they are and the output bits don't
-  change. A layer whose matrices differ in code runs them one by one. Matrices that run as one launch must name the same
-  `sign_in` record in the checkpoint, as they do in every FITQ 2.0 checkpoint so far; if they don't, `auto` decodes at
-  16 bits and `int8` / `core:int8` is refused. The start-up line `Qwen4 trellis input rotations` counts the groups that
-  run as one launch (`int8_decode_stacks`).
+  change. On Qwen4 MoE, a layer whose matrices differ in code runs them one by one; NemoChonk's FITQ 2.0 core uses a
+  single uniform code (`fq6` or `plain8`) across all core matrices, so mixed-code cores are refused at load. Matrices
+  that run as one launch must name the same `sign_in` record in the checkpoint, as they do in every FITQ 2.0 checkpoint
+  so far; if they don't, `auto` decodes at 16 bits and `int8` / `core:int8` is refused. On Qwen4 MoE, the start-up line
+  `Qwen4 trellis input rotations` counts the groups that run as one launch (`int8_decode_stacks`).
 - **Memory:** on Qwen4 MoE (when dense-core INT8 decode is active), the decode slot of each card gets one INT8 scratch
   buffer sized for 64 rows, and its row buffer grows to the widest of these launches. On Muse-Glimmer and NemoChonk, the
   64-row INT8 decode scratch shares `"route arena"` at offset 0 with `"partial"` (adding zero extra bytes to NemoChonk's

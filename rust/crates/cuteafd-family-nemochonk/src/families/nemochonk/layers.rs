@@ -402,7 +402,7 @@ unsafe fn project_linear_with_prev(
                 }
                 _ => InputStep::Rotate,
             };
-            trellis.launch_body_from(w, rows, input, step, out, decode, None, stream)
+            trellis.launch_body_from(w, rows, input, step, out, decode, stream)
         }
     }
 }
@@ -530,7 +530,7 @@ pub unsafe fn project_linear_f32(
                 .context("Trellis K-split linear weight mounted without bound TrellisPrograms")?;
             let w = weights.trellis_weight(index)?;
             let decode = phase.mode == NemoChonkMqaMode::Decode;
-            trellis.launch_body_core_f32(w, rows, input, out_f32, decode, None, stream)
+            trellis.launch_body_core_f32(w, rows, input, out_f32, decode, stream)
         }
         LinearWeight::BlockFp8 { .. } => {
             bail!("NemoChonk TP2 FP32 partial projection is not yet implemented for BlockFp8 core")
@@ -630,7 +630,7 @@ pub unsafe fn reduce_f32_to_bf16_for(
             unsafe {
                 add.launch(rank0, rank1, sum, count, stream)?;
             }
-            trellis.launch_body_egress(w, rows, sum, out_bf16, None, stream)
+            trellis.launch_body_egress(w, rows, sum, out_bf16, stream)
         }
         _ => {
             // SAFETY: caller upholds `reduce_f32_to_bf16` buffer/stream invariants.
@@ -1592,19 +1592,27 @@ impl<'a> StepCtx<'_, 'a> {
                                     1,
                                     x,
                                     joined,
-                                    None,
                                     self.stream,
                                 )?
                             } else {
                                 let total_pitch = total_w * 2;
-                                let stacked_out =
-                                    view(self.ws.plane("scratch")?, 0, self.rows * total_pitch)?;
+                                let needed = self
+                                    .rows
+                                    .checked_mul(total_pitch)
+                                    .context("GDP stacked output extent overflow")?;
+                                let scratch = self.ws.plane("scratch")?;
+                                ensure!(
+                                    scratch.bytes >= needed,
+                                    "GDP stacked output ({needed} B for {} rows) exceeds workspace scratch ({} B)",
+                                    self.rows,
+                                    scratch.bytes
+                                );
+                                let stacked_out = view(scratch, 0, needed)?;
                                 let ran = trellis.launch_gdp_qkvg_stack(
                                     matrices,
                                     self.rows,
                                     x,
                                     stacked_out,
-                                    None,
                                     self.stream,
                                 )?;
                                 if ran {
