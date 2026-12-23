@@ -1,5 +1,5 @@
-//! Golden has no serving solver. Price its selected layer split with the
-//! family's actual serving recipe and keep that separate from worker Ready.
+//! Price the golden split with the serving recipe. Serving already has
+//! solver charges, so itemize those directly alongside the worker session.
 use anyhow::{Context, Result};
 use cuteafd_core::ExpertGeometry;
 use cuteafd_loader_hy4::families::{hy4, hy4_flash};
@@ -11,7 +11,6 @@ pub(super) fn plan(
     family: &str, geometry: ExpertGeometry, catalog: &OfficialV41Catalog,
     working: &SparkWorkingSet, model: &ModelAdmission, decode_rows: u32,
 ) -> Result<Vec<Value>> {
-    use cuteafd_loader_plan::plan::layout::{spark_rings_for_ranks, spark_slots::catalog_owner_bytes};
     let world = working.spark_ranks;
     let count = working.rtx_layers.len();
     let routed = [working.rtx_layers.as_slice(), working.spark_layers.as_slice()].concat();
@@ -33,7 +32,16 @@ pub(super) fn plan(
         ExpertGeometry::HY4_FLASH => selected!(hy4_flash),
         _ => anyhow::bail!("unsupported golden Spark geometry"),
     };
-    let rings = spark_rings_for_ranks(world)?;
+    breakdown(family, geometry, catalog, working, model, charges)
+}
+
+fn breakdown(
+    family: &str, geometry: ExpertGeometry, catalog: &OfficialV41Catalog,
+    working: &SparkWorkingSet, model: &ModelAdmission, charges: Vec<(u64, u64, u64)>,
+) -> Result<Vec<Value>> {
+    use cuteafd_loader_plan::plan::layout::{spark_rings_for_ranks, spark_slots::catalog_owner_bytes};
+    anyhow::ensure!(charges.len() == working.spark_ranks, "Spark census rank count mismatch");
+    let rings = spark_rings_for_ranks(working.spark_ranks)?;
     charges.into_iter().enumerate().map(|(rank, (experts, owners, runtime))| {
         let io = working.rank_endpoints_io(rank, geometry, &model.endpoints, rings)?;
         let mut executions = Vec::new();
@@ -64,6 +72,39 @@ pub(super) fn plan(
     }).collect()
 }
 
+fn flash_rows(
+    catalog: &OfficialV41Catalog, working: &SparkWorkingSet, model: &ModelAdmission,
+    charges: &[cuteafd_loader_hy4::placement::families::hy4_flash::SparkCharge],
+) -> Result<Vec<Value>> {
+    let selected = charges.iter().map(|c| (c.experts, c.owners, c.runtime)).collect();
+    breakdown("hy4_flash", ExpertGeometry::HY4_FLASH, catalog, working, model, selected)
+}
+
+// Ready and worker device views are retained separately. Use the same
+// session key here, never infer a match from peer order or equal sizes.
+pub(crate) fn log_flash(
+    catalog: &OfficialV41Catalog, working: &SparkWorkingSet, model: &ModelAdmission,
+    charges: &[Vec<cuteafd_loader_hy4::placement::families::hy4_flash::SparkCharge>],
+    peers: &[std::net::SocketAddr],
+) -> Result<()> {
+    let selected = charges.get(working.rtx_layers.len()).context("missing selected Spark charges")?;
+    let rows = flash_rows(catalog, working, model, selected)?;
+    for &peer in peers {
+        let (session, ready) = cuteafd_transport::worker_selection::peer_ready_snapshot(peer)
+            .context("missing Spark Ready seal")?;
+        let session = session.context("missing Spark worker session")?;
+        let row = rows.get(ready.rank as usize).context("Spark Ready rank outside plan")?;
+        let record = json!({
+            "family": "hy4_flash", "rank": ready.rank, "world": peers.len(),
+            "worker_session_id": session, "model_admission": model,
+            "rtx_layers": working.rtx_layers, "spark_layers": working.spark_layers,
+            "serving_plan": row,
+        });
+        tracing::info!(target: "cuteafd::spark_memory", %record, "Hy4 Flash serving Spark admission census");
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Hy4 or Hy4 Flash MC CUTEAFD_SNAPSHOT"]
 fn checkpoint_spark_plan() -> Result<()> {
@@ -83,26 +124,33 @@ fn checkpoint_spark_plan() -> Result<()> {
     };
     let catalog = expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_hy4::FAMILIES)?;
     let backend = spark_executions::SparkBackend::for_catalog(&catalog)?;
-    let working = SparkWorkingSet {
-        rtx_layers: routed[..1].to_vec(),
-        spark_layers: routed[1..].to_vec(),
-        spark_ranks: 4,
-        prefill_lanes,
-    };
+
     // Wave 93 golden and the multi-wave serving shape. Only full Hy4 has
     // a matched worker census establishing the intake overlap.
-    for (capacity, waves) in [(2048, 1), (2752, 3)] {
+    for (capacity, waves, world, onboard) in [(2048, 1, 4, 1), (2752, 3, 4, 1), (2752, 3, 3, 0)] {
+        if world == 3 && family != "hy4_flash" { continue; }
+        let working = SparkWorkingSet {
+            rtx_layers: routed[..onboard].to_vec(),
+            spark_layers: routed[onboard..].to_vec(),
+            spark_ranks: world,
+            prefill_lanes,
+        };
         let executions = spark_executions::admit_family(family, &backend.exports(), Some(64), capacity, waves)?;
         let endpoint = SparkEndpoint {
             ring_depth: None, capacity: capacity.try_into()?,
             ingress: SparkIngress::Fp8K32, partial_reply_bytes: None,
         };
         let model = ModelAdmission::for_clients(geometry, endpoint,
-            cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(4)?, 1, executions)?;
+            cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(world)?, 1, executions)?;
         let rows = plan(family, geometry, &catalog, &working, &model, 64)?;
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), world);
+        if family == "hy4_flash" {
+            let charges = hy4_flash::admission::build_spark_charges(&catalog, &routed, world,
+                PrefillShape { rows: capacity, waves }, 64, capacity)?;
+            assert_eq!(rows, flash_rows(&catalog, &working, &model, &charges[onboard])?);
+        }
         for row in rows {
-            eprintln!("{family} {row}");
+            eprintln!("{family} TP{world} {row}");
             let intake = capacity * if family == "hy4" { 18_688 } else { 4_784 };
             assert_eq!(row["intake_bytes"], intake);
             assert_eq!(row["net_credit_bytes"], if family == "hy4" { intake } else { 0 });
