@@ -3494,8 +3494,8 @@ impl Opened {
         {
             warning.emit();
         }
-        if let Some(drafter) = external_drafter.as_ref() {
-            crate::shared::draft::report::publish(admission::fitq2_dflash_report(
+        if let Some(drafter) = draft_admission {
+            crate::shared::draft::report::publish(admission::fitq2_drafter_report(
                 &device_ids,
                 &memory_layout,
                 drafter,
