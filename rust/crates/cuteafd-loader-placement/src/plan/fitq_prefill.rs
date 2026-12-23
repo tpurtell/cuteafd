@@ -217,12 +217,16 @@ impl Request {
             }
         }
     }
-    /// What Spark routed experts run from a FITQ 2.0 slot package (#1053): as for the general pairs, `auto` runs
-    /// A16 and `exact` asks for it. `int8` runs the package's INT8 programs, which gated experts have.
+    /// What Spark routed experts run from a FITQ 2.0 slot package (#1053, #1194): `auto` runs the
+    /// package's INT8 programs where gated experts ship them, else A16; `int8` refuses a package
+    /// without them or ungated experts; `exact` is always A16.
     pub fn routed_for_spark_slots(self, gated: bool, ships_a8: bool) -> anyhow::Result<Policy> {
+        let runs = gated && ships_a8;
         match self.modes().1 {
-            Mode::Exact | Mode::Auto => Ok(Policy::Exact),
-            Mode::Int8 if gated && ships_a8 => Ok(Policy::Int8),
+            Mode::Exact => Ok(Policy::Exact),
+            Mode::Auto if runs => Ok(Policy::Int8),
+            Mode::Auto => Ok(Policy::Exact),
+            Mode::Int8 if runs => Ok(Policy::Int8),
             Mode::Int8 => Err(no_int8(if gated { "the FITQ 2.0 slot package this layout runs has none" }
                 else { "ungated FITQ 2.0 slot experts on Sparks run A16 only (no Spark A8 kernel)" })),
         }
@@ -857,6 +861,67 @@ mod tests {
                 Policy::Exact,
             );
             assert!(Request::Int8.routed_for_spark_tiers(codebook, &[4, 5], false, true).is_err());
+        }
+    }
+
+    /// #1194: FITQ 2.0 slot packages default to INT8 prefill on Sparks under `auto` whenever
+    /// gated experts ship SM121 A8 programs, fall back to A16 when an installed Spark layout
+    /// lacks them or for ungated experts, refuse forced `int8`/`sparks:int8` without them, and
+    /// honor explicit `exact` / `sparks:exact` / `core:int8,sparks:exact` overrides.
+    #[test]
+    fn spark_slots_auto_prefers_int8_when_gated_and_shipped_and_respects_parts() {
+        for (raw, mode) in [
+            ("auto", Mode::Auto),
+            ("int8", Mode::Int8),
+            ("exact", Mode::Exact),
+            ("sparks:auto", Mode::Auto),
+            ("sparks:int8", Mode::Int8),
+            ("sparks:exact", Mode::Exact),
+            ("rtx:auto", Mode::Auto),
+            ("rtx:int8", Mode::Int8),
+            ("rtx:exact", Mode::Exact),
+            ("core:int8,sparks:exact", Mode::Exact),
+            ("core:exact,sparks:int8", Mode::Int8),
+            ("core:exact,sparks:auto", Mode::Auto),
+            ("core:exact", Mode::Auto),
+        ] {
+            let req: Request = raw.parse().unwrap();
+            for gated in [true, false] {
+                for ships_a8 in [true, false] {
+                    let result = req.routed_for_spark_slots(gated, ships_a8);
+                    match mode {
+                        Mode::Exact => assert_eq!(result.unwrap(), Policy::Exact, "{raw} gated={gated} a8={ships_a8}"),
+                        Mode::Auto => {
+                            let expected = if gated && ships_a8 { Policy::Int8 } else { Policy::Exact };
+                            assert_eq!(result.unwrap(), expected, "{raw} gated={gated} a8={ships_a8}");
+                        }
+                        Mode::Int8 if gated && ships_a8 => {
+                            assert_eq!(result.unwrap(), Policy::Int8, "{raw} gated={gated} a8={ships_a8}");
+                        }
+                        Mode::Int8 => {
+                            let err = result.unwrap_err().to_string();
+                            assert!(err.contains("EXL3_PREFILL=int8 needs int8 prefill programs"), "{raw}: {err}");
+                            assert!(
+                                err.contains(if gated { "slot package" } else { "ungated FITQ 2.0 slot experts" }),
+                                "{raw} gated={gated}: {err}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Wide decode lanes (> 128) turn auto/sparks:auto into Exact and refuse int8/sparks:int8.
+        for raw in ["auto", "sparks:auto", "exact", "sparks:exact"] {
+            let req: Request = raw.parse().unwrap();
+            assert_eq!(req.for_decode_rows(129).unwrap().routed_for_spark_slots(true, true).unwrap(), Policy::Exact, "{raw}");
+        }
+        for raw in ["int8", "sparks:int8", "core:exact,sparks:int8"] {
+            let req: Request = raw.parse().unwrap();
+            assert!(req.for_decode_rows(129).unwrap_err().to_string().contains("DECODE_ROWS"), "{raw}");
+        }
+        // Distinct RTX and Spark routed modes remain refused by the single-routed-mode grammar.
+        for bad in ["rtx:int8,sparks:exact", "rtx:exact,sparks:int8", "rtx:auto,sparks:exact"] {
+            assert!(bad.parse::<Request>().unwrap_err().contains("run one mode"), "{bad}");
         }
     }
 

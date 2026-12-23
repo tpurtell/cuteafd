@@ -8595,10 +8595,10 @@ mod tests {
                 let bank = verify_program_bank(&catalog, &topology, &manifest, Request::Auto,
                     SparkReplyFormat::Bf16, &vec![188; rtx]).with_context(|| label.clone())?;
                 assert_eq!(bank.package_name, catalog.package_name());
-                // As for a pair with INT8 programs: auto prefills at INT8 on RTX and at 16 bits on Sparks.
+                // #1194: FITQ 2.0 slot packages default to INT8 prefill on both RTX and Sparks under `auto`.
                 let rtx_prefill = if onboard > 0 { Policy::Int8 } else { Policy::Exact };
                 assert_eq!(bank.resolved_prefill.rtx_routed, rtx_prefill, "{label}");
-                assert_eq!(bank.resolved_prefill.spark_routed, (sparks > 0).then_some(Policy::Exact), "{label}");
+                assert_eq!(bank.resolved_prefill.spark_routed, (sparks > 0).then_some(Policy::Int8), "{label}");
                 let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
                     bank.tile_order)?;
                 staging.verify_binding(&view, &catalog, &topology, &bank)?;
@@ -8920,9 +8920,11 @@ mod tests {
         Ok(())
     }
 
-    /// #1053 (g): EXL3_PREFILL=auto resolves a slot package like a pair's: INT8 on RTX and 16 bits on
-    /// Sparks, the same from the manifest-free estimate as from the installed package. An installed package
-    /// that lacks one INT8 program prefills at 16 bits.
+    /// #1053 (g) & #1194: EXL3_PREFILL=auto resolves a FITQ 2.0 slot package to INT8 on both RTX
+    /// and Sparks (from both the manifest-free estimate and an installed SM121 slot bank), while
+    /// general two-code pairs stay A16 on Sparks until SM121 pair A8 exports exist. Explicit
+    /// `exact` / `sparks:exact` / `core:int8,sparks:exact` keep 16 bits, a partial A8 bank fails
+    /// closed, and an installed Spark bank with zero A8 programs falls back to A16 under `auto`.
     #[test]
     fn slot_packages_resolve_auto_prefill_like_pairs() -> Result<()> {
         use crate::families::qwen4::fitq2::{resolve_bank_prefill_policy, test_fixture::install_fitq2_slot_program_bank};
@@ -8948,12 +8950,62 @@ mod tests {
                 let resolved = resolve_bank_prefill_policy(&catalog, &topology, root, &caps, Request::Auto,
                     SparkReplyFormat::Bf16)?;
                 assert_eq!((resolved.rtx_routed, resolved.spark_routed),
-                    (Policy::Int8, (sparks > 0).then_some(Policy::Exact)), "{sparks} Sparks, root {root:?}");
+                    (Policy::Int8, (sparks > 0).then_some(Policy::Int8)), "{sparks} Sparks, root {root:?}");
+                for (raw, core_exp, routed_exp) in [
+                    ("int8", Policy::Int8, Policy::Int8),
+                    ("sparks:int8", Policy::Int8, Policy::Int8),
+                    ("exact", Policy::Exact, Policy::Exact),
+                    ("sparks:exact", Policy::Int8, Policy::Exact),
+                    ("core:int8,sparks:exact", Policy::Int8, Policy::Exact),
+                    ("core:exact,sparks:auto", Policy::Exact, Policy::Int8),
+                ] {
+                    let req: Request = raw.parse().unwrap();
+                    let pol = resolve_bank_prefill_policy(&catalog, &topology, root, &caps, req,
+                        SparkReplyFormat::Bf16)?;
+                    assert_eq!(
+                        (pol.core, pol.rtx_routed, pol.spark_routed),
+                        (core_exp, routed_exp, (sparks > 0).then_some(routed_exp)),
+                        "{sparks} Sparks, root {root:?}, {raw}"
+                    );
+                }
             }
             let paired = resolve_bank_prefill_policy(&pair_catalog, &topology, None, &caps, Request::Auto,
                 SparkReplyFormat::Bf16)?;
-            assert_eq!(paired.rtx_routed, Policy::Int8, "{sparks} Sparks: the paired estimate keeps A8");
+            assert_eq!(
+                (paired.rtx_routed, paired.spark_routed),
+                (Policy::Int8, (sparks > 0).then_some(Policy::Exact)),
+                "{sparks} Sparks: general two-code pair keeps RTX A8 and Spark A16"
+            );
         }
+        // Partial Spark A8 in a slot bank fails closed under auto/int8 and passes under exact/sparks:exact.
+        let spark_topo = Qwen4Fitq2Topology::new(1, 2, 20, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        std::fs::remove_dir_all(pkg.join("tp2-rank1/m1024-a8"))?;
+        for request in [Request::Auto, Request::Int8, "sparks:int8".parse().unwrap()] {
+            let error = resolve_bank_prefill_policy(&catalog, &spark_topo, Some(&pkg), &caps, request,
+                SparkReplyFormat::Bf16).unwrap_err().to_string();
+            assert!(error.contains("tp2-rank1/m1024-a8/v41_exl3.json")
+                && error.contains("EXL3_PREFILL=exact"), "{request}: {error}");
+        }
+        for raw in ["exact", "sparks:exact", "core:int8,sparks:exact"] {
+            let pol = resolve_bank_prefill_policy(&catalog, &spark_topo, Some(&pkg), &caps,
+                raw.parse().unwrap(), SparkReplyFormat::Bf16)?;
+            assert_eq!(pol.spark_routed, Some(Policy::Exact), "{raw}");
+        }
+        // Removing all Spark A8 falls back to Spark A16 under auto while keeping RTX INT8, and refuses forced int8.
+        for rank in 0..2 {
+            for cap in [256, 1024, 2048, 2752, 4096] {
+                let path = pkg.join(format!("tp2-rank{rank}/m{cap}-a8"));
+                if path.exists() { std::fs::remove_dir_all(path)?; }
+            }
+        }
+        let no_spark_a8 = resolve_bank_prefill_policy(&catalog, &spark_topo, Some(&pkg), &caps,
+            Request::Auto, SparkReplyFormat::Bf16)?;
+        assert_eq!((no_spark_a8.rtx_routed, no_spark_a8.spark_routed), (Policy::Int8, Some(Policy::Exact)));
+        assert!(resolve_bank_prefill_policy(&catalog, &spark_topo, Some(&pkg), &caps,
+            Request::Int8, SparkReplyFormat::Bf16).is_err());
+        assert!(resolve_bank_prefill_policy(&catalog, &spark_topo, Some(&pkg), &caps,
+            "sparks:int8".parse().unwrap(), SparkReplyFormat::Bf16).is_err());
+
         std::fs::remove_dir_all(pkg.join("rtx-tp1/m1024-a8"))?;
         let topology = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
         let resolve = |request| resolve_bank_prefill_policy(&catalog, &topology, Some(&pkg), &caps,

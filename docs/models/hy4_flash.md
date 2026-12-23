@@ -64,8 +64,7 @@ Two things have to be there before the first start:
 ./run.sh --config examples/configs/hy4-flash-fitq2-4bpw-min.config --wip SLOT
 ```
 
-Prefill runs in INT8 on the RTX cards and in 16 bits on Sparks (`EXL3_PREFILL=auto`); `EXL3_PREFILL=exact`
-runs all of it in 16 bits. Decode always runs in 16 bits: `EXL3_DECODE` is not a key of this family.
+Prefill runs in INT8 on the RTX cards and on Sparks for FITQ 2.0 slot packages (`EXL3_PREFILL=auto`); two-code packages keep Sparks at 16 bits (no Spark INT8 exports), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Decode always runs in 16 bits: `EXL3_DECODE` is not a key of this family.
 
 ## Vision
 

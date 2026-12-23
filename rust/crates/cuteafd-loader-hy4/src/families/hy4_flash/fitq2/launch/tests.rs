@@ -77,11 +77,24 @@ fn every_layout_has_a_plan_that_starts() -> Result<()> {
             assert!(layouts.iter().all(|layout| installed().programs.with_file_name(&package).join(layout).is_dir()), "{package} {layouts:?}");
             let want = if sparks == 0 { Default::default() } else { BTreeMap::from([(package, layouts)]) };
             assert_eq!(deployment.artifact_requirements.spark_packages, want);
-            workspace.push(["RTX expert workspace", "native compact-core scratch"].map(|group| report.memory_layout.as_ref().unwrap()
-                .devices[0].items.iter().filter(|item| item.group.contains(group)).map(|item| item.bytes).sum::<u64>()));
+            let layout_report = report.memory_layout.as_ref().unwrap();
+            let spark_ws: u64 = if sparks > 0 {
+                layout_report.devices[layout[0]].items.iter()
+                    .filter(|item| item.category == cuteafd_core::memory_layout::Category::Workspace)
+                    .map(|item| item.bytes)
+                    .sum()
+            } else { 0 };
+            workspace.push([
+                layout_report.devices[0].items.iter().filter(|item| item.group.contains("RTX expert workspace")).map(|item| item.bytes).sum::<u64>(),
+                layout_report.devices[0].items.iter().filter(|item| item.group.contains("native compact-core scratch")).map(|item| item.bytes).sum::<u64>(),
+                spark_ws,
+            ]);
         }
-        // INT8 prefill needs less scratch, for the experts and for the core.
+        // INT8 prefill needs less scratch, for the experts (RTX and Sparks) and for the core.
         assert!(workspace[0][0] < workspace[1][0] && workspace[0][1] < workspace[1][1], "{layout:?}: {workspace:?}");
+        if layout[0] == 1 && layout[1] > 0 {
+            assert!(workspace[0][2] < workspace[1][2], "{layout:?} Spark workspace should shrink under auto INT8: {workspace:?}");
+        }
     }
     Ok(())
 }
