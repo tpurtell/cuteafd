@@ -588,6 +588,15 @@ def test_combine_expert_hessians_tiled_blend_is_bit_identical_to_full_fp64():
             # Underflow rescue with subnormal w_nat (inv_scale == inf) -> fallback to h_rec
             (h_tiny, 40, h_rec, 50, True, 1e-320, 2),
         ]
+        if width >= 2:
+            h_tiny_nan = h_tiny.clone()
+            h_tiny_nan[0, 1] = float("nan")
+            h_tiny_ninf = h_tiny.clone()
+            h_tiny_ninf[0, 1] = -float("inf")
+            cases.extend([
+                (h_tiny_nan, 40, h_rec, 50, True, 40 * 1e-24, 0),
+                (h_tiny_ninf, 40, h_rec, 50, True, 40 * 1e-24, 0),
+            ])
         budget = calibrate.hessian_blend_scratch_bytes(width)
         for nat_src, n, rec_src, m, weighted, w_nat, ident in cases:
             expected = _full_fp64_combine_reference(
@@ -620,7 +629,7 @@ def test_combine_expert_hessians_tiled_blend_is_bit_identical_to_full_fp64():
                 assert ip_tracker.peak <= budget, (width, n, m, weighted, w_nat, ip_tracker.peak, budget)
             else:
                 assert ip_tracker.peak <= out_ip["H"].nbytes + budget
-            if n > 0 and m > 0 and (not weighted or (w_nat > 0.0 and w_nat >= 1e-300)):
+            if n > 0 and m > 0 and (not weighted or (w_nat > 0.0 and w_nat >= 1e-300 and torch.isfinite(nat_src).all())):
                 assert out_ip["H"].data_ptr() == nat_ip.data_ptr()
 
     # Nonfinite values (including diagonal overflow from identity_rows) fail closed.

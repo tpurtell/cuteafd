@@ -182,9 +182,9 @@ def hessian_blend_scratch_bytes(width: int) -> int:
         raise ValueError(f"Hessian width must be a positive integer, got {width!r}")
     tile_rows = min(HESSIAN_BLEND_TILE_ROWS, width)
     diag_phase = max(2 * width * 8, width * 8 + 8)
-    rescue_phase = tile_rows * width * 8 + tile_rows * width + 1
+    rescue_phase = tile_rows * width * 8 + 8
     blend_phase = 2 * tile_rows * width * 8
-    validate_phase = tile_rows * width + 2
+    validate_phase = tile_rows * width * 4 + tile_rows * width + 2
     return max(diag_phase, rescue_phase, blend_phase, validate_phase)
 
 
@@ -256,7 +256,8 @@ def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False
                     a = tile_a[:end - start]
                     a.copy_(h_nat[start:end])
                     a.mul_(inv_scale)
-                    if not bool(torch.isfinite(a).all()):
+                    a.abs_()
+                    if not math.isfinite(float(a.amax().item())):
                         unit_finite = False
                         break
                 del a
