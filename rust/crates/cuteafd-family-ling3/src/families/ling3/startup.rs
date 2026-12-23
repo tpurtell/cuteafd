@@ -178,7 +178,7 @@ fn settings(
         prefill: p::PrefillShape { rows: resolved.prefill.unit_rows, waves: resolved.prefill.waves },
         record: resolved.record, state: resolved.kda_state,
         onboard: onboard_pin(args.rtx_expert_layers, cfg.routed_layers().len()),
-        mtp: resolved.mtp > 0, vision: false,
+        mtp_depth: resolved.mtp, vision: false,
         graphs: resolved.decode_graphs, graph_buckets: resolved.buckets.into(),
         host_prefix: prefix.host, replies: spark_reply::requested(),
         spark_ingress,
@@ -189,12 +189,12 @@ fn settings(
 /// Check the charged layouts against the scheduler before publishing launch inputs.
 fn rank_layouts(cfg: &Ling3Config, shape: scheduler::Shape, settings: &recipe::Settings, ranks: usize, pages: usize)
     -> Result<Vec<(StateLayout, PageLayout)>> {
-    ensure!(settings.mtp == (shape.mtp > 0), "Ling planned NextN replay differs from launch");
+    ensure!(settings.mtp_depth == shape.mtp, "Ling planned NextN replay differs from launch");
     ensure!(settings.prefill.rows == shape.unit_rows as u64 && settings.prefill.waves == shape.waves as u64,
         "Ling planned prefill capacity differs from launch");
     (0..ranks).map(|rank| {
         let state = StateLayout::new(cfg, ranks, settings.state, usize::try_from(settings.slots)?,
-            usize::try_from(settings.marks)?, usize::try_from(settings.decode_rows)?, settings.mtp)?;
+            usize::try_from(settings.marks)?, usize::try_from(settings.decode_rows)?, settings.mtp_depth > 0)?;
         let cache = PageLayout::new(cfg, rank, ranks, settings.record, pages)?;
         shape.check_rank(&state, &cache)?;
         Ok((state, cache))
@@ -409,11 +409,11 @@ fn startup_inventory<T>(cfg: &Ling3Config, input: &PlanInput, ranks: usize, spar
     let mode = match startup {
         Startup::Runtime(_) => MediaMode::Off,
         Startup::Still { .. } => {
-            ensure!(!settings.mtp, "Ling still qualification requires NextN off");
+            ensure!(settings.mtp_depth == 0, "Ling still qualification requires NextN off");
             MediaMode::Auto
         }
     };
-    let facts = plan::media_inventory(cfg, input, settings.mtp, ranks, sparks, mode)?;
+    let facts = plan::media_inventory(cfg, input, settings.mtp_depth > 0, ranks, sparks, mode)?;
     settings.vision = facts.vision.is_some();
     ensure!(mode == MediaMode::Off || settings.vision, "Ling qualification requires a bundled still tower");
     Ok(facts)
@@ -773,7 +773,7 @@ mod tests {
         }
         let uploads = workspace::image_uploads(cfg.hidden, request.prefill.rows, request.prefill.waves)?;
         assert_eq!(owner(workspace::IMAGE_UPLOAD_OWNER), [(p::Location::PINNED, uploads.capacity_bytes()? as u64)]);
-        request.mtp = true;
+        request.mtp_depth = 3;
         assert!(startup_inventory(&cfg, &input, 2, 6, &mut request, &still).is_err());
         Ok(())
     }
@@ -829,7 +829,7 @@ mod tests {
         let exl3 = settings(&args, &cfg, &resolved, PrefixOwners { marks: 2, host: None }, LingRoutedFormat::Exl3K45Mul1);
         assert_eq!(exl3.onboard, p::Pin::Auto);
         assert_eq!(exl3.spark_ingress, SparkIngress::Bf16);
-        assert!(!exl3.mtp && !exl3.vision && exl3.graphs);
+        assert!(exl3.mtp_depth == 0 && !exl3.vision && exl3.graphs);
         assert_eq!((exl3.prefill.rows, exl3.prefill.waves, exl3.decode_rows), (2752, 3, 64));
         assert_eq!(exl3.context.pin, p::Pin::Auto, "an unset context follows the pool");
 
@@ -877,9 +877,9 @@ mod tests {
         plan.decode_rows = 128;
         assert!(admit(&plan, pages).is_err());
         plan.decode_rows = resolved.decode_rows as u64;
-        plan.mtp = true;
+        plan.mtp_depth = 3;
         assert!(admit(&plan, pages).is_err());
-        plan.mtp = false;
+        plan.mtp_depth = 0;
         plan.prefill.waves += 1;
         assert!(admit(&plan, pages).is_err());
         Ok(())
@@ -894,7 +894,7 @@ mod tests {
             let (args, resolved) = launch(flags, 4)?;
             assert_eq!(resolved.mtp, depth);
             assert_eq!(settings(&args, &cfg, &resolved, PrefixOwners { marks: 2, host: None },
-                LingRoutedFormat::Exl3K45Mul1).mtp, depth > 0);
+                LingRoutedFormat::Exl3K45Mul1).mtp_depth, depth);
             let names = program_names(&resolved, &cfg)?;
             assert!(nextn.all().iter().take(2).all(|program| names.contains(program.name()) == (depth > 0)));
             let quota = |mtp| -> Result<_> {
@@ -1010,7 +1010,7 @@ mod tests {
             let mut request = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
                 LingRoutedFormat::Exl3K45Mul1);
             request.pool = Some(13_011_264);
-            let (plan, _, _) = place(&cfg, &plan::header_inventory(&cfg, &input, request.mtp, 1, 4)?, &request,
+            let (plan, _, _) = place(&cfg, &plan::header_inventory(&cfg, &input, request.mtp_depth > 0, 1, 4)?, &request,
                 budgets(&[sample.clone()], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
             assert_eq!(plan.pool_tokens, 13_011_264);
             let charge = |source: &str| plan.facts.allowances.iter().filter(|a|
@@ -1069,7 +1069,7 @@ mod tests {
         let host = (256 * GIB, 200 * GIB);
         let settings = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
             LingRoutedFormat::Exl3K45Mul1);
-        let (solved, placed, _) = place(&cfg, &plan::header_inventory(&cfg, &input, settings.mtp, 1, 4)?, &settings,
+        let (solved, placed, _) = place(&cfg, &plan::header_inventory(&cfg, &input, settings.mtp_depth > 0, 1, 4)?, &settings,
             budgets(&[rtx6000(0)], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
         let shape = scheduler::Shape::new(&resolved, 0)?;
         rank_layouts(&cfg, shape, &settings, 1, usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?)?;
@@ -1106,7 +1106,7 @@ mod tests {
             let host = (256 * GIB, 200 * GIB);
             let settings = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
                 LingRoutedFormat::Exl3K45Mul1);
-            let (solved, _, _) = place(&cfg, &plan::header_inventory(&cfg, &input, settings.mtp, 1, 4)?, &settings,
+            let (solved, _, _) = place(&cfg, &plan::header_inventory(&cfg, &input, settings.mtp_depth > 0, 1, 4)?, &settings,
                 budgets(&[rtx6000(0)], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
             Ok((resolved, settings, solved))
         };

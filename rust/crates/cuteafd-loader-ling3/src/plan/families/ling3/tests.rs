@@ -252,7 +252,7 @@ fn settings(cfg: &Ling3Config, slots: u64, marks: u64, decode_rows: u64, record:
         prefill_members: Default::default(),
         device_sampling: true, target_head: p::serving::BlasHead::TensorLt,
         decode_rows, prefill: p::PrefillShape { rows: 1024, waves: 2 }, record, state: KdaState::F32,
-        onboard: p::Pin::Auto, mtp: true, vision: false, graphs: true, graph_buckets: BucketsMode::Auto, host_prefix: None,
+        onboard: p::Pin::Auto, mtp_depth: 3, vision: false, graphs: true, graph_buckets: BucketsMode::Auto, host_prefix: None,
         replies: Default::default(), spark_ingress: cuteafd_core::SparkIngress::Bf16,
         weight_limit: None, peer_diagnostics: false }
 }
@@ -263,16 +263,22 @@ fn census_requires_the_measured_layout() {
     let cfg = Ling3Config::from_hf(&config).unwrap();
     let mut s = settings(&cfg, 16, 20, 64, cuteafd_core::MlaKvLayout::Fp8);
     s.prefill = p::PrefillShape { rows: 2752, waves: 3 };
-    s.mtp = false;
-    let measured = |request: &recipe::Settings| recipe::measured_graph_layout(&cfg, 1, 4, true, request);
+    s.mtp_depth = 0;
+    let measured = |request: &recipe::Settings| recipe::measured_graph_layout(&cfg, 1, 4, true, request).is_some();
     assert!(measured(&s));
     assert!(measured(&recipe::Settings { device_sampling: false, marks: 0, ..s.clone() }));
     assert!(!measured(&recipe::Settings { target_head: p::serving::BlasHead::Gemm, ..s.clone() }));
     assert!(measured(&recipe::Settings { graph_buckets: BucketsMode::Off, ..s.clone() }));
     for (ranks, sparks, k4) in [(2, 4, true), (1, 3, true), (1, 4, false)] {
-        assert!(!recipe::measured_graph_layout(&cfg, ranks, sparks, k4, &s));
+        assert!(recipe::measured_graph_layout(&cfg, ranks, sparks, k4, &s).is_none());
     }
-    assert!(!measured(&recipe::Settings { mtp: true, ..s.clone() }));
+    let nextn = recipe::Settings { mtp_depth: 3, ..s.clone() };
+    let census = recipe::measured_graph_layout(&cfg, 1, 4, true, &nextn).unwrap();
+    let policy = cuteafd_loader_placement::placement::graph_reserve::resolve_working_set(None, None, None, 0, census).unwrap();
+    assert_eq!((census.w1, policy.base_bytes, policy.bytes), (1790 << 20, 2148 << 20, 2192 << 20));
+    for mtp_depth in 1..=2 {
+        assert!(!measured(&recipe::Settings { mtp_depth, ..s.clone() }));
+    }
     assert!(!measured(&recipe::Settings { graphs: false, ..s.clone() }));
     assert!(!measured(&recipe::Settings { vision: true, ..s.clone() }));
     assert!(!measured(&recipe::Settings { slots: 4, ..s.clone() }));
@@ -286,15 +292,21 @@ fn census_requires_the_measured_layout() {
 #[test]
 #[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT"]
 fn installed_k4_census_tracks_the_selected_onboard_count() {
-    use cuteafd_loader_placement::placement::graph_reserve;
     let snapshot = std::env::var_os("CUTEAFD_LING3_K4_SNAPSHOT").unwrap();
     let input = PlanInput::open_with_families(std::path::Path::new(&snapshot), crate::FAMILIES).unwrap();
     let model = Model::open(input.checkpoint()).unwrap();
     let cfg = model.cfg();
-    let inv = placement::header_inventory(cfg, &input, false, 1, 4).unwrap();
+    for (depth, hard, margin) in [(0, 538, 40), (3, 2192, 44)] {
+        check_census(cfg, &input, depth, hard, margin);
+    }
+}
+
+fn check_census(cfg: &Ling3Config, input: &PlanInput, depth: usize, hard: u64, margin: u64) {
+    use cuteafd_loader_placement::placement::graph_reserve;
+    let inv = placement::header_inventory(cfg, input, depth > 0, 1, 4).unwrap();
     let mut s = settings(cfg, 16, 20, 64, cuteafd_core::MlaKvLayout::Fp8);
     s.prefill = p::PrefillShape { rows: 2752, waves: 3 };
-    s.mtp = false;
+    s.mtp_depth = depth;
     // Also run in isolated processes with a 512 MiB total or 4 MiB extra/cap.
     let total = std::env::var_os("CUTEAFD_GPU_GRAPH_RESERVE").is_some();
     let extra = std::env::var_os("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA").is_some();
@@ -316,9 +328,9 @@ fn installed_k4_census_tracks_the_selected_onboard_count() {
         assert_eq!(charged.bytes, policy.bytes);
         assert_eq!(charged.assumed, expected > 0 && !total);
         assert_eq!(policy.is_user_total(), total);
-        let mib = if total { 512 } else if expected == 0 { 538 } else if extra { 1540 } else { 1536 };
+        let mib = if total { 512 } else if expected == 0 { hard } else if extra { 1540 } else { 1536 };
         assert_eq!(policy.bytes, mib << 20);
-        assert_eq!(policy.growth_headroom, (expected == 0).then_some(40 << 20));
+        assert_eq!(policy.growth_headroom, (expected == 0).then_some(margin << 20));
     }
 }
 
@@ -347,7 +359,7 @@ pub fn staging_case(gpus: usize, record: cuteafd_core::MlaKvLayout, prefill: p::
     let mut s = settings(&cfg, 16, 0, 64, record);
     s.pool = Some(cfg.max_position);
     s.prefill = prefill;
-    s.mtp = mtp;
+    s.mtp_depth = usize::from(mtp);
     Ok((cfg, solve(gpus, 2, &s, 110 * GIB)?))
 }
 
@@ -360,7 +372,7 @@ fn packed_text_charges_every_wave_and_refuses_incompatible_owners() {
     use crate::families::ling3::workspace::{PrefillMembers, RankStep};
     let cfg = cfg();
     let mut s = settings(&cfg, 2, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
-    s.mtp = false;
+    s.mtp_depth = 0;
     s.context = p::Context::pinned(65536);
     let solve_pair = |s: &recipe::Settings| solve(2, 2, s, 110 * GIB);
     let single = solve_pair(&s).unwrap();
@@ -377,7 +389,7 @@ fn packed_text_charges_every_wave_and_refuses_incompatible_owners() {
         }
     }
     for bad in [
-        recipe::Settings { mtp: true, ..s.clone() }, recipe::Settings { vision: true, ..s.clone() },
+        recipe::Settings { mtp_depth: 3, ..s.clone() }, recipe::Settings { vision: true, ..s.clone() },
         recipe::Settings { record: cuteafd_core::MlaKvLayout::I4m, ..s.clone() },
         recipe::Settings { slots: 1, ..s },
     ] {
@@ -389,7 +401,7 @@ fn packed_text_charges_every_wave_and_refuses_incompatible_owners() {
 fn eager_ready_accounts_for_streams_and_shared_small_requests_without_prefix() {
     let mut request = settings(&cfg(), 4, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
     request.graphs = false;
-    request.mtp = false;
+    request.mtp_depth = 0;
     request.onboard = p::Pin::Exact(0);
     request.prefill = p::PrefillShape { rows: 64, waves: 3 };
     for device in [false, true] {
@@ -603,7 +615,7 @@ fn installed_k4_onboarding_matches_decoder_arenas() {
     let model = Model::open(input.checkpoint()).unwrap();
     let cfg = model.cfg();
     let mut s = settings(cfg, 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
-    s.mtp = false;
+    s.mtp_depth = 0;
     s.onboard = p::Pin::Exact(4);
     for gpus in [1, 2] {
         let inv = placement::header_inventory(cfg, &input, false, gpus, 4).unwrap();
@@ -880,7 +892,7 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
             let inv = header_inventory(&release_cfg, plan_input, false, gpus, sparks).unwrap();
             for &prefill_rows in &prefill_cases {
                 let mut s = settings(&release_cfg, 16, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
-                s.mtp = false;
+                s.mtp_depth = 0;
                 s.prefill = p::PrefillShape { rows: prefill_rows, waves: 3 };
                 s.onboard = p::Pin::Exact(4);
                 s.spark_ingress = if is_exl3 {
@@ -1149,7 +1161,7 @@ fn bms_interleaved_prefill_charges_every_live_wave() {
             assert_eq!(prefill.waves, 3);
             let mut s = settings(&cfg, 16, 2, 64, record);
             s.prefill = p::PrefillShape { rows: prefill.unit_rows, waves: prefill.waves };
-            s.mtp = false;
+            s.mtp_depth = 0;
             let plan = solve(2, 2, &s, 110 * GIB).unwrap();
             for gpu in 0..2 {
                 let bytes = |name| owner(&plan, &format!("ling3.r{gpu}.bms.{name}"));
@@ -1195,7 +1207,7 @@ fn bms_with_mtp_charges_the_draft_layers_private_owners() {
             assert_eq!(allocation.lifetime.first, p::Phase::DraftLoad);
         }
         let mut off = s.clone();
-        off.mtp = false;
+        off.mtp_depth = 0;
         let plan = solve(gpus, 2, &off, 110 * GIB).unwrap();
         assert!(plan.facts.allocations.iter().all(|a| !a.id.starts_with("ling3.mtp.")));
     }
@@ -1220,7 +1232,7 @@ fn the_drafter_charges_each_pinned_upload_and_its_mapping() {
             .map(|m| (m.location, m.mapped_bytes)).collect::<Vec<_>>();
         assert_eq!(mapped, [(p::Location::coordinator(0), upload.bytes)], "{}", upload.id);
     }
-    s.mtp = false;
+    s.mtp_depth = 0;
     assert!(charged(&s).is_empty());
 }
 
@@ -1343,7 +1355,7 @@ fn tiny_ling_catalog_does_not_authorize_official_packages() {
 fn serving_breakdown_names_all_owners_and_reserves_only_the_selected_sampler() {
     use cuteafd_core::memory_policy::DeviceKind;
     let mut s = settings(&cfg(), 16, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
-    s.mtp = false;
+    s.mtp_depth = 0;
     for device_sampling in [true, false] {
         s.device_sampling = device_sampling;
         let plan = solve(1, 4, &s, 110 * GIB).unwrap();
@@ -1377,7 +1389,7 @@ fn ling3_reserve_overrides_keep_physical_allowances_and_drop_provisional_spark_r
         device_sampling: true, target_head: p::serving::BlasHead::TensorLt,
         decode_rows: 64, prefill: p::PrefillShape { rows: 256, waves: 1 },
         record: cuteafd_core::MlaKvLayout::Bf16, state: KdaState::F32, onboard: p::Pin::Exact(0),
-        mtp: true, vision: false, graphs: true, graph_buckets: BucketsMode::Auto, host_prefix: None,
+        mtp_depth: 3, vision: false, graphs: true, graph_buckets: BucketsMode::Auto, host_prefix: None,
         replies: Default::default(), spark_ingress: cuteafd_core::SparkIngress::Bf16,
         weight_limit: None, peer_diagnostics: false,
     };
@@ -1523,7 +1535,7 @@ fn installed_ling3_vision_charges_only_the_selected_rank_and_refuses_one_byte_sh
     let inv = inventory(MediaMode::Auto).unwrap();
     let mut request = settings(cfg, 16, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
     request.onboard = p::Pin::Exact(0);
-    request.mtp = false;
+    request.mtp_depth = 0;
     request.graphs = false;
     request.pool = Some(65536);
     request.context = p::Context::resolve(cfg.max_position, Some(65536));

@@ -177,7 +177,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         device_sampling: true, target_head: opts.bf16_target_head,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
         pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,
-        record: opts.mla_kv, state, onboard, mtp, vision: inv.vision.is_some(),
+        record: opts.mla_kv, state, onboard, mtp_depth: if mtp { opts.native_mtp_layers } else { 0 }, vision: inv.vision.is_some(),
         graphs: opts.decode_graphs, graph_buckets: opts.decode_graph_buckets, host_prefix, replies: opts.spark_reply_formats, spark_ingress: format.spark_ingress(),
         weight_limit: (opts.weight_budget_bytes > 0).then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
@@ -247,7 +247,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     };
     let replies_ok = !sparks_serve || !settings.replies.can_compress();
     let routed_partition_ok = (sparks == 0 && onboarded == inv.routed.len()) || sparks_serve;
-    let mtp_ok = gpus == 1 || !settings.mtp;
+    let mtp_ok = gpus == 1 || settings.mtp_depth == 0;
     let served = matches!(gpus, 1 | 2) && routed_partition_ok && mtp_ok && inv.vision.is_none()
         && coordinator_decode_shape_ok && spark_decode_rows_ok && replies_ok && !settings.record.is_bms()
         && supported_package;
