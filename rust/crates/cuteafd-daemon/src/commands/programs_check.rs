@@ -514,22 +514,27 @@ mod tests {
         let remaining_declared = cuteafd_ffi::dense_trellis::declared_manifest_programs(
             &dropped_stacks["families"]["dense_trellis_k6"],
         )?;
-        let mut expected_unclassified = vec![
+        let expected_unclassified: Vec<String> = [
+            format!("dense_trellis_k6_{sg_in}"),
             format!("dense_trellis_k6_{sg_core}"),
             format!("dense_trellis_k6_{sg_out}"),
             format!("dense_trellis_k6_{qkv_in}"),
             format!("dense_trellis_k6_{qkv_core}"),
             format!("dense_trellis_k6_{qkv_out}"),
             cuteafd_ffi::dense_trellis::SHARED_GATE_UP_JOINED_ACT.to_owned(),
-        ];
-        let sg_in_full = format!("dense_trellis_k6_{sg_in}");
-        if !remaining_declared.contains(&sg_in_full) {
-            expected_unclassified.push(sg_in_full);
-        }
+        ]
+        .into_iter()
+        .filter(|name| !remaining_declared.contains(name))
+        .collect();
+        assert!(
+            !expected_unclassified.is_empty(),
+            "expected at least one stack/joined export to become unclassified after dropping a8_decode_stacks"
+        );
         for missing_prog in &expected_unclassified {
+            let quoted = format!("\"{missing_prog}\"");
             assert!(
-                required_part.contains(missing_prog) && !classified_part.contains(missing_prog),
-                "expected {missing_prog} to be required but unclassified after dropping a8_decode_stacks, got: {err}"
+                required_part.contains(&quoted) && !classified_part.contains(&quoted),
+                "expected {quoted} to be required but unclassified after dropping a8_decode_stacks, got: {err}"
             );
         }
         Ok(())

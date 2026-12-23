@@ -3891,6 +3891,7 @@ mod packing_inventory_tests {
             .context("CuteAFD builds root unavailable")?;
         let mut union: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
             .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let base_manifest = union.clone();
         let ergo: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/plan/fixtures/ergo-sm120-static-trellis.json"
         ))?;
@@ -3931,6 +3932,7 @@ mod packing_inventory_tests {
             .context("CuteAFD builds root unavailable")?;
         let mut union: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
             .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let base_manifest = union.clone();
 
         let mut existing: std::collections::BTreeSet<String> = union["programs"]
             .as_array().context("programs")?.iter()
@@ -4208,6 +4210,115 @@ mod packing_inventory_tests {
         validate_manifest_packing_inventory(&union)?;
         super::super::context::validate_manifest_decode_buckets(&union)?;
 
+        // Seed a matching stack and Qwen4MoE row policy with non-default A8 stems to prove retained
+        // declarations drive exported names (and their _live twins) rather than synthesized defaults.
+        {
+            let mut seeded = base_manifest.clone();
+            let custom_qwen_in = "custom_qwen4moe_k2048_a8_in";
+            let custom_qwen_core = "custom_qwen4moe_2048x8192_a8_core";
+            let custom_qkv_in = "custom_qkv_index_a8_in";
+            let custom_qkv_core = "custom_qkv_index_a8_core";
+            let custom_qkv_out = "custom_qkv_index_a8_out";
+            let seeded_policies = seeded["families"]["dense_trellis_k6"]["row_policies"]
+                .as_array_mut()
+                .context("seeded row_policies")?;
+            let qwen_row = seeded_policies
+                .iter_mut()
+                .find(|p| {
+                    policy_key(p)
+                        == (Some(2048), Some(8192), Some(1), 6u64, Some("fitq_q4k6".to_owned()))
+                })
+                .context("seeded qwen4moe 2048x8192 fitq_q4k6 policy")?;
+            let qwen_obj = qwen_row.as_object_mut().context("seeded qwen4moe object")?;
+            qwen_obj.insert("a8_decode_input".to_owned(), serde_json::json!(custom_qwen_in));
+            qwen_obj.insert("a8_decode_program".to_owned(), serde_json::json!(custom_qwen_core));
+            seeded["families"]["dense_trellis_k6"]["a8_decode_stacks"] = serde_json::json!([{
+                "stack": "qkv_index",
+                "input_features": 2048,
+                "output_widths": [8192, 512, 512, 640],
+                "bits": 6,
+                "codebook": "fitq_q4k6",
+                "input_program": custom_qkv_in,
+                "input_owner": 9856,
+                "core_program": custom_qkv_core,
+                "output_program": custom_qkv_out,
+            }]);
+
+            let mut seeded_names: std::collections::BTreeSet<String> = seeded["programs"]
+                .as_array()
+                .context("seeded programs")?
+                .iter()
+                .filter_map(|p| p["name"].as_str().map(str::to_owned))
+                .collect();
+            let mut seeded_new = Vec::new();
+            let mut push_seeded = |name: String, geometry: serde_json::Value| {
+                if seeded_names.insert(name.clone()) {
+                    seeded_new.push(serde_json::json!({
+                        "name": name,
+                        "geometry": geometry,
+                    }));
+                }
+            };
+            let retained_qwen = seeded["families"]["dense_trellis_k6"]["row_policies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| {
+                    policy_key(p)
+                        == (Some(2048), Some(8192), Some(1), 6u64, Some("fitq_q4k6".to_owned()))
+                })
+                .unwrap();
+            let rq_in = retained_qwen["a8_decode_input"].as_str().unwrap().to_owned();
+            let rq_core = retained_qwen["a8_decode_program"].as_str().unwrap().to_owned();
+            assert_eq!(rq_in, custom_qwen_in);
+            assert_eq!(rq_core, custom_qwen_core);
+            push_seeded(format!("dense_trellis_k6_{rq_in}"), serde_json::json!({"input_features": 2048, "codebook": "fitq_q4k6", "max_rows": 64, "exact_row_cap": 64}));
+            push_seeded(format!("dense_trellis_k6_{rq_in}_live"), serde_json::json!({"input_features": 2048, "codebook": "fitq_q4k6", "max_rows": 64, "exact_row_cap": 64, "live_rows": true}));
+            push_seeded(format!("dense_trellis_k6_{rq_core}"), serde_json::json!({"bits": 6, "codebook": "fitq_q4k6", "max_rows": 64, "exact_row_cap": 64, "decode_route_thresholds": []}));
+            push_seeded(format!("dense_trellis_k6_{rq_core}_live"), serde_json::json!({"bits": 6, "codebook": "fitq_q4k6", "max_rows": 64, "exact_row_cap": 64, "decode_route_thresholds": [], "live_rows": true}));
+
+            let mut seeded_stacks = seeded["families"]["dense_trellis_k6"]["a8_decode_stacks"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let default_qkv = serde_json::json!({
+                "stack": "qkv_index",
+                "input_features": 2048,
+                "output_widths": [8192, 512, 512, 640],
+                "bits": 6,
+                "codebook": "fitq_q4k6",
+                "input_program": "trellis_input_qwen4moe_qkv_index_fitq_q4k6_a8_decode",
+                "input_owner": 9856,
+                "core_program": "trellis_qwen4moe_qkv_index_fitq_q4k6_a8_decode",
+                "output_program": "trellis_output_qwen4moe_qkv_index",
+            });
+            let idx = seeded_stacks
+                .iter()
+                .position(|s| stack_key(s) == stack_key(&default_qkv))
+                .unwrap_or_else(|| {
+                    seeded_stacks.push(default_qkv);
+                    seeded_stacks.len() - 1
+                });
+            let rs_in = seeded_stacks[idx]["input_program"].as_str().unwrap().to_owned();
+            let rs_core = seeded_stacks[idx]["core_program"].as_str().unwrap().to_owned();
+            let rs_out = seeded_stacks[idx]["output_program"].as_str().unwrap().to_owned();
+            assert_eq!((rs_in.as_str(), rs_core.as_str(), rs_out.as_str()), (custom_qkv_in, custom_qkv_core, custom_qkv_out));
+            push_seeded(format!("dense_trellis_k6_{rs_in}"), serde_json::json!({"input_features": 2048, "output_features": 9856, "codebook": "fitq_q4k6", "max_rows": 64, "exact_row_cap": 64}));
+            push_seeded(format!("dense_trellis_k6_{rs_in}_live"), serde_json::json!({"input_features": 2048, "output_features": 9856, "codebook": "fitq_q4k6", "max_rows": 64, "exact_row_cap": 64, "live_rows": true}));
+            push_seeded(format!("dense_trellis_k6_{rs_core}"), serde_json::json!({"bits": 6, "codebook": "fitq_q4k6", "max_rows": 64, "exact_row_cap": 64, "decode_route_thresholds": []}));
+            push_seeded(format!("dense_trellis_k6_{rs_core}_live"), serde_json::json!({"bits": 6, "codebook": "fitq_q4k6", "max_rows": 64, "exact_row_cap": 64, "decode_route_thresholds": [], "live_rows": true}));
+            push_seeded(format!("dense_trellis_k6_{rs_out}"), serde_json::json!({"features": 9856, "widths": [8192, 512, 512, 640], "output_dtype": "bf16", "max_rows": 64, "exact_row_cap": 64}));
+            push_seeded(format!("dense_trellis_k6_{rs_out}_live"), serde_json::json!({"features": 9856, "widths": [8192, 512, 512, 640], "output_dtype": "bf16", "max_rows": 64, "exact_row_cap": 64, "live_rows": true}));
+            seeded["families"]["dense_trellis_k6"]["a8_decode_stacks"] = serde_json::json!(seeded_stacks);
+            seeded["programs"].as_array_mut().unwrap().extend(seeded_new);
+
+            for stem in [custom_qwen_in, custom_qwen_core, custom_qkv_in, custom_qkv_core, custom_qkv_out] {
+                assert!(seeded_names.contains(&format!("dense_trellis_k6_{stem}")));
+                assert!(seeded_names.contains(&format!("dense_trellis_k6_{stem}_live")));
+            }
+            validate_manifest_packing_inventory(&seeded)?;
+        }
+
         // Fail closed: dropping a8_decode declaration from a Glimmer policy while its program remains exported.
         // Also re-upsert the same Glimmer policy onto a clone (simulating an installed manifest that already
         // contains Glimmer) to prove no duplicate row can shadow the negative mutation.
@@ -4238,14 +4349,14 @@ mod packing_inventory_tests {
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .expect("glimmer_q must declare a8_decode_program");
             let err = format!("{:#}", validate_manifest_packing_inventory(&dropped_glimmer_a8).unwrap_err());
-            let removed_full = format!("dense_trellis_k6_{removed_core}");
+            let removed_quoted = format!("\"dense_trellis_k6_{removed_core}\"");
             let (required_part, classified_part) = err.split_once(", classified ")
                 .unwrap_or_else(|| panic!("expected required/classified diff in Kimi inventory error, got: {err}"));
             assert!(
                 err.contains("Kimi packing inventory mismatch")
-                    && required_part.contains(&removed_full)
-                    && !classified_part.contains(&removed_full),
-                "dropping glimmer_q a8_decode must fail Kimi packing check naming {removed_full}, got: {err}"
+                    && required_part.contains(&removed_quoted)
+                    && !classified_part.contains(&removed_quoted),
+                "dropping glimmer_q a8_decode must fail Kimi packing check naming {removed_quoted}, got: {err}"
             );
         }
 
