@@ -116,8 +116,10 @@ pub fn package_a8_stack(manifest: &serde_json::Value, key: &A8StackKey, rows: us
 }
 
 /// Offline admission view of a stack's `*_live` twins (`#1147`):
-/// - `Ok(None)` when the package lists no exact stack OR all three `*_live` twins are absent (pre-`#1147` package).
-/// - `Err(...)` on partial live exports (1 or 2 present), ABI mismatch against the exact stack, or invalid `rows`.
+/// - `Ok(None)` when the package lists no exact stack, OR neither core nor output `*_live` twin
+///   exists (pre-`#1147` package, or only a shared input-step twin was exported for another family).
+/// - `Err(...)` on partial live exports (core or output present without all three), ABI mismatch
+///   against the exact stack, or invalid `rows`.
 pub fn package_a8_stack_live(manifest: &serde_json::Value, key: &A8StackKey, rows: usize) -> Result<Option<A8StackBundle>> {
     let Some((programs, owner)) = record(&manifest["families"]["dense_trellis_k6"], key)? else { return Ok(None) };
     let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
@@ -128,7 +130,7 @@ pub fn package_a8_stack_live(manifest: &serde_json::Value, key: &A8StackKey, row
     let live_names = programs.map(|n| crate::live_program_name(&n));
     let [in_live, core_live, out_live] = [0, 1, 2].map(|i| parse_manifest_spec_optional(entries, &live_names[i]));
     match (in_live?, core_live?, out_live?) {
-        (None, None, None) => Ok(None),
+        (None, None, None) | (Some(_), None, None) => Ok(None),
         (Some(in_l), Some(core_l), Some(out_l)) => {
             crate::validate_live_twin(&input, &in_l, &[])?;
             crate::validate_live_twin(&core, &core_l, &[])?;
@@ -501,6 +503,11 @@ mod tests {
             assert!(package_a8_stack_live(&full_m, &k_stack, 0).is_err());
             assert!(package_a8_stack_live(&full_m, &k_stack, 65).is_err());
 
+            // Shared input-step twin alone (no stack core/output twins) -> Ok(None).
+            let mut input_only = exact_m.clone();
+            input_only["programs"].as_array_mut().unwrap().push(make_live(&exact_m["programs"][0]));
+            assert_eq!(package_a8_stack_live(&input_only, &k_stack, 64).unwrap(), None);
+
             // Partial live exports (drop any 1 of 3) fail closed.
             for drop_idx in 3..6 {
                 let mut partial = full_m.clone();
@@ -561,15 +568,25 @@ mod tests {
             assert!(stack_exact.launch_live(16, b, Some(header), std::ptr::null_mut()).is_err());
             assert!(fixture.program_launches(&library).unwrap().is_empty());
 
+            let live_ptr = header.live_rows_ptr() as usize;
+            let want_ptrs = [
+                vec![b.input.ptr as usize, b.suh.ptr as usize, b.scratch.ptr as usize, live_ptr],
+                payloads.iter().map(|p| p.ptr as usize)
+                    .chain([b.scratch.ptr as usize, b.accumulator.ptr as usize, live_ptr])
+                    .collect::<Vec<_>>(),
+                [b.accumulator.ptr as usize].into_iter()
+                    .chain(svhs.iter().map(|s| s.ptr as usize))
+                    .chain([b.output.ptr as usize, live_ptr])
+                    .collect::<Vec<_>>(),
+            ];
             for rows in [1usize, 16, 64] {
                 fixture.record_program_launches(&library).unwrap();
                 stack.launch_live(rows, b, Some(header), std::ptr::null_mut()).unwrap();
                 let launches = fixture.program_launches(&library).unwrap();
                 assert_eq!(launches.len(), 3);
-                let expected_counts = [4, payloads.len() + 3, svhs.len() + 3];
-                for (launch, &ptr_count) in launches.iter().zip(&expected_counts) {
+                for (launch, want) in launches.iter().zip(&want_ptrs) {
                     assert_eq!(launch.scalars[0], rows as u64);
-                    assert_eq!(launch.ptrs[ptr_count - 1], header.live_rows_ptr() as usize);
+                    assert_eq!(launch.ptrs, *want);
                 }
             }
 

@@ -1120,9 +1120,8 @@ mod fitq_a8_tests {
                     .collect())
             };
 
-            // Side 1 decode: exact (None) across 64 rows (1-stripe) and 128 rows (2-stripe for
-            // #1111 A8 decode; 1-shot for exact A16); live (Some(step_header)) works for exact A16
-            // and fails closed under #1111 prequant A8 decode.
+            // Side 1 decode: exact (None) and live (Some(step_header)) across 64 rows (1-stripe)
+            // and 128 rows (2-stripe for #1111/#1147 A8 decode and live A16; 1-shot for exact A16).
             let dec_s1_64 = events_for(&mut || {
                 weights.project(
                     "layer0.self_attn.q_proj",
@@ -1236,8 +1235,8 @@ mod fitq_a8_tests {
                 );
             }
 
-            // Side 2 TP2 decode partial: exact across 64 and 128 rows; live works for exact A16
-            // and fails closed under #1111 prequant A8 decode.
+            // Side 2 TP2 decode partial: exact and live across 64 rows (1-stripe) and 128 rows
+            // (2-stripe for #1111/#1147 A8 decode and live A16; 1-shot for exact A16).
             let dec_s2_64 = events_for(&mut || {
                 weights.partial(
                     "layer0.self_attn.o_proj",

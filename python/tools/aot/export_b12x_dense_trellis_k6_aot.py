@@ -1056,6 +1056,9 @@ FITQ_A8_DECODE_MAX_ROWS = 64
 # The dense families whose engine binds them; default stays qwen4moe alone until another ships by default.
 FITQ_A8_DECODE_DEFAULT_FAMILIES = ("qwen4moe",)
 FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer")
+# Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
+# add "qwen4moe" here once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views.
+FITQ_A8_DECODE_LIVE_CONSUMERS = ("glimmer",)
 
 
 # Core matrices of one layer that read the same rows and signs: INT8 decode runs them in one launch (#1119).

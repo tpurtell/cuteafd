@@ -2241,5 +2241,67 @@ fn stage_b_attention_and_bms_workspace_admission_matches_tp1_tp2_and_zero_other_
             "partial *_a8_decode_live manifest must fail closed under {mode:?}"
         );
     }
+
+    // 4. Shared input-only *_a8_decode_live twins (e.g. CUTEAFD_LIVE_ROW_FAMILIES=qwen4moe without
+    //    glimmer: K2048/K4096 input twins exist while Glimmer's core twins are all absent):
+    //    auto treats this as "no twins" and drops cleanly to single fixed-width graphs (16 MiB),
+    //    while explicit on fails closed naming the missing Glimmer program and DECODE_GRAPH_BUCKETS=off.
+    let shared_input_only = dir.path().join("shared_input_only_1147_PROGRAMS.json");
+    let mut input_only_m = full_m.clone();
+    input_only_m["programs"].as_array_mut().unwrap().retain(|p| {
+        let name = p["name"].as_str().unwrap_or("");
+        if !name.ends_with("_a8_decode_live") {
+            return true;
+        }
+        matches!(
+            name,
+            "dense_trellis_k6_trellis_input_k2048_fitq_q4k6_a8_decode_live"
+                | "dense_trellis_k6_trellis_input_k4096_fitq_q4k6_a8_decode_live"
+        )
+    });
+    std::fs::write(&shared_input_only, serde_json::to_vec(&input_only_m)?)?;
+    for world in [1usize, 2] {
+        let mut o_auto = SimCluster::zero_spark(world).context(32768).plan_options();
+        o_auto.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+        let lay = o_auto.layout.as_mut().unwrap();
+        lay.workspace_manifest = Some(shared_input_only.clone());
+        lay.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+        lay.decode_graph_buckets = BucketsMode::Auto;
+        let report_auto = fitq_input.plan(&o_auto)?;
+        assert!(
+            report_auto.executable(),
+            "world={world} shared input-only *_a8_decode_live must drop cleanly to exact-row under auto: {:?} {:?}",
+            report_auto.config_error,
+            report_auto.hints
+        );
+        let graph_bytes: u64 = report_auto
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices[0]
+            .items
+            .iter()
+            .filter(|i| cuteafd_loader_placement::placement::graph_reserve::is_source(&i.group))
+            .map(|i| i.bytes)
+            .sum();
+        assert_eq!(graph_bytes, 16u64 << 20, "world={world} auto fallback must charge exact-row reserve");
+
+        let mut o_on = SimCluster::zero_spark(world).context(32768).plan_options();
+        o_on.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+        let lay_on = o_on.layout.as_mut().unwrap();
+        lay_on.workspace_manifest = Some(shared_input_only.clone());
+        lay_on.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+        lay_on.decode_graph_buckets = BucketsMode::On;
+        let report_on = fitq_input.plan(&o_on)?;
+        assert!(
+            !report_on.executable(),
+            "world={world} shared input-only *_a8_decode_live must fail closed under on"
+        );
+        let err_text = format!("{:?} {:?}", report_on.config_error, report_on.hints);
+        assert!(
+            err_text.contains("_a8_decode_live") && err_text.contains("DECODE_GRAPH_BUCKETS=off"),
+            "world={world} explicit on error must name missing program and DECODE_GRAPH_BUCKETS=off: {err_text}"
+        );
+    }
     Ok(())
 }

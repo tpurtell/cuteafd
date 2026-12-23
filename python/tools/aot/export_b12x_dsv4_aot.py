@@ -4597,7 +4597,10 @@ def build_worklist(args, props):
     if getattr(args, "fitq_a8_decode", False):
         if props.minor != 0 or "dense_trellis_k6" not in manifest["families"]:
             raise SystemExit("--fitq-a8-decode requires an SM120 dense_trellis_k6 export")
-        from export_b12x_dense_trellis_k6_aot import add_fitq_a8_decode
+        from export_b12x_dense_trellis_k6_aot import (
+            FITQ_A8_DECODE_LIVE_CONSUMERS,
+            add_fitq_a8_decode,
+        )
         raw_a8_families = getattr(args, "fitq_a8_decode_families", None)
         a8_families = tuple(name.strip() for name in raw_a8_families.split(",") if name.strip()) if raw_a8_families else None
         add_fitq_a8_decode(
@@ -4605,7 +4608,7 @@ def build_worklist(args, props):
             manifest["families"]["dense_trellis_k6"],
             dense_families,
             a8_families=a8_families,
-            live_families=live_namespaces,
+            live_families=tuple(f for f in live_namespaces if f in FITQ_A8_DECODE_LIVE_CONSUMERS),
         )
     if "dense_trellis_k6" in manifest["families"]:
         from export_b12x_dense_trellis_k6_aot import bind_fitq_abi

@@ -108,7 +108,8 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
     `A8D_MAX_ROWS=64` per launch tiled in exact 64-row stripes up to
     `DECODE_ROWS=128` on bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs
     when `*_live` twins are exported, failing closed on `on` and dropping `auto`
-    to single-graph mode on older packages lacking `*_live` twins).
+    to single-graph mode on older packages lacking `*_live` twins; bucketed
+    INT8 decode with these kernels has not run on hardware yet).
   - Optional vision arena (on the selected RTX — `rtx:0` by default, or `rtx:1`
     on TP2): `3.580 GiB` weights + `0.923 GiB` scratch (`4.503 GiB` total,
     verified live on 1× RTX PRO 6000).

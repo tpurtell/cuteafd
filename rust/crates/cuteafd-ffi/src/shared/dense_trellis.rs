@@ -2840,9 +2840,12 @@ pub fn validate_package_a8_decode(manifest: &serde_json::Value, input: usize, ou
 }
 
 /// Offline admission view of a FITQ projection's `#1111` INT8 decode `*_live` twins (`#1147`):
-/// - `Ok(None)` when the row policy has no `a8_decode` OR both `*_live` twins are absent (pre-`#1147` package).
-/// - `Err(...)` when only one `*_live` twin is present (partial export), any twin fails `validate_live_twin`,
-///   exact `a8_decode` specs are malformed, or `rows` exceeds capacity.
+/// - `Ok(None)` when the row policy has no `a8_decode`, or this projection's core `*_live` twin is
+///   absent (pre-`#1147` package, or another family's shared input-step twin such as `K2048`/`K4096`
+///   is present without this projection's core twin).
+/// - `Err(...)` when this projection's core `*_live` twin is present without its input-step twin,
+///   any twin fails `validate_live_twin`, exact `a8_decode` specs are malformed, or `rows` exceeds
+///   capacity.
 fn validate_package_a8_decode_live_impl(
     manifest: &serde_json::Value,
     input: usize,
@@ -2867,24 +2870,21 @@ fn validate_package_a8_decode_live_impl(
     }
     let input_live_name = crate::live_program_name(&names.input);
     let core_live_name = crate::live_program_name(&names.core);
-    match (
-        parse_manifest_spec_optional(entries, &input_live_name)?,
-        parse_manifest_spec_optional(entries, &core_live_name)?,
-    ) {
-        (None, None) => Ok(None),
-        (Some(_), None) | (None, Some(_)) => {
-            Err(DenseTrellisError::Invalid("partial FITQ INT8 decode _live manifest"))
-        }
-        (Some(in_live), Some(core_live)) => {
-            crate::validate_live_twin(&input_spec, &in_live, &[])?;
-            crate::validate_live_twin(&core_spec, &core_live, &[])?;
-            Ok(Some(A8Bundle {
-                programs: vec![in_live.name, core_live.name],
-                capacity_rows: pair.max_rows,
-                scratch: pair.scratch,
-            }))
-        }
-    }
+    let Some(core_live) = parse_manifest_spec_optional(entries, &core_live_name)? else {
+        // A shared input-step *_live twin exported for another family (e.g. K2048/K4096 for
+        // qwen4moe) without this projection's core *_live twin means this projection has no live twin.
+        return Ok(None);
+    };
+    let Some(in_live) = parse_manifest_spec_optional(entries, &input_live_name)? else {
+        return Err(DenseTrellisError::Invalid("partial FITQ INT8 decode _live manifest"));
+    };
+    crate::validate_live_twin(&input_spec, &in_live, &[])?;
+    crate::validate_live_twin(&core_spec, &core_live, &[])?;
+    Ok(Some(A8Bundle {
+        programs: vec![in_live.name, core_live.name],
+        capacity_rows: pair.max_rows,
+        scratch: pair.scratch,
+    }))
 }
 
 /// Single-stripe (`1..=64`) offline admission view of a FITQ projection's INT8 decode `*_live` twins (`#1147`).
@@ -3574,6 +3574,7 @@ impl<'a> DenseTrellisDispatch<'a> {
             ("accumulator", b.accumulator, rows * p.output * 4),
         ])?;
         disjoint(&[b.payload, b.a8, b.accumulator])?;
+        disjoint(&[b.payload, b.a8, output])?;
         match step {
             InputStep::Rotate => {
                 buffers("INT8 decode input live", &[
@@ -3584,6 +3585,7 @@ impl<'a> DenseTrellisDispatch<'a> {
                     return Err(DenseTrellisError::Invalid("INT8 decode input and core buffers on different devices"));
                 }
                 disjoint(&[b.input, b.suh, b.a8])?;
+                disjoint(&[b.suh, output])?;
                 let all_bufs = [b.input, b.suh, b.payload, b.a8, b.accumulator, b.svh, output];
                 validate_step_header("local_a8_decode_live", header, b.input.device_id, &all_bufs)?;
             }
@@ -3922,6 +3924,10 @@ impl<'a> DenseTrellisDispatch<'a> {
         if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
         let a8 = self.validate_a8_decode_core_operands(rows, b, step_header)?;
         self.preflight_output_live(rows, b.accumulator, b.svh, output, step_header)?;
+        // In-place `output == b.input` is legal because core stripes finish reading `b.input`
+        // before egress runs, but `output` must stay disjoint from weights, input/output signs,
+        // INT8 scratch, and accumulator across both exact and live-row launches.
+        disjoint(&[b.suh, b.payload, b.a8_decode, b.accumulator, b.svh, output])?;
         if let Some(header) = step_header {
             let all_bufs = [b.input, b.suh, b.payload, b.a8_decode, b.accumulator, b.svh, output];
             validate_step_header("local_a8_decode_live", header, b.input.device_id, &all_bufs)?;
@@ -5999,11 +6005,12 @@ mod a8_tests {
                 .cloned().collect();
             assert_eq!(validate_package_a8_decode_live_striped(&build_manifest(&without_live), k, n, side, 6, "fitq_q4k6", 128).unwrap(), None);
 
-            // Partial (only one of input_live/core_live present) -> fail closed.
-            for drop_name in ["int8_in_live", "int8_live"] {
-                let partial: Vec<_> = entries.iter().filter(|e| e["name"] != drop_name).cloned().collect();
-                assert!(validate_package_a8_decode_live_striped(&build_manifest(&partial), k, n, side, 6, "fitq_q4k6", 64).is_err());
-            }
+            // Core twin without input twin -> fail closed (partial export);
+            // shared input twin without core twin -> Ok(None) (no live twin for this projection).
+            let core_only: Vec<_> = entries.iter().filter(|e| e["name"] != "int8_in_live").cloned().collect();
+            assert!(validate_package_a8_decode_live_striped(&build_manifest(&core_only), k, n, side, 6, "fitq_q4k6", 64).is_err());
+            let input_only: Vec<_> = entries.iter().filter(|e| e["name"] != "int8_live").cloned().collect();
+            assert_eq!(validate_package_a8_decode_live_striped(&build_manifest(&input_only), k, n, side, 6, "fitq_q4k6", 64).unwrap(), None);
 
             // Malformed live twin (missing live_rows_ptr / live_rows flag / wrong scratch) -> fail closed.
             for (target, edit) in [
@@ -6097,9 +6104,48 @@ mod a8_tests {
                 assert!(lf.iter().all(|l| l.ptrs[3] == header.live_rows_ptr() as usize && l.scalars[0] == 32));
                 assert!(d.local_from(32, b, InputStep::Reuse, DispatchStep::Decode, out, Some(header), std::ptr::null_mut()).is_err());
                 assert!(d.local_from(65, b, InputStep::Rotate, DispatchStep::Decode, out, Some(header), std::ptr::null_mut()).is_err());
-                // In-place output aliasing b.input is valid across serialized core -> output stages.
+                // In-place output aliasing b.input is valid across serialized core -> output stages
+                // on both exact and live-row paths.
+                d.local_a8_decode_live(32, b, b.input, None, std::ptr::null_mut()).unwrap();
                 d.local_a8_decode_live(32, b, b.input, Some(header), std::ptr::null_mut()).unwrap();
                 d.local_from(32, b, InputStep::Rotate, DispatchStep::Decode, b.input, Some(header), std::ptr::null_mut()).unwrap();
+
+                // Output overlapping payload, input signs (suh), INT8 scratch, accumulator, or svh
+                // must fail closed with zero launches for BOTH exact (None) and live (Some) paths.
+                for (label, alias_ptr) in [
+                    ("payload", b.payload.ptr),
+                    ("suh", b.suh.ptr),
+                    ("a8_decode", b.a8_decode.ptr),
+                    ("accumulator", b.accumulator.ptr),
+                    ("svh", b.svh.ptr),
+                ] {
+                    let bad_out = Buffer { ptr: alias_ptr, bytes: out.bytes, device_id: 0, flags: 0 };
+                    for hdr in [None, Some(header)] {
+                        fixture.record_program_launches(&library).unwrap();
+                        let err = d.local_a8_decode_live(32, b, bad_out, hdr, std::ptr::null_mut()).unwrap_err();
+                        assert!(
+                            matches!(err, DenseTrellisError::Invalid("overlapping buffers")),
+                            "{label} hdr={}: unexpected err {err:?}", hdr.is_some()
+                        );
+                        assert!(fixture.program_launches(&library).unwrap().is_empty(), "{label}");
+                    }
+                }
+                for (label, alias_ptr) in [
+                    ("payload", b.payload.ptr),
+                    ("suh", b.suh.ptr),
+                    ("a8", b.a8.ptr),
+                    ("accumulator", b.accumulator.ptr),
+                    ("svh", b.svh.ptr),
+                ] {
+                    let bad_out = Buffer { ptr: alias_ptr, bytes: out.bytes, device_id: 0, flags: 0 };
+                    fixture.record_program_launches(&library).unwrap();
+                    let err = d.local_from(32, b, InputStep::Rotate, DispatchStep::Decode, bad_out, Some(header), std::ptr::null_mut()).unwrap_err();
+                    assert!(
+                        matches!(err, DenseTrellisError::Invalid("overlapping buffers")),
+                        "local_from {label}: unexpected err {err:?}"
+                    );
+                    assert!(fixture.program_launches(&library).unwrap().is_empty(), "local_from {label}");
+                }
             }
 
             // Header overlap and wrong device fail closed with zero launches.

@@ -270,12 +270,14 @@ def test_glimmer_live_work_and_prequant_a8_decode_export_on_sm120(monkeypatch, g
     assert not any("a8_decode_program" in p for p in default_manifest["row_policies"])
 
     # Live twins run before opt-in add_fitq_a8_decode, matching export_b12x_dsv4_aot.py,
-    # and export_b12x_dsv4_aot forwards live_families=live_namespaces into add_fitq_a8_decode.
+    # and export_b12x_dsv4_aot gates live_families to active engine consumers
+    # (holding back unused Qwen4 MoE twins from default SM120 builds until #881).
     dsv4_src = (ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text(encoding="utf-8")
     assert dsv4_src.count("add_fitq_a8_decode(") == 1
     assert dsv4_src.index("live_programs.append_live_programs(") < dsv4_src.index("add_fitq_a8_decode(")
     assert dsv4_src.index("add_fitq_a8_decode(") < dsv4_src.index("bind_fitq_abi(")
-    assert "live_families=live_namespaces" in dsv4_src
+    assert "FITQ_A8_DECODE_LIVE_CONSUMERS" in dsv4_src
+    assert dense_mod.FITQ_A8_DECODE_LIVE_CONSUMERS == ("glimmer",)
 
     ctx = types.SimpleNamespace(
         geometries=("dense_trellis_k6",),
