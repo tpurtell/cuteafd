@@ -7,6 +7,12 @@ cards and starting configs use automatic KV sizing and `CORE_VIEW=k6-compact`
 support, `VISION=auto` admits the tower whenever the KV pool still meets
 `KV_MIN_TOKENS`.
 
+A FITQ 2.0 package stores its Engram tables in BF16 and may store its vision tower encoded; the
+engine runs neither. Both come from a second checkpoint, by default the one above
+(`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be downloaded too. Its FP8 tables are
+61.5 GiB of page cache, as when that checkpoint is served itself. `ENGRAM_PLACEMENT=spark` is
+refused. Loading the FITQ 2.0 weights themselves is not supported yet.
+
 On two RTX GPUs, `ATTENTION_PLACEMENT=auto` (default) resolves to mixed
 placement through the family resolver: ContextSplit (`context`) on the 12
 MLA/DSA layers (parity-owned KV/index pages with no DSA KV replication, ~2.0×

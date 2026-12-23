@@ -12,7 +12,7 @@ use crate::shared::golden_scores::{scored_nll, ReferenceRows};
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig;
+use cuteafd_loader_hy4::families::hy4_flash::{second_source::with_source, Hy4FlashConfig};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
 use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView};
@@ -136,7 +136,7 @@ fn check_headers_only(
     attention: cuteafd_loader_placement::placement::AttentionPlacement,
 ) -> Result<()> {
     let view = args.attention.core_view;
-    let selected = CheckpointView::select(&args.snapshot, view)?;
+    let selected = with_source(CheckpointView::select(&args.snapshot, view)?, None)?;
     let checkpoint = Checkpoint::open_view(&selected)?;
     let cfg = Hy4FlashConfig::read(&args.snapshot)?;
     let model = hy4_plan::Model::open(&checkpoint)?;
@@ -184,7 +184,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     let formats = KvFormats::launch(args.kv_cache, args.swa_kv_cache)?;
     let context_split = EnginePlacement::Golden(attention).context_split(device_ids.len(), formats)?;
     let view = args.attention.core_view;
-    let selected = CheckpointView::select(&args.snapshot, view)?;
+    let selected = with_source(CheckpointView::select(&args.snapshot, view)?, None)?;
     let checkpoint = Checkpoint::open_view(&selected)?;
     let cfg = Hy4FlashConfig::read(&args.snapshot)?;
 

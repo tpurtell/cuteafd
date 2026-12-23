@@ -205,6 +205,7 @@ pub fn prepare_hy4_flash_engram(
     cfg: &Hy4FlashConfig,
     world: usize,
 ) -> Result<Hy4FlashEngramLayout> {
+    super::second_source::require_spark_readable(checkpoint)?;
     let engram_fp8 = checkpoint
         .view
         .as_ref()
@@ -296,6 +297,7 @@ pub fn hy4_flash_column_map_for_plan(
     cfg: &Hy4FlashConfig,
     world: usize,
 ) -> Result<EngramColumnMap> {
+    super::second_source::require_spark_readable(checkpoint)?;
     let _ = engram_placement(checkpoint, cfg)?;
     build_hy4_flash_column_map(cfg, world)
 }
@@ -487,9 +489,18 @@ pub mod test_fixture {
         primes: &[[u64; 16]; 4],
         parts_per_layer: usize,
     ) -> Result<(Hy4FlashConfig, Vec<Vec<u8>>)> {
-        let cfg_json = hy4_config_with_primes(primes);
-        let cfg = Hy4FlashConfig::from_hf(&cfg_json)?;
-        let cfg_bytes = serde_json::to_vec(&cfg_json)?;
+        write_hy4_fp8_engram_source(dir, &hy4_config_with_primes(primes), parts_per_layer, &[])
+    }
+
+    /// The same for any config, plus `extra` BF16 tensors in a sparse `native-globals-0001.safetensors`.
+    pub fn write_hy4_fp8_engram_source(
+        dir: &Path,
+        cfg_json: &Value,
+        parts_per_layer: usize,
+        extra: &[(String, Vec<usize>)],
+    ) -> Result<(Hy4FlashConfig, Vec<Vec<u8>>)> {
+        let cfg = Hy4FlashConfig::from_hf(cfg_json)?;
+        let cfg_bytes = serde_json::to_vec(cfg_json)?;
         std::fs::write(dir.join("config.json"), &cfg_bytes)?;
         std::fs::write(dir.join("config.k8.json"), &cfg_bytes)?;
         let quant_bytes = b"{}".to_vec();
@@ -531,6 +542,21 @@ pub mod test_fixture {
             lf.write_all(&lookup_payload)?;
         }
         lf.flush()?;
+
+        if !extra.is_empty() {
+            let (mut header, mut end) = (serde_json::Map::new(), 0usize);
+            for (name, shape) in extra {
+                let bytes = shape.iter().product::<usize>() * 2;
+                header.insert(name.clone(), json!({"dtype": "BF16", "shape": shape, "data_offsets": [end, end + bytes]}));
+                weight_map.insert(name.clone(), "native-globals-0001.safetensors".to_string());
+                end += bytes;
+            }
+            let header = serde_json::to_vec(&Value::Object(header))?;
+            let mut file = File::create(dir.join("native-globals-0001.safetensors"))?;
+            file.write_all(&(header.len() as u64).to_le_bytes())?;
+            file.write_all(&header)?;
+            file.set_len((8 + header.len() + end) as u64)?;
+        }
 
         let mut layer_tables: Vec<Vec<u8>> = Vec::with_capacity(4);
         let mut engram_layers_json = Vec::with_capacity(4);

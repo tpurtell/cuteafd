@@ -2402,6 +2402,14 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
     Ok(requested)
 }
 
+/// The tensors a second checkpoint supplies; a long list is counted by first name part.
+fn companion_tensors(names: &[String]) -> String {
+    if names.len() <= 16 { return names.join(", "); }
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for name in names { *counts.entry(name.split('.').next().unwrap_or(name)).or_default() += 1; }
+    counts.into_iter().map(|(part, count)| format!("{part}.* ({count} tensors)")).collect::<Vec<_>>().join(", ")
+}
+
 /// Human-readable report.
 pub fn render(report: &PlanReport) -> String {
     use std::fmt::Write;
@@ -2483,7 +2491,7 @@ pub fn render(report: &PlanReport) -> String {
     }
     let _ = writeln!(out, "snapshot   {}", report.snapshot);
     if let Some(companion) = &report.companion {
-        let _ = writeln!(out, "companion  {}: {}", companion.source, companion.tensors.join(", "));
+        let _ = writeln!(out, "companion  {}: {}", companion.source, companion_tensors(&companion.tensors));
     }
     let _ = writeln!(out, "arch       {}", report.architectures.join(", "));
     if let Some(activations) = report.exlr8_prefill_activations {

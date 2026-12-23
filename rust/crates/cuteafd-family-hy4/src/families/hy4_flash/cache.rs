@@ -617,6 +617,7 @@ pub struct Hy4Prefix<'a> {
     ranks: Vec<Rc<Hy4CacheRank<'a>>>,
     pad_id: u32,
     parity: bool,
+    engram_source: Option<[u8; 32]>,
 }
 
 impl<'a> Hy4Prefix<'a> {
@@ -631,7 +632,13 @@ impl<'a> Hy4Prefix<'a> {
                 ranks[1].pages
             );
         }
-        Ok(Self { ranks, pad_id, parity })
+        Ok(Self { ranks, pad_id, parity, engram_source: None })
+    }
+
+    /// Name the second checkpoint (its companion digest) whose Engram tables shaped the cached states.
+    pub fn with_engram_source(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.engram_source = digest;
+        self
     }
 
     pub fn snapshot_owners(&self) -> Vec<Rc<dyn SnapshotOwner + 'a>> {
@@ -685,7 +692,7 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
     /// Hy4-flash's 512 + 64 MLA records, its SWA-512 rings in the marks, layer-split or
     /// parity-split.
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
-        prefix_identity(self.ranks[0].formats, self.ranks.len(), self.parity)
+        prefix_identity(self.ranks[0].formats, self.ranks.len(), self.parity).with_companion(self.engram_source)
     }
 
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
@@ -1186,6 +1193,10 @@ mod tests {
         assert_eq!(layout.page_rows, PAGE_ROWS);
         assert_eq!(layout.pages, 32);
         assert_eq!(layout.page_owners, cuteafd_engine::prefix::PageOwners::Parity);
+        let sourced = |digest| family.clone().with_engram_source(digest).record_format();
+        assert_eq!(sourced(None), family.record_format());
+        assert_ne!(sourced(Some([1; 32])), family.record_format());
+        assert_ne!(sourced(Some([1; 32])), sourced(Some([2; 32])));
         assert_eq!(family.page_device(0), Some(0));
         assert_eq!(family.page_device(1), Some(1));
         // Parity page segments target only the single owning rank (2 segments per DSA layer: kv + index).

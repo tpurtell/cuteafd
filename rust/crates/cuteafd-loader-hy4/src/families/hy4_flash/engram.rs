@@ -575,9 +575,8 @@ impl Hy4EngramTable {
         );
         let expected_rows = cfg.engram_rows(layer)
             .with_context(|| format!("Hy4-flash layer {layer} is not an Engram layer"))?;
-        let engram_fp8 = checkpoint
-            .view
-            .as_ref()
+        let view = checkpoint.view.as_ref();
+        let engram_fp8 = view
             .and_then(|v| v.engram_fp8())
             .with_context(|| {
                 format!(
@@ -592,7 +591,7 @@ impl Hy4EngramTable {
         // SAFETY: forwarded from caller.
         unsafe {
             Self::open_fp8_parts_with_thp_inner(
-                &checkpoint.snapshot,
+                view.map_or(&checkpoint.snapshot, |v| v.engram_fp8_snapshot()),
                 layer,
                 entry,
                 expected_rows,
@@ -846,7 +845,10 @@ pub fn engram_placement(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig) -> Result
     Ok(MappedPlacement {
         mapped: cfg.engram_layers.len(),
         table_bytes: total,
-        reason: "Hy4-flash FP8 Engram is mmap-only".into(),
+        reason: match checkpoint.view.as_ref().and_then(|v| v.companion()) {
+            Some(source) => format!("Hy4-flash FP8 Engram is mmap-only, from {}", source.label()),
+            None => "Hy4-flash FP8 Engram is mmap-only".into(),
+        },
         ..Default::default()
     })
 }

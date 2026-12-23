@@ -6208,10 +6208,14 @@ fn v41_exl3_plans_on_an_interleaved_engram_source() {
     std::fs::write(source.join("model.safetensors.index.json"), index.to_string()).unwrap();
 
     let view = with_engram_source(CheckpointView::select(&snapshot, CoreView::Original).unwrap(), Some(&source)).unwrap();
-    let report = crate::plan::open_view(&view).unwrap().plan(&v41_exl3_two_rtx(&v41_exl3_workspaces(home.path()))).unwrap();
+    let mut report = crate::plan::open_view(&view).unwrap().plan(&v41_exl3_two_rtx(&v41_exl3_workspaces(home.path()))).unwrap();
     let text = render(&report);
     assert!(report.executable(), "{text}");
     assert!(text.contains("layers.14.engram.embed.strided_00002"), "{text}");
+    // A source of hundreds of tensors (a vision tower) is counted, not listed.
+    report.companion.as_mut().unwrap().tensors = (0..12).map(|i| format!("model.{i}")).chain((0..441).map(|i| format!("vit.{i}"))).collect();
+    let text = render(&report);
+    assert!(text.contains("companion  someone/strided@rev: model.* (12 tensors), vit.* (441 tensors)"), "{text}");
 }
 
 /// With the drafter off, neither its routed package nor its dense programs are asked for.

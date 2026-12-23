@@ -143,6 +143,9 @@ impl ModelEncoding {
 pub struct MediaCapabilities {
     pub vision: bool,
     pub audio: bool,
+    /// Why no encoder is loaded, when `VISION` alone cannot change that.
+    #[serde(skip)]
+    pub vision_refusal: Option<&'static str>,
 }
 
 static MEDIA_INPUT_POLICY: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
@@ -215,7 +218,7 @@ impl ModelProfile {
     /// A profile whose EOS ids come from `encoding`.
     pub fn new(id: impl Into<String>, encoding: ModelEncoding) -> Self {
         let eos_token_ids = encoding.eos_token_ids();
-        let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false };
+        let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false, vision_refusal: None };
         Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, glimmer_video: false, vision_health: None,
             audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None,
             literal_tokens: Arc::new(cuteafd_loader_io::LiteralTokens::new([
@@ -258,6 +261,12 @@ impl ModelProfile {
         media::glimmer::validate_processor(snapshot)?;
         self.glimmer_video = true;
         Ok(self)
+    }
+
+    /// Refuse images with `reason`, if there is one, instead of the advice to set `VISION`.
+    pub fn without_vision(mut self, reason: Option<&'static str>) -> Self {
+        self.capabilities.vision_refusal = reason;
+        self
     }
 
     pub fn with_grouped_vision(mut self, preparer: Arc<media::MediaPreparer>) -> Self {

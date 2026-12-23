@@ -4712,6 +4712,58 @@ V41_EXL3_CONFIG = {"model_type": "deepseek_v41", "quantization_config": {"quant_
 V41_ENGRAM = ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "8108c1f477ea07125394e8be834696f6f9b13cfe")
 
 
+HY4F_FITQ_CONFIG = {"model_type": "hy_v4_flash", "num_hidden_layers": 42, "mlp_layer_types": ["dense"] + ["sparse"] * 41,
+                    "quantization_config": {"quant_method": "fitq"}}
+HY4F_ENGRAM = ("wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC", "cc72179113573d751ed3245e3e58d3640694378d")
+HY4F_KEYS = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+
+
+def test_hy4_flash_engram_default_is_the_daemons() -> None:
+    settings = (ROOT / "rust/crates/cuteafd-core/src/launch_settings.rs").read_text()
+    common = (ROOT / "scripts/lib/release-common.sh").read_text()
+    for (rust, shell), value in zip((("HY4_FLASH_ENGRAM", "HY4_FLASH_ENGRAM_MODEL"),
+                                     ("HY4_FLASH_ENGRAM_REVISION", "HY4_FLASH_ENGRAM_MODEL_REVISION")), HY4F_ENGRAM):
+        assert f'pub const {rust}: &str = "{value}";' in settings
+        assert f"\n{shell}={value}\n" in common
+
+
+@pytest.mark.parametrize("keys, source", [
+    ("", HY4F_ENGRAM),
+    (f"ENGRAM_MODEL_REVISION={'c' * 40}\n", (HY4F_ENGRAM[0], "c" * 40)),
+    ("ENGRAM_MODEL_ID=test/engram\n", ("test/engram", "d" * 40)),
+])
+def test_hy4_flash_fitq_plans_and_serves_one_engram_source(tmp_path: Path, keys: str, source: tuple[str, str]) -> None:
+    """#1158: a FITQ 2.0 package takes FP8 tables and its vision tower from one snapshot, resolved once."""
+    _snapshot(tmp_path / "hf", source[0], {"model_type": "hy_v4_flash"}, source[1])
+    result = _family_launch_result(tmp_path, HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS + keys)
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan " in line and "--resolve-settings-only" not in line)
+    serve = shlex.join(_coordinator_launches(result.stderr)[0])
+    snapshot = tmp_path / "hf" / "hub" / f"models--{source[0].replace('/', '--')}" / "snapshots" / source[1]
+    assert {_kv_flag(line, "--engram-snapshot") for line in (plan, serve)} == {str(snapshot.resolve())}
+    assert f"Engram tables: {source[0]}@{source[1]}" in result.stdout
+
+
+@pytest.mark.parametrize("config, keys, error", [
+    (HY4F_FITQ_CONFIG, "", f"come from {HY4F_ENGRAM[0]}@{HY4F_ENGRAM[1]}, which is missing: download it (nest hf download "
+                           f"{HY4F_ENGRAM[0]} --revision {HY4F_ENGRAM[1]}) or set ENGRAM_MODEL_ID"),
+    (HY4F_FITQ_CONFIG, "ENGRAM_PLACEMENT=spark\n", "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint"),
+    ({**HY4F_FITQ_CONFIG, "quantization_config": {"quant_method": "exl3"}}, "ENGRAM_MODEL_ID=test/engram\n",
+     "has its own Engram tables; unset ENGRAM_MODEL_ID"),
+])
+def test_hy4_flash_refuses_an_unusable_engram_source_before_planning(tmp_path: Path, config: dict, keys: str, error: str) -> None:
+    result = _family_launch_result(tmp_path, config, "test/hy4f-fitq", HY4F_KEYS + keys)
+    assert result.returncode != 0 and error in result.stderr, result.stderr
+    assert not any("cuteafd plan " in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
+
+
+def test_hy4_flash_spark_engram_refusal_is_the_loaders() -> None:
+    loader = (ROOT / "rust/crates/cuteafd-loader-hy4/src/families/hy4_flash/second_source.rs").read_text()
+    text = loader.split("SPARK_ENGRAM_UNSUPPORTED: &str = \"", 1)[1].split("\";", 1)[0]
+    refusal = "".join(line.lstrip() for line in text.replace("\\\n", "\n").splitlines())
+    assert refusal in (ROOT / "scripts/launch/run-family.sh").read_text()
+
+
 def test_v41_engram_default_is_the_daemons() -> None:
     settings = (ROOT / "rust/crates/cuteafd-core/src/launch_settings.rs").read_text()
     common = (ROOT / "scripts/lib/release-common.sh").read_text()

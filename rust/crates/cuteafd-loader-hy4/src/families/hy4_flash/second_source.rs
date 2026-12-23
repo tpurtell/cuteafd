@@ -1,0 +1,196 @@
+//! The second checkpoint of a Hy4-flash FITQ 2.0 package.
+//!
+//! The engine runs FP8 Engram tables and an unencoded vision tower only. A FITQ 2.0 package has its tables in
+//! BF16 and may have its tower encoded, so both come from the checkpoint `ENGRAM_MODEL_ID` and
+//! `ENGRAM_MODEL_REVISION` name, by default our EXL3 package. [`with_source`] checks that checkpoint and puts its
+//! shards into the view, with the small `lookup_table`s that belong to the tables. What they stand in for leaves
+//! the view, so nothing reads or charges its data (the FITQ 2.0 reader still checks every shard header).
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::launch_settings::{HY4_FLASH_ENGRAM, HY4_FLASH_ENGRAM_REVISION};
+use cuteafd_core::DType;
+use cuteafd_loader_io::formats::fitq2::{Kind, Record};
+use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
+use cuteafd_loader_io::SafetensorsTensorMetadata;
+use cuteafd_loader_placement::plan::checkpoint::companion::{source_label, without_engram_source};
+use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, Companion, CoreView, EngramSource};
+use cuteafd_loader_placement::placement::planner::{Budget, Device};
+use cuteafd_loader_plan::plan::MediaMode;
+
+use super::engram_remote::hy4_flash_engram_sources;
+use super::Hy4FlashConfig;
+
+const PURPOSE: &str = "Hy4-flash FP8 Engram tables and vision tower (ENGRAM_MODEL_ID, ENGRAM_MODEL_REVISION)";
+pub static SOURCE: EngramSource =
+    EngramSource { purpose: PURPOSE, model: HY4_FLASH_ENGRAM, revision: HY4_FLASH_ENGRAM_REVISION };
+
+/// Why a deployment has no images: neither checkpoint has a tower the engine runs.
+pub const NO_TOWER: &str = "this deployment has no image input: the checkpoint's vision tower is encoded and the \
+    ENGRAM_MODEL_ID checkpoint has none; name one with an unencoded vision tower";
+
+pub const SPARK_ENGRAM_UNSUPPORTED: &str = "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: \
+    its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local";
+
+/// Where the vision tower of a view comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tower {
+    /// The checkpoint itself, or it has no vision at all.
+    Checkpoint,
+    /// The second checkpoint ([`tower_snapshot`]).
+    Source,
+    /// The checkpoint's own is encoded and no second checkpoint supplies one.
+    Missing,
+}
+
+fn table(name: &str) -> bool {
+    name.starts_with("model.layers.") && name.ends_with(".engram_layer.multi_head_embedding.embedding.weight")
+}
+
+fn lookup_table(name: &str) -> bool {
+    name.starts_with("model.layers.") && name.ends_with(".engram_layer.lookup_table")
+}
+
+pub fn is_hy4_flash(view: &CheckpointView) -> Result<bool> {
+    Ok(view.config()?["model_type"] == "hy_v4_flash")
+}
+
+/// Whether `view` is a FITQ 2.0 package whose second checkpoint is still to be selected.
+pub fn needs_source(view: &CheckpointView) -> Result<bool> {
+    Ok(view.fitq2().is_some() && view.companion().is_none() && is_hy4_flash(view)?)
+}
+
+/// The checkpoint `view`'s vision tower comes from.
+pub fn tower(view: &CheckpointView) -> Result<Tower> {
+    if view.companion().is_some_and(|source| source.tensors().keys().any(|name| VisionContract::is_tensor(name))) {
+        return Ok(Tower::Source);
+    }
+    let Some(manifest) = view.fitq2() else { return Ok(Tower::Checkpoint) };
+    if !is_hy4_flash(view)? || !view.config()?["vision_config"].is_object() { return Ok(Tower::Checkpoint); }
+    let mut own = manifest.records.iter().filter(|(name, _)| VisionContract::is_tensor(name)).peekable();
+    // The tower loader finds tensors by name, so an unencoded one also has to be stored under its own.
+    let plain = |(name, record): (&String, &Record)| record.kind == Kind::Exact
+        && record.parts.values().all(|part| &part.name == name);
+    Ok(if own.peek().is_some() && own.all(plain) { Tower::Checkpoint } else { Tower::Missing })
+}
+
+/// The snapshot whose files hold `view`'s vision tower.
+pub fn tower_snapshot(view: &CheckpointView) -> Result<&Path> {
+    Ok(match (tower(view)?, view.companion()) {
+        (Tower::Source, Some(source)) => source.snapshot(),
+        _ => view.snapshot(),
+    })
+}
+
+/// The vision placement `view` can serve. Without a tower `auto` serves text and gives the reason; an explicit
+/// placement is refused.
+pub fn vision_mode(view: &CheckpointView, requested: MediaMode) -> Result<(MediaMode, Option<&'static str>)> {
+    if requested == MediaMode::Off { return Ok((requested, None)); }
+    match tower(view)? {
+        Tower::Checkpoint => Ok((requested, None)),
+        Tower::Source => {
+            ensure!(!matches!(requested, MediaMode::Spark(_)), "VISION=spark: the vision tower comes from the ENGRAM_MODEL_ID \
+                checkpoint, which only the coordinator opens; use VISION=auto or VISION=rtx");
+            Ok((requested, None))
+        }
+        Tower::Missing => {
+            ensure!(requested == MediaMode::Auto, "VISION: {NO_TOWER}, or use VISION=auto or off for text only");
+            Ok((MediaMode::Off, Some(NO_TOWER)))
+        }
+    }
+}
+
+/// The memory budgets `view`'s tower may be placed in. Workers open the served checkpoint only, so a tower of the
+/// second one stays with the coordinator.
+pub fn vision_budgets(view: &CheckpointView, mut budgets: Vec<Budget>) -> Result<Vec<Budget>> {
+    if tower(view)? == Tower::Source {
+        budgets.retain(|budget| !budget.locations.iter().any(|location| matches!(location.device, Device::Spark(_))));
+    }
+    Ok(budgets)
+}
+
+/// The view with its second checkpoint. `explicit` is the snapshot the launcher resolved; without one a FITQ 2.0
+/// package takes the pinned checkpoint of its own hub cache. Any other checkpoint takes none.
+pub fn with_source(view: CheckpointView, explicit: Option<&Path>) -> Result<CheckpointView> {
+    if !needs_source(&view)? { return without_engram_source(view, explicit); }
+    let config = view.config()?;
+    let cfg = Hy4FlashConfig::from_hf(&config)?;
+    let snapshot = SOURCE.select(view.snapshot(), explicit)?;
+    let source = CheckpointView::select(&snapshot, CoreView::Original)
+        .with_context(|| format!("{PURPOSE}: reading {}", snapshot.display()))?;
+    let unfit = || format!("{PURPOSE}: {} does not fit {}", source_label(&snapshot), view.snapshot().display());
+    check_geometry(&cfg, &source).with_context(unfit)?;
+    let wants_tower = tower(&view)? == Tower::Missing;
+    let engram = source.engram_fp8().with_context(|| format!("{PURPOSE}: {} has no FP8 Engram tables \
+        (engram-fp8-layer-*-part-*.safetensors declared in cuteafd-mc.json)", source_label(&snapshot)))?;
+    let companion = Companion::open_with_engram_fp8(&snapshot, PURPOSE, Arc::new(engram.clone()),
+        |name| lookup_table(name) || wants_tower && VisionContract::is_tensor(name))?;
+    let checked = || -> Result<()> {
+        hy4_flash_engram_sources(&snapshot, &cfg, engram)?;
+        check_lookup_tables(&view, &source, &cfg)?;
+        if companion.tensors().keys().any(|name| VisionContract::is_tensor(name)) { check_tower(&config, &source)?; }
+        Ok(())
+    };
+    checked().with_context(unfit)?;
+    view.with_companion(companion, |name| table(name) || lookup_table(name) || wants_tower && VisionContract::is_tensor(name))
+}
+
+/// A table row means the same n-gram in both checkpoints only when both hash alike.
+fn check_geometry(cfg: &Hy4FlashConfig, source: &CheckpointView) -> Result<()> {
+    let config = source.config()?;
+    ensure!(config["model_type"] == "hy_v4_flash", "it is not a Hy4-flash checkpoint (model_type {})", config["model_type"]);
+    let other = Hy4FlashConfig::from_hf(&config)?;
+    ensure!(cfg.engram_layers == other.engram_layers, "its Engram layers are {:?}, not {:?}", other.engram_layers, cfg.engram_layers);
+    let shape = |c: &Hy4FlashConfig| (c.engram_max_ngram_size, c.engram_n_embed_per_ngram, c.engram_n_head_per_ngram,
+        c.engram_pad_id, c.engram_seed, c.engram_lookup_table_size, c.masked_engram_tokens());
+    ensure!(cfg.engram_vocab_sizes == other.engram_vocab_sizes && shape(cfg) == shape(&other),
+        "its Engram geometry is another model's: {:?} instead of {:?}, or other rows per head", shape(&other), shape(cfg));
+    Ok(())
+}
+
+/// The tables' token ids: the package's `lookup_table`s must be the source's.
+fn check_lookup_tables(view: &CheckpointView, source: &CheckpointView, cfg: &Hy4FlashConfig) -> Result<()> {
+    let names = cfg.engram_layers.iter().map(|layer| format!("model.layers.{layer}.engram_layer.lookup_table")).collect::<Vec<_>>();
+    let theirs = Checkpoint::open_view_for_spark_role(source, "Engram source", |name| names.iter().any(|n| n == name))?;
+    let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
+    for name in &names {
+        let own = manifest.records.get(name).filter(|record| record.kind == Kind::Exact)
+            .with_context(|| format!("the FITQ 2.0 package has no plain {name}"))?;
+        let part = own.parts.values().next().with_context(|| format!("{name} has no data"))?;
+        let other = theirs.tensors.iter().find(|tensor| &tensor.meta.name == name).with_context(|| format!("it lacks {name}"))?;
+        ensure!(read(&view.snapshot().join(&own.shard), part)? == read(&source.snapshot().join(&other.shard), &other.meta)?,
+            "{name} differs, so its tables belong to another model");
+    }
+    Ok(())
+}
+
+fn read(path: &Path, meta: &SafetensorsTensorMetadata) -> Result<Vec<u8>> {
+    ensure!(meta.dtype == DType::I32 && meta.shape.iter().product::<usize>() as u64 * 4 == meta.byte_length
+        && meta.byte_length <= 1 << 24, "{} is {:?} {:?}", meta.name, meta.dtype, meta.shape);
+    let mut bytes = vec![0; meta.byte_length as usize];
+    File::open(path)?.read_exact_at(&mut bytes, meta.byte_offset).with_context(|| format!("reading {}", meta.name))?;
+    Ok(bytes)
+}
+
+/// The tower must be the one the package's own `vision_config` describes, complete and in BF16.
+fn check_tower(config: &serde_json::Value, source: &CheckpointView) -> Result<()> {
+    let contract = VisionContract::from_config(config)?;
+    ensure!(VisionContract::from_config(&source.config()?)? == contract, "its vision tower is another model's");
+    let tower = Checkpoint::open_view_for_spark_role(source, "vision tower", VisionContract::is_tensor)?;
+    contract.pack(tower.tensors.iter().map(|tensor| &tensor.meta))?;
+    Ok(())
+}
+
+/// Workers open the served checkpoint only, so tables of a second one stay with the coordinator.
+pub(super) fn require_spark_readable(checkpoint: &Checkpoint) -> Result<()> {
+    if checkpoint.view.as_ref().and_then(|view| view.companion()).is_some_and(|source| source.engram_fp8().is_some()) {
+        bail!(SPARK_ENGRAM_UNSUPPORTED);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

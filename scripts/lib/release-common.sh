@@ -217,6 +217,9 @@ release_gib() { python3 -c 'import sys; print(int(sys.argv[1]) / 2**30)' "$1"; }
 # The Engram source of a V4.1 checkpoint without its own tables (V41_ENGRAM in launch_settings.rs).
 V41_ENGRAM_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214
 V41_ENGRAM_MODEL_REVISION=8108c1f477ea07125394e8be834696f6f9b13cfe
+# The same for a Hy4-flash FITQ 2.0 checkpoint (HY4_FLASH_ENGRAM).
+HY4_FLASH_ENGRAM_MODEL=wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC
+HY4_FLASH_ENGRAM_MODEL_REVISION=cc72179113573d751ed3245e3e58d3640694378d
 
 # The worker and coordinator must admit the same live rows, including decoder
 # replay. Fail closed if the Rust registry stops being literal declarations.

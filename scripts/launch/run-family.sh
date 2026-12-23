@@ -144,6 +144,40 @@ nest_snapshots_available() {
   missing="$(timeout -k 5 120 python3 -I "$helper" "$@")" ||
     release_die "checkpoint unavailable: ${missing:-SparkNest availability check failed}"
 }
+# ENGRAM_MODEL_ID / ENGRAM_MODEL_REVISION name the checkpoint the Engram tables of CHECKPOINT come
+# from when it has none the engine runs (default: DEFAULT_MODEL at DEFAULT_REVISION, as in
+# launch_settings.rs). Resolved once; the planner and the coordinator get the same path.
+engram_args=() engram_model="" engram_revision=""
+# engram_source_select CHECKPOINT DEFAULT_MODEL DEFAULT_REVISION
+engram_source_select() {
+  local relative status=0
+  engram_model="$(get ENGRAM_MODEL_ID)"
+  engram_revision="$(get ENGRAM_MODEL_REVISION)"
+  if [[ "${engram_model:-$2}" == "$2" ]]; then engram_revision="${engram_revision:-$3}"; fi
+  engram_model="${engram_model:-$2}"
+  [[ "$engram_model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+    release_die "ENGRAM_MODEL_ID must be a Hugging Face repo id: $engram_model"
+  [[ -n "$engram_revision" ]] ||
+    engram_revision="$(release_resolve_model_revision "$engram_model" "" "$hf_home")" ||
+    release_die "the revision of ENGRAM_MODEL_ID=$engram_model could not be resolved (error above); set ENGRAM_MODEL_REVISION"
+  [[ "$engram_revision" =~ ^[0-9a-f]{40,64}$ ]] ||
+    release_die "ENGRAM_MODEL_REVISION must be 40..64 lowercase hex: $engram_revision"
+  relative="hub/models--${engram_model//\//--}/snapshots/$engram_revision"
+  # An absent snapshot names its download; any other failure is release_hub_mounts' to report.
+  timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" test -d "$hf_home/$relative" || status=$?
+  ((status != 124 && status != 137)) ||
+    release_die "checkpoint unavailable: checking $hf_home/$relative did not answer in time (SparkNest mount)"
+  ((status != 1)) ||
+    release_die "the Engram tables of $1 come from $engram_model@$engram_revision, which is missing: download it (nest hf download $engram_model --revision $engram_revision) or set ENGRAM_MODEL_ID"
+  release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$relative"
+  nest_snapshots_available "$RELEASE_HUB_SNAPSHOT"
+  engram_args=(--engram-snapshot "$RELEASE_HUB_SNAPSHOT")
+}
+# engram_source_refuse CHECKPOINT: it runs its own tables, so naming others is an error.
+engram_source_refuse() {
+  [[ -z "$(get ENGRAM_MODEL_ID)$(get ENGRAM_MODEL_REVISION)" ]] ||
+    release_die "$1 has its own Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION"
+}
 # Any marker (not only the first: a concurrent launch may have just cleared it)
 # runs the check, which reads them all.
 for cleanup_marker in "$HOME"/.cache/cuteafd/instances/*/unconfirmed-containers.json; do
@@ -883,40 +917,14 @@ nest_snapshots_available "$v41_snapshot"
 v41_exl3="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
   jq -r '.quantization_config.quant_method == "exl3"' "$v41_snapshot/config.json")" ||
   release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/config.json failed or did not answer in time"
-# An EXL3 checkpoint has no Engram tables: ENGRAM_MODEL_ID / ENGRAM_MODEL_REVISION name the
-# checkpoint they come from (default: the pinned official one, as in launch_settings.rs). Resolved
-# once; the planner and the coordinator get the same path. Spark workers read no Engram tensor.
-v41_engram_model="$(get ENGRAM_MODEL_ID)"
-v41_engram_revision="$(get ENGRAM_MODEL_REVISION)"
-v41_engram_args=()
+# An EXL3 checkpoint has no Engram tables. Spark workers read no Engram tensor.
 if [[ "$v41_exl3" == true ]]; then
   # The planner's refusal (v41_catalog/exl3.rs), before --restart stops anything.
   [[ "$v41_engram_placement" != spark ]] ||
     release_die "ENGRAM_PLACEMENT=spark is unsupported for an EXL3 checkpoint: its Engram tables come from a companion checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
-  if [[ "${v41_engram_model:-$V41_ENGRAM_MODEL}" == "$V41_ENGRAM_MODEL" ]]; then
-    v41_engram_revision="${v41_engram_revision:-$V41_ENGRAM_MODEL_REVISION}"
-  fi
-  v41_engram_model="${v41_engram_model:-$V41_ENGRAM_MODEL}"
-  [[ "$v41_engram_model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
-    release_die "ENGRAM_MODEL_ID must be a Hugging Face repo id: $v41_engram_model"
-  [[ -n "$v41_engram_revision" ]] ||
-    v41_engram_revision="$(release_resolve_model_revision "$v41_engram_model" "" "$hf_home")" ||
-    release_die "the revision of ENGRAM_MODEL_ID=$v41_engram_model could not be resolved (error above); set ENGRAM_MODEL_REVISION"
-  [[ "$v41_engram_revision" =~ ^[0-9a-f]{40,64}$ ]] ||
-    release_die "ENGRAM_MODEL_REVISION must be 40..64 lowercase hex: $v41_engram_revision"
-  v41_engram_rel="hub/models--${v41_engram_model//\//--}/snapshots/$v41_engram_revision"
-  # An absent snapshot names its download; any other failure is release_hub_mounts' to report.
-  engram_status=0
-  timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" test -d "$hf_home/$v41_engram_rel" || engram_status=$?
-  ((engram_status != 124 && engram_status != 137)) ||
-    release_die "checkpoint unavailable: checking $hf_home/$v41_engram_rel did not answer in time (SparkNest mount)"
-  ((engram_status != 1)) ||
-    release_die "the Engram tables of $RELEASE_MODEL_ID come from $v41_engram_model@$v41_engram_revision, which is missing: download it (nest hf download $v41_engram_model --revision $v41_engram_revision) or set ENGRAM_MODEL_ID"
-  release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$v41_engram_rel"
-  nest_snapshots_available "$RELEASE_HUB_SNAPSHOT"
-  v41_engram_args=(--engram-snapshot "$RELEASE_HUB_SNAPSHOT")
-elif [[ -n "$v41_engram_model$v41_engram_revision" ]]; then
-  release_die "$RELEASE_MODEL_ID has its own Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION"
+  engram_source_select "$RELEASE_MODEL_ID" "$V41_ENGRAM_MODEL" "$V41_ENGRAM_MODEL_REVISION"
+else
+  engram_source_refuse "$RELEASE_MODEL_ID"
 fi
 coordinator="$RELEASE_COORDINATOR_CONTAINER_NAME"
 spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
@@ -1006,7 +1014,7 @@ count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preloa
 [[ "${v41_host_cache_placement:-auto}" == auto ]] || count_args+=(--host-cache-placement "$v41_host_cache_placement")
 [[ "${v41_engram_placement:-auto}" == auto ]] || count_args+=(--engram-placement "$v41_engram_placement")
 [[ "${v41_engram_warm:-off}" != on ]] || count_args+=(--engram-warm)
-count_args+=(${v41_engram_args[@]+"${v41_engram_args[@]}"})
+count_args+=(${engram_args[@]+"${engram_args[@]}"})
 # Pass loader-resolved values: the planner's plain config parser does not parse
 # shell quoting/comments or supply the loader's default Spark inventory.
 count_config_text="$(printf '%s=%s\n' TP2_DSPARK_EXPERTS "$TP2_DSPARK_EXPERTS" SPECULATOR "$SPECULATOR" EXPERT_USAGE "$(get EXPERT_USAGE on)"
@@ -1310,7 +1318,7 @@ assert hashlib.sha256((root / "lib/libcuteafd_native.so").read_bytes()).hexdiges
 fi
 
 peers="$(jq -er '.peers | join(",")' <<<"$count_plan")"
-fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${v41_engram_args[@]+"engram=$v41_engram_model@$v41_engram_revision"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
+fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 # Launch features shared with every family, validated before a dry run returns
 # and before any service is stopped.
@@ -1337,7 +1345,7 @@ if ((dry_run)); then
   echo "  graph node padding: ${GRAPH_NODE_PADDING:-2.5%} (independent of GPU_RESERVE)"
   echo "  memory policy: ${memory_policy_args[*]:-defaults (full GPU cap, family reserves, 2M KV target)}"
   echo "  host cache placement: $v41_host_cache_placement; engram placement: $v41_engram_placement"
-  ((${#v41_engram_args[@]} == 0)) || echo "  Engram tables: $v41_engram_model@$v41_engram_revision"
+  ((${#engram_args[@]} == 0)) || echo "  Engram tables: $engram_model@$engram_revision"
   echo "  prefill batch tokens: $PREFILL_BATCH_TOKENS; expert capacity: $expert_capacity"
   echo "  dSpark draft: ${draft_length:+fixed }${draft_length:-$(get DRAFT_POLICY history) (native block 7)}"
   [[ -z "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" ]] || echo "  RDMA device map: $CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP"
@@ -1492,7 +1500,7 @@ args+=("${draft_policy_args[@]}")
 [[ -z "$v41_l2_prefetch" ]] || args+=(--l2-prefetch "$v41_l2_prefetch")
 [[ "$v41_engram_warm" != on ]] || args+=(--engram-warm)
 [[ "${v41_engram_placement:-auto}" == auto ]] || args+=(--engram-placement "$v41_engram_placement")
-args+=(${v41_engram_args[@]+"${v41_engram_args[@]}"})
+args+=(${engram_args[@]+"${engram_args[@]}"})
 release_serving_docker_args
 docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \
   --security-opt "seccomp=$repo_root/docker/seccomp-code-bench.json" \
@@ -1653,7 +1661,7 @@ echo "CUTEAFD native API is ready at $api_url/v1/"
 if ((console_supported)); then release_print_console_link "http://$(hostname):${ADDR##*:}"; fi
 echo "  API model: $RELEASE_NATIVE_API_MODEL_ID"
 echo "  checkpoint: $RELEASE_MODEL_ID@$RELEASE_MODEL_REVISION"
-((${#v41_engram_args[@]} == 0)) || echo "  Engram tables: $v41_engram_model@$v41_engram_revision"
+((${#engram_args[@]} == 0)) || echo "  Engram tables: $engram_model@$engram_revision"
 echo "  RTX layout: $RELEASE_RTX_GPUS GPU(s), host indices $gpu_index_csv ($gpu_uuid_csv)"
 echo "  cache: FP4 compressed source, FP8 SWA, FP4 index"
 echo "  concurrency: $CONCURRENCY; retained turns: $PREFIX_CACHE_ENTRIES"
@@ -1759,6 +1767,20 @@ family="$detected"
 if [[ "$family" == qwen4_moe && ${#ring_profile_env[@]} -gt 0 ]]; then
   jq -e '.quantization_config.quant_method | . == "fp8" or . == "exl3" or . == "fitq"' "$snapshot/$selected_config" >/dev/null ||
     release_die "Spark ring overrides require a Qwen4 MoE FP8, EXL3 or FITQ checkpoint"
+fi
+if [[ "$family" == hy4_flash ]]; then
+  # A FITQ 2.0 package has BF16 Engram tables and maybe an encoded vision tower; the engine takes FP8
+  # tables and an unencoded tower from a second checkpoint (hy4_flash/second_source.rs).
+  hy4f_quant="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
+    jq -r '.quantization_config.quant_method // ""' "$snapshot/$selected_config")" ||
+    release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/$selected_config failed or did not answer in time"
+  if [[ "$hy4f_quant" == fitq ]]; then
+    [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
+      release_die "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
+    engram_source_select "$model" "$HY4_FLASH_ENGRAM_MODEL" "$HY4_FLASH_ENGRAM_MODEL_REVISION"
+  else
+    engram_source_refuse "$model"
+  fi
 fi
 # The checkpoint's own family names its deployment plan; Mistral Large 4 runs
 # the GLM 5.3 engine (serve-glm, its keys and lanes) as the engine's ml4 variant. Two GPUs:
@@ -2975,6 +2997,7 @@ if [[ $family == hy4_flash ]]; then
     release_die "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
   [[ "$hy4f_engram_placement" == auto ]] || family_args+=(--engram-placement "$hy4f_engram_placement")
   [[ "$hy4f_engram_warm" != on ]] || family_args+=(--engram-warm)
+  family_args+=(${engram_args[@]+"${engram_args[@]}"})
 fi
 if [[ $family == hy4 ]]; then
   release_kv_cache hy4_kv MLA_KV_CACHE
@@ -3581,6 +3604,7 @@ audio_encoder_hash=""
     if [[ "$family" == hy4_flash ]]; then
       [[ "${hy4f_engram_placement:-auto}" == auto ]] || plan_draft_args+=(--engram-placement "$hy4f_engram_placement")
       [[ "${hy4f_engram_warm:-off}" != on ]] || plan_draft_args+=(--engram-warm)
+      plan_draft_args+=(${engram_args[@]+"${engram_args[@]}"})
     fi
   fi
   if [[ "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 ]]; then
@@ -4448,6 +4472,7 @@ until curl --max-time 5 -sf "$url/health" >/dev/null; do
   sleep 2
 done
 echo "API ready at $url/v1/ ($(release_api_curl -s "$url/v1/models" | python3 -c 'import json,sys;print(json.load(sys.stdin)["data"][0]["id"])'))"
+((${#engram_args[@]} == 0)) || echo "  Engram tables: $engram_model@$engram_revision"
 
 if ((console_supported)); then release_print_console_link "http://$(hostname):${addr##*:}"; fi
 shared_surface_unqualified_work_warnings "$coordinator_name"

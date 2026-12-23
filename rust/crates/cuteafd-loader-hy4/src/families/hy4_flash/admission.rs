@@ -694,8 +694,15 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
 
     // The bundled ViT shares the joint solve: one packed arena + scratch on its
     // chosen owner (an RTX GPU, or Spark replicas when experts leave room).
+    let vision_refused = |error: anyhow::Error|
+        refused(format!("Hy4-flash vision refused: {error:#}"), "Use VISION=auto or VISION=off.");
+    let (mut vision_mode, mut vision_budgets) = (request.vision, budgets.clone());
+    if let Some(view) = &request.checkpoint.view {
+        vision_mode = super::second_source::vision_mode(view, request.vision).map_err(vision_refused)?.0;
+        vision_budgets = super::second_source::vision_budgets(view, vision_budgets).map_err(vision_refused)?;
+    }
     let vision = cuteafd_loader_plan::placement::still_encoder::StillEncoder::planned(request.checkpoint,
-        request.vision, request.vision_replicas, &budgets,
+        vision_mode, request.vision_replicas, &vision_budgets,
         request.media_cache_bytes.unwrap_or((8 << 30).min(host_total / 20)))
         .map_err(|error| refused(format!("Hy4-flash bundled vision inventory refused: {error:#}"),
             "Supply the bundled vit.* tower tensors or use VISION=off."))?;

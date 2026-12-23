@@ -90,6 +90,26 @@ fn check_references(value: &Value, quant_names: &[String], index: &str) -> Resul
     Ok(())
 }
 
+/// `manifest` without the records `replaced` names and the input signs only those link to, and the stored
+/// parts of both: name -> shard.
+fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) -> (fitq2::Manifest, BTreeMap<String, String>) {
+    let signs = |taken: bool| manifest.records.iter().filter(|(name, _)| replaced(name) == taken)
+        .filter_map(|(_, record)| match &record.kind { fitq2::Kind::Linear { sign_in, .. } => Some(sign_in), _ => None })
+        .collect::<std::collections::BTreeSet<_>>();
+    let (theirs, kept) = (signs(true), signs(false));
+    let (mut records, mut parts) = (BTreeMap::new(), BTreeMap::new());
+    for (name, record) in &manifest.records {
+        if replaced(name) || theirs.contains(name) && !kept.contains(name) {
+            parts.extend(record.parts.values().map(|part| (part.name.clone(), record.shard.clone())));
+        } else {
+            records.insert(name.clone(), fitq2::Record { kind: record.kind.clone(), shape: record.shape.clone(),
+                layer: record.layer, role: record.role.clone(), shard: record.shard.clone(), parts: record.parts.clone() });
+        }
+    }
+    (fitq2::Manifest { records, a8: manifest.a8, weights_sha256: manifest.weights_sha256.clone(),
+        addendum: manifest.addendum.clone() }, parts)
+}
+
 /// Validated metadata-only view selection without opening weight indices,
 /// quantize configs, or tensor shards.
 #[derive(Debug, Clone)]
@@ -395,13 +415,24 @@ impl CheckpointView {
     }
 
     /// Take `companion`'s tensors into the inventory in place of this checkpoint's own `replaced`
-    /// ones. The fingerprint then names both sources.
+    /// ones, which leave it: nothing opens or charges them. The fingerprint then names both sources.
     pub fn with_companion(mut self, companion: super::Companion, replaced: impl Fn(&str) -> bool) -> Result<Self> {
         ensure!(self.companion.is_none(), "a checkpoint view takes one companion");
         let mut weights = self.weight_map.as_deref().context("a companion needs an indexed checkpoint")?.clone();
-        self.replaced = Arc::new(weights.iter().filter(|(name, _)| replaced(name))
-            .map(|(name, shard)| (name.clone(), shard.clone())).collect());
-        weights.retain(|name, _| !replaced(name));
+        let taken: BTreeMap<String, String> = if let Some(manifest) = &self.fitq2 {
+            // `replaced` names FITQ 2.0 records; the index lists their parts.
+            let (kept, parts) = without_records(manifest, replaced);
+            self.fitq2 = Some(Arc::new(kept));
+            parts
+        } else {
+            weights.iter().filter(|(name, _)| replaced(name)).map(|(name, shard)| (name.clone(), shard.clone())).collect()
+        };
+        weights.retain(|name, _| !taken.contains_key(name));
+        self.replaced = Arc::new(taken);
+        if let Some(engram) = companion.engram_fp8() {
+            ensure!(self.engram_fp8.is_none(), "{} has its own FP8 Engram tables", self.snapshot.display());
+            self.engram_fp8 = Some(engram.clone());
+        }
         for (name, shard) in companion.tensors() {
             ensure!(weights.insert(name.clone(), shard.clone()).is_none(),
                 "{name} is in both the checkpoint and its companion {}", companion.label());
@@ -486,6 +517,10 @@ impl CheckpointView {
     }
 
     pub fn engram_fp8(&self) -> Option<&EngramFp8> { self.engram_fp8.as_deref() }
+    /// The snapshot that holds the shards [`Self::engram_fp8`] declares.
+    pub fn engram_fp8_snapshot(&self) -> &Path {
+        self.companion().filter(|companion| companion.engram_fp8().is_some()).map_or(&self.snapshot, super::Companion::snapshot)
+    }
     pub fn exl3_codebook(&self) -> Option<&Exl3CodebookDeclaration> { self.exl3_codebook.as_ref() }
     /// The optional reply-reference sidecar entry (#573), validated and bound to the source.
     pub fn reply_ref(&self) -> Option<&ReplyRef> { self.reply_ref.as_deref() }
