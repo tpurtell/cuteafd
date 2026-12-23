@@ -248,3 +248,168 @@ def test_panel_v5_card_keeps_the_verified_name_for_fidelity(tmp_path):
     assert "datasets:\n- wrldsuksgo2mars/agentic-quant-panel-v5\n" in text
     assert "Panel v5" in text and "Generated rows passed." in text
     assert "Siblings" not in text
+
+
+def native_v5_provenance():
+    return dict(
+        schema="cuteafd-mcq-v1",
+        identity="9a275c65fb933523a77ae63981aa845f",
+        codebook="fitq2",
+        expert_bits=3,
+        activations="original",
+        source=dict(repo=REPO, revision=REVISION),
+        tool=dict(commit="4c86ea9940da9eabf5b7509402df0fad777a9ed9", dirty=False),
+        fork=dict(revision="bc982122b6f787bc1579e30c86780741a9597f91"),
+        dataset=dict(
+            repo_id="wrldsuksgo2mars/agentic-quant-panel-v5",
+            revision="daf732cd9b1e0181b2326a75f49f334f82c7ec2f",
+            sha256sums_sha256="6c864821bf893a6b2956c39ff99713ecc89ef15a01d8ed32360b64c00dc2dffe",
+            manifest_sha256="96e1d8310bfdd1089ebf7d4f2fa02b78fcceda436892bd53a19e55a4f022acf4",
+        ),
+        components=dict(
+            chat=dict(count=620, tokens=278861),
+            code=dict(count=40, tokens=319884),
+            exam=dict(count=259, tokens=239769),
+            long_context=dict(count=10, tokens=245106),
+            multilingual=dict(count=676, tokens=199994),
+            raw=dict(count=197, tokens=159899),
+            structured=dict(count=366, tokens=259966),
+            tools=dict(count=154, tokens=300195),
+        ),
+        recipe=dict(
+            activations="original",
+            adapter="qwen4_moe",
+            codebooks=["fitq2"],
+            core_code="fq6",
+            core_widths=[],
+            expert_bits=3,
+            expert_target=[3],
+            expert_widths=[[3]],
+            long_context="full",
+            panel_revision="daf732cd9b1e0181b2326a75f49f334f82c7ec2f",
+        ),
+        chat=dict(preserve_thinking=True, reasoning_effort="high", tokenize=True, add_generation_prompt=True,
+                  return_dict=False, padding=False, truncation=False, tools=[]),
+        contract=dict(covariance="fp32-products-k128-fp64-sum-fp32-storage-v1"),
+    )
+
+
+def native_v5_reply_ref():
+    return dict(
+        file="reply-ref-00001-of-00001.safetensors",
+        source=dict(repo=REPO, revision=REVISION),
+        calibration=dict(
+            dataset=dict(
+                repo_id="wrldsuksgo2mars/agentic-quant-panel-v5",
+                revision="daf732cd9b1e0181b2326a75f49f334f82c7ec2f",
+                sha256sums_sha256="6c864821bf893a6b2956c39ff99713ecc89ef15a01d8ed32360b64c00dc2dffe",
+            ),
+            tokens=2003674,
+        ),
+    )
+
+
+def test_native_panel_v5_card_renders_full_provenance_and_keeps_fidelity_name(tmp_path):
+    name = "Qwen4-35B-A3B-FITQ2-K3"
+    package, snapshot = qwen4_like(tmp_path, codes=("fq3",), name=name)
+    path = package / "cuteafd.json"
+    document = json.loads(path.read_text())
+    document["provenance"] = native_v5_provenance()
+    document["reply_ref"] = native_v5_reply_ref()
+    path.write_text(json.dumps(document))
+    repo = "wrldsuksgo2mars/" + name + "-cal-v5"
+    fidelity = tmp_path / "fidelity.json"
+    fidelity.write_text(json.dumps(dict(package=name, weights_sha256=WEIGHTS, summary="Generated rows passed.")))
+    text = fitq2_card.render(package, name=name, source_snapshot=snapshot, publication_repo=repo, fidelity=fidelity)
+    assert "# Qwen4-35B-A3B FITQ2 K3-cal-v5\n" in text
+    assert "datasets:\n- wrldsuksgo2mars/agentic-quant-panel-v5\n" in text
+    assert "commit `4c86ea99`" in text and "encoder at `bc982122`" in text
+    assert "[wrldsuksgo2mars/agentic-quant-panel-v5](https://huggingface.co/datasets/wrldsuksgo2mars/agentic-quant-panel-v5) at `daf732cd`" in text
+    assert "10 long documents taken whole (245,106 tokens)" in text
+    assert "2,003,674 tokens in all. Every layer is calibrated on the original model's activations." in text
+    assert "`preserve_thinking=true`, `reasoning_effort=\"high\"`" in text
+    assert "Generated rows passed." in text
+    card = tmp_path / "card.md"
+    card.write_text(text)
+    release.check_card(card, package, name)
+
+
+@pytest.mark.parametrize("failure", [
+    "dirty-true", "dirty-missing", "dirty-int", "bad-tool-commit",
+    "wrong-source-rev", "prov-source-mismatch", "wrong-dataset-repo", "wrong-dataset-rev",
+    "wrong-sha256sums", "wrong-manifest-sha", "missing-manifest-sha", "extra-dataset-key",
+    "wrong-recipe-rev", "hybrid-curve-with-dataset", "wrong-adapter", "wrong-long-context",
+    "missing-component", "extra-component", "wrong-token-total", "wrong-record-total", "bool-count",
+    "bad-identity", "wrong-schema", "wrong-activations",
+    "wrong-reply-ref-dataset", "wrong-reply-ref-tokens", "legacy-curve-dirty",
+])
+def test_native_panel_v5_rejects_unpinned_or_dirty_provenance(tmp_path, failure):
+    from mcq import naming
+    name = "Qwen4-35B-A3B-FITQ2-K3"
+    package, snapshot = qwen4_like(tmp_path, codes=("fq3",), name=name)
+    path = package / "cuteafd.json"
+    document = json.loads(path.read_text())
+    prov = native_v5_provenance()
+    reply_ref = native_v5_reply_ref()
+    if failure == "dirty-true":
+        prov["tool"]["dirty"] = True
+    elif failure == "dirty-missing":
+        del prov["tool"]["dirty"]
+    elif failure == "dirty-int":
+        prov["tool"]["dirty"] = 0
+    elif failure == "bad-tool-commit":
+        prov["tool"]["commit"] = "short"
+    elif failure == "wrong-source-rev":
+        document["source"]["revision"] = "d" * 40
+    elif failure == "prov-source-mismatch":
+        prov["source"]["revision"] = "d" * 40
+    elif failure == "wrong-dataset-repo":
+        prov["dataset"]["repo_id"] = "other/agentic-quant-panel-v5"
+    elif failure == "wrong-dataset-rev":
+        prov["dataset"]["revision"] = "e" * 40
+    elif failure == "wrong-sha256sums":
+        prov["dataset"]["sha256sums_sha256"] = "0" * 64
+    elif failure == "wrong-manifest-sha":
+        prov["dataset"]["manifest_sha256"] = "0" * 64
+    elif failure == "missing-manifest-sha":
+        del prov["dataset"]["manifest_sha256"]
+    elif failure == "extra-dataset-key":
+        prov["dataset"]["extra"] = "unexpected"
+    elif failure == "wrong-recipe-rev":
+        prov["recipe"]["panel_revision"] = "e" * 40
+    elif failure == "hybrid-curve-with-dataset":
+        prov["recipe"]["panel_revision"] = naming.PANEL_V5_CURVE
+    elif failure == "wrong-adapter":
+        prov["recipe"]["adapter"] = "glm5_moe"
+    elif failure == "wrong-long-context":
+        prov["recipe"]["long_context"] = "windowed"
+    elif failure == "missing-component":
+        del prov["components"]["multilingual"]
+    elif failure == "extra-component":
+        prov["components"]["local_code"] = dict(count=1, tokens=1)
+    elif failure == "wrong-token-total":
+        prov["components"]["chat"]["tokens"] -= 1
+    elif failure == "wrong-record-total":
+        prov["components"]["chat"]["count"] -= 1
+    elif failure == "bool-count":
+        prov["components"]["chat"]["count"] = True
+    elif failure == "bad-identity":
+        prov["identity"] = "not-32-hex"
+    elif failure == "wrong-schema":
+        prov["schema"] = "other"
+    elif failure == "wrong-activations":
+        prov["activations"] = "quantized"
+    elif failure == "wrong-reply-ref-dataset":
+        reply_ref["calibration"]["dataset"]["repo_id"] = "wrldsuksgo2mars/agentic-quant-panel-v3"
+    elif failure == "wrong-reply-ref-tokens":
+        reply_ref["calibration"]["tokens"] = 1898800
+    elif failure == "legacy-curve-dirty":
+        prov = dict(codebook="fitq2", recipe=dict(panel_revision=naming.PANEL_V5_CURVE),
+                    tool=dict(commit="3e40e0365930f0a873454605e401d2f794c3c59f", dirty=True))
+    document["provenance"] = prov
+    document["reply_ref"] = reply_ref
+    path.write_text(json.dumps(document))
+    assert naming.panel_v5_provenance_kind(document) is None
+    with pytest.raises(fitq2_card.CardError, match="pinned Qwen4"):
+        fitq2_card.render(package, name=name, source_snapshot=snapshot,
+                          publication_repo="wrldsuksgo2mars/" + name + "-cal-v5")

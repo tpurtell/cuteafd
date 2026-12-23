@@ -1213,3 +1213,304 @@ def test_panel_v5_refuses_unrelated_or_unverified_packages(v5_stage, failure):
         (w["root"].parent.parent / "run.json").write_text("{}")
     with pytest.raises(ValueError):
         publish.publish(**w, api=object())
+
+
+def _native_v5_provenance(source):
+    return dict(
+        schema="cuteafd-mcq-v1",
+        identity="9a275c65fb933523a77ae63981aa845f",
+        codebook="fitq2",
+        expert_bits=3,
+        activations="original",
+        source=dict(source),
+        tool=dict(commit="4c86ea9940da9eabf5b7509402df0fad777a9ed9", dirty=False),
+        fork=dict(revision="bc982122b6f787bc1579e30c86780741a9597f91"),
+        dataset=dict(
+            repo_id="wrldsuksgo2mars/agentic-quant-panel-v5",
+            revision="daf732cd9b1e0181b2326a75f49f334f82c7ec2f",
+            sha256sums_sha256="6c864821bf893a6b2956c39ff99713ecc89ef15a01d8ed32360b64c00dc2dffe",
+            manifest_sha256="96e1d8310bfdd1089ebf7d4f2fa02b78fcceda436892bd53a19e55a4f022acf4",
+        ),
+        components=dict(
+            chat=dict(count=620, tokens=278861),
+            code=dict(count=40, tokens=319884),
+            exam=dict(count=259, tokens=239769),
+            long_context=dict(count=10, tokens=245106),
+            multilingual=dict(count=676, tokens=199994),
+            raw=dict(count=197, tokens=159899),
+            structured=dict(count=366, tokens=259966),
+            tools=dict(count=154, tokens=300195),
+        ),
+        recipe=dict(
+            activations="original",
+            adapter="qwen4_moe",
+            codebooks=["fitq2"],
+            core_code="fq6",
+            core_widths=[],
+            expert_bits=3,
+            expert_target=[3],
+            expert_widths=[[3]],
+            long_context="full",
+            panel_revision="daf732cd9b1e0181b2326a75f49f334f82c7ec2f",
+        ),
+    )
+
+
+def _native_v5_card(source):
+    card = F2CARD.replace("org/Model-BF16", source["repo"]).replace("Model FITQ2 3bpw", "Qwen4-35B-A3B FITQ2 K3-cal-v5")
+    return card.replace("tags:", "datasets:\n- wrldsuksgo2mars/agentic-quant-panel-v5\ntags:")
+
+
+def _native_v5_report(source):
+    return dict(
+        addendum=dict(source=source),
+        codes=["fq3", "fq6"],
+        decode=[dict(code=code, comparison="mcq-reference+engine-oracle-exact+fork-v2-decoder-exact")
+                for code in ("fq3", "fq6") for _ in range(2)],
+    )
+
+
+def _write_baseline(package, path):
+    path.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {n}\n"
+                            for n, p in publish.package_files(package).items()))
+
+
+@pytest.fixture
+def native_v5_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(post, "current_jobs", lambda: [])
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    name = "Qwen4-35B-A3B-FITQ2-K3"
+    run_dir = tmp_path / "Developer/cuteafd/peerswarm.state/work/data/2026/12/23/qwen4-cal-v5-native"
+    output, root = run_dir / "out", run_dir / "run"
+    package, receipts = output / name, root / "packages" / name
+    facts = fitq2_package(package)
+    source = dict(repo="Qwen/Qwen4-35B-A3B", revision="c93e56b88723044caa5fb44d752795e41f7a0cc8")
+    provenance = _native_v5_provenance(source)
+    addendum = package / "cuteafd.json"
+    addendum.write_text(json.dumps(dict(json.loads(addendum.read_text()), source=source, provenance=provenance)))
+    write_verify_fitq2(package, receipts, facts, **_native_v5_report(source))
+    card_text = _native_v5_card(source)
+    (package / "README.md").write_text(card_text)
+    baseline = receipts / f"{name}.sha256"
+    _write_baseline(package, baseline)
+    run_doc = dict(
+        status="complete",
+        identity=provenance["identity"],
+        output=str(output),
+        provenance={k: v for k, v in provenance.items() if k not in ("codebook", "expert_bits")},
+        packages={
+            name: dict(
+                codebook="fitq2",
+                expert_bits=3,
+                kind="fitq2",
+                output=str(package),
+                receipts=str(receipts),
+                repo="wrldsuksgo2mars/" + name,
+                status="complete",
+                verify_fitq2="passed",
+                weight_bytes=facts["bytes"],
+                weight_files=facts["shards"],
+                weights_sha256=facts["weights"],
+            )
+        },
+    )
+    (root / "run.json").write_text(json.dumps(run_doc))
+    kit = run_dir / "kit"
+    kit.mkdir(parents=True)
+    (kit / "README.md").write_text(card_text)
+    (kit / "recipe.toml").write_text(f'output = "{output}"\n[numerics]\nhost_class = "rtx"\n')
+    nest, hub, _ = fake_tools(tmp_path, monkeypatch)
+    return SimpleNamespace(
+        name=name, repo="wrldsuksgo2mars/" + name + "-cal-v5", output=package, root=receipts,
+        run_root=root, baseline=baseline, card=kit / "README.md", recipe=kit / "recipe.toml",
+        nest=str(nest), hub=hub, api=FakeHub(), facts=facts, source=source,
+    )
+
+
+def test_native_panel_v5_inplace_publish_and_release(native_v5_run, capsys):
+    w = native_v5_run
+    cli.main(["publish", str(w.output), "--root", str(w.root), "--repo", w.repo, "--baseline",
+              str(w.baseline), "--dry-run"])
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["repo"] == w.repo
+    assert plan["verification"]["identity"] == "9a275c65fb933523a77ae63981aa845f"
+    assert "curve_receipts" not in plan["verification"]
+    rel = release.Release(
+        w.recipe, w.run_root, w.name, w.repo, w.card, baseline=w.baseline,
+        api=w.api, fetch=lambda repo, revision: ATTRIBUTES,
+        run_verify=lambda subject: pytest.fail("mcq verify must not start for FITQ 2.0"),
+        nest=w.nest, hub=w.hub, options=hub_lfs.UploadOptions(workers=4, batch_files=3),
+    )
+    assert rel.run()["status"] == "released"
+    receipt = json.loads((w.root / "publish-receipt.json").read_text())
+    assert receipt["repo"] == w.repo and receipt["verification"]["identity"] == "9a275c65fb933523a77ae63981aa845f"
+
+
+@pytest.mark.parametrize("failure", [
+    "tool-dirty", "run-prov-mismatch", "run-identity-mismatch", "missing-decode",
+    "missing-card", "wrong-card-dataset", "legacy-with-fake-run-json",
+    "spoofed-v3-dataset", "wrong-repo-suffix", "tampered-addendum",
+])
+def test_native_panel_v5_inplace_refuses_tampered_run_or_provenance(native_v5_run, failure):
+    w = native_v5_run
+
+    def edit_json(path, mutator):
+        doc = json.loads(path.read_text())
+        mutator(doc)
+        path.write_text(json.dumps(doc))
+
+    def resync():
+        write_verify_fitq2(w.output, w.root, w.facts, **_native_v5_report(w.source))
+        _write_baseline(w.output, w.baseline)
+
+    repo = w.repo
+    if failure == "tool-dirty":
+        edit_json(w.output / "cuteafd.json", lambda d: d["provenance"]["tool"].update(dirty=True))
+        edit_json(w.run_root / "run.json", lambda d: d["provenance"]["tool"].update(dirty=True))
+        resync()
+    elif failure == "run-prov-mismatch":
+        edit_json(w.run_root / "run.json", lambda d: d["provenance"]["dataset"].update(revision="e" * 40))
+    elif failure == "run-identity-mismatch":
+        edit_json(w.run_root / "run.json", lambda d: d.update(identity="0" * 32))
+    elif failure == "missing-decode":
+        edit_json(w.root / publish.FITQ2_RECEIPT, lambda d: d.update(decode=[dict(note="skipped")]))
+    elif failure == "missing-card":
+        (w.output / "README.md").unlink()
+        _write_baseline(w.output, w.baseline)
+    elif failure == "wrong-card-dataset":
+        card = w.output / "README.md"
+        card.write_text(card.read_text().replace("panel-v5", "panel-v3"))
+        _write_baseline(w.output, w.baseline)
+    elif failure == "legacy-with-fake-run-json":
+        edit_json(w.output / "cuteafd.json", lambda d: d.update(
+            provenance=dict(identity="9a275c65fb933523a77ae63981aa845f", codebook="fitq2",
+                            recipe=dict(panel_revision="c3b001922ca68309bc32a7a3a2e56aa3"))))
+        resync()
+    elif failure == "spoofed-v3-dataset":
+        edit_json(w.output / "cuteafd.json", lambda d: d["provenance"]["dataset"].update(
+            repo_id="wrldsuksgo2mars/agentic-quant-panel-v3"))
+        edit_json(w.run_root / "run.json", lambda d: d["provenance"]["dataset"].update(
+            repo_id="wrldsuksgo2mars/agentic-quant-panel-v3"))
+        resync()
+    elif failure == "wrong-repo-suffix":
+        repo = "wrldsuksgo2mars/" + w.name + "-cal-v4"
+    elif failure == "tampered-addendum":
+        p = w.output / "cuteafd.json"
+        raw = p.read_text()
+        p.write_text(raw[:-1] + " " + raw[-1:])  # alters sha256 without changing parsed JSON
+    with pytest.raises(ValueError):
+        publish.require_verified(w.root, w.output, w.baseline, repo=repo)
+
+
+@pytest.fixture
+def native_v5_relocated(tmp_path):
+    """A container-mounted native dev-MCQ Panel v5 run (#33820 layout: /out and /run-root in original receipts)."""
+    name = "Qwen4-35B-A3B-FITQ2-K3"
+    orig_run = tmp_path / "orig/run"
+    package = tmp_path / "stage/out" / name
+    receipts = tmp_path / "stage/packages" / name
+    facts = fitq2_package(package)
+    source = dict(repo="Qwen/Qwen4-35B-A3B", revision="c93e56b88723044caa5fb44d752795e41f7a0cc8")
+    provenance = _native_v5_provenance(source)
+    addendum = package / "cuteafd.json"
+    addendum.write_text(json.dumps(dict(json.loads(addendum.read_text()), source=source, provenance=provenance)))
+    report = _native_v5_report(source)
+    orig_output = f"/out/{name}"
+    orig_receipts = f"/run-root/packages/{name}"
+    write_verify_fitq2(package, orig_run / "packages" / name, facts, output=orig_output, **report)
+    write_verify_fitq2(package, receipts, facts, **report)
+    run_doc = dict(
+        status="complete",
+        identity=provenance["identity"],
+        output="/out",
+        provenance={k: v for k, v in provenance.items() if k not in ("codebook", "expert_bits")},
+        packages={
+            name: dict(
+                codebook="fitq2",
+                expert_bits=3,
+                kind="fitq2",
+                output=orig_output,
+                receipts=orig_receipts,
+                repo="wrldsuksgo2mars/" + name,
+                status="complete",
+                verify_fitq2="passed",
+                weight_bytes=facts["bytes"],
+                weight_files=facts["shards"],
+                weights_sha256=facts["weights"],
+            )
+        },
+    )
+    (orig_run / "run.json").write_text(json.dumps(run_doc))
+    (package / "README.md").write_text(_native_v5_card(source))
+    baseline = receipts / f"{name}.sha256"
+    _write_baseline(package, baseline)
+    return dict(output=package, root=receipts, repo="wrldsuksgo2mars/" + name + "-cal-v5",
+                baseline=baseline, curve_receipts=orig_run)
+
+
+def test_native_panel_v5_relocated_publish_dry_run_keeps_original_receipts(native_v5_relocated, capsys):
+    w = native_v5_relocated
+    orig_verify = w["curve_receipts"] / "packages" / w["output"].name / publish.FITQ2_RECEIPT
+    before = orig_verify.read_bytes()
+    cli.main(["publish", str(w["output"]), "--root", str(w["root"]), "--repo", w["repo"], "--baseline",
+              str(w["baseline"]), "--curve-receipts", str(w["curve_receipts"]), "--dry-run"])
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["repo"] == w["repo"]
+    assert plan["verification"]["identity"] == "9a275c65fb933523a77ae63981aa845f"
+    assert plan["verification"]["curve_receipts"] == str(w["curve_receipts"].resolve())
+    hub = FakeHub()
+    receipt = publish.publish(**w, api=hub)
+    assert receipt["repo"] == w["repo"] and receipt["verification"] == plan["verification"] and hub.adds
+    assert orig_verify.read_bytes() == before
+    with pytest.raises(ValueError, match="not a complete run"):
+        publish.require_verified(**dict(w, curve_receipts=None))
+
+
+@pytest.mark.parametrize("failure", [
+    "orig-run-dirty", "orig-run-identity", "orig-run-output-dir", "orig-row-receipts",
+    "orig-verify-failed", "orig-inventory-diff", "stage-same-output", "complete-instead-of-run",
+    "decode-missing", "weight-corrupted", "stage-has-run-json",
+])
+def test_native_panel_v5_relocated_refuses_tampering(native_v5_relocated, failure):
+    w = native_v5_relocated
+    package, orig_run = w["output"], w["curve_receipts"]
+    orig_verify = orig_run / "packages" / package.name / publish.FITQ2_RECEIPT
+
+    def edit_json(path, mutator):
+        doc = json.loads(path.read_text())
+        mutator(doc)
+        path.write_text(json.dumps(doc))
+
+    if failure == "orig-run-dirty":
+        edit_json(orig_run / "run.json", lambda d: d["provenance"]["tool"].update(dirty=True))
+    elif failure == "orig-run-identity":
+        edit_json(orig_run / "run.json", lambda d: d.update(identity="0" * 32))
+    elif failure == "orig-run-output-dir":
+        edit_json(orig_run / "run.json", lambda d: d.update(output="/wrong"))
+    elif failure == "orig-row-receipts":
+        edit_json(orig_run / "run.json", lambda d: d["packages"][package.name].update(receipts="/run-root/other"))
+    elif failure == "orig-verify-failed":
+        edit_json(orig_verify, lambda d: d.update(status="failed"))
+    elif failure == "orig-inventory-diff":
+        edit_json(orig_verify, lambda d: d.update(inventory={}))
+    elif failure == "stage-same-output":
+        edit_json(orig_verify, lambda d: d.update(output=str(package)))
+        edit_json(orig_run / "run.json", lambda d: (
+            d.update(output=str(package.parent)),
+            d["packages"][package.name].update(output=str(package)),
+        ))
+    elif failure == "complete-instead-of-run":
+        (orig_run / "run.json").unlink()
+        (orig_run / "complete.json").write_text(json.dumps(dict(
+            status="complete", kind="fitq2", variant="V", verification="passed",
+            identity="9a275c65fb933523a77ae63981aa845f", output=f"/out/{package.name}")))
+    elif failure == "decode-missing":
+        edit_json(orig_verify, lambda d: d.update(decode=[dict(note="skipped")]))
+    elif failure == "weight-corrupted":
+        shard = next(package.glob("*.safetensors"))
+        shard.write_bytes(b"x" * shard.stat().st_size)
+    elif failure == "stage-has-run-json":
+        (w["root"].parent.parent / "run.json").write_text("{}")
+    with pytest.raises(ValueError):
+        publish.publish(**w, api=object())
