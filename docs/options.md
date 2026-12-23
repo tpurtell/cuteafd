@@ -1951,12 +1951,12 @@ GLM FITQ 2.0 serving lands, GLM 5.3 Flash), `rtx:int8` is the only INT8 decode m
 
 A row's result does not depend on how many rows run beside it, so speculative decoding stays lossless. On Qwen4 MoE,
 against 16-bit decode on 13,663 generated tokens per checkpoint, INT8 moved KL from 0.0316 to 0.0314 at 3 bpw, 0.0226
-to 0.0230 at 3.5 and 0.0175 to 0.0182 at 4, and top-1 agreement by at most 0.13 points (#1057, Standard-v2, 1 RTX); at
-3.5 bpw it took 7% less time per step with 1 request and 11% less with 16 (#1111, 1 RTX at 425 W, DFlash2; speed at 3
-and 4 bpw and on 2 RTX has not been measured with these programs). On Muse-Glimmer FITQ2-K6 (`#1085`, 1× RTX PRO 6000,
-53-window M5 F32 golden with `EXL3_PREFILL=exact`, plus post-Wave-117 `#1111` D64/D128 goldens passed), `int8` passed strict
-fidelity (`98.309%` Top-1, KL `0.003371`), while `exact` stays the default (`98.265%` Top-1, lower KL `0.003223`,
-preserving bucketed `*_live` decode graphs).
+to 0.0230 at 3.5 and 0.0175 to 0.0182 at 4, and top-1 agreement by at most 0.13 points (#1057, Standard-v2, 1 RTX). At 3,
+3.5 and 4 bpw, with 1 and with 16 requests, it took 12 to 14% less time per step on 1 RTX and 11 to 16% less on 2 RTX
+(#1128, Qwen4 35B at 425 W, DFlash2). At 3.5 bpw with 1 request on 2 RTX the gain was larger, but the two 16-bit starts
+were 14% apart. On Muse-Glimmer FITQ2-K6 (`#1085`, 1× RTX PRO 6000, 53-window M5 F32 golden with `EXL3_PREFILL=exact`,
+plus post-Wave-117 `#1111` D64/D128 goldens passed), `int8` passed strict fidelity (`98.309%` Top-1, KL `0.003371`),
+while `exact` stays the default (`98.265%` Top-1, lower KL `0.003223`, preserving bucketed `*_live` decode graphs).
 
 ## Media
 
