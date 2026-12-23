@@ -711,6 +711,7 @@ def test_local_loader_rejects_repinned_inconsistency(tmp_path, monkeypatch, faul
 
 
 def test_v5_pinned_whole_calibration(tmp_path, monkeypatch):
+    assert pc.V5_COMPONENTS == {"code", "tools", "chat", "structured", "exam", "long_context", "multilingual", "raw"}
     items = _pack_tool_tiers(tmp_path, monkeypatch)
     root = tmp_path / "C"
     path = root / "manifest.json"

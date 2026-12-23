@@ -85,7 +85,7 @@ V4_INVENTORY_SHA256 = "2997b536b4409270fae6a5a271014b6fce39ec0ea2fd09cd88c67aba5
 V4_COMPONENT_ORDER = ("exam", "creative", "long_context", "tools", "tail")
 
 V5_PREPARED_SCHEMA = "cuteafd-panel-corpus-v5"
-V5_COMPONENTS = frozenset({"exam", "code", "chat", "long_context", "tools", "structured", "wiki", "creative"})
+V5_COMPONENTS = frozenset({"code", "tools", "chat", "structured", "exam", "long_context", "multilingual", "raw"})
 
 LongContextMode = Literal["windowed", "full"]
 LONG_CONTEXT_MODES: tuple[str, ...] = ("windowed", "full")
