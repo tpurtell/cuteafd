@@ -294,6 +294,44 @@ def test_three_code_rust_fixture_is_in_sync(tmp_path):
     assert shard_headers == (THREE_CODE_FIXTURE / "shard_headers.json").read_bytes(), "shard_headers.json drifted"
 
 
+ROWS_GOLDEN = ROOT / "rust/crates/cuteafd-loader-io/tests/fixtures/fitq2_rows_golden.json"
+
+
+def payload_words(seed, count):
+    """``payload_word`` of the Rust fixture (cuteafd-loader-io ``fitq2::fixture``)."""
+    i = np.arange(1, count + 1, dtype=np.uint32)
+    x = (i * np.uint32(0x9E3779B1) ^ np.uint32(seed * 0x85EBCA6B & 0xFFFFFFFF)) * np.uint32(0xC2B2AE35)
+    return x ^ (x >> np.uint32(15))
+
+
+def rows_golden():
+    """What the engine must decode a head without output rotation to (#1157), from MCQ's reference decoder: one tile's
+    codes per code, and the BF16 rows of a ``[128, 256]`` head."""
+    n, k = 128, 256
+    s_row = np.array([(0.25 + i % 7 * 0.125) * (-1 if i % 5 == 0 else 1) for i in range(n)], np.float32)
+    signs = reference.sign_bits(payload_words(21, k // 32), k)
+    out = {}
+    for code in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"):
+        if code == "plain8":
+            q = payload_words(22, n * k // 4).astype("<u4").view(np.uint8).reshape(n, k)
+        else:
+            count = reference.V2_CODES[code][0]
+            q = reference.v2_codes(payload_words(22, n * k // 256 * count).reshape(k // 16, n // 16, count), code, n, k)
+        weight = reference.v2_unrotate(reference.v2_rotated(q, code, s_row), signs, 128, None, 1)
+        bits = weight.view(np.uint32)
+        bf16 = ((bits + np.uint32(0x7FFF) + (bits >> np.uint32(16) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
+        out[code] = dict(tile=q[:16, :16].tobytes().hex(), rows={str(r): bf16[r].tobytes().hex() for r in (0, 17, 127)},
+                         sha256=hashlib.sha256(bf16.tobytes()).hexdigest())
+    return json.dumps(out, sort_keys=True, indent=1) + "\n"
+
+
+def test_rust_rows_golden_is_in_sync():
+    """The engine's head decoder is checked against these rows (regenerate with ``CUTEAFD_REGEN_FIXTURES=1``)."""
+    if os.environ.get("CUTEAFD_REGEN_FIXTURES") == "1":
+        ROWS_GOLDEN.write_text(rows_golden())
+    assert ROWS_GOLDEN.read_text() == rows_golden(), "fitq2_rows_golden.json drifted"
+
+
 @pytest.mark.parametrize("code", sorted(fitq2.CODES))
 def test_verify_decodes_every_code_as_the_pinned_fork_does(tmp_path, code):
     """Whole matrices of every FITQ 2.0 code through the pinned fork's 2.0 decoder, bit for bit as MCQ's reference and

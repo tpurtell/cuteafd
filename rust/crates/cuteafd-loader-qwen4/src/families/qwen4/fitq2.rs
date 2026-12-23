@@ -317,6 +317,13 @@ pub fn manifest_shard_inventory_sha256(
                 hasher.update(marker.to_le_bytes());
                 hash_str(&mut hasher, sign_in);
             }
+            Kind::InputRotated { marker, sign_in } => {
+                hasher.update([3u8]);
+                hasher.update(marker.to_le_bytes());
+                hash_str(&mut hasher, sign_in);
+            }
+            Kind::Int8Row => hasher.update([4u8]),
+            Kind::Unused => hasher.update([5u8]),
         }
         hasher.update(rec.layer.to_le_bytes());
         hash_str(&mut hasher, &rec.role);
@@ -848,6 +855,7 @@ impl Qwen4Fitq2Catalog {
                         );
                     }
                 }
+                kind => bail!("{name}: Qwen4 MoE FITQ 2.0 does not take {kind:?} records"),
             }
         }
 

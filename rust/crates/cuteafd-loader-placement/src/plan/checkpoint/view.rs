@@ -336,7 +336,7 @@ impl CheckpointView {
             let path = snapshot.join(fitq2::ADDENDUM);
             let extra = path.try_exists()?.then(|| metadata_bytes(&path)).transpose()?;
             if let Some(bytes) = &extra { bind(fitq2::ADDENDUM, bytes); }
-            let parsed = fitq2::Manifest::read(snapshot, &manifest, &index, extra.as_deref())?;
+            let parsed = fitq2::Manifest::read(snapshot, super::header_policy::fitq2_forms(&config), &manifest, &index, extra.as_deref())?;
             let weights = parsed.records.values().flat_map(|r| r.parts.values()
                 .map(|part| (part.name.clone(), r.shard.clone()))).collect();
             fitq2 = Some(Arc::new(parsed));

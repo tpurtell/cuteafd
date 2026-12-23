@@ -4,7 +4,7 @@ use serde_json::json;
 use std::fs;
 
 fn load(dir: &Path, bytes: &[u8]) -> Result<Manifest> {
-    Manifest::read(dir, bytes, &fs::read(dir.join(INDEX))?, None)
+    Manifest::read(dir, Forms::default(), bytes, &fs::read(dir.join(INDEX))?, None)
 }
 
 #[test]
@@ -42,6 +42,7 @@ fn opaque_weights_bind_only_the_addendum() {
     let read = |v: &Value| {
         Manifest::read(
             d,
+            Forms::default(),
             &fs::read(d.join(MANIFEST)).unwrap(),
             &fs::read(d.join(INDEX)).unwrap(),
             Some(v.to_string().as_bytes()),
@@ -123,6 +124,7 @@ fn reject_metadata_before_mapping() {
     }
     assert!(Manifest::read(
         d,
+        Forms::default(),
         &fs::read(d.join(MANIFEST)).unwrap(),
         br#"{"weight_map":{}}"#,
         None
@@ -249,6 +251,7 @@ fn reject_ambiguous_json_and_invalid_padding() {
     );
     assert!(Manifest::read(
         d,
+        Forms::default(),
         &serde_json::to_vec(&root).unwrap(),
         duplicate.as_bytes(),
         None
@@ -1120,4 +1123,154 @@ fn n64_major_parity_golden_matches_production_restage_exact_sha256() {
         .unwrap();
         assert_eq!(roundtrip, staged_input_major);
     }
+}
+
+/// Refusal text of the package with every form, with one edit to its manifest.
+fn refusal(edit: impl Fn(&mut Value)) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    generate_every_form(dir.path(), json!({}), edit);
+    format!("{:#}", open_package(dir.path(), EVERY_FORM).unwrap_err())
+}
+
+#[test]
+fn package_with_every_form_takes_int8row_head_without_output_rotation_and_unused_vision() {
+    let dir = tempfile::tempdir().unwrap();
+    generate_every_form(dir.path(), json!({}), |_| {});
+    let manifest = open_package(dir.path(), EVERY_FORM).unwrap();
+    let record = |name: &str| &manifest.records[name];
+    let parts = |name: &str| record(name).parts.iter()
+        .map(|(field, part)| (field.clone(), part.shape.clone(), part.byte_length)).collect::<Vec<_>>();
+    let part = |field: &str, shape: &[usize], bytes: u64| (field.to_owned(), shape.to_vec(), bytes);
+
+    assert_eq!(record("model.embed_tokens.weight").kind, Kind::Int8Row);
+    assert_eq!(parts("model.embed_tokens.weight"), [part("scale", &[128], 256), part("u8", &[128, 256], 32768)]);
+    assert_eq!(record("lm_head.weight").kind, Kind::InputRotated { marker: 1046, sign_in: "HEAD.in".into() });
+    assert_eq!(parts("lm_head.weight"), [part("s_row", &[128], 512), part("streams", &[16, 8, 48], 24576)]);
+    // The core matrix beside them keeps both rotations and the kernels' record.
+    assert_eq!(record("model.layers.0.self_attn.o_proj.weight").kind,
+        Kind::Linear { marker: 1046, sign_in: "L0.in".into() });
+
+    // 144 values are 4.5 sign words; 16 is the widest rotation that divides them.
+    assert_eq!(record("vit.layers.0.mlp.fc1.weight").kind, Kind::Unused);
+    assert_eq!(parts("vit.layers.0.mlp.fc1.weight"),
+        [part("out_signs", &[5], 20), part("s_row", &[144], 576), part("streams", &[8, 9, 48], 13824)]);
+    for name in ["vit.layers.0.mlp.fc2.weight", "vit.layers.0.q_proj.weight", "VIT.in.fc1", "VIT.in.fc2", "VIT.in.q"] {
+        assert_eq!(record(name).kind, Kind::Unused, "{name}");
+    }
+    assert_eq!(parts("VIT.in.fc2"), [part("bits", &[5], 20)]);
+    // Exact vision tensors and the signs of used matrices are what they were.
+    assert_eq!(record("vit.patch.weight").kind, Kind::Exact);
+    assert_eq!(record("L0.in").kind, Kind::Signs);
+}
+
+#[test]
+fn signs_shared_with_a_used_matrix_stay_signs() {
+    let dir = tempfile::tempdir().unwrap();
+    generate_every_form(dir.path(), json!({}), |root| {
+        root["tensors"]["vit.layers.0.q_proj.weight"]["sign_in"] = "L0.in".into();
+    });
+    let manifest = open_package(dir.path(), EVERY_FORM).unwrap();
+    assert_eq!(manifest.records["L0.in"].kind, Kind::Signs);
+    assert_eq!(manifest.records["vit.layers.0.q_proj.weight"].kind, Kind::Unused);
+}
+
+/// An unused matrix may have no input rotation. Its record then says `"sign_in": null`.
+#[test]
+fn an_unused_matrix_without_input_rotation_links_to_no_signs() {
+    const NAME: &str = "vit.layers.0.mlp.fc2.weight";
+    let dir = tempfile::tempdir().unwrap();
+    write_package(dir.path(), json!({}), vec![(NAME, -1, linear_record("fq6", [128, 144], [1, 128], "ignored", 7))], |root| {
+        assert_eq!(root["tensors"][NAME].get("sign_in"), Some(&Value::Null));
+    });
+    let manifest = open_package(dir.path(), EVERY_FORM).unwrap();
+    assert_eq!((&manifest.records[NAME].kind, manifest.records.len()), (&Kind::Unused, 1));
+    assert_eq!(manifest.records[NAME].parts["streams"].shape, [9, 8, 48]);
+}
+
+/// Every form has its own switch, and is refused by name without it.
+#[test]
+fn a_form_is_taken_only_where_it_is_stated() {
+    let (int8row, head, unused) = (
+        Forms { int8row_embedding: true, ..Forms::default() },
+        Forms { input_rotated_head: true, ..Forms::default() },
+        Forms { unused: Some("vit."), ..Forms::default() },
+    );
+    let vision = ["VIT.in.fc2", "vit.layers.0.mlp.fc1.weight", "vit.layers.0.mlp.fc2.weight"];
+    for (names, taken_by, refusals) in [
+        (&["model.embed_tokens.weight"][..], int8row, &["storage kind int8row is not supported"][..]),
+        (&["lm_head.weight"], head, &["rot_in=128 rot_out=1"]),
+        // Which record of the tower is checked first is open.
+        (&vision, unused, &["invalid signs block or length", "= 144 must be a positive multiple of 128"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        generate_every_form(dir.path(), json!({}), |root| {
+            root["tensors"].as_object_mut().unwrap().retain(|key, _| names.contains(&key.as_str())
+                || !vision.contains(&key.as_str()) && !["lm_head.weight", "model.embed_tokens.weight"].contains(&key.as_str()));
+        });
+        for forms in [Forms::default(), int8row, head, unused] {
+            let error = format!("{:#}", open_package(dir.path(), forms).unwrap_err());
+            if forms == taken_by {
+                // The records pass. Only the parts of the removed ones are now without an owner.
+                assert!(error.contains("orphan weight_map entry"), "{names:?} {forms:?}: {error}");
+            } else {
+                assert!(names.iter().any(|name| error.contains(name)) && refusals.iter().any(|r| error.contains(r)),
+                    "{names:?} {forms:?}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_other_form_is_refused_by_name() {
+    let set = |name: &'static str, field: &'static str, value: Value| {
+        move |root: &mut Value| root["tensors"][name][field] = value.clone()
+    };
+    let (core, head, embedding) =
+        ("model.layers.0.self_attn.o_proj.weight", "lm_head.weight", "model.embed_tokens.weight");
+    let (fc1, fc2) = ("vit.layers.0.mlp.fc1.weight", "vit.layers.0.mlp.fc2.weight");
+    for (name, field, value, reason) in [
+        (core, "rot_out", json!(1), "rot_in=128 rot_out=1"),
+        (core, "rot_out", json!(64), "rot_in=128 rot_out=64"),
+        (core, "rot_in", json!(64), "rot_in=64 rot_out=128"),
+        (core, "shape", json!([144, 256]), "N = 144 must be a positive multiple of 128"),
+        (core, "kind", json!("packedrow"), "storage kind packedrow is not supported"),
+        (core, "kind", json!("int8row"), "storage kind int8row is not supported"),
+        (head, "rot_out", json!(64), "rot_in=128 rot_out=64"),
+        (head, "rot_in", json!(1), "rot_in=1 rot_out=1"),
+        (head, "code", json!("fq3"), "non-default unit"),
+        (embedding, "kind", json!("packedrow"), "storage kind packedrow is not supported"),
+        (embedding, "shape", json!([32768]), "invalid int8row shape"),
+        (embedding, "shape", json!([0, 256]), "invalid int8row shape"),
+        (embedding, "shape", json!([256, 128]), "dtype or shape mismatch"),
+        (embedding, "unit", json!(1.0), "unexpected tensor record fields"),
+        (fc1, "rot_out", json!(32), "invalid rot_out for 144 values"),
+        (fc1, "rot_out", json!(12), "invalid rot_out for 144 values"),
+        (fc1, "kind", json!("packedrow"), "storage kind packedrow is not supported"),
+        (fc2, "rot_in", json!(8), "invalid sign_in VIT.in.fc2"),
+        (fc2, "rot_in", json!(1), "input signs without an input rotation"),
+        (fc2, "shape", json!([128, 136]), "invalid linear shape"),
+        ("VIT.in.fc2", "block", json!(32), "invalid block for 144 values"),
+        ("L0.in", "block", json!(64), "invalid signs block or length"),
+    ] {
+        let error = refusal(set(name, field, value.clone()));
+        assert!(error.contains(name) && error.contains(reason), "{name} {field}={value}: {error}");
+    }
+    // fq3 with its own unit: readable, but no decoder and no kernel for a head.
+    let error = refusal(|root| {
+        root["tensors"]["lm_head.weight"]["code"] = "fq3".into();
+        root["tensors"]["lm_head.weight"]["unit"] = f64::from(f32::from_bits(0x3e18a01c)).into();
+    });
+    assert!(error.contains("lm_head.weight") && error.contains("no decoder for code \"fq3\""), "{error}");
+}
+
+/// Codes the engine knows in a dense core are the ones a head can have, and no others.
+#[test]
+fn head_decoder_covers_the_dense_codes() {
+    use crate::formats::exl3_storage::fitq_dense_code;
+    for name in ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4",
+        "fq4p5", "fq5", "fq5p5", "fq6"] {
+        let marker = code(name).unwrap().0;
+        assert_eq!(rows::decodes(marker), fitq_dense_code(marker as usize), "{name}");
+    }
+    assert!(rows::decodes(8));
 }

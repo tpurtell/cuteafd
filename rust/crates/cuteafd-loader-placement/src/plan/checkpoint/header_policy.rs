@@ -5,6 +5,7 @@
 //! family registry, so `CheckpointView` and `Checkpoint` operate identically in
 //! Layer-1 crates, isolated family crates, and `cuteafd-transport`.
 //! Verified 1-for-1 against `plan::family::registry()` in `cuteafd-loader`.
+use cuteafd_loader_io::formats::fitq2::Forms;
 use serde_json::Value;
 
 use super::opt_usize_field;
@@ -608,4 +609,68 @@ pub fn is_unused_glm_mtp_tensor(config: &Value, name: &str) -> bool {
         return false;
     };
     indexed(stripped, "layers.").is_some_and(|(layer, _)| layer >= layers)
+}
+
+/// The FITQ 2.0 forms a family's engine takes beyond exact and fully rotated tensors. A family without an entry
+/// refuses packages that hold them.
+pub fn fitq2_forms(config: &Value) -> Forms {
+    match detect_header_family(config) {
+        // The vision tower always runs unencoded, from the checkpoint that also has the FP8 Engram tables (#1155).
+        Some(HeaderFamily::Hy4Flash) => {
+            Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit.") }
+        }
+        _ => Forms::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use cuteafd_loader_io::formats::fitq2::{fixture::generate_every_form, Kind};
+    use serde_json::json;
+
+    /// Hy4-flash takes every form, the others refuse each one for its own reason.
+    #[test]
+    fn fitq2_forms_are_stated_per_family() {
+        const FORMS: [(&str, &str); 4] = [
+            ("model.embed_tokens.weight", "storage kind int8row is not supported"),
+            ("lm_head.weight", "rot_in=128 rot_out=1"),
+            ("vit.layers.0.mlp.fc1.weight", "N = 144 must be a positive multiple of 128"),
+            ("VIT.in.fc2", "invalid signs block or length"), // of a rotation of 16
+        ];
+        const FC2: &str = "vit.layers.0.mlp.fc2.weight"; // refused for both vision reasons
+        // The package with every form, or with `form` alone.
+        let open = |config: &Value, form: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            generate_every_form(dir.path(), config.clone(), |root| {
+                let Some(form) = form else { return };
+                root["tensors"].as_object_mut().unwrap()
+                    .retain(|name, _| name == form || name != FC2 && FORMS.iter().all(|(other, _)| name != other));
+            });
+            CheckpointView::select(dir.path(), CoreView::Original)
+        };
+        let hy4_flash = json!({"model_type":"hy_v4_flash"});
+        let view = open(&hy4_flash, None).unwrap();
+        assert_eq!(view.fitq2().unwrap().records["model.embed_tokens.weight"].kind, Kind::Int8Row);
+        for config in [
+            json!({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}),
+            json!({"architectures":["Glm5NextForConditionalGeneration"]}),
+            json!({"model_type":"muse_glimmer"}),
+            json!({"model_type":"hy_v4_vl"}),
+            json!({"hybrid_layer_pattern":"A","gdp":{},"residual":{"wide_residual":{}},"moe":{"expert_latent_dim":128}}),
+        ] {
+            assert_eq!(fitq2_forms(&config), Forms::default(), "{config}");
+            for (form, reason) in FORMS {
+                let error = format!("{:#}", open(&config, Some(form)).err().unwrap());
+                assert!(error.contains(form) && error.contains(reason), "{config} {form}: {error}");
+            }
+        }
+        // Hy4-flash reads the same records; only the parts of the removed ones then have no owner. Such signs it
+        // takes only with their matrix, so from the whole package above.
+        for (form, _) in &FORMS[..3] {
+            let error = format!("{:#}", open(&hy4_flash, Some(form)).err().unwrap());
+            assert!(error.contains("orphan weight_map entry"), "{form}: {error}");
+        }
+    }
 }

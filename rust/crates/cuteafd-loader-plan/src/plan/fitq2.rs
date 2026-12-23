@@ -473,7 +473,7 @@ fn inventory(
         .records
         .iter()
         .filter_map(|(name, r)| match &r.kind {
-            Kind::Linear { sign_in, .. } if !mtp(name, count) => Some(sign_in),
+            Kind::Linear { sign_in, .. } | Kind::InputRotated { sign_in, .. } if !mtp(name, count) => Some(sign_in),
             _ => None,
         })
         .collect::<BTreeSet<_>>();
@@ -484,7 +484,8 @@ fn inventory(
             _ if mtp(name, count) => &mut inventory.inactive_bytes,
             Kind::Exact => &mut inventory.exact_bytes,
             Kind::Linear { .. } if routed(name) => &mut inventory.routed_bytes,
-            Kind::Linear { .. } => &mut inventory.dense_bytes,
+            Kind::Linear { .. } | Kind::InputRotated { .. } | Kind::Int8Row => &mut inventory.dense_bytes,
+            Kind::Unused => &mut inventory.inactive_bytes,
         };
         for part in r.parts.values() {
             inventory.stored_bytes = inventory
@@ -649,6 +650,29 @@ mod tests {
             assert_eq!(inventory.routed_per_rank["model.layers.2.mlp"].tiles, tiles(&[a; 4], &[a; 4]));
             assert_eq!(inventory.routed_abi, Fitq2RoutedAbi::Slots);
         }
+        Ok(())
+    }
+
+    /// #1157: the forms only some families take. The embedding and the head are dense weights, the head's
+    /// signs are in use, and the encoded vision tower with its signs takes no memory.
+    #[test]
+    fn inventory_counts_every_form() -> anyhow::Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::generate_every_form;
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
+        let dir = tempfile::tempdir()?;
+        generate_every_form(dir.path(), serde_json::json!({"model_type":"hy_v4_flash","num_hidden_layers":1}), |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let inventory = inventory(&view, &PlanOptions::default(), None)?;
+        let embedding = 128 * 2 + 128 * 256;
+        let head = 128 * 4 + 24576; // [128, 256] at 6 bits, no output signs
+        let core = 128 * 4 + 128 / 8 + 24576;
+        assert_eq!(inventory.dense_bytes, embedding + head + core);
+        assert_eq!(inventory.input_sign_bytes, 2 * 256 / 8);
+        assert_eq!(inventory.exact_bytes, 2 * (256 + 16 * 3 * 4 * 4));
+        // q_proj [128, 256], fc1 [144, 128], fc2 [128, 144]: 144 signs take five words.
+        let vision = (512 + 16 + 24576) + (576 + 20 + 13824) + (512 + 16 + 13824);
+        assert_eq!(inventory.inactive_bytes, vision + 16 + 20 + 32);
+        assert_eq!(inventory.routed_bytes, 0);
         Ok(())
     }
 

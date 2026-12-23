@@ -1,0 +1,222 @@
+use super::super::fixture::{generate_every_form, linear_record, open_package, signs_record, write_package, PartSpec, EVERY_FORM};
+use super::*;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+const HEAD: &str = "lm_head.weight";
+const EMBEDDING: &str = "model.embed_tokens.weight";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn bf16(bytes: &[u8]) -> Vec<u16> {
+    bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+}
+
+fn read(source: &Bf16Rows, range: Range<usize>) -> Result<Vec<u8>> {
+    let mut out = vec![0; range.len() * source.shape()[1] * 2];
+    source.read_into(range, &mut out)?;
+    Ok(out)
+}
+
+fn all(source: &Bf16Rows) -> Vec<u8> {
+    read(source, 0..source.shape()[0]).unwrap()
+}
+
+fn head(code: &str, shape: [usize; 2]) -> (tempfile::TempDir, Bf16Rows) {
+    let dir = tempfile::tempdir().unwrap();
+    write_package(dir.path(), json!({}), vec![
+        ("HEAD.in", -1, signs_record(shape[1], 128, 21)),
+        (HEAD, -1, linear_record(code, shape, [128, 1], "HEAD.in", 22)),
+    ], |_| {});
+    let rows = Bf16Rows::open(dir.path(), &open_package(dir.path(), EVERY_FORM).unwrap(), HEAD).unwrap();
+    (dir, rows)
+}
+
+/// An unrotated `u8` matrix with the given parts, all input signs positive except value 1.
+fn plain_head(rows: usize, u8s: Vec<u8>, s_row: Vec<f32>) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    let signs = (json!({"kind":"signs","role":"signs","n":128,"block":128,"shape":[128]}),
+        vec![PartSpec("bits", "U32", vec![4], (0..4u32).flat_map(|i| (u32::from(i == 0) << 1).to_le_bytes()).collect())]);
+    let record = (json!({"kind":"plain8","role":"head","shape":[rows,128],"rot_in":128,"rot_out":1,"sign_in":"HEAD.in"}),
+        vec![PartSpec("s_row", "F32", vec![rows], s_row.into_iter().flat_map(f32::to_le_bytes).collect()),
+            PartSpec("u8", "U8", vec![rows, 128], u8s)]);
+    write_package(dir.path(), json!({}), vec![("HEAD.in", -1, signs), (HEAD, -1, record)], |_| {});
+    read(&Bf16Rows::open(dir.path(), &open_package(dir.path(), EVERY_FORM)?, HEAD)?, 0..rows)
+}
+
+fn embedding_rows(shape: [usize; 2], scales: &[u16], u8s: &[u8]) -> Result<(tempfile::TempDir, Bf16Rows)> {
+    let dir = tempfile::tempdir()?;
+    let record = (json!({"kind":"int8row","role":"embedding","shape":shape}),
+        vec![PartSpec("scale", "F16", vec![shape[0]], scales.iter().flat_map(|s| s.to_le_bytes()).collect()),
+            PartSpec("u8", "U8", shape.to_vec(), u8s.to_vec())]);
+    write_package(dir.path(), json!({}), vec![(EMBEDDING, -1, record)], |_| {});
+    let rows = Bf16Rows::open(dir.path(), &open_package(dir.path(), EVERY_FORM)?, EMBEDDING)?;
+    Ok((dir, rows))
+}
+
+fn embedding(shape: [usize; 2], scales: &[u16], u8s: &[u8]) -> Result<Vec<u8>> {
+    Ok(all(&embedding_rows(shape, scales, u8s)?.1))
+}
+
+#[test]
+fn int8row_matches_hand_computed_values() {
+    // F16 scales 1, -0.5, 2^-24 (the smallest subnormal) and 1 + 2^-10.
+    let out = embedding([4, 3], &[0x3c00, 0xb800, 0x0001, 0x3c01],
+        &[0, 128, 255, 0, 129, 192, 129, 127, 0, 129, 0, 255]).unwrap();
+    assert_eq!(bf16(&out), [
+        0xc300, 0x0000, 0x42fe, // -128, 0, 127
+        0x4280, 0xbf00, 0xc200, // 64, -0.5, -32
+        0x3380, 0xb380, 0xb700, // 2^-24, -2^-24, -2^-17
+        0x3f80, 0xc300, 0x42fe, // 1.0009765625 and its multiples round to 1, -128 and 127
+    ]);
+    // Halfway cases go to even: 1 + 1.5 / 128 up to 1 + 2 / 128, and 1 + 0.5 / 128 down to 1.
+    let out = embedding([2, 1], &[0x3c0c, 0x3c04], &[129, 129]).unwrap();
+    assert_eq!(bf16(&out), [0x3f82, 0x3f80]);
+    for scale in [0x0000u16, 0x8000, 0x7c00, 0x7e00] {
+        let error = embedding([2, 1], &[0x3c00, scale], &[1, 1]).unwrap_err().to_string();
+        assert!(error.contains(EMBEDDING) && error.contains("scale of row 1"), "{scale:#x}: {error}");
+    }
+}
+
+#[test]
+fn head_input_rotation_matches_hand_computed_values() {
+    // Row 0 holds 1 at input 0: every output is 1 / sqrt(128). Row 1 holds 1 at input 1: the signs alternate.
+    // Row 2 has row scale -2. Input 1 has a negative sign.
+    let mut u8s = vec![128u8; 128 * 128];
+    (u8s[0], u8s[128 + 1], u8s[2 * 128]) = (129, 129, 129);
+    let mut s_row = vec![1f32; 128];
+    s_row[2] = -2.0;
+    let out = bf16(&plain_head(128, u8s.clone(), s_row.clone()).unwrap());
+    let (one, two) = (0x3db5u16, 0x3e35u16); // 0.08838835 and 0.1767767
+    for k in 0..128 {
+        let flip = if k == 1 { 0x8000 } else { 0 };
+        assert_eq!(out[k], one ^ flip, "row 0 input {k}");
+        assert_eq!(out[128 + k], one ^ flip ^ if k % 2 == 1 { 0x8000 } else { 0 }, "row 1 input {k}");
+        assert_eq!(out[256 + k], two ^ 0x8000 ^ flip, "row 2 input {k}");
+        assert_eq!(out[384 + k] & 0x7fff, 0, "row 3 input {k}");
+    }
+    for scale in [0.0, f32::INFINITY, f32::NAN, f32::from_bits(1)] {
+        s_row[5] = scale;
+        let error = plain_head(128, u8s.clone(), s_row.clone()).unwrap_err().to_string();
+        assert!(error.contains(HEAD) && error.contains("scale of row 5"), "{scale}: {error}");
+    }
+}
+
+/// A normal row scale whose values, or only their rounding, leave BF16.
+#[test]
+fn values_outside_bf16_are_refused_by_row() {
+    let refused = |result: Result<Vec<u8>>, row: usize| {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains(HEAD) && error.contains(&format!("row {row} has values outside the range of BF16")), "{error}");
+    };
+    // plain8, row 5. One value overflows to infinity; two of them cancel to NaN in the rotation.
+    for values in [&[255u8][..], &[255, 255]] {
+        let (mut u8s, mut s_row) = (vec![128u8; 128 * 128], vec![1f32; 128]);
+        u8s[5 * 128..][..values.len()].copy_from_slice(values);
+        s_row[5] = f32::MAX;
+        refused(plain_head(128, u8s, s_row), 5);
+    }
+    // Every input 1: output 0 is the scale times sqrt(128). 3.38e38 rounds to a finite BF16, 3.40e38 does not.
+    let sum = |value: f32| {
+        let (mut u8s, mut s_row) = (vec![128u8; 128 * 128], vec![1f32; 128]);
+        u8s[7 * 128..][..128].fill(129);
+        s_row[7] = value / 128f32.sqrt();
+        plain_head(128, u8s, s_row)
+    };
+    assert_eq!(bf16(&sum(3.38e38).unwrap())[7 * 128], 0x7f7e);
+    refused(sum(3.40e38), 7);
+
+    // Packed, row 37 of a range that starts at 32.
+    let dir = tempfile::tempdir().unwrap();
+    let (record, mut parts) = linear_record("fq6", [128, 128], [128, 1], "HEAD.in", 22);
+    parts[0].3[37 * 4..][..4].copy_from_slice(&f32::MAX.to_le_bytes());
+    write_package(dir.path(), json!({}), vec![
+        ("HEAD.in", -1, signs_record(128, 128, 21)), (HEAD, -1, (record, parts)),
+    ], |_| {});
+    let source = Bf16Rows::open(dir.path(), &open_package(dir.path(), EVERY_FORM).unwrap(), HEAD).unwrap();
+    refused(read(&source, 32..64), 37);
+    read(&source, 48..64).unwrap();
+
+    // int8row cannot overflow: the largest F16 scale times -128 is far inside BF16.
+    assert_eq!(bf16(&embedding([1, 1], &[0x7bff], &[0]).unwrap()), [0xcb00]);
+}
+
+/// Every head code against MCQ's reference decoder (`quantization/tests/test_mcq_fitq2.py` writes the file).
+#[test]
+fn head_rows_match_the_reference_decoder() {
+    let golden: Value = serde_json::from_str(include_str!("../../../tests/fixtures/fitq2_rows_golden.json")).unwrap();
+    assert_eq!(golden.as_object().unwrap().len(), 6);
+    for (name, want) in golden.as_object().unwrap() {
+        if name != "plain8" {
+            let (marker, count, unit_bits) = code(name).unwrap();
+            let tile_code = tile_code(marker).unwrap();
+            assert_eq!((tile_code.words, unit(marker).unwrap().to_bits()), (count, unit_bits), "{name}");
+            let tile: Vec<u32> = (0..count as u32).map(|i| super::super::fixture::payload_word(22, i)).collect();
+            assert_eq!(hex(&decode_tile(tile_code, &tile)), want["tile"].as_str().unwrap(), "{name}: tile");
+        }
+        let (_dir, source) = head(name, [128, 256]);
+        let out = all(&source);
+        for (row, want) in want["rows"].as_object().unwrap() {
+            let row: usize = row.parse().unwrap();
+            assert_eq!(hex(&out[row * 512..][..512]), want.as_str().unwrap(), "{name}: row {row}");
+        }
+        assert_eq!(hex(&Sha256::digest(&out)), want["sha256"].as_str().unwrap(), "{name}: all rows");
+    }
+}
+
+/// The two halves of a 2-card split, and any other run of rows, are the same rows, also across a chunk.
+#[test]
+fn ranges_are_rows_of_the_whole_matrix() {
+    let rows = CHUNK_ROWS + 128;
+    let scales: Vec<u16> = (0..rows as u16).map(|i| 0x2c00 + i).collect();
+    let u8s: Vec<u8> = (0..rows * 128).map(|i| (i % 251) as u8).collect();
+    for name in ["fq6", "fq5p5", "plain8", "int8row"] {
+        let (_dir, source) = if name == "int8row" {
+            embedding_rows([rows, 128], &scales, &u8s).unwrap()
+        } else {
+            head(name, [rows, 128])
+        };
+        assert_eq!(source.shape(), [rows, 128]);
+        let whole = all(&source);
+        for range in [0..rows / 2, rows / 2..rows, 16..48, CHUNK_ROWS - 16..CHUNK_ROWS + 16, 64..64] {
+            let mut out = vec![0; range.len() * 256];
+            source.read_into(range.clone(), &mut out).unwrap();
+            assert!(out == whole[range.start * 256..range.end * 256], "{name}: {range:?}");
+        }
+        let mut out = vec![0; 16 * 256];
+        assert_eq!(source.read_into(8..24, &mut out).is_ok(), !name.starts_with("fq"), "{name}");
+        assert!(source.read_into(rows - 8..rows + 8, &mut out).is_err());
+        assert!(source.read_into(0..32, &mut out).is_err(), "{name}: short output");
+    }
+}
+
+#[test]
+fn only_the_embedding_and_the_head_are_decoded() {
+    let dir = tempfile::tempdir().unwrap();
+    generate_every_form(dir.path(), json!({}), |_| {});
+    let manifest = open_package(dir.path(), EVERY_FORM).unwrap();
+    for name in [EMBEDDING, HEAD] {
+        assert_eq!(Bf16Rows::open(dir.path(), &manifest, name).unwrap().shape(), [128, 256]);
+    }
+    for name in ["model.layers.0.self_attn.o_proj.weight", "vit.layers.0.q_proj.weight", "vit.patch.weight", "missing"] {
+        let error = Bf16Rows::open(dir.path(), &manifest, name).unwrap_err().to_string();
+        assert!(error.contains(name), "{error}");
+    }
+}
+
+/// Time of the real head and embedding sizes on one thread: `--ignored --nocapture` in a release build.
+#[test]
+#[ignore = "writes 0.65 GB and measures"]
+fn full_size_time() {
+    let start = std::time::Instant::now();
+    let (_dir, source) = head("fq6", [120832, 3072]);
+    println!("write {:?}", start.elapsed());
+    let start = std::time::Instant::now();
+    let mut out = vec![0; 1024 * 3072 * 2];
+    for row in (0..120832).step_by(1024) {
+        source.read_into(row..row + 1024, &mut out).unwrap();
+    }
+    println!("decode {:?}", start.elapsed());
+}

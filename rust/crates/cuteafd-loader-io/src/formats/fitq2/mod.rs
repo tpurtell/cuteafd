@@ -1,6 +1,8 @@
 //! FITQ 2.0 metadata and on-load layout transforms.
 mod integrity;
 pub use integrity::parse as unique_json;
+mod rows;
+pub use rows::Bf16Rows;
 pub mod slots;
 mod storage;
 pub mod transform;
@@ -25,7 +27,7 @@ use crate::SafetensorsTensorMetadata;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 pub const MANIFEST: &str = "fitq_manifest.json";
 pub const ADDENDUM: &str = "cuteafd.json";
@@ -87,6 +89,56 @@ pub enum Kind {
     Exact,
     Signs,
     Linear { marker: u32, sign_in: String },
+    /// A head without output rotation (`rot_out` 1). No program runs it: [`Bf16Rows`] decodes it.
+    InputRotated { marker: u32, sign_in: String },
+    /// An embedding of 8 bits per value and one scale per row. [`Bf16Rows`] decodes it.
+    Int8Row,
+    /// Stored, but never read: an encoded matrix of a part the engine takes from another checkpoint, or
+    /// the input signs that only such matrices use.
+    Unused,
+}
+
+/// The forms an engine takes beyond [`Kind::Exact`] and [`Kind::Linear`]. A package that holds any other is
+/// refused by name, so the default refuses all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Forms {
+    /// The embedding as `int8row`, read as [`Kind::Int8Row`].
+    pub int8row_embedding: bool,
+    /// An encoded head without output rotation, read as [`Kind::InputRotated`].
+    pub input_rotated_head: bool,
+    /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
+    pub unused: Option<&'static str>,
+}
+
+impl Forms {
+    fn unused(self, name: &str) -> bool {
+        self.unused.is_some_and(|prefix| name.starts_with(prefix))
+    }
+}
+
+/// The records of a package that its own specs depend on.
+struct Package<'a> {
+    tensors: &'a Value,
+    embedding: &'a str,
+    head: &'a str,
+    forms: Forms,
+    /// Input signs that only unused matrices link to.
+    unused_signs: BTreeSet<&'a str>,
+}
+
+impl<'a> Package<'a> {
+    fn new(root: &'a Value, forms: Forms) -> Self {
+        let tensors = &root["tensors"];
+        let (mut unused_signs, mut used) = (BTreeSet::new(), BTreeSet::new());
+        for (name, record) in tensors.as_object().into_iter().flatten() {
+            if let Some(link) = record["sign_in"].as_str() {
+                if forms.unused(name) { &mut unused_signs } else { &mut used }.insert(link);
+            }
+        }
+        let name = |key: &str| root["meta"]["names"][key].as_str().unwrap_or_default();
+        unused_signs.retain(|link| !used.contains(link));
+        Self { tensors, embedding: name("embedding"), head: name("head"), forms, unused_signs }
+    }
 }
 #[derive(Debug)]
 pub struct Record {
@@ -149,9 +201,16 @@ pub fn check_slice(n: usize, k: usize) -> Result<()> {
     Ok(())
 }
 
+/// The width of a rotation of `size` values: a power of two that divides it, 1 for none.
+fn rotation(r: &Value, field: &str, size: usize) -> Result<usize> {
+    r[field].as_u64().map(|n| n as usize).filter(|n| n.is_power_of_two() && size % n == 0)
+        .with_context(|| format!("invalid {field} for {size} values"))
+}
+
 type Specs<'a> = Vec<(&'static str, &'a str, Vec<usize>)>;
-fn specs<'a>(r: &'a Value, shape: &[usize], tensors: &Value) -> Result<(Kind, Specs<'a>)> {
+fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -> Result<(Kind, Specs<'a>)> {
     let kind = r["kind"].as_str().context("missing kind")?;
+    let unused = package.forms.unused(name);
     let fields = r.as_object().context("expected tensor record")?;
     let (extra, kind, parts): (&[&str], _, _) = match kind {
         "exact" => (
@@ -167,35 +226,51 @@ fn specs<'a>(r: &'a Value, shape: &[usize], tensors: &Value) -> Result<(Kind, Sp
             let [n] = shape else {
                 bail!("invalid signs shape")
             };
-            ensure!(
-                *n > 0 && n % 128 == 0 && r["block"] == 128 && r["n"] == *n,
-                "invalid signs block or length"
-            );
+            let unused = package.unused_signs.contains(name);
+            ensure!(*n > 0 && r["n"] == *n, "invalid signs length");
+            if unused {
+                rotation(r, "block", *n)?;
+            } else {
+                ensure!(n % 128 == 0 && r["block"] == 128, "invalid signs block or length");
+            }
             (
                 &["block", "n"],
-                Kind::Signs,
-                vec![("bits", "U32", vec![n / 32])],
+                if unused { Kind::Unused } else { Kind::Signs },
+                vec![("bits", "U32", vec![n.div_ceil(32)])],
             )
         }
         "packed" | "plain8" => {
             let [n, k] = shape else {
                 bail!("invalid linear shape")
             };
-            check_slice(*n, *k)?;
-            ensure!(
-                r["rot_in"] == 128 && r["rot_out"] == 128,
-                "FITQ requires rot_in=rot_out=128"
-            );
-            let link = r["sign_in"].as_str().context("missing sign_in")?;
-            let sign = &tensors[link];
-            ensure!(
-                sign["kind"] == "signs" && sign["block"] == 128 && sign["n"] == *k,
-                "invalid sign_in {link}"
-            );
-            let mut parts = vec![
-                ("s_row", "F32", vec![*n]),
-                ("out_signs", "U32", vec![n / 32]),
-            ];
+            let (rot_in, rot_out) = if unused {
+                ensure!(*n > 0 && *k > 0 && n % 16 == 0 && k % 16 == 0, "invalid linear shape {shape:?}");
+                (rotation(r, "rot_in", *k)?, rotation(r, "rot_out", *n)?)
+            } else {
+                check_slice(*n, *k)?;
+                let head = package.forms.input_rotated_head && name == package.head && r["rot_out"] == 1;
+                ensure!(
+                    r["rot_in"] == 128 && (r["rot_out"] == 128 || head),
+                    "FITQ requires rot_in=rot_out=128, found rot_in={} rot_out={}", r["rot_in"], r["rot_out"]
+                );
+                (128, if head { 1 } else { 128 })
+            };
+            let link = if rot_in == 1 {
+                ensure!(r["sign_in"].is_null(), "input signs without an input rotation");
+                ""
+            } else {
+                let link = r["sign_in"].as_str().context("missing sign_in")?;
+                let sign = &package.tensors[link];
+                ensure!(
+                    sign["kind"] == "signs" && sign["block"] == rot_in && sign["n"] == *k,
+                    "invalid sign_in {link}"
+                );
+                link
+            };
+            let mut parts = vec![("s_row", "F32", vec![*n])];
+            if rot_out > 1 {
+                parts.push(("out_signs", "U32", vec![n.div_ceil(32)]));
+            }
             let (extra, marker): (&[&str], _) = if kind == "packed" {
                 ensure!(
                     r["tile_order"] == "input_major" && r["effort"].is_string(),
@@ -223,14 +298,21 @@ fn specs<'a>(r: &'a Value, shape: &[usize], tensors: &Value) -> Result<(Kind, Sp
                 parts.push(("u8", "U8", shape.to_vec()));
                 (&["rot_in", "rot_out", "sign_in"], 8)
             };
-            (
-                extra,
-                Kind::Linear {
-                    marker,
-                    sign_in: link.to_owned(),
-                },
-                parts,
-            )
+            let sign_in = link.to_owned();
+            let kind = if unused {
+                Kind::Unused
+            } else if rot_out == 1 {
+                ensure!(rows::decodes(marker), "a head without output rotation has no decoder for code {}", r["code"]);
+                Kind::InputRotated { marker, sign_in }
+            } else {
+                Kind::Linear { marker, sign_in }
+            };
+            (extra, kind, parts)
+        }
+        "int8row" if package.forms.int8row_embedding && name == package.embedding => {
+            let &[rows, cols] = shape else { bail!("invalid int8row shape") };
+            ensure!(rows > 0 && cols > 0, "invalid int8row shape {shape:?}");
+            (&[], Kind::Int8Row, vec![("scale", "F16", vec![rows]), ("u8", "U8", shape.to_vec())])
         }
         _ => bail!("storage kind {kind} is not supported by this engine"),
     };
@@ -276,9 +358,11 @@ fn check_addendum(bytes: &[u8], weights: &str) -> Result<Value> {
 }
 
 impl Manifest {
-    /// The caller binds the same metadata buffers to the checkpoint identity.
+    /// The caller binds the same metadata buffers to the checkpoint identity. `forms` is what the
+    /// engine of this package's model takes.
     pub fn read(
         snapshot: &Path,
+        forms: Forms,
         manifest: &[u8],
         index: &[u8],
         addendum: Option<&[u8]>,
@@ -320,7 +404,7 @@ impl Manifest {
         let addendum = addendum
             .map(|b| check_addendum(b, &weights_sha256))
             .transpose()?;
-        let records = storage::read(snapshot, &root, &unique_json(index)?)?;
+        let records = storage::read(snapshot, &root, &unique_json(index)?, forms)?;
         Ok(Self {
             records,
             a8,
