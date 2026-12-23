@@ -22,6 +22,10 @@ impl<'a> DenseRank<'a> {
             "GLM Flash FITQ requires one MTP layer"
         );
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+        ensure!(
+            !bf16_head(view),
+            "{HEAD}: the GLM Flash FITQ MTP drafter needs a head it can run encoded, not one in BF16"
+        );
         let root = format!("model.language_model.layers.{}", cfg.layers);
         let prefix = format!("{root}.");
         let h = cfg.hidden;

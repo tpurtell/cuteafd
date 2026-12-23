@@ -471,9 +471,14 @@ fn admit_target<'a>(
         !input.representation.kda_fp8
             && !input.representation.output_shard
             && input.representation.head
-                == cuteafd_loader_placement::family_options::GlmfHeadFormat::Auto
-            && !input.blas_head.bf16(),
+                == cuteafd_loader_placement::family_options::GlmfHeadFormat::Auto,
         "GLM Flash FITQ dense admission requires the native core and vocabulary head"
+    );
+    let bf16_head = crate::plan::families::glm5_flash::fitq2::bf16_head(view);
+    ensure!(
+        input.blas_head.bf16() == bf16_head,
+        "GLM Flash FITQ: the BLAS head route goes with a BF16 head, which this package {}",
+        if bf16_head { "has" } else { "does not have" }
     );
     // Apply the same two-GPU contract as the launch planner before building
     // either whole-MLA profile. TP1 uses Heads with whole tensors.
@@ -1131,6 +1136,56 @@ mod tests {
                 .map(|a| (a.location, a.bytes)).collect::<Vec<_>>();
             let want = card.map(|gpu| (p::Location::coordinator(gpu as u8), TOWER));
             assert_eq!(tower, want.into_iter().collect::<Vec<_>>());
+        }
+        Ok(())
+    }
+
+    /// The solver sees a head without output rotation as a BF16 one, with the BLAS head route. The route and the head
+    /// must go together.
+    #[test]
+    fn glmf_fitq2_head_without_output_rotation_is_admitted_as_bf16() -> Result<()> {
+        use crate::plan::families::glm5_flash::fitq2::store_head;
+        use p::serving::BlasHead;
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?];
+        for dir in &dirs {
+            generate_with_geometry(dir.path(), 512, 8192)?;
+        }
+        store_head(dirs[0].path(), false);
+        store_head(dirs[1].path(), true);
+        for ranks in [1, 2] {
+            let admit = |dir: &std::path::Path, route: BlasHead| -> Result<_> {
+                let source = PlanInput::open_with_families(dir, crate::FAMILIES)?;
+                let view = source.checkpoint().view.as_ref().unwrap();
+                let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+                let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
+                input.blas_head = route;
+                input.spark_ranks = 0;
+                input.prefill_lanes = 1;
+                input.drafter_bytes = 0;
+                input.drafter_weights = ResidentWeights(0);
+                input.experts.clear();
+                input.expert_workspace = 0;
+                input.tp2_workspace = [0; 2];
+                let rtx = Rtx {
+                    devices: &[0, 1][..ranks],
+                    policy: Policy::Exact.into(),
+                    requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                };
+                let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+                Ok(admit_rtx(view, input, 188, rtx, process)?.0)
+            };
+            let [bf16, plain] = [admit(dirs[0].path(), BlasHead::TensorLt)?, admit(dirs[1].path(), BlasHead::TensorLt)?];
+            assert_eq!(bf16.solved.decisions, plain.solved.decisions);
+            let on_cards = |admitted: &AdmittedGlmf| {
+                admitted.solved.facts.allocations.iter()
+                    .filter(|a| matches!(a.location.device, p::Device::Coordinator(_)))
+                    .map(|a| (a.id.clone(), a.bytes, format!("{:?}", a.location))).collect::<Vec<_>>()
+            };
+            assert_eq!(on_cards(&bf16), on_cards(&plain));
+            for (dir, route) in [(&dirs[0], BlasHead::Native), (&dirs[1], BlasHead::Native), (&dirs[2], BlasHead::TensorLt)] {
+                let error = admit(dir.path(), route).err().context("admitted a head on the wrong route")?;
+                assert!(format!("{error:#}").contains("the BLAS head route goes with a BF16 head"), "{error:#}");
+            }
         }
         Ok(())
     }

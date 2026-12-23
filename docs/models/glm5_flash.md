@@ -89,10 +89,12 @@ routers, embeddings, the vision tower and routed experts unchanged.
 The v6 original max comparison used FP8-QK MLA attention. The v7 study
 compares every view with the same attention settings as the K8 base.
 
-FITQ 2.0 uses FP32 row scales. Every matrix rotates inputs and outputs in blocks of 128.
+FITQ 2.0 uses FP32 row scales. Every matrix rotates inputs and outputs in blocks of 128,
+except a head that may have no output rotation.
 The loader rejects other FITQ input rotation sizes.
 The token embedding has no rotation: a package holds it as BF16 or as `int8row`, 8 bits per value and one F16 scale
-per row. `int8row` is decoded to BF16 while loading, so it takes the memory of a BF16 embedding on the card.
+per row. `int8row` and a head without output rotation are decoded to BF16 while loading, so they take the memory of
+a BF16 matrix on the card. The MTP drafter does not run with such a head.
 Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
 dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
 and do not share.

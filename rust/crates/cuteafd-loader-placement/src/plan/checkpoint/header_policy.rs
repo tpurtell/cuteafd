@@ -619,7 +619,7 @@ pub fn fitq2_forms(config: &Value) -> Forms {
         Some(HeaderFamily::Hy4Flash) => {
             Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit.") }
         }
-        Some(HeaderFamily::Glm5Flash) => Forms { int8row_embedding: true, ..Forms::default() },
+        Some(HeaderFamily::Glm5Flash) => Forms { int8row_embedding: true, input_rotated_head: true, unused: None },
         _ => Forms::default(),
     }
 }
@@ -631,7 +631,7 @@ mod tests {
     use cuteafd_loader_io::formats::fitq2::{fixture::generate_every_form, Kind};
     use serde_json::json;
 
-    /// Hy4-flash takes every form and GLM Flash the embedding. The others refuse each one for its own reason.
+    /// Hy4-flash takes every form, and GLM Flash those of the vocabulary. The others refuse each one for its own reason.
     #[test]
     fn fitq2_forms_are_stated_per_family() {
         const FORMS: [(&str, &str); 4] = [
@@ -667,14 +667,14 @@ mod tests {
             }
         }
         let glm_flash = json!({"architectures":["Glm5NextForConditionalGeneration"]});
-        assert_eq!(fitq2_forms(&glm_flash), Forms { int8row_embedding: true, ..Forms::default() });
-        for (form, reason) in &FORMS[1..] {
+        assert_eq!(fitq2_forms(&glm_flash), Forms { int8row_embedding: true, input_rotated_head: true, unused: None });
+        for (form, reason) in &FORMS[2..] {
             let error = format!("{:#}", open(&glm_flash, Some(form)).err().unwrap());
             assert!(error.contains(form) && error.contains(reason), "{form}: {error}");
         }
         // Hy4-flash reads the same records; only the parts of the removed ones then have no owner. Such signs it
         // takes only with their matrix, so from the whole package above.
-        for (config, forms) in [(&hy4_flash, &FORMS[..3]), (&glm_flash, &FORMS[..1])] {
+        for (config, forms) in [(&hy4_flash, &FORMS[..3]), (&glm_flash, &FORMS[..2])] {
             for (form, _) in forms {
                 let error = format!("{:#}", open(config, Some(form)).err().unwrap());
                 assert!(error.contains("orphan weight_map entry"), "{form}: {error}");

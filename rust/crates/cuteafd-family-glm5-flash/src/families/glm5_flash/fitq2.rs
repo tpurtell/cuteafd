@@ -11,13 +11,14 @@ use crate::shared::{
         stage_dense_projections, stage_exact_tensors, stage_routed_layer, take_dense_weights,
     },
     memory::{
+        DeviceAllocation,
         device::{Allocation, Device},
         weight_arena::DeviceWeightArena,
     },
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
-    DenseRank, layer_leaf, routed_programs,
+    DenseRank, HEAD, layer_leaf, routed_programs,
 };
 pub use routed::load_routed;
 use std::collections::BTreeMap;
@@ -467,9 +468,14 @@ fn load_dense<'a>(
         "GLM Flash FITQ exact views differ from plan"
     );
     let (head, layers) = bind(plan, weights, stats)?;
+    // BF16 in the package, or decoded to it. An encoded head is not among the exact views.
+    let head = match exact.remove(HEAD) {
+        Some(rows) => Some(GlmfHead::Bf16(DeviceAllocation::from_allocation(rows))),
+        None => head.map(GlmfHead::K6),
+    };
     Ok(DenseWeights {
         mtp_routed,
-        head: head.map(GlmfHead::K6),
+        head,
         layers,
         exact,
         stats,
@@ -751,6 +757,40 @@ mod tests {
                     let [bf16, int8] = [mount(&views[0])?, mount(&views[1])?];
                     assert!(bf16 == int8, "{ranks} cards, card {rank}, embedding on {home}");
                     assert!(int8.get(EMBEDDING) == (rank == home).then_some(&rows));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first card gets a head without output rotation as the BF16 head it stands for, and the other card none.
+    #[test]
+    fn glmf_fitq2_head_without_output_rotation_mounts_as_bf16() -> Result<()> {
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::store_head;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for id in 0..2 {
+            fixture.configure_memory(&library, id, 1 << 30)?;
+        }
+        fixture.immediate_copies(&library)?;
+        for encoded in [false, true] {
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            generate_dense_checkpoint(dir.path())?;
+            let rows = store_head(dir.path(), encoded);
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+                let device = Device { library: &library, id: rank as i32 };
+                let plan = DenseRank::prepared(&view, rank, ranks, None, 0)?.unwrap();
+                let arena = DeviceWeightArena::new(device, plan.layout().clone(), crate::shared::memory::TEST_ARENA)?;
+                let mounted = load_dense(&plan, device, &arena)?;
+                assert!(!mounted.exact.contains_key(HEAD));
+                match &mounted.head {
+                    Some(GlmfHead::Bf16(head)) if rank == 0 => {
+                        let mut got = vec![0; head.buffer.bytes];
+                        library.copy_d2h_quiescent(&mut got, head.buffer)?;
+                        assert!(got == rows, "encoded {encoded}, {ranks} cards");
+                    }
+                    head => assert!(head.is_none() && rank == 1, "encoded {encoded}, card {rank} of {ranks}"),
                 }
             }
         }
