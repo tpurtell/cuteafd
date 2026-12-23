@@ -1430,6 +1430,7 @@ encoder_rank=-1
 encoder_hash=
 encoder_port=$((EXPERT_PORT + 100))
 vision_args=()
+serve_vision="$VISION"
 if [[ "$VISION" != off ]]; then
   encoder_plan="$count_plan"
   encoder_kind="$(jq -r '.encoder.kind.kind // "off"' <<<"$encoder_plan")"
@@ -1443,8 +1444,10 @@ if [[ "$VISION" != off ]]; then
       encoder_peer="$(IFS=,; echo "${encoder_peers[*]}")"
       vision_args=(--vision-peers "$encoder_peer" --encoder-plan-hash "$encoder_hash" --encoder-revision "$RELEASE_MODEL_REVISION") ;;
     rtx)
-      [[ "$(jq -er '.encoder.kind.gpu' <<<"$encoder_plan")" == 0 ]] ||
-        release_die "V4.1 local vision currently requires RTX0; use VISION=rtx:0 or auto" ;;
+      encoder_rank="$(jq -er '.encoder.kind.gpu' <<<"$encoder_plan")"
+      [[ "$encoder_rank" =~ ^[01]$ && "$encoder_rank" -lt "$RELEASE_RTX_GPUS" ]] ||
+        release_die "invalid V4.1 vision GPU $encoder_rank for $RELEASE_RTX_GPUS RTX"
+      serve_vision="rtx:$encoder_rank" ;;
     *) release_die "vision placement unavailable; use VISION=off or provide tower headroom" ;;
   esac
   echo "  vision placement: $encoder_kind rank=$encoder_rank hash=$encoder_hash"
@@ -1452,7 +1455,7 @@ fi
 
 start_coordinator() {
 echo "== starting native RTX coordinator =="
-local -a args=(--vision "$VISION" --audio "$AUDIO" serve-native "${attention_precision_args[@]}" "${vision_args[@]}" --snapshot "$v41_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so --rtx-gpus "$RELEASE_RTX_GPUS" --embedding-placement "$EMBEDDING" --listen "$ADDR" --prefill-batch-tokens "$PREFILL_BATCH_TOKENS" --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --max-context-tokens "$MAX_CONTEXT_TOKENS" --max-output-tokens "$MAX_OUTPUT_TOKENS" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
+local -a args=(--vision "$serve_vision" --audio "$AUDIO" serve-native "${attention_precision_args[@]}" "${vision_args[@]}" --snapshot "$v41_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so --rtx-gpus "$RELEASE_RTX_GPUS" --embedding-placement "$EMBEDDING" --listen "$ADDR" --prefill-batch-tokens "$PREFILL_BATCH_TOKENS" --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --max-context-tokens "$MAX_CONTEXT_TOKENS" --max-output-tokens "$MAX_OUTPUT_TOKENS" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
 [[ -z "$peers" ]] || args+=(--peers "$peers")
 case "$(get EXPERT_USAGE on)" in
   on) args+=(--expert-usage) ;;

@@ -499,7 +499,6 @@ pub(super) fn admit_startup(
             tracing::warn!(?planned, ?runtime,
                 "the plan's drafter differs from the runtime's; the rounding of its allocations is adopted after loading");
         }
-        startup.extend(target_owners.draft_load_phases(&draft)?);
         Some(draft)
     } else { None };
     let mut weight_arenas = target_layout.ranks.clone();
@@ -511,9 +510,13 @@ pub(super) fn admit_startup(
         let device = crate::families::deepseek_v41::v41_vision::VisionRuntime::device_bytes(catalog, 9216)? as u64;
         let scratch = resident::vision_scratch_requests();
         ensure!(device.checked_sub(arena.bytes() as u64) == Some(scratch.iter().sum()), "vision scratch differs from its plan");
-        target_owners.add_vision(owners::arena_demand(0, &arena))?;
-        target_owners.add_vision(Demand::listed(0, Category::Workspace, "vision scratch", scratch, Basis::Formula))?;
+        target_owners.add_vision(owners::arena_demand(args.vision_gpu, &arena))?;
+        target_owners.add_vision(Demand::listed(args.vision_gpu, Category::Workspace, "vision scratch", scratch, Basis::Formula))?;
         weight_arenas.push(arena);
+    }
+    // TP2 loads vision before dSpark. TP1 loads it afterwards, as tracked by TargetOwners.
+    if let Some(draft) = &draft {
+        startup.extend(target_owners.draft_load_phases(draft)?);
     }
     let fixed_demands = target_owners.fixed;
     let fixed = fixed_demands.iter().try_fold(0u64, |n, d|
@@ -1385,7 +1388,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             name: "V4.1 local vision".into(),
             process: "coordinator".into(),
             thread: "v41/blas/media".into(),
-            location: Location::coordinator(0),
+            location: Location::coordinator(args.vision_gpu),
             gemm: true,
             lt: false,
             lifetime: Lifetime::RESIDENT,
@@ -1482,7 +1485,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 gpus: ranks, decode_lanes: lanes, prefill_slots: prefill.waves, sparks: !args.peers.is_empty(),
                 draft_lanes: if draft_opt.is_some() { lanes.min(args.concurrency as u64) } else { 0 },
                 draft_pair: args.tp2_dspark_experts,
-                vision: local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()).then_some(0),
+                vision: local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()).then_some(usize::from(args.vision_gpu)),
                 host_cache: host.prefix_bytes > 0, expert_usage,
             }),
             draft: draft_opt,
@@ -2021,6 +2024,24 @@ mod admission_tests {
     }
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn native_vision_gpu_respects_local_topology_and_peers() -> anyhow::Result<()> {
+        use cuteafd_loader_plan::plan::MediaMode;
+        let dir = tempfile::tempdir()?;
+        let mut args = args(dir.path());
+        args.resolve_vision_gpu(MediaMode::Auto)?;
+        assert_eq!(args.vision_gpu, 0);
+        assert!(args.resolve_vision_gpu(MediaMode::Rtx(Some(1))).is_err());
+        args.rtx_gpus = 2;
+        args.resolve_vision_gpu(MediaMode::Rtx(Some(1)))?;
+        assert_eq!(args.vision_gpu, 1);
+        assert!(args.resolve_vision_gpu(MediaMode::Rtx(Some(2))).is_err());
+        args.vision_peers = Some("10.55.0.1:19541".into());
+        assert!(args.resolve_vision_gpu(MediaMode::Rtx(Some(1))).is_err());
+        args.resolve_vision_gpu(MediaMode::Spark(None))?;
+        Ok(())
+    }
 
     fn args(directory: &std::path::Path) -> crate::cli::NativeServeArgs {
         if !directory.join("model.safetensors.index.json").exists() {

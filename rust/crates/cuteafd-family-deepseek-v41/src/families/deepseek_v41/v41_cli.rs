@@ -55,6 +55,9 @@ pub struct NativeServeArgs {
     /// `spark` refuses `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub engram_placement: EngramPlacementArg,
+    /// Local device resolved from the global --vision flag before admission.
+    #[arg(skip)]
+    pub vision_gpu: u8,
     /// Checked Spark vision replicas; omitted for local RTX fallback.
     #[arg(long)]
     pub vision_peers: Option<String>,
@@ -181,6 +184,17 @@ pub struct NativeServeArgs {
 }
 
 impl NativeServeArgs {
+    pub fn resolve_vision_gpu(&mut self, vision: cuteafd_loader_plan::plan::MediaMode) -> anyhow::Result<()> {
+        use cuteafd_loader_plan::plan::MediaMode;
+        if let MediaMode::Rtx(rank) = vision {
+            anyhow::ensure!(self.vision_peers.is_none(), "RTX vision conflicts with --vision-peers");
+            let gpu = rank.unwrap_or(0);
+            anyhow::ensure!(gpu < self.rtx_gpus as usize, "vision GPU {gpu} outside --rtx-gpus {}", self.rtx_gpus);
+            self.vision_gpu = u8::try_from(gpu)?;
+        }
+        Ok(())
+    }
+
     pub fn adaptive_dspark(&self) -> bool {
         self.dspark && self.draft_length.draft_length.is_none()
     }

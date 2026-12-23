@@ -365,7 +365,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             &lib, &catalog, capacity, decode_rows, args.concurrency, lanes, draft_width, args.tp2_dspark_experts,
             64640, super::prefix::Arenas::draft_mark_bytes(snapshot_slots)?))?)
     } else { None };
-    // Vision and target snapshot copies use GPU0. These allocations precede KV sizing.
+    // Only target snapshots are pinned to GPU0. Both allocations precede KV sizing.
     // A local tower records on its owner thread and joins the coordinator group.
     let (mut vision, vision_push) = crate::families::deepseek_v41::v41_vision_encoder::Encoder::load_pushed(
         &args, &catalog, records.is_some())?;

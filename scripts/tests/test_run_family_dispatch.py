@@ -4622,6 +4622,22 @@ def test_family_hub_probes_use_only_fixture_paths(tmp_path: Path, monkeypatch, s
     assert f"{mount}:{mount}:ro" in result.stderr
 
 
+@pytest.mark.parametrize("mode,gpu", [("rtx:0", 0), ("rtx:1", 1), ("rtx", 1), ("auto", 1)])
+def test_v41_resolved_vision_gpu_reaches_coordinator(tmp_path: Path, mode: str, gpu: int) -> None:
+    result = _family_launch_result(
+        tmp_path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
+        f"RTX_GPUS=2\nCOORDINATOR_GPUS=0,1\nSPARK_COUNT=2\nVISION={mode}\n",
+        physical_gpus=(0, 1), extra_args=("--wip", "v41-vision-test"),
+        encoder_plan={"encoder": {"kind": {"kind": "rtx", "gpu": gpu}, "replicas": []}},
+    )
+    assert result.returncode == 0, result.stderr
+    plan = shlex.split(next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line))
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-native " in line))
+    assert plan[plan.index("--vision") + 1] == mode
+    assert serve[serve.index("--vision") + 1] == f"rtx:{gpu}"
+    assert "--vision-peers" not in serve
+
+
 def test_v41_reuses_the_bounded_snapshot_resolution(tmp_path: Path) -> None:
     """#692: the V4.1 planner and coordinator get the snapshot release_hub_mounts resolved under its
     bound; nothing resolves it again outside a timeout, so a mount that stops answering fails fast."""
