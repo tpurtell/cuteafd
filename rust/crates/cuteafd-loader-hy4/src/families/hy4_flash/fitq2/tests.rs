@@ -246,6 +246,13 @@ fn rename(records: &mut BTreeMap<String, Record>, from: &str, to: &str) {
     records.insert(to.into(), record);
 }
 
+/// Store a copy of the signs record `signs` as `name`.
+fn signs_as(records: &mut BTreeMap<String, Record>, signs: &str, name: &str) {
+    let copy = records[signs].clone();
+    assert!(copy.parts.contains_key("bits"));
+    records.insert(name.into(), copy);
+}
+
 #[test]
 fn a_package_that_is_not_hy4_flash_is_an_error() {
     type Edit = fn(&mut BTreeMap<String, Record>);
@@ -259,6 +266,18 @@ fn a_package_that_is_not_hy4_flash_is_an_error() {
         ("the package lacks model.dfly_layers.0.self_attn.q_b_proj.weight", |r| { r.remove(DRAFT_Q); }),
         ("the package lacks model.layers.3.mlp.experts.7.gate_up", |r| { r.remove(GATE_UP); }),
         ("the package lacks model.layers.3.mlp.experts.7.down", |r| { r.remove(DOWN); }),
+        // Encoded and unencoded parts of a tower.
+        ("the package lacks vit.layers.0.mlp.dense_h_to_4h.weight", |r| { r.remove(FC1); }),
+        ("the package lacks vit.layers.26.input_layernorm.bias", |r| { r.remove("vit.layers.26.input_layernorm.bias"); }),
+        // Signs under the name of a target tensor, an expert, a drafter norm, a vision norm and the confidence head.
+        ("model.norm.weight: holds input signs", |r| signs_as(r, "in.model.layers.2.self_attn.q_b_proj", NORM)),
+        ("experts.7.down: holds input signs", |r| signs_as(r, "in.model.layers.3.mlp.experts.7.down", DOWN)),
+        ("final_norm.weight: holds input signs",
+            |r| signs_as(r, "in.model.layers.2.self_attn.q_b_proj", "model.dfly_layers.final_norm.weight")),
+        ("vit.layers.0.input_layernorm.weight: holds input signs",
+            |r| signs_as(r, "in.vit.layers.0.mlp.dense_h_to_4h.weight", "vit.layers.0.input_layernorm.weight")),
+        ("confidence_head.proj.bias: holds input signs",
+            |r| signs_as(r, "in.vit.layers.0.mlp.dense_h_to_4h.weight", "model.dfly_layers.confidence_head.proj.bias")),
         ("model.extra.weight is not a tensor", |r| rename(r, NORM, "model.extra.weight")),
         ("model.dfly_layers.5.mlp.up_proj.weight is not a tensor",
             |r| rename(r, "model.dfly_layers.4.mlp.up_proj.weight", "model.dfly_layers.5.mlp.up_proj.weight")),
@@ -496,6 +515,15 @@ fn the_plan_shows_the_package_and_stays_planned() -> Result<()> {
     let (_dir, refused) = recoded("fq5p5", DOWN)?;
     let error = format!("{:#}", anyhow::Error::from(refused.err().context("fq5p5 has a routed program now")?));
     assert!(error.contains(&format!("{DOWN}: no routed program decodes fq5p5 (1 matrices use it)")), "{error}");
+    // Any other reason stands alone, even if the package has such a tensor.
+    let dir = tempfile::tempdir()?;
+    fixture::write_with(dir.path(), |record| (record == DOWN).then_some("fq5p5"), |_| {});
+    let three = PlanOptions {
+        layout: Some(cuteafd_loader_plan::plan::layout::LayoutOptions { rtx_bytes: vec![96 << 30; 3], ..Default::default() }), ..options.clone()
+    };
+    let refused = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?.plan_spark_count(&three, 6, Some(2)).err().unwrap();
+    let error = format!("{:#}", anyhow::Error::from(refused));
+    assert!(error.contains("one or two local RTX devices") && !error.contains(DOWN), "{error}");
     let (_dir, report) = recoded("fq6", DRAFT_Q)?;
     let report = report?;
     let text = render(&report);

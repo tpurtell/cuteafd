@@ -1174,6 +1174,23 @@ fn signs_shared_with_a_used_matrix_stay_signs() {
     assert_eq!(manifest.records["vit.layers.0.q_proj.weight"].kind, Kind::Unused);
 }
 
+/// The test writer pads a shard to 16 KiB. Every data size with four header lengths: in some the pad entry itself
+/// moves the data to the boundary.
+#[test]
+fn the_test_writer_pads_every_shard_size() {
+    let dir = tempfile::tempdir().unwrap();
+    for blocks in 1..=64 {
+        for length in [1, 65, 129, 193] {
+            let name = "n".repeat(length);
+            let record = json!({"kind":"exact","dtype":"BF16","role":"norm","shape":[128 * blocks]});
+            write_package(dir.path(), json!({}), vec![
+                (name.as_str(), -1, (record, vec![PartSpec("data", "BF16", vec![128 * blocks], Vec::new())])),
+            ], |_| {});
+            if let Err(error) = open_package(dir.path(), EVERY_FORM) { panic!("{blocks} blocks, name of {length}: {error:#}"); }
+        }
+    }
+}
+
 /// An unused matrix may have no input rotation. Its record then says `"sign_in": null`.
 #[test]
 fn an_unused_matrix_without_input_rotation_links_to_no_signs() {

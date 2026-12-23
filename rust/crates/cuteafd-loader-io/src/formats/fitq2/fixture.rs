@@ -627,11 +627,20 @@ pub fn write_package(
         let bytes = (end + offset).next_multiple_of(16384);
         if bytes > end + offset {
             header["__fitq_shard_pad"] = json!({"dtype":"U8","shape":[bytes - end - offset],"data_offsets":[end,bytes - offset]});
+        } else {
+            // A smaller offset may have needed one.
+            header.as_object_mut().unwrap().remove("__fitq_shard_pad");
         }
         let raw = serde_json::to_vec(&header).unwrap();
         if raw.len() + 8 <= offset { break (bytes, raw); }
         offset += 256;
     };
+    if offset - 8 - raw.len() >= 256 {
+        // Without the pad entry the header is too short for this offset: a reader allows 255 spaces after it.
+        raw.pop();
+        raw.resize(offset - 9, b' ');
+        raw.push(b'}');
+    }
     raw.resize(offset - 8, b' ');
     let mut file = File::create(dir.join(SHARD)).unwrap();
     file.write_all(&(raw.len() as u64).to_le_bytes()).unwrap();

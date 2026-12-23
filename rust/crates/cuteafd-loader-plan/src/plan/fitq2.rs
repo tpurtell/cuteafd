@@ -95,6 +95,11 @@ pub struct Fitq2PlanContext<'a> {
 #[error("{0}")]
 pub(crate) struct InfeasibleFitq2SparkWorld(pub String);
 
+/// Typed error of a package whose routed codes no program decodes together.
+#[derive(Debug, thiserror::Error)]
+#[error("no routed program decodes every expert of this package")]
+struct UnsupportedRoutedCodes;
+
 /// Deployment metadata populated by an executable native FITQ 2.0 plan so
 /// `PlanReport` and `DeploymentSpec::build` observe the exact resolved prefill
 /// shape, onboarding cut, routed contract, model geometry, and media encoder placement.
@@ -461,7 +466,7 @@ fn inventory(
     let mut inventory = Inventory {
         routed_tp,
         routed_ep,
-        routed_abi: fitq2_routed_abi(view)?,
+        routed_abi: fitq2_routed_abi(view).context(UnsupportedRoutedCodes)?,
         routed_per_rank,
         routed_codes: routed_layers
             .into_iter()
@@ -512,10 +517,11 @@ pub(super) fn inspect(
     report.runtime = Some(RuntimeStatus::Planned);
     report.placement_supported = false;
     report.fits = false;
-    // The family names the tensor that has no program; the inventory only knows its code.
-    let rejection = report.components.iter().flat_map(|component| &component.rejections).next();
-    let inventory = inventory(view, options, family).map_err(|error| match rejection {
-        Some(first) if !error.is::<InfeasibleFitq2SparkWorld>() => error.context(format!("{}: {}", first.tensor, first.reason)),
+    // For a routed code without a program the family names the tensor; the inventory only knows the code.
+    let expert = report.components.iter().filter(|part| part.component == super::spec::Component::RoutedExpert)
+        .flat_map(|part| &part.rejections).next();
+    let inventory = inventory(view, options, family).map_err(|error| match expert {
+        Some(first) if error.is::<UnsupportedRoutedCodes>() => error.context(format!("{}: {}", first.tensor, first.reason)),
         _ => error,
     })?;
     report.fitq2 = Some(inventory);

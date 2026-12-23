@@ -274,6 +274,10 @@ impl Catalog {
             experts: BTreeMap::new(), routed: None, refusals: Vec::new() };
         let mut experts = BTreeMap::<usize, LayerExperts>::new();
         for (name, record) in &manifest.records {
+            // Signs of an encoded tower are `Kind::Unused`, so go by what the record holds.
+            let of_the_model = target.contains_key(name) || drafter.contains_key(name) || vision.contains_key(name)
+                || name.starts_with(draft::CONFIDENCE_HEAD) || expert_role(name).is_some();
+            ensure!(!(of_the_model && record.parts.contains_key("bits")), "{name}: holds input signs, not the tensor");
             let role = if record.kind == Kind::Signs {
                 Role::Signs
             } else if name.starts_with(draft::CONFIDENCE_HEAD) {
@@ -306,6 +310,12 @@ impl Catalog {
         }
         for name in drafter.keys() {
             ensure!(catalog.roles.contains_key(name), "the package lacks {name}");
+        }
+        // The tower is here as a whole or not at all: then it comes from the second checkpoint, or images are off.
+        if vision.keys().any(|name| catalog.roles.contains_key(name)) {
+            for name in vision.keys() {
+                ensure!(catalog.roles.contains_key(name), "the package lacks {name}");
+            }
         }
         for layer in catalog.cfg.routed_layers() {
             let codes = experts.remove(&layer).unwrap_or_default().codes(layer, catalog.cfg.experts)?;
