@@ -170,7 +170,7 @@ fn runs_encoded(stem: &str) -> bool {
         && core_contract(stem).is_some_and(|contract| !contract.padded_outputs)
 }
 
-fn code_name(marker: u32) -> String {
+pub fn code_name(marker: u32) -> String {
     match marker {
         8 => "plain8".into(),
         _ => code_kind(marker as usize).map_or_else(|| format!("code {marker}"), str::to_owned),
@@ -543,6 +543,7 @@ fn refuse(refusals: &[Refusal], why: &str) -> Result<()> {
 }
 
 pub mod dense;
+pub mod launch;
 pub mod routed;
 
 #[cfg(any(test, feature = "test-support"))]

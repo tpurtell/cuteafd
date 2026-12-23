@@ -138,6 +138,15 @@ pub struct SparkCharge {
     pub runtime: u64,
 }
 
+/// What the encoded dense part of a FITQ 2.0 package needs on one card besides its weights.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fitq2Card {
+    /// Scratch of the matrices that stay encoded.
+    pub scratch: Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout>,
+    /// The most that decoding one matrix takes while loading.
+    pub load_bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Hy4Inputs {
     pub cfg: Hy4FlashConfig,
@@ -157,6 +166,8 @@ pub struct Hy4Inputs {
     pub fused_mul1_head: bool,
     /// Private qualification only, independent of head and draft.
     pub target_prefill: Option<crate::families::hy4_common::prefill::TargetPrefill>,
+    /// By card, for a FITQ 2.0 package only.
+    pub fitq2: Option<Vec<Fitq2Card>>,
     pub target_mount_load: cuteafd_loader_placement::shared::dense_read::MountLoad,
     pub draft: Option<crate::families::hy4_flash::draft::Admission>,
     pub placement: AttentionPlacement,
@@ -559,7 +570,20 @@ impl Hy4Inputs {
             }
         }
 
-        if !target.core.is_empty() {
+        let fitq2 = self.fitq2.as_ref().map(|cards| cards.get(gpu).ok_or_else(|| invalid("missing FITQ 2.0 card")))
+            .transpose()?;
+        if let Some(card) = fitq2 {
+            // The records go straight into the arena. A matrix that is decoded needs buffers of its own.
+            out.extend(buffer(
+                format!("hy4_flash.target.{gpu}.decode"),
+                location,
+                card.load_bytes,
+                Lifetime { first: Phase::Load, last: Phase::Load },
+                Category::Staging,
+                "Hy4-flash matrices decoded while loading",
+                maximum,
+            ));
+        } else if !target.core.is_empty() {
             out.push(cuteafd_loader_placement::shared::dense_read::trellis_device_staging(gpu as u8, maximum));
         }
         let chain_rows = if let Some(prefill) = &self.target_prefill {
@@ -579,7 +603,11 @@ impl Hy4Inputs {
             }
             chain_rows
         } else { capacity_rows };
-        if let Some(scratch) = target.native_core_scratch(chain_rows).map_err(refusal)? {
+        let core_scratch = match fitq2 {
+            Some(card) => card.scratch.clone(),
+            None => target.native_core_scratch(chain_rows).map_err(refusal)?,
+        };
+        if let Some(scratch) = core_scratch {
             out.extend(buffer(
                 format!("hy4_flash.target.{gpu}.native_scratch"),
                 location,
@@ -909,6 +937,7 @@ impl Recipe for Hy4Inputs {
             || maximum == u64::MAX
             || request.context.maximum != self.context.maximum
             || self.targets.len() != self.gpus
+            || self.fitq2.as_ref().is_some_and(|cards| cards.len() != self.gpus)
             || self.modes.len() != self.cfg.layers
             || self.graph_reserve.len() != self.gpus
             || self.code.len() != self.gpus

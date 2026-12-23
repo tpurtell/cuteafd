@@ -3,6 +3,7 @@ use std::path::Path;
 
 use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
 use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, FITQ2_CODE_LADDER};
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
 use serde_json::{json, Value};
 
 use super::*;
@@ -319,4 +320,55 @@ fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32,
         if let Some(name) = kernel.kernel() { manifest["fitq2_slots"]["kernel"] = name.into(); }
     }
     Some(manifest)
+}
+
+/// A package with its second checkpoint and a build that runs it, for whole plans.
+pub struct Installed {
+    pub view: CheckpointView,
+    /// `PROGRAMS.json`, with the experts' programs beside it.
+    pub programs: std::path::PathBuf,
+}
+
+/// [`write_with`] and a build that has the programs of the package for one and two cards and for 1, 2 and 4 Sparks.
+pub fn install(dir: &Path, code: impl Fn(&str) -> Option<&'static str>) -> Installed {
+    use crate::families::hy4_flash::records::{record_programs_for_rows, DEFAULT_KV};
+    use crate::families::hy4_records::{exported_manifest, wide_hy4_flash_manifest, RecordScope};
+    let view = package_with_source(dir, code, true);
+    let routed = Catalog::open(&view).unwrap().routed_programs().unwrap();
+    let programs = write_programs(dir, routed, &[1, 2], &[1, 2, 4]);
+    let mut all = BTreeMap::new();
+    let mut manifest = self::programs(|_| {});
+    for (gpus, context_split, draft_tp) in [(1, false, None), (1, false, Some(1)), (2, true, None), (2, true, Some(2)), (2, false, None)] {
+        let scope = RecordScope { gpus, context_split, draft_tp };
+        let records = record_programs_for_rows(DEFAULT_KV, scope, 64);
+        for part in [exported_manifest(&records), wide_hy4_flash_manifest(DEFAULT_KV, scope, &[])] {
+            for program in part["programs"].as_array().unwrap() {
+                all.insert(program["name"].as_str().unwrap().to_owned(), program.clone());
+            }
+        }
+    }
+    manifest["programs"].as_array_mut().unwrap().extend(all.into_values());
+    std::fs::write(&programs, manifest.to_string()).unwrap();
+    Installed { view, programs }
+}
+
+/// [`write_with`], with the FP8 tables and, if asked, the unencoded vision tower in a second checkpoint.
+pub fn package_with_source(dir: &Path, code: impl Fn(&str) -> Option<&'static str>, tower: bool) -> CheckpointView {
+    use crate::families::hy4_flash::{engram_remote::test_fixture::write_hy4_fp8_engram_source, second_source};
+    use std::os::unix::fs::FileExt;
+    let (package, source) = (dir.join("package"), dir.join("source"));
+    for dir in [&package, &source] { std::fs::create_dir_all(dir).unwrap(); }
+    write_with(&package, code, |_| {});
+    let view = CheckpointView::select(&package, CoreView::Original).unwrap();
+    // Both checkpoints must hash alike.
+    let ids: Vec<u8> = (0..120_818i32).flat_map(i32::to_le_bytes).collect();
+    for (name, record) in view.fitq2().unwrap().records.iter().filter(|(name, _)| name.ends_with(".lookup_table")) {
+        let part = &record.parts["data"];
+        assert_eq!(part.byte_length, ids.len() as u64, "{name}");
+        std::fs::File::options().write(true).open(package.join(&record.shard)).unwrap().write_all_at(&ids, part.byte_offset).unwrap();
+    }
+    let config = config();
+    let shapes = if tower { VisionContract::from_config(&config).unwrap().tensor_shapes() } else { Default::default() };
+    write_hy4_fp8_engram_source(&source, &config, 2, &shapes).unwrap();
+    second_source::with_source(view, Some(&source), cuteafd_loader_plan::plan::MediaMode::Auto).unwrap()
 }

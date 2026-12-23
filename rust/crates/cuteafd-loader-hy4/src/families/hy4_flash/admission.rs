@@ -56,10 +56,18 @@ impl Coordinator {
     }
 }
 
+/// The routed experts of a launch and the programs that run them.
+#[derive(Clone, Copy)]
+pub enum Experts<'a> {
+    Exl3(&'a cuteafd_loader_placement::OfficialV41Catalog),
+    /// A FITQ 2.0 package. Its launch also has the programs of the dense part.
+    Fitq2(&'a super::fitq2::launch::Launch),
+}
+
 /// Every operator input Hy4-flash admission reads, resolved once by the caller.
 pub struct FactsRequest<'a> {
     pub checkpoint: &'a cuteafd_loader_placement::plan::Checkpoint,
-    pub catalog: &'a cuteafd_loader_placement::OfficialV41Catalog,
+    pub experts: Experts<'a>,
     pub cfg: &'a Hy4FlashConfig,
     pub model_core: &'a BTreeMap<String, CoreProjection>,
     pub kv_format: MlaKvLayout,
@@ -182,13 +190,68 @@ pub fn build_spark_charges(
     decode_rows: u32,
     capacity_rows: u64,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
+    let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
+    spark_charges(routed, ranks, prefill, decode_rows, capacity_rows, &backend.exports(),
+        |working, rank, executions| executions
+            .workspace_bytes(|extent| {
+                cuteafd_loader_plan::plan::layout::spark_slots::catalog_owner_bytes(
+                    catalog, "hy4_flash", working, rank, extent,
+                )
+            })?
+            .and_then(|bytes| bytes.total())
+            .context("Hy4-flash Spark owner sum overflow"),
+        |working, rank| {
+            let regions = working
+                .spark_layers
+                .iter()
+                .map(|&layer| catalog.exl3_spark_arena_bytes(layer, ranks).map(|b| b[rank]))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok(PackedWeightRegions::new(
+                regions
+                    .into_iter()
+                    .map(usize::try_from)
+                    .collect::<Result<Vec<_>, _>>()?,
+            )?
+            .bytes as u64)
+        })
+}
+
+/// [`build_spark_charges`] of a FITQ 2.0 package.
+fn fitq2_spark_charges(
+    launch: &super::fitq2::launch::Launch,
+    routed: &[usize],
+    prefill: PrefillShape,
+    decode_rows: u32,
+    capacity_rows: u64,
+) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
+    let ranks = launch.bank.sparks;
+    let arenas = (0..ranks).map(|rank| launch.spark_arenas(rank)).collect::<anyhow::Result<Vec<_>>>()?;
+    let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exl3(
+        cuteafd_core::Exl3RowPolicy::for_geometry(cuteafd_core::ExpertGeometry::HY4_FLASH));
+    spark_charges(routed, ranks, prefill, decode_rows, capacity_rows, &backend.exports(),
+        |_, rank, executions| launch.spark_workspace(rank, executions),
+        |working, rank| Ok(arenas[rank][working.spark_layers.len()]))
+}
+
+/// The charges of every Spark by the number of routed layers the cards hold. `workspace` is what a Spark's
+/// executions allocate, `arena` what its experts take.
+#[allow(clippy::too_many_arguments)]
+fn spark_charges(
+    routed: &[usize],
+    ranks: usize,
+    prefill: PrefillShape,
+    decode_rows: u32,
+    capacity_rows: u64,
+    exports: &[u32],
+    workspace: impl Fn(&SparkWorkingSet, usize, &cuteafd_core::SparkExecutions) -> anyhow::Result<u64>,
+    arena: impl Fn(&SparkWorkingSet, usize) -> anyhow::Result<u64>,
+) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     if ranks == 0 {
         return Ok(vec![Vec::new(); routed.len() + 1]);
     }
-    let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
         "hy4_flash",
-        &backend.exports(),
+        exports,
         Some(decode_rows),
         prefill.rows,
         prefill.waves,
@@ -218,14 +281,7 @@ pub fn build_spark_charges(
                         return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0 });
                     }
                     let io = working.rank_endpoints_io(rank, geometry, &[endpoint], rings)?;
-                    let owner_ws = executions
-                        .workspace_bytes(|extent| {
-                            cuteafd_loader_plan::plan::layout::spark_slots::catalog_owner_bytes(
-                                catalog, "hy4_flash", &working, rank, extent,
-                            )
-                        })?
-                        .and_then(|bytes| bytes.total())
-                        .context("Hy4-flash Spark owner sum overflow")?;
+                    let owner_ws = workspace(&working, rank, &executions)?;
                     let owners = [
                         io.intake,
                         io.host_exchange,
@@ -237,18 +293,7 @@ pub fn build_spark_charges(
                     .into_iter()
                     .try_fold(0u64, |sum, bytes| sum.checked_add(bytes))
                     .context("Hy4-flash Spark owners overflow")?;
-                    let regions = working
-                        .spark_layers
-                        .iter()
-                        .map(|&layer| catalog.exl3_spark_arena_bytes(layer, ranks).map(|b| b[rank]))
-                        .collect::<anyhow::Result<Vec<_>>>()?;
-                    let resident = PackedWeightRegions::new(
-                        regions
-                            .into_iter()
-                            .map(usize::try_from)
-                            .collect::<Result<Vec<_>, _>>()?,
-                    )?
-                    .bytes as u64;
+                    let resident = arena(&working, rank)?;
                     Ok(SparkCharge { experts: resident, owners, runtime })
                 })
                 .collect()
@@ -378,13 +423,36 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let routed = cfg.routed_layers();
     let capacity_rows = shape.rows.max(u64::from(request.decode_rows));
     let link_shape = PrefillShape { rows: capacity_rows, waves: shape.waves };
-    let local = build_local_backings(request.catalog, request.manifest_path, gpus, capacity_rows);
-    let spark = build_spark_charges(request.catalog, &routed, ranks, shape, request.decode_rows, capacity_rows).map_err(|error| {
-        refused(
-            format!("Hy4-flash Spark charge census refused: {error:#}"),
-            "Use a supported Spark world (TP1..=TP6) with an EXL3 MUL1 checkpoint.",
-        )
-    })?;
+    let (local, spark, fitq2) = match request.experts {
+        Experts::Exl3(catalog) => (
+            build_local_backings(catalog, request.manifest_path, gpus, capacity_rows),
+            build_spark_charges(catalog, &routed, ranks, shape, request.decode_rows, capacity_rows).map_err(|error| {
+                refused(
+                    format!("Hy4-flash Spark charge census refused: {error:#}"),
+                    "Use a supported Spark world (TP1..=TP6) with an EXL3 MUL1 checkpoint.",
+                )
+            })?,
+            None,
+        ),
+        Experts::Fitq2(launch) => {
+            let refused = |error: anyhow::Error| refused(format!("Hy4-flash FITQ 2.0 package refused: {error:#}"),
+                "Open the package's programs for exactly this launch.");
+            let rows = launch.dense.rows;
+            if launch.bank.cards != gpus || launch.bank.sparks != ranks || rows.prefill as u64 != shape.rows
+                || rows.decode != request.decode_rows as usize {
+                return Err(refused(anyhow::anyhow!("its programs were opened for {} cards, {} Sparks and {rows:?}",
+                    launch.bank.cards, launch.bank.sparks)));
+            }
+            (
+                launch.card_backings().map_err(refused)?,
+                fitq2_spark_charges(launch, &routed, shape, request.decode_rows, capacity_rows).map_err(refused)?,
+                Some(launch.dense.cards.iter().map(|card| hy4_flash::Fitq2Card {
+                    scratch: card.scratch.clone(),
+                    load_bytes: card.load_bytes as u64,
+                }).collect()),
+            )
+        }
+    };
 
     let head_gpu = if modes
         .iter()
@@ -734,6 +802,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         targets,
         fused_mul1_head,
         target_prefill: None,
+        fitq2,
         target_mount_load,
         draft,
         placement: request.attention,

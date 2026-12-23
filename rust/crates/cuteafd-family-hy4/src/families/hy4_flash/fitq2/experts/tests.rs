@@ -33,27 +33,7 @@ impl Package {
     /// Install this package's programs for one and two cards and, if asked, for every number of Sparks.
     fn install(&self, name: &str, sparks: bool, rows: usize) -> PathBuf {
         let root = self.dir.path().join(name);
-        let routed = self.catalog.routed_programs().unwrap();
-        let package = root.join("exl3").join(package_name(routed));
-        let caps = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(rows).unwrap();
-        for cards in [1, 2] {
-            let layout = package.join(format!("rtx-tp{cards}"));
-            match routed {
-                Fitq2RoutedPrograms::Slots(slots) => write_rtx_slot_package(&layout, GEOMETRY, cards, slots.class, ORDER,
-                    [12, 0], "fp32", &caps, true, true).unwrap(),
-                Fitq2RoutedPrograms::Paired(pair) =>
-                    write_rtx_package(&layout, GEOMETRY, cards, pair, ORDER, [12, 0], "fp32", true).unwrap(),
-            }
-        }
-        for (world, rank) in [1, 2, 4].into_iter().filter(|_| sparks).flat_map(|world| (0..world).map(move |rank| (world, rank))) {
-            let layout = package.join(format!("tp{world}-rank{rank}"));
-            match routed {
-                Fitq2RoutedPrograms::Slots(slots) => write_spark_fitq2_slot_package(&layout, GEOMETRY, world, 1, slots.class,
-                    ORDER, &caps, "bf16", true).unwrap(),
-                Fitq2RoutedPrograms::Paired(pair) => write_spark_fitq2_package(&layout, GEOMETRY, world, 1, pair, ORDER, &caps,
-                    "bf16", None, None).unwrap(),
-            }
-        }
+        write_expert_programs(&root, self.catalog.routed_programs().unwrap(), sparks, rows);
         let programs = root.join("PROGRAMS.json");
         std::fs::write(&programs, b"{}").unwrap();
         programs
@@ -62,6 +42,30 @@ impl Package {
     fn bank(&self, programs: &Path, cards: usize, sparks: usize, rows: usize, prefill: Request) -> RoutedBank {
         RoutedBank::open(&self.view, &self.catalog, &RoutedRequest { programs, cards, sparks, rows, decode_rows: 64,
             prefill, prefill_reply: SparkReplyFormat::Bf16 }).unwrap()
+    }
+}
+
+/// The experts' programs beside `root/PROGRAMS.json`, as an export writes them.
+pub(in crate::families::hy4_flash::fitq2) fn write_expert_programs(root: &Path, routed: Fitq2RoutedPrograms, sparks: bool, rows: usize) {
+    let package = root.join("exl3").join(package_name(routed));
+    let caps = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(rows).unwrap();
+    for cards in [1, 2] {
+        let layout = package.join(format!("rtx-tp{cards}"));
+        match routed {
+            Fitq2RoutedPrograms::Slots(slots) => write_rtx_slot_package(&layout, GEOMETRY, cards, slots.class, ORDER,
+                [12, 0], "fp32", &caps, true, true).unwrap(),
+            Fitq2RoutedPrograms::Paired(pair) =>
+                write_rtx_package(&layout, GEOMETRY, cards, pair, ORDER, [12, 0], "fp32", true).unwrap(),
+        }
+    }
+    for (world, rank) in [1, 2, 4].into_iter().filter(|_| sparks).flat_map(|world| (0..world).map(move |rank| (world, rank))) {
+        let layout = package.join(format!("tp{world}-rank{rank}"));
+        match routed {
+            Fitq2RoutedPrograms::Slots(slots) => write_spark_fitq2_slot_package(&layout, GEOMETRY, world, 1, slots.class,
+                ORDER, &caps, "bf16", true).unwrap(),
+            Fitq2RoutedPrograms::Paired(pair) => write_spark_fitq2_package(&layout, GEOMETRY, world, 1, pair, ORDER, &caps,
+                "bf16", None, None).unwrap(),
+        }
     }
 }
 

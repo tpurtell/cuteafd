@@ -7,11 +7,12 @@
 //!
 //! Validates strictly from the checkpoint's own `config.json`, safetensors
 //! tensor headers, and `cuteafd-mc.json` view / `engram_fp8` declarations.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 
-use crate::families::hy4_flash::fitq2::Catalog;
+use crate::families::hy4_flash::fitq2::{code_name, routed, Catalog, Role};
 use crate::{families::hy4_flash::weight_layout::core_contract, families::hy4_flash::weight_layout::HEAD_STEM};
 use crate::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig, families::hy4_flash::Hy4VisionConfig};
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
@@ -59,7 +60,10 @@ pub struct Model {
     contracts: BTreeMap<String, Contract>,
     pub core: BTreeMap<String, CoreProjection>,
     pub routed_bytes: u64,
+    /// Empty for a FITQ 2.0 package.
     pub expert_storage: BTreeMap<usize, ExpertStorage>,
+    /// The records of a FITQ 2.0 package.
+    pub fitq2: Option<Arc<Catalog>>,
 }
 
 /// Every tensor of the target model, keyed by stem ([`Contract::bare`] tensors by name): role, shape and the
@@ -173,8 +177,9 @@ pub fn target_contracts(cfg: &Hy4FlashConfig) -> Result<BTreeMap<String, Contrac
 
 impl Model {
     pub fn open(checkpoint: &Checkpoint) -> Result<Self> {
-        ensure!(checkpoint.view.as_ref().is_none_or(|view| view.fitq2().is_none()),
-            "Hy4-flash cannot start from a FITQ 2.0 package yet; cuteafd plan shows what it holds");
+        if let Some(view) = checkpoint.view.as_ref().filter(|view| view.fitq2().is_some()) {
+            return Self::open_fitq2(checkpoint, view);
+        }
         let cfg = Hy4FlashConfig::from_hf(&checkpoint.config)?;
         cfg.release_geometry()?;
         let dfly = Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?;
@@ -235,7 +240,7 @@ impl Model {
         }
 
         let engram_mapped = crate::families::hy4_flash::engram::engram_placement(checkpoint, &cfg)?;
-        let spec = build_spec(&cfg, dfly.as_ref(), vision.is_some(), &expert_storage, checkpoint);
+        let spec = build_spec(&cfg, dfly.as_ref(), vision.is_some(), &storage_note(&expert_storage), checkpoint);
 
         Ok(Self {
             cfg,
@@ -245,6 +250,41 @@ impl Model {
             core,
             routed_bytes,
             expert_storage,
+            fitq2: None,
+        })
+    }
+
+    /// The catalog has checked every record; the tables come from a second checkpoint.
+    fn open_fitq2(checkpoint: &Checkpoint, view: &CheckpointView) -> Result<Self> {
+        let catalog = Catalog::open(view)?;
+        let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
+        let cfg = catalog.cfg.clone();
+        let dfly = Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?;
+        let vision = Hy4VisionConfig::from_hf(&checkpoint.config)?;
+        let routed_bytes = catalog.roles.iter().filter(|(_, role)| matches!(role, Role::Expert { .. }))
+            .flat_map(|(name, _)| manifest.records[name].parts.values()).map(|part| part.byte_length).sum();
+        let codes: BTreeSet<u32> = catalog.experts.values().flat_map(|experts| experts.codes()).map(|code| code as u32).collect();
+        let storage = format!("FITQ 2.0 {}", codes.into_iter().map(code_name).collect::<Vec<_>>().join(", "));
+        Ok(Self {
+            spec: build_spec(&cfg, dfly.as_ref(), vision.is_some(), &storage, checkpoint),
+            engram_mapped: crate::families::hy4_flash::engram::engram_placement(checkpoint, &cfg)?,
+            contracts: target_contracts(&cfg)?,
+            core: catalog.core.clone(),
+            routed_bytes,
+            expert_storage: BTreeMap::new(),
+            fitq2: Some(Arc::new(catalog)),
+            cfg,
+        })
+    }
+
+    /// The Spark and card programs of a FITQ 2.0 package's experts.
+    fn fitq2_experts(&self) -> Option<ExpertContract> {
+        let name = routed::package_name(self.fitq2.as_ref()?.routed?);
+        Some(ExpertContract {
+            package: name.replacen("exl3-hy4f-", "hy4f:exl3-", 1),
+            block: 128,
+            spark_worlds: routed::SPARK_WORLDS.to_vec(),
+            local: Ok("Hy4-flash RTX FITQ 2.0 experts (whole 1x or TP2 768+768)".into()),
         })
     }
 
@@ -270,11 +310,25 @@ pub fn detect_expert_storage(checkpoint: &Checkpoint, layer: usize) -> Result<Ex
     anyhow::bail!("Hy4-flash checkpoint lacks routed expert headers at layer {layer} ({trellis_name} or {bf16_name})")
 }
 
+/// How the experts are stored, for the plan's notes.
+fn storage_note(expert_storage: &BTreeMap<usize, ExpertStorage>) -> String {
+    let mut formats = BTreeMap::<String, Vec<usize>>::new();
+    for (&layer, &storage) in expert_storage {
+        let label = match storage {
+            ExpertStorage::Exl3 { bits, mul1: true } => format!("EXL3 K{bits} MUL1"),
+            ExpertStorage::Exl3 { bits, mul1: false } => format!("EXL3 K{bits} MCG"),
+            ExpertStorage::Bf16 => "BF16".to_string(),
+        };
+        formats.entry(label).or_default().push(layer);
+    }
+    formats.iter().map(|(label, ls)| format!("{label} ({} layers)", ls.len())).collect::<Vec<_>>().join("; ")
+}
+
 fn build_spec(
     cfg: &Hy4FlashConfig,
     dfly: Option<&Hy4DflyConfig>,
     vision: bool,
-    expert_storage: &BTreeMap<usize, ExpertStorage>,
+    expert_storage: &str,
     checkpoint: &Checkpoint,
 ) -> ModelSpec {
     let layers = (0..cfg.layers).map(|layer| {
@@ -297,16 +351,6 @@ fn build_spec(
         }
     }).collect();
 
-    let mut formats = BTreeMap::<String, Vec<usize>>::new();
-    for (&layer, &storage) in expert_storage {
-        let label = match storage {
-            ExpertStorage::Exl3 { bits, mul1: true } => format!("EXL3 K{bits} MUL1"),
-            ExpertStorage::Exl3 { bits, mul1: false } => format!("EXL3 K{bits} MCG"),
-            ExpertStorage::Bf16 => "BF16".to_string(),
-        };
-        formats.entry(label).or_default().push(layer);
-    }
-
     let mut notes = vec![
         format!(
             "attention: hybrid MLA ({} DSA layers {:?} with {} heads + {}-head compressed indexer C{} top-{}/{}; \
@@ -326,7 +370,7 @@ fn build_spec(
             cfg.routed_layers().len(), cfg.intermediate, cfg.hidden, cfg.routed_expert_hidden,
             cfg.experts, cfg.topk, cfg.routed_scaling_factor, cfg.shared_experts, cfg.moe_intermediate,
             cfg.swiglu_limit,
-            formats.iter().map(|(label, ls)| format!("{label} ({} layers)", ls.len())).collect::<Vec<_>>().join("; ")
+            expert_storage
         ),
         format!(
             "Engram: 4 host-mapped FP8 tables at layers {:?} ({} heads x {} dims, {} total rows); \
@@ -484,6 +528,7 @@ impl Family for Hy4Flash {
     fn fitq2_components(&self, view: &CheckpointView) -> Result<Vec<cuteafd_loader_plan::plan::ComponentPlan>> {
         Catalog::read(view)?.components(view.fitq2().context("not a FITQ 2.0 package")?)
     }
+    fn fitq2_family_layout(&self) -> bool { true }
     /// The matrices that stay encoded. The card holds the others in BF16.
     fn fitq2_dense_slices(&self, view: &CheckpointView, ranks: usize, attention: AttentionPlacement)
         -> Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {

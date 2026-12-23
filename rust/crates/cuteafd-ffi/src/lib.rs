@@ -41,7 +41,7 @@ pub use families::deepseek_v41::v41_fp8::{V41Fp8Info, V41Fp8Kernel, V41SharedSwi
 pub use families::deepseek_v41::v41_fp8_plan::{V41Fp8Plan, V41Fp8PlanInfo};
 pub use shared::v41_exl3::{
     exl3_shard_widths, V41Exl3Info, V41Exl3Kernel, V41Exl3Routes, V41Exl3SlotInfo, FITQ_ROUTED_PAIRS,
-    SLOT_NATIVE_INFO_VERSION,
+    SLOT_MENU_CODES, SLOT_NATIVE_INFO_VERSION, slot_class_fits_menu,
 };
 pub use shared::ling_class_attestation::verify_ling_decode_info;
 pub use shared::sealed_library::SealedLibrary;
