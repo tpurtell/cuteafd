@@ -1410,6 +1410,8 @@ def validate_golden_cli(state, arm, text):
                          '--mtp-golden', '--split-device'):
             if has_flag(argv, conflict):
                 raise ValueError(f'{flag} cannot be used with {conflict}')
+        if arm.get('env', {}).get('CUTEAFD_TARGET_HEAD', '').strip() != 'exact':
+            raise ValueError(f'{flag} requires CUTEAFD_TARGET_HEAD=exact in the arm environment')
     count = number('--rtx-gpus')
     if count is not None and not 1 <= count <= len(state['gpus']):
         raise ValueError('--rtx-gpus exceeds the container-visible GPU count')
