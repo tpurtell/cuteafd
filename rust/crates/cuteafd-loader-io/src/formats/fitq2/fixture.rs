@@ -709,6 +709,44 @@ pub fn write_package(
     fs::write(dir.join("config.json"), config.to_string()).unwrap();
 }
 
+/// Write the one-shard package in `dir` again with the records that `edit` leaves, and with the names of its
+/// `[embedding, head]`. Everything else stays.
+pub fn edit_package(dir: &Path, names: [&str; 2], edit: impl FnOnce(&mut BTreeMap<String, (i64, (Value, Vec<PartSpec>))>)) {
+    let read = |name: &str| serde_json::from_slice::<Value>(&fs::read(dir.join(name)).unwrap()).unwrap();
+    let (mut root, config) = (read(MANIFEST), read("config.json"));
+    assert_eq!(root["meta"]["shards"].as_array().unwrap().len(), 1);
+    let start = root["meta"]["shards"][0]["data_offset"].as_u64().unwrap() as usize;
+    let shard = fs::read(dir.join("model.safetensors")).unwrap();
+    let header: Value = serde_json::from_slice(&shard[8..start]).unwrap();
+    let known = |all: &[&'static str], name: &str| *all.iter().find(|known| **known == name).unwrap();
+    let mut records = root["tensors"].as_object().unwrap().iter().map(|(name, record)| {
+        let parts = record["parts"].as_object().unwrap().iter().map(|(field, part)| {
+            let part = &header[part.as_str().unwrap()];
+            let [from, to] = [0, 1].map(|i| start + part["data_offsets"][i].as_u64().unwrap() as usize);
+            PartSpec(known(&["data", "bits", "u8", "scale", "s_row", "out_signs", "streams"], field),
+                known(&["U8", "F16", "BF16", "U32", "F32"], part["dtype"].as_str().unwrap()),
+                serde_json::from_value(part["shape"].clone()).unwrap(), shard[from..to].to_vec())
+        }).collect();
+        (name.clone(), (record["layer"].as_i64().unwrap(), (record.clone(), parts)))
+    }).collect();
+    edit(&mut records);
+    let mut meta = root["meta"].take();
+    (meta["names"]["embedding"], meta["names"]["head"]) = (names[0].into(), names[1].into());
+    write_package(dir, config, records.into_iter().map(|(name, (layer, record))| (name, layer, record)).collect(), |root| {
+        let shards = root["meta"]["shards"].take();
+        root["meta"] = meta.clone();
+        root["meta"]["shards"] = shards;
+    });
+}
+
+/// An `int8row` record of `u8s` with one F16 scale per row, given as bits.
+pub fn int8row_record(shape: [usize; 2], scales: &[u16], u8s: Vec<u8>) -> (Value, Vec<PartSpec>) {
+    (json!({"kind":"int8row","role":"embedding","shape":shape}), vec![
+        PartSpec("scale", "F16", vec![shape[0]], scales.iter().flat_map(|s| s.to_le_bytes()).collect()),
+        PartSpec("u8", "U8", shape.to_vec(), u8s),
+    ])
+}
+
 /// Every form of [`generate_every_form`]'s package.
 pub const EVERY_FORM: Forms = Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit.") };
 

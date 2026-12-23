@@ -4,7 +4,7 @@ use super::{GlmNextAttention, GlmNextConfig, Hint, RuntimeStatus};
 use crate::families::glm5_flash::core::{self, CoreSplit};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+use cuteafd_loader_io::formats::{exl3_storage::FITQ_FQ_TIERS, fitq2::{Bf16Rows, Kind, Manifest}};
 use cuteafd_loader_placement::kda::{KdaError, KdaOperand};
 use cuteafd_loader_placement::{
     formats::fitq2::{
@@ -95,6 +95,43 @@ pub struct PackedView {
     pub name: String,
     pub parts: Vec<PackedPart>,
     pub bytes: usize,
+}
+
+/// A matrix the host decodes to BF16 while loading. Its arena view has the record's name and the BF16 size, as if
+/// the checkpoint stored it as BF16.
+pub struct DecodedRows {
+    pub record_name: String,
+    pub shape: [usize; 2],
+    /// Host memory of the decode.
+    pub host: usize,
+}
+
+impl DecodedRows {
+    pub fn bytes(&self) -> usize {
+        self.shape[0] * self.shape[1] * 2
+    }
+}
+
+/// The embedding, if the package stores it as `int8row`.
+fn decoded_rows(cfg: &GlmNextConfig, view: &CheckpointView) -> Result<Vec<DecodedRows>> {
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    let mut decoded = Vec::new();
+    for (name, record) in &manifest.records {
+        if record.kind != Kind::Int8Row {
+            continue;
+        }
+        let shape = [cfg.vocab_size, cfg.hidden];
+        ensure!(
+            name == EMBEDDING && record.layer == -1 && record.shape == shape,
+            "{name}: expected the int8row embedding {EMBEDDING} {shape:?}"
+        );
+        decoded.push(DecodedRows {
+            record_name: name.clone(),
+            shape,
+            host: Bf16Rows::host_bytes(&record.kind, shape)?,
+        });
+    }
+    Ok(decoded)
 }
 
 pub struct Absorption {
@@ -293,8 +330,10 @@ fn prepare_attention(
 /// Native dense owners after placement. Only ranks with local tensors need an arena.
 pub struct DenseRank<'a> {
     snapshot: &'a std::path::Path,
+    manifest: &'a Manifest,
     projections: Vec<DenseProjectionStaging>,
     exact: Vec<ExactTensorStaging>,
+    decoded: Vec<DecodedRows>,
     packed: Vec<PackedView>,
     absorptions: Vec<Absorption>,
     mtp_routed: Option<RoutedLayerStaging>,
@@ -397,8 +436,10 @@ impl<'a> DenseRank<'a> {
                 exact.push(tensor);
             }
         }
+        let mut decoded = decoded_rows(&cfg, view)?;
+        decoded.retain(|_| rank == embedding_rank);
         let projections = Self::placed_projections(&cfg, view, rank, ranks, attention, mla_owners)?;
-        if projections.is_empty() && exact.is_empty() {
+        if projections.is_empty() && exact.is_empty() && decoded.is_empty() {
             return Ok(None);
         }
         let (packed, absorptions) = if prepare {
@@ -411,6 +452,7 @@ impl<'a> DenseRank<'a> {
             format!("glmf/fitq2/dense/{rank}"),
             projections,
             exact,
+            decoded,
             packed,
             absorptions,
             None,
@@ -423,6 +465,7 @@ impl<'a> DenseRank<'a> {
         id: String,
         projections: Vec<DenseProjectionStaging>,
         exact: Vec<ExactTensorStaging>,
+        decoded: Vec<DecodedRows>,
         packed: Vec<PackedView>,
         absorptions: Vec<Absorption>,
         mtp_routed: Option<RoutedLayerStaging>,
@@ -439,10 +482,15 @@ impl<'a> DenseRank<'a> {
             .max()
             .unwrap_or(0);
         let packed_bytes = packed.iter().map(|v| v.bytes as u64).sum::<u64>();
-        let exact_views = exact
+        let decoded_bytes = decoded.iter().map(|d| d.bytes() as u64).sum::<u64>();
+        let decoded_peak = decoded.iter().map(|d| d.host).max().unwrap_or(0);
+        let mut exact_views = exact
             .iter()
             .map(|t| Ok((t.record_name.clone(), usize::try_from(t.part.byte_length)?)))
             .collect::<Result<Vec<_>>>()?;
+        // The exact tensors are in name order already. A decoded one takes the place it has in a BF16 package.
+        exact_views.extend(decoded.iter().map(|d| (d.record_name.clone(), d.bytes())));
+        exact_views.sort();
         let layout = WeightArenaLayout::new(
             id,
             projections
@@ -475,6 +523,7 @@ impl<'a> DenseRank<'a> {
             layout.payload_bytes() as u64
                 == accounting.dense_matrix_bytes.total()?
                     + accounting.exact_bytes
+                    + decoded_bytes
                     + packed_bytes
                     + absorbed_bytes
                     + routed_payload,
@@ -483,14 +532,16 @@ impl<'a> DenseRank<'a> {
         Ok(Self {
             mtp_routed,
             snapshot: view.snapshot(),
+            manifest: view.fitq2().context("missing FITQ 2.0 manifest")?,
             projections,
             exact,
+            decoded,
             packed,
             absorptions,
             layout,
             peak: accounting
                 .peak_transient_staging_bytes
-                .max(packed_peak.max(pinned) as u64),
+                .max(packed_peak.max(pinned).max(decoded_peak) as u64),
         })
     }
 
@@ -534,6 +585,15 @@ impl<'a> DenseRank<'a> {
 
     pub fn exact(&self) -> &[ExactTensorStaging] {
         &self.exact
+    }
+
+    pub fn decoded(&self) -> &[DecodedRows] {
+        &self.decoded
+    }
+
+    /// Open a matrix of [`Self::decoded`] for reading. It reads the row scales.
+    pub fn open_rows(&self, matrix: &DecodedRows) -> Result<Bf16Rows> {
+        Bf16Rows::open(self.snapshot, self.manifest, &matrix.record_name)
     }
 
     pub fn layout(&self) -> &WeightArenaLayout {
@@ -797,6 +857,12 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         accounting.exact_bytes == inv.exact_bytes,
         "GLM Flash FITQ exact tensor bytes mismatch"
     );
+    // A matrix decoded while loading is resident as BF16, not at its size in the package.
+    for matrix in decoded_rows(&cfg, ctx.view)? {
+        accounting.set_resident_exact_bytes(accounting.exact_bytes + matrix.bytes() as u64)?;
+        accounting.peak_transient_staging_bytes =
+            accounting.peak_transient_staging_bytes.max(matrix.host as u64);
+    }
     let padding = padding as u64;
     accounting.total_resident_bytes = accounting
         .total_resident_bytes
@@ -871,6 +937,49 @@ pub(crate) fn generate_fixture(
         &[&["fq2", "fq3"], &["fq2", "fq3"]],
         &["fq2p5", "fq3p5"],
     )
+}
+
+/// Store the embedding of a generated checkpoint as `int8row` or as the BF16 rows that stands for, and return these
+/// rows. They come from the definition, not from the loader: `scale * (u8 - 128)` in FP64, rounded to the nearest BF16.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn store_embedding(dir: &std::path::Path, int8row: bool) -> Vec<u8> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, int8row_record, PartSpec};
+    let nearest = |value: f64| -> u16 {
+        let float = |bits: u16| f64::from(f32::from_bits(u32::from(bits) << 16));
+        let below = ((value.abs() as f32).to_bits() >> 16) as u16;
+        let (low, high) = (value.abs() - float(below), float(below + 1) - value.abs());
+        let up = high < low || high == low && below % 2 == 1;
+        below + u16::from(up) | u16::from(value.is_sign_negative()) << 15
+    };
+    let mut rows = Vec::new();
+    edit_package(dir, [EMBEDDING, "lm_head.weight"], |records| {
+        let (_, (record, _)) = &records[EMBEDDING];
+        let shape: [usize; 2] = serde_json::from_value(record["shape"].clone()).unwrap();
+        // Every mantissa and sign, exponents 2^-14 to 2^15, and the smallest and largest subnormal.
+        let scale = |row: usize| match row % 97 {
+            0 => 0x0001,
+            1 => 0x83ff,
+            _ => (0x0400 + (row * 947 % 0x7800) as u16) | (row as u16 % 2) << 15,
+        };
+        let float = |bits: u16| -> f64 {
+            let (exponent, mantissa) = (i32::from(bits >> 10 & 31), f64::from(bits & 1023));
+            let size = if exponent == 0 { mantissa * 2f64.powi(-24) } else { (1024.0 + mantissa) * 2f64.powi(exponent - 25) };
+            if bits >> 15 == 1 { -size } else { size }
+        };
+        let scales: Vec<u16> = (0..shape[0]).map(scale).collect();
+        let u8s: Vec<u8> = (0..shape[0] * shape[1]).map(|i| (i / shape[1] * 31 + i % shape[1] * 7) as u8).collect();
+        rows = u8s.iter().enumerate()
+            .flat_map(|(i, &u)| nearest(float(scales[i / shape[1]]) * (f64::from(u) - 128.0)).to_le_bytes())
+            .collect();
+        let stored = if int8row {
+            int8row_record(shape, &scales, u8s)
+        } else {
+            (record.clone(), vec![PartSpec("data", "BF16", shape.to_vec(), rows.clone())])
+        };
+        records.insert(EMBEDDING.into(), (-1, stored));
+    });
+    rows
 }
 
 /// Generate a miniature GLM Flash FITQ 2.0 checkpoint via the repo generator
@@ -1372,6 +1481,66 @@ mod tests {
             assert_eq!(a.routed_matrix_bytes.total()?, inv.per_rank_routed_bytes()?);
             assert!(a.dense_matrix_bytes.total()? > 0 && a.peak_transient_staging_bytes > 0);
         }
+        Ok(())
+    }
+
+    /// A package with an `int8row` embedding plans exactly as with the same rows in BF16, except for the inventory of
+    /// the files and the host memory of the decode.
+    #[test]
+    fn glmf_fitq2_int8row_embedding_plans_as_bf16() -> Result<()> {
+        const VOCAB: usize = 2560;
+        const HOST: u64 = VOCAB as u64 * (4 + 256 * 3);
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+        for (dir, int8row) in dirs.iter().zip([false, true]) {
+            generate_with_geometry(dir.path(), 256, VOCAB)?;
+            store_embedding(dir.path(), int8row);
+        }
+        let open = |dir: &tempfile::TempDir| PlanInput::open_with_families(dir.path(), crate::FAMILIES);
+        let [bf16, int8] = [open(&dirs[0])?, open(&dirs[1])?];
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        for sparks in [0, 2] {
+            let [bf16, int8] = [&bf16, &int8].map(|input| input.plan_spark_count(&opts, 2, Some(sparks)).unwrap().fitq2.unwrap());
+            let mut want = bf16.resident_accounting.unwrap();
+            want.peak_transient_staging_bytes = want.peak_transient_staging_bytes.max(HOST);
+            assert_eq!(want, int8.resident_accounting.unwrap(), "{sparks} Sparks");
+            let table = VOCAB as u64 * 256;
+            assert_eq!(bf16.exact_bytes - int8.exact_bytes, 2 * table);
+            assert_eq!(int8.dense_bytes - bf16.dense_bytes, table + 2 * VOCAB as u64);
+        }
+        let [bf16, int8] = [&bf16, &int8].map(|input| input.checkpoint().view.as_ref().unwrap());
+        for (ranks, owners) in [(1, None), (2, None), (2, Some([0u8, 1].as_slice()))] {
+            for home in 0..ranks {
+                for rank in 0..ranks {
+                    let [bf16, int8] = [bf16, int8].map(|view| DenseRank::prepared(view, rank, ranks, owners, home).unwrap().unwrap());
+                    assert_eq!(bf16.layout(), int8.layout(), "{ranks} cards, card {rank}, embedding on {home}");
+                    assert_eq!(int8.layout().view(EMBEDDING).map(|view| view.bytes()), (rank == home).then_some(VOCAB * 512));
+                    assert_eq!((bf16.decoded().len(), int8.decoded().len()), (0, usize::from(rank == home)));
+                    assert_eq!(bf16.exact().len(), int8.exact().len() + int8.decoded().len());
+                    let host = if rank == home { HOST } else { 0 };
+                    assert_eq!(int8.peak_transient_bytes(), bf16.peak_transient_bytes().max(host));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_refuses_an_int8row_embedding_of_another_shape() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate_with_geometry(dir.path(), 256, 512)?;
+        store_embedding(dir.path(), true);
+        let path = dir.path().join("config.json");
+        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        config["vocab_size"] = 1024.into();
+        std::fs::write(&path, config.to_string())?;
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = input.checkpoint().view.as_ref().unwrap();
+        let error = DenseRank::prepared(view, 0, 1, None, 0).err().context("accepted 512 of 1024 rows")?;
+        assert!(format!("{error:#}").contains("expected the int8row embedding"), "{error:#}");
         Ok(())
     }
 
