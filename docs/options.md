@@ -1765,7 +1765,7 @@ when the server has no drafter or its effective draft policy is `off`.
 | --- | --- |
 | `auto` (default) | INT8 where its quality is checked and the installed package has the programs. Today that is FITQ on GLM Flash and Qwen4 MoE, Muse-Glimmer FITQ2-K6 (which refuses to start when required Glimmer A8 programs are missing, with no 16-bit fallback; set `EXL3_PREFILL=exact` or `core:exact` to run 16-bit prefill), and DeepSeek V4.1's EXL3 checkpoints on launches without Sparks. Everything else prefills at 16 bits. |
 | `int8` | INT8, or the launch is refused. `cuteafd plan`, and so `./run.sh --dry-run`, refuses it for every family and checkpoint without INT8 prefill, with or without Sparks, and for an RTX expert package without the programs. The server refuses the same before it loads any weight. The message names the model. It never falls back to 16 bits. |
-| `exact` | 16 bits everywhere. |
+| `exact` | 16 bits, with one exception: beside INT8 decode, routed experts can still run INT8 in short prefill steps ([how a step picks its program](#fitq-int8-decode)). |
 
 To set the dense core and the routed experts apart, give `part:mode` items separated by commas, such as
 `EXL3_PREFILL=core:int8,rtx:exact`. The parts are `core`, `rtx` and `sparks`, and the modes are `auto`, `int8` and
@@ -1817,7 +1817,9 @@ At that capacity the six-Spark slice was about 1% slower with uniform routes. Th
 With INT8 prefill, FITQ and FITQp checkpoints use INT8 activations in two places. Both depend on how many rows a prefill step has, so INT8 prefill is not bit-stable across
 step sizes:
 
-- The routed experts run INT8 in steps of more than 128 rows and exact A16 arithmetic in shorter ones.
+- The routed experts run INT8 in steps of more than 128 rows and exact A16 arithmetic in shorter ones. Beside INT8
+  decode, steps of up to 64 rows run the INT8 decode programs and all wider ones the INT8 prefill programs
+  ([how a step picks its program](#fitq-int8-decode)).
 - The dense core of the `k8-compact` and `k6-compact` views runs INT8 in every prefill step. A step too small to
   fill the GPU adds up the same products in another order, which changes the last bits.
 
@@ -1837,12 +1839,13 @@ Flash runs the same INT8 core programs at `k8-compact` and `k6-compact`; for it 
 measured.
 
 With INT8 prefill the wider programs differ among themselves as well: a prompt can get other bits in a step of up to 256
-rows than in one of 1,024. `EXL3_PREFILL=exact` removes both dependences, at lower prefill speed, also beside INT8
-decode on Qwen4 MoE. `PREFILL_PACKING=exact` avoids the first
-case, because it keeps a short prompt out of a larger step: with FITQp K4 on 1 RTX, four prompts sent together then
-all got the same 64 tokens as alone, against none of four with the default. MCG, MUL1 and FP8 checkpoints don't have
-these two dependences. On Qwen4 MoE the recurrent layers have a switch of their own at 64 rows, with every
-checkpoint and setting, so a reply after a cache hit can still differ there ([Qwen4 MoE](models/qwen4_moe.md)).
+rows than in one of 1,024. `EXL3_PREFILL=exact` removes both dependences, at lower prefill speed. Beside INT8 decode it
+does so on Qwen4 MoE, where short prefill steps then leave the INT8 decode programs; the exceptions are under
+[how a step picks its program](#fitq-int8-decode). `PREFILL_PACKING=exact` avoids the first case, because it keeps a
+short prompt out of a larger step: with FITQp K4 on 1 RTX, four prompts sent together then all got the same 64 tokens as
+alone, against none of four with the default. MCG, MUL1 and FP8 checkpoints don't have these two dependences. On Qwen4
+MoE the recurrent layers have a switch of their own at 64 rows, with every checkpoint and setting, so a reply after a
+cache hit can still differ there ([Qwen4 MoE](models/qwen4_moe.md)).
 
 ### FITQ INT8 decode
 
@@ -1896,7 +1899,8 @@ GLM FITQ 2.0 serving lands, GLM 5.3 Flash), `rtx:int8` is the only INT8 decode m
   exports, so the short last step of a prompt does too, and wider steps run the smallest prefill export that holds them
   (`m256` and up, also with `PREFILL_ROWS=128`). With 16-bit prefill (`EXL3_PREFILL=exact`, or `auto` where it resolves
   to 16 bits) a short prefill step on Qwen4 MoE runs the 16-bit `m256` instead. With `PREFILL_ROWS=64` there is no
-  prefill export, and every prefill step runs the INT8 decode ones.
+  prefill export, and every prefill step runs the INT8 decode ones. NemoChonk picks by row count alone, so its short
+  prefill steps run the INT8 decode exports with 16-bit prefill too.
 - **Stays at 16 bits:** the LM head and an external drafter.
 - **One launch for matrices with the same input:** the shared expert's gate and up run together, and so do the
   attention's `q`, `k`, `v` and `index_qk`. The weights stay as they are and the output bits don't change. A layer whose
