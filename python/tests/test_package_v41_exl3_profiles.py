@@ -2215,6 +2215,32 @@ class PackageProfileTests(unittest.TestCase):
                 self.build_fixture(Path(d), role, (4, 5), geometry=geometry, capacities=caps,
                                    codebook='mul1', hy4f_live_core=True)
 
+    def test_hy4f_fitq_packages_are_clamped_and_hold_int8_prefill(self):
+        for role, widths in (('coordinator', {1536, 768}), ('spark', {1536, 768, 512, 384, 256})):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(Path(root), role, package.FITQ_SLOT_CLASSES['L'], geometry='hy4f',
+                                                         capacities=(1, 16, 256), codebook='fitq')
+                self.assertLessEqual({v['intermediate'] for v in manifest['variants']}, widths)
+                self.assertTrue(all((v['experts'], v['top_k']) == (512, 16) for v in manifest['variants']))
+                self.assertEqual({json.loads((out / v['directory'] / 'v41_exl3.json').read_text())['swiglu_limit']
+                                  for v in manifest['variants']}, {10.0})
+                self.assertEqual({v['directory'].split('/')[1] for v in manifest['variants']},
+                                 {'m1', 'm16', 'm256', 'm256-a8'} | (
+                                     {'m1-c6', 'm16-c6'} if role == 'coordinator' else set()))
+                self.assertEqual(package.verify(out)['codebook'], 'fitq')
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', (2020, 2030), geometry='hy4f',
+                                                     capacities=(16, 256), codebook='fitq', fitq_q_a8=True)
+            self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                             {'rtx-tp1/m256-a8', 'rtx-tp2/m256-a8'})
+            package.verify(out)
+        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, 'for hy4f requires SM120'):
+            self.build_fixture(Path(root), 'spark', (2020, 2030), geometry='hy4f', capacities=(16, 256),
+                               codebook='fitq', fitq_q_a8=True)
+        for codebook, bits in (('mcg', [4, 5]), ('fitq', [4, 5])):
+            with self.subTest(codebook=codebook), self.assertRaises(ValueError):
+                package.check_codebook('hy4f', codebook, bits, 'coordinator')
+
     def test_qwen4moe_geometry_profiles_and_codebooks(self):
         # Qwen4-35B-A3B MC: cuteafd_core ExpertGeometry::QWEN4_MOE ("qwen4moe").
         self.assertEqual(package.GEOMETRIES['qwen4moe'], (2048, 512, 256, 8))
@@ -2827,6 +2853,8 @@ class PackageProfileTests(unittest.TestCase):
             package.check_codebook('qwen4moe', 'fitq', list(menu), 'spark')
             package.check_codebook('glmf', 'fitq', list(menu), 'coordinator')
             package.check_codebook('glmf', 'fitq', list(menu), 'spark')
+            package.check_codebook('hy4f', 'fitq', list(menu), 'coordinator')
+            package.check_codebook('hy4f', 'fitq', list(menu), 'spark')
             with self.assertRaisesRegex(ValueError, 'glm has no loader for FITQ 2.0 slot packages'):
                 package.check_codebook('glm', 'fitq', list(menu), 'coordinator')
         with self.assertRaises(ValueError):
