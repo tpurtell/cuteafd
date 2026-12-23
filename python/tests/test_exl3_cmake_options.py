@@ -100,7 +100,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root, build = Path(temporary), Path(temporary) / 'build'
             (root / 'CMakeLists.txt').write_text(harness('120'))
-            families = 'glmf:exl3-kfq2fq3-fitq;glmf:exl3-k4q4k6-fitq;glmf:exl3-k34'
+            families = ('glmf:exl3-kfq2fq3-fitq;glmf:exl3-k4q4k6-fitq;glmf:exl3-k34;'
+                        'hy4f:exl3-kfq2fq3-fitq;hy4f:exl3-k4q4k6-fitq;hy4f:exl3-k45-mul1')
             for arch, native, enabled in (
                 ('120', False, False), ('120', True, True), ('121', True, False),
             ):
@@ -114,11 +115,12 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                     ])
                     self.assertEqual(result.returncode, 0, result.stderr)
                     rules = (build / 'build.ninja').read_text()
-                    self.assertEqual(rules.count('--fitq-q-a8'), int(enabled))
+                    self.assertEqual(rules.count('--fitq-q-a8'), 2 * int(enabled))
                     self.assertEqual('--bits 2020 2030 --codebook fitq --fitq-q-a8'
                                      in rules, enabled)
-                    stamp = (build / 'exl3_glmf_kfq2fq3_fitq_config.stamp').read_text()
-                    self.assertEqual('|fitq-q-a8' in stamp, enabled)
+                    for family in ('glmf', 'hy4f'):
+                        stamp = (build / f'exl3_{family}_kfq2fq3_fitq_config.stamp').read_text()
+                        self.assertEqual('|fitq-q-a8' in stamp, enabled)
 
     def test_fitq_int8_decode_is_an_option_of_paired_and_qwen4_slot_coordinator_packages(self):
         slot_l = package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']]
@@ -474,9 +476,11 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                           ('121', ','.join(f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w))))),
             ('glmf', (('120', 'rtx-tp1,rtx-tp2'),
                       ('121', ','.join(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))))),
+            ('hy4f', (('120', 'rtx-tp1,rtx-tp2'),
+                      ('121', ','.join(f'tp{w}-rank{r}' for w in (1, 2, 3, 4, 6) for r in range(w))))),
         ):
             for architecture, layouts in arch_layouts:
-                for menu in package.FITQ_SLOT_CLASSES.values():
+                for slot_class, menu in package.fitq_slot_classes(geometry).items():
                     entry = f'{geometry}:exl3-k' + package.FITQ_SLOT_TAGS[menu] + '-fitq'
                     for a8_decode in (False, True):
                         with self.subTest(geometry=geometry, arch=architecture, codes=len(menu), a8_decode=a8_decode), \
@@ -493,10 +497,13 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertNotIn('--fitq-q-a8', command)
                             self.assertEqual('--fitq-a8-decode' in command,
                                              a8_decode and architecture == '120' and geometry == 'qwen4moe')
+                            self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (
             ('glm', package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']], 'Native FITQ pairs require'),
             ('glmf', 'fq1fq1p5', 'expected a native FITQ tier tag'),
+            # A class is a package only for the geometries that have it.
+            ('qwen4moe', package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['X']], 'expected a native FITQ tier tag of qwen4moe'),
         ):
             result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={family}:exl3-k{tag}-fitq')
             self.assertNotEqual(result.returncode, 0)

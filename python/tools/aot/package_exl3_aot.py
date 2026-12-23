@@ -21,9 +21,11 @@ import subprocess
 import tempfile
 
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR,
-    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES,
-    FITQ_SLOT_TAGS, fitq_slot_arguments, fitq_slot_class,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS,
+    FITQ_CLAMPED_PAIR_A8_GEOMETRIES, FITQ_K4_PAIR,
+    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES,
+    FITQ_SLOT_CLASS_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_a8_decode, fitq_slot_arguments,
+    fitq_slot_class, fitq_slot_classes,
 )
 
 
@@ -124,7 +126,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f'EXL3 variant target differs from package target: {directory}')
         if manifest.get('geometry') not in GEOMETRIES:
             raise ValueError('unsupported EXL3 package geometry')
-        if manifest['geometry'] in MUL1_ONLY_GEOMETRIES and package_codebook != 'mul1':
+        if (manifest['geometry'] in MUL1_ONLY_GEOMETRIES and package_codebook != 'mul1'
+                and not (package_codebook == 'fitq' and manifest['geometry'] in FITQ_GEOMETRIES)):
             raise ValueError(f"EXL3 geometry {manifest['geometry']} requires codebook 'mul1'")
         if manifest['geometry'] == 'v41_dspark' or package_codebook == 'mul1':
             check_codebook(manifest['geometry'], package_codebook, meta['bits'], manifest['role'])
@@ -149,7 +152,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 valid_act = (
                     (act == 'silu' and meta.get('swiglu_limit') == swiglu_limit(manifest['geometry'])
                      and (manifest['geometry'] == 'qwen4moe' or (
-                         manifest['geometry'] == 'glmf' and not spark)))
+                         manifest['geometry'] in FITQ_CLAMPED_PAIR_A8_GEOMETRIES and not spark)))
                     or (
                         not spark
                         and act == 'clamped_relu2'
@@ -671,7 +674,7 @@ GEOMETRIES = {
     # Step-5: 352 experts, top-8, post-SiLU clamp at 7 (K4 experts, K6 tails 88-90).
     'step5': (4096, 1536, 352, 8),
     'inkling2': (4608, 2304, 384, 8),
-    # Hy4-flash LatentMoE: 512 experts, top-16 on the 1536 latent, SwiGLU clamped at 10, K4 MUL1 only.
+    # Hy4-flash LatentMoE: 512 experts, top-16 on the 1536 latent, SwiGLU clamped at 10, K4 MUL1 or FITQ 2.0.
     'hy4f': (1536, 1536, 512, 16),
     # Hy4 direct MoE: 256 experts, top-8 on hidden 6144, I=2048, SwiGLU clamped at 10, K4 MUL1 only.
     'hy4': (6144, 2048, 256, 8),
@@ -691,16 +694,17 @@ GEOMETRIES = {
 }
 NEMOCHONK_GEOMETRIES = frozenset({'nemochonk_nano', 'nemochonk_flash'})
 UNGATED_ACTIVATIONS = frozenset({'relu2', 'clamped_relu2'})
-# Geometries whose published checkpoints ship MUL1 routed experts only (no MCG).
+# Geometries whose published EXL3 checkpoints ship MUL1 routed experts only (no MCG). Those that are also in
+# FITQ_GEOMETRIES take native FITQ 2.0 packages besides.
 MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f', 'ergo', 'v41', 'v41_dspark'})
 CODEBOOKS = ('mcg', 'mul1', 'fitq')
-# MC-FITQ routed experts (native FITQ 2.0 marker pairs): GLM 5.3 Flash, Qwen4 MoE,
+# MC-FITQ routed experts (native FITQ 2.0 marker pairs): GLM 5.3 Flash, Qwen4 MoE, Hy4-flash
 # and NemoChonk Nano/Flash coordinator and Spark layouts. The kernels run over resident
 # per-expert BF16-input weights, so FITQ has no compact or wire-input export: Spark
 # packages carry the worlds that split the intermediate into whole H128 blocks evenly.
 # Gated K4 merged-wave programs (#659) read BF16 rows the worker decodes from each
 # member's FP8 K32 wire rows; ungated NemoChonk runs singleton BF16 ingress (no segments).
-FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe', 'nemochonk_nano', 'nemochonk_flash'})
+FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe', 'nemochonk_nano', 'nemochonk_flash', 'hy4f'})
 # MUL1 half-rate K=2.5 routed experts (#887): width key 25 (40-int16 tiles, KA=2, MASK=0xAAAA)
 # beside K=3, in that tier order. DeepSeek V4.1 only: no wire input and no row-address segments.
 MUL1_K2P5 = 25
@@ -752,20 +756,21 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
     if geometry == 'v41_dspark' and role == 'spark':
         raise ValueError('EXL3 geometry v41_dspark is coordinator-only (MTP runs on RTX, never on Sparks)')
-    if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
+    if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1' and not (
+            codebook == 'fitq' and geometry in FITQ_GEOMETRIES):
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
     if bits is not None and MUL1_K2P5 in bits and codebook != 'fitq':
         if not (codebook == 'mul1' and geometry in MUL1_K2P5_GEOMETRIES and list(bits) == MUL1_K2P5_BITS):
             raise ValueError('EXL3 MUL1 K=2.5 (bits 25 3) ships as v41 MUL1 only')
-    slots = bits is not None and fitq_slot_class(codebook, bits) is not None
-    if slots and geometry not in FITQ_SLOT_GEOMETRIES:
-        raise ValueError(f'EXL3 geometry {geometry} has no loader for FITQ 2.0 slot packages')
-    native = slots or bits is not None and tuple(bits) in FITQ_NATIVE_TAGS
+    slot_class = bits is not None and fitq_slot_class(codebook, bits) or None
+    if slot_class and geometry not in FITQ_SLOT_CLASS_GEOMETRIES[slot_class]:
+        raise ValueError(f'EXL3 geometry {geometry} has no loader for FITQ 2.0 slot packages of class {slot_class}')
+    native = slot_class or bits is not None and tuple(bits) in FITQ_NATIVE_TAGS
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
                                or (bits is not None and not native)
                                or (role is not None and role not in ('coordinator', 'spark'))):
         raise ValueError(
-            "EXL3 FITQ routed experts ship GLM Flash, Qwen4 MoE and NemoChonk native marker pairs only"
+            "EXL3 FITQ routed experts ship GLM Flash, Qwen4 MoE, NemoChonk and Hy4-flash native marker pairs only"
         )
 
 
@@ -1388,7 +1393,7 @@ def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
     """Whether a variant is an INT8 decode sibling the engine runs (`fitq_decode::manifest_a8_decode`): SM120
     coordinator, FP32 row scales, packed routes of 8 rows, the A16 decode's FC2 rows and separate sum, FP32 replies."""
     slot = fitq_slot_class('fitq', meta['bits'])
-    geometry_ok = (manifest['geometry'] in FITQ_SLOT_A8_DECODE_GEOMETRIES if slot is not None
+    geometry_ok = (fitq_slot_a8_decode(manifest['geometry'], slot) if slot is not None
                    else manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES)
     return (meta.get('a8_decode') is True and variant.get('schedule') == A8_DECODE_SCHEDULE
             and meta.get('activations') == 'a8' and manifest['role'] == 'coordinator'
@@ -1417,9 +1422,11 @@ def a8_decode_options(geometry: str, width: int, bits) -> dict:
 
 
 # The SM120 decode programs `m<c>-c6` of a slot package (#1053): the dedicated 16-bit kernel, for gated experts and
-# up to 80 rows. It has no body for fq2p5, fq3p5 and fq4p5, so `m<c>` is the generic kernel at every capacity.
+# up to 80 rows. It has no body for fq2p5, fq3p5 and fq4p5, so `m<c>` is the generic kernel at every capacity. Class X
+# has none: the engine runs C6 only if it decodes every code of a checkpoint.
 SLOT_C6_SCHEDULE = 'c6'
 SLOT_C6_MAX_ROWS = 80
+SLOT_C6_CLASSES = ('L', 'M', 'H')
 
 
 def slot_exports(geometry: str, role: str, width: int, slot_class: str, capacities, *,
@@ -1441,7 +1448,8 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
     for capacity in capacities:
         if capacity <= 128:
             exports.append((capacity, None, {**shared, **decode_tile_, 'path': 'a16_decode', 'slot_kernel': 'generic'}))
-            if role == 'coordinator' and not ungated and capacity <= SLOT_C6_MAX_ROWS:
+            if (role == 'coordinator' and not ungated and capacity <= SLOT_C6_MAX_ROWS
+                    and slot_class in SLOT_C6_CLASSES):
                 exports.append((capacity, SLOT_C6_SCHEDULE,
                                 {**shared, **decode_tile_, 'path': 'a16_decode', 'slot_kernel': 'c6'}))
             continue
@@ -1452,7 +1460,7 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         if not ungated:
             exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
                                              **({'shared_fc1_rotation': True} if role == 'spark' else {})}))
-    if a8_decode:
+    if a8_decode and slot_class in FITQ_SLOT_A8_DECODE_CLASSES:
         exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
                     for capacity in FITQ_A8_DECODE_CAPACITIES]
     return exports
@@ -2390,8 +2398,8 @@ def build(args: argparse.Namespace) -> None:
     q_a8 = getattr(args, 'fitq_q_a8', False)
     if q_a8 and not q:
         raise ValueError('--fitq-q-a8 requires a FITQ Q pair')
-    if q_a8 and geometry == 'glmf' and args.role != 'coordinator':
-        raise ValueError('--fitq-q-a8 for GLM Flash requires SM120 coordinator and FP32 row scales')
+    if q_a8 and geometry in FITQ_CLAMPED_PAIR_A8_GEOMETRIES and args.role != 'coordinator':
+        raise ValueError(f'--fitq-q-a8 for {geometry} requires SM120 coordinator and FP32 row scales')
     if q_a8 and args.role == 'spark' and activation(geometry) in UNGATED_ACTIVATIONS:
         raise ValueError(
             f'--fitq-q-a8 is unsupported on Spark for ungated {geometry} '
@@ -2411,12 +2419,13 @@ def build(args: argparse.Namespace) -> None:
         _sparkinfer_capabilities_module().require_routed_fitq2_slots()
     a8_decode = getattr(args, 'fitq_a8_decode', False)
     if a8_decode:
-        geometry_ok = (geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES if slot_class is not None
+        geometry_ok = (fitq_slot_a8_decode(geometry, slot_class) if slot_class is not None
                        else geometry in FITQ_A8_DECODE_GEOMETRIES)
         if (args.role != 'coordinator' or not geometry_ok or codebook != 'fitq'
                 or slot_class is None and tuple(args.bits) not in FITQ_A8_DECODE_PAIRS):
             raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 of '
-                             f'{FITQ_A8_DECODE_GEOMETRIES} or slot class of {FITQ_SLOT_A8_DECODE_GEOMETRIES}')
+                             f'{FITQ_A8_DECODE_GEOMETRIES} or slot class {FITQ_SLOT_A8_DECODE_CLASSES} of '
+                             f'{FITQ_SLOT_A8_DECODE_GEOMETRIES}')
         _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.

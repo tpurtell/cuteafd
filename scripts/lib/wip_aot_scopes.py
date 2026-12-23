@@ -623,10 +623,16 @@ def kimi_pmul_scope(values):
 _FITQ2_MANIFEST = 'fitq_manifest.json'
 _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
-_FITQ2_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk'})
+_FITQ2_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk', 'hy4_flash'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 # The families whose loader binds the FITQ 2.0 slot packages (#1053, #1106).
-_FITQ2_SLOT_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk'})
+# Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes have the same).
+_FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
+                          'hy4_flash': 'hy4f'}
+# Hy4-flash core linears run fq6 or plain8 dense programs; no other code has one for its shapes.
+_HY4F_CORE_CODE = 'fq6'
+# The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
+_HY4F_VISION_PREFIX = 'vit.'
 _FITQ2_NAME_KEYS = frozenset({'embedding', 'experts', 'head', 'layers'})
 _FITQ2_ROUTED_MARKERS = {
     'fq0p5': 20050,
@@ -642,10 +648,11 @@ _FITQ2_ROUTED_MARKERS = {
     'fq4': 4,
     'fq4p5': 10345,
     'fq5': 1035,
+    'fq5p5': 10355,
     'fq6': 1046,
 }
 # Mirror placement's FITQ_UNIFORM_PAIRS by manifest code. Pair order is
-# the export ABI, even when only the second tier is populated. Low codes use slots.
+# the export ABI, even when only the second tier is populated. Low codes and fq5p5 use slots.
 _FITQ2_UNIFORM_PAIRS = {
     _FITQ2_ROUTED_MARKERS[code]: (_FITQ2_ROUTED_MARKERS[first], _FITQ2_ROUTED_MARKERS[second])
     for code, first, second in (
@@ -864,7 +871,7 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
     """Return independent target and optional RTX draft package suffixes."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
-            f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE and NemoChonk only, not {family}'
+            f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE, NemoChonk and Hy4-flash only, not {family}'
         )
     if 'EXPERT_CODEBOOK' in values:
         raise ValueError(
@@ -941,7 +948,11 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
         draft = draft_prefix is not None and name.startswith(draft_prefix)
         if kind == 'signs' or (not draft and _is_mtp_tensor(name, backbone_layers)):
             continue
+        if family == 'hy4_flash' and name.startswith(_HY4F_VISION_PREFIX):
+            continue
         routed = is_routed_tensor(name)
+        # Hy4-flash decodes its head at load, so the head may leave its output side unrotated and unsigned.
+        plain_output = family == 'hy4_flash' and name == names['head'] and record.get('rot_out') == 1
         if kind in ('packed', 'plain8'):
             shape = record.get('shape')
             if (not isinstance(shape, list) or len(shape) != 2
@@ -950,14 +961,15 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                     f'FITQ 2.0 linear {name} in {manifest_path} requires 2D shape multiples of '
                     f'{_FITQ2_ROTATION}, got {shape!r}'
                 )
-            if record.get('rot_in') != _FITQ2_ROTATION or record.get('rot_out') != _FITQ2_ROTATION:
+            if record.get('rot_in') != _FITQ2_ROTATION or (
+                    record.get('rot_out') != _FITQ2_ROTATION and not plain_output):
                 raise ValueError(
                     f'FITQ 2.0 linear {name} in {manifest_path} requires '
                     f'rot_in=rot_out={_FITQ2_ROTATION}, '
                     f'got ({record.get("rot_in")!r}, {record.get("rot_out")!r})'
                 )
             parts = record.get('parts')
-            req_parts = ('streams', 's_row', 'out_signs') if kind == 'packed' else ('u8', 's_row', 'out_signs')
+            req_parts = ('streams' if kind == 'packed' else 'u8', 's_row', *(() if plain_output else ('out_signs',)))
             if (not isinstance(parts, dict)
                     or any(not isinstance(parts.get(k), str) or not parts[k] for k in req_parts)):
                 raise ValueError(
@@ -972,6 +984,9 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                 code = record.get('code')
                 if not isinstance(code, str) or not code:
                     raise ValueError(f'FITQ 2.0 packed linear {name} in {manifest_path} is missing code')
+                if family == 'hy4_flash' and not routed and code != _HY4F_CORE_CODE:
+                    raise ValueError(f'Hy4-flash core linear {name} in {manifest_path} has code {code!r}; its dense '
+                                     f'programs decode {_HY4F_CORE_CODE} and plain8 only')
         if not routed:
             continue
         if kind != 'packed':
@@ -1007,9 +1022,9 @@ def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
             raise ValueError(f'FITQ 2.0 manifest {manifest_path} uses more than 4 routed codes in {crowded[0]}')
         # Class H also serves fq5, at 16 bits only.
         fq5 = {_FITQ2_ROUTED_MARKERS['fq5']}
-        menu = next((menu for name, menu in registry.FITQ_SLOT_CLASSES.items()
+        menu = next((menu for name, menu in registry.fitq_slot_classes(_FITQ2_SLOT_GEOMETRIES.get(family)).items()
                      if markers <= set(menu) | (fq5 if name == 'H' else set())), None)
-        if menu is None or family not in _FITQ2_SLOT_FAMILIES:
+        if menu is None:
             raise ValueError(f'no exported FITQ 2.0 routed AOT package holds the codes {sorted(routed_codes)} '
                              f'of {manifest_path} for {family}')
         tag = registry.FITQ_SLOT_TAGS[menu]
@@ -1105,7 +1120,8 @@ def family_scopes(cards, config_reader):
         )
         if is_fitq2_card and family not in (_FITQ2_FAMILIES | _FITQ2_DENSE_FAMILIES):
             raise ValueError(
-                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE, NemoChonk and Muse-Glimmer only, not {family}'
+                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE, NemoChonk, Hy4-flash and Muse-Glimmer only, '
+                f'not {family}'
             )
         if family == 'qwen3_5':
             if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
@@ -1208,12 +1224,20 @@ def family_scopes(cards, config_reader):
                 counts.add(f"ml4={count}")
         if family == 'hy4_flash':
             env['CUTEAFD_WIP_HY4F_AOT'] = 'ON'
-            suffix = exl3_codebook_suffix(family, values)
-            if suffix != '-mul1':
-                raise ValueError('hy4_flash routed EXL3 checkpoints ship MUL1 only')
-            scopes.add('hy4f:exl3-k45-mul1')
-            if count:
-                counts.add(f"hy4f={count}")
+            if is_fitq2_card:
+                native, _ = fitq2_native_scopes(family, values)
+                scopes.add('hy4f' + native)
+                if count:
+                    if count not in (1, 2, 4):
+                        raise ValueError(f'Hy4-flash FITQ 2.0 Spark experts need 1, 2 or 4 Sparks, not {count}')
+                    counts.add(f'hy4f:fitq={count}')
+            else:
+                suffix = exl3_codebook_suffix(family, values)
+                if suffix != '-mul1':
+                    raise ValueError('hy4_flash routed EXL3 checkpoints ship MUL1 only')
+                scopes.add('hy4f:exl3-k45-mul1')
+                if count:
+                    counts.add(f"hy4f={count}")
         if family == 'hy4':
             env['CUTEAFD_WIP_HY4_AOT'] = 'ON'
             suffix = exl3_codebook_suffix(family, values)

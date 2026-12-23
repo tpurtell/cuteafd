@@ -68,7 +68,10 @@ def append_target_work(work, ctx, family):
             return params["features"] in inputs
         if op == "trellis_output":
             return params["features"] in outputs
-        return (params.get("codebook") == "mul1"
+        # Hy4-flash also has FITQ 2.0 cores (#1159). Hy4 has none: a FITQ core at one of its geometries is another
+        # family's, whose own namespace twins it.
+        codebook = str(params.get("codebook"))
+        return ((codebook == "mul1" or family == "hy4f" and codebook.startswith("fitq_"))
                 and (params.get("input_features"), params.get("output_features"), params.get("sharded_side")) in shapes)
 
     append_live_twins(work, projection)

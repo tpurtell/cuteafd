@@ -108,7 +108,8 @@ def test_full_release_exports_qwen4_fitq_without_checkpoints(release, grown, mon
     changed, added = _added(release, grown[1], complete)
     registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
     experts = {f"qwen4moe:exl3-k{tag}-fitq" for tag in
-               (*registry.FITQ_NATIVE_TAGS.values(), *registry.FITQ_SLOT_TAGS.values())}
+               (*registry.FITQ_NATIVE_TAGS.values(),
+                *(registry.FITQ_SLOT_TAGS[menu] for menu in registry.fitq_slot_classes("qwen4moe").values()))}
     assert changed == {
         "EXPERT_FAMILIES": (experts, set()),
         "GENERIC_SPARK_COUNTS": ({f"qwen4moe:fitq={tp}" for tp in (1, 2, 4)}, set()),
@@ -123,6 +124,20 @@ def test_full_release_exports_qwen4_fitq_without_checkpoints(release, grown, mon
             assert len(entry["spark_layouts"][item]) == entry["spark_tp"]
     for scope in ("explicit", "qwen4_moe"):
         assert not any("fitq_packages" in e for e in release.entries_for(ROOT, MATRIX, scope))
+
+
+def test_qwen4_fitq_packages_hold_only_the_classes_qwen4_has(release):
+    # Slot class X (fq5p5, #1160) belongs to other families: the release list stays what it was before it.
+    low = "fq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5"
+    packages = release.qwen4_fitq_packages(ROOT)
+    assert {name.removeprefix("qwen4moe:exl3-k").removesuffix("-fitq"): len(entry["bits"])
+            for name, entry in packages.items()} == {
+        "fq2fq3": 2, "fq2q3k2p5": 2, "q3k2p5fq3": 2, "fq3q2k3p5": 2, "fq34": 2, "q3k2p5q2k3p5": 2, "q2k3p54": 2,
+        "q2k3p5q3k4p5": 2, "4q3k4p5": 2, "4q3k5": 2, "q3k4p5q3k5": 2, "4q4k6": 2,
+        low: 8, f"{low}fq3q2k3p5": 10, f"{low}fq3q2k3p54q3k4p5q4k6": 13}
+    assert not any(10355 in entry["bits"] for entry in packages.values())
+    assert {name for name, entry in packages.items() if not entry["a8"]} == {
+        "qwen4moe:exl3-k4q3k5-fitq", "qwen4moe:exl3-kq3k4p5q3k5-fitq"}
 
 
 def test_fitq_inventory_checks_tiers_and_int8_siblings(release):

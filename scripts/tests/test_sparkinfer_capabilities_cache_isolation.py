@@ -355,7 +355,7 @@ def test_dense_trellis_non_fitq_families_do_not_import_capabilities(monkeypatch:
 
         import export_b12x_dense_trellis_k6_aot as dense
 
-        non_fitq = ("hy4", "hy4f", "ernie55f", "kimik3", "glm", "muse", "step5", "ml4", "inkling2", "ergo", "v41")
+        non_fitq = ("hy4", "ernie55f", "kimik3", "glm", "muse", "step5", "ml4", "inkling2", "ergo", "v41")
         assert dense.row_policies(non_fitq)
         assert dense.programs(families=non_fitq, input_dtype="bf16")
         assert "_sparkinfer_capabilities" not in sys.modules
@@ -368,8 +368,10 @@ def test_dense_trellis_non_fitq_families_do_not_import_capabilities(monkeypatch:
         caps.supports_fused_fitq = lambda: (seen.append("fused") or True)
         caps.supports_fitq_a8 = lambda: (seen.append("a8") or True)
         monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
-        assert dense.row_policies(("glmf",))
-        assert {"dense", "q4k6", "fused", "a8"} <= set(seen)
+        for family in ("glmf", "hy4f"):
+            seen.clear()
+            assert dense.row_policies((family,))
+            assert {"dense", "q4k6", "fused", "a8"} <= set(seen), family
     finally:
         for mod in set(sys.modules) - before:
             sys.modules.pop(mod, None)

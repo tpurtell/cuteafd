@@ -754,7 +754,8 @@ pub mod fixture {
                 geometry, tp, 1, class, main_kernel, tile_order, compute, output_dtype, cap,
             );
             std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
-            if with_c6 && !prefill && cap <= C6_MAX_ROWS && geometry.activation.is_gated() && compute == [12, 0] {
+            if with_c6 && SlotKernel::C6Decode.serves(class) && !prefill && cap <= C6_MAX_ROWS
+                && geometry.activation.is_gated() && compute == [12, 0] {
                 let c6_dir = root.join(format!("m{cap}-c6"));
                 std::fs::create_dir_all(&c6_dir)?;
                 let c6_doc = slot_export_manifest(

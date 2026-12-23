@@ -8,6 +8,7 @@ use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
 use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25,
     FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q4K6, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5,
+    FITQ_Q3K5P5,
     FITQ_Q_SROW_HEADER_BYTES};
 
 /// `FitqWsA8Kernel.WS_ABI_VERSION` of the pinned fused schedule.
@@ -155,6 +156,7 @@ fn code_max_magnitude(bits: usize, factor: Option<f32>) -> Result<f64> {
     if fitq_srow_header_bytes(bits) != 0 {
         let centre2 = match bits {
             FITQ_FQ2 | FITQ_Q3K2P5 => 45, FITQ_FQ3 => 38, FITQ_Q2K3P5 => 42, FITQ_Q3K4P5 => 57, FITQ_Q3K5 => 229,
+            FITQ_Q3K5P5 => 195,
             // Codes below 2 bits (#1052): SparkInfer `FITQ_LOW_LAYOUTS[...].centre2`.
             FITQ_FQ0P5 => 3, FITQ_FQ0P75 => 2, FITQ_FQ1 => 15, FITQ_FQ1P25 | FITQ_FQ1P5 | FITQ_FQ1P75 => 30,
             _ => bail!("unknown FITQ Q code {bits}"),
@@ -444,6 +446,10 @@ mod tests {
                 assert!(w2_rows(key, &spec, &raw, 0, 128).is_err());
             }
         }
+        // fq5p5 has a slot program only, whose bound takes the same table.
+        let factor = f32::from_bits(fitq_fixed_factor(FITQ_Q3K5P5).unwrap());
+        assert_eq!(code_max_magnitude(FITQ_Q3K5P5, Some(factor))?, 195.0 * f64::from(factor));
+        assert!(check_tiers(&[4, FITQ_Q3K5P5]).is_err());
         Ok(())
     }
 

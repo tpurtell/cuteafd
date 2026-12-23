@@ -109,6 +109,7 @@ fn draft_experts(
         [(PREFIX.to_owned(), &codes)],
         true,
     )
+    .and_then(|programs| programs.for_family("qwen4_moe"))
     .context("Qwen4 FITQ MTP draft experts")?;
     let routed =
         plan_routed_layer_staging_abi(view, PREFIX, 1, 0, 1, 0, false, false, order, programs.abi())?;

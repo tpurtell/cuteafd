@@ -248,6 +248,7 @@ pub const fn fitq_fixed_factor(bits: usize) -> Option<u32> {
         FITQ_Q2K3P5 => 0x3e14_f4b8,
         FITQ_Q3K4P5 => 0x3dfc_e181,
         FITQ_Q3K5 => 0x3d07_3d59,
+        FITQ_Q3K5P5 => 0x3d1d_dc2b,
         // Codes below 2 bits (#1052): SparkInfer `fitq_q_default_unit`.
         FITQ_FQ0P5 => 0x3f40_bff2,
         FITQ_FQ0P75 => 0x3fa4_3882,

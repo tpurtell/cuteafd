@@ -973,6 +973,12 @@ fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
             SlotClass::H,
             true,
         ),
+        (
+            "4-code Class X (fq5p5) non-C6 with a layer of fq5p5 only",
+            &[(42, &["fq0p5", "fq5", "fq5p5", "fq6"]), (44, &["fq5p5"])],
+            SlotClass::X,
+            false,
+        ),
     ];
 
     for &(label, layers, class, c6_decode) in cases {
@@ -1102,6 +1108,7 @@ fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
                 SlotClass::L => SlotClass::M,
                 SlotClass::M => SlotClass::L,
                 SlotClass::H => SlotClass::L,
+                SlotClass::X => SlotClass::H,
             };
             let wrong_pkg = tempfile::tempdir()?;
             write_rtx_slot_package(

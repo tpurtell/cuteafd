@@ -136,7 +136,7 @@ pub fn code_bits_per_weight(code: usize) -> Result<f64> {
 /// Resolve the checkpoint's active routed-expert code set into its canonical
 /// two-tier decoder pair (`cuteafd_ffi::FITQ_ROUTED_PAIRS`).
 ///
-/// - Fails closed on 0 codes, non-routed codes (`plain8`, `fq5p5`, etc.),
+/// - Fails closed on 0 codes, non-routed codes (`plain8`, etc.),
 ///   unsupported 2-code combinations, and 3+ routed codes (those take the `#1053` slot programs,
 ///   [`Qwen4Fitq2Catalog::routed`]).
 /// - Maps every flat uniform code (integer or half-step, including Ask #333 flat
@@ -906,7 +906,8 @@ impl Qwen4Fitq2Catalog {
             resolve_routed_pair(&routed_codes_present),
             layer_codes.iter().map(|(layer, codes)| (format!("Qwen4 MoE FITQ 2.0 routed layer {layer}"), codes)),
             true,
-        )?;
+        )?
+        .for_family("qwen4_moe")?;
         let effective_routed_bpw = if total_projections == 0 {
             0.0
         } else {
@@ -5117,16 +5118,18 @@ uniform = wip._FITQ2_UNIFORM_PAIRS
 assert set(uniform) == set(registry.FITQ_Q_CODES)
 exports = [(code, marker, uniform.get(marker),
             wip._fitq2_bank_scope("qwen4_moe", "fitq_manifest.json", {"layer": {code}}, registry))
-           for code, marker in wip._FITQ2_ROUTED_MARKERS.items()]
-print(json.dumps([exports, list(registry.FITQ_SLOT_TAGS.items())]))
+           for code, marker in wip._FITQ2_ROUTED_MARKERS.items() if code != "fq5p5"]
+menus = registry.fitq_slot_classes("qwen4moe").values()
+print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in menus]]))
 "#])
             .output()?;
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         type Export = (String, usize, Option<[usize; 2]>, String);
         type Slot = (Vec<usize>, String);
         let (exports, slots): (Vec<Export>, Vec<Slot>) = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(slots.len(), SlotClass::ALL.len());
-        for (class, (menu, tag)) in SlotClass::ALL.into_iter().zip(slots) {
+        let classes = SlotClass::ALL.into_iter().filter(|class| class.check_family("qwen4_moe").is_ok()).collect::<Vec<_>>();
+        assert_eq!((slots.len(), &classes[..]), (3, &[SlotClass::L, SlotClass::M, SlotClass::H][..]));
+        for (class, (menu, tag)) in classes.into_iter().zip(slots) {
             assert_eq!(class.menu(), menu);
             assert_eq!(planner_package_key(class.menu()), format!("qwen4moe:exl3-k{tag}-fitq"));
         }
@@ -5192,7 +5195,7 @@ print(json.dumps([exports, list(registry.FITQ_SLOT_TAGS.items())]))
         let bad_pair: BTreeSet<usize> = [FITQ_FQ2, FITQ_Q4K6].into_iter().collect();
         assert!(resolve_routed_pair(&bad_pair).is_err());
 
-        // Non-routed codes (plain8, fq5p5) fail closed.
+        // plain8 has no routed kernel, and fq5p5 no pair program.
         for bad in [8usize, FITQ_Q3K5P5] {
             let set: BTreeSet<usize> = [bad].into_iter().collect();
             assert!(resolve_routed_pair(&set).is_err());
@@ -5915,7 +5918,7 @@ print(json.dumps([exports, list(registry.FITQ_SLOT_TAGS.items())]))
         }
 
         // 5. 3+ routed codes bind the #1053 slot programs of the smallest class holding them. fq5 has every body
-        //    but the INT8 decode's, and a code no slot kernel decodes (fq5p5) is refused by name.
+        //    but the INT8 decode's, and fq5p5's class has no Qwen4 packages, so it is refused by name.
         let three_dir = tempfile::tempdir()?;
         let mut three_spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
         three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5];
@@ -5937,7 +5940,7 @@ print(json.dumps([exports, list(registry.FITQ_SLOT_TAGS.items())]))
         write_qwen4_fitq2_snapshot(fq5p5_dir.path(), &three_spec)?;
         let err = format!("{:#}", Qwen4Fitq2Catalog::open(&CheckpointView::select(fq5p5_dir.path(), CoreView::Original)?)
             .unwrap_err());
-        assert!(err.contains("unsupported FITQ 2.0 routed code marker") && err.contains("q3k5p5"), "{err}");
+        assert!(err.contains("slot class X (for fq5p5) has no qwen4_moe packages"), "{err}");
         Ok(())
     }
 
