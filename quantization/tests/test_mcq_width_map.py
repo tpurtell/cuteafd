@@ -163,16 +163,47 @@ def _explicit_complete_doc(adapter, *, core_code="fq6", expert_code="fq4",
     }
 
 
-def _analytical_hessians(snapshot: Path, prompts: list[torch.Tensor], work_dir: Path, *, min_expert_rows: int = 64):
+def _analytical_hessians(snapshot: Path, prompts: list[torch.Tensor], work_dir: Path, *,
+                         min_expert_rows: int | None = None,
+                         prior_samples: int = calibrate.PRIOR_SAMPLES):
     """Independently compute analytical X^T X Hessians for every core, head, MTP, and routed expert module
     directly in PyTorch FP64 over the adapter's source forward (with ``hessian=None``) — completely
-    independent of ``CausalPass`` and ``encode.capture_stage``."""
+    independent of ``CausalPass``, ``encode.capture_stage``, and ``calibrate.combine_expert_hessians``."""
     source = sourcing.SnapshotSource(snapshot)
     adapter = glm5_flash.Adapter(source, prompts, core_widths=(6,), expert_bits=4)
     device = torch.device("cpu")
     core_h: dict[str, tuple[torch.Tensor, int]] = {}
     expert_h: dict[str, tuple[torch.Tensor, int, int]] = {}
     edge_records: list[dict[str, torch.Tensor]] = []
+
+    def _blend_fp64(h_nat_64, n, w_nat, h_prior_64, prior_count, alpha):
+        """Independent FP64 smooth Bayesian shrinkage matching the shipped global-prior contract."""
+        prior_weight = min(alpha, prior_count)
+        identity = max(0, alpha - prior_count)
+        prior_scale = float(prior_weight) / prior_count
+        eff_n = n if (n > 0 and w_nat > 0.0) else 0
+        if eff_n == 0:
+            h_64 = prior_scale * h_prior_64
+            identity_scale = 1.0
+        else:
+            scale = (w_nat / n) * prior_scale
+            prior_diag_mean = float(h_prior_64.diagonal().mean().item()) / prior_count
+            diag_mean = float((h_nat_64.diagonal() + scale * h_prior_64.diagonal()).mean().item()) / (n + prior_weight)
+            if diag_mean < 1e-20 and prior_diag_mean >= 1e-20:
+                scaled_nat = (float(n) / w_nat) * h_nat_64
+                if bool(torch.isfinite(scaled_nat).all()):
+                    h_64 = scaled_nat + prior_scale * h_prior_64
+                else:
+                    eff_n = 0
+                    h_64 = prior_scale * h_prior_64
+                identity_scale = 1.0
+            else:
+                h_64 = h_nat_64 + scale * h_prior_64
+                identity_scale = w_nat / n
+        if identity:
+            h_64 = h_64.clone()
+            h_64.diagonal().add_(float(identity) * identity_scale)
+        return h_64.to(torch.float32), eff_n + prior_weight + identity, identity
 
     class _MemScratch:
         def __init__(self):
@@ -225,6 +256,7 @@ def _analytical_hessians(snapshot: Path, prompts: list[torch.Tensor], work_dir: 
             spec = adapter.expert_groups(unit)
             combined = bank = None
             if spec is not None:
+                alpha0 = min_expert_rows if min_expert_rows is not None else 2 * spec.width
                 bank = calibrate.ExpertBank(
                     adapter.routes(module, context),
                     tokens=adapter.tokens(unit),
@@ -233,12 +265,26 @@ def _analytical_hessians(snapshot: Path, prompts: list[torch.Tensor], work_dir: 
                     top_k=spec.top_k,
                     device=device,
                     input_dtype=spec.input_dtype,
-                    minimum=min_expert_rows,
-                    scorer=adapter.cold_scores(module, context),
+                    prior_weight=alpha0,
                 )
                 emath = adapter.expert_math(module, context)
                 limit = emath.limit
                 reducer = bank.reducer()
+
+                # Layer-level exact global stage-0 prior H_all = X_all^T X_all and
+                # deterministic midpoint-strided stage-1 A_down sample indices.
+                x_all_bank = bank.inputs.float().double()
+                n_total = int(x_all_bank.shape[0])
+                h0_prior_64 = x_all_bank.T @ x_all_bank
+                s1 = min(n_total, prior_samples)
+                if s1 == n_total:
+                    prior_idx = torch.arange(n_total, dtype=torch.int64, device=device)
+                else:
+                    j = torch.arange(s1, dtype=torch.int64, device=device)
+                    q, r = divmod(n_total, 2 * s1)
+                    prior_idx = (2 * j + 1) * q + torch.div((2 * j + 1) * r, 2 * s1, rounding_mode="floor")
+                x_prior_s1 = bank.inputs[prior_idx]
+
                 group_reads = [r for r in reads[1:] if not r.native]
                 for g_idx, g_read in enumerate(group_reads):
                     lease = prefetcher.take(g_read.id)
@@ -250,33 +296,26 @@ def _analytical_hessians(snapshot: Path, prompts: list[torch.Tensor], work_dir: 
                     }
                     lease.release()
                     for e in experts_here:
-                        nat_rows, nat_gamma, rec_rows, identity = bank.selection(e)
-                        n, m = len(nat_rows), len(rec_rows)
+                        nat_rows, nat_gamma = bank.natural(e)
+                        n = len(nat_rows)
                         w_gate = weights_here[e]["gate_proj"]
                         w_up = weights_here[e]["up_proj"]
                         w_down = weights_here[e]["down_proj"]
 
-                        # Stage 0 (gate_proj, up_proj): direct FP64 X^T X over natural + recovery rows.
+                        # Stage 0 (gate_proj, up_proj): g^2-weighted natural H_nat + smooth global prior H_all.
                         x_nat = bank.inputs[nat_rows]
-                        x_rec = bank.inputs[rec_rows]
-                        x0_parts = []
                         if n:
-                            x0_parts.append(x_nat.float().double())
-                        if m:
-                            x0_parts.append(x_rec.float().double())
-                        width0 = int(bank.inputs.shape[1])
-                        if x0_parts:
-                            x0 = torch.cat(x0_parts, dim=0)
-                            h0_64 = x0.T @ x0
+                            weighted_x0 = (x_nat.float() * nat_gamma[:, None].float()).double()
+                            h0_nat_64 = weighted_x0.T @ weighted_x0
+                            w_nat = float(nat_gamma.double().square().sum().item())
                         else:
-                            h0_64 = torch.zeros((width0, width0), dtype=torch.float64)
-                        if identity:
-                            h0_64.diagonal().add_(float(identity))
-                        h0 = h0_64.to(torch.float32)
+                            h0_nat_64 = None
+                            w_nat = 0.0
+                        h0, count0, id0 = _blend_fp64(h0_nat_64, n, w_nat, h0_prior_64, n_total, alpha0)
                         for part in ("gate_proj", "up_proj"):
-                            expert_h[emath.name(e, part)] = (h0, n + m + identity, identity)
+                            expert_h[emath.name(e, part)] = (h0, count0, id0)
 
-                        # Stage 1 (down_proj): independent SwiGLU activations and normalized sample-fraction X^T X blend.
+                        # Stage 1 (down_proj): g^2-weighted natural SwiGLU H_nat + smooth strided global prior A_down.
                         def _swiglu(x, _wg=w_gate, _wu=w_up, _lim=limit):
                             xb = x.to(torch.bfloat16)
                             gate = (xb @ _wg.T).clamp(max=_lim)
@@ -284,29 +323,19 @@ def _analytical_hessians(snapshot: Path, prompts: list[torch.Tensor], work_dir: 
                             return torch.nn.functional.silu(gate) * up
 
                         width1 = int(w_down.shape[1])
-                        h1_nat = h1_rec = None
-                        w_nat = 0.0
+                        alpha1 = min_expert_rows if min_expert_rows is not None else 2 * width1
                         if n:
                             act_nat = _swiglu(x_nat)
                             weighted_nat = (act_nat.float() * nat_gamma[:, None].float()).double()
-                            h1_nat = weighted_nat.T @ weighted_nat
-                            w_nat = float(nat_gamma.double().square().sum().item())
+                            h1_nat_64 = weighted_nat.T @ weighted_nat
                             reducer.add(e, [(act_nat @ w_down.T).to(torch.bfloat16)])
                         else:
+                            h1_nat_64 = None
                             reducer.add(e, ())
-                        if m:
-                            act_rec = _swiglu(x_rec).float().double()
-                            h1_rec = act_rec.T @ act_rec
-                        if m == 0:
-                            h1_64 = h1_nat if n else torch.zeros((width1, width1), dtype=torch.float64)
-                        elif n == 0 or w_nat == 0.0:
-                            h1_64 = h1_rec
-                        else:
-                            h1_64 = h1_nat + (w_nat / n) * h1_rec
-                        if identity:
-                            h1_64 = h1_64.clone()
-                            h1_64.diagonal().add_(float(identity))
-                        expert_h[emath.name(e, "down_proj")] = (h1_64.to(torch.float32), n + m + identity, identity)
+                        act_prior = _swiglu(x_prior_s1).float().double()
+                        h1_prior_64 = act_prior.T @ act_prior
+                        h1, count1, id1 = _blend_fp64(h1_nat_64, n, w_nat, h1_prior_64, s1, alpha1)
+                        expert_h[emath.name(e, "down_proj")] = (h1, count1, id1)
                 combined = reducer.finish()
             edge_records = [{k: v.detach().cpu().clone() for k, v in rec.items()}
                             for rec in adapter.finish(module, context, combined, bank)]
