@@ -14,6 +14,7 @@ pub mod bms;
 pub mod drain;
 pub mod golden;
 pub mod live;
+pub(crate) mod spark_census;
 #[cfg(test)]
 mod mul1_tests;
 pub mod native;

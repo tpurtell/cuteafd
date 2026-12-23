@@ -1,6 +1,6 @@
 //! Shared golden scoring and binary-reading helpers for `hy4-golden` and `hy4f-golden`.
 use anyhow::{ensure, Context, Result};
-mod spark_census;
+use super::spark_census;
 
 use crate::shared::{
     dense_trellis::mul1_prefill::PREFIX,

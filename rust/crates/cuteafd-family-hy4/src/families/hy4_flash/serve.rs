@@ -916,6 +916,10 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     prefill.unit_rows,
                     prefill.waves,
                 )?;
+                let census = catalog.as_ref().filter(|_| need_spark_experts
+                    && tracing::enabled!(target: "cuteafd::spark_memory", tracing::Level::INFO)
+                    && std::env::var("CUTEAFD_GRAPH_CENSUS").is_ok_and(|v| v == "1"))
+                    .map(|catalog| (catalog, model_adm.clone()));
                 let mut admission = match &launch {
                     // Only for expert layers on the Sparks: the tables of a FITQ 2.0 package stay on the coordinator.
                     Some(launch) => {
@@ -961,6 +965,14 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                         admission_peers,
                         completed,
                     )?;
+                }
+                if let Some((catalog, model)) = census {
+                    if let Err(error) = crate::families::hy4_common::spark_census::log_flash(
+                        catalog, &working, &model, &inputs.spark, admission_peers,
+                    ) {
+                        tracing::warn!(target: "cuteafd::spark_memory", %error,
+                            "Hy4 Flash serving Spark admission census unavailable");
+                    }
                 }
             }
 
