@@ -518,7 +518,7 @@ mod draft_storage_tests {
         let serve = include_str!("serve.rs");
         for site in ["let room = engine.decode_budget().saturating_sub(active.len());",
             "policy.plan(&requests, engine.decode_budget())", "policy.shape(&mut shaped, engine.decode_budget())",
-            "prefills.round_packed_excluding(limits.rows, engine.decode_budget(),",
+            "prefills.round_steps(limits.rows, engine.decode_budget(),",
             "engine.prefill_capacity(), engine.decode_budget())",
             "TokenSelector::new(engine.library, select, engine.cfg.vocab_size, engine.decode_rows())",
             "engine.capture_decode_graphs(engine.decode_rows())"] {

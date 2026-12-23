@@ -1,5 +1,5 @@
 //! Shared test fixtures for `cuteafd-daemon` unit tests.
-use crate::shared::prefill_share::{Chunk, PrefillQueue};
+use crate::shared::prefill_share::{Chunk, PrefillQueue, StepPrompt};
 use anyhow::Result;
 use cuteafd_api::openai::{probe::{Probe, ProbeSpec}, NativeRequest};
 use cuteafd_engine::prefix::{plan_points, PointPlan, PointPolicy};
@@ -77,13 +77,10 @@ pub fn seed_synthetic_kimi_exlr8_v4(snapshot: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Checks the prefill steps a family's scheduler reports to each prompt's probe, without its engine.
-/// `prompt` builds its queue member, `chunk` is the start and rows of a member's next packed chunk, and
-/// `step(member, rows, step_rows)` ends a step of `step_rows` rows that ran the member's next `rows`.
-pub fn check_reported_prefill_steps<P>(
-    prompt: impl Fn(NativeRequest, Vec<u32>, usize, PointPlan, Lease) -> P,
-    chunk: impl Fn(&P) -> Option<(usize, usize)>,
-    step: impl Fn(&mut P, usize, usize) -> Chunk,
+/// Runs a family's queued prompts through [`PrefillQueue::round_steps`], as its scheduler does, with
+/// `advance` (its next chunk ran) in place of the engine, and checks the steps each probe was given.
+pub fn check_reported_prefill_steps<P: StepPrompt>(
+    prompt: impl Fn(NativeRequest, Vec<u32>, usize, PointPlan, Lease) -> P, advance: impl Fn(&mut P),
 ) {
     const CAP: usize = 1024;
     let run = |prompts: &[(usize, usize)]| -> Vec<Vec<usize>> {
@@ -103,12 +100,10 @@ pub fn check_reported_prefill_steps<P>(
             probe
         }).collect::<Vec<_>>();
         while !queue.is_empty() {
-            let finished = queue.round_packed(CAP, 8, |p| chunk(p).map(|(_, rows)| rows), |_, _| true, |group| {
-                let rows = group.iter().map(|p| chunk(p).map_or(0, |(_, rows)| rows)).collect::<Vec<_>>();
-                let step_rows = rows.iter().sum();
-                group.iter_mut().zip(rows)
-                    .map(|(p, rows)| Ok(if rows == 0 { Chunk::Done } else { step(p, rows, step_rows) })).collect()
-            });
+            let finished = queue.round_steps(CAP, 8, &Default::default(), |_, _| true, |group| group.iter_mut().map(|p| {
+                if p.chunk_rows() > 0 { advance(p); }
+                Ok(if p.chunk_rows() == 0 { Chunk::Done } else { Chunk::More })
+            }).collect());
             assert!(finished.iter().all(|(_, result)| result.is_ok()));
         }
         probes.iter().map(|probe| probe.record().prefill_steps).collect()

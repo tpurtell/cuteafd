@@ -23,7 +23,7 @@ use cuteafd_engine::reserve::Lease;
 use super::metadata::SOURCE_PAGE_TOKENS;
 use crate::shared::draft::history::{self, Policy as DraftPolicy, Proposal};
 use crate::shared::token_io::{DeviceLogits, RowResult, SelectBatch, TokenSelector};
-use crate::shared::prefill_share::{Chunk, DecodeShareArgs};
+use crate::shared::prefill_share::{Chunk, DecodeShareArgs, StepPrompt};
 use cuteafd_engine::prefix::{After, MarkArena, PointPlan, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{
@@ -677,11 +677,10 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
     Some((p.placement.len, end - p.placement.len))
 }
 
-/// Ends prompt `p`'s chunk, which ran in a prefill step of `step_rows` rows in all.
-fn finish_chunk(p: &mut Prefill<'_>, step_rows: usize) -> Chunk {
-    probe::prefill_step(&p.job.probe, step_rows);
-    p.chunks += 1;
-    if p.placement.len == p.tokens.len() { Chunk::Done } else { Chunk::More }
+impl StepPrompt for Prefill<'_> {
+    fn probe(&self) -> &probe::ProbeRef { &self.job.probe }
+    fn chunk_rows(&self) -> usize { self.plan.chunks.get(self.chunks).copied().unwrap_or(self.tokens.len()) - self.placement.len }
+    fn packs(&self) -> bool { packed_chunk(self).is_some() }
 }
 
 fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
@@ -694,7 +693,6 @@ fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
     }
     let ends = group.iter().map(|p| p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len())).collect::<Vec<_>>();
     let counts = group.iter().zip(&ends).map(|(p, end)| end - p.placement.len).collect::<Vec<_>>();
-    let step_rows = counts.iter().sum();
     let result = (|| {
         let mut sequences = Vec::new();
         let mut outputs = Vec::new();
@@ -743,7 +741,8 @@ fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
                     tracing::warn!("snapshot point {point} not retained: {error:#}");
                 }
             }
-            Ok(finish_chunk(p, step_rows))
+            p.chunks += 1;
+            Ok(if p.placement.len == p.tokens.len() { Chunk::Done } else { Chunk::More })
         }).collect()
 }
 
@@ -942,12 +941,11 @@ fn schedule(
             let caching = cache.enabled();
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.packed_limits();
-            let finished = prefills.round_packed(limits.rows, engine.verify_rows,
-                |p| packed_chunk(p).map(|(_, rows)| rows),
+            let finished = prefills.round_steps(limits.rows, engine.verify_rows, &Default::default(),
                 |group, next| engine.packed_plan(&group.iter().chain([next])
                     .filter_map(packed_chunk).collect::<Vec<_>>()).is_ok(),
                 |group| {
-                    if group.len() > 1 && group.iter().all(|p| packed_chunk(p).is_some()) {
+                    if group.len() > 1 {
                         return prefill_group(engine, loaded, &family, &mut cache, selector, transports, eos, group);
                     }
                     group.iter_mut().map(|p| {
@@ -993,7 +991,8 @@ fn schedule(
                                 tracing::warn!("snapshot point {point} not retained: {error:#}");
                             }
                         }
-                        Ok(finish_chunk(p, rows))
+                        p.chunks += 1;
+                        Ok(if p.placement.len == p.tokens.len() { Chunk::Done } else { Chunk::More })
                     }).collect()
                 });
             for (mut p, prefilled) in finished {
@@ -1317,7 +1316,6 @@ mod tests {
 mod prefill_step_tests {
     use super::*;
 
-    /// Each probed prompt reports the steps that ran it: alone, packed, split and after a restore.
     #[test]
     fn a_probed_prompt_reports_every_prefill_step_that_ran_it() {
         crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
@@ -1326,14 +1324,9 @@ mod prefill_step_tests {
             Prefill { job, constraint: None, tokens, resume, plan, chunks: 0, cancelled: false, placement,
                 capacity: 0, lease, logits: None, first: None, prompt_row: None, started: Instant::now(), busy: 0.0,
                 ticket: console::Ticket::new(0, 0, None) }
-        }, packed_chunk, |p, rows, step_rows| {
-            p.placement.len += rows;
-            finish_chunk(p, step_rows)
+        }, |p| {
+            p.placement.len = p.plan.chunks[p.chunks];
+            p.chunks += 1;
         });
-        // The engine passes themselves: a packed one counts every member, a single one its chunk.
-        let source = include_str!("serve.rs").split_once("\nmod prefill_step_tests").unwrap().0;
-        assert!(source.contains("let step_rows = counts.iter().sum();"));
-        assert_eq!(source.matches("Ok(finish_chunk(p, step_rows))").count(), 1);
-        assert_eq!(source.matches("Ok(finish_chunk(p, rows))").count(), 1);
     }
 }

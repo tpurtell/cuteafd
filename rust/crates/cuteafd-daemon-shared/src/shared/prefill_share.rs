@@ -27,6 +27,7 @@
 //! prompt still runs a chunk in every round, so no prompt starves behind a
 //! stream of shorter ones.
 //! After Hugh Madden's glm53f-afd decode share (MIT, v1.1.0 49392af).
+use super::probe::{self, ProbeRef};
 use anyhow::Result;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -163,6 +164,29 @@ pub enum Chunk {
     Done,
 }
 
+/// A family's prompt in [`PrefillQueue::round_steps`].
+pub trait StepPrompt {
+    fn probe(&self) -> &ProbeRef;
+    /// Rows of its next chunk; 0 once the prompt is prefilled.
+    fn chunk_rows(&self) -> usize;
+    /// Whether that chunk may share a step with other prompts'.
+    fn packs(&self) -> bool;
+}
+
+/// Runs one step, the next chunk of every prompt of `group`, and reports its rows to the probe of
+/// each prompt whose chunk succeeded.
+fn reported_step<P: StepPrompt>(group: &mut [P], pass: &mut impl FnMut(&mut [P]) -> Vec<Result<Chunk>>)
+    -> Vec<Result<Chunk>> {
+    let rows = group.iter().map(P::chunk_rows).sum();
+    let outcomes = pass(group);
+    if rows > 0 {
+        for (prompt, _) in group.iter().zip(&outcomes).filter(|(_, outcome)| outcome.is_ok()) {
+            probe::prefill_step(prompt.probe(), rows);
+        }
+    }
+    outcomes
+}
+
 /// Admitted prompts waiting to prefill, and the decode time owed.
 pub struct PrefillQueue<P> {
     waiting: VecDeque<P>,
@@ -251,6 +275,7 @@ impl<P> PrefillQueue<P> {
     }
 
     /// `excluded` tracks time spent on non-prefill owners between chunks of this round.
+    #[cfg(test)]
     pub fn round_excluding(&mut self, excluded: &Cell<Duration>, chunk: impl FnMut(&mut P) -> Result<Chunk>)
         -> Vec<(P, Result<()>)> {
         self.round_since(Instant::now(), excluded, chunk)
@@ -345,6 +370,7 @@ impl<P> PrefillQueue<P> {
     /// Greedily pack only already-queued adjacent chunks into the admitted unit.
     /// `rows` returns None for a member that must use the singleton path. Family
     /// resource checks can further bound taps/tables without adding a wait policy.
+    #[cfg(test)]
     pub fn round_packed(&mut self, cap: usize, most: usize, rows: impl Fn(&P) -> Option<usize>,
         fits: impl Fn(&[P], &P) -> bool,
         chunk: impl FnMut(&mut [P]) -> Vec<Result<Chunk>>) -> Vec<(P, Result<()>)> {
@@ -359,6 +385,17 @@ impl<P> PrefillQueue<P> {
                 rows(p).filter(|&n| n > 0).and_then(|n| total.checked_add(n)))
                 .is_some_and(|total| total <= cap) && fits(group, next)
         }, chunk)
+    }
+
+    /// [`Self::round_packed_excluding`] in reported steps: `pass` gets either a group whose members
+    /// all pack, or one prompt.
+    pub fn round_steps(&mut self, cap: usize, most: usize, excluded: &Cell<Duration>, fits: impl Fn(&[P], &P) -> bool,
+        mut pass: impl FnMut(&mut [P]) -> Vec<Result<Chunk>>) -> Vec<(P, Result<()>)> where P: StepPrompt {
+        self.round_packed_excluding(cap, most, excluded, |p| p.packs().then(|| p.chunk_rows()), fits, |group| {
+            // A client may have left since the group formed.
+            if group.iter().all(P::packs) { return reported_step(group, &mut pass); }
+            group.chunks_mut(1).flat_map(|alone| reported_step(alone, &mut pass)).collect()
+        })
     }
 
     /// Opt-in groups of adjacent prompts, [`Self::round_pairs`] for up to `most`: the oldest
@@ -880,6 +917,40 @@ mod tests {
         });
         assert_eq!(finished.iter().map(|(p, r)| (p.id, r.is_ok())).collect::<Vec<_>>(), [(1, false), (2, false)]);
         assert_eq!(queue.waiting.iter().map(|p| (p.id, p.left)).collect::<Vec<_>>(), [(0, 1)]);
+    }
+
+    /// Only a chunk that ran is a step, and a group that no longer packs runs, and counts, one by one.
+    #[test]
+    fn a_step_is_reported_to_each_prompt_whose_chunk_succeeded() {
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        struct Probed { probe: ProbeRef, rows: usize, packs: std::rc::Rc<Cell<bool>> }
+        impl StepPrompt for Probed {
+            fn probe(&self) -> &ProbeRef { &self.probe }
+            fn chunk_rows(&self) -> usize { self.rows }
+            fn packs(&self) -> bool { self.packs.get() }
+        }
+        // `leaves`: the second prompt stops packing once its group has formed.
+        let run = |leaves: bool| {
+            let probes = [(); 3].map(|()| Probe::new(ProbeSpec::default()));
+            let second = std::rc::Rc::new(Cell::new(true));
+            let mut queue = PrefillQueue::new(0.0);
+            for (i, rows) in [30, 20, 10].into_iter().enumerate() {
+                queue.push(Probed { probe: Some(probes[i].clone()), rows,
+                    packs: if i == 1 { second.clone() } else { std::rc::Rc::new(Cell::new(true)) } });
+            }
+            let mut passes = Vec::new();
+            queue.round_steps(100, 8, &Cell::default(), |group, _| {
+                if leaves && group.len() == 2 { second.set(false); }
+                true
+            }, |group| {
+                passes.push(group.len());
+                group.iter().map(|p| if p.rows == 20 { Err(anyhow::anyhow!("client went away")) }
+                    else { Ok(Chunk::Done) }).collect()
+            });
+            (passes, probes.map(|probe| probe.record().prefill_steps))
+        };
+        assert_eq!(run(false), (vec![3], [vec![60], vec![], vec![60]]));
+        assert_eq!(run(true), (vec![1, 1, 1], [vec![30], vec![], vec![10]]));
     }
 
     #[test]

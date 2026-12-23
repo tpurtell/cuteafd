@@ -40,7 +40,7 @@ use cuteafd_engine::prefix::{After, PointPlan, PointPolicy, PrefixCache, PrefixC
 use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, TAP_ROWS};
 use super::{open, Opened};
 use crate::shared::token_io::{RowResult, SelectBatch, SelectPlacement, TokenSelector};
-use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs};
+use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs, StepPrompt};
 use anyhow::{Context, Result};
 use cuteafd_api::openai::chat::glm5::{GlmEncoding, GlmThinkingOff};
 use cuteafd_api::openai::{
@@ -1156,18 +1156,15 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
             // --prefill-packing, adjacent prompts whose chunks fit one pass prefill together.
             let cx = PrefillCx { engine, library: &opened.library, family: &family, caching,
                 first_prefill_seen: &first_prefill_seen, memory_boundaries: &memory_boundaries, offer: &offer };
-            let finished = if engine.packs_prefill() {
-                let limits = engine.packed_limits();
-                prefills.round_packed_excluding(limits.rows, DECODE_ROWS, excluded,
-                    |p| packs(p).then(|| chunk_end(p) - p.done), |group, next| packable(group, next, &limits),
-                    |group| if group.len() == 1 {
-                        vec![prefill_chunk(&cx, &mut selector, &mut cache, &mut group[0])]
-                    } else {
-                        prefill_group(&cx, &mut selector, &mut cache, group)
-                    })
-            } else {
-                prefills.round_excluding(excluded, |p| prefill_chunk(&cx, &mut selector, &mut cache, p))
-            };
+            let limits = engine.packed_limits();
+            // No row to share: every prompt runs alone.
+            let cap = if engine.packs_prefill() { limits.rows } else { 0 };
+            let finished = prefills.round_steps(cap, DECODE_ROWS, excluded, |group, next| packable(group, next, &limits),
+                |group| if group.len() == 1 {
+                    vec![prefill_chunk(&cx, &mut selector, &mut cache, &mut group[0])]
+                } else {
+                    prefill_group(&cx, &mut selector, &mut cache, group)
+                });
             // The queue reports per-prompt errors, but a turn stall must stop the entire engine.
             if let Err(stall) = turn.check() {
                 let error = anyhow::Error::from(stall);
@@ -1814,22 +1811,15 @@ fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
         tracing::info!(report = %boundary, "GLM Flash first prefill memory boundary");
         memory_boundaries.borrow_mut().push(boundary);
     }
-    let rows = chunk.len();
-    p.done += rows;
+    p.done += chunk.len();
     add_phases(&mut p.phases, phases);
     p.busy += timer.elapsed().as_secs_f64();
-    p.ticket.prefill(rows, p.chunks, p.plan.chunks.len(), timer);
+    p.ticket.prefill(chunk.len(), p.chunks, p.plan.chunks.len(), timer);
     result?;
     prefix_state_probe(engine, family, &p.placement, &p.job.probe, "prefilled")?;
     capture_points(family, cache, p);
-    Ok(finish_chunk(p, rows))
-}
-
-/// Ends prompt `p`'s chunk, which ran in a prefill step of `step_rows` rows in all.
-fn finish_chunk(p: &mut Prefill<'_>, step_rows: usize) -> Chunk {
-    probe::prefill_step(&p.job.probe, step_rows);
     p.chunks += 1;
-    if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More }
+    Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
 }
 
 fn draft_context_end(p: &Prefill<'_>, start: usize) -> usize {
@@ -1846,6 +1836,12 @@ fn capture_points<'a>(family: &GlmfPrefix<'_, 'a>, cache: &mut PrefixCache<HostC
             tracing::warn!("snapshot point {point} not retained: {error:#}");
         }
     }
+}
+
+impl StepPrompt for Prefill<'_> {
+    fn probe(&self) -> &probe::ProbeRef { &self.job.probe }
+    fn chunk_rows(&self) -> usize { chunk_end(self) - self.done }
+    fn packs(&self) -> bool { packs(self) }
 }
 
 /// Whether prompt `p`'s next chunk may run in a packed pass (`--prefill-packing`): still prefilling
@@ -1877,13 +1873,9 @@ fn chunk_end(p: &Prefill<'_>) -> usize {
 
 /// The next chunk of every prompt of `group` in one packed pass (`--prefill-packing`,
 /// `GlmfEngine::prefill_packed`): each prompt's first token, prompt row, drafter context and
-/// snapshot points as its own chunk takes them. A group that no longer packs (a client left, a
-/// prompt is done) goes through the one-prompt path, so cleanup stays per prompt.
+/// snapshot points as its own chunk takes them.
 fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_>,
     cache: &mut PrefixCache<HostCopyEngine<'a>>, group: &mut [Prefill<'_>]) -> Vec<Result<Chunk>> {
-    if !group.iter().all(packs) {
-        return group.iter_mut().map(|p| prefill_chunk(cx, selector, cache, p)).collect();
-    }
     if let Err(error) = (cx.offer)() {
         let reason = error.to_string();
         return group.iter().map(|_| Err(anyhow::anyhow!(reason.clone()))).collect();
@@ -1894,7 +1886,7 @@ fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
         crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
     }
     let ends: Vec<usize> = group.iter().map(chunk_end).collect();
-    let step_rows: usize = group.iter().zip(&ends).map(|(p, &end)| end - p.done).sum();
+    let rows: usize = group.iter().zip(&ends).map(|(p, &end)| end - p.done).sum();
     let memory_before = first_prefill_sample(cx.first_prefill_seen, false, prefill_memory_sample);
     let (result, phases) = isolated_phases(&engine.profile, || -> Result<Vec<Result<()>>> {
         let draft_ends = group.iter().map(|p| draft_context_end(p, p.done)).collect::<Vec<_>>();
@@ -1956,7 +1948,7 @@ fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
     });
     if let Some(before) = memory_before {
         // The first text prefill's boundary, around the packed pass.
-        let boundary = serde_json::json!({"kind": "first-text-prefill", "rows": step_rows, "packed_prompts": group.len(),
+        let boundary = serde_json::json!({"kind": "first-text-prefill", "rows": rows, "packed_prompts": group.len(),
             "success": result.as_ref().is_ok_and(|outcomes| outcomes.iter().all(Result::is_ok)),
             "before": before, "after": prefill_memory_sample(),
             "scope": "first prefill engine/selection/drafter work on serving thread; no extra synchronization; media encoder preparation precedes this boundary"});
@@ -1978,7 +1970,8 @@ fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
     group.iter_mut().zip(outcomes).map(|(p, outcome)| {
         outcome?;
         capture_points(cx.family, cache, p);
-        Ok(finish_chunk(p, step_rows))
+        p.chunks += 1;
+        Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
     }).collect()
 }
 
@@ -2424,7 +2417,6 @@ mod verify_rows_tests {
 mod prefill_step_tests {
     use super::*;
 
-    /// Each probed prompt reports the steps that ran it: alone, packed, split and after a restore.
     #[test]
     fn a_probed_prompt_reports_every_prefill_step_that_ran_it() {
         crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
@@ -2436,14 +2428,9 @@ mod prefill_step_tests {
                 cancelled: false, placement, capacity: 0, lease, slot: None, logits: None, first: None,
                 prompt_row: None, started: Instant::now(), busy: 0.0, phases: [0.0; 3], packed: 0,
                 ticket: console::Ticket::new(0, 0, None) }
-        }, |p| packs(p).then(|| (p.done, chunk_end(p) - p.done)), |p, rows, step_rows| {
-            p.done += rows;
-            finish_chunk(p, step_rows)
+        }, |p| {
+            p.done = p.plan.chunks[p.chunks];
+            p.chunks += 1;
         });
-        // The engine passes themselves: a packed one counts every member, a single one its chunk.
-        let source = include_str!("serve.rs").split_once("\nmod prefill_step_tests").unwrap().0;
-        assert!(source.contains("let step_rows: usize = group.iter().zip(&ends).map(|(p, &end)| end - p.done).sum();"));
-        assert_eq!(source.matches("Ok(finish_chunk(p, step_rows))").count(), 1);
-        assert_eq!(source.matches("Ok(finish_chunk(p, rows))").count(), 1);
     }
 }

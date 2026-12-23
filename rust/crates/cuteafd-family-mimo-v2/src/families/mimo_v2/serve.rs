@@ -29,7 +29,7 @@ use crate::shared::draft::length::DraftLength;
 use super::{open, Opened};
 use crate::shared::token_io::{SelectBatch, SelectPlacement, TokenSelector};
 use crate::shared::prefill_pipeline::PrefillUnitObserver;
-use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs};
+use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs, StepPrompt};
 use anyhow::{Context, Result};
 use cuteafd_api::openai::chat::qwen4::QwenEncoding;
 use cuteafd_api::openai::{
@@ -850,8 +850,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             }
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.packed_limits();
-            let finished = prefills.round_packed_excluding(limits.rows, engine.decode_budget(), turn.prefill_excluded(),
-                |p| packed_chunk(p).map(|(_, rows)| rows),
+            let finished = prefills.round_steps(limits.rows, engine.decode_budget(), turn.prefill_excluded(),
                 |group, next| {
                     let chunks = group.iter().chain([next]).filter_map(packed_chunk).collect::<Vec<_>>();
                     // Over BMS pages each member must also be one legal launch unit.
@@ -859,7 +858,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                         && (!engine.bms_pages() || crate::shared::bms_seal::packable(&chunks))
                 },
                 |group| {
-                    if group.len() > 1 && group.iter().all(|p| packed_chunk(p).is_some()) {
+                    if group.len() > 1 {
                         if let Err(error) = offer() {
                             let reason = error.to_string();
                             return group.iter().map(|_| Err(anyhow::anyhow!(reason.clone()))).collect();
@@ -1637,11 +1636,10 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
     Some((p.placement.len, p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len()) - p.done))
 }
 
-/// Ends prompt `p`'s chunk, which ran in a prefill step of `step_rows` rows in all.
-fn finish_chunk(p: &mut Prefill<'_>, step_rows: usize) -> Chunk {
-    probe::prefill_step(&p.job.probe, step_rows);
-    p.chunks += 1;
-    if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More }
+impl StepPrompt for Prefill<'_> {
+    fn probe(&self) -> &probe::ProbeRef { &self.job.probe }
+    fn chunk_rows(&self) -> usize { self.plan.chunks.get(self.chunks).copied().unwrap_or(self.tokens.len()) - self.done }
+    fn packs(&self) -> bool { packed_chunk(self).is_some() }
 }
 
 fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
@@ -1653,7 +1651,6 @@ fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
     }
     let ends = group.iter().map(|p| p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len())).collect::<Vec<_>>();
     let counts = group.iter().zip(&ends).map(|(p, end)| end - p.done).collect::<Vec<_>>();
-    let step_rows = counts.iter().sum();
     cuteafd_transport::route_log::step(|| group.iter().zip(&counts)
         .map(|(p, &count)| (p.ticket.id(), count as u32)).collect());
     let (result, phases) = isolated_phases(&engine.profile, || {
@@ -1726,7 +1723,7 @@ fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
     let outcomes = crate::shared::prefill_packing::member_outcomes(group.len(), result);
     group.iter_mut().zip(outcomes).map(|(p, outcome)| {
         outcome?;
-        complete_prefill_chunk(family, cache, p, step_rows)
+        complete_prefill_chunk(family, cache, p)
     }).collect()
 }
 
@@ -1781,11 +1778,11 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
     p.busy += timer.elapsed().as_secs_f64();
     p.ticket.prefill(count, p.chunks, p.plan.chunks.len(), timer);
     result?;
-    complete_prefill_chunk(family, cache, p, count)
+    complete_prefill_chunk(family, cache, p)
 }
 
 fn complete_prefill_chunk(family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
-    p: &mut Prefill<'_>, step_rows: usize) -> Result<Chunk> {
+    p: &mut Prefill<'_>) -> Result<Chunk> {
     // Intermediate snapshot points this chunk reaches (off unless configured).
     for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
         cache.capture_session(p.ticket.session());
@@ -1794,7 +1791,8 @@ fn complete_prefill_chunk(family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<H
             tracing::warn!("snapshot point {point} not retained: {error:#}");
         }
     }
-    Ok(finish_chunk(p, step_rows))
+    p.chunks += 1;
+    Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1898,7 +1896,6 @@ mod bms_clamp_tests {
 mod prefill_step_tests {
     use super::*;
 
-    /// Each probed prompt reports the steps that ran it: alone, packed, split and after a restore.
     #[test]
     fn a_probed_prompt_reports_every_prefill_step_that_ran_it() {
         crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
@@ -1908,14 +1905,9 @@ mod prefill_step_tests {
             Prefill { job, constraint: None, tokens, keys, media, done: resume, resume, plan, chunks: 0,
                 cancelled: false, placement, capacity: 0, lease, slot: None, logits: None, first: None,
                 started: Instant::now(), busy: 0.0, phases: [0.0; 2], ticket: console::Ticket::new(0, 0, None) }
-        }, packed_chunk, |p, rows, step_rows| {
-            p.done += rows;
-            finish_chunk(p, step_rows)
+        }, |p| {
+            p.done = p.plan.chunks[p.chunks];
+            p.chunks += 1;
         });
-        // The engine passes themselves: a packed one counts every member, a single one its chunk.
-        let source = include_str!("serve.rs").split_once("\nmod prefill_step_tests").unwrap().0;
-        assert!(source.contains("let step_rows = counts.iter().sum();"));
-        assert_eq!(source.matches("complete_prefill_chunk(family, cache, p, step_rows)").count(), 1);
-        assert_eq!(source.matches("complete_prefill_chunk(family, cache, p, count)").count(), 1);
     }
 }

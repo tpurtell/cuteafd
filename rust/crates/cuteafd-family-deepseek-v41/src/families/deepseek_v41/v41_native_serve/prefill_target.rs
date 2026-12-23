@@ -9,6 +9,7 @@ use crate::families::deepseek_v41::v41_target_pass::{DistributedTargetPass, Veri
 use speculative::DraftChain;
 use std::cell::RefCell;
 use crate::shared::prefill_share::{ChunkBudget, PrefillDriver, PrefillUnit};
+use crate::shared::probe::{self, ProbeRef};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -115,17 +116,19 @@ impl V41Unit {
             Self::Continuation(_) => 4,
         }
     }
+}
 
-    /// The rows of each prefill step this unit runs: a stream's calls of `waves` units, any other
-    /// unit's `chunk_rows`. A replay repeats rows that were restored or already ran: no step.
-    pub(super) fn step_rows(&self, chunk_rows: usize, waves: usize) -> impl Iterator<Item = usize> {
-        let (rows, step) = match self {
-            Self::Single(range) | Self::Continuation(range) => (range.len(), chunk_rows),
-            Self::Stream(units) => (units.iter().map(Range::len).sum(), waves * chunk_rows),
-            Self::ReplayChunk(_) | Self::DecoderReplay => (0, chunk_rows),
-        };
-        (0..rows).step_by(step.max(1)).map(move |at| (rows - at).min(step.max(1)))
+/// Runs `rows` as prefill steps of at most `step` rows and reports each to `probe` once it ran. A
+/// client that left is answered before a step: the last one committed and drained.
+pub(super) fn run_steps(probe: &ProbeRef, closed: impl Fn() -> bool, rows: Range<usize>, step: usize,
+    mut run: impl FnMut(Range<usize>) -> Result<()>) -> Result<()> {
+    for start in rows.clone().step_by(step) {
+        ensure!(!closed(), super::ClientGone);
+        let range = start..rows.end.min(start + step);
+        run(range.clone())?;
+        probe::prefill_step(probe, range.len());
     }
+    Ok(())
 }
 
 fn decoder_replay_rows(tokens: usize) -> usize {
@@ -233,9 +236,7 @@ trait V41Executor {
     type Suffix;
     type Output;
     fn tokens_len(&self) -> usize;
-    fn probe(&self) -> &crate::shared::probe::ProbeRef;
-    /// Rows of a unit, and units of a stream call.
-    fn call_shape(&self) -> (usize, usize);
+    fn probe(&self) -> &ProbeRef;
     fn initialize(&mut self, cursor: &mut V41Prefill<Self::Suffix>) -> Result<()>;
     fn before_unit(&mut self, unit: &V41Unit) -> Result<()>;
     fn run_encoder_part(&mut self, range: &Range<usize>, replay_chunk: bool, suffix: &mut Self::Suffix) -> Result<()>;
@@ -261,7 +262,10 @@ fn execute_v41_unit<E: V41Executor>(
         let tokens = exec.tokens_len();
         match (&unit.work, &mut cursor.state) {
             (V41Unit::ReplayChunk(range) | V41Unit::Single(range), PrefillState::Encoder { suffix, next, .. }) => {
-                exec.run_encoder_part(range, matches!(unit.work, V41Unit::ReplayChunk(_)), suffix)?;
+                let replay = matches!(unit.work, V41Unit::ReplayChunk(_));
+                exec.run_encoder_part(range, replay, suffix)?;
+                // A replay repeats restored rows: no step of the prompt.
+                if !replay { probe::prefill_step(exec.probe(), range.len()); }
                 *next = range.end;
                 Ok(None)
             }
@@ -290,10 +294,6 @@ fn execute_v41_unit<E: V41Executor>(
             _ => anyhow::bail!("prefill unit does not match cursor"),
         }
     })?;
-    if let Some(probe) = exec.probe() {
-        let (chunk_rows, waves) = exec.call_shape();
-        unit.work.step_rows(chunk_rows, waves).for_each(|rows| probe.prefill_step(rows));
-    }
     if let Some(scores) = finished {
         return Ok((Some(scores), None));
     }
@@ -589,9 +589,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep
 
     fn tokens_len(&self) -> usize { self.tokens.len() }
 
-    fn probe(&self) -> &crate::shared::probe::ProbeRef { &self.job.probe }
-
-    fn call_shape(&self) -> (usize, usize) { (self.chunk_rows, self.waves) }
+    fn probe(&self) -> &ProbeRef { &self.job.probe }
 
     fn initialize(&mut self, cursor: &mut V41Prefill<P::Suffix>) -> Result<()> {
         V41PrefillStep::initialize(self, cursor)
@@ -642,40 +640,33 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep
         // take and the loop, and every error inside the loop lands in
         // `result`, so the link returns on every exit (D1).
         let mut link = P::take_link(&mut self.prefill.slots[0].1)?;
-        let mut result = Ok(());
-        let mut at = span.start;
-        let (waves, call_rows) = (self.waves, self.waves * self.chunk_rows);
-        // One call per window cycle: `waves` units of `chunk_rows` rows.
-        while at < span.end && result.is_ok() {
-            let rows = (span.end - at).min(call_rows);
-            result = (|| -> Result<()> {
-                // Between calls every unit of the last one landed its waves,
-                // committed and drained: a drained boundary. A client that
-                // leaves inside a call is not observed until the call
-                // completes, so a disconnect never drops a wave unlanded
-                // (which would force a reset of every expert lane).
-                ensure!(!self.job.events.is_closed(), super::ClientGone);
-                ensure!(waves <= self.prefill.slots.len(), "{waves} prefill waves exceed the {} slots",
-                    self.prefill.slots.len());
-                let unit_rows = stream_units(rows, self.chunk_rows, waves)?;
-                let chunks: Vec<_> = unit_rows.iter().map(|range| &self.tokens[at + range.start..at + range.end]).collect();
-                // The next call's first units, cut as that call will cut them
-                // (it may run in a later round: its span is the prompt's rest).
-                let ahead: Vec<&[u32]> = lookahead(at + rows..self.tokens.len(), self.chunk_rows, waves)?
-                    .into_iter().map(|range| &self.tokens[range]).collect();
-                let mut slots: Vec<(&mut P, &mut P::Transport)> = self.prefill.slots.iter_mut()
-                    .map(|(pass, transport)| (pass, transport)).collect();
-                slots.truncate(waves);
-                // SAFETY: every slot's pass and the link retain the request
-                // and suffix through drained completion or cancellation.
-                self.runtime.block_on(unsafe { P::encoder_units(slots, &mut link, self.requests,
-                    self.lease, &chunks, suffix, &ahead, &before_unit) })?;
-                tracing::debug!(target: "cuteafd::timing", rows, units=chunks.len(), waves,
-                    total_us=started.elapsed().as_micros() as u64, "target encoder units");
-                Ok(())
-            })();
-            at += rows;
-        }
+        let (waves, job) = (self.waves, self.job);
+        // One step per call and window cycle: `waves` units of `chunk_rows` rows.
+        // Between calls every unit of the last one landed its waves, committed
+        // and drained: a drained boundary. A client that leaves inside a call is
+        // not observed until the call completes, so a disconnect never drops a
+        // wave unlanded (which would force a reset of every expert lane).
+        let result = run_steps(&job.probe, || job.events.is_closed(), span.clone(), waves * self.chunk_rows, |call| {
+            let (at, rows) = (call.start, call.len());
+            ensure!(waves <= self.prefill.slots.len(), "{waves} prefill waves exceed the {} slots",
+                self.prefill.slots.len());
+            let unit_rows = stream_units(rows, self.chunk_rows, waves)?;
+            let chunks: Vec<_> = unit_rows.iter().map(|range| &self.tokens[at + range.start..at + range.end]).collect();
+            // The next call's first units, cut as that call will cut them
+            // (it may run in a later round: its span is the prompt's rest).
+            let ahead: Vec<&[u32]> = lookahead(at + rows..self.tokens.len(), self.chunk_rows, waves)?
+                .into_iter().map(|range| &self.tokens[range]).collect();
+            let mut slots: Vec<(&mut P, &mut P::Transport)> = self.prefill.slots.iter_mut()
+                .map(|(pass, transport)| (pass, transport)).collect();
+            slots.truncate(waves);
+            // SAFETY: every slot's pass and the link retain the request
+            // and suffix through drained completion or cancellation.
+            self.runtime.block_on(unsafe { P::encoder_units(slots, &mut link, self.requests,
+                self.lease, &chunks, suffix, &ahead, &before_unit) })?;
+            tracing::debug!(target: "cuteafd::timing", rows, units=chunks.len(), waves,
+                total_us=started.elapsed().as_micros() as u64, "target encoder units");
+            Ok(())
+        });
         P::restore_link(&mut self.prefill.slots[0].1, link)?;
         result
     }
@@ -1116,7 +1107,7 @@ mod prefill_tests {
         replay_duration: Duration,
         last_inline_replay: Option<InlineReplayTiming>,
         ops: Vec<RecordedOp>,
-        probe: crate::shared::probe::ProbeRef,
+        probe: ProbeRef,
     }
 
     impl TestPrompt {
@@ -1152,6 +1143,12 @@ mod prefill_tests {
         fn continuation_hit(id: usize, tokens: usize, cached: usize) -> Self {
             Self::new(id, tokens, cached, CacheStage::Full, cached)
         }
+        fn run_steps(&self, rows: Range<usize>, step: usize) -> Result<()> {
+            run_steps(&self.probe, || self.closed.get(), rows, step, |_| {
+                if self.disconnect_after_encoder { self.closed.set(true); }
+                Ok(())
+            })
+        }
         fn suffix_held(&self) -> bool {
             std::rc::Rc::strong_count(&self.suffix_pool) > 1
         }
@@ -1163,9 +1160,7 @@ mod prefill_tests {
 
         fn tokens_len(&self) -> usize { self.tokens }
 
-        fn probe(&self) -> &crate::shared::probe::ProbeRef { &self.probe }
-
-        fn call_shape(&self) -> (usize, usize) { (self.chunk_rows, self.waves) }
+        fn probe(&self) -> &ProbeRef { &self.probe }
 
         fn initialize(&mut self, cursor: &mut V41Prefill<Self::Suffix>) -> Result<()> {
             if !matches!(cursor.state, PrefillState::Start) { return Ok(()); }
@@ -1201,11 +1196,10 @@ mod prefill_tests {
         }
 
         fn run_encoder_stream(&mut self, ranges: &[Range<usize>], _suffix: &mut Self::Suffix) -> Result<()> {
-            ensure!(!self.closed.get(), super::ClientGone);
-            self.clock += self.encoder_duration;
             let span = ranges.first().unwrap().start..ranges.last().unwrap().end;
+            self.run_steps(span.clone(), self.waves * self.chunk_rows)?;
+            self.clock += self.encoder_duration;
             self.ops.push(RecordedOp::Stream(span));
-            if self.disconnect_after_encoder { self.closed.set(true); }
             Ok(())
         }
 
@@ -1218,6 +1212,7 @@ mod prefill_tests {
         }
 
         fn run_continuation(&mut self, range: &Range<usize>) -> Result<usize> {
+            self.run_steps(range.clone(), self.chunk_rows)?;
             ensure!(!self.closed.get(), super::ClientGone);
             self.clock += self.encoder_duration;
             self.ops.push(RecordedOp::Continuation(range.clone()));
@@ -1413,22 +1408,29 @@ mod prefill_tests {
         assert_eq!(steps(|| TestPrompt::encoder_hit(0, 123_000, 120_000)), [[3_000]; 2]);
         assert_eq!(steps(|| TestPrompt::continuation_hit(0, 5_000, 1_000)), [[2_752, 1_248]; 2]);
         assert_eq!(steps(|| TestPrompt::replay_hit(0, 10_000, 10_000, 9_872)), [[0usize; 0]; 2]);
-        // A cold replay's later steps run outside the driver and report themselves.
-        let replay = include_str!("../v41_native_serve.rs").split_once("\nfn prefill<").unwrap().1.split_once("\n}\n").unwrap().0;
-        assert!(replay.contains("probe.prefill_step(chunk.len());"));
-        assert!(replay.contains("V41Unit::Continuation(previous..cold_step.end).step_rows(chunk_rows, waves)"));
     }
 
-    /// A call that fails is no step.
+    /// A client that leaves during a whole prompt's first step ends it at the next boundary: that
+    /// step ran and is reported once, and none that did not run is.
     #[test]
-    fn a_failed_call_reports_no_step() {
+    fn a_disconnect_keeps_the_steps_that_ran() {
         use cuteafd_api::openai::probe::{Probe, ProbeSpec};
-        let probe = Probe::new(ProbeSpec::default());
-        let mut prompt = TestPrompt::cold(0, 900);
-        prompt.probe = Some(probe.clone());
-        prompt.closed.set(true);
-        assert!(crate::shared::prefill_share::run_unit(&mut prompt, &mut V41Prefill::new(), ONE_CALL).is_err());
-        assert!(probe.record().prefill_steps.is_empty());
+        let steps = |mut prompt: TestPrompt| {
+            let probe = Probe::new(ProbeSpec::default());
+            prompt.probe = Some(probe.clone());
+            let error = crate::shared::prefill_share::run_to_end(&mut prompt, &mut V41Prefill::new()).unwrap_err();
+            assert!(error.downcast_ref::<super::ClientGone>().is_some());
+            probe.record().prefill_steps
+        };
+        let leaving = |mut prompt: TestPrompt| { prompt.disconnect_after_encoder = true; prompt };
+        // One of three stream calls; one of two continuation chunks; the last chunk; a single unit.
+        assert_eq!(steps(leaving(TestPrompt::cold(0, 20_000))), [8_256]);
+        assert_eq!(steps(leaving(TestPrompt::continuation_hit(0, 5_000, 1_000))), [2_752]);
+        assert_eq!(steps(leaving(TestPrompt::continuation_hit(0, 1_300, 1_000))), [300]);
+        assert_eq!(steps(leaving(TestPrompt::cold(0, 900))), [900]);
+        let gone = TestPrompt::cold(0, 900);
+        gone.closed.set(true);
+        assert_eq!(steps(gone), [0usize; 0]);
     }
 
     /// Every finishing encoder path (`ReplayChunk` with 0 new tokens, `Single`
@@ -1764,7 +1766,7 @@ mod unit_exit_tests {
         let take = take + step[take..].find(";\n").unwrap() + 1;
         let restore = step[take..].find("P::restore_link(&mut self.prefill.slots[0].1, link)").unwrap() + take;
         let between = &step[take..restore];
-        let loop_start = between.find("while at < span.end && result.is_ok() {").unwrap();
+        let loop_start = between.find("let result = run_steps(").unwrap();
         assert!(!between[..loop_start].contains('?'), "a fallible step between taking and lending the link (D1)");
         for (name, source) in [("1 RTX", include_str!("../v41_target_pass/encoder_units.rs")),
             ("2 RTX", include_str!("../v41_target_pass/distributed/encoder_units.rs"))] {
