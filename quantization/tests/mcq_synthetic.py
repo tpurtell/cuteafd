@@ -187,8 +187,16 @@ class Adapter:
             ids = scores.topk(TOP_K, dim=1, sorted=False).indices
             picked = scores.gather(1, ids)
             gamma = picked / picked.sum(dim=1, keepdim=True)
-            near, near_gamma = calibrate.candidate_routes(scores, scores, ids, norm_topk_prob=True, scale=1.0)
-            yield hidden, ids, gamma, near, near_gamma
+            yield hidden, ids, gamma, calibrate.route_cutoff(scores, ids)
+
+    def cold_scores(self, module, context):
+        gate = module["gate"]
+
+        def score(inputs, cold):
+            weight = gate[cold]
+            for chunk in inputs.split(48):
+                yield torch.sigmoid(chunk @ weight.T)
+        return score
 
     def expert_math(self, module, context):
         return Math(int(context.unit.split("-")[1]))

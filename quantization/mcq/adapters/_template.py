@@ -171,9 +171,17 @@ class Adapter:
         raise NotImplementedError
 
     def routes(self, module, context):
-        """Yield ``(hidden, ids, gamma, candidate_ids, candidate_gamma)`` per prompt in corpus
-        order: the native top-k routes and, from ``calibrate.candidate_routes`` with the family's
-        ranking score, the next k candidates for low-row recovery."""
+        """Yield ``(hidden, ids, gamma, cutoff)`` per prompt in corpus order: the native top-k
+        routes, their native FP32 coefficients, and the per-token FP32 rank-k cutoff score from
+        ``calibrate.route_cutoff`` in the family's ranking ``choice`` space."""
+        raise NotImplementedError
+
+    def cold_scores(self, module, context):
+        """Return a callable ``scorer(inputs, cold) -> Iterable[Tensor]`` yielding FP32
+        ``[chunk, len(cold)]`` ranking ``choice`` tensors in corpus order for cold-expert margin
+        recovery (``-inf`` where a token's group excludes an expert). Called only when at least one
+        expert falls below the layer's minimum row floor. Scorers that stream from ``context``
+        rather than ``inputs`` must set ``scorer.context_backed = True``."""
         raise NotImplementedError
 
     def expert_math(self, module, context) -> calibrate.ExpertMath:

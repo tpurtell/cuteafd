@@ -25,7 +25,7 @@ Each method's contract is its docstring in `_template.py`. The calibration types
 5. **Sealing order is the file order.** `modules(unit)` lists core modules in capture order, then experts ascending with their parts in `ExpertSpec.stages` order. The writer plans offsets from it and refuses any other order.
 6. **Leases are borrowed.** A lease's tensors are views of a buffer that is refilled after release. Copy what you keep.
 7. **Scratch is layer-local.** Per-unit intermediates go to `context.scratch(name)` and are deleted when their last reader is done. Only the routed layer's input bank stays in memory across captures.
-8. **Routing.** `routes` yields the native top-k and, from `calibrate.candidate_routes` with the family's own ranking score (bias and correction terms as the reference applies them), the next k candidates. A group-limited router uses `grouped.grouped_candidate_routes` and names its contract. Dense FFNs and shared experts are core modules and take no recovery.
+8. **Routing.** `routes` yields the native top-k, their FP32 routing weights, and the per-token rank-k cutoff (`calibrate.route_cutoff`) in the family's ranking `choice` space; `cold_scores` scores only cold experts in that same space (applying `grouped.group_eligible_choice` for a group-limited router, which names `grouped.RECOVERY_CONTRACT`). Dense FFNs and shared experts are core modules and take no recovery.
 
 ## Checklist before the first pilot
 

@@ -401,10 +401,16 @@ def routed_layer(*, tranches=None, selected=slice(None)):
     scores = torch.sigmoid(torch.randn(300, synthetic.EXPERTS, generator=g))
     ids = scores.topk(synthetic.TOP_K, dim=1, sorted=False).indices
     gamma = scores.gather(1, ids)
-    near, near_gamma = calibrate.candidate_routes(scores, scores, ids, norm_topk_prob=False, scale=1.0)
-    batch = tuple(t[selected] for t in (hidden, ids, gamma, near, near_gamma))
+    cutoff = calibrate.route_cutoff(scores, ids)
+    batch = tuple(t[selected] for t in (hidden, ids, gamma, cutoff))
+    selected_scores = scores[selected]
+
+    def scorer(inputs, cold):
+        for chunk in selected_scores[:, cold].split(48):
+            yield chunk
     bank = calibrate.ExpertBank([batch], tokens=len(batch[0]), width=synthetic.HIDDEN, tranches=tranches,
-                                experts=synthetic.EXPERTS, top_k=synthetic.TOP_K, device="cpu", minimum=64)
+                                experts=synthetic.EXPERTS, top_k=synthetic.TOP_K, device="cpu", minimum=64,
+                                scorer=scorer)
     math = synthetic.Math(0)
     tensors = {}
     for expert in range(synthetic.EXPERTS):
@@ -482,10 +488,9 @@ def test_panel_curve_matches_independent_expert_captures(tmp_path):
                 if recovery is None:
                     assert region.start == region.stop
                 else:
-                    rows, scales, ranks = recovery
+                    rows, margins = recovery
                     assert torch.equal(rows, selected[near.rows[region]])
-                    assert torch.equal(scales, near.gamma[region])
-                    assert torch.equal(ranks, near.ranks[region])
+                    assert torch.equal(margins, near.margins[region])
 
 
 def fit_layer(workers, codecs=None, commit=None):
@@ -867,3 +872,60 @@ def test_a_failed_group_releases_its_lease_behind_the_queued_h2d_copies(monkeypa
     # A group dispatched before the failure was seen may also be taken; every lease is returned once.
     assert leases.released[0] == "g0" and sorted(leases.released) == leases.taken
     assert leases.events["g0"] is events[0] and all(leases.events[unit] in events for unit in leases.released)
+
+
+def test_group_bytes_accounts_for_cold_recovery_peak():
+    """group_bytes budgets the cold-path second FP32 snapshot and bounded FP64 tile scratch per worker,
+    and capture_stage uses a single accumulator on stage 0 and exact tiled blend on stage 1."""
+    for width, inter, workers, group_size, chunk_rows in (
+        (4096, 2048, 4, 16, 2048),
+        (4096, 1280, 2, 16, 2048),
+        (2048, 512, 1, 16, 2048),
+        (1024, 2048, 2, 8, 512),
+    ):
+        owners = encode.group_bytes(width, inter, workers=workers, group_size=group_size, chunk_rows=chunk_rows)
+        stage_w = max(width, inter)
+        base_hessians = 2 * workers * group_size * stage_w * stage_w * 4
+        extra_snapshot = workers * inter * inter * 4
+        assert owners["hessians"] == base_hessians + extra_snapshot
+        row_bytes = width * (4 + 2 + 2 + 2) + inter * (4 + 2 + 2 + 4)
+        base_workspace = (workers + 1) * chunk_rows * row_bytes + workers * encode.batch_bytes(width, inter, 16)
+        assert owners["workspace"] == base_workspace + workers * calibrate.hessian_blend_scratch_bytes(inter)
+
+    # Verify capture_stage cold-path parity: stage 0 single accumulator vs stage 1 weighted tiled blend.
+    bank, math, tensors, spec, _ = routed_layer()
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    experts = list(range(spec.count))
+    weights = {expert: math.weights(tensors, expert) for expert in experts}
+    buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
+    stage0 = encode.capture_stage(bank, experts, weights, 0, spec.stages[0],
+                                  math=math, contract=contract, buffers=buffers, workspace=workspace)
+    stage1 = encode.capture_stage(bank, experts, weights, 1, spec.stages[1],
+                                  math=math, contract=contract, buffers=buffers, workspace=workspace)
+    cold_experts = [e for e in experts if len(bank.selection(e)[2]) > 0]
+    assert cold_experts
+    for expert in cold_experts:
+        nat_rows, nat_gamma, rec_rows, identity = bank.selection(expert)
+        # Stage 0: exact single-accumulator natural-then-recovery K128 sum (zero second snapshot).
+        acc0 = contract.accumulator(spec.width, "cpu")
+        for chunk in encode.expert_rows(bank, nat_rows, nat_gamma, weights[expert], 0,
+                                        math=math, buffers=buffers, workspace=workspace):
+            acc0.add(chunk)
+        ones = torch.ones(len(rec_rows), dtype=torch.float32)
+        for chunk in encode.expert_rows(bank, rec_rows, ones, weights[expert], 0,
+                                        math=math, buffers=buffers, workspace=workspace):
+            acc0.add(chunk)
+        expected0 = calibrate.raw_hessian(acc0, identity)
+        assert same_bits(stage0[expert]["H"], expected0["H"])
+        assert stage0[expert]["count"] == expected0["count"] == len(nat_rows) + len(rec_rows) + identity
+        # Stage 1: exact weighted combine_expert_hessians.
+        h_nat = encode.expert_sum(bank, nat_rows, nat_gamma, weights[expert], 1, math.intermediate,
+                                  math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot() if len(nat_rows) else None
+        h_rec = encode.expert_sum(bank, rec_rows, ones, weights[expert], 1, math.intermediate,
+                                  math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot()
+        w_nat = float(nat_gamma.double().square().sum().item()) if len(nat_rows) else 0.0
+        expected1 = calibrate.combine_expert_hessians(
+            h_nat, len(nat_rows), h_rec, len(rec_rows), width=math.intermediate, device="cpu",
+            weighted=True, w_nat=w_nat, identity_rows=identity)
+        assert same_bits(stage1[expert]["H"], expected1["H"])
+        assert stage1[expert]["count"] == expected1["count"]

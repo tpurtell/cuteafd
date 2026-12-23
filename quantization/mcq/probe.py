@@ -121,6 +121,54 @@ class _Memory:
         return row
 
 
+def _probe_scorer(base_scorer, *, tokens, source_tokens):
+    """Wrap an adapter's cold-expert scorer for the probe's cycled bank.
+
+    Bank-backed scorers already receive the full ``inputs`` tensor of length ``tokens`` and must
+    cover every row in a single pass (never cycling a truncated prefix). Context-backed scorers
+    (``context_backed=True``, such as NemoChonk's pre-latent router input) stream from the probe's
+    ``source_tokens`` long-record context and are cycled only after verifying that every pass covers
+    ``source_tokens`` rows exactly.
+    """
+    if getattr(base_scorer, "context_backed", False):
+        if type(source_tokens) is not int or source_tokens <= 0:
+            raise ValueError("context-backed cold_scores requires positive source_tokens")
+
+        def cycled(inputs, cold):
+            left = tokens
+            while left > 0:
+                pass_rows = 0
+                for chunk in base_scorer(inputs, cold):
+                    n = len(chunk)
+                    if n <= 0:
+                        raise ValueError("context-backed cold_scores yielded an empty chunk")
+                    pass_rows += n
+                    if pass_rows > source_tokens:
+                        raise ValueError(
+                            f"context-backed cold_scores emitted {pass_rows} rows (expected {source_tokens})")
+                    if left > 0:
+                        take = chunk[:left]
+                        yield take
+                        left -= len(take)
+                if pass_rows != source_tokens:
+                    raise ValueError(
+                        f"context-backed cold_scores emitted {pass_rows} rows (expected {source_tokens})")
+        return cycled
+
+    def single_pass(inputs, cold):
+        emitted = 0
+        for chunk in base_scorer(inputs, cold):
+            n = len(chunk)
+            if n <= 0 or emitted + n > tokens:
+                raise ValueError(
+                    f"bank-backed cold_scores emitted invalid row count (emitted={emitted + n}, expected={tokens})")
+            yield chunk
+            emitted += n
+        if emitted != tokens:
+            raise ValueError(f"bank-backed cold_scores emitted {emitted} rows for {tokens} tokens")
+    return single_pass
+
+
 class _Probe:
     def __init__(self, adapter_class, source, records, work, *, outputs, contract, profile, device, workers, options):
         self.source, self.work, self.device = source, Path(work), torch.device(device)
@@ -286,8 +334,13 @@ class _Probe:
             jobs.append(({name: modules[name]}, raw, widths))
         if not jobs:
             return None
-        reserve = (calibrate.ExpertBank.device_bytes(**self._bank_geometry(self.long.expert_groups(self.widest)))
-                   if beside_bank else 0)
+        if beside_bank:
+            spec = self.long.expert_groups(self.widest)
+            reserve = calibrate.ExpertBank.device_bytes(
+                **self._bank_geometry(spec), experts=spec.count,
+                minimum=calibrate.min_expert_rows(self.contract, spec.width), chunk_rows=spec.chunk_rows)
+        else:
+            reserve = 0
         return encode.CoreEncodes(jobs, self.device, codecs=self.causal.codecs, reserve=reserve)
 
     def _experts(self, forward, context, core, groups):
@@ -299,6 +352,7 @@ class _Probe:
                 pass
             core = None
         batches = [tuple(value.cpu() for value in batch) for batch in self.long.routes(forward.module, context)]
+        source_tokens = sum(len(batch[0]) for batch in batches)
 
         def corpus():
             left = self.tokens
@@ -307,9 +361,15 @@ class _Probe:
                 left -= len(batch[0])
                 if left <= 0:
                     return
+        minimum = calibrate.min_expert_rows(self.contract, spec.width)
+        probe_scorer = (_probe_scorer(self.long.cold_scores(forward.module, context),
+                                      tokens=self.tokens, source_tokens=source_tokens)
+                        if minimum else None)
+
         with core if core is not None else nullcontext():
             bank = calibrate.ExpertBank(corpus(), experts=spec.count, device=self.device,
-                                        minimum=self.contract.min_expert_rows, **self._bank_geometry(spec))
+                                        minimum=minimum, scorer=probe_scorer,
+                                        **self._bank_geometry(spec))
         for _ in core.results() if core is not None else ():
             pass
         del core

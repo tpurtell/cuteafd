@@ -202,7 +202,7 @@ def test_the_encode_writes_the_stand_alone_pass_s_file(tmp_path, snapshot, whole
             {key: value for key, value in theirs.items() if key != "prefetch"}
     rows = [row for path in (tmp_path / "with/journal/layers").iterdir()
             for row in json.loads(path.read_text())["evidence"].get("route_rows", [])]
-    assert any(augmented for _, augmented, _ in rows) and any(missing for _, _, missing in rows)
+    assert any(augmented for _, augmented, _ in rows) and all(missing == 0 for _, _, missing in rows)
 
 
 @pytest.mark.parametrize("unit,groups", [("layer-2", 5)])
@@ -365,28 +365,26 @@ def test_ergo_runs_on_the_mcq_adapter_and_the_legacy_pipeline_is_gone():
     assert ergo.Adapter.heldout_length_witness.source_revision == ergo.SOURCE_REVISION
 
 
-def test_ergo_candidate_routes_against_brute_force():
-    """Rank 9-16 by the corrected score, each substituted for the weakest native slot (BF16 gain)."""
+def test_ergo_route_cutoff_and_cold_scores():
+    """Per-token rank-k cutoff and cold-expert margin scoring in Ergo's bias-corrected sigmoid space."""
     from types import SimpleNamespace
     from mcq.adapters import ergo
     generator = torch.Generator().manual_seed(5)
-    experts, top_k, tokens = 32, 8, 6
-    gate = SimpleNamespace(e_score_correction_bias=torch.randn(experts, generator=generator) * 0.1, top_k=top_k,
-                           routed_scaling_factor=2.5)
-    logits = torch.randn(tokens, experts, generator=generator)
-    ranking = logits.sigmoid() + gate.e_score_correction_bias
+    experts, top_k, tokens, width = 32, 8, 6, 16
+    weight = torch.randn(experts, width, generator=generator)
+    bias = torch.randn(experts, generator=generator) * 0.1
+    gate = SimpleNamespace(weight=weight, e_score_correction_bias=bias, top_k=top_k, routed_scaling_factor=2.5)
+    hidden = torch.randn(tokens, width, generator=generator, dtype=torch.bfloat16)
+    logits = torch.nn.functional.linear(hidden.float(), weight.float())
+    ranking = logits.sigmoid() + bias
     ids = ranking.topk(top_k, dim=1).indices[:, torch.randperm(top_k, generator=generator)]   # unsorted slots
-    kept = logits.clone()
-    near, gamma = ergo.candidates(gate, logits, ids, torch.bfloat16)
-    assert torch.equal(logits, kept) and near.dtype == torch.int32 and gamma.dtype == torch.float32
-    scores = logits.sigmoid()
+    cutoff = calibrate.route_cutoff(ranking, ids)
+    assert cutoff.dtype == torch.float32 and cutoff.shape == (tokens,)
     for t in range(tokens):
-        native = ids[t].tolist()
-        order = sorted((e for e in range(experts) if e not in native), key=lambda e: -float(ranking[t, e]))
-        assert near[t].tolist() == order[:top_k]
-        weakest = min(native, key=lambda e: float(ranking[t, e]))
-        for rank, expert in enumerate(order[:top_k]):
-            total = sum(float(scores[t, e]) for e in native if e != weakest) + float(scores[t, expert])
-            expected = torch.tensor(float(scores[t, expert]) / total * gate.routed_scaling_factor)
-            assert float(gamma[t, rank]) == pytest.approx(float(expected.bfloat16()), rel=1e-2)
+        assert float(cutoff[t]) == pytest.approx(min(float(ranking[t, e]) for e in ids[t].tolist()))
+    adapter = object.__new__(ergo.Adapter)
+    module = SimpleNamespace(layer=SimpleNamespace(mlp=SimpleNamespace(gate=gate)))
+    cold = torch.tensor([1, 7, 15, 31], dtype=torch.int64)
+    scored = torch.cat(list(adapter.cold_scores(module, None)(hidden, cold)))
+    torch.testing.assert_close(scored, ranking[:, cold], rtol=1e-6, atol=1e-6)
 

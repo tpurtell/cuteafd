@@ -69,12 +69,12 @@ def test_kill_mid_layer_then_restart_is_byte_identical_subprocess(reference, sna
     layers = lambda r: [json.loads(path.read_text()) | dict(evidence=None)
                         for path in sorted((r / "journal/layers").iterdir())]
     assert layers(tmp_path / "root") == layers(reference_root)
-    default, ours = calibrate.CANDIDATE_GAMMA_CONTRACT.encode(), grouped.CANDIDATE_GAMMA_CONTRACT
+    default, ours = calibrate.RECOVERY_CONTRACT.encode(), grouped.RECOVERY_CONTRACT
     for run_root, run_output in ((tmp_path / "root", tmp_path / "output" / name), (reference_root, reference_output)):
         metrics = {path.stem: json.loads(path.read_text()) for path in (run_root / "journal/metrics" / name).iterdir()}
         routed = [f"layer-{index:02d}" for index in range(1, 6)]
         assert all(len(metrics[n]) == 3 * 32 for n in routed) and unit in routed
-        assert {row["candidate_gamma_contract"] for n in routed for row in metrics[n]} == {ours}
+        assert {row["recovery_contract"] for n in routed for row in metrics[n]} == {ours}
         assert ours in (run_output / "per-module-errors.csv").read_text()
         persisted = [path for base in (run_root, run_output) for path in base.rglob("*")
                      if path.is_file() and path.suffix != ".safetensors"]
