@@ -993,14 +993,22 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
     host = reports[0]['host']
     old = next(iter(reports[0]['checkouts'].values()))
     old[gate.GC_AGENT] = gate.PREVIOUS_GC_AGENT_SHA
+    gate.verify(policy, ATTEMPT, reports)
+    old[gate.GC_MULTIHOST] = gate.PRE_1138_GC_MULTIHOST_SHA
+    for agent in (gate.GC_FILES[gate.GC_AGENT], gate.PREVIOUS_GC_AGENT_SHA):
+        old[gate.GC_AGENT] = agent
+        with pytest.raises(ValueError, match='unprotected GC'):
+            gate.verify(policy, ATTEMPT, reports)
+    old[gate.GC_AGENT] = gate.PRE_1138_GC_AGENT_SHA
+    old[gate.GC_MULTIHOST] = gate.GC_FILES[gate.GC_MULTIHOST]
     with pytest.raises(ValueError, match='unprotected GC'):
         gate.verify(policy, ATTEMPT, reports)
-    old[gate.GC_MULTIHOST] = gate.PREVIOUS_GC_MULTIHOST_SHA
+    old[gate.GC_MULTIHOST] = gate.PRE_1138_GC_MULTIHOST_SHA
     gate.verify(policy, ATTEMPT, reports)
     file_sha = gate.file_sha
     monkeypatch.setattr(gate, 'socket', SimpleNamespace(gethostname=lambda: host))
-    monkeypatch.setattr(gate, 'file_sha', lambda p: gate.PREVIOUS_GC_AGENT_SHA
-                        if str(p).endswith(gate.GC_AGENT) else gate.PREVIOUS_GC_MULTIHOST_SHA
+    monkeypatch.setattr(gate, 'file_sha', lambda p: gate.PRE_1138_GC_AGENT_SHA
+                        if str(p).endswith(gate.GC_AGENT) else gate.PRE_1138_GC_MULTIHOST_SHA
                         if str(p).endswith(gate.GC_MULTIHOST) else file_sha(p))
     assert gate.collect(policy, ATTEMPT)['checkouts'] == reports[0]['checkouts']
     old[gate.GC_AGENT] = '0' * 64
