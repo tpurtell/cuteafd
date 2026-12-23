@@ -163,7 +163,17 @@ fn standard(
     Ok([run, estimate])
 }
 
-fn compare(base: &[Run; 2], arm: &[Run; 2]) -> Result<Value> {
+#[derive(serde::Serialize)]
+struct PathEvidence {
+    original: fidelity::Comparison,
+    compact: fidelity::Comparison,
+    delta_difference: f64,
+    bound_difference: f64,
+    verdicts_agree: bool,
+    estimators_agree: bool,
+}
+
+fn compare(base: &[Run; 2], arm: &[Run; 2]) -> Result<PathEvidence> {
     let paired = |i: usize| {
         fidelity::compare(
             &arm[i],
@@ -178,18 +188,24 @@ fn compare(base: &[Run; 2], arm: &[Run; 2]) -> Result<Value> {
     let mut compact = paired(1)?;
     let delta = compact.kl_delta - original.kl_delta;
     let bound = compact.kl_upper95 - original.kl_upper95;
-    let agree = super::comparison_1214::agrees(
-        delta,
-        bound,
-        original.decision.is_some() && original.decision == compact.decision,
-    );
+    let verdicts_agree = matches!(
+        original.decision,
+        Some(fidelity::Decision::Pass | fidelity::Decision::Fail | fidelity::Decision::Inconclusive)
+    ) && original.decision == compact.decision;
+    let estimators_agree = super::comparison_1214::agrees(delta, bound, verdicts_agree);
     // Preserve the diagnostic verdict, but never expose a qualification pass.
     for comparison in [&mut original, &mut compact] {
         comparison.pass = false;
         comparison.decision = Some(fidelity::Decision::Unqualified);
     }
-    Ok(json!({"original":original,"compact":compact,"delta_difference":delta,
-        "bound_difference":bound,"estimators_agree":agree}))
+    Ok(PathEvidence {
+        original,
+        compact,
+        delta_difference: delta,
+        bound_difference: bound,
+        verdicts_agree,
+        estimators_agree,
+    })
 }
 
 pub(crate) fn run(cache: &Path, source: &Path, root: &Path, job: u64, log: &str) -> Result<Value> {
@@ -253,7 +269,20 @@ pub(crate) fn run(cache: &Path, source: &Path, root: &Path, job: u64, log: &str)
             runs.push(verified_runs(&panel, path, &verified)?);
         }
     }
-    report(job, &hashes, &runs)
+    let mut result = report(job, &hashes, &runs)?;
+    // Bind each start to its ordered durable receipts and the checked server
+    // metadata without copying local paths or environment values into reports.
+    for i in [0, 2] {
+        let run = &runs[i][0];
+        result["captures"][&run.arm] = json!({
+            "decode_receipt_sha256": hashes[i],
+            "prefill_receipt_sha256": hashes[i + 1],
+            "server_json_sha256": dataset::digest(&serde_json::to_vec(&run.settings)?),
+            "set_sha256": run.set_sha256,
+            "reference_sha256": run.reference_sha256,
+        });
+    }
+    Ok(result)
 }
 
 fn report(job: u64, hashes: &[&str], runs: &[[Run; 2]]) -> Result<Value> {
@@ -270,6 +299,8 @@ fn report(job: u64, hashes: &[&str], runs: &[[Run; 2]]) -> Result<Value> {
             .find(|s| s["name"] == "pool-tokens")
             .map_or(Value::Null, |s| s["value"].clone()))
     };
+    let decode = compare(&runs[0], &runs[2])?;
+    let prefill = compare(&runs[1], &runs[3])?;
     Ok(
         json!({"schema":"cuteafd.fidelity.nemochonk-diagnostics/1","decision":"unqualified",
         "reference_note":"Agreement compares the published F16 top-1024 plus tail against the full F16 archive. It does not establish agreement with the F32 teacher.",
@@ -278,7 +309,8 @@ fn report(job: u64, hashes: &[&str], runs: &[[Run; 2]]) -> Result<Value> {
         "model":NEMO.model,"snapshot":NEMO.snapshot,"manifest_sha256":NEMO.manifest,
         "validation_sha256":NEMO.validation,"dataset":runs[0][0].dataset,
         "max_estimator_difference":dataset::MAX_ESTIMATOR_DIFFERENCE,
-        "decode":compare(&runs[0],&runs[2])?,"prefill":compare(&runs[1],&runs[3])?}),
+        "both_paths_agree":decode.estimators_agree && prefill.estimators_agree,
+        "decode":decode,"prefill":prefill}),
     )
 }
 
@@ -369,6 +401,9 @@ mod tests {
         ];
         let out = report(1, &[], &runs)?;
         assert_eq!(out["decision"], "unqualified");
+        assert_eq!(out["both_paths_agree"], false);
+        assert_eq!(out["decode"]["verdicts_agree"], true);
+        assert_eq!(out["prefill"]["verdicts_agree"], false);
         assert_eq!(out["pool_tokens"], json!({"exact":"1000448","routed":"999424"}));
         for path in ["decode", "prefill"] {
             let stats = &out[path];
@@ -390,7 +425,7 @@ mod tests {
         assert_eq!(out["decode"]["bound_difference"], -delta);
         // Prefill differs only by a sub-tolerance amount across the decision boundary.
         assert!(out["prefill"]["delta_difference"].as_f64().unwrap().abs() < dataset::MAX_ESTIMATOR_DIFFERENCE);
-        assert_eq!(compare(&runs[0], &runs[0])?["estimators_agree"], true);
+        assert!(compare(&runs[0], &runs[0])?.estimators_agree);
         runs[1][0].settings["settings"][5]["value"] = "999424".into();
         assert!(report(1, &[], &runs).is_err());
         Ok(())
