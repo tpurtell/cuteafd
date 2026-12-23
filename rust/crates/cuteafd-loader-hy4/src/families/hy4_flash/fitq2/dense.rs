@@ -136,6 +136,8 @@ impl DensePrograms {
         // The scratch of each program that was found; a refusal names the first tensor that needs one that was not.
         let mut found = BTreeMap::<(ProgramKey, bool), Option<ProjectionScratchLayout>>::new();
         let mut refusals = Vec::new();
+        // Refusals of a build that simply has no INT8 decode program for the matrix.
+        let mut absent = 0;
         let mut cards = Vec::new();
         for gpu in 0..gpus {
             let staging = catalog.dense_rank(manifest, modes, gpus, gpu)?;
@@ -156,6 +158,7 @@ impl DensePrograms {
                                 Some(layout)
                             }
                             Err(error) => {
+                                absent += usize::from(error.is::<NoInt8Program>());
                                 refusals.push(Refusal { tensor: source.record_name.clone(), reason: format!("{error:#}") });
                                 None
                             }
@@ -172,7 +175,7 @@ impl DensePrograms {
                     scratch = Some(layout.clone());
                 }
             }
-            let pairs = if runs.decode.dense() { pairs(&staging) } else { Vec::new() };
+            let pairs = if runs.decode.dense() && absent == 0 { pairs(&staging) } else { Vec::new() };
             for DensePair { stems: [stem, _], key } in &pairs {
                 let bundle = package_a8_stack(programs, key, rows.decode.min(FITQ_A8_DECODE_MAX_ROWS))
                     .map_err(anyhow::Error::from).and_then(|bundle| bundle.context("it is not in the package"));
@@ -193,8 +196,8 @@ impl DensePrograms {
             let markers = catalog.core.values().chain(catalog.decoded.values()).map(|matrix| matrix.bits);
             match dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers) {
                 Some(hint) => anyhow!("{error}. {hint}"),
-                None if runs.decode.dense() => anyhow!("{error}. A build with hy4f in CUTEAFD_FITQ_A8_DECODE has the INT8 \
-                    decode programs; {}=exact decodes at 16 bits", fitq_decode::KEY),
+                None if absent == refusals.len() => fitq_decode::NoInt8(format!("{error}. A build with hy4f in \
+                    CUTEAFD_FITQ_A8_DECODE has them")).into(),
                 None => error,
             }
         })?;
@@ -203,6 +206,11 @@ impl DensePrograms {
         Ok(Self { core: catalog.core.clone(), host_rows, cards, rows, modes: runs, programs: names })
     }
 }
+
+/// The installed programs have none for INT8 decode of a shape and code that they run at 16 bits.
+#[derive(Debug, thiserror::Error)]
+#[error("no INT8 decode program for {0}")]
+struct NoInt8Program(ProgramKey);
 
 /// The [`PAIRS`] of a card with one code and one record of input signs. The others run one after the other.
 fn pairs(staging: &DenseRank) -> Vec<DensePair> {
@@ -237,7 +245,7 @@ fn core_programs(key: &ProgramKey, programs: &serde_json::Value, rows: DenseRows
     if runs.decode.dense() {
         let bundle = validate_package_a8_decode_striped(programs, input, output, side, width, codebook, rows.decode)
             .with_context(|| format!("no usable INT8 decode program for {key}"))?
-            .with_context(|| format!("no INT8 decode program for {key}"))?;
+            .ok_or(NoInt8Program(*key))?;
         names.extend(bundle.programs);
         a8_decode = Some(bundle.scratch);
     }
