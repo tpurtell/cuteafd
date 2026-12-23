@@ -1,14 +1,17 @@
 //! What `cuteafd plan` counts for a FITQ 2.0 package is what the server binds.
 use super::experts::{admit_sparks, check_cards};
 use crate::families::hy4_flash::serve::spark_model;
+use crate::shared::{placement::SparkAdmission, spark_topology};
 use anyhow::{Context, Result};
 use cuteafd_core::{memory_layout::{Category, DeviceLayout}, Exl3RowPolicy, ExpertGeometry};
 use cuteafd_loader_hy4::families::hy4_flash::fitq2::{dense::DenseRows, fixture::{self, Installed}, launch::{Launch, LaunchRequest}, Catalog};
 use cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_arenas;
 use cuteafd_loader_hy4::placement::families::hy4_flash::layer_modes;
-use cuteafd_loader_placement::{placement::{AttentionPlacement, SparkWorkingSet}, plan::{checkpoint::Checkpoint, fitq_prefill::Request}};
+use cuteafd_loader_placement::{placement::{AttentionPlacement, SparkWorkingSet}, plan::{checkpoint::{Checkpoint, CheckpointView, CoreView},
+    fitq_prefill::Request}};
 use cuteafd_loader_plan::plan::{layout::LayoutOptions, spark_executions::SparkBackend, spec::DraftOwnership, testing::SimulatedHost,
     ExpertPlacement, MediaMode, PlanInput, PlanOptions, PlanReport};
+use cuteafd_transport::worker_selection::WorkerIdentity;
 use std::sync::Arc;
 
 fn plan(installed: &Installed, [gpus, sparks]: [usize; 2]) -> Result<PlanReport> {
@@ -43,6 +46,10 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
     let root = installed.programs.parent().unwrap();
     std::fs::remove_dir_all(root.join("exl3"))?;
     super::experts::tests::write_expert_programs(root, catalog.routed_programs()?, true, 4096);
+    // A Spark opens the package alone; the server's view also names the source of its tables and tower.
+    let alone = CheckpointView::select(installed.view.snapshot(), CoreView::Original)?;
+    assert!(installed.view.companion().is_some() && alone.fingerprint() != installed.view.fingerprint());
+    let worker = |sparks| WorkerIdentity::from_view(&alone, ExpertGeometry::HY4_FLASH, spark_topology::world(sparks)?, None);
     for [gpus, sparks] in [[1, 0], [1, 1], [1, 2], [1, 4], [2, 0], [2, 2]] {
         let at = format!("{gpus} RTX, {sparks} Sparks");
         let report = plan(&installed, [gpus, sparks])?;
@@ -92,6 +99,9 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
         // All that the plan counts on a Spark.
         let budgets: Vec<usize> = spark_devices.iter().map(|spark| spark.used_bytes() as usize).collect();
         let admission = admit_sparks(&launch.view, &launch.catalog, &launch.bank, &working, model()?, &budgets).with_context(|| at.clone())?;
+        admission.selection_for_test().validate_for(&worker(sparks)?).with_context(|| at.clone())?;
+        let refused = SparkAdmission::plan_view(&launch.view, ExpertGeometry::HY4_FLASH, None, &working, sparks, model()?, None);
+        assert!(format!("{:#}", refused.err().context("admitted with a second checkpoint")?).contains("as its workers open it"), "{at}");
         for (spark, assignment) in spark_devices.iter().zip(admission.assignments_for_test()) {
             assert_eq!(assignment.resident_bytes, bytes(spark, Category::Experts, ""), "{at}, Spark {}", assignment.rank);
             let executions = model()?.executions;
