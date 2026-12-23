@@ -33,6 +33,7 @@ const OWNERS: &[&str] = &[
     "hy4",
     "minimax",
     "inkling2",
+    "ergo",
     "ernie55f",
     "lfm3",
     "ling3",
