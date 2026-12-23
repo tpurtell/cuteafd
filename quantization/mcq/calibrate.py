@@ -171,8 +171,19 @@ class CoreHessianCache:
             path.unlink()
 
 
+HESSIAN_BLEND_TILE_ROWS = 128
+
+
+def hessian_blend_scratch_bytes(width: int) -> int:
+    """Device scratch bytes of ``combine_expert_hessians``: two bounded FP64 row tiles."""
+    if type(width) is not int or width <= 0:
+        raise ValueError(f"Hessian width must be a positive integer, got {width!r}")
+    return 2 * min(HESSIAN_BLEND_TILE_ROWS, width) * width * 8
+
+
 @torch.inference_mode()
-def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False, w_nat=0.0, identity_rows=0):
+def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False, w_nat=0.0,
+                            identity_rows=0, in_place=False):
     """Combine natural and unweighted recovery raw X^T X sums into an encoder-ready raw Hessian.
 
     - Unweighted stage (``gate_up`` / ``w1``): exact unweighted sum ``H_nat + H_rec`` with ``count = n + m``
@@ -190,33 +201,93 @@ def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False
       variance.
     - Last-resort isotropic guard (``identity_rows > 0``): adds ``identity_rows`` to the diagonal only when
       the corpus has fewer than ``target`` eligible tokens total.
+    - FP64 arithmetic runs over bounded row tiles of ``HESSIAN_BLEND_TILE_ROWS`` rows (``<= 8 MiB`` scratch at
+      ``width=4096``), writing in place into ``h_nat`` when ``in_place=True`` or a single FP32 output tensor.
     """
+    if type(width) is not int or width <= 0:
+        raise ValueError(f"Hessian width must be a positive integer, got {width!r}")
     if (type(n) is not int or n < 0 or type(m) is not int or m < 0
             or type(identity_rows) is not int or identity_rows < 0 or n + m + identity_rows <= 0):
         raise ValueError("expected a positive effective Hessian row count")
     if (n > 0) != (h_nat is not None) or (m > 0) != (h_rec is not None):
         raise ValueError("Hessian presence must match its row count")
+    if h_nat is not None and (h_nat.shape != (width, width) or h_nat.dtype != torch.float32):
+        raise ValueError("natural Hessian must be FP32 with shape (width, width)")
+    if h_rec is not None and (h_rec.shape != (width, width) or h_rec.dtype != torch.float32):
+        raise ValueError("recovery Hessian must be FP32 with shape (width, width)")
     if not isinstance(w_nat, (int, float)) or isinstance(w_nat, bool) or not math.isfinite(w_nat) or w_nat < 0:
         raise ValueError("natural squared-weight sum must be finite and nonnegative")
+
+    tile_rows = min(HESSIAN_BLEND_TILE_ROWS, width)
+    mode = None
+    scale = inv_scale = 0.0
+    tile_a = None
     if m == 0:
-        combined = h_nat.clone() if n else torch.zeros((width, width), dtype=torch.float32, device=device)
-    elif n == 0:
-        combined = h_rec.clone()
+        combined = (h_nat if in_place else h_nat.clone()) if n else torch.zeros((width, width), dtype=torch.float32,
+                                                                                device=device)
+    elif n == 0 or (weighted and w_nat == 0.0):
+        combined = h_rec if in_place else h_rec.clone()
     elif not weighted:
-        combined = (h_nat.double() + h_rec.double()).float()
-    elif w_nat == 0.0:
-        combined = h_rec.clone()
+        mode = "sum"
     else:
         scale = float(w_nat) / n
-        blended = h_nat.double() + scale * h_rec.double()
-        diag_mean = float(blended.diagonal().mean().item()) / (n + m)
-        if diag_mean < 1e-20 and float(h_rec.double().diagonal().mean().item()) / m >= 1e-20:
-            unit_nat = (n / float(w_nat)) * h_nat.double()
-            blended = unit_nat + h_rec.double() if bool(torch.isfinite(unit_nat).all()) else h_rec.double()
-        combined = blended.float()
+        diag_nat = h_nat.diagonal().double()
+        diag_rec = h_rec.diagonal().double()
+        diag_mean = float((diag_nat + scale * diag_rec).mean().item()) / (n + m)
+        rec_diag_mean = float(diag_rec.mean().item()) / m
+        if diag_mean < 1e-20 and rec_diag_mean >= 1e-20:
+            inv_scale = float(n) / float(w_nat)
+            unit_finite = math.isfinite(inv_scale)
+            if unit_finite:
+                tile_a = torch.empty((tile_rows, width), dtype=torch.float64, device=device)
+                for start in range(0, width, tile_rows):
+                    end = min(start + tile_rows, width)
+                    a = tile_a[:end - start]
+                    a.copy_(h_nat[start:end])
+                    a.mul_(inv_scale)
+                    if not bool(torch.isfinite(a).all()):
+                        unit_finite = False
+                        break
+            if unit_finite:
+                mode = "rescue"
+            else:
+                del tile_a
+                tile_a = None
+                combined = h_rec if in_place else h_rec.clone()
+        else:
+            mode = "weighted"
+
+    if mode is not None:
+        combined = h_nat if in_place else torch.empty((width, width), dtype=torch.float32, device=device)
+        if tile_a is None:
+            tile_a = torch.empty((tile_rows, width), dtype=torch.float64, device=device)
+        tile_b = torch.empty((tile_rows, width), dtype=torch.float64, device=device)
+        finite = torch.ones((), dtype=torch.bool, device=combined.device)
+        for start in range(0, width, tile_rows):
+            end = min(start + tile_rows, width)
+            a, b = tile_a[:end - start], tile_b[:end - start]
+            a.copy_(h_nat[start:end])
+            b.copy_(h_rec[start:end])
+            if mode == "sum":
+                a.add_(b)
+            elif mode == "weighted":
+                b.mul_(scale)
+                a.add_(b)
+            else:
+                a.mul_(inv_scale)
+                a.add_(b)
+            combined[start:end].copy_(a)
+            finite &= torch.isfinite(combined[start:end]).all()
+        del tile_a, tile_b
+    else:
+        finite = torch.ones((), dtype=torch.bool, device=combined.device)
+        for start in range(0, width, tile_rows):
+            end = min(start + tile_rows, width)
+            finite &= torch.isfinite(combined[start:end]).all()
     if identity_rows:
         combined.diagonal().add_(identity_rows)
-    if not bool(torch.isfinite(combined).all()):
+        finite &= torch.isfinite(combined.diagonal()).all()
+    if not bool(finite):
         raise ValueError("nonfinite combined expert Hessian")
     return dict(H=combined, count=n + m + identity_rows, identity_rows=identity_rows, finalized=False)
 
@@ -288,16 +359,22 @@ def _extract_recovery(best, experts, cold, deficits, total_tokens):
     if not len(best):
         return _empty_recovery(experts, device)
     ordered = best.sort(dim=0, descending=True).values
+    del best
     valid = (ordered >> 32) > _NEG_INF_ORD
     row_pos = torch.arange(len(ordered), device=device)[:, None]
-    keep = valid & (row_pos < deficits[cold][None, :])
-    keep_t = keep.T
+    keep_t = (valid & (row_pos < deficits[cold][None, :])).T
+    del valid, row_pos
     chosen = ordered.T[keep_t]
-    rec_rows = (total_tokens - 1) - (chosen & 0xFFFFFFFF)
-    rec_margins = _ordered_int64_to_float(chosen >> 32)
+    del ordered
     counts_all = [0] * experts
     for expert, count in zip(cold.tolist(), keep_t.sum(dim=1).tolist()):
         counts_all[expert] = count
+    del keep_t
+    rec_rows = (total_tokens - 1) - (chosen & 0xFFFFFFFF)
+    shifted = chosen >> 32
+    del chosen
+    rec_margins = _ordered_int64_to_float(shifted)
+    del shifted
     bounds = [0]
     for count in counts_all:
         bounds.append(bounds[-1] + count)
@@ -321,18 +398,29 @@ def _select_margin_recovery(inputs, ids, cutoff, experts, cold, deficits, scorer
             raise ValueError("incorrect cold-expert router score geometry, precision or device")
         valid &= (~torch.isnan(chunk_choice) & ~torch.isposinf(chunk_choice)).all()
         padded = torch.empty((n, cold_count + 1), dtype=torch.float32, device=device)
-        padded[:, :cold_count] = chunk_choice - cutoff[offset:offset + n, None]
+        torch.sub(chunk_choice, cutoff[offset:offset + n, None], out=padded[:, :cold_count])
+        del chunk_choice
         padded.scatter_(1, cold_pos[ids[offset:offset + n].long()], -torch.inf)
         inv_rows = (total_tokens - 1) - torch.arange(offset, offset + n, dtype=torch.int64, device=device)
         packed = (_float_to_ordered_int64(padded[:, :cold_count]) << 32) | inv_rows[:, None]
-        cand = packed if best is None else torch.cat((best, packed), dim=0)
+        del padded, inv_rows
+        if best is None:
+            cand = packed
+        else:
+            cand = torch.cat((best, packed), dim=0)
+            best = None
+        del packed
         best = cand.topk(k_max, dim=0, largest=True, sorted=False).values if len(cand) > k_max else cand
+        del cand
         offset += n
+    del cold_pos
     if offset != total_tokens:
         raise ValueError("incomplete cold-expert router scores")
     if not bool(valid):
         raise ValueError("invalid cold-expert router scores")
-    return _extract_recovery(best, experts, cold, deficits, total_tokens)
+    box = [best]
+    del best
+    return _extract_recovery(box.pop(), experts, cold, deficits, total_tokens)
 
 
 def _select_tranched_margin_recovery(inputs, ids, cutoff, experts, tranches, minimum, scorer):
@@ -366,10 +454,12 @@ def _select_tranched_margin_recovery(inputs, ids, cutoff, experts, tranches, min
             raise ValueError("incorrect cold-expert router score geometry, precision or device")
         valid &= (~torch.isnan(chunk_choice) & ~torch.isposinf(chunk_choice)).all()
         padded = torch.empty((n, cold_count + 1), dtype=torch.float32, device=device)
-        padded[:, :cold_count] = chunk_choice - cutoff[offset:offset + n, None]
+        torch.sub(chunk_choice, cutoff[offset:offset + n, None], out=padded[:, :cold_count])
+        del chunk_choice
         padded.scatter_(1, cold_pos[ids[offset:offset + n].long()], -torch.inf)
         inv_rows = (total_tokens - 1) - torch.arange(offset, offset + n, dtype=torch.int64, device=device)
         packed = (_float_to_ordered_int64(padded[:, :cold_count]) << 32) | inv_rows[:, None]
+        del padded, inv_rows
         chunk_end = offset + n
         while span_idx < len(spans) and spans[span_idx][2] <= offset:
             span_idx += 1
@@ -380,18 +470,31 @@ def _select_tranched_margin_recovery(inputs, ids, cutoff, experts, tranches, min
             k_max = k_limits[cursor]
             if k_max > 0:
                 part = packed[lo:hi]
-                cand = part if bests[cursor] is None else torch.cat((bests[cursor], part), dim=0)
+                if bests[cursor] is None:
+                    cand = part.clone() if (lo > 0 or hi < n) else part
+                else:
+                    cand = torch.cat((bests[cursor], part), dim=0)
+                    bests[cursor] = None
+                del part
                 bests[cursor] = cand.topk(k_max, dim=0, largest=True, sorted=False).values if len(cand) > k_max else cand
+                del cand
             cursor += 1
+        del packed
         offset = chunk_end
+    del cold_pos
     if offset != total_tokens:
         raise ValueError("incomplete cold-expert router scores")
     if not bool(valid):
         raise ValueError("invalid cold-expert router scores")
     result = {}
-    for (name, _, _, local_counts, local_deficits), best, k_max in zip(spans, bests, k_limits, strict=True):
-        rec = (_empty_recovery(experts, device) if not k_max or best is None
-               else _extract_recovery(best, experts, cold, local_deficits, total_tokens))
+    for (name, _, _, local_counts, local_deficits), k_max in zip(spans, k_limits, strict=True):
+        best = bests.pop(0)
+        if not k_max or best is None:
+            rec = _empty_recovery(experts, device)
+        else:
+            box = [best]
+            del best
+            rec = _extract_recovery(box.pop(), experts, cold, local_deficits, total_tokens)
         result[name] = (local_counts, rec)
     return result
 
@@ -429,10 +532,63 @@ class ExpertBank:
     """
 
     @staticmethod
-    def device_bytes(*, tokens, width, top_k, input_dtype):
-        """The input bank, per-token router cutoff, and per native route its id, weight and grouping (order,
-        row indices and sort scratch): what building a bank adds to the device at its peak."""
-        return tokens * (width * input_dtype.itemsize + 4 + top_k * (4 + 4 + 4 + 3 * 8))
+    def recovery_bytes(*, tokens, width, experts, minimum=None, tranches=None, chunk_rows=2048):
+        """Worst-case device bytes for cold-expert margin recovery (all ``experts`` cold): per-selector
+        packed int64 ``best`` buffers, chunk scoring/packing scratch, ``cat``/``topk`` overlap, and
+        extraction/tranche-merge buffers."""
+        minimum = MINIMUM_EXPERT_ROWS_FACTOR * width if minimum is None else minimum
+        if (type(tokens) is not int or tokens <= 0 or type(width) is not int or width <= 0
+                or type(experts) is not int or experts <= 0 or type(chunk_rows) is not int or chunk_rows <= 0
+                or type(minimum) is not int or minimum < 0):
+            raise ValueError("invalid expert recovery dimensions")
+        if minimum == 0:
+            return 0
+        k_bank = min(minimum, tokens)
+        if tranches is None:
+            sum_k = max_k = k_bank
+            tranched = False
+        elif type(tranches) is int:
+            if tranches <= 0:
+                raise ValueError("tranche count must be positive")
+            sum_k = min(tranches * minimum, tokens)
+            max_k = k_bank
+            tranched = tranches > 1
+        else:
+            lengths = list(tranches.values()) if isinstance(tranches, dict) else list(tranches)
+            if not lengths or any(type(length) is not int or length <= 0 for length in lengths) or sum(lengths) != tokens:
+                raise ValueError("tranches do not cover the expert bank")
+            ks = [min(minimum, length) for length in lengths]
+            sum_k, max_k = sum(ks), max(ks)
+            tranched = True
+        chunk = min(chunk_rows, tokens)
+        # Step 1: streaming chunk scoring + margin packing while all selectors' packed int64 ``best`` live.
+        score_pack = 8 * sum_k * experts + 40 * chunk * (experts + 1) + 4 * (chunk + experts) * width
+        # Step 2: cat + topk overlap (including CUDA radix-select workspace) on the largest selector.
+        topk_peak = 8 * sum_k * experts + 32 * max_k * experts + 32 * chunk * experts
+        # Step 3: per-tranche extraction (sort + unpack) while already-extracted tranches stay live.
+        extract_peak = 12 * sum_k * experts + 28 * max_k * experts
+        # Step 4: whole-bank recovery merge across tranches while per-tranche recoveries stay live.
+        merge_peak = (12 * sum_k * experts + 20 * k_bank * experts + 40 * sum_k) if tranched else 0
+        return max(score_pack, topk_peak, extract_peak, merge_peak) + 64 * experts
+
+    @staticmethod
+    def device_bytes(*, tokens, width, top_k, input_dtype, experts, minimum=None, tranches=None, chunk_rows=2048):
+        """Peak device bytes added while building an ``ExpertBank``: the input bank, per-token router
+        cutoff (when ``minimum > 0``), native route grouping (ids, weights, order, row indices and sort
+        scratch), and worst-case cold-expert margin recovery (selector/topk/extraction overlap)."""
+        minimum = MINIMUM_EXPERT_ROWS_FACTOR * width if minimum is None else minimum
+        if (type(tokens) is not int or tokens <= 0 or type(width) is not int or width <= 0
+                or type(top_k) is not int or top_k <= 0 or type(experts) is not int or experts < top_k
+                or type(minimum) is not int or minimum < 0):
+            raise ValueError("invalid expert bank dimensions")
+        if input_dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("expert input bank must use FP32 or native BF16")
+        inputs_bytes = tokens * width * input_dtype.itemsize
+        cutoff_bytes = tokens * 4 if minimum else 0
+        group_routes = tokens * top_k * (4 + 4 + 4 + 3 * 8)
+        recovery = ExpertBank.recovery_bytes(tokens=tokens, width=width, experts=experts, minimum=minimum,
+                                             tranches=tranches, chunk_rows=chunk_rows)
+        return inputs_bytes + cutoff_bytes + group_routes + recovery
 
     @torch.inference_mode()
     def __init__(self, batches, *, tokens, width, experts, top_k, device, input_dtype=torch.float32,
@@ -494,6 +650,7 @@ class ExpertBank:
                 raise ValueError("tranches do not cover the expert bank")
             self.tranches = _select_tranched_margin_recovery(
                 self.inputs, ids, cutoff, experts, tranches, minimum, scorer)
+            del ids, cutoff
             # Whole-bank recovery is the exact merge of the per-tranche top-deficit selections.
             names = tuple(self.tranches)
             rows_parts, margin_parts, bounds = [], [], [0]
@@ -503,8 +660,14 @@ class ExpertBank:
                     rows_parts.append(r_rows)
                     margin_parts.append(r_margins)
                 bounds.append(bounds[-1] + len(r_rows))
-            self.recovery = (_Recovery(torch.cat(rows_parts), torch.cat(margin_parts), bounds) if rows_parts
-                             else _empty_recovery(experts, self.inputs.device))
+            if rows_parts:
+                rec_rows = torch.cat(rows_parts)
+                del rows_parts
+                rec_margins = torch.cat(margin_parts)
+                del margin_parts
+                self.recovery = _Recovery(rec_rows, rec_margins, bounds)
+            else:
+                self.recovery = _empty_recovery(experts, self.inputs.device)
         elif minimum > 0:
             cold = (deficits > 0).nonzero(as_tuple=False).reshape(-1)
             if len(cold):
@@ -514,9 +677,10 @@ class ExpertBank:
                     self.inputs, ids, cutoff, experts, cold, deficits, scorer)
             else:
                 self.recovery = _empty_recovery(experts, self.inputs.device)
+            del ids, cutoff
         else:
             self.recovery = _empty_recovery(experts, self.inputs.device)
-        del ids, cutoff
+            del ids, cutoff
         self.experts, self.top_k, self.minimum = experts, top_k, minimum
         self.recovery_contract = recovery_contract
 
@@ -1244,13 +1408,18 @@ class CausalPass:
                 beside = None
         timing.mark("capture_ns")
         placed = None if context.placed is None else context.placed.rows
+        minimum = (min_expert_rows(self.contract, spec.width)
+                   if routed is not None and (self.outputs or self.curve is not None) else 0)
+        tranches = self.curve.lengths(unit) if routed is not None and self.curve is not None else None
         # Every core encode of the unit at once (longest first, two streams), running while the routes and
         # the expert bank are built, when the device holds both; their results reach the sinks in capture
         # order before any expert.
-        core = (encoding.CoreEncodes(captures, self.device, codecs=self.codecs,
-                                     reserve=ExpertBank.device_bytes(**routed) - (0 if placed is None else placed.nbytes)
-                                     if routed else 0)
-                if captures else None)
+        core = (encoding.CoreEncodes(
+            captures, self.device, codecs=self.codecs,
+            reserve=(ExpertBank.device_bytes(
+                **routed, experts=spec.count, minimum=minimum, tranches=tranches, chunk_rows=spec.chunk_rows)
+                - (0 if placed is None else placed.nbytes)) if routed else 0)
+            if captures else None)
         del captures
 
         def commit_core():
@@ -1281,12 +1450,11 @@ class CausalPass:
                 batches = adapter.routes(module, context)
                 if self.curve is not None:
                     batches = self.curve.routed(unit, batches)
-                minimum = min_expert_rows(self.contract, spec.width) if self.outputs or self.curve is not None else 0
                 bank = ExpertBank(batches, experts=spec.count, device=self.device,
                                   minimum=minimum,
                                   scorer=adapter.cold_scores(module, context) if minimum else None,
                                   recovery_contract=getattr(adapter, "recovery_contract", RECOVERY_CONTRACT),
-                                  tranches=self.curve.lengths(unit) if self.curve is not None else None,
+                                  tranches=tranches,
                                   inputs=placed, **routed)
             timing.mark("routes_ns")
             if core is not None:

@@ -180,7 +180,8 @@ class Adapter:
         """Return a callable ``scorer(inputs, cold) -> Iterable[Tensor]`` yielding FP32
         ``[chunk, len(cold)]`` ranking ``choice`` tensors in corpus order for cold-expert margin
         recovery (``-inf`` where a token's group excludes an expert). Called only when at least one
-        expert falls below the layer's minimum row floor."""
+        expert falls below the layer's minimum row floor. Scorers that stream from ``context``
+        rather than ``inputs`` must set ``scorer.context_backed = True``."""
         raise NotImplementedError
 
     def expert_math(self, module, context) -> calibrate.ExpertMath:

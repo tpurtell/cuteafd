@@ -574,11 +574,17 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
         nat_rows, nat_gamma, rec_rows, identity = bank.selection(expert)
         width = weights[expert][parts[0]].shape[1]
         try:
-            if not len(rec_rows) and not identity:
+            if stage == 0 or (not len(rec_rows) and not identity):
                 accumulator = expert_sum(bank, nat_rows, nat_gamma, weights[expert], stage, width,
                                          math=math, contract=contract, buffers=buffers, workspace=workspace)
+                if len(rec_rows):
+                    ones = torch.ones(len(rec_rows), dtype=torch.float32, device=bank.inputs.device)
+                    for chunk in expert_rows(bank, rec_rows, ones, weights[expert], stage,
+                                             math=math, buffers=buffers, workspace=workspace):
+                        accumulator.add(chunk)
+                    del ones
                 # On the device a bad chunk shows here. Nobody has seen anything of this Hessian yet.
-                raw = raw_hessian(accumulator)
+                raw = raw_hessian(accumulator, identity)
                 del accumulator
             else:
                 n, m = len(nat_rows), len(rec_rows)
@@ -588,8 +594,7 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
                                          math=math, contract=contract, buffers=buffers, workspace=workspace)
                     h_nat = acc_nat.snapshot()
                     del acc_nat
-                    if stage > 0:
-                        w_nat = float(nat_gamma.double().square().sum().item())
+                    w_nat = float(nat_gamma.double().square().sum().item())
                 h_rec = None
                 if m:
                     ones = torch.ones(m, dtype=torch.float32, device=bank.inputs.device)
@@ -598,7 +603,7 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
                     h_rec = acc_rec.snapshot()
                     del acc_rec, ones
                 raw = combine_expert_hessians(h_nat, n, h_rec, m, width=width, device=bank.inputs.device,
-                                              weighted=stage > 0, w_nat=w_nat, identity_rows=identity)
+                                              weighted=True, w_nat=w_nat, identity_rows=identity, in_place=True)
                 del h_nat, h_rec
         except ValueError as error:
             raise ValueError(f"the Hessian of {math.name(expert, parts[0])}: {error}") from error
@@ -702,15 +707,20 @@ def batch_bytes(width, intermediate, matrices):
 
 def group_bytes(width, intermediate, *, workers, group_size, chunk_rows, source_bytes=2, row_bytes=None):
     """Device bytes of ``fit_groups`` on ``workers`` slots by owner, for an adapter's ``working_set``: experts of three
-    parts, the batched encode. Per slot two groups' source weights, two stages' Hessians (one encoding, one capturing) and
-    one lockstep encode: at most 16 matrices (``batch_bytes``). The committer's replay has gather buffers of its own.
-    ``source_bytes``: of one source weight on the device (BF16 by default). ``row_bytes``: of one chunk row of a slot's
-    gather buffers and math workspace, by default a BF16 bank's SwiGLU."""
+    parts, the batched encode. Per slot two groups' source weights, two stages' Hessians (one encoding, one capturing)
+    plus one extra FP32 snapshot and bounded FP64 tile blend scratch for cold-expert weighted stage blending
+    (``down_proj``, width ``intermediate``; stage 0 accumulates natural and recovery rows in a single accumulator),
+    and one lockstep encode: at most 16 matrices (``batch_bytes``). The committer's replay has gather buffers of its
+    own. ``source_bytes``: of one source weight on the device (BF16 by default). ``row_bytes``: of one chunk row of a
+    slot's gather buffers and math workspace, by default a BF16 bank's SwiGLU."""
+    from .calibrate import hessian_blend_scratch_bytes
     if row_bytes is None:
         row_bytes = width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4)
+    stage_width = max(width, intermediate)
     return dict(weights=2 * workers * group_size * 3 * width * intermediate * source_bytes,
-                hessians=2 * workers * group_size * width * width * 4,
-                workspace=(workers + 1) * chunk_rows * row_bytes + workers * batch_bytes(width, intermediate, 16))
+                hessians=workers * (2 * group_size * stage_width * stage_width + intermediate * intermediate) * 4,
+                workspace=(workers + 1) * chunk_rows * row_bytes
+                + workers * (batch_bytes(width, intermediate, 16) + hessian_blend_scratch_bytes(intermediate)))
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,

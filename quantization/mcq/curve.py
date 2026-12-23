@@ -183,7 +183,7 @@ class PanelCurve:
                 raw = calibrate.combine_expert_hessians(
                     matrix if count else None, count, h_rec, m,
                     width=len(matrix), device=matrix.device, weighted=weighted,
-                    w_nat=w_nat, identity_rows=identity)
+                    w_nat=w_nat, identity_rows=identity, in_place=True)
             else:
                 if count <= 0:
                     raise ValueError("expected a positive effective Hessian row count")
@@ -323,7 +323,7 @@ class CurveStore:
             return calibrate.combine_expert_hessians(
                 matrix if count else None, count, h_rec, m,
                 width=len(matrix), device=device, weighted=weighted,
-                w_nat=w_nat, identity_rows=identity)
+                w_nat=w_nat, identity_rows=identity, in_place=True)
         if count <= 0:
             raise ValueError("expected a positive effective Hessian row count")
         if not bool(torch.isfinite(matrix).all()):

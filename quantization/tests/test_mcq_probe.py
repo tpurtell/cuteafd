@@ -142,3 +142,117 @@ def test_allocated_memory_that_keeps_growing_or_a_full_card_is_refused(monkeypat
     monkeypatch.setattr(probe.profiles, "_caps", {})
     fake.get_device_properties = lambda device: SimpleNamespace(total_memory=200 * gib)
     assert step([4, 6, 8.1])["reserved_grew"] is False
+
+
+def test_probe_scorer_fails_closed_on_truncated_or_overlong_scorer():
+    """Bank-backed scorers run once without cycling; context-backed scorers verify exact source_tokens on every pass."""
+    tokens, source_tokens, cold = 25, 10, torch.tensor([0, 1])
+    inputs = torch.arange(tokens * 4, dtype=torch.float32).reshape(tokens, 4)
+
+    # 1. Bank-backed exact coverage succeeds in exactly one pass.
+    calls = [0]
+
+    def bank_exact(x, c):
+        calls[0] += 1
+        for chunk in x[:, :len(c)].split(8):
+            yield chunk
+    wrapped = probe._probe_scorer(bank_exact, tokens=tokens, source_tokens=source_tokens)
+    out = torch.cat(list(wrapped(inputs, cold)))
+    assert calls == [1] and torch.equal(out, inputs[:, :2])
+
+    # 2. Bank-backed truncated scorer (including one emitting source_tokens < tokens) fails closed instead of cycling!
+    for emitted in (0, 1, source_tokens, tokens - 1):
+        def bank_short(x, c, n=emitted):
+            if n:
+                yield x[:n, :len(c)]
+        with pytest.raises(ValueError, match="bank-backed cold_scores emitted"):
+            list(probe._probe_scorer(bank_short, tokens=tokens, source_tokens=source_tokens)(inputs, cold))
+
+    # 3. Bank-backed overlong or empty chunk fails closed.
+    def bank_over(x, c):
+        yield torch.zeros((tokens + 1, len(c)))
+    with pytest.raises(ValueError, match="bank-backed cold_scores emitted invalid row count"):
+        list(probe._probe_scorer(bank_over, tokens=tokens, source_tokens=source_tokens)(inputs, cold))
+
+    def bank_empty(x, c):
+        yield torch.zeros((0, len(c)))
+    with pytest.raises(ValueError, match="bank-backed cold_scores emitted invalid row count"):
+        list(probe._probe_scorer(bank_empty, tokens=tokens, source_tokens=source_tokens)(inputs, cold))
+
+    # 4. Context-backed exact coverage cycles cleanly across full and partial passes.
+    src = torch.arange(source_tokens * 2, dtype=torch.float32).reshape(source_tokens, 2)
+
+    def ctx_exact(x, c):
+        for chunk in src.split(4):
+            yield chunk
+    ctx_exact.context_backed = True
+    cycled = torch.cat(list(probe._probe_scorer(ctx_exact, tokens=tokens, source_tokens=source_tokens)(inputs, cold)))
+    expected = torch.cat([src, src, src[:5]], dim=0)
+    assert torch.equal(cycled, expected)
+
+    # 5. Context-backed truncated pass 1 fails closed instead of cycling a prefix!
+    for emitted in (0, 1, source_tokens - 1):
+        def ctx_short(x, c, n=emitted):
+            if n:
+                yield src[:n]
+        ctx_short.context_backed = True
+        with pytest.raises(ValueError, match="context-backed cold_scores emitted"):
+            list(probe._probe_scorer(ctx_short, tokens=tokens, source_tokens=source_tokens)(inputs, cold))
+
+    # 6. Context-backed scorer that truncates on pass 2 or on the final partial pass fails closed!
+    for fail_on_pass, short_len in ((2, source_tokens - 2), (3, source_tokens - 1)):
+        seen_pass = [0]
+
+        def ctx_late_short(x, c, target_pass=fail_on_pass, n=short_len):
+            seen_pass[0] += 1
+            rows = n if seen_pass[0] == target_pass else source_tokens
+            for chunk in src[:rows].split(4):
+                yield chunk
+        ctx_late_short.context_backed = True
+        with pytest.raises(ValueError, match="context-backed cold_scores emitted"):
+            list(probe._probe_scorer(ctx_late_short, tokens=tokens, source_tokens=source_tokens)(inputs, cold))
+
+    # 7. Context-backed overlong pass or empty chunk fails closed.
+    def ctx_over(x, c):
+        yield torch.zeros((source_tokens + 1, len(c)))
+    ctx_over.context_backed = True
+    with pytest.raises(ValueError, match="context-backed cold_scores emitted"):
+        list(probe._probe_scorer(ctx_over, tokens=tokens, source_tokens=source_tokens)(inputs, cold))
+
+    def ctx_empty(x, c):
+        yield torch.zeros((0, len(c)))
+    ctx_empty.context_backed = True
+    with pytest.raises(ValueError, match="empty chunk"):
+        list(probe._probe_scorer(ctx_empty, tokens=tokens, source_tokens=source_tokens)(inputs, cold))
+
+
+def test_probe_refuses_truncated_cold_scorer_end_to_end(prepared, monkeypatch):
+    """End-to-end probe fails closed (and writes no receipt) if an adapter's cold_scores emits only a prefix."""
+    from mcq.adapters import glm5_flash
+    recipe, root = prepared
+    real_cold_scores = glm5_flash.Adapter.cold_scores
+
+    def truncated_bank(self, module, context):
+        inner = real_cold_scores(self, module, context)
+
+        def score(inputs, cold):
+            yield next(iter(inner(inputs[:max(1, len(inputs) // 2)], cold)))
+        return score
+
+    monkeypatch.setattr(glm5_flash.Adapter, "cold_scores", truncated_bank)
+    with pytest.raises(ValueError, match="bank-backed cold_scores emitted"):
+        cli.probe(recipe, root, device="cpu", workers=1, budgets=tiny.BUDGETS)
+    assert not (root / "probe.json").exists()
+
+    def truncated_context(self, module, context):
+        inner = real_cold_scores(self, module, context)
+
+        def score(inputs, cold):
+            yield next(iter(inner(inputs[:1], cold)))
+        score.context_backed = True
+        return score
+
+    monkeypatch.setattr(glm5_flash.Adapter, "cold_scores", truncated_context)
+    with pytest.raises(ValueError, match="context-backed cold_scores emitted"):
+        cli.probe(recipe, root, device="cpu", workers=1, budgets=tiny.BUDGETS)
+    assert not (root / "probe.json").exists()

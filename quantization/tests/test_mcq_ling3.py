@@ -780,5 +780,6 @@ def test_the_calculated_working_set_covers_the_measured_peaks():
     for workers, peak in measured.items():
         device = ling3.Adapter.working_set(layer, workers)["device"]
         assert 1 <= sum(device.values()) / peak < 1.1, workers
-    # Per slot what the encoder can hold: two groups' FP32 weights and two stages' Hessians.
-    assert (device["weights"], device["hessians"]) == (int(7.5 * 2**30), 8 << 30)
+    # Per slot what the encoder can hold: two groups' FP32 weights and two stages' Hessians plus one
+    # extra cold-recovery FP32 down_proj snapshot (intermediate=1280).
+    assert (device["weights"], device["hessians"]) == (int(7.5 * 2**30), (8 << 30) + 4 * 1280 * 1280 * 4)

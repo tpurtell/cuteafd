@@ -457,8 +457,9 @@ class Adapter:
         device = dict(input_bank=tokens * latent * 2, output_sum=tokens * latent * 4,
                       routes=tokens * 2 * top_k * (4 + 4 + 4 + 3 * 8),
                       weights=2 * workers * GROUP_SIZE * 2 * latent * hidden * 2 + workers * 2 * latent * hidden * 4,
-                      hessians=2 * workers * GROUP_SIZE * hidden * hidden * 4,
-                      workspace=(workers + 1) * chunk + workers * batch)
+                      hessians=workers * (2 * GROUP_SIZE + 1) * hidden * hidden * 4,
+                      workspace=(workers + 1) * chunk
+                      + workers * (batch + calibrate.hessian_blend_scratch_bytes(hidden)))
         edge = tokens * self.config.wide_residual.num_residuals * width * 2
         return dict(device=device, disk=dict(edge=2 * edge, scratch=tokens * width * 2))
 
@@ -644,6 +645,7 @@ class Adapter:
                     logits = ops._linear(chunk.float(), weight)
                     _, key = ops.sigmoid_bias_keys(logits, bias, bias_space)
                     yield key
+        score.context_backed = True
         return score
 
     def expert_math(self, module, context):
