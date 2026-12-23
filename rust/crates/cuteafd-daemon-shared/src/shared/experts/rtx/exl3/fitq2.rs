@@ -620,7 +620,8 @@ pub mod fixture {
                 "exclusive_owner": true,
                 "prefill_only": true,
                 "prerotate": true,
-                "broadcast_suh": true,
+                // An export records the one form of its FC1 rows: two per token, or one for both matrices.
+                "broadcast_suh": !spark,
                 "shared_fc1_rotation": spark
             }));
         } else {

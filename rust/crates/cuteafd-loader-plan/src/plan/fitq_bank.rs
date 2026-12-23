@@ -143,7 +143,7 @@ pub fn spark_workspace_bound(
     executions
         .workspace_bytes(|extent| -> Result<OwnerBytes> {
             let caps = row_policy.capacities(extent.capacity as usize)?;
-            let scratch = exl3_workspace_bytes(&manifests(&caps)?, false, Exl3Epilogue::Sum)
+            let scratch = exl3_workspace_bytes(&manifests(&caps)?, !geometry.exl3_bf16_input(), Exl3Epilogue::Sum)
                 .map_err(|e| anyhow::anyhow!("Spark offline workspace layout: {e}"))?;
             exl3_singleton_owner_bytes(scratch, geometry, extent)
         })?
@@ -209,6 +209,14 @@ impl RoutedLayout {
             self.width,
             self.experts,
             self.geometry.topk
+        );
+        ensure!(
+            manifest["swiglu_limit"].as_f64() == self.geometry.swiglu_limit().map(f64::from),
+            "{}: SwiGLU limit {} differs from {:?} of {}",
+            path.display(),
+            manifest["swiglu_limit"],
+            self.geometry.swiglu_limit(),
+            self.geometry.key()
         );
         ensure!(
             manifest.get("compute") == Some(&serde_json::json!(expected_compute)),
@@ -354,6 +362,8 @@ fn ensure_no_segments_program(dir: &Path) -> Result<()> {
 pub enum OfflineRecipe {
     /// An SM120 pair program; `k4` is `[4, q4k6]`.
     RtxPair { k4: bool },
+    /// An SM121 pair program in 16 bits. Its buffers do not depend on the pair; `[4, q4k6]` has none in this layout.
+    SparkPair,
     /// Any program of a FITQ 2.0 slot package (#1053). Its buffers do not depend on the class.
     Slots { spark: bool },
 }
@@ -372,6 +382,7 @@ pub fn offline_capacity_manifest(
 ) -> Value {
     let (k4, slot_package, spark) = match recipe {
         OfflineRecipe::RtxPair { k4 } => (k4, false, false),
+        OfflineRecipe::SparkPair => (false, false, true),
         OfflineRecipe::Slots { spark } => (false, true, spark),
     };
     // export_b12x_exl3_aot passes EXL3_AOT_MAX_SMS, even on a 170-SM card.
@@ -385,7 +396,7 @@ pub fn offline_capacity_manifest(
     // Q A8 prefill and slot packages use 64-row blocks from m256.
     let block = match (rows, k4, a8) {
         (1..=128, _, _) => 8,
-        (256, true, _) | (256, false, false) if !slot_package => 32,
+        (256, true, _) | (256, false, false) if !slot_package && !spark => 32,
         _ => 64,
     };
     let packed = |n: u64| (n * block).min(n + experts * (block - 1));
@@ -426,8 +437,9 @@ pub fn offline_capacity_manifest(
         add("fc2", 16, half, "fc2");
         add("fc1_scratch", 16, float, "fc1_scratch");
         add("fc2_scratch", 16, float, "fc2_scratch");
-        // A core that finalizes the sum itself (Sparks) keeps a smaller accumulator.
-        let accum = rows * hidden * if spark { 1 } else { 4 };
+        // An i32 per output. A core that finalizes the sum itself (Sparks) keeps only its last two 256-wide
+        // output tiles.
+        let accum = rows * 4 * if spark { hidden.min(512) } else { hidden };
         add("workspace", 1536 + accum + (rows * 4).next_multiple_of(256), int, "workspace");
     } else {
         let rotation = routes * hidden * 2;
@@ -440,7 +452,7 @@ pub fn offline_capacity_manifest(
             OfflineRecipe::RtxPair { k4: false } | OfflineRecipe::Slots { spark: false } => {
                 2 * rotation > (128 << 20) - u64::from(width == 512)
             }
-            OfflineRecipe::Slots { spark: true } => rows > 128,
+            OfflineRecipe::SparkPair | OfflineRecipe::Slots { spark: true } => rows > 128,
         };
         add("rotation_gate", rotation, half, "rotation_gate");
         add("rotation_up", rotation, half, if in_tile { "rotation_gate" } else { "rotation_up" });
@@ -451,7 +463,9 @@ pub fn offline_capacity_manifest(
         add("fc2_scratch", scratch(hidden), float, "fc2_scratch");
         add("workspace", (sms * 4 + 2) * 4, int, "workspace");
     }
-    let mut manifest = serde_json::json!({"capacity": capacity, "buffers": buffers, "trellis_lut": {"bytes": 4096}});
+    let mut manifest = serde_json::json!({
+        "capacity": capacity, "hidden": geometry.hidden, "buffers": buffers, "trellis_lut": {"bytes": 4096},
+    });
     // The layout adds the absent-slot guard to every slot program.
     if slot_package { manifest["fitq2_slots"] = true.into(); }
     manifest
