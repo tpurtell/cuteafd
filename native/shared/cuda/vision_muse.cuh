@@ -1,4 +1,4 @@
-// Official Muse layouts; all transformer arithmetic is dispatched through b12x.
+// Official Muse layouts.
 constexpr int MUSE_HIDDEN=1536, MUSE_PATCH=1176, MUSE_INTER=8960;
 
 constexpr uint32_t MUSE_RASTER_POSITION = 1u;
@@ -62,7 +62,7 @@ __global__ void muse_rgb_patches(const uint8_t* rgb,const float* lut,uint16_t* o
 
 // Moving frames can cancel within the temporal projection. BF16 products
 // fit in FP32 here. Recover the rounding error of each add with TwoSum,
-// including the warp reduction, before rounding the dot to BF16.
+// including the warp reduction, before adding position and rounding once.
 __device__ inline void muse_accumulate(float& sum,float& residual,float term) {
   float next=__fadd_rn(sum,term);
   float b=__fsub_rn(next,sum);
@@ -72,7 +72,8 @@ __device__ inline void muse_accumulate(float& sum,float& residual,float term) {
 }
 
 __global__ void muse_temporal_projection(const uint16_t* patches,const uint16_t* weights,
-                                         uint16_t* projected) {
+                                         const uint16_t* positions,const int32_t* indices,
+                                         const float* taps,uint16_t* projected) {
   // Eight warps per block, one warp per output, 1536 channels per patch.
   int lane=threadIdx.x%32;
   size_t out=size_t(blockIdx.x)*(blockDim.x/32)+threadIdx.x/32;
@@ -86,7 +87,44 @@ __global__ void muse_temporal_projection(const uint16_t* patches,const uint16_t*
     residual+=__shfl_down_sync(0xffffffff,residual,d);
     muse_accumulate(sum,residual,term);
   }
-  if(lane==0)projected[out]=bf16_bits(__fadd_rn(sum,residual));
+  if(lane==0) {
+    for(int t=0;t<4;++t) {
+      size_t i=(out/1536)*4+t;
+      muse_accumulate(sum,residual,from_bf16(positions[indices[i]*1536+out%1536])*taps[i]);
+    }
+    projected[out]=bf16_bits(__fadd_rn(sum,residual));
+  }
+}
+
+// Paired frames accumulate in FP32 across all 100 residual adds. Normalize
+// before rounding so small updates survive both the residual and MLP paths.
+__global__ void muse_temporal_residual(float* state,const uint16_t* delta,
+                                       uint16_t* view,const uint16_t* weight,
+                                       const uint16_t* bias,uint16_t* norm) {
+  __shared__ float scratch[32];
+  size_t row=size_t(blockIdx.x)*1536;
+  float values[6],sum=0.f;
+  #pragma unroll
+  for(int j=0;j<6;++j) {
+    size_t i=row+threadIdx.x+256*j;
+    values[j]=state[i]+=from_bf16(delta[i]);
+    view[i]=bf16_bits(values[j]);
+    sum+=values[j];
+  }
+  if(!norm)return;
+  float mean=block_sum(sum,scratch)/1536.f;
+  float var=0.f;
+  #pragma unroll
+  for(int j=0;j<6;++j) {
+    values[j]-=mean;
+    var+=values[j]*values[j];
+  }
+  float inv=rsqrtf(block_sum(var,scratch)/1536.f+1e-5f);
+  #pragma unroll
+  for(int j=0;j<6;++j) {
+    int col=threadIdx.x+256*j;
+    norm[row+col]=bf16_bits(values[j]*inv*from_bf16(weight[col])+from_bf16(bias[col]));
+  }
 }
 
 // Spark samples the transposed grid. Glimmer uses raster-order interpolation.
@@ -180,20 +218,29 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   MUSE_RUN(observe(o,cb,ctx,-3,o->muse_sin,n,96,false));
   if(pair) {
     MUSE_LAUNCH((muse_temporal_projection<<<size_t(n)*(1536/8),256,0,stream>>>(
-      o->patches,reinterpret_cast<const uint16_t*>(o->weights+s.patch),o->muse_x)));
+      o->patches,reinterpret_cast<const uint16_t*>(o->weights+s.patch),
+      reinterpret_cast<const uint16_t*>(o->weights+s.pos_embed),o->pos_indices,o->pos_weights,o->muse_xt)));
   } else {
     MUSE_RUN(muse_program(o,"vision_projection_h1176_o1536",{o->patches,o->weights+s.patch,o->muse_x},{uint64_t(n)}));
+    MUSE_RUN(muse_program(o,"vision_position_gather_h1536",{o->weights+s.pos_embed,o->pos_indices,
+      o->pos_weights,o->muse_x,o->muse_xt},{uint64_t(n)}));
   }
-  MUSE_RUN(muse_program(o,"vision_position_gather_h1536",{o->weights+s.pos_embed,o->pos_indices,
-    o->pos_weights,o->muse_x,o->muse_xt},{uint64_t(n)}));
   MUSE_RUN(observe(o,cb,ctx,0,o->muse_xt,n,1536,false));
   MUSE_RUN(muse_norm(o,o->muse_xt,s.merger_extra[0],s.merger_extra[1],o->norm,n));
-  MUSE_RUN(muse_gather(o,o->norm,o->col,o->muse_x,n));
-  MUSE_RUN(observe(o,cb,ctx,51,o->muse_x,n,1536,false));
-  auto* x=o->muse_x;auto* xt=o->muse_xt;
+  auto* initial=pair ? o->output : o->muse_x;
+  MUSE_RUN(muse_gather(o,o->norm,o->col,initial,n));
+  MUSE_RUN(observe(o,cb,ctx,51,initial,n,1536,false));
+  auto* x=initial;auto* xt=o->muse_xt;
+  // The two contiguous BF16 ping-pong arrays hold one FP32 state. Use
+  // the idle adapter output (6656 >= 4*1536) for the BF16 observer view.
+  auto* state=reinterpret_cast<float*>(o->muse_x);
+  auto weight=[&](uint64_t off){return reinterpret_cast<const uint16_t*>(o->weights+off);};
+  if(pair) {
+    MUSE_LAUNCH((cast_float<<<n*6,256,0,stream>>>(x,state,n*1536)));
+  }
   for(int i=0;i<50;++i) {
     const auto& b=s.blocks[i];
-    MUSE_RUN(muse_norm(o,x,b.norm1,s.norm1_bias[i],o->norm,n));
+    if(!pair || i==0)MUSE_RUN(muse_norm(o,x,b.norm1,s.norm1_bias[i],o->norm,n));
     MUSE_RUN(muse_program(o,"vision_biased_projection_h1536_o4608",
       {o->norm,o->weights+b.qkv,o->weights+b.qkv_bias,o->muse_qkv},{uint64_t(n)}));
     for(int part=0;part<3;++part) {
@@ -208,16 +255,28 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
       o->norm,o->muse_proj,o->v,o->attn,o->lse,o->cu_seqlens,1.f/sqrtf(96.f),stream));
     MUSE_RUN(muse_program(o,"vision_biased_projection_h1536_o1536",
       {o->attn,o->weights+b.proj,o->weights+b.proj_bias,o->muse_proj},{uint64_t(n)}));
-    MUSE_RUN(muse_program(o,"vision_residual_h1536",{x,o->muse_proj,xt},{uint64_t(n)}));
-    std::swap(x,xt);
-    MUSE_RUN(muse_norm(o,x,b.norm2,s.norm2_bias[i],o->norm,n));
+    if(pair) {
+      MUSE_LAUNCH((muse_temporal_residual<<<n,256,0,stream>>>(
+        state,o->muse_proj,x,weight(b.norm2),weight(s.norm2_bias[i]),o->norm)));
+    } else {
+      MUSE_RUN(muse_program(o,"vision_residual_h1536",{x,o->muse_proj,xt},{uint64_t(n)}));
+      std::swap(x,xt);
+    }
+    if(!pair)MUSE_RUN(muse_norm(o,x,b.norm2,s.norm2_bias[i],o->norm,n));
     MUSE_RUN(muse_program(o,"vision_biased_projection_h1536_o8960",
       {o->norm,o->weights+b.gate_up,o->weights+b.gate_up_bias,o->mlp},{uint64_t(n)}));
     MUSE_RUN(muse_program(o,"vision_gelu_h8960",{o->mlp,o->mlp},{uint64_t(n)}));
     MUSE_RUN(muse_program(o,"vision_biased_projection_h8960_o1536",
       {o->mlp,o->weights+b.down,o->weights+b.down_bias,o->muse_proj},{uint64_t(n)}));
-    MUSE_RUN(muse_program(o,"vision_residual_h1536",{x,o->muse_proj,xt},{uint64_t(n)}));
-    std::swap(x,xt);
+    if(pair) {
+      bool last=i==49;
+      MUSE_LAUNCH((muse_temporal_residual<<<n,256,0,stream>>>(
+        state,o->muse_proj,x,last ? nullptr : weight(s.blocks[i+1].norm1),
+        last ? nullptr : weight(s.norm1_bias[i+1]),last ? nullptr : o->norm)));
+    } else {
+      MUSE_RUN(muse_program(o,"vision_residual_h1536",{x,o->muse_proj,xt},{uint64_t(n)}));
+      std::swap(x,xt);
+    }
     MUSE_RUN(observe(o,cb,ctx,i+1,x,n,1536,false));
   }
   MUSE_RUN(muse_gather(o,x,o->inverse,xt,n));
