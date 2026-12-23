@@ -235,8 +235,9 @@ mod tests {
     use super::*;
     use super::super::{mtp::MtpPages, options::tests::config, state::PageLayout};
     use crate::shared::memory::device::Stream;
-    use cuteafd_loader_ling3::families::ling3::cache::{KdaState, MlaPages};
-    use std::{collections::BTreeMap, rc::Rc};
+    use cuteafd_loader_ling3::families::ling3::cache::{KdaState, MlaPages, PAGE_ROWS};
+    use cuteafd_loader_placement::placement::planner as p;
+    use std::rc::Rc;
 
     #[test]
     fn prefill_seals_use_wave_local_rows_and_preserve_the_final_page_for_attention() -> Result<()> {
@@ -304,22 +305,61 @@ mod tests {
         Ok(())
     }
 
-    fn check(bank: Option<&Bank<'_>>, prefix: &str, record: MlaKvLayout, layers: u64, span: u64) -> Result<()> {
-        let expected = BmsCharges::owners_for(record, layers, 16, 64, span)?.into_iter()
-            .map(|(name, bytes)| (format!("{prefix}.bms.{name}"), bytes)).collect::<BTreeMap<_, _>>();
-        let mut actual = BTreeMap::new();
+    // Consume each solved owner once, including its coordinator location. Checking
+    // BmsCharges directly would miss a recipe that supplied the wrong launch span.
+    fn check_owners(bank: Option<&Bank<'_>>, planned: &mut Vec<p::Allocation>) -> Result<()> {
         if let Some(bank) = bank {
             for allocation in [&bank.staging, &bank.list, &bank.launch, &bank.tables] {
                 let tag = allocation.tag().context("missing Ling BMS ledger tag")?;
-                assert!(actual.insert(tag.owner.to_owned(), allocation.buffer.bytes as u64).is_none());
+                let index = planned.iter().position(|a| a.id == tag.owner)
+                    .with_context(|| format!("unplanned or duplicate Ling BMS owner {}", tag.owner))?;
+                let owner = planned.swap_remove(index);
+                let backing = allocation.backing_buffer();
+                assert_eq!(owner.location, p::Location::coordinator(u8::try_from(backing.device_id)?), "{}", tag.owner);
+                assert_eq!(owner.bytes, backing.bytes as u64, "{}", tag.owner);
             }
         }
-        assert_eq!(actual, expected);
         Ok(())
     }
 
     #[test]
     fn bms_owners_match_placement_for_interleaved_targets_and_serial_nextn() -> Result<()> {
+        use cuteafd_loader_ling3::plan::families::ling3::tests::staging_case;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        for rank in 0..2 { fixture.configure_memory(&library, rank, 95 << 30)?; }
+        for record in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8, MlaKvLayout::Fp8] {
+            for (ranks, unit_rows) in [(1, 64), (1, 2752), (2, 64), (2, 2752)] {
+                let mtp = ranks == 1;
+                let prefill = p::PrefillShape { rows: unit_rows as u64, waves: 3 };
+                let (cfg, plan) = staging_case(ranks, record, prefill, mtp)?;
+                let context = usize::try_from(plan.served_context())?;
+                let pool = usize::try_from(plan.pool_tokens / PAGE_ROWS)?;
+                let mut planned: Vec<_> = plan.facts.allocations.into_iter().filter(|a| a.id.contains(".bms.")).collect();
+                assert_eq!(planned.is_empty(), !record.is_bms());
+                let shape = Shape { bms_restore: None, unit_rows, waves: 3, slots: 16, context, decode_rows: 64,
+                    record, mtp: if mtp { 3 } else { 0 }, host_prefix_bytes: 0, kda_state: KdaState::F32, rope: None };
+                let device = |rank| Device { library: &library, id: rank as i32 };
+                for rank in 0..ranks {
+                    let pages = PageLayout::new(&cfg, rank, ranks, record, pool)?;
+                    let target = pages.allocate(rank, device(rank), shape, 0)?;
+                    check_owners(target.bms.as_ref(), &mut planned)?;
+                }
+                if mtp {
+                    // Exercise the private allocation path only. Public BMS + NextN stays refused.
+                    let stream = Rc::new(Stream::new(device(0))?);
+                    let draft = MtpPages::allocate(&cfg, record, pool, shape.slots, context, shape.decode_rows, stream)?;
+                    check_owners(draft.bms.as_ref(), &mut planned)?;
+                }
+                assert!(planned.is_empty(), "unused Ling BMS owners: {planned:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bms_bindings_cover_the_full_uneven_layer_split_and_serial_nextn() -> Result<()> {
         let cfg = config();
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -334,7 +374,7 @@ mod tests {
                     let pages = PageLayout::new(&cfg, rank, 2, record, 64)?;
                     let target = pages.allocate(rank, device, shape, 0)?;
                     let layers = MlaPages::new(&cfg, rank, 2, record).layers;
-                    check(target.bms.as_ref(), &format!("ling3.r{rank}"), record, layers, (3 * unit_rows) as u64)?;
+                    assert_eq!(target.bms.is_some(), record.is_bms());
                     if !record.is_bms() { continue; }
                     let first = pages.owned_layers().next().unwrap();
                     let last = pages.owned_layers().last().unwrap();
@@ -366,7 +406,7 @@ mod tests {
                 assert!(MtpPages::new(&cfg, record, 1024, 16, 4096, 64, Rc::clone(&stream)).is_err());
             }
             let draft = MtpPages::allocate(&cfg, record, 1024, 16, 4096, 64, stream)?;
-            check(draft.bms.as_ref(), "ling3.mtp", record, 1, 64)?;
+            assert_eq!(draft.bms.is_some(), record.is_bms());
             if record.is_bms() {
                 let step = draft.bms_binding(true)?;
                 assert_eq!((step.launch_rows.bytes, step.staging_slots.bytes), (64 * 512 * 2, 64 * 4));
