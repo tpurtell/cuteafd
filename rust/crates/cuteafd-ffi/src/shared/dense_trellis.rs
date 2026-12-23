@@ -4019,6 +4019,72 @@ impl<'a> DenseTrellisDispatch<'a> {
         unsafe { self.launch_a8_decode_core_checked(a8, rows, b, step_header, stream)?; }
         self.output_live(rows, b.accumulator, b.svh, output, step_header, stream)
     }
+
+    /// [`Self::local_a8_decode_live`] with explicit [`InputStep`] (`Rotate` vs `Reuse`) over
+    /// `b.a8_decode`: for `InputStep::Rotate`, supports both 1-stripe (`1..=64`) and 2-stripe
+    /// (`65..=128`) exact or live-row launches; for `InputStep::Reuse`, requires a single-stripe
+    /// (`1..=64`) non-`counter_owner` side-1 projection and skips `a8.input` (validating all core,
+    /// egress, and optional 16-byte `step_header` preconditions before launching `a8.core` + egress).
+    #[allow(clippy::too_many_arguments)]
+    pub fn local_a8_decode_from_live(
+        &self,
+        rows: usize,
+        b: DenseTrellisBuffers,
+        step: InputStep,
+        output: Buffer,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        if matches!(step, InputStep::Rotate) {
+            return self.local_a8_decode_live(rows, b, output, step_header, stream);
+        }
+        if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
+        self.native.rows(rows)?;
+        let a8 = self.a8_decode.as_ref()
+            .ok_or(DenseTrellisError::Invalid("FITQ A8 decode program not bound"))?;
+        if a8.pair.counter_owner {
+            return Err(DenseTrellisError::Invalid("this INT8 decode core needs an input step of its own"));
+        }
+        // Two-stripe launches overwrite `a8_decode` from offset 0 on stripe 2, so rotated INT8
+        // scratch never outlives a launch wider than `a8.pair.max_rows`.
+        if rows > a8.pair.max_rows {
+            return Err(DenseTrellisError::Invalid("FITQ A8 decode row capacity"));
+        }
+        if step_header.is_some() && a8.live.is_none() {
+            return Err(DenseTrellisError::Invalid("FITQ A8 decode _live twins not bound"));
+        }
+        let p = &self.policy;
+        buffers("A8 decode core reuse", &[
+            ("payload", b.payload, self.native.payload_bytes()),
+            ("a8_decode", b.a8_decode, a8.pair.scratch),
+            ("accumulator", b.accumulator, rows * p.output * 4),
+        ])?;
+        self.preflight_output_live(rows, b.accumulator, b.svh, output, step_header)?;
+        let reuse_bufs = [b.payload, b.a8_decode, b.accumulator, b.svh, output];
+        disjoint(&reuse_bufs)?;
+        if let Some(header) = step_header {
+            validate_step_header("local_a8_decode_from_live", header, b.accumulator.device_id, &reuse_bufs)?;
+        }
+        let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.native.ctas)];
+        if let Some(header) = step_header {
+            let live = a8.live.as_ref()
+                .ok_or(DenseTrellisError::Invalid("FITQ A8 decode _live twins not bound"))?;
+            let live_ptr = header.live_rows_ptr().cast_mut().cast();
+            // SAFETY: all operands, extents, devices, nonaliasing, and 16-byte `header` validated above;
+            // caller guarantees the preceding launch on this stream populated `b.a8_decode` with the same
+            // input rows, signs, input program, and `*live_rows_ptr`.
+            unsafe {
+                live.core.launch(&[b.payload.ptr, b.a8_decode.ptr, b.accumulator.ptr, live_ptr], &scalars, stream)?;
+            }
+        } else {
+            // SAFETY: all operands, extents, devices, and nonaliasing validated above; caller guarantees
+            // the preceding launch on this stream populated `b.a8_decode` with the same input rows/signs.
+            unsafe {
+                a8.core.launch(&[b.payload.ptr, b.a8_decode.ptr, b.accumulator.ptr], &scalars, stream)?;
+            }
+        }
+        self.output_live(rows, b.accumulator, b.svh, output, step_header, stream)
+    }
 }
 
 #[cfg(test)]
@@ -6244,6 +6310,148 @@ mod a8_tests {
             }
             assert!(fixture.program_launches(&library).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn fitq_a8_decode_from_live_supports_rotate_and_non_owner_reuse_and_fails_closed() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        fixture.accept_program_launches(&library).unwrap();
+        let (k, n) = (128usize, 256usize);
+        let exact = |name: &str, pointers: &[&str], scalars: usize, scratch: serde_json::Value, geometry: serde_json::Value| {
+            json!({"name": name, "capacity_rows": 4096, "scratch_bytes_at_capacity": scratch, "geometry": geometry,
+                "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": vec![json!({"type": "int32"}); scalars]})
+        };
+        let make_live = |spec: &serde_json::Value| {
+            let mut live = spec.clone();
+            live["name"] = json!(crate::live_program_name(spec["name"].as_str().unwrap()));
+            live["pointers"].as_array_mut().unwrap().push(json!({"name": crate::LIVE_ROWS_POINTER}));
+            live["geometry"]["live_rows"] = json!(true);
+            live
+        };
+
+        let out_spec = exact("out", OUTPUT, 2, json!({}), json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}));
+        let out_live = make_live(&out_spec);
+        let base_s1 = vec![
+            exact("in", INPUT, 2, json!({}), json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"})),
+            exact("core_s1", CORE, 3, json!({"partial": 4096 * n * 4}), json!({"abi_version": 1, "fitq_abi": 1, "input_features": k,
+                "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1, "rotation_count": 1,
+                "max_rows": 4096, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4})),
+            exact("core_s2", CORE, 3, json!({"partial": 4096 * n * 4}), json!({"abi_version": 1, "fitq_abi": 1, "input_features": k,
+                "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 2, "rotation_count": 1,
+                "max_rows": 4096, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4})),
+            out_spec,
+            out_live,
+        ];
+        let rec_s1 = json!({"input_features": k, "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1});
+        let rec_s2 = json!({"input_features": k, "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 2});
+        // Non-counter-owner (shared input step compiled for wider 2*n owner) and counter-owner (owner == n).
+        let shared = decode_entries(&rec_s1, ["shared_in", "shared_core"], 64, 2 * n);
+        let shared_live = [make_live(&shared[0]), make_live(&shared[1])];
+        let owner = decode_entries(&rec_s1, ["own_in", "own_core"], 64, n);
+        let owner_live = [make_live(&owner[0]), make_live(&owner[1])];
+        let side2 = decode_entries(&rec_s2, ["s2_in", "s2_core"], 64, 2 * n);
+        let entries = [base_s1, shared.into(), shared_live.into(), owner.into(), owner_live.into(), side2.into()].concat();
+        fixture.register_programs(&library, &entries).unwrap();
+        let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+
+        let mk_policy = |native: &str, side: usize, input: &str, core: &str| DenseTrellisPolicy {
+            shape: "nemo_dsa".into(), input: k, output: n, side, bits: 6,
+            codebook: "fitq_q4k6".into(), native: native.into(), native_input: "in".into(), output_program: "out".into(),
+            fused_program: None, fused_f32_program: None, a8_program: None,
+            a8_decode: Some(A8DecodeNames { input: input.into(), core: core.into() }),
+        };
+
+        let mut d_reuse = DenseTrellisDispatch::load_base_only(&programs, mk_policy("core_s1", 1, "shared_in", "shared_core"), 128, TrellisDType::Bf16).unwrap();
+        d_reuse.bind_a8_decode_core(&programs).unwrap();
+        assert!(d_reuse.reuses_input(DispatchStep::Decode));
+
+        let mut d_owner = DenseTrellisDispatch::load_base_only(&programs, mk_policy("core_s1", 1, "own_in", "own_core"), 128, TrellisDType::Bf16).unwrap();
+        d_owner.bind_a8_decode_core(&programs).unwrap();
+        assert!(!d_owner.reuses_input(DispatchStep::Decode));
+        assert!(d_owner.bind_a8_decode_live(&programs, TrellisRoute::Local, &[1, 64], true).is_empty());
+
+        let mut d_s2 = DenseTrellisDispatch::load_base_only(&programs, mk_policy("core_s2", 2, "s2_in", "s2_core"), 128, TrellisDType::Bf16).unwrap();
+        d_s2.bind_a8_decode_core(&programs).unwrap();
+
+        let scratch_bytes = d_reuse.a8_decode_scratch_bytes().unwrap();
+        let mut base_addr = 0x4000_0000usize;
+        let mut buf = |bytes: usize| {
+            let b = Buffer { ptr: std::ptr::without_provenance_mut(base_addr), bytes, device_id: 0, flags: 0 };
+            base_addr += (bytes + 0xfff) & !0xfff;
+            b
+        };
+        let rows = 128;
+        let b = DenseTrellisBuffers {
+            input: buf(rows * k * 2), suh: buf(k * 2), rotated: buf(rows * k * 2),
+            pointer_table: buf(8), payload: buf(d_reuse.native.payload_bytes()), scales: buf(d_reuse.workspace().block_scales),
+            partial: buf(d_reuse.native.partial_bytes(rows)), accumulator: buf(rows * n * 4), svh: buf(n * 2), fused: buf(64),
+            a8: buf(64), a8_decode: buf(scratch_bytes),
+        };
+        let out = buf(rows * n * 2);
+        let hdr_buf = buf(16);
+        let header = crate::DecodeStepHeaderDeviceRef::from_buffer(hdr_buf).unwrap();
+
+        // Unbound live twins fail closed on Reuse with zero launches.
+        fixture.record_program_launches(&library).unwrap();
+        assert!(d_reuse.local_a8_decode_from_live(32, b, InputStep::Reuse, out, Some(header), std::ptr::null_mut()).is_err());
+        assert!(fixture.program_launches(&library).unwrap().is_empty());
+
+        // Bind live twins across 1..=128.
+        assert!(d_reuse.bind_a8_decode_live(&programs, TrellisRoute::Local, &[1, 32, 64, 96, 128], true).is_empty());
+
+        // Rotate: 32 rows -> 3 launches (exact & live); 96 rows -> 5 launches (exact & live).
+        for (hdr, want_live) in [(None, false), (Some(header), true)] {
+            fixture.record_program_launches(&library).unwrap();
+            d_reuse.local_a8_decode_from_live(32, b, InputStep::Rotate, out, hdr, std::ptr::null_mut()).unwrap();
+            let l32 = fixture.program_launches(&library).unwrap();
+            assert_eq!(l32.len(), 3);
+            if want_live {
+                assert!(l32.iter().all(|l| l.ptrs[3] == header.live_rows_ptr() as usize));
+            }
+            fixture.record_program_launches(&library).unwrap();
+            d_reuse.local_a8_decode_from_live(96, b, InputStep::Rotate, out, hdr, std::ptr::null_mut()).unwrap();
+            let l96 = fixture.program_launches(&library).unwrap();
+            assert_eq!(l96.len(), 5);
+            if want_live {
+                assert_eq!(l96[0].ptrs[3], header.live_rows_ptr() as usize);
+                assert_eq!(l96[2].ptrs[3], header.stripe2_live_rows_ptr() as usize);
+                assert_eq!(l96[4].ptrs[3], header.live_rows_ptr() as usize);
+            }
+        }
+
+        // Reuse on non-counter-owner: skips input step -> strictly 2 launches (core + egress), exact & live.
+        for (hdr, want_live) in [(None, false), (Some(header), true)] {
+            fixture.record_program_launches(&library).unwrap();
+            d_reuse.local_a8_decode_from_live(32, b, InputStep::Reuse, out, hdr, std::ptr::null_mut()).unwrap();
+            let lr = fixture.program_launches(&library).unwrap();
+            assert_eq!(lr.len(), 2, "reuse must skip input launch");
+            assert_eq!(lr[0].ptrs[..3], [b.payload.ptr as usize, b.a8_decode.ptr as usize, b.accumulator.ptr as usize]);
+            assert_eq!(lr[1].ptrs[..3], [b.accumulator.ptr as usize, b.svh.ptr as usize, out.ptr as usize]);
+            assert_eq!((lr[0].scalars[0], lr[1].scalars[0]), (32, 32));
+            if want_live {
+                assert_eq!(lr[0].ptrs[3], header.live_rows_ptr() as usize);
+                assert_eq!(lr[1].ptrs[3], header.live_rows_ptr() as usize);
+            }
+        }
+
+        // Fail closed with zero launches: counter_owner Reuse, rows > 64 Reuse, side 2 Reuse,
+        // overlapping output, overlapping header, and wrong device.
+        let overlap_out = Buffer { ptr: b.a8_decode.ptr, ..out };
+        let overlap_hdr = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer { ptr: out.ptr, bytes: 16, device_id: 0, flags: 0 }).unwrap();
+        let wrong_dev_hdr = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer { device_id: 1, ..hdr_buf }).unwrap();
+        fixture.record_program_launches(&library).unwrap();
+        assert!(d_owner.local_a8_decode_from_live(32, b, InputStep::Reuse, out, None, std::ptr::null_mut()).is_err());
+        assert!(d_owner.local_a8_decode_from_live(32, b, InputStep::Reuse, out, Some(header), std::ptr::null_mut()).is_err());
+        assert!(d_reuse.local_a8_decode_from_live(65, b, InputStep::Reuse, out, None, std::ptr::null_mut()).is_err());
+        assert!(d_reuse.local_a8_decode_from_live(65, b, InputStep::Reuse, out, Some(header), std::ptr::null_mut()).is_err());
+        assert!(d_s2.local_a8_decode_from_live(32, b, InputStep::Reuse, out, None, std::ptr::null_mut()).is_err());
+        assert!(d_reuse.local_a8_decode_from_live(32, b, InputStep::Reuse, overlap_out, None, std::ptr::null_mut()).is_err());
+        assert!(d_reuse.local_a8_decode_from_live(32, b, InputStep::Reuse, overlap_out, Some(header), std::ptr::null_mut()).is_err());
+        assert!(d_reuse.local_a8_decode_from_live(32, b, InputStep::Reuse, out, Some(overlap_hdr), std::ptr::null_mut()).is_err());
+        assert!(d_reuse.local_a8_decode_from_live(32, b, InputStep::Reuse, out, Some(wrong_dev_hdr), std::ptr::null_mut()).is_err());
+        assert!(fixture.program_launches(&library).unwrap().is_empty());
     }
 
     #[test]

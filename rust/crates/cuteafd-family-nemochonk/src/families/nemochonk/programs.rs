@@ -1,8 +1,11 @@
 //! Binding and fail-closed validation of all NemoChonk SparkInfer AOT coordinator programs
 //! via `cuteafd_ffi::nemochonk` (#972).
-use super::{options::Resolved, weights::RankWeights};
+use super::{
+    options::Resolved,
+    weights::{GdpQkv, LinearWeight, RankWeights},
+};
 use crate::shared::{
-    dense_trellis::{CoreWeights, Projection, ProjectionLayout, ProjectionScratch},
+    dense_trellis::{input_classes, CoreWeights, Projection, ProjectionLayout, ProjectionScratch},
     memory::{device::Device, Tag},
     prefix::view,
     qwen::{self, RecurrentGeometry},
@@ -10,7 +13,11 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
 use cuteafd_ffi::{
-    dense_trellis::{DenseTrellisPolicy, DispatchStep, InputStep, TrellisDType},
+    dense_trellis::{
+        fitq_a8_decode_scratch_bytes, A8Stack, A8StackBuffers, DenseTrellisPolicy, DispatchStep,
+        InputStep, TrellisDType, TrellisRoute, FITQ_A8_DECODE_MAX_ROWS,
+        FITQ_A8_DECODE_STRIPED_MAX_ROWS,
+    },
     draft_projection::{ProjectionOutput, ProjectionSchedule},
     native_attention::{self, Fp8Projections},
     nemochonk::{
@@ -28,16 +35,17 @@ use cuteafd_ffi::{
         NemoChonkWideResidualWrite,
     },
     programs::Programs,
-    CuteafdDeviceBuffer as Buffer,
+    CuteafdDeviceBuffer as Buffer, DecodeStepHeaderDeviceRef,
 };
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
 use cuteafd_loader_nemochonk::families::nemochonk::{
-    cache, config::{CoreNumericsMode, NemoChonkConfig},
-    core, weights, workspace,
+    cache,
+    config::{BlockMixer, CoreNumericsMode, NemoChonkConfig},
+    core, fitq2, weights, workspace,
 };
 use cuteafd_loader_placement::{
     formats::trellis_core::ProjectionScratchLayout,
-    plan::{checkpoint::Checkpoint, fitq_prefill},
+    plan::{checkpoint::Checkpoint, fitq_decode, fitq_prefill},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -426,6 +434,8 @@ pub fn compact_core_plan_for_rank(
             Ok((names, None))
         }
         CoreNumericsMode::Exl3Compact { .. } | CoreNumericsMode::Fitq2Native { .. } => {
+            let dense_a8_decode = resolved.core_mode.is_fitq2_native()
+                && resolved.fitq_decode.core == fitq_decode::Policy::Int8;
             if resolved.core_mode.is_fitq2_native() {
                 let family_meta = programs.family_metadata("dense_trellis_k6").context(
                     "PROGRAMS.json lacks families.dense_trellis_k6 metadata required for FITQ 2.0",
@@ -440,6 +450,14 @@ pub fn compact_core_plan_for_rank(
                      refusing pre-C5/C6 MC-FITQ program bank"
                 );
             }
+            if dense_a8_decode {
+                let fitq2_manifest = checkpoint
+                    .view
+                    .as_ref()
+                    .and_then(|v| v.fitq2())
+                    .context("NemoChonk FITQ 2.0 dense INT8 decode requires a FITQ 2.0 checkpoint manifest")?;
+                fitq2::check_manifest_stack_signs(cfg, fitq2_manifest)?;
+            }
             let codebook = fitq_prefill::declared_codebook(&checkpoint.config).unwrap_or(
                 if resolved.core_mode.is_fitq2_native() {
                     Exl3Codebook::FitqF32
@@ -452,6 +470,7 @@ pub fn compact_core_plan_for_rank(
             let mut body: Option<ProjectionScratchLayout> = None;
             let mut head: Option<ProjectionScratchLayout> = None;
             let mut mtp: Option<ProjectionScratchLayout> = None;
+            let mut core_code: Option<(usize, &'static str)> = None;
             for (stem, proj) in &compact {
                 let Some(p) = weights::part(cfg, &format!("{stem}.weight")) else {
                     continue;
@@ -488,6 +507,9 @@ pub fn compact_core_plan_for_rank(
                 };
                 let width = proj.width();
                 let book = proj.codebook.native_name(proj.bits);
+                if core_code.is_none() && !is_head {
+                    core_code = Some((width, book));
+                }
                 let dtype = if is_head {
                     TrellisDType::F32
                 } else {
@@ -572,7 +594,7 @@ pub fn compact_core_plan_for_rank(
                 } else {
                     body_rows
                 };
-                let layout = ProjectionScratchLayout::for_exact_core(
+                let mut layout = ProjectionScratchLayout::for_exact_core(
                     k,
                     n,
                     rows,
@@ -580,6 +602,81 @@ pub fn compact_core_plan_for_rank(
                     book,
                     width,
                 )?;
+                if dense_a8_decode && !is_head {
+                    let a8d = policy.a8_decode.as_ref().with_context(|| {
+                        format!(
+                            "PROGRAMS.json lacks NemoChonk FITQ 2.0 dense INT8 decode policy for {stem} \
+                             (K={k}, N={n}, side={side}, K{width}, {book}); build with nemochonk, \
+                             nemochonk_nano, or nemochonk_flash in CUTEAFD_FITQ_A8_DECODE or set EXL3_DECODE=exact"
+                        )
+                    })?;
+                    for req in [a8d.input.as_str(), a8d.core.as_str()] {
+                        ensure!(
+                            programs.contains(req),
+                            "PROGRAMS.json lacks NemoChonk FITQ 2.0 dense INT8 decode program {req} for {stem}"
+                        );
+                        names.insert(req.to_owned());
+                    }
+                    let a8_in = programs.spec(&a8d.input)?;
+                    let a8_core = programs.spec(&a8d.core)?;
+                    let a8_abi = a8_core.geometry.get("fitq_abi").and_then(serde_json::Value::as_u64);
+                    ensure!(
+                        a8_abi == Some(1),
+                        "NemoChonk FITQ 2.0 dense INT8 decode program {} has geometry.fitq_abi={a8_abi:?}; \
+                         expected ABI 1 (FP32 s_row)",
+                        a8d.core
+                    );
+                    let cap = a8_core.capacity_rows as usize;
+                    let striped_cap = if cap == FITQ_A8_DECODE_MAX_ROWS {
+                        FITQ_A8_DECODE_STRIPED_MAX_ROWS
+                    } else {
+                        cap
+                    };
+                    ensure!(
+                        a8_in.capacity_rows as usize == cap
+                            && (1..=FITQ_A8_DECODE_MAX_ROWS).contains(&cap)
+                            && decode_rows <= striped_cap,
+                        "NemoChonk FITQ 2.0 dense INT8 decode program {} capacity {cap} (striped {striped_cap}) \
+                         does not cover DECODE_ROWS={decode_rows}",
+                        a8d.core
+                    );
+                    let owner = a8_in
+                        .geometry
+                        .get("output_features")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .with_context(|| format!("{} lacks output_features", a8d.input))?;
+                    let expected_a8_scratch = fitq_a8_decode_scratch_bytes(cap, k, owner)?;
+                    let a8_scratch = usize::try_from(
+                        *a8_in
+                            .scratch
+                            .get("scratch")
+                            .with_context(|| format!("{} lacks scratch extent", a8d.input))?,
+                    )?;
+                    ensure!(
+                        a8_scratch == expected_a8_scratch,
+                        "NemoChonk FITQ 2.0 dense INT8 decode input {} scratch {a8_scratch} B \
+                         differs from formula {expected_a8_scratch} B",
+                        a8d.input
+                    );
+                    // Fail closed if partial or ABI-mismatched *_live twins exist in this package.
+                    let in_live = programs.spec_optional(&cuteafd_ffi::live_program_name(&a8d.input))?;
+                    let core_live = programs.spec_optional(&cuteafd_ffi::live_program_name(&a8d.core))?;
+                    match (in_live, core_live) {
+                        (None, None) | (Some(_), None) => {}
+                        (Some(in_l), Some(core_l)) => {
+                            cuteafd_ffi::validate_live_twin(a8_in, in_l, &[])?;
+                            cuteafd_ffi::validate_live_twin(a8_core, core_l, &[])?;
+                        }
+                        (None, Some(_)) => bail!(
+                            "PROGRAMS.json has partial NemoChonk FITQ 2.0 dense INT8 decode _live \
+                             export for {} without {}",
+                            a8d.core,
+                            cuteafd_ffi::live_program_name(&a8d.input)
+                        ),
+                    }
+                    layout = layout.with_a8_decode(a8_scratch)?;
+                }
                 let slot = if is_mtp {
                     &mut mtp
                 } else if is_head {
@@ -590,6 +687,112 @@ pub fn compact_core_plan_for_rank(
                 match slot {
                     Some(acc) => acc.merge(&layout)?,
                     None => *slot = Some(layout),
+                }
+            }
+            if dense_a8_decode {
+                if let (Some(body_layout), Some((bits, book))) = (body.as_mut(), core_code) {
+                    if let Some(stack_key) = fitq2::gdp_stack_key(cfg, ranks, bits, book) {
+                        let stack_rows = decode_rows
+                            .min(body_layout.rows)
+                            .min(FITQ_A8_DECODE_MAX_ROWS);
+                        let family_meta = programs.family_metadata("dense_trellis_k6")?;
+                        let stacks = family_meta
+                            .get("a8_decode_stacks")
+                            .and_then(serde_json::Value::as_array)
+                            .with_context(|| {
+                                format!(
+                                    "PROGRAMS.json lacks families.dense_trellis_k6.a8_decode_stacks \
+                                     for NemoChonk stacked GDP INT8 decode K{} N{:?} ({book}); \
+                                     build with nemochonk, nemochonk_nano, or nemochonk_flash in \
+                                     CUTEAFD_FITQ_A8_DECODE or set EXL3_DECODE=exact",
+                                    stack_key.input(),
+                                    stack_key.widths()
+                                )
+                            })?;
+                        let want_widths = serde_json::json!(stack_key.widths());
+                        let record = stacks
+                            .iter()
+                            .find(|row| {
+                                row["input_features"].as_u64() == Some(stack_key.input() as u64)
+                                    && row["output_widths"] == want_widths
+                                    && row["bits"].as_u64() == Some(bits as u64)
+                                    && row["codebook"].as_str() == Some(book)
+                            })
+                            .with_context(|| {
+                                format!(
+                                    "PROGRAMS.json lacks NemoChonk stacked GDP INT8 decode record \
+                                     for K{} N{:?} ({book}); build with nemochonk, nemochonk_nano, \
+                                     or nemochonk_flash in CUTEAFD_FITQ_A8_DECODE or set EXL3_DECODE=exact",
+                                    stack_key.input(),
+                                    stack_key.widths()
+                                )
+                            })?;
+                        let owner = record["input_owner"]
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .context("stacked GDP INT8 decode record lacks input_owner")?;
+                        let prog_name = |field: &str| -> Result<String> {
+                            let stem = record[field]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .with_context(|| format!("stacked GDP INT8 decode record lacks {field}"))?;
+                            Ok(format!("dense_trellis_k6_{stem}"))
+                        };
+                        let in_name = prog_name("input_program")?;
+                        let core_name = prog_name("core_program")?;
+                        let out_name = prog_name("output_program")?;
+                        for req in [&in_name, &core_name, &out_name] {
+                            ensure!(
+                                programs.contains(req),
+                                "PROGRAMS.json lacks NemoChonk stacked GDP INT8 decode program {req}"
+                            );
+                            names.insert(req.clone());
+                        }
+                        let in_spec = programs.spec(&in_name)?;
+                        let core_spec = programs.spec(&core_name)?;
+                        let out_spec = programs.spec(&out_name)?;
+                        ensure!(
+                            core_spec.geometry.get("fitq_abi").and_then(serde_json::Value::as_u64)
+                                == Some(1),
+                            "NemoChonk stacked GDP INT8 decode program {core_name} requires fitq_abi == 1"
+                        );
+                        let cap = core_spec.capacity_rows as usize;
+                        ensure!(
+                            in_spec.capacity_rows as usize == cap
+                                && out_spec.capacity_rows as usize == cap
+                                && (1..=FITQ_A8_DECODE_MAX_ROWS).contains(&cap)
+                                && stack_rows <= cap,
+                            "NemoChonk stacked GDP INT8 decode program {core_name} capacity {cap} \
+                             does not cover {stack_rows} rows"
+                        );
+                        let expected_scratch =
+                            fitq_a8_decode_scratch_bytes(cap, stack_key.input(), owner)?;
+                        ensure!(
+                            in_spec.scratch.get("scratch").copied() == Some(expected_scratch as u64),
+                            "NemoChonk stacked GDP INT8 decode input {in_name} scratch differs from {expected_scratch} B"
+                        );
+                        // Fail closed on partial or ABI-mismatched *_live stack twins.
+                        let in_l = programs.spec_optional(&cuteafd_ffi::live_program_name(&in_name))?;
+                        let core_l = programs.spec_optional(&cuteafd_ffi::live_program_name(&core_name))?;
+                        let out_l = programs.spec_optional(&cuteafd_ffi::live_program_name(&out_name))?;
+                        match (in_l, core_l, out_l) {
+                            (None, None, None) | (Some(_), None, None) => {}
+                            (Some(i), Some(c), Some(o)) => {
+                                cuteafd_ffi::validate_live_twin(in_spec, i, &[])?;
+                                cuteafd_ffi::validate_live_twin(core_spec, c, &[])?;
+                                cuteafd_ffi::validate_live_twin(out_spec, o, &[])?;
+                            }
+                            _ => bail!(
+                                "PROGRAMS.json has partial NemoChonk stacked GDP INT8 decode _live \
+                                 twins for {core_name}"
+                            ),
+                        }
+                        body_layout.cover_a8_decode_stack(
+                            stack_rows,
+                            stack_key.output(),
+                            expected_scratch,
+                        )?;
+                    }
                 }
             }
             let scratch = workspace::TrellisScratchBytes {
@@ -626,21 +829,30 @@ pub struct TrellisPrograms<'a> {
     body: BTreeMap<TrellisKey, Projection<'a>>,
     body_scratch: Option<ProjectionScratch<'a>>,
     head: Option<(Projection<'a>, ProjectionScratch<'a>)>,
+    a8_decode: bool,
+    gdp_stack: Option<A8Stack<'a>>,
+    /// Resident weight `suh.buffer.ptr as usize` -> equivalence class sharing `(input_program, suh bytes)`
+    /// for safe [`InputStep::Reuse`] across sibling matrices (e.g. DSA `wq -> wk -> wv`).
+    ingress: BTreeMap<usize, usize>,
 }
 
 impl<'a> TrellisPrograms<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn bind_trunk(
         rank: usize,
         device: Device<'a>,
         programs: &'a Programs<'a>,
+        cfg: &NemoChonkConfig,
         weights: &RankWeights<'a>,
         body_rows: usize,
         head_rows: usize,
+        a8_decode: bool,
     ) -> Result<Self> {
         let head_idx = weights.head_trellis_index();
         let mut body = BTreeMap::new();
         let mut body_layout: Option<ProjectionLayout> = None;
         let mut head = None;
+        let mut core_code: Option<(usize, &'static str)> = None;
         for (idx, w) in weights.trellis_weights().iter().enumerate() {
             let k = trellis_key(w);
             if Some(idx) == head_idx {
@@ -656,28 +868,132 @@ impl<'a> TrellisPrograms<'a> {
                 )?;
                 let layout = ProjectionLayout::new(&proj.program, head_rows)?;
                 let owner = weights::head_owner(rank, weights.ranks, "trellis.scratch");
-                let scratch =
-                    layout.allocate_packed(device, Tag::workspace(cuteafd_ffi::memory_ledger::intern(&owner)))?;
-                head = Some((proj, scratch));
-            } else if !body.contains_key(&k) {
-                let proj = Projection::load_geometry_bits(
-                    programs,
-                    k.0,
-                    k.1,
-                    k.2,
-                    k.4,
-                    k.3,
-                    body_rows,
-                    TrellisDType::Bf16,
+                let scratch = layout.allocate_packed(
+                    device,
+                    Tag::workspace(cuteafd_ffi::memory_ledger::intern(&owner)),
                 )?;
-                let next = ProjectionLayout::new(&proj.program, body_rows)?;
-                match &mut body_layout {
-                    Some(acc) => acc.merge(&next)?,
-                    None => body_layout = Some(next),
+                head = Some((proj, scratch));
+            } else {
+                if core_code.is_none() {
+                    core_code = Some((k.4, k.3));
                 }
-                body.insert(k, proj);
+                if !body.contains_key(&k) {
+                    let mut proj = Projection::load_geometry_bits(
+                        programs,
+                        k.0,
+                        k.1,
+                        k.2,
+                        k.4,
+                        k.3,
+                        body_rows,
+                        TrellisDType::Bf16,
+                    )?;
+                    let mut next = ProjectionLayout::new(&proj.program, body_rows)?;
+                    if a8_decode {
+                        proj.bind_a8_decode(programs)?;
+                        let a8_scratch = proj
+                            .program
+                            .a8_decode_scratch_bytes()
+                            .context("bound FITQ A8 decode projection missing scratch")?;
+                        let extended = ProjectionScratchLayout {
+                            extents: next.extents,
+                            rows: next.rows,
+                        }
+                        .with_a8_decode(a8_scratch)?;
+                        next = ProjectionLayout {
+                            extents: extended.extents,
+                            rows: extended.rows,
+                        };
+                    }
+                    match &mut body_layout {
+                        Some(acc) => acc.merge(&next)?,
+                        None => body_layout = Some(next),
+                    }
+                    body.insert(k, proj);
+                }
             }
         }
+        let mut gdp_stack = None;
+        if a8_decode {
+            if let (Some(acc), Some((bits, book))) = (body_layout.as_mut(), core_code) {
+                if let Some(stack_key) = fitq2::gdp_stack_key(cfg, weights.ranks, bits, book) {
+                    let stack_rows = head_rows.min(acc.rows).min(FITQ_A8_DECODE_MAX_ROWS);
+                    let stack = A8Stack::load(programs, stack_key, stack_rows)?;
+                    let mut layout = ProjectionScratchLayout {
+                        extents: acc.extents.clone(),
+                        rows: acc.rows,
+                    };
+                    layout.cover_a8_decode_stack(
+                        stack_rows,
+                        stack.key().output(),
+                        stack.scratch_bytes(),
+                    )?;
+                    acc.extents = layout.extents;
+                    gdp_stack = Some(stack);
+                }
+            }
+        }
+        let ingress = if a8_decode {
+            let entries: Vec<(&CoreWeights<'a>, &str)> = weights
+                .trellis_weights()
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| Some(idx) != head_idx)
+                .map(|(_, w)| {
+                    let k = trellis_key(w);
+                    let prog = body
+                        .get(&k)
+                        .with_context(|| format!("missing bound dense trellis projection {k:?}"))?
+                        .program
+                        .input_program(DispatchStep::Decode);
+                    Ok((w, prog))
+                })
+                .collect::<Result<_>>()?;
+            let classes = device.run(|| input_classes(device.library, entries))?;
+            if gdp_stack.is_some() {
+                for block in &cfg.blocks {
+                    if !matches!(block.mixer, BlockMixer::Gdp) {
+                        continue;
+                    }
+                    let gw = weights.gdp(cfg, block.mixer_sublayer)?;
+                    let GdpQkv::Split { wq, wk, wv } = gw.qkv else {
+                        bail!(
+                            "layers.{}.attention: stacked GDP INT8 decode requires split trellis (wq, wk, wv, wo_gate)",
+                            block.mixer_sublayer
+                        );
+                    };
+                    let mut group = Vec::with_capacity(4);
+                    for (leaf, lin) in [("wq", wq), ("wk", wk), ("wv", wv), ("wo_gate", gw.wo_gate)] {
+                        let LinearWeight::Trellis { index, .. } = lin else {
+                            bail!(
+                                "layers.{}.attention.{leaf}: stacked GDP INT8 decode requires trellis weight",
+                                block.mixer_sublayer
+                            );
+                        };
+                        let w = weights.trellis_weight(index)?;
+                        let cls = classes
+                            .get(&(w.suh.buffer.ptr as usize))
+                            .copied()
+                            .with_context(|| {
+                                format!(
+                                    "layers.{}.attention.{leaf}: missing FITQ input equivalence class",
+                                    block.mixer_sublayer
+                                )
+                            })?;
+                        group.push(cls);
+                    }
+                    ensure!(
+                        group.iter().all(|&c| c == group[0]),
+                        "layers.{}.attention: stacked GDP INT8 decode requires identical input signs (suh) \
+                         across (wq, wk, wv, wo_gate)",
+                        block.mixer_sublayer
+                    );
+                }
+            }
+            classes
+        } else {
+            BTreeMap::new()
+        };
         let tag = match rank {
             0 => "nemochonk.r0.trellis.scratch",
             1 => "nemochonk.r1.trellis.scratch",
@@ -690,6 +1006,9 @@ impl<'a> TrellisPrograms<'a> {
             body,
             body_scratch,
             head,
+            a8_decode,
+            gdp_stack,
+            ingress,
         })
     }
 
@@ -698,13 +1017,14 @@ impl<'a> TrellisPrograms<'a> {
         programs: &'a Programs<'a>,
         weights: &RankWeights<'a>,
         decode_rows: usize,
+        a8_decode: bool,
     ) -> Result<Self> {
         let mut body = BTreeMap::new();
         let mut body_layout: Option<ProjectionLayout> = None;
         for w in weights.trellis_weights() {
             let k = trellis_key(w);
             if !body.contains_key(&k) {
-                let proj = Projection::load_geometry_bits(
+                let mut proj = Projection::load_geometry_bits(
                     programs,
                     k.0,
                     k.1,
@@ -714,7 +1034,23 @@ impl<'a> TrellisPrograms<'a> {
                     decode_rows,
                     TrellisDType::Bf16,
                 )?;
-                let next = ProjectionLayout::new(&proj.program, decode_rows)?;
+                let mut next = ProjectionLayout::new(&proj.program, decode_rows)?;
+                if a8_decode {
+                    proj.bind_a8_decode(programs)?;
+                    let a8_scratch = proj
+                        .program
+                        .a8_decode_scratch_bytes()
+                        .context("bound MTP FITQ A8 decode projection missing scratch")?;
+                    let extended = ProjectionScratchLayout {
+                        extents: next.extents,
+                        rows: next.rows,
+                    }
+                    .with_a8_decode(a8_scratch)?;
+                    next = ProjectionLayout {
+                        extents: extended.extents,
+                        rows: extended.rows,
+                    };
+                }
                 match &mut body_layout {
                     Some(acc) => acc.merge(&next)?,
                     None => body_layout = Some(next),
@@ -722,6 +1058,24 @@ impl<'a> TrellisPrograms<'a> {
                 body.insert(k, proj);
             }
         }
+        let ingress = if a8_decode {
+            let entries: Vec<(&CoreWeights<'a>, &str)> = weights
+                .trellis_weights()
+                .iter()
+                .map(|w| {
+                    let k = trellis_key(w);
+                    let prog = body
+                        .get(&k)
+                        .with_context(|| format!("missing bound MTP dense trellis projection {k:?}"))?
+                        .program
+                        .input_program(DispatchStep::Decode);
+                    Ok((w, prog))
+                })
+                .collect::<Result<_>>()?;
+            device.run(|| input_classes(device.library, entries))?
+        } else {
+            BTreeMap::new()
+        };
         let body_scratch = body_layout
             .map(|l| l.allocate_packed(device, Tag::drafter_workspace("nemochonk.mtp.trellis.scratch")))
             .transpose()?;
@@ -729,7 +1083,223 @@ impl<'a> TrellisPrograms<'a> {
             body,
             body_scratch,
             head: None,
+            a8_decode,
+            gdp_stack: None,
+            ingress,
         })
+    }
+
+    pub fn has_a8_decode(&self) -> bool {
+        self.a8_decode
+    }
+
+    pub fn has_gdp_stack(&self) -> bool {
+        self.gdp_stack.is_some()
+    }
+
+    pub fn body_scratch_bytes(&self) -> usize {
+        self.body_scratch
+            .as_ref()
+            .and_then(|s| s._owners.get("projection arena"))
+            .map_or(0, |a| a.buffer.bytes)
+    }
+
+    /// Bind `*_live` twins for every body projection (and the 4-matrix GDP stack when present)
+    /// across decode bucket widths `buckets`. Returns one diagnostic per missing, malformed, or
+    /// undersized twin; failed binds stay strictly unbound (fail closed).
+    pub fn bind_live(&mut self, programs: &'a Programs<'a>, buckets: &[usize]) -> Vec<String> {
+        let mut issues = Vec::new();
+        for (&(_, _, side, _, _), proj) in &mut self.body {
+            let route = if side == 2 {
+                TrellisRoute::Core
+            } else {
+                TrellisRoute::Local
+            };
+            // TP2 K-split projections (`side == 2`) also call `launch_body_egress` after
+            // peer F32 reduction, so they require `output_live` too.
+            if self.a8_decode {
+                issues.extend(proj.bind_a8_decode_live(programs, route, buckets, true));
+            } else {
+                issues.extend(proj.program.bind_live(programs, route, buckets, true));
+            }
+        }
+        if let Some(stack) = self.gdp_stack.as_mut() {
+            let stack_buckets: Vec<usize> = buckets
+                .iter()
+                .copied()
+                .filter(|&b| b <= FITQ_A8_DECODE_MAX_ROWS)
+                .collect();
+            if !stack_buckets.is_empty() {
+                issues.extend(stack.bind_live(programs, &stack_buckets));
+            }
+        }
+        issues
+    }
+
+    /// Whether every bound body projection (and GDP stack when present) has its `*_live` twins bound.
+    pub fn has_live(&self) -> bool {
+        !self.body.is_empty()
+            && self.body.values().all(|proj| {
+                if self.a8_decode {
+                    proj.has_a8_decode_live() && proj.program.has_output_live()
+                } else {
+                    proj.has_live()
+                }
+            })
+            && self.gdp_stack.as_ref().is_none_or(A8Stack::has_live)
+    }
+
+    /// Whether `cur` can safely take [`InputStep::Reuse`] immediately after `prev` on the same
+    /// input buffer (e.g. DSA `wq -> wk -> wv` and MTP catchup `wk -> wv`), skipping duplicate
+    /// INT8 input rotation+quantization with zero numerical change.
+    pub fn can_reuse_input(
+        &self,
+        prev: &CoreWeights<'_>,
+        cur: &CoreWeights<'_>,
+        rows: usize,
+        decode: bool,
+    ) -> bool {
+        if !self.a8_decode
+            || !decode
+            || rows == 0
+            || rows > FITQ_A8_DECODE_MAX_ROWS
+            || prev.side != TrellisSide::Output
+        {
+            return false;
+        }
+        let Some(&prev_class) = self.ingress.get(&(prev.suh.buffer.ptr as usize)) else {
+            return false;
+        };
+        let Some(&cur_class) = self.ingress.get(&(cur.suh.buffer.ptr as usize)) else {
+            return false;
+        };
+        if prev_class != cur_class {
+            return false;
+        }
+        self.body.get(&trellis_key(cur)).is_some_and(|proj| {
+            proj.program.policy().side == 1 && proj.program.reuses_input(DispatchStep::Decode)
+        })
+    }
+
+    /// Launch NemoChonk's 4-matrix GDP ingress stack `(wq, wk, wv, wo_gate)` in one stacked INT8
+    /// decode sequence (3 kernels for `1..=64` rows, exact or `*_live`; 2 stripes of 3 kernels for
+    /// exact `65..=128` rows). Returns `Ok(false)` when stacked launch does not apply (no stack
+    /// bound, or `step_header.is_some()` above 64 rows so the caller falls through to 2-stripe
+    /// single-matrix `local_a8_decode_live` with bitwise-identical output).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_gdp_qkvg_stack(
+        &self,
+        matrices: [&CoreWeights<'_>; 4],
+        rows: usize,
+        input: Buffer,
+        output: Buffer,
+        step_header: Option<DecodeStepHeaderDeviceRef>,
+        stream: *mut c_void,
+    ) -> Result<bool> {
+        if !self.a8_decode {
+            return Ok(false);
+        }
+        let Some(stack) = self.gdp_stack.as_ref() else {
+            return Ok(false);
+        };
+        let key = stack.key();
+        ensure!(
+            rows > 0 && rows <= FITQ_A8_DECODE_STRIPED_MAX_ROWS,
+            "stacked GDP INT8 decode rows {rows} outside 1..={FITQ_A8_DECODE_STRIPED_MAX_ROWS}"
+        );
+        for (i, w) in matrices.iter().enumerate() {
+            ensure!(
+                w.side == TrellisSide::Output
+                    && w.shape == [key.widths()[i], key.input()]
+                    && w.codebook.native_name(w.bits) == key.codebook(),
+                "stacked GDP INT8 decode matrix {i} geometry/codebook {:?} disagrees with {:?}",
+                w.shape,
+                key
+            );
+        }
+        let first_cls = self
+            .ingress
+            .get(&(matrices[0].suh.buffer.ptr as usize))
+            .copied()
+            .context("stacked GDP INT8 decode missing input equivalence class")?;
+        ensure!(
+            matrices[1..].iter().all(|w| {
+                self.ingress.get(&(w.suh.buffer.ptr as usize)).copied() == Some(first_cls)
+            }),
+            "stacked GDP INT8 decode matrices do not share identical input signs (suh)"
+        );
+        // `A8Stack::launch_live` reads `&header.live_rows` for 1..=64 rows; above 64 rows with
+        // a step header, fall through to 2-stripe single-matrix `local_a8_decode_live` which
+        // bounds Stripe 2 via `&header.stripe2_live_rows` with bitwise-identical results.
+        if step_header.is_some() && rows > FITQ_A8_DECODE_MAX_ROWS {
+            return Ok(false);
+        }
+        let scratch = self
+            .body_scratch
+            .as_ref()
+            .context("dense trellis body scratch not allocated")?;
+        let a8_decode = *scratch
+            .buffers
+            .get("a8_decode")
+            .context("stacked GDP INT8 decode scratch lacks a8_decode plane")?;
+        let accumulator = *scratch
+            .buffers
+            .get("accumulator")
+            .context("stacked GDP INT8 decode scratch lacks accumulator plane")?;
+        let payloads = matrices.map(|w| w.payload.buffer);
+        let svhs = matrices.map(|w| w.svh.buffer);
+        if rows <= FITQ_A8_DECODE_MAX_ROWS {
+            let bufs = A8StackBuffers {
+                input,
+                suh: matrices[0].suh.buffer,
+                payloads: &payloads,
+                svhs: &svhs,
+                scratch: a8_decode,
+                accumulator,
+                output,
+            };
+            if let Some(header) = step_header {
+                stack.launch_live(rows, bufs, Some(header), stream)?;
+            } else {
+                stack.launch(rows, bufs, stream)?;
+            }
+        } else {
+            let s1 = FITQ_A8_DECODE_MAX_ROWS;
+            let s2 = rows - s1;
+            let in_stride = key.input() * 2;
+            let out_stride = key.output() * 2;
+            let in0 = view(input, 0, s1 * in_stride)?;
+            let in1 = view(input, s1 * in_stride, s2 * in_stride)?;
+            let out0 = view(output, 0, s1 * out_stride)?;
+            let out1 = view(output, s1 * out_stride, s2 * out_stride)?;
+            stack.launch(
+                s1,
+                A8StackBuffers {
+                    input: in0,
+                    suh: matrices[0].suh.buffer,
+                    payloads: &payloads,
+                    svhs: &svhs,
+                    scratch: a8_decode,
+                    accumulator,
+                    output: out0,
+                },
+                stream,
+            )?;
+            stack.launch(
+                s2,
+                A8StackBuffers {
+                    input: in1,
+                    suh: matrices[0].suh.buffer,
+                    payloads: &payloads,
+                    svhs: &svhs,
+                    scratch: a8_decode,
+                    accumulator,
+                    output: out1,
+                },
+                stream,
+            )?;
+        }
+        Ok(true)
     }
 
     pub fn launch_body(
@@ -741,29 +1311,19 @@ impl<'a> TrellisPrograms<'a> {
         decode: bool,
         stream: *mut c_void,
     ) -> Result<()> {
-        let k = trellis_key(w);
-        let proj = self
-            .body
-            .get(&k)
-            .with_context(|| format!("missing bound dense trellis projection {k:?}"))?;
-        let scratch = self
-            .body_scratch
-            .as_ref()
-            .context("dense trellis body scratch not allocated")?;
-        let step = if decode {
-            DispatchStep::Decode
-        } else {
-            DispatchStep::Prefill
-        };
-        proj.local_from(rows, input, w, scratch, InputStep::Rotate, step, out, None, stream)
+        self.launch_body_from(w, rows, input, InputStep::Rotate, out, decode, None, stream)
     }
 
-    pub fn launch_body_core_f32(
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_body_from(
         &self,
         w: &CoreWeights<'_>,
         rows: usize,
         input: Buffer,
-        out_f32: Buffer,
+        step: InputStep,
+        out: Buffer,
+        decode: bool,
+        step_header: Option<DecodeStepHeaderDeviceRef>,
         stream: *mut c_void,
     ) -> Result<()> {
         let k = trellis_key(w);
@@ -775,7 +1335,58 @@ impl<'a> TrellisPrograms<'a> {
             .body_scratch
             .as_ref()
             .context("dense trellis body scratch not allocated")?;
-        proj.core_into(rows, input, w, scratch, out_f32, stream)
+        if self.a8_decode && decode {
+            return proj.local_a8_decode_from_live(
+                rows,
+                input,
+                w,
+                scratch,
+                step,
+                out,
+                step_header,
+                stream,
+            );
+        }
+        let dispatch = if decode {
+            DispatchStep::Decode
+        } else {
+            DispatchStep::Prefill
+        };
+        proj.local_from(rows, input, w, scratch, step, dispatch, out, step_header, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_body_core_f32(
+        &self,
+        w: &CoreWeights<'_>,
+        rows: usize,
+        input: Buffer,
+        out_f32: Buffer,
+        decode: bool,
+        step_header: Option<DecodeStepHeaderDeviceRef>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let k = trellis_key(w);
+        let proj = self
+            .body
+            .get(&k)
+            .with_context(|| format!("missing bound dense trellis projection {k:?}"))?;
+        let scratch = self
+            .body_scratch
+            .as_ref()
+            .context("dense trellis body scratch not allocated")?;
+        if self.a8_decode && decode {
+            return proj.core_a8_decode_into_live(
+                rows,
+                input,
+                w,
+                scratch,
+                out_f32,
+                step_header,
+                stream,
+            );
+        }
+        proj.core_into_live(rows, input, w, scratch, out_f32, step_header, stream)
     }
 
     pub fn launch_body_egress(
@@ -784,6 +1395,7 @@ impl<'a> TrellisPrograms<'a> {
         rows: usize,
         sum_f32: Buffer,
         out_bf16: Buffer,
+        step_header: Option<DecodeStepHeaderDeviceRef>,
         stream: *mut c_void,
     ) -> Result<()> {
         let k = trellis_key(w);
@@ -792,7 +1404,7 @@ impl<'a> TrellisPrograms<'a> {
             .get(&k)
             .with_context(|| format!("missing bound dense trellis projection {k:?}"))?;
         proj.program
-            .output(rows, sum_f32, w.svh.buffer, out_bf16, stream)?;
+            .output_live(rows, sum_f32, w.svh.buffer, out_bf16, step_header, stream)?;
         Ok(())
     }
 
@@ -1183,10 +1795,20 @@ impl<'a> MtpPrograms<'a> {
         let block_fp8 = (resolved.core_mode == CoreNumericsMode::Fp8Block128)
             .then(|| BlockFp8Programs::bind_mtp(programs, weights, resolved))
             .transpose()?;
+        let dense_a8_decode = resolved.core_mode.is_fitq2_native()
+            && resolved.fitq_decode.core == fitq_decode::Policy::Int8;
         let trellis = resolved
             .core_mode
             .is_trellis()
-            .then(|| TrellisPrograms::bind_mtp(device, programs, weights, resolved.decode_rows))
+            .then(|| {
+                TrellisPrograms::bind_mtp(
+                    device,
+                    programs,
+                    weights,
+                    resolved.decode_rows,
+                    dense_a8_decode,
+                )
+            })
             .transpose()?;
         Ok(Self {
             add_rmsnorm: NemoChonkAddRmsNorm::bind(programs, wr_desc, false, false)?,
@@ -2231,6 +2853,916 @@ mod tests {
                         && msg.contains("fitq_abi")
                         && msg.contains("pre-C5/C6"),
                     "{target_label} (fitq_abi={val_label}): expected fused pre-C5/C6 refusal naming {target_name}, got: {msg}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a complete synthetic `PROGRAMS.json` manifest (exact + `#1111`/`#1148` dense INT8
+    /// decode + 4-matrix GDP stack + optional `*_live` twins) for a FITQ 2.0 NemoChonk checkpoint.
+    fn build_fitq2_a8_decode_manifest(
+        cfg: &NemoChonkConfig,
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        ranks: usize,
+        want_bits: usize,
+        include_a8_decode: bool,
+        include_live: bool,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+        use cuteafd_ffi::dense_trellis::{
+            fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes,
+            FITQ_A8_DECODE_MAX_ROWS,
+        };
+        use cuteafd_loader_nemochonk::families::nemochonk::fitq2;
+        use serde_json::json;
+
+        let projs = fitq2::core_projections(cfg, view, true, ranks)?;
+        let mut shapes = BTreeSet::<(usize, usize, usize, bool)>::new();
+        let mut k_owners = BTreeMap::<usize, usize>::new();
+        for (stem, proj) in &projs {
+            let p = weights::part(cfg, &format!("{stem}.weight")).unwrap();
+            let is_mtp = p == weights::Part::MtpCore;
+            let is_head = stem == "output";
+            let (k, n, side) = if is_mtp {
+                (proj.shape[1], proj.stored_outputs, 1usize)
+            } else {
+                match weights::share_for_mode(
+                    cfg,
+                    p,
+                    ranks,
+                    CoreNumericsMode::Fitq2Native { bits: want_bits as u8 },
+                )
+                .unwrap()
+                {
+                    weights::Share::Split => {
+                        let wl = core::weight_layout(proj, 0, ranks)?;
+                        let side = if wl.side == TrellisSide::Input { 2 } else { 1 };
+                        (wl.shape[1], wl.shape[0], side)
+                    }
+                    weights::Share::Whole(_) | weights::Share::Replicated => {
+                        (proj.shape[1], proj.stored_outputs, 1usize)
+                    }
+                }
+            };
+            shapes.insert((k, n, side, is_head));
+            if !is_head {
+                k_owners
+                    .entry(k)
+                    .and_modify(|v| *v = (*v).max(proj.stored_outputs).max(n))
+                    .or_insert(proj.stored_outputs.max(n));
+                if ranks > 1 && side == 2 {
+                    k_owners
+                        .entry(k)
+                        .and_modify(|v| *v = (*v).max(n))
+                        .or_insert(n);
+                }
+            }
+        }
+        // Mirror exporter owner rule: widest non-head N across TP1+TP2 for each K.
+        for (stem, proj) in &projs {
+            if stem == "output" {
+                continue;
+            }
+            let k = proj.shape[1];
+            let n = proj.stored_outputs;
+            k_owners.entry(k).and_modify(|v| *v = (*v).max(n)).or_insert(n);
+            if ranks > 1
+                && proj.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input
+                && k % ranks == 0
+            {
+                k_owners
+                    .entry(k / ranks)
+                    .and_modify(|v| *v = (*v).max(n))
+                    .or_insert(n);
+            }
+        }
+
+        let book = if want_bits == 8 { "fitq_plain8" } else { "fitq_q4k6" };
+        let make_live = |spec: &serde_json::Value| {
+            let mut live = spec.clone();
+            live["name"] = json!(cuteafd_ffi::live_program_name(
+                spec["name"].as_str().unwrap()
+            ));
+            live["pointers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": cuteafd_ffi::LIVE_ROWS_POINTER}));
+            live["geometry"]["live_rows"] = json!(true);
+            live
+        };
+        let mut row_policies = Vec::new();
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push_entry = |entry: serde_json::Value, add_live: bool| {
+            let name = entry["name"].as_str().unwrap().to_owned();
+            if seen.insert(name) {
+                let live_entry = add_live.then(|| make_live(&entry));
+                entries.push(entry);
+                if let Some(l) = live_entry {
+                    if seen.insert(l["name"].as_str().unwrap().to_owned()) {
+                        entries.push(l);
+                    }
+                }
+            }
+        };
+
+        for &(k, n, side, is_head) in &shapes {
+            let out_dt = if is_head { "f32" } else { "bf16" };
+            let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
+            let native_input = format!("trellis_input_k{k}_bf16_fitq2");
+            let output_program = format!("trellis_output_n{n}_{out_dt}");
+            let mut policy = json!({
+                "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
+                "input_features": k,
+                "output_features": n,
+                "sharded_side": side,
+                "bits": want_bits,
+                "codebook": book,
+                "native_program": native,
+                "native_input": native_input,
+                "output_program": output_program,
+            });
+            let splits = k.div_ceil(1024);
+            push_entry(
+                json!({
+                    "name": format!("dense_trellis_k6_{native_input}"),
+                    "capacity_rows": 4096,
+                    "pointers": [{"name": "input"}, {"name": "suh"}, {"name": "rotated"}, {"name": "input_block_scales"}],
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                    "geometry": {
+                        "features": k, "input_dtype": "bf16", "output_dtype": "bf16",
+                        "max_rows": 4096, "k_order": "fitq2",
+                    },
+                }),
+                include_live && !is_head,
+            );
+            let native_entry = json!({
+                "name": format!("dense_trellis_k6_{native}"),
+                "capacity_rows": 4096,
+                "pointers": [
+                    {"name": "rotated_inputs"}, {"name": "payload"},
+                    {"name": "input_block_scales"}, {"name": "partial"}, {"name": "output"},
+                ],
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": 4096 * splits * n * 4},
+                "geometry": {
+                    "abi_version": 1, "fitq_abi": 1, "input_features": k, "output_features": n,
+                    "bits": want_bits, "codebook": book, "sharded_side": side,
+                    "rotation_count": 1, "max_rows": 4096, "split_k_blocks": 8,
+                    "splits": splits, "input_dtype": "bf16", "ctas_per_sm": 4,
+                },
+            });
+            push_entry(native_entry.clone(), false);
+            if include_live && !is_head {
+                let mut native_live = make_live(&native_entry);
+                native_live["capacity_rows"] = json!(64);
+                native_live["geometry"]["max_rows"] = json!(64);
+                native_live["scratch_bytes_at_capacity"]["partial"] = json!(64 * splits * n * 4);
+                push_entry(native_live, false);
+            }
+            push_entry(
+                json!({
+                    "name": format!("dense_trellis_k6_{output_program}"),
+                    "capacity_rows": 4096,
+                    "pointers": [{"name": "input"}, {"name": "svh"}, {"name": "output"}],
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                    "geometry": {"features": n, "output_dtype": out_dt, "max_rows": 4096},
+                }),
+                include_live && !is_head,
+            );
+
+            if ProjectionScratchLayout::has_fused_k8_route(k, n, side, want_bits) {
+                let fused = if is_head && side == 1 {
+                    format!("{native}_fused_f32")
+                } else {
+                    format!("{native}_fused")
+                };
+                let key = if is_head && side == 1 {
+                    "fused_f32_program"
+                } else {
+                    "fused_program"
+                };
+                policy[key] = json!(fused);
+                push_entry(
+                    json!({
+                        "name": format!("dense_trellis_k6_{fused}"),
+                        "capacity_rows": 64,
+                        "pointers": [
+                            {"name": "input"}, {"name": "payload"}, {"name": "suh"},
+                            {"name": "svh"}, {"name": "scratch"}, {"name": "output"},
+                        ],
+                        "scalars": [{"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"fused": 64 * splits * n * 4 + 64 * k * 2},
+                        "geometry": {
+                            "abi_version": 1, "fitq_abi": 1, "input_features": k,
+                            "output_features": n, "bits": want_bits, "codebook": book,
+                            "sharded_side": side, "rotation_count": 1, "max_rows": 64,
+                            "split_k_blocks": 8, "splits": splits, "input_dtype": "bf16",
+                            "output_dtype": out_dt, "ctas_per_sm": 4,
+                        },
+                    }),
+                    false,
+                );
+            }
+
+            if include_a8_decode && !is_head {
+                let owner = k_owners[&k];
+                let a8_in = format!("trellis_input_k{k}_{book}_a8_decode");
+                let a8_core = format!("{native}_a8_decode");
+                policy["a8_decode_input"] = json!(a8_in);
+                policy["a8_decode_program"] = json!(a8_core);
+                let in_scratch =
+                    fitq_a8_decode_scratch_bytes(FITQ_A8_DECODE_MAX_ROWS, k, owner)?;
+                let counter_owner = owner == n;
+                let core_scratch = fitq_a8_decode_core_scratch_bytes(
+                    FITQ_A8_DECODE_MAX_ROWS,
+                    k,
+                    n,
+                    counter_owner,
+                )?;
+                push_entry(
+                    json!({
+                        "name": format!("dense_trellis_k6_{a8_in}"),
+                        "capacity_rows": FITQ_A8_DECODE_MAX_ROWS,
+                        "pointers": [{"name": "x"}, {"name": "suh"}, {"name": "scratch"}],
+                        "scalars": [{"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"scratch": in_scratch},
+                        "geometry": {
+                            "input_features": k, "output_features": owner, "codebook": book,
+                            "max_rows": FITQ_A8_DECODE_MAX_ROWS, "exact_row_cap": FITQ_A8_DECODE_MAX_ROWS,
+                            "activation_precision": "int8_k128",
+                        },
+                    }),
+                    include_live,
+                );
+                push_entry(
+                    json!({
+                        "name": format!("dense_trellis_k6_{a8_core}"),
+                        "capacity_rows": FITQ_A8_DECODE_MAX_ROWS,
+                        "pointers": [{"name": "payload"}, {"name": "scratch"}, {"name": "output"}],
+                        "scalars": [{"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"scratch": core_scratch},
+                        "geometry": {
+                            "abi_version": 1, "fitq_abi": 1, "input_features": k, "output_features": n,
+                            "bits": want_bits, "codebook": book, "sharded_side": side,
+                            "rotation_count": 1, "max_rows": FITQ_A8_DECODE_MAX_ROWS,
+                            "exact_row_cap": FITQ_A8_DECODE_MAX_ROWS, "input_dtype": "bf16",
+                            "activation_precision": "int8_k128", "prequant_input": true,
+                            "counter_owner": counter_owner,
+                        },
+                    }),
+                    include_live,
+                );
+            }
+            row_policies.push(policy);
+        }
+
+        let mut stacks = Vec::new();
+        if include_a8_decode {
+            if let Some(stack_key) = fitq2::gdp_stack_key(cfg, ranks, want_bits, book) {
+                let k = stack_key.input();
+                let widths = stack_key.widths();
+                let total_n = stack_key.output();
+                let cap = FITQ_A8_DECODE_MAX_ROWS;
+                let s_in = format!("trellis_input_nemochonk_gdp_k{k}_n{total_n}_{book}_a8_decode");
+                let s_core = format!("trellis_nemochonk_gdp_k{k}_n{total_n}_{book}_a8_decode");
+                let s_out = format!("trellis_output_nemochonk_gdp_n{total_n}");
+                let s_scratch = fitq_a8_decode_scratch_bytes(cap, k, total_n)?;
+                stacks.push(json!({
+                    "stack": format!("nemochonk_gdp_k{k}_n{total_n}"),
+                    "input_features": k,
+                    "output_widths": widths,
+                    "bits": want_bits,
+                    "codebook": book,
+                    "input_program": s_in,
+                    "input_owner": total_n,
+                    "core_program": s_core,
+                    "output_program": s_out,
+                }));
+                push_entry(
+                    json!({
+                        "name": format!("dense_trellis_k6_{s_in}"),
+                        "capacity_rows": cap,
+                        "pointers": [{"name": "x"}, {"name": "suh"}, {"name": "scratch"}],
+                        "scalars": [{"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"scratch": s_scratch},
+                        "geometry": {
+                            "input_features": k, "output_features": total_n, "codebook": book,
+                            "max_rows": cap, "exact_row_cap": cap,
+                            "activation_precision": "int8_k128",
+                        },
+                    }),
+                    include_live,
+                );
+                let mut core_ptrs: Vec<_> = (0..widths.len())
+                    .map(|i| json!({"name": format!("payload_{i}")}))
+                    .collect();
+                core_ptrs.push(json!({"name": "scratch"}));
+                core_ptrs.push(json!({"name": "output"}));
+                push_entry(
+                    json!({
+                        "name": format!("dense_trellis_k6_{s_core}"),
+                        "capacity_rows": cap,
+                        "pointers": core_ptrs,
+                        "scalars": [{"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"scratch": s_scratch},
+                        "geometry": {
+                            "abi_version": 1, "fitq_abi": 1, "input_features": k,
+                            "output_features": total_n, "output_widths": widths,
+                            "bits": want_bits, "codebook": book, "sharded_side": 1,
+                            "rotation_count": 1, "max_rows": cap, "exact_row_cap": cap,
+                            "input_dtype": "bf16", "activation_precision": "int8_k128",
+                            "prequant_input": true, "counter_owner": true,
+                        },
+                    }),
+                    include_live,
+                );
+                let mut out_ptrs = vec![json!({"name": "input"})];
+                for i in 0..widths.len() {
+                    out_ptrs.push(json!({"name": format!("svh_{i}")}));
+                }
+                out_ptrs.push(json!({"name": "output"}));
+                push_entry(
+                    json!({
+                        "name": format!("dense_trellis_k6_{s_out}"),
+                        "capacity_rows": cap,
+                        "pointers": out_ptrs,
+                        "scalars": [{"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {},
+                        "geometry": {
+                            "features": total_n, "widths": widths,
+                            "output_dtype": "bf16", "max_rows": cap, "exact_row_cap": cap,
+                        },
+                    }),
+                    include_live,
+                );
+            }
+        }
+
+        let mut family = json!({
+            "abi_version": 1,
+            "fitq_abi": 1,
+            "row_policies": row_policies,
+        });
+        if !stacks.is_empty() {
+            family["a8_decode_stacks"] = json!(stacks);
+        }
+        let manifest = json!({
+            "families": {"dense_trellis_k6": family},
+            "programs": entries,
+        });
+        Ok((manifest, entries))
+    }
+
+    #[test]
+    fn fitq2_dense_a8_decode_plan_matches_workspace_bytes_and_fails_closed() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{fitq2, weights::RoutedBackend, workspace},
+            plan::families::nemochonk::tests::{
+                flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let fitq2_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+        };
+
+        for (label, params, core_code, want_bits, ranks) in [
+            ("Nano fq6 TP1", nano_params_json(), "fq6", 6usize, 1usize),
+            ("Nano fq6 TP2", nano_params_json(), "fq6", 6usize, 2usize),
+            ("Flash fq6 TP1", flash_params_json(), "fq6", 6usize, 1usize),
+            ("Flash fq6 TP2", flash_params_json(), "fq6", 6usize, 2usize),
+            ("Nano plain8 TP2", nano_params_json(), "plain8", 8usize, 2usize),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+                dir.path(),
+                &params,
+                &Fitq2FixtureOpts {
+                    core_code,
+                    include_mtp: true,
+                    ..Default::default()
+                },
+                &sha,
+            );
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let checkpoint = Checkpoint::open_view(&view)?;
+            let compact = fitq2::core_projections(&cfg, &view, true, ranks)?;
+            let (manifest, entries) =
+                build_fitq2_a8_decode_manifest(&cfg, &view, ranks, want_bits, true, true)?;
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+
+            for (decode_rows, unit_rows) in [(64usize, 4096u64), (128, 4096), (64, 64)] {
+                let mut cli = vec![
+                    "nemochonk".to_string(),
+                    "--host-cache-bytes".into(),
+                    "0".into(),
+                    "--device".into(),
+                    "0".into(),
+                    "--exl3-decode".into(),
+                    "core:int8".into(),
+                    "--max-sequences".into(),
+                    "32".into(),
+                    "--decode-rows".into(),
+                    decode_rows.to_string(),
+                ];
+                if ranks == 2 {
+                    cli.extend(["--split-device".into(), "1".into()]);
+                }
+                let args = Cli::try_parse_from(cli)?.args;
+                let mut resolved = options::resolve_for_checkpoint_view(
+                    &args,
+                    &cfg,
+                    &view,
+                    true,
+                    2,
+                    &fitq2_backend,
+                )?;
+                resolved.prefill.unit_rows = unit_rows;
+                let trunk_rows = usize::try_from(unit_rows)?.max(decode_rows);
+
+                for rank in 0..ranks {
+                    let (names, scratch) = compact_core_plan_for_rank(
+                        &programs,
+                        &cfg,
+                        &checkpoint,
+                        &resolved,
+                        rank,
+                        true,
+                    )?;
+                    let scratch = scratch.expect("dense a8_decode scratch");
+                    let expected = workspace::trellis_scratch_bytes_for_decode(
+                        &cfg,
+                        &compact,
+                        rank,
+                        ranks,
+                        trunk_rows,
+                        decode_rows,
+                        true,
+                    )?;
+                    assert_eq!(
+                        scratch, expected,
+                        "{label} r{rank} d={decode_rows} u={unit_rows}: planner vs runtime scratch mismatch"
+                    );
+                    assert!(
+                        names.iter().any(|n| n.ends_with("_a8_decode")),
+                        "{label} r{rank}: missing single a8_decode in preload set"
+                    );
+                    assert!(
+                        names.iter().any(|n| n.contains("nemochonk_gdp_k")),
+                        "{label} r{rank}: missing stacked GDP a8_decode in preload set"
+                    );
+                }
+            }
+
+            // Fail-closed checks on Nano fq6 TP1 (representative):
+            if label == "Nano fq6 TP1" {
+                let args = Cli::try_parse_from([
+                    "nemochonk",
+                    "--host-cache-bytes",
+                    "0",
+                    "--device",
+                    "0",
+                    "--exl3-decode",
+                    "core:int8",
+                ])?
+                .args;
+                let resolved = options::resolve_for_checkpoint_view(
+                    &args,
+                    &cfg,
+                    &view,
+                    true,
+                    0,
+                    &fitq2_backend,
+                )?;
+
+                // 1. Missing a8_decode_stacks fails closed.
+                let mut no_stacks = manifest.clone();
+                no_stacks["families"]["dense_trellis_k6"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("a8_decode_stacks");
+                let f = Fixture::build_for_tests()?;
+                let l = f.load()?;
+                f.register_programs(&l, &entries)?;
+                let p = l.programs()?.with_manifest_value(no_stacks)?;
+                assert!(
+                    compact_core_plan_for_rank(&p, &cfg, &checkpoint, &resolved, 0, true).is_err(),
+                    "missing a8_decode_stacks must fail closed"
+                );
+
+                // 2. Partial single *_live (core_live without input_live) fails closed.
+                let partial_single: Vec<_> = entries
+                    .iter()
+                    .filter(|e| {
+                        let name = e["name"].as_str().unwrap();
+                        !(name.starts_with("dense_trellis_k6_trellis_input_k")
+                            && name.ends_with("_a8_decode_live"))
+                    })
+                    .cloned()
+                    .collect();
+                let mut m_ps = manifest.clone();
+                m_ps["programs"] = json!(partial_single);
+                let f = Fixture::build_for_tests()?;
+                let l = f.load()?;
+                f.register_programs(&l, &partial_single)?;
+                let p = l.programs()?.with_manifest_value(m_ps)?;
+                assert!(
+                    compact_core_plan_for_rank(&p, &cfg, &checkpoint, &resolved, 0, true).is_err(),
+                    "partial single a8_decode _live must fail closed"
+                );
+
+                // 3. Partial stack *_live (stack input_live + core_live without output_live) fails closed.
+                let partial_stack: Vec<_> = entries
+                    .iter()
+                    .filter(|e| {
+                        let name = e["name"].as_str().unwrap();
+                        !(name.contains("trellis_output_nemochonk_gdp_") && name.ends_with("_live"))
+                    })
+                    .cloned()
+                    .collect();
+                let mut m_pst = manifest.clone();
+                m_pst["programs"] = json!(partial_stack);
+                let f = Fixture::build_for_tests()?;
+                let l = f.load()?;
+                f.register_programs(&l, &partial_stack)?;
+                let p = l.programs()?.with_manifest_value(m_pst)?;
+                assert!(
+                    compact_core_plan_for_rank(&p, &cfg, &checkpoint, &resolved, 0, true).is_err(),
+                    "partial stack a8_decode _live must fail closed"
+                );
+
+                // 4. Forged a8_decode input scratch extent fails closed.
+                let mut bad_scratch = entries.clone();
+                for e in &mut bad_scratch {
+                    if e["name"]
+                        .as_str()
+                        .is_some_and(|n| n.starts_with("dense_trellis_k6_trellis_input_k") && n.ends_with("_a8_decode"))
+                    {
+                        e["scratch_bytes_at_capacity"]["scratch"] = json!(256);
+                        break;
+                    }
+                }
+                let mut m_bs = manifest.clone();
+                m_bs["programs"] = json!(bad_scratch);
+                let f = Fixture::build_for_tests()?;
+                let l = f.load()?;
+                f.register_programs(&l, &bad_scratch)?;
+                let p = l.programs()?.with_manifest_value(m_bs)?;
+                assert!(
+                    compact_core_plan_for_rank(&p, &cfg, &checkpoint, &resolved, 0, true).is_err(),
+                    "forged a8_decode scratch extent must fail closed"
+                );
+
+                // 5. Mismatched GDP sign_in in FITQ 2.0 manifest fails closed.
+                let split_dir = tempfile::tempdir()?;
+                write_fitq2_nemochonk_snapshot_with_sha(
+                    split_dir.path(),
+                    &params,
+                    &Fitq2FixtureOpts {
+                        core_code,
+                        include_mtp: true,
+                        ..Default::default()
+                    },
+                    &sha,
+                );
+                let m_path = split_dir.path().join("fitq_manifest.json");
+                let mut m_doc: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&m_path)?)?;
+                let first_gdp = cfg
+                    .blocks
+                    .iter()
+                    .find(|b| matches!(b.mixer, cuteafd_loader_nemochonk::families::nemochonk::config::BlockMixer::Gdp))
+                    .unwrap()
+                    .mixer_sublayer;
+                let gate_key = format!("layers.{first_gdp}.attention.wo_gate.weight");
+                // Point `wo_gate` at another existing same-width sign record (from a different
+                // layer) so every safetensors part remains unique while the GDP stack sign_in splits.
+                let orig_sign_key = m_doc["tensors"][&gate_key]["sign_in"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let alt_sign = m_doc["tensors"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .find_map(|(name, rec)| {
+                        (rec["kind"].as_str() == Some("signs")
+                            && name != &orig_sign_key
+                            && rec["shape"] == m_doc["tensors"][&orig_sign_key]["shape"])
+                            .then(|| name.clone())
+                    })
+                    .expect("another same-width sign_in record");
+                m_doc["tensors"][&gate_key]["sign_in"] = json!(alt_sign);
+                std::fs::write(&m_path, serde_json::to_vec(&m_doc)?)?;
+                let split_view = CheckpointView::select(split_dir.path(), CoreView::Original)?;
+                let split_cp = Checkpoint::open_view(&split_view)?;
+                let err = compact_core_plan_for_rank(
+                    &programs,
+                    &cfg,
+                    &split_cp,
+                    &resolved,
+                    0,
+                    true,
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("sign_in"),
+                    "mismatched GDP sign_in must fail closed: {err:#}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trellis_programs_a8_decode_bind_live_stack_and_reuse_dispatch() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{config::BlockMixer, fitq2, workspace},
+            plan::families::nemochonk::tests::{
+                tiny_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        fixture.accept_program_launches(&library)?;
+        let device = Device { library: &library, id: 0 };
+
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &tiny_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                include_mtp: true,
+                populate_payloads: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let cp_view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let checkpoint = Checkpoint::open_view(&cp_view)?;
+        let mode = CoreNumericsMode::Fitq2Native { bits: 6 };
+
+        for ranks in [1usize, 2] {
+            let rw = RankWeights::load(device, &checkpoint, &cfg, mode, 0, ranks)?;
+            let compact = fitq2::core_projections(&cfg, &cp_view, true, ranks)?;
+            let (manifest, entries) =
+                build_fitq2_a8_decode_manifest(&cfg, &cp_view, ranks, 6, true, true)?;
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+
+            let mut trellis =
+                TrellisPrograms::bind_trunk(0, device, &programs, &cfg, &rw, 128, 128, true)?;
+            assert!(trellis.has_a8_decode());
+            assert!(trellis.has_gdp_stack());
+            assert!(!trellis.has_live());
+
+            // Exact byte-for-byte scratch parity between mounted runtime arena and offline formula!
+            let expected = workspace::trellis_scratch_bytes_for_decode(
+                &cfg, &compact, 0, ranks, 128, 128, true,
+            )?;
+            assert_eq!(
+                trellis.body_scratch_bytes() as u64,
+                expected.body,
+                "TP{ranks}: mounted body scratch differs from offline admission"
+            );
+
+            // Bind *_live twins across 1..=128 and verify fail-closed when twins are missing.
+            let (exact_manifest, exact_entries) =
+                build_fitq2_a8_decode_manifest(&cfg, &cp_view, ranks, 6, true, false)?;
+            let exact_fixture = Fixture::build_for_tests()?;
+            let exact_lib = exact_fixture.load()?;
+            exact_fixture.configure_memory(&exact_lib, 0, 1 << 30)?;
+            exact_fixture.configure_device_flags(&exact_lib, 0)?;
+            exact_fixture.immediate_copies(&exact_lib)?;
+            exact_fixture.register_programs(&exact_lib, &exact_entries)?;
+            let exact_dev = Device { library: &exact_lib, id: 0 };
+            let exact_rw = RankWeights::load(exact_dev, &checkpoint, &cfg, mode, 0, ranks)?;
+            let exact_progs = exact_lib.programs()?.with_manifest_value(exact_manifest)?;
+            let mut exact_trellis = TrellisPrograms::bind_trunk(
+                0, exact_dev, &exact_progs, &cfg, &exact_rw, 128, 128, true,
+            )?;
+            let missing_live = exact_trellis.bind_live(&exact_progs, &[1, 32, 64, 96, 128]);
+            assert!(!missing_live.is_empty(), "TP{ranks}: exact-only manifest must report missing _live twins");
+            assert!(!exact_trellis.has_live());
+            drop(exact_trellis);
+            drop(exact_rw);
+
+            let issues = trellis.bind_live(&programs, &[1, 32, 64, 96, 128]);
+            assert!(issues.is_empty(), "TP{ranks}: bind_live issues={issues:?}");
+            assert!(trellis.has_live());
+
+            // Allocate test I/O + step header buffers on the fake device.
+            let d = cfg.dim;
+            let gdp_total_n = (cfg.gdp.conv_dim() + cfg.gdp.out_dim()) / ranks;
+            let in_alloc = crate::shared::memory::device::Allocation::new(
+                device,
+                128 * d * 2,
+                Tag::workspace("test.a8.in"),
+            )?;
+            let stack_out_alloc = crate::shared::memory::device::Allocation::new(
+                device,
+                128 * gdp_total_n * 2,
+                Tag::workspace("test.a8.stack_out"),
+            )?;
+            let hdr_alloc = crate::shared::memory::device::Allocation::new(
+                device,
+                16,
+                Tag::workspace("test.a8.hdr"),
+            )?;
+            let hdr_buf = view(hdr_alloc.buffer, 0, 16)?;
+            let header = DecodeStepHeaderDeviceRef::from_buffer(hdr_buf)?;
+            let in_buf = view(in_alloc.buffer, 0, 128 * d * 2)?;
+            let stack_out_buf = view(stack_out_alloc.buffer, 0, 128 * gdp_total_n * 2)?;
+
+            // 1. Stacked 4-matrix GDP launch: exact 1 & 32 -> 3 launches; live 32 -> 3 launches
+            //    with live_rows_ptr; exact 96 -> 6 launches (2 stripes); live 96 -> Ok(false) (0 launches).
+            let gdp_sub = cfg
+                .blocks
+                .iter()
+                .find(|b| matches!(b.mixer, BlockMixer::Gdp))
+                .unwrap()
+                .mixer_sublayer;
+            let gw = rw.gdp(&cfg, gdp_sub)?;
+            let crate::families::nemochonk::weights::GdpQkv::Split { wq, wk, wv } = gw.qkv else {
+                panic!("expected split trellis GDP weights");
+            };
+            let idx = |lin: crate::families::nemochonk::weights::LinearWeight| match lin {
+                crate::families::nemochonk::weights::LinearWeight::Trellis { index, .. } => index,
+                _ => panic!("expected trellis weight"),
+            };
+            let matrices = [
+                rw.trellis_weight(idx(wq))?,
+                rw.trellis_weight(idx(wk))?,
+                rw.trellis_weight(idx(wv))?,
+                rw.trellis_weight(idx(gw.wo_gate))?,
+            ];
+
+            for (rows, hdr, want_ran, want_launches) in [
+                (1usize, None, true, 3usize),
+                (32, None, true, 3),
+                (32, Some(header), true, 3),
+                (96, None, true, 6),
+                (96, Some(header), false, 0),
+            ] {
+                fixture.record_program_launches(&library)?;
+                let ran = trellis.launch_gdp_qkvg_stack(
+                    matrices,
+                    rows,
+                    in_buf,
+                    stack_out_buf,
+                    hdr,
+                    std::ptr::null_mut(),
+                )?;
+                let launches = fixture.program_launches(&library)?;
+                assert_eq!(ran, want_ran, "TP{ranks} rows={rows} live={}", hdr.is_some());
+                assert_eq!(launches.len(), want_launches, "TP{ranks} rows={rows} live={}", hdr.is_some());
+                if want_ran && hdr.is_some() {
+                    assert!(launches
+                        .iter()
+                        .all(|l| *l.ptrs.last().unwrap() == header.live_rows_ptr() as usize));
+                }
+            }
+
+            // 2. DSA wq -> wk -> wv InputStep::Reuse: wk/wv share suh with wq and are non-owners.
+            let dsa_sub = cfg
+                .blocks
+                .iter()
+                .find(|b| matches!(b.mixer, BlockMixer::Dsa { .. }))
+                .unwrap()
+                .mixer_sublayer;
+            let dw = rw.dsa(&cfg, dsa_sub, false)?;
+            let wq_w = rw.trellis_weight(idx(dw.wq))?;
+            let wk_w = rw.trellis_weight(idx(dw.wk))?;
+            let wv_w = rw.trellis_weight(idx(dw.wv))?;
+            assert!(trellis.can_reuse_input(wq_w, wk_w, 32, true));
+            assert!(trellis.can_reuse_input(wk_w, wv_w, 32, true));
+            assert!(!trellis.can_reuse_input(wq_w, wk_w, 65, true));
+            assert!(!trellis.can_reuse_input(wq_w, wk_w, 32, false));
+            let k_out = crate::shared::memory::device::Allocation::new(
+                device,
+                128 * wk_w.shape[0] * 2,
+                Tag::workspace("test.a8.k_out"),
+            )?;
+            let k_out_buf = view(k_out.buffer, 0, 128 * wk_w.shape[0] * 2)?;
+            for hdr in [None, Some(header)] {
+                fixture.record_program_launches(&library)?;
+                trellis.launch_body_from(
+                    wk_w,
+                    32,
+                    in_buf,
+                    InputStep::Reuse,
+                    k_out_buf,
+                    true,
+                    hdr,
+                    std::ptr::null_mut(),
+                )?;
+                let launches = fixture.program_launches(&library)?;
+                assert_eq!(launches.len(), 2, "TP{ranks} live={} reuse must emit core+egress only", hdr.is_some());
+            }
+
+            // 3. TP2 K-split (`side == 2`, GDP wo) core_f32 + egress at 32 & 96 rows (exact & live).
+            if ranks == 2 {
+                let wo_w = rw.trellis_weight(idx(gw.wo))?;
+                assert_eq!(wo_w.side, TrellisSide::Input);
+                let in_wo = crate::shared::memory::device::Allocation::new(
+                    device,
+                    128 * wo_w.shape[1] * 2,
+                    Tag::workspace("test.a8.wo_in"),
+                )?;
+                let f32_out = crate::shared::memory::device::Allocation::new(
+                    device,
+                    128 * wo_w.shape[0] * 4,
+                    Tag::workspace("test.a8.wo_f32"),
+                )?;
+                let bf16_out = crate::shared::memory::device::Allocation::new(
+                    device,
+                    128 * wo_w.shape[0] * 2,
+                    Tag::workspace("test.a8.wo_bf16"),
+                )?;
+                let in_wo_buf = view(in_wo.buffer, 0, 128 * wo_w.shape[1] * 2)?;
+                let f32_out_buf = view(f32_out.buffer, 0, 128 * wo_w.shape[0] * 4)?;
+                let bf16_out_buf = view(bf16_out.buffer, 0, 128 * wo_w.shape[0] * 2)?;
+                for (rows, want_core) in [(32usize, 2usize), (96, 4)] {
+                    for hdr in [None, Some(header)] {
+                        fixture.record_program_launches(&library)?;
+                        trellis.launch_body_core_f32(
+                            wo_w,
+                            rows,
+                            in_wo_buf,
+                            f32_out_buf,
+                            true,
+                            hdr,
+                            std::ptr::null_mut(),
+                        )?;
+                        trellis.launch_body_egress(
+                            wo_w,
+                            rows,
+                            f32_out_buf,
+                            bf16_out_buf,
+                            hdr,
+                            std::ptr::null_mut(),
+                        )?;
+                        let launches = fixture.program_launches(&library)?;
+                        assert_eq!(
+                            launches.len(),
+                            want_core + 1,
+                            "TP2 side=2 rows={rows} live={}",
+                            hdr.is_some()
+                        );
+                    }
+                }
+            }
+
+            // 4. MTP bind_mtp scratch parity + bind_live on rank 0.
+            if ranks == 1 {
+                let mtp_rw = RankWeights::load_mtp(device, &checkpoint, &cfg, mode, ranks)?;
+                let mut mtp_trellis =
+                    TrellisPrograms::bind_mtp(device, &programs, &mtp_rw, 64, true)?;
+                assert!(mtp_trellis.has_a8_decode());
+                assert!(!mtp_trellis.has_gdp_stack());
+                let mtp_expected = workspace::trellis_scratch_bytes_for_decode(
+                    &cfg, &compact, 0, 1, 128, 64, true,
+                )?;
+                assert_eq!(mtp_trellis.body_scratch_bytes() as u64, mtp_expected.mtp);
+                assert!(mtp_trellis.bind_live(&programs, &[1, 32, 64]).is_empty());
+                assert!(mtp_trellis.has_live());
+
+                // 5. Runtime suh mismatch across GDP (wq, wk, wv, wo_gate) fails closed in bind_trunk!
+                let mut bad_suh = vec![0u8; matrices[3].suh.buffer.bytes];
+                library.copy_d2h_quiescent(&mut bad_suh, matrices[3].suh.buffer)?;
+                bad_suh[0] ^= 0xff;
+                library.copy_h2d(matrices[3].suh.buffer, &bad_suh)?;
+                let err = TrellisPrograms::bind_trunk(
+                    0, device, &programs, &cfg, &rw, 128, 128, true,
+                )
+                .err()
+                .expect("divergent resident GDP suh must fail closed in bind_trunk");
+                assert!(
+                    err.to_string().contains("identical input signs"),
+                    "unexpected bind_trunk suh error: {err:#}"
                 );
             }
         }

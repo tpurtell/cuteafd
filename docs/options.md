@@ -1892,8 +1892,8 @@ same check and logs the result as `EXL3 decode`, but it does not fall back for m
 names `EXL3_DECODE=exact`. A package that can't be read is an error, not a reason for 16 bits.
 
 `part:mode` items set the parts apart, such as `core:int8,rtx:exact` or `rtx:int8`; a part not named is `exact`. On
-Qwen4 MoE, setting only one part to INT8 isolates that part rather than full INT8 decode; on NemoChonk (and, once
-GLM FITQ 2.0 serving lands, GLM 5.3 Flash), `rtx:int8` is the only INT8 decode mode; on dense-only Muse-Glimmer,
+Qwen4 MoE and NemoChonk, setting only one part to INT8 isolates that part rather than full INT8 decode; on GLM 5.3
+Flash (once GLM FITQ 2.0 serving lands), `rtx:int8` is the only INT8 decode mode; on dense-only Muse-Glimmer,
 `int8` or `core:int8` selects dense-core INT8 decode and `rtx:int8` / `sparks:int8` are refused.
 
 - **Where it exists:**
@@ -1904,27 +1904,42 @@ GLM FITQ 2.0 serving lands, GLM 5.3 Flash), `rtx:int8` is the only INT8 decode m
     `DECODE_GRAPH_BUCKETS=auto|on` decode graphs via `#1147` `*_a8_decode_live` twins when exported, or fails closed on
     `DECODE_GRAPH_BUCKETS=on` / drops `auto` to fixed-width on packages without `*_live` twins, from a package built
     with `glimmer` in `CUTEAFD_FITQ_A8_DECODE`; bucketed INT8 decode with these kernels has not run on hardware yet).
-  - **NemoChonk:** paired FITQ 2.0 checkpoints on 1 or 2 RTX cards with 0 Sparks, routed experts only via
-    `EXL3_DECODE=rtx:int8` (trunk and paired native FITQ 2.0 MTP; both trunk and active MTP drafter must use paired
-    packages). Dense-core INT8 decode (`int8` / `core:int8`) is refused while waiting on stacked-launch measurements;
-    slot-package INT8 decode is refused while waiting on paired 2× RTX whole-step measurements.
+  - **NemoChonk:** native FITQ 2.0 checkpoints (opt-in; `auto` stays at 16 bits):
+    - **Dense core (`EXL3_DECODE=core:int8`, `#1148`):** runs stacked 4-matrix GDP `(wq, wk, wv, wo_gate)` INT8 decode
+      plus single-matrix INT8 decode (with DSA `wq -> wk -> wv` shared input-rotation reuse) on 1 or 2 RTX cards, with
+      or without Sparks, paired or slot routed packages, any routed tiers, and `DECODE_ROWS` up to 128 (striped in exact
+      64-row chunks above 64), from a coordinator build with `nemochonk`, `nemochonk_nano`, or `nemochonk_flash` in
+      `CUTEAFD_FITQ_A8_DECODE` (exact and `*_live` dense INT8 decode twins exported; `DECODE_GRAPH_BUCKETS=on` waits on
+      NemoChonk bucketed decode graph wiring and `bf16_pair_live`; dense-core INT8 decode has not yet been qualified on
+      hardware).
+    - **Routed experts (`EXL3_DECODE=rtx:int8`, `#1115`):** paired FITQ 2.0 checkpoints on 1 or 2 RTX cards with 0
+      Sparks, `DECODE_ROWS <= 64`, no `fq5`/`fq5p5` tiers (trunk and paired native FITQ 2.0 MTP; both trunk and active
+      MTP drafter must use paired packages) from a coordinator build with `nemochonk_nano` or `nemochonk_flash` in
+      `CUTEAFD_FITQ_A8_DECODE`. Slot-package routed INT8 decode stays refused while waiting on paired 2× RTX whole-step
+      measurements.
+    - **Both (`EXL3_DECODE=int8`):** runs stacked dense-core INT8 + paired routed INT8 under all routed INT8
+      preconditions (0 Sparks, paired trunk + active MTP, `DECODE_ROWS <= 64`, no `fq5`/`fq5p5` tiers).
   - **GLM 5.3 Flash:** `EXL3_DECODE=rtx:int8` is prepared for paired checkpoints, waits for GLM FITQ 2.0 serving
     (`#1133`; FITQ 2.0 checkpoints are not served yet; slot-package INT8 decode is not supported; dense-core INT8
     decode also waits on stacked-launch measurements).
-  - Sparks (including a vision-only Spark on NemoChonk), other families and codebooks, experts with `fq5` / `fq5p5`
-    codes, and unsupported `DECODE_ROWS` are refused with a message that names the reason.
+  - Routed INT8 with Sparks (including a vision-only Spark on NemoChonk), other families and codebooks, experts with
+    `fq5` / `fq5p5` codes (under routed INT8), and unsupported `DECODE_ROWS` are refused with a message that names the
+    reason.
 - **Checkpoints with three or more expert codes,** or two codes that no pair program decodes, run general programs that
   read each layer's codes at launch, up to four codes in a layer. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0
   checkpoints. Qwen4 MoE and NemoChonk have these programs; GLM 5.3 Flash has its 3–4 code slot programs prepared, but
   GLM Flash FITQ 2.0 cannot be launched yet (`#1133`) and has no INT8 decode on slot packages; other families refuse
   such a checkpoint by name. On Qwen4 MoE they have the same choices for `EXL3_DECODE`. On
-  NemoChonk they stay at 16 bits until paired 2× RTX whole-step measurements complete. A bundled MTP drafter picks its
+  NemoChonk slot packages accept `EXL3_DECODE=core:int8` for the dense core while routed experts stay at 16 bits until
+  paired 2× RTX whole-step measurements complete. A bundled MTP drafter picks its
   programs by its own experts' codes (staying at 16 bits on Qwen4 MoE, on GLM 5.3 Flash slot drafters, and on NemoChonk
-  slot drafters; a paired NemoChonk FITQ 2.0 drafter beside a paired trunk follows `EXL3_DECODE=rtx:int8`).
+  slot drafters; a paired NemoChonk FITQ 2.0 drafter beside a paired trunk follows `EXL3_DECODE=rtx:int8` or `int8`).
 - **Programs:** the package must carry them, and coordinator builds export them for Qwen4 MoE by default.
   `CUTEAFD_FITQ_A8_DECODE`, or `CUTEAFD_WIP_FITQ_A8_DECODE` for a WIP slot, names the families that get them (default
-  `qwen4moe`; accepts `qwen4moe`, `glimmer`, `glmf`, `nemochonk_nano`, `nemochonk_flash`), and an empty value leaves
-  them out. They are one dense core program per projection shape and one input step per input width
+  `qwen4moe`; accepts `qwen4moe`, `glimmer`, `glmf`, `nemochonk`, `nemochonk_nano`, `nemochonk_flash`), and an empty
+  value leaves them out (`nemochonk` exports NemoChonk's dense-core INT8 decode + 4-matrix GDP stacks alone;
+  `nemochonk_nano` / `nemochonk_flash` export both NemoChonk's dense-core INT8 decode and the variant's paired routed
+  INT8 decode). They are one dense core program per projection shape and one input step per input width
   (`trellis_..._a8_decode`), the programs that run several matrices of one input in one launch, and the routed exports
   `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.
   With a package that lacks any of them `auto` decodes at 16 bits and `int8` is refused.
@@ -1938,14 +1953,19 @@ GLM FITQ 2.0 serving lands, GLM 5.3 Flash), `rtx:int8` is the only INT8 decode m
   prefill steps run the INT8 decode exports with 16-bit prefill too.
 - **Stays at 16 bits:** the LM head and an external drafter.
 - **One launch for matrices with the same input:** on Qwen4 MoE, the shared expert's gate and up run together, and so
-  do the attention's `q`, `k`, `v` and `index_qk`. The weights stay as they are and the output bits don't change. A
-  layer whose matrices differ in code runs them one by one. Matrices that run as one launch must name the same
+  do the attention's `q`, `k`, `v` and `index_qk`. On NemoChonk (`#1148`), every GDP layer's four ingress matrices
+  (`wq`, `wk`, `wv`, `wo_gate`) run together as one 4-matrix stacked INT8 launch (zero-copy directly into contiguous
+  `[mixed_qkv | gate]` at 1 row, or into `scratch` + 2 strided D2Ds above 1 row), while DSA's `(wq, wk, wv)` reuse
+  `wq`'s rotated+quantized INT8 scratch across `wk` and `wv`. The weights stay as they are and the output bits don't
+  change. A layer whose matrices differ in code runs them one by one. Matrices that run as one launch must name the same
   `sign_in` record in the checkpoint, as they do in every FITQ 2.0 checkpoint so far; if they don't, `auto` decodes at
-  16 bits and `int8` is refused. The start-up line `Qwen4 trellis input rotations` counts the groups that run as one
-  launch (`int8_decode_stacks`).
+  16 bits and `int8` / `core:int8` is refused. The start-up line `Qwen4 trellis input rotations` counts the groups that
+  run as one launch (`int8_decode_stacks`).
 - **Memory:** on Qwen4 MoE (when dense-core INT8 decode is active), the decode slot of each card gets one INT8 scratch
-  buffer sized for 64 rows, and its row buffer grows to the widest of these launches. On Muse-Glimmer, the 64-row INT8
-  decode scratch shares `"route arena"` at offset 0 with `"partial"`. For routed experts, the INT8 decode programs
+  buffer sized for 64 rows, and its row buffer grows to the widest of these launches. On Muse-Glimmer and NemoChonk, the
+  64-row INT8 decode scratch shares `"route arena"` at offset 0 with `"partial"` (adding zero extra bytes to NemoChonk's
+  trunk body scratch at `PREFILL_ROWS=4096`, and growing MTP's `"route arena"` to cover the shared input-step owner
+  width, charged directly by the planner). For routed experts, the INT8 decode programs
   (`m1/m16/m64-a8-decode`) reuse the 16-bit decode scratch; when `PREFILL_ROWS=128`, routed INT8 decode also loads the
   `m256` prefill program (which increases prefill scratch compared with `m128`, e.g., 23.4 -> 46.7 MiB on 1 RTX and
   12.9 -> 25.7 MiB/card on 2 RTX on the synthetic Nano package), and the planner charges it directly.
@@ -2061,7 +2081,7 @@ Keys here that are optional and off by default are also listed under
 | --- | --- | --- | --- |
 | `EXLR8_MANIFEST` | published `bit325` | manifest name (`up1`, `bit325`, `k1p5`, …) | Native EXLR8 experts (GLM v2 and Kimi K3.1 native EXLR8 v4); needs 1–2 RTX and 0–8 Sparks (1–8 on GLM 5.3 / ML4 and Kimi K3.1). |
 | `EXLR8_PREFILL_ACTIVATIONS` | `a16` | `a16`, `a8` | Native EXLR8 trellis prefill activations; decode stays A16. |
-| `EXL3_DECODE` | `auto` | `auto`, `int8`, `exact`, or `part:mode` items (`core:int8,rtx:exact`, `rtx:int8`) | Int8 decode of FITQ 2.0 checkpoints ([what the values do](#fitq-int8-decode)). `auto` runs it for Qwen4 MoE with every expert on RTX cards and a package that has the programs, and decodes at 16 bits everywhere else (including Muse-Glimmer). Muse-Glimmer FITQ2-K6 supports opt-in dense-core INT8 decode via `int8` or `core:int8` (striped in exact 64-row chunks up to 128 `DECODE_ROWS`, running on zero-waste bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs via `#1147` `*_a8_decode_live` twins when exported, or failing closed on `DECODE_GRAPH_BUCKETS=on` / dropping `auto` to fixed-width on packages without `*_live` twins, from a package built with `glimmer` in `CUTEAFD_FITQ_A8_DECODE`; bucketed INT8 decode with these kernels has not run on hardware yet). NemoChonk on RTX cards runs its routed experts in INT8 with `rtx:int8` (paired packages); on GLM 5.3 Flash `rtx:int8` is prepared and waits for FITQ 2.0 serving. INT8 by name is refused where it can't run: on other families, with experts on Sparks, with `fq5` or `fq5p5` expert codes, above supported `DECODE_ROWS`, or without the programs. |
+| `EXL3_DECODE` | `auto` | `auto`, `int8`, `exact`, or `part:mode` items (`core:int8,rtx:exact`, `rtx:int8`) | Int8 decode of FITQ 2.0 checkpoints ([what the values do](#fitq-int8-decode)). `auto` runs it for Qwen4 MoE with every expert on RTX cards and a package that has the programs, and decodes at 16 bits everywhere else (including Muse-Glimmer and NemoChonk). Muse-Glimmer FITQ2-K6 supports opt-in dense-core INT8 decode via `int8` or `core:int8` (striped in exact 64-row chunks up to 128 `DECODE_ROWS`, running on zero-waste bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs via `#1147` `*_a8_decode_live` twins when exported, or failing closed on `DECODE_GRAPH_BUCKETS=on` / dropping `auto` to fixed-width on packages without `*_live` twins, from a package built with `glimmer` in `CUTEAFD_FITQ_A8_DECODE`; bucketed INT8 decode with these kernels has not run on hardware yet). NemoChonk FITQ 2.0 supports opt-in stacked dense-core INT8 decode via `core:int8` (`#1148`, 1–2 RTX with or without Sparks, paired or slot routed packages, striped in exact 64-row chunks up to 128 `DECODE_ROWS`, from a package built with `nemochonk`, `nemochonk_nano`, or `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`), routed INT8 via `rtx:int8` (0 Sparks, paired packages, `DECODE_ROWS <= 64`), or both via `int8` (0 Sparks, paired packages, `DECODE_ROWS <= 64`); on GLM 5.3 Flash `rtx:int8` is prepared and waits for FITQ 2.0 serving. INT8 by name is refused where it can't run: on other families, routed INT8 with experts on Sparks or with `fq5`/`fq5p5` expert codes, above supported `DECODE_ROWS`, or without the programs. |
 | `EXL3_PREFILL` | `auto` | `auto`, `int8`, `exact`, or `part:mode` items (`core:int8,rtx:exact`) | Int8 prefill of EXL3 checkpoints ([what the values do](#fitq-int8-prefill)). V4.1 (MUL1) checkpoints: the routed experts' prefill units above 128 rows, when the package has `m<capacity>-a8` programs; `auto` takes those on launches without Sparks and keeps A16 with them (#898). GLM Flash MC-FITQ checkpoints: dense core prefill (attention, dense and shared FFN; never the LM head) quantizes activations per (row, K128) to INT8 on INT8 IMMA tensor cores, with FITQ weights decoded with no weight error (#491). `exact` keeps A16 prefill. Routed experts on every lane also run their prefill capacities (above 128 rows) on the #490 FITQ WS A8 fused direct-reduce exports (`m<capacity>-a8`): the 2-RTX TP2 ranks (`rtx-tp2`), the 1-RTX whole layer and onboarded layers (`rtx-tp1`), and the Spark expert workers (`tp<world>-rank<r>`, SM121, BF16 replies; the coordinator's plan seals the mode it priced into the workers' selection, so both sides run the same one). These use INT8 activations, a fixed-point FC2 shift certified per layer at load from the resident FC2 scales, and one zeroed private accumulator per prefill capacity (RTX: 4 MiB at m256 to 64 MiB at m4096 per rank; Spark: 0.5 to 8 MiB). They replace the A16 FC2 and rotation scratch, so the TP2 expert workspace shrinks from 943 to 642 MiB per rank. Spark FITQ prefill units reply BF16 token sums: `SPARK_PREFILL_REPLY_FORMAT=fp8` or `nvfp4` is refused with either setting, because with `exact` the SM121 FITQ WS A16 programs finalize the top-k sum inside FC2 wherever it fits (#647; the GLM Flash TP2 m256 and m1024 programs) and also keep no FC2 rows for a compressed reply. Qwen4 MoE MC-FITQ checkpoints: prefill units above 128 rows on the 1-RTX whole layer (`rtx-tp1`), the 2-RTX TP2 ranks (`rtx-tp2`) and the Spark expert workers (`tp<world>-rank<r>` at 1, 2 or 4 Sparks, BF16 replies, with the #622 shared FC1 rotation and dynamic tile claims) run the routed `m<capacity>-a8` exports (`serve-qwen4 --exl3-prefill` reads the same setting); on compact trellis views (`CORE_VIEW=k8-compact` and `k6-compact`), FITQ dense core projections (GDN `qkv`/`z`/`out`, full-attention `q`/`k`/`v`/`index_qk`/`o`, and shared-expert `gate`/`up`/`down`; never the LM head) also switch to `FitqPrefillA8` (`prefill_128_a8` + `h128_quantize_a8_k128`), while `CORE_VIEW=original` (BF16 core) and `fp8-compact` (block-FP8 core) have no FITQ dense prefill and take only the routed part. The K4 FITQp package (`exl3-qwen4moe-k4q4k6-fitq`) uses the same row-scale precision as the checkpoint. Shared-rotation INT8 prefill requires the same gate and up input signs across experts in a layer. Use `EXL3_PREFILL=exact` for per-expert signs. Spark workers run the mode the coordinator planned: A8 only when its Spark census row (`spark_slot_census.json`, `a8_manifests`) or the Spark package beside its `PROGRAMS.json` lists the A8 programs, otherwise A16. Set `EXL3_PREFILL=exact` on the same build for the A16 control. Use `CORE_VIEW=original` to isolate routed prefill with a BF16 dense core. On the RTX, the GLM Flash and Qwen4 MoE K4/K6 exports at 1024 rows and up read one SUH for every expert and decode each weight tile once for two route blocks of an expert (#750; GLM Flash 8K prefill 1.04x on 2 RTX at 425 W). A checkpoint whose experts' gate and up SUH differ is refused at load, as on the Sparks. Decode and verify run exact A16 unless `EXL3_DECODE` asks for INT8. MCG experts, MUL1 experts outside V4.1 and other cores have no INT8 programs: they stay A16, and `int8` is refused. Charges one prefill-only dense A8 scratch per rank (76 MiB at 1 RTX, 43 MiB per rank at TP2). On the RTX, a routed FITQ package that ships no A8 programs prefills A16 under `auto` (the package decides, not the width); one missing a needed A8 capacity is refused and names `EXL3_PREFILL=exact`. A Spark worker never decides from its own package, and it has no setting of its own (`CUTEAFD_EXL3_PREFILL` and `--exl3-prefill` exist on the coordinator only, #830): when the plan chose INT8 and the worker's package lacks the A8 programs, the worker refuses to start and names `EXL3_PREFILL=exact`; it does not fall back to A16. Measured vs `exact` on 1 RTX + 2 Sparks at K8 (#587, Standard-v2 generated rows, paired by the engine): with every routed expert on the Sparks, prefill-path top-1 loss 0.0036 and KL +0.0002 (KL upper95 0.0021), decode-path 0.0005 and -0.0010; with default onboarding, 0.0042 and +0.0009 (upper95 0.0027). 8K prefill is 1.04x the exact rate with all experts on the Sparks and 1.10x with default onboarding; on 2 RTX it is about 1.26x (#491). NemoChonk EXL3/FITQ checkpoints (including mixed `2.5+3.5` FITQp pairs) select Spark A16 (`exact`) under `auto` and refuse forced `int8` fail-closed until ungated SM121 A8 exports exist. Muse-Glimmer FITQ2-K6 checkpoints select dense FITQ A8 prefill (`trellis_glimmer_*_fitq_q4k6_a8`) under `auto`, `int8`, and `core:int8` across the full prefill unit while decode and verify default to exact A16 (with opt-in `EXL3_DECODE=int8` / `core:int8`), refusing packages lacking Glimmer A8 programs with no 16-bit fallback; pass `exact` or `core:exact` to run exact A16 prefill, while BF16 checkpoints stay exact under `auto`/`exact` and refuse `int8` / `core:int8`. |
 | `ERGO_EXPERT_ACTIVATIONS` | `a8` | `a8`, `a4` | Ergo native MXFP4 experts (RTX-onboarded and Spark TP4/TP6 ranks): `a8` keeps the expert input and the ReLU² intermediate as MXFP8 (the input exactly as the MXFP8 wire carries it, BF16 onboarded input quantized with the wire's rule) on E4M3 × E2M1 MMAs over the same MXFP4 weights; `a4` (opt-in) re-quantizes both to MXFP4 (W4A4, E2M1 × E2M1 MMAs) and halves the per-rank expert input and intermediate scratch. Coordinator and Spark workers read the same key (#556). |
 | `ERGO_EXPERT_INPUT` | `fp8` | `fp8`, `bf16` | Ergo EXL3 rows sent to the Sparks: `fp8` is FP8 K32 (8,448 bytes a row), `bf16` sends the normed rows unquantized (16,384 bytes, about twice the request traffic). Refused on MXFP4, whose Spark programs read FP8 only. Measured on Ergo-EXL3-K4-MC (1 RTX, 6 Sparks, `grouped`, Standard-v2): no clear quality gain. KL changed by -0.0025 in decode (95% -0.0059 to +0.0010) and +0.0010 in prefill (95% -0.0030 to +0.0053). Cold 8K prefill, confounded (host load was not recorded and the GPU touched its power cap in every arm): 871 to 770 tok/s (-12%) with `grouped`, 821 to 757 (-8%) with `rank` (median of 3 prompts, one launch per arm, commit 8963168227, before #820: both formats were sent from host memory). Since #820, `fp8` prefill requests go to the Sparks straight from GPU memory and `bf16` requests are still staged in host memory, so a slower `bf16` is no longer the cost of the format alone. With `fp8`, 8K prefill on this card rose in three sessions of one launch per arm, identical output in each pair: 1,454 to 1,815, 674 to 1,197 and 1,124 to 1,730 tok/s with i8 replies; the second session shared raptor with a job on the other GPU and the third had CPU pressure and page-cache reclaim, so read these as a range (#819, #820). |

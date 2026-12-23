@@ -523,8 +523,14 @@ mod tests {
         .unwrap_err();
         assert!(rr_err.to_string().contains("MTP"), "unexpected reply_ref error: {rr_err:#}");
 
-        // 4. Opt-in `EXL3_DECODE=rtx:int8` (#1115): accepted on paired FITQ 2.0 RTX-only (1x & 2x RTX,
-        //    DECODE_ROWS=64); refuses int8/core:int8, Sparks, DECODE_ROWS=128, and fq5 tiers.
+        // 4. Opt-in `EXL3_DECODE` (#1115 routed + #1148 stacked dense core):
+        //    - `auto` remains `exact`.
+        //    - `core:int8` accepted across 1x/2x RTX, Sparks (`--peers`), `DECODE_ROWS=128`, and slot MTP.
+        //    - `rtx:int8` and `int8` accepted on paired FITQ 2.0 RTX-only (`DECODE_ROWS<=64`, 0 Sparks),
+        //      and refuse Sparks, `DECODE_ROWS=128`, and slot MTP.
+        let (res_auto, _) = checked(&parse_serve(flash_dir.path(), &[]), &flash_input, &flash_cfg).unwrap();
+        assert_eq!(res_auto.fitq_decode.to_string(), "exact");
+
         let rtx_int8_1 = parse_serve(nano_dir.path(), &["--exl3-decode", "rtx:int8"]);
         let (res_rtx1, _) = checked(&rtx_int8_1, &nano_input, &nano_cfg).unwrap();
         assert_eq!(res_rtx1.fitq_decode.to_string(), "core:exact,rtx:int8");
@@ -536,11 +542,24 @@ mod tests {
         let (res_rtx2, _) = checked(&rtx_int8_2, &flash_input, &flash_cfg).unwrap();
         assert_eq!(res_rtx2.fitq_decode.to_string(), "core:exact,rtx:int8");
 
+        for (label, dir, input, cfg, args, expected) in [
+            ("core:int8 1x RTX", nano_dir.path(), &nano_input, &nano_cfg, &["--exl3-decode", "core:int8"][..], "core:int8,rtx:exact"),
+            ("core:int8 2x RTX", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "core:int8"][..], "core:int8,rtx:exact"),
+            ("core:int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "core:int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..], "core:int8,rtx:exact"),
+            ("core:int8 DECODE_ROWS=128", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "core:int8", "--max-sequences", "32", "--decode-rows", "128"][..], "core:int8,rtx:exact"),
+            ("int8 1x RTX paired", nano_dir.path(), &nano_input, &nano_cfg, &["--exl3-decode", "int8"][..], "int8"),
+            ("int8 2x RTX paired", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "int8"][..], "int8"),
+        ] {
+            let (res, _) = checked(&parse_serve(dir, args), input, cfg)
+                .unwrap_or_else(|e| panic!("{label}: {e:#}"));
+            assert_eq!(res.fitq_decode.to_string(), expected, "{label}");
+        }
+
         for refused_args in [
-            &["--exl3-decode", "int8"][..],
-            &["--exl3-decode", "core:int8"][..],
             &["--exl3-decode", "rtx:int8", "--max-sequences", "32", "--decode-rows", "128"][..],
             &["--exl3-decode", "rtx:int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..],
+            &["--exl3-decode", "int8", "--max-sequences", "32", "--decode-rows", "128"][..],
+            &["--exl3-decode", "int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..],
         ] {
             let err = checked(
                 &parse_serve(flash_dir.path(), refused_args),
@@ -555,7 +574,8 @@ mod tests {
         }
 
         // 5. Part 3 (`51d2f7970b72`) interaction: paired trunk + 3-code slot MTP drafter must
-        //    refuse `EXL3_DECODE=rtx:int8` when MTP is active, while accepting `exact` or `--mtp 0`.
+        //    refuse `EXL3_DECODE=rtx:int8` and `EXL3_DECODE=int8` when MTP is active, while
+        //    accepting `core:int8`, `exact`, or `--mtp 0`.
         let slot_mtp_dir = tempfile::tempdir().unwrap();
         let nano_base = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
         let slot_mtp_cfg = write_fitq2_nemochonk_snapshot_with_sha(
@@ -576,16 +596,26 @@ mod tests {
             cuteafd_loader_nemochonk::FAMILIES,
         )
         .unwrap();
-        let slot_mtp_err = checked(
-            &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", "rtx:int8"]),
+        for mode in ["rtx:int8", "int8"] {
+            let slot_mtp_err = checked(
+                &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", mode]),
+                &slot_mtp_input,
+                &slot_mtp_cfg,
+            )
+            .unwrap_err();
+            assert!(
+                slot_mtp_err.to_string().contains("slot-package"),
+                "paired trunk + slot MTP under {mode} must refuse: {slot_mtp_err:#}"
+            );
+        }
+        let (res_core_slot_mtp, _) = checked(
+            &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", "core:int8"]),
             &slot_mtp_input,
             &slot_mtp_cfg,
         )
-        .unwrap_err();
-        assert!(
-            slot_mtp_err.to_string().contains("slot-package"),
-            "paired trunk + slot MTP under rtx:int8 must refuse: {slot_mtp_err:#}"
-        );
+        .unwrap();
+        assert!(res_core_slot_mtp.mtp > 0);
+        assert_eq!(res_core_slot_mtp.fitq_decode.to_string(), "core:int8,rtx:exact");
         let (res_exact_slot_mtp, _) = checked(
             &parse_serve(slot_mtp_dir.path(), &[]),
             &slot_mtp_input,
@@ -601,5 +631,13 @@ mod tests {
         .unwrap();
         assert_eq!(res_int8_no_mtp.mtp, 0);
         assert_eq!(res_int8_no_mtp.fitq_decode.to_string(), "core:exact,rtx:int8");
+        let (res_both_no_mtp, _) = checked(
+            &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", "int8", "--mtp", "0"]),
+            &slot_mtp_input,
+            &slot_mtp_cfg,
+        )
+        .unwrap();
+        assert_eq!(res_both_no_mtp.mtp, 0);
+        assert_eq!(res_both_no_mtp.fitq_decode.to_string(), "int8");
     }
 }

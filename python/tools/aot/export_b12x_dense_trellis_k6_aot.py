@@ -1055,17 +1055,27 @@ def fitq_a8_programs(shapes, shared):
 FITQ_A8_DECODE_MAX_ROWS = 64
 # The dense families whose engine binds them; default stays qwen4moe alone until another ships by default.
 FITQ_A8_DECODE_DEFAULT_FAMILIES = ("qwen4moe",)
-FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer")
-# Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
+FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk")
+# Families whose engine consumes dense INT8 decode *_live twins in coordinator exports;
 # add "qwen4moe" here once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views.
-FITQ_A8_DECODE_LIVE_CONSUMERS = ("glimmer",)
+FITQ_A8_DECODE_LIVE_CONSUMERS = ("glimmer", "nemochonk")
 
 
-# Core matrices of one layer that read the same rows and signs: INT8 decode runs them in one launch (#1119).
+# Core matrices of one layer that read the same rows and signs: INT8 decode runs them in one launch (#1119, #1148).
 # family -> (stack, K, output widths in the engine's row order, whether it takes the routes with arrival counters, which
 # need an input step of its own width; the narrow stack doesn't and shares the input step of its K).
-A8_DECODE_STACKS = {"qwen4moe": (("shared_gate_up", 2048, (512, 512), False),
-                                 ("qkv_index", 2048, (8192, 512, 512, 640), True))}
+A8_DECODE_STACKS = {
+    "qwen4moe": (
+        ("shared_gate_up", 2048, (512, 512), False),
+        ("qkv_index", 2048, (8192, 512, 512, 640), True),
+    ),
+    "nemochonk": (
+        ("flash_gdp_qkvg", 5632, (5120, 15360, 7680, 2560), True),
+        ("flash_gdp_qkvg_tp2", 5632, (2560, 7680, 3840, 1280), True),
+        ("nano_gdp_qkvg", 3072, (3072, 9216, 4608, 1536), True),
+        ("nano_gdp_qkvg_tp2", 3072, (1536, 4608, 2304, 768), True),
+    ),
+}
 QWEN4MOE_JOINED_ACT = "qwen4moe_shared_act_joined"
 
 
@@ -1079,7 +1089,6 @@ def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
 
     A stacked core reads every matrix through that matrix's own payload and writes their F32 rows side by side; its
     output program does the same with their signs."""
-    from b12x.integration.cuteafd.qwen4moe_split import compile_qwen4moe_shared_act_joined_aot
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_input_a8_decode_aot,
         compile_trellis_linear_a8_decode_stacked_aot,
@@ -1112,13 +1121,13 @@ def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
             work.append(("dense_trellis_k6", output, "trellis_output_stacked", params,
                          partial(compile_trellis_output_stacked_aot, **params)))
     if any(stack["stack"] == "shared_gate_up" for stack in stacks):
+        from b12x.integration.cuteafd.qwen4moe_split import compile_qwen4moe_shared_act_joined_aot
         work.append(("dense_trellis_k6", QWEN4MOE_JOINED_ACT, QWEN4MOE_JOINED_ACT, {},
                      compile_qwen4moe_shared_act_joined_aot))
 
 
 def _add_fitq_a8_decode_stacks_live(work, cores, families, existing):
     """Append ``*_live`` twins for every stack of ``A8_DECODE_STACKS`` in ``families`` (#1147)."""
-    from b12x.integration.cuteafd.qwen4moe_split import compile_qwen4moe_shared_act_joined_aot
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_input_a8_decode_aot,
         compile_trellis_linear_a8_decode_stacked_aot,
@@ -1157,6 +1166,7 @@ def _add_fitq_a8_decode_stacks_live(work, cores, families, existing):
             if stem == "shared_gate_up":
                 joined_needed = True
     if joined_needed:
+        from b12x.integration.cuteafd.qwen4moe_split import compile_qwen4moe_shared_act_joined_aot
         joined_live = f"{QWEN4MOE_JOINED_ACT}_live"
         if ("dense_trellis_k6", joined_live) not in existing:
             existing.add(("dense_trellis_k6", joined_live))

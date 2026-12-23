@@ -806,8 +806,51 @@ pub fn trellis_scratch_bytes(
     trunk_rows: usize,
     decode_rows: usize,
 ) -> Result<TrellisScratchBytes> {
+    trellis_scratch_bytes_for_decode(cfg, compact_core, rank, ranks, trunk_rows, decode_rows, false)
+}
+
+/// [`trellis_scratch_bytes`] with explicit FITQ 2.0 dense-core INT8 decode sizing (`#1148`):
+/// when `dense_a8_decode` is `true`, charges `"a8_decode"` inside `"route arena"` for every
+/// non-head trunk & MTP projection (at each `K`'s shared input-step arrival-counter owner width)
+/// and covers the 4-matrix GDP stack (`cover_a8_decode_stack`) in `"route arena"` + `"accumulator"`.
+pub fn trellis_scratch_bytes_for_decode(
+    cfg: &NemoChonkConfig,
+    compact_core: &BTreeMap<String, CoreProjection>,
+    rank: usize,
+    ranks: usize,
+    trunk_rows: usize,
+    decode_rows: usize,
+    dense_a8_decode: bool,
+) -> Result<TrellisScratchBytes> {
     if compact_core.is_empty() {
         return Ok(TrellisScratchBytes::default());
+    }
+    let mut a8_k_owners = BTreeMap::<usize, usize>::new();
+    let mut core_code: Option<(usize, &'static str)> = None;
+    if dense_a8_decode {
+        for (stem, proj) in compact_core {
+            if stem == "output" {
+                continue;
+            }
+            let k = proj.shape[1];
+            let n = proj.stored_outputs;
+            a8_k_owners
+                .entry(k)
+                .and_modify(|v| *v = (*v).max(n))
+                .or_insert(n);
+            if ranks > 1
+                && proj.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input
+                && k % ranks == 0
+            {
+                a8_k_owners
+                    .entry(k / ranks)
+                    .and_modify(|v| *v = (*v).max(n))
+                    .or_insert(n);
+            }
+            if core_code.is_none() && proj.codebook.is_fitq() {
+                core_code = Some((proj.width(), proj.codebook.native_name(proj.bits)));
+            }
+        }
     }
     let mut body: Option<ProjectionScratchLayout> = None;
     let mut head: Option<ProjectionScratchLayout> = None;
@@ -848,7 +891,17 @@ pub fn trellis_scratch_bytes(
         let width = proj.width();
         let fused = ProjectionScratchLayout::has_fused_k8_route(local_k, local_n, side, width);
         let code = proj.codebook.native_name(proj.bits);
-        let layout = ProjectionScratchLayout::for_exact_core(local_k, local_n, rows, fused, code, width)?;
+        let mut layout = ProjectionScratchLayout::for_exact_core(local_k, local_n, rows, fused, code, width)?;
+        if dense_a8_decode && !is_head {
+            let owner_n = a8_k_owners.get(&local_k).copied().unwrap_or(local_n).max(local_n);
+            let a8_bytes = cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(
+                cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS,
+                local_k,
+                owner_n,
+            )
+            .map_err(|err| anyhow::anyhow!("NemoChonk FITQ A8 decode scratch for {stem}: {err}"))?;
+            layout = layout.with_a8_decode(a8_bytes)?;
+        }
         let slot = if is_mtp {
             &mut mtp
         } else if is_head {
@@ -859,6 +912,22 @@ pub fn trellis_scratch_bytes(
         match slot {
             Some(acc) => acc.merge(&layout)?,
             None => *slot = Some(layout),
+        }
+    }
+    if dense_a8_decode {
+        if let (Some(body_layout), Some((bits, book))) = (body.as_mut(), core_code) {
+            if let Some(stack_key) = super::fitq2::gdp_stack_key(cfg, ranks, bits, book) {
+                let stack_rows = head_rows
+                    .min(body_layout.rows)
+                    .min(cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS);
+                let stack_scratch = cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(
+                    cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS,
+                    stack_key.input(),
+                    stack_key.output(),
+                )
+                .map_err(|err| anyhow::anyhow!("NemoChonk FITQ A8 decode GDP stack scratch: {err}"))?;
+                body_layout.cover_a8_decode_stack(stack_rows, stack_key.output(), stack_scratch)?;
+            }
         }
     }
     Ok(TrellisScratchBytes {
@@ -1350,7 +1419,7 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
     let policy = crate::placement::families::nemochonk::check_fitq2_prefill(
         requested, &routed, a8_block,
     )?;
-    if fitq_decode.int8() {
+    if fitq_decode.routed == cuteafd_loader_placement::plan::fitq_decode::Policy::Int8 {
         crate::placement::families::nemochonk::check_fitq2_decode(
             fitq_decode.into(),
             std::path::Path::new("nemochonk"),

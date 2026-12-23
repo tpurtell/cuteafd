@@ -841,6 +841,67 @@ include("{dsv4_rules}")
                 else:
                     self.assertIn(f'--fitq-a8-decode-families;{expect_fams}', stamp)
 
+    def test_fitq_a8_decode_accepts_nemochonk_dense_and_variant_tokens(self):
+        # CMakeLists.txt accepts nemochonk alongside nemochonk_nano/nemochonk_flash while keeping default qwen4moe.
+        lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
+        block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
+        for token in ('nemochonk', 'nemochonk_nano', 'nemochonk_flash', 'qwen4moe;nemochonk'):
+            with self.subTest(token=token), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / 'CMakeLists.txt').write_text(
+                    'cmake_minimum_required(VERSION 3.24)\nproject(probe NONE)\n' + block
+                    + 'file(WRITE "${CMAKE_BINARY_DIR}/value" "${CUTEAFD_FITQ_A8_DECODE}")\n'
+                )
+                result = self.cmake(root, root / 'build', [f'-DCUTEAFD_FITQ_A8_DECODE={token}'])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((root / 'build/value').read_text(), token)
+
+        # dsv4_programs.cmake activates dense --fitq-a8-decode-families nemochonk for any of
+        # nemochonk, nemochonk_nano, or nemochonk_flash when CUTEAFD_ENABLE_NEMOCHONK_AOT=ON,
+        # and activates --live-rows nemochonk on dense_trellis_k6 + nemochonk builds.
+        dsv4_rules = RULES.parent / 'dsv4_programs.cmake'
+        script = f'''
+cmake_minimum_required(VERSION 3.24)
+project(dsv4_nemochonk_a8 NONE)
+set(CUTEAFD_ENABLE_CUDA ON)
+set(CUTEAFD_CUDA_ARCHITECTURES 120 CACHE STRING "test architecture")
+set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON CACHE BOOL "")
+set(CUTEAFD_ENABLE_QWEN4_MOE_AOT ON CACHE BOOL "")
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF CACHE STRING "")
+set(CUTEAFD_FITQ_A8_DECODE "qwen4moe" CACHE STRING "")
+set(CUTEAFD_LIVE_ROW_FAMILIES "" CACHE STRING "")
+set(Python3_EXECUTABLE python3)
+set(CUTEAFD_SPARKINFER_EXPORT_INPUTS "")
+add_custom_target(cuteafd_verify_sparkinfer_source)
+set(CMAKE_CURRENT_SOURCE_DIR "{RULES.parents[2]}")
+include("{dsv4_rules}")
+'''
+        for raw, live_raw, expect_flag, expect_fams, expect_live in (
+            ('', '', False, None, False),
+            ('qwen4moe', '', True, None, False),
+            ('nemochonk', '', True, 'nemochonk', False),
+            ('nemochonk_nano', '', True, 'nemochonk', False),
+            ('nemochonk_flash', 'nemochonk', True, 'nemochonk', True),
+            ('qwen4moe;nemochonk_flash', 'nemochonk', True, 'qwen4moe,nemochonk', True),
+        ):
+            with self.subTest(raw=raw, live_raw=live_raw), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(script)
+                result = self.cmake(root, build, [
+                    f'-DCUTEAFD_FITQ_A8_DECODE={raw}',
+                    f'-DCUTEAFD_LIVE_ROW_FAMILIES={live_raw}',
+                ])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rules = (build / 'build.ninja').read_text()
+                cmd = next(line for line in rules.splitlines()
+                           if 'COMMAND =' in line and 'export_b12x_dsv4_aot.py' in line)
+                self.assertEqual('--fitq-a8-decode' in cmd, expect_flag, cmd)
+                if expect_fams is None:
+                    self.assertNotIn('--fitq-a8-decode-families', cmd)
+                else:
+                    self.assertIn(f'--fitq-a8-decode-families {expect_fams}', cmd)
+                self.assertEqual('--live-rows nemochonk' in cmd, expect_live, cmd)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -2041,3 +2041,116 @@ def test_bind_fitq_abi_geometry_applies_before_export_to_c_plan_capture():
     other_family = bind(p, "qwen4", {"fitq_abi": 1})
     assert other_family is p
 
+
+def test_nemochonk_fitq_a8_decode_stacked_exact_live_and_union_builds(monkeypatch):
+    """#1148 NemoChonk dense FITQ INT8 decode: exact + *_live single & 4-matrix GDP stacks across
+    fq6 and plain8, DSA non-counter-owner Reuse eligibility, union-build hy4f collision safety,
+    <128B names, and zero collateral drift on default/non-NemoChonk exports."""
+    plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
+    tl = sys.modules["b12x.integration.cuteafd.trellis_linear"]
+    tt = sys.modules["b12x.integration.cuteafd.trellis_transform"]
+    tl.compile_trellis_input_a8_decode_aot = lambda **params: ("input_a8_decode", params)
+    tl.compile_trellis_linear_a8_decode_prequant_aot = lambda **params: ("prequant_a8_decode", params)
+    tl.compile_trellis_linear_a8_decode_stacked_aot = lambda **params: ("stacked_a8_decode", params)
+    tt.compile_trellis_output_stacked_aot = lambda **params: ("output_stacked", params)
+
+    caps = sys.modules["_sparkinfer_capabilities"]
+    caps.require_fitq_a8_decode = lambda source=None: None
+    caps.supports_fitq_a8_decode_live = lambda source=None: True
+
+    assert "nemochonk" in plain["FITQ_A8_DECODE_FAMILIES"]
+    assert "nemochonk" in plain["FITQ_A8_DECODE_LIVE_CONSUMERS"]
+    assert plain["FITQ_A8_DECODE_DEFAULT_FAMILIES"] == ("qwen4moe",)
+
+    # 1. Default (qwen4moe alone) leaves a nemochonk-only export untouched.
+    base_progs = plain["programs"](families=("nemochonk",), input_dtype="bf16")
+    work_default = [("dense_trellis_k6", *item) for item in base_progs]
+    manifest_default = {"row_policies": plain["row_policies"](("nemochonk",))}
+    before = list(work_default)
+    plain["add_fitq_a8_decode"](work_default, manifest_default, ("nemochonk",))
+    assert work_default == before
+    assert manifest_default["a8_decode_stacks"] == []
+    assert not any("a8_decode_program" in p for p in manifest_default["row_policies"])
+
+    # 2. Standalone NemoChonk with exact + *_live twins (pre-#1147 live=False vs #1147 live=True).
+    caps.supports_fitq_a8_decode_live = lambda source=None: False
+    work_exact = [("dense_trellis_k6", *item) for item in base_progs]
+    manifest_exact = {"row_policies": plain["row_policies"](("nemochonk",))}
+    plain["add_fitq_a8_decode"](
+        work_exact, manifest_exact, ("nemochonk",), a8_families=("nemochonk",), live_families=("nemochonk",),
+    )
+    added_exact = work_exact[len(base_progs):]
+    # 15 distinct K * 2 books = 30 single inputs; 36 body shapes * 2 books = 72 single cores;
+    # 4 GDP stacks * (2 inputs + 2 cores + 1 output) = 20 stack programs => 122 exact total.
+    assert len(added_exact) == 122
+    assert not any(suf.endswith("_live") for _, suf, *_ in added_exact)
+    assert not any("qwen4moe_shared_act_joined" in suf for _, suf, *_ in added_exact)
+
+    caps.supports_fitq_a8_decode_live = lambda source=None: True
+    work_full = [("dense_trellis_k6", *item) for item in base_progs]
+    manifest_full = {"row_policies": plain["row_policies"](("nemochonk",))}
+    plain["add_fitq_a8_decode"](
+        work_full, manifest_full, ("nemochonk",), a8_families=("nemochonk",), live_families=("nemochonk",),
+    )
+    added_full = work_full[len(base_progs):]
+    assert len(added_full) == 244  # 122 exact + 122 _live
+    assert [e[:3] for e in added_full[:122]] == [e[:3] for e in added_exact]
+    live_entries = added_full[122:]
+    assert len(live_entries) == 122
+    assert all(suf.endswith("_live") and params.get("live_rows") is True for _, suf, _, params, _ in live_entries)
+    full_names = [f"{fam}_{suf}" for fam, suf, *_ in work_full]
+    assert len(full_names) == len(set(full_names))
+    assert all(len(name.encode("utf-8")) < 128 for name in full_names), [
+        n for n in full_names if len(n.encode("utf-8")) >= 128
+    ]
+
+    # Verify all 4 GDP stacks across both fitq_q4k6 and fitq_plain8 (8 stack records).
+    stacks = manifest_full["a8_decode_stacks"]
+    assert len(stacks) == 8
+    assert {(s["stack"], s["input_features"], tuple(s["output_widths"]), s["bits"], s["codebook"], s["input_owner"])
+            for s in stacks} == {
+        ("flash_gdp_qkvg", 5632, (5120, 15360, 7680, 2560), 6, "fitq_q4k6", 30720),
+        ("flash_gdp_qkvg", 5632, (5120, 15360, 7680, 2560), 8, "fitq_plain8", 30720),
+        ("flash_gdp_qkvg_tp2", 5632, (2560, 7680, 3840, 1280), 6, "fitq_q4k6", 15360),
+        ("flash_gdp_qkvg_tp2", 5632, (2560, 7680, 3840, 1280), 8, "fitq_plain8", 15360),
+        ("nano_gdp_qkvg", 3072, (3072, 9216, 4608, 1536), 6, "fitq_q4k6", 18432),
+        ("nano_gdp_qkvg", 3072, (3072, 9216, 4608, 1536), 8, "fitq_plain8", 18432),
+        ("nano_gdp_qkvg_tp2", 3072, (1536, 4608, 2304, 768), 6, "fitq_q4k6", 9216),
+        ("nano_gdp_qkvg_tp2", 3072, (1536, 4608, 2304, 768), 8, "fitq_plain8", 9216),
+    }
+
+    # Verify K=5632 and K=3072 owners are dense_up (22528 / 12288) so DSA wq/wk/wv are non-counter-owners.
+    cores_exact = {suf: params for _, suf, op, params, _ in added_exact
+                   if op == "trellis_linear_fitq_a8_decode_prequant"}
+    for book_sfx in ("fitq_q4k6", "fitq_plain8_k8"):
+        assert cores_exact[f"trellis_nemochonk_flash_dense_up_{book_sfx}_a8_decode"]["counter_owner"] is True
+        assert cores_exact[f"trellis_nemochonk_flash_dsa_q_{book_sfx}_a8_decode"]["counter_owner"] is False
+        assert cores_exact[f"trellis_nemochonk_flash_dsa_kv_{book_sfx}_a8_decode"]["counter_owner"] is False
+        assert cores_exact[f"trellis_nemochonk_nano_dense_up_{book_sfx}_a8_decode"]["counter_owner"] is True
+        assert cores_exact[f"trellis_nemochonk_nano_dsa_q_{book_sfx}_a8_decode"]["counter_owner"] is False
+        assert cores_exact[f"trellis_nemochonk_nano_dsa_kv_{book_sfx}_a8_decode"]["counter_owner"] is False
+    # LM heads stay 16-bit only.
+    for row in manifest_full["row_policies"]:
+        if row["shape"].endswith(plain["LM_HEADS"]):
+            assert "a8_decode_program" not in row and "a8_decode_input" not in row
+
+    # 3. Union build (`hy4f` + `nemochonk`) preserves hy4f-owned shared geometries AND emits all 8 NemoChonk stacks.
+    union_progs = plain["programs"](families=("hy4f", "nemochonk"), input_dtype="bf16")
+    work_union = [("dense_trellis_k6", *item) for item in union_progs]
+    manifest_union = {"row_policies": plain["row_policies"](("hy4f", "nemochonk"))}
+    plain["add_fitq_a8_decode"](
+        work_union, manifest_union, ("hy4f", "nemochonk"),
+        a8_families=("nemochonk",), live_families=("nemochonk",),
+    )
+    assert len(manifest_union["a8_decode_stacks"]) == 8
+    union_names = {suf for _, suf, *_ in work_union}
+    assert "trellis_hy4f_gate_dsa_tp2_fitq_q4k6_a8_decode" in union_names
+    assert "trellis_hy4f_gate_dsa_tp2_fitq_q4k6_a8_decode_live" in union_names
+    assert "trellis_nemochonk_nano_gdp_qkvg_fitq_q4k6_a8_decode_live" in union_names
+    # bind_fitq_abi tags every FITQ linear (including stacked a8_decode + *_live) with fitq_abi=1.
+    plain["bind_fitq_abi"](work_union, manifest_union)
+    assert manifest_union["fitq_abi"] == 1
+    for _, suf, op, params, _ in work_union:
+        if op.startswith("trellis_linear") and params.get("codebook", "").startswith("fitq_"):
+            assert params.get("fitq_abi") == 1, suf
+

@@ -45,7 +45,7 @@ pub struct Args {
     /// `EXL3_PREFILL`: FITQ/EXL3 prefill precision (`auto` selects Spark A16 on NemoChonk, `exact`, or `int8`).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: fitq_prefill::Request,
-    /// `EXL3_DECODE`: opt-in FITQ 2.0 paired routed INT8 decode on RTX with `rtx:int8`; `auto` (default) decodes at 16 bits.
+    /// `EXL3_DECODE`: opt-in FITQ 2.0 INT8 decode on RTX (`core:int8` stacked dense core, `rtx:int8` paired routed experts, or `int8` both); `auto` (default) decodes at 16 bits.
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: fitq_decode::Request,
     /// `DECODE_ROWS`: decode/verify rows per step (`auto` = 64, or 64 / 128).

@@ -595,6 +595,9 @@ impl<'a> NemoChonkExecution<'a> {
             let sm_count = device.run(|| library.sm_count())? as usize;
             let drafter = gdp.commit_operands().is_ok();
             let (decode, prefill, commit) = device.run(|| {
+                let dense_a8_decode = resolved.core_mode.is_fitq2_native()
+                    && resolved.fitq_decode.core
+                        == cuteafd_loader_placement::plan::fitq_decode::Policy::Int8;
                 let trellis = resolved
                     .core_mode
                     .is_trellis()
@@ -603,9 +606,11 @@ impl<'a> NemoChonkExecution<'a> {
                             rank_idx,
                             device,
                             programs,
+                            cfg,
                             &weights,
                             body_rows,
                             decode_rows,
+                            dense_a8_decode,
                         )
                         .map(Rc::new)
                     })

@@ -372,6 +372,37 @@ impl ProjectionScratchLayout {
         self.bytes()?;
         Ok(self)
     }
+    /// Room for a stacked INT8 decode launch (`#1148`) of `rows` (`1..=64`) and `n` total outputs
+    /// in a shared prefill+decode slot whose INT8 decode scratch lives in `"a8_decode"` (sharing
+    /// `"route arena"` with `"partial"`): grows `"a8_decode"` to `bytes` and `"accumulator"` to
+    /// `rows * n * 4` without multiplying by the slot's prefill row capacity.
+    pub fn cover_a8_decode_stack(&mut self, rows: usize, n: usize, bytes: usize) -> Result<()> {
+        ensure!(
+            (1..=cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS).contains(&rows)
+                && rows <= self.rows
+                && n > 0
+                && n % 128 == 0
+                && bytes > 0
+                && bytes % 256 == 0
+                && self.extents.contains_key("partial"),
+            "stacked FITQ A8 decode scratch geometry"
+        );
+        let accumulator = rows
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .context("stacked A8 decode accumulator overflow")?;
+        let acc = self
+            .extents
+            .get_mut("accumulator")
+            .context("stacked FITQ A8 decode without a slot accumulator")?;
+        *acc = (*acc).max(accumulator);
+        self.extents
+            .entry("a8_decode")
+            .and_modify(|v| *v = (*v).max(bytes))
+            .or_insert(bytes);
+        self.bytes()?;
+        Ok(())
+    }
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         ensure!(self.rows == other.rows, "dense trellis scratch row capacities differ");
         ensure!(
@@ -606,6 +637,68 @@ mod tests {
         assert_eq!(wide, want);
         wide.cover_a8_stack(1024, 256)?;
         assert_eq!(wide, want, "a narrower stack fits");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stacked_a8_decode_launch_covers_route_arena_and_decode_accumulator_without_prefill_inflation() -> Result<()> {
+        // Prefill-sized shared slot (rows = 4096): 64-row GDP stack (N = 30720) must NOT inflate
+        // accumulator to 4096 * 30720 * 4 and must share `"route arena"` with `"partial"`.
+        let mut prefill_slot = ProjectionScratchLayout::new_with_fused(5632, 22528, 4096, false)?;
+        let before_packed = prefill_slot.packed_bytes()?;
+        let stack_bytes = cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, 5632, 30720)?;
+        prefill_slot.cover_a8_decode_stack(64, 30720, stack_bytes)?;
+        assert_eq!(prefill_slot.extents["a8_decode"], stack_bytes);
+        assert_eq!(prefill_slot.extents["accumulator"], 4096 * 22528 * 4);
+        let storage = prefill_slot.storage()?;
+        assert_eq!(storage.route_offsets["a8_decode"], 0);
+        assert_eq!(storage.route_offsets["partial"], 0);
+        assert_eq!(prefill_slot.packed_bytes()?, before_packed, "zero prefill-slot overhead");
+
+        // Decode-sized shared slot (rows = 64): widens `"accumulator"` to `64 * 30720 * 4` and
+        // `"route arena"` to `max(partial, stack_bytes)`.
+        let mut decode_slot = ProjectionScratchLayout::new_with_fused(5632, 22528, 64, false)?;
+        decode_slot.cover_a8_decode_stack(64, 30720, stack_bytes)?;
+        assert_eq!(decode_slot.extents["a8_decode"], stack_bytes);
+        assert_eq!(decode_slot.extents["accumulator"], 64 * 30720 * 4);
+        assert_eq!(
+            decode_slot.storage()?.owners["route arena"],
+            decode_slot.extents["partial"].max(stack_bytes)
+        );
+
+        // Narrower stack fits without shrinking.
+        let saved = decode_slot.clone();
+        decode_slot.cover_a8_decode_stack(32, 1024, 512)?;
+        assert_eq!(decode_slot, saved);
+
+        // Invalid rows/alignment/layout fail closed.
+        for (rows, n, bytes) in [
+            (0usize, 30720, stack_bytes),
+            (65, 30720, stack_bytes),
+            (64, 0, stack_bytes),
+            (64, 100, stack_bytes),
+            (64, 30720, 0),
+            (64, 30720, 128),
+        ] {
+            assert!(
+                ProjectionScratchLayout::new_with_fused(5632, 22528, 64, false)?
+                    .cover_a8_decode_stack(rows, n, bytes)
+                    .is_err(),
+                "rows={rows} n={n} bytes={bytes}"
+            );
+        }
+        assert!(
+            ProjectionScratchLayout::new_with_fused(5632, 22528, 32, false)?
+                .cover_a8_decode_stack(64, 30720, stack_bytes)
+                .is_err(),
+            "rows > self.rows must fail closed"
+        );
+        assert!(
+            ProjectionScratchLayout::new_static(5632, 22528, 64)?
+                .cover_a8_decode_stack(64, 30720, stack_bytes)
+                .is_err(),
+            "static layout lacking partial must fail closed"
+        );
         Ok(())
     }
     #[test]

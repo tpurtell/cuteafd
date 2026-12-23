@@ -22,7 +22,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{DType, ExpertActivation};
-use cuteafd_ffi::dense_trellis::{validate_fitq_abi, DenseTrellisPolicy, TrellisDType};
+use cuteafd_ffi::dense_trellis::{
+    package_a8_stack, package_a8_stack_live, validate_fitq_abi,
+    validate_package_a8_decode_live_striped, validate_package_a8_decode_striped, A8StackKey,
+    DenseTrellisPolicy, TrellisDType, FITQ_A8_DECODE_MAX_ROWS,
+};
 use cuteafd_loader_io::{
     formats::{
         dense_trellis::TrellisSide,
@@ -553,12 +557,94 @@ fn validate_exact_record(
     })
 }
 
+/// Stacked FITQ INT8 decode key for NemoChonk's 4-matrix GDP ingress (`wq, wk, wv, wo_gate`)
+/// at `ranks` (`1` or `2`), `bits` (`6` or `8`), and native `codebook` (`fitq_q4k6` / `fitq_plain8`).
+/// Returns `None` when `cfg` has no GDP blocks or the local widths are not H128-aligned.
+pub fn gdp_stack_key(
+    cfg: &NemoChonkConfig,
+    ranks: usize,
+    bits: usize,
+    codebook: &str,
+) -> Option<A8StackKey> {
+    if ranks == 0 || !cfg.blocks.iter().any(|b| matches!(b.mixer, BlockMixer::Gdp)) {
+        return None;
+    }
+    let g = &cfg.gdp;
+    let widths = [g.q_dim(), g.k_dim(), g.v_dim(), g.out_dim()];
+    if widths.iter().any(|&w| w % ranks != 0) {
+        return None;
+    }
+    let local_widths = widths.into_iter().map(|w| w / ranks).collect();
+    A8StackKey::new(cfg.dim, local_widths, bits, codebook)
+}
+
+/// Verify that every GDP block's four ingress matrices (`wq, wk, wv, wo_gate`) share one
+/// FITQ 2.0 `sign_in` record, which [`cuteafd_ffi::dense_trellis::A8Stack`] requires to fuse
+/// their input rotation without altering per-matrix bits.
+pub fn check_stack_signs(
+    cfg: &NemoChonkConfig,
+    sign_in: &BTreeMap<String, String>,
+) -> Result<()> {
+    for block in &cfg.blocks {
+        if !matches!(block.mixer, BlockMixer::Gdp) {
+            continue;
+        }
+        let m = block.mixer_sublayer;
+        let leaves = ["wq", "wk", "wv", "wo_gate"];
+        let first_stem = format!("layers.{m}.attention.{}", leaves[0]);
+        let first = sign_in.get(&first_stem).with_context(|| {
+            format!("{first_stem}: missing FITQ 2.0 sign_in record for stacked GDP INT8 decode")
+        })?;
+        for leaf in &leaves[1..] {
+            let stem = format!("layers.{m}.attention.{leaf}");
+            let cur = sign_in.get(&stem).with_context(|| {
+                format!("{stem}: missing FITQ 2.0 sign_in record for stacked GDP INT8 decode")
+            })?;
+            ensure!(
+                cur == first,
+                "{stem}: stacked GDP INT8 decode requires one shared sign_in across \
+                 (wq, wk, wv, wo_gate), found {cur:?} beside {first:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verify [`check_stack_signs`] directly against a parsed FITQ 2.0 checkpoint [`Manifest`].
+pub fn check_manifest_stack_signs(cfg: &NemoChonkConfig, manifest: &Manifest) -> Result<()> {
+    let mut sign_in = BTreeMap::new();
+    for block in &cfg.blocks {
+        if !matches!(block.mixer, BlockMixer::Gdp) {
+            continue;
+        }
+        let m = block.mixer_sublayer;
+        for leaf in ["wq", "wk", "wv", "wo_gate"] {
+            let stem = format!("layers.{m}.attention.{leaf}");
+            let weight = format!("{stem}.weight");
+            let rec = manifest.records.get(&weight).with_context(|| {
+                format!("{weight}: missing FITQ 2.0 record for stacked GDP INT8 decode")
+            })?;
+            let Kind::Linear { sign_in: rec_sign, .. } = &rec.kind else {
+                bail!(
+                    "{weight}: expected FITQ 2.0 Linear record for stacked GDP INT8 decode, found {:?}",
+                    rec.kind
+                );
+            };
+            sign_in.insert(stem, rec_sign.clone());
+        }
+    }
+    check_stack_signs(cfg, &sign_in)
+}
+
 /// Validated native FITQ 2.0 catalog for one NemoChonk checkpoint.
 #[derive(Debug)]
 pub struct Fitq2Catalog {
     pub core_mode: CoreNumericsMode,
     pub core_marker: u32,
     pub core_projections: BTreeMap<String, CoreProjection>,
+    /// Compact core `stem` -> FITQ 2.0 `sign_in` record name (used to validate shared input signs
+    /// for stacked GDP INT8 decode and DSA input reuse).
+    pub core_sign_in: BTreeMap<String, String>,
     pub routed_manifest: V41Exl3Manifest,
     /// The routed programs the trunk binds (#1053): the decoder pair when the shared planner's
     /// paired layout serves every sublayer, otherwise the slot class of their codes.
@@ -629,8 +715,13 @@ impl Fitq2Catalog {
         let core_bits = u8::try_from(core_width(core_marker as usize))
             .context("NemoChonk FITQ 2.0 core width overflows u8")?;
         let core_mode = CoreNumericsMode::from_fitq2(core_bits, CoreView::Original)?;
+        let mut core_sign_in = BTreeMap::new();
         for stem in core_projections.keys() {
-            accounted.insert(format!("{stem}.weight"));
+            let weight = format!("{stem}.weight");
+            if let Some(Record { kind: Kind::Linear { sign_in, .. }, .. }) = manifest.records.get(&weight) {
+                core_sign_in.insert(stem.clone(), sign_in.clone());
+            }
+            accounted.insert(weight);
         }
 
         // 2. Validate every sparse MoE sublayer's ungated clamped_relu2 routed experts (w1, w2).
@@ -873,6 +964,7 @@ impl Fitq2Catalog {
             core_mode,
             core_marker,
             core_projections,
+            core_sign_in,
             routed_manifest,
             routed,
             has_mtp,
@@ -1518,7 +1610,7 @@ pub fn verify_fitq2_routed_manifest_for(
     };
     let policy =
         crate::placement::families::nemochonk::check_fitq2_prefill(requested, &routed, a8_block)?;
-    if fitq_decode.int8() {
+    if fitq_decode.routed == fitq_decode::Policy::Int8 {
         crate::placement::families::nemochonk::check_fitq2_decode(
             fitq_decode.into(),
             Path::new("nemochonk"),
@@ -1569,7 +1661,7 @@ pub fn verify_fitq2_routed_manifest_for(
         Some(cap) => programs.a8_decode(cap),
         None => {
             ensure!(
-                !fitq_decode.int8(),
+                fitq_decode.routed != fitq_decode::Policy::Int8,
                 "NemoChonk FITQ 2.0 int8 decode manifest lacks capacity"
             );
             false
@@ -2707,6 +2799,91 @@ pub fn verify_fitq2_program_bank(
                  expected ABI 1 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
             );
             verified_dense_programs.insert(fused_name);
+        }
+        if decode.core == fitq_decode::Policy::Int8 && !is_head {
+            let bundle = validate_package_a8_decode_striped(
+                &manifest,
+                k,
+                n,
+                side,
+                width,
+                book,
+                req.decode_rows,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "PROGRAMS.json has invalid NemoChonk FITQ 2.0 dense INT8 decode programs for \
+                     [N={n}, K={k}], side={side}, K{width}, {book} (rows={}): {err}",
+                    req.decode_rows
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "PROGRAMS.json lacks NemoChonk FITQ 2.0 dense INT8 decode programs for \
+                     [N={n}, K={k}], side={side}, K{width}, {book} (rows={}); \
+                     build with nemochonk, nemochonk_nano, or nemochonk_flash in \
+                     CUTEAFD_FITQ_A8_DECODE or set EXL3_DECODE=exact",
+                    req.decode_rows
+                )
+            })?;
+            verified_dense_programs.extend(bundle.programs);
+            if let Some(live_bundle) = validate_package_a8_decode_live_striped(
+                &manifest,
+                k,
+                n,
+                side,
+                width,
+                book,
+                req.decode_rows,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "PROGRAMS.json has invalid or partial NemoChonk FITQ 2.0 dense INT8 decode \
+                     _live twin for [N={n}, K={k}], side={side}, K{width}, {book} (rows={}): {err}",
+                    req.decode_rows
+                )
+            })? {
+                verified_dense_programs.extend(live_bundle.programs);
+            }
+        }
+    }
+    if decode.core == fitq_decode::Policy::Int8 {
+        check_stack_signs(cfg, &catalog.core_sign_in)?;
+        let width = core_width(catalog.core_marker as usize);
+        let book = Exl3Codebook::FitqF32.native_name(catalog.core_marker as usize);
+        if let Some(stack_key) = gdp_stack_key(cfg, req.rtx_gpus, width, book) {
+            let stack_rows = req.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
+            let bundle = package_a8_stack(&manifest, &stack_key, stack_rows)
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "PROGRAMS.json has invalid NemoChonk FITQ 2.0 stacked GDP INT8 decode \
+                         record for K{} N{:?} ({book}): {err}",
+                        stack_key.input(),
+                        stack_key.widths()
+                    )
+                })?
+                .with_context(|| {
+                    format!(
+                        "PROGRAMS.json lacks NemoChonk FITQ 2.0 stacked GDP INT8 decode programs \
+                         for K{} N{:?} ({book}); build with nemochonk, nemochonk_nano, or \
+                         nemochonk_flash in CUTEAFD_FITQ_A8_DECODE or set EXL3_DECODE=exact",
+                        stack_key.input(),
+                        stack_key.widths()
+                    )
+                })?;
+            verified_dense_programs.extend(bundle.programs);
+            if let Some(live_bundle) = package_a8_stack_live(&manifest, &stack_key, stack_rows)
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "PROGRAMS.json has invalid or partial NemoChonk FITQ 2.0 stacked GDP INT8 \
+                         decode _live twins for K{} N{:?} ({book}): {err}",
+                        stack_key.input(),
+                        stack_key.widths()
+                    )
+                })?
+            {
+                verified_dense_programs.extend(live_bundle.programs);
+            }
         }
     }
 
