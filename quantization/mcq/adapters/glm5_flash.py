@@ -203,7 +203,7 @@ class _Experts:
 
     def capture(self, stage, chunk, weights, gamma, workspace):
         # All routed-expert stages (gate_proj/up_proj and down_proj) weight observations by native
-        # routing weight gamma so H_nat = sum_t g_t^2 x_t x_t^T (recovery passes ones).
+        # routing weight gamma so H_nat = sum_t g_t^2 x_t x_t^T (stage-1 prior passes unit ones).
         if stage == 0:
             scaled = workspace.scaled_in[:len(chunk)]
             torch.mul(chunk, gamma[:, None], out=scaled)
@@ -616,24 +616,12 @@ class Adapter:
             chunk_rows=CHUNK_ROWS)
 
     def routes(self, module, context):
-        """The native unsorted top eight and per-token rank-k cutoff in the bias-corrected score space."""
+        """The native unsorted top eight and their FP32 routing weights."""
         gate = module.mlp.gate
         for _, record in context.state["mlp"].records("normalized", device=context.device):
             hidden = record["normalized"].reshape(-1, self.width)
-            logits, gamma, ids = gate(hidden)
-            choice = logits.sigmoid() + gate.e_score_correction_bias
-            yield hidden, ids, gamma, calibrate.route_cutoff(choice, ids)
-
-    def cold_scores(self, module, context):
-        """Score only cold experts in GLM Flash's bias-corrected sigmoid ranking space."""
-        gate = module.mlp.gate
-
-        def score(inputs, cold):
-            weight = gate.weight[cold].float()
-            bias = gate.e_score_correction_bias[cold].float()
-            for chunk in inputs.split(CHUNK_ROWS):
-                yield F.linear(chunk.float(), weight).sigmoid() + bias
-        return score
+            _, gamma, ids = gate(hidden)
+            yield hidden, ids, gamma
 
     def expert_math(self, module, context):
         return _Experts(self._layer_prefix(self._index(context.unit)), self.width,

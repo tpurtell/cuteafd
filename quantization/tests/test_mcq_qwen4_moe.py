@@ -744,7 +744,8 @@ else:
         assert store.index(first) == before
         assert store.raw("head", "lm_head", "ABC")["count"] == sum(tiny.PROMPTS)
         group = next(g for g in store.index("mtp")["groups"].values() if g["routed"])
-        assert store.raw("mtp", group["names"][0], "AD")["count"] == 64
+        natural = sum(group["slices"][t]["count"] for t in "AD")
+        assert store.raw("mtp", group["names"][0], "AD")["count"] == natural + 64
         assert placed == {unit for unit in store.journal.sealed if unit.startswith("layer-") or unit == "mtp"}
         # Compare the replayed unit, lm_head and drafter with an uninterrupted source pass
         # containing only A+D. Its ordinary unfused rows and bank never see B, C or E.
@@ -782,8 +783,8 @@ else:
             return
         bank = calibrate.ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit),
                                     experts=spec.count, width=spec.width, top_k=spec.top_k, device="cpu",
-                                    minimum=calibrate.min_expert_rows(contract, spec.width),
-                                    scorer=adapter.cold_scores(module, context), input_dtype=spec.input_dtype)
+                                    prior_weight=calibrate.prior_rows(contract, spec.width),
+                                    input_dtype=spec.input_dtype)
         math = adapter.expert_math(module, context)
         weights = {}
         experts = module.block.mlp.experts
@@ -791,9 +792,15 @@ else:
             gate, up = experts.gate_up_proj[expert].chunk(2)
             weights[expert] = dict(gate_proj=gate, up_proj=up, down_proj=experts.down_proj[expert])
         buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
+        shared_prior = calibrate.global_input_hessian(bank.inputs, contract=contract)
+        prior_indices = calibrate.uniform_prior_indices(len(bank.inputs), calibrate.prior_samples(contract),
+                                                        bank.inputs.device)
         for stage, parts in enumerate(spec.stages):
-            reference = encode.capture_stage(bank, list(weights), weights, stage, parts, math=math,
-                                             contract=contract, buffers=buffers, workspace=workspace)
+            reference = encode.capture_stage(
+                bank, list(weights), weights, stage, parts, math=math, contract=contract,
+                buffers=buffers, workspace=workspace,
+                shared_prior=shared_prior if stage == 0 else None,
+                prior_indices=prior_indices if stage > 0 else None)
             for expert, raw in reference.items():
                 compare(math.name(expert, parts[0]), raw)
 
@@ -884,8 +891,7 @@ else:
                     flat = seen["normalized"].reshape(-1, tiny.WIDTH)
                     logits, weights, chosen = mlp.gate(flat)
                     # The record's routes are the router's on its MoE input, as routes() computed them.
-                    cutoff = calibrate.route_cutoff(logits.float(), chosen)
-                    for ours, theirs in zip(seen["routes"], (chosen, weights.float(), cutoff), strict=True):
+                    for ours, theirs in zip(seen["routes"], (chosen, weights.float()), strict=True):
                         assert ours.dtype == theirs.dtype and torch.equal(ours, theirs), unit
                     routed = mlp.experts(flat, chosen, weights)
                     ours = adapter._forward(layer, hidden, ids, {key: seen[key] for key in ("attention", "normalized")},
@@ -1249,10 +1255,12 @@ else:
                 count = sum(len(ids) - int(unit == "mtp") for row, ids in zip(records, prompts)
                             if row["tranche"] in variant)
                 assert sum(row[0] for row in evidence["route_rows"]) == spec.top_k * count
-                for natural, augmented, identity in evidence["route_rows"]:
-                    assert natural + augmented + identity == max(contract.min_expert_rows, natural)
-                    if natural >= contract.min_expert_rows:
-                        assert augmented == identity == 0
+                alpha = calibrate.prior_rows(contract, spec.width)
+                expected_prior = min(alpha, count)
+                expected_identity = max(0, alpha - count)
+                for natural, prior, identity in evidence["route_rows"]:
+                    assert prior == expected_prior and identity == expected_identity
+                    assert natural + prior + identity == natural + alpha
                 if mix:
                     assert set(decisions[m.name] for m in mix.layers[unit]) == set(widths)
                     assert sum(evidence["expert_uses"].values()) == spec.top_k * count

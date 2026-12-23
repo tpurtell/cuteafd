@@ -329,24 +329,12 @@ class Adapter:
                                     chunk_rows=CHUNK_ROWS)
 
     def routes(self, module, context):
-        """The vendor's native unsorted top eight and per-token rank-k cutoff by the corrected ranking."""
+        """The vendor's native unsorted top eight and their FP32 routing weights."""
         gate = module.layer.mlp.gate
         for _, record in context.state["mlp"].records("normalized", device=context.device):
             hidden = record["normalized"].reshape(-1, self.width)
-            logits, gamma, ids = gate(hidden)
-            ranking = logits.sigmoid() + gate.e_score_correction_bias
-            yield hidden, ids, gamma, calibrate.route_cutoff(ranking, ids)
-
-    def cold_scores(self, module, context):
-        """Score only cold experts in Ergo's bias-corrected sigmoid ranking space."""
-        gate = module.layer.mlp.gate
-
-        def score(inputs, cold):
-            weight = gate.weight[cold].float()
-            bias = gate.e_score_correction_bias[cold].float()
-            for chunk in inputs.split(CHUNK_ROWS):
-                yield F.linear(chunk.float(), weight).sigmoid() + bias
-        return score
+            _, gamma, ids = gate(hidden)
+            yield hidden, ids, gamma
 
     def expert_math(self, module, context):
         return _Experts(f"layers.{module.index}.", self.width, self.intermediate,

@@ -471,9 +471,6 @@ class Adapter:
     def routes(self, module, context):
         raise NotImplementedError("Muse-Glimmer is dense-only and has no routed experts")
 
-    def cold_scores(self, module, context):
-        raise NotImplementedError("Muse-Glimmer is dense-only and has no routed experts")
-
     def expert_math(self, module, context):
         raise NotImplementedError("Muse-Glimmer is dense-only and has no routed experts")
 

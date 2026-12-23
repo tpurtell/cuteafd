@@ -1,4 +1,4 @@
-"""Low-row recovery for a group-limited router: eligibility, margin admission and contract (CPU)."""
+"""Group-limited router eligibility and unified smooth global prior contract (CPU)."""
 from pathlib import Path
 import sys
 
@@ -38,57 +38,23 @@ def test_group_eligibility_keeps_the_groups_with_the_best_top_two_sums():
             grouped.group_eligibility(choice, **bad)
 
 
-def test_grouped_margin_recovery_admits_only_eligible_tokens_and_ranks_by_margin():
-    scores, choice, eligible, ids, gamma = grouped_batch()
+def test_grouped_routes_use_unified_smooth_global_prior_and_legacy_recovery_is_removed():
+    assert not hasattr(grouped, "RECOVERY_CONTRACT")
+    assert not hasattr(grouped, "group_eligible_choice")
+    scores, _, eligible, ids, gamma = grouped_batch()
     hidden = torch.randn(len(scores), 16, generator=torch.Generator().manual_seed(2))
-    cutoff = calibrate.route_cutoff(choice, ids)
-    masked_choice = grouped.group_eligible_choice(choice, groups=8, topk_group=4, group_top=2, ids=ids)
-    assert torch.equal(masked_choice.isneginf(), ~eligible)
-
-    def grouped_scorer(inputs, cold):
-        for chunk in masked_choice[:, cold].split(64):
-            yield chunk
-
-    def ungrouped_scorer(inputs, cold):
-        for chunk in choice[:, cold].split(64):
-            yield chunk
-
-    bank = calibrate.ExpertBank([(hidden, ids, gamma, cutoff)], tokens=len(scores), width=16, experts=128, top_k=8,
-                                device="cpu", minimum=64, scorer=grouped_scorer,
-                                recovery_contract=grouped.RECOVERY_CONTRACT)
-    ungrouped = calibrate.ExpertBank([(hidden, ids, gamma, cutoff)], tokens=len(scores), width=16, experts=128, top_k=8,
-                                     device="cpu", minimum=64, scorer=ungrouped_scorer)
-    escaped = 0
+    bank = calibrate.ExpertBank([(hidden, ids, gamma)], tokens=len(scores), width=16, experts=128, top_k=8,
+                                device="cpu", prior_weight=64)
+    receipts = list(bank.receipts())
+    assert len(receipts) == 128
     for expert in range(128):
-        nat_rows, _, rec_rows, identity = bank.selection(expert)
-        rec_r, rec_m = bank.recovered(expert)
-        assert torch.equal(rec_r, rec_rows)
-        if len(rec_rows):
-            # Every recovered token must keep this expert's group and not be a native hit.
-            assert bool(eligible[rec_rows, expert].all())
-            assert not bool((ids[rec_rows] == expert).any())
-            expected_margins = choice[rec_rows, expert] - cutoff[rec_rows]
-            torch.testing.assert_close(rec_m, expected_margins, rtol=0, atol=0)
-            # Check exact brute-force ordering of eligible unrouted tokens.
-            nat_set = set(nat_rows.tolist())
-            pool = [t for t in range(len(scores)) if eligible[t, expert] and t not in nat_set]
-            ranked = sorted(pool, key=lambda t: (-float(choice[t, expert] - cutoff[t]), t))
-            deficit = 64 - len(nat_rows)
-            assert rec_rows.tolist() == ranked[:deficit]
-            assert identity == max(0, deficit - len(pool))
-            # Check whether ungrouped recovery would have picked an ineligible token for this expert.
-            u_rows, _ = ungrouped.recovered(expert)
-            escaped += int((~eligible[u_rows, expert]).sum())
-    assert escaped > 0
-
-
-def test_grouped_choice_reduces_to_ungrouped_for_one_group_and_fails_closed():
-    scores, choice, eligible, ids, _ = grouped_batch()
-    one_group = grouped.group_eligible_choice(choice, groups=1, topk_group=1, group_top=2, ids=ids)
-    assert torch.equal(one_group, choice)
-    stray = ids.clone()
-    stray[5, 0] = int((~eligible[5]).nonzero()[0])
-    with pytest.raises(ValueError, match="outside its token's eligible router groups"):
-        grouped.group_eligible_choice(choice, groups=8, topk_group=4, group_top=2, ids=stray)
-    assert grouped.RECOVERY_CONTRACT == "group-eligible-router-margin-top-deficit-normalized-blend-v3"
-    assert grouped.RECOVERY_CONTRACT != calibrate.RECOVERY_CONTRACT
+        nat_rows, nat_gamma = bank.natural(expert)
+        if len(nat_rows):
+            assert bool(eligible[nat_rows, expert].all())
+            assert bool((ids[nat_rows] == expert).any(dim=1).all())
+            assert nat_gamma.shape == (len(nat_rows),)
+        row = receipts[expert]
+        assert row["natural_rows"] == len(nat_rows)
+        assert row["prior_rows"] == 64 and row["identity_rows"] == 0
+        assert row["effective_rows"] == len(nat_rows) + 64
+        assert row["prior_contract"] == calibrate.PRIOR_CONTRACT

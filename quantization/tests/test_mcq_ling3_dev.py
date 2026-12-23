@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import calibrate, cli, grouped, naming, source as sourcing
+from mcq import calibrate, cli, naming, source as sourcing
 from mcq.adapters import ling3
 import mcq_ling3_tiny as tiny
 from test_mcq_ling3 import package_files, package_name, peak_bytes
@@ -69,13 +69,13 @@ def test_kill_mid_layer_then_restart_is_byte_identical_subprocess(reference, sna
     layers = lambda r: [json.loads(path.read_text()) | dict(evidence=None)
                         for path in sorted((r / "journal/layers").iterdir())]
     assert layers(tmp_path / "root") == layers(reference_root)
-    default, ours = calibrate.RECOVERY_CONTRACT.encode(), grouped.RECOVERY_CONTRACT
+    legacy, ours = b"margin-top-deficit", calibrate.PRIOR_CONTRACT
     for run_root, run_output in ((tmp_path / "root", tmp_path / "output" / name), (reference_root, reference_output)):
         metrics = {path.stem: json.loads(path.read_text()) for path in (run_root / "journal/metrics" / name).iterdir()}
         routed = [f"layer-{index:02d}" for index in range(1, 6)]
         assert all(len(metrics[n]) == 3 * 32 for n in routed) and unit in routed
-        assert {row["recovery_contract"] for n in routed for row in metrics[n]} == {ours}
+        assert {row["prior_contract"] for n in routed for row in metrics[n]} == {ours}
         assert ours in (run_output / "per-module-errors.csv").read_text()
         persisted = [path for base in (run_root, run_output) for path in base.rglob("*")
                      if path.is_file() and path.suffix != ".safetensors"]
-        assert len(persisted) > 20 and not any(default in path.read_bytes() for path in persisted)
+        assert len(persisted) > 20 and not any(legacy in path.read_bytes() for path in persisted)
