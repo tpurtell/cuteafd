@@ -2749,3 +2749,40 @@ def test_a_lossless_set_that_is_not_passed_is_a_quality_failure(gate, status):
     assert result['status'] == status and result['failing'] == ([] if gate == 'pass' else ['c1'])
     row = {'status': 'fail', 'lossless_set': result}
     assert (cards.classify(row, True) == 'quality') == (status != 'pass')
+
+
+def test_pair_power_limits_follow_gpu_and_metric():
+    def gpu(uuid, lo, hi):
+        return dict(uuid=uuid, power_limit_w=dict(min=lo, max=hi))
+
+    rows = [_ab_row(arm, 1) for arm in ('off', 'on')]
+    for row in rows:
+        row['sweep C16'] = 100
+        row['prompt_identity']['sweep C16'] = 'p'
+        row['sweep'] = [dict(c=16, phase='levels', thermal={})]
+    rows[0]['sweep'][0]['thermal']['gpus'] = [gpu('a', 430, 440), gpu('b', 405, 415)]
+
+    def flags(*devices):
+        rows[1]['sweep'][0]['thermal']['gpus'] = devices
+        summary = cards.build_repeat_summary(rows, ['off', 'on'], 1, 1)
+        return [(f['metric'], f['repeats']) for f in summary['confounded']
+                if f['kind'] == 'power_limit_mismatch_repeats']
+
+    assert flags(gpu('b', 425, 425), gpu('a', 425, 425)) == [('sweep C16', [1])]
+    assert not flags(gpu('b', 405, 415), gpu('a', 440, 445))
+    assert not flags(gpu('c', 425, 425), gpu('a', None, 425))
+    assert not flags()
+
+
+def test_pair_power_limits_skip_unmatched_attempts():
+    rows = [_retry_row('off', 1, [(0, 100), (0, 100)]), _retry_row('on', 1, [(1, 101), (0, 101)])]
+    for row, watts in zip(rows, (400, 425)):
+        row['sweep'] = [dict(c=1, windows=[
+            dict(window=i, thermal=dict(gpus=[dict(uuid='a', power_limit_w=dict(min=w, max=w))]))
+            for i, w in enumerate((watts, 425), 1)
+        ])]
+    metric = 'sweep C1'
+    wp = cards.matched_window_pair(*rows, metric)
+    assert not cards._power_limit_mismatch(*rows, metric, wp)
+    rows[0]['sweep'][0]['windows'][1]['thermal']['gpus'][0]['power_limit_w'] = dict(min=400, max=400)
+    assert cards._power_limit_mismatch(*rows, metric, wp)
