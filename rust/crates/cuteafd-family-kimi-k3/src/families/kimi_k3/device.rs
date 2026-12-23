@@ -3946,7 +3946,38 @@ mod packing_inventory_tests {
             }
         };
 
-        // 1. Add Glimmer FITQ2-K6 row_policies + A8 decode + #1147 *_a8_decode_live twins.
+        let policy_key = |row: &serde_json::Value| {
+            (
+                row["input_features"].as_u64(),
+                row["output_features"].as_u64(),
+                row["sharded_side"].as_u64(),
+                row.get("bits").and_then(serde_json::Value::as_u64).unwrap_or(6),
+                row["codebook"].as_str().map(str::to_owned),
+            )
+        };
+        let upsert_policy = |policies: &mut Vec<serde_json::Value>, row: serde_json::Value| {
+            let key = policy_key(&row);
+            let mut merged = false;
+            policies.retain_mut(|existing| {
+                if policy_key(existing) != key {
+                    return true;
+                }
+                if merged {
+                    return false;
+                }
+                let dst = existing.as_object_mut().expect("row policy object");
+                for (k, v) in row.as_object().expect("row policy object") {
+                    dst.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                merged = true;
+                true
+            });
+            if !merged {
+                policies.push(row);
+            }
+        };
+
+        // 1. Upsert Glimmer FITQ2-K6 row_policies + A8 decode + #1147 *_a8_decode_live twins.
         let glimmer_shapes: &[(&str, u64, u64, u64, &str)] = &[
             ("glimmer_q", 6656, 4096, 1, "bf16"),
             ("glimmer_kv", 6656, 256, 1, "bf16"),
@@ -3969,7 +4000,7 @@ mod packing_inventory_tests {
                 let a8_program = format!("{native_program}_a8");
                 let a8_decode_input = format!("trellis_input_k{k}_fitq_q4k6_a8_decode");
                 let a8_decode_program = format!("{native_program}_a8_decode");
-                policies.push(serde_json::json!({
+                upsert_policy(policies, serde_json::json!({
                     "shape": shape,
                     "input_features": k,
                     "output_features": n,
@@ -3982,6 +4013,15 @@ mod packing_inventory_tests {
                     "a8_decode_input": a8_decode_input,
                     "a8_decode_program": a8_decode_program,
                 }));
+                let row = policies.iter()
+                    .find(|p| policy_key(p) == (Some(k), Some(n), Some(side), 6, Some("fitq_q4k6".to_owned())))
+                    .context("upserted glimmer policy")?;
+                let native_input = row["native_input"].as_str().context("native_input")?.to_owned();
+                let native_program = row["native_program"].as_str().context("native_program")?.to_owned();
+                let output_program = row["output_program"].as_str().context("output_program")?.to_owned();
+                let a8_program = row["a8_program"].as_str().context("a8_program")?.to_owned();
+                let a8_decode_input = row["a8_decode_input"].as_str().context("a8_decode_input")?.to_owned();
+                let a8_decode_program = row["a8_decode_program"].as_str().context("a8_decode_program")?.to_owned();
                 push_program(format!("dense_trellis_k6_{native_input}"),
                     serde_json::json!({"features": k, "max_rows": 4096, "exact_row_cap": 2147483647}));
                 push_program(format!("dense_trellis_k6_{native_program}"),
@@ -4054,10 +4094,18 @@ mod packing_inventory_tests {
                         let fused = format!("trellis_{shape}_{book}_k8_fused");
                         row["bits"] = serde_json::json!(8);
                         row["fused_program"] = serde_json::json!(fused);
+                    }
+                    upsert_policy(policies, row);
+                    let upserted = policies.iter()
+                        .find(|p| policy_key(p) == (Some(k), Some(131072), Some(1), bits, Some(book.to_owned())))
+                        .context("upserted nemochonk split head policy")?;
+                    let native_input = upserted["native_input"].as_str().context("native_input")?.to_owned();
+                    let native_program = upserted["native_program"].as_str().context("native_program")?.to_owned();
+                    let output_program = upserted["output_program"].as_str().context("output_program")?.to_owned();
+                    if let Some(fused) = upserted.get("fused_program").and_then(serde_json::Value::as_str) {
                         push_program(format!("dense_trellis_k6_{fused}"),
                             serde_json::json!({"bits": 8, "codebook": book, "exact_row_cap": 129, "decode_route_thresholds": []}));
                     }
-                    policies.push(row);
                     push_program(format!("dense_trellis_k6_{native_input}"),
                         serde_json::json!({"features": k, "max_rows": 4096, "exact_row_cap": 2147483647}));
                     push_program(format!("dense_trellis_k6_{native_program}"),
@@ -4068,14 +4116,34 @@ mod packing_inventory_tests {
             }
         }
 
-        // 4. Add Qwen4MoE a8_decode_stacks (shared_gate_up + qkv_index) + joined act + #1147 live twins.
-        let mut stacks = Vec::new();
+        // 4. Upsert Qwen4MoE a8_decode_stacks (shared_gate_up + qkv_index) + joined act + #1147 live twins.
+        let stack_key = |row: &serde_json::Value| {
+            (
+                row["input_features"].as_u64(),
+                row["output_widths"].clone(),
+                row["bits"].as_u64(),
+                row["codebook"].as_str().map(str::to_owned),
+            )
+        };
+        let mut stacks: Vec<serde_json::Value> = union["families"]["dense_trellis_k6"]
+            .get("a8_decode_stacks")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut upsert_stack = |row: serde_json::Value| {
+            let key = stack_key(&row);
+            if !stacks.iter().any(|s| stack_key(s) == key) {
+                stacks.push(row);
+            }
+        };
         for (book, bits, suffix) in [("fitq_q4k6", 6u64, ""), ("fitq_plain8", 8u64, "_k8")] {
             let sg_in = format!("trellis_input_k2048_{book}_a8_decode");
             let sg_core = format!("trellis_qwen4moe_shared_gate_up_{book}{suffix}_a8_decode");
             let sg_out = "trellis_output_qwen4moe_shared_gate_up".to_owned();
-            stacks.push(serde_json::json!({
-                "stack": "shared_gate_up", "input_features": 2048, "output_widths": [512, 512],
+            upsert_stack(serde_json::json!({
+                "stack": cuteafd_ffi::dense_trellis::SHARED_GATE_UP_STACK,
+                "input_features": cuteafd_ffi::dense_trellis::SHARED_GATE_UP_INPUT,
+                "output_widths": cuteafd_ffi::dense_trellis::SHARED_GATE_UP_WIDTHS,
                 "bits": bits, "codebook": book, "input_program": sg_in, "input_owner": 8192,
                 "core_program": sg_core, "output_program": sg_out,
             }));
@@ -4091,7 +4159,7 @@ mod packing_inventory_tests {
             let qkv_in = format!("trellis_input_qwen4moe_qkv_index_{book}_a8_decode");
             let qkv_core = format!("trellis_qwen4moe_qkv_index_{book}{suffix}_a8_decode");
             let qkv_out = "trellis_output_qwen4moe_qkv_index".to_owned();
-            stacks.push(serde_json::json!({
+            upsert_stack(serde_json::json!({
                 "stack": "qkv_index", "input_features": 2048, "output_widths": [8192, 512, 512, 640],
                 "bits": bits, "codebook": book, "input_program": qkv_in, "input_owner": 9856,
                 "core_program": qkv_core, "output_program": qkv_out,
@@ -4121,21 +4189,57 @@ mod packing_inventory_tests {
         super::super::context::validate_manifest_decode_buckets(&union)?;
 
         // Fail closed: dropping a8_decode declaration from a Glimmer policy while its program remains exported.
-        let mut dropped_glimmer_a8 = union.clone();
-        let glimmer_q = dropped_glimmer_a8["families"]["dense_trellis_k6"]["row_policies"]
-            .as_array_mut().unwrap().iter_mut()
-            .find(|p| p["shape"] == "glimmer_q").unwrap()
-            .as_object_mut().unwrap();
-        glimmer_q.remove("a8_decode_input");
-        glimmer_q.remove("a8_decode_program");
-        assert!(validate_manifest_packing_inventory(&dropped_glimmer_a8).is_err());
+        // Also re-upsert the same Glimmer policy onto a clone (simulating an installed manifest that already
+        // contains Glimmer) to prove no duplicate row can shadow the negative mutation.
+        let glimmer_q_key = (Some(6656), Some(4096), Some(1), 6u64, Some("fitq_q4k6".to_owned()));
+        let mut with_reupserted_glimmer = union.clone();
+        upsert_policy(
+            with_reupserted_glimmer["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap(),
+            serde_json::json!({
+                "shape": "glimmer_q", "input_features": 6656, "output_features": 4096,
+                "sharded_side": 1, "codebook": "fitq_q4k6",
+                "native_input": "trellis_input_k6656_bf16_fitq2",
+                "native_program": "trellis_glimmer_q_fitq_q4k6",
+                "output_program": "trellis_output_n4096_bf16",
+                "a8_program": "trellis_glimmer_q_fitq_q4k6_a8",
+                "a8_decode_input": "trellis_input_k6656_fitq_q4k6_a8_decode",
+                "a8_decode_program": "trellis_glimmer_q_fitq_q4k6_a8_decode",
+            }),
+        );
+        for mut dropped_glimmer_a8 in [union.clone(), with_reupserted_glimmer] {
+            let mut matches: Vec<_> = dropped_glimmer_a8["families"]["dense_trellis_k6"]["row_policies"]
+                .as_array_mut().unwrap().iter_mut()
+                .filter(|p| policy_key(p) == glimmer_q_key)
+                .collect();
+            assert_eq!(matches.len(), 1, "expected exactly one glimmer_q fitq_q4k6 row policy");
+            let glimmer_q = matches[0].as_object_mut().unwrap();
+            assert!(glimmer_q.remove("a8_decode_input").is_some(), "glimmer_q must declare a8_decode_input");
+            let removed_core = glimmer_q.remove("a8_decode_program")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .expect("glimmer_q must declare a8_decode_program");
+            let err = format!("{:#}", validate_manifest_packing_inventory(&dropped_glimmer_a8).unwrap_err());
+            let removed_full = format!("dense_trellis_k6_{removed_core}");
+            let (required_part, classified_part) = err.split_once(", classified ")
+                .unwrap_or_else(|| panic!("expected required/classified diff in Kimi inventory error, got: {err}"));
+            assert!(
+                err.contains("Kimi packing inventory mismatch")
+                    && required_part.contains(&removed_full)
+                    && !classified_part.contains(&removed_full),
+                "dropping glimmer_q a8_decode must fail Kimi packing check naming {removed_full}, got: {err}"
+            );
+        }
 
         // Fail closed: dropping shared_gate_up from a8_decode_stacks while joined act & stack programs remain exported.
         let mut dropped_shared_stack = union.clone();
         dropped_shared_stack["families"]["dense_trellis_k6"]["a8_decode_stacks"]
             .as_array_mut().unwrap()
-            .retain(|s| s["stack"] != "shared_gate_up");
-        assert!(validate_manifest_packing_inventory(&dropped_shared_stack).is_err());
+            .retain(|s| s["stack"] != cuteafd_ffi::dense_trellis::SHARED_GATE_UP_STACK);
+        let err = format!("{:#}", validate_manifest_packing_inventory(&dropped_shared_stack).unwrap_err());
+        assert!(
+            err.contains("Kimi packing inventory mismatch")
+                && err.contains(cuteafd_ffi::dense_trellis::SHARED_GATE_UP_JOINED_ACT),
+            "dropping shared_gate_up stack must fail Kimi packing check, got: {err}"
+        );
 
         // Fail closed: exporting qwen4moe_shared_act_joined without any shared_gate_up stack.
         let mut stray_joined = dropped_shared_stack.clone();
@@ -4143,7 +4247,12 @@ mod packing_inventory_tests {
             let name = p["name"].as_str().unwrap_or("");
             !name.contains("qwen4moe_shared_gate_up")
         });
-        assert!(validate_manifest_packing_inventory(&stray_joined).is_err());
+        let err = format!("{:#}", validate_manifest_packing_inventory(&stray_joined).unwrap_err());
+        assert!(
+            err.contains("Kimi packing inventory mismatch")
+                && err.contains(cuteafd_ffi::dense_trellis::SHARED_GATE_UP_JOINED_ACT),
+            "stray joined act must fail Kimi packing check, got: {err}"
+        );
 
         // Fail closed: unexpected non-live Kimi or dense_trellis_k6 programs.
         for bad_name in [

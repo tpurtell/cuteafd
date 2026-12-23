@@ -30,7 +30,8 @@ const A8_FUSED: &[&str] = &["x", "suh", "payload", "scratch", "output"];
 mod a8_stack;
 pub use a8_stack::{
     declared_programs as a8_stack_declared_programs, package_a8_stack, A8Stack, A8StackBuffers,
-    A8StackBundle, A8StackKey, SHARED_GATE_UP_JOINED_ACT,
+    A8StackBundle, A8StackKey, SHARED_GATE_UP_INPUT, SHARED_GATE_UP_JOINED_ACT,
+    SHARED_GATE_UP_STACK, SHARED_GATE_UP_WIDTHS,
 };
 
 /// Split-K partial tiles the FITQ A8 GEMM keeps (`_fitq_a8._A8_SK_MAX_TILES`).
