@@ -77,16 +77,21 @@ fn admits_shared_gate_up_joined_act(stack: &str, key: &A8StackKey) -> Result<boo
     Ok(true)
 }
 
-/// Every full `dense_trellis_k6_*` program name declared by `families.dense_trellis_k6.a8_decode_stacks`
-/// (each stack's `input_program`, `core_program`, `output_program`, plus [`SHARED_GATE_UP_JOINED_ACT`]
-/// when a `"shared_gate_up"` stack matches the exact `shared_gate_up` geometry). Absent
-/// `a8_decode_stacks` yields an empty set; malformed, duplicate, or mislabeled stack records fail
-/// closed.
-pub fn declared_programs(family: &serde_json::Value) -> Result<std::collections::BTreeSet<String>> {
-    let mut names = std::collections::BTreeSet::new();
-    let Some(stacks) = family.get("a8_decode_stacks") else { return Ok(names) };
+struct StackRecord {
+    key: A8StackKey,
+    programs: [String; 3],
+    owner: usize,
+    admits_joined_act: bool,
+}
+
+/// Parses and validates every row in `families.dense_trellis_k6.a8_decode_stacks`.
+/// Returns `Ok(None)` when `a8_decode_stacks` is absent; malformed, duplicate, or mislabeled
+/// records fail closed.
+fn parse_records(family: &serde_json::Value) -> Result<Option<Vec<StackRecord>>> {
+    let Some(stacks) = family.get("a8_decode_stacks") else { return Ok(None) };
     let rows = stacks.as_array().ok_or(BAD)?;
     let mut seen_keys = std::collections::BTreeSet::new();
+    let mut parsed = Vec::with_capacity(rows.len());
     for row in rows {
         let stack = row["stack"].as_str().filter(|s| !s.is_empty()).ok_or(BAD)?;
         let input = row["input_features"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
@@ -97,18 +102,37 @@ pub fn declared_programs(family: &serde_json::Value) -> Result<std::collections:
         let codebook = row["codebook"].as_str().ok_or(BAD)?;
         let key = A8StackKey::new(input, widths, bits, codebook).ok_or(BAD)?;
         let admits_joined_act = admits_shared_gate_up_joined_act(stack, &key)?;
-        if !seen_keys.insert(key) {
+        if !seen_keys.insert(key.clone()) {
             return Err(DenseTrellisError::Invalid("duplicate stacked FITQ INT8 decode record"));
         }
         let owner = row["input_owner"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
         if owner == 0 || owner % 128 != 0 {
             return Err(BAD);
         }
-        for field in ["input_program", "core_program", "output_program"] {
-            let stem = row[field].as_str().filter(|s| !s.is_empty()).ok_or(BAD)?;
-            names.insert(format!("dense_trellis_k6_{stem}"));
-        }
-        if admits_joined_act {
+        let name = |field: &str| {
+            row[field]
+                .as_str()
+                .filter(|stem| !stem.is_empty())
+                .map(|stem| format!("dense_trellis_k6_{stem}"))
+                .ok_or(BAD)
+        };
+        let programs = [name("input_program")?, name("core_program")?, name("output_program")?];
+        parsed.push(StackRecord { key, programs, owner, admits_joined_act });
+    }
+    Ok(Some(parsed))
+}
+
+/// Every full `dense_trellis_k6_*` program name declared by `families.dense_trellis_k6.a8_decode_stacks`
+/// (each stack's `input_program`, `core_program`, `output_program`, plus [`SHARED_GATE_UP_JOINED_ACT`]
+/// when a `"shared_gate_up"` stack matches the exact `shared_gate_up` geometry). Absent
+/// `a8_decode_stacks` yields an empty set; malformed, duplicate, or mislabeled stack records fail
+/// closed.
+pub fn declared_programs(family: &serde_json::Value) -> Result<std::collections::BTreeSet<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    let Some(records) = parse_records(family)? else { return Ok(names) };
+    for rec in records {
+        names.extend(rec.programs);
+        if rec.admits_joined_act {
             names.insert(SHARED_GATE_UP_JOINED_ACT.to_owned());
         }
     }
@@ -117,19 +141,8 @@ pub fn declared_programs(family: &serde_json::Value) -> Result<std::collections:
 
 /// The stack's row in the package's `a8_decode_stacks`: its three program names and the input step's owner width.
 fn record(family: &serde_json::Value, key: &A8StackKey) -> Result<Option<([String; 3], usize)>> {
-    let Some(stacks) = family.get("a8_decode_stacks") else { return Ok(None) };
-    let mut rows = stacks.as_array().ok_or(BAD)?.iter().filter(|row| row["input_features"].as_u64() == Some(key.input as u64)
-        && row["output_widths"] == serde_json::json!(key.widths) && row["bits"].as_u64() == Some(key.bits as u64)
-        && row["codebook"].as_str() == Some(&key.codebook));
-    let Some(row) = rows.next() else { return Ok(None) };
-    if rows.next().is_some() { return Err(DenseTrellisError::Invalid("duplicate stacked FITQ INT8 decode record")); }
-    if let Some(stack) = row["stack"].as_str() {
-        admits_shared_gate_up_joined_act(stack, key)?;
-    }
-    let name = |field: &str| row[field].as_str().filter(|name| !name.is_empty())
-        .map(|name| format!("dense_trellis_k6_{name}")).ok_or(BAD);
-    let owner = row["input_owner"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
-    Ok(Some(([name("input_program")?, name("core_program")?, name("output_program")?], owner)))
+    let Some(records) = parse_records(family)? else { return Ok(None) };
+    Ok(records.into_iter().find(|rec| &rec.key == key).map(|rec| (rec.programs, rec.owner)))
 }
 
 /// Checks the three program records against the stack and each other; returns their row capacity and scratch.
@@ -518,5 +531,42 @@ mod tests {
         });
         let names = declared_programs(&json!({"a8_decode_stacks": [other_label]})).unwrap();
         assert!(!names.contains(SHARED_GATE_UP_JOINED_ACT));
+    }
+
+    #[test]
+    fn runtime_package_a8_stack_rejects_missing_non_string_or_empty_stack_label() {
+        let key = key();
+        let ok = manifest(&key, 8192);
+        assert!(package_a8_stack(&ok, &key, 64).unwrap().is_some());
+        assert!(!declared_programs(&ok["families"]["dense_trellis_k6"]).unwrap().is_empty());
+
+        // Missing `stack` field.
+        let mut missing = ok.clone();
+        missing["families"]["dense_trellis_k6"]["a8_decode_stacks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("stack");
+        assert!(
+            package_a8_stack(&missing, &key, 64).is_err(),
+            "missing stack label must fail closed in package_a8_stack"
+        );
+        assert!(
+            declared_programs(&missing["families"]["dense_trellis_k6"]).is_err(),
+            "missing stack label must fail closed in declared_programs"
+        );
+
+        // Non-string (null, integer, bool, array, object) and empty `""` `stack` labels.
+        for bad_label in [json!(null), json!(42), json!(true), json!(["s"]), json!({}), json!("")] {
+            let mut bad = ok.clone();
+            bad["families"]["dense_trellis_k6"]["a8_decode_stacks"][0]["stack"] = bad_label.clone();
+            assert!(
+                package_a8_stack(&bad, &key, 64).is_err(),
+                "stack={bad_label} must fail closed in package_a8_stack"
+            );
+            assert!(
+                declared_programs(&bad["families"]["dense_trellis_k6"]).is_err(),
+                "stack={bad_label} must fail closed in declared_programs"
+            );
+        }
     }
 }
