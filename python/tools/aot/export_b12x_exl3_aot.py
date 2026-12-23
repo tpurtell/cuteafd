@@ -21,7 +21,8 @@ import re
 
 import _pinned_sparkinfer
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_CLAMPED_PAIR_A8_GEOMETRIES, FITQ_K4_PAIR, FITQ_Q_BITS,
+    FITQ_Q_CODES,
     FITQ_SLOT_CLASSES, fitq_slot_arguments,
 )
 
@@ -684,10 +685,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                     caps.require_routed_ungated_clamped_relu2_fitq()
                 if not broadcast_suh:
                     raise ValueError("FITQ Q WS A8 requires one SUH for every expert (no PerExpertGU)")
-                # GLM Flash uses the same gated WS kernel as Qwen4, with
-                # the gate/up input clamp enabled before SiLU (#828).
+                # GLM Flash and Hy4-flash use the same gated WS kernel as Qwen4,
+                # with the gate/up input clamp enabled before SiLU (#828).
                 # Dimensions alone do not identify a model’s activation policy.
-                if fitq_q_geometry == "glmf":
+                if fitq_q_geometry in FITQ_CLAMPED_PAIR_A8_GEOMETRIES:
                     valid_act = activation == "silu" and swiglu_limit == 10.0
                 else:
                     valid_act = (
@@ -1246,7 +1247,7 @@ def main() -> None:
                         help="A8: the routed FITQ INT8 decode (capacities 1, 16 and 64, packed routes)")
     parser.add_argument("--shared-fc1-rotation", action="store_true",
                         help="A8: one INT8 row per token for both FC1 projections (needs one SUH for every expert)")
-    parser.add_argument("--fitq-q-geometry", help="FITQ Q coordinator A8 geometry (glmf requires the SiLU clamp at 10)")
+    parser.add_argument("--fitq-q-geometry", help="FITQ Q coordinator A8 geometry (glmf and hy4f require the SiLU clamp at 10)")
     parser.add_argument("--broadcast-suh", action="store_true",
                         help="A8: one INT8 row per token and FC1 projection (needs one SUH for every expert)")
     decode = parser.add_mutually_exclusive_group()
