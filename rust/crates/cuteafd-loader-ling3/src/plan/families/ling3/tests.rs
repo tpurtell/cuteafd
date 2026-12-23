@@ -339,6 +339,18 @@ fn solve(gpus: usize, sparks: usize, s: &recipe::Settings, spark_bytes: u64) -> 
     recipe::solve(model.cfg(), &inv, s, budgets(gpus, sparks, spark_bytes))
 }
 
+/// The engine's allocation tests use the same generated checkpoint and fixed budgets
+/// as the planner tests, with the requested wave shape and optional NextN layer.
+pub fn staging_case(gpus: usize, record: cuteafd_core::MlaKvLayout, prefill: p::PrefillShape, mtp: bool)
+    -> Result<(Ling3Config, p::ResolvedPlan), p::Refusal> {
+    let cfg = cfg();
+    let mut s = settings(&cfg, 16, 0, 64, record);
+    s.pool = Some(cfg.max_position);
+    s.prefill = prefill;
+    s.mtp = mtp;
+    Ok((cfg, solve(gpus, 2, &s, 110 * GIB)?))
+}
+
 fn owner(plan: &p::ResolvedPlan, id: &str) -> u64 {
     plan.facts.allocations.iter().find(|a| a.id == id).unwrap_or_else(|| panic!("{id} not charged")).bytes
 }
