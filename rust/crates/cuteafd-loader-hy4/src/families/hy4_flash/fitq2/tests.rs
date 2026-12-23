@@ -7,6 +7,8 @@ use cuteafd_loader_placement::plan::checkpoint::CoreView;
 use super::super::weight_layout::target_arenas;
 use super::*;
 use crate::placement::families::hy4_flash::layer_modes;
+use crate::plan::families::hy4_flash::Hy4Flash;
+use cuteafd_loader_plan::plan::family::Family;
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 
 fn package() -> &'static CheckpointView {
@@ -59,6 +61,111 @@ fn every_record_of_a_full_package_has_one_role() -> Result<()> {
     // Signs: one per dense matrix, vision's 162 count as unused; per routed layer one gate/up and 512 down.
     assert_eq!(counts["signs"], (3 * 42 + 3 + 5 * 41) + 62 + 1 + 41 * 513);
     assert_eq!(counts["unused"], 1 + 162);
+    Ok(())
+}
+
+/// Names, types and shapes from the headers of the published Hy4-flash package: layer 0 (dense), 1 (sparse, with
+/// Engram), the attention of 2 (sliding window), the drafter and the globals; of a numbered group the first.
+#[test]
+fn shapes_are_those_of_the_published_package() -> Result<()> {
+    const PUBLISHED: &[(&str, &str, &[usize], &str)] = &[
+        ("model.layers.0.", "F32", &[8], "hc_attn_layer.hc_pre.hc_base hc_mlp_layer.hc_pre.hc_base"),
+        ("model.layers.0.", "F32", &[8, 12288], "hc_attn_layer.hc_pre.hc_fn hc_mlp_layer.hc_pre.hc_fn"),
+        ("model.layers.0.", "F32", &[2], "hc_attn_layer.hc_pre.hc_scale hc_mlp_layer.hc_pre.hc_scale"),
+        ("model.layers.0.", "BF16", &[3072], "input_layernorm.weight mlp.post_fc2_norm.weight \
+            post_attention_layernorm.weight"),
+        ("model.layers.0.", "BF16", &[3072, 13824], "mlp.down_proj.weight"),
+        ("model.layers.0.", "BF16", &[13824, 3072], "mlp.gate_proj.weight mlp.up_proj.weight"),
+        ("model.layers.1.", "BF16", &[3072], "engram_layer.key_projs.0.bias engram_layer.norm_key.0.weight \
+            engram_layer.norm_query.0.weight engram_layer.unified_per_hc_scales.0 engram_layer.unified_pre_gamma \
+            engram_layer.value_proj.bias input_layernorm.weight mlp.combine_output_norm.weight \
+            post_attention_layernorm.weight self_attn.post_proj_norm.weight"),
+        ("model.layers.1.", "BF16", &[3072, 1536], "engram_layer.key_projs.0.weight \
+            engram_layer.value_proj.weight mlp.routed_expert_up_proj.weight mlp.shared_experts.down_proj.weight"),
+        ("model.layers.1.", "BF16", &[96], "engram_layer.lookup_per_head_norms.0.weight"),
+        ("model.layers.1.", "I32", &[120818], "engram_layer.lookup_table"),
+        ("model.layers.1.", "F32", &[8], "hc_attn_layer.hc_pre.hc_base hc_mlp_layer.hc_pre.hc_base"),
+        ("model.layers.1.", "F32", &[8, 12288], "hc_attn_layer.hc_pre.hc_fn hc_mlp_layer.hc_pre.hc_fn"),
+        ("model.layers.1.", "F32", &[2], "hc_attn_layer.hc_pre.hc_scale hc_mlp_layer.hc_pre.hc_scale"),
+        ("model.layers.1.", "F32", &[512], "mlp.gate.e_score_correction_bias"),
+        ("model.layers.1.", "BF16", &[512, 3072], "mlp.gate.weight"),
+        ("model.layers.1.", "BF16", &[1536, 3072], "mlp.routed_expert_down_proj.weight \
+            mlp.shared_experts.gate_proj.weight mlp.shared_experts.up_proj.weight"),
+        ("model.layers.1.", "BF16", &[16, 3072], "self_attn.compressed_indexer.head_weight_projection.weight"),
+        ("model.layers.1.", "F32", &[4, 128], "self_attn.compressed_indexer.intra_group_ape"),
+        ("model.layers.1.", "F32", &[128, 128], "self_attn.compressed_indexer.key_gate_projection.weight \
+            self_attn.compressed_indexer.key_value_projection.weight"),
+        ("model.layers.1.", "F32", &[128], "self_attn.compressed_indexer.key_norm.weight"),
+        ("model.layers.1.", "BF16", &[2048, 1024], "self_attn.compressed_indexer.query_projection.weight"),
+        ("model.layers.1.", "BF16", &[128], "self_attn.compressed_indexer.token_key_norm.weight"),
+        ("model.layers.1.", "BF16", &[128, 3072], "self_attn.compressed_indexer.token_key_projection.weight"),
+        ("model.layers.1.", "BF16", &[512], "self_attn.kv_a_layernorm.weight"),
+        ("model.layers.1.", "BF16", &[576, 3072], "self_attn.kv_a_proj_with_mqa.weight"),
+        ("model.layers.1.", "BF16", &[14336, 512], "self_attn.kv_b_proj.weight"),
+        ("model.layers.1.", "F32", &[32], "self_attn.learnable_sink_param"),
+        ("model.layers.1.", "BF16", &[8192, 3072], "self_attn.linear_gate.weight"),
+        ("model.layers.1.", "BF16", &[3072, 8192], "self_attn.o_proj.weight"),
+        ("model.layers.1.", "BF16", &[1024], "self_attn.q_a_layernorm.weight"),
+        ("model.layers.1.", "BF16", &[1024, 3072], "self_attn.q_a_proj.weight"),
+        ("model.layers.1.", "BF16", &[8192, 1024], "self_attn.q_b_proj.weight"),
+        ("model.layers.2.self_attn.", "BF16", &[512], "kv_a_layernorm.weight"),
+        ("model.layers.2.self_attn.", "BF16", &[576, 3072], "kv_a_proj_with_mqa.weight"),
+        ("model.layers.2.self_attn.", "BF16", &[28672, 512], "kv_b_proj.weight"),
+        ("model.layers.2.self_attn.", "F32", &[64], "learnable_sink_param"),
+        ("model.layers.2.self_attn.", "BF16", &[16384, 3072], "linear_gate.weight"),
+        ("model.layers.2.self_attn.", "BF16", &[3072, 16384], "o_proj.weight"),
+        ("model.layers.2.self_attn.", "BF16", &[3072], "post_proj_norm.weight"),
+        ("model.layers.2.self_attn.", "BF16", &[1024], "q_a_layernorm.weight"),
+        ("model.layers.2.self_attn.", "BF16", &[1024, 3072], "q_a_proj.weight"),
+        ("model.layers.2.self_attn.", "BF16", &[16384, 1024], "q_b_proj.weight"),
+        ("model.dfly_layers.0.", "BF16", &[3072], "input_layernorm.weight post_attention_layernorm.weight \
+            self_attn.post_proj_norm.weight"),
+        ("model.dfly_layers.0.", "BF16", &[3072, 9216], "mlp.down_proj.weight"),
+        ("model.dfly_layers.0.", "BF16", &[9216, 3072], "mlp.gate_proj.weight mlp.up_proj.weight"),
+        ("model.dfly_layers.0.", "BF16", &[512], "self_attn.kv_a_layernorm.weight"),
+        ("model.dfly_layers.0.", "BF16", &[576, 3072], "self_attn.kv_a_proj_with_mqa.weight"),
+        ("model.dfly_layers.0.", "BF16", &[14336, 512], "self_attn.kv_b_proj.weight"),
+        ("model.dfly_layers.0.", "BF16", &[32], "self_attn.learnable_sink_param"),
+        ("model.dfly_layers.0.", "BF16", &[8192, 3072], "self_attn.linear_gate.weight"),
+        ("model.dfly_layers.0.", "BF16", &[3072, 8192], "self_attn.o_proj.weight"),
+        ("model.dfly_layers.0.", "BF16", &[1024], "self_attn.q_a_layernorm.weight"),
+        ("model.dfly_layers.0.", "BF16", &[1024, 3072], "self_attn.q_a_proj.weight"),
+        ("model.dfly_layers.0.", "BF16", &[8192, 1024], "self_attn.q_b_proj.weight"),
+        ("model.dfly_layers.mtp_fusion.", "BF16", &[3072, 6144], "eh_proj.weight"),
+        ("model.dfly_layers.mtp_fusion.", "BF16", &[3072], "enorm.weight gate hnorm.weight"),
+        ("model.dfly_layers.hidden_correction.", "BF16", &[3072, 3072], "down_proj.weight"),
+        ("model.dfly_layers.hidden_correction.", "BF16", &[3072], "embed_norm.weight hidden_norm.weight"),
+        ("model.dfly_layers.hidden_correction.", "BF16", &[3072, 6144], "gate_proj.weight up_proj.weight"),
+        ("model.dfly_layers.final_norm.", "BF16", &[3072], "weight"),
+        ("model.hc_head.", "F32", &[4], "hc_head_base"),
+        ("model.hc_head.", "F32", &[4, 12288], "hc_head_fn"),
+        ("model.hc_head.", "F32", &[1], "hc_head_scale"),
+        ("model.embed_tokens.", "BF16", &[120832, 3072], "weight"),
+        ("model.norm.", "BF16", &[3072], "weight"),
+        ("lm_head.", "BF16", &[120832, 3072], "weight"),
+    ];
+    let cfg = &catalog().cfg;
+    let target = expected_target(cfg)?;
+    let drafter = draft::tensor_shapes(cfg, &Hy4DflyConfig::from_hf(&fixture::config(), cfg)?.unwrap());
+    let mut found = 0;
+    for (prefix, dtype, shape, names) in PUBLISHED {
+        for name in names.split_whitespace().map(|name| format!("{prefix}{name}")) {
+            let (want, storage) = match drafter.get(&name) {
+                Some(shape) => (shape, "BF16"),
+                None => {
+                    let tensor = target.get(&name).with_context(|| name.clone())?;
+                    (&tensor.shape, match tensor.storage {
+                        Storage::F32 => "F32",
+                        Storage::I32 => "I32",
+                        Storage::Bf16 | Storage::MappedEngram => "BF16",
+                    })
+                }
+            };
+            assert_eq!((want.as_slice(), storage), (*shape, *dtype), "{name}");
+            found += 1;
+        }
+    }
+    assert_eq!(found, 97);
     Ok(())
 }
 
@@ -332,6 +439,11 @@ fn slices_and_views_have_hand_computed_sizes() -> Result<()> {
     assert_eq!((key.view.as_str(), key.offset), ("model.layers.11.engram_layer.key_projs.packed.weight", 2 * 3072 * 1536 * 2));
     assert_eq!(key.source.local_shape, [3072, 1536]);
     assert_eq!(decoded("model.layers.11.engram_layer.value_proj.weight").view, "model.layers.11.engram_layer.value_proj.weight");
+
+    // The plan's slices: attention split over two cards, or whole layers on each.
+    let planned = |attention| anyhow::Ok(Hy4Flash.fitq2_dense_slices(package(), 2, attention)?.unwrap());
+    assert_eq!(planned(AttentionPlacement::Heads)?[q_b].shape, [4096, 1024]);
+    assert_eq!(planned(AttentionPlacement::Layers)?[q_b].shape, [8192, 1024]);
 
     // Whole layers: the first card has 0..21, and no matrix is split.
     let modes = layer_modes(&catalog.cfg, 2, AttentionPlacement::Layers);
