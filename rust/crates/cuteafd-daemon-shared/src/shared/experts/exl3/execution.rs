@@ -1501,6 +1501,17 @@ fn layer_pointers(
     Ok(bound)
 }
 
+/// Where the sum reads: an INT8 core that does not finalize leaves its rows in the workspace, not in `fc2`.
+fn bind_sum_input(contract: &super::fitq_ws_a8::Contract, pointers: &mut BTreeMap<String, CuteafdDeviceBuffer>) -> Result<()> {
+    if contract.in_kernel_finalize { return Ok(()); }
+    let workspace = *pointers.get("workspace").context("missing FITQ WS A8 workspace")?;
+    let offset = super::fitq_ws_a8::SUM_INPUT_OFFSET;
+    pointers.insert("fc2_ptr".into(), CuteafdDeviceBuffer {
+        ptr: workspace.ptr.cast::<u8>().wrapping_add(offset).cast(),
+        bytes: workspace.bytes - offset, ..workspace });
+    Ok(())
+}
+
 /// The shared guard every absent slot binds: 64 bytes, 128-byte aligned, zero except the fp32 Q
 /// unit header in bytes 12..16 (`slot_sentinel`), so `guard + 16` reads a valid header.
 fn slot_sentinel(library: &NativeLibrary) -> Result<DeviceAllocation<'_>> {
@@ -2524,13 +2535,7 @@ impl<'a> Exl3Execution<'a> {
                 let bound = weight.fitq_ws_a8_bound(library, meta.hidden, &meta.bits)?;
                 values.insert("accum_shift".into(), super::fitq_ws_a8::accum_shift(meta.intermediate, meta.top_k,
                     contract.accum_bits, bound)?);
-                if !contract.in_kernel_finalize {
-                    let workspace = *pointers.get("workspace").context("missing FITQ WS A8 workspace")?;
-                    let offset = super::fitq_ws_a8::SUM_INPUT_OFFSET;
-                    pointers.insert("fc2_ptr".into(), CuteafdDeviceBuffer {
-                        ptr: workspace.ptr.cast::<u8>().wrapping_add(offset).cast(),
-                        bytes: workspace.bytes - offset, ..workspace });
-                }
+                bind_sum_input(contract, &mut pointers)?;
             }
             // Only the objects this epilogue runs are bound; a partial-reply family never
             // builds the weighted sum, and a fused-sum core has none.
@@ -5061,12 +5066,14 @@ mod tests {
                     };
                     let owners: Vec<String> = meta.buffers.keys().cloned().chain(["trellis_lut_ptr".into()]).collect();
                     let owner = |name: &str| owners.iter().position(|owner| owner == name).map(|i| 0x2000_0000 + 0x1000 * i);
-                    let workspace = owners.iter().map(|name| (name.clone(), fake(owner(name).unwrap(), 16))).collect();
+                    let workspace = owners.iter().map(|name| (name.clone(),
+                        fake(owner(name).unwrap(), meta.buffers.get(name).map_or(16, |buffer| buffer.bytes)))).collect();
                     let down_svh = meta.dispatch(Exl3Epilogue::Sum)?.down_svh;
-                    let (pointers, mut values) = meta.layer_bindings(Exl3Epilogue::Sum, down_svh, &workspace, &residency, address,
+                    let (mut pointers, mut values) = meta.layer_bindings(Exl3Epilogue::Sum, down_svh, &workspace, &residency, address,
                         Some(fake(0x10_0000, 64)))?;
                     // Certified from the layer's scales when it is mounted.
                     if kernel.a8() { values.insert("accum_shift".into(), 9); }
+                    if let Some(contract) = meta.fitq_ws_a8()? { bind_sum_input(contract, &mut pointers)?; }
                     let label = format!("layer {layer} rank {} of {world} spark {spark} {kernel:?}", world - 1);
                     let pointer = |name: &str| -> Result<usize> {
                         let region = |name: &str| -> Result<usize> { Ok(address(name)?.ptr as usize) };
@@ -5091,6 +5098,8 @@ mod tests {
                             "global_to_combined_ptr" | "expert_map_ptr" => region("global_to_combined")?,
                             "intermediate_rotations_ptr" => region("intermediate_rotations")?,
                             "svh_ptr" | "down_svh_ptr" => region("down_svh")?,
+                            // On cards the INT8 core leaves the rows to sum 1536 bytes into its workspace.
+                            "fc2_ptr" if kernel.a8() && !spark => owner("workspace").unwrap() + 1536,
                             "gate_suh_ptr" => region("gate_suh")?,
                             "up_suh_ptr" => region("up_suh")?,
                             name => owner(name).or_else(|| owner(name.strip_suffix("_ptr")?)).with_context(|| name.to_owned())?,
@@ -5100,8 +5109,6 @@ mod tests {
                     let sum = Table::build(&meta.objects[1], &pointers, &values)?;
                     for (object, table) in [(&meta.objects[0], &core), (&meta.objects[1], &sum)] {
                         for ((name, &bound), index) in object.pointer_slots.iter().zip(&table.pointers).zip(0..) {
-                            // Which buffer a program sums from is its own record's business.
-                            if object.label == "v41_exl3_sum" && name == "fc2_ptr" { continue; }
                             assert_eq!(bound as usize, pointer(name)?, "{label}: {} pointer {index} {name}", object.label);
                         }
                         assert_eq!(object.pointer_slots.len(), table.pointers.len(), "{label}");

@@ -1853,7 +1853,7 @@ pub(super) fn resolve_bank_prefill_policy(
                 let mut all_have_a8 = true;
                 for rank in 0..topology.rtx_ranks {
                     let part = topology.rtx_partition(&catalog.geometry, rank)?;
-                    if !layout_ships_a8(&root.join(&part.layout_name), capacities) {
+                    if !layout_ships_a8(&root.join(&part.layout_name), capacities)? {
                         all_have_a8 = false;
                         break;
                     }
@@ -1876,7 +1876,7 @@ pub(super) fn resolve_bank_prefill_policy(
                 let mut all_have_a8 = true;
                 for rank in 0..topology.spark_ranks {
                     let part = topology.spark_partition(&catalog.geometry, rank)?;
-                    if !layout_ships_a8(&root.join(&part.layout_name), capacities) {
+                    if !layout_ships_a8(&root.join(&part.layout_name), capacities)? {
                         all_have_a8 = false;
                         break;
                     }

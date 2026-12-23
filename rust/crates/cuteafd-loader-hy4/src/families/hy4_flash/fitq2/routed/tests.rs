@@ -235,8 +235,20 @@ fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
     }, &on_c6, &["rtx-tp1/m80-c6"]);
 
     // INT8 that is asked for never becomes 16 bits.
-    refused(mixed(), &remove("rtx-tp1/m1024-a8"), &on(mixed(), 1, 0, int8), &["EXL3_PREFILL=int8", "has none"]);
-    refused(mixed(), &remove("tp2-rank1/m4096-a8"), &on(mixed(), 1, 2, int8), &["EXL3_PREFILL=int8", "slot package"]);
+    let remove_int8 = |layouts: &'static [&'static str]| move |package: &Path| for layout in layouts {
+        for capacity in [256, 1024, 2048, 2752, 4096] {
+            std::fs::remove_dir_all(package.join(layout).join(format!("m{capacity}-a8"))).unwrap();
+        }
+    };
+    refused(mixed(), &remove_int8(&["rtx-tp1"]), &on(mixed(), 1, 0, int8), &["EXL3_PREFILL=int8", "has none"]);
+    refused(mixed(), &remove_int8(&["tp2-rank0", "tp2-rank1"]), &on(mixed(), 1, 2, int8), &["EXL3_PREFILL=int8", "slot package"]);
+    // Nor does a build that lacks some of them, whether they are asked for or not.
+    for prefill in [auto, int8] {
+        for (path, sparks) in [("rtx-tp1/m1024-a8", 0), ("tp2-rank1/m4096-a8", 2)] {
+            refused(mixed(), &remove(path), &on(mixed(), 1, sparks, prefill), &["only some", path, "EXL3_PREFILL=exact"]);
+        }
+        refused(mixed(), &remove_int8(&["tp2-rank1"]), &on(mixed(), 1, 2, prefill), &["only some", "tp2-rank1/m256-a8"]);
+    }
     refused(paired(), &keep, &on(paired(), 1, 2, int8), &["Spark routed experts run A16 only"]);
 
     // Programs of another shape, chip, code set or capacity.
@@ -260,6 +272,26 @@ fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
     refused(mixed(), &keep, &|launch| refusal(mixed(), RoutedRequest { sparks: 2, prefill_reply: SparkReplyFormat::Nvfp4, ..launch }),
         &["SPARK_PREFILL_REPLY_FORMAT"]);
     refused(mixed(), &keep, &|launch| refusal(mixed(), RoutedRequest { rows: 64, decode_rows: 80, ..launch }), &["80 decode rows"]);
+    Ok(())
+}
+
+/// Without any INT8 programs auto prefills in 16 bits, and `exact` does not ask for them.
+#[test]
+fn a_build_without_int8_programs_prefills_in_16_bits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let programs = write_programs(dir.path(), mixed().catalog.routed_programs()?, &[1], &[2]);
+    let package = dir.path().join("exl3").join(package_name(mixed().catalog.routed_programs()?));
+    let open = |prefill| -> Result<_> {
+        let bank = RoutedBank::open(&mixed().view, &mixed().catalog, &RoutedRequest { sparks: 2, prefill, ..launch(&programs) })?;
+        Ok((bank.programs.prefill, bank.spark_prefill))
+    };
+    std::fs::remove_dir_all(package.join("rtx-tp1/m1024-a8"))?;
+    assert_eq!(open(Request::Exact)?, (Policy::Exact, Policy::Exact));
+    for capacity in [256, 2048, 2752, 4096] { std::fs::remove_dir_all(package.join(format!("rtx-tp1/m{capacity}-a8")))?; }
+    for capacity in [256, 1024, 2048, 2752, 4096] {
+        for rank in 0..2 { std::fs::remove_dir_all(package.join(format!("tp2-rank{rank}/m{capacity}-a8")))?; }
+    }
+    assert_eq!(open(Request::Auto)?, (Policy::Exact, Policy::Exact));
     Ok(())
 }
 

@@ -94,16 +94,22 @@ pub fn pkg_root_has_spark_layouts(pkg_root: &Path, spark_world: usize) -> Result
 }
 
 /// Whether a rank layout holds the INT8 program of every prefill capacity.
-pub fn layout_ships_a8(layout_root: &Path, prefill_caps: &[u32]) -> bool {
-    let prefill: Vec<u32> = prefill_caps
+pub fn layout_ships_a8(layout_root: &Path, prefill_caps: &[u32]) -> Result<bool> {
+    let programs = a8_programs(layout_root, prefill_caps)?;
+    Ok(!programs.is_empty() && programs.iter().all(|(_, installed)| *installed))
+}
+
+/// The INT8 program of every prefill capacity in a rank layout, and whether it is installed.
+pub fn a8_programs(layout_root: &Path, capacities: &[u32]) -> Result<Vec<(PathBuf, bool)>> {
+    capacities
         .iter()
-        .copied()
-        .filter(|&c| c > ROUTED_DECODE_ROWS)
-        .collect();
-    !prefill.is_empty()
-        && prefill
-            .iter()
-            .all(|&c| layout_root.join(format!("m{c}-a8/v41_exl3.json")).is_file())
+        .filter(|&&c| c > ROUTED_DECODE_ROWS)
+        .map(|c| {
+            let path = layout_root.join(format!("m{c}-a8/v41_exl3.json"));
+            let installed = path.try_exists().with_context(|| path.display().to_string())?;
+            Ok((path, installed))
+        })
+        .collect()
 }
 
 /// The manifests an executor of `capacities` binds from one installed rank layout.
@@ -350,7 +356,7 @@ fn ensure_no_segments_program(dir: &Path) -> Result<()> {
     for suffix in [format!("m{rows}-segments"), format!("m{rows}-segments-a8")] {
         let seg_manifest = dir.join(&suffix).join("v41_exl3.json");
         ensure!(
-            !seg_manifest.exists(),
+            !seg_manifest.try_exists().with_context(|| seg_manifest.display().to_string())?,
             "{}: native Option-C FITQ 2.0 forbids row-addressed segments program ({suffix})",
             dir.display()
         );
