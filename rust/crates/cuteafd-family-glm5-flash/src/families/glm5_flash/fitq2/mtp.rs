@@ -585,13 +585,13 @@ impl<'w, 'a> InputProjection<'w, 'a> {
                             )
                         }),
                 )?;
-                stacks.bind_group(programs, rows, &[gate, up], &classes)?;
+                decode::bind_group(&mut stacks, programs, rows, &[gate, up], &classes)?;
                 reuse_mla = classes[&(weights.mla[0].suh.buffer.ptr as usize)]
                     == classes[&(weights.mla[1].suh.buffer.ptr as usize)]
                     && mla[1].program.reuses_input(DispatchStep::Decode);
                 Ok(())
             })?;
-            stacks.cover(&mut scratch)?;
+            stacks.cover(scratch.rows, &mut scratch)?;
             layout.extents = scratch.extents;
         }
         let workspace = InputWorkspace::plan(&weights, rows, &layout)?;
