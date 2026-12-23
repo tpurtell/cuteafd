@@ -31,7 +31,7 @@ fn pair(codes: [&'static str; 2]) -> impl Fn(&str) -> Option<&'static str> {
     }
 }
 
-/// Every code a program decodes: class H without the C6 decode.
+/// Every code a program decodes: class X without the C6 decode.
 fn mixed() -> &'static Package {
     static PACKAGE: OnceLock<Package> = OnceLock::new();
     PACKAGE.get_or_init(|| package(|_| None))
@@ -346,6 +346,21 @@ fn an_fq2_fq3_pair_prefills_in_16_bits_on_sparks() -> Result<()> {
     let bank = RoutedBank::open(&k2.view, &k2.catalog, &launch)?;
     assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, Policy::Exact));
     assert!(refusal(&k2, RoutedRequest { prefill: Request::Int8, ..launch }).contains("EXL3_PREFILL=int8"));
+    Ok(())
+}
+
+/// Without Spark programs in this build a Spark checks its own, so it must be told what was asked for.
+#[test]
+fn sparks_without_layouts_here_get_the_prefill_that_was_asked_for() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let programs = write_programs(dir.path(), mixed().catalog.routed_programs()?, &[1], &[]);
+    for sparks in [1, 2, 4] {
+        for (prefill, card, spark) in [(Request::Int8, Policy::Int8, Policy::Int8), (Request::Auto, Policy::Int8, Policy::Exact),
+            (Request::Exact, Policy::Exact, Policy::Exact)] {
+            let bank = RoutedBank::open(&mixed().view, &mixed().catalog, &RoutedRequest { sparks, prefill, ..launch(&programs) })?;
+            assert_eq!((bank.programs.prefill, bank.spark_prefill), (card, spark), "{sparks} Sparks, {prefill:?}");
+        }
+    }
     Ok(())
 }
 

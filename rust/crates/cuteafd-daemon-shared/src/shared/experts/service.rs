@@ -3733,4 +3733,18 @@ mod fitq2_service_tests {
         }
         Ok(())
     }
+
+    /// A Spark refuses a package it has no programs for by itself, whatever the coordinator let through.
+    #[test]
+    fn a_hy4_flash_spark_refuses_an_fq4_fq6_package() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader_hy4::families::hy4_flash::fitq2::fixture::write_with(dir.path(), |name| {
+            name.contains(".mlp.experts.").then_some(if name.ends_with(".down") { "fq6" } else { "fq4" })
+        }, |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let config = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?;
+        let Err(error) = Experts::open(&config, &view, "hy4_flash") else { anyhow::bail!("the package was accepted") };
+        assert!(format!("{error:#}").contains("fq4 and fq6 has no Spark programs"), "{error:#}");
+        Ok(())
+    }
 }
