@@ -780,7 +780,7 @@ impl Opened {
         fitq2: &super::fitq2_startup::OpenedFitq2,
         devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void],
-        rtx_preflight: &[super::fitq2_startup::Fitq2RtxRoutedPreflight],
+        rtx_preflight: &[crate::shared::experts::rtx::exl3::fitq2::RtxRoutedPreflight],
         spark_admission: Option<super::fitq2_startup::Fitq2SparkAdmissionPlan>,
         mut preloaded_rtx: Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>,
     ) -> Result<engine::HybridExperts<'a>> {
