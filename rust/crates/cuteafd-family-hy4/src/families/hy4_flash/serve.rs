@@ -290,6 +290,36 @@ pub fn flash_buckets_charged(args: &ServeArgs, gpus: usize, decode_rows: usize) 
     ))
 }
 
+/// What the coordinator sends every Spark: FP8 K32 rows in batches of up to `rows`, for the programs of `backend`.
+pub(super) fn spark_model(
+    backend: &cuteafd_loader_plan::plan::spark_executions::SparkBackend,
+    rows: usize,
+    decode_rows: usize,
+    prefill_rows: u64,
+    prefill_waves: u64,
+) -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
+    use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
+    let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
+        "hy4_flash",
+        &backend.exports(),
+        Some(decode_rows as u32),
+        prefill_rows,
+        prefill_waves,
+    )?;
+    cuteafd_transport::worker_selection::ModelAdmission::for_clients(
+        ExpertGeometry::HY4_FLASH,
+        SparkEndpoint {
+            ring_depth: None,
+            capacity: u32::try_from(rows)?,
+            ingress: SparkIngress::Fp8K32,
+            partial_reply_bytes: None,
+        },
+        crate::shared::placement::spark_rings(cuteafd_transport::TcpTransportConfig::default().max_frame_bytes)?,
+        1,
+        executions,
+    )
+}
+
 fn publish_provenance(
     args: &ServeArgs,
     runtime: &RuntimeInventory,
@@ -799,10 +829,9 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let engram_active = engram_plan.is_spark();
             let tcp = cuteafd_transport::TcpTransportConfig::default();
             if need_spark_experts || engram_active {
-                use crate::shared::placement::{spark_rings, SparkAdmission};
-                use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
+                use crate::shared::placement::SparkAdmission;
+                use cuteafd_core::ExpertGeometry;
                 use cuteafd_loader_placement::placement::SparkWorkingSet;
-                use cuteafd_transport::worker_selection::ModelAdmission;
 
                 let admission_peers: &[SocketAddr] = if need_spark_experts {
                     &worker_args.peers
@@ -815,27 +844,12 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     spark_ranks: admission_peers.len(),
                     prefill_lanes: hy4_place::LANES,
                 };
-                let endpoint = SparkEndpoint {
-                    ring_depth: None,
-                    capacity: u32::try_from(capacity_rows)?,
-                    ingress: SparkIngress::Fp8K32,
-                    partial_reply_bytes: None,
-                };
-                let backend_exec =
-                    cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
-                let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
-                    "hy4_flash",
-                    &backend_exec.exports(),
-                    Some(decode_rows as u32),
+                let model_adm = spark_model(
+                    &cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?,
+                    capacity_rows,
+                    decode_rows,
                     prefill.unit_rows,
                     prefill.waves,
-                )?;
-                let model_adm = ModelAdmission::for_clients(
-                    ExpertGeometry::HY4_FLASH,
-                    endpoint,
-                    spark_rings(tcp.max_frame_bytes)?,
-                    1,
-                    executions,
                 )?;
                 let mut admission = SparkAdmission::plan_view(
                     &view,

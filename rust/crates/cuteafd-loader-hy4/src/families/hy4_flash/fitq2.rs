@@ -6,7 +6,8 @@
 //!
 //! The memory plan, the dense engine and the experts all take their records from here:
 //! [`Catalog::core`] goes into `weight_layout::target_arenas`, [`Catalog::dense_rank`] says what one card
-//! stages, and [`Catalog::routed_layer`] what one rank holds of a layer's experts.
+//! stages, and [`Catalog::routed_layer`] what one rank holds of a layer's experts. [`routed::RoutedBank`] finds the
+//! installed programs that run them.
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -526,6 +527,8 @@ impl Catalog {
             a8, tile_order, self.routed_programs()?.abi())
     }
 }
+
+pub mod routed;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;

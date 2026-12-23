@@ -1,0 +1,206 @@
+//! Which installed programs run the experts of a FITQ 2.0 package, on cards and on Sparks, and what they allocate.
+//!
+//! [`RoutedBank::open`] checks all of it from files, before any weight is read. The memory plan and the start both
+//! go through it, so they refuse the same launches and take the same programs, sizes and tile order.
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions, SparkReplyFormat};
+use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q4K6};
+use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging};
+use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
+use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
+use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy, Request};
+use cuteafd_loader_placement::serving_capacity::{
+    exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
+};
+use cuteafd_loader_plan::plan::fitq_bank::{
+    layout_ships_a8, load_installed_manifests, offline_capacity_manifest, package_root_beside,
+    pkg_root_has_spark_layouts, spark_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
+};
+use serde_json::Value;
+
+use super::{Catalog, ExpertRank};
+
+pub const GEOMETRY: ExpertGeometry = ExpertGeometry::HY4_FLASH;
+
+/// Sparks that can share the experts: every rank holds whole 128-row blocks and has exported programs.
+pub const SPARK_WORLDS: [usize; 3] = [1, 2, 4];
+
+/// What a launch asks of the installed programs.
+#[derive(Debug, Clone, Copy)]
+pub struct RoutedRequest<'a> {
+    /// `PROGRAMS.json`; the routed package lies beside it.
+    pub programs: &'a Path,
+    /// Cards that share each layer they hold: 1 or 2.
+    pub cards: usize,
+    /// Sparks that share each layer they hold; 0 when the cards hold every layer.
+    pub sparks: usize,
+    /// Most rows one expert batch has.
+    pub rows: usize,
+    pub decode_rows: usize,
+    pub prefill: Request,
+    pub prefill_reply: SparkReplyFormat,
+}
+
+/// The checked programs of a launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedBank {
+    /// The routed package; each rank's layout is a directory in it.
+    pub package: PathBuf,
+    pub routed: Fitq2RoutedPrograms,
+    pub cards: usize,
+    pub sparks: usize,
+    pub rows: usize,
+    /// What the cards run, by row count.
+    pub programs: RoutedPrograms,
+    pub spark_prefill: Policy,
+    pub tile_order: ExpertTileOrder,
+    /// This build holds the Sparks' layouts. Without them each Spark checks its own, and
+    /// [`Self::spark_workspace`] bounds what they allocate.
+    pub sparks_installed: bool,
+}
+
+impl RoutedBank {
+    pub fn open(view: &CheckpointView, catalog: &Catalog, launch: &RoutedRequest<'_>) -> Result<Self> {
+        let routed = catalog.routed_programs()?;
+        let RoutedRequest { cards, sparks, rows, decode_rows, .. } = *launch;
+        ensure!(matches!(cards, 1 | 2), "Hy4-flash FITQ 2.0 experts run on 1 or 2 cards, not on {cards}");
+        ensure!(sparks == 0 || SPARK_WORLDS.contains(&sparks),
+            "Hy4-flash FITQ 2.0 experts run on {SPARK_WORLDS:?} Sparks, not on {sparks}");
+        ensure!((1..=rows).contains(&decode_rows), "{decode_rows} decode rows do not fit expert batches of {rows} rows");
+        if sparks > 0 { check_spark_programs(routed)?; }
+        fitq_prefill::check_spark_replies(launch.prefill, Some(Exl3Codebook::FitqF32), sparks > 0, launch.prefill_reply)?;
+
+        let name = package_name(routed);
+        let package = package_root_beside(launch.programs, &name)?;
+        ensure!(package.is_dir(), "this build has no expert programs {name} for Hy4-flash: {} is missing", package.display());
+        let capacities = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(rows)?;
+        let sparks_installed = pkg_root_has_spark_layouts(&package, sparks)?;
+        let spark_dirs = || (0..sparks).map(|rank| package.join(spark_layout(sparks, rank)));
+
+        let mut prefill = launch.prefill.for_decode_rows(decode_rows.try_into()?)?;
+        if let Err(why) = view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8() {
+            ensure!(prefill.routed() != Request::Int8, "{}={} refused: {why:#}", fitq_prefill::KEY, launch.prefill);
+            prefill = Request::Exact;
+        }
+        let card_dir = package.join(card_layout(cards));
+        let card_prefill = prefill.routed_for(Some(Exl3Codebook::FitqF32), layout_ships_a8(&card_dir, &capacities))?;
+        let spark_prefill = if sparks == 0 { Policy::Exact } else {
+            match routed {
+                // A Spark without local layouts here checks its own INT8 programs when it loads.
+                Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true,
+                    !sparks_installed || spark_dirs().all(|dir| layout_ships_a8(&dir, &capacities)))?,
+                Fitq2RoutedPrograms::Paired(pair) => prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true,
+                    sparks_installed && spark_dirs().all(|dir| layout_ships_a8(&dir, &capacities)))?,
+            }
+        };
+
+        // The cards' layout is checked even when the Sparks hold every layer: it fixes the tile order.
+        let mut order = TileOrder::default();
+        let programs = routed.rtx(card_prefill, Policy::Exact);
+        let card = layout(routed, cards, false);
+        ensure!(card_dir.is_dir(), "this build has no expert programs for {cards} cards: {} is missing", card_dir.display());
+        card.check_bank(&card_dir, &capacities, card_prefill, &mut order)?;
+        for &capacity in capacities.iter().filter(|&&capacity| programs.c6(capacity)) {
+            card.check_installed(&card_dir, &programs.export(capacity), capacity, programs.slot_kernel(capacity), &mut order)?;
+        }
+        if sparks_installed {
+            for dir in spark_dirs() {
+                ensure!(dir.is_dir(), "this build has no expert programs for one of {sparks} Sparks: {} is missing", dir.display());
+                layout(routed, sparks, true).check_bank(&dir, &capacities, spark_prefill, &mut order)?;
+            }
+        }
+        let tile_order = order.get().context("no expert program was checked")?;
+        Ok(Self { package, routed, cards, sparks, rows, programs, spark_prefill, tile_order, sparks_installed })
+    }
+
+    /// The programs of every card.
+    pub fn card_dir(&self) -> PathBuf {
+        self.package.join(card_layout(self.cards))
+    }
+
+    /// The programs of one Spark, if this build holds them.
+    pub fn spark_dir(&self, rank: usize) -> PathBuf {
+        self.package.join(spark_layout(self.sparks, rank))
+    }
+
+    /// What the programs of one card allocate: scratch, and the replies.
+    pub fn card_workspace(&self) -> Result<[usize; 2]> {
+        let capacities = self.programs.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), self.rows)?;
+        let manifests = load_installed_manifests(&self.card_dir(), &capacities, self.programs)?;
+        let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
+        let scratch = Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, align)?.bytes()?;
+        Ok([scratch.try_into()?, exl3_rtx_output_bytes(self.rows as u64, GEOMETRY.hidden.into())?.try_into()?])
+    }
+
+    /// What the executions of one Spark allocate: exact from its layout, else from the exporter's recipe.
+    pub fn spark_workspace(&self, rank: usize, executions: &SparkExecutions) -> Result<SparkWorkspaceBytes> {
+        ensure!(rank < self.sparks, "Spark {rank} of {}", self.sparks);
+        spark_workspace_bound(GEOMETRY, executions, |capacities| {
+            if self.sparks_installed {
+                return load_installed_manifests(&self.spark_dir(rank), capacities, self.spark_prefill);
+            }
+            Ok(capacities.iter().map(|&capacity| self.spark_manifest(capacity)).collect())
+        })
+    }
+
+    fn spark_manifest(&self, capacity: u32) -> Value {
+        let recipe = match self.routed {
+            Fitq2RoutedPrograms::Paired(_) => OfflineRecipe::SparkPair,
+            Fitq2RoutedPrograms::Slots(_) => OfflineRecipe::Slots { spark: true },
+        };
+        let rank = layout(self.routed, self.sparks, true);
+        offline_capacity_manifest(GEOMETRY, recipe, rank.width, rank.experts, capacity, self.spark_prefill.routed_a8(capacity))
+    }
+
+    /// The experts of `layers` on one card.
+    pub fn card_layers(&self, view: &CheckpointView, catalog: &Catalog, rank: usize, layers: &[usize])
+        -> Result<Vec<(usize, RoutedLayerStaging)>> {
+        self.staged(view, catalog, ExpertRank { rank, world: self.cards, spark: false }, self.programs.prefill, layers)
+    }
+
+    /// The experts of `layers` on one Spark.
+    pub fn spark_layers(&self, view: &CheckpointView, catalog: &Catalog, rank: usize, layers: &[usize])
+        -> Result<Vec<(usize, RoutedLayerStaging)>> {
+        self.staged(view, catalog, ExpertRank { rank, world: self.sparks, spark: true }, self.spark_prefill, layers)
+    }
+
+    fn staged(&self, view: &CheckpointView, catalog: &Catalog, at: ExpertRank, prefill: Policy, layers: &[usize])
+        -> Result<Vec<(usize, RoutedLayerStaging)>> {
+        ensure!(at.rank < at.world, "expert rank {} of {}", at.rank, at.world);
+        layers.iter().map(|&layer| {
+            Ok((layer, catalog.routed_layer(view, layer, at, prefill.routed(), self.tile_order)?))
+        }).collect()
+    }
+}
+
+/// Refuses the package that has no programs for Sparks. The coordinator and every Spark check it.
+pub fn check_spark_programs(routed: Fitq2RoutedPrograms) -> Result<()> {
+    // The exporter builds this pair's Spark programs with row addresses, which FITQ 2.0 packages do not use.
+    ensure!(routed.pair() != Some([4, FITQ_Q4K6]),
+        "a FITQ 2.0 package whose experts are all fq4 and fq6 has no Spark programs; it runs on RTX cards");
+    Ok(())
+}
+
+/// The directory of the routed package that `routed` runs.
+pub fn package_name(routed: Fitq2RoutedPrograms) -> String {
+    Exl3Codebook::FitqF32.package_name("hy4f", routed.bits())
+}
+
+fn card_layout(cards: usize) -> String { format!("rtx-tp{cards}") }
+
+fn spark_layout(sparks: usize, rank: usize) -> String { format!("tp{sparks}-rank{rank}") }
+
+fn layout(routed: Fitq2RoutedPrograms, world: usize, spark: bool) -> RoutedLayout {
+    RoutedLayout {
+        geometry: GEOMETRY,
+        width: GEOMETRY.intermediate as usize / world,
+        experts: GEOMETRY.experts as usize,
+        routed,
+        spark,
+    }
+}
+
+#[cfg(test)]
+mod tests;
