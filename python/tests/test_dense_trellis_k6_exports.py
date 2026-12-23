@@ -2073,10 +2073,7 @@ def test_bind_fitq_abi_geometry_applies_before_export_to_c_plan_capture():
     assert other_family is p
 
 
-def test_nemochonk_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch):
-    """#1148 NemoChonk dense FITQ INT8 decode (Part 1): exact-row single & 4-matrix GDP stacks
-    across fq6 and plain8 (zero unconnected *_live twins), DSA non-counter-owner Reuse eligibility,
-    union-build hy4f collision safety, <128B names, and zero collateral drift on default exports."""
+def _stack_exporter(monkeypatch):
     plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
     tl = sys.modules["b12x.integration.cuteafd.trellis_linear"]
     tt = sys.modules["b12x.integration.cuteafd.trellis_transform"]
@@ -2088,7 +2085,71 @@ def test_nemochonk_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch):
     caps = sys.modules["_sparkinfer_capabilities"]
     caps.require_fitq_a8_decode = lambda source=None: None
     caps.supports_fitq_a8_decode_live = lambda source=None: True
+    return plain
 
+
+def test_fitq_a8_decode_stack_geometries_match_native_compiler(monkeypatch):
+    # Both compile_trellis_linear_a8_decode_stacked_aot and
+    # compile_trellis_output_stacked_aot accept only two or four whole matrices.
+    module = _stack_exporter(monkeypatch)
+    for family, stacks in module["A8_DECODE_STACKS"].items():
+        for stem, k, widths, _ in stacks:
+            assert len(widths) in (2, 4), (family, stem, widths)
+            assert all(n > 0 and n % 128 == 0 for n in (k, *widths)), (family, stem, k, widths)
+
+
+@pytest.mark.parametrize("families", [("glmf",), ("hy4f", "glmf", "qwen4moe", "nemochonk")])
+def test_glmf_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch, families):
+    module = _stack_exporter(monkeypatch)
+    assert module["FITQ_A8_DECODE_DEFAULT_FAMILIES"] == ("qwen4moe",)
+    assert "glmf" not in module["FITQ_A8_DECODE_LIVE_CONSUMERS"]
+    work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
+    before = len(work)
+    manifest = {"row_policies": module["row_policies"](families)}
+    module["add_fitq_a8_decode"](work, manifest, families, a8_families=("glmf",))
+    module["bind_fitq_abi"](work, manifest)
+    names = [f"{family}_{name}" for family, name, *_ in work]
+    assert len(names) == len(set(names))
+    assert all(len(name.encode()) < 128 for name in names)
+    added = {name: params for _, name, _, params, _ in work[before:]}
+    assert not any(name.endswith("_live") or "qwen4moe_shared_act_joined" in name for name in added)
+    stacks = manifest["a8_decode_stacks"]
+    assert len(stacks) == 12
+    assert {(s["input_features"], tuple(s["output_widths"]), s["codebook"], s["bits"]) for s in stacks} == {
+        (4096, (width // ranks,) * 2, book, bits)
+        for ranks in (1, 2) for width in (8192, 12288, 2048)
+        for book, bits in (("fitq_q4k6", 6), ("fitq_plain8", 8))
+    }
+    for s in stacks:
+        widths = tuple(s["output_widths"])
+        counters = widths[0] in (12288, 6144)
+        assert added[s["core_program"]]["counter_owner"] == counters
+        assert added[s["input_program"]]["output_features"] == s["input_owner"] == (sum(widths) if counters else 12288)
+        assert added[s["output_program"]] == dict(widths=widths, max_rows=64)
+    # Shared shapes may be owned by another family in the union.
+    rows = {(p["input_features"], p["output_features"], p["sharded_side"], p["codebook"]): p
+            for p in manifest["row_policies"] if "a8_decode_program" in p}
+    assert len(rows) == 2 * (len(module["GLMF_SHAPES"]) - 1)
+    for s in stacks:
+        n = s["output_widths"][0]
+        if n in (8192, 4096):
+            assert s["stack"] == ("kda_qk_stack" if n == 8192 else "kda_qk_stack_tp2")
+            v = rows[4096, n, 1, s["codebook"]]
+            assert v["a8_decode_input"] == s["input_program"]
+            assert not added[v["a8_decode_program"]]["counter_owner"]
+    for book in ("fitq_q4k6", "fitq_plain8"):
+        q, kv = (rows[4096, n, 1, book] for n in (1536, 512))
+        assert q["a8_decode_input"] == kv["a8_decode_input"]
+        assert all(not added[p["a8_decode_program"]]["counter_owner"] for p in (q, kv))
+        assert (4096, 154880, 1, book) not in rows
+    assert all(added[s["core_program"]]["fitq_abi"] == 1 for s in stacks)
+
+
+def test_nemochonk_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch):
+    """#1148 NemoChonk dense FITQ INT8 decode (Part 1): exact-row single & 4-matrix GDP stacks
+    across fq6 and plain8 (zero unconnected *_live twins), DSA non-counter-owner Reuse eligibility,
+    union-build hy4f collision safety, <128B names, and zero collateral drift on default exports."""
+    plain = _stack_exporter(monkeypatch)
     assert "nemochonk" in plain["FITQ_A8_DECODE_FAMILIES"]
     assert "nemochonk" not in plain["FITQ_A8_DECODE_LIVE_CONSUMERS"]
     assert plain["FITQ_A8_DECODE_DEFAULT_FAMILIES"] == ("qwen4moe",)

@@ -1,10 +1,71 @@
 //! Exact native K6 storage beside the Flash execution slots.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fixture;
 use super::{core::CoreInventory, GlmNextConfig};
 use cuteafd_loader_io::{formats::dense_trellis::TrellisSide};
 use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
 use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
 use anyhow::{ensure, Context, Result};
+use cuteafd_ffi::dense_trellis::{A8StackKey, FITQ_A8_DECODE_MAX_ROWS, package_a8_stack, validate_package_a8_decode_striped};
+use cuteafd_loader_placement::plan::fitq_decode::Request;
+
+/// A dense-only request uses the striped row budget. Routed INT8 still
+/// requires a single stripe and all experts resident on RTX.
+pub fn check_decode(request: Request, rows: usize, sparks: bool) -> Result<()> {
+    request.check_dense_rows(rows)?;
+    if request.opt_in().routed == Policy::Int8 {
+        request.opt_in().check_shape(rows, sparks)?;
+    }
+    Ok(())
+}
+
+impl CoreInventory {
+    /// Check before the no-body fast path in both layout selection and admission.
+    pub fn check_decode_body(&self, policy: Policy) -> Result<()> {
+        ensure!(!policy.dense() || self.runs_fitq(),
+            "EXL3_DECODE=core:int8 requires a FITQ dense body; set EXL3_DECODE=exact");
+        Ok(())
+    }
+}
+
+pub const STACK_GROUPS: [&[&str]; 3] = [
+    &["self_attn.q_proj", "self_attn.k_proj"],
+    &["mlp.gate_proj", "mlp.up_proj"],
+    &["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"],
+];
+
+/// Mixed codes run as singles. A homogeneous group must prove one input class.
+/// All GLM stack members are output shards with the same local geometry, hence
+/// the same single-projection input program. Staging unpacks the entire shared
+/// sign_in record into each suh. The engine rechecks the resident bytes and
+/// program identity with input_classes before binding the stack.
+pub fn stack_key<T: Eq>(matrices: &[([usize; 2], usize, &str, Option<T>)]) -> Result<Option<A8StackKey>> {
+    ensure!(matrices.len() == 2, "GLM Flash INT8 decode stacks are pairs");
+    let (shape, bits, book, ref class) = matrices[0];
+    if matrices.iter().any(|&(_, b, c, _)| (b, c) != (bits, book)) {
+        return Ok(None);
+    }
+    let k = shape[1];
+    ensure!(matrices.iter().all(|m| m.0 == shape), "GLM Flash stack shapes differ");
+    ensure!(class.is_some() && matrices.iter().all(|m| &m.3 == class),
+        "GLM Flash stacked INT8 decode requires one sign_in record and matching suh and program, set EXL3_DECODE=exact");
+    let widths = matrices.iter().map(|m| m.0[0]).collect();
+    Ok(Some(A8StackKey::new(k, widths, bits, book).context("invalid GLM Flash INT8 stack geometry")?))
+}
+
+/// The BF16 input rotation plane is idle during INT8 decode. Borrow it for
+/// the joined output until the strided copies on this stream have consumed it.
+pub fn cover_stack(layout: &mut ProjectionScratchLayout, key: &A8StackKey, scratch: usize) -> Result<()> {
+    layout.cover_a8_decode_stack(layout.rows.min(FITQ_A8_DECODE_MAX_ROWS), key.output(), scratch)?;
+    let joined = layout.rows.checked_mul(key.output()).and_then(|n| n.checked_mul(2))
+        .context("GLM Flash joined output overflow")?;
+    let rotated = layout.extents.get_mut("rotated").context("missing GLM Flash rotation plane")?;
+    *rotated = (*rotated).max(joined);
+    layout.bytes()?;
+    Ok(())
+}
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,15 +154,18 @@ impl CoreCharges {
     #[allow(clippy::too_many_arguments)]
     pub fn from_package(cfg: &GlmNextConfig, core: &CoreInventory, layers: usize, ranks: usize,
         owners: Option<&[u8]>, unit: usize, slots: usize, decode_rows: usize,
-        draft_rows: Option<usize>, output_shard: bool, prefill: CorePrecision, sms: &[usize],
+        draft_rows: Option<usize>, output_shard: bool, core_precision: CorePrecision, sms: &[usize],
         manifest: &serde_json::Value) -> Result<Self> {
-        let fitq_prefill = prefill.fitq;
+        let fitq_prefill = core_precision.fitq;
         ensure!(sms.len() >= ranks && sms[..ranks].iter().all(|&sms| sms > 0), "Flash K6 admission needs each rank's SM count");
         ensure!(layers > 0 && layers <= cfg.layers && matches!(ranks, 1 | 2)
             && (1..=4096).contains(&unit) && (1..=4).contains(&slots)
             && (1..=128).contains(&decode_rows)
             && owners.is_none_or(|o| ranks == 2 && o.len() == layers), "Flash K6 admission geometry");
         let owned = owned_mla(cfg, layers, ranks, owners.is_some());
+        core.check_decode_body(core_precision.fitq_decode)?;
+        let int8 = core_precision.fitq_decode.dense();
+        let mut stacks = vec![BTreeSet::new(); ranks];
         let mut bodies = vec![Vec::new(); ranks];
         let mut native_names = vec![[BTreeSet::new(), BTreeSet::new()]; ranks];
         let mut bf16_shapes = BTreeSet::new();
@@ -110,6 +174,18 @@ impl CoreCharges {
         for layer in 0..layers {
             let owner = owners.and_then(|o| (cfg.attention[layer] == super::GlmNextAttention::Mla).then_some(o[layer]));
             for (rank, weights) in core.layer_weights(cfg, layer, ranks, owner)?.into_iter().enumerate() {
+                if int8 {
+                    for group in STACK_GROUPS {
+                        if let Some(matrices) = group.iter().map(|&name| weights.get(name).map(|w|
+                            (w.shape, w.width(), w.codebook.native_name(w.bits),
+                                core.sign_in.get(&w.stem).filter(|_| w.side == TrellisSide::Output)))).collect::<Option<Vec<_>>>() {
+                            if let Some(key) = stack_key(&matrices)
+                                .with_context(|| format!("GLM Flash layer {layer} group {group:?}"))? {
+                                stacks[rank].insert(key);
+                            }
+                        }
+                    }
+                }
                 bodies[rank].extend(weights.into_values());
             }
             for (rank, weights) in core.layer_native(cfg, layer, ranks, owner)?.into_iter().enumerate() {
@@ -138,6 +214,8 @@ impl CoreCharges {
         }
         let mut fused_keys = BTreeSet::new();
         let mut a8_bytes = BTreeMap::new();
+        let mut decode_bytes = BTreeMap::new();
+        const NEED_INT8: &str = "GLM Flash INT8 decode requires CUTEAFD_FITQ_A8_DECODE=glmf; set EXL3_DECODE=exact";
         let mut mul1_fused_head = false;
         for weight in bodies.iter().flatten().chain(head.iter()) {
             if weight.codebook.is_fitq() { cuteafd_ffi::dense_trellis::validate_fitq_abi(manifest)?; }
@@ -171,6 +249,15 @@ impl CoreCharges {
                 fused_keys.insert((weight.shape[1], weight.shape[0], side, weight.width(), book, is_head));
             }
             programs.extend(resolved);
+            if int8 && !is_head {
+                let key = (weight.shape[1], weight.shape[0], side, weight.width(), book);
+                if let std::collections::btree_map::Entry::Vacant(entry) = decode_bytes.entry(key) {
+                    let bundle = validate_package_a8_decode_striped(manifest, key.0, key.1, side, key.3, book, decode_rows)
+                        .context(NEED_INT8)?.context(NEED_INT8)?;
+                    entry.insert(bundle.scratch);
+                    programs.extend(bundle.programs);
+                }
+            }
             // FITQ A8 prefill: a separate typed bundle, never part of the exact chain's names.
             if fitq_prefill.dense() && !is_head && weight.codebook.is_fitq() {
                 let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(manifest, weight.shape[1], weight.shape[0],
@@ -225,6 +312,12 @@ impl CoreCharges {
                         .with_a8(bytes)?,
                     None => ProjectionScratchLayout::for_exact_core(w.shape[1], w.shape[0], rows, has_fused(w), book, w.width())?,
                 };
+                let layout = if int8 && !prefill {
+                    let side = if w.side == TrellisSide::Input { 2 } else { 1 };
+                    let key = (w.shape[1], w.shape[0], side, w.width(), book);
+                    let bytes = *decode_bytes.get(&key).context("missing GLM Flash INT8 decode scratch")?;
+                    layout.with_a8_decode(bytes)?
+                } else { layout };
                 if let Some(result) = &mut result { result.merge(&layout)?; } else { result = Some(layout); }
             }
             Ok(result)
@@ -258,7 +351,7 @@ impl CoreCharges {
         // package without them keeps the exact chain at 16 bits; INT8 has no such fallback.
         // Of those, the matrices some prefill unit routes ([`Dense::routes`]). At 16 bits the exact chain still serves
         // every matrix in the shorter units, so the slot keeps its whole chain; INT8 routes every matrix at every width.
-        let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
+        let precision = if core_precision.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
         let routed = |w: &CoreWeightLayout| -> Result<Option<Dense>> {
             let matrix = if w.side == TrellisSide::Input {
                 Dense::new(w.shape[1], w.shape[0], w.width(), 2, Output::RawF32)?
@@ -267,7 +360,7 @@ impl CoreCharges {
             };
             Ok(matrix.routes(precision, unit).then_some(matrix))
         };
-        let mut mul1_route = |body: &[CoreWeightLayout], sms: usize| -> Result<Option<OwnerLayout>> {
+        let mul1_route = |body: &[CoreWeightLayout], sms: usize, programs: &mut BTreeSet<String>| -> Result<Option<OwnerLayout>> {
             if body.is_empty() || body.iter().any(|w| w.codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1) { return Ok(None); }
             let matrices = body.iter().map(routed).filter_map(Result::transpose).collect::<Result<Vec<_>>>()?;
             if matrices.is_empty() { return Ok(None); }
@@ -286,8 +379,14 @@ impl CoreCharges {
             let stages = if !active { None } else { Some([
                 CoreStageLayout::new(cfg, decode_rows, ranks, owned, scratch(rank, true)?)?,
                 CoreStageLayout::new(cfg, unit, ranks, owned, scratch(rank, false)?)?]) };
-            let mul1_prefill = mul1_route(&body, sms[rank])?;
-            let decode = projection(&body, decode_rows, false)?;
+            let mul1_prefill = mul1_route(&body, sms[rank], &mut programs)?;
+            let mut decode = projection(&body, decode_rows, false)?;
+            for key in &stacks[rank] {
+                let stack = package_a8_stack(manifest, key, decode_rows.min(FITQ_A8_DECODE_MAX_ROWS))
+                    .context(NEED_INT8)?.context(NEED_INT8)?;
+                cover_stack(decode.as_mut().context("missing GLM Flash decode slot")?, key, stack.scratch)?;
+                programs.extend(stack.programs);
+            }
             let prefill = if mul1_prefill.as_ref().is_some_and(|owner| owner.precision == Precision::A8) {
                 None
             } else { projection(&body, unit, true)? };
@@ -318,6 +417,19 @@ impl CoreCharges {
         result.bytes(cfg.hidden)?;
         Ok(result)
     }
+    /// Both placement profiles and pre-mount admission charge the same native
+    /// requests. The exchange owner already covers the peer receive suffix.
+    pub fn workspace(&self, hidden: usize, group: &str) -> Result<Vec<cuteafd_loader_placement::placement::ComponentDemand>> {
+        use cuteafd_core::memory_layout::{Basis, Category};
+        use cuteafd_loader_placement::placement::{ComponentDemand, WorkingSetComponent};
+        self.ranks.iter().enumerate().map(|(rank, layout)| {
+            let bytes = layout.owned_bytes(hidden)?;
+            ensure!(layout.allocations.iter().sum::<u64>() == bytes, "GLM Flash core request sum differs");
+            Ok(ComponentDemand::new(WorkingSetComponent::Always, rank as u8,
+                Category::Workspace, group, bytes, Basis::Exact).with_requests(layout.allocations.clone()))
+        }).collect()
+    }
+
     pub fn bytes(&self, hidden: usize) -> Result<Vec<u64>> { self.ranks.iter().map(|r| r.bytes(hidden)).collect() }
 
     /// Each rank's independently allocated extent, exactly its [`Self::requests`] sum.
@@ -491,7 +603,7 @@ mod tests {
                     source_bytes: 0,
                 },
             )]),
-            native: BTreeMap::new(),
+            ..CoreInventory::default()
         };
         let ptrs = |ps: &[&str]| ps.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
         let legacy_manifest = |bits: usize, book: &str| {

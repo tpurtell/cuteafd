@@ -628,6 +628,38 @@ pub(crate) fn routed_layers<'a>(
     Ok(Some(layers))
 }
 
+/// Only stacks share one input unconditionally. KDA V and MLA kv_a
+/// check the resident inputs and can always rotate separately.
+fn check_stack_signs(dense: &[DenseProjectionStaging]) -> Result<()> {
+    use crate::families::glm5_flash::core_admission::STACK_GROUPS;
+    let mut groups = BTreeMap::new();
+    for weight in dense {
+        let Some((layer, leaf)) = layer_leaf(&weight.stem) else {
+            continue;
+        };
+        let Some(index) = STACK_GROUPS.iter().position(|group| group.contains(&leaf)) else {
+            continue;
+        };
+        groups
+            .entry((layer, index))
+            .or_insert_with(Vec::new)
+            .push(weight);
+    }
+    for ((layer, index), group) in groups {
+        if group.len() == STACK_GROUPS[index].len()
+            && group.iter().all(|w| w.marker == group[0].marker)
+        {
+            ensure!(
+                group
+                    .iter()
+                    .all(|w| w.sign_in_record == group[0].sign_in_record),
+                "GLM Flash layer {layer} stacked INT8 decode requires the same sign_in record, set EXL3_DECODE=exact"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>> {
     let inv = ctx.inventory;
     if !ctx.input.checkpoint().missing_shards.is_empty() || inv.routed_per_rank.is_empty() {
@@ -698,7 +730,11 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
                     .max(1),
             )?,
         };
-        decode.opt_in().check_shape(decode_rows, ctx.options.placement.spark_ranks() > 0)?;
+        crate::families::glm5_flash::core_admission::check_decode(
+            decode,
+            decode_rows,
+            ctx.options.placement.spark_ranks() > 0,
+        )?;
         ctx.view
             .fitq2()
             .context("GLM Flash FITQ 2.0 manifest missing")?
@@ -708,11 +744,15 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
             decode.opt_in().check_tiers(codes)?;
         }
         ensure!(
-            inv.routed_abi.is_paired(),
+            decode.opt_in().routed == cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact
+                || inv.routed_abi.is_paired(),
             "GLM Flash FITQ 2.0 {}={decode} refused: slot-package INT8 decode is not supported; set {}=exact",
             cuteafd_loader_placement::plan::fitq_decode::KEY,
             cuteafd_loader_placement::plan::fitq_decode::KEY,
         );
+    }
+    if decode.opt_in().core.dense() {
+        check_stack_signs(&dense)?;
     }
     let prefill = ctx
         .options
@@ -1205,6 +1245,42 @@ mod tests {
                 .unwrap();
             assert!(err.to_string().contains(leaf), "{err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_dense_int8_staging_keeps_slot_experts_exact_and_serving_unavailable() -> Result<()> {
+        use cuteafd_loader_placement::plan::fitq_decode::Request;
+        let dir = tempfile::tempdir()?;
+        generate_fixture_with_codes(
+            dir.path(), 256, 512, 0, Some("fq6"),
+            &[&["fq2", "fq2p5", "fq3"], &["fq2", "fq3"]], &["fq2", "fq3"],
+        )?;
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = input.checkpoint().view.as_ref().unwrap();
+        let plan = |fitq_decode, rows| {
+            let opts = PlanOptions {
+                fitq_decode,
+                decode_rows: Some(rows),
+                spark_budget_bytes: Some(1 << 30),
+                inventory_host_memory: Some((16 << 30, 8 << 30)),
+                ..Default::default()
+            };
+            input.plan_spark_count(&opts, 2, Some(0))
+        };
+        let report = plan(Request::CORE_INT8, 128)?;
+        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+        assert!(!report.fits && !report.placement_supported && !report.executable());
+        assert_eq!(report.fitq2.unwrap().routed_abi, Fitq2RoutedAbi::Slots);
+        let error = plan(Request::INT8, 64).err().context("accepted slot routed INT8")?;
+        assert!(format!("{error:#}").contains("slot-package"), "{error:#}");
+
+        let mut draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;
+        check_stack_signs(&draft.projections)?;
+        let gate = draft.projections.iter_mut()
+            .find(|p| p.stem.ends_with("mlp.shared_experts.gate_proj")).unwrap();
+        gate.sign_in_record.push_str("-different");
+        assert!(check_stack_signs(&draft.projections).unwrap_err().to_string().contains("sign_in"));
         Ok(())
     }
 

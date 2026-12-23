@@ -184,7 +184,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             }
         }
         let core = if exlr8.is_some() { crate::families::glm5_flash::core::CoreInventory::default() }
-            else { crate::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, checkpoint)? };
+            else { crate::families::glm5_flash::core::CoreInventory::for_decode(&cfg, checkpoint, options.fitq_decode.opt_in().core)? };
         let native = exlr8.is_some() || !core.projections.is_empty() || !core.native.is_empty();
         let native_mask = if exlr8.is_some() { crate::serving_capacity::GlmfCoreScratch { kda: true, mla: true, ffn: true } }
             else { core.scratch_mask(&cfg, cfg.layers) };
@@ -230,6 +230,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             "glm5_flash",
             catalog.exl3().map(|exl3| exl3.codebook()),
         )?;
+        core.check_decode_body(options.fitq_decode.opt_in().core)?;
         if options.fitq_decode.int8() {
             anyhow::ensure!(
                 exlr8.is_none(),
@@ -237,10 +238,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 cuteafd_loader_placement::plan::fitq_decode::KEY,
                 options.fitq_decode
             );
-            options
-                .fitq_decode
-                .opt_in()
-                .check_shape(usize::try_from(decode_rows_req)?, false)?;
+            crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?, false)?;
             if let Some(exl3) = catalog.exl3() {
                 options.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
             }
@@ -356,20 +354,16 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             });
             Some(crate::families::glm5_flash::core_admission::CoreCharges::from_package(&cfg, &core,
                 cfg.layers, ranks, owners.as_deref(), rows as usize, lanes as usize,
-                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard, options.fitq_prefill.core_prefill(),
+                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard, cuteafd_loader_placement::plan::fitq_prefill::CorePrecision {
+                fitq_decode: options.fitq_decode.opt_in().core, ..options.fitq_prefill.core_prefill()
+            },
                 &(0..ranks).map(|rank| options.coordinator_sms(rank) as usize).collect::<Vec<_>>(),
                 manifest.ok_or_else(|| anyhow::anyhow!("Flash K6 requires PROGRAMS.json with native exports"))?)?)
         } else { None };
         if let Some(charge) = &core_charge {
-            let bytes = charge.owned_bytes(cfg.hidden)?;
-            let requests = charge.requests().map(<[u64]>::to_vec).collect::<Vec<_>>();
-            for profile in [&mut workspace, &mut local_workspace] {
-                for (rank, (&bytes, requests)) in bytes.iter().zip(&requests).enumerate() {
-                    profile.push(glmf::GlmfBufferDemand::new(glmf::GlmfComponent::Always, rank as u8,
-                        Category::Workspace, "selected native core", bytes, Basis::Exact)
-                        .with_requests(requests.clone()));
-                }
-            }
+            let demands = charge.workspace(cfg.hidden, "selected native core")?;
+            workspace.extend_from_slice(&demands);
+            local_workspace.extend(demands);
             notes.push("selected native core; exact staged projection owners and scratch".into());
         }
         let native_charge = exlr8.map(|(facts, _)| crate::families::glm5_flash::exlr8_native::FlashCharges::from_manifest(
@@ -556,10 +550,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         // The engine refuses these at startup; the plan must not report them as placeable.
         cuteafd_loader_placement::plan::fitq_prefill::check_spark_replies(options.fitq_prefill, catalog.exl3().map(|exl3| exl3.codebook()),
             !working.spark_layers.is_empty(), options.resolved_spark_reply_format(false))?;
-        options
-            .fitq_decode
-            .opt_in()
-            .check_shape(usize::try_from(decode_rows_req)?, !working.spark_layers.is_empty())?;
+        crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?, !working.spark_layers.is_empty())?;
         Ok((placed, working))
     })();
     let mut selected = None;

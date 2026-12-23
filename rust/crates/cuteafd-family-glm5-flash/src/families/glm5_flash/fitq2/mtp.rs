@@ -7,6 +7,7 @@ mod selection;
 #[cfg(test)]
 mod sparse_device;
 use super::super::GlmNextConfig;
+use super::decode;
 use super::{Allocation, DenseWeights, GlmfHead};
 use crate::shared::{
     dense_trellis::{CoreWeights, Projection, ProjectionLayout, ProjectionScratch, codebook},
@@ -18,6 +19,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_ffi::dense_trellis::{DispatchStep, FITQ_A8_DECODE_MAX_ROWS, InputStep};
 use cuteafd_ffi::draft_projection::DraftProjections;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::TrellisDType, programs::Programs};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::EMBEDDING;
@@ -26,6 +28,7 @@ use cuteafd_loader_io::formats::{
     exl3_storage::{Exl3Codebook, FITQ_Q4K6},
 };
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+use cuteafd_loader_placement::plan::fitq_decode::Request;
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
 enum Eh<'w, 'a, T, N = DraftProjections<'a>> {
@@ -444,6 +447,8 @@ pub struct InputProjection<'w, 'a> {
     q_b: Projection<'a>,
     o: Projection<'a>,
     shared: [Projection<'a>; 3],
+    stacks: decode::Stacks<'a>,
+    reuse_mla: bool,
     head: Projection<'a>,
     layout: ProjectionLayout,
 }
@@ -455,7 +460,10 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         cfg: &GlmNextConfig,
         programs: &'a Programs<'a>,
         rows: usize,
+        request: Request,
     ) -> Result<Self> {
+        request.check_dense_rows(rows)?;
+        let int8 = request.opt_in().core.dense();
         let (weights, eh) = InputWeights::new(weights, target, cfg)?;
         let device = weights.norms[0].device;
         ensure!(rows > 0, "empty MTP projection capacity");
@@ -477,7 +485,13 @@ impl<'w, 'a> InputProjection<'w, 'a> {
                 )
             })
         };
-        let load = |w: &CoreWeights<'_>| project(w, TrellisDType::Bf16);
+        let load = |w: &CoreWeights<'_>| -> Result<_> {
+            let mut p = project(w, TrellisDType::Bf16)?;
+            if int8 {
+                device.run(|| decode::bind(&mut p, programs, rows))?;
+            }
+            Ok(p)
+        };
         let eh = match eh {
             Eh::Native(w, ()) => {
                 // The shared GLM Flash export uses ordered K16 accumulation and
@@ -505,8 +519,63 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         if let Eh::Fq6(_, projection) = &eh {
             layout.merge(&ProjectionLayout::new(&projection.program, rows)?)?;
         }
+        let mut stacks = decode::Stacks::default();
+        let mut reuse_mla = false;
+        if int8 {
+            let mut scratch = ProjectionScratchLayout {
+                rows,
+                extents: layout.extents,
+            };
+            let envelope = match &eh {
+                Eh::Fq6(_, p) => Some(p),
+                _ => None,
+            };
+            let bytes = mla
+                .iter()
+                .chain([&q_b, &o])
+                .chain(&shared)
+                .chain(envelope)
+                .try_fold(0, |size, p| {
+                    p.program
+                        .a8_decode_scratch_bytes()
+                        .map(|bytes| size.max(bytes))
+                        .context("NextN INT8 scratch absent")
+                })?;
+            scratch = scratch.with_a8_decode(bytes)?;
+            device.run(|| -> Result<()> {
+                let classes = crate::shared::dense_trellis::input_classes(
+                    device.library,
+                    weights
+                        .mla
+                        .into_iter()
+                        .zip(&mla)
+                        .chain([gate, up].into_iter().zip(&shared))
+                        .map(|(w, p)| {
+                            (
+                                w,
+                                p.program
+                                    .policy()
+                                    .a8_decode
+                                    .as_ref()
+                                    .expect("bound INT8 decode")
+                                    .input
+                                    .as_str(),
+                            )
+                        }),
+                )?;
+                stacks.bind_group(programs, rows, &[gate, up], &classes)?;
+                reuse_mla = classes[&(weights.mla[0].suh.buffer.ptr as usize)]
+                    == classes[&(weights.mla[1].suh.buffer.ptr as usize)]
+                    && mla[1].program.reuses_input(DispatchStep::Decode);
+                Ok(())
+            })?;
+            stacks.cover(&mut scratch)?;
+            layout.extents = scratch.extents;
+        }
         let workspace = InputWorkspace::plan(&weights, rows, &layout)?;
         Ok(Self {
+            stacks,
+            reuse_mla,
             weights,
             rows,
             eh,
@@ -533,6 +602,8 @@ impl<'w, 'a> InputProjection<'w, 'a> {
             .layout
             .bind_packed(self.weights.norms[0].device, backing)?;
         Ok(InputLane {
+            stacks: self.stacks,
+            reuse_mla: self.reuse_mla,
             planes,
             weights: self.weights,
             rows: self.rows,
@@ -556,11 +627,74 @@ pub struct InputLane<'w, 'a> {
     q_b: Projection<'a>,
     o: Projection<'a>,
     shared: [Projection<'a>; 3],
+    stacks: decode::Stacks<'a>,
+    reuse_mla: bool,
     head: Projection<'a>,
     scratch: ProjectionScratch<'a>,
 }
 
 impl InputLane<'_, '_> {
+    fn project(
+        &self,
+        program: &Projection<'_>,
+        w: &CoreWeights<'_>,
+        rows: usize,
+        input: Buffer,
+        dst: Buffer,
+        stream: &Stream<'_>,
+        step: InputStep,
+    ) -> Result<()> {
+        if program.has_a8_decode() {
+            program.local_a8_decode_from_live(
+                rows,
+                input,
+                w,
+                &self.scratch,
+                step,
+                dst,
+                None,
+                stream.raw,
+            )
+        } else {
+            program.local(rows, input, w, &self.scratch, dst, stream.raw)
+        }
+    }
+
+    fn project_mla(
+        &self,
+        stream: &Stream<'_>,
+        rows: usize,
+        x: Buffer,
+        q_a: Buffer,
+        kv_a: Buffer,
+    ) -> Result<()> {
+        let [q, kv] = self.weights.mla;
+        self.project(&self.mla[0], q, rows, x, q_a, stream, InputStep::Rotate)?;
+        let step = if self.reuse_mla && rows <= FITQ_A8_DECODE_MAX_ROWS {
+            InputStep::Reuse
+        } else {
+            InputStep::Rotate
+        };
+        self.project(&self.mla[1], kv, rows, x, kv_a, stream, step)
+    }
+
+    fn project_gate_up(
+        &self,
+        stream: &Stream<'_>,
+        rows: usize,
+        x: Buffer,
+        gate: Buffer,
+        up: Buffer,
+    ) -> Result<()> {
+        let [g, u, _] = self.weights.shared;
+        let group = [(g, gate), (u, up)];
+        if let Some(stack) = self.stacks.get([g, u]) {
+            return decode::launch(stack, &group, rows, x, &self.scratch, stream.raw);
+        }
+        self.project(&self.shared[0], g, rows, x, gate, stream, InputStep::Rotate)?;
+        self.project(&self.shared[1], u, rows, x, up, stream, InputStep::Rotate)
+    }
+
     /// Enqueue on one serialized draft lane. Keep all storage live until
     /// stream completion, including on errors after partial submission.
     /// The next launch overwrites the returned view. Consume or copy it
@@ -637,9 +771,15 @@ impl InputLane<'_, '_> {
                     }
                     Ok(())
                 }
-                Eh::Fq6(eh, projection) => {
-                    projection.local(rows, joined, eh, &self.scratch, residual, stream.raw)
-                }
+                Eh::Fq6(eh, projection) => self.project(
+                    projection,
+                    eh,
+                    rows,
+                    joined,
+                    residual,
+                    stream,
+                    InputStep::Rotate,
+                ),
             }
         })?;
         // Only the active prefix is initialized. The next launch reuses it.
@@ -678,9 +818,7 @@ impl InputLane<'_, '_> {
                     stream.raw,
                 )?;
             }
-            for ((program, weight), dst) in self.mla.iter().zip(w.mla).zip([q_a, kv_a]) {
-                program.local(rows, x, weight, &self.scratch, dst, stream.raw)?;
-            }
+            self.project_mla(stream, rows, x, q_a, kv_a)?;
             Ok(MlaInputs {
                 residual,
                 q_a,
@@ -956,5 +1094,146 @@ pub(super) fn check_mounted_input(
     wrong = cfg.clone();
     wrong.hidden *= 2;
     assert!(InputWeights::new(weights, target, &wrong).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn glmf_dense_int8_nextn_startup_workspace_and_launches() -> Result<()> {
+    use super::{DenseRank, mount_dense_with_mtp};
+    use cuteafd_loader_glm5_flash::{
+        families::glm5_flash::core_admission::fixture::package,
+        plan::families::glm5_flash::fitq2::generate_fixture_with_codes,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::ExpertTileOrder,
+        plan::checkpoint::{CheckpointView, CoreView},
+    };
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    generate_fixture_with_codes(
+        dir.path(),
+        256,
+        512,
+        0,
+        Some("fq6"),
+        &[&["fq2", "fq3"], &["fq2", "fq3"]],
+        &["fq2p5", "fq3p5"],
+    )?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let target = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
+    let plan = DenseRank::mtp(&view, ExpertTileOrder::InputMajor)?;
+    let (mounted, weights) = mount_dense_with_mtp(&[device], &[target], &plan)?;
+    let manifest = package(
+        &cfg,
+        &[(256, 256, 1), (256, 2048, 1), (512, 256, 1)],
+        Some((256, 512)),
+        &[(256, vec![256, 256])],
+    )?;
+    fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+    fixture.accept_program_launches(&library)?;
+    let programs = library.programs()?.with_manifest_value(manifest)?;
+    let bind =
+        |request| InputProjection::load(&weights, &mounted[0], &cfg, &programs, 128, request);
+    let exact = bind(Request::EXACT)?;
+    let int8 = bind(Request::CORE_INT8)?;
+    assert_eq!(
+        bind(Request::AUTO)?.workspace_bytes(),
+        exact.workspace_bytes()
+    );
+    assert_eq!(
+        bind(Request::INT8)?.workspace_bytes(),
+        int8.workspace_bytes()
+    );
+    assert!(int8.workspace_bytes() > exact.workspace_bytes());
+    assert_eq!(
+        int8.workspace_bytes() - exact.workspace_bytes(),
+        int8.workspace.scratch - exact.workspace.scratch
+    );
+    assert!(
+        bind(Request::CORE_INT8)?
+            .bind(exact.workspace_bytes())
+            .is_err()
+    );
+    assert!(
+        int8.mla
+            .iter()
+            .chain(&int8.shared)
+            .chain([&int8.q_b, &int8.o])
+            .all(Projection::has_a8_decode)
+    );
+    assert!(matches!(&int8.eh, Eh::Fq6(_,p) if p.has_a8_decode()));
+    assert!(!int8.head.has_a8_decode());
+    let bytes = int8.workspace_bytes();
+    let lane = int8.bind(bytes)?;
+    let stream = Stream::new(device)?;
+    let [x, q, k] = lane.weights.mla_views(128, lane.planes.joined.buffer)?;
+    assert!(lane.reuse_mla);
+    for rows in [1, 32, 96] {
+        fixture.record_program_launches(&library)?;
+        lane.project_mla(&stream, rows, x, q, k)?;
+        let calls = fixture.program_launches(&library)?;
+        if rows <= 64 {
+            assert_eq!(calls.len(), 5);
+            assert_eq!(
+                calls[3].ptrs[0],
+                lane.weights.mla[1].payload.buffer.ptr as usize
+            );
+        } else {
+            assert_eq!(calls.len(), 10);
+            for offset in [0, 5] {
+                assert_eq!(calls[offset].scalars[0], 64);
+                assert_eq!(calls[offset + 2].scalars[0], 32);
+                assert_eq!(calls[offset + 2].ptrs[0], x.ptr as usize + 64 * 256 * 2);
+            }
+        }
+        fixture.record_program_launches(&library)?;
+        lane.project_gate_up(&stream, rows, x, q, k)?;
+        let calls = fixture.program_launches(&library)?;
+        assert_eq!(calls.len(), if rows <= 64 { 3 } else { 6 });
+        for (stripe, group) in calls.chunks_exact(3).enumerate() {
+            let start = stripe * 64;
+            assert!(
+                group
+                    .iter()
+                    .all(|launch| launch.scalars[0] as usize == (rows - start).min(64))
+            );
+            assert_eq!(group[0].ptrs[0], x.ptr as usize + start * 256 * 2);
+            assert_eq!(
+                group[2].ptrs[3],
+                lane.scratch.buffers["rotated"].ptr as usize + start * 512 * 2
+            );
+        }
+    }
+    let change = |w: &CoreWeights<'_>| -> Result<()> {
+        let mut signs = vec![0; w.suh.buffer.bytes];
+        library.copy_d2h_quiescent(&mut signs, w.suh.buffer)?;
+        signs[1] ^= 0x80;
+        library.copy_h2d(w.suh.buffer, &signs)?;
+        Ok(())
+    };
+    change(lane.weights.mla[1])?;
+    let mismatch = bind(Request::CORE_INT8)?.bind(bytes)?;
+    assert!(!mismatch.reuse_mla);
+    fixture.record_program_launches(&library)?;
+    mismatch.project_mla(&stream, 1, x, q, k)?;
+    assert_eq!(fixture.program_launches(&library)?.len(), 6);
+    change(lane.weights.shared[1])?;
+    assert!(
+        bind(Request::CORE_INT8)
+            .err()
+            .context("stack accepted unequal signs")?
+            .to_string()
+            .contains("suh")
+    );
     Ok(())
 }

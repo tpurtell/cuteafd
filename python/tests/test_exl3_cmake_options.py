@@ -873,6 +873,7 @@ project(dsv4_nemochonk_a8 NONE)
 set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES 120 CACHE STRING "test architecture")
 set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON CACHE BOOL "")
+set(CUTEAFD_ENABLE_GLMF_AOT ON CACHE BOOL "")
 set(CUTEAFD_ENABLE_QWEN4_MOE_AOT ON CACHE BOOL "")
 set(CUTEAFD_CONTEXT_SPLIT_AOT OFF CACHE STRING "")
 set(CUTEAFD_FITQ_A8_DECODE "qwen4moe" CACHE STRING "")
@@ -886,6 +887,8 @@ include("{dsv4_rules}")
         for raw, live_raw, expect_flag, expect_fams in (
             ('', '', False, None),
             ('qwen4moe', '', True, None),
+            ('glmf', '', True, 'glmf'),
+            ('qwen4moe;glmf;nemochonk', '', True, 'qwen4moe,glmf,nemochonk'),
             ('nemochonk', '', True, 'nemochonk'),
             ('nemochonk_nano', '', True, 'nemochonk'),
             ('nemochonk_flash', 'nemochonk', True, 'nemochonk'),

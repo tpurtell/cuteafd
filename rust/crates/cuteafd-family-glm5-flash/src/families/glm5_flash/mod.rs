@@ -7,6 +7,7 @@ pub mod dspark;
 mod draft_push_tests;
 pub mod engine;
 pub mod fitq2;
+use cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::check_decode;
 pub use crate::shared::fp8_quant as fp8;
 pub mod prefix;
 pub mod serve;
@@ -786,7 +787,7 @@ mod draft_cli_tests {
     }
 
     #[test]
-    fn exl3_decode_defaults_to_16_bits_and_selects_routed_int8_only() {
+    fn exl3_decode_defaults_to_16_bits_and_selects_core_and_routed_independently() {
         use crate::shared::experts::rtx::RtxSelectionPolicy;
         use cuteafd_loader_io::Exl3Codebook;
         use cuteafd_loader_placement::plan::fitq_decode::Request;
@@ -807,12 +808,15 @@ mod draft_cli_tests {
 
         for flag in ["int8", "core:int8"] {
             let dense_args = parse(&["--exl3-decode", flag]);
-            let err = dense_args
-                .fitq_decode
-                .check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("dense core") && err.contains("rtx:int8"), "{flag}: {err}");
+            dense_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32)).unwrap();
+            assert!(dense_args.fitq_decode.opt_in().core.dense());
+            assert_eq!(rtx_selection(&dense_args) == RtxSelectionPolicy::Int8Decode, flag == "int8");
+            for rows in [64, 128, 129] {
+                for sparks in [false, true] {
+                    assert_eq!(check_decode(dense_args.fitq_decode, rows, sparks).is_ok(),
+                        if flag == "int8" { rows <= 64 && !sparks } else { rows <= 128 });
+                }
+            }
         }
     }
 
@@ -2951,7 +2955,7 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
     args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     if args.fitq_decode.int8() {
         ensure!(!native, "EXLR8 GLM Flash does not support {}={}", cuteafd_loader_placement::plan::fitq_decode::KEY, args.fitq_decode);
-        args.fitq_decode.opt_in().check_shape(args.resolved_decode_rows(), false)?;
+        check_decode(args.fitq_decode, args.resolved_decode_rows(), false)?;
         if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()) {
             args.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
         }
@@ -3038,7 +3042,8 @@ impl Opened {
         use cuteafd_loader_glm5_flash::{families::glm5_flash::core::CoreInventory, families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::GlmNextAttention};
         if self.native { return Ok(None); }
         let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &self.view, false, false)?;
-        let core = CoreInventory::from_checkpoint(&self.cfg, &headers)?;
+        let core = CoreInventory::for_decode(&self.cfg, &headers, args.fitq_decode.opt_in().core)?;
+        core.check_decode_body(args.fitq_decode.opt_in().core)?;
         if core.projections.is_empty() && core.native.is_empty() { return Ok(None); }
         ensure!(args.kda_state == engine::KdaState::F32, "native K6 requires F32 KDA state programs");
         let owners = (attention.mode == cuteafd_loader_placement::placement::AttentionPlacement::Layers).then(|| {
@@ -3058,7 +3063,9 @@ impl Opened {
             .run(|| self.library.sm_count())).collect::<Result<Vec<_>>>()?;
         Ok(Some(CoreCharges::from_package(&self.cfg, &core, layers, devices.len(), owners.as_deref(),
             args.prefill_rows, args.prefill_waves, args.program_decode_rows(), draft_rows, args.kda_output_shard,
-            args.fitq_prefill.core_prefill(), &sms, manifest)?))
+            cuteafd_loader_placement::plan::fitq_prefill::CorePrecision {
+                fitq_decode: args.fitq_decode.opt_in().core, ..args.fitq_prefill.core_prefill()
+            }, &sms, manifest)?))
     }
 
     fn admission_inventory(&self, args: &EngineArgs, programs: &cuteafd_ffi::programs::Programs<'_>,
@@ -3173,15 +3180,9 @@ impl Opened {
         let mut workspace = workspaces(spark_ranks > 0, lanes);
         let mut local_workspace = workspaces(false, lanes);
         if let Some(core) = &core_charge {
-            let bytes = core.owned_bytes(self.cfg.hidden)?;
-            let requests = core.requests().map(<[u64]>::to_vec).collect::<Vec<_>>();
-            for profile in [&mut workspace, &mut local_workspace] {
-                for (rank, (&bytes, requests)) in bytes.iter().zip(&requests).enumerate() {
-                    profile.push(admission::GlmfBufferDemand::new(admission::GlmfComponent::Always, rank as u8,
-                        cuteafd_core::memory_layout::Category::Workspace, "native K6 core", bytes,
-                        cuteafd_core::memory_layout::Basis::Exact).with_requests(requests.clone()));
-                }
-            }
+            let demands = core.workspace(self.cfg.hidden, "native K6 core")?;
+            workspace.extend_from_slice(&demands);
+            local_workspace.extend(demands);
         }
         if let Some(native) = native_admission {
             for profile in [&mut workspace, &mut local_workspace] {
@@ -3733,7 +3734,7 @@ impl Opened {
         let (prefill, prefill_default) = reported_prefill(args, &core, self.experts.as_ref(), rtx_tp,
             !spark_layers.is_empty())?;
         cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &prefill_default);
-        args.fitq_decode.opt_in().check_shape(args.resolved_decode_rows(), !spark_layers.is_empty())?;
+        check_decode(args.fitq_decode, args.resolved_decode_rows(), !spark_layers.is_empty())?;
         cuteafd_bench::context::set_resolved_with_default("exl3-decode", &args.fitq_decode.opt_in().to_string(), "exact");
         let devices: Vec<_> = std::iter::once(args.device).chain(peer_stream.map(|(d, _)| d))
             .map(|id| crate::shared::memory::device::Device { library: &self.library, id }).collect();
