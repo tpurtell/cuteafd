@@ -9,27 +9,27 @@ two RTX with attention heads and MLP width split (TP2), with no Spark expert
 role (`SPARK_COUNT=0`, `EXPERT_BACKEND=local`).
 
 Stage B live **1× RTX PRO 6000 (TP1)** target + native `W4A16_NVFP4` DFlash-2
-qualification (`#1085` + `#1098`, pre-Wave-117 rebase; post-Wave-117 GPU
-requalification queued) ran `muse-glimmer-golden` checks (BF16 and FITQ2-K6;
+qualification (`#1085` + `#1098`, including post-Wave-117 1× RTX GPU
+requalification) passed `muse-glimmer-golden` checks (BF16 and FITQ2-K6;
 `bf16`, `i8`, and BMS 64-token `i4mr`/`i8:i4m` KV; `EXL3_DECODE=exact` and
-opt-in `int8`; `D64` and 2-stripe `D128`; bucketed rungs `1/4/16/48/64` +
+opt-in `#1111` `int8`; `D64` and 2-stripe `D128`; bucketed rungs `1/4/16/48/64` +
 concurrent multi-sequence eager/graphed verify past the 2,048-token SWA wrap;
-all `N <= 64` prefill/decode byte-exact with `EXL3_PREFILL=exact`, not with
-shipping `EXL3_PREFILL=auto -> int8`; and `--prefix-check-at 2144` exact
-restore on both BF16 and FITQ2-K6), 4/4 full 53-window (22,882 generated rows)
-M5 strict IEEE F32 golden fidelity checks, default-reserve `PROFILE=census`
-memory reconciliation (`other_bytes = 0`, 7/7 prewarmed bucket rungs,
-single-copy drafter arena) on both BF16 and FITQ2-K6, `spec_lossless_set` C1
-(10/10 on both) and concurrent C4 (BF16 **10/10** under default
-`PREFILL_PACKING=unrestricted`; FITQ2-K6 **6/10** under shipping
-`PREFILL_PACKING=unrestricted` + `EXL3_PREFILL=int8` with 2 cases emitting
-different tokens because packed prefill is not batch-width-invariant, and
-**10/10** under `PREFILL_PACKING=exact`), BF16 live drafts past the
-2,048/2,112-token SWA ring wrap (`4,861` prompt tokens; single FITQ2-K6 wrap
-run with non-empty output + accepted neural drafts pending post-Wave-117 GPU
-pass), and fixed-prompt C1–C16 cards (DFlash-2 C1 `2.95×` on BF16 and `2.81×`
-unmatched-power on FITQ2-K6, while multi-concurrency regresses at BF16 C16
-**`0.86×`** and FITQ2-K6 C4 **`0.91×`** / C8 **`0.70×`** / C16 **`0.45×`**;
+exact `SWA 2048` window-edge kernel check `6/6`; all `N <= 64` prefill/decode
+byte-exact with `EXL3_PREFILL=exact`, not with shipping
+`EXL3_PREFILL=auto -> int8`; and `--prefix-check-at 2144` exact restore on both
+BF16 and FITQ2-K6), 4/4 full 53-window (22,882 generated rows) M5 strict IEEE
+F32 golden fidelity checks (with `EXL3_PREFILL=exact`), default-reserve
+`PROFILE=census` memory reconciliation (`other_bytes = 0`, 7/7 prewarmed bucket
+rungs, single-copy drafter arena) on both BF16 and FITQ2-K6, `spec_lossless_set`
+C1 and concurrent C4 (**10/10** on both BF16 and FITQ2-K6 under
+`PREFILL_PACKING=exact`; under default `PREFILL_PACKING=unrestricted`, BF16
+passed C4 **10/10** while FITQ2-K6 + `EXL3_PREFILL=int8` passed **6/10** with 2
+cases emitting different tokens because packed prefill is not
+batch-width-invariant), live drafts past the 2,048/2,112-token SWA ring wrap on
+both BF16 (`4,861` prompt tokens) and FITQ2-K6 (`4,147` prompt tokens + `128`
+exact output tokens with `82` neural and `11` copy drafts accepted), and
+matched-power C1–C16 cards (BF16 C1 `2.95×` / C16 **`0.86×`**; matched locked
+`425 W` FITQ2-K6 C1 **`1.64×`** / C4 `1.08×` / C8 **`0.87×`** / C16 **`0.68×`**,
 tracked in `#1113`). Defaults on Muse-Glimmer are
 **`GQA_KV_CACHE=i8` / `SWA_KV_CACHE=i8`**, **`DECODE_GRAPH_BUCKETS=auto`
 (resolving `on` on 1× RTX TP1 and `off` on 2× RTX TP2 until `#1086` passes, or
@@ -42,10 +42,8 @@ remains open under `#1078` (moving-video group 1 `1.2032` and landscape still
 `1.4357` vs the `1.10` limit; see
 [Gate C vision parity](#gate-c-vision-tower-parity-1078--open)). **2× RTX
 TP2** (`#1086`), remaining untested 4-bit KV combinations (`i4`, `i8:i4`,
-`i4m`, `i8:i4mr`, `fp8`), `#1113` high-concurrency drafting policy, post-Wave-117
-GPU requalification (FITQ2 single wrap run, matched 425 W FITQ2 C1 pair, exact
-SWA 2,048 window-edge GPU kernel check, and `#1111` INT8 decode goldens/lossless
-sets), and promoted release cards remain pending. Serving currently requires a
+`i4m`, `i8:i4mr`, `fp8`), `#1113` high-concurrency drafting policy, and
+promoted release cards remain pending. Serving currently requires a
 matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
 `CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON` (derived automatically by
 `scripts/lib/wip_aot_scopes.py`, with `glimmer` in default
@@ -413,15 +411,15 @@ like-for-like **fixed-prompt baseline card** (`decode-fixed-v1`, identical
 `prompt_sha256` and verified identical output openings across `SPECULATOR=off`
 and `SPECULATOR=dflash2`). **Important caveats**: (a) the FITQ2-K6 C1 pair
 below is **unmatched in GPU power budget** (`425 W` with drafts vs `534–571 W`
-without drafts; a matched `425 W` C1 pair is queued for the post-Wave-117 GPU
-pass); (b) multi-concurrency aggregate throughput **regresses** with drafts at
+without drafts; see the completed post-Wave-117 matched locked `425 W` pair
+below: `1.64×` at C1, `1.08×` at C4, `0.87×` at C8, `0.68×` at C16); (b) multi-concurrency aggregate throughput **regresses** with drafts at
 BF16 C16 (**`0.86×`**) and FITQ2-K6 C4 (**`0.91×`**), C8 (**`0.70×`**), and
 C16 (**`0.45×`**) under shared `DRAFT_POLICY=history` (`#1113`).
 
 | Target (`1× RTX PRO 6000`, `i8/i8` KV, bucketed graphs) | `other_bytes` (`ready` / `first_req`) | Prewarmed Graphs / Drafter Arena / KV Pool | `spec_lossless_set` (C1 / C4) & `>2,112` SWA Wrap | Fixed-Prompt C1 Decode (`code` / `prose` / `json`, `off` -> `dflash2`) | Fixed-Prompt C1 / C4 / C8 / C16 Aggregate tok/s (`off` -> `dflash2`) & 8K Prefill |
 |---|---:|---|---|---|---|
 | **BF16** (`4bc2b405`, 425 W budget window, `#32640`) | `0` / `0` (`Δ=+2 MiB`) | `7/7` rungs (`14.0 MiB`, `5,775` nodes in `114 MiB` reserve) / `2,801,793,216 B` (`1.742 GiB` weights) / `5.13M` | C1 **10/10**, C4 **10/10** (`unrestricted`); `4,861`-tok wrap exact (`sha=b327aaddee610a30`, `+11` neural / `+65` copy drafts) | `24.23->71.52` (**2.95×**, `acc 0.533`, `3.22 tpc`) / `24.13->31.38` (**1.30×**) / `24.12->99.65` (**4.13×**, `acc 0.703`, `4.49 tpc`) | C1 `24.23->71.52` (**2.95×**), C4 `96.38->104.94` (**1.09×**), C8 `180.95->191.34` (**1.06×**), C16 `342.06->292.71` (**0.86×**); 8K `3,296–3,332` (`2.68×` Stage A) |
-| **FITQ2-K6** (`dddc184f`, `EXL3_PREFILL=auto`, `#32639`/`#32669`; **unmatched power**: 425 W drafts-on vs 534–571 W drafts-off) | `0` / `0` (`Δ=+2 MiB`) | `7/7` rungs (`40.0 MiB`, `14,355` nodes in `158 MiB` reserve) / `2,801,793,216 B` (`1.742 GiB` weights) / `9.50M` | C1 **10/10** (`unrestricted`); C4 **6/10** shipping `unrestricted` (`#32639`, exit 1, 2 cases emitted different tokens), **10/10** `PREFILL_PACKING=exact` (`#32669`); single wrap run with non-empty output + accepted neural drafts **pending** (`#32639` `+13` neural drafts on empty output; `#32669` `sha=b482fb6ebe20007a` with `0` neural drafts) | `54.93->154.37` (**2.81×** unmatched power, `160.17` @ 493 W, `acc 0.539`, `3.51 tpc`) / `54.99->63.97` (**1.16×**, `66.20` clean) / `54.82->189.98` (**3.47×**, `190.45` clean, `acc 0.614`, `4.20 tpc`) | C1 `54.93->154.37` (**2.81×** unmatched power), C4 `219.40->200.31` (**0.91×**; `219.72` @ 585 W), C8 `433.17->302.83` (**0.70×**; `321.08` @ 572 W), C16 `838.23->379.86` (**0.45×**; `421.02` @ 535 W); 8K `4,882–5,439` (`3.84–4.28×` Stage A) |
+| **FITQ2-K6** (`dddc184f`, `EXL3_PREFILL=auto`, `#32639`/`#32669`; **unmatched power**: 425 W drafts-on vs 534–571 W drafts-off — see matched locked `425 W` pair below) | `0` / `0` (`Δ=+2 MiB`) | `7/7` rungs (`40.0 MiB`, `14,355` nodes in `158 MiB` reserve) / `2,801,793,216 B` (`1.742 GiB` weights) / `9.50M` | C1 **10/10** (`unrestricted` & `PREFILL_PACKING=exact`); C4 **6/10** shipping `unrestricted` (`#32639`, exit 1, 2 cases emitted different tokens), **10/10** `PREFILL_PACKING=exact` (`#32669` + post-Wave-117); single `>2,112` wrap run passed post-Wave-117 (`4,147` prompt + `128` exact tokens, `82` neural + `11` copy drafts accepted; see below) | `54.93->154.37` (**2.81×** unmatched power, `160.17` @ 493 W, `acc 0.539`, `3.51 tpc`) / `54.99->63.97` (**1.16×**, `66.20` clean) / `54.82->189.98` (**3.47×**, `190.45` clean, `acc 0.614`, `4.20 tpc`) | C1 `54.93->154.37` (**2.81×** unmatched; matched locked `425 W` below: **1.64×**), C4 `219.40->200.31` (**0.91×**; matched `425 W` **1.08×**), C8 `433.17->302.83` (**0.70×**; matched `425 W` **0.87×**), C16 `838.23->379.86` (**0.45×**; matched `425 W` **0.68×**); 8K `4,882–5,439` (`3.84–4.28×` Stage A) |
 
 - **Stage B vs Stage A (`#1098`) DFlash-2 gains & acceptance parity**: relative
   to Stage A `#1098` (`bf16/bf16` KV, single fixed graph: BF16 C1 code `55.6` /
