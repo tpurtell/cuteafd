@@ -208,6 +208,15 @@ impl From<Policy> for RoutedPrograms {
     fn from(prefill: Policy) -> Self { Self { prefill, decode: Policy::Exact, c6_decode: false } }
 }
 impl RoutedPrograms {
+    /// Staged weights serve both paths, so either INT8 program needs the A8 checkpoint contract.
+    pub fn staging_policy(self) -> Policy {
+        if self.decode.routed() { Policy::Int8 } else { self.prefill }
+    }
+
+    pub fn check_decode_tiers(self, tiers: &[usize]) -> Result<()> {
+        Decode { core: Policy::Exact, routed: self.decode }.check_tiers(tiers)
+    }
+
     /// Spark workers bind a single shared ladder for all lanes. Never let a decode
     /// lane cross onto a prefill program or price an old m80 owner for m64.
     pub fn check_spark_executions(self, executions: &cuteafd_core::SparkExecutions) -> Result<()> {

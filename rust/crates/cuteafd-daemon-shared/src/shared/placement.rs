@@ -400,11 +400,19 @@ impl SparkAdmission {
             "FITQ 2.0 Spark admission requires original FITQ 2.0 view, got {}",
             view.mode().name()
         );
-        if programs.prefill.routed() || programs.decode.routed() {
+        if programs.staging_policy().routed() {
             manifest
                 .a8
                 .require_a8()
                 .context("FITQ 2.0 Spark INT8 rejected by checkpoint manifest")?;
+        }
+        if programs.decode.routed() {
+            // The slot class spans the whole backbone, even when the offending layer
+            // lives on RTX. Paired plans also carry any empty sibling tier.
+            let mut tiers: BTreeSet<_> = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?
+                .into_values().flatten().collect();
+            tiers.extend(ranks.iter().flat_map(|r| r.plans).flat_map(|p| &p.tiers).map(|t| t.marker as usize));
+            programs.check_decode_tiers(&tiers.into_iter().collect::<Vec<_>>())?;
         }
         model.validate(geometry)?;
         let selection = Self::selection(view, geometry, working, world, &model, None, None)?

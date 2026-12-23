@@ -127,7 +127,9 @@ impl Exl3Exports {
         }
         let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
             "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),
-            if self.prefill.a8(capacity) { " (int8 prefill needs this A8 sibling; EXL3_PREFILL=exact keeps A16)" } else { "" }))?;
+            if self.programs().a8_decode(capacity) { " (int8 decode needs the a8-decode sibling; build with --fitq-a8-decode)" }
+            else if self.prefill.a8(capacity) { " (int8 prefill needs this A8 sibling; EXL3_PREFILL=exact keeps A16)" }
+            else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;
         let manifest = serde_json::from_slice(&bytes)?;
         if self.int8_decode {

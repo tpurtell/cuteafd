@@ -204,9 +204,11 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
         for exact_prefill in [false, true] {
             let selection = Exl3Selection::Ladder { row_policy: Exl3RowPolicy::Nearest,
                 reduction_plan: Exl3ReductionPlan::new(&dirs)?, exact_prefill };
-            for rows in 1..=64 {
+            assert!(selection.select(0, 0, caps.iter().map(|&c| c as usize)).is_err());
+            for rows in 1..=128 {
                 let (idx, _) = selection.select(0, rows, caps.iter().map(|&c| c as usize))?;
-                assert_eq!(caps[idx], if exact_prefill { 256 } else if rows == 1 { 1 } else if rows <= 16 { 16 } else { 64 });
+                assert_eq!(caps[idx], if exact_prefill || rows > 64 { 256 }
+                    else if rows == 1 { 1 } else if rows <= 16 { 16 } else { 64 });
             }
         }
         let file = dirs[2].join("v41_exl3.json");
@@ -215,6 +217,59 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
         std::fs::write(file, serde_json::to_vec(&doc)?)?;
         assert!(quote().is_err() && exports.check_export(&root, 64).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn spark_int8_decode_and_prefill_check_distinct_slot_contracts_and_package_labels() -> Result<()> {
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
+    use cuteafd_loader_placement::{formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms}, plan::fitq_prefill::Policy};
+    use cuteafd_loader_plan::plan::fitq_bank::RoutedLayout;
+    use serde_json::json;
+
+    let package = tempfile::tempdir()?;
+    let root = package.path().join("tp2-rank0");
+    let exports = Exl3Exports { int8_decode: true, prefill: Policy::Int8.into(), ..Default::default() };
+    let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+    let class = SlotClass::L;
+    let order = ExpertTileOrder::InputMajor;
+    let layout = RoutedLayout { geometry, spark: true, width: geometry.intermediate as usize / 2,
+        experts: geometry.experts as usize, routed: Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false }) };
+    let mut variants = vec![];
+    let mut dirs = vec![];
+    let caps = exports.capacities(128)?;
+    assert!(exports.check_export(&root, 64).unwrap_err().to_string().contains("--fitq-a8-decode"));
+    for &cap in &caps {
+        let (kernel, label) = if cap <= 64 { (SlotKernel::A8Decode, "a8-decode") } else { (SlotKernel::A8Prefill, "a8") };
+        let mut doc = slot_export_manifest(geometry, 2, 1, class, kernel, order, [12, 1], "bf16", cap);
+        let directory = exports.directory(&root, cap);
+        let path = directory.join("v41_exl3.json");
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        assert_eq!(layout.check_manifest(&doc, &path, cap, kernel)?, order);
+        if kernel == SlotKernel::A8Prefill {
+            doc["fitq_ws_a8"]["shared_fc1_rotation"] = false.into();
+            assert!(layout.check_manifest(&doc, &path, cap, kernel).unwrap_err().to_string().contains("shared_fc1_rotation"));
+        } else {
+            assert!(doc.get("fitq_ws_a8").is_none());
+        }
+        variants.push(json!({"directory": directory.strip_prefix(package.path())?, "schedule": label}));
+        dirs.push(directory);
+    }
+    let publish = |variants: &[serde_json::Value]| std::fs::write(package.path().join("manifest.json"),
+        json!({"schema":"cuteafd.exl3-package.v1", "variants":variants}).to_string());
+    publish(&variants)?;
+    for &cap in &caps { exports.check_export(&root, cap)?; }
+    let selection = Exl3Selection::Ladder { row_policy: Exl3RowPolicy::Nearest,
+        reduction_plan: Exl3ReductionPlan::new(&dirs)?, exact_prefill: false };
+    for rows in 65..=128 {
+        let (idx, _) = selection.select(0, rows, caps.iter().map(|&c| c as usize))?;
+        assert!(dirs[idx].ends_with("m256-a8"));
+    }
+    variants[2]["schedule"] = "a8".into();
+    publish(&variants)?;
+    assert!(exports.check_export(&root, 64).unwrap_err().to_string().contains("packaged decode schedule"));
     Ok(())
 }
 

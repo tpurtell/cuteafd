@@ -79,10 +79,10 @@ pub fn mount<'a>(
     let model = selection.model().context("missing Spark model admission")?;
     let programs = selection
         .fitq_programs()
-        .context("missing FITQ Spark prefill policy")?;
-    let policy = programs.prefill;
+        .context("missing FITQ Spark routed program policy")?;
+    let staging = programs.staging_policy();
     let manifest = view.fitq2().context("missing FITQ checkpoint")?;
-    if policy.routed() || programs.decode.routed() {
+    if staging.routed() {
         manifest.a8.require_a8()?;
     }
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
@@ -101,7 +101,7 @@ pub fn mount<'a>(
 
     let plans = layers
         .iter()
-        .map(|&layer| glmf_fitq2::plan(view, layer, ranks, rank, policy, true))
+        .map(|&layer| glmf_fitq2::plan(view, layer, ranks, rank, staging, true))
         .collect::<Result<Vec<_>>>()?;
     let refs = layers.iter().copied().zip(&plans).collect::<Vec<_>>();
     let plan = Fitq2RankPlan::new(&refs, ranks, rank, geometry.experts as usize, device_budget)?;
@@ -144,7 +144,7 @@ pub fn mount<'a>(
         device_budget,
     )?;
     let exports = Exl3Exports {
-        prefill: policy.into(),
+        prefill: programs.prefill.into(),
         int8_decode: programs.decode.routed(),
         ..Default::default()
     };

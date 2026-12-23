@@ -194,6 +194,7 @@ impl Exl3Selection {
         match self {
             Self::Ladder { row_policy, reduction_plan, exact_prefill } => {
                 if *exact_prefill {
+                    ensure!(rows > 0, "EXL3 exact prefill requires at least one row");
                     // On the prefill owner even a one-row prompt must use a 16-bit prefill program.
                     let index = capacities.enumerate().find(|&(_, cap)| cap > super::execution::Exl3Prefill::DECODE_ROWS as usize
                         && cap >= rows).context("missing exact prefill capacity")?.0;

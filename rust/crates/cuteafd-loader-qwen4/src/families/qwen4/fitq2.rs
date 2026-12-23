@@ -1825,6 +1825,13 @@ pub fn spark_census_workspace_bound(
     programs: impl Into<RoutedPrograms>,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
     let programs = programs.into();
+    if programs.decode.routed() {
+        match routed {
+            Fitq2RoutedPrograms::Paired(pair) => programs.check_decode_tiers(&pair)?,
+            Fitq2RoutedPrograms::Slots(slots) => ensure!(SlotKernel::A8Decode.serves(slots.class),
+                fitq_decode::NoInt8(format!("Spark slot class {} has no INT8 decode program", slots.class.name()))),
+        }
+    }
     fitq_bank::spark_program_workspace_bound(ExpertGeometry::QWEN4_MOE, executions, programs, |caps| {
         // The paired A16 census has m80, not m64. INT8 decode uses the packed
         // buffer recipe at its own capacities, including the EP-local expert count.
@@ -4795,6 +4802,43 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
                 win[1].0,
                 win[1].1
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_int8_decode_census_checks_ep_partitions_and_program_support() -> Result<()> {
+        let cfg = Qwen4Config::from_moe_hf(&qwen4_moe_fitq2_config())?;
+        let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
+        let exec = cuteafd_core::SparkExecutions::admit(&[16, 64], 128, 128, 1, &[1, 16, 64, 256])?;
+        let slots = |class| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false });
+        for world in [4, 8] {
+            let topology = Qwen4Fitq2Topology::new(1, world, 0, cfg.layers, 128, 1, 64, MountMode::DirectMount)?;
+            let part = topology.spark_partition(&cfg, world - 1)?;
+            assert_eq!((part.width, part.expert_count), (128, 256 / (world / 4)));
+            let quote = |routed| spark_census_workspace_bound(routed, &part, &exec, programs);
+            for (routed, recipe) in [
+                (Fitq2RoutedPrograms::Paired(QWEN4_FITQ2_3BPW_PAIR), OfflineRecipe::SparkPair),
+                (slots(SlotClass::H), OfflineRecipe::Slots { spark: true }),
+            ] {
+                // Price the explicit exports independently of the selected program ladder.
+                let expected = exec.workspace_bytes(|extent| -> Result<cuteafd_core::OwnerBytes> {
+                    let mut manifests: Vec<_> = [1, 16, 64].into_iter().filter(|&cap| cap <= extent.compiled)
+                        .map(|cap| offline_capacity_manifest(recipe, 128, part.expert_count, cap, false)).collect();
+                    if extent.owner == ExecutionOwner::Prefill {
+                        assert_eq!(extent.compiled, 256);
+                        manifests.extend(spark_offline_manifests(routed, &part, &[256], Policy::Exact)?);
+                    }
+                    let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)?;
+                    cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(
+                        scratch, ExpertGeometry::QWEN4_MOE, extent)
+                })?.context("workspace overflow")?;
+                assert_eq!(quote(routed)?, expected);
+            }
+            for unsupported in [Fitq2RoutedPrograms::Paired([4, FITQ_Q3K5]),
+                Fitq2RoutedPrograms::Paired([4, FITQ_Q3K5P5]), slots(SlotClass::X)] {
+                assert!(quote(unsupported).unwrap_err().is::<fitq_decode::NoInt8>());
+            }
         }
         Ok(())
     }
