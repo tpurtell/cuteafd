@@ -3,7 +3,9 @@
 
 Run inside the dev container with --snapshot SNAPSHOT --library LIB --output JSON.
 Use --rgb all.rgb for an already decoded eight-frame RGB24 clip, or generate
-it here with FFmpeg. --reference-only exercises the vendor and packing on CPU.
+it here with FFmpeg. Repeat --rgb (8 x 112x84 RGB24 at 4 fps each) or pass
+--coco-suite for three COCO pans. Each temporal group must pass independently.
+--reference-only exercises the vendor and packing on CPU.
 """
 import argparse
 import ctypes as C
@@ -29,10 +31,13 @@ muse = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(muse)
 
 
-def clip():
-    photo = ROOT / "third_party/transformers/tests/fixtures/tests_samples/COCO/apple.jpg"
+COCO = ("apple.jpg", "000000004016.png", "000000039769.png")
+
+
+def clip(name):
+    photo = ROOT / "third_party/transformers/tests/fixtures/tests_samples/COCO" / name
     with tempfile.TemporaryDirectory() as folder:
-        video = Path(folder) / "apple.mp4"
+        video = Path(folder) / "clip.mp4"
         subprocess.run(["ffmpeg", "-v", "error", "-loop", "1", "-framerate", "4", "-i", photo,
                         "-vf", "scale=168:84,crop=112:84:6*n:0", "-frames:v", "8", "-c:v", "mpeg4", video],
                        check=True)
@@ -45,8 +50,14 @@ def metadata():
     return VideoMetadata(total_num_frames=8, fps=4, width=112, height=84)
 
 
-def reference(snapshot, frames, dtype, device):
+def references(snapshot, inputs, dtype, device):
+    # Keep each forward identical to a single-clip invocation. Share only weights.
     modules, cfg = media.load_modules(snapshot, dtype, device=device)
+    return [reference(modules, cfg, snapshot, frames, dtype, device)
+            for frames, _, _ in inputs]
+
+
+def reference(modules, cfg, snapshot, frames, dtype, device):
     features, grids = media.encode_video(modules, cfg, snapshot, [frames], [metadata()], dtype, device=device)
     if grids != [[2, 6, 8]] or len(features) != 1 or features[0].shape != (24, 6656):
         raise ValueError(f"unexpected public video features for {grids}")
@@ -91,22 +102,13 @@ def encode(library, tower, blob, pairs, patches):
         check(lib.cuteafd_vision_destroy(owner))
 
 
-@torch.inference_mode()
-def run(args):
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    media.text.verify_checkpoint_lock(args.snapshot)
-    identity = media.provenance(args, {"windows": []})
-    identity["public_boundary"] = "MuseGlimmerModel.get_video_features"
-    media.video_contract(args.snapshot)
-    raw = args.rgb.read_bytes() if args.rgb else clip()
+def prepare(processor, indices, name, raw):
+    if len(raw) != 8 * 84 * 112 * 3:
+        raise ValueError(f"{name}: expected 225792 bytes of RGB24, got {len(raw)}")
     frames = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(8, 84, 112, 3)
-    cfg = json.loads((args.snapshot / "processor_config.json").read_text())["video_processor"]
-    processor = MuseGlimmerVideoProcessor(**cfg)
-    indices = processor.sample_frames(metadata(), temporal_patch_size=2).tolist()
     pairs = frames[indices].numpy().reshape(2, 2, 84, 112, 3)
     if indices != [0, 2, 4, 7] or len(set(map(bytes, pairs.reshape(4, -1)))) != 4:
-        raise ValueError("expected four distinct sampled frames")
+        raise ValueError(f"{name}: expected four distinct sampled frames at [0, 2, 4, 7]")
     frames = frames.permute(0, 3, 1, 2)
     prepared = processor(videos=[frames], video_metadata=[metadata()], return_tensors="pt", device="cpu")
     patches = prepared["pixel_values_videos"].bfloat16().view(torch.uint16).numpy().reshape(2, 48, 1176)
@@ -115,26 +117,69 @@ def run(args):
     sampled = frames[indices].float() / 255 * 2 - 1
     unresized = processor.patchify(sampled[None], 14, 2)[0].bfloat16().view(torch.uint16)
     np.testing.assert_array_equal(patches, unresized.numpy().reshape(patches.shape))
+    return frames, pairs, patches
+
+
+def summarize(results):
+    if len(results) == 1:
+        return results[0]
+    report = dict(clips=results, gate_pass=None)
+    if results[0]["gate_pass"] is not None:
+        report["gate_pass"] = all(r["gate_pass"] for r in results)
+        report["worst_group"] = max(
+            (dict(clip=i, group=j, error_ratio=g["fp32_yardstick"]["error_ratio"])
+             for i, r in enumerate(results) for j, g in enumerate(r["groups"])),
+            key=lambda g: g["error_ratio"])
+    return report
+
+
+@torch.inference_mode()
+def run(args):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    media.text.verify_checkpoint_lock(args.snapshot)
+    identity = media.provenance(args, {"windows": []})
+    identity["public_boundary"] = "MuseGlimmerModel.get_video_features"
+    media.video_contract(args.snapshot)
+    cfg = json.loads((args.snapshot / "processor_config.json").read_text())["video_processor"]
+    processor = MuseGlimmerVideoProcessor(**cfg)
+    indices = processor.sample_frames(metadata(), temporal_patch_size=2).tolist()
+    if args.rgb:
+        sources = ((path.name, path.read_bytes()) for path in args.rgb)
+    else:
+        sources = ((name, clip(name)) for name in (COCO if args.coco_suite else COCO[:1]))
+    inputs, clips = [], []
+    seen = set()
+    for name, raw in sources:
+        frames, pairs, patches = prepare(processor, indices, name, raw)
+        digest = hashlib.sha256(pairs).hexdigest()
+        if digest in seen:
+            raise ValueError(f"{name}: duplicate sampled RGB clip")
+        seen.add(digest)
+        inputs.append((frames, pairs, patches))
+        clips.append(dict(source=name, rgb_sha256=hashlib.sha256(raw).hexdigest()))
     device = "cpu" if args.reference_only else "cuda"
-    bf16 = reference(args.snapshot, frames, torch.bfloat16, device)
-    fp32 = reference(args.snapshot, frames, torch.float32, device)
-    if np.array_equal(bf16[0], bf16[1]):
-        raise AssertionError("moving clip produced indistinguishable temporal groups")
+    bf16_refs = references(args.snapshot, inputs, torch.bfloat16, device)
+    fp32_refs = references(args.snapshot, inputs, torch.float32, device)
     tower, blob = muse.pack_spec(json.loads((args.snapshot / "config.json").read_text()), muse.read_visual(args.snapshot))
     if tower.geometry_reserved != 1 or tower.weight_bytes != 3843691616:
         raise ValueError("unexpected Glimmer tower layout")
-    result = dict(reference=identity, rgb_sha256=hashlib.sha256(raw).hexdigest(), indices=indices,
-                  grid=[2, 6, 8], device=device, gate_pass=None, unresized_patches_exact=True,
-                  reference_sha256={name: hashlib.sha256(data.tobytes()).hexdigest()
-                                    for name, data in (("bf16", bf16), ("fp32", fp32))})
-    if not args.reference_only:
-        actual, result["ledger"] = encode(args.library, tower, blob, pairs, patches)
-        result.update(library_sha256=hashlib.sha256(args.library.read_bytes()).hexdigest(),
-                      gpu=torch.cuda.get_device_name(), patches_exact=True, byte_repeatable=True)
-        result["groups"] = [dict(strict_bf16=muse.common.metrics(a, b),
-                                 fp32_yardstick=muse.stage_metrics(a, b, f))
-                            for a, b, f in zip(actual, bf16, fp32)]
-        result["gate_pass"] = all(g["fp32_yardstick"]["passed"] for g in result["groups"])
+    for result, (_, pairs, patches), bf16, fp32 in zip(clips, inputs, bf16_refs, fp32_refs, strict=True):
+        if np.array_equal(bf16[0], bf16[1]):
+            raise AssertionError(f"{result['source']}: indistinguishable temporal groups")
+        result.update(reference=identity, indices=indices,
+                      grid=[2, 6, 8], device=device, gate_pass=None, unresized_patches_exact=True,
+                      reference_sha256={name: hashlib.sha256(data.tobytes()).hexdigest()
+                                        for name, data in (("bf16", bf16), ("fp32", fp32))})
+        if not args.reference_only:
+            actual, result["ledger"] = encode(args.library, tower, blob, pairs, patches)
+            result.update(library_sha256=hashlib.sha256(args.library.read_bytes()).hexdigest(),
+                          gpu=torch.cuda.get_device_name(), patches_exact=True, byte_repeatable=True)
+            result["groups"] = [dict(strict_bf16=muse.common.metrics(a, b),
+                                     fp32_yardstick=muse.stage_metrics(a, b, f))
+                                for a, b, f in zip(actual, bf16, fp32)]
+            result["gate_pass"] = all(g["fp32_yardstick"]["passed"] for g in result["groups"])
+    result = summarize(clips)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     return int(result["gate_pass"] is False)
 
@@ -142,7 +187,9 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", required=True, type=Path)
-    parser.add_argument("--rgb", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--rgb", type=Path, action="append")
+    source.add_argument("--coco-suite", action="store_true")
     parser.add_argument("--output", required=True, type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--library", type=Path)
