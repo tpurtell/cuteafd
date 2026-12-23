@@ -626,7 +626,9 @@ _FITQ2_ROTATION = 128
 _FITQ2_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk', 'hy4_flash'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 # The families whose loader binds the FITQ 2.0 slot packages (#1053, #1106).
-_FITQ2_SLOT_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk', 'hy4_flash'})
+# Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes have the same).
+_FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
+                          'hy4_flash': 'hy4f'}
 # Hy4-flash core linears run fq6 or plain8 dense programs; no other code has one for its shapes.
 _HY4F_CORE_CODE = 'fq6'
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
@@ -646,10 +648,11 @@ _FITQ2_ROUTED_MARKERS = {
     'fq4': 4,
     'fq4p5': 10345,
     'fq5': 1035,
+    'fq5p5': 10355,
     'fq6': 1046,
 }
 # Mirror placement's FITQ_UNIFORM_PAIRS by manifest code. Pair order is
-# the export ABI, even when only the second tier is populated. Low codes use slots.
+# the export ABI, even when only the second tier is populated. Low codes and fq5p5 use slots.
 _FITQ2_UNIFORM_PAIRS = {
     _FITQ2_ROUTED_MARKERS[code]: (_FITQ2_ROUTED_MARKERS[first], _FITQ2_ROUTED_MARKERS[second])
     for code, first, second in (
@@ -1019,9 +1022,9 @@ def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
             raise ValueError(f'FITQ 2.0 manifest {manifest_path} uses more than 4 routed codes in {crowded[0]}')
         # Class H also serves fq5, at 16 bits only.
         fq5 = {_FITQ2_ROUTED_MARKERS['fq5']}
-        menu = next((menu for name, menu in registry.FITQ_SLOT_CLASSES.items()
+        menu = next((menu for name, menu in registry.fitq_slot_classes(_FITQ2_SLOT_GEOMETRIES.get(family)).items()
                      if markers <= set(menu) | (fq5 if name == 'H' else set())), None)
-        if menu is None or family not in _FITQ2_SLOT_FAMILIES:
+        if menu is None:
             raise ValueError(f'no exported FITQ 2.0 routed AOT package holds the codes {sorted(routed_codes)} '
                              f'of {manifest_path} for {family}')
         tag = registry.FITQ_SLOT_TAGS[menu]

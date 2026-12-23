@@ -530,9 +530,9 @@ def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path
     fitq_aot = _load_module("fitq_aot_registry_check", ROOT / "python/tools/lib/_fitq_aot.py")
 
     marker_to_v2 = {marker: name for name, marker in wip._FITQ2_ROUTED_MARKERS.items()}
-    # The pair programs' codes, and the low ones that only the slot classes hold (#1053).
-    low = {marker for menu in fitq_aot.FITQ_SLOT_CLASSES.values() for marker in menu} - set(fitq_aot.FITQ_Q_CODES)
-    assert len(low) == 6 and set(marker_to_v2) == set(fitq_aot.FITQ_Q_CODES) | low
+    # The pair programs' codes, and the low ones and fq5p5, that only the slot classes hold (#1053, #1160).
+    slot_only = {marker for menu in fitq_aot.FITQ_SLOT_CLASSES.values() for marker in menu} - set(fitq_aot.FITQ_Q_CODES)
+    assert len(slot_only) == 7 and set(marker_to_v2) == set(fitq_aot.FITQ_Q_CODES) | slot_only
 
     # All 12 canonical pairs in both orders.
     for idx, (pair, tag) in enumerate(fitq_aot.FITQ_NATIVE_TAGS.items()):
@@ -583,6 +583,8 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path) -> N
         (("fq1p5", "fq2p5", "fq3"), classes["M"]),
         (("fq1p25", "fq3", "fq4p5", "fq6"), classes["H"]),
         (("fq2", "fq5"), classes["H"]),
+        (("fq5p5",), classes["X"]),
+        (("fq0p5", "fq5", "fq5p5", "fq6"), classes["X"]),
     )):
         # The directory name says nothing, so only the manifest can choose.
         snap = _write_fitq2_snapshot(tmp_path / f"opaque-{idx}", family="hy4_flash", routed_codes=codes,
@@ -1056,9 +1058,8 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
     for label, family, codes, pattern in (
         ("five-codes", "qwen4_moe", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.0"),
         ("glmf-five-codes", "glm5_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
-        ("dense-only-fq5p5", "qwen4_moe", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
-        ("glmf-dense-only-fq5p5", "glm5_flash", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
-        ("hy4f-dense-only-fq5p5", "hy4_flash", ("fq2", "fq5p5"), r"unsupported FITQ 2.0 routed expert code\(s\) \['fq5p5'\]"),
+        ("fq5p5-without-class-x", "qwen4_moe", ("fq5p5",), r"no exported .* holds the codes \['fq5p5'\] .* for qwen4_moe"),
+        ("fq2-fq5p5-without-class-x", "qwen4_moe", ("fq2", "fq5p5"), "no exported .* for qwen4_moe"),
         ("hy4f-five-codes", "hy4_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
         ("unknown-code", "qwen4_moe", ("fq99",), "unsupported FITQ 2.0 routed expert code"),
     ):

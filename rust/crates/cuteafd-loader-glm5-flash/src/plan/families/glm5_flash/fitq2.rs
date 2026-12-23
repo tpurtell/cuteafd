@@ -571,7 +571,8 @@ pub fn routed_programs(view: &CheckpointView) -> Result<Option<Fitq2RoutedProgra
             "GLM Flash paired FITQ 2.0 experts require fq2/fq3 ({FITQ_FQ_TIERS:?}), got {tiers:?}"
         );
         Ok(tiers)
-    })?;
+    })?
+    .for_family("glm5_flash")?;
     Ok(Some(programs))
 }
 
@@ -1334,6 +1335,12 @@ mod tests {
                 [4, 2],
             ),
             (
+                "4-code-class-X-no-c6",
+                &[&["fq0p5", "fq5", "fq5p5", "fq6"][..], &["fq5p5"][..]][..],
+                Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::X, c6_decode: false }),
+                [4, 1],
+            ),
+            (
                 "hetero-pairs-trigger-slots-class-H",
                 &[&["fq2", "fq3"][..], &["fq4", "fq6"][..]][..],
                 Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode: true }),
@@ -1397,10 +1404,10 @@ mod tests {
         assert_eq!(other_inv.routed_abi, Fitq2RoutedAbi::Paired);
         assert!(other_inv.resident_accounting.is_none());
 
-        // 3. Fail-closed invalid slot checkpoints: >4 codes in a layer and dense-only fq5p5.
+        // 3. Fail-closed invalid slot checkpoints: >4 codes in a layer, with and without fq5p5.
         for (label, bad_codes) in [
             ("five-codes", &["fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"][..]),
-            ("dense-only-fq5p5", &["fq2", "fq3", "fq5p5"][..]),
+            ("five-codes-fq5p5", &["fq1", "fq2", "fq3", "fq5", "fq5p5"][..]),
         ] {
             let bad_dir = tempfile::tempdir()?;
             generate_fixture_with_codes(

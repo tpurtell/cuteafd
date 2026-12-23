@@ -370,7 +370,8 @@ impl Fitq2SparkSource {
                 }
                 let programs = cuteafd_loader_placement::formats::fitq2::fitq2_shared_routed_programs(view, false, || {
                     decoder_family(&projections)
-                })?;
+                })?
+                .for_family("nemochonk")?;
                 let (tiers, abi) = (programs.bits().to_vec(), programs.abi());
                 let h128_blocks = inter / 128;
                 let supported_worlds: Vec<usize> = (1..=8)

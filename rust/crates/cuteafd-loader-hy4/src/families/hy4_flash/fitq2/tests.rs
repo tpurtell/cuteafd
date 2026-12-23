@@ -340,9 +340,10 @@ fn what_has_no_program_is_refused_by_tensor() -> Result<()> {
             |r| encode(r, "model.layers.1.self_attn.kv_a_proj_with_mqa.weight", 1046)),
         (HEAD_WEIGHT, "no FITQ program runs this matrix", |r| encode(r, HEAD_WEIGHT, 1046)),
         (DRAFT_Q, "an encoded drafter has no programs", |r| encode(r, DRAFT_Q, 1046)),
-        (GATE_UP, "no routed program decodes fq5p5 (2 matrices use it)", |r| {
-            recode(r.get_mut(GATE_UP).unwrap(), 10355);
-            recode(r.get_mut("model.layers.9.mlp.experts.0.down").unwrap(), 10355);
+        // Every packed code has a routed program.
+        (GATE_UP, "no routed program decodes plain8 (2 matrices use it)", |r| {
+            recode(r.get_mut(GATE_UP).unwrap(), 8);
+            recode(r.get_mut("model.layers.9.mlp.experts.0.down").unwrap(), 8);
         }),
         ("model.layers.3.mlp.experts", "5 codes in one layer; the routed programs take 4", |r| {
             // Layer 3 has fq1p25, fq1p5 and fq1p75.
@@ -504,27 +505,28 @@ fn the_plan_shows_the_package_and_stays_planned() -> Result<()> {
     let error = format!("{:#}", input.family_model().err().unwrap());
     assert!(error.contains("cannot start from a FITQ 2.0 package yet"), "{error}");
 
-    // A code without a routed program and an encoded drafter.
-    let recoded = |code: &'static str, name: &'static str| -> Result<_> {
+    // A layer with more codes than the routed programs take, and an encoded drafter.
+    let five = |record: &str| match record { GATE_UP => Some("fq4"), DOWN => Some("fq6"), _ => None };
+    let recoded = |code: &dyn Fn(&str) -> Option<&'static str>| -> Result<_> {
         let dir = tempfile::tempdir()?;
-        fixture::write_with(dir.path(), |record| (record == name).then_some(code), |_| {});
+        fixture::write_with(dir.path(), code, |_| {});
         let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
         let report = input.plan_spark_count(&options, 6, Some(2));
         Ok((dir, report))
     };
-    let (_dir, refused) = recoded("fq5p5", DOWN)?;
-    let error = format!("{:#}", anyhow::Error::from(refused.err().context("fq5p5 has a routed program now")?));
-    assert!(error.contains(&format!("{DOWN}: no routed program decodes fq5p5 (1 matrices use it)")), "{error}");
-    // Any other reason stands alone, even if the package has such a tensor.
+    let (_dir, refused) = recoded(&five)?;
+    let error = format!("{:#}", anyhow::Error::from(refused.err().context("five codes in a layer have a program now")?));
+    assert!(error.contains("model.layers.3.mlp.experts: 5 codes in one layer; the routed programs take 4"), "{error}");
+    // Any other reason stands alone, even if the package has such a layer.
     let dir = tempfile::tempdir()?;
-    fixture::write_with(dir.path(), |record| (record == DOWN).then_some("fq5p5"), |_| {});
+    fixture::write_with(dir.path(), five, |_| {});
     let three = PlanOptions {
         layout: Some(cuteafd_loader_plan::plan::layout::LayoutOptions { rtx_bytes: vec![96 << 30; 3], ..Default::default() }), ..options.clone()
     };
     let refused = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?.plan_spark_count(&three, 6, Some(2)).err().unwrap();
     let error = format!("{:#}", anyhow::Error::from(refused));
-    assert!(error.contains("one or two local RTX devices") && !error.contains(DOWN), "{error}");
-    let (_dir, report) = recoded("fq6", DRAFT_Q)?;
+    assert!(error.contains("one or two local RTX devices") && !error.contains("model.layers.3"), "{error}");
+    let (_dir, report) = recoded(&|record| (record == DRAFT_Q).then_some("fq6"))?;
     let report = report?;
     let text = render(&report);
     assert!(text.contains(&format!("{DRAFT_Q}: an encoded drafter has no programs")), "{text}");

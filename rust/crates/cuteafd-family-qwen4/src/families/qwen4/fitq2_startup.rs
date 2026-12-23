@@ -2015,10 +2015,10 @@ pub(super) mod tests {
         assert!(err.contains("a8_block_size=128"), "{err}");
 
         // 10. 3+ routed codes take the #1053 slot programs: a pair bank has no slot package, and a
-        //     code no slot class holds fails closed by name.
+        //     code whose class has no Qwen4 packages fails closed by name.
         for (codes, expected) in [
             (vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5], "exl3-qwen4moe-kfq0p5"),
-            (vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5P5], "unsupported FITQ 2.0 routed code marker"),
+            (vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5P5], "slot class X (for fq5p5) has no qwen4_moe packages"),
         ] {
             let three_dir = tempfile::tempdir()?;
             let mut three_spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);

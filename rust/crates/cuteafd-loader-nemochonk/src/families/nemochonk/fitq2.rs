@@ -690,6 +690,7 @@ impl Fitq2Catalog {
             }
         }
         let routed = fitq2_shared_routed_programs(view, false, || decoder_family(&backbone_projections))
+            .and_then(|programs| programs.for_family("nemochonk"))
             .context("NemoChonk FITQ 2.0 trunk routed experts")?;
         let backbone_tiers = routed.bits().to_vec();
 
@@ -771,6 +772,7 @@ impl Fitq2Catalog {
                         <[usize; 2]>::try_from(tiers).map_err(|tiers| anyhow::anyhow!("{tiers:?} is not one pair"))
                     });
                     let programs = Fitq2RoutedPrograms::resolve(pair, [("mtp_layers.0".to_owned(), &codes)], false)
+                        .and_then(|programs| programs.for_family("nemochonk"))
                         .context("NemoChonk FITQ 2.0 MTP draft experts")?;
                     draft_fitq2_abi = programs.abi();
                     if programs.bits() != backbone_tiers.as_slice() {

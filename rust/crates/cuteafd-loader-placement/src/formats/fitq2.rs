@@ -484,6 +484,7 @@ impl Fitq2SlotsRecord {
             "FITQ 2.0 slot export ABI {} with {} slots and native_info_version {native_info_version:?} differs from \
              this engine's ABI {SLOT_ABI_VERSION} with {SLOT_COUNT} slots (version {})", self.abi_version,
             self.slot_count, cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
+        ensure!(kernel.serves(class), "FITQ 2.0 slot class {} has no {kernel:?} program", class.name());
         ensure!(self.menu == kernel.menu(class) && bits == class.menu()
             && self.fitq_code_menu == kernel.menu_mask(class) && code_menu_mask(&self.menu)? == self.fitq_code_menu,
             "FITQ 2.0 slot class {} {} export menu {:?} (bits {bits:?}, mask {:#x}) differs from this engine's class \
@@ -534,8 +535,8 @@ impl Fitq2RoutedPrograms {
     }
 
     /// The slot programs of these layers (name, routed codes): every layer holds 1..=4 codes, and
-    /// one slot class serves all of them. A code no slot kernel decodes (`fq5p5`) is refused by
-    /// name, never mapped.
+    /// one slot class serves all of them. A code no slot kernel decodes (`plain8`) is refused by
+    /// name, never mapped. The caller checks its family with [`Self::for_family`].
     pub fn slots<'a>(layers: impl IntoIterator<Item = (String, &'a BTreeSet<usize>)>, gated: bool) -> Result<Self> {
         use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
         let mut all = BTreeSet::new();
@@ -547,6 +548,15 @@ impl Fitq2RoutedPrograms {
         let slots = SlotPrograms::for_codes(all.iter().copied(), gated)
             .context("no FITQ 2.0 slot class holds every routed code")?;
         Ok(Self::Slots(slots))
+    }
+
+    /// These programs, if the family has packages of their slot class
+    /// (`SlotClass::check_family`). Whether a pair is exported is the family's own check.
+    pub fn for_family(self, family: &str) -> Result<Self> {
+        if let Self::Slots(slots) = self {
+            slots.class.check_family(family)?;
+        }
+        Ok(self)
     }
 
     pub fn abi(self) -> Fitq2RoutedAbi {
@@ -3564,10 +3574,10 @@ mod tests {
         assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq6"); 2]])?, Fitq2RoutedAbi::Slots);
         assert_eq!(abi(&[&[("fq0p5", "fq1"), ("fq1", "fq0p5")]])?, Fitq2RoutedAbi::Slots);
         assert_eq!(abi(&[&[("fq1", "fq2"), ("fq3", "fq3")]])?, Fitq2RoutedAbi::Slots);
-        // fq5 has a slot body at 16 bits. fq5p5 has none: a checkpoint needing slots with it is refused by name.
+        // fq5 and fq5p5 have slot bodies at 16 bits, and fq5p5 has no other program, so alone it takes slots too.
         assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq5"); 2]])?, Fitq2RoutedAbi::Slots);
-        let error = format!("{:#}", abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq5p5"); 2]]).unwrap_err());
-        assert!(error.contains("no slot class holds") && error.contains("fq5p5"), "{error}");
+        assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq5p5"); 2]])?, Fitq2RoutedAbi::Slots);
+        assert_eq!(abi(&[&[("fq5p5", "fq5p5"); 2]])?, Fitq2RoutedAbi::Slots);
         Ok(())
     }
 
@@ -3576,7 +3586,7 @@ mod tests {
     #[test]
     fn inventory_takes_a_two_code_layer_of_a_slot_package() -> Result<()> {
         use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3};
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q3K5P5};
         let layers = |layers: &[&[(&str, &str)]]| -> Result<BTreeMap<String, Layer>> {
             let dir = tempfile::tempdir()?;
             write_routed_code_fixture(dir.path(), 256, 256, layers)?;
@@ -3587,9 +3597,13 @@ mod tests {
         let plan = layers(&[&[("fq2", "fq3"), ("fq4", "fq6")], two])?;
         assert_eq!(plan["model.layers.0.mlp"].codes, [FITQ_FQ2, FITQ_FQ3, 4, FITQ_Q4K6]);
         assert_eq!(plan["model.layers.1.mlp"].codes, [FITQ_FQ2, FITQ_Q4K6]);
-        // fq5p5 has no slot program, so nothing runs the two-code layer beside it.
-        let error = format!("{:#}", layers(&[&[("fq2", "fq5p5"); 2], two]).map(drop).unwrap_err());
-        assert!(error.contains("decoder pair") || error.contains("1-bit"), "{error}");
+        // The slot programs run the layer beside one with only fq5p5 too.
+        let plan = layers(&[two, &[("fq5p5", "fq5p5"); 2]])?;
+        assert_eq!(plan["model.layers.1.mlp"].codes, [FITQ_Q3K5P5]);
+        // No slot program runs a layer with five codes, so nothing runs the two-code layer beside it.
+        let five: &[(&str, &str)] = &[("fq2", "fq3"), ("fq4", "fq5"), ("fq6", "fq2")];
+        let error = format!("{:#}", layers(&[two, five]).map(drop).unwrap_err());
+        assert!(error.contains("decoder pair"), "{error}");
         Ok(())
     }
 

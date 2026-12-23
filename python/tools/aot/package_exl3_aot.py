@@ -23,8 +23,9 @@ import tempfile
 from _fitq_aot import (
     FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS,
     FITQ_CLAMPED_PAIR_A8_GEOMETRIES, FITQ_K4_PAIR,
-    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES,
-    FITQ_SLOT_TAGS, fitq_slot_arguments, fitq_slot_class,
+    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES,
+    FITQ_SLOT_CLASS_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_a8_decode, fitq_slot_arguments,
+    fitq_slot_class, fitq_slot_classes,
 )
 
 
@@ -761,10 +762,10 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     if bits is not None and MUL1_K2P5 in bits and codebook != 'fitq':
         if not (codebook == 'mul1' and geometry in MUL1_K2P5_GEOMETRIES and list(bits) == MUL1_K2P5_BITS):
             raise ValueError('EXL3 MUL1 K=2.5 (bits 25 3) ships as v41 MUL1 only')
-    slots = bits is not None and fitq_slot_class(codebook, bits) is not None
-    if slots and geometry not in FITQ_SLOT_GEOMETRIES:
-        raise ValueError(f'EXL3 geometry {geometry} has no loader for FITQ 2.0 slot packages')
-    native = slots or bits is not None and tuple(bits) in FITQ_NATIVE_TAGS
+    slot_class = bits is not None and fitq_slot_class(codebook, bits) or None
+    if slot_class and geometry not in FITQ_SLOT_CLASS_GEOMETRIES[slot_class]:
+        raise ValueError(f'EXL3 geometry {geometry} has no loader for FITQ 2.0 slot packages of class {slot_class}')
+    native = slot_class or bits is not None and tuple(bits) in FITQ_NATIVE_TAGS
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
                                or (bits is not None and not native)
                                or (role is not None and role not in ('coordinator', 'spark'))):
@@ -1392,7 +1393,7 @@ def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
     """Whether a variant is an INT8 decode sibling the engine runs (`fitq_decode::manifest_a8_decode`): SM120
     coordinator, FP32 row scales, packed routes of 8 rows, the A16 decode's FC2 rows and separate sum, FP32 replies."""
     slot = fitq_slot_class('fitq', meta['bits'])
-    geometry_ok = (manifest['geometry'] in FITQ_SLOT_A8_DECODE_GEOMETRIES if slot is not None
+    geometry_ok = (fitq_slot_a8_decode(manifest['geometry'], slot) if slot is not None
                    else manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES)
     return (meta.get('a8_decode') is True and variant.get('schedule') == A8_DECODE_SCHEDULE
             and meta.get('activations') == 'a8' and manifest['role'] == 'coordinator'
@@ -1421,9 +1422,11 @@ def a8_decode_options(geometry: str, width: int, bits) -> dict:
 
 
 # The SM120 decode programs `m<c>-c6` of a slot package (#1053): the dedicated 16-bit kernel, for gated experts and
-# up to 80 rows. It has no body for fq2p5, fq3p5 and fq4p5, so `m<c>` is the generic kernel at every capacity.
+# up to 80 rows. It has no body for fq2p5, fq3p5 and fq4p5, so `m<c>` is the generic kernel at every capacity. Class X
+# has none: the engine runs C6 only if it decodes every code of a checkpoint.
 SLOT_C6_SCHEDULE = 'c6'
 SLOT_C6_MAX_ROWS = 80
+SLOT_C6_CLASSES = ('L', 'M', 'H')
 
 
 def slot_exports(geometry: str, role: str, width: int, slot_class: str, capacities, *,
@@ -1445,7 +1448,8 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
     for capacity in capacities:
         if capacity <= 128:
             exports.append((capacity, None, {**shared, **decode_tile_, 'path': 'a16_decode', 'slot_kernel': 'generic'}))
-            if role == 'coordinator' and not ungated and capacity <= SLOT_C6_MAX_ROWS:
+            if (role == 'coordinator' and not ungated and capacity <= SLOT_C6_MAX_ROWS
+                    and slot_class in SLOT_C6_CLASSES):
                 exports.append((capacity, SLOT_C6_SCHEDULE,
                                 {**shared, **decode_tile_, 'path': 'a16_decode', 'slot_kernel': 'c6'}))
             continue
@@ -1456,7 +1460,7 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         if not ungated:
             exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
                                              **({'shared_fc1_rotation': True} if role == 'spark' else {})}))
-    if a8_decode:
+    if a8_decode and slot_class in FITQ_SLOT_A8_DECODE_CLASSES:
         exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
                     for capacity in FITQ_A8_DECODE_CAPACITIES]
     return exports
@@ -2415,12 +2419,13 @@ def build(args: argparse.Namespace) -> None:
         _sparkinfer_capabilities_module().require_routed_fitq2_slots()
     a8_decode = getattr(args, 'fitq_a8_decode', False)
     if a8_decode:
-        geometry_ok = (geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES if slot_class is not None
+        geometry_ok = (fitq_slot_a8_decode(geometry, slot_class) if slot_class is not None
                        else geometry in FITQ_A8_DECODE_GEOMETRIES)
         if (args.role != 'coordinator' or not geometry_ok or codebook != 'fitq'
                 or slot_class is None and tuple(args.bits) not in FITQ_A8_DECODE_PAIRS):
             raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 of '
-                             f'{FITQ_A8_DECODE_GEOMETRIES} or slot class of {FITQ_SLOT_A8_DECODE_GEOMETRIES}')
+                             f'{FITQ_A8_DECODE_GEOMETRIES} or slot class {FITQ_SLOT_A8_DECODE_CLASSES} of '
+                             f'{FITQ_SLOT_A8_DECODE_GEOMETRIES}')
         _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.

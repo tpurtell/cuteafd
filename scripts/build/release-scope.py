@@ -218,13 +218,12 @@ def qwen4_fitq_packages(repo):
     # Carry the build revision's marker tuples and INT8 capabilities to the
     # inventory checker, which also runs over stdin without a checkout.
     registry = scopes_module(repo)._load_fitq_aot_registry()
-    tiers = dict(registry.FITQ_NATIVE_TAGS)
-    if 'qwen4moe' in registry.FITQ_SLOT_GEOMETRIES:
-        tiers.update(registry.FITQ_SLOT_TAGS)
+    slots = {menu: name for name, menu in registry.fitq_slot_classes('qwen4moe').items()}
+    tiers = {**registry.FITQ_NATIVE_TAGS, **{menu: registry.FITQ_SLOT_TAGS[menu] for menu in slots}}
     packages = {}
     for bits, tag in tiers.items():
         decode = (bits in registry.FITQ_A8_DECODE_PAIRS and 'qwen4moe' in registry.FITQ_A8_DECODE_GEOMETRIES
-                  or bits in registry.FITQ_SLOT_TAGS and 'qwen4moe' in registry.FITQ_SLOT_A8_DECODE_GEOMETRIES)
+                  or bits in slots and registry.fitq_slot_a8_decode('qwen4moe', slots[bits]))
         packages[f'qwen4moe:exl3-k{tag}-fitq'] = dict(
             bits=list(bits), a8=list(registry.FITQ_A8_DECODE_CAPACITIES) if decode else [])
     return packages

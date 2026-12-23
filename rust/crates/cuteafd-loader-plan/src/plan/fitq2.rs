@@ -448,6 +448,8 @@ fn inventory(
             return Err(anyhow::Error::new(InfeasibleFitq2SparkWorld(infeasible)));
         }
     }
+    // First, so that a package no routed program decodes is refused by the name the family gives it.
+    let routed_abi = fitq2_routed_abi(view).context(UnsupportedRoutedCodes)?;
     let (routed_layers, all_routed_slices) =
         routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?;
     let routed_per_rank = if routed_ep == 1 {
@@ -466,7 +468,7 @@ fn inventory(
     let mut inventory = Inventory {
         routed_tp,
         routed_ep,
-        routed_abi: fitq2_routed_abi(view).context(UnsupportedRoutedCodes)?,
+        routed_abi,
         routed_per_rank,
         routed_codes: routed_layers
             .into_iter()
@@ -517,7 +519,7 @@ pub(super) fn inspect(
     report.runtime = Some(RuntimeStatus::Planned);
     report.placement_supported = false;
     report.fits = false;
-    // For a routed code without a program the family names the tensor; the inventory only knows the code.
+    // For routed codes without a program the family names the tensor or layer; the inventory only knows the codes.
     let expert = report.components.iter().filter(|part| part.component == super::spec::Component::RoutedExpert)
         .flat_map(|part| &part.rejections).next();
     let inventory = inventory(view, options, family).map_err(|error| match expert {

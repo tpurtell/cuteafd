@@ -731,7 +731,7 @@ fn validate_glmf_fitq2_accepts_slot_exports_and_rejects_broken_slot_contracts() 
 
     let geom = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let order = ExpertTileOrder::InputMajor;
-    for class in [SlotClass::L, SlotClass::M, SlotClass::H] {
+    for class in SlotClass::ALL {
         for tp in [1usize, 2] {
             for (cap, kernel) in [
                 (1u32, SlotKernel::C6Decode),
@@ -741,6 +741,7 @@ fn validate_glmf_fitq2_accepts_slot_exports_and_rejects_broken_slot_contracts() 
                 (256, SlotKernel::A16Prefill),
                 (1024, SlotKernel::A8Prefill),
             ] {
+                if !kernel.serves(class) { continue; }
                 let doc = slot_export_manifest(geom, tp, 1, class, kernel, order, [12, 0], "fp32", cap);
                 Exl3Execution::validate_glmf_fitq2(doc, cap, tp)?;
             }

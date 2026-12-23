@@ -480,7 +480,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                       ('121', ','.join(f'tp{w}-rank{r}' for w in (1, 2, 3, 4, 6) for r in range(w))))),
         ):
             for architecture, layouts in arch_layouts:
-                for menu in package.FITQ_SLOT_CLASSES.values():
+                for slot_class, menu in package.fitq_slot_classes(geometry).items():
                     entry = f'{geometry}:exl3-k' + package.FITQ_SLOT_TAGS[menu] + '-fitq'
                     for a8_decode in (False, True):
                         with self.subTest(geometry=geometry, arch=architecture, codes=len(menu), a8_decode=a8_decode), \
@@ -497,10 +497,13 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertNotIn('--fitq-q-a8', command)
                             self.assertEqual('--fitq-a8-decode' in command,
                                              a8_decode and architecture == '120' and geometry == 'qwen4moe')
+                            self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (
             ('glm', package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']], 'Native FITQ pairs require'),
             ('glmf', 'fq1fq1p5', 'expected a native FITQ tier tag'),
+            # A class is a package only for the geometries that have it.
+            ('qwen4moe', package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['X']], 'expected a native FITQ tier tag of qwen4moe'),
         ):
             result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={family}:exl3-k{tag}-fitq')
             self.assertNotEqual(result.returncode, 0)
