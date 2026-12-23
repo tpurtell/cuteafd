@@ -4919,20 +4919,32 @@ def test_unsupported_graph_reserve_refused_before_deployment(tmp_path, family, k
     _nothing_stopped(result)
 
 
-def test_v41_graph_reserve_reaches_both_plan_and_serve(tmp_path: Path) -> None:
-    """#887: the server held the larger GPU_GRAPH_RESERVE while the plan still charged the default."""
-    keys = {"GPU_GRAPH_RESERVE": "gpu0=1400MiB", "GPU_GRAPH_RESERVE_EXTRA": "gpu1=64MiB", "GPU_GRAPH_RESERVE_EXTRA_CAP": "gpu1=128MiB"}
-    result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
-                                   "SPARK_COUNT=4\nVISION=off\nSPARK_GRAPH_RESERVE=32MiB\n" + "".join(f"{k}={v}\n" for k, v in keys.items()),
-                                   extra_args=("--wip", "v41-graph-reserve-test"))
+@pytest.mark.parametrize("spark_reserve", [None, "32MiB"])
+def test_v41_graph_reserve_reaches_both_plan_and_serve(tmp_path: Path, spark_reserve: str | None) -> None:
+    """The deployment plan sees both reserves. Each launched process gets its own."""
+    gpu = ["GPU_GRAPH_RESERVE=gpu0=1400MiB", "GPU_GRAPH_RESERVE_EXTRA=gpu1=64MiB",
+           "GPU_GRAPH_RESERVE_EXTRA_CAP=gpu1=128MiB"]
+    spark = [f"SPARK_GRAPH_RESERVE={spark_reserve}"] if spark_reserve else []
+    result = _family_launch_result(
+        tmp_path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
+        "SPARK_COUNT=4\nVISION=off\n" + "\n".join(gpu + spark) + "\n",
+        extra_args=("--wip", "v41-graph-reserve-test"), execute_workers=True,
+    )
     assert result.returncode == 0, result.stderr
-    plan = next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line)
-    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
-    assert "CUTEAFD_SPARK_GRAPH_RESERVE=32MiB" in plan
-    assert "CUTEAFD_SPARK_GRAPH_RESERVE" not in serve
-    for key, value in keys.items():
-        assert f"CUTEAFD_{key}={value}" in serve, key
-        assert f"CUTEAFD_{key}={value}" in plan, key
+    plan, = _deployment_plans(result)
+    serve, = _coordinator_launches(result.stderr)
+    workers = [shlex.split(line) for line in result.stderr.splitlines()
+               if line.startswith("docker run -d ") and " expertd-native " in line]
+    assert sorted(worker[worker.index("--rank") + 1] for worker in workers) == ["0", "1", "2", "3"]
+
+    def reserves(argv: list[str]) -> list[str]:
+        prefixes = ("CUTEAFD_GPU_GRAPH_RESERVE", "CUTEAFD_SPARK_GRAPH_RESERVE")
+        return sorted(value for flag, value in zip(argv, argv[1:]) if flag == "-e" and value.startswith(prefixes))
+
+    assert reserves(plan) == sorted(f"CUTEAFD_{setting}" for setting in gpu + spark)
+    assert reserves(serve) == sorted(f"CUTEAFD_{setting}" for setting in gpu)
+    for worker in workers:
+        assert reserves(worker) == [f"CUTEAFD_{setting}" for setting in spark]
 
 
 def test_v41_exl3_expert_layers_are_admitted_by_the_plan(tmp_path: Path) -> None:

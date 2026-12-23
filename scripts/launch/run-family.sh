@@ -449,7 +449,7 @@ if [[ -n $idle_park ]]; then
 fi
 shared_env_args+=("${wait_env_args[@]}")
 shared_worker_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill" -e "CUTEAFD_THERMAL=$(get THERMAL on)"
-  "${wait_env_args[@]}")
+  "${wait_env_args[@]}" "${spark_graph_env[@]}")
 # A Spark worker binds its reply kernels from the same selection as the coordinator's plan.
 if [[ -n $spark_prefill_reply_format ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT=$spark_prefill_reply_format")
@@ -4230,7 +4230,7 @@ if [[ "$restart" == 1 ]]; then
   done
 fi
 shared_coordinator_env_args
-shared_worker_env_args+=("${ring_profile_env[@]}" "${spark_graph_env[@]}")
+shared_worker_env_args+=("${ring_profile_env[@]}")
 shared_env_args+=("${ring_profile_env[@]}")
 shared_thermal_args
 # CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP (local-ip=device,...; each process picks the entry
