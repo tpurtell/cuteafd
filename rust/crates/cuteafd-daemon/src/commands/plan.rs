@@ -1867,8 +1867,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let role_inventory = args.files || args.fetch || args.role.is_some();
     // A role's file list names the source as its own snapshot (`attach_snapshots`).
     let view = if role_inventory { view } else {
-        let engram = engram_source(&args, &view)?;
-        with_engram_source(view, engram.as_deref())?
+        with_engram_source(&args, view)?
     };
     let input = if role_inventory { None } else { Some(cuteafd_loader::plan::open_view(&view)?) };
     let inventory;
@@ -2125,12 +2124,13 @@ fn engram_source_of(view: &cuteafd_loader_placement::plan::checkpoint::Checkpoin
 }
 
 /// `view` with the second checkpoint its family needs; any other checkpoint takes none.
-fn with_engram_source(view: cuteafd_loader_placement::plan::checkpoint::CheckpointView, explicit: Option<&std::path::Path>)
+fn with_engram_source(args: &PlanArgs, view: cuteafd_loader_placement::plan::checkpoint::CheckpointView)
     -> Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
     use cuteafd_loader_hy4::families::hy4_flash::second_source;
     use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
-    if second_source::is_hy4_flash(&view)? { second_source::with_source(view, explicit) }
-    else { exl3::with_engram_source(view, explicit) }
+    let snapshot = engram_source(args, &view)?;
+    if second_source::is_hy4_flash(&view)? { second_source::with_source(view, snapshot.as_deref(), args.vision) }
+    else { exl3::with_engram_source(view, snapshot.as_deref()) }
 }
 
 /// The Engram source a config names; None leaves the pinned default to the checkpoint.
@@ -2712,7 +2712,7 @@ fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifes
         if let Some(path) = path.as_ref().filter(|_| enabled) { manifest.additional_snapshots.push(manifest_standalone(path, role)?); }
     }
     if coordinator {
-        if let Some(companion) = with_engram_source(view.clone(), engram_source(args, view)?.as_deref())?.companion() {
+        if let Some(companion) = with_engram_source(args, view.clone())?.companion() {
             let mut files = companion.shards().into_iter().map(|shard| Ok(std::path::Path::new(shard)
                 .strip_prefix(companion.snapshot())?.to_string_lossy().into_owned())).collect::<Result<std::collections::BTreeSet<_>>>()?;
             if companion.engram_fp8().is_some() { files.insert(cuteafd_loader_placement::plan::checkpoint::mc::MC_MANIFEST.into()); }
@@ -6392,8 +6392,10 @@ mod tests {
         // A checkpoint with FP8 tables needs no source, and one named for it is refused.
         let view = original_view(&snapshot);
         assert_eq!(engram_source(&args, &view).unwrap(), None);
-        assert!(with_engram_source(view.clone(), None).unwrap().companion().is_none());
-        let error = with_engram_source(view.clone(), Some(&snapshot)).unwrap_err().to_string();
+        assert!(with_engram_source(&args, view.clone()).unwrap().companion().is_none());
+        args.engram_snapshot = Some(snapshot.clone());
+        let error = with_engram_source(&args, view.clone()).unwrap_err().to_string();
+        args.engram_snapshot = None;
         assert!(error.contains("takes no separate Engram tables; unset ENGRAM_MODEL_ID"), "{error}");
         // The settings resolve against Hy4-flash's default, not V4.1's.
         let config = home.path().join("launch.env");
@@ -6403,6 +6405,16 @@ mod tests {
         std::fs::write(&config, "ENGRAM_MODEL_REVISION=def\n").unwrap();
         let error = format!("{:#}", engram_source(&args, &view).unwrap_err());
         assert!(error.contains(&format!("{HY4_FLASH_ENGRAM}@def is not downloaded")), "{error}");
+        // The plan's vision policy decides about the source's tower, as serving's does.
+        use cuteafd_loader_hy4::families::hy4_flash::second_source::test_fixture::{package, source, tower_shapes, Vit};
+        let (dir, broken) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        package(dir.path(), Vit::Encoded);
+        source(broken.path(), &tower_shapes()[1..]);
+        args.engram_snapshot = Some(broken.path().into());
+        args.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+        assert!(with_engram_source(&args, original_view(dir.path())).unwrap().companion().is_some());
+        args.vision = cuteafd_loader_plan::plan::MediaMode::Auto;
+        assert!(format!("{:#}", with_engram_source(&args, original_view(dir.path())).unwrap_err()).contains("vit.* tensors"));
     }
 
     #[test]

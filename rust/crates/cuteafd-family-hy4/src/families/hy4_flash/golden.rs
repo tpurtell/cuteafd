@@ -33,6 +33,9 @@ pub struct GoldenArgs {
     /// Checkpoint snapshot directory (e.g. Hy4-flash-EXL3-K4-MC).
     #[arg(long)]
     pub snapshot: PathBuf,
+    /// Checkpoint a FITQ 2.0 package takes FP8 Engram tables from, as serve takes it (default: the pinned one).
+    #[arg(long)]
+    pub engram_snapshot: Option<PathBuf>,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")]
     pub native_lib: Option<PathBuf>,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
@@ -131,12 +134,18 @@ fn load_published_hy4_reference(root: &Path, vocab: usize) -> Result<cuteafd_ben
     )
 }
 
+/// The view serving selects. Golden runs no images, so it leaves every vision tower alone.
+fn select_view(args: &GoldenArgs) -> Result<CheckpointView> {
+    with_source(CheckpointView::select(&args.snapshot, args.attention.core_view)?, args.engram_snapshot.as_deref(),
+        cuteafd_loader_plan::plan::MediaMode::Off)
+}
+
 fn check_headers_only(
     args: &GoldenArgs,
     attention: cuteafd_loader_placement::placement::AttentionPlacement,
 ) -> Result<()> {
     let view = args.attention.core_view;
-    let selected = with_source(CheckpointView::select(&args.snapshot, view)?, None)?;
+    let selected = select_view(args)?;
     let checkpoint = Checkpoint::open_view(&selected)?;
     let cfg = Hy4FlashConfig::read(&args.snapshot)?;
     let model = hy4_plan::Model::open(&checkpoint)?;
@@ -183,8 +192,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     // Header reports plan weights only. KV admission applies to execution.
     let formats = KvFormats::launch(args.kv_cache, args.swa_kv_cache)?;
     let context_split = EnginePlacement::Golden(attention).context_split(device_ids.len(), formats)?;
-    let view = args.attention.core_view;
-    let selected = with_source(CheckpointView::select(&args.snapshot, view)?, None)?;
+    let selected = select_view(&args)?;
     let checkpoint = Checkpoint::open_view(&selected)?;
     let cfg = Hy4FlashConfig::read(&args.snapshot)?;
 
@@ -1134,6 +1142,30 @@ mod tests {
     }
 
     use clap::Parser;
+
+    #[tokio::test]
+    async fn both_golden_paths_take_the_named_engram_source() -> anyhow::Result<()> {
+        use cuteafd_loader_hy4::families::hy4_flash::second_source::test_fixture::{package, source, Vit};
+        let (dir, named) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        package(dir.path(), Vit::Encoded);
+        source(named.path(), &[]);
+        let args = |snapshot: &std::path::Path, extra: &[&str]| -> anyhow::Result<super::GoldenArgs> {
+            let argv = ["cuteafd", "hy4f-golden", "--snapshot", dir.path().to_str().unwrap(), "--engram-snapshot",
+                snapshot.to_str().unwrap()];
+            match crate::cli::Cli::try_parse_from(argv.iter().chain(extra))?.command {
+                crate::cli::Commands::Hy4fGolden(args) => Ok(args),
+                _ => anyhow::bail!("not hy4f-golden"),
+            }
+        };
+        assert_eq!(super::select_view(&args(named.path(), &[])?)?.companion().unwrap().snapshot(), named.path());
+        // Each path stops at the named source, not at the pinned one.
+        std::fs::remove_file(named.path().join("engram-fp8-layer-21-part-00001.safetensors"))?;
+        for extra in [&["--check-headers"][..], &[]] {
+            let error = format!("{:#}", super::run_golden(args(named.path(), extra)?).await.unwrap_err());
+            assert!(error.contains(&format!("{} lacks engram-fp8-layer-21-part-00001", named.path().display())), "{error}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn golden_i8_heads_exception_is_limited_to_matched_flash_tp2() -> anyhow::Result<()> {

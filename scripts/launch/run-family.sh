@@ -4109,9 +4109,9 @@ else: raise ValueError("enabled audio has no launchable admitted owner")
 elif [[ "$vision" == spark* || "$vision" == rtx* || "$audio" != off ]]; then
   release_die "explicit media placement requires a supported bundled vision/audio checkpoint"
 fi
-# The Qwen4 MoE daemon must distinguish an Auto request from explicit Off
+# The Qwen4 MoE and Hy4-flash daemons must distinguish an Auto request from explicit Off
 # after the launcher selected a concrete encoder. This is internal plan intent.
-if [[ "$family" == qwen4_moe && "$requested_vision" != "$vision" ]]; then
+if [[ ( "$family" == qwen4_moe || "$family" == hy4_flash ) && "$requested_vision" != "$vision" ]]; then
   family_args+=(--requested-vision "$requested_vision")
 fi
 effective_vision_replicas="$vision_replicas"

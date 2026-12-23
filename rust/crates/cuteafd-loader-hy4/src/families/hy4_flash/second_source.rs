@@ -113,8 +113,9 @@ pub fn vision_budgets(view: &CheckpointView, mut budgets: Vec<Budget>) -> Result
 }
 
 /// The view with its second checkpoint. `explicit` is the snapshot the launcher resolved; without one a FITQ 2.0
-/// package takes the pinned checkpoint of its own hub cache. Any other checkpoint takes none.
-pub fn with_source(view: CheckpointView, explicit: Option<&Path>) -> Result<CheckpointView> {
+/// package takes the pinned checkpoint of its own hub cache. Any other checkpoint takes none. `vision` is the
+/// policy the operator asked for: with `off` the second checkpoint's tower is neither taken nor checked.
+pub fn with_source(view: CheckpointView, explicit: Option<&Path>, vision: MediaMode) -> Result<CheckpointView> {
     if !needs_source(&view)? { return without_engram_source(view, explicit); }
     let config = view.config()?;
     let cfg = Hy4FlashConfig::from_hf(&config)?;
@@ -123,7 +124,9 @@ pub fn with_source(view: CheckpointView, explicit: Option<&Path>) -> Result<Chec
         .with_context(|| format!("{PURPOSE}: reading {}", snapshot.display()))?;
     let unfit = || format!("{PURPOSE}: {} does not fit {}", source_label(&snapshot), view.snapshot().display());
     check_geometry(&cfg, &source).with_context(unfit)?;
-    let wants_tower = tower(&view)? == Tower::Missing;
+    // An encoded tower leaves the view either way.
+    let encoded_tower = tower(&view)? == Tower::Missing;
+    let wants_tower = encoded_tower && vision != MediaMode::Off;
     let engram = source.engram_fp8().with_context(|| format!("{PURPOSE}: {} has no FP8 Engram tables \
         (engram-fp8-layer-*-part-*.safetensors declared in cuteafd-mc.json)", source_label(&snapshot)))?;
     let companion = Companion::open_with_engram_fp8(&snapshot, PURPOSE, Arc::new(engram.clone()),
@@ -135,7 +138,7 @@ pub fn with_source(view: CheckpointView, explicit: Option<&Path>) -> Result<Chec
         Ok(())
     };
     checked().with_context(unfit)?;
-    view.with_companion(companion, |name| table(name) || lookup_table(name) || wants_tower && VisionContract::is_tensor(name))
+    view.with_companion(companion, |name| table(name) || lookup_table(name) || encoded_tower && VisionContract::is_tensor(name))
 }
 
 /// A table row means the same n-gram in both checkpoints only when both hash alike.
@@ -192,5 +195,8 @@ pub(super) fn require_spark_readable(checkpoint: &Checkpoint) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_fixture;
 #[cfg(test)]
 mod tests;

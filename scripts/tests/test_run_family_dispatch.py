@@ -4757,6 +4757,17 @@ def test_hy4_flash_refuses_an_unusable_engram_source_before_planning(tmp_path: P
     assert not any("cuteafd plan " in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
 
 
+def test_hy4_flash_keeps_the_requested_vision_when_the_plan_finds_no_tower(tmp_path: Path) -> None:
+    """Off after an Auto request may mean a source without a tower; the daemon then names ENGRAM_MODEL_ID to image requests."""
+    _snapshot(tmp_path / "hf", HY4F_ENGRAM[0], {"model_type": "hy_v4_flash"}, HY4F_ENGRAM[1])
+    plan = {"placement_supported": True, "fits": True, "max_image_tokens": 1024, "encoder_plan_hash": "ab" * 32, "encoder": None}
+    config = {**HY4F_FITQ_CONFIG, "vision_config": {"model_type": "hy_v4_flash"}}
+    result = _family_launch_result(tmp_path, config, "test/hy4f-fitq", HY4F_KEYS.replace("VISION=off", "VISION=auto"), encoder_plan=plan)
+    assert result.returncode == 0, result.stderr
+    serve = shlex.join(_coordinator_launches(result.stderr)[0])
+    assert (_kv_flag(serve, "--vision"), _kv_flag(serve, "--requested-vision")) == ("off", "auto")
+
+
 def test_hy4_flash_spark_engram_refusal_is_the_loaders() -> None:
     loader = (ROOT / "rust/crates/cuteafd-loader-hy4/src/families/hy4_flash/second_source.rs").read_text()
     text = loader.split("SPARK_ENGRAM_UNSUPPORTED: &str = \"", 1)[1].split("\";", 1)[0]

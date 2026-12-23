@@ -1,123 +1,14 @@
 use super::super::engram::{engram_placement, read_lookup_table, Hy4EngramTable};
-use super::super::engram_remote::test_fixture::{hy4_config_with_primes, write_hy4_fp8_engram_source, LAYER_PRIMES};
+use super::super::engram_remote::test_fixture::write_hy4_fp8_engram_source;
 use super::super::engram_remote::{hy4_flash_column_map_for_plan, prepare_hy4_flash_engram};
+use super::test_fixture::*;
 use super::*;
-use cuteafd_loader_io::formats::fitq2::fixture::{generate_sparse_checkpoint, FixtureLinearSpec};
 use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
 use cuteafd_loader_placement::placement::planner::{Baseline, Domain, Location};
 use serde_json::{json, Value};
-use std::io::Write;
-use std::path::PathBuf;
 
-/// Rows of layers 1, 11, 21, 31: the sums of `LAYER_PRIMES`.
-const ROWS: [usize; 4] = [2206, 3604, 5096, 6684];
 /// 17,590 rows of 96 code bytes and a 4-byte scale.
 const TABLE_BYTES: u64 = 1_759_000;
-const TABLE_SHARD: &str = "model-00002-of-00003.safetensors";
-const TOWER_SHARD: &str = "model-00003-of-00003.safetensors";
-
-#[derive(Clone, Copy, PartialEq)]
-enum Vit { Encoded, Plain }
-
-fn merge(into: &mut Value, from: &Value) {
-    match (into, from) {
-        (Value::Object(into), Value::Object(from)) =>
-            for (key, value) in from { merge(into.entry(key.clone()).or_insert(Value::Null), value); },
-        (into, from) => *into = from.clone(),
-    }
-}
-
-fn config() -> Value {
-    let mut config = hy4_config_with_primes(&LAYER_PRIMES);
-    merge(&mut config, &serde_json::from_str(include_str!(
-        "../../../../../cuteafd-loader/src/families/hy4_flash/fixtures/vision_config.json")).unwrap());
-    config
-}
-
-fn tower_shapes() -> Vec<(String, Vec<usize>)> { VisionContract::from_config(&config()).unwrap().tensor_shapes() }
-
-fn json_file(path: &Path) -> Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() }
-
-/// Store every part of the last shard under its record's name, as a plain safetensors file does.
-fn name_tower_parts(dir: &Path) {
-    let (mut manifest, mut index) = (json_file(&dir.join("fitq_manifest.json")), json_file(&dir.join("model.safetensors.index.json")));
-    let path = dir.join(TOWER_SHARD);
-    let raw = std::fs::read(&path).unwrap();
-    let length = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
-    let mut header: Value = serde_json::from_slice(&raw[8..8 + length]).unwrap();
-    let header = header.as_object_mut().unwrap();
-    for (name, record) in manifest["tensors"].as_object_mut().unwrap().iter_mut().filter(|(name, _)| name.starts_with("vit.")) {
-        let part = record["parts"]["data"].as_str().unwrap().to_owned();
-        record["parts"]["data"] = json!(name);
-        header.insert(name.clone(), header[&part].clone());
-        header.remove(&part);
-        let weights = index["weight_map"].as_object_mut().unwrap();
-        weights.remove(&part);
-        weights.insert(name.clone(), json!(TOWER_SHARD));
-    }
-    header.remove("__fitq_shard_pad");
-    let end = header.iter().filter(|(name, _)| *name != "__metadata__")
-        .map(|(_, entry)| entry["data_offsets"][1].as_u64().unwrap()).max().unwrap();
-    // The final padding's own entry is shorter than this.
-    let offset = (serde_json::to_vec(header).unwrap().len() as u64 + 8 + 128).next_multiple_of(256);
-    let bytes = (end + offset).next_multiple_of(16384);
-    if bytes > end + offset {
-        header.insert("__fitq_shard_pad".into(), json!({"dtype": "U8", "shape": [bytes - end - offset],
-            "data_offsets": [end, bytes - offset]}));
-    }
-    let mut text = serde_json::to_vec(header).unwrap();
-    text.resize(offset as usize - 8, b' ');
-    let mut file = File::create(&path).unwrap();
-    file.write_all(&(text.len() as u64).to_le_bytes()).unwrap();
-    file.write_all(&text).unwrap();
-    file.set_len(bytes).unwrap();
-    let shard = &mut manifest["meta"]["shards"][2];
-    (shard["bytes"], shard["data_offset"]) = (json!(bytes), json!(offset));
-    std::fs::write(dir.join("fitq_manifest.json"), manifest.to_string()).unwrap();
-    std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
-}
-
-/// A FITQ 2.0 package with BF16 Engram tables in a shard of their own.
-fn package(dir: &Path, vit: Vit) {
-    std::fs::create_dir_all(dir).unwrap();
-    let layers = [1i64, 11, 21, 31];
-    let lookups = layers.map(|layer| format!("model.layers.{layer}.engram_layer.lookup_table"));
-    let tables = layers.map(|layer| format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight"));
-    let tower = if vit == Vit::Plain { tower_shapes() } else { vec![("vit.layers.0.self_attn.q_proj.bias".into(), vec![1152])] };
-    let mut exacts = vec![("model.norm.weight", "BF16", vec![3072], -1, "norm", 0)];
-    for i in 0..4 {
-        exacts.push((lookups[i].as_str(), "I32", vec![120_818], layers[i], "lookup_table", 0));
-        exacts.push((tables[i].as_str(), "BF16", vec![ROWS[i], 96], layers[i], "engram", 1));
-    }
-    exacts.extend(tower.iter().map(|(name, shape)| (name.as_str(), "BF16", shape.clone(), -1, "vision", 2)));
-    let encoded = FixtureLinearSpec { record_name: "vit.layers.0.self_attn.q_proj.weight".into(), layer: 0, role: "q_proj".into(),
-        shape: [1152, 1152], code: "fq6".into(), sign_in: "vision_signs".into(), shard: 2 };
-    let (signs, linears) = if vit == Vit::Encoded { (vec![("vision_signs", 1152, 0, 2)], vec![encoded]) } else { (vec![], vec![]) };
-    generate_sparse_checkpoint(dir, 3, 42, None, &signs, &linears, &exacts);
-    if vit == Vit::Plain { name_tower_parts(dir); }
-    let mut full = config();
-    full["quantization_config"] = json_file(&dir.join("config.json"))["quantization_config"].clone();
-    std::fs::write(dir.join("config.json"), full.to_string()).unwrap();
-    let ids: Vec<u8> = (0..120_818i32).flat_map(i32::to_le_bytes).collect();
-    let view = select(dir);
-    let mut shard = File::options().write(true).open(dir.join("model-00001-of-00003.safetensors")).unwrap();
-    for name in &lookups {
-        let part = &view.fitq2().unwrap().records[name].parts["data"];
-        std::io::Seek::seek(&mut shard, std::io::SeekFrom::Start(part.byte_offset)).unwrap();
-        shard.write_all(&ids).unwrap();
-    }
-}
-
-fn source(dir: &Path, tower: &[(String, Vec<usize>)]) -> Vec<Vec<u8>> {
-    std::fs::create_dir_all(dir).unwrap();
-    write_hy4_fp8_engram_source(dir, &config(), 2, tower).unwrap().1
-}
-
-fn select(dir: &Path) -> CheckpointView { CheckpointView::select(dir, CoreView::Original).unwrap() }
-
-fn hub(home: &Path, model: &str, revision: &str) -> PathBuf {
-    home.join(format!("hub/models--{}/snapshots/{revision}", model.replace('/', "--")))
-}
 
 #[test]
 fn a_package_takes_fp8_tables_and_an_unencoded_tower_from_the_pinned_checkpoint() {
@@ -131,7 +22,7 @@ fn a_package_takes_fp8_tables_and_an_unencoded_tower_from_the_pinned_checkpoint(
     // Everything the source stands in for could be gone: nothing below opens it.
     for shard in [TABLE_SHARD, TOWER_SHARD] { std::fs::remove_file(dir.join(shard)).unwrap(); }
 
-    let view = with_source(alone.clone(), None).unwrap();
+    let view = with_source(alone.clone(), None, MediaMode::Auto).unwrap();
     assert!(!needs_source(&view).unwrap());
     let companion = view.companion().unwrap();
     assert_eq!(companion.label(), "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@cc72179113573d751ed3245e3e58d3640694378d");
@@ -193,7 +84,7 @@ fn an_unencoded_tower_of_the_package_is_used_as_it_is() {
     let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     package(dir.path(), Vit::Plain);
     source(other.path(), &tower_shapes());
-    let view = with_source(select(dir.path()), Some(other.path())).unwrap();
+    let view = with_source(select(dir.path()), Some(other.path()), MediaMode::Auto).unwrap();
     assert_eq!(tower(&view).unwrap(), Tower::Checkpoint);
     assert_eq!(tower_snapshot(&view).unwrap(), dir.path());
     assert!(!view.companion().unwrap().tensors().keys().any(|name| VisionContract::is_tensor(name)));
@@ -209,7 +100,7 @@ fn without_a_tower_images_are_refused_by_name_and_text_works() {
     let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     package(dir.path(), Vit::Encoded);
     source(other.path(), &[]);
-    let view = with_source(select(dir.path()), Some(other.path())).unwrap();
+    let view = with_source(select(dir.path()), Some(other.path()), MediaMode::Auto).unwrap();
     let checkpoint = Checkpoint::open_view(&view).unwrap();
     let cfg = Hy4FlashConfig::from_hf(&checkpoint.config).unwrap();
     assert_eq!(engram_placement(&checkpoint, &cfg).unwrap().table_bytes, TABLE_BYTES);
@@ -229,7 +120,7 @@ fn an_unfit_source_is_refused_by_name_before_the_start() {
     let refusal = |write: &dyn Fn(&Path)| {
         let other = tempfile::tempdir().unwrap();
         write(other.path());
-        let error = format!("{:#}", with_source(select(dir.path()), Some(other.path())).unwrap_err());
+        let error = format!("{:#}", with_source(select(dir.path()), Some(other.path()), MediaMode::Auto).unwrap_err());
         assert!(error.starts_with(PURPOSE) && PURPOSE.contains("ENGRAM_MODEL_ID"), "{error}");
         error
     };
@@ -290,7 +181,7 @@ fn no_downloaded_source_names_the_setting_and_the_download() {
     let home = tempfile::tempdir().unwrap();
     let dir = hub(home.path(), "test/Hy4-flash-FITQ", "abc");
     package(&dir, Vit::Encoded);
-    let error = format!("{:#}", with_source(select(&dir), None).unwrap_err());
+    let error = format!("{:#}", with_source(select(&dir), None, MediaMode::Auto).unwrap_err());
     assert!(error.contains("ENGRAM_MODEL_ID") && error.contains("wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@\
         cc72179113573d751ed3245e3e58d3640694378d is not downloaded; run `nest hf download"), "{error}");
 }
@@ -300,7 +191,7 @@ fn a_package_with_its_own_fp8_tables_stays_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     source(dir.path(), &tower_shapes());
     let alone = select(dir.path());
-    let view = with_source(alone.clone(), None).unwrap();
+    let view = with_source(alone.clone(), None, MediaMode::Auto).unwrap();
     assert!(view.companion().is_none() && view.replaced().is_empty());
     assert_eq!((view.fingerprint(), view.engram_fp8_snapshot()), (alone.fingerprint(), dir.path()));
     let checkpoint = Checkpoint::open_view(&view).unwrap();
@@ -312,6 +203,31 @@ fn a_package_with_its_own_fp8_tables_stays_as_it_was() {
         assert_eq!(vision_mode(&view, mode).unwrap(), (mode, None));
     }
     assert_eq!(tower_snapshot(&view).unwrap(), dir.path());
-    let error = with_source(alone, Some(dir.path())).unwrap_err().to_string();
+    let error = with_source(alone, Some(dir.path()), MediaMode::Auto).unwrap_err().to_string();
     assert!(error.ends_with("takes no separate Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION"), "{error}");
+}
+
+#[test]
+fn with_vision_off_a_broken_tower_of_the_source_stops_nothing() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    package(dir.path(), Vit::Encoded);
+    let mut tower = tower_shapes();
+    tower[1].1 = vec![1153];
+    source(other.path(), &tower);
+    let select = |vision| with_source(select(dir.path()), Some(other.path()), vision);
+    for vision in [MediaMode::Auto, MediaMode::Rtx(None)] {
+        let error = format!("{:#}", select(vision).unwrap_err());
+        assert!(error.contains("vit.embeddings.patch_embedding.bias"), "{error}");
+    }
+    std::fs::remove_file(other.path().join("native-globals-0001.safetensors")).unwrap();
+    let view = select(MediaMode::Off).unwrap();
+    let checkpoint = Checkpoint::open_view(&view).unwrap();
+    let cfg = Hy4FlashConfig::from_hf(&checkpoint.config).unwrap();
+    assert_eq!(engram_placement(&checkpoint, &cfg).unwrap().table_bytes, TABLE_BYTES);
+    // Neither tower is in the view.
+    assert_eq!(view.fitq2().unwrap().records.keys().collect::<Vec<_>>(), ["model.norm.weight"]);
+    assert!(!view.companion().unwrap().tensors().keys().any(|name| VisionContract::is_tensor(name)));
+    // The tables stay mandatory.
+    std::fs::remove_file(other.path().join("engram-fp8-layer-21-part-00001.safetensors")).unwrap();
+    assert!(format!("{:#}", select(MediaMode::Off).unwrap_err()).contains("lacks engram-fp8-layer-21-part-00001.safetensors"));
 }
