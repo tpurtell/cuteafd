@@ -81,7 +81,7 @@ class Math:
 
     def capture(self, stage, chunk, weights, gamma, workspace):
         if stage == 0:
-            return chunk
+            return chunk * gamma[:, None]
         return torch.relu(chunk.to(torch.bfloat16) @ weights["up"].T).float() * gamma[:, None]
 
     def down_input(self, chunk, weights, workspace):

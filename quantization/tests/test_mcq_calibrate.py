@@ -59,7 +59,9 @@ def test_contract_fields_are_pinned_and_in_the_identity():
     identity = CONTRACT.identity()
     assert identity["covariance"] == "fp32-products-k128-fp64-sum-fp32-storage-v1"
     assert identity["row_order"] == "natural-corpus-then-margin-top-deficit-v2"
-    assert identity["hessian_blend"] == "normalized-sample-fraction-v2"
+    assert identity["hessian_blend"] == "normalized-sample-fraction-all-stages-v3"
+    assert identity["expert_weighting"] == "native-gamma-sq-all-stages-v1"
+    assert calibrate.RECOVERY_CONTRACT == "ungrouped-router-margin-top-deficit-normalized-blend-v3"
     assert identity["min_expert_rows"] is None and identity["min_expert_rows_factor"] == 2
     assert CONTRACT.expert_floor(2048) == 4096 and CONTRACT.expert_floor(4096) == 8192
     assert calibrate.min_expert_rows(CONTRACT, 128) == 256
@@ -67,12 +69,14 @@ def test_contract_fields_are_pinned_and_in_the_identity():
     assert override.expert_floor(2048) == 64
     scaled = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows_factor=3)
     assert scaled.expert_floor(128) == 384
-    assert {"row_order", "sum_order", "hessian_blend", "host_class", "tf32", "matmul_precision",
-            "min_expert_rows", "min_expert_rows_factor"} <= identity.keys()
+    assert {"row_order", "sum_order", "hessian_blend", "expert_weighting", "host_class", "tf32",
+            "matmul_precision", "min_expert_rows", "min_expert_rows_factor"} <= identity.keys()
     for bad in (dict(covariance="fast-2048"), dict(covariance=calibrate.K128, tf32=True),
                 dict(covariance=calibrate.K128, sum_order="slot-order"),
                 dict(covariance=calibrate.K128, row_order="natural-corpus-then-rank-major-candidates-v1"),
                 dict(covariance=calibrate.K128, hessian_blend="raw-gamma-v1"),
+                dict(covariance=calibrate.K128, hessian_blend="normalized-sample-fraction-v2"),
+                dict(covariance=calibrate.K128, expert_weighting="down-proj-only-v1"),
                 dict(covariance=calibrate.K128, min_expert_rows=0),
                 dict(covariance=calibrate.K128, min_expert_rows=True),
                 dict(covariance=calibrate.K128, min_expert_rows_factor=0),
@@ -728,15 +732,16 @@ def test_tranched_margin_recovery_skips_clone_on_partial_slice_exceeding_k_max()
     assert tracker_m.peak <= budget
 
 
-def test_warm_layer_skips_cold_scorer_and_keeps_pure_natural_hessians():
-    """When every expert meets 2*D natural rows, scorer is never invoked and Hessians are bit-identical to raw natural."""
+def test_warm_layer_skips_cold_scorer_and_keeps_pure_natural_hessians(monkeypatch):
+    """When every expert meets 2*D natural rows, scorer and blend are never invoked and both stages are exact g^2-weighted natural."""
     from mcq import encode
     tokens, width, experts, top_k = 200, 16, 4, 2
     g = torch.Generator().manual_seed(42)
     hidden = torch.randn(tokens, width, generator=g)
     # Deterministic balanced routing: every expert receives 100 >= 2*16 = 32 natural rows.
     ids = torch.tensor([[t % experts, (t + 1) % experts] for t in range(tokens)], dtype=torch.int32)
-    gamma = torch.full((tokens, top_k), 0.5, dtype=torch.float32)
+    # Non-uniform routing weights so g^2 weighting on stage 0 is distinctly observable.
+    gamma = torch.rand(tokens, top_k, generator=g, dtype=torch.float32) * 2.0 + 0.05
     cutoff = torch.zeros(tokens, dtype=torch.float32)
 
     def forbidden(*args, **kwargs):
@@ -757,8 +762,10 @@ def test_warm_layer_skips_cold_scorer_and_keeps_pure_natural_hessians():
         intermediate = width
         def name(self, e, p): return f"e{e}.{p}"
         def capture(self, stage, chunk, w, gam, ws):
-            return chunk if stage == 0 else torch.relu(chunk @ w["up"].T) * gam[:, None]
+            return (chunk if stage == 0 else torch.relu(chunk @ w["up"].T)) * gam[:, None]
 
+    # Warm bypass must never call combine_expert_hessians on either stage 0 or stage 1.
+    monkeypatch.setattr(calibrate, "combine_expert_hessians", forbidden)
     buffers = encode.GatherBuffers.allocate(spec, "cpu")
     for stage, parts in enumerate(spec.stages):
         captured = encode.capture_stage(bank, list(range(experts)), weights, stage, parts,
@@ -767,10 +774,19 @@ def test_warm_layer_skips_cold_scorer_and_keeps_pure_natural_hessians():
             nat_rows, nat_gamma = bank.natural(e)
             acc = CONTRACT.accumulator(width, "cpu")
             x = hidden[nat_rows]
-            acc.add(x if stage == 0 else torch.relu(x @ w_up.T) * nat_gamma[:, None])
+            obs = (x if stage == 0 else torch.relu(x @ w_up.T)) * nat_gamma[:, None]
+            acc.add(obs)
             expected = calibrate.raw_hessian(acc)
             assert same_bits(captured[e]["H"], expected["H"])
             assert captured[e]["count"] == expected["count"] == 100 and captured[e]["identity_rows"] == 0
+            # Independent analytical FP64 oracle: sum_t g_t^2 v_t v_t^T.
+            base = x.double() if stage == 0 else torch.relu(x @ w_up.T).double()
+            oracle = (base.T * nat_gamma.double().square()) @ base
+            torch.testing.assert_close(captured[e]["H"].double(), oracle, rtol=1e-5, atol=1e-5)
+            # Stage 0 must differ from unweighted sum_t x_t x_t^T.
+            if stage == 0:
+                unweighted = base.T @ base
+                assert not torch.allclose(captured[e]["H"].double(), unweighted, rtol=1e-2, atol=1e-2)
 
 
 def test_router_margin_is_shift_invariant_and_breaks_ties_by_corpus_row_order():
@@ -948,7 +964,7 @@ def test_dead_expert_zero_natural_encodes_through_real_fitq2_ldlq(monkeypatch):
         def name(self, e, p): return f"layer.0.mlp.experts.{e}.{p}"
         def capture(self, stage, chunk, w, gam, ws):
             if stage == 0:
-                return chunk
+                return chunk * gam[:, None]
             x = chunk.bfloat16()
             act = torch.nn.functional.silu(x @ w["gate_proj"].T) * (x @ w["up_proj"].T)
             return act.float() * gam[:, None]
@@ -970,17 +986,68 @@ def test_dead_expert_zero_natural_encodes_through_real_fitq2_ldlq(monkeypatch):
         assert "streams" in packed
 
 
-def test_curve_store_v2_refuses_v1_schema(tmp_path):
+def test_curve_store_v3_refuses_legacy_schemas_and_unweighted_routed_groups(tmp_path):
     from mcq import curve, journal as journaling
-    store = curve.CurveStore(tmp_path / "curve")
-    journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="v1"), store.files)
-    store.resume(journal, CONTRACT)
-    legacy_index = dict(schema="mcq-panel-curve-v1", panel="p", contract=CONTRACT.identity(),
-                        lengths=dict(A=1), variants=["A"], modules={}, groups={})
-    journal.seal("layer-00", dict(curve=dict(index=legacy_index, checksum=journaling.digest(legacy_index))))
+    assert curve.CurveStore.schema == "mcq-panel-curve-v3"
+    for ordinal, legacy_schema in enumerate(("mcq-panel-curve-v1", "mcq-panel-curve-v2")):
+        sub = tmp_path / legacy_schema
+        store = curve.CurveStore(sub / "curve")
+        journal = journaling.Journal(sub / "journal", store.root, dict(test=legacy_schema), store.files)
+        store.resume(journal, CONTRACT)
+        legacy_index = dict(schema=legacy_schema, panel="p", contract=CONTRACT.identity(),
+                            lengths=dict(A=1), variants=["A"], modules={}, groups={})
+        journal.seal("layer-00", dict(curve=dict(index=legacy_index, checksum=journaling.digest(legacy_index))))
+        with pytest.raises(journaling.IdentityMismatch, match="curve schema or numeric contract differs"):
+            store.index("layer-00")
+        journal.close()
+
+    # Legacy v2 contract inside a v3-schema CurveStore also fails closed.
+    sub_c = tmp_path / "legacy-contract"
+    store_c = curve.CurveStore(sub_c / "curve")
+    journal_c = journaling.Journal(sub_c / "journal", store_c.root, dict(test="contract"), store_c.files)
+    store_c.resume(journal_c, CONTRACT)
+    legacy_contract = {k: v for k, v in CONTRACT.identity().items() if k != "expert_weighting"}
+    legacy_contract["hessian_blend"] = "normalized-sample-fraction-v2"
+    bad_contract_index = dict(schema=curve.CurveStore.schema, panel="p", contract=legacy_contract,
+                              lengths=dict(A=1), variants=["A"], modules={}, groups={})
+    journal_c.seal("layer-00", dict(curve=dict(index=bad_contract_index,
+                                               checksum=journaling.digest(bad_contract_index))))
     with pytest.raises(journaling.IdentityMismatch, match="curve schema or numeric contract differs"):
-        store.index("layer-00")
-    journal.close()
+        store_c.index("layer-00")
+    journal_c.close()
+
+    # Unweighted routed group in v3 CurveStore fails closed in finish() and raw().
+    sub_u = tmp_path / "unweighted-v3"
+    store_u = curve.CurveStore(sub_u / "curve")
+    journal_u = journaling.Journal(sub_u / "journal", store_u.root, dict(test="unweighted"), store_u.files)
+    store_u.resume(journal_u, CONTRACT)
+    h = torch.eye(4, dtype=torch.float32)
+    routes = (torch.arange(4, dtype=torch.int64), torch.ones(4, dtype=torch.float32))
+    store_u.slice("layer-00", {"e0.gate_proj": None}, "A", h, 4, routes)
+    store_u.set_routed_meta({"e0.gate_proj": None}, target=4, weighted=False)
+    with pytest.raises(ValueError, match="incomplete or unweighted curve routed metadata"):
+        store_u.finish({"e0.gate_proj"}, dict(A=4), ("A",), "p")
+    # Force-seal an unweighted routed index and confirm raw() fails closed with JournalCorrupt.
+    corrupt_index = dict(schema=curve.CurveStore.schema, panel="p", contract=CONTRACT.identity(),
+                         lengths=dict(A=4), variants=["A"], modules={"e0.gate_proj": "e0.gate_proj"},
+                         groups=store_u.groups)
+    journal_u.seal("layer-00", dict(curve=dict(index=corrupt_index, checksum=journaling.digest(corrupt_index))))
+    with pytest.raises(journaling.JournalCorrupt, match="routed curve group must be route-weighted"):
+        store_u.raw("layer-00", "e0.gate_proj", "A")
+    journal_u.close()
+
+    # A journal written under a legacy v2 numeric identity (unweighted stage 0) fails closed on v3 resume.
+    v2_identity = journaling.numeric_identity(
+        source=dict(repo="test"), corpus="c", recipe=dict(adapter="synthetic"), fork_pin=dict(rev="1"),
+        numeric_files=[], contract=legacy_contract)
+    v3_identity = journaling.numeric_identity(
+        source=dict(repo="test"), corpus="c", recipe=dict(adapter="synthetic"), fork_pin=dict(rev="1"),
+        numeric_files=[], contract=CONTRACT.identity())
+    jdir = tmp_path / "v2-journal"
+    j_old = journaling.Journal(jdir / "journal", jdir / "output", v2_identity, [])
+    j_old.close()
+    with pytest.raises(journaling.IdentityMismatch, match="different numeric identity"):
+        journaling.Journal(jdir / "journal", jdir / "output", v3_identity, [])
 
 
 def test_causal_pass_uses_default_2d_floor_end_to_end(tmp_path):
@@ -1102,3 +1169,410 @@ def test_torch_takes_the_allocator_settings():
     assert torch._C._accelerator_getAllocatorSettings() == profiles.GPU_ALLOCATOR
     with pytest.raises(ValueError, match="Unrecognized key"):
         torch._C._accelerator_setAllocatorSettings("no_such_key:1")
+
+
+def test_stage0_g2_analytical_oracle_warm_cold_and_mixed_bypass(monkeypatch):
+    """Exact analytical FP64 oracle for g^2 weighting on stage 0 + stage 1 across gated SwiGLU
+    (GLM Flash, Qwen4 MoE, Ling3) and ungated MoE adapters, covering warm bypass, cold normalized
+    blend (0 < n < 2D, n == 0, continuity, orthogonal subspaces, underflow rescue, identity fallback),
+    chunk immutability, and workspace reuse aliasing safety."""
+    from mcq import encode
+    from mcq.adapters import glm5_flash, ling3, qwen4_moe
+
+    width, inter, experts, top_k = 32, 24, 6, 2
+    tokens = 240
+    minimum = 2 * width  # 64
+    g = torch.Generator().manual_seed(1162)
+
+    # Construct routing with:
+    # - experts 0, 1: warm (n >= 64)
+    # - experts 2, 3: cold (0 < n < 64)
+    # - expert 4: dead (n == 0)
+    # - expert 5: warm (n >= 64)
+    ids = torch.empty((tokens, top_k), dtype=torch.int32)
+    for t in range(tokens):
+        if t < 10:
+            ids[t] = torch.tensor([2, 0], dtype=torch.int32)
+        elif t < 30:
+            ids[t] = torch.tensor([3, 1], dtype=torch.int32)
+        else:
+            pair = [(0, 1), (1, 5), (0, 5)][t % 3]
+            ids[t] = torch.tensor(pair, dtype=torch.int32)
+    # Strongly non-uniform routing weights spanning [0.05, 2.5] so g^2 weighting differs sharply from unweighted.
+    gamma = torch.rand((tokens, top_k), generator=g, dtype=torch.float32) * 2.45 + 0.05
+    choice = torch.randn((tokens, experts), generator=g, dtype=torch.float32)
+    for t in range(tokens):
+        for s in range(top_k):
+            choice[t, int(ids[t, s])] = 10.0 + float(gamma[t, s])
+    cutoff = calibrate.route_cutoff(choice, ids)
+
+    class UngatedMath:
+        intermediate = inter
+        def workspace(self, device):
+            return torch.empty((128, width), dtype=torch.float32, device=device)
+        def name(self, e, p): return f"ungated.experts.{e}.{p}"
+        def capture(self, stage, chunk, w, gam, ws):
+            if stage == 0:
+                out = ws[:len(chunk)]
+                torch.mul(chunk, gam[:, None], out=out)
+                return out
+            act = torch.relu(chunk.bfloat16() @ w["up_proj"].T).square().float()
+            return act * gam[:, None]
+        def down_input(self, chunk, w, ws):
+            return torch.relu(chunk.bfloat16() @ w["up_proj"].T).square()
+        def down(self, act, w, ws):
+            return act @ w["down_proj"].T
+        def forward(self, chunk, w, ws):
+            return self.down(self.down_input(chunk, w, ws), w, ws)
+
+    def make_weights(kind):
+        out = {}
+        for e in range(experts):
+            if kind == "ling3":
+                out[e] = dict(
+                    gate_proj=(torch.randn(inter, width, generator=g) / 4).float(),
+                    up_proj=(torch.randn(inter, width, generator=g) / 4).float(),
+                    down_proj=(torch.randn(width, inter, generator=g) / 4).float(),
+                )
+            elif kind == "ungated":
+                out[e] = dict(
+                    up_proj=(torch.randn(inter, width, generator=g) / 4).bfloat16(),
+                    down_proj=(torch.randn(width, inter, generator=g) / 4).bfloat16(),
+                )
+            else:
+                out[e] = dict(
+                    gate_proj=(torch.randn(inter, width, generator=g) / 4).bfloat16(),
+                    up_proj=(torch.randn(inter, width, generator=g) / 4).bfloat16(),
+                    down_proj=(torch.randn(width, inter, generator=g) / 4).bfloat16(),
+                )
+        return out
+
+    configs = [
+        ("glm5_flash", torch.bfloat16, (("gate_proj", "up_proj"), ("down_proj",)),
+         glm5_flash._Experts("p.", width, inter, limit=5.0),
+         lambda: glm5_flash._Workspace(width, inter, "cpu", rows=64)),
+        ("qwen4_moe", torch.bfloat16, (("gate_proj", "up_proj"), ("down_proj",)),
+         qwen4_moe._Experts("p.", width, inter, experts),
+         lambda: qwen4_moe._Workspace(width, inter, "cpu", rows=64)),
+        ("ling3", torch.float32, (("gate_proj", "up_proj"), ("down_proj",)),
+         ling3._Experts("p.", width, inter, limit=5.0, device="cpu"),
+         lambda: ling3._Workspace(width, inter, "cpu", rows=64)),
+        ("ungated", torch.bfloat16, (("up_proj",), ("down_proj",)),
+         UngatedMath(),
+         lambda: UngatedMath().workspace("cpu")),
+    ]
+
+    for kind, input_dtype, stages, math, make_ws in configs:
+        hidden = torch.randn((tokens, width), generator=g).to(input_dtype)
+        bank = calibrate.ExpertBank(
+            [(hidden, ids, gamma, cutoff)], tokens=tokens, width=width, experts=experts,
+            top_k=top_k, device="cpu", input_dtype=input_dtype, minimum=minimum,
+            scorer=make_scorer(choice, chunk_size=53))
+        spec = calibrate.ExpertSpec(
+            count=experts, top_k=top_k, width=width, group_size=experts,
+            stages=stages, input_dtype=input_dtype, chunk_rows=64)
+        weights = make_weights(kind)
+        buffers = encode.GatherBuffers.allocate(spec, "cpu")
+        workspace = make_ws()
+
+        # 1. Verify capture(0) never mutates caller's chunk and workspace reuse has zero aliasing across all ops.
+        probe_x = hidden[:17].float()
+        probe_snap = probe_x.clone()
+        probe_g = gamma[:17, 0]
+        c0 = math.capture(0, probe_x, weights[0], probe_g, workspace).clone()
+        assert same_bits(probe_x, probe_snap), kind
+        assert same_bits(c0, probe_x * probe_g[:, None]), kind
+        c1 = math.capture(1, probe_x, weights[0], probe_g, workspace).clone()
+        fwd_reused = math.forward(probe_x, weights[0], workspace).clone()
+        fwd_fresh = math.forward(probe_x, weights[0], make_ws()).clone()
+        assert same_bits(fwd_reused, fwd_fresh), kind
+        c1_fresh = math.capture(1, probe_x, weights[0], probe_g, make_ws()).clone()
+        assert same_bits(c1, c1_fresh), kind
+        if hasattr(workspace, "inputs") and hasattr(workspace, "outputs"):
+            assert workspace.inputs.data_ptr() != workspace.outputs.data_ptr()
+            assert abs(workspace.outputs.data_ptr() - workspace.inputs.data_ptr()) >= workspace.inputs.nbytes
+
+        # 2. Track combine_expert_hessians calls: must ONLY be invoked for cold/dead experts (2, 3, 4), NEVER warm (0, 1, 5).
+        blend_calls = []
+        real_combine = calibrate.combine_expert_hessians
+
+        def spy_combine(*args, **kwargs):
+            blend_calls.append((args[1], args[3], kwargs.get("weighted"), kwargs.get("w_nat"), kwargs.get("in_place")))
+            return real_combine(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(calibrate, "combine_expert_hessians", spy_combine)
+            stage0 = encode.capture_stage(bank, list(range(experts)), weights, 0, stages[0],
+                                          math=math, contract=CONTRACT, buffers=buffers, workspace=workspace)
+            stage1 = encode.capture_stage(bank, list(range(experts)), weights, 1, stages[1],
+                                          math=math, contract=CONTRACT, buffers=buffers, workspace=workspace)
+
+        # Exactly 3 cold experts per stage -> 6 calls total, all weighted=True and in_place=True.
+        assert len(blend_calls) == 6, (kind, blend_calls)
+        assert all(w is True and ip is True for _, _, w, _, ip in blend_calls)
+        assert [n for n, _, _, _, _ in blend_calls] == [10, 20, 0, 10, 20, 0]
+        assert [m for _, m, _, _, _ in blend_calls] == [54, 44, 64, 54, 44, 64]
+
+        # 3. Verify exact analytical FP64 oracle for every expert on BOTH stage 0 and stage 1.
+        for e in range(experts):
+            nat_rows, nat_gamma, rec_rows, identity = bank.selection(e)
+            n, m = len(nat_rows), len(rec_rows)
+            assert identity == 0
+            x_nat = hidden[nat_rows].float()
+            x_rec = hidden[rec_rows].float()
+            w_nat = float(nat_gamma.double().square().sum().item()) if n else 0.0
+
+            # Stage 0 FP64 analytical oracle: H_nat = sum_t g_t^2 x_t x_t^T, H_rec = sum_t x_t x_t^T.
+            h_nat0_f64 = (x_nat.double().T * nat_gamma.double().square()) @ x_nat.double() if n else None
+            h_rec0_f64 = x_rec.double().T @ x_rec.double() if m else None
+            if m == 0:
+                oracle0 = h_nat0_f64
+                assert stage0[e]["count"] == n
+                # Must differ sharply from unweighted X^T X on warm experts.
+                unweighted0 = x_nat.double().T @ x_nat.double()
+                assert not torch.allclose(stage0[e]["H"].double(), unweighted0, rtol=1e-2, atol=1e-2)
+            elif n == 0:
+                oracle0 = h_rec0_f64
+                assert stage0[e]["count"] == m
+            else:
+                oracle0 = h_nat0_f64 + (w_nat / n) * h_rec0_f64
+                assert stage0[e]["count"] == n + m == minimum
+            torch.testing.assert_close(stage0[e]["H"].double(), oracle0, rtol=1e-5, atol=1e-5)
+
+            # Stage 1 FP64 analytical oracle: H_nat = sum_t g_t^2 a_t a_t^T, H_rec = sum_t a_t a_t^T.
+            def down_inputs(rows_x):
+                ws_ref = make_ws()
+                return torch.cat([math.down_input(part, weights[e], ws_ref).float().clone() for part in rows_x.split(64)])
+
+            a_nat = down_inputs(x_nat) if n else None
+            a_rec = down_inputs(x_rec) if m else None
+            h_nat1_f64 = (a_nat.double().T * nat_gamma.double().square()) @ a_nat.double() if n else None
+            h_rec1_f64 = a_rec.double().T @ a_rec.double() if m else None
+            if m == 0:
+                oracle1 = h_nat1_f64
+                assert stage1[e]["count"] == n
+            elif n == 0:
+                oracle1 = h_rec1_f64
+                assert stage1[e]["count"] == m
+            else:
+                oracle1 = h_nat1_f64 + (w_nat / n) * h_rec1_f64
+                assert stage1[e]["count"] == n + m == minimum
+            torch.testing.assert_close(stage1[e]["H"].double(), oracle1, rtol=1e-5, atol=1e-5)
+
+    # 4. Stage-0 cold normalized blend eliminates unweighted swamping on orthogonal subspaces & preserves continuity.
+    dim = 32
+    target = 2 * dim
+    n_s0, m_s0 = 24, target - 24
+    x_all = torch.zeros(target, dim)
+    x_all[:n_s0, :16] = torch.randn(n_s0, 16, generator=g)
+    x_all[n_s0:, 16:] = torch.randn(m_s0, 16, generator=g)
+    g_small = torch.full((n_s0,), 0.12, dtype=torch.float32)  # mean(g^2) = 0.0144 (~1/70 vs 1.0)
+    ids_s0 = torch.full((target, 1), 1, dtype=torch.int32)
+    ids_s0[:n_s0, 0] = 0
+    gam_s0 = torch.ones((target, 1), dtype=torch.float32)
+    gam_s0[:n_s0, 0] = g_small
+    ch_s0 = torch.zeros((target, 2), dtype=torch.float32)
+    ch_s0[:n_s0, 0] = 2.0
+    ch_s0[n_s0:, 1] = 2.0
+    ch_s0[n_s0:, 0] = torch.linspace(1.0, 0.1, m_s0)
+    bank_s0 = calibrate.ExpertBank(
+        [(x_all, ids_s0, gam_s0, calibrate.route_cutoff(ch_s0, ids_s0))],
+        tokens=target, width=dim, experts=2, top_k=1, device="cpu",
+        minimum=target, scorer=make_scorer(ch_s0, chunk_size=32))
+    math_s0 = ling3._Experts("p.", dim, dim, limit=None, device="cpu")
+    ws_s0 = ling3._Workspace(dim, dim, "cpu", rows=target)
+    spec_s0 = calibrate.ExpertSpec(count=2, top_k=1, width=dim, group_size=2,
+                                   stages=(("gate_proj", "up_proj"), ("down_proj",)),
+                                   input_dtype=torch.float32, chunk_rows=target)
+    w_s0 = {0: dict(gate_proj=torch.eye(dim), up_proj=torch.eye(dim), down_proj=torch.eye(dim))}
+    raw_s0 = encode.capture_stage(bank_s0, [0], w_s0, 0, ("gate_proj", "up_proj"),
+                                  math=math_s0, contract=CONTRACT,
+                                  buffers=encode.GatherBuffers.allocate(spec_s0, "cpu"), workspace=ws_s0)[0]
+    nat_tr = float(raw_s0["H"][:16, :16].trace())
+    rec_tr = float(raw_s0["H"][16:, 16:].trace())
+    expected_ratio = (float(x_all[:n_s0, :16].double().square().sum()) / n_s0) * n_s0 / (
+        (float(x_all[n_s0:, 16:].double().square().sum()) / m_s0) * m_s0)
+    assert (nat_tr / rec_tr) == pytest.approx(expected_ratio, rel=1e-5)
+
+    # Tiny-corpus identity fallback on stage 0 (tokens < minimum -> identity_rows > 0):
+    tiny_tok = 20
+    bank_tiny = calibrate.ExpertBank(
+        [(x_all[:tiny_tok], ids_s0[:tiny_tok], gam_s0[:tiny_tok], calibrate.route_cutoff(ch_s0[:tiny_tok], ids_s0[:tiny_tok]))],
+        tokens=tiny_tok, width=dim, experts=2, top_k=1, device="cpu",
+        minimum=target, scorer=make_scorer(ch_s0[:tiny_tok], chunk_size=16))
+    raw_tiny = encode.capture_stage(bank_tiny, [0], w_s0, 0, ("gate_proj", "up_proj"),
+                                    math=math_s0, contract=CONTRACT,
+                                    buffers=encode.GatherBuffers.allocate(spec_s0, "cpu"), workspace=ws_s0)[0]
+    assert raw_tiny["count"] == target and raw_tiny["identity_rows"] == target - tiny_tok
+
+
+def test_stage0_zero_slack_peak_memory_and_workspace_accounting(monkeypatch):
+    """Zero-slack TorchDispatchMode proof:
+    - GLM Flash, Qwen4 MoE, and Ling3 workspaces match their exact row_bytes budget with zero extra bytes,
+      and their stage-0 capture(0, ...) allocates 0 new storage bytes.
+    - Stage-0 cold capture_stage blend phase strictly obeys hessian_blend_scratch_bytes(width) with zero slack,
+      and full cold stage-0 capture never overlaps two FP64 accumulators or allocates a full [W, W] FP64 blend."""
+    from mcq import encode
+    from mcq.adapters import glm5_flash, ling3, qwen4_moe
+
+    rows, width, inter = 64, 128, 96
+    g = torch.Generator().manual_seed(1162)
+    chunk = torch.randn(rows, width, generator=g, dtype=torch.float32)
+    gam = torch.rand(rows, generator=g, dtype=torch.float32) + 0.1
+    w_bf16 = dict(gate_proj=torch.randn(inter, width, generator=g).bfloat16(),
+                  up_proj=torch.randn(inter, width, generator=g).bfloat16(),
+                  down_proj=torch.randn(width, inter, generator=g).bfloat16())
+    w_f32 = {k: v.float() for k, v in w_bf16.items()}
+
+    # 1. Exact workspace bytes & 0-byte capture(0) allocation across all three SwiGLU adapters.
+    for cls_ws, math, weights, expected_ws_bytes in (
+        (glm5_flash._Workspace, glm5_flash._Experts("p.", width, inter, limit=5.0), w_bf16,
+         rows * (width * (2 + 2) + inter * (4 + 2 + 4))),
+        (qwen4_moe._Workspace, qwen4_moe._Experts("p.", width, inter, 4), w_bf16,
+         rows * (width * (2 + 2) + inter * (4 + 2 + 4))),
+        (ling3._Workspace, ling3._Experts("p.", width, inter, limit=5.0, device="cpu"), w_f32,
+         rows * (width * 4 + inter * 4 * 4)),
+    ):
+        ws_tracker = _PeakStorageMode()
+        with ws_tracker:
+            ws = cls_ws(width, inter, "cpu", rows=rows)
+        assert ws_tracker.current == ws_tracker.peak == expected_ws_bytes, cls_ws
+
+        cap_tracker = _PeakStorageMode(ignore=(chunk, gam, ws.scaled_in, ws.fused, ws.activated, ws.scaled,
+                                               *weights.values()))
+        with cap_tracker:
+            out = math.capture(0, chunk, weights, gam, ws)
+        assert cap_tracker.peak == 0, (cls_ws, cap_tracker.peak)
+        assert same_bits(out, chunk * gam[:, None])
+
+    # 2. Zero-slack blend scratch check inside encode.capture_stage on stage 0 across non-multiple & large widths.
+    for w_dim in (128, 131, 300):
+        n_tok = 2 * w_dim + 16
+        hidden = torch.randn(n_tok, w_dim, generator=g).bfloat16()
+        # Expert 0 has n = 40 natural rows (< 2*w_dim), so m = 2*w_dim - 40 recovery rows.
+        ids = torch.ones((n_tok, 1), dtype=torch.int32)
+        ids[:40, 0] = 0
+        gam_all = torch.rand((n_tok, 1), generator=g, dtype=torch.float32) + 0.1
+        ch = torch.zeros((n_tok, 2), dtype=torch.float32)
+        ch[:40, 0] = 2.0
+        ch[40:, 1] = 2.0
+        ch[40:, 0] = torch.linspace(1.0, 0.0, n_tok - 40)
+        bank = calibrate.ExpertBank(
+            [(hidden, ids, gam_all, calibrate.route_cutoff(ch, ids))],
+            tokens=n_tok, width=w_dim, experts=2, top_k=1, device="cpu",
+            input_dtype=torch.bfloat16, scorer=make_scorer(ch, chunk_size=64))
+        spec = calibrate.ExpertSpec(
+            count=2, top_k=1, width=w_dim, group_size=2,
+            stages=(("gate_proj", "up_proj"), ("down_proj",)),
+            input_dtype=torch.bfloat16, chunk_rows=64)
+        math = glm5_flash._Experts("p.", w_dim, 64, limit=5.0)
+        ws = glm5_flash._Workspace(w_dim, 64, "cpu", rows=64)
+        buffers = encode.GatherBuffers.allocate(spec, "cpu")
+        weights = {0: dict(gate_proj=torch.randn(64, w_dim, generator=g).bfloat16(),
+                           up_proj=torch.randn(64, w_dim, generator=g).bfloat16(),
+                           down_proj=torch.randn(w_dim, 64, generator=g).bfloat16())}
+
+        blend_peaks = []
+        real_combine = calibrate.combine_expert_hessians
+
+        def tracked_combine(h_nat, n, h_rec, m, **kwargs):
+            tracker = _PeakStorageMode(ignore=tuple(t for t in (h_nat, h_rec) if t is not None))
+            with tracker:
+                res = real_combine(h_nat, n, h_rec, m, **kwargs)
+            blend_peaks.append(tracker.peak)
+            return res
+
+        with monkeypatch.context() as patch:
+            patch.setattr(calibrate, "combine_expert_hessians", tracked_combine)
+            outer = _PeakStorageMode(ignore=(
+                bank.inputs, bank.native.rows, bank.native.gamma, bank.recovery.rows, bank.recovery.margins,
+                buffers.gather, buffers.native, ws.scaled_in, ws.fused, ws.activated, ws.scaled,
+                *weights[0].values()))
+            with outer:
+                raws = encode.capture_stage(bank, [0], weights, 0, ("gate_proj", "up_proj"),
+                                            math=math, contract=CONTRACT, buffers=buffers, workspace=ws)
+        assert len(blend_peaks) == 1
+        assert blend_peaks[0] <= calibrate.hessian_blend_scratch_bytes(w_dim)
+        if w_dim == 300:
+            assert blend_peaks[0] < w_dim * w_dim * 8
+        # End-to-end single-expert cold capture_stage never overlaps two FP64 accumulators:
+        # peak is bounded by max(accum/snapshot phase: h_nat + acc_rec._sum + h_rec/product + bool isfinite + ones,
+        #                        blend phase: h_nat + h_rec + hessian_blend_scratch_bytes(w_dim)).
+        m_rec = 2 * w_dim - 40
+        accum_phase = 17 * w_dim * w_dim + m_rec * 4 + 4096
+        blend_phase = 8 * w_dim * w_dim + calibrate.hessian_blend_scratch_bytes(w_dim)
+        assert outer.peak <= max(accum_phase, blend_phase)
+        if w_dim == 300:
+            # Strictly below two overlapping FP64 accumulators + h_nat (20*W^2).
+            assert outer.peak < 20 * w_dim * w_dim
+        assert raws[0]["count"] == 2 * w_dim and raws[0]["identity_rows"] == 0
+
+
+def test_all_routed_adapters_working_set_admits_on_rtx_and_gb10(tmp_path):
+    """Working sets across GLM Flash, Qwen4 MoE, Ling3, and NemoChonk account for stage-0+stage-1
+    blending and admit cleanly on RTX (80% 96 GiB cap) and GB10 (128 GiB unified), while Recipe.load
+    rejects legacy v2 hessian_blend / invalid expert_weighting."""
+    from mcq import cli
+    from mcq.adapters import glm5_flash, ling3, nemochonk, qwen4_moe
+
+    rtx, gb10 = profiles.profile("rtx"), profiles.profile("gb10")
+    rtx_cap = 81_576_276_787  # 80% share of 96 GiB RTX PRO 6000 (#853)
+
+    glm_layer = SimpleNamespace(tokens=lambda unit: 1_842_467, width=4096, _routed_core_bytes=lambda: 329_959_256,
+                                config=dict(hc_mult=4, moe_intermediate_size=2048))
+    glm_rtx = glm5_flash.Adapter.working_set(glm_layer, 4)["device"]
+    assert sum(glm_rtx.values()) <= rtx_cap
+    profiles.admit(rtx, device_owners=glm_rtx, mem_available=128 << 30, device_free=94 << 30, device_cap=rtx_cap)
+    glm_gb10 = glm5_flash.Adapter.working_set(glm_layer, 2)["device"]
+    profiles.admit(gb10, device_owners=glm_gb10, mem_available=120 << 30)
+
+    q4_layer = SimpleNamespace(tokens=lambda unit: 1_898_800, width=2048, ple=None, config=SimpleNamespace(
+        moe_intermediate_size=512, hc_count=4, num_experts_per_tok=8, ngram_size=3, heads_per_ngram=8))
+    q4_rtx = qwen4_moe.Adapter.working_set(q4_layer, 4)["device"]
+    profiles.admit(rtx, device_owners=q4_rtx, mem_available=128 << 30, device_free=94 << 30, device_cap=rtx_cap)
+    q4_gb10 = qwen4_moe.Adapter.working_set(q4_layer, 2)["device"]
+    profiles.admit(gb10, device_owners=q4_gb10, mem_available=120 << 30)
+
+    ling_layer = SimpleNamespace(tokens=lambda unit: 1_949_098, width=4096, _core_bytes=lambda: 1_310_130_944,
+                                 config=SimpleNamespace(moe_intermediate_size=1280, num_experts_per_tok=8))
+    ling_gb10 = ling3.Adapter.working_set(ling_layer, 2)["device"]
+    profiles.admit(gb10, device_owners=ling_gb10, mem_available=120 << 30)
+
+    nemo_layer = SimpleNamespace(
+        tokens=lambda unit: 1_842_467, width=6144,
+        config=SimpleNamespace(
+            moe=SimpleNamespace(expert_latent_dim=1536, expert_hidden_dim=7168, num_experts_per_tok=8),
+            wide_residual=SimpleNamespace(num_residuals=3)))
+    nemo_gb10 = nemochonk.Adapter.working_set(nemo_layer, 1)["device"]
+    profiles.admit(gb10, device_owners=nemo_gb10, mem_available=120 << 30)
+    profiles.admit(rtx, device_owners=nemo_gb10, mem_available=128 << 30, device_free=94 << 30, device_cap=rtx_cap)
+
+    # Recipe.load accepts pinned v3 contract fields and rejects legacy v2 / unknown expert_weighting.
+    def write_recipe(path, extra_numerics):
+        path.write_text(
+            'adapter = "glm5_flash"\n'
+            'source = "/tmp/src"\n'
+            'codebooks = ["fitq2"]\n'
+            'expert_bits = 4\n'
+            'core_widths = []\n'
+            'panel_revision = "rev"\n'
+            'output = "/tmp/out"\n'
+            '[numerics]\n'
+            f'covariance = "{calibrate.K128}"\n'
+            'host_class = "gb10"\n'
+            + extra_numerics
+        )
+        return path
+
+    ok = cli.Recipe.load(write_recipe(
+        tmp_path / "ok.toml",
+        f'hessian_blend = "{calibrate.HESSIAN_BLEND}"\nexpert_weighting = "{calibrate.EXPERT_WEIGHTING}"\n',
+    ))
+    assert ok.contract() == CONTRACT
+    for fname, bad_line in (
+        ("v2.toml", 'hessian_blend = "normalized-sample-fraction-v2"\n'),
+        ("ew.toml", 'expert_weighting = "down-proj-only"\n'),
+    ):
+        recipe = cli.Recipe.load(write_recipe(tmp_path / fname, bad_line))
+        with pytest.raises(ValueError, match="unknown"):
+            recipe.contract()

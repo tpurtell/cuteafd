@@ -90,5 +90,5 @@ def test_grouped_choice_reduces_to_ungrouped_for_one_group_and_fails_closed():
     stray[5, 0] = int((~eligible[5]).nonzero()[0])
     with pytest.raises(ValueError, match="outside its token's eligible router groups"):
         grouped.group_eligible_choice(choice, groups=8, topk_group=4, group_top=2, ids=stray)
-    assert grouped.RECOVERY_CONTRACT == "group-eligible-router-margin-top-deficit-normalized-blend-v2"
+    assert grouped.RECOVERY_CONTRACT == "group-eligible-router-margin-top-deficit-normalized-blend-v3"
     assert grouped.RECOVERY_CONTRACT != calibrate.RECOVERY_CONTRACT

@@ -186,7 +186,8 @@ class Adapter:
 
     def expert_math(self, module, context) -> calibrate.ExpertMath:
         """One expert's arithmetic, shared by fitting, replay and held-out rows: ``workspace``,
-        ``name``, ``weights``, ``capture(stage, ...)`` (stage 0 returns the chunk), ``down_input``
+        ``name``, ``weights``, ``capture(stage, ...)`` (every routed-expert stage weights its
+        observations by ``gamma`` without mutating ``chunk``), ``down_input``
         (the unweighted down_proj input, ``intermediate`` wide), ``down`` and ``forward``
         (``down(down_input(...))``). The replay computes ``down_input``, whose mean per expert is the
         reply reference, and then ``down``."""

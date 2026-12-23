@@ -129,7 +129,7 @@ class PanelCurve:
             for stage, parts in enumerate(spec.stages):
                 if stop is not None and stop.is_set():
                     return
-                weighted = stage > 0
+                weighted = True
                 modules = {math.name(expert, part): native[expert][part] for part in parts}
                 accumulate = partial(encode.expert_sum, bank, weights=native[expert], stage=stage,
                                      width=native[expert][parts[0]].shape[1], math=math, contract=contract,
@@ -142,8 +142,7 @@ class PanelCurve:
                     acc = accumulate(*routes)
                     sums[name] = acc.snapshot(), acc.count
                     del acc
-                    if weighted:
-                        weights_sq[name] = float(routes[1].double().square().sum().item())
+                    weights_sq[name] = float(routes[1].to(dtype=torch.float64, copy=True).square_().sum().item())
                     self.sink.slice(unit, modules, name, *sums[name], routes)
                     if self.store is not None:
                         del sums[name]
@@ -202,7 +201,7 @@ class CurveStore:
     """
 
     files = ("curve.bin",)
-    schema = "mcq-panel-curve-v2"
+    schema = "mcq-panel-curve-v3"
 
     def __init__(self, root):
         self.root = Path(root)
@@ -233,7 +232,7 @@ class CurveStore:
             raise ValueError("invalid or duplicate curve slice")
         entry = dict(count=count, matrix=self._write(matrix))
         if routes is not None:
-            entry["weight_sq_sum"] = float(routes[1].double().square().sum().item())
+            entry["weight_sq_sum"] = float(routes[1].to(dtype=torch.float64, copy=True).square_().sum().item())
         group["slices"][name] = entry
 
     def set_routed_meta(self, modules, *, target, weighted):
@@ -262,8 +261,8 @@ class CurveStore:
         for group in self.groups.values():
             if group["routed"]:
                 target = group.get("target")
-                if target is None or "weighted" not in group:
-                    raise ValueError("incomplete curve routed metadata")
+                if target is None or group.get("weighted") is not True:
+                    raise ValueError("incomplete or unweighted curve routed metadata")
                 needed = {variant for variant in variants
                           if sum(group["slices"][key]["count"] for key in variant) < target}
                 if needed != set(group["recovery"]):
@@ -307,6 +306,8 @@ class CurveStore:
         for name in variant[1:]:
             matrix.add_(self._read(slices[name]["matrix"], device))
         count = sum(slices[name]["count"] for name in variant)
+        if group["routed"] and group.get("weighted") is not True:
+            raise journaling.JournalCorrupt("routed curve group must be route-weighted")
         if group["routed"] and count < group["target"]:
             extra = group["recovery"][variant]
             h_rec, m = None, 0

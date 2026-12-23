@@ -411,9 +411,14 @@ class _Workspace:
     def __init__(self, width, intermediate, device, rows=CHUNK_ROWS):
         def bank(features, dtype):
             return torch.empty((rows, features), dtype=dtype, device=device)
-        self.inputs, self.fused = bank(width, torch.bfloat16), bank(intermediate * 2, torch.bfloat16)
+        # Stage-0 FP32 gamma-scaled inputs reuse the exact bytes of BF16 inputs + outputs
+        # (two disjoint halves); stage 0 never touches inputs/outputs, and stage 1/replay never
+        # touch scaled_in.
+        self.scaled_in = bank(width, torch.float32)
+        io = self.scaled_in.view(torch.bfloat16).view(2, rows, width)
+        self.inputs, self.outputs = io[0], io[1]
+        self.fused = bank(intermediate * 2, torch.bfloat16)
         self.activated, self.scaled = bank(intermediate, torch.bfloat16), bank(intermediate, torch.float32)
-        self.outputs = bank(width, torch.bfloat16)
         self._owner = self._gate_up = None
 
     def activate(self, chunk, weights):
@@ -452,9 +457,12 @@ class _Experts:
         return dict(gate_proj=gate_up[:self.intermediate], up_proj=gate_up[self.intermediate:], down_proj=down)
 
     def capture(self, stage, chunk, weights, gamma, workspace):
+        # All routed-expert stages (gate_proj/up_proj and down_proj) weight observations by native
+        # routing weight gamma so H_nat = sum_t g_t^2 x_t x_t^T (recovery passes ones).
         if stage == 0:
-            return chunk
-        # The linear down output is route weighted; so are its Hessian observations.
+            scaled = workspace.scaled_in[:len(chunk)]
+            torch.mul(chunk, gamma[:, None], out=scaled)
+            return scaled
         scaled = workspace.scaled[:len(chunk)]
         torch.mul(workspace.activate(chunk, weights), gamma[:, None], out=scaled)
         return scaled

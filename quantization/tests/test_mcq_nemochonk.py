@@ -158,9 +158,12 @@ def test_expert_math_is_the_reference_expert_on_any_rows(adapter, snapshot):
     ours = torch.cat([math.forward(part.float(), weights, workspace) for part in rows.split(8)])
     assert torch.equal(ours, expected)
     gamma = torch.rand(37, generator=torch.Generator().manual_seed(5))
-    assert torch.equal(math.capture(0, rows.float(), weights, gamma, workspace), rows.float())
-    activation = moe.expert_activation(rows.float(), w1, dtype=torch.bfloat16, routed_act_quant="bf16")
-    assert torch.equal(math.capture(1, rows.float(), weights, gamma, workspace), activation * gamma[:, None])
+    rows_f32 = rows.float()
+    rows_snap = rows_f32.clone()
+    assert torch.equal(math.capture(0, rows_f32, weights, gamma, workspace), rows_f32 * gamma[:, None])
+    assert torch.equal(rows_f32, rows_snap)
+    activation = moe.expert_activation(rows_f32, w1, dtype=torch.bfloat16, routed_act_quant="bf16")
+    assert torch.equal(math.capture(1, rows_f32, weights, gamma, workspace), activation * gamma[:, None])
 
 
 def probed(source, root, adapter_class=nemochonk.Adapter, records=None, options=None):
@@ -836,3 +839,115 @@ def test_fitq2_writer_tiny_rust_fixture_is_in_sync(tmp_path):
         shard_headers[fname] = dict(bytes=len(raw), data_offset=8 + hlen, header=raw[8:8 + hlen].decode("ascii"))
     expected_sh = (json.dumps(shard_headers, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     assert expected_sh == (fixture_dir / "shard_headers.json").read_bytes(), "shard_headers.json drifted"
+
+
+def test_nemochonk_stage0_and_stage1_g2_oracle_cold_blend_and_working_set(adapter, snapshot, monkeypatch):
+    """NemoChonk fused-w1/w2 expert capture matches exact FP64 g^2 oracle for warm bypass and cold
+    normalized blend on both stages, bounds capture(0) peak storage, and accounts for stage_width in working_set."""
+    from test_mcq_calibrate import _PeakStorageMode
+
+    source = sourcing.SnapshotSource(snapshot)
+    context = calibrate.UnitContext("layer-02", torch.device("cpu"), None, None)
+    plan = adapter.read_plan("layer-02")
+    with source.open(plan[:2], snapshot.parent / "g2-oracle-prefetch") as prefetcher:
+        with prefetcher.take(plan[0].id) as lease:
+            module = adapter.build("layer-02", lease.tensors, context)
+        with prefetcher.take(plan[1].id) as lease:
+            math = adapter.expert_math(module, context)
+            weights = {e: {p: v.clone() for p, v in math.weights(lease.tensors, e).items()} for e in range(4)}
+
+    moe = module.block.mlp
+    latent, hidden_dim = moe.moe.expert_latent_dim, moe.moe.expert_hidden_dim
+    minimum = 2 * latent  # 256
+    tokens = minimum + 48
+    g = torch.Generator().manual_seed(1162)
+    x_bank = (torch.randn(tokens, latent, generator=g) * 0.5).to(torch.bfloat16)
+    # Expert 0: warm (n = tokens), expert 1: cold (n = 20), expert 2: dead (n = 0), expert 3: warm (n = tokens - 20).
+    ids = torch.empty((tokens, 2), dtype=torch.int32)
+    ids[:20] = torch.tensor([0, 1], dtype=torch.int32)
+    ids[20:] = torch.tensor([0, 3], dtype=torch.int32)
+    gamma = torch.rand((tokens, 2), generator=g, dtype=torch.float32) * 2.0 + 0.05
+    choice = torch.randn((tokens, 4), generator=g, dtype=torch.float32)
+    for t in range(tokens):
+        for s in range(2):
+            choice[t, int(ids[t, s])] = 10.0 + float(gamma[t, s])
+    cutoff = calibrate.route_cutoff(choice, ids)
+
+    def scorer(inputs, cold):
+        for part in choice[:, cold].split(64):
+            yield part
+
+    bank = calibrate.ExpertBank(
+        [(x_bank, ids, gamma, cutoff)], tokens=tokens, width=latent, experts=4, top_k=2,
+        device="cpu", input_dtype=torch.bfloat16, minimum=minimum, scorer=scorer)
+    spec = calibrate.ExpertSpec(
+        count=4, top_k=2, width=latent, group_size=4, stages=nemochonk.EXPERT_STAGES,
+        input_dtype=torch.bfloat16, chunk_rows=64)
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10")
+    buffers = encode.GatherBuffers.allocate(spec, "cpu")
+    workspace = math.workspace("cpu")
+
+    # Peak storage of capture(0) equals exact scaled chunk size and leaves caller chunk untouched.
+    sample = x_bank[:37].float()
+    sample_snap = sample.clone()
+    sample_g = gamma[:37, 0]
+    tracker = _PeakStorageMode(ignore=(sample, sample_g, *weights[0].values()))
+    with tracker:
+        out0 = math.capture(0, sample, weights[0], sample_g, workspace)
+    assert tracker.peak == sample.numel() * 4
+    assert torch.equal(sample, sample_snap)
+    assert torch.equal(out0, sample * sample_g[:, None])
+
+    blend_calls = []
+    real_combine = calibrate.combine_expert_hessians
+
+    def spy_combine(*args, **kwargs):
+        blend_calls.append((args[1], args[3], kwargs.get("weighted"), kwargs.get("in_place")))
+        return real_combine(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(calibrate, "combine_expert_hessians", spy_combine)
+        stage0 = encode.capture_stage(bank, [0, 1, 2, 3], weights, 0, ("w1",),
+                                      math=math, contract=contract, buffers=buffers, workspace=workspace)
+        stage1 = encode.capture_stage(bank, [0, 1, 2, 3], weights, 1, ("w2",),
+                                      math=math, contract=contract, buffers=buffers, workspace=workspace)
+
+    # Warm experts 0 and 3 bypass blend; cold expert 1 (n=20) and dead expert 2 (n=0) blend on both stages.
+    assert blend_calls == [
+        (20, minimum - 20, True, True), (0, minimum, True, True),
+        (20, minimum - 20, True, True), (0, minimum, True, True),
+    ]
+    for e in range(4):
+        nat_rows, nat_gamma, rec_rows, identity = bank.selection(e)
+        n, m = len(nat_rows), len(rec_rows)
+        assert identity == 0
+        w_nat = float(nat_gamma.double().square().sum().item()) if n else 0.0
+        x_nat = x_bank[nat_rows].float()
+        x_rec = x_bank[rec_rows].float()
+        h_nat0 = (x_nat.double().T * nat_gamma.double().square()) @ x_nat.double() if n else None
+        h_rec0 = x_rec.double().T @ x_rec.double() if m else None
+        oracle0 = h_nat0 if m == 0 else (h_rec0 if n == 0 else h_nat0 + (w_nat / n) * h_rec0)
+        torch.testing.assert_close(stage0[e]["H"].double(), oracle0, rtol=1e-5, atol=1e-5)
+
+        w1_f32 = weights[e]["w1"].float()
+        a_nat = moe.expert_activation(x_nat, w1_f32, dtype=torch.bfloat16, routed_act_quant="bf16") if n else None
+        a_rec = moe.expert_activation(x_rec, w1_f32, dtype=torch.bfloat16, routed_act_quant="bf16") if m else None
+        h_nat1 = (a_nat.double().T * nat_gamma.double().square()) @ a_nat.double() if n else None
+        h_rec1 = a_rec.double().T @ a_rec.double() if m else None
+        oracle1 = h_nat1 if m == 0 else (h_rec1 if n == 0 else h_nat1 + (w_nat / n) * h_rec1)
+        torch.testing.assert_close(stage1[e]["H"].double(), oracle1, rtol=1e-5, atol=1e-5)
+
+    # Verify working_set accounts for max(latent, hidden) and chunk stage-0/stage-1 peak in both geometries.
+    for lat, hid in ((1536, 7168), (4096, 1024)):
+        sw = max(lat, hid)
+        layer = SimpleNamespace(
+            tokens=lambda unit: 1000, width=4096,
+            config=SimpleNamespace(moe=SimpleNamespace(expert_latent_dim=lat, expert_hidden_dim=hid,
+                                                       num_experts_per_tok=8),
+                                   wide_residual=SimpleNamespace(num_residuals=3)))
+        ws_dev = nemochonk.Adapter.working_set(layer, 2)["device"]
+        assert ws_dev["hessians"] == 2 * (2 * nemochonk.GROUP_SIZE + 1) * sw * sw * 4
+        expected_chunk = nemochonk.CHUNK_ROWS * (lat * (4 + 2) + max(lat * 4, hid * 4 * 3))
+        expected_batch = nemochonk.GROUP_SIZE * (3 * 4 * lat * hid + 2 * 4 * hid * hid)
+        assert ws_dev["workspace"] == 3 * expected_chunk + 2 * (
+            expected_batch + calibrate.hessian_blend_scratch_bytes(sw))

@@ -31,9 +31,10 @@ MINIMUM_EXPERT_ROWS_FACTOR = 2
 K128 = "fp32-products-k128-fp64-sum-fp32-storage-v1"
 ROW_ORDER = "natural-corpus-then-margin-top-deficit-v2"
 SUM_ORDER = "expert-ascending-index-add-fp32-v1"
-HESSIAN_BLEND = "normalized-sample-fraction-v2"
+HESSIAN_BLEND = "normalized-sample-fraction-all-stages-v3"
+EXPERT_WEIGHTING = "native-gamma-sq-all-stages-v1"
 SELECTION_POLICY = "router-margin-desc-then-corpus-row"
-RECOVERY_CONTRACT = "ungrouped-router-margin-top-deficit-normalized-blend-v2"
+RECOVERY_CONTRACT = "ungrouped-router-margin-top-deficit-normalized-blend-v3"
 IDENTITY_CONTRACT = "raw-XTX-missing-times-I-equivalent-to-normalized-2I"
 # Every unit is calibrated on the original (source) model's activations: the boundary a unit
 # passes on is its source forward, never a forward through encoded weights. Recorded in the
@@ -75,6 +76,7 @@ class NumericContract:
     row_order: str = ROW_ORDER
     sum_order: str = SUM_ORDER
     hessian_blend: str = HESSIAN_BLEND
+    expert_weighting: str = EXPERT_WEIGHTING
     min_expert_rows: int | None = None
     min_expert_rows_factor: int = MINIMUM_EXPERT_ROWS_FACTOR
     tf32: bool = False
@@ -88,6 +90,8 @@ class NumericContract:
             raise ValueError("unknown row or summation order contract")
         if self.hessian_blend != HESSIAN_BLEND:
             raise ValueError(f"unknown Hessian blend contract {self.hessian_blend!r}")
+        if self.expert_weighting != EXPERT_WEIGHTING:
+            raise ValueError(f"unknown expert weighting contract {self.expert_weighting!r}")
         if self.min_expert_rows is not None and (type(self.min_expert_rows) is not int or self.min_expert_rows <= 0):
             raise ValueError("min_expert_rows must be a positive integer when set")
         if type(self.min_expert_rows_factor) is not int or self.min_expert_rows_factor <= 0:
@@ -193,9 +197,8 @@ def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False
                             identity_rows=0, in_place=False):
     """Combine natural and unweighted recovery raw X^T X sums into an encoder-ready raw Hessian.
 
-    - Unweighted stage (``gate_up`` / ``w1``): exact unweighted sum ``H_nat + H_rec`` with ``count = n + m``
-      (dividing by ``n + m`` yields ``(n / (n + m)) * (H_nat / n) + (m / (n + m)) * (H_rec / m)``).
-    - Route-weighted stage (``down_proj`` / ``w2``, weighted by native ``gamma`` so ``H_nat`` scales by ``gamma^2``):
+    - Route-weighted stages (all routed-expert stages: ``gate_proj`` / ``up_proj`` / ``w1`` and ``down_proj`` / ``w2``,
+      weighted by native ``gamma`` so ``H_nat`` scales by ``gamma^2``):
       when ``n > 0`` and ``w_nat = sum(gamma_nat^2) > 0``, scale-matches ``H_rec`` by ``w_nat / n``:
         ``H = H_nat + (w_nat / n) * H_rec`` (count ``n + m``)
       so ``H / (n + m) = (w_nat / n) * [(n / (n + m)) * (H_nat / w_nat) + (m / (n + m)) * (H_rec / m)]``.
@@ -206,6 +209,8 @@ def combine_expert_hessians(h_nat, n, h_rec, m, *, width, device, weighted=False
       normalized blend ``(n / w_nat) * H_nat + H_rec`` (or ``H_rec`` if ``H_nat`` itself underflowed).
       When ``n == 0`` or ``w_nat == 0``, uses ``H_rec`` directly so ``diag_mean`` is the unweighted activation
       variance.
+    - Unweighted mode (``weighted=False``): exact unweighted sum ``H_nat + H_rec`` with ``count = n + m``
+      (dividing by ``n + m`` yields ``(n / (n + m)) * (H_nat / n) + (m / (n + m)) * (H_rec / m)``).
     - Last-resort isotropic guard (``identity_rows > 0``): adds ``identity_rows`` to the diagonal only when
       the corpus has fewer than ``target`` eligible tokens total.
     - FP64 arithmetic runs over bounded row tiles of ``HESSIAN_BLEND_TILE_ROWS`` rows (``<= 8 MiB`` scratch at
@@ -873,9 +878,12 @@ class ExpertSpec:
 class ExpertMath(Protocol):
     """One family's expert arithmetic, shared by fitting and replay, always over source weights.
 
-    ``forward`` is ``down(down_input(...))``. ``down_input`` is the unweighted down_proj input
-    (the activated intermediate, ``[rows, intermediate]``) that the reply-reference mean
-    accumulates; it may return a workspace buffer valid until the next call.
+    ``capture(stage, chunk, weights, gamma, workspace)`` returns the ``gamma``-weighted FP32
+    observation rows for every routed-expert stage (stage 0 ``gate_proj``/``up_proj``/``w1`` and
+    stage 1 ``down_proj``/``w2``), without mutating ``chunk``; it may return a reusable workspace
+    buffer valid until the next call. ``forward`` is ``down(down_input(...))``. ``down_input`` is
+    the unweighted down_proj input (the activated intermediate, ``[rows, intermediate]``) that the
+    reply-reference mean accumulates; it may return a workspace buffer valid until the next call.
     """
     intermediate: int
     def workspace(self, device) -> Any: ...

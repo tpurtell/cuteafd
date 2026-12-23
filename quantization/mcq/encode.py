@@ -561,6 +561,12 @@ def expert_sum(bank, rows, gamma, weights, stage, width, *, math, contract, buff
 def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffers, workspace, stop=None):
     """The raw Hessian of one stage of each expert, through the source weights of the stages before it.
 
+    Every routed-expert stage (stage 0 ``gate_proj``/``up_proj``/``w1`` and stage 1 ``down_proj``/``w2``)
+    accumulates natural rows weighted by native ``gamma`` (``H_nat = sum_t g_t^2 x_t x_t^T``).
+    Warm experts (``len(rec_rows) == 0`` and ``identity == 0``) take the direct single-accumulator path
+    with zero recovery work or extra snapshot; cold experts combine ``H_nat`` with unweighted recovery
+    ``H_rec`` via ``combine_expert_hessians(..., weighted=True, w_nat=w_nat, in_place=True)``.
+
     Returns ``{expert: raw}`` (FP32 ``width**2`` each), or None once ``stop`` is set (checked before
     each expert and after the last)."""
     from .calibrate import combine_expert_hessians, min_expert_rows, raw_hessian
@@ -574,17 +580,11 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
         nat_rows, nat_gamma, rec_rows, identity = bank.selection(expert)
         width = weights[expert][parts[0]].shape[1]
         try:
-            if stage == 0 or (not len(rec_rows) and not identity):
+            if not len(rec_rows) and not identity:
                 accumulator = expert_sum(bank, nat_rows, nat_gamma, weights[expert], stage, width,
                                          math=math, contract=contract, buffers=buffers, workspace=workspace)
-                if len(rec_rows):
-                    ones = torch.ones(len(rec_rows), dtype=torch.float32, device=bank.inputs.device)
-                    for chunk in expert_rows(bank, rec_rows, ones, weights[expert], stage,
-                                             math=math, buffers=buffers, workspace=workspace):
-                        accumulator.add(chunk)
-                    del ones
                 # On the device a bad chunk shows here. Nobody has seen anything of this Hessian yet.
-                raw = raw_hessian(accumulator, identity)
+                raw = raw_hessian(accumulator)
                 del accumulator
             else:
                 n, m = len(nat_rows), len(rec_rows)
@@ -594,14 +594,15 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
                                          math=math, contract=contract, buffers=buffers, workspace=workspace)
                     h_nat = acc_nat.snapshot()
                     del acc_nat
-                    w_nat = float(nat_gamma.double().square().sum().item())
+                    w_nat = float(nat_gamma.to(dtype=torch.float64, copy=True).square_().sum().item())
                 h_rec = None
                 if m:
                     ones = torch.ones(m, dtype=torch.float32, device=bank.inputs.device)
                     acc_rec = expert_sum(bank, rec_rows, ones, weights[expert], stage, width,
                                          math=math, contract=contract, buffers=buffers, workspace=workspace)
+                    del ones
                     h_rec = acc_rec.snapshot()
-                    del acc_rec, ones
+                    del acc_rec
                 raw = combine_expert_hessians(h_nat, n, h_rec, m, width=width, device=bank.inputs.device,
                                               weighted=True, w_nat=w_nat, identity_rows=identity, in_place=True)
                 del h_nat, h_rec
@@ -708,11 +709,14 @@ def batch_bytes(width, intermediate, matrices):
 def group_bytes(width, intermediate, *, workers, group_size, chunk_rows, source_bytes=2, row_bytes=None):
     """Device bytes of ``fit_groups`` on ``workers`` slots by owner, for an adapter's ``working_set``: experts of three
     parts, the batched encode. Per slot two groups' source weights, two stages' Hessians (one encoding, one capturing)
-    plus one extra FP32 snapshot and bounded FP64 tile blend scratch for cold-expert weighted stage blending
-    (``down_proj``, width ``intermediate``; stage 0 accumulates natural and recovery rows in a single accumulator),
+    plus cold-expert weighted blending on both stages: because a slot never encodes and captures the same stage
+    simultaneously, peak live FP32 Hessians per slot are ``(group_size * (width**2 + intermediate**2) + stage_width**2) * 4``,
+    strictly bounded by ``(2 * group_size * stage_width**2 + intermediate**2) * 4`` for all ``group_size >= 1``;
+    bounded FP64 tile blend scratch is ``hessian_blend_scratch_bytes(stage_width)`` (``stage_width = max(width, intermediate)``);
     and one lockstep encode: at most 16 matrices (``batch_bytes``). The committer's replay has gather buffers of its
     own. ``source_bytes``: of one source weight on the device (BF16 by default). ``row_bytes``: of one chunk row of a
-    slot's gather buffers and math workspace, by default a BF16 bank's SwiGLU."""
+    slot's gather buffers and math workspace, by default a BF16 bank's SwiGLU (stage-0 ``gamma`` scaling reuses the
+    preallocated workspace IO bytes with zero extra chunk allocation)."""
     from .calibrate import hessian_blend_scratch_bytes
     if row_bytes is None:
         row_bytes = width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4)
@@ -720,7 +724,7 @@ def group_bytes(width, intermediate, *, workers, group_size, chunk_rows, source_
     return dict(weights=2 * workers * group_size * 3 * width * intermediate * source_bytes,
                 hessians=workers * (2 * group_size * stage_width * stage_width + intermediate * intermediate) * 4,
                 workspace=(workers + 1) * chunk_rows * row_bytes
-                + workers * (batch_bytes(width, intermediate, 16) + hessian_blend_scratch_bytes(intermediate)))
+                + workers * (batch_bytes(width, intermediate, 16) + hessian_blend_scratch_bytes(stage_width)))
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,

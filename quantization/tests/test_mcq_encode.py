@@ -875,24 +875,31 @@ def test_a_failed_group_releases_its_lease_behind_the_queued_h2d_copies(monkeypa
 
 
 def test_group_bytes_accounts_for_cold_recovery_peak():
-    """group_bytes budgets the cold-path second FP32 snapshot and bounded FP64 tile scratch per worker,
-    and capture_stage uses a single accumulator on stage 0 and exact tiled blend on stage 1."""
+    """group_bytes budgets cold-expert weighted blending across both stage 0 and stage 1:
+    live FP32 Hessians per worker strictly cover stage-alternating capture+encode plus extra snapshot,
+    and workspace budgets hessian_blend_scratch_bytes(max(width, intermediate))."""
     for width, inter, workers, group_size, chunk_rows in (
         (4096, 2048, 4, 16, 2048),
         (4096, 1280, 2, 16, 2048),
         (2048, 512, 1, 16, 2048),
         (1024, 2048, 2, 8, 512),
+        (4096, 2048, 1, 1, 2048),
+        (2048, 2048, 2, 16, 2048),
     ):
         owners = encode.group_bytes(width, inter, workers=workers, group_size=group_size, chunk_rows=chunk_rows)
         stage_w = max(width, inter)
         base_hessians = 2 * workers * group_size * stage_w * stage_w * 4
         extra_snapshot = workers * inter * inter * 4
         assert owners["hessians"] == base_hessians + extra_snapshot
+        # Exact worst-case alternating live FP32 Hessians per slot (encoding one stage while
+        # capturing the other with h_nat + h_rec simultaneously live) never exceeds owners["hessians"].
+        exact_alternating = workers * (group_size * (width * width + inter * inter) + stage_w * stage_w) * 4
+        assert owners["hessians"] >= exact_alternating
         row_bytes = width * (4 + 2 + 2 + 2) + inter * (4 + 2 + 2 + 4)
         base_workspace = (workers + 1) * chunk_rows * row_bytes + workers * encode.batch_bytes(width, inter, 16)
-        assert owners["workspace"] == base_workspace + workers * calibrate.hessian_blend_scratch_bytes(inter)
+        assert owners["workspace"] == base_workspace + workers * calibrate.hessian_blend_scratch_bytes(stage_w)
 
-    # Verify capture_stage cold-path parity: stage 0 single accumulator vs stage 1 weighted tiled blend.
+    # Verify capture_stage cold-path parity: BOTH stage 0 and stage 1 use exact weighted tiled blend.
     bank, math, tensors, spec, _ = routed_layer()
     contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
     experts = list(range(spec.count))
@@ -906,26 +913,68 @@ def test_group_bytes_accounts_for_cold_recovery_peak():
     assert cold_experts
     for expert in cold_experts:
         nat_rows, nat_gamma, rec_rows, identity = bank.selection(expert)
-        # Stage 0: exact single-accumulator natural-then-recovery K128 sum (zero second snapshot).
-        acc0 = contract.accumulator(spec.width, "cpu")
-        for chunk in encode.expert_rows(bank, nat_rows, nat_gamma, weights[expert], 0,
-                                        math=math, buffers=buffers, workspace=workspace):
-            acc0.add(chunk)
         ones = torch.ones(len(rec_rows), dtype=torch.float32)
-        for chunk in encode.expert_rows(bank, rec_rows, ones, weights[expert], 0,
-                                        math=math, buffers=buffers, workspace=workspace):
-            acc0.add(chunk)
-        expected0 = calibrate.raw_hessian(acc0, identity)
+        w_nat = float(nat_gamma.double().square().sum().item()) if len(nat_rows) else 0.0
+        # Stage 0: exact g^2-weighted combine_expert_hessians.
+        h_nat0 = encode.expert_sum(bank, nat_rows, nat_gamma, weights[expert], 0, spec.width,
+                                   math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot() if len(nat_rows) else None
+        h_rec0 = encode.expert_sum(bank, rec_rows, ones, weights[expert], 0, spec.width,
+                                   math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot()
+        expected0 = calibrate.combine_expert_hessians(
+            h_nat0, len(nat_rows), h_rec0, len(rec_rows), width=spec.width, device="cpu",
+            weighted=True, w_nat=w_nat, identity_rows=identity)
         assert same_bits(stage0[expert]["H"], expected0["H"])
         assert stage0[expert]["count"] == expected0["count"] == len(nat_rows) + len(rec_rows) + identity
-        # Stage 1: exact weighted combine_expert_hessians.
-        h_nat = encode.expert_sum(bank, nat_rows, nat_gamma, weights[expert], 1, math.intermediate,
-                                  math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot() if len(nat_rows) else None
-        h_rec = encode.expert_sum(bank, rec_rows, ones, weights[expert], 1, math.intermediate,
-                                  math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot()
-        w_nat = float(nat_gamma.double().square().sum().item()) if len(nat_rows) else 0.0
+        # Stage 1: exact g^2-weighted combine_expert_hessians.
+        h_nat1 = encode.expert_sum(bank, nat_rows, nat_gamma, weights[expert], 1, math.intermediate,
+                                   math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot() if len(nat_rows) else None
+        h_rec1 = encode.expert_sum(bank, rec_rows, ones, weights[expert], 1, math.intermediate,
+                                   math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot()
         expected1 = calibrate.combine_expert_hessians(
-            h_nat, len(nat_rows), h_rec, len(rec_rows), width=math.intermediate, device="cpu",
+            h_nat1, len(nat_rows), h_rec1, len(rec_rows), width=math.intermediate, device="cpu",
             weighted=True, w_nat=w_nat, identity_rows=identity)
         assert same_bits(stage1[expert]["H"], expected1["H"])
         assert stage1[expert]["count"] == expected1["count"]
+
+
+@torch.inference_mode()
+def test_panel_curve_v3_weights_stage0_and_stage1_by_g2(tmp_path):
+    """PanelCurve + CurveStore v3 mark ALL routed-expert stages weighted=True and match exact g^2
+    FP64 oracles on both warm and cold experts for stage 0 and stage 1."""
+    from mcq.curve import CurveStore, PanelCurve
+    from mcq import journal as journaling
+
+    lengths = dict(zip("ABC", (30, 80, 190)))
+    bank, math, tensors, spec, _ = routed_layer(tranches=lengths)
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    weights = {e: math.weights(tensors, e) for e in range(spec.count)}
+    buffers = encode.GatherBuffers.allocate(spec, "cpu")
+    records = [dict(tranche=name, tokens=n) for name, n in lengths.items()]
+
+    store = CurveStore(tmp_path / "curve")
+    journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="curve-v3-g2"), store.files)
+    store.resume(journal, contract)
+    PanelCurve(records, store).experts("layer-0", bank, spec, math, contract, list(weights),
+                                       weights, buffers, None)
+    assert all(group["weighted"] is True for group in store.groups.values())
+    journal.seal("layer-0", dict(curve=store.finish(set(tensors), lengths, ("A", "AB", "ABC"), "panel")))
+    assert store.index("layer-0")["schema"] == "mcq-panel-curve-v3"
+
+    # Full ABC variant matches exact FP64 g^2 oracle on stage 0 (both warm and cold experts).
+    stage0 = encode.capture_stage(bank, list(weights), weights, 0, spec.stages[0],
+                                  math=math, contract=contract, buffers=buffers, workspace=None)
+    for e in range(spec.count):
+        module = math.name(e, spec.stages[0][0])
+        restored = store.raw("layer-0", module, "ABC")
+        assert restored["count"] == stage0[e]["count"] and restored["identity_rows"] == stage0[e]["identity_rows"]
+        torch.testing.assert_close(restored["H"], stage0[e]["H"], rtol=2e-5, atol=1e-5)
+        nat_rows, nat_gamma, rec_rows, identity = bank.selection(e)
+        n, m = len(nat_rows), len(rec_rows)
+        assert identity == 0
+        x_nat = bank.inputs[nat_rows].double()
+        h_nat = (x_nat.T * nat_gamma.double().square()) @ x_nat if n else None
+        h_rec = bank.inputs[rec_rows].double().T @ bank.inputs[rec_rows].double() if m else None
+        w_nat = float(nat_gamma.double().square().sum().item()) if n else 0.0
+        oracle = h_nat if m == 0 else (h_rec if n == 0 else h_nat + (w_nat / n) * h_rec)
+        torch.testing.assert_close(restored["H"].double(), oracle, rtol=2e-5, atol=2e-5)
+    journal.close()

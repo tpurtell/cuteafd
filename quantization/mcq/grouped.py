@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import torch
 
-RECOVERY_CONTRACT = "group-eligible-router-margin-top-deficit-normalized-blend-v2"
+RECOVERY_CONTRACT = "group-eligible-router-margin-top-deficit-normalized-blend-v3"
 
 
 def group_eligibility(choice, *, groups, topk_group, group_top):

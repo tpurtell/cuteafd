@@ -18,8 +18,8 @@ over the normed next-token embedding beside the normed target output, DSA attent
 then ``mtp_norm``; ``NemoChonkMTP.forward``).
 
 Calibration (agy, mail 31258): the routed experts are encoded from their dequantized MXFP4 value. Their Hessians take
-BF16 rows: ``w1`` the BF16 latent input, ``w2`` the vendor's W4A16 activation of it (``round_before_relu``), route
-weighted. The boundary after each layer is the vendor's W4A8 forward (MXFP8 activations into the source experts), the
+BF16 rows: ``w1`` the BF16 latent input and ``w2`` the vendor's W4A16 activation of it (``round_before_relu``), both
+route weighted. The boundary after each layer is the vendor's W4A8 forward (MXFP8 activations into the source experts), the
 routed sum in FP32 in ascending expert order as the reference sums it. Core: every attention projection but the
 indexer, the GDP decay/beta and the latent projections; the shared expert, the dense FFN and ``output``; in the MTP
 unit its attention and shared expert (#1079: a bundled drafter's eligible projections follow the core bitrate).
@@ -179,8 +179,8 @@ class _Experts:
     """NemoChonk routed-expert arithmetic over one layer's latent rows: the reference's own pieces.
 
     ``weights`` dequantizes the MXFP4 source to BF16 (exact: E2M1 times a power of two). The Hessian rows are BF16:
-    ``w1`` sees the latent input, ``w2`` the W4A16 activation (the reference's ``routed_act_quant="bf16"``), route
-    weighted. The replay is W4A8: MXFP8 activations into the source weights, as the vendor computes the layer."""
+    ``w1`` sees the latent input and ``w2`` sees the W4A16 activation (the reference's ``routed_act_quant="bf16"``),
+    both route weighted. The replay is W4A8: MXFP8 activations into the source weights, as the vendor computes the layer."""
 
     def __init__(self, prefix, moe, ops):
         self.prefix, self.moe, self.ops = prefix, moe, ops
@@ -200,7 +200,7 @@ class _Experts:
 
     def capture(self, stage, chunk, weights, gamma, workspace):
         if stage == 0:
-            return chunk
+            return torch.mul(chunk.float(), gamma[:, None])
         w1, _ = workspace.fp32(weights)
         activation = self.moe.expert_activation(chunk, w1, dtype=torch.bfloat16, routed_act_quant="bf16")
         return activation.mul_(gamma[:, None])
@@ -452,14 +452,15 @@ class Adapter:
         family's, the widest expert input is ``w2``'s (7,168): its Hessians and encode set the per-slot size."""
         moe, tokens, width = self.config.moe, self.tokens("embed"), self.width
         latent, hidden, top_k = moe.expert_latent_dim, moe.expert_hidden_dim, moe.num_experts_per_tok
-        chunk = CHUNK_ROWS * (latent * (4 + 2) + hidden * 4 * 3)
+        stage_width = max(latent, hidden)
+        chunk = CHUNK_ROWS * (latent * (4 + 2) + max(latent * 4, hidden * 4 * 3))
         batch = GROUP_SIZE * (3 * 4 * latent * hidden + 2 * 4 * hidden * hidden)
         device = dict(input_bank=tokens * latent * 2, output_sum=tokens * latent * 4,
                       routes=tokens * 2 * top_k * (4 + 4 + 4 + 3 * 8),
                       weights=2 * workers * GROUP_SIZE * 2 * latent * hidden * 2 + workers * 2 * latent * hidden * 4,
-                      hessians=workers * (2 * GROUP_SIZE + 1) * hidden * hidden * 4,
+                      hessians=workers * (2 * GROUP_SIZE + 1) * stage_width * stage_width * 4,
                       workspace=(workers + 1) * chunk
-                      + workers * (batch + calibrate.hessian_blend_scratch_bytes(hidden)))
+                      + workers * (batch + calibrate.hessian_blend_scratch_bytes(stage_width)))
         edge = tokens * self.config.wide_residual.num_residuals * width * 2
         return dict(device=device, disk=dict(edge=2 * edge, scratch=tokens * width * 2))
 
