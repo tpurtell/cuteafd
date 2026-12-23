@@ -1413,29 +1413,38 @@ pub fn kv_regions_for_sequence(
                     });
                 }
                 if tail_rows > 0 {
-                    let phys = pages[full_pages] as usize;
+                    let page_offset = (pages[full_pages] as usize)
+                        .checked_mul(page_bytes)
+                        .context("full tail page offset overflow")?;
                     regions.push(KvRegion {
                         layer,
                         kind: KvRegionKind::FullTailRows {
                             page_index: full_pages,
                             rows: tail_rows,
                         },
-                        offset: phys
-                            .checked_mul(page_bytes)
-                            .context("full tail page offset overflow")?,
-                        bytes: tail_rows * record_bytes,
+                        offset: page_offset,
+                        bytes: tail_rows
+                            .checked_mul(record_bytes)
+                            .context("full tail row bytes overflow")?,
                     });
                     if let Some(segment) = layout.open_page {
                         // read_row consults the matching header even before sealing. Skip
                         // unwritten records between the committed rows and these headers.
-                        let payload = page_rows * record_bytes;
+                        let payload = page_rows
+                            .checked_mul(record_bytes)
+                            .context("BMS page payload overflow")?;
                         regions.push(KvRegion {
                             layer,
-                            kind: KvRegionKind::BmsOpenHeaders { page_index: full_pages },
-                            offset: (phys * page_bytes)
+                            kind: KvRegionKind::BmsOpenHeaders {
+                                page_index: full_pages,
+                            },
+                            offset: page_offset
                                 .checked_add(payload)
                                 .context("BMS header offset overflow")?,
-                            bytes: page_bytes.checked_sub(payload).context("short BMS page")?,
+                            bytes: page_bytes
+                                .checked_sub(payload)
+                                .filter(|&bytes| bytes > 0)
+                                .context("BMS page has no room for headers")?,
                         });
                         let slot_bytes = segment.bytes();
                         let layer_bytes = slot_bytes / segment.layers;
@@ -4304,8 +4313,19 @@ mod tests {
             let layout = KvLayout::new(&cfg, ranks, formats, width)?;
             let ring_rows = layout.ring.rows as usize;
             let slots = 3usize;
-            for len in [1usize, 17, 63, 64, 65, 2048, 2049, ring_rows, ring_rows + 13] {
-                let seq_pages = len.div_ceil(PAGE_ROWS as usize);
+            let page_rows = PAGE_ROWS as usize;
+            for len in [
+                1usize,
+                17,
+                page_rows - 1,
+                page_rows,
+                page_rows + 1,
+                2048,
+                2049,
+                ring_rows,
+                ring_rows + 13,
+            ] {
+                let seq_pages = len.div_ceil(page_rows);
                 let total_pages = seq_pages * slots;
                 let pages: Vec<u32> = (seq_pages as u32..(2 * seq_pages) as u32).collect();
                 let regions = kv_regions_for_sequence(&cfg, &layout, 1, &pages, len)?;
@@ -4329,22 +4349,25 @@ mod tests {
                         }
                         KvRegionKind::FullTailRows { rows, .. } => {
                             assert!(r.offset + r.bytes <= full_layer_bytes);
-                            assert_eq!(rows, len % 64);
+                            assert_eq!(rows, len % page_rows);
                             assert_eq!(r.bytes, rows * layout.record_bytes as usize);
                             tail_count += 1;
                         }
                         KvRegionKind::BmsOpenHeaders { page_index } => {
-                            assert_eq!(page_index, len / 64);
+                            assert_eq!(page_index, len / page_rows);
                             let page = pages[page_index] as usize;
                             let stride = layout.page_bytes as usize;
-                            assert_eq!(r.offset, page * stride + 64 * layout.record_bytes as usize);
+                            let start = page.checked_mul(stride).unwrap();
+                            let payload =
+                                page_rows.checked_mul(layout.record_bytes as usize).unwrap();
+                            assert_eq!(r.offset, start.checked_add(payload).unwrap());
                             assert!(r.bytes > 0);
-                            assert_eq!(r.offset + r.bytes, (page + 1) * stride);
+                            assert_eq!(r.offset + r.bytes, start.checked_add(stride).unwrap());
                             header_count += 1;
                         }
                         KvRegionKind::BmsOpenPageStaging { rows, .. } => {
                             assert!(r.offset + r.bytes <= staging_bytes);
-                            assert_eq!(rows, len % 64);
+                            assert_eq!(rows, len % page_rows);
                             staging_count += 1;
                         }
                         KvRegionKind::SlidingRingRun { rows, .. } => {
@@ -4354,11 +4377,11 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(sealed_count, 13 * (len / 64));
-                assert_eq!(tail_count, if len % 64 > 0 { 13 } else { 0 });
+                assert_eq!(sealed_count, 13 * (len / page_rows));
+                assert_eq!(tail_count, if len % page_rows > 0 { 13 } else { 0 });
                 assert_eq!(
                     staging_count,
-                    if layout.open_page.is_some() && len % 64 > 0 {
+                    if layout.open_page.is_some() && len % page_rows > 0 {
                         13
                     } else {
                         0
