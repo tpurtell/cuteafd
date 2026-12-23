@@ -612,9 +612,11 @@ impl<'a> Qwen4Engine<'a> {
         // SAFETY: this GPU's planes hold `t` rows and are live until its stream drains; the routes are out of the
         // router's logits, which then carry the packed routes; the payload leaves before the next layer reuses it.
         unsafe {
-            split.pair.enqueue(rank, index, 0, t, input, Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr },
-                w.router_logits.buffer, SharedHalf::F32 { half: w.live_buffer(&w.shared, h * 4), sum }, payload,
-                &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen head split abort"))
+            let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
+            let shared = SharedHalf::F32 { half: w.live_buffer(&w.shared, h * 4), sum };
+            let mut abort = || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen head split abort");
+            if w.decode { split.pair.enqueue(rank, index, 0, t, input, routes, w.router_logits.buffer, shared, payload, &mut abort) }
+            else { split.pair.enqueue_prefill(rank, index, 0, t, input, routes, w.router_logits.buffer, shared, payload, &mut abort) }
         }
     }
 
