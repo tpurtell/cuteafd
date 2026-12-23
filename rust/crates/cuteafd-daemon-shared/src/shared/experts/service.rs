@@ -3689,10 +3689,11 @@ mod fitq2_service_tests {
             cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, executions)?;
 
         for world in [1usize, 2, 4] {
-            for prefill in [Policy::Exact, Policy::Int8] {
+            for (request, prefill) in [(Request::Auto, Policy::Int8), (Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
                 let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards: 1, sparks: world,
-                    rows: 4096, decode_rows: 64, prefill: if prefill == Policy::Int8 { Request::Int8 } else { Request::Auto },
+                    rows: 4096, decode_rows: 64, prefill: request,
                     prefill_reply: SparkReplyFormat::Bf16 })?;
+                assert_eq!(bank.spark_prefill, prefill, "{world} Sparks, {request}");
                 for rank in 0..world {
                     let library = dir.path().join("libcuteafd_native.so");
                     let mut config = test_service_config(dir.path().to_path_buf(), library, None, world, rank)?;

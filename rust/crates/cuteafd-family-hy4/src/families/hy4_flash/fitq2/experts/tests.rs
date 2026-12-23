@@ -146,15 +146,18 @@ fn sparks_are_admitted_with_hand_computed_bytes() -> Result<()> {
     let package = package(|_| None);
     let (installed, remote) = (package.install("installed", true, 4096), package.install("remote", false, 4096));
     for sparks in [1, 2, 4] {
-        for prefill in [Request::Auto, Request::Int8] {
+        let mut by_prefill = Vec::new();
+        for (prefill, expected) in [(Request::Auto, Policy::Int8), (Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
             let mut owners = Vec::new();
             for (programs, here) in [(&installed, true), (&remote, false)] {
                 let bank = package.bank(programs, 1, sparks, 4096, prefill);
                 assert_eq!(bank.sparks_installed, here);
+                assert_eq!(bank.spark_prefill, expected, "{sparks} Sparks, {prefill}");
                 let admit = |working: &SparkWorkingSet, rows, budgets: &[usize]|
                     admit_sparks(&package.view, &package.catalog, &bank, working, model(rows)?, budgets);
                 let budgets = vec![110 << 30; sparks];
                 let admission = admit(&working(sparks), 4096, &budgets)?;
+                assert_eq!(admission.selection_for_test().fitq_prefill(), Some(expected), "{sparks} Sparks, {prefill}");
                 assert_eq!(admission.execution_owners_are_upper_bounds(), !here);
                 assert_eq!(admission.assignments_for_test().len(), sparks);
                 for assignment in admission.assignments_for_test() {
@@ -168,7 +171,10 @@ fn sparks_are_admitted_with_hand_computed_bytes() -> Result<()> {
                 assert!(admit(&working(sparks), 4096, &vec![arena(sparks); sparks]).is_err());
             }
             assert_eq!(owners[0], owners[1], "{sparks} Sparks, {prefill}");
+            by_prefill.push(owners.remove(0));
         }
+        assert_eq!(by_prefill[0], by_prefill[1], "{sparks} Sparks: auto matches int8");
+        assert_ne!(by_prefill[0], by_prefill[2], "{sparks} Sparks: auto differs from exact");
     }
     Ok(())
 }
