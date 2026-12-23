@@ -18,7 +18,10 @@ K4 and two-RTX FP8 inventories. Select `--scope ling3-export` or
 `--scope ling3-fp8-2x-export` to check just one. The default shipping matrix leaves it off.
 The coordinator checks that its SM120 `PROGRAMS.json` and RTX banks use the
 same pinned SparkInfer revision. Ling remains planned pending release qualification.
-Use `RTX_GPUS=2` for TP2. The official FP8 golden passed on one and two RTX
+Ling, Ergo and NemoChonk require exact prefix restores (`PREFIX_PARTIAL=off`)
+and accept `PREFILL_WAVES` from 1 to 3.
+
+Use `RTX_GPUS=2` for Ling TP2. The official FP8 golden passed on one and two RTX
 with four Sparks. On one RTX with four Sparks, EXL3 K4 passed the 1,000-row
 golden check with a prefill split at row 448. The #1023 development build
 with SparkInfer `903eb6ad84` also passed the 8,300-row K4 golden check
