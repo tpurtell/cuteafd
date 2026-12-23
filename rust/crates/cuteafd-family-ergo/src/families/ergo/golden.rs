@@ -470,6 +470,10 @@ fn default_prefix_args(entries: usize) -> PrefixArgs {
 fn golden_prefix_setup(resume: bool) -> (usize, PrefixArgs) {
     let max_sequences = if resume { 2 } else { 1 };
     let mut prefix = default_prefix_args(if resume { 4 } else { 0 });
+    if resume {
+        // Explicit probes include the last open row before the first page seals.
+        prefix.prefix_cache_min_tokens = 1;
+    }
     prefix.resolve_entries(max_sequences);
     (max_sequences, prefix)
 }
@@ -844,6 +848,7 @@ fn run_resume_check<'r, 'a>(
             },
         )?;
         ensure!(last_row.len() == vocab, "Ergo resume prefix last-row len differs");
+        let before = family.resume_state(&p_a).with_context(|| format!("--resume-at {at} source"))?;
         ensure!(
             cache.capture(
                 &family,
@@ -867,6 +872,9 @@ fn run_resume_check<'r, 'a>(
             admitted_b.resume
         );
         let mut p_b = admitted_b.placement;
+        let (private_bytes, hashed_bytes) = family.check_resume_state(&before, &p_b)
+            .with_context(|| format!("--resume-at {at} restored state"))?;
+        drop(before);
         let mut max_abs = 0.0f32;
         let mut bitwise_eq = 0usize;
         for step in 0..args.resume_rows {
@@ -898,7 +906,7 @@ fn run_resume_check<'r, 'a>(
         cache.release(&family, &p_a.pages)?;
         cache.release(&family, &p_b.pages)?;
         println!(
-            "ergo-golden --resume-at {at} PASS: decode_graphs={} exact={bitwise_eq}/{} max_abs={max_abs:.8e}",
+            "ergo-golden --resume-at {at} PASS: decode_graphs={} exact={bitwise_eq}/{} max_abs={max_abs:.8e} private_bytes={private_bytes} complete_page_sha256_bytes={hashed_bytes}",
             decode_graphs, args.resume_rows,
         );
     }
@@ -1453,6 +1461,7 @@ mod tests {
 
                 for (resume, expected_slots) in [(false, 0usize), (true, 10usize)] {
                     let (max_sequences, prefix) = golden_prefix_setup(resume);
+                    if resume { assert_eq!(prefix.prefix_cache_min_tokens, 1); }
                     // Mirrors serve.rs::with_runtime (`req.mark_slots = None`).
                     let mark_slots: Option<usize> = None;
                     let admitted_slots = mark_slots.unwrap_or_else(|| {
