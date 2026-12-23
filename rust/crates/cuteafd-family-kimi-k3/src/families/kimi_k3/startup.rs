@@ -159,6 +159,7 @@ impl Role {
 pub struct Options<'a, const RANKS: usize = 2> {
     pub media: Option<&'a crate::shared::vision::still::Options>,
     pub role: Role,
+    pub token_select: crate::shared::token_io::SelectPlacement,
     pub expert_usage: bool,
     pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
     pub cache_format: cuteafd_core::MlaKvLayout,
@@ -589,7 +590,8 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         let host=cuteafd_loader_io::formats::mapped_preload::host_memory()?.0;
         Ok((inventory,media.vision,media.vision_replicas,media.media_cache_bytes.unwrap_or((8<<30).min(host/20))))
     }).transpose()?;
-    let inputs = admission::Inputs { vision, skip_routed_experts, expert_usage: options.expert_usage_reader.configure(options.expert_usage, false).map_err(anyhow::Error::msg)?, cfg, core,
+    let inputs = admission::Inputs { device_sampling: options.token_select == crate::shared::token_io::SelectPlacement::Device,
+        vision, skip_routed_experts, expert_usage: options.expert_usage_reader.configure(options.expert_usage, false).map_err(anyhow::Error::msg)?, cfg, core,
         resident_weight_limit: crate::shared::memory::budget::resident_weight_limit(), cache_format: options.cache_format, gpus, devices: options.devices,
         peer_access: RANKS == 2, spark_ranks, attention: options.attention, context: context_layout, serving_context: options.context, requested_pool: options.pool_tokens,
         state_slots: options.slots, prefix_marks: options.marks, rows, lanes: 1, waves: options.waves,
@@ -1323,7 +1325,7 @@ mod tests {
         let pending = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
             "kimik3", "exl3", false, 0, arch, Some(&selected),
         ).pending(arch.context_bytes, arch.context_bytes);
-        let admitted = super::super::admission::admit(super::super::admission::Inputs::<1> { vision: None,
+        let admitted = super::super::admission::admit(super::super::admission::Inputs::<1> { device_sampling: true, vision: None,
             skip_routed_experts: true,
             expert_usage: false,
             cfg: &four_layer,

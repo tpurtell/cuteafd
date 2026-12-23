@@ -299,7 +299,7 @@ fn with_engine(k31: bool, view: cuteafd_loader_placement::plan::checkpoint::Core
     let label = format!("{:?}", view.mode());
     runtime.block_on(async {
         let loaded = super::super::startup::load(&library, &programs, &checkpoint, &full, &cfg,
-            super::super::startup::Options { media: None,
+            super::super::startup::Options { token_select: crate::shared::token_io::SelectPlacement::Device, media: None,
                 role: super::super::startup::Role::Golden { skip_routed_experts: true },
                 expert_usage: false, expert_usage_reader: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Fp8,
                 devices: [0, 1], attention: Some(cuteafd_loader_placement::placement::AttentionPlacement::Context),

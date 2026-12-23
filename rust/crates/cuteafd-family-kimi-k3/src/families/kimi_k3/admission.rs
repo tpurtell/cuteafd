@@ -72,6 +72,7 @@ pub(super) fn check_prefix(full: &KimiK3Config, selected: &KimiK3Config) -> Resu
 pub struct Inputs<'a, const RANKS: usize = 2> {
     pub vision: Option<(cuteafd_loader_placement::media::still_tower::StillTowerInventory,cuteafd_loader_plan::plan::MediaMode,usize,u64)>,
     pub skip_routed_experts: bool,
+    pub device_sampling: bool,
     pub expert_usage: bool,
     pub cfg: &'a KimiK3Config,
     pub resident_weight_limit: ResidentWeights,
@@ -954,6 +955,7 @@ pub(super) fn host_geometry(cfg: &KimiK3Config, modes: &[LayerMode], ranks: usiz
 
 pub fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Result<Admission<'a>> {
     ensure!(matches!(RANKS, 1 | 2), "Kimi admission physical rank count");
+    let device_sampling = inputs.device_sampling;
     let cfg = inputs.cfg;
     let cache_format = inputs.cache_format;
     inputs.core.validate_runtime_groups(cfg)?;
@@ -1134,6 +1136,7 @@ pub fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Result<Ad
     recipe.owners.push(kimi::host_prefix_owner(host_prefix.as_ref().map_or(0, |config| config.bytes), maximum_pages));
     let rows = lane_layouts[0][0].rows();
     let scoring_bytes = kimi::host_scoring_bytes(rows.min(decode_rows), rows, cfg.vocab_size)?;
+    recipe.add_selector(rows.min(decode_rows), cfg.vocab_size, device_sampling)?;
     recipe.owners.push(kimi::host_scoring_owner(scoring_bytes, maximum_pages));
     recipe.owners.push(kimi::host_upload_owner(maximum_pages));
     recipe.owners.extend(kimi::stream_slab_owners_with_block(RANKS,maximum_pages,
@@ -1868,7 +1871,7 @@ pub(super) mod tests {
     }
 
     fn inputs_for_ranks<const RANKS: usize>(cfg: &KimiK3Config) -> Inputs<'_, RANKS> {
-        Inputs { vision: None, skip_routed_experts: false, expert_usage: false, cfg, resident_weight_limit: ResidentWeights::DEFAULT_LIMIT, core: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Bf16, gpus: [GpuBudget { capacity_bytes: 96 << 30, reserve_bytes: 2 << 30,
+        Inputs { device_sampling: true, vision: None, skip_routed_experts: false, expert_usage: false, cfg, resident_weight_limit: ResidentWeights::DEFAULT_LIMIT, core: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Bf16, gpus: [GpuBudget { capacity_bytes: 96 << 30, reserve_bytes: 2 << 30,
             baseline: Baseline::Measured { free_bytes: 96 << 30 } }; RANKS], devices: std::array::from_fn(|rank| rank as i32), peer_access: RANKS == 2, spark_ranks: 6,
             attention: (RANKS == 2).then_some(AttentionPlacement::Layers), context: None, serving_context: cuteafd_loader_placement::placement::planner::Context::pinned(1 << 20), requested_pool: None, state_slots: 2, prefix_marks: 2, rows: 4096, lanes: 2, waves: 2, unit_rows: None,
             lane_layouts: vec![std::array::from_fn(|_| LaneLayout::for_ranks(
@@ -2595,7 +2598,25 @@ pub(super) mod tests {
             Some(ResidentWeights(options.coordinator_budget_bytes)));
         let mut i = runtime_inputs()?;
         i.rtx = Some(rtx); i.spark_budget = Some(spark);
+        let mut host_options = options.clone();
+        host_options.layout.as_mut().unwrap().kimi_device_sampling = false;
+        let host_plan = plan_input.plan(&host_options)?;
+        let mut host_inputs = i.clone();
+        host_inputs.device_sampling = false;
+        let host = admit(host_inputs)?;
         let admitted = admit(i)?;
+        for (offline, live, device_sampling) in [(&report, &admitted, true), (&host_plan, &host, false)] {
+            use cuteafd_loader_placement::placement::planner::{Phase, PhaseBudget};
+            let growth = |phases: &[PhaseBudget], budget: &str| {
+                let bytes = |phase| phases.iter().find(|p| p.budget == budget && p.phase == phase).unwrap().owned;
+                bytes(Phase::Growth) - bytes(Phase::Ready)
+            };
+            for budget in ["rtx0", "host"] {
+                let delta = growth(&live.receipt.phases, budget);
+                assert_eq!(growth(&offline.phase_ledger.as_ref().unwrap().phases, budget), delta);
+                assert_eq!(delta > 0, device_sampling);
+            }
+        }
         assert_eq!(report.phase_ledger.as_ref().context("Kimi planned policy")?.pool_policy,
             admitted.receipt.pool_policy, "Kimi plan and runtime policy must be identical");
         let memory = report.memory_layout.context("single-owner installed ledger")?;
@@ -3762,7 +3783,7 @@ pub(super) mod tests {
             } else {
                 vec![]
             };
-            admit(Inputs::<1> { vision: None,
+            admit(Inputs::<1> { device_sampling: true, vision: None,
                 skip_routed_experts: true,
                 expert_usage: false,
                 cfg: &truncated,
@@ -3861,11 +3882,13 @@ pub(super) mod tests {
                 .collect()
         };
 
-        // Prefix ending at layer 59 has one portable mapping (64 MiB H2D staging).
-        // Compute its SM120 charge independently of the planner. Pin the other
-        // owners, including DECODE_STEP_HEADER, separately from both table rows.
-        let mapped = (64_u64 << 20).div_ceil(512);
-        let tables = mapped.next_multiple_of(2 << 20);
+        // At Ready, the 64-row selector has a device output and an equally
+        // sized portable landing alongside the 64 MiB H2D staging buffer.
+        // Charge the mappings separately before rounding their combined slab.
+        let selector_output = 64_u64 * 12;
+        let landing = selector_output.div_ceil(512);
+        let staging = (64_u64 << 20).div_ceil(512);
+        let tables = (landing + staging).next_multiple_of(2 << 20);
         for (adm, non_table_bytes) in [
             (&admitted_decode_eager, 93_338_387_244),
             (&admitted_prefill, 93_338_452_780),
@@ -3876,8 +3899,8 @@ pub(super) mod tests {
                 .filter(|item| item.category == Category::Runtime
                     && item.group == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
                 .map(|item| item.bytes).collect::<Vec<_>>();
-            assert_eq!(charges, [mapped, tables - mapped]);
-            assert_eq!(total_bytes(adm), non_table_bytes + tables);
+            assert_eq!(charges, [landing, staging, tables - landing - staging]);
+            assert_eq!(total_bytes(adm), non_table_bytes + selector_output + tables);
         }
 
         // The 65,536 B (64 KiB) difference between prefill and decode_eager

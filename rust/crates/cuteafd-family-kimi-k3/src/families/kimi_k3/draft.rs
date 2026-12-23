@@ -1034,7 +1034,7 @@ mod tests {
         let programs = library.programs()?.with_manifest(&manifest)?;
         let cache_format = cuteafd_core::MlaKvLayout::Fp8;
         let spark_cap = cuteafd_core::memory_policy::MemoryPolicy { spark_cap: Some(110 << 30), ..Default::default() };
-        let loaded = spark_cap.scoped(|| startup::load(&library, &programs, &checkpoint, &cfg, &cfg, startup::Options { media: None, role: startup::Role::Golden { skip_routed_experts: false }, expert_usage: false, expert_usage_reader: Default::default(),
+        let loaded = spark_cap.scoped(|| startup::load(&library, &programs, &checkpoint, &cfg, &cfg, startup::Options { token_select: crate::shared::token_io::SelectPlacement::Device, media: None, role: startup::Role::Golden { skip_routed_experts: false }, expert_usage: false, expert_usage_reader: Default::default(),
             cache_format, attention: None, devices: [0], native_lib: &native, manifest: &manifest, peers,
             rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting::Layers(local_layers),
             rows: 2048, waves: 2, prefill_rows: Some(1024),
@@ -1123,7 +1123,7 @@ mod tests {
         // SAFETY: golden-run supplies the sealed library; all borrowers drop before it.
         let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&native)? });
         let programs = library.programs()?.with_manifest(&manifest)?;
-        let loaded = startup::load(&library, &programs, &checkpoint, &cfg, &cfg, startup::Options { media: None, role: startup::Role::Golden { skip_routed_experts: false }, expert_usage: false, expert_usage_reader: Default::default(),
+        let loaded = startup::load(&library, &programs, &checkpoint, &cfg, &cfg, startup::Options { token_select: crate::shared::token_io::SelectPlacement::Device, media: None, role: startup::Role::Golden { skip_routed_experts: false }, expert_usage: false, expert_usage_reader: Default::default(),
             cache_format,
             attention: None, devices: [0, 1], native_lib: &native, manifest: &manifest, peers,
             rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting::Layers(local_layers),

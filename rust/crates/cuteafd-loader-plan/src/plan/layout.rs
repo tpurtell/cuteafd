@@ -48,6 +48,8 @@ pub struct LayoutOptions {
     pub vision_replicas: usize,
     /// One mapped pinned token embedding instead of a device allocation.
     pub host_embedding: bool,
+    /// Reserve the Kimi device sampler at first use.
+    pub kimi_device_sampling: bool,
     /// Explicit device placement disables the memory-constrained auto profile.
     pub force_gpu_embedding: bool,
     /// Explicit uniform Spark ceiling; zero selects per-host measured capacity.
@@ -404,6 +406,7 @@ impl Default for LayoutOptions {
             rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES],
             vision_replicas: 1,
             host_embedding: false,
+            kimi_device_sampling: true,
             force_gpu_embedding: false,
             spark_bytes: 0,
             spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes(),

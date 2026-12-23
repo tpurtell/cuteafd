@@ -11,6 +11,7 @@ fn test_unit(rows: usize, waves: usize, unit: Option<usize>) -> usize {
 fn inputs(cfg: &KimiK3Config) -> Inputs<'_, 2> {
     use cuteafd_core::memory_layout::{Basis, Category};
     Inputs {
+        device_sampling: true,
         vision: None, skip_routed_experts: false, expert_usage: false, cfg,
         resident_weight_limit: ResidentWeights::DEFAULT_LIMIT, core: Default::default(),
         cache_format: cuteafd_core::MlaKvLayout::Bf16,

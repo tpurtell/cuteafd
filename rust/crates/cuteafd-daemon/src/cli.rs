@@ -356,6 +356,9 @@ pub(crate) struct PlanArgs {
     /// cannot mark images, as serve-glmf serves it.
     #[arg(long)]
     pub(crate) chat_template_from: Option<String>,
+    /// Kimi layout only. Match serve-kimi token selection for sampler memory.
+    #[arg(long, value_enum, default_value_t = crate::shared::token_io::SelectPlacement::Device)]
+    pub(crate) token_select: crate::shared::token_io::SelectPlacement,
     /// Override automatic placement of the untied token embedding.
     #[arg(long, alias = "embed-placement", value_enum)]
     pub(crate) embedding_placement: Option<crate::shared::token_io::EmbedPlacement>,
