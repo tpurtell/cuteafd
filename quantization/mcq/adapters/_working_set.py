@@ -5,7 +5,7 @@ from .. import encode
 def bf16_swiglu_bytes(width, intermediate, *, workers, group_size, chunk_rows):
     # GatherBuffers and _Workspace: FP32 gather, BF16 native gather, inputs and outputs
     # (whose combined width * 4 bytes also back stage-0 FP32 scaled_in),
-    # BF16 fused and activated rows, FP32 scaled rows.
+    # BF16 fused and activated rows, FP32 scaled rows (GatherBuffers.ones +4 B/row is added in group_bytes).
     row_bytes = width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 4)
     owners = encode.group_bytes(width, intermediate, workers=workers, group_size=group_size,
                                 chunk_rows=chunk_rows, row_bytes=row_bytes)

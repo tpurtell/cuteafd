@@ -401,16 +401,9 @@ def routed_layer(*, tranches=None, selected=slice(None)):
     scores = torch.sigmoid(torch.randn(300, synthetic.EXPERTS, generator=g))
     ids = scores.topk(synthetic.TOP_K, dim=1, sorted=False).indices
     gamma = scores.gather(1, ids)
-    cutoff = calibrate.route_cutoff(scores, ids)
-    batch = tuple(t[selected] for t in (hidden, ids, gamma, cutoff))
-    selected_scores = scores[selected]
-
-    def scorer(inputs, cold):
-        for chunk in selected_scores[:, cold].split(48):
-            yield chunk
+    batch = tuple(t[selected] for t in (hidden, ids, gamma))
     bank = calibrate.ExpertBank([batch], tokens=len(batch[0]), width=synthetic.HIDDEN, tranches=tranches,
-                                experts=synthetic.EXPERTS, top_k=synthetic.TOP_K, device="cpu", minimum=64,
-                                scorer=scorer)
+                                experts=synthetic.EXPERTS, top_k=synthetic.TOP_K, device="cpu", prior_weight=64)
     math = synthetic.Math(0)
     tensors = {}
     for expert in range(synthetic.EXPERTS):
@@ -430,7 +423,8 @@ def test_panel_curve_matches_independent_expert_captures(tmp_path):
     lengths = dict(zip("ABCDE", (7, 63, 100, 20, 110)))
     indices = dict(zip(lengths, torch.arange(300).split(list(lengths.values()))))
     bank, math, tensors, spec, _ = routed_layer(tranches=lengths)
-    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
+                                         min_expert_rows=64, expert_prior_samples=96)
     weights = {e: math.weights(tensors, e) for e in range(spec.count)}
     buffers = encode.GatherBuffers.allocate(spec, "cpu")
     slices, results = {}, {}
@@ -438,8 +432,8 @@ def test_panel_curve_matches_independent_expert_captures(tmp_path):
     def observe(unit, modules, name, h, count, routes):
         slices[next(iter(modules)), name] = h, count, routes
 
-    def variant(unit, modules, name, raw, recovery):
-        results[next(iter(modules)), name] = raw, recovery
+    def variant(unit, modules, name, raw, prior_info):
+        results[next(iter(modules)), name] = raw, prior_info
 
     curve = PanelCurve([dict(tranche=name, tokens=n) for name, n in lengths.items()],
                        SimpleNamespace(slice=observe, variant=variant))
@@ -449,12 +443,18 @@ def test_panel_curve_matches_independent_expert_captures(tmp_path):
     journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="curve"), store.files)
     store.resume(journal, contract)
     PanelCurve(curve.records, store).experts("layer-0", bank, spec, math, contract, list(weights),
-                                            weights, buffers, None)
-    recovery = next(group["recovery"] for group in store.groups.values() if group["recovery"])
-    variant_name, entry = recovery.popitem()
-    with pytest.raises(ValueError, match="incomplete curve recovery inventory"):
+                                             weights, buffers, None)
+    # Missing stage-0 prior fails closed.
+    s0_name, s0_entry = store.stage0_prior.popitem()
+    with pytest.raises(ValueError, match="incomplete curve stage-0 prior inventory"):
         store.finish(set(tensors), lengths, curve.variants, "panel")
-    recovery[variant_name] = entry
+    store.stage0_prior[s0_name] = s0_entry
+    # Missing stage-1 prior fails closed.
+    prior_map = next(group["prior"] for group in store.groups.values() if group["prior"])
+    variant_name, entry = prior_map.popitem()
+    with pytest.raises(ValueError, match="incomplete curve prior inventory"):
+        store.finish(set(tensors), lengths, curve.variants, "panel")
+    prior_map[variant_name] = entry
     journal.seal("layer-0", dict(curve=store.finish(set(tensors), lengths, curve.variants, "panel")))
     journal.close()
     for name in ("A", "AB", "ABC", "AD", "ABDE"):
@@ -463,17 +463,28 @@ def test_panel_curve_matches_independent_expert_captures(tmp_path):
         offline = CurveVariant(store, name).receipts("layer-0", math, spec)
         for actual, expected in zip(offline, direct.receipts(), strict=True):
             assert actual == {key: expected[key] for key in actual}
+        shared_prior = calibrate.global_input_hessian(direct.inputs, contract=contract)
+        prior_indices = calibrate.uniform_prior_indices(len(direct.inputs), calibrate.prior_samples(contract),
+                                                        direct.inputs.device)
         for stage, parts in enumerate(spec.stages):
-            reference = encode.capture_stage(direct, list(weights), weights, stage, parts,
-                                             math=math, contract=contract, buffers=buffers, workspace=None)
+            reference = encode.capture_stage(
+                direct, list(weights), weights, stage, parts, math=math, contract=contract,
+                buffers=buffers, workspace=None,
+                shared_prior=shared_prior if stage == 0 else None,
+                prior_indices=prior_indices if stage > 0 else None)
+            expected_prior_count = len(selected) if stage == 0 else min(len(selected), 96)
             for expert, expected in reference.items():
                 module = math.name(expert, parts[0])
-                raw, recovery = results[module, name]
+                raw, prior_info = results[module, name]
                 restored = store.raw("layer-0", module, name)
                 torch.testing.assert_close(restored, raw, rtol=0, atol=0)
                 assert raw["count"] == expected["count"] and raw["identity_rows"] == expected["identity_rows"]
                 assert raw["finalized"] is False
-                # K128 products can be reassociated across slice and recovery boundaries.
+                assert prior_info == dict(
+                    prior_count=expected_prior_count,
+                    prior_weight_rows=min(64, expected_prior_count),
+                    identity_rows=max(0, 64 - expected_prior_count))
+                # K128 products can be reassociated across tranche boundaries.
                 torch.testing.assert_close(raw["H"], expected["H"], rtol=2e-5, atol=1e-5)
                 natural, gamma = direct.natural(expert)
                 entries = [slices[module, key] for key in name]
@@ -483,14 +494,6 @@ def test_panel_curve_matches_independent_expert_captures(tmp_path):
                 for h, count, _ in entries:
                     if count == 0:
                         assert h.count_nonzero() == 0
-                near = direct.recovery
-                region = near.part(expert)
-                if recovery is None:
-                    assert region.start == region.stop
-                else:
-                    rows, margins = recovery
-                    assert torch.equal(rows, selected[near.rows[region]])
-                    assert torch.equal(margins, near.margins[region])
 
 
 def fit_layer(workers, codecs=None, commit=None):
@@ -874,10 +877,14 @@ def test_a_failed_group_releases_its_lease_behind_the_queued_h2d_copies(monkeypa
     assert leases.events["g0"] is events[0] and all(leases.events[unit] in events for unit in leases.released)
 
 
-def test_group_bytes_accounts_for_cold_recovery_peak():
-    """group_bytes budgets cold-expert weighted blending across both stage 0 and stage 1:
-    live FP32 Hessians per worker strictly cover stage-alternating capture+encode plus extra snapshot,
-    and workspace budgets hessian_blend_scratch_bytes(max(width, intermediate))."""
+def test_group_bytes_accounts_for_smooth_global_prior_peak(monkeypatch):
+    """group_bytes budgets shared stage-0 H_all, per-worker stage-1 A_down snapshot, strided prior
+    indices, GatherBuffers.ones, and bounded tiled FP64 blend scratch; capture_stage matches the
+    exact smooth Bayesian shrinkage formula without mutating shared H_all; fit_groups frees H_all
+    as soon as the last group finishes stage 0."""
+    import gc
+    import weakref
+
     for width, inter, workers, group_size, chunk_rows in (
         (4096, 2048, 4, 16, 2048),
         (4096, 1280, 2, 16, 2048),
@@ -888,93 +895,157 @@ def test_group_bytes_accounts_for_cold_recovery_peak():
     ):
         owners = encode.group_bytes(width, inter, workers=workers, group_size=group_size, chunk_rows=chunk_rows)
         stage_w = max(width, inter)
-        base_hessians = 2 * workers * group_size * stage_w * stage_w * 4
-        extra_snapshot = workers * inter * inter * 4
-        assert owners["hessians"] == base_hessians + extra_snapshot
-        # Exact worst-case alternating live FP32 Hessians per slot (encoding one stage while
-        # capturing the other with h_nat + h_rec simultaneously live) never exceeds owners["hessians"].
-        exact_alternating = workers * (group_size * (width * width + inter * inter) + stage_w * stage_w) * 4
-        assert owners["hessians"] >= exact_alternating
-        row_bytes = width * (4 + 2 + 2 + 2) + inter * (4 + 2 + 2 + 4)
+        exact_live = (width * width + workers * (group_size * (width * width + inter * inter) + inter * inter)) * 4
+        expected_hessians = max(workers * (2 * group_size * stage_w * stage_w + inter * inter) * 4, exact_live)
+        assert owners["hessians"] == expected_hessians
+        assert owners["hessians"] >= exact_live
+        row_bytes = width * (4 + 2 + 2 + 2) + inter * (4 + 2 + 2 + 4) + 4
         base_workspace = (workers + 1) * chunk_rows * row_bytes + workers * encode.batch_bytes(width, inter, 16)
-        assert owners["workspace"] == base_workspace + workers * calibrate.hessian_blend_scratch_bytes(stage_w)
+        assert owners["workspace"] == (
+            base_workspace + workers * calibrate.hessian_blend_scratch_bytes(stage_w) + calibrate.PRIOR_SAMPLES * 8)
 
-    # Verify capture_stage cold-path parity: BOTH stage 0 and stage 1 use exact weighted tiled blend.
-    bank, math, tensors, spec, _ = routed_layer()
-    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
-    experts = list(range(spec.count))
-    weights = {expert: math.weights(tensors, expert) for expert in experts}
-    buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
-    stage0 = encode.capture_stage(bank, experts, weights, 0, spec.stages[0],
-                                  math=math, contract=contract, buffers=buffers, workspace=workspace)
-    stage1 = encode.capture_stage(bank, experts, weights, 1, spec.stages[1],
-                                  math=math, contract=contract, buffers=buffers, workspace=workspace)
-    cold_experts = [e for e in experts if len(bank.selection(e)[2]) > 0]
-    assert cold_experts
-    for expert in cold_experts:
-        nat_rows, nat_gamma, rec_rows, identity = bank.selection(expert)
-        ones = torch.ones(len(rec_rows), dtype=torch.float32)
-        w_nat = float(nat_gamma.double().square().sum().item()) if len(nat_rows) else 0.0
-        # Stage 0: exact g^2-weighted combine_expert_hessians.
-        h_nat0 = encode.expert_sum(bank, nat_rows, nat_gamma, weights[expert], 0, spec.width,
-                                   math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot() if len(nat_rows) else None
-        h_rec0 = encode.expert_sum(bank, rec_rows, ones, weights[expert], 0, spec.width,
-                                   math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot()
-        expected0 = calibrate.combine_expert_hessians(
-            h_nat0, len(nat_rows), h_rec0, len(rec_rows), width=spec.width, device="cpu",
-            weighted=True, w_nat=w_nat, identity_rows=identity)
-        assert same_bits(stage0[expert]["H"], expected0["H"])
-        assert stage0[expert]["count"] == expected0["count"] == len(nat_rows) + len(rec_rows) + identity
-        # Stage 1: exact g^2-weighted combine_expert_hessians.
-        h_nat1 = encode.expert_sum(bank, nat_rows, nat_gamma, weights[expert], 1, math.intermediate,
-                                   math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot() if len(nat_rows) else None
-        h_rec1 = encode.expert_sum(bank, rec_rows, ones, weights[expert], 1, math.intermediate,
-                                   math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot()
-        expected1 = calibrate.combine_expert_hessians(
-            h_nat1, len(nat_rows), h_rec1, len(rec_rows), width=math.intermediate, device="cpu",
-            weighted=True, w_nat=w_nat, identity_rows=identity)
-        assert same_bits(stage1[expert]["H"], expected1["H"])
-        assert stage1[expert]["count"] == expected1["count"]
+    # Verify capture_stage smooth global prior parity on BOTH stage 0 and stage 1 (both N <= cap and N > cap).
+    bank, math, tensors, spec, units = routed_layer()
+    for prior_cap in (32_768, 96):
+        contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
+                                             min_expert_rows=64, expert_prior_samples=prior_cap)
+        experts = list(range(spec.count))
+        weights = {expert: math.weights(tensors, expert) for expert in experts}
+        buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
+        assert buffers.ones.shape == (spec.chunk_rows,) and torch.equal(buffers.ones, torch.ones(spec.chunk_rows))
+        h_all, n_all = calibrate.global_input_hessian(bank.inputs, contract=contract)
+        h_all_snap = h_all.clone()
+        prior_indices = calibrate.uniform_prior_indices(len(bank.inputs), prior_cap, bank.inputs.device)
+
+        stage0 = encode.capture_stage(bank, experts, weights, 0, spec.stages[0],
+                                      math=math, contract=contract, buffers=buffers, workspace=workspace,
+                                      shared_prior=(h_all, n_all))
+        assert same_bits(h_all, h_all_snap)
+        stage1 = encode.capture_stage(bank, experts, weights, 1, spec.stages[1],
+                                      math=math, contract=contract, buffers=buffers, workspace=workspace,
+                                      prior_indices=prior_indices)
+        for expert in experts:
+            assert stage0[expert]["H"].data_ptr() != h_all.data_ptr()
+            nat_rows, nat_gamma = bank.natural(expert)
+            w_nat = float(nat_gamma.double().square().sum().item()) if len(nat_rows) else 0.0
+            h_nat0 = encode.expert_sum(bank, nat_rows, nat_gamma, weights[expert], 0, spec.width,
+                                       math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot() if len(nat_rows) else None
+            expected0 = calibrate.combine_expert_hessians(
+                h_nat0, len(nat_rows), h_all, n_all, width=spec.width, device="cpu",
+                prior_weight_rows=64, weighted=True, w_nat=w_nat, identity_rows=0)
+            assert same_bits(stage0[expert]["H"], expected0["H"])
+            assert stage0[expert]["count"] == expected0["count"] == len(nat_rows) + 64
+
+            h_nat1 = encode.expert_sum(bank, nat_rows, nat_gamma, weights[expert], 1, math.intermediate,
+                                       math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot() if len(nat_rows) else None
+            h_prior1 = encode.expert_sum(bank, prior_indices, None, weights[expert], 1, math.intermediate,
+                                         math=math, contract=contract, buffers=buffers, workspace=workspace).snapshot()
+            expected1 = calibrate.combine_expert_hessians(
+                h_nat1, len(nat_rows), h_prior1, len(prior_indices), width=math.intermediate, device="cpu",
+                prior_weight_rows=min(64, len(prior_indices)), weighted=True, w_nat=w_nat,
+                identity_rows=max(0, 64 - len(prior_indices)))
+            assert same_bits(stage1[expert]["H"], expected1["H"])
+            assert stage1[expert]["count"] == expected1["count"] == len(nat_rows) + 64
+
+    # Verify fit_groups computes H_all exactly once and releases it right after the last group finishes stage 0.
+    refs, stage1_alive = [], []
+    real_global = calibrate.global_input_hessian
+    real_capture = encode.capture_stage
+
+    def tracked_global(inputs, *, contract):
+        h_all, count = real_global(inputs, contract=contract)
+        refs.append(weakref.ref(h_all))
+        return h_all, count
+
+    def tracked_capture(b, exps, w, stage, parts, **kw):
+        res = real_capture(b, exps, w, stage, parts, **kw)
+        if stage == 1 and exps[-1] == spec.count - 1:
+            gc.collect()
+            stage1_alive.append(refs[0]() is not None)
+        return res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(calibrate, "global_input_hessian", tracked_global)
+        patch.setattr(encode, "capture_stage", tracked_capture)
+        encode.fit_groups(
+            bank, spec, math, units, Leases(tensors), codecs=(synthetic.Codec(),),
+            contract=calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64),
+            workers=1, commit=lambda group, results: None, reducer=bank.reducer(), device="cpu")
+    assert len(refs) == 1
+    assert stage1_alive == [False]  # H_all was freed before the final group's stage 1 completed
 
 
 @torch.inference_mode()
-def test_panel_curve_v3_weights_stage0_and_stage1_by_g2(tmp_path):
-    """PanelCurve + CurveStore v3 mark ALL routed-expert stages weighted=True and match exact g^2
-    FP64 oracles on both warm and cold experts for stage 0 and stage 1."""
+def test_panel_curve_v4_smooth_global_prior_stage0_and_stage1(tmp_path):
+    """PanelCurve + CurveStore v4 store per-tranche stage-0 H_all and per-variant strided stage-1
+    A_down, mark ALL routed stages weighted=True, and match exact FP64 smooth Bayesian shrinkage
+    oracles across tiny (N < alpha) and subsampled (N > prior_samples) variants."""
     from mcq.curve import CurveStore, PanelCurve
     from mcq import journal as journaling
 
     lengths = dict(zip("ABC", (30, 80, 190)))
     bank, math, tensors, spec, _ = routed_layer(tranches=lengths)
-    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    prior_cap = 96
+    alpha = 64
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
+                                         min_expert_rows=alpha, expert_prior_samples=prior_cap)
     weights = {e: math.weights(tensors, e) for e in range(spec.count)}
     buffers = encode.GatherBuffers.allocate(spec, "cpu")
     records = [dict(tranche=name, tokens=n) for name, n in lengths.items()]
 
     store = CurveStore(tmp_path / "curve")
-    journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="curve-v3-g2"), store.files)
+    journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="curve-v4-prior"), store.files)
     store.resume(journal, contract)
     PanelCurve(records, store).experts("layer-0", bank, spec, math, contract, list(weights),
                                        weights, buffers, None)
     assert all(group["weighted"] is True for group in store.groups.values())
+    assert set(store.stage0_prior) == {"A", "B", "C"}
     journal.seal("layer-0", dict(curve=store.finish(set(tensors), lengths, ("A", "AB", "ABC"), "panel")))
-    assert store.index("layer-0")["schema"] == "mcq-panel-curve-v3"
+    assert store.index("layer-0")["schema"] == "mcq-panel-curve-v4"
 
-    # Full ABC variant matches exact FP64 g^2 oracle on stage 0 (both warm and cold experts).
-    stage0 = encode.capture_stage(bank, list(weights), weights, 0, spec.stages[0],
-                                  math=math, contract=contract, buffers=buffers, workspace=None)
-    for e in range(spec.count):
-        module = math.name(e, spec.stages[0][0])
-        restored = store.raw("layer-0", module, "ABC")
-        assert restored["count"] == stage0[e]["count"] and restored["identity_rows"] == stage0[e]["identity_rows"]
-        torch.testing.assert_close(restored["H"], stage0[e]["H"], rtol=2e-5, atol=1e-5)
-        nat_rows, nat_gamma, rec_rows, identity = bank.selection(e)
-        n, m = len(nat_rows), len(rec_rows)
-        assert identity == 0
-        x_nat = bank.inputs[nat_rows].double()
-        h_nat = (x_nat.T * nat_gamma.double().square()) @ x_nat if n else None
-        h_rec = bank.inputs[rec_rows].double().T @ bank.inputs[rec_rows].double() if m else None
-        w_nat = float(nat_gamma.double().square().sum().item()) if n else 0.0
-        oracle = h_nat if m == 0 else (h_rec if n == 0 else h_nat + (w_nat / n) * h_rec)
-        torch.testing.assert_close(restored["H"].double(), oracle, rtol=2e-5, atol=2e-5)
+    slices_idx = dict(zip("ABC", torch.arange(300).split([30, 80, 190])))
+    for variant_name in ("A", "AB", "ABC"):
+        selected = torch.cat([slices_idx[t] for t in variant_name])
+        n_total = len(selected)
+        direct, *_ = routed_layer(selected=selected)
+        x_all = direct.inputs.double()
+        h_all_f64 = x_all.T @ x_all
+        p_idx = calibrate.uniform_prior_indices(n_total, prior_cap, torch.device("cpu"))
+        p_count1 = len(p_idx)
+        pw0, id0 = min(alpha, n_total), max(0, alpha - n_total)
+        pw1, id1 = min(alpha, p_count1), max(0, alpha - p_count1)
+
+        for e in range(spec.count):
+            nat_rows, nat_gamma = direct.natural(e)
+            n = len(nat_rows)
+            w_nat = float(nat_gamma.double().square().sum().item()) if n else 0.0
+            x_nat = direct.inputs[nat_rows].double()
+
+            # Stage 0 FP64 smooth Bayesian shrinkage oracle:
+            mod0 = math.name(e, spec.stages[0][0])
+            restored0 = store.raw("layer-0", mod0, variant_name)
+            assert restored0["count"] == n + alpha and restored0["identity_rows"] == id0
+            h_nat0 = (x_nat.T * nat_gamma.double().square()) @ x_nat if n else None
+            if n == 0:
+                oracle0 = (float(pw0) / n_total) * h_all_f64 + id0 * torch.eye(spec.width, dtype=torch.float64)
+            else:
+                oracle0 = (h_nat0 + (w_nat / n) * (float(pw0) / n_total) * h_all_f64
+                           + (w_nat / n) * id0 * torch.eye(spec.width, dtype=torch.float64))
+            torch.testing.assert_close(restored0["H"].double(), oracle0, rtol=2e-5, atol=2e-5)
+
+            # Stage 1 FP64 strided A_down smooth Bayesian shrinkage oracle:
+            mod1 = math.name(e, spec.stages[1][0])
+            restored1 = store.raw("layer-0", mod1, variant_name)
+            assert restored1["count"] == n + alpha and restored1["identity_rows"] == id1
+            w_up = weights[e]["up"]
+            a_nat = torch.relu(direct.inputs[nat_rows].to(torch.bfloat16) @ w_up.T).float().double() if n else None
+            a_prior = torch.relu(direct.inputs[p_idx].to(torch.bfloat16) @ w_up.T).float().double()
+            h_nat1 = (a_nat.T * nat_gamma.double().square()) @ a_nat if n else None
+            h_prior1 = a_prior.T @ a_prior
+            if n == 0:
+                oracle1 = (float(pw1) / p_count1) * h_prior1 + id1 * torch.eye(math.intermediate, dtype=torch.float64)
+            else:
+                oracle1 = (h_nat1 + (w_nat / n) * (float(pw1) / p_count1) * h_prior1
+                           + (w_nat / n) * id1 * torch.eye(math.intermediate, dtype=torch.float64))
+            torch.testing.assert_close(restored1["H"].double(), oracle1, rtol=2e-5, atol=2e-5)
     journal.close()

@@ -458,7 +458,7 @@ class _Experts:
 
     def capture(self, stage, chunk, weights, gamma, workspace):
         # All routed-expert stages (gate_proj/up_proj and down_proj) weight observations by native
-        # routing weight gamma so H_nat = sum_t g_t^2 x_t x_t^T (recovery passes ones).
+        # routing weight gamma so H_nat = sum_t g_t^2 x_t x_t^T (stage-1 prior passes unit ones).
         if stage == 0:
             scaled = workspace.scaled_in[:len(chunk)]
             torch.mul(chunk, gamma[:, None], out=scaled)
@@ -784,9 +784,9 @@ class Adapter:
         attention = tokens * 2 * width
         device = dict(input_bank=tokens * width * 2, output_sum=tokens * width * 4,
                       routes=tokens * 2 * c.num_experts_per_tok * (4 + 8 + 8 + 8 + 4 + 4),
-                      # each record's routes from its recording forward (int64 ids, FP32 weights, int32
-                      # candidates, FP32 candidate weights), held until the bank takes them
-                      recorded_routes=tokens * c.num_experts_per_tok * (8 + 4 + 4 + 4),
+                      # each record's native routes from its recording forward (int64 ids, FP32 weights),
+                      # held until the bank takes them
+                      recorded_routes=tokens * c.num_experts_per_tok * (8 + 4),
                       **bf16_swiglu_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE,
                                          chunk_rows=CHUNK_ROWS))
         heads = (c.ngram_size - 1) * c.heads_per_ngram
@@ -1031,12 +1031,10 @@ class Adapter:
                 hook.remove()
 
     def _route(self, gate, normalized):
-        """The vendor router's top-k, FP32 native weights, and per-token rank-k logit cutoff:
-        ``(ids, gamma, cutoff)`` of one record's MoE input. Calls the gate's ``forward``, which
-        the recorder's stop hook on the gate module does not see."""
-        logits, gamma, ids = gate.forward(normalized.reshape(-1, self.width))
-        cutoff = calibrate.route_cutoff(logits.float(), ids)
-        return ids, gamma.float(), cutoff
+        """The vendor router's top-k and FP32 native weights: ``(ids, gamma)`` of one record's MoE input.
+        Calls the gate's ``forward``, which the recorder's stop hook on the gate module does not see."""
+        _, gamma, ids = gate.forward(normalized.reshape(-1, self.width))
+        return ids, gamma.float()
 
     def _recorded(self, module, context, stores, keys, feed=None):
         """Every record's recording forward, two at once (``calibrate.ordered_streams``), in corpus
@@ -1154,7 +1152,7 @@ class Adapter:
             stages=EXPERT_STAGES, bits=self.expert_bits, input_dtype=torch.bfloat16, chunk_rows=CHUNK_ROWS)
 
     def routes(self, module, context):
-        """The vendor router's native top-k, FP32 routing weights, and per-token rank-k logit cutoff."""
+        """The vendor router's native top-k and FP32 routing weights."""
         # Computed in the recording forward (``_route``); ``_recorded`` appends a record's routes and its MoE
         # input together, so both are in corpus order. Each record's routes are dropped once yielded.
         routes, inputs = context.state.pop("routes"), context.state["mlp"]
@@ -1163,16 +1161,6 @@ class Adapter:
         routes.reverse()
         for _, record in inputs.records("normalized", device=context.device):
             yield record["normalized"].reshape(-1, self.width), *routes.pop()
-
-    def cold_scores(self, module, context):
-        """Score only cold experts in the router's native logit space (``log(p_e / p_(k))`` margin)."""
-        gate = module.block.mlp.gate
-
-        def score(inputs, cold):
-            weight = gate.weight[cold]
-            for chunk in inputs.split(CHUNK_ROWS):
-                yield F.linear(chunk.to(weight.dtype), weight).float()
-        return score
 
     def expert_math(self, module, context):
         c = self.config

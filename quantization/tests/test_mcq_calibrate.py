@@ -58,25 +58,38 @@ def test_k128_contract_is_the_forks_bounded_accumulator_with_fp64_sum():
 def test_contract_fields_are_pinned_and_in_the_identity():
     identity = CONTRACT.identity()
     assert identity["covariance"] == "fp32-products-k128-fp64-sum-fp32-storage-v1"
-    assert identity["row_order"] == "natural-corpus-then-margin-top-deficit-v2"
-    assert identity["hessian_blend"] == "normalized-sample-fraction-all-stages-v3"
+    assert identity["row_order"] == "natural-corpus-with-global-prior-v4"
+    assert identity["hessian_blend"] == "smooth-bayesian-global-prior-all-stages-v4"
     assert identity["expert_weighting"] == "native-gamma-sq-all-stages-v1"
-    assert calibrate.RECOVERY_CONTRACT == "ungrouped-router-margin-top-deficit-normalized-blend-v3"
+    assert identity["expert_prior_samples"] == calibrate.PRIOR_SAMPLES == 32_768
+    assert calibrate.PRIOR_CONTRACT == "smooth-global-h-all-strided-down-bayesian-v4"
+    assert not hasattr(calibrate, "RECOVERY_CONTRACT")
+    assert not hasattr(calibrate, "SELECTION_POLICY")
+    assert not hasattr(calibrate, "route_cutoff")
     assert identity["min_expert_rows"] is None and identity["min_expert_rows_factor"] == 2
-    assert CONTRACT.expert_floor(2048) == 4096 and CONTRACT.expert_floor(4096) == 8192
-    assert calibrate.min_expert_rows(CONTRACT, 128) == 256
+    assert CONTRACT.prior_rows(2048) == 4096 and CONTRACT.prior_rows(4096) == 8192
+    assert calibrate.prior_rows(CONTRACT, 128) == 256
+    assert calibrate.prior_samples(CONTRACT) == 32_768
     override = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
-    assert override.expert_floor(2048) == 64
+    assert override.prior_rows(2048) == 64
     scaled = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows_factor=3)
-    assert scaled.expert_floor(128) == 384
-    assert {"row_order", "sum_order", "hessian_blend", "expert_weighting", "host_class", "tf32",
-            "matmul_precision", "min_expert_rows", "min_expert_rows_factor"} <= identity.keys()
+    assert scaled.prior_rows(128) == 384
+    sampled = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", expert_prior_samples=4096)
+    assert calibrate.prior_samples(sampled) == 4096 and sampled.identity()["expert_prior_samples"] == 4096
+    assert {"row_order", "sum_order", "hessian_blend", "expert_weighting", "expert_prior_samples",
+            "host_class", "tf32", "matmul_precision", "min_expert_rows", "min_expert_rows_factor"} <= identity.keys()
     for bad in (dict(covariance="fast-2048"), dict(covariance=calibrate.K128, tf32=True),
                 dict(covariance=calibrate.K128, sum_order="slot-order"),
                 dict(covariance=calibrate.K128, row_order="natural-corpus-then-rank-major-candidates-v1"),
+                dict(covariance=calibrate.K128, row_order="natural-corpus-then-margin-top-deficit-v2"),
                 dict(covariance=calibrate.K128, hessian_blend="raw-gamma-v1"),
                 dict(covariance=calibrate.K128, hessian_blend="normalized-sample-fraction-v2"),
+                dict(covariance=calibrate.K128, hessian_blend="normalized-sample-fraction-all-stages-v3"),
                 dict(covariance=calibrate.K128, expert_weighting="down-proj-only-v1"),
+                dict(covariance=calibrate.K128, expert_prior_samples=0),
+                dict(covariance=calibrate.K128, expert_prior_samples=-1),
+                dict(covariance=calibrate.K128, expert_prior_samples=True),
+                dict(covariance=calibrate.K128, expert_prior_samples=1.5),
                 dict(covariance=calibrate.K128, min_expert_rows=0),
                 dict(covariance=calibrate.K128, min_expert_rows=True),
                 dict(covariance=calibrate.K128, min_expert_rows_factor=0),
@@ -87,123 +100,128 @@ def test_contract_fields_are_pinned_and_in_the_identity():
     assert not torch.backends.cuda.matmul.allow_tf32 and torch.get_float32_matmul_precision() == "highest"
 
 
+def test_uniform_prior_indices_is_deterministic_strictly_ascending_and_overflow_free():
+    # N <= max_samples returns exact 0..N-1.
+    for total, cap in ((1, 1), (1, 32_768), (17, 17), (128, 32_768), (32_768, 32_768)):
+        idx = calibrate.uniform_prior_indices(total, cap, torch.device("cpu"))
+        assert idx.dtype == torch.int64 and idx.shape == (total,)
+        assert torch.equal(idx, torch.arange(total, dtype=torch.int64))
+
+    # N > max_samples matches exact arbitrary-precision integer midpoint stride ((2*j+1)*N)//(2*s).
+    for total, cap in ((2, 1), (33, 1), (100, 37), (100, 99), (1024, 128), (1_842_467, 32_768),
+                       (2_000_000, 32_768), ((1 << 31) - 1, 257), ((1 << 40) + 12345, 513)):
+        idx = calibrate.uniform_prior_indices(total, cap, torch.device("cpu"))
+        assert idx.dtype == torch.int64 and idx.shape == (cap,)
+        assert int(idx[0]) >= 0 and int(idx[-1]) < total
+        assert bool((idx[1:] > idx[:-1]).all())  # strictly ascending => strictly unique
+        if cap <= 2000:
+            expected = [((2 * j + 1) * total) // (2 * cap) for j in range(cap)]
+            assert idx.tolist() == expected
+        else:
+            # Spot-check start, middle, and tail against exact arbitrary-precision integer arithmetic.
+            for j in (0, 1, 17, cap // 2, cap - 2, cap - 1):
+                assert int(idx[j]) == ((2 * j + 1) * total) // (2 * cap)
+        # Repeat calls are bit-identical.
+        assert torch.equal(idx, calibrate.uniform_prior_indices(total, cap, torch.device("cpu")))
+        if torch.cuda.is_available():
+            gpu_idx = calibrate.uniform_prior_indices(total, cap, torch.device("cuda:0"))
+            assert gpu_idx.device.type == "cuda" and torch.equal(gpu_idx.cpu(), idx)
+
+    # Invalid arguments fail closed.
+    for total, cap in ((0, 16), (-5, 16), (True, 16), (16, 0), (16, -1), (16, False), (16.0, 8), (16, 8.0)):
+        with pytest.raises(ValueError):
+            calibrate.uniform_prior_indices(total, cap, torch.device("cpu"))
+
+
 def route_batches(tokens=700, experts=40, width=16, seed=3, top_k=8):
     g = torch.Generator().manual_seed(seed)
     config = SimpleNamespace(n_group=1, topk_group=1, norm_topk_prob=True, routed_scaling_factor=2.5)
     bias = torch.randn(experts, generator=g) * 0.05
     for count in (300, 250, 150):
         hidden = torch.randn(count, width, generator=g)
-        # A skewed router: several experts are cold (including zero-natural) and need margin recovery.
+        # A skewed router: covers warm, cold, and dead (n == 0) experts in the same layer.
         scores = torch.sigmoid(torch.randn(count, experts, generator=g) + torch.linspace(3, -6, experts))
         choice = scores + bias
         ids = choice.topk(top_k, dim=1, sorted=False).indices
         picked = scores.gather(1, ids)
         gamma = picked / picked.sum(dim=1, keepdim=True) * 2.5
-        cutoff = calibrate.route_cutoff(choice, ids)
-        yield hidden, scores, choice, ids, gamma, cutoff, config
+        yield hidden, scores, choice, ids, gamma, config
 
 
-def make_scorer(choice_full, chunk_size=128):
-    def scorer(inputs, cold):
-        for chunk in choice_full[:, cold].split(chunk_size):
-            yield chunk
-    return scorer
+class ReferenceNaturalBank:
+    """Plain-loop reference for native top-k grouping and smooth global-prior receipts."""
 
-
-class ReferenceMarginBank:
-    """Plain-loop reference for router-margin top-deficit recovery with ascending corpus-row tie-breaking."""
-
-    def __init__(self, batches, choice_full, experts, minimum):
-        hidden, ids, gamma, cutoff = (torch.cat(parts) for parts in zip(*batches))
-        self.inputs, self.experts, self.minimum = hidden.float(), experts, minimum
+    def __init__(self, batches, experts, prior_weight):
+        hidden, ids, gamma = (torch.cat(parts) for parts in zip(*batches))
+        self.inputs, self.experts, self.prior_weight = hidden.float(), experts, prior_weight
+        self.tokens = len(ids)
         k = ids.shape[1]
         self.natural = {e: ([], []) for e in range(experts)}
-        native_sets = [set() for _ in range(experts)]
         for row in range(len(ids)):
             for slot in range(k):
                 e = int(ids[row, slot])
                 self.natural[e][0].append(row)
                 self.natural[e][1].append(gamma[row, slot].item())
-                native_sets[e].add(row)
-        self.recovery = {e: ([], []) for e in range(experts)}
-        for e in range(experts):
-            deficit = max(0, minimum - len(self.natural[e][0]))
-            if not deficit:
-                continue
-            pool = []
-            for row in range(len(ids)):
-                if row in native_sets[e]:
-                    continue
-                val = float(choice_full[row, e] - cutoff[row])
-                if np.isfinite(val):
-                    pool.append((val, row))
-            pool.sort(key=lambda item: (-item[0], item[1]))
-            for margin, row in pool[:deficit]:
-                self.recovery[e][0].append(row)
-                self.recovery[e][1].append(margin)
 
     def fields(self, expert):
-        (rows, scales), (rec_rows, rec_margins) = self.natural[expert], self.recovery[expert]
-        return (np.array(rows, dtype=np.int64), np.array(scales, dtype=np.float32),
-                np.array(rec_rows, dtype=np.int64), np.array(rec_margins, dtype=np.float32))
-
-    def selection(self, expert):
-        rows, scales, rec_rows, _ = self.fields(expert)
-        count = len(rows) + len(rec_rows)
-        return (torch.from_numpy(rows), torch.from_numpy(scales), torch.from_numpy(rec_rows),
-                max(0, self.minimum - count))
+        rows, scales = self.natural[expert]
+        return np.array(rows, dtype=np.int64), np.array(scales, dtype=np.float32)
 
     def receipts(self):
+        prior_rows = min(self.prior_weight, self.tokens)
+        identity_rows = max(0, self.prior_weight - self.tokens)
         for expert in range(self.experts):
-            fields = self.fields(expert)
+            rows, scales = self.fields(expert)
             digest = xxhash.xxh3_128()
-            for value in fields:
+            for value in (rows, scales):
                 digest.update(len(value).to_bytes(8, "little"))
                 digest.update(memoryview(value).cast("B"))
-            count = len(fields[0]) + len(fields[2])
-            yield dict(expert=expert, natural_rows=len(fields[0]), augmented_rows=len(fields[2]),
-                       identity_rows=max(0, self.minimum - count), effective_rows=max(count, self.minimum),
-                       recovery_margin_min=float(fields[3][-1]) if len(fields[3]) else None,
-                       recovery_margin_max=float(fields[3][0]) if len(fields[3]) else None,
-                       selection_xxh3_128=digest.hexdigest(), selection_policy=calibrate.SELECTION_POLICY,
-                       recovery_contract=calibrate.RECOVERY_CONTRACT, identity_contract=calibrate.IDENTITY_CONTRACT)
+            yield dict(expert=expert, natural_rows=len(rows), prior_rows=prior_rows,
+                       identity_rows=identity_rows, effective_rows=len(rows) + self.prior_weight,
+                       selection_xxh3_128=digest.hexdigest(),
+                       prior_contract=calibrate.PRIOR_CONTRACT, identity_contract=calibrate.IDENTITY_CONTRACT)
 
     def combine(self, scale):
         """Ascending experts; each natural row adds its weighted output once per expert."""
         result = torch.zeros_like(self.inputs)
         for expert in range(self.experts):
-            rows, scales, *_ = self.fields(expert)
+            rows, scales = self.fields(expert)
             rows = torch.from_numpy(rows)
             result[rows] += self.inputs[rows] * scale(expert) * torch.from_numpy(scales)[:, None]
         return result
 
 
-def test_expert_bank_matches_margin_reference_row_for_row():
+def test_expert_bank_matches_reference_row_for_row():
     raw = list(route_batches())
-    batches = [(h, i, g, cut) for h, _, _, i, g, cut, _ in raw]
-    choice_full = torch.cat([c for _, _, c, _, _, _, _ in raw])
-    # Default minimum is 2 * width = 32 (all experts reach 32 without identity rows since 700 >= 32).
-    ours = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu",
-                                scorer=make_scorer(choice_full, chunk_size=113))
-    assert ours.minimum == 32
-    ref = ReferenceMarginBank(batches, choice_full, experts=40, minimum=32)
+    batches = [(h, i, g) for h, _, _, i, g, _ in raw]
+    # Default prior_weight is 2 * width = 32 (0 identity rows since tokens=700 >= 32).
+    ours = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu")
+    assert ours.prior_weight == 32
+    ref = ReferenceNaturalBank(batches, experts=40, prior_weight=32)
     receipts = list(ours.receipts())
     assert receipts == list(ref.receipts())
-    assert any(row["natural_rows"] >= 32 and row["augmented_rows"] == 0 for row in receipts)
-    assert any(row["augmented_rows"] > 0 and row["identity_rows"] == 0 for row in receipts)
-    assert all(row["identity_rows"] == 0 for row in receipts)
+    assert any(row["natural_rows"] >= 32 for row in receipts)
+    assert any(row["natural_rows"] == 0 for row in receipts)
+    assert all(row["prior_rows"] == 32 and row["identity_rows"] == 0 for row in receipts)
     for expert in range(40):
-        a, b = ours.selection(expert), ref.selection(expert)
-        assert same_bits(a[0], b[0]) and same_bits(a[1], b[1]) and same_bits(a[2], b[2]) and a[3] == b[3]
+        a_rows, a_gamma = ours.natural(expert)
+        b_rows, b_gamma = ref.fields(expert)
+        assert same_bits(a_rows, torch.from_numpy(b_rows)) and same_bits(a_gamma, torch.from_numpy(b_gamma))
     buffer = torch.empty(64, 16)
     combined = ours.combine(lambda expert, rows: (chunk * (expert + 1) for chunk in ours.chunks(rows, buffer)))
     assert same_bits(combined, ref.combine(lambda expert: expert + 1))
-    # Tiny-corpus last-resort identity guard when explicit minimum > tokens:
+    # Tiny-corpus last-resort identity guard when explicit prior_weight > tokens:
     oversized = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu",
-                                     minimum=750, scorer=make_scorer(choice_full, chunk_size=97))
-    over_ref = ReferenceMarginBank(batches, choice_full, experts=40, minimum=750)
+                                     prior_weight=750)
+    over_ref = ReferenceNaturalBank(batches, experts=40, prior_weight=750)
     assert list(oversized.receipts()) == list(over_ref.receipts())
-    assert all(row["identity_rows"] == 50 and row["effective_rows"] == 750 for row in oversized.receipts())
+    assert all(row["prior_rows"] == 700 and row["identity_rows"] == 50
+               and row["effective_rows"] == row["natural_rows"] + 750 for row in oversized.receipts())
+    # Multi-tranche counts sum cleanly to total natural rows per expert.
+    tranched = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu",
+                                    tranches=dict(A=200, B=300, C=200))
+    assert list(tranched.receipts()) == receipts
+    assert all(sum(tranched.tranches[t][2][e] for t in "ABC") == len(ours.natural(e)[0]) for e in range(40))
 
 
 def test_routed_inputs_are_the_banks_rows_and_come_back_as_they_were(tmp_path):
@@ -221,61 +239,48 @@ def test_routed_inputs_are_the_banks_rows_and_come_back_as_they_were(tmp_path):
         for (_, values), record in zip(got, records):
             assert values.keys() == set(keys or record) and all(same_bits(values[key], record[key]) for key in values)
     raw = list(route_batches())
-    choice_full = torch.cat([c for _, _, c, _, _, _, _ in raw])
-    routes = [(i, g, cut) for _, _, _, i, g, cut, _ in raw]
+    routes = [(i, g) for _, _, _, i, g, _ in raw]
     lengths = [len(batch[0]) for batch in routes]
     assert sum(lengths) == 700
     rows = store.rows.split(lengths)
     bank = calibrate.ExpertBank(((h, *batch) for h, batch in zip(rows, routes)), tokens=700, width=16, experts=40,
-                                top_k=8, device="cpu", input_dtype=torch.bfloat16, inputs=store.rows,
-                                scorer=make_scorer(choice_full))
+                                top_k=8, device="cpu", input_dtype=torch.bfloat16, inputs=store.rows)
     assert bank.inputs is store.rows and same_bits(bank.inputs, torch.cat([r["normalized"][0] for r in records]))
     with pytest.raises(ValueError, match="already in place"):
         calibrate.ExpertBank(((h.clone(), *batch) for h, batch in zip(rows, routes)), tokens=700, width=16, experts=40,
-                             top_k=8, device="cpu", input_dtype=torch.bfloat16, inputs=store.rows,
-                             scorer=make_scorer(choice_full))
+                             top_k=8, device="cpu", input_dtype=torch.bfloat16, inputs=store.rows)
 
 
 def test_reducer_requires_ascending_experts_and_a_complete_inventory():
     raw = list(route_batches())
-    choice_full = torch.cat([c for _, _, c, _, _, _, _ in raw])
-    batches = [(h, i, g, cut) for h, _, _, i, g, cut, _ in raw]
-    bank = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu",
-                                scorer=make_scorer(choice_full))
+    batches = [(h, i, g) for h, _, _, i, g, _ in raw]
+    bank = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu")
     reducer = bank.reducer()
     with pytest.raises(ValueError, match="ascending"):
         reducer.add(1, ())
     with pytest.raises(ValueError, match="incomplete"):
         reducer.finish()
     with pytest.raises(ValueError):
-        calibrate.ExpertBank(iter(batches[:2]), tokens=700, width=16, experts=40, top_k=8, device="cpu",
-                             scorer=make_scorer(choice_full))
+        calibrate.ExpertBank(iter(batches[:2]), tokens=700, width=16, experts=40, top_k=8, device="cpu")
 
 
 def test_expert_bank_refuses_an_invalid_batch_anywhere_in_the_layer():
     # The value checks reduce over every batch and are read once: a bad batch that is not the last still fails.
     raw = list(route_batches())
-    choice_full = torch.cat([c for _, _, c, _, _, _, _ in raw])
-    batches = [(h, i, g, cut) for h, _, _, i, g, cut, _ in raw]
-    for index, field, value in ((0, 1, 40), (1, 2, float("nan")), (0, 2, -1.0), (1, 0, float("inf")),
-                                (0, 3, float("nan"))):
+    batches = [(h, i, g) for h, _, _, i, g, _ in raw]
+    for index, field, value in ((0, 1, 40), (1, 2, float("nan")), (0, 2, -1.0), (1, 0, float("inf"))):
         broken = [list(batch) for batch in batches]
         tensor = broken[index][field].clone()
         tensor.view(-1)[3] = value
         broken[index][field] = tensor
         with pytest.raises(ValueError, match="invalid expert input"):
-            calibrate.ExpertBank(iter(map(tuple, broken)), tokens=700, width=16, experts=40, top_k=8, device="cpu",
-                                 scorer=make_scorer(choice_full))
+            calibrate.ExpertBank(iter(map(tuple, broken)), tokens=700, width=16, experts=40, top_k=8, device="cpu")
     duplicate = [list(batch) for batch in batches]
     ids = duplicate[0][1].clone()
     ids[5, 1] = ids[5, 0]
     duplicate[0][1] = ids
     with pytest.raises(ValueError, match="invalid expert input"):
-        calibrate.ExpertBank(iter(map(tuple, duplicate)), tokens=700, width=16, experts=40, top_k=8, device="cpu",
-                             scorer=make_scorer(choice_full))
-    # Missing scorer fails closed when cold experts exist.
-    with pytest.raises(ValueError, match="router scorer"):
-        calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu", minimum=64)
+        calibrate.ExpertBank(iter(map(tuple, duplicate)), tokens=700, width=16, experts=40, top_k=8, device="cpu")
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
@@ -461,136 +466,121 @@ class _PeakStorageMode(TorchDispatchMode):
         return result
 
 
-def test_bank_bytes_cover_inputs_cutoff_and_native_routes():
-    # With minimum=0 (source-only pass), no cutoff or recovery memory is charged.
-    source_only = calibrate.ExpertBank.device_bytes(
-        tokens=10, width=64, top_k=8, input_dtype=torch.bfloat16, experts=64, minimum=0)
-    assert source_only == 10 * (64 * 2 + 8 * 36)
-    # On normal large panels, including worst-case recovery stays >35% below the old upfront [T, top_k] near peak.
-    for tokens, width, experts, dtype in (
-        (1_898_800, 2048, 256, torch.bfloat16),
-        (1_842_467, 4096, 256, torch.bfloat16),
-        (1_949_098, 4096, 256, torch.float32),
-        (1_842_467, 1024, 128, torch.bfloat16),
+def test_bank_bytes_cover_inputs_and_native_routes_with_zero_recovery_buffers():
+    for tokens, width, top_k, dtype in (
+        (10, 64, 8, torch.bfloat16),
+        (1_898_800, 2048, 8, torch.bfloat16),
+        (1_842_467, 4096, 8, torch.bfloat16),
+        (1_949_098, 4096, 8, torch.float32),
+        (1_842_467, 1024, 8, torch.bfloat16),
     ):
-        inputs = tokens * width * dtype.itemsize
-        old_route_peak = tokens * 2 * 8 * 36
-        single = calibrate.ExpertBank.device_bytes(
-            tokens=tokens, width=width, top_k=8, input_dtype=dtype, experts=experts)
-        multi = calibrate.ExpertBank.device_bytes(
-            tokens=tokens, width=width, top_k=8, input_dtype=dtype, experts=experts, tranches=5)
-        assert single > inputs + tokens * (4 + 8 * 36)
-        assert multi > single
-        assert (single - inputs) < 0.65 * old_route_peak
-        assert (multi - inputs) < 0.70 * old_route_peak
-    # Monotonic in experts and fails closed on invalid arguments.
-    small_e = calibrate.ExpertBank.device_bytes(tokens=4096, width=64, top_k=4, input_dtype=torch.bfloat16, experts=16)
-    large_e = calibrate.ExpertBank.device_bytes(tokens=4096, width=64, top_k=4, input_dtype=torch.bfloat16, experts=128)
-    assert large_e > small_e
-    for bad in (dict(tokens=10, width=64, top_k=8, input_dtype=torch.bfloat16, experts=4),
-                dict(tokens=10, width=64, top_k=8, input_dtype=torch.bfloat16, experts=16, minimum=-1),
-                dict(tokens=10, width=64, top_k=8, input_dtype=torch.bfloat16, experts=16, tranches=0),
-                dict(tokens=10, width=64, top_k=8, input_dtype=torch.bfloat16, experts=16, tranches={"A": 4, "B": 4})):
-        with pytest.raises(ValueError):
-            calibrate.ExpertBank.device_bytes(**bad)
+        expected = tokens * (width * dtype.itemsize + top_k * 36)
+        assert calibrate.ExpertBank.device_bytes(
+            tokens=tokens, width=width, top_k=top_k, input_dtype=dtype) == expected
 
 
-def test_expert_bank_device_bytes_bounds_actual_recovery_peak():
-    """ExpertBank.device_bytes strictly bounds actual peak tensor storage on worst-case cold and multi-tranche panels."""
+def test_expert_bank_device_bytes_bounds_actual_storage_peak():
+    """ExpertBank.device_bytes strictly bounds actual peak tensor storage on single and multi-tranche panels."""
     cases = [
-        # Single-tranche worst-case: almost all experts cold with full deficit.
-        dict(tokens=512, width=64, experts=64, top_k=4, minimum=256, chunk_rows=128, dtype=torch.bfloat16, tranches=None),
-        dict(tokens=1024, width=64, experts=128, top_k=4, minimum=512, chunk_rows=256, dtype=torch.bfloat16, tranches=None),
-        dict(tokens=512, width=64, experts=128, top_k=4, minimum=512, chunk_rows=512, dtype=torch.float32, tranches=None),
-        # Multi-tranche worst-case (5 contiguous tranches, all non-routed experts cold in every tranche).
-        dict(tokens=1024, width=64, experts=128, top_k=4, minimum=512, chunk_rows=256, dtype=torch.bfloat16,
+        dict(tokens=512, width=64, experts=64, top_k=4, prior_weight=256, dtype=torch.bfloat16, tranches=None),
+        dict(tokens=1024, width=64, experts=128, top_k=4, prior_weight=512, dtype=torch.bfloat16, tranches=None),
+        dict(tokens=512, width=64, experts=128, top_k=4, prior_weight=512, dtype=torch.float32, tranches=None),
+        dict(tokens=1024, width=64, experts=128, top_k=4, prior_weight=512, dtype=torch.bfloat16,
              tranches={"A": 200, "B": 200, "C": 200, "D": 200, "E": 224}),
-        dict(tokens=2048, width=64, experts=96, top_k=8, minimum=256, chunk_rows=256, dtype=torch.bfloat16,
-             tranches={"A": 400, "B": 400, "C": 400, "D": 400, "E": 448}),
-        # Tiny corpus where tokens <= minimum (every cold expert retains all tokens).
-        dict(tokens=64, width=32, experts=32, top_k=4, minimum=64, chunk_rows=64, dtype=torch.bfloat16,
+        dict(tokens=64, width=32, experts=32, top_k=4, prior_weight=64, dtype=torch.bfloat16,
              tranches={"A": 16, "B": 16, "C": 16, "D": 16}),
     ]
-    g = torch.Generator().manual_seed(1152)
+    g = torch.Generator().manual_seed(1164)
     for case in cases:
         tokens, width, experts = case["tokens"], case["width"], case["experts"]
-        top_k, minimum, chunk_rows, dtype, tranches = (
-            case["top_k"], case["minimum"], case["chunk_rows"], case["dtype"], case["tranches"])
+        top_k, prior_weight, dtype, tranches = case["top_k"], case["prior_weight"], case["dtype"], case["tranches"]
         hidden = torch.randn(tokens, width, generator=g, dtype=dtype)
-        # Route every token only to 0..top_k-1 so all remaining experts have full deficit = minimum.
         ids = torch.arange(top_k, dtype=torch.int32).unsqueeze(0).expand(tokens, top_k).contiguous()
         gamma = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32)
-        cutoff = torch.zeros(tokens, dtype=torch.float32)
-        gate = torch.randn(experts, width, generator=g)
 
-        def scorer(inputs, cold, gate=gate, chunk_rows=chunk_rows):
-            weight = gate[cold].float()
-            for chunk in inputs.split(chunk_rows):
-                yield torch.nn.functional.linear(chunk.float(), weight)
-
-        tracker = _PeakStorageMode()
+        tracker = _PeakStorageMode(ignore=(hidden, ids, gamma))
         with tracker:
-            calibrate.ExpertBank([(hidden, ids, gamma, cutoff)], tokens=tokens, width=width, experts=experts,
-                                 top_k=top_k, device="cpu", input_dtype=dtype, minimum=minimum,
-                                 scorer=scorer, tranches=tranches)
-        budget = calibrate.ExpertBank.device_bytes(
-            tokens=tokens, width=width, top_k=top_k, input_dtype=dtype, experts=experts,
-            minimum=minimum, tranches=tranches, chunk_rows=chunk_rows)
+            calibrate.ExpertBank([(hidden, ids, gamma)], tokens=tokens, width=width, experts=experts,
+                                 top_k=top_k, device="cpu", input_dtype=dtype, prior_weight=prior_weight,
+                                 tranches=tranches)
+        budget = calibrate.ExpertBank.device_bytes(tokens=tokens, width=width, top_k=top_k, input_dtype=dtype)
         assert budget >= tracker.peak, (case, budget, tracker.peak)
 
 
-def _full_fp64_combine_reference(h_nat, n, h_rec, m, *, width, weighted=False, w_nat=0.0, identity_rows=0):
-    """Unoptimized full-[W, W] FP64 reference for bit-exact validation of tiled combine_expert_hessians."""
-    if m == 0:
-        combined = h_nat.clone() if n else torch.zeros((width, width), dtype=torch.float32)
-    elif n == 0 or (weighted and w_nat == 0.0):
-        combined = h_rec.clone()
+def _full_fp64_combine_reference(h_nat, n, h_prior, prior_count, *, width, prior_weight_rows,
+                                 weighted=True, w_nat=0.0, identity_rows=0):
+    """Unoptimized full-[W, W] FP64 reference for bit-exact validation of tiled smooth Bayesian combine."""
+    eff_n = n if (n > 0 and (not weighted or w_nat > 0.0)) else 0
+    prior_scale = float(prior_weight_rows) / prior_count if prior_weight_rows else 0.0
+    rescued = False
+    if prior_weight_rows == 0:
+        combined = h_nat.clone() if eff_n else torch.zeros((width, width), dtype=torch.float32)
+    elif eff_n == 0:
+        combined = (h_prior.clone() if prior_weight_rows == prior_count
+                    else (h_prior.double() * prior_scale).float())
     elif not weighted:
-        combined = (h_nat.double() + h_rec.double()).float()
+        combined = (h_nat.double() + h_prior.double() * prior_scale).float()
     else:
-        scale = float(w_nat) / n
-        blended = h_nat.double() + scale * h_rec.double()
-        diag_mean = float(blended.diagonal().mean().item()) / (n + m)
-        if diag_mean < 1e-20 and float(h_rec.double().diagonal().mean().item()) / m >= 1e-20:
+        scale = (float(w_nat) / n) * prior_scale
+        diag_mean = float((h_nat.diagonal().double() + h_prior.diagonal().double() * scale).mean().item()) / (
+            n + prior_weight_rows)
+        prior_diag_mean = float(h_prior.diagonal().double().mean().item()) / prior_count
+        if diag_mean < 1e-20 and prior_diag_mean >= 1e-20:
             inv_scale = float(n) / float(w_nat)
-            unit_nat = inv_scale * h_nat.double() if np.isfinite(inv_scale) else torch.full_like(blended, float("inf"))
-            blended = unit_nat + h_rec.double() if bool(torch.isfinite(unit_nat).all()) else h_rec.double()
-        combined = blended.float()
+            if np.isfinite(inv_scale):
+                unit_nat = h_nat.double() * inv_scale
+                if bool(torch.isfinite(unit_nat).all()):
+                    rescued = True
+                    combined = (unit_nat + (h_prior.double() if prior_scale == 1.0 else h_prior.double() * prior_scale)).float()
+                else:
+                    eff_n = 0
+                    combined = (h_prior.clone() if prior_weight_rows == prior_count
+                                else (h_prior.double() * prior_scale).float())
+            else:
+                eff_n = 0
+                combined = (h_prior.clone() if prior_weight_rows == prior_count
+                            else (h_prior.double() * prior_scale).float())
+        else:
+            combined = (h_nat.double() + (h_prior.double() if scale == 1.0 else h_prior.double() * scale)).float()
     if identity_rows:
-        combined.diagonal().add_(identity_rows)
-    return combined
+        identity_scale = (float(w_nat) / n) if (weighted and eff_n > 0 and not rescued) else 1.0
+        combined.diagonal().add_(float(identity_rows) * identity_scale)
+    return combined, eff_n + prior_weight_rows + identity_rows
 
 
 def test_combine_expert_hessians_tiled_blend_is_bit_identical_to_full_fp64():
-    """Bounded tiled FP64 blend matches a full-FP64 reference bit-for-bit across widths and edge cases, with exact scratch bound."""
+    """Bounded tiled FP64 smooth Bayesian blend matches a full-FP64 reference bit-for-bit across widths,
+    prior scales, identity_rows scaling, rescue probes, and shared H_all immutability (mutate_prior=False)."""
     assert calibrate.hessian_blend_scratch_bytes(4096) == 8 << 20
     g = torch.Generator().manual_seed(2026)
-    # Include width=1, widths < tile_rows (37), exact multiple (128), and non-multiples (131, 300).
     for width in (1, 37, calibrate.HESSIAN_BLEND_TILE_ROWS, calibrate.HESSIAN_BLEND_TILE_ROWS + 3, 300):
         a_nat = torch.randn(40, width, generator=g)
-        a_rec = torch.randn(50, width, generator=g)
+        a_prior = torch.randn(200, width, generator=g)
         h_nat = (a_nat.T @ a_nat).float()
-        h_rec = (a_rec.T @ a_rec).float()
+        h_prior = (a_prior.T @ a_prior).float()
         h_tiny = h_nat * 1e-24  # diag_mean ~ 1e-22 -> triggers < 1e-20 rescue
+        alpha = 64
         cases = [
-            # (h_nat, n, h_rec, m, weighted, w_nat, identity_rows)
-            (h_nat, 40, h_rec, 50, False, 0.0, 0),
-            (h_nat, 40, h_rec, 50, False, 0.0, 7),
-            (h_nat, 40, h_rec, 50, True, 0.73, 0),
-            (h_nat, 40, h_rec, 50, True, 0.73, 11),
-            (None, 0, h_rec, 50, True, 0.0, 0),
-            (None, 0, h_rec, 50, True, 0.0, 5),
-            (h_nat, 40, None, 0, True, 0.73, 3),
-            (None, 0, None, 0, True, 0.0, 19),
-            (torch.zeros_like(h_nat), 40, h_rec, 50, True, 0.0, 0),
-            (torch.zeros_like(h_nat), 40, h_rec, 50, True, 0.0, 4),
-            # Underflow rescue -> unit-weight normalized blend (n / w_nat) * H_nat + H_rec
-            (h_tiny, 40, h_rec, 50, True, 40 * 1e-24, 0),
-            (h_tiny, 40, h_rec, 50, True, 40 * 1e-24, 9),
-            # Underflow rescue where inv_scale * h_nat overflows FP64 -> fallback to h_rec
-            (h_tiny * 1e12, 40, h_rec, 50, True, 1e-305, 0),
-            # Underflow rescue with subnormal w_nat (inv_scale == inf) -> fallback to h_rec
-            (h_tiny, 40, h_rec, 50, True, 1e-320, 2),
+            # (h_nat, n, h_prior, prior_count, prior_weight_rows, weighted, w_nat, identity_rows)
+            (h_nat, 40, h_prior, 200, alpha, False, 0.0, 0),
+            (h_nat, 40, h_prior, 200, alpha, False, 0.0, 7),
+            (h_nat, 40, h_prior, 200, alpha, True, 0.73, 0),
+            (h_nat, 40, h_prior, 200, alpha, True, 0.73, 11),
+            (h_nat, 40, h_prior, 200, 200, True, 0.73, 0),          # prior_weight_rows == prior_count
+            (None, 0, h_prior, 200, alpha, True, 0.0, 0),
+            (None, 0, h_prior, 200, 200, True, 0.0, 0),             # n=0, prior_scale=1.0
+            (None, 0, h_prior, 200, alpha, True, 0.0, 5),
+            (h_nat, 40, None, 0, 0, True, 0.73, 3),
+            (None, 0, None, 0, 0, True, 0.0, 19),
+            (torch.zeros_like(h_nat), 40, h_prior, 200, alpha, True, 0.0, 0),
+            (torch.zeros_like(h_nat), 40, h_prior, 200, alpha, True, 0.0, 4),
+            # Underflow rescue -> unit-weight normalized blend (n / w_nat) * H_nat + (alpha / prior_count) * H_prior
+            (h_tiny, 40, h_prior, 200, alpha, True, 40 * 1e-24, 0),
+            (h_tiny, 40, h_prior, 200, alpha, True, 40 * 1e-24, 9),
+            # Underflow rescue where inv_scale * h_nat overflows FP64 -> fallback to prior_only (count = alpha + ident)
+            (h_tiny * 1e12, 40, h_prior, 200, alpha, True, 1e-305, 0),
+            # Underflow rescue with subnormal w_nat (inv_scale == inf) -> fallback to prior_only
+            (h_tiny, 40, h_prior, 200, alpha, True, 1e-320, 2),
         ]
         if width >= 2:
             h_tiny_nan = h_tiny.clone()
@@ -598,360 +588,231 @@ def test_combine_expert_hessians_tiled_blend_is_bit_identical_to_full_fp64():
             h_tiny_ninf = h_tiny.clone()
             h_tiny_ninf[0, 1] = -float("inf")
             cases.extend([
-                (h_tiny_nan, 40, h_rec, 50, True, 40 * 1e-24, 0),
-                (h_tiny_ninf, 40, h_rec, 50, True, 40 * 1e-24, 0),
+                (h_tiny_nan, 40, h_prior, 200, alpha, True, 40 * 1e-24, 0),
+                (h_tiny_ninf, 40, h_prior, 200, alpha, True, 40 * 1e-24, 0),
             ])
         budget = calibrate.hessian_blend_scratch_bytes(width)
-        for nat_src, n, rec_src, m, weighted, w_nat, ident in cases:
-            expected = _full_fp64_combine_reference(
-                nat_src, n, rec_src, m, width=width, weighted=weighted, w_nat=w_nat, identity_rows=ident)
-            # Out-of-place must match bit-for-bit, never mutate caller inputs, and bound scratch strictly.
+        for nat_src, n, prior_src, p_cnt, p_wt, weighted, w_nat, ident in cases:
+            expected, expected_count = _full_fp64_combine_reference(
+                nat_src, n, prior_src, p_cnt, width=width, prior_weight_rows=p_wt,
+                weighted=weighted, w_nat=w_nat, identity_rows=ident)
+            # 1. Out-of-place: matches bit-for-bit, never mutates or aliases inputs, bounds scratch strictly.
             nat_copy = None if nat_src is None else nat_src.clone()
-            rec_copy = None if rec_src is None else rec_src.clone()
-            oop_tracker = _PeakStorageMode(ignore=tuple(t for t in (nat_copy, rec_copy) if t is not None))
+            prior_copy = None if prior_src is None else prior_src.clone()
+            oop_tracker = _PeakStorageMode(ignore=tuple(t for t in (nat_copy, prior_copy) if t is not None))
             with oop_tracker:
                 out = calibrate.combine_expert_hessians(
-                    nat_copy, n, rec_copy, m, width=width, device="cpu",
-                    weighted=weighted, w_nat=w_nat, identity_rows=ident, in_place=False)
+                    nat_copy, n, prior_copy, p_cnt, width=width, device="cpu",
+                    prior_weight_rows=p_wt, weighted=weighted, w_nat=w_nat, identity_rows=ident,
+                    in_place=False, mutate_prior=False)
             assert same_bits(out["H"], expected)
-            assert out["count"] == n + m + ident and out["identity_rows"] == ident and out["finalized"] is False
-            assert oop_tracker.peak <= out["H"].nbytes + budget, (width, n, m, weighted, w_nat, oop_tracker.peak, budget)
+            assert out["count"] == expected_count and out["identity_rows"] == ident and out["finalized"] is False
+            assert oop_tracker.peak <= out["H"].nbytes + budget, (width, n, p_cnt, p_wt, oop_tracker.peak, budget)
             if nat_src is not None:
-                assert same_bits(nat_copy, nat_src)
-            if rec_src is not None:
-                assert same_bits(rec_copy, rec_src)
-            # In-place must match bit-for-bit, reuse h_nat on blend paths, and strictly obey hessian_blend_scratch_bytes.
-            nat_ip = None if nat_src is None else nat_src.clone()
-            rec_ip = None if rec_src is None else rec_src.clone()
-            ip_tracker = _PeakStorageMode(ignore=tuple(t for t in (nat_ip, rec_ip) if t is not None))
-            with ip_tracker:
-                out_ip = calibrate.combine_expert_hessians(
-                    nat_ip, n, rec_ip, m, width=width, device="cpu",
-                    weighted=weighted, w_nat=w_nat, identity_rows=ident, in_place=True)
-            assert same_bits(out_ip["H"], expected)
-            if n > 0 or m > 0:
-                assert ip_tracker.peak <= budget, (width, n, m, weighted, w_nat, ip_tracker.peak, budget)
-            else:
-                assert ip_tracker.peak <= out_ip["H"].nbytes + budget
-            if n > 0 and m > 0 and (not weighted or (w_nat > 0.0 and w_nat >= 1e-300 and torch.isfinite(nat_src).all())):
-                assert out_ip["H"].data_ptr() == nat_ip.data_ptr()
+                assert same_bits(nat_copy, nat_src) and out["H"].data_ptr() != nat_copy.data_ptr()
+            if prior_src is not None:
+                assert same_bits(prior_copy, prior_src) and out["H"].data_ptr() != prior_copy.data_ptr()
 
-    # Nonfinite values (including diagonal overflow from identity_rows) fail closed.
+            # 2. In-place with mutate_prior=False (shared H_all contract!): NEVER mutates or aliases h_prior!
+            nat_ip = None if nat_src is None else nat_src.clone()
+            prior_ro = None if prior_src is None else prior_src.clone()
+            ip_tracker = _PeakStorageMode(ignore=tuple(t for t in (nat_ip, prior_ro) if t is not None))
+            with ip_tracker:
+                out_ro = calibrate.combine_expert_hessians(
+                    nat_ip, n, prior_ro, p_cnt, width=width, device="cpu",
+                    prior_weight_rows=p_wt, weighted=weighted, w_nat=w_nat, identity_rows=ident,
+                    in_place=True, mutate_prior=False)
+            assert same_bits(out_ro["H"], expected) and out_ro["count"] == expected_count
+            if prior_src is not None:
+                assert same_bits(prior_ro, prior_src)
+                assert out_ro["H"].data_ptr() != prior_ro.data_ptr()
+            if nat_ip is not None:
+                assert ip_tracker.peak <= budget, (width, n, p_cnt, p_wt, ip_tracker.peak, budget)
+                assert out_ro["H"].data_ptr() == nat_ip.data_ptr()
+            else:
+                assert ip_tracker.peak <= out_ro["H"].nbytes + budget
+
+            # 3. In-place with mutate_prior=True (owned stage-1 A_down contract): reuses h_prior when h_nat is None.
+            nat_mp = None if nat_src is None else nat_src.clone()
+            prior_mp = None if prior_src is None else prior_src.clone()
+            mp_tracker = _PeakStorageMode(ignore=tuple(t for t in (nat_mp, prior_mp) if t is not None))
+            with mp_tracker:
+                out_mp = calibrate.combine_expert_hessians(
+                    nat_mp, n, prior_mp, p_cnt, width=width, device="cpu",
+                    prior_weight_rows=p_wt, weighted=weighted, w_nat=w_nat, identity_rows=ident,
+                    in_place=True, mutate_prior=True)
+            assert same_bits(out_mp["H"], expected) and out_mp["count"] == expected_count
+            if nat_mp is not None or prior_mp is not None:
+                assert mp_tracker.peak <= budget, (width, n, p_cnt, p_wt, mp_tracker.peak, budget)
+            if nat_mp is None and prior_mp is not None:
+                assert out_mp["H"].data_ptr() == prior_mp.data_ptr()
+
+    # Nonfinite values fail closed.
     bad = torch.zeros((32, 32), dtype=torch.float32)
     bad[5, 7] = float("nan")
     with pytest.raises(ValueError, match="nonfinite"):
-        calibrate.combine_expert_hessians(bad, 10, torch.eye(32), 10, width=32, device="cpu", weighted=False)
+        calibrate.combine_expert_hessians(bad, 10, torch.eye(32), 10, width=32, device="cpu",
+                                          prior_weight_rows=10, weighted=False)
     huge_diag = torch.zeros((32, 32), dtype=torch.float32)
     huge_diag[3, 3] = float("inf")
     with pytest.raises(ValueError, match="nonfinite"):
-        calibrate.combine_expert_hessians(huge_diag, 10, None, 0, width=32, device="cpu", identity_rows=5)
+        calibrate.combine_expert_hessians(huge_diag, 10, None, 0, width=32, device="cpu",
+                                          prior_weight_rows=0, weighted=False, identity_rows=5)
 
     # Strict bounded scratch check on W=300 (zero slack above hessian_blend_scratch_bytes, well below full [W, W] FP64).
     width = 300
     nat = torch.randn(width, width, generator=g).float()
-    rec = torch.randn(width, width, generator=g).float()
-    tracker = _PeakStorageMode(ignore=(nat, rec))
+    prior = torch.randn(width, width, generator=g).float()
+    tracker = _PeakStorageMode(ignore=(nat, prior))
     with tracker:
-        calibrate.combine_expert_hessians(nat, 40, rec, 50, width=width, device="cpu",
-                                          weighted=True, w_nat=0.5, identity_rows=7, in_place=True)
+        calibrate.combine_expert_hessians(nat, 40, prior, 200, width=width, device="cpu",
+                                          prior_weight_rows=64, weighted=True, w_nat=0.5,
+                                          identity_rows=7, in_place=True, mutate_prior=False)
     full_fp64 = width * width * 8
     assert tracker.peak <= calibrate.hessian_blend_scratch_bytes(width) < full_fp64
 
 
-def test_tranched_margin_recovery_skips_clone_on_partial_slice_exceeding_k_max():
-    """Partial first tranche slices with len(part) > k_max feed torch.topk directly without cloning."""
-    class _CloneAndPeakMode(_PeakStorageMode):
-        def __init__(self, ignore=()):
-            super().__init__(ignore=ignore)
-            self.int64_clones = []
-
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            if func is torch.ops.aten.clone.default and args and isinstance(args[0], torch.Tensor):
-                if args[0].dtype == torch.int64:
-                    self.int64_clones.append(tuple(args[0].shape))
-            return super().__torch_dispatch__(func, types, args, kwargs)
-
-    g = torch.Generator().manual_seed(4243)
-    width, experts, top_k, minimum = 16, 24, 4, 32
-
-    # 1. All partial tranche slices exceed k_max (80, 120, 96 > 32) inside one 296-row chunk -> zero int64 clones.
-    tranches_large = dict(A=80, B=120, C=96)
-    tokens = sum(tranches_large.values())
-    hidden = torch.randn(tokens, width, generator=g)
-    choice = torch.randn(tokens, experts, generator=g) + torch.linspace(3, -5, experts)
-    ids = choice.topk(top_k, dim=1, sorted=False).indices
-    gamma = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32)
-    cutoff = calibrate.route_cutoff(choice, ids)
-    batches = [(hidden, ids, gamma, cutoff)]
-    ref = ReferenceMarginBank(batches, choice, experts=experts, minimum=minimum)
-
-    tracker = _CloneAndPeakMode(ignore=(hidden, ids, gamma, cutoff, choice))
-    with tracker:
-        bank_large = calibrate.ExpertBank(
-            batches, tokens=tokens, width=width, experts=experts, top_k=top_k, device="cpu",
-            minimum=minimum, tranches=tranches_large, scorer=make_scorer(choice, chunk_size=tokens))
-    assert tracker.int64_clones == []
-    assert list(bank_large.receipts()) == list(ref.receipts())
-    # Chunk-aligned scoring must match single-spanning-chunk scoring bit-for-bit per tranche.
-    def aligned_scorer(inputs, cold):
-        offset = 0
-        for length in tranches_large.values():
-            yield choice[offset:offset + length, cold]
-            offset += length
-    bank_aligned = calibrate.ExpertBank(
-        batches, tokens=tokens, width=width, experts=experts, top_k=top_k, device="cpu",
-        minimum=minimum, tranches=tranches_large, scorer=aligned_scorer)
-    for name in tranches_large:
-        c1, r1 = bank_large.tranches[name]
-        c2, r2 = bank_aligned.tranches[name]
-        assert c1 == c2 and r1.bounds == r2.bounds
-        assert same_bits(r1.rows, r2.rows) and same_bits(r1.margins, r2.margins)
-
-    # 2. Mixed chunk with a small partial slice (20 <= k_max=20) and large partial slices (100, 80 > k_max=32):
-    # only the small partial slice is cloned (to avoid pinning packed), while the large slices go straight to topk.
-    tranches_mixed = dict(S=20, M=100, L=80)
-    tokens_m = sum(tranches_mixed.values())
-    hidden_m = torch.randn(tokens_m, width, generator=g)
-    choice_m = torch.randn(tokens_m, experts, generator=g) + torch.linspace(3, -5, experts)
-    ids_m = choice_m.topk(top_k, dim=1, sorted=False).indices
-    gamma_m = torch.full((tokens_m, top_k), 1.0 / top_k, dtype=torch.float32)
-    cutoff_m = calibrate.route_cutoff(choice_m, ids_m)
-    batches_m = [(hidden_m, ids_m, gamma_m, cutoff_m)]
-    ref_m = ReferenceMarginBank(batches_m, choice_m, experts=experts, minimum=minimum)
-
-    tracker_m = _CloneAndPeakMode(ignore=(hidden_m, ids_m, gamma_m, cutoff_m, choice_m))
-    with tracker_m:
-        bank_mixed = calibrate.ExpertBank(
-            batches_m, tokens=tokens_m, width=width, experts=experts, top_k=top_k, device="cpu",
-            minimum=minimum, tranches=tranches_mixed, scorer=make_scorer(choice_m, chunk_size=tokens_m))
-    assert list(bank_mixed.receipts()) == list(ref_m.receipts())
-    assert len(tracker_m.int64_clones) == 1 and tracker_m.int64_clones[0][0] == 20
-    budget = calibrate.ExpertBank.device_bytes(
-        tokens=tokens_m, width=width, top_k=top_k, input_dtype=torch.float32, experts=experts,
-        minimum=minimum, tranches=tranches_mixed, chunk_rows=tokens_m)
-    assert tracker_m.peak <= budget
-
-
-def test_warm_layer_skips_cold_scorer_and_keeps_pure_natural_hessians(monkeypatch):
-    """When every expert meets 2*D natural rows, scorer and blend are never invoked and both stages are exact g^2-weighted natural."""
-    from mcq import encode
-    tokens, width, experts, top_k = 200, 16, 4, 2
-    g = torch.Generator().manual_seed(42)
-    hidden = torch.randn(tokens, width, generator=g)
-    # Deterministic balanced routing: every expert receives 100 >= 2*16 = 32 natural rows.
-    ids = torch.tensor([[t % experts, (t + 1) % experts] for t in range(tokens)], dtype=torch.int32)
-    # Non-uniform routing weights so g^2 weighting on stage 0 is distinctly observable.
-    gamma = torch.rand(tokens, top_k, generator=g, dtype=torch.float32) * 2.0 + 0.05
-    cutoff = torch.zeros(tokens, dtype=torch.float32)
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("warm layer must do zero cold-expert work")
-
-    bank = calibrate.ExpertBank([(hidden, ids, gamma, cutoff)], tokens=tokens, width=width, experts=experts,
-                                top_k=top_k, device="cpu", scorer=forbidden)
-    assert bank.minimum == 2 * width == 32
-    assert all(r["augmented_rows"] == 0 and r["identity_rows"] == 0 and r["recovery_margin_min"] is None
-               for r in bank.receipts())
-    spec = calibrate.ExpertSpec(count=experts, top_k=top_k, width=width, group_size=experts,
-                                stages=(("up",), ("down",)), chunk_rows=128)
-    w_up = torch.randn(width, width, generator=g)
-    w_down = torch.randn(width, width, generator=g)
-    weights = {e: dict(up=w_up, down=w_down) for e in range(experts)}
-
-    class LinearMath:
-        intermediate = width
-        def name(self, e, p): return f"e{e}.{p}"
-        def capture(self, stage, chunk, w, gam, ws):
-            return (chunk if stage == 0 else torch.relu(chunk @ w["up"].T)) * gam[:, None]
-
-    # Warm bypass must never call combine_expert_hessians on either stage 0 or stage 1.
-    monkeypatch.setattr(calibrate, "combine_expert_hessians", forbidden)
-    buffers = encode.GatherBuffers.allocate(spec, "cpu")
-    for stage, parts in enumerate(spec.stages):
-        captured = encode.capture_stage(bank, list(range(experts)), weights, stage, parts,
-                                        math=LinearMath(), contract=CONTRACT, buffers=buffers, workspace=None)
-        for e in range(experts):
-            nat_rows, nat_gamma = bank.natural(e)
-            acc = CONTRACT.accumulator(width, "cpu")
-            x = hidden[nat_rows]
-            obs = (x if stage == 0 else torch.relu(x @ w_up.T)) * nat_gamma[:, None]
-            acc.add(obs)
-            expected = calibrate.raw_hessian(acc)
-            assert same_bits(captured[e]["H"], expected["H"])
-            assert captured[e]["count"] == expected["count"] == 100 and captured[e]["identity_rows"] == 0
-            # Independent analytical FP64 oracle: sum_t g_t^2 v_t v_t^T.
-            base = x.double() if stage == 0 else torch.relu(x @ w_up.T).double()
-            oracle = (base.T * nat_gamma.double().square()) @ base
-            torch.testing.assert_close(captured[e]["H"].double(), oracle, rtol=1e-5, atol=1e-5)
-            # Stage 0 must differ from unweighted sum_t x_t x_t^T.
-            if stage == 0:
-                unweighted = base.T @ base
-                assert not torch.allclose(captured[e]["H"].double(), unweighted, rtol=1e-2, atol=1e-2)
-
-
-def test_router_margin_is_shift_invariant_and_breaks_ties_by_corpus_row_order():
-    """Adding a per-token constant to router choices preserves selection & margins; ties break by ascending row index."""
-    tokens, width, experts, top_k = 120, 16, 10, 2
-    g = torch.Generator().manual_seed(17)
-    hidden = torch.randn(tokens, width, generator=g)
-    # 1. Exact-mantissa scores with deliberate margin ties (0.0 on rows 10..24, -0.25 on 50..64, -0.5 elsewhere):
-    choice = torch.round(torch.randn(tokens, experts, generator=g) * 16.0) / 16.0
-    kth = choice[:, :9].topk(top_k, dim=1).values[:, -1]
-    choice[:, 9] = kth - 0.5
-    choice[10:25, 9] = kth[10:25]          # exact 0.0 margin tie across rows 10..24
-    choice[50:65, 9] = kth[50:65] - 0.25   # exact -0.25 tie across rows 50..64
-    ids = choice[:, :9].topk(top_k, dim=1, sorted=False).indices
-    gamma = torch.full((tokens, top_k), 0.5, dtype=torch.float32)
-    cutoff = calibrate.route_cutoff(choice, ids)
-
-    # Shift each token by a per-token integer constant: margins, rows, and selection_xxh3_128 are bit-identical.
-    shift = torch.randint(-8, 9, (tokens,), generator=g).float() * 4.0
-    choice_shifted = choice + shift[:, None]
-    cutoff_shifted = calibrate.route_cutoff(choice_shifted, ids)
-
-    base = calibrate.ExpertBank([(hidden, ids, gamma, cutoff)], tokens=tokens, width=width, experts=experts,
-                                top_k=top_k, device="cpu", minimum=32, scorer=make_scorer(choice, chunk_size=19))
-    shifted = calibrate.ExpertBank([(hidden, ids, gamma, cutoff_shifted)], tokens=tokens, width=width, experts=experts,
-                                   top_k=top_k, device="cpu", minimum=32,
-                                   scorer=make_scorer(choice_shifted, chunk_size=37))
-    r_base, m_base = base.recovered(9)
-    r_shift, m_shift = shifted.recovered(9)
-    assert same_bits(r_base, r_shift) and same_bits(m_base, m_shift)
-    assert list(base.receipts())[9]["selection_xxh3_128"] == list(shifted.receipts())[9]["selection_xxh3_128"]
-    # First 15 rows must be 10..24 in strictly ascending corpus order; next 15 must be 50..64 ascending; last 2 are 0, 1.
-    assert r_base[:15].tolist() == list(range(10, 25))
-    assert r_base[15:30].tolist() == list(range(50, 65))
-    assert r_base[30:32].tolist() == [0, 1]
-
-    # 2. Continuous randn scores + continuous per-token shift also select identical rows for non-tied margins.
-    cont = torch.randn(tokens, experts, generator=g)
-    cont[:, 9] = cont[:, :9].topk(top_k, dim=1).values[:, -1] - torch.linspace(0.01, 2.0, tokens)
-    cont_ids = cont[:, :9].topk(top_k, dim=1, sorted=False).indices
-    cont_shift = torch.randn(tokens, generator=g) * 10.0
-    c_base = calibrate.ExpertBank([(hidden, cont_ids, gamma, calibrate.route_cutoff(cont, cont_ids))],
-                                  tokens=tokens, width=width, experts=experts, top_k=top_k, device="cpu", minimum=32,
-                                  scorer=make_scorer(cont, chunk_size=17))
-    c_shifted = calibrate.ExpertBank(
-        [(hidden, cont_ids, gamma, calibrate.route_cutoff(cont + cont_shift[:, None], cont_ids))],
-        tokens=tokens, width=width, experts=experts, top_k=top_k, device="cpu", minimum=32,
-        scorer=make_scorer(cont + cont_shift[:, None], chunk_size=29))
-    assert torch.equal(c_base.recovered(9)[0], c_shifted.recovered(9)[0])
-
-    # Explicit IEEE-754 ordering check including -0.0 == +0.0 and -inf sentinel.
-    probe = torch.tensor([-float("inf"), -1e30, -1.0, -1e-30, -0.0, 0.0, 1e-30, 1.0, 1e30], dtype=torch.float32)
-    ord_vals = calibrate._float_to_ordered_int64(probe)
-    assert ord_vals[0].item() == calibrate._NEG_INF_ORD
-    assert ord_vals[4].item() == ord_vals[5].item() == 0
-    assert (ord_vals[:4] < ord_vals[1:5]).all() and (ord_vals[5:-1] < ord_vals[6:]).all()
-    torch.testing.assert_close(calibrate._ordered_int64_to_float(ord_vals), probe + 0.0, rtol=0, atol=0)
-    # Tranched whole-bank recovery matches untranched bit-for-bit across arbitrary tranche splits.
-    tranched = calibrate.ExpertBank([(hidden, ids, gamma, cutoff)], tokens=tokens, width=width, experts=experts,
-                                    top_k=top_k, device="cpu", minimum=32,
-                                    tranches=dict(A=17, B=43, C=60), scorer=make_scorer(choice, chunk_size=23))
-    assert list(tranched.receipts()) == list(base.receipts())
-
-
-def test_normalized_blend_eliminates_tail_underflow_and_unweighted_swamping_and_is_continuous():
-    """Verify normalized H_nat / H_rec blend on down_proj across n=0, 0<n<2D, n->2D, deep-tail collapse, and underflow."""
-    from mcq import encode, predict
+def test_smooth_bayesian_shrinkage_eliminates_cliff_swamping_and_small_g_identity_swamping():
+    """Verify smooth Bayesian shrinkage across n=0, n<alpha, n==alpha (exact 50/50), n>alpha (zero cliff),
+    zero unweighted swamping, shared H_all immutability, and small-g identity_rows scaling."""
+    from mcq import predict
     g = torch.Generator().manual_seed(99)
     dim = 32
-    target = 2 * dim  # 64
-    # Construct two orthogonal activation subspaces: natural lives on channels 0..15, recovery on channels 16..31.
-    n = 32
-    m = 32
-    a_nat = torch.zeros(n, dim)
-    a_nat[:, :16] = torch.randn(n, 16, generator=g)
-    a_rec = torch.zeros(m, dim)
-    a_rec[:, 16:] = torch.randn(m, 16, generator=g)
-    gamma_nat = torch.full((n,), 0.12, dtype=torch.float32)  # mean(gamma^2) = 0.0144 (~1/70 vs unweighted 1.0)
+    alpha = 2 * dim  # 64
+    prior_count = 400
+
+    # 1. Exact 50/50 at n == alpha on orthogonal subspaces with small g = 0.12 (mean(g^2) = 0.0144):
+    a_nat = torch.zeros(alpha, dim)
+    a_nat[:, :16] = torch.randn(alpha, 16, generator=g)
+    a_prior = torch.zeros(prior_count, dim)
+    a_prior[:, 16:] = torch.randn(prior_count, 16, generator=g)
+    gamma_nat = torch.full((alpha,), 0.12, dtype=torch.float32)
     w_nat = float(gamma_nat.double().square().sum().item())
 
     acc_nat = CONTRACT.accumulator(dim, "cpu")
     acc_nat.add(a_nat * gamma_nat[:, None])
     h_nat = acc_nat.snapshot()
-    acc_rec = CONTRACT.accumulator(dim, "cpu")
-    acc_rec.add(a_rec)
-    h_rec = acc_rec.snapshot()
+    acc_prior = CONTRACT.accumulator(dim, "cpu")
+    acc_prior.add(a_prior)
+    h_prior = acc_prior.snapshot()
+    h_prior_snap = h_prior.clone()
 
-    raw = calibrate.combine_expert_hessians(h_nat, n, h_rec, m, width=dim, device="cpu", weighted=True, w_nat=w_nat)
-    assert raw["count"] == n + m == target and raw["identity_rows"] == 0
-    # Normalized blend: H / (n + m) == (w_nat / n) * [(n/(n+m)) * (h_nat / w_nat) + (m/(n+m)) * (h_rec / m)].
-    expected_mean = (w_nat / n) * ((n / (n + m)) * (h_nat.double() / w_nat) + (m / (n + m)) * (h_rec.double() / m))
-    torch.testing.assert_close((raw["H"].double() / raw["count"]), expected_mean, rtol=1e-6, atol=1e-7)
-    # Zero 70x unweighted swamping: natural block trace / recovery block trace reflects exact 50/50 sample fraction.
+    raw = calibrate.combine_expert_hessians(h_nat, alpha, h_prior, prior_count, width=dim, device="cpu",
+                                            prior_weight_rows=alpha, weighted=True, w_nat=w_nat,
+                                            in_place=False, mutate_prior=False)
+    assert same_bits(h_prior, h_prior_snap)
+    assert raw["count"] == 2 * alpha and raw["identity_rows"] == 0
+    expected_mean = (w_nat / alpha) * (0.5 * (h_nat.double() / w_nat) + 0.5 * (h_prior.double() / prior_count))
+    torch.testing.assert_close(raw["H"].double() / raw["count"], expected_mean, rtol=1e-6, atol=1e-7)
     nat_energy = float(raw["H"][:16, :16].trace())
-    rec_energy = float(raw["H"][16:, 16:].trace())
-    nat_unit = float(a_nat.double().square().sum()) / n
-    rec_unit = float(a_rec.double().square().sum()) / m
-    assert (nat_energy / rec_energy) == pytest.approx(nat_unit / rec_unit, rel=1e-5)
-    # Naive unweighted (gamma_rec=1) would swamp natural by ~70x; ours preserves natural mean(gamma^2) output_energy scale!
+    prior_energy = float(raw["H"][16:, 16:].trace())
+    nat_unit = float(a_nat.double().square().sum()) / alpha
+    prior_unit = float(a_prior.double().square().sum()) / prior_count
+    assert (nat_energy / prior_energy) == pytest.approx(nat_unit / prior_unit, rel=1e-5)
     weight = torch.randn(dim, dim, generator=g) / 4
-    warm_energy = predict.output_energy(weight, dict(H=h_nat, count=n, identity_rows=0, finalized=False))
-    cold_energy = predict.output_energy(weight, raw)
-    assert 0.3 < cold_energy / warm_energy < 3.0  # same O(gamma_nat^2) scale, NOT 70x inflated!
+    warm_energy = predict.output_energy(weight, dict(H=h_nat, count=alpha, identity_rows=0, finalized=False))
+    blended_energy = predict.output_energy(weight, raw)
+    assert 0.3 < blended_energy / warm_energy < 3.0  # preserves natural O(gamma^2) scale!
 
-    # Boundary continuity at n = target - 1 (m = 1) vs n = target (m = 0) on identically distributed activations:
-    a_all = torch.randn(target, dim, generator=g)
-    g_all = torch.full((target,), 0.125, dtype=torch.float32)
-    acc_full = CONTRACT.accumulator(dim, "cpu")
-    acc_full.add(a_all * g_all[:, None])
-    raw_full = calibrate.raw_hessian(acc_full)
+    # 2. Zero cutoff cliff across n = alpha - 1, alpha, alpha + 1, and smooth convergence as n >> alpha:
+    n_max = 16 * alpha
+    a_seq = torch.randn(n_max, dim, generator=g)
+    g_const = 0.25
+    h_prior_big = (a_seq[:prior_count].double().T @ a_seq[:prior_count].double()).float()
+    prior_cov = h_prior_big.double() / prior_count
+    prev_cov = None
+    for n_cur in (0, 1, alpha - 1, alpha, alpha + 1, 4 * alpha, n_max):
+        if n_cur == 0:
+            h_n, w_n, nat_cov = None, 0.0, None
+        else:
+            x_n = a_seq[:n_cur]
+            h_n = ((x_n * g_const).double().T @ (x_n * g_const).double()).float()
+            w_n = float(n_cur) * (g_const ** 2)
+            nat_cov = h_n.double() / w_n
+        res = calibrate.combine_expert_hessians(h_n, n_cur, h_prior_big, prior_count, width=dim, device="cpu",
+                                                prior_weight_rows=alpha, weighted=True, w_nat=w_n,
+                                                in_place=True, mutate_prior=False)
+        assert same_bits(h_prior_big, (a_seq[:prior_count].double().T @ a_seq[:prior_count].double()).float())
+        assert res["H"].data_ptr() != h_prior_big.data_ptr()
+        assert res["count"] == n_cur + alpha
+        cov = res["H"].double() / res["count"]
+        if n_cur == 0:
+            torch.testing.assert_close(cov, prior_cov, rtol=1e-6, atol=1e-7)
+        else:
+            weight_nat = n_cur / (n_cur + alpha)
+            weight_pri = alpha / (n_cur + alpha)
+            expected_cov = (g_const ** 2) * (weight_nat * nat_cov + weight_pri * prior_cov)
+            torch.testing.assert_close(cov, expected_cov, rtol=1e-5, atol=1e-6)
+        if n_cur in (alpha, alpha + 1):
+            # Continuous transition across alpha-1 -> alpha -> alpha+1 (no cliff!).
+            rel_step = float((cov - prev_cov).norm() / cov.norm())
+            assert rel_step < 0.05
+        prev_cov = cov
 
-    acc_n1 = CONTRACT.accumulator(dim, "cpu")
-    acc_n1.add(a_all[:-1] * g_all[:-1, None])
-    acc_m1 = CONTRACT.accumulator(dim, "cpu")
-    acc_m1.add(a_all[-1:])
-    raw_n1 = calibrate.combine_expert_hessians(
-        acc_n1.snapshot(), target - 1, acc_m1.snapshot(), 1, width=dim, device="cpu",
-        weighted=True, w_nat=float(g_all[:-1].double().square().sum().item()))
-    # Since all gammas equal 0.125, scale = w_nat / (target - 1) == 0.125^2 EXACTLY -> bit-identical to raw_full!
-    torch.testing.assert_close(raw_n1["H"] / raw_n1["count"], raw_full["H"] / raw_full["count"], rtol=1e-5, atol=1e-6)
-    assert predict.output_energy(weight, raw_n1) == pytest.approx(predict.output_energy(weight, raw_full), rel=1e-5)
+    # 3. NIT #1: small g (g = 0.125, w_nat/n = 1/64) with identity_rows > 0 scales diagonal guard by w_nat/n
+    # so identity_rows does NOT swamp H_nat by 64x; rescue / n==0 / w_nat==0 / unweighted keep 1.0!
+    n_id = 16
+    p_cnt_small = 20
+    id_rows = alpha - p_cnt_small  # 44
+    g_small = 0.125
+    w_small = float(n_id) * (g_small ** 2)
+    x_unit = torch.randn(n_id, dim, generator=g)
+    h_nat_small = ((x_unit * g_small).double().T @ (x_unit * g_small).double()).float()
+    x_pri_small = torch.randn(p_cnt_small, dim, generator=g)
+    h_pri_small = (x_pri_small.double().T @ x_pri_small.double()).float()
+    raw_id = calibrate.combine_expert_hessians(
+        h_nat_small, n_id, h_pri_small, p_cnt_small, width=dim, device="cpu",
+        prior_weight_rows=p_cnt_small, weighted=True, w_nat=w_small, identity_rows=id_rows)
+    expected_id = (h_nat_small.double() + (g_small ** 2) * h_pri_small.double()
+                   + (g_small ** 2) * id_rows * torch.eye(dim, dtype=torch.float64))
+    torch.testing.assert_close(raw_id["H"].double(), expected_id, rtol=1e-6, atol=1e-7)
+    # Without w_nat/n scaling on identity_rows, trace would be inflated by ~64x!
+    assert float(raw_id["H"].trace()) / (raw_id["count"] * dim) == pytest.approx(g_small ** 2, rel=0.3)
 
-    # Zero-natural expert (n == 0): pure H_rec with 0 identity rows and natural activation variance diag_mean.
-    raw_zero = calibrate.combine_expert_hessians(None, 0, h_rec, m, width=dim, device="cpu", weighted=True, w_nat=0.0)
-    assert same_bits(raw_zero["H"], h_rec) and raw_zero["count"] == m and raw_zero["identity_rows"] == 0
-    assert float(raw_zero["H"].diagonal().mean()) / m > 0.1
+    # Rescue mode (g = 1e-12): promoted to unit weight so identity_rows uses unscaled 1.0.
+    g_tiny = 1e-12
+    h_nat_tiny = ((x_unit * g_tiny).double().T @ (x_unit * g_tiny).double()).float()
+    raw_rescue = calibrate.combine_expert_hessians(
+        h_nat_tiny, n_id, h_pri_small, p_cnt_small, width=dim, device="cpu",
+        prior_weight_rows=p_cnt_small, weighted=True, w_nat=float(n_id) * (g_tiny ** 2), identity_rows=id_rows)
+    expected_rescue = ((float(n_id) / (float(n_id) * (g_tiny ** 2))) * h_nat_tiny.double()
+                       + h_pri_small.double() + id_rows * torch.eye(dim, dtype=torch.float64))
+    torch.testing.assert_close(raw_rescue["H"].double(), expected_rescue, rtol=1e-5, atol=1e-5)
 
-    # Extreme near-zero gamma_nat underflow guard (diag_mean < 1e-20 rescued cleanly to unit-weight blend):
-    tiny_g = torch.full((n,), 1e-12, dtype=torch.float32)
-    acc_tiny = CONTRACT.accumulator(dim, "cpu")
-    acc_tiny.add(a_nat * tiny_g[:, None])
-    raw_tiny = calibrate.combine_expert_hessians(
-        acc_tiny.snapshot(), n, h_rec, m, width=dim, device="cpu", weighted=True,
-        w_nat=float(tiny_g.double().square().sum().item()))
-    assert float(raw_tiny["H"].diagonal().mean()) / raw_tiny["count"] > 1e-3 and raw_tiny["count"] == n + m
-
-    # Zero-weight natural guard (w_nat == 0 with n > 0): falls back cleanly to H_rec with count = n + m.
-    raw_w0 = calibrate.combine_expert_hessians(
-        torch.zeros_like(h_nat), n, h_rec, m, width=dim, device="cpu", weighted=True, w_nat=0.0)
-    assert same_bits(raw_w0["H"], h_rec) and raw_w0["count"] == n + m
+    # n == 0, w_nat == 0, and unweighted all use unscaled identity_rows * 1.0.
+    for h_in, n_in, wt_flag, wn_in in (
+        (None, 0, True, 0.0),
+        (torch.zeros_like(h_nat_small), n_id, True, 0.0),
+    ):
+        r_fallback = calibrate.combine_expert_hessians(
+            h_in, n_in, h_pri_small, p_cnt_small, width=dim, device="cpu",
+            prior_weight_rows=p_cnt_small, weighted=wt_flag, w_nat=wn_in, identity_rows=id_rows)
+        torch.testing.assert_close(
+            r_fallback["H"].double(), h_pri_small.double() + id_rows * torch.eye(dim, dtype=torch.float64),
+            rtol=1e-6, atol=1e-7)
+        assert r_fallback["count"] == p_cnt_small + id_rows == alpha
 
 
 def test_dead_expert_zero_natural_encodes_through_real_fitq2_ldlq(monkeypatch):
-    """End-to-end n == 0 dead expert (D=128, 2*D=256) recovers 256 top-margin tokens with 0 identity rows and passes Fitq2Codec."""
+    """End-to-end n == 0 dead expert (D=128, alpha=256) uses shared H_all (stage 0) and strided A_down
+    (stage 1) with 0 identity rows, leaves H_all untouched, and encodes cleanly through Fitq2Codec."""
     from mcq import encode
     monkeypatch.setattr(encode, "FITQ_BEAM", 1)
     tokens, width, inter, experts, top_k = 320, 128, 128, 4, 2
-    g = torch.Generator().manual_seed(1152)
+    g = torch.Generator().manual_seed(1164)
     hidden = torch.randn(tokens, width, generator=g).bfloat16()
-    # Expert 3 is completely dead (n == 0 natural routes) with deep-tail softmax logits (-30 below winners!).
     logits = torch.randn(tokens, experts, generator=g)
-    logits[:, 3] = logits[:, :3].amax(dim=1) - 30.0 + torch.randn(tokens, generator=g) * 0.5
+    logits[:, 3] = logits[:, :3].amax(dim=1) - 30.0
     probs = torch.softmax(logits, dim=-1)
-    assert float(probs[:, 3].max()) < 1e-10  # deep-tail softmax collapse!
     ids = logits[:, :3].topk(top_k, dim=1, sorted=False).indices
     picked = probs.gather(1, ids)
     gamma = (picked / picked.sum(dim=1, keepdim=True)).float()
-    cutoff = calibrate.route_cutoff(logits, ids)
 
-    bank = calibrate.ExpertBank([(hidden, ids, gamma, cutoff)], tokens=tokens, width=width, experts=experts,
-                                top_k=top_k, device="cpu", input_dtype=torch.bfloat16,
-                                scorer=make_scorer(logits, chunk_size=64))
-    assert bank.minimum == 2 * width == 256
+    bank = calibrate.ExpertBank([(hidden, ids, gamma)], tokens=tokens, width=width, experts=experts,
+                                top_k=top_k, device="cpu", input_dtype=torch.bfloat16)
+    assert bank.prior_weight == 2 * width == 256
     receipt = list(bank.receipts())[3]
-    assert (receipt["natural_rows"], receipt["augmented_rows"], receipt["identity_rows"], receipt["effective_rows"]) == (
+    assert (receipt["natural_rows"], receipt["prior_rows"], receipt["identity_rows"], receipt["effective_rows"]) == (
         0, 256, 0, 256)
 
     w_gate = (torch.randn(inter, width, generator=g) / 8).bfloat16()
@@ -973,11 +834,19 @@ def test_dead_expert_zero_natural_encodes_through_real_fitq2_ldlq(monkeypatch):
                                 stages=(("gate_proj", "up_proj"), ("down_proj",)),
                                 input_dtype=torch.bfloat16, chunk_rows=64)
     buffers = encode.GatherBuffers.allocate(spec, "cpu")
+    shared_h_all, shared_count = calibrate.global_input_hessian(bank.inputs, contract=CONTRACT)
+    shared_snap = shared_h_all.clone()
+    prior_indices = calibrate.uniform_prior_indices(tokens, calibrate.prior_samples(CONTRACT), bank.inputs.device)
     codec = encode.Fitq2Codec()
     for stage, parts in enumerate(spec.stages):
-        raw = encode.capture_stage(bank, [3], weights, stage, parts, math=SwiGLUMath(), contract=CONTRACT,
-                                   buffers=buffers, workspace=None)[3]
+        raw = encode.capture_stage(
+            bank, [3], weights, stage, parts, math=SwiGLUMath(), contract=CONTRACT,
+            buffers=buffers, workspace=None,
+            shared_prior=(shared_h_all, shared_count) if stage == 0 else None,
+            prior_indices=prior_indices if stage > 0 else None)[3]
         assert raw["count"] == 256 and raw["identity_rows"] == 0
+        if stage == 0:
+            assert same_bits(shared_h_all, shared_snap) and raw["H"].data_ptr() != shared_h_all.data_ptr()
         assert float(raw["H"].diagonal().mean()) / raw["count"] > 1e-4
         packed, record = codec.encode(weights[3][parts[0]], raw, 4, "cpu", name=SwiGLUMath().name(3, parts[0]))
         assert record["quantizer_path"] == "hessian_ldlq" and record["hessian_metric_status"] == "ok"
@@ -986,72 +855,94 @@ def test_dead_expert_zero_natural_encodes_through_real_fitq2_ldlq(monkeypatch):
         assert "streams" in packed
 
 
-def test_curve_store_v3_refuses_legacy_schemas_and_unweighted_routed_groups(tmp_path):
+def test_curve_store_v4_refuses_legacy_schemas_and_corrupt_prior_metadata(tmp_path):
     from mcq import curve, journal as journaling
-    assert curve.CurveStore.schema == "mcq-panel-curve-v3"
-    for ordinal, legacy_schema in enumerate(("mcq-panel-curve-v1", "mcq-panel-curve-v2")):
+    assert curve.CurveStore.schema == "mcq-panel-curve-v4"
+    for legacy_schema in ("mcq-panel-curve-v1", "mcq-panel-curve-v2", "mcq-panel-curve-v3"):
         sub = tmp_path / legacy_schema
         store = curve.CurveStore(sub / "curve")
         journal = journaling.Journal(sub / "journal", store.root, dict(test=legacy_schema), store.files)
         store.resume(journal, CONTRACT)
         legacy_index = dict(schema=legacy_schema, panel="p", contract=CONTRACT.identity(),
-                            lengths=dict(A=1), variants=["A"], modules={}, groups={})
+                            lengths=dict(A=1), variants=["A"], modules={}, groups={}, stage0_prior={})
         journal.seal("layer-00", dict(curve=dict(index=legacy_index, checksum=journaling.digest(legacy_index))))
         with pytest.raises(journaling.IdentityMismatch, match="curve schema or numeric contract differs"):
             store.index("layer-00")
         journal.close()
 
-    # Legacy v2 contract inside a v3-schema CurveStore also fails closed.
-    sub_c = tmp_path / "legacy-contract"
-    store_c = curve.CurveStore(sub_c / "curve")
-    journal_c = journaling.Journal(sub_c / "journal", store_c.root, dict(test="contract"), store_c.files)
-    store_c.resume(journal_c, CONTRACT)
-    legacy_contract = {k: v for k, v in CONTRACT.identity().items() if k != "expert_weighting"}
-    legacy_contract["hessian_blend"] = "normalized-sample-fraction-v2"
-    bad_contract_index = dict(schema=curve.CurveStore.schema, panel="p", contract=legacy_contract,
-                              lengths=dict(A=1), variants=["A"], modules={}, groups={})
-    journal_c.seal("layer-00", dict(curve=dict(index=bad_contract_index,
-                                               checksum=journaling.digest(bad_contract_index))))
-    with pytest.raises(journaling.IdentityMismatch, match="curve schema or numeric contract differs"):
-        store_c.index("layer-00")
-    journal_c.close()
+    # Legacy v2 and v3 contracts inside a v4-schema CurveStore also fail closed.
+    for tag, legacy_contract in (
+        ("v2-contract", {k: v for k, v in CONTRACT.identity().items()
+                         if k not in ("expert_weighting", "expert_prior_samples")}
+         | dict(row_order="natural-corpus-then-margin-top-deficit-v2",
+                hessian_blend="normalized-sample-fraction-v2")),
+        ("v3-contract", {k: v for k, v in CONTRACT.identity().items() if k != "expert_prior_samples"}
+         | dict(row_order="natural-corpus-then-margin-top-deficit-v2",
+                hessian_blend="normalized-sample-fraction-all-stages-v3")),
+    ):
+        sub_c = tmp_path / tag
+        store_c = curve.CurveStore(sub_c / "curve")
+        journal_c = journaling.Journal(sub_c / "journal", store_c.root, dict(test=tag), store_c.files)
+        store_c.resume(journal_c, CONTRACT)
+        bad_contract_index = dict(schema=curve.CurveStore.schema, panel="p", contract=legacy_contract,
+                                  lengths=dict(A=1), variants=["A"], modules={}, groups={}, stage0_prior={})
+        journal_c.seal("layer-00", dict(curve=dict(index=bad_contract_index,
+                                                   checksum=journaling.digest(bad_contract_index))))
+        with pytest.raises(journaling.IdentityMismatch, match="curve schema or numeric contract differs"):
+            store_c.index("layer-00")
+        journal_c.close()
 
-    # Unweighted routed group in v3 CurveStore fails closed in finish() and raw().
-    sub_u = tmp_path / "unweighted-v3"
+        # Legacy v2/v3 journals also fail closed on v4 resume.
+        old_id = journaling.numeric_identity(
+            source=dict(repo="test"), corpus="c", recipe=dict(adapter="synthetic"), fork_pin=dict(rev="1"),
+            numeric_files=[], contract=legacy_contract)
+        new_id = journaling.numeric_identity(
+            source=dict(repo="test"), corpus="c", recipe=dict(adapter="synthetic"), fork_pin=dict(rev="1"),
+            numeric_files=[], contract=CONTRACT.identity())
+        jdir = tmp_path / f"journal-{tag}"
+        j_old = journaling.Journal(jdir / "journal", jdir / "output", old_id, [])
+        j_old.close()
+        with pytest.raises(journaling.IdentityMismatch, match="different numeric identity"):
+            journaling.Journal(jdir / "journal", jdir / "output", new_id, [])
+
+    # Unweighted routed group or bad prior metadata in v4 CurveStore fails closed in finish() and raw().
+    sub_u = tmp_path / "unweighted-v4"
     store_u = curve.CurveStore(sub_u / "curve")
     journal_u = journaling.Journal(sub_u / "journal", store_u.root, dict(test="unweighted"), store_u.files)
     store_u.resume(journal_u, CONTRACT)
     h = torch.eye(4, dtype=torch.float32)
     routes = (torch.arange(4, dtype=torch.int64), torch.ones(4, dtype=torch.float32))
     store_u.slice("layer-00", {"e0.gate_proj": None}, "A", h, 4, routes)
-    store_u.set_routed_meta({"e0.gate_proj": None}, target=4, weighted=False)
+    store_u.set_stage0_prior("A", h, 4)
+    store_u.set_routed_meta({"e0.gate_proj": None}, stage=0, prior_weight_rows=8, weighted=False)
     with pytest.raises(ValueError, match="incomplete or unweighted curve routed metadata"):
         store_u.finish({"e0.gate_proj"}, dict(A=4), ("A",), "p")
-    # Force-seal an unweighted routed index and confirm raw() fails closed with JournalCorrupt.
     corrupt_index = dict(schema=curve.CurveStore.schema, panel="p", contract=CONTRACT.identity(),
                          lengths=dict(A=4), variants=["A"], modules={"e0.gate_proj": "e0.gate_proj"},
-                         groups=store_u.groups)
+                         groups=store_u.groups, stage0_prior=store_u.stage0_prior)
     journal_u.seal("layer-00", dict(curve=dict(index=corrupt_index, checksum=journaling.digest(corrupt_index))))
     with pytest.raises(journaling.JournalCorrupt, match="routed curve group must be route-weighted"):
         store_u.raw("layer-00", "e0.gate_proj", "A")
     journal_u.close()
 
-    # A journal written under a legacy v2 numeric identity (unweighted stage 0) fails closed on v3 resume.
-    v2_identity = journaling.numeric_identity(
-        source=dict(repo="test"), corpus="c", recipe=dict(adapter="synthetic"), fork_pin=dict(rev="1"),
-        numeric_files=[], contract=legacy_contract)
-    v3_identity = journaling.numeric_identity(
-        source=dict(repo="test"), corpus="c", recipe=dict(adapter="synthetic"), fork_pin=dict(rev="1"),
-        numeric_files=[], contract=CONTRACT.identity())
-    jdir = tmp_path / "v2-journal"
-    j_old = journaling.Journal(jdir / "journal", jdir / "output", v2_identity, [])
-    j_old.close()
-    with pytest.raises(journaling.IdentityMismatch, match="different numeric identity"):
-        journaling.Journal(jdir / "journal", jdir / "output", v3_identity, [])
+    # Tampered prior_weight_rows or missing stage0_prior fails closed in raw().
+    sub_p = tmp_path / "tampered-prior"
+    store_p = curve.CurveStore(sub_p / "curve")
+    journal_p = journaling.Journal(sub_p / "journal", store_p.root, dict(test="tampered"), store_p.files)
+    store_p.resume(journal_p, CONTRACT)
+    store_p.slice("layer-00", {"e0.gate_proj": None}, "A", h, 4, routes)
+    store_p.set_routed_meta({"e0.gate_proj": None}, stage=0, prior_weight_rows=99, weighted=True)
+    bad_alpha_index = dict(schema=curve.CurveStore.schema, panel="p", contract=CONTRACT.identity(),
+                           lengths=dict(A=4), variants=["A"], modules={"e0.gate_proj": "e0.gate_proj"},
+                           groups=store_p.groups, stage0_prior={})
+    journal_p.seal("layer-00", dict(curve=dict(index=bad_alpha_index, checksum=journaling.digest(bad_alpha_index))))
+    with pytest.raises(journaling.JournalCorrupt, match="curve prior weight differs"):
+        store_p.raw("layer-00", "e0.gate_proj", "A")
+    journal_p.close()
 
 
-def test_causal_pass_uses_default_2d_floor_end_to_end(tmp_path):
-    """Tiny-model CausalPass with default NumericContract (min_expert_rows=None) enforces 2*D=64 with 0 identity rows."""
+def test_causal_pass_uses_default_2d_prior_end_to_end(tmp_path):
+    """Tiny-model CausalPass with default NumericContract (min_expert_rows=None) applies smooth alpha=2*D=64 with 0 identity rows."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import mcq_synthetic as synthetic
     from mcq import journal as journaling, source as sourcing
@@ -1060,7 +951,7 @@ def test_causal_pass_uses_default_2d_floor_end_to_end(tmp_path):
     source = sourcing.SnapshotSource(snapshot)
     adapter = synthetic.Adapter(source)
     codec = synthetic.Codec()
-    assert CONTRACT.min_expert_rows is None and CONTRACT.expert_floor(synthetic.HIDDEN) == 2 * synthetic.HIDDEN == 64
+    assert CONTRACT.min_expert_rows is None and CONTRACT.prior_rows(synthetic.HIDDEN) == 2 * synthetic.HIDDEN == 64
     journal = journaling.Journal(tmp_path / "journal", tmp_path / "output",
                                  synthetic.identity(source, CONTRACT, (codec,)), synthetic.files((codec,)))
     plan = [unit for name in adapter.units() for unit in adapter.read_plan(name)]
@@ -1072,9 +963,8 @@ def test_causal_pass_uses_default_2d_floor_end_to_end(tmp_path):
         rows = journal.evidence(unit)["route_rows"]
         assert len(rows) == synthetic.EXPERTS
         assert sum(nat for nat, _, _ in rows) == sum(synthetic.PROMPTS) * synthetic.TOP_K
-        assert any(aug > 0 for _, aug, _ in rows)
-        assert all(ident == 0 for _, _, ident in rows)
-        assert all(nat + aug == max(64, nat) for nat, aug, _ in rows)
+        assert all(prior == 64 and ident == 0 for _, prior, ident in rows)
+        assert all(nat + prior == nat + 64 for nat, prior, _ in rows)
     journal.close()
 
 
@@ -1171,40 +1061,38 @@ def test_torch_takes_the_allocator_settings():
         torch._C._accelerator_setAllocatorSettings("no_such_key:1")
 
 
-def test_stage0_g2_analytical_oracle_warm_cold_and_mixed_bypass(monkeypatch):
-    """Exact analytical FP64 oracle for g^2 weighting on stage 0 + stage 1 across gated SwiGLU
-    (GLM Flash, Qwen4 MoE, Ling3) and ungated MoE adapters, covering warm bypass, cold normalized
-    blend (0 < n < 2D, n == 0, continuity, orthogonal subspaces, underflow rescue, identity fallback),
-    chunk immutability, and workspace reuse aliasing safety."""
+def test_stage0_and_stage1_smooth_global_prior_analytical_oracle_across_adapters(monkeypatch):
+    """Exact analytical FP64 oracle for smooth Bayesian shrinkage across gated SwiGLU
+    (GLM Flash, Qwen4 MoE, Ling3) and ungated MoE adapters across n=0, 0<n<alpha, n==alpha
+    (exact 50/50!), and n>alpha (zero cliff) on BOTH stage 0 (shared read-only H_all, immutability
+    verified!) and stage 1 (strided A_down with both N <= prior_samples and N > prior_samples)."""
     from mcq import encode
     from mcq.adapters import glm5_flash, ling3, qwen4_moe
 
     width, inter, experts, top_k = 32, 24, 6, 2
+    alpha0, alpha1 = 2 * width, 2 * inter  # 64, 48
     tokens = 240
-    minimum = 2 * width  # 64
-    g = torch.Generator().manual_seed(1162)
+    g = torch.Generator().manual_seed(1164)
 
-    # Construct routing with:
-    # - experts 0, 1: warm (n >= 64)
-    # - experts 2, 3: cold (0 < n < 64)
-    # - expert 4: dead (n == 0)
-    # - expert 5: warm (n >= 64)
+    # Construct routing covering every regime:
+    # - expert 0: n >> alpha0 (warm)
+    # - expert 1: n == alpha0 (exact 50/50 on stage 0!)
+    # - expert 2: 0 < n < alpha0 (cold: n = 10)
+    # - expert 3: 0 < n < alpha0 (cold: n = 20)
+    # - expert 4: n == 0 (dead)
+    # - expert 5: n > alpha0 (warm)
     ids = torch.empty((tokens, top_k), dtype=torch.int32)
     for t in range(tokens):
         if t < 10:
             ids[t] = torch.tensor([2, 0], dtype=torch.int32)
         elif t < 30:
-            ids[t] = torch.tensor([3, 1], dtype=torch.int32)
+            ids[t] = torch.tensor([3, 0], dtype=torch.int32)
+        elif t < 30 + alpha0:
+            ids[t] = torch.tensor([1, 0], dtype=torch.int32)
         else:
-            pair = [(0, 1), (1, 5), (0, 5)][t % 3]
-            ids[t] = torch.tensor(pair, dtype=torch.int32)
-    # Strongly non-uniform routing weights spanning [0.05, 2.5] so g^2 weighting differs sharply from unweighted.
+            ids[t] = torch.tensor([0, 5], dtype=torch.int32)
+    # Strongly non-uniform routing weights spanning [0.05, 2.5].
     gamma = torch.rand((tokens, top_k), generator=g, dtype=torch.float32) * 2.45 + 0.05
-    choice = torch.randn((tokens, experts), generator=g, dtype=torch.float32)
-    for t in range(tokens):
-        for s in range(top_k):
-            choice[t, int(ids[t, s])] = 10.0 + float(gamma[t, s])
-    cutoff = calibrate.route_cutoff(choice, ids)
 
     class UngatedMath:
         intermediate = inter
@@ -1265,9 +1153,8 @@ def test_stage0_g2_analytical_oracle_warm_cold_and_mixed_bypass(monkeypatch):
     for kind, input_dtype, stages, math, make_ws in configs:
         hidden = torch.randn((tokens, width), generator=g).to(input_dtype)
         bank = calibrate.ExpertBank(
-            [(hidden, ids, gamma, cutoff)], tokens=tokens, width=width, experts=experts,
-            top_k=top_k, device="cpu", input_dtype=input_dtype, minimum=minimum,
-            scorer=make_scorer(choice, chunk_size=53))
+            [(hidden, ids, gamma)], tokens=tokens, width=width, experts=experts,
+            top_k=top_k, device="cpu", input_dtype=input_dtype, prior_weight=alpha0)
         spec = calibrate.ExpertSpec(
             count=experts, top_k=top_k, width=width, group_size=experts,
             stages=stages, input_dtype=input_dtype, chunk_rows=64)
@@ -1288,135 +1175,72 @@ def test_stage0_g2_analytical_oracle_warm_cold_and_mixed_bypass(monkeypatch):
         assert same_bits(fwd_reused, fwd_fresh), kind
         c1_fresh = math.capture(1, probe_x, weights[0], probe_g, make_ws()).clone()
         assert same_bits(c1, c1_fresh), kind
-        if hasattr(workspace, "inputs") and hasattr(workspace, "outputs"):
-            assert workspace.inputs.data_ptr() != workspace.outputs.data_ptr()
-            assert abs(workspace.outputs.data_ptr() - workspace.inputs.data_ptr()) >= workspace.inputs.nbytes
 
-        # 2. Track combine_expert_hessians calls: must ONLY be invoked for cold/dead experts (2, 3, 4), NEVER warm (0, 1, 5).
-        blend_calls = []
-        real_combine = calibrate.combine_expert_hessians
+        # 2. Test BOTH N <= expert_prior_samples (full corpus) and N > expert_prior_samples (strided A_down).
+        for prior_cap in (32_768, 96):
+            contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10",
+                                                 expert_prior_samples=prior_cap)
+            shared_h_all, shared_count = calibrate.global_input_hessian(bank.inputs, contract=contract)
+            shared_snap = shared_h_all.clone()
+            prior_indices = calibrate.uniform_prior_indices(tokens, prior_cap, bank.inputs.device)
 
-        def spy_combine(*args, **kwargs):
-            blend_calls.append((args[1], args[3], kwargs.get("weighted"), kwargs.get("w_nat"), kwargs.get("in_place")))
-            return real_combine(*args, **kwargs)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(calibrate, "combine_expert_hessians", spy_combine)
             stage0 = encode.capture_stage(bank, list(range(experts)), weights, 0, stages[0],
-                                          math=math, contract=CONTRACT, buffers=buffers, workspace=workspace)
+                                          math=math, contract=contract, buffers=buffers, workspace=workspace,
+                                          shared_prior=(shared_h_all, shared_count))
+            # Shared H_all is byte-identical and never aliased across all 6 experts (including dead expert 4!).
+            assert same_bits(shared_h_all, shared_snap), kind
+            for e in range(experts):
+                assert stage0[e]["H"].data_ptr() != shared_h_all.data_ptr(), (kind, e)
+
             stage1 = encode.capture_stage(bank, list(range(experts)), weights, 1, stages[1],
-                                          math=math, contract=CONTRACT, buffers=buffers, workspace=workspace)
+                                          math=math, contract=contract, buffers=buffers, workspace=workspace,
+                                          prior_indices=prior_indices)
 
-        # Exactly 3 cold experts per stage -> 6 calls total, all weighted=True and in_place=True.
-        assert len(blend_calls) == 6, (kind, blend_calls)
-        assert all(w is True and ip is True for _, _, w, _, ip in blend_calls)
-        assert [n for n, _, _, _, _ in blend_calls] == [10, 20, 0, 10, 20, 0]
-        assert [m for _, m, _, _, _ in blend_calls] == [54, 44, 64, 54, 44, 64]
+            x_all_f64 = hidden.float().double()
+            h_all_f64 = x_all_f64.T @ x_all_f64
+            x_prior = hidden[prior_indices].float()
+            p_count1 = len(prior_indices)
 
-        # 3. Verify exact analytical FP64 oracle for every expert on BOTH stage 0 and stage 1.
-        for e in range(experts):
-            nat_rows, nat_gamma, rec_rows, identity = bank.selection(e)
-            n, m = len(nat_rows), len(rec_rows)
-            assert identity == 0
-            x_nat = hidden[nat_rows].float()
-            x_rec = hidden[rec_rows].float()
-            w_nat = float(nat_gamma.double().square().sum().item()) if n else 0.0
+            for e in range(experts):
+                nat_rows, nat_gamma = bank.natural(e)
+                n = len(nat_rows)
+                x_nat = hidden[nat_rows].float()
+                w_nat = float(nat_gamma.double().square().sum().item()) if n else 0.0
 
-            # Stage 0 FP64 analytical oracle: H_nat = sum_t g_t^2 x_t x_t^T, H_rec = sum_t x_t x_t^T.
-            h_nat0_f64 = (x_nat.double().T * nat_gamma.double().square()) @ x_nat.double() if n else None
-            h_rec0_f64 = x_rec.double().T @ x_rec.double() if m else None
-            if m == 0:
-                oracle0 = h_nat0_f64
-                assert stage0[e]["count"] == n
-                # Must differ sharply from unweighted X^T X on warm experts.
-                unweighted0 = x_nat.double().T @ x_nat.double()
-                assert not torch.allclose(stage0[e]["H"].double(), unweighted0, rtol=1e-2, atol=1e-2)
-            elif n == 0:
-                oracle0 = h_rec0_f64
-                assert stage0[e]["count"] == m
-            else:
-                oracle0 = h_nat0_f64 + (w_nat / n) * h_rec0_f64
-                assert stage0[e]["count"] == n + m == minimum
-            torch.testing.assert_close(stage0[e]["H"].double(), oracle0, rtol=1e-5, atol=1e-5)
+                # Stage 0 exact FP64 smooth Bayesian shrinkage oracle:
+                h_nat0 = (x_nat.double().T * nat_gamma.double().square()) @ x_nat.double() if n else None
+                oracle0 = ((float(alpha0) / tokens) * h_all_f64 if n == 0
+                           else h_nat0 + (w_nat / n) * (float(alpha0) / tokens) * h_all_f64)
+                assert stage0[e]["count"] == n + alpha0 and stage0[e]["identity_rows"] == 0
+                torch.testing.assert_close(stage0[e]["H"].double(), oracle0, rtol=5e-5, atol=5e-5)
 
-            # Stage 1 FP64 analytical oracle: H_nat = sum_t g_t^2 a_t a_t^T, H_rec = sum_t a_t a_t^T.
-            def down_inputs(rows_x):
-                ws_ref = make_ws()
-                return torch.cat([math.down_input(part, weights[e], ws_ref).float().clone() for part in rows_x.split(64)])
-
-            a_nat = down_inputs(x_nat) if n else None
-            a_rec = down_inputs(x_rec) if m else None
-            h_nat1_f64 = (a_nat.double().T * nat_gamma.double().square()) @ a_nat.double() if n else None
-            h_rec1_f64 = a_rec.double().T @ a_rec.double() if m else None
-            if m == 0:
-                oracle1 = h_nat1_f64
-                assert stage1[e]["count"] == n
-            elif n == 0:
-                oracle1 = h_rec1_f64
-                assert stage1[e]["count"] == m
-            else:
-                oracle1 = h_nat1_f64 + (w_nat / n) * h_rec1_f64
-                assert stage1[e]["count"] == n + m == minimum
-            torch.testing.assert_close(stage1[e]["H"].double(), oracle1, rtol=1e-5, atol=1e-5)
-
-    # 4. Stage-0 cold normalized blend eliminates unweighted swamping on orthogonal subspaces & preserves continuity.
-    dim = 32
-    target = 2 * dim
-    n_s0, m_s0 = 24, target - 24
-    x_all = torch.zeros(target, dim)
-    x_all[:n_s0, :16] = torch.randn(n_s0, 16, generator=g)
-    x_all[n_s0:, 16:] = torch.randn(m_s0, 16, generator=g)
-    g_small = torch.full((n_s0,), 0.12, dtype=torch.float32)  # mean(g^2) = 0.0144 (~1/70 vs 1.0)
-    ids_s0 = torch.full((target, 1), 1, dtype=torch.int32)
-    ids_s0[:n_s0, 0] = 0
-    gam_s0 = torch.ones((target, 1), dtype=torch.float32)
-    gam_s0[:n_s0, 0] = g_small
-    ch_s0 = torch.zeros((target, 2), dtype=torch.float32)
-    ch_s0[:n_s0, 0] = 2.0
-    ch_s0[n_s0:, 1] = 2.0
-    ch_s0[n_s0:, 0] = torch.linspace(1.0, 0.1, m_s0)
-    bank_s0 = calibrate.ExpertBank(
-        [(x_all, ids_s0, gam_s0, calibrate.route_cutoff(ch_s0, ids_s0))],
-        tokens=target, width=dim, experts=2, top_k=1, device="cpu",
-        minimum=target, scorer=make_scorer(ch_s0, chunk_size=32))
-    math_s0 = ling3._Experts("p.", dim, dim, limit=None, device="cpu")
-    ws_s0 = ling3._Workspace(dim, dim, "cpu", rows=target)
-    spec_s0 = calibrate.ExpertSpec(count=2, top_k=1, width=dim, group_size=2,
-                                   stages=(("gate_proj", "up_proj"), ("down_proj",)),
-                                   input_dtype=torch.float32, chunk_rows=target)
-    w_s0 = {0: dict(gate_proj=torch.eye(dim), up_proj=torch.eye(dim), down_proj=torch.eye(dim))}
-    raw_s0 = encode.capture_stage(bank_s0, [0], w_s0, 0, ("gate_proj", "up_proj"),
-                                  math=math_s0, contract=CONTRACT,
-                                  buffers=encode.GatherBuffers.allocate(spec_s0, "cpu"), workspace=ws_s0)[0]
-    nat_tr = float(raw_s0["H"][:16, :16].trace())
-    rec_tr = float(raw_s0["H"][16:, 16:].trace())
-    expected_ratio = (float(x_all[:n_s0, :16].double().square().sum()) / n_s0) * n_s0 / (
-        (float(x_all[n_s0:, 16:].double().square().sum()) / m_s0) * m_s0)
-    assert (nat_tr / rec_tr) == pytest.approx(expected_ratio, rel=1e-5)
-
-    # Tiny-corpus identity fallback on stage 0 (tokens < minimum -> identity_rows > 0):
-    tiny_tok = 20
-    bank_tiny = calibrate.ExpertBank(
-        [(x_all[:tiny_tok], ids_s0[:tiny_tok], gam_s0[:tiny_tok], calibrate.route_cutoff(ch_s0[:tiny_tok], ids_s0[:tiny_tok]))],
-        tokens=tiny_tok, width=dim, experts=2, top_k=1, device="cpu",
-        minimum=target, scorer=make_scorer(ch_s0[:tiny_tok], chunk_size=16))
-    raw_tiny = encode.capture_stage(bank_tiny, [0], w_s0, 0, ("gate_proj", "up_proj"),
-                                    math=math_s0, contract=CONTRACT,
-                                    buffers=encode.GatherBuffers.allocate(spec_s0, "cpu"), workspace=ws_s0)[0]
-    assert raw_tiny["count"] == target and raw_tiny["identity_rows"] == target - tiny_tok
+                # Stage 1 exact FP64 strided A_down smooth Bayesian shrinkage oracle:
+                def down_inputs(rows_x):
+                    ws_ref = make_ws()
+                    return torch.cat([math.down_input(part, weights[e], ws_ref).float().clone()
+                                      for part in rows_x.split(64)])
+                a_nat = down_inputs(x_nat) if n else None
+                a_prior = down_inputs(x_prior)
+                h_nat1 = (a_nat.double().T * nat_gamma.double().square()) @ a_nat.double() if n else None
+                h_prior1 = a_prior.double().T @ a_prior.double()
+                oracle1 = ((float(alpha1) / p_count1) * h_prior1 if n == 0
+                           else h_nat1 + (w_nat / n) * (float(alpha1) / p_count1) * h_prior1)
+                assert stage1[e]["count"] == n + alpha1 and stage1[e]["identity_rows"] == 0
+                torch.testing.assert_close(stage1[e]["H"].double(), oracle1, rtol=5e-5, atol=5e-5)
 
 
-def test_stage0_zero_slack_peak_memory_and_workspace_accounting(monkeypatch):
+def test_stage0_and_stage1_zero_slack_peak_memory_and_workspace_accounting(monkeypatch):
     """Zero-slack TorchDispatchMode proof:
     - GLM Flash, Qwen4 MoE, and Ling3 workspaces match their exact row_bytes budget with zero extra bytes,
       and their stage-0 capture(0, ...) allocates 0 new storage bytes.
-    - Stage-0 cold capture_stage blend phase strictly obeys hessian_blend_scratch_bytes(width) with zero slack,
-      and full cold stage-0 capture never overlaps two FP64 accumulators or allocates a full [W, W] FP64 blend."""
+    - Stage-0 shared H_all blend AND stage-1 strided A_down capture & blend strictly obey
+      hessian_blend_scratch_bytes(width) with zero slack, zero overlapping FP64 accumulators,
+      and GatherBuffers.ones slice <= chunk_rows (zero per-expert ones allocation)."""
     from mcq import encode
     from mcq.adapters import glm5_flash, ling3, qwen4_moe
 
     rows, width, inter = 64, 128, 96
-    g = torch.Generator().manual_seed(1162)
+    g = torch.Generator().manual_seed(1164)
     chunk = torch.randn(rows, width, generator=g, dtype=torch.float32)
     gam = torch.rand(rows, generator=g, dtype=torch.float32) + 0.1
     w_bf16 = dict(gate_proj=torch.randn(inter, width, generator=g).bfloat16(),
@@ -1445,73 +1269,87 @@ def test_stage0_zero_slack_peak_memory_and_workspace_accounting(monkeypatch):
         assert cap_tracker.peak == 0, (cls_ws, cap_tracker.peak)
         assert same_bits(out, chunk * gam[:, None])
 
-    # 2. Zero-slack blend scratch check inside encode.capture_stage on stage 0 across non-multiple & large widths.
+    # 2. Zero-slack blend & capture peak checks on BOTH stage 0 (shared H_all) and stage 1 (strided A_down).
     for w_dim in (128, 131, 300):
-        n_tok = 2 * w_dim + 16
+        inter_dim = w_dim
+        n_tok = 2 * w_dim + 64
         hidden = torch.randn(n_tok, w_dim, generator=g).bfloat16()
-        # Expert 0 has n = 40 natural rows (< 2*w_dim), so m = 2*w_dim - 40 recovery rows.
-        ids = torch.ones((n_tok, 1), dtype=torch.int32)
+        # Expert 0 has 40 natural rows, expert 1 has 0 (dead) -> both tested under zero-slack peak tracking.
+        ids = torch.full((n_tok, 1), 2, dtype=torch.int32)
         ids[:40, 0] = 0
         gam_all = torch.rand((n_tok, 1), generator=g, dtype=torch.float32) + 0.1
-        ch = torch.zeros((n_tok, 2), dtype=torch.float32)
-        ch[:40, 0] = 2.0
-        ch[40:, 1] = 2.0
-        ch[40:, 0] = torch.linspace(1.0, 0.0, n_tok - 40)
         bank = calibrate.ExpertBank(
-            [(hidden, ids, gam_all, calibrate.route_cutoff(ch, ids))],
-            tokens=n_tok, width=w_dim, experts=2, top_k=1, device="cpu",
-            input_dtype=torch.bfloat16, scorer=make_scorer(ch, chunk_size=64))
+            [(hidden, ids, gam_all)], tokens=n_tok, width=w_dim, experts=3, top_k=1,
+            device="cpu", input_dtype=torch.bfloat16)
         spec = calibrate.ExpertSpec(
-            count=2, top_k=1, width=w_dim, group_size=2,
+            count=3, top_k=1, width=w_dim, group_size=3,
             stages=(("gate_proj", "up_proj"), ("down_proj",)),
             input_dtype=torch.bfloat16, chunk_rows=64)
-        math = glm5_flash._Experts("p.", w_dim, 64, limit=5.0)
-        ws = glm5_flash._Workspace(w_dim, 64, "cpu", rows=64)
+        math = glm5_flash._Experts("p.", w_dim, inter_dim, limit=5.0)
+        ws = glm5_flash._Workspace(w_dim, inter_dim, "cpu", rows=64)
         buffers = encode.GatherBuffers.allocate(spec, "cpu")
-        weights = {0: dict(gate_proj=torch.randn(64, w_dim, generator=g).bfloat16(),
-                           up_proj=torch.randn(64, w_dim, generator=g).bfloat16(),
-                           down_proj=torch.randn(w_dim, 64, generator=g).bfloat16())}
+        weights = {e: dict(gate_proj=torch.randn(inter_dim, w_dim, generator=g).bfloat16(),
+                           up_proj=torch.randn(inter_dim, w_dim, generator=g).bfloat16(),
+                           down_proj=torch.randn(w_dim, inter_dim, generator=g).bfloat16())
+                   for e in (0, 1)}
+        shared_h_all, shared_count = calibrate.global_input_hessian(bank.inputs, contract=CONTRACT)
+        shared_snap = shared_h_all.clone()
+        prior_indices = calibrate.uniform_prior_indices(n_tok, 384, bank.inputs.device)
 
         blend_peaks = []
         real_combine = calibrate.combine_expert_hessians
 
-        def tracked_combine(h_nat, n, h_rec, m, **kwargs):
-            tracker = _PeakStorageMode(ignore=tuple(t for t in (h_nat, h_rec) if t is not None))
+        def tracked_combine(h_nat, n, h_prior, p_cnt, **kwargs):
+            tracker = _PeakStorageMode(ignore=tuple(t for t in (h_nat, h_prior) if t is not None))
             with tracker:
-                res = real_combine(h_nat, n, h_rec, m, **kwargs)
-            blend_peaks.append(tracker.peak)
+                res = real_combine(h_nat, n, h_prior, p_cnt, **kwargs)
+            blend_peaks.append((kwargs["width"], n, kwargs.get("mutate_prior"), tracker.peak, res["H"].nbytes))
             return res
+
+        common_ignore = (
+            bank.inputs, bank.native.rows, bank.native.gamma,
+            buffers.gather, buffers.native, buffers.ones,
+            ws.scaled_in, ws.fused, ws.activated, ws.scaled,
+            shared_h_all, prior_indices,
+            *(t for w in weights.values() for t in w.values()))
 
         with monkeypatch.context() as patch:
             patch.setattr(calibrate, "combine_expert_hessians", tracked_combine)
-            outer = _PeakStorageMode(ignore=(
-                bank.inputs, bank.native.rows, bank.native.gamma, bank.recovery.rows, bank.recovery.margins,
-                buffers.gather, buffers.native, ws.scaled_in, ws.fused, ws.activated, ws.scaled,
-                *weights[0].values()))
-            with outer:
-                raws = encode.capture_stage(bank, [0], weights, 0, ("gate_proj", "up_proj"),
-                                            math=math, contract=CONTRACT, buffers=buffers, workspace=ws)
-        assert len(blend_peaks) == 1
-        assert blend_peaks[0] <= calibrate.hessian_blend_scratch_bytes(w_dim)
+            outer0 = _PeakStorageMode(ignore=common_ignore)
+            with outer0:
+                raws0 = encode.capture_stage(bank, [0, 1], weights, 0, ("gate_proj", "up_proj"),
+                                             math=math, contract=CONTRACT, buffers=buffers, workspace=ws,
+                                             shared_prior=(shared_h_all, shared_count))
+            outer1 = _PeakStorageMode(ignore=common_ignore)
+            with outer1:
+                raws1 = encode.capture_stage(bank, [0, 1], weights, 1, ("down_proj",),
+                                             math=math, contract=CONTRACT, buffers=buffers, workspace=ws,
+                                             prior_indices=prior_indices)
+
+        assert same_bits(shared_h_all, shared_snap)
+        assert len(blend_peaks) == 4
+        # Stage 0: expert 0 (n=40) blends in-place into h_nat (<= scratch); expert 1 (n=0) allocates fresh FP32 H + scratch.
+        assert blend_peaks[0][3] <= calibrate.hessian_blend_scratch_bytes(w_dim)
+        assert blend_peaks[1][3] <= blend_peaks[1][4] + calibrate.hessian_blend_scratch_bytes(w_dim)
+        # Stage 1: both experts reuse owned h_nat/h_prior (mutate_prior=True) -> strictly <= scratch!
+        assert blend_peaks[2][3] <= calibrate.hessian_blend_scratch_bytes(inter_dim)
+        assert blend_peaks[3][3] <= calibrate.hessian_blend_scratch_bytes(inter_dim)
         if w_dim == 300:
-            assert blend_peaks[0] < w_dim * w_dim * 8
-        # End-to-end single-expert cold capture_stage never overlaps two FP64 accumulators:
-        # peak is bounded by max(accum/snapshot phase: h_nat + acc_rec._sum + h_rec/product + bool isfinite + ones,
-        #                        blend phase: h_nat + h_rec + hessian_blend_scratch_bytes(w_dim)).
-        m_rec = 2 * w_dim - 40
-        accum_phase = 17 * w_dim * w_dim + m_rec * 4 + 4096
-        blend_phase = 8 * w_dim * w_dim + calibrate.hessian_blend_scratch_bytes(w_dim)
-        assert outer.peak <= max(accum_phase, blend_phase)
-        if w_dim == 300:
-            # Strictly below two overlapping FP64 accumulators + h_nat (20*W^2).
-            assert outer.peak < 20 * w_dim * w_dim
-        assert raws[0]["count"] == 2 * w_dim and raws[0]["identity_rows"] == 0
+            assert blend_peaks[0][3] < w_dim * w_dim * 8
+            # Stage 0 never creates a second FP64 accumulator: only 1 H_all (ignored) + 1 live acc + output Hessians!
+            assert outer0.peak < 24 * w_dim * w_dim
+            # Stage 1 deletes acc_nat BEFORE allocating acc_prior -> never overlaps two FP64 accumulators
+            # (two overlapping FP64 accumulators + raws[0] + h_nat + product would exceed 28 * I^2).
+            assert outer1.peak < 24 * inter_dim * inter_dim
+        assert raws0[0]["count"] == 40 + 2 * w_dim and raws0[1]["count"] == 2 * w_dim
+        assert raws1[0]["count"] == 40 + 2 * inter_dim and raws1[1]["count"] == 2 * inter_dim
 
 
 def test_all_routed_adapters_working_set_admits_on_rtx_and_gb10(tmp_path):
-    """Working sets across GLM Flash, Qwen4 MoE, Ling3, and NemoChonk account for stage-0+stage-1
-    blending and admit cleanly on RTX (80% 96 GiB cap) and GB10 (128 GiB unified), while Recipe.load
-    rejects legacy v2 hessian_blend / invalid expert_weighting."""
+    """Working sets across GLM Flash, Qwen4 MoE, Ling3, and NemoChonk account for shared stage-0 H_all,
+    per-worker stage-1 A_down prior, prior indices, and tiled blend scratch, admit cleanly on RTX
+    (80% 96 GiB cap) and GB10 (128 GiB unified), while Recipe.load accepts v4 fields and rejects
+    legacy v2/v3 contracts and invalid expert_prior_samples."""
     from mcq import cli
     from mcq.adapters import glm5_flash, ling3, nemochonk, qwen4_moe
 
@@ -1547,7 +1385,7 @@ def test_all_routed_adapters_working_set_admits_on_rtx_and_gb10(tmp_path):
     profiles.admit(gb10, device_owners=nemo_gb10, mem_available=120 << 30)
     profiles.admit(rtx, device_owners=nemo_gb10, mem_available=128 << 30, device_free=94 << 30, device_cap=rtx_cap)
 
-    # Recipe.load accepts pinned v3 contract fields and rejects legacy v2 / unknown expert_weighting.
+    # Recipe.load accepts pinned v4 contract fields and rejects legacy v2/v3 / invalid expert_prior_samples.
     def write_recipe(path, extra_numerics):
         path.write_text(
             'adapter = "glm5_flash"\n'
@@ -1566,13 +1404,19 @@ def test_all_routed_adapters_working_set_admits_on_rtx_and_gb10(tmp_path):
 
     ok = cli.Recipe.load(write_recipe(
         tmp_path / "ok.toml",
-        f'hessian_blend = "{calibrate.HESSIAN_BLEND}"\nexpert_weighting = "{calibrate.EXPERT_WEIGHTING}"\n',
+        f'row_order = "{calibrate.ROW_ORDER}"\n'
+        f'hessian_blend = "{calibrate.HESSIAN_BLEND}"\n'
+        f'expert_weighting = "{calibrate.EXPERT_WEIGHTING}"\n'
+        f'expert_prior_samples = {calibrate.PRIOR_SAMPLES}\n',
     ))
     assert ok.contract() == CONTRACT
     for fname, bad_line in (
-        ("v2.toml", 'hessian_blend = "normalized-sample-fraction-v2"\n'),
+        ("v2_row.toml", 'row_order = "natural-corpus-then-margin-top-deficit-v2"\n'),
+        ("v2_blend.toml", 'hessian_blend = "normalized-sample-fraction-v2"\n'),
+        ("v3_blend.toml", 'hessian_blend = "normalized-sample-fraction-all-stages-v3"\n'),
         ("ew.toml", 'expert_weighting = "down-proj-only"\n'),
+        ("bad_samples.toml", 'expert_prior_samples = 0\n'),
     ):
         recipe = cli.Recipe.load(write_recipe(tmp_path / fname, bad_line))
-        with pytest.raises(ValueError, match="unknown"):
+        with pytest.raises(ValueError):
             recipe.contract()

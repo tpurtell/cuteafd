@@ -449,17 +449,23 @@ class Adapter:
 
     def working_set(self, workers):
         """Peak owners by name, from geometry: a routed layer's device bytes and local disk bytes. Unlike a SwiGLU
-        family's, the widest expert input is ``w2``'s (7,168): its Hessians and encode set the per-slot size."""
+        family's, the widest expert input is ``w2``'s (7,168): its Hessians and encode set the per-slot size.
+        Stage 0 shares one layer-level read-only ``H_all`` (``latent**2 * 4``); stage 1 uses per-worker strided
+        ``h_prior`` (``hidden**2 * 4``) over shared ``PRIOR_SAMPLES`` int64 indices."""
         moe, tokens, width = self.config.moe, self.tokens("embed"), self.width
         latent, hidden, top_k = moe.expert_latent_dim, moe.expert_hidden_dim, moe.num_experts_per_tok
         stage_width = max(latent, hidden)
-        chunk = CHUNK_ROWS * (latent * (4 + 2) + max(latent * 4, hidden * 4 * 3))
+        chunk = CHUNK_ROWS * (latent * (4 + 2) + 4 + max(latent * 4, hidden * 4 * 3))
         batch = GROUP_SIZE * (3 * 4 * latent * hidden + 2 * 4 * hidden * hidden)
+        exact_live_hessians = (latent * latent
+                               + workers * (GROUP_SIZE * (latent * latent + hidden * hidden) + hidden * hidden)) * 4
+        hessians = max(workers * (2 * GROUP_SIZE * stage_width * stage_width + hidden * hidden) * 4,
+                       exact_live_hessians)
         device = dict(input_bank=tokens * latent * 2, output_sum=tokens * latent * 4,
                       routes=tokens * 2 * top_k * (4 + 4 + 4 + 3 * 8),
                       weights=2 * workers * GROUP_SIZE * 2 * latent * hidden * 2 + workers * 2 * latent * hidden * 4,
-                      hessians=workers * (2 * GROUP_SIZE + 1) * stage_width * stage_width * 4,
-                      workspace=(workers + 1) * chunk
+                      hessians=hessians,
+                      workspace=(workers + 1) * chunk + calibrate.PRIOR_SAMPLES * 8
                       + workers * (batch + calibrate.hessian_blend_scratch_bytes(stage_width)))
         edge = tokens * self.config.wide_residual.num_residuals * width * 2
         return dict(device=device, disk=dict(edge=2 * edge, scratch=tokens * width * 2))
@@ -626,28 +632,12 @@ class Adapter:
         return (block.shortcut_input(record["hidden"]) for _, record in context.edge("hidden"))
 
     def routes(self, module, context):
-        """The reference's top-k, weights, per-token rank-k key cutoff, and the BF16 latent rows the experts read."""
+        """The reference's top-k, FP32 routing weights, and the BF16 latent rows the experts read."""
         moe = module.block.mlp
         for routed in self._routed_inputs(module, context):
-            _, key, gamma, ids = moe.route(routed)
+            _, _, gamma, ids = moe.route(routed)
             latent, _ = moe.latent_input(routed, routed_act_quant="bf16")
-            yield latent, ids, gamma, calibrate.route_cutoff(key, ids)
-
-    def cold_scores(self, module, context):
-        """Score only cold experts on NemoChonk's pre-latent router input in its exact ranking-key space."""
-        moe, ops = module.block.mlp, self._r.ops
-        bias_space = moe.moe.router_bias_space
-
-        def score(inputs, cold):
-            weight = moe.gate.weight[cold].float()
-            bias = None if moe.router_biases is None else moe.router_biases[cold].float()
-            for routed in self._routed_inputs(module, context):
-                for chunk in routed.split(CHUNK_ROWS):
-                    logits = ops._linear(chunk.float(), weight)
-                    _, key = ops.sigmoid_bias_keys(logits, bias, bias_space)
-                    yield key
-        score.context_backed = True
-        return score
+            yield latent, ids, gamma
 
     def expert_math(self, module, context):
         return _Experts(self._expert_prefix(context.unit), module.block.mlp, self._r.ops)

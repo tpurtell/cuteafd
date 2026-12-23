@@ -187,7 +187,7 @@ def whole(snapshot, tmp_path_factory):
 @pytest.mark.parametrize("workers,codecs", [(3, synthetic.TRIPLE)])
 def test_the_encode_writes_the_stand_alone_pass_s_file(tmp_path, snapshot, whole, workers, codecs):
     """Byte for byte, receipt included, for any worker count and any number of packages; the encoded bytes are those of
-    an encode without it. Recovery and identity rows, which this encode has, are in neither."""
+    an encode without it. Global prior and identity rows, which this encode has, are in neither."""
     root, receipt = whole
     assert encode(tmp_path / "with", snapshot, workers=workers, codecs=codecs) == receipt
     for name in (reply_ref.SIDECAR, reply_ref.RECEIPT):
@@ -202,7 +202,7 @@ def test_the_encode_writes_the_stand_alone_pass_s_file(tmp_path, snapshot, whole
             {key: value for key, value in theirs.items() if key != "prefetch"}
     rows = [row for path in (tmp_path / "with/journal/layers").iterdir()
             for row in json.loads(path.read_text())["evidence"].get("route_rows", [])]
-    assert any(augmented for _, augmented, _ in rows) and all(missing == 0 for _, _, missing in rows)
+    assert rows and all(prior == 64 and missing == 0 for _, prior, missing in rows)
 
 
 @pytest.mark.parametrize("unit,groups", [("layer-2", 5)])
@@ -365,26 +365,33 @@ def test_ergo_runs_on_the_mcq_adapter_and_the_legacy_pipeline_is_gone():
     assert ergo.Adapter.heldout_length_witness.source_revision == ergo.SOURCE_REVISION
 
 
-def test_ergo_route_cutoff_and_cold_scores():
-    """Per-token rank-k cutoff and cold-expert margin scoring in Ergo's bias-corrected sigmoid space."""
+def test_ergo_routes_yield_three_tuple_without_cold_scores():
+    """Ergo routes yield native (hidden, ids, gamma) without legacy route_cutoff or cold_scores."""
     from types import SimpleNamespace
     from mcq.adapters import ergo
+    assert not hasattr(ergo.Adapter, "cold_scores")
     generator = torch.Generator().manual_seed(5)
     experts, top_k, tokens, width = 32, 8, 6, 16
     weight = torch.randn(experts, width, generator=generator)
     bias = torch.randn(experts, generator=generator) * 0.1
-    gate = SimpleNamespace(weight=weight, e_score_correction_bias=bias, top_k=top_k, routed_scaling_factor=2.5)
     hidden = torch.randn(tokens, width, generator=generator, dtype=torch.bfloat16)
     logits = torch.nn.functional.linear(hidden.float(), weight.float())
     ranking = logits.sigmoid() + bias
-    ids = ranking.topk(top_k, dim=1).indices[:, torch.randperm(top_k, generator=generator)]   # unsorted slots
-    cutoff = calibrate.route_cutoff(ranking, ids)
-    assert cutoff.dtype == torch.float32 and cutoff.shape == (tokens,)
-    for t in range(tokens):
-        assert float(cutoff[t]) == pytest.approx(min(float(ranking[t, e]) for e in ids[t].tolist()))
+    ids_ref = ranking.topk(top_k, dim=1).indices
+    picked = logits.sigmoid().gather(1, ids_ref)
+    gamma_ref = picked / picked.sum(dim=1, keepdim=True) * 2.5
+
+    def fake_gate(x):
+        assert torch.equal(x, hidden)
+        return logits, gamma_ref, ids_ref
+
     adapter = object.__new__(ergo.Adapter)
-    module = SimpleNamespace(layer=SimpleNamespace(mlp=SimpleNamespace(gate=gate)))
-    cold = torch.tensor([1, 7, 15, 31], dtype=torch.int64)
-    scored = torch.cat(list(adapter.cold_scores(module, None)(hidden, cold)))
-    torch.testing.assert_close(scored, ranking[:, cold], rtol=1e-6, atol=1e-6)
+    adapter.width = width
+    module = SimpleNamespace(layer=SimpleNamespace(mlp=SimpleNamespace(gate=fake_gate)))
+    store = SimpleNamespace(records=lambda key, device: [(0, {"normalized": hidden.unsqueeze(0)})])
+    context = SimpleNamespace(state={"mlp": store}, device=torch.device("cpu"))
+    batches = list(adapter.routes(module, context))
+    assert len(batches) == 1 and len(batches[0]) == 3
+    h_out, ids_out, gamma_out = batches[0]
+    assert torch.equal(h_out, hidden) and torch.equal(ids_out, ids_ref) and torch.equal(gamma_out, gamma_ref)
 

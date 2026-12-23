@@ -452,5 +452,7 @@ def test_the_calculated_working_set_covers_the_measured_peaks():
         device = glm5_flash.Adapter.working_set(layer, workers)["device"]
         assert 1 <= sum(device.values()) / peak < 1.1, workers
         assert device["gate_up"] == (workers + 1) * (64 << 20)
-    # At four workers the default 80% share of the RTX in #853 must still admit the layer.
+    # At four workers the default 80% share of the RTX in #853 must still admit the layer
+    # (~15.32 MiB static working-set headroom with shared H_all saving 192 MiB runtime stage-0 VRAM
+    # over per-worker h_rec; use --workers 3 as the clean fallback if larger corpora exceed the 4-worker RTX cap).
     assert sum(device.values()) <= 81_576_276_787
