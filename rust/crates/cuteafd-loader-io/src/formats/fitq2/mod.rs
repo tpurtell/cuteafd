@@ -140,7 +140,7 @@ impl<'a> Package<'a> {
         Self { tensors, embedding: name("embedding"), head: name("head"), forms, unused_signs }
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Record {
     pub kind: Kind,
     pub shape: Vec<usize>,
@@ -149,7 +149,7 @@ pub struct Record {
     pub shard: String,
     pub parts: BTreeMap<String, SafetensorsTensorMetadata>,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Manifest {
     pub records: BTreeMap<String, Record>,
     pub a8: A8Block,

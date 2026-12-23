@@ -526,8 +526,35 @@ pub fn signs_record(n: usize, block: usize, seed: u32) -> (Value, Vec<PartSpec>)
     (json!({"kind":"signs","role":"signs","n":n,"block":block,"shape":[n]}), vec![part])
 }
 
-/// A linear record of any rotation; `code` is a FITQ 2.0 name or `plain8`. Without an input rotation it links
-/// to no signs.
+/// A linear record of any rotation without its bytes; `code` is a FITQ 2.0 name or `plain8`. Without an input
+/// rotation it links to no signs.
+pub fn linear_extents(
+    code_name: &str,
+    [n, k]: [usize; 2],
+    [rot_in, rot_out]: [usize; 2],
+    sign_in: &str,
+) -> (Value, Vec<PartSpec>) {
+    let mut record = json!({"role":"proj","shape":[n,k],"rot_in":rot_in,"rot_out":rot_out,
+        "sign_in":(rot_in > 1).then_some(sign_in)});
+    let mut parts = vec![PartSpec("s_row", "F32", vec![n], Vec::new())];
+    if rot_out > 1 {
+        parts.push(PartSpec("out_signs", "U32", vec![n.div_ceil(32)], Vec::new()));
+    }
+    if code_name == "plain8" {
+        record["kind"] = "plain8".into();
+        parts.push(PartSpec("u8", "U8", vec![n, k], Vec::new()));
+    } else {
+        let (_, words, unit) = code(code_name).unwrap();
+        for (field, value) in [("kind", json!("packed")), ("code", json!(code_name)), ("effort", json!("1x")),
+            ("tile_order", json!("input_major")), ("unit", json!(f64::from(f32::from_bits(unit))))] {
+            record[field] = value;
+        }
+        parts.push(PartSpec("streams", "U32", vec![k / 16, n / 16, words], Vec::new()));
+    }
+    (record, parts)
+}
+
+/// [`linear_extents`] with deterministic bytes.
 pub fn linear_record(
     code_name: &str,
     [n, k]: [usize; 2],
@@ -535,46 +562,40 @@ pub fn linear_record(
     sign_in: &str,
     seed: u32,
 ) -> (Value, Vec<PartSpec>) {
-    let mut record = json!({"role":"proj","shape":[n,k],"rot_in":rot_in,"rot_out":rot_out,
-        "sign_in":(rot_in > 1).then_some(sign_in)});
-    let mut parts = vec![PartSpec("s_row", "F32", vec![n], (0..n).flat_map(|i| payload_scale(i).to_le_bytes()).collect())];
-    if rot_out > 1 {
-        let (_, mut signs) = signs_record(n, rot_out, seed + 1);
-        signs[0].0 = "out_signs";
-        parts.append(&mut signs);
-    }
-    if code_name == "plain8" {
-        record["kind"] = "plain8".into();
-        let mut part = u32_part("u8", vec![n * k / 4], seed);
-        (part.1, part.2) = ("U8", vec![n, k]);
-        parts.push(part);
-    } else {
-        let (_, words, unit) = code(code_name).unwrap();
-        for (field, value) in [("kind", json!("packed")), ("code", json!(code_name)), ("effort", json!("1x")),
-            ("tile_order", json!("input_major")), ("unit", json!(f64::from(f32::from_bits(unit))))] {
-            record[field] = value;
-        }
-        parts.push(u32_part("streams", vec![k / 16, n / 16, words], seed));
+    let (record, mut parts) = linear_extents(code_name, [n, k], [rot_in, rot_out], sign_in);
+    for part in &mut parts {
+        part.3 = match part.0 {
+            "s_row" => (0..n).flat_map(|i| payload_scale(i).to_le_bytes()).collect(),
+            "out_signs" => signs_record(n, rot_out, seed + 1).1.remove(0).3,
+            "u8" => u32_part("u8", vec![n * k / 4], seed).3,
+            _ => u32_part("streams", part.2.clone(), seed).3,
+        };
     }
     (record, parts)
 }
 
-/// Write a one-shard package with real payloads: part names, 256-byte alignment and padding as a FITQ 2.0
-/// writer lays them out. `edit` changes the manifest, `config` is `config.json` without the FITQ 2.0 block.
+/// Write a one-shard package: part names, 256-byte alignment and padding as a FITQ 2.0 writer lays them out.
+/// A part without bytes gets its extent only, as a hole in the file, so a package can have full-size matrices.
+/// `edit` changes the manifest, `config` is `config.json` without the FITQ 2.0 block.
 pub fn write_package(
     dir: &Path,
     config: Value,
-    records: Vec<(&str, i64, (Value, Vec<PartSpec>))>,
+    records: Vec<(impl AsRef<str>, i64, (Value, Vec<PartSpec>))>,
     edit: impl Fn(&mut Value),
 ) {
     const SHARD: &str = "model.safetensors";
     let mut header = json!({"__metadata__":{"format":"fitq","version":VERSION,"tile_order":"input_major","manifest":MANIFEST}});
-    let (mut tensors, mut index, mut data, mut pads) = (json!({}), json!({}), Vec::new(), 0);
-    let entry = |header: &mut Value, data: &mut Vec<u8>, name: &str, dtype: &str, shape: &[usize], bytes: &[u8]| {
-        header[name] = json!({"dtype":dtype,"shape":shape,"data_offsets":[data.len(),data.len() + bytes.len()]});
-        data.extend_from_slice(bytes);
+    let (mut tensors, mut index, mut end, mut pads) = (json!({}), json!({}), 0usize, 0);
+    let mut payloads = Vec::<(usize, Vec<u8>)>::new();
+    let entry = |header: &mut Value, end: &mut usize, name: &str, dtype: &str, shape: &[usize]| {
+        let width = match dtype { "U8" => 1, "F16" | "BF16" => 2, "I32" | "U32" | "F32" => 4, _ => panic!("fixture dtype {dtype}") };
+        let start = *end;
+        *end += shape.iter().product::<usize>() * width;
+        header[name] = json!({"dtype":dtype,"shape":shape,"data_offsets":[start,*end]});
+        start
     };
     for (name, layer, (mut record, parts)) in records {
+        let name = name.as_ref();
         let mut names = json!({});
         for PartSpec(field, dtype, shape, bytes) in parts {
             let part = match field {
@@ -584,41 +605,45 @@ pub fn write_package(
                 "scale" => format!("{name}.scales"),
                 field => format!("{name}.{field}"),
             };
-            let pad = data.len().next_multiple_of(256) - data.len();
+            let pad = end.next_multiple_of(256) - end;
             if pad > 0 {
-                entry(&mut header, &mut data, &format!("__fitq_pad_{pads}"), "U8", &[pad], &vec![0; pad]);
+                entry(&mut header, &mut end, &format!("__fitq_pad_{pads}"), "U8", &[pad]);
                 pads += 1;
             }
-            entry(&mut header, &mut data, &part, dtype, &shape, &bytes);
+            let start = entry(&mut header, &mut end, &part, dtype, &shape);
+            if !bytes.is_empty() {
+                assert_eq!(bytes.len(), end - start, "{part}");
+                payloads.push((start, bytes));
+            }
             index[&part] = SHARD.into();
             names[field] = part.into();
         }
         (record["layer"], record["shard"], record["parts"]) = (layer.into(), 0.into(), names);
         tensors[name] = record;
     }
-    let mut offset = 256;
-    let raw = loop {
-        let pad = (data.len() + offset).next_multiple_of(16384) - data.len() - offset;
-        let mut header = header.clone();
-        if pad > 0 {
-            header["__fitq_shard_pad"] = json!({"dtype":"U8","shape":[pad],"data_offsets":[data.len(),data.len() + pad]});
+    // The smallest offset the header fits before, with the pad that fills the shard to 16 KiB.
+    let mut offset = (serde_json::to_vec(&header).unwrap().len() + 8).next_multiple_of(256);
+    let (bytes, mut raw) = loop {
+        let bytes = (end + offset).next_multiple_of(16384);
+        if bytes > end + offset {
+            header["__fitq_shard_pad"] = json!({"dtype":"U8","shape":[bytes - end - offset],"data_offsets":[end,bytes - offset]});
         }
         let raw = serde_json::to_vec(&header).unwrap();
-        if raw.len() + 8 <= offset {
-            data.resize(data.len() + pad, 0);
-            break raw;
-        }
+        if raw.len() + 8 <= offset { break (bytes, raw); }
         offset += 256;
     };
-    let mut file = (offset as u64 - 8).to_le_bytes().to_vec();
-    file.extend_from_slice(&raw);
-    file.resize(offset, b' ');
-    file.append(&mut data);
-    fs::write(dir.join(SHARD), &file).unwrap();
+    raw.resize(offset - 8, b' ');
+    let mut file = File::create(dir.join(SHARD)).unwrap();
+    file.write_all(&(raw.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(&raw).unwrap();
+    file.set_len(bytes as u64).unwrap();
+    for (start, bytes) in payloads {
+        std::os::unix::fs::FileExt::write_all_at(&file, &bytes, (offset + start) as u64).unwrap();
+    }
     let names = json!({"embedding":"model.embed_tokens.weight","head":"lm_head.weight","layers":"model.layers.","experts":"mlp.experts"});
     let mut root = json!({"format":"FITQ","version":2,"tile_order":"input_major","tensors":tensors,"meta":{
         "snapshot":VERSION,"partial":null,"names":names,"weights_sha256":"forms-fixture-identity",
-        "shards":[{"file":SHARD,"bytes":file.len(),"data_offset":offset,"sha256":"0".repeat(64)}]}});
+        "shards":[{"file":SHARD,"bytes":bytes,"data_offset":offset,"sha256":"0".repeat(64)}]}});
     edit(&mut root);
     fs::write(dir.join(MANIFEST), serde_json::to_vec(&root).unwrap()).unwrap();
     fs::write(dir.join(INDEX), json!({"metadata":{},"weight_map":index}).to_string()).unwrap();

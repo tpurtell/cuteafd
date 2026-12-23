@@ -1,0 +1,393 @@
+use std::sync::OnceLock;
+
+use cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block;
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
+
+use super::super::weight_layout::target_arenas;
+use super::*;
+use crate::placement::families::hy4_flash::layer_modes;
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+
+fn package() -> &'static CheckpointView {
+    static PACKAGE: OnceLock<(tempfile::TempDir, CheckpointView)> = OnceLock::new();
+    &PACKAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        fixture::write(dir.path(), |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        (dir, view)
+    }).1
+}
+
+fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| Catalog::open(package()).unwrap())
+}
+
+#[test]
+fn every_record_of_a_full_package_has_one_role() -> Result<()> {
+    let (view, catalog) = (package(), catalog());
+    let manifest = view.fitq2().unwrap();
+    assert_eq!(catalog.roles.len(), manifest.records.len());
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for role in catalog.roles.values() {
+        *counts.entry(match role {
+            Role::HostRows => "host rows",
+            Role::Core => "core",
+            Role::Decoded => "decoded",
+            Role::Exact => "exact",
+            Role::Expert { .. } => "expert",
+            Role::Drafter => "drafter",
+            Role::EngramTable => "table",
+            Role::Vision => "vision",
+            Role::Signs => "signs",
+            Role::Unused => "unused",
+        }).or_default() += 1;
+    }
+    // Core: q_b, linear_gate and o_proj of 42 layers, 3 matrices of the dense layer, 5 of the 41 others.
+    assert_eq!(counts["core"], 3 * 42 + 3 + 5 * 41);
+    // Decoded: 42 kv_b, and 1 value and 4 key projections at 4 Engram layers.
+    assert_eq!(counts["decoded"], 42 + 4 * 5);
+    assert_eq!(counts["host rows"], 2);
+    // The published checkpoint has 1354 tensors besides experts, drafter and vision.
+    assert_eq!(counts["exact"], 1354 - 334 - 62 - 2 - 4);
+    assert_eq!(counts["expert"], 41 * 512 * 2);
+    // Drafter: 15 tensors in each of 5 layers and 10 outside them.
+    assert_eq!(counts["drafter"], 5 * 15 + 10);
+    assert_eq!(counts["table"], 4);
+    assert_eq!(counts["vision"], 441);
+    // Signs: one per dense matrix, vision's 162 count as unused; per routed layer one gate/up and 512 down.
+    assert_eq!(counts["signs"], (3 * 42 + 3 + 5 * 41) + 62 + 1 + 41 * 513);
+    assert_eq!(counts["unused"], 1 + 162);
+    Ok(())
+}
+
+/// One H128-clean half per card, the same views as the arena layout the engine allocates.
+#[test]
+fn dense_matrices_match_the_arenas_of_every_placement() -> Result<()> {
+    let (view, catalog) = (package(), catalog());
+    let manifest = view.fitq2().unwrap();
+    let checkpoint = Checkpoint::open_view_for_spark_role(view, "test", |_| false)?;
+    for (gpus, placement) in [(1, AttentionPlacement::Heads), (2, AttentionPlacement::Heads),
+        (2, AttentionPlacement::Context), (2, AttentionPlacement::Layers)] {
+        let modes = layer_modes(&catalog.cfg, gpus, placement);
+        let arenas = target_arenas(&checkpoint, &catalog.cfg, &catalog.core, &modes, gpus)?;
+        let mut seen = 0;
+        for (gpu, arena) in arenas.iter().enumerate() {
+            let rank = catalog.dense_rank(manifest, &modes, gpus, gpu)?;
+            seen += rank.native.len();
+            assert_eq!(rank.native.iter().map(|s| &s.stem).collect::<Vec<_>>(), arena.core.keys().collect::<Vec<_>>());
+            for staging in &rank.native {
+                staging.validate_against_core_layout(&arena.core[&staging.stem])?;
+            }
+            for matrix in &rank.decoded {
+                let [n, k] = matrix.source.local_shape;
+                let bytes = arena.arena.view(&matrix.view).with_context(|| matrix.view.clone())?.bytes();
+                assert!(matrix.offset + 2 * n * k <= bytes, "{}", matrix.view);
+            }
+        }
+        assert_eq!(seen, if gpus == 2 && placement != AttentionPlacement::Layers { 2 * 334 } else { 334 });
+    }
+    Ok(())
+}
+
+#[test]
+fn experts_are_split_over_every_world_with_their_own_codes() -> Result<()> {
+    let (view, catalog) = (package(), catalog());
+    assert_eq!(catalog.routed_programs()?.abi(), cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots);
+    for (world, spark) in [(1, false), (2, false), (1, true), (2, true), (4, true)] {
+        for layer in [1, 41] {
+            for rank in 0..world {
+                let staged = catalog.routed_layer(view, layer, ExpertRank { rank, world, spark }, false,
+                    ExpertTileOrder::InputMajor)?;
+                assert_eq!(verify_fitq2_ep_expert_block(&staged, 0, 1, 512)?.len(), 512);
+                assert_eq!((staged.hidden, staged.local_intermediate, staged.tiers.len()), (1536, 1536 / world, 3));
+                staged.verify_accounting()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The catalog of the package after `edit`.
+fn changed(edit: impl FnOnce(&mut BTreeMap<String, Record>)) -> Result<Catalog> {
+    let mut manifest = package().fitq2().unwrap().clone();
+    edit(&mut manifest.records);
+    Catalog::from_manifest(&fixture::config(), &manifest, |_| false, false)
+}
+
+const NORM: &str = "model.norm.weight";
+const O_PROJ: &str = "model.layers.2.self_attn.o_proj.weight";
+const KV_B: &str = "model.layers.2.self_attn.kv_b_proj.weight";
+const GATE_UP: &str = "model.layers.3.mlp.experts.7.gate_up";
+const DOWN: &str = "model.layers.3.mlp.experts.7.down";
+const FC1: &str = "vit.layers.0.mlp.dense_h_to_4h.weight";
+const DRAFT_Q: &str = "model.dfly_layers.0.self_attn.q_b_proj.weight";
+
+fn recode(record: &mut Record, code: u32) {
+    let Kind::Linear { marker, .. } = &mut record.kind else { panic!("not encoded") };
+    *marker = code;
+}
+
+/// Store `name` as an encoded matrix.
+fn encode(records: &mut BTreeMap<String, Record>, name: &str, code: u32) {
+    records.get_mut(name).unwrap().kind = Kind::Linear { marker: code, sign_in: "in.model.layers.2.self_attn.o_proj".into() };
+}
+
+fn rename(records: &mut BTreeMap<String, Record>, from: &str, to: &str) {
+    let record = records.remove(from).unwrap();
+    records.insert(to.into(), record);
+}
+
+#[test]
+fn a_package_that_is_not_hy4_flash_is_an_error() {
+    type Edit = fn(&mut BTreeMap<String, Record>);
+    let cases: &[(&str, Edit)] = &[
+        ("the package lacks model.norm.weight", |r| { r.remove(NORM); }),
+        ("the package lacks model.layers.1.engram_layer.value_proj.bias", |r| { r.remove("model.layers.1.engram_layer.value_proj.bias"); }),
+        ("the package lacks model.layers.2.self_attn.o_proj.weight", |r| { r.remove(O_PROJ); }),
+        ("the package lacks model.layers.11.engram_layer.multi_head_embedding.embedding.weight",
+            |r| { r.remove("model.layers.11.engram_layer.multi_head_embedding.embedding.weight"); }),
+        ("the package lacks model.layers.11.engram_layer.lookup_table", |r| { r.remove("model.layers.11.engram_layer.lookup_table"); }),
+        ("the package lacks model.dfly_layers.0.self_attn.q_b_proj.weight", |r| { r.remove(DRAFT_Q); }),
+        ("the package lacks model.layers.3.mlp.experts.7.gate_up", |r| { r.remove(GATE_UP); }),
+        ("the package lacks model.layers.3.mlp.experts.7.down", |r| { r.remove(DOWN); }),
+        ("model.extra.weight is not a tensor", |r| rename(r, NORM, "model.extra.weight")),
+        ("model.dfly_layers.5.mlp.up_proj.weight is not a tensor",
+            |r| rename(r, "model.dfly_layers.4.mlp.up_proj.weight", "model.dfly_layers.5.mlp.up_proj.weight")),
+        ("vit.layers.27.input_layernorm.bias is not a tensor",
+            |r| rename(r, "vit.layers.26.input_layernorm.bias", "vit.layers.27.input_layernorm.bias")),
+        ("the model has 512 experts", |r| rename(r, DOWN, "model.layers.3.mlp.experts.512.down")),
+        ("layer 0 has no routed experts", |r| rename(r, DOWN, "model.layers.0.mlp.experts.7.down")),
+        ("layer 42 has no routed experts", |r| rename(r, DOWN, "model.layers.42.mlp.experts.7.down")),
+        ("model.layers.3.mlp.experts.7.side is not a tensor", |r| rename(r, DOWN, "model.layers.3.mlp.experts.7.side")),
+        ("model.norm.weight: expected [3072], found [3200]", |r| r.get_mut(NORM).unwrap().shape = vec![3200]),
+        ("model.layers.2.self_attn.o_proj.weight: expected [3072, 16384]", |r| r.get_mut(O_PROJ).unwrap().shape = vec![3072, 8192]),
+        ("model.layers.3.mlp.experts.7.down: expected [1536, 1536]", |r| r.get_mut(DOWN).unwrap().shape = vec![3072, 1536]),
+        ("model.layers.3.mlp.experts.7.gate_up: expected [3072, 1536]", |r| r.get_mut(GATE_UP).unwrap().shape = vec![1536, 1536]),
+        ("dense_h_to_4h.weight: expected [4304, 1152]", |r| r.get_mut(FC1).unwrap().shape = vec![1152, 4304]),
+        ("model.norm.weight: the manifest gives layer 0", |r| r.get_mut(NORM).unwrap().layer = 0),
+        ("o_proj.weight: the manifest gives layer 3", |r| r.get_mut(O_PROJ).unwrap().layer = 3),
+        ("experts.7.down: the manifest gives layer 2", |r| r.get_mut(DOWN).unwrap().layer = 2),
+        ("model.norm.weight: expected Bf16 [3072], found F32", |r| r.get_mut(NORM).unwrap().parts.get_mut("data").unwrap().dtype = DType::F32),
+        ("model.hc_head.hc_head_base: expected F32 [4], found Bf16",
+            |r| r.get_mut("model.hc_head.hc_head_base").unwrap().parts.get_mut("data").unwrap().dtype = DType::Bf16),
+        ("q_b_proj.weight: expected Bf16 [8192, 1024]", |r| r.get_mut(DRAFT_Q).unwrap().shape = vec![8192, 512]),
+        ("model.norm.weight: stored under another name, p7", |r| r.get_mut(NORM).unwrap().parts.get_mut("data").unwrap().name = "p7".into()),
+        ("this expert has the matrix twice", |r| {
+            let copy = r[DOWN].clone();
+            r.insert(format!("{DOWN}.weight"), copy);
+        }),
+        ("experts.7: gate and up must be one matrix or one each", |r| {
+            rename(r, GATE_UP, "model.layers.3.mlp.experts.7.gate");
+            r.get_mut("model.layers.3.mlp.experts.7.gate").unwrap().shape = vec![1536, 1536];
+        }),
+        ("experts.7.down: an expert must be packed", |r| {
+            let part = r.get_mut(DOWN).unwrap().parts.remove("streams").unwrap();
+            r.get_mut(DOWN).unwrap().parts.insert("u8".into(), part);
+        }),
+        ("experts.7.down: an expert must be packed", |r| r.get_mut(DOWN).unwrap().kind = Kind::Exact),
+        ("key_value_projection.weight: must be stored unencoded",
+            |r| encode(r, "model.layers.1.self_attn.compressed_indexer.key_value_projection.weight", 8)),
+        ("lm_head.weight: cannot be stored as Int8Row", |r| r.get_mut(HEAD_WEIGHT).unwrap().kind = Kind::Int8Row),
+        ("model.embed_tokens.weight: cannot be stored as InputRotated", |r| {
+            let kind = r[HEAD_WEIGHT].kind.clone();
+            r.get_mut(EMBEDDING).unwrap().kind = kind;
+        }),
+    ];
+    for (want, edit) in cases {
+        let error = format!("{:#}", changed(edit).expect_err(want));
+        assert!(error.contains(want), "want {want:?}, got {error:?}");
+    }
+}
+
+#[test]
+fn what_has_no_program_is_refused_by_tensor() -> Result<()> {
+    type Edit = fn(&mut BTreeMap<String, Record>);
+    let cases: &[(&str, &str, Edit)] = &[
+        (O_PROJ, "no program runs a dense matrix in fq5p5", |r| recode(r.get_mut(O_PROJ).unwrap(), 10355)),
+        (KV_B, "no program runs a dense matrix in fq4 ", |r| recode(r.get_mut(KV_B).unwrap(), 4)),
+        ("model.layers.1.self_attn.compressed_indexer.token_key_projection.weight", "no FITQ program runs this matrix",
+            |r| encode(r, "model.layers.1.self_attn.compressed_indexer.token_key_projection.weight", 8)),
+        ("model.layers.1.mlp.gate.weight", "no FITQ program runs this matrix", |r| encode(r, "model.layers.1.mlp.gate.weight", 8)),
+        ("model.layers.1.self_attn.kv_a_proj_with_mqa.weight", "no FITQ program runs this matrix",
+            |r| encode(r, "model.layers.1.self_attn.kv_a_proj_with_mqa.weight", 1046)),
+        (HEAD_WEIGHT, "no FITQ program runs this matrix", |r| encode(r, HEAD_WEIGHT, 1046)),
+        (DRAFT_Q, "an encoded drafter has no programs", |r| encode(r, DRAFT_Q, 1046)),
+        (GATE_UP, "no routed program decodes fq5p5 (2 matrices use it)", |r| {
+            recode(r.get_mut(GATE_UP).unwrap(), 10355);
+            recode(r.get_mut("model.layers.9.mlp.experts.0.down").unwrap(), 10355);
+        }),
+        ("model.layers.3.mlp.experts", "5 codes in one layer; the routed programs take 4", |r| {
+            // Layer 3 has fq1p25, fq1p5 and fq1p75.
+            recode(r.get_mut(GATE_UP).unwrap(), 4);
+            recode(r.get_mut(DOWN).unwrap(), 1046);
+        }),
+    ];
+    for (tensor, reason, edit) in cases {
+        let catalog = changed(edit)?;
+        assert_eq!(catalog.refusals.len(), 1, "{:?}", catalog.refusals);
+        assert_eq!(&catalog.refusals[0].tensor, tensor);
+        assert!(catalog.refusals[0].reason.contains(reason), "{:?}", catalog.refusals);
+        let error = format!("{:#}", catalog.require_programs().unwrap_err());
+        assert!(error.contains(&format!("{tensor}: {}", catalog.refusals[0].reason)), "{error}");
+        assert!(catalog.routed_programs().is_err());
+        let stem = tensor.strip_suffix(".weight").unwrap_or(tensor);
+        assert!(!catalog.core.contains_key(stem) && !catalog.decoded.contains_key(stem));
+    }
+    // A long list is cut, and says so.
+    let catalog = changed(|records| {
+        for layer in 2..14 { recode(records.get_mut(&format!("model.layers.{layer}.self_attn.o_proj.weight")).unwrap(), 4); }
+    })?;
+    let error = format!("{:#}", catalog.require_programs().unwrap_err());
+    assert!(catalog.refusals.len() == 12 && error.ends_with("; and 4 more"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn other_forms_the_engine_can_run_are_taken() -> Result<()> {
+    // One code pair for all experts, stored as separate gate and up matrices.
+    let catalog = changed(|records| {
+        for record in records.values_mut().filter(|record| record.role == "proj" && record.shape[1] == 1536) {
+            if let Kind::Linear { marker, .. } = &mut record.kind {
+                if *marker != 8 { *marker = if record.shape[0] == 3072 { 2020 } else { 2030 }; }
+            }
+        }
+        let mut gate = records.remove(GATE_UP).unwrap();
+        gate.shape = vec![1536, 1536];
+        records.insert("model.layers.3.mlp.experts.7.up_proj.weight".into(), gate.clone());
+        records.insert("model.layers.3.mlp.experts.7.gate_proj.weight".into(), gate);
+    })?;
+    assert_eq!(catalog.routed_programs()?, Fitq2RoutedPrograms::Paired([2020, 2030]));
+    assert_eq!((catalog.experts[&3].gate_up[7], catalog.experts[&3].down[7]), (2020, 2030));
+
+    // Unencoded core, head and embedding.
+    let catalog = changed(|records| {
+        for name in [O_PROJ, KV_B, HEAD_WEIGHT, EMBEDDING] {
+            let record = records.get_mut(name).unwrap();
+            let mut data = record.parts.values().next().unwrap().clone();
+            (data.name, data.dtype) = (name.into(), DType::Bf16);
+            (record.kind, record.parts) = (Kind::Exact, BTreeMap::from([("data".into(), data)]));
+        }
+    })?;
+    for name in [O_PROJ, KV_B, HEAD_WEIGHT, EMBEDDING] { assert_eq!(catalog.roles[name], Role::Exact); }
+    catalog.require_programs()
+}
+
+#[test]
+fn gate_and_up_of_one_expert_share_their_code() {
+    let error = changed(|records| {
+        let mut gate = records.remove(GATE_UP).unwrap();
+        gate.shape = vec![1536, 1536];
+        records.insert("model.layers.3.mlp.experts.7.up".into(), gate.clone());
+        recode(&mut gate, 4);
+        records.insert("model.layers.3.mlp.experts.7.gate".into(), gate);
+    }).unwrap_err();
+    assert!(format!("{error:#}").contains("experts.7: gate and up have different codes"), "{error:#}");
+}
+
+/// The Engram tables with their lookup tables and the vision tower may come from another checkpoint.
+#[test]
+fn another_checkpoint_can_supply_tables_and_vision() -> Result<()> {
+    let mut manifest = package().fitq2().unwrap().clone();
+    manifest.records.retain(|name, _| !name.contains(".multi_head_embedding.") && !name.ends_with(".lookup_table")
+        && !name.starts_with("vit."));
+    let read = |supplied: fn(&str) -> bool, tables| Catalog::from_manifest(&fixture::config(), &manifest, supplied, tables);
+    let catalog = read(|name| name.ends_with(".lookup_table"), true)?;
+    assert!(!catalog.roles.values().any(|role| matches!(role, Role::EngramTable | Role::Vision)));
+    let cases: [(fn(&str) -> bool, bool, &str); 2] = [
+        (|_| false, true, "model.layers.1.engram_layer.lookup_table"),
+        (|name| name.ends_with(".lookup_table"), false, "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"),
+    ];
+    for (supplied, tables, lacks) in cases {
+        assert_eq!(read(supplied, tables).unwrap_err().to_string(), format!("the package lacks {lacks}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn slices_and_views_have_hand_computed_sizes() -> Result<()> {
+    let (manifest, catalog) = (package().fitq2().unwrap(), catalog());
+    // q_b of a sparse layer: 32 heads of 256, from 1024, at 6 bits.
+    let q_b = "model.layers.1.self_attn.q_b_proj";
+    for (ranks, rows) in [(1, 8192), (2, 4096)] {
+        let slice = &catalog.dense_slices(ranks)?[q_b];
+        assert_eq!((slice.tp, slice.shape), (ranks, [rows, 1024]));
+        assert_eq!((slice.bytes.tiles, slice.bytes.row_scales), (rows as u64 * 768, rows as u64 * 4));
+        assert_eq!((slice.bytes.input_signs, slice.bytes.output_signs), (2048, rows as u64 * 2));
+    }
+    // Latent projections stay whole on both cards; inputs of o_proj are halved.
+    let slices = catalog.dense_slices(2)?;
+    assert_eq!((slices["model.layers.1.mlp.routed_expert_up_proj"].tp, slices["model.layers.1.mlp.routed_expert_up_proj"].shape), (1, [3072, 1536]));
+    assert_eq!(slices["model.layers.2.self_attn.o_proj"].shape, [3072, 8192]);
+
+    let modes = layer_modes(&catalog.cfg, 2, AttentionPlacement::Context);
+    let rank = catalog.dense_rank(manifest, &modes, 2, 1)?;
+    let decoded = |record: &str| rank.decoded.iter().find(|matrix| matrix.source.record_name == record).unwrap();
+    // 64 heads of 448 rows in a sliding layer: the second card has the last 32.
+    let kv_b = decoded(KV_B);
+    assert_eq!(kv_b.source.output_bands, [14336..28672]);
+    assert_eq!((kv_b.view.as_str(), kv_b.offset), (KV_B, 0));
+    let key = decoded("model.layers.11.engram_layer.key_projs.2.weight");
+    assert_eq!((key.view.as_str(), key.offset), ("model.layers.11.engram_layer.key_projs.packed.weight", 2 * 3072 * 1536 * 2));
+    assert_eq!(key.source.local_shape, [3072, 1536]);
+    assert_eq!(decoded("model.layers.11.engram_layer.value_proj.weight").view, "model.layers.11.engram_layer.value_proj.weight");
+
+    // Whole layers: the first card has 0..21, and no matrix is split.
+    let modes = layer_modes(&catalog.cfg, 2, AttentionPlacement::Layers);
+    let rank = catalog.dense_rank(manifest, &modes, 2, 0)?;
+    assert_eq!(rank.native.len(), 6 + 20 * 8);
+    assert!(rank.native.iter().all(|staging| staging.global_shape == staging.local_shape));
+    assert!(catalog.dense_rank(manifest, &modes, 2, 2).is_err() && catalog.dense_rank(manifest, &modes[1..], 2, 0).is_err());
+    let split = layer_modes(&catalog.cfg, 2, AttentionPlacement::Heads);
+    assert!(catalog.dense_rank(manifest, &split, 1, 0).is_err());
+    Ok(())
+}
+
+/// `cuteafd plan` shows every part and does not start; what has no program is named.
+#[test]
+fn the_plan_shows_the_package_and_stays_planned() -> Result<()> {
+    use cuteafd_loader_plan::plan::{render, spec::Component, PlanInput, PlanOptions, RuntimeStatus, Status};
+    let options = PlanOptions { inventory_host_memory: Some((16 << 30, 8 << 30)), ..Default::default() };
+    let input = PlanInput::open_with_families(package().snapshot(), crate::FAMILIES)?;
+    let report = input.plan_spark_count(&options, 6, Some(2))?;
+    assert_eq!((report.family.as_deref(), report.runtime), (Some("hy4_flash"), Some(RuntimeStatus::Planned)));
+    assert!(!report.fits && !report.executable() && !report.wip_launchable() && report.config_error.is_none());
+    let part = |component| report.components.iter().find(|part| part.component == component).unwrap();
+    // The BF16 tables: 160 rows of 96 values at 4 layers.
+    let tables = part(Component::MappedTable);
+    assert_eq!((tables.tensors, tables.bytes, tables.status), (4, 4 * 160 * 96 * 2, Status::Unused));
+    assert_eq!(part(Component::Vision).status, Status::Unused);
+    assert_eq!(part(Component::RoutedExpert).formats.values().sum::<usize>(), 41 * 512 * 2);
+    // int8row: 120832 rows of 3072 bytes and an F16 scale.
+    assert_eq!(part(Component::Embedding).bytes, 120832 * (3072 + 2));
+    // Head in fq6, row scales and the shared input signs; no output signs.
+    assert_eq!(part(Component::LmHead).bytes, 120832 * 3072 * 6 / 8 + 120832 * 4 + 3072 / 8);
+    let inventory = report.fitq2.as_ref().unwrap();
+    assert_eq!(report.components.iter().map(|part| part.bytes).sum::<u64>(), inventory.stored_bytes);
+    assert_eq!(inventory.dense_slices.as_ref().unwrap().len(), 334);
+    let text = render(&report);
+    for want in ["native FITQ inventory only", "mapped_table", "int8row x1", "FITQ plain8", "FITQ fq6"] {
+        assert!(text.contains(want), "{want} not in\n{text}");
+    }
+    let error = format!("{:#}", input.family_model().err().unwrap());
+    assert!(error.contains("cannot start from a FITQ 2.0 package yet"), "{error}");
+
+    // A code without a routed program and an encoded drafter.
+    let recoded = |code: &'static str, name: &'static str| -> Result<_> {
+        let dir = tempfile::tempdir()?;
+        fixture::write_with(dir.path(), |record| (record == name).then_some(code), |_| {});
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let report = input.plan_spark_count(&options, 6, Some(2));
+        Ok((dir, report))
+    };
+    let (_dir, refused) = recoded("fq5p5", DOWN)?;
+    let error = format!("{:#}", anyhow::Error::from(refused.err().context("fq5p5 has a routed program now")?));
+    assert!(error.contains(&format!("{DOWN}: no routed program decodes fq5p5 (1 matrices use it)")), "{error}");
+    let (_dir, report) = recoded("fq6", DRAFT_Q)?;
+    let report = report?;
+    let text = render(&report);
+    assert!(text.contains(&format!("{DRAFT_Q}: an encoded drafter has no programs")), "{text}");
+    assert_eq!(report.components.iter().find(|part| part.component == Component::Speculator).unwrap().status, Status::MissingKernel);
+    Ok(())
+}

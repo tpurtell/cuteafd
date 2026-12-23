@@ -512,7 +512,12 @@ pub(super) fn inspect(
     report.runtime = Some(RuntimeStatus::Planned);
     report.placement_supported = false;
     report.fits = false;
-    let inventory = inventory(view, options, family)?;
+    // The family names the tensor that has no program; the inventory only knows its code.
+    let rejection = report.components.iter().flat_map(|component| &component.rejections).next();
+    let inventory = inventory(view, options, family).map_err(|error| match rejection {
+        Some(first) if !error.is::<InfeasibleFitq2SparkWorld>() => error.context(format!("{}: {}", first.tensor, first.reason)),
+        _ => error,
+    })?;
     report.fitq2 = Some(inventory);
     report.hints.push(Hint {
         what: UNAVAILABLE_HINT.into(),

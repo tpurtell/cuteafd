@@ -1,0 +1,155 @@
+//! A Hy4-flash FITQ 2.0 package in full size: real shapes and headers, no data. The code mix is invented.
+use std::path::Path;
+
+use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
+use cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER;
+use serde_json::{json, Value};
+
+use super::*;
+
+/// `config.json` of the release with invented Engram tables of 160 rows.
+pub fn config() -> Value {
+    let sparse = |layer: usize| layer == 0 || layer % 4 == 1;
+    let rope = |theta: f64| json!({"rope_type":"default","rope_theta":theta,"mrope_interleaved":true,"mrope_section":[12,10,10]});
+    let rows = vec![vec![10; 8]; 2];
+    let vision = json!({"hidden_size":1152,"num_hidden_layers":27,"num_attention_heads":16,"num_key_value_heads":16,
+            "intermediate_size":4304,"out_hidden_size":3072,"patch_size":16,"spatial_merge_size":2,"temporal_patch_size":1,
+            "spatial_patch_size":1,"num_channels":3,"max_image_size":2048,"cat_extra_token":0,"learnable_mlp_pooling_size":0,
+            "hidden_act":"gelu","interpolate_mode":"bilinear","projector_type":"rmsnorm_mlp_adapter","rms_norm_eps":1e-5});
+    // In parts: one `json!` of this size exceeds the macro recursion limit.
+    let text = [json!({
+            "vocab_size":120832, "hidden_size":3072, "num_hidden_layers":42, "intermediate_size":13824,
+            "max_position_embeddings":1048576, "rms_norm_eps":1e-5, "hidden_act":"silu", "attention_bias":false,
+            "enable_ihc":true, "use_mla":true, "gated_mla":true, "enable_lm_head_fp32":true,
+            "moe_router_enable_expert_bias":true, "moe_router_use_sigmoid":true,
+            "compressed_indexer_key_pooling":"gated", "compressed_indexer_skip_fine_select":true, "learnable_sink":true,
+            "sandwich_norm":true, "use_compressed_indexer":true, "use_dsa":true, "dsa_skip_attn_post_norm":false
+    }), json!({
+            "hc_mult":4, "hc_eps":1e-6, "hc_magnitude":2.0, "q_lora_rank":1024, "kv_lora_rank":512,
+            "qk_nope_head_dim":192, "qk_rope_head_dim":64, "v_head_dim":256, "num_attention_heads":32,
+            "swa_num_attention_heads":64, "swa_qk_nope_head_dim":192, "swa_qk_rope_head_dim":64, "swa_v_head_dim":256,
+            "sliding_window":512, "compressed_indexer_head_dim":128, "compressed_indexer_num_attention_heads":16,
+            "compressed_indexer_compress_ratio":4, "compressed_indexer_group_topk":512,
+            "compressed_indexer_candidate_topk":2048, "n_routed_experts":512, "num_experts_per_tok":16,
+            "moe_intermediate_size":1536, "routed_expert_hidden_size":1536, "n_shared_experts":1, "n_group":1,
+            "topk_group":1, "norm_topk_prob":true, "routed_scaling_factor":3.998, "swiglu_limit":10.0
+    }), json!({
+            "engram_layer_ids":[2,12,22,32], "engram_max_ngram_size":3, "engram_n_embed_per_ngram":768,
+            "engram_n_head_per_ngram":8, "engram_pad_id":120002, "engram_seed":0, "engram_fp8_embedding":true,
+            "engram_lookup_table_size":120818,
+            "engram_layer_head_vocab_sizes":{"2":rows,"12":rows,"22":rows,"32":rows},
+            "layer_types":(0..42).map(|l| if sparse(l) { "deepseek_sparse_attention" } else { "sliding_attention" }).collect::<Vec<_>>(),
+            "mlp_layer_types":(0..42).map(|l| if l == 0 { "dense" } else { "sparse" }).collect::<Vec<_>>(),
+            "rope_parameters":{"deepseek_sparse_attention":rope(1e7),"sliding_attention":rope(1e4)}
+    })];
+    let text: serde_json::Map<_, _> = text.into_iter().flat_map(|part| part.as_object().unwrap().clone()).collect();
+    json!({
+        "model_type":"hy_v4_flash", "architectures":["HYV4FlashForConditionalGeneration"],
+        "eos_token_id":120025, "image_token_id":120120, "video_token_id":120124, "image_start_token_id":120118,
+        "image_end_token_id":120119, "vision_start_token_id":120118,
+        "dfly_num_hidden_layers":5, "dfly_target_kv_layers":[25,29,33,37,41], "dfly_target_index_layer":[25,29,33,37,41],
+        "dfly_target_index_topk":2048, "dfly_mask_token_id":120009, "dfly_enable_hidden_correction":true,
+        "dfly_mtp_fusion":"slot0",
+        "vision_config":vision, "text_config":text
+    })
+}
+
+/// The code of an expert's gate/up or down matrix. Every layer has three codes, the package has every code a
+/// routed program decodes.
+pub fn expert_code(layer: usize, expert: usize, down: bool) -> &'static str {
+    let codes = || FITQ2_CODE_LADDER.iter().filter(|(_, code)| SlotPrograms::for_codes([*code], true).is_ok());
+    codes().cycle().nth(layer + (expert + usize::from(down)) % 3).unwrap().0
+}
+
+/// The code of a dense matrix of the target: attention `fq6`, the rest `plain8`.
+pub fn dense_code(stem: &str) -> &'static str {
+    if stem.contains(".self_attn.") { "fq6" } else { "plain8" }
+}
+
+fn exact(dtype: &'static str, shape: &[usize]) -> (Value, Vec<PartSpec>) {
+    (json!({"kind":"exact","dtype":dtype,"role":"exact","shape":shape}), vec![PartSpec("data", dtype, shape.to_vec(), Vec::new())])
+}
+
+fn signs(n: usize, block: usize) -> (Value, Vec<PartSpec>) {
+    let (record, mut parts) = signs_record(n, block, 1);
+    parts[0].3.clear();
+    (record, parts)
+}
+
+/// Write the package. `edit` changes the manifest before it is written.
+pub fn write(dir: &Path, edit: impl Fn(&mut Value)) {
+    write_with(dir, |_| None, edit);
+}
+
+/// [`write`] with another code for the matrices `code` names.
+pub fn write_with(dir: &Path, code: impl Fn(&str) -> Option<&'static str>, edit: impl Fn(&mut Value)) {
+    let config = config();
+    let cfg = Hy4FlashConfig::from_hf(&config).unwrap();
+    let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
+    for (name, tensor) in expected_target(&cfg).unwrap() {
+        let layer = tensor.layer;
+        let record = match tensor.storage {
+            Storage::F32 => exact("F32", &tensor.shape),
+            Storage::I32 => exact("I32", &tensor.shape),
+            Storage::MappedEngram => exact("BF16", &tensor.shape),
+            Storage::Bf16 if name == EMBEDDING => {
+                let [rows, cols] = tensor.shape[..] else { unreachable!() };
+                (json!({"kind":"int8row","role":"embedding","shape":[rows,cols]}),
+                    vec![PartSpec("scale", "F16", vec![rows], Vec::new()), PartSpec("u8", "U8", vec![rows, cols], Vec::new())])
+            }
+            Storage::Bf16 if name.ends_with(".weight") && tensor.shape.len() == 2
+                && (name == HEAD_WEIGHT || runs_encoded(&tensor.stem) && !name.ends_with(".q_a_proj.weight")
+                    || decoded_view(&cfg, &tensor.stem).is_some()) =>
+            {
+                let [n, k] = tensor.shape[..] else { unreachable!() };
+                let sign = format!("in.{}", tensor.stem);
+                records.push((sign.clone(), layer, signs(k, 128)));
+                let (default, rot_out) = if name == HEAD_WEIGHT { ("fq6", 1) } else { (dense_code(&tensor.stem), 128) };
+                linear_extents(code(&name).unwrap_or(default), [n, k], [128, rot_out], &sign)
+            }
+            Storage::Bf16 => exact("BF16", &tensor.shape),
+        };
+        records.push((name, layer, record));
+    }
+    let (latent, inner) = (cfg.routed_expert_hidden, cfg.moe_intermediate);
+    for layer in cfg.routed_layers() {
+        let prefix = format!("model.layers.{layer}.mlp.experts");
+        let shared = format!("in.{prefix}.gate_up");
+        records.push((shared.clone(), layer as i64, signs(latent, 128)));
+        for expert in 0..cfg.experts {
+            let sign = format!("in.{prefix}.{expert}.down");
+            records.push((sign.clone(), layer as i64, signs(inner, 128)));
+            for (name, shape, sign, down) in [("gate_up", [2 * inner, latent], &shared, false), ("down", [latent, inner], &sign, true)] {
+                let name = format!("{prefix}.{expert}.{name}");
+                let code = code(&name).unwrap_or(expert_code(layer, expert, down));
+                records.push((name, layer as i64, linear_extents(code, shape, [128, 128], sign)));
+            }
+        }
+    }
+    let dfly = Hy4DflyConfig::from_hf(&config, &cfg).unwrap().unwrap();
+    for (name, shape) in draft::tensor_shapes(&cfg, &dfly) {
+        let record = match code(&name) {
+            Some(code) => {
+                let sign = format!("in.{name}");
+                records.push((sign.clone(), -1, signs(shape[1], 128)));
+                linear_extents(code, [shape[0], shape[1]], [128, 128], &sign)
+            }
+            None => exact("BF16", &shape),
+        };
+        records.push((name, -1, record));
+    }
+    records.push((format!("{}proj.weight", draft::CONFIDENCE_HEAD), -1, exact("BF16", &[1, cfg.hidden])));
+    for (name, shape) in VisionContract::from_config(&config).unwrap().tensor_shapes() {
+        let record = match shape[..] {
+            [n, k] if name.starts_with("vit.layers.") => {
+                let sign = format!("in.{name}");
+                let block = |size: usize| if size % 128 == 0 { 128 } else { 16 };
+                records.push((sign.clone(), -1, signs(k, block(k))));
+                linear_extents("fq6", [n, k], [block(k), block(n)], &sign)
+            }
+            _ => exact("BF16", &shape),
+        };
+        records.push((name, -1, record));
+    }
+    write_package(dir, config, records, edit);
+}

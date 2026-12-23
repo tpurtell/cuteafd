@@ -7,6 +7,7 @@ pub mod draft;
 pub mod engram;
 pub mod engram_remote;
 pub mod execution;
+pub mod fitq2;
 pub mod records;
 pub mod second_source;
 pub mod weight_layout;
