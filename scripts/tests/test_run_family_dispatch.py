@@ -4184,6 +4184,8 @@ def test_ling_dispatches_with_auto_onboarding_and_sparks(tmp_path):
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    for command in (plan, serve):
+        assert "CUTEAFD_GPU_GRAPH_RESERVE" not in command and "CUTEAFD_GRAPH_TRACE" not in command
     for flag, value in {"--mla-kv-cache": "fp8", "--prefill-rows": "64", "--prefill-waves": "3"}.items():
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
     assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
@@ -4860,15 +4862,74 @@ def test_v41_exl3_engram_source_on_a_hung_mount_fails_after_one_bound(tmp_path: 
     assert result.stderr.count("hung ") == 1, result.stderr
 
 
+@pytest.mark.parametrize("family", ["ling3", "kimi_k3", "qwen4_moe"])
+def test_graph_reserves_follow_device_owners(tmp_path, family):
+    gpu = ["GPU_GRAPH_RESERVE=gpu0=512MiB", "GPU_GRAPH_RESERVE_EXTRA=64MiB",
+           "GPU_GRAPH_RESERVE_EXTRA_CAP=128MiB"]
+    keys = "\n".join(gpu) + f"\nGRAPH_TRACE={tmp_path}/trace.json\n"
+    spark = "SPARK_GRAPH_RESERVE=32MiB"
+    if family == "ling3":
+        result = _ling_launch(tmp_path, keys)
+    elif family == "kimi_k3":
+        result = _kimi_card_launch(tmp_path, "kimi-k3-bf16-max", keys)
+    else:
+        result = _family_launch_result(
+            tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+            QWEN_MOE_1RTX_ONE_SPARK + "VISION=off\nSPECULATOR=off\n" + keys + spark + "\n",
+            physical_gpus=(0,), root_launcher=True,
+        )
+    assert result.returncode == 0, result.stderr
+    plan, = _deployment_plans(result)
+    serve, = _coordinator_launches(result.stderr)
+    workers = [line for line in result.stderr.splitlines() if "cuteafd expertd-native" in line]
+    assert workers, result.stderr
+    for setting in gpu:
+        assert plan.count(f"CUTEAFD_{setting}") == serve.count(f"CUTEAFD_{setting}") == 1
+    assert f"{tmp_path}:/run/cuteafd-graph-trace" in serve
+    assert "CUTEAFD_GRAPH_TRACE=/run/cuteafd-graph-trace/trace.json" in serve
+    assert not any("GRAPH_TRACE" in arg or "/run/cuteafd-graph-trace" in arg for arg in plan)
+    assert f"CUTEAFD_{spark}" not in serve
+    assert (f"CUTEAFD_{spark}" in plan) == (family == "qwen4_moe")
+    for worker in workers:
+        assert "CUTEAFD_GPU_GRAPH_RESERVE" not in worker and "CUTEAFD_GRAPH_TRACE" not in worker
+        assert (f"CUTEAFD_{spark}" in worker) == (family == "qwen4_moe")
+
+
+@pytest.mark.parametrize("family,key", [
+    ("ling3", "SPARK_GRAPH_RESERVE"),
+    ("kimi_k3", "SPARK_GRAPH_RESERVE"),
+    ("ernie55_flash", "GPU_GRAPH_RESERVE_EXTRA"),
+    ("ernie55_flash", "GPU_GRAPH_RESERVE_EXTRA_CAP"),
+])
+def test_unsupported_graph_reserve_refused_before_deployment(tmp_path, family, key):
+    setting = f"{key}=32MiB\n"
+    if family == "ling3":
+        result = _ling_launch(tmp_path, setting, restart=True)
+    elif family == "kimi_k3":
+        result = _kimi_card_launch(tmp_path, "kimi-k3-bf16-max", setting, restart=True)
+    else:
+        config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+        result = _family_launch_result(
+            tmp_path, config, "test/ernie",
+            "CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=0\nADDR=127.0.0.1:8000\n" + setting,
+            extra_args=("--wip", "ernie-reserve"), restart=True,
+        )
+    assert result.returncode == 2 and f"unused configuration key: {key}" in result.stderr, result.stderr
+    assert not _deployment_plans(result)
+    _nothing_stopped(result)
+
+
 def test_v41_graph_reserve_reaches_both_plan_and_serve(tmp_path: Path) -> None:
     """#887: the server held the larger GPU_GRAPH_RESERVE while the plan still charged the default."""
     keys = {"GPU_GRAPH_RESERVE": "gpu0=1400MiB", "GPU_GRAPH_RESERVE_EXTRA": "gpu1=64MiB", "GPU_GRAPH_RESERVE_EXTRA_CAP": "gpu1=128MiB"}
     result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
-                                   "SPARK_COUNT=4\nVISION=off\n" + "".join(f"{k}={v}\n" for k, v in keys.items()),
+                                   "SPARK_COUNT=4\nVISION=off\nSPARK_GRAPH_RESERVE=32MiB\n" + "".join(f"{k}={v}\n" for k, v in keys.items()),
                                    extra_args=("--wip", "v41-graph-reserve-test"))
     assert result.returncode == 0, result.stderr
     plan = next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line)
     serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    assert "CUTEAFD_SPARK_GRAPH_RESERVE=32MiB" in plan
+    assert "CUTEAFD_SPARK_GRAPH_RESERVE" not in serve
     for key, value in keys.items():
         assert f"CUTEAFD_{key}={value}" in serve, key
         assert f"CUTEAFD_{key}={value}" in plan, key
