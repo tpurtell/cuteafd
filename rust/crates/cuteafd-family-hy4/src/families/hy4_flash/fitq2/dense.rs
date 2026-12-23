@@ -99,7 +99,8 @@ impl<'c> DenseSource<'c> {
             if name == EMBEDDING {
                 embedding = Some(TokenEmbedding::decoded(rows, target)?);
             } else {
-                // Two cards have half of the head's outputs each.
+                // Two cards have half of the head's outputs each. The catalog admits 120832 outputs only, whose halves
+                // are whole blocks of 128, as the arena splits them.
                 let share = rows.shape()[0] / self.dense.cards.len();
                 upload_bf16_rows(device, &rows, rank * share..(rank + 1) * share, target.buffer)?;
             }

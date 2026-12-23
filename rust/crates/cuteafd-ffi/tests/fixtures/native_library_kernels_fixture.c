@@ -9,17 +9,27 @@
 typedef int (*fixture_get_device_fn)(int *device);
 typedef void (*fixture_emit_event_fn)(char value);
 typedef int (*fixture_is_extent_only_fn)(void);
+typedef int (*fixture_device_extent_fn)(const void *ptr, size_t *bytes);
 
 static fixture_get_device_fn host_get_device;
 static fixture_emit_event_fn host_emit_event;
 static fixture_is_extent_only_fn host_is_extent_only;
+static fixture_device_extent_fn host_device_extent;
 
 void fixture_kernels_bind(fixture_get_device_fn get_device,
                           fixture_emit_event_fn emit_event,
-                          fixture_is_extent_only_fn is_extent_only) {
+                          fixture_is_extent_only_fn is_extent_only,
+                          fixture_device_extent_fn device_extent) {
     host_get_device = get_device;
     host_emit_event = emit_event;
     host_is_extent_only = is_extent_only;
+    host_device_extent = device_extent;
+}
+
+/* Whether `out` is in a live device allocation with room for `bytes`. */
+static int fits_device(const void *out, size_t bytes) {
+    size_t room = 0;
+    return out && host_device_extent && host_device_extent(out, &room) >= 0 && bytes <= room;
 }
 
 struct fixture_program_info {
@@ -188,7 +198,7 @@ int32_t cuteafd_kernels_program_launch(uint32_t index, void *const *ptrs,
     (void)stream;
     uint32_t fill = index < draft_program_count ? program_fills[index].floats : 0;
     if (fill) {
-        if (!ptrs || !ptrs[program_fills[index].pointer]) return 1;
+        if (!ptrs || !fits_device(ptrs[program_fills[index].pointer], (size_t)fill * sizeof(float))) return 1;
         float *out = ptrs[program_fills[index].pointer];
         for (uint32_t i = 0; i < fill; ++i) out[i] = 1.0f;
         if (!record_program_launches) return 0;
@@ -213,7 +223,7 @@ int32_t cuteafd_kernels_program_launch(uint32_t index, void *const *ptrs,
     }
     if (program_writes[index].data) {
         void *out = ptrs[program_writes[index].pointer];
-        if (!out) return 1;
+        if (!fits_device(out, program_writes[index].bytes)) return 1;
         memcpy(out, program_writes[index].data, program_writes[index].bytes);
         program_writes[index].data = NULL;
     }

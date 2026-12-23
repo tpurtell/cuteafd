@@ -388,15 +388,17 @@ impl Fixture {
         type GetDeviceFn = unsafe extern "C" fn(*mut i32) -> i32;
         type EmitEventFn = unsafe extern "C" fn(c_char);
         type IsExtentOnlyFn = unsafe extern "C" fn() -> i32;
-        type BindFn = unsafe extern "C" fn(GetDeviceFn, EmitEventFn, IsExtentOnlyFn);
+        type DeviceExtentFn = unsafe extern "C" fn(*const c_void, *mut usize) -> i32;
+        type BindFn = unsafe extern "C" fn(GetDeviceFn, EmitEventFn, IsExtentOnlyFn, DeviceExtentFn);
         // SAFETY: both libraries are private CPU fixtures with matching C signatures;
         // `library` pins `kernels` and drops `kernels` before `library.lib`.
         unsafe {
             let get_device = *library.lib.get::<GetDeviceFn>(b"cuteafd_cuda_get_device")?;
             let emit_event = *library.lib.get::<EmitEventFn>(b"fixture_emit_event")?;
             let is_extent_only = *library.lib.get::<IsExtentOnlyFn>(b"fixture_is_extent_only")?;
+            let device_extent = *library.lib.get::<DeviceExtentFn>(b"fixture_device_extent")?;
             let bind = *kernels.raw_library().get::<BindFn>(b"fixture_kernels_bind")?;
-            bind(get_device, emit_event, is_extent_only);
+            bind(get_device, emit_event, is_extent_only, device_extent);
         }
         Ok(kernels)
     }
@@ -483,7 +485,8 @@ impl Fixture {
     }
 
     /// Make launches of registered program `index` write `floats` ones through its pointer
-    /// `pointer` and do nothing else (works on extent-only fixtures).
+    /// `pointer` and do nothing else (works on extent-only fixtures). A launch whose pointer is not in a live device
+    /// allocation with room for them fails.
     pub fn fill_on_launch(&self, library: &NativeLibrary, index: usize, pointer: usize, floats: usize) -> Result<()> {
         let kernels = self.kernels_lib(library)?;
         // SAFETY: the fixture validates the index and copies these scalar values.
@@ -496,10 +499,11 @@ impl Fixture {
     }
 
     /// Make the next launch of registered program `index` also write `data` through its pointer `pointer`: the result
-    /// a card would leave there.
+    /// a card would leave there. Like [`Self::fill_on_launch`], the launch fails where the data does not fit.
     pub fn write_on_launch(&self, library: &NativeLibrary, index: usize, pointer: usize, data: &'static [u8]) -> Result<()> {
         let kernels = self.kernels_lib(library)?;
-        // SAFETY: the fixture validates the index and keeps the address of data that is never freed.
+        // SAFETY: the fixture validates the index, keeps the address of data that is never freed, and checks the
+        // destination of the launch before it copies.
         let status = unsafe {
             kernels.raw_library().get::<unsafe extern "C" fn(u32, u32, *const c_void, usize) -> i32>(b"fixture_write_on_launch")?(
                 u32::try_from(index)?, u32::try_from(pointer)?, data.as_ptr().cast(), data.len())
@@ -1270,6 +1274,46 @@ mod device_free_tests {
         library.copy_d2h_quiescent(&mut back, view(b))?;
         assert!(all_zero(&back), "zeroing a written range clears it");
         drop((a_owner, b_owner));
+        Ok(())
+    }
+
+    /// The size of the destination is known only at the launch: too little room fails it and writes nothing.
+    #[test]
+    fn planned_outputs_never_leave_their_allocation() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 20)?;
+        fixture.register_programs(&library, &[serde_json::json!({"name": "writer", "pointers": ["out"], "scalars": []})])?;
+        fixture.accept_program_launches(&library)?;
+        let kernels = fixture.kernels_lib(&library)?;
+        // SAFETY: private fixture exports, with exact native signatures. Every launch gets one pointer, and the
+        // buffer stays allocated until the last launch.
+        unsafe {
+            let allocate = library.lib.get::<unsafe extern "C" fn(usize, *mut CuteafdDeviceBuffer, u32, *const c_char) -> i32>(b"cuteafd_alloc_device_buffer")?;
+            let free = library.lib.get::<unsafe extern "C" fn(*mut CuteafdDeviceBuffer) -> i32>(b"cuteafd_free_device_buffer")?;
+            let launch = kernels.raw_library().get::<unsafe extern "C" fn(u32, *const *mut c_void, *const u64, *mut c_void) -> i32>(
+                b"cuteafd_kernels_program_launch")?;
+            let mut buffer: CuteafdDeviceBuffer = std::mem::zeroed();
+            assert_eq!(allocate(64, &mut buffer, 1, c"test".as_ptr()), 0);
+            let run = |offset: usize| launch(0, &buffer.ptr.wrapping_byte_add(offset), &0, std::ptr::null_mut());
+            let bytes = || std::slice::from_raw_parts(buffer.ptr.cast::<u8>(), 64).to_vec();
+            buffer.ptr.cast::<u8>().write_bytes(7, 64);
+            for (data, offset) in [(&[1u8; 65][..], 0), (&[1; 33], 32), (&[1; 1], 64)] {
+                fixture.write_on_launch(&library, 0, 0, Box::leak(data.into()))?;
+                assert_ne!(run(offset), 0, "{} bytes at {offset}", data.len());
+                assert_eq!(bytes(), [7; 64]);
+            }
+            fixture.write_on_launch(&library, 0, 0, &[1; 32])?;
+            assert_eq!(run(32), 0);
+            assert_eq!(bytes(), [[7; 32], [1; 32]].concat());
+            fixture.fill_on_launch(&library, 0, 0, 9)?;
+            assert_ne!(run(32), 0);
+            assert_eq!(bytes(), [[7; 32], [1; 32]].concat());
+            fixture.fill_on_launch(&library, 0, 0, 8)?;
+            assert_eq!(run(32), 0);
+            assert_eq!(bytes()[32..], 1f32.to_le_bytes().repeat(8));
+            assert_eq!(free(&mut buffer), 0);
+        }
         Ok(())
     }
 
