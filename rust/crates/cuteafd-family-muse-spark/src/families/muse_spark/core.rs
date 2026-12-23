@@ -21,8 +21,8 @@ pub struct CorePrograms<'a> {
 struct NativePrograms<'a> {
     bf16: cuteafd_ffi::draft_projection::DraftProjections<'a>,
     bf16_f32: cuteafd_ffi::draft_projection::DraftProjections<'a>,
-    fp8: Option<cuteafd_ffi::native_attention::Fp8Projections<'a>>,
-    fp8_f32: Option<cuteafd_ffi::native_attention::Fp8Projections<'a>>,
+    fp8: Option<cuteafd_ffi::native_attention::Fp8Steps<'a>>,
+    fp8_f32: Option<cuteafd_ffi::native_attention::Fp8Steps<'a>>,
     scratch: Option<Allocation<'a>>,
     rows: usize,
 }
@@ -33,7 +33,7 @@ impl<'a> NativePrograms<'a> {
     /// loaded for the process and `load` costs no further module memory.
     fn bind(programs: &'a Programs<'a>, device: Device<'a>, admitted: &RankProjections) -> Result<(Self, usize)> {
         use cuteafd_ffi::draft_projection::{DraftProjections, ProjectionOutput as Output};
-        use cuteafd_ffi::native_attention::Fp8Projections;
+        use cuteafd_ffi::native_attention::Fp8Steps;
         use cuteafd_loader_placement::placement::planner::native_attention::NativeResolution;
         ensure!(admitted.native.is_empty() || admitted.native_programs.resolution == NativeResolution::Exact,
             "Muse runtime requires exact native export admission");
@@ -47,10 +47,10 @@ impl<'a> NativePrograms<'a> {
         let bf16_f32 = device.run(|| Ok(DraftProjections::load_with_output(programs,
             &shapes(false, ProjectionOutput::F32), rows, Output::F32)?))?;
         let mut required = 0usize;
-        let mut load_fp8 = |output, dtype| -> Result<Option<Fp8Projections<'a>>> {
+        let mut load_fp8 = |output, dtype| -> Result<Option<Fp8Steps<'a>>> {
             let shapes = shapes(true, output);
             if shapes.is_empty() { return Ok(None); }
-            let registry = device.run(|| Ok(Fp8Projections::load(programs, &shapes, rows, dtype)?))?;
+            let registry = device.run(|| Ok(Fp8Steps::load(programs, &shapes, admitted.native_decode_rows, rows, dtype)?))?;
             for (k, n) in shapes { required = required.max(registry.scratch_bytes(k, n)?); }
             Ok(Some(registry))
         };
@@ -277,6 +277,12 @@ mod tests {
 
     #[test]
     fn native_registries_preserve_output_stage_rows_and_exact_scratch() -> Result<()> {
+        // Either stage may need the larger scratch: `m64`, `m128`, `m4096`.
+        native_registries([1024, 4096, 2048])?;
+        native_registries([1024, 2048, 4096])
+    }
+
+    fn native_registries(f32_scratch: [usize; 3]) -> Result<()> {
         use cuteafd_ffi::{draft_projection::ProjectionOutput as Output, native_library_lifetime_fixture::Fixture};
         use cuteafd_loader_muse_spark::{families::muse_spark::core::NativeLayout, families::muse_spark::weight_layout::NativeRequest};
         use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, placement::inventory::ProgramsManifest};
@@ -293,19 +299,22 @@ mod tests {
                 "scratch_bytes_at_capacity":{},"geometry":{"width":128,"outputs":128,
                     "output_dtype":output.torch_dtype(),"reduction":"ordered_k16","tiles_by_rows":[[1,16,32,2]],
                     "exact_row_cap":4096}}));
-            for stage in [64, 4096] {
+            for ((stage, decode_rows), scratch) in [(64, 64), (128, 128), (4096, 64)].into_iter().zip(f32_scratch) {
                 let suffix = if output == Output::F32 { "_f32" } else { "" };
                 entries.push(json!({"name":format!("native_attention_n128_k128_m{stage}{suffix}"),
                     "capacity_rows":stage,"pointers":[{"name":"x"},{"name":"weight"},{"name":"scales"},
                         {"name":"out"},{"name":"scratch"}],"scalars":[{"type":"int32"}],
-                    "scratch_bytes_at_capacity":{"scratch":if output == Output::F32 {2048} else {512}},
+                    "scratch_bytes_at_capacity":{"scratch":if output == Output::F32 {scratch} else {512}},
                     "geometry":{"input_features":128,"output_features":128,"output_dtype":output.torch_dtype(),
-                        "max_rows":stage,"decode_rows":64,"scale_block":128,"storage":"row_major_e4m3",
-                        "reduction":"canonical_fp8_gemv64_w8a16","exact_row_cap":stage}}));
+                        "max_rows":stage,"decode_rows":decode_rows,"scale_block":128,"storage":"row_major_e4m3",
+                        "reduction":format!("canonical_fp8_gemv{decode_rows}_w8a16"),"exact_row_cap":stage}}));
             }
         }
         fixture.register_programs(&library, &entries)?;
-        for index in 0..entries.len() { fixture.register_reply(&library, index as u32, 7, b'P')?; }
+        // `D`: the one-order decode stage; `P`: every other program.
+        for (index, entry) in entries.iter().enumerate() {
+            fixture.register_reply(&library, index as u32, 7, if entry["capacity_rows"] == 128 { b'D' } else { b'P' })?;
+        }
         let manifest = json!({"programs":entries});
         let path = tempfile::tempdir()?;
         let file = path.path().join("PROGRAMS.json");
@@ -313,7 +322,7 @@ mod tests {
         let programs = library.programs()?.with_manifest(&file)?;
         let typed = ProgramsManifest::from_manifest(&manifest)?;
         let device = Device { library: &library, id: 1 };
-        for ceiling in [64, 2752] {
+        for (ceiling, decode_rows) in [(64, 64), (2752, 64), (2752, 128)] {
             let owners = [false, true].into_iter().flat_map(|fp8| [ProjectionOutput::Bf16, ProjectionOutput::F32]
                 .into_iter().map(move |output| NativeRequest {
                     layout: NativeLayout { stem: format!("{fp8}-{output:?}"), shape: [128,128], fp8,
@@ -323,11 +332,13 @@ mod tests {
                 output: if owner.output == ProjectionOutput::F32 { Output::F32 } else { Output::Bf16 } })
                 .collect::<Vec<_>>();
             let mut admitted = RankProjections { programs: Default::default(), scratch: None,
-                native_rows: ceiling, native_programs: Resolved::resolve(&requests, ceiling, Some(&typed))?,
+                native_rows: ceiling, native_decode_rows: decode_rows,
+                native_programs: Resolved::resolve_steps(&requests, decode_rows, ceiling, Some(&typed))?,
                 native: owners.clone(), native_head: None };
             let (mut registry, scratch_bytes) = NativePrograms::bind(&programs, device, &admitted)?;
+            let [narrow, decode, wide] = f32_scratch;
+            assert_eq!(scratch_bytes, match (ceiling, decode_rows) { (64, _) => narrow, (_, 64) => wide, _ => wide.max(decode) });
             registry.scratch = Some(Allocation::new(device, scratch_bytes, crate::shared::memory::TEST)?);
-            assert_eq!(registry.scratch.as_ref().unwrap().buffer.bytes, 2048);
             for owner in &owners {
                 let weight = device.own(|| {
                     use crate::shared::{memory::DeviceAllocation, native_attention::NativeAttentionWeights};
@@ -339,23 +350,28 @@ mod tests {
                 device.run(|| library.copy_h2d(input.buffer, &7u32.to_ne_bytes()))?;
                 let output_bytes = if owner.output == ProjectionOutput::F32 {4} else {2};
                 let output = Allocation::new(device, (ceiling + 1) * 128 * output_bytes, crate::shared::memory::TEST)?;
-                let before = fixture.events()?.bytes().filter(|&event| event == b'P').count();
-                for rows in [1, 4, 64, ceiling] {
+                let launches = || -> Result<String> { Ok(fixture.events()?.chars().filter(|event| "DP".contains(*event)).collect()) };
+                let before = launches()?;
+                let steps = [1, 64, 65, 128, 129, ceiling].into_iter().filter(|&rows| rows <= ceiling).collect::<Vec<_>>();
+                for &rows in &steps {
                     device.run(|| registry.launch(rows, input.buffer, &weight, output.buffer, std::ptr::null_mut()))?;
                 }
-                assert_eq!(fixture.events()?.bytes().filter(|&event| event == b'P').count(), before + 4);
+                // One FP8 program for every step a 128-row decode budget allows, the wide one above it.
+                let after = before + &steps.iter().map(|&rows|
+                    if owner.layout.fp8 && decode_rows == 128 && rows <= 128 { 'D' } else { 'P' }).collect::<String>();
+                assert_eq!(launches()?, after, "{:?} at {decode_rows} decode rows", owner.layout.stem);
                 assert!(registry.launch(ceiling + 1, input.buffer, &weight, output.buffer, std::ptr::null_mut()).is_err());
                 assert!(registry.launch(1, input.buffer, &weight, Buffer { bytes: 128 * output_bytes - 1,
                     ..output.buffer }, std::ptr::null_mut()).is_err());
                 assert!(registry.launch(1, input.buffer, &weight, Buffer { device_id: 0,
                     ..output.buffer }, std::ptr::null_mut()).is_err());
-                assert_eq!(fixture.events()?.bytes().filter(|&event| event == b'P').count(), before + 4);
+                assert_eq!(launches()?, after);
             }
             library.cuda_set_device(0)?;
             drop(registry);
             admitted.native_programs.fp8_scratch_bytes += 256;
             assert!(NativePrograms::bind(&programs, device, &admitted).is_err());
-            admitted.native_programs = Resolved::resolve(&requests, ceiling, None)?;
+            admitted.native_programs = Resolved::resolve_steps(&requests, decode_rows, ceiling, None)?;
             assert!(NativePrograms::bind(&programs, device, &admitted).is_err());
         }
         assert_eq!(fixture.device_free_mismatch(&library)?, (0, -1, -1));
@@ -392,7 +408,7 @@ mod tests {
         let head = NativeLayout { stem:"lm_head".into(),..body.clone() };
         let mut selected = NativePrograms::resolve(&[NativeProgram { layout:&body,output:Output::Bf16 }],2752,Some(&typed))?;
         selected.programs.extend(NativePrograms::resolve(&[NativeProgram { layout:&head,output:Output::F32 }],64,Some(&typed))?.programs);
-        let admitted = RankProjections { programs:Default::default(),scratch:None,native_rows:2752,
+        let admitted = RankProjections { programs:Default::default(),scratch:None,native_rows:2752,native_decode_rows:64,
             native:vec![cuteafd_loader_muse_spark::families::muse_spark::weight_layout::NativeRequest::new(body)],
             native_head:Some(head),native_programs:selected };
         let device = Device { library:&library,id:0 };

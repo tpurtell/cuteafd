@@ -599,8 +599,9 @@ fn wide_batch_oracle(
         retained.push(n);
     }
     let (top1_matches, mean_kl, max_abs_diff, bit_identical_rows) = kl_and_top1(&wide_logits, &solo_logits, execution.cfg.unpadded_vocab_size)?;
-    ensure!(top1_matches == total_rows && mean_kl <= 1e-3,
-        "Inkling 128-row fidelity failed vs solo eager: top1={top1_matches}/{total_rows}, mean_kl={mean_kl}");
+    ensure!(bit_identical_rows == total_rows,
+        "Inkling 128-row verify: {bit_identical_rows} of {total_rows} rows keep the bits they have alone \
+         (largest difference {max_abs_diff}, top-1 {top1_matches}, mean KL {mean_kl})");
     // 3) 128-row fir_history_commit_m128 accepted-prefix commit across all 16 slots.
     restore_all(execution)?;
     let mut placements = saved.clone();
@@ -699,7 +700,7 @@ pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)
             "Inkling width expert geometry differs");
         let selected = SelectedWeights::new(&checkpoint, &cfg, ranks, AttentionPlacement::Heads, true)?;
         for rank in 0..ranks {
-            selected.compact_programs(&manifest, rank, args.prefill_rows.max(args.decode_rows as usize))?;
+            selected.compact_programs(&manifest, rank, args.prefill_rows.max(args.decode_rows as usize), args.decode_rows as usize)?;
         }
         if oracle.is_some() {
             let layout = args.kv_format.bms_layout().context("missing BMS format")?;

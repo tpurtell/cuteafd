@@ -243,7 +243,7 @@ pub struct CorePrograms<'a> {
     pub layouts:Vec<Option<ProjectionLayout>>,
     pub native_inventory:cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory,
     native_bf16:[cuteafd_ffi::draft_projection::DraftProjections<'a>;2],
-    native_fp8:[cuteafd_ffi::native_attention::Fp8Projections<'a>;2],
+    native_fp8:[cuteafd_ffi::native_attention::Fp8Steps<'a>;2],
     pub native_scratch:usize,
     pub fp8_head: Option<crate::shared::target_head::BlockFp8Head<'a>>,
     pub dense_situ: Option<KimiSitu<'a>>,
@@ -334,8 +334,9 @@ impl<'a> CorePrograms<'a> {
             .map(|g| (g.0, g.1)).collect::<Vec<_>>();
         let native_bf16 = [DraftProjections::load_with_output(programs, &shapes(false, false), rows.max(64), ProjectionOutput::Bf16)?,
             DraftProjections::load_with_output(programs, &shapes(false, true), rows.max(64), ProjectionOutput::F32)?];
-        let native_fp8 = [cuteafd_ffi::native_attention::Fp8Projections::load(programs, &shapes(true, false), rows.max(64), ProjectionOutput::Bf16)?,
-            cuteafd_ffi::native_attention::Fp8Projections::load(programs, &shapes(true, true), rows.max(64), ProjectionOutput::F32)?];
+        let load_fp8 = |partial, output| cuteafd_ffi::native_attention::Fp8Steps::load(programs, &shapes(true, partial),
+            decode_rows, rows.max(64), output);
+        let native_fp8 = [load_fp8(false, ProjectionOutput::Bf16)?, load_fp8(true, ProjectionOutput::F32)?];
         let mut native_scratch = 0;
         for (k, n, fp8, partial) in geometries {
             if fp8 { native_scratch = native_scratch.max(native_fp8[usize::from(partial)].scratch_bytes(k, n)?); }
@@ -372,9 +373,9 @@ impl<'a> CorePrograms<'a> {
         // the selected registry checks output precision, capacity and alignment.
         unsafe {
             if layout.fp8 {
-                self.native_fp8[usize::from(partial)].launch(input.ptr, weight.values.buffer.ptr,
+                self.native_fp8[usize::from(partial)].launch_live(input.ptr, weight.values.buffer.ptr,
                     weight.scales.as_ref().context("Kimi native FP8 scales absent")?.buffer.ptr, output,
-                    scratch.context("Kimi native FP8 scratch not admitted")?, rows,k,n,stream)?;
+                    scratch.context("Kimi native FP8 scratch not admitted")?, rows,k,n,std::ptr::null(), stream)?;
             } else {
                 self.native_bf16[usize::from(partial)].launch_checked(input.ptr, weight.values.buffer.ptr,
                     output,rows,k,n,stream)?;
@@ -493,9 +494,9 @@ impl<'a> CorePrograms<'a> {
         (ineligible, missing, abi)
     }
 
-    /// Collects arithmetic decode route crossover thresholds for all body trellis and native FP8
-    /// projections so [`crate::shared::decode_graph::check_bucket_thresholds`] proves zero bucket
-    /// straddling. Native BF16 (`DraftProjections`) enforces `reduction == "ordered_k16"` at load
+    /// Collects arithmetic decode route crossover thresholds for all body trellis projections so
+    /// [`crate::shared::decode_graph::check_bucket_thresholds`] proves zero bucket straddling.
+    /// Native FP8 (`Fp8Steps`) has one K order to the decode budget. Native BF16 (`DraftProjections`) enforces `reduction == "ordered_k16"` at load
     /// time, so its `tiles_by_rows` breakpoints (e.g. `rows = 2` on `k1536_n9216`) are bitwise-equal
     /// tile retiles rather than arithmetic route changes.
     pub fn projection_thresholds(&self, max_rows: usize)
@@ -523,12 +524,6 @@ impl<'a> CorePrograms<'a> {
                     });
                 }
             }
-        }
-        if max_rows > 64 && self.native_fp8.iter().any(|registry| registry.program_names().next().is_some()) {
-            thresholds.push(crate::shared::decode_graph::ProjectionThreshold {
-                name: "kimi.native_fp8",
-                skinny_rows: 64,
-            });
         }
         Ok(thresholds)
     }

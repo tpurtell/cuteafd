@@ -214,6 +214,8 @@ pub struct RankProjections {
     pub scratch: Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout>,
     pub native: Vec<NativeRequest>,
     pub native_rows: usize,
+    /// The decode and verify row budget: above 64 rows native FP8 also binds the `m128` stage.
+    pub native_decode_rows: usize,
     pub native_head: Option<NativeLayout>,
     pub native_programs: cuteafd_loader_placement::placement::planner::native_attention::NativePrograms,
 }
@@ -253,15 +255,15 @@ impl RankProjections {
 /// the decode/verify width; wider prefill/drafter scoring uses head microbatches).
 pub fn projections(cfg: &MuseSparkConfig, core: &CoreInventory, ranks: usize, rows: usize)
     -> Result<Vec<RankProjections>> {
-    projections_with_manifest(cfg, core, ranks, rows, None)
+    projections_with_manifest(cfg, core, ranks, rows, 64, None)
 }
 
-pub fn projections_with_manifest(cfg: &MuseSparkConfig, core: &CoreInventory, ranks: usize, rows: usize,
+pub fn projections_with_manifest(cfg: &MuseSparkConfig, core: &CoreInventory, ranks: usize, rows: usize, decode_rows: usize,
     manifest: Option<&cuteafd_loader_placement::placement::inventory::ProgramsManifest>) -> Result<Vec<RankProjections>> {
     use cuteafd_loader_placement::{placement::planner::native_attention::NativeProgram, placement::planner::native_attention::NativePrograms};
     ensure!(rows > 0 && rows <= i32::MAX as usize, "Muse projection row ceiling outside signed launch domain");
     let mut out = vec![RankProjections { programs: BTreeMap::new(), scratch: None,
-        native: Vec::new(), native_rows: rows, native_head: None,
+        native: Vec::new(), native_rows: rows, native_decode_rows: decode_rows, native_head: None,
         native_programs: NativePrograms::resolve(&[], rows, manifest)? }; ranks];
     for layer in 0..cfg.layers {
         for (rank, layout) in LayerLayout::ranks(cfg, layer, ranks, core)?.into_iter().enumerate() {
@@ -288,14 +290,10 @@ pub fn projections_with_manifest(cfg: &MuseSparkConfig, core: &CoreInventory, ra
                 ProjectionOutput::F32 => cuteafd_ffi::draft_projection::ProjectionOutput::F32,
             },
         }).collect::<Vec<_>>();
-        rank.native_programs = NativePrograms::resolve(&requests, rows, manifest)?;
+        rank.native_programs = NativePrograms::resolve_steps(&requests, decode_rows, rows, manifest)?;
         if let Some(head) = &rank.native_head {
-            let selected = NativePrograms::resolve(&[NativeProgram { layout: head,
-                output: cuteafd_ffi::draft_projection::ProjectionOutput::F32 }], 64, manifest)?;
-            rank.native_programs.programs.extend(selected.programs);
-            rank.native_programs.programs.sort();
-            rank.native_programs.programs.dedup();
-            rank.native_programs.fp8_scratch_bytes = rank.native_programs.fp8_scratch_bytes.max(selected.fp8_scratch_bytes);
+            rank.native_programs.merge(NativePrograms::resolve(&[NativeProgram { layout: head,
+                output: cuteafd_ffi::draft_projection::ProjectionOutput::F32 }], 64, manifest)?);
         }
         let mut merged: Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout> = None;
         for (&((k, n, side, _, bits), _), &program_rows) in &rank.programs {
@@ -463,7 +461,7 @@ mod tests {
                     "max_rows":stage,"decode_rows":64,"scale_block":128,"storage":"row_major_e4m3",
                     "reduction":"canonical_fp8_gemv64_w8a16"}
             }]}))?;
-            let exact = projections_with_manifest(&cfg, &core, 2, rows, Some(&manifest))?;
+            let exact = projections_with_manifest(&cfg, &core, 2, rows, 64, Some(&manifest))?;
             for rank in &exact {
                 assert_eq!(rank.native_programs.programs, [name.clone()]);
                 assert_eq!(rank.native_programs.fp8_scratch_bytes, 2048);
@@ -474,7 +472,7 @@ mod tests {
             }
             let assumed = projections(&cfg, &core, 2, rows)?;
             assert_eq!(assumed[0].native_programs.fp8_scratch_bytes, 256);
-            assert!(projections_with_manifest(&cfg, &core, 2, rows,
+            assert!(projections_with_manifest(&cfg, &core, 2, rows, 64,
                 Some(&ProgramsManifest::default())).is_err());
         }
         let compact = projections(&cfg, &CoreInventory::default(), 2, 2752)?;

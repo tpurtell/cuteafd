@@ -4506,12 +4506,12 @@ fn score_wide_batch(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4En
 
     ensure!(cap_caps > 0 && rep_caps == 0 && rep_hits > 0 && rep_hits == cap_caps,
         "Qwen4 128-row graphed replay failed (cap=({cap_caps},{cap_hits}), rep=({rep_caps},{rep_hits}))");
-    ensure!(solo_vs_eager_cos >= 0.95 && solo_vs_eager_top1 >= 115,
-        "Qwen4 128-row solo vs batched verify mismatch ({solo_vs_eager_top1}/{TOTAL_ROWS}, min_cos={solo_vs_eager_cos}, max_abs={solo_vs_eager_max})");
+    ensure!(solo_vs_eager_bit == TOTAL_ROWS,
+        "Qwen4 rows verified alone and in the 128-row batch differ ({solo_vs_eager_bit}/{TOTAL_ROWS} bit-identical, top1 {solo_vs_eager_top1}, min_cos={solo_vs_eager_cos}, max_abs={solo_vs_eager_max})");
     ensure!(eager_vs_rep_bit == TOTAL_ROWS && cap_vs_rep_bit == TOTAL_ROWS && follow_cap_vs_rep_bit == SEQS,
         "Qwen4 128-row graphed replay diverged (eager_vs_rep bit={eager_vs_rep_bit}/{TOTAL_ROWS} max={eager_vs_rep_max}, cap_vs_rep bit={cap_vs_rep_bit}/{TOTAL_ROWS})");
-    ensure!(follow_solo_vs_eager_cos >= 0.95 && follow_solo_vs_rep_cos >= 0.95 && follow_solo_vs_eager_top1 >= 27 && follow_solo_vs_rep_top1 >= 27,
-        "Qwen4 32-slot gdn/ple commit_m128 follow-up mismatch (eager={follow_solo_vs_eager_top1}/{SEQS} cos={follow_solo_vs_eager_cos}, rep={follow_solo_vs_rep_top1}/{SEQS} cos={follow_solo_vs_rep_cos})");
+    ensure!(follow_solo_vs_eager_bit == SEQS && follow_solo_vs_rep_bit == SEQS,
+        "Qwen4 32-slot gdn/ple commit_m128 follow-up differs from the solo one (eager={follow_solo_vs_eager_bit}/{SEQS} bit-identical, cos={follow_solo_vs_eager_cos}, rep={follow_solo_vs_rep_bit}/{SEQS}, cos={follow_solo_vs_rep_cos})");
     Ok(())
 }
 

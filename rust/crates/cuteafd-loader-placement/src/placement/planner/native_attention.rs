@@ -26,6 +26,23 @@ impl NativePrograms {
         Self::resolve_scheduled(requests, rows, manifest, ProjectionSchedule::RowTiled)
     }
 
+    /// The programs of `cuteafd_ffi::native_attention::Fp8Steps`: the `rows` stage and, for a decode
+    /// budget above 64 rows, the `m128` decode stage.
+    pub fn resolve_steps(requests: &[NativeProgram<'_>], decode_rows: usize, rows: usize,
+        manifest: Option<&ProgramsManifest>) -> Result<Self, Refusal> {
+        let mut programs = Self::resolve(requests, rows, manifest)?;
+        if decode_rows > 64 { programs.merge(Self::resolve_decode(requests, decode_rows, manifest)?); }
+        Ok(programs)
+    }
+
+    /// Add programs that share this selection's scratch (`other` from the same manifest).
+    pub fn merge(&mut self, other: Self) {
+        self.programs.extend(other.programs);
+        self.programs.sort();
+        self.programs.dedup();
+        self.fp8_scratch_bytes = self.fp8_scratch_bytes.max(other.fp8_scratch_bytes);
+    }
+
     /// Resolve decode-stage native projections using the canonical FP8 GEMV stage (`m64` for
     /// <= 64 rows, `m128` for 65..=128 rows) so decode/verify avoids any row-65 crossover.
     pub fn resolve_decode(requests: &[NativeProgram<'_>], rows: usize, manifest: Option<&ProgramsManifest>)
@@ -52,7 +69,9 @@ impl NativePrograms {
             if let Some(manifest) = manifest {
                 let refusal = |detail| Refusal::MissingExport { export: name.clone(),
                     geometry: format!("native [{n}, {k}], {:?}", request.output), context: rows as u64, detail };
-                let entry = manifest.get(&name).ok_or_else(|| refusal("absent from PROGRAMS.json".into()))?;
+                let entry = manifest.get(&name).ok_or_else(|| refusal(if fp8 {
+                    cuteafd_ffi::native_attention::absent(&name, 128)
+                } else { "absent from PROGRAMS.json".into() }))?; // BF16: the same program at every DECODE_ROWS
                 if fp8 {
                     cuteafd_ffi::native_attention::validate_decode_spec(&entry.spec, k, n, rows, request.output)
                         .map_err(|error| refusal(error.to_string()))?;
@@ -191,6 +210,39 @@ mod tests {
                 assert!(NativePrograms::resolve(&requests, rows, Some(&manifest)).is_err());
             }
         }
+    }
+
+    #[test]
+    fn a_decode_budget_above_64_rows_adds_the_one_order_decode_stage() {
+        let (fp8, bf16) = (layout(true), layout(false));
+        let requests = [NativeProgram { layout: &fp8, output: ProjectionOutput::F32 },
+            NativeProgram { layout: &bf16, output: ProjectionOutput::Bf16 }];
+        let mut decode = entry(true, ProjectionOutput::F32, 128, 4096);
+        decode["geometry"]["decode_rows"] = json!(128);
+        decode["geometry"]["reduction"] = json!("canonical_fp8_gemv128_w8a16");
+        let mut programs = vec![entry(true, ProjectionOutput::F32, 4096, 512), entry(false, ProjectionOutput::Bf16, 4096, 0)];
+        let resolve = |programs: &[Value], decode_rows| NativePrograms::resolve_steps(&requests, decode_rows, 2048,
+            Some(&ProgramsManifest::from_manifest(&json!({"programs": programs})).unwrap()));
+        for rows in [1, 64] {
+            assert_eq!(resolve(&programs, rows).unwrap(), NativePrograms::resolve(&requests, 2048,
+                Some(&ProgramsManifest::from_manifest(&json!({"programs": programs})).unwrap())).unwrap());
+        }
+        for rows in [65, 128] {
+            let refusal = resolve(&programs, rows).unwrap_err().to_string();
+            assert!(refusal.contains("native_attention_n8192_k4096_m128_f32") && refusal.contains("DECODE_ROWS=64"), "{refusal}");
+        }
+        programs.push(decode);
+        for rows in [65, 128] {
+            let steps = resolve(&programs, rows).unwrap();
+            assert_eq!(steps.programs, ["draft_bf16_k4096_n8192", "native_attention_n8192_k4096_m128_f32",
+                "native_attention_n8192_k4096_m4096_f32"]);
+            assert_eq!(steps.fp8_scratch_bytes, 4096);
+        }
+        assert!(resolve(&programs, 129).is_err());
+        // Fewer decode rows don't help a missing BF16 program.
+        let refusal = NativePrograms::resolve_decode(&requests[1..], 128,
+            Some(&ProgramsManifest::from_manifest(&json!({"programs": []})).unwrap())).unwrap_err().to_string();
+        assert!(refusal.contains("draft_bf16_k4096_n8192") && !refusal.contains("DECODE_ROWS"), "{refusal}");
     }
 
     #[test]

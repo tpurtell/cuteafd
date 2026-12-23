@@ -46,8 +46,12 @@ struct CompactProjections<'a> {
     stream: Rc<Stream<'a>>,
     trellis: BTreeMap<TrellisGeometry, Projection<'a>>,
     trellis_scratch: Option<ProjectionScratch<'a>>,
+    /// Decode steps, one K order to their row budget (`fp8_decode_rows`).
     fp8_decode: Option<Fp8Projections<'a>>,
+    fp8_decode_rows: usize,
     fp8_prefill: Option<Fp8Projections<'a>>,
+    /// The vocabulary head's shape and program (tiles of at most 64 rows).
+    fp8_head: Option<([usize; 2], Fp8Projections<'a>)>,
     fp8_scratch: Option<Allocation<'a>>,
 }
 
@@ -60,15 +64,13 @@ fn trellis_geometry(shape: [usize; 2], side: cuteafd_loader_io::formats::dense_t
 
 impl<'a> CompactProjections<'a> {
     fn bind(programs: &'a Programs<'a>, stream: Rc<Stream<'a>>, target: &CoordinatorWeights,
-        rows: usize, head_rows: usize, fp8_bytes: usize) -> Result<Self> {
+        rows: usize, decode_rows: usize, fp8_bytes: usize) -> Result<Self> {
         let device = stream.device;
         let mut trellis = BTreeMap::new();
-        let mut prefill = Vec::new();
-        let mut decode = Vec::new();
         for l in target.core.values() {
             let key @ (k, n, side, bits, book) = trellis_geometry(l.shape, l.side, l.bits, l.codebook);
             if trellis.contains_key(&key) { continue; }
-            let live = if l.stem == HEAD { head_rows.min(64) } else { rows };
+            let live = if l.stem == HEAD { decode_rows.min(64) } else { rows };
             let projection = device.run(|| {
                 let mut policy = DenseTrellisPolicy::from_package_geometry_bits(programs, k, n, side, bits, book)?;
                 // The recurrent drafter shares the geometry but requests BF16 egress.
@@ -78,27 +80,31 @@ impl<'a> CompactProjections<'a> {
             }).with_context(|| format!("Inkling trellis program for {}", l.stem))?;
             trellis.insert(key, projection);
         }
-        for l in target.fp8.values() {
-            let [n, k] = l.shape;
-            decode.push((k, n));
-            if l.stem != HEAD { prefill.push((k, n)); }
-        }
-        let bind_fp8 = |shapes: &[(usize, usize)], live| -> Result<Option<Fp8Projections<'a>>> {
+        let body = target.fp8.values().filter(|l| l.stem != HEAD).map(|l| (l.shape[1], l.shape[0])).collect::<Vec<_>>();
+        // A bucketed launch binds the twins itself ([`Kernels::bind_compact_live`]).
+        let bind_fp8 = |shapes: &[(usize, usize)], decode: Option<usize>| -> Result<Option<Fp8Projections<'a>>> {
             if shapes.is_empty() { return Ok(None); }
-            let programs = device.run(|| Ok(Fp8Projections::load(programs, shapes, live, ProjectionOutput::F32)?))?;
+            let programs = device.run(|| Ok(match decode {
+                Some(decode_rows) => Fp8Projections::load_decode_base_only(programs, shapes, decode_rows, ProjectionOutput::F32)?,
+                None => Fp8Projections::load_base_only(programs, shapes, rows, ProjectionOutput::F32)?,
+            }))?;
             for &(k, n) in shapes {
                 ensure!(programs.scratch_bytes(k, n)? <= fp8_bytes, "Inkling FP8 scratch differs from admission");
             }
             Ok(Some(programs))
         };
-        let fp8_decode = bind_fp8(&decode, 64)?;
-        let fp8_prefill = if rows > 64 { bind_fp8(&prefill, rows)? } else { None };
+        let fp8_decode = bind_fp8(&body, Some(decode_rows))?;
+        let fp8_decode_rows = cuteafd_ffi::native_attention::decode_capacity(decode_rows)?;
+        let fp8_prefill = if rows > 64 { bind_fp8(&body, None)? } else { None };
+        let fp8_head = target.fp8.get(HEAD).map(|l| -> Result<_> {
+            Ok((l.shape, bind_fp8(&[(l.shape[1], l.shape[0])], Some(64))?.context("Inkling FP8 head program missing")?))
+        }).transpose()?;
         let fp8_scratch = (fp8_bytes > 0).then(|| Allocation::new(device, fp8_bytes,
             Tag::workspace("inkling2/target/fp8"))).transpose()?;
-        let trellis_scratch = target.trellis_scratch(rows, head_rows.min(64))?.map(|l|
+        let trellis_scratch = target.trellis_scratch(rows, decode_rows.min(64))?.map(|l|
             ProjectionLayout { extents: l.extents, rows: l.rows }.allocate_packed(device,
                 Tag::workspace("inkling2/target/trellis"))).transpose()?;
-        Ok(Self { stream, trellis, trellis_scratch, fp8_decode, fp8_prefill, fp8_scratch })
+        Ok(Self { stream, trellis, trellis_scratch, fp8_decode, fp8_decode_rows, fp8_prefill, fp8_head, fp8_scratch })
     }
 }
 
@@ -298,9 +304,9 @@ impl<'a> Kernels<'a> {
     }
 
     pub fn bind_compact(&mut self, programs: &'a Programs<'a>, stream: Rc<Stream<'a>>, target: &CoordinatorWeights,
-        rows: usize, head_rows: usize, fp8_bytes: usize) -> Result<()> {
+        rows: usize, decode_rows: usize, fp8_bytes: usize) -> Result<()> {
         if !target.core.is_empty() || !target.fp8.is_empty() {
-            self.compact = Some(CompactProjections::bind(programs, stream, target, rows, head_rows, fp8_bytes)?);
+            self.compact = Some(CompactProjections::bind(programs, stream, target, rows, decode_rows, fp8_bytes)?);
         }
         Ok(())
     }
@@ -332,14 +338,18 @@ impl<'a> Kernels<'a> {
             }
             ProjectionWeight::Fp8(w) => {
                 ensure!(w.shape == [n, k], "Inkling FP8 projection geometry differs from forward");
-                let programs = if rows <= 64 { &c.fp8_decode } else { &c.fp8_prefill };
+                let programs = match &c.fp8_head {
+                    Some((shape, programs)) if *shape == w.shape => Some(programs),
+                    _ if rows <= c.fp8_decode_rows => c.fp8_decode.as_ref(),
+                    _ => c.fp8_prefill.as_ref(),
+                }.context("Inkling FP8 projection program missing")?;
                 let scratch = c.fp8_scratch.as_ref().context("Inkling FP8 scratch missing")?.buffer;
                 // SAFETY: this ordered stream exclusively reuses the admitted scratch;
                 // resident packed weights and checked input/output extents outlive the launch.
                 unsafe { match self.live_ptr() {
-                    None => programs.as_ref().context("Inkling FP8 projection program missing")?.launch(
+                    None => programs.launch(
                         input.ptr, w.values.buffer.ptr, w.scales.buffer.ptr, output, scratch, rows, k, n, stream.raw)?,
-                    Some(live) => programs.as_ref().context("Inkling FP8 projection program missing")?.launch_live(
+                    Some(live) => programs.launch_live(
                         input.ptr, w.values.buffer.ptr, w.scales.buffer.ptr, output, scratch, rows, k, n, live, stream.raw)?,
                 } }
                 Ok(())
@@ -497,14 +507,7 @@ impl<'a> Kernels<'a> {
             projection.bind_live(programs, route, buckets, route == TrellisRoute::Local);
             issues.extend(missing(projection));
         }
-        if let Some(fp8) = c.fp8_decode.as_mut() {
-            let head = target.fp8.values().filter(|l| l.stem == HEAD).map(|l| {
-                let [n, k] = l.shape;
-                cuteafd_ffi::live_program_name(&cuteafd_ffi::native_attention::name_scheduled(k, n, 64, ProjectionOutput::F32,
-                    cuteafd_ffi::draft_projection::ProjectionSchedule::RowTiled))
-            }).collect::<Vec<_>>();
-            issues.extend(fp8.bind_live(programs).into_iter().filter(|issue| !head.iter().any(|h| issue.starts_with(h.as_str()))));
-        }
+        if let Some(fp8) = c.fp8_decode.as_mut() { issues.extend(fp8.bind_live(programs)); }
         issues.sort();
         issues.dedup();
         issues

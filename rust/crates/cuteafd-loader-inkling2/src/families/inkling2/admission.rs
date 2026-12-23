@@ -390,12 +390,12 @@ impl SelectedWeights {
         Ok(Self { modes, targets, drafter })
     }
 
-    pub fn compact_programs(&self, manifest: &serde_json::Value, rank: usize, prefill_rows: usize)
+    pub fn compact_programs(&self, manifest: &serde_json::Value, rank: usize, prefill_rows: usize, decode_rows: usize)
         -> anyhow::Result<std::collections::BTreeSet<String>> {
         let target = self.targets.get(rank).context("Inkling target rank missing")?;
         let head_rows = shared::DECODE_ROWS as usize;
         let mut programs = target.trellis_programs(manifest, prefill_rows, head_rows)?;
-        programs.extend(target.fp8_programs(manifest, prefill_rows, head_rows)?.into_keys());
+        programs.extend(target.fp8_programs(manifest, prefill_rows, decode_rows)?.into_keys());
         if let Some((config, draft, _)) = &self.drafter {
             let draft = draft.get(rank).context("Inkling drafter rank missing")?;
             programs.extend(draft.trellis_programs(manifest, super::draft::CONTEXT_ROWS)?);
@@ -479,7 +479,7 @@ fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
     let body_rows = shape.rows.max(u64::from(decode_rows)) as usize;
     let program_sets = match (&request.coordinator, request.manifest.as_deref()) {
         (Coordinator::Planned { .. }, Some(manifest)) => (0..gpus).map(|rank| {
-            let selected = weights.compact_programs(manifest, rank, body_rows)?;
+            let selected = weights.compact_programs(manifest, rank, body_rows, decode_rows as usize)?;
             let mut set = cuteafd_loader_placement::placement::ProgramSet::from_manifest(manifest,
                 &["inkling2", "exlr8", "dense_trellis_k6", "native_attention", "inkling_draft", "draft_bf16"]);
             let recurrent = weights.drafter.as_ref().zip(request.drafter).map(|((cfg, _, _), draft)|
@@ -512,7 +512,7 @@ fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
         if target.core.is_empty() && target.fp8.is_empty() { return Ok(0); }
         let manifest = request.manifest.as_deref().context("Inkling compact core requires PROGRAMS.json")?;
         target.trellis_programs(manifest, body_rows, decode_rows.min(64) as usize)?;
-        target.fp8_scratch(manifest, body_rows, decode_rows.min(64) as usize)
+        target.fp8_scratch(manifest, body_rows, decode_rows as usize)
     }).collect::<anyhow::Result<Vec<_>>>().map_err(|error| refused(format!("Inkling compact program inventory refused: {error:#}"),
         "Install the Inkling native trellis and block-FP8 projection exports."))?;
     let mut mount = targets.iter().map(|target| target.mount_load(request.checkpoint)).collect::<anyhow::Result<Vec<_>>>()

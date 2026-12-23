@@ -754,7 +754,7 @@ fn installed_inkling_mc_tp2(mode: cuteafd_loader_placement::plan::checkpoint::Co
         assert_eq!(target.stored_head(), Some([100608, 100480][rank]));
         assert_eq!(drafter.arena.view("derived.fold_weight").is_some(), rank == 0);
         assert!(drafter.arena.view(&format!("{HEAD}.weight")).is_none());
-        let programs = weights.compact_programs(&exports, rank, 2048)?;
+        let programs = weights.compact_programs(&exports, rank, 2048, 64)?;
         assert!(programs.iter().any(|name| name.contains("padded_transpose_f32")) == (rank == 0));
         let partial = draft.runtime[rank].buffers.iter().find(|(name, _)| name == "step.partial_f32");
         if mode == CoreView::Fp8Compact {

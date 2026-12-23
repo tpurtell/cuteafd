@@ -315,7 +315,7 @@ impl CoreInventory {
         stages
     }
 
-    pub fn native_programs(&self, unit: usize, ranks: usize,
+    pub fn native_programs(&self, unit: usize, decode_rows: usize, ranks: usize,
         manifest: Option<&cuteafd_loader_placement::placement::inventory::ProgramsManifest>)
         -> Result<cuteafd_loader_placement::placement::planner::native_attention::NativePrograms> {
         use cuteafd_loader_placement::{placement::planner::native_attention::NativeProgram, placement::planner::native_attention::NativePrograms};
@@ -325,11 +325,9 @@ impl CoreInventory {
             output: if layout.ranks == 2 && layout.split == CoreSplit::Input {
                 ProjectionOutput::F32
             } else { ProjectionOutput::Bf16 } }).collect::<Vec<_>>();
-        let mut programs = NativePrograms::resolve(&requests, unit.max(64), manifest)?;
+        let mut programs = NativePrograms::resolve_steps(&requests, decode_rows, unit.max(64), manifest)?;
         if let Some(head) = self.fp8_head()? {
-            let head = NativePrograms::resolve(&[NativeProgram { layout: &head, output: ProjectionOutput::F32 }], 64, manifest)?;
-            programs.programs.extend(head.programs);
-            programs.fp8_scratch_bytes = programs.fp8_scratch_bytes.max(head.fp8_scratch_bytes);
+            programs.merge(NativePrograms::resolve(&[NativeProgram { layout: &head, output: ProjectionOutput::F32 }], 64, manifest)?);
         }
         Ok(programs)
     }
@@ -337,13 +335,13 @@ impl CoreInventory {
     pub fn native_package_stages(&self, manifest: &serde_json::Value, rows: usize, unit: usize,
         ranks: usize) -> Result<BTreeMap<&'static str, usize>> {
         let manifest = cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_manifest(manifest)?;
-        self.native_stages_from_manifest(&manifest, rows, unit, ranks)
+        self.native_stages_from_manifest(&manifest, rows, unit, 64, ranks)
     }
 
     pub fn native_stages_from_manifest(&self, manifest: &cuteafd_loader_placement::placement::inventory::ProgramsManifest,
-        rows: usize, unit: usize, ranks: usize) -> Result<BTreeMap<&'static str, usize>> {
+        rows: usize, unit: usize, decode_rows: usize, ranks: usize) -> Result<BTreeMap<&'static str, usize>> {
         let mut stages = self.native_attention_stages(rows, ranks)?;
-        let native = self.native_programs(unit, ranks, Some(manifest))?;
+        let native = self.native_programs(unit, decode_rows, ranks, Some(manifest))?;
         if native.fp8_scratch_bytes != 0 {
             stages.insert("native attention FP8 scratch", usize::try_from(native.fp8_scratch_bytes)?);
         }
@@ -404,7 +402,7 @@ impl CoreCharges {
         ensure!(matches!(ranks, 1 | 2), "Kimi K6 charge physical rank count");
         let mut stages = if !core.has_split_core() { BTreeMap::new() }
             else { core.split_stages(package_lane_extents_with_dsa(manifest, rows, unit, ranks, cfg.dsa.is_some(), None, decode_rows)?, unit, ranks, cfg.dense_intermediate) };
-        let native_stages = core.native_stages_from_manifest(native, rows, unit, ranks)?;
+        let native_stages = core.native_stages_from_manifest(native, rows, unit, decode_rows, ranks)?;
         let native_stage_bytes = native_stages.values().sum::<usize>();
         stages.extend(native_stages);
         let stage_bytes = if stages.is_empty() { 0 } else {

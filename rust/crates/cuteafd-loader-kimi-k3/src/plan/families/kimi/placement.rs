@@ -274,7 +274,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
                     Some(context.decode()))?;
             }
             let native_manifest = input.programs_manifest(path)?;
-            let native = model.core.native_programs(unit, gpus, Some(&native_manifest))?;
+            let native = model.core.native_programs(unit, decode_rows, gpus, Some(&native_manifest))?;
             let programs = formats.charged_programs_from_manifest(
                 manifest,
                 crate::families::kimi_k3::records::ProgramChargeScope {
@@ -309,7 +309,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
                     manifest, &native_manifest, gpus, decode_rows)?;
                 let mut stages = model.core.split_stages(core::package_lane_extents_with_base(manifest, cfg, rows, unit, gpus, &lane)?,
                     unit, gpus, cfg.dense_intermediate);
-                stages.extend(model.core.native_stages_from_manifest(&native_manifest, rows, unit, gpus)?);
+                stages.extend(model.core.native_stages_from_manifest(&native_manifest, rows, unit, decode_rows, gpus)?);
                 stages.extend(model.core.shared_k2_stages(rows, unit, gpus)?);
                 lane = lane.with_core_stages(stages)?;
                 for rank in 0..gpus {

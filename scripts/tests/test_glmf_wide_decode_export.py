@@ -104,6 +104,28 @@ def test_block_fp8_head_keeps_exact_w8a16_wide_route():
     assert 'return Ok(());' in single
 
 
+def test_native_fp8_decode_keeps_one_program_to_128_rows_for_kimi_muse_and_inkling(exporter):
+    """Above 64 decode rows these families launch the m128 stage: an m4096 program without one would change a row's
+    K order between 64 and 65 rows. The names are the ones the runtimes load for whole and two-GPU layers."""
+    stages = {suffix: (params, compile_.args) for suffix, _, params, compile_ in
+              exporter.native_attention_wide_decode_programs() + exporter.inkling_native_fp8_programs()}
+    kimi = {"n18432_k1536", "n9216_k1536", "n7168_k12288", "n7168_k6144_f32", "n1536_k7168", "n640_k7168",
+            "n12288_k7168", "n6144_k7168", "n3072_k7168", "n7168_k6144", "n7168_k3072", "n7168_k3072_f32", "n3584_k7168",
+            "n7168_k3584", "n33792_k7168", "n16896_k7168", "n7168_k33792", "n7168_k16896_f32"}
+    muse = {"n8192_k8192", "n8192_k4096", "n8192_k4096_f32", "n4096_k8192", "n1024_k8192", "n512_k8192", "n2048_k8192",
+            "n8192_k2048", "n8192_k2048_f32"}
+    inkling = {f"n{n}_k{k}_f32" for n, k in ((6144, 4608), (3072, 4608), (768, 4608), (384, 4608), (1024, 4608), (512, 4608),
+                                             (4608, 6144), (4608, 3072))}
+    for name in kimi | muse | inkling:
+        shape = name.removesuffix("_f32")
+        params, call = stages[f"{shape}_m128{'_f32' if '_f32' in name else ''}"]
+        n, k = (int(part[1:]) for part in shape.split("_"))
+        assert params == {"max_rows": 128, "decode_rows": 128}
+        assert call == (n, k, 128, "f32" if "_f32" in name else "bf16")
+    assert not any(suffix.startswith(("n201088", "n100608", "n100480", "n163840", "n202112")) and "_m128" in suffix
+                   for suffix in stages), "the heads run in tiles of at most 64 rows"
+
+
 def test_ml4_context_fc_exports_the_canonical_bf16_projection(exporter, monkeypatch):
     package = sys.modules["b12x.integration.cuteafd"]
     ml4 = _Compilers("b12x.integration.cuteafd.mistral_large4")

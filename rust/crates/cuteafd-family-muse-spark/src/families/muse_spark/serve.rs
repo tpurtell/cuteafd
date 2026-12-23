@@ -228,7 +228,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
     };
     let prefill = args.prefill()?;
     let projections = cuteafd_loader_muse_spark::families::muse_spark::weight_layout::projections_with_manifest(
-        &cfg, &core, gpus, prefill.unit_rows as usize, native_manifest.as_ref())?;
+        &cfg, &core, gpus, prefill.unit_rows as usize, decode_rows as usize, native_manifest.as_ref())?;
     // #1554: every module this rank can run is bound before the measured
     // pre-weight sample. The native manifest is empty on the HQA target, so the
     // projection loop that used to live in the sample closure loaded nothing and

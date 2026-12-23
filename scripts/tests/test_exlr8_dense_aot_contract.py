@@ -727,8 +727,8 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, attention.__name__, attention)
-    shapes = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                  and node.name == "inkling2_projection_shapes")
+    shapes, native_fp8 = (next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+                          for name in ("inkling2_projection_shapes", "inkling_native_fp8_programs"))
     compact_file = ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
     compact = types.ModuleType(compact_file.stem)
     compact_defs = [node for node in ast.parse(compact_file.read_text()).body if isinstance(node, ast.Assign)
@@ -749,7 +749,7 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
                  "inkling_draft_projection_shapes": lambda ranks: set(),
                  "inkling2_input_quant_program": lambda: "native-wire",
                  "compile_draft_bf16_projection": lambda k, n, output="bf16": (k, n, output)}
-    exec(compile(ast.Module(body=[helper, shapes, branch], type_ignores=[]), "dispatch", "exec"), namespace)
+    exec(compile(ast.Module(body=[helper, shapes, native_fp8, branch], type_ignores=[]), "dispatch", "exec"), namespace)
     assert namespace["manifest"]["families"] == {"inkling2": {"heads": 48, "kv_heads": 8}}
     stem = next(node for node in ast.walk(tree) if isinstance(node, ast.Assign)
                 and any(isinstance(target, ast.Name) and target.id == "stem" for target in node.targets)
@@ -771,7 +771,7 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
         elif op == "attention_projection":
             assert family == "native_attention"
             k, n, rows, output = thunk()
-            assert params == {"max_rows": rows}
+            assert params == {"max_rows": rows, **({"decode_rows": 128} if rows == 128 else {})}
             assert namespace["stem"] == f"native_attention_n{n}_k{k}_m{rows}" + ("_f32" if output == "f32" else "")
             fp8.add((k, n, rows, output))
         else:
@@ -786,6 +786,9 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
         for rows in (64, 4096)}
     expected_fp8.update((k, n, rows, "bf16") for _, k, n, _ in compact.INKLING_SHAPES
         if n not in (201088, 100608, 100480) for rows in (64, 4096))
+    # Decode above 64 rows: the target's body, not its head.
+    expected_fp8.update((k, n, 128, "f32") for _, k, n, _ in compact.INKLING_TARGET_SHAPES
+        if n not in (201088, 100608, 100480))
     assert fp8 == expected_fp8
     assert len(namespace["work"]) == 24 + 1 + 13 + 2 + len(expected_fp8) + len(draft_head_shards)
     expected_m128 = [
