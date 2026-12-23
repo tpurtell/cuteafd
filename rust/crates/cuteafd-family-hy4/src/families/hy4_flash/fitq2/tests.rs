@@ -347,18 +347,32 @@ fn every_view_is_filled_once() -> Result<()> {
                 if name.starts_with("rope") || name.contains("inv_freq") || dense.host_rows.contains(name) { continue; }
                 let (lands, decoded) = plain_parts(&package.checkpoint, &package.cfg, name, rank, gpus, view.bytes(), Some(&source))?;
                 assert_eq!(lands.is_empty(), decoded, "{name}");
+                let mut end = 0;
+                for (rect, start) in &lands {
+                    assert_eq!(*start, end, "{name}");
+                    end += rect.bytes();
+                }
                 decoded_views += usize::from(decoded);
             }
             assert_eq!(found, staged.len());
             // 42 kv_b, and for each of the four Engram layers the value projection and the packed key projections.
             assert_eq!(decoded_views, 42 + 8, "card {rank} of {gpus}");
         }
-        // A package may keep one of the packed projections plain: it lies between the decoded ones.
+        // One of the packed projections that is neither decoded nor in the package is an error; a plain one lies
+        // between the decoded ones.
         let name = "model.layers.11.engram_layer.key_projs.1.weight";
         for card in &mut dense.cards { card.staging.decoded.retain(|matrix| matrix.source.record_name != name); }
         let bytes = 4 * 3072 * 1536 * 2;
         let error = plain_parts(&package.checkpoint, &package.cfg, KEY_PROJS, 0, gpus, bytes, Some(&package.source(&dense))).unwrap_err();
         assert!(error.to_string().contains(name), "{error}");
+        let mut mixed = Checkpoint::open(package.dir.path())?;
+        let mut plain = mixed.tensors.iter().find(|tensor| tensor.meta.name.ends_with("engram_layer.norm_key.1.weight")).unwrap().clone();
+        (plain.meta.name, plain.meta.shape, plain.meta.byte_length) = (name.to_owned(), vec![3072, 1536], 3072 * 1536 * 2);
+        mixed.weight_map.insert(name.to_owned(), plain.shard.clone());
+        mixed.tensors.push(plain);
+        mixed.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        let (lands, decoded) = plain_parts(&mixed, &package.cfg, KEY_PROJS, 0, gpus, bytes, Some(&package.source(&dense)))?;
+        assert_eq!((decoded, lands.len(), lands[0].1, lands[0].0.bytes()), (true, 1, 3072 * 1536 * 2, 3072 * 1536 * 2));
     }
     Ok(())
 }

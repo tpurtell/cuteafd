@@ -46,7 +46,11 @@ fn each_matrix_selects_the_programs_of_its_own_code_and_shape() {
         ("model.layers.11.engram_layer.key_projs.3", plain8(1536, 3072, 1), plain8(1536, 3072, 1)),
     ];
     for (gpus, dense) in [(1, resolve(1, Policy::Int8)), (2, resolve(2, Policy::Int8))] {
-        for card in &dense.cards {
+        assert_eq!(dense.cards.len(), gpus);
+        for (gpu, card) in dense.cards.iter().enumerate() {
+            // The rows of q_b_proj this card has.
+            let q_b = card.staging.native.iter().find(|source| source.stem == "model.layers.1.self_attn.q_b_proj").unwrap();
+            assert_eq!(q_b.output_bands, [gpu * 4096..if gpus == 1 { 8192 } else { gpu * 4096 + 4096 }]);
             let staged: BTreeMap<_, _> = card.staging.native.iter()
                 .chain(card.staging.decoded.iter().map(|matrix| &matrix.source))
                 .map(|source| (source.stem.as_str(), ProgramKey::new(source))).collect();
@@ -202,6 +206,41 @@ fn a_missing_program_is_refused_by_tensor() {
     let error = refused(&fixture::programs(|programs| drop(programs["families"]["dense_trellis_k6"].as_object_mut().unwrap().remove("fitq_abi"))),
         1, ROWS, Policy::Int8);
     assert!(error.contains("run no FITQ 2.0 dense matrix"), "{error}");
+}
+
+/// Each program must have room for the rows it gets: the larger of the prefill and decode rows, all prefill rows for
+/// the INT8 program, and a row per input when a matrix is decoded.
+#[test]
+fn a_program_with_too_few_rows_is_refused() {
+    let limited = |limit: &dyn Fn(&str) -> bool, rows: usize| fixture::programs(|programs| {
+        for entry in programs["programs"].as_array_mut().unwrap() {
+            if limit(entry["name"].as_str().unwrap()) {
+                entry["capacity_rows"] = rows.into();
+                entry["geometry"]["max_rows"] = rows.into();
+                if entry["geometry"].get("exact_row_cap").is_some() { entry["geometry"]["exact_row_cap"] = rows.into(); }
+                // All scratch grows with the rows, except the INT8 program's partial sums of 160 tiles.
+                let scratch = entry["scratch_bytes_at_capacity"].as_object_mut().unwrap();
+                for (name, bytes) in scratch.iter_mut() {
+                    let fixed = if name == "scratch" { 160 * 4 * 64 * 64 * 4 } else { 0 };
+                    *bytes = ((bytes.as_u64().unwrap() - fixed) / 4096 * rows as u64 + fixed).into();
+                }
+            }
+        }
+    });
+    // The three programs of a 16-bit chain have one limit.
+    let kv_b = |name: &str| !name.ends_with("_fused") && ["kv_b_", "input_k512_", "output_n28672_", "output_n14336_"].iter().any(|part| name.contains(part));
+    let core = |name: &str| !kv_b(name) && !name.ends_with("_a8") && !name.ends_with("_fused");
+    let a8 = |name: &str| name.ends_with("q_b_swa_fitq_q4k6_a8");
+    let cases: [(&dyn Fn(&str) -> bool, [usize; 2], DenseRows, Policy, &str); 3] = [
+        (&kv_b, [511, 512], ROWS, Policy::Int8, "10.self_attn.kv_b_proj.weight: no usable program"),
+        (&a8, [1984, 2048], ROWS, Policy::Int8, "10.self_attn.q_b_proj.weight: no usable INT8 prefill program"),
+        (&core, [1599, 1600], DenseRows { prefill: 64, decode: 1600 }, Policy::Exact, "0.mlp.down_proj.weight: no usable program"),
+    ];
+    for (limit, [small, needed], rows, prefill, refused) in cases {
+        let error = resolve_on(catalog(), &limited(limit, small), 1, rows, prefill).unwrap_err().to_string();
+        assert!(error.contains(&format!("model.layers.{refused}")) && error.contains("capacity"), "{error}");
+        resolve_on(catalog(), &limited(limit, needed), 1, rows, prefill).unwrap();
+    }
 }
 
 /// The programs of a real export run a whole package on one and two cards.
