@@ -5,6 +5,8 @@ Run inside the dev container with --snapshot SNAPSHOT --library LIB --output JSO
 Use --rgb all.rgb for an already decoded eight-frame RGB24 clip, or generate
 it here with FFmpeg. Repeat --rgb (8 x 112x84 RGB24 at 4 fps each) or pass
 --coco-suite for three COCO pans. Each temporal group must pass independently.
+Add --time-projection with --library to compare compensated and AOT
+projection including position on each group's actual patches (CUDA events).
 --reference-only exercises the vendor and packing on CPU.
 """
 import argparse
@@ -64,8 +66,24 @@ def reference(modules, cfg, snapshot, frames, dtype, device):
     return features[0].numpy().reshape(2, 12, 6656)
 
 
-def encode(library, tower, blob, pairs, patches):
+def projection_report(samples):
+    if not np.isfinite(samples).all() or (samples <= 0).any():
+        raise ValueError("invalid projection event times")
+    aot, compensated = samples.T
+    return dict(scope="projection_and_position", timer="cuda_event", iterations_per_batch=32,
+                warmup_batches=1, first_arm="alternating_from_aot",
+                aot_us=aot.tolist(), compensated_us=compensated.tolist(),
+                median_aot_us=float(np.median(aot)), median_compensated_us=float(np.median(compensated)),
+                median_paired_delta_us=float(np.median(compensated - aot)),
+                median_paired_ratio=float(np.median(compensated / aot)))
+
+
+def encode(library, tower, blob, pairs, patches, time_projection):
     lib, cudart, check = muse.native_api(library)
+    timings = []
+    if time_projection:
+        timed_encode = lib.cuteafd_vision_time_glimmer_pair
+        timed_encode.argtypes = [*lib.cuteafd_vision_encode.argtypes, C.POINTER(C.c_float)]
     ledger, owner = muse.create_owner(lib, check, tower)
     try:
         check(lib.cuteafd_vision_upload(owner, 0, blob, len(blob)))
@@ -87,8 +105,14 @@ def encode(library, tower, blob, pairs, patches):
             rgb = pairs[i]
             dst = np.empty_like(output[i])
             cb = observe if step < 2 else muse.OBSERVER()
-            check(lib.cuteafd_vision_encode(owner, rgb.ctypes.data, rgb.nbytes, lut.ctypes.data, 6, 8,
-                                            dst.ctypes.data, dst.nbytes, cb, None))
+            args = (owner, rgb.ctypes.data, rgb.nbytes, lut.ctypes.data, 6, 8,
+                    dst.ctypes.data, dst.nbytes, cb, None)
+            if time_projection and step < 2:
+                samples = np.full((6, 2), np.nan, dtype=np.float32)
+                check(timed_encode(*args, samples.ctypes.data_as(C.POINTER(C.c_float))))
+                timings.append(projection_report(samples))
+            else:
+                check(lib.cuteafd_vision_encode(*args))
             if step < 2:
                 output[i] = dst
             elif not np.array_equal(output[i], dst):
@@ -97,7 +121,7 @@ def encode(library, tower, blob, pairs, patches):
         check(lib.cuteafd_vision_get_ledger(owner, C.byref(ledger)))
         if ledger.device_allocations != 2 or ledger.encodes != 4:
             raise AssertionError(ledger.as_dict())
-        return (output.astype(np.uint32) << 16).view(np.float32), ledger.as_dict()
+        return (output.astype(np.uint32) << 16).view(np.float32), ledger.as_dict(), timings
     finally:
         check(lib.cuteafd_vision_destroy(owner))
 
@@ -176,11 +200,15 @@ def run(args):
                       reference_sha256={name: hashlib.sha256(data.tobytes()).hexdigest()
                                         for name, data in (("bf16", bf16), ("fp32", fp32))})
         if not args.reference_only:
-            actual, result["ledger"] = encode(args.library, tower, blob, pairs, patches)
+            actual, result["ledger"], timings = encode(args.library, tower, blob, pairs, patches,
+                                                        args.time_projection)
             result.update(library_sha256=library_sha256, gpu=gpu, patches_exact=True, byte_repeatable=True)
             result["groups"] = [dict(strict_bf16=muse.common.metrics(a, b),
                                      fp32_yardstick=muse.stage_metrics(a, b, f))
                                 for a, b, f in zip(actual, bf16, fp32)]
+            if args.time_projection:
+                for group, timing in zip(result["groups"], timings, strict=True):
+                    group["projection_timing"] = timing
             result["gate_pass"] = all(g["fp32_yardstick"]["passed"] for g in result["groups"])
     result = summarize(clips)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
@@ -197,4 +225,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--library", type=Path)
     mode.add_argument("--reference-only", action="store_true")
-    sys.exit(run(parser.parse_args()))
+    parser.add_argument("--time-projection", action="store_true")
+    args = parser.parse_args()
+    if args.time_projection and args.reference_only:
+        parser.error("--time-projection requires --library")
+    sys.exit(run(args))
