@@ -14,7 +14,7 @@ core (default fq6), no MC views and no refit pair, so never ``-MC`` and never ``
 a single-code package is ``<Model>-FITQ2-K<width>`` (``-FITQ2-K4``, ``-FITQ2-K1.25``, ``-FITQ2-K0.5``). Both use the decimal
 form (``.``, no ``P``, no trailing zeros). A non-default core adds its exact code, e.g. ``-FITQ2-K4-fq5p5``.
 The same name is the package directory under the recipe's ``output`` and the repository under
-``ORGANIZATION``.
+``ORGANIZATION``. A publication-only calibration suffix leaves the verified directory and receipts unchanged.
 """
 from __future__ import annotations
 
@@ -74,6 +74,30 @@ def _core_suffix(code):
 def fitq2_name_pattern(model):
     suffixes = "|".join(_core_suffix(code) for code in FITQ2_CORES)
     return re.escape(model) + FITQ2_SUFFIX + f"(?:{suffixes})"
+
+
+# The Qwen4 curve encoder stores the source journal key in recipe.panel_revision.
+# It binds the prepared Panel v5 manifest 96e1d8310bfdd108… and its single V tranche.
+PANEL_V5_CURVE = "c3b001922ca68309bc32a7a3a2e56aa3"
+PANEL_V5_DATASET = "wrldsuksgo2mars/agentic-quant-panel-v5"
+PANEL_V5_REVISION = "daf732cd9b1e0181b2326a75f49f334f82c7ec2f"
+CAL_V5 = "-cal-v5"
+
+
+def fitq2_public_name(name, repo, addendum):
+    """Allow exactly one opt-in Hub alias, bound to the verified package's calibration."""
+    public = name if repo is None else repo.rsplit("/", 1)[-1]
+    if public == name:
+        return name
+    if public != name + CAL_V5:
+        raise ValueError(f"FITQ 2.0 repository {repo!r} must match the package name {name!r}")
+    provenance = addendum.get("provenance")
+    recipe = provenance.get("recipe") if isinstance(provenance, dict) else None
+    if (addendum.get("source") != dict(repo="Qwen/Qwen4-35B-A3B", revision="c93e56b88723044caa5fb44d752795e41f7a0cc8")
+            or not isinstance(recipe, dict) or recipe.get("panel_revision") != PANEL_V5_CURVE
+            or provenance.get("codebook") != "fitq2" or "dataset" in provenance):
+        raise ValueError(f"{CAL_V5} requires the pinned Qwen4 Panel v5 curve")
+    return public
 
 
 def fitq2_core(name, source_repo, tensors):

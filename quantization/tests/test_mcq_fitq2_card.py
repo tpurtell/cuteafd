@@ -229,3 +229,22 @@ def test_the_license_comes_only_from_the_snapshot_of_the_packages_own_source(tmp
         source.symlink_to(wrong)
     with pytest.raises(fitq2_card.CardError, match="is not Qwen/Qwen4-35B-A3B@"):
         fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_snapshot=source)
+
+
+def test_panel_v5_card_keeps_the_verified_name_for_fidelity(tmp_path):
+    name = "Qwen4-35B-A3B-FITQ2-K3"
+    package, snapshot = qwen4_like(tmp_path, codes=("fq3",), name=name)
+    repo = "org/" + name + "-cal-v5"
+    fidelity = tmp_path / "fidelity.json"
+    fidelity.write_text(json.dumps(dict(package=name, weights_sha256=WEIGHTS, summary="Generated rows passed.")))
+    with pytest.raises(fitq2_card.CardError, match="pinned Qwen4"):
+        fitq2_card.render(package, name=name, source_snapshot=snapshot, publication_repo=repo)
+    path = package / "cuteafd.json"
+    document = json.loads(path.read_text())
+    document["provenance"] = dict(codebook="fitq2", recipe=dict(panel_revision="c3b001922ca68309bc32a7a3a2e56aa3"))
+    path.write_text(json.dumps(document))
+    text = fitq2_card.render(package, name=name, source_snapshot=snapshot, publication_repo=repo, fidelity=fidelity)
+    assert "# Qwen4-35B-A3B FITQ2 K3-cal-v5\n" in text
+    assert "datasets:\n- wrldsuksgo2mars/agentic-quant-panel-v5\n" in text
+    assert "Panel v5" in text and "Generated rows passed." in text
+    assert "Siblings" not in text
