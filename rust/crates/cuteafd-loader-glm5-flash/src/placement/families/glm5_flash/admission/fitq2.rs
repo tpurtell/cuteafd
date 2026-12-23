@@ -38,6 +38,33 @@ struct Routed {
     requests: Vec<(String, usize)>,
 }
 
+/// Build the same physical TP shard for a planner inventory, an onboard
+/// prefix, or a Spark suffix. GLM Flash retains the full expert set per rank.
+pub(crate) fn routed_arena(
+    layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging],
+    experts: usize,
+    spark: bool,
+    ranks: usize,
+    rank: usize,
+    device: i32,
+) -> Result<WeightArenaLayout> {
+    ensure!(rank < ranks, "invalid FITQ routed rank");
+    for layer in layers {
+        verify_fitq2_ep_expert_block(layer, 0, 1, experts)?;
+        ensure!(
+            layer.spark == spark
+                && layer.world == ranks
+                && layer.rank == rank
+                && layer.global_intermediate % ranks == 0
+                && layer.local_intermediate == layer.global_intermediate / ranks
+                && layer.intermediate_start == rank * layer.local_intermediate,
+            "wrong FITQ routed shard at {} rank {rank}/{ranks}",
+            layer.layer_prefix
+        );
+    }
+    rank_arena_layout(device, if spark { "spark-fitq2" } else { "fitq2" }, layers)
+}
+
 impl Routed {
     fn new(view: &CheckpointView, input: &mut GlmfInputs<'_>, rtx: Rtx<'_>) -> Result<Self> {
         let ranks = input.gpus.len();
@@ -114,20 +141,10 @@ impl Routed {
             let layers = routed_layers(input.cfg, &routed, &inventory, programs)?
                 .context("missing GLM Flash FITQ routed layers")?;
             let layers = &layers[..count];
-            let layout = rank_arena_layout(device, "fitq2", layers)?;
+            let layout = routed_arena(layers, input.cfg.experts, false, ranks, rank, device)?;
             let mut end = 0;
             let mut staging = 0;
             for (index, (layer, cost)) in layers.iter().zip(&mut input.experts).enumerate() {
-                verify_fitq2_ep_expert_block(layer, 0, 1, input.cfg.experts)?;
-                ensure!(
-                    !layer.spark
-                        && layer.world == ranks
-                        && layer.rank == rank
-                        && layer.global_intermediate % ranks == 0
-                        && layer.local_intermediate == layer.global_intermediate / ranks
-                        && layer.intermediate_start == rank * layer.local_intermediate,
-                    "wrong FITQ RTX shard"
-                );
                 staging = staging.max(layer.transient_expert_staging_bytes);
                 // Attribute the gap before this layer to its prefix increment.
                 let (last, _) = layer
@@ -655,7 +672,10 @@ mod tests {
             ExpertTileOrder::InputMajor,
             programs.abi(),
         )?;
-        assert!(routed_layers(&cfg, &routed, &inventory, programs)?.is_some());
+        let shards = routed_layers(&cfg, &routed, &inventory, programs)?.unwrap();
+        routed_arena(&shards, cfg.experts, false, 2, 1, 0)?;
+        assert!(routed_arena(&shards, cfg.experts, false, 2, 0, 0).is_err());
+        assert!(routed_arena(&shards, cfg.experts, true, 2, 1, 0).is_err());
         // Preserve the rank total but move payload between layers.
         let mut layers = inventory.values_mut();
         layers.next().unwrap().tiles += 256;
@@ -1116,19 +1136,23 @@ mod tests {
     fn glmf_fitq2_slot_local_admission_exact_arena_bytes() -> Result<()> {
         use crate::plan::families::glm5_flash::fitq2::generate_fixture_with_codes;
         use cuteafd_loader_io::formats::exl3_storage::{
-            FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q3K2P5, tile_bytes,
+            FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, tile_bytes,
         };
         use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
 
-        // Layer 0 uses 3 codes, layer 1 uses 1 code (heterogeneous per-layer code sets):
-        // - Case A: [fq1p25, fq1p75, fq2] + [fq2] -> Class L, c6_decode = true
-        // - Case B: [fq2, fq2p5, fq3] + [fq2]     -> Class M, c6_decode = false
+        // Include the widest routed triple from the GLM Flash Fisher allocation.
         for (label, layer0_codes, layer0_markers, expected_c6) in [
             (
                 "slots-L-c6",
                 &["fq1p25", "fq1p75", "fq2"][..],
                 &[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2][..],
                 true,
+            ),
+            (
+                "slots-H-generic",
+                &["fq4", "fq4p5", "fq5"][..],
+                &[4, FITQ_Q3K4P5, FITQ_Q3K5][..],
+                false,
             ),
             (
                 "slots-M-generic",
@@ -1241,6 +1265,23 @@ mod tests {
                         expected_arena += sz;
                     }
                 }
+                let options = cuteafd_loader_plan::plan::PlanOptions {
+                    placement: cuteafd_loader_plan::plan::ExpertPlacement::Local,
+                    layout: Some(cuteafd_loader_plan::plan::layout::LayoutOptions {
+                        rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; ranks],
+                        ..Default::default()
+                    }),
+                    inventory_host_memory: Some((16 << 30, 8 << 30)),
+                    ..Default::default()
+                };
+                let report = source.plan(&options)?;
+                assert!(!report.fits && !report.placement_supported && !report.executable());
+                let a = report.fitq2.unwrap().resident_accounting.unwrap();
+                let planned = a.total_resident_bytes
+                    - a.exact_bytes
+                    - a.dense_matrix_bytes.total()?
+                    - a.dense_arena_alignment_bytes;
+                assert_eq!(planned, expected_arena, "{label} ranks={ranks}");
                 let facts = &admitted.solved.facts;
                 for rank in 0..ranks {
                     let loc = p::Location::coordinator(rank as u8);

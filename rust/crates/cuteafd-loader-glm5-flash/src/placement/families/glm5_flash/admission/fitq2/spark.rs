@@ -248,7 +248,7 @@ pub fn admit_workers<'a, T>(
             endpoints.rings,
         )?;
         io.validate_workspace(workspace)?;
-        let layout = rank_arena_layout(0, "spark-fitq2", layers)?;
+        let layout = routed_arena(layers, input.cfg.experts, true, world, rank, 0)?;
         let mut staging = 0;
         for (at, layer) in layers.iter().enumerate().rev() {
             staging = staging.max(layer.transient_expert_staging_bytes);
