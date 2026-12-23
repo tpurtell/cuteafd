@@ -264,6 +264,17 @@ fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
     ] {
         refused(mixed(), &edit(path, key, value), &on(mixed(), 2, 2, auto), &[path, says]);
     }
+    // The INT8 programs of a Spark read one FC1 row for both matrices.
+    refused(mixed(), &edit("tp2-rank1/m256-a8", "fitq_ws_a8", serde_json::json!({"shared_fc1_rotation":false})),
+        &on(mixed(), 1, 2, int8), &["tp2-rank1/m256-a8", "shared_fc1_rotation"]);
+    // Row-addressed programs cannot read a FITQ 2.0 package.
+    for (layout, suffix) in [("rtx-tp1", "segments"), ("tp2-rank1", "segments-a8")] {
+        refused(mixed(), &|package| {
+            let segments = package.join(layout).join(format!("m{}-{suffix}", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS));
+            std::fs::create_dir_all(&segments).unwrap();
+            std::fs::write(segments.join("v41_exl3.json"), "{}").unwrap();
+        }, &on(mixed(), 1, 2, auto), &[layout, "row-addressed", suffix]);
+    }
     refused(paired(), &edit("rtx-tp1/m1", "bits", serde_json::json!([2020, 2030])), &on(paired(), 1, 0, auto), &["tier pair"]);
     refused(paired(), &edit("tp1-rank0/m1", "fitq2_routed_layout", "option_c_n64_major".into()), &on(paired(), 1, 1, auto),
         &["tile order"]);
