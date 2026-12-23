@@ -165,11 +165,11 @@ fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
     let slots = Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true });
     assert_eq!(c6.catalog.routed_programs()?, slots);
     assert_eq!(mixed().catalog.routed_programs()?,
-        Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode: false }));
+        Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::X, c6_decode: false }));
     assert_eq!(paired().catalog.routed_programs()?, Fitq2RoutedPrograms::Paired([FITQ_FQ3, FITQ_Q2K3P5]));
     for (package, name, decode) in [
         (&c6, "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5-fitq", SlotKernel::C6Decode),
-        (mixed(), "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq", SlotKernel::A16Decode),
+        (mixed(), "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq", SlotKernel::A16Decode),
         (paired(), "exl3-hy4f-kfq3q2k3p5-fitq", SlotKernel::A16Decode),
     ] {
         let programs = write_programs(dir.path(), package.catalog.routed_programs()?, &[1, 2], &[2]);
@@ -258,7 +258,7 @@ fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
         ("rtx-tp2/m80", "swiglu_limit", Value::Null, "SwiGLU limit"),
         ("rtx-tp2/m80", "compute", serde_json::json!([12, 1]), "compute target"),
         ("rtx-tp2/m80", "output_dtype", "bf16".into(), "output_dtype"),
-        ("rtx-tp2/m80", "bits", serde_json::json!([4, 5]), "class H"),
+        ("rtx-tp2/m80", "bits", serde_json::json!([4, 5]), "class X"),
         ("tp2-rank1/m80", "fitq2_routed_layout", "option_c_n64_major".into(), "tile order"),
         ("tp2-rank1/m256", "row_addresses", true.into(), "row_addresses"),
     ] {
@@ -380,7 +380,7 @@ fn uses(layer: usize, code: impl Fn(&str) -> Option<&'static str>) -> std::colle
 fn layer_bytes(uses: &std::collections::BTreeMap<&'static str, [u64; 2]>, world: u64) -> u64 {
     let quarter_bits = |code: &str| match code {
         "fq0p5" => 2, "fq0p75" => 3, "fq1" => 4, "fq1p25" => 5, "fq1p5" => 6, "fq1p75" => 7, "fq2" => 8, "fq2p5" => 10,
-        "fq3" => 12, "fq3p5" => 14, "fq4" => 16, "fq4p5" => 18, "fq5" => 20, "fq6" => 24, other => panic!("{other}"),
+        "fq3" => 12, "fq3p5" => 14, "fq4" => 16, "fq4p5" => 18, "fq5" => 20, "fq5p5" => 22, "fq6" => 24, other => panic!("{other}"),
     };
     let (weights, rows) = (1536 * 1536 / world, 1536 / world);
     let (mut regions, mut scales) = (Vec::new(), Vec::new());
@@ -427,7 +427,7 @@ fn ranks_hold_hand_computed_bytes_in_the_codes_of_their_experts() -> Result<()> 
                 let layers = if spark { bank.spark_layers(&package.view, &package.catalog, rank, &[1, 7, 41])? }
                     else { bank.card_layers(&package.view, &package.catalog, rank, &[1, 7, 41])? };
                 for ((layer, staged), codes) in layers.iter().zip([&["fq0p75", "fq1", "fq1p25"][..], &["fq1p5", "fq5", "fq6"],
-                    &["fq0p5", "fq0p75", "fq6"]]) {
+                    &["fq4p5", "fq5", "fq5p5"]]) {
                     let label = format!("layer {layer} rank {rank} of {world} spark {spark}");
                     assert_eq!((staged.rank, staged.world, staged.spark), (rank, world, spark), "{label}");
                     assert_eq!((staged.local_intermediate, staged.intermediate_start), (1536 / world, rank * 1536 / world), "{label}");

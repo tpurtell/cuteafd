@@ -72,7 +72,7 @@ fn half(name: &str) -> Option<&'static str> {
 
 /// Arena of layers 1 and 41 on one of `world` ranks: matrices, scales, signs and tables, summed outside this code.
 fn arena(world: usize) -> usize {
-    match world { 1 => 1_585_323_008, 2 => 800_537_600, 4 => 408_144_896, _ => unreachable!() }
+    match world { 1 => 2_755_460_368, 2 => 1_385_606_416, 4 => 700_679_440, _ => unreachable!() }
 }
 
 #[test]

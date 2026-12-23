@@ -3660,8 +3660,7 @@ mod fitq2_service_tests {
         };
         use cuteafd_core::SparkReplyFormat;
         use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{self, RoutedBank, RoutedRequest}, Catalog};
-        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-        use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, plan::fitq_prefill::Request};
+        use cuteafd_loader_placement::{formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms}, plan::fitq_prefill::Request};
         use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
 
         let geometry = ExpertGeometry::HY4_FLASH;
@@ -3671,13 +3670,15 @@ mod fitq2_service_tests {
         let catalog = Catalog::open(&view)?;
         let programs = dir.path().join("PROGRAMS.json");
         std::fs::write(&programs, b"{}")?;
-        let package = dir.path().join("exl3").join(routed::package_name(catalog.routed_programs()?));
+        let routed = catalog.routed_programs()?;
+        let Fitq2RoutedPrograms::Slots(slots) = routed else { anyhow::bail!("the fixture has more than two codes") };
+        let package = dir.path().join("exl3").join(routed::package_name(routed));
         let caps = Exl3RowPolicy::for_geometry(geometry).capacities(4096)?;
         let order = ExpertTileOrder::InputMajor;
-        write_rtx_slot_package(&package.join("rtx-tp1"), geometry, 1, SlotClass::H, order, [12, 0], "fp32", &caps, true, true)?;
+        write_rtx_slot_package(&package.join("rtx-tp1"), geometry, 1, slots.class, order, [12, 0], "fp32", &caps, true, true)?;
         for world in [1, 2, 4] {
             for rank in 0..world {
-                write_spark_fitq2_slot_package(&package.join(format!("tp{world}-rank{rank}")), geometry, world, 1, SlotClass::H,
+                write_spark_fitq2_slot_package(&package.join(format!("tp{world}-rank{rank}")), geometry, world, 1, slots.class,
                     order, &caps, "bf16", true)?;
             }
         }
