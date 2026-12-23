@@ -1166,7 +1166,7 @@ def main(argv=None):
                              help="publish, verify-fitq2: the finished package directory")
     publication.add_argument("--repo", help="publish, release, fitq2-card: target Hub repository, ORG/NAME")
     publication.add_argument("--curve-receipts", type=Path,
-                             help="publish: original Panel v5 curve directory with complete.json and packages/")
+                             help="publish: original Panel v5 receipts directory (complete.json or run.json, and packages/)")
     publication.add_argument("--baseline", type=Path, help="publish: the package's sha256sum baseline file; verify: record the package inventory from it")
     publication.add_argument("--dry-run", action="store_true",
                              help="publish: print files, sizes and batches only; release: print the plan only")

@@ -76,12 +76,93 @@ def fitq2_name_pattern(model):
     return re.escape(model) + FITQ2_SUFFIX + f"(?:{suffixes})"
 
 
-# The Qwen4 curve encoder stores the source journal key in recipe.panel_revision.
-# It binds the prepared Panel v5 manifest 96e1d8310bfdd108… and its single V tranche.
+# Qwen4-35B-A3B Panel v5 publication alias (-cal-v5):
+# - Legacy Dec 22 curve encoder stores the source journal key in recipe.panel_revision
+#   (binding the prepared Panel v5 manifest 96e1d8310bfdd108… and its single V tranche,
+#   with no dataset object in provenance).
+# - Native dev-MCQ runs record the pinned Panel v5 dataset, Qwen4 prepared manifest digest,
+#   all 8 v5 components (2,322 records / 2,003,674 tokens), original activations, and a clean tool commit.
+PANEL_V5_SOURCE = dict(repo="Qwen/Qwen4-35B-A3B", revision="c93e56b88723044caa5fb44d752795e41f7a0cc8")
 PANEL_V5_CURVE = "c3b001922ca68309bc32a7a3a2e56aa3"
 PANEL_V5_DATASET = "wrldsuksgo2mars/agentic-quant-panel-v5"
 PANEL_V5_REVISION = "daf732cd9b1e0181b2326a75f49f334f82c7ec2f"
+PANEL_V5_SHA256SUMS = "6c864821bf893a6b2956c39ff99713ecc89ef15a01d8ed32360b64c00dc2dffe"
+PANEL_V5_QWEN4_MANIFEST_SHA256 = "96e1d8310bfdd1089ebf7d4f2fa02b78fcceda436892bd53a19e55a4f022acf4"
+PANEL_V5_COMPONENTS = frozenset({"code", "tools", "chat", "structured", "exam", "long_context", "multilingual", "raw"})
+PANEL_V5_QWEN4_RECORDS = 2322
+PANEL_V5_QWEN4_TOKENS = 2003674
 CAL_V5 = "-cal-v5"
+_HEX32 = re.compile(r"[0-9a-f]{32}")
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+
+
+def panel_v5_provenance_kind(addendum):
+    """Return ``'curve'`` (legacy Dec 22 curve) or ``'native'`` (clean dev-MCQ Panel v5 run), else None."""
+    if (not isinstance(addendum, dict)
+            or ("schema" in addendum and addendum.get("schema") != "cuteafd-fitq-v1")
+            or addendum.get("source") != PANEL_V5_SOURCE):
+        return None
+    provenance = addendum.get("provenance")
+    if not isinstance(provenance, dict) or provenance.get("codebook") != "fitq2":
+        return None
+    recipe = provenance.get("recipe")
+    if not isinstance(recipe, dict):
+        return None
+    tool = provenance.get("tool")
+    if "dataset" not in provenance:
+        if recipe.get("panel_revision") != PANEL_V5_CURVE:
+            return None
+        if tool is not None and (not isinstance(tool, dict) or tool.get("dirty")):
+            return None
+        return "curve"
+    dataset = provenance.get("dataset")
+    components = provenance.get("components")
+    expected_dataset = dict(
+        repo_id=PANEL_V5_DATASET,
+        revision=PANEL_V5_REVISION,
+        sha256sums_sha256=PANEL_V5_SHA256SUMS,
+        manifest_sha256=PANEL_V5_QWEN4_MANIFEST_SHA256,
+    )
+    if (provenance.get("schema") != "cuteafd-mcq-v1"
+            or provenance.get("source") != PANEL_V5_SOURCE
+            or provenance.get("activations") != "original"
+            or not isinstance(provenance.get("identity"), str)
+            or not _HEX32.fullmatch(provenance["identity"])
+            or recipe.get("adapter") != "qwen4_moe"
+            or recipe.get("codebooks") != ["fitq2"]
+            or recipe.get("activations") != "original"
+            or recipe.get("long_context") != "full"
+            or recipe.get("panel_revision") != PANEL_V5_REVISION
+            or dataset != expected_dataset
+            or not isinstance(tool, dict)
+            or not isinstance(tool.get("commit"), str)
+            or not _HEX40.fullmatch(tool["commit"])
+            or tool.get("dirty") is not False
+            or not isinstance(components, dict)
+            or set(components) != PANEL_V5_COMPONENTS
+            or any(not isinstance(row, dict)
+                   or type(row.get("count")) is not int or row["count"] <= 0
+                   or type(row.get("tokens")) is not int or row["tokens"] <= 0
+                   for row in components.values())
+            or sum(row["count"] for row in components.values()) != PANEL_V5_QWEN4_RECORDS
+            or sum(row["tokens"] for row in components.values()) != PANEL_V5_QWEN4_TOKENS):
+        return None
+    reply_ref = addendum.get("reply_ref")
+    if reply_ref is not None and not isinstance(reply_ref, dict):
+        return None
+    if isinstance(reply_ref, dict) and "calibration" in reply_ref:
+        cal = reply_ref.get("calibration")
+        expected_reply_dataset = dict(
+            repo_id=PANEL_V5_DATASET,
+            revision=PANEL_V5_REVISION,
+            sha256sums_sha256=PANEL_V5_SHA256SUMS,
+        )
+        if (not isinstance(cal, dict)
+                or cal.get("dataset") != expected_reply_dataset
+                or cal.get("tokens") != PANEL_V5_QWEN4_TOKENS
+                or ("source" in reply_ref and reply_ref.get("source") != PANEL_V5_SOURCE)):
+            return None
+    return "native"
 
 
 def fitq2_public_name(name, repo, addendum):
@@ -91,12 +172,8 @@ def fitq2_public_name(name, repo, addendum):
         return name
     if public != name + CAL_V5:
         raise ValueError(f"FITQ 2.0 repository {repo!r} must match the package name {name!r}")
-    provenance = addendum.get("provenance")
-    recipe = provenance.get("recipe") if isinstance(provenance, dict) else None
-    if (addendum.get("source") != dict(repo="Qwen/Qwen4-35B-A3B", revision="c93e56b88723044caa5fb44d752795e41f7a0cc8")
-            or not isinstance(recipe, dict) or recipe.get("panel_revision") != PANEL_V5_CURVE
-            or provenance.get("codebook") != "fitq2" or "dataset" in provenance):
-        raise ValueError(f"{CAL_V5} requires the pinned Qwen4 Panel v5 curve")
+    if panel_v5_provenance_kind(addendum) is None:
+        raise ValueError(f"{CAL_V5} requires the pinned Qwen4 Panel v5 calibration (legacy curve or clean native MCQ)")
     return public
 
 

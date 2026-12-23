@@ -221,8 +221,8 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None, 
     license_name = upstream.get("license_name") or LICENSE_NAMES.get(license_id, license_id)
     pipeline = upstream.get("pipeline_tag") or ("image-text-to-text" if package.vision() else "text-generation")
     provenance = package.provenance
-    dataset = provenance.get("dataset") or {}
-    if public != name:
+    dataset = provenance.get("dataset") if isinstance(provenance.get("dataset"), dict) else {}
+    if public != name and not dataset:
         dataset = dict(repo_id=naming.PANEL_V5_DATASET, revision=naming.PANEL_V5_REVISION)
     family = package.addendum.get("family") or package.config.get("model_type")
     experts = _experts(package)
@@ -473,18 +473,17 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None, 
         if others:
             made += f" One encode wrote {NUMBERS.get(len(others) + 1, f'all {len(others) + 1}')} siblings."
         lines.append(made)
-    components = provenance.get("components") or {}
-    if public != name:
-        lines.append(f"- **Calibration:** [Panel v5]({HUB}/datasets/{dataset['repo_id']}/tree/{dataset['revision']}), "
-                     "2,322 records and 2,003,674 tokens.")
-    elif dataset.get("repo_id") and components:
+    components = provenance.get("components") if isinstance(provenance.get("components"), dict) else {}
+    recipe = provenance.get("recipe") if isinstance(provenance.get("recipe"), dict) else {}
+    if dataset.get("repo_id") and components:
         parts, total = [], 0
         for key, row in components.items():
             if not isinstance(row, dict) or not isinstance(row.get("tokens"), int):
                 continue
             total += row["tokens"]
             if key == "long_context":
-                whole = " taken whole" if row.get("mode") == "full" else ""
+                lc_mode = row.get("mode") if "mode" in row else recipe.get("long_context")
+                whole = " taken whole" if lc_mode == "full" else ""
                 parts.append(f"{_number(row['count'])} long documents{whole} ({_number(row['tokens'])} tokens)")
             else:
                 parts.append(f"{_number(row['count'])} {COMPONENTS.get(key, key + ' records')} "
@@ -499,6 +498,9 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None, 
             else:
                 text += " Every layer is calibrated on the original model's activations."
         lines.append(text)
+    elif public != name:
+        lines.append(f"- **Calibration:** [Panel v5]({HUB}/datasets/{dataset['repo_id']}/tree/{dataset['revision']}), "
+                     "2,322 records and 2,003,674 tokens.")
     chat = provenance.get("chat")
     if isinstance(chat, dict):
         options = [(k, v) for k, v in sorted(chat.items()) if k not in CHAT_BOILERPLATE and v not in (None, [])]
@@ -516,12 +518,14 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None, 
 def main(args):
     """The CLI: the package and its siblings from ``run.json``, the source README from the recipe's snapshot."""
     run = _json(Path(args.root) / "run.json", "the run result")
-    packages = run.get("packages") or {}
-    if run.get("status") != "complete" or args.package not in packages:
+    packages = run.get("packages")
+    row = packages.get(args.package) if isinstance(packages, dict) else None
+    if run.get("status") != "complete" or not isinstance(row, dict) or not isinstance(row.get("output"), str):
         raise CardError(f"a card needs a complete run with the package {args.package}")
     source = Path(tomllib.loads(Path(args.recipe).read_text())["source"])
-    siblings = {name: row["repo"] for name, row in packages.items() if name != args.package and row.get("repo")}
-    text = render(packages[args.package]["output"], name=args.package, siblings=siblings,
+    siblings = {name: entry["repo"] for name, entry in packages.items()
+                if name != args.package and isinstance(entry, dict) and entry.get("repo")}
+    text = render(row["output"], name=args.package, siblings=siblings,
                   source_snapshot=source, fidelity=args.fidelity, publication_repo=args.repo)
     card = Path(args.card)
     card.parent.mkdir(parents=True, exist_ok=True)

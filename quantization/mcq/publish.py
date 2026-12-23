@@ -210,32 +210,79 @@ def fitq2_inventory(output, ignore=IGNORE_PATTERNS):
     return files
 
 
-def _check_curve_receipts(directory, output, report, addendum):
-    """A relocated Panel v5 encode needs *both* the original completion and a fresh staged verification."""
+_NATIVE_V5_RUN_PROVENANCE_KEYS = (
+    "schema", "identity", "source", "recipe", "dataset", "components", "activations", "tool",
+)
+
+
+def _check_fork_decode(proof):
+    decoded = proof.get("decode")
+    if (not isinstance(decoded, list) or not decoded or not isinstance(proof.get("codes"), list)
+            or not all(isinstance(r, dict) and isinstance(r.get("code"), str)
+                       and "fork-v2-decoder-exact" in str(r.get("comparison")).split("+") for r in decoded)
+            or sorted({r["code"] for r in decoded}) != proof["codes"]):
+        raise ValueError("Panel v5 verification needs the fork decode sample for each code")
+
+
+def _check_native_v5_run(run, row, addendum, report):
+    provenance = addendum.get("provenance")
+    if not isinstance(provenance, dict):
+        raise ValueError("native Panel v5 addendum has no provenance object")
+    identity = provenance.get("identity")
+    run_provenance = run.get("provenance")
+    if (run.get("status") != "complete" or run.get("identity") != identity
+            or not isinstance(run_provenance, dict)
+            or any(run_provenance.get(k) != provenance.get(k) for k in _NATIVE_V5_RUN_PROVENANCE_KEYS)
+            or row.get("status") != "complete" or row.get("kind") != "fitq2"
+            or row.get("verify_fitq2") != "passed"
+            or not isinstance(report.get("addendum"), dict)
+            or report["addendum"].get("source") != addendum.get("source")):
+        raise ValueError("run.json provenance or package row disagrees with native Panel v5 package")
+
+
+def _check_curve_receipts(directory, output, report, addendum, kind):
+    """A relocated Panel v5 encode needs *both* the original completion/run and a fresh staged verification."""
     directory = Path(directory)
-    complete = _document(directory / "complete.json", "the curve completion")
-    original = _document(directory / "packages" / output.name / FITQ2_RECEIPT, "the original curve verification")
-    identity = addendum["provenance"].get("identity")
-    if (complete.get("status") != "complete" or complete.get("kind") != "fitq2"
-            or complete.get("variant") != "V" or complete.get("verification") != "passed"
-            or not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{32}", identity)
-            or complete.get("identity") != identity or complete.get("output") != original.get("output")
-            or not isinstance(original.get("output"), str) or not Path(original["output"]).is_absolute()
-            or Path(original["output"]).parts[-2:] != ("weights", output.name)
-            or Path(original["output"]).resolve() == output):
-        raise ValueError("wrong Panel v5 curve completion, identity or original output")
+    original = _document(directory / "packages" / output.name / FITQ2_RECEIPT, "the original Panel v5 verification")
+    provenance = addendum.get("provenance")
+    identity = provenance.get("identity") if isinstance(provenance, dict) else None
+    if not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{32}", identity):
+        raise ValueError("wrong Panel v5 identity")
+    if kind == "curve":
+        complete = _document(directory / "complete.json", "the curve completion")
+        if (complete.get("status") != "complete" or complete.get("kind") != "fitq2"
+                or complete.get("variant") != "V" or complete.get("verification") != "passed"
+                or complete.get("identity") != identity or complete.get("output") != original.get("output")
+                or not isinstance(original.get("output"), str) or not Path(original["output"]).is_absolute()
+                or Path(original["output"]).parts[-2:] != ("weights", output.name)
+                or Path(original["output"]).resolve() == output):
+            raise ValueError("wrong Panel v5 curve completion, identity or original output")
+        row = complete
+    elif kind == "native":
+        run = _document(directory / "run.json", "the original run result")
+        packages = run.get("packages")
+        row = packages.get(output.name) if isinstance(packages, dict) else None
+        if not isinstance(row, dict):
+            raise ValueError(f"original run.json has no package row for {output.name}")
+        _check_native_v5_run(run, row, addendum, original)
+        if (row.get("output") != original.get("output")
+                or not isinstance(original.get("output"), str) or not Path(original["output"]).is_absolute()
+                or Path(original["output"]).name != output.name
+                or Path(original["output"]).resolve() == output
+                or not isinstance(run.get("output"), str) or not Path(run["output"]).is_absolute()
+                or Path(run["output"]) != Path(original["output"]).parent
+                or not isinstance(row.get("receipts"), str) or not Path(row["receipts"]).is_absolute()
+                or Path(row["receipts"]).parts[-2:] != ("packages", output.name)):
+            raise ValueError("wrong original native Panel v5 run output or receipts path")
+    else:
+        raise ValueError(f"unsupported Panel v5 provenance kind {kind!r}")
     fields = ("status", "name", "weights_sha256", "shards", "bytes", "inventory", "codes", "addendum")
     if (any(original.get(k) != report.get(k) for k in fields) or not isinstance(report.get("addendum"), dict)
             or report["addendum"].get("source") != addendum["source"]):
-        raise ValueError("original curve verification and fresh staged verification disagree")
+        raise ValueError("original Panel v5 verification and fresh staged verification disagree")
     for proof in (original, report):
-        decoded = proof.get("decode")
-        if (not isinstance(decoded, list) or not decoded or not isinstance(proof.get("codes"), list)
-                or not all(isinstance(r, dict) and isinstance(r.get("code"), str)
-                           and "fork-v2-decoder-exact" in str(r.get("comparison")).split("+") for r in decoded)
-                or sorted({r["code"] for r in decoded}) != proof["codes"]):
-            raise ValueError("both curve verifications need the fork decode sample for each code")
-    return complete
+        _check_fork_decode(proof)
+    return row
 
 
 def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS, *, repo=None, curve_receipts=None):
@@ -252,8 +299,9 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS, *, re
       but ``README.md`` (the release's card), each at its size now;
     - the baseline (the LFS ids ``publish`` uploads by, the release's one hash pass) names exactly the package's
       files, and each one's sha256 there is the inventory's, so a weight file's is the one the writer recorded in the
-      manifest. An explicit Panel v5 curve uses its original completion and verification in place of
-      run.json, plus a fresh staged verification. Its relocated files are hashed against the baseline.
+      manifest. A relocated Panel v5 run (legacy curve with ``complete.json`` or native MCQ with ``run.json``)
+      uses ``--curve-receipts`` with its original receipts plus a fresh staged verification, and its relocated files
+      are hashed against the baseline. An in-place native Panel v5 run verifies directly against ``run.json``.
 
     Returns the verification for the publish receipt."""
     root, output = Path(root).resolve(), Path(output).resolve()
@@ -295,23 +343,31 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS, *, re
     except (KeyError, TypeError, AttributeError, ValueError) as error:
         refuse(f"cannot match the package name to its core: {error}")
     public = naming.fitq2_public_name(output.name, repo, addendum)
+    v5_kind = naming.panel_v5_provenance_kind(addendum) if public != output.name else None
     if curve_receipts is not None:
         if (public == output.name or root.name != output.name or root.parent.name != "packages"
                 or (root.parent.parent / "run.json").exists() or root.is_relative_to(Path(curve_receipts).resolve())):
             refuse("--curve-receipts needs a separate Panel v5 stage and the -cal-v5 repository")
-        row = _check_curve_receipts(curve_receipts, output, report, addendum)
+        row = _check_curve_receipts(curve_receipts, output, report, addendum, v5_kind)
     else:
         run_path = root.parent.parent / "run.json"
         run = _document(run_path, "the run result") if run_path.is_file() else {}
-        row = (run.get("packages") or {}).get(output.name)
+        packages = run.get("packages")
+        row = packages.get(output.name) if isinstance(packages, dict) else None
         if run.get("status") != "complete" or not isinstance(row, dict):
             refuse(f"{run_path} is not a complete run with this package")
         if (row.get("verify_fitq2") != "passed" or not isinstance(row.get("receipts"), str)
                 or Path(row["receipts"]).resolve() != root or not isinstance(row.get("output"), str)
                 or Path(row["output"]).resolve() != output):
             refuse(f"run.json's row for {output.name} is not this package's passed verify-fitq2")
+        if public != output.name:
+            if v5_kind != "native":
+                refuse("a legacy Panel v5 curve needs --curve-receipts with its original complete.json")
+            _check_native_v5_run(run, row, addendum, report)
+            _check_fork_decode(report)
+    base = addendum.get("base")
     digests = (report.get("weights_sha256"), meta.get("weights_sha256"),
-               (addendum.get("base") or {}).get("weights_sha256"), row.get("weights_sha256"))
+               base.get("weights_sha256") if isinstance(base, dict) else None, row.get("weights_sha256"))
     if len(set(digests)) != 1 or not re.fullmatch(r"[0-9a-f]{64}", str(digests[0])):
         refuse(f"weights_sha256 differs between the report, manifest, cuteafd.json and completion: {digests}")
     if row.get("weight_files") != count or row.get("weight_bytes") != total:
@@ -353,8 +409,9 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS, *, re
             with present[name].open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != recorded[name]:
                     refuse(f"staged file differs from baseline: {name}")
+        result["identity"] = addendum["provenance"]["identity"]
     if curve_receipts is not None:
-        result.update(curve_receipts=str(Path(curve_receipts).resolve()), identity=row["identity"])
+        result["curve_receipts"] = str(Path(curve_receipts).resolve())
     return result
 
 

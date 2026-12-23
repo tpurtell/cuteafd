@@ -318,12 +318,16 @@ cache snapshot of exactly that repository and revision, the FITQ 2.0 format, the
 FITQ 2.0 loader it needs, and "Engine fidelity is not measured yet" unless `--fidelity` gives a receipt of exactly this
 package (`package`, `weights_sha256`, a one-line `summary`); it is the card of the #1040 Qwen4 publish. The card step
 refuses a FITQ 2.0 card without the `fitq2` tag, the loader or the fidelity statement, or with `FITQp` or `-MC` in it.
-For the pinned Qwen4 Panel v5 curve only, use `--repo ORG/NAME-cal-v5` for the card and publication.
-Keep `NAME` unchanged for the directory, verification and fidelity receipts. A relocated curve has no `run.json`.
-Use `publish --curve-receipts ORIGINAL` with a separate stage and its own fresh `verify-fitq2` report under
-`STAGE/packages/NAME`. The publisher checks the curve pin, original `complete.json` and
-`packages/NAME/verify-fitq2.json`, staged report, card and every staged file hash. This explicit path skips
-release cleanup. Scoring and a passing generated-row engine verdict remain separate prerequisites.
+For pinned Qwen4 Panel v5 runs (either a clean native MCQ run pinned to
+`wrldsuksgo2mars/agentic-quant-panel-v5@daf732cd9b1e0181b2326a75f49f334f82c7ec2f` with `tool.dirty == false` and the
+Qwen4 prepared manifest `96e1d8310bfdd108…`, or the legacy Dec 22 curve `c3b001922ca68309…`), use
+`--repo ORG/NAME-cal-v5` for the card and publication. Keep `NAME` unchanged for the directory, verification and
+fidelity receipts. A native host-path run verifies directly against its `run.json` (provenance agreement plus fork
+decode proof). A relocated or container-mounted Panel v5 run uses `publish --curve-receipts ORIGINAL` with a separate
+stage and its own fresh `verify-fitq2` report under `STAGE/packages/NAME`; the publisher checks the Panel v5 pin,
+original completion (`run.json` for native MCQ or `complete.json` for the legacy curve) and
+`packages/NAME/verify-fitq2.json`, staged report, card and every staged file hash. This explicit path skips release
+cleanup. Scoring and a passing generated-row engine verdict remain separate prerequisites.
 
 A FITQ 2.0 run under `peerswarm.state/work/data/<YYYY>/<MM>/<DD>/<run>/` (`out/` and the run root beside it, or
 `out/` inside a run root directly in that directory) is
