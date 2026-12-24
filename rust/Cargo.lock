@@ -804,6 +804,7 @@ dependencies = [
  "cuteafd-loader-ernie55-flash",
  "cuteafd-loader-glm5",
  "cuteafd-loader-glm5-flash",
+ "cuteafd-loader-glm54",
  "cuteafd-loader-hy4",
  "cuteafd-loader-inkling2",
  "cuteafd-loader-io",
