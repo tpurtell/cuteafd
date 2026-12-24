@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 
 import torch
@@ -118,14 +119,16 @@ class _File:
         self.digest.update(data)
 
     def __exit__(self, kind, *_):
-        self.stream.flush()
-        os.fsync(self.stream.fileno())
-        self.stream.close()
-        if kind is None and self.expected not in (None, self.digest.hexdigest()):
-            self.partial.unlink()
-            raise ValueError(f"{self.path.name} has SHA256 {self.digest.hexdigest()}, declared is {self.expected}")
-        if kind is None:
-            self.partial.rename(self.path)
+        try:
+            with self.stream:
+                self.stream.flush()
+                os.fsync(self.stream.fileno())
+            if kind is None:
+                if self.expected not in (None, self.digest.hexdigest()):
+                    raise ValueError(f"{self.path.name} has SHA256 {self.digest.hexdigest()}, declared is {self.expected}")
+                self.partial.rename(self.path)
+        finally:
+            self.partial.unlink(missing_ok=True)
 
 
 def _write_table(source, extent, layer, output, pool, workers):
@@ -182,16 +185,24 @@ def _declared(tables):
     if engram is None:
         raise ValueError(f"{path} declares no FP8 Engram tables")
     if path.name == fitq2.ADDENDUM:
+        if engram.get("source") != document["source"]:
+            raise ValueError(f"{path}: engram_fp8 was made from {engram.get('source')}, the package from {document['source']}")
         engram = {key: value for key, value in engram.items() if key != "source"}
     return document["source"], mc_manifest.validate_engram_fp8(engram)
 
 
 def attach(tables, package):
-    """Add the tables `write` made to a finished FITQ 2.0 package: the files beside the base (in no index), the entry
-    in ``cuteafd.json``. The base, its manifest and its signature do not change."""
+    """Add the tables `write` made to a finished FITQ 2.0 package without FP8 tables: the files beside the base (in no
+    index), the entry in ``cuteafd.json``. Every file is read whole and must have its declared SHA256. The base, its
+    manifest and its signature do not change; if anything fails, the package is as it was."""
     tables, package = Path(tables), Path(package)
     source, engram = _declared(tables)
-    document = json.loads((package / fitq2.ADDENDUM).read_text())
+    addendum = package / fitq2.ADDENDUM
+    document = json.loads(addendum.read_text())
+    files = {part["file"]: part["sha256"] for layer in engram["layers"] for part in layer["parts"]}
+    present = [name for name in files if os.path.lexists(package / name)]
+    if "engram_fp8" in document or present:
+        raise ValueError(f"{package} already has FP8 Engram tables: {present or fitq2.ADDENDUM}")
     meta = json.loads((package / fitq2.MANIFEST).read_text())["meta"]
     weight_map = json.loads((package / fitq2.INDEX).read_text())["weight_map"]
     entry = dict(engram, source=source)
@@ -199,12 +210,28 @@ def attach(tables, package):
     check = fitq2_verify.Check()
     fitq2_verify.engram_fp8(check, tables, entry, document["source"], meta["tensor_sha256"], weight_map)
     check.done("engram_fp8")
-    for part in (part for layer in engram["layers"] for part in layer["parts"]):
-        with (tables / part["file"]).open("rb") as stored, _File(package / part["file"], part["sha256"]) as out:
-            while block := stored.read(COPY_BYTES):
-                out.write(block)
-    # Last: without it the package has no FP8 tables.
-    fitq2._write(package / fitq2.ADDENDUM, data)
+    # Everything is written beside the package's files first, and a stopped attempt's rest is dropped.
+    staged, placed = package / ".engram-fp8.partial", []
+    shutil.rmtree(staged, ignore_errors=True)
+    staged.mkdir()
+    try:
+        for name, digest in files.items():
+            with (tables / name).open("rb") as stored, _File(staged / name, digest) as out:
+                while block := stored.read(COPY_BYTES):
+                    out.write(block)
+        fitq2._write(staged / fitq2.ADDENDUM, data)
+        for name in files:
+            (staged / name).rename(package / name)
+            placed.append(package / name)
+        fitq2.fsync_directory(package)
+        # Last: with it the package has FP8 tables.
+        (staged / fitq2.ADDENDUM).replace(addendum)
+    except BaseException:
+        for path in placed:
+            path.unlink()
+        raise
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
     fitq2.fsync_directory(package)
     return entry
 

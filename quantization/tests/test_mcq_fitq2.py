@@ -619,7 +619,7 @@ def test_reply_ref_goes_in_the_addendum(tmp_path):
         fitq2.attach_reply_ref(later, other, store / reply_ref.SIDECAR)
 
 
-def test_fp8_engram_tables_join_a_finished_package(tmp_path):
+def test_fp8_engram_tables_join_a_finished_package(tmp_path, monkeypatch):
     """They come from the package's own BF16 tables; the base, its index and a reply reference stay as they are."""
     import torch
     from safetensors.torch import save_file
@@ -671,14 +671,50 @@ def test_fp8_engram_tables_join_a_finished_package(tmp_path):
         engram_fp8.attach(tmp_path / "renamed", other)
     assert not list(other.glob("engram*")) and "engram_fp8" not in json.loads((other / fitq2.ADDENDUM).read_text())
 
-    # A damaged copy never gets its name, and the package does not declare it.
-    part = store / "engram-fp8-layer-02-part-00000.safetensors"
-    part.write_bytes(part.read_bytes()[:-1] + b"\x01")
+    # A package with tables is not attached to again, and none is taken from a package that contradicts itself.
+    with pytest.raises(ValueError, match="already has FP8 Engram tables"):
+        engram_fp8.attach(store, ours)
+    assert {f.name: f.read_bytes() for f in ours.iterdir()} == after
+    split = json.loads(after[fitq2.ADDENDUM])
+    split["engram_fp8"]["source"]["revision"] = "b" * 40
+    (ours / fitq2.ADDENDUM).write_text(json.dumps(split))
     fresh = package("fresh", WithTables())
+    for use in (lambda: engram_fp8.attach(ours, fresh), lambda: engram_fp8.check(original, ours)):
+        with pytest.raises(ValueError, match=f"engram_fp8 was made from .*{'b' * 40}.*, the package from .*{SOURCE[1]}"):
+            use()
+    (ours / fitq2.ADDENDUM).write_bytes(after[fitq2.ADDENDUM])
+
+    # Whatever fails, and however late, leaves the package as it was; the next attempt works.
+    was = {f.name: f.read_bytes() for f in fresh.iterdir()}
+    part = store / "engram-fp8-layer-02-part-00000.safetensors"
+    good = part.read_bytes()
+    part.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
     with pytest.raises(ValueError, match="layer-02-part-00000.safetensors has SHA256"):
         engram_fp8.attach(store, fresh)
-    assert not (fresh / part.name).exists() and not list(fresh.glob("*.partial"))
-    assert "engram_fp8" not in json.loads((fresh / fitq2.ADDENDUM).read_text())
+    assert {f.name: f.read_bytes() for f in fresh.iterdir()} == was
+    part.write_bytes(good)
+
+    def failing(real, nth):
+        calls = iter(range(1, 100))
+        def call(*args, **options):
+            if next(calls) == nth:
+                raise OSError(28, "No space left on device")
+            return real(*args, **options)
+        return call
+
+    # Writing the second table, putting it in place, and putting cuteafd.json in place.
+    for owner, name, nth in ((engram_fp8._File, "write", 2), (Path, "rename", 4), (Path, "replace", 1)):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, failing(getattr(owner, name), nth))
+            with pytest.raises(OSError, match="No space left"):
+                engram_fp8.attach(store, fresh)
+        assert {f.name: f.read_bytes() for f in fresh.iterdir()} == was, name
+    # What a killed attempt left behind.
+    (fresh / ".engram-fp8.partial").mkdir()
+    (fresh / ".engram-fp8.partial" / f"{part.name}.partial").write_bytes(b"half")
+    engram_fp8.attach(store, fresh)
+    assert {f.name for f in fresh.iterdir()} == was.keys() | added
+    assert fitq2_verify.verify(fresh)["addendum"]["engram_fp8"] == dict(layers=2, parts=2)
 
     # What the verifier finds in a finished package.
     first = ours / "engram-fp8-layer-01-part-00000.safetensors"
