@@ -222,7 +222,7 @@ impl Machine {
                     if second { pages.extend(gathered.window[owner].iter().enumerate().map(|(at, &id)| (id, gathered.window_place(owner) + 2 * at, PAGE_ROWS))); }
                     // In rows, as the engine copies it in bytes.
                     let rows = CacheLayout { history_pages: 0, window_pages: 0, page_bytes: PAGE_ROWS, index_page_bytes: 5 * PAGE_ROWS, banks: 0, index_banks: 0, looped: 0..0 };
-                    if let Some((_, block)) = gathered.tail(if second { 3 } else { 0 }, &rows).filter(|&(of, _)| of == owner) {
+                    for (_, block) in gathered.tails(if second { 3 } else { 0 }, &rows).filter(|&(of, _)| of == owner) {
                         ensure!(block.from % PAGE_ROWS == 0 && block.to % PAGE_ROWS == 0);
                         let count = if self.mistake == Some(Mistake::WholeTail) { PAGE_ROWS } else { block.bytes };
                         pages.push(((block.from / PAGE_ROWS) as i32, block.to / PAGE_ROWS, count));
@@ -366,7 +366,7 @@ impl Runner for Units<'_> {
     type Frame = (usize, [Rc<Uploads>; 2]);
     fn route(&self, _: usize) -> FfnRoute { if self.sparks { FfnRoute::Spark } else { FfnRoute::Local } }
     fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>], _: &[usize]) -> Result<Self::Frame> {
-        let gathered = Gathered::new(&self.layout, window, &spans[0], STAGING)?;
+        let gathered = Gathered::new(&self.layout, window, spans, STAGING)?;
         let uploads = Rc::new(Uploads { tables: gathered.tables.clone(), gathered: Some(gathered), tokens: self.tokens[unit.rows.clone()].to_vec(), sparks: self.sparks });
         Ok((unit.index, [uploads.clone(), uploads]))
     }
@@ -417,16 +417,23 @@ impl Pair {
     }
 
     fn prefill(&mut self, schedule: &Schedule, slot: usize, tokens: &[u64]) -> Result<Vec<Out>> {
-        let (pages, rope, start) = (self.pages(slot), RopePositions::default(), self.texts[slot].len());
-        let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &rope }];
+        self.packed(schedule, &[(slot, tokens)])
+    }
+
+    fn packed(&mut self, schedule: &Schedule, parts: &[(usize, &[u64])]) -> Result<Vec<Out>> {
+        let pages = parts.iter().map(|&(slot, _)| self.pages(slot)).collect::<Vec<_>>();
+        let rope = RopePositions::default();
+        let spans = parts.iter().zip(&pages).map(|(&(slot, tokens), pages)| Span { slot, pages,
+            start: self.texts[slot].len(), rows: tokens.len(), rope: &rope }).collect::<Vec<_>>();
+        let tokens = parts.iter().flat_map(|&(_, tokens)| tokens.iter().copied()).collect();
         self.units += 1;
-        let mut units = Units { ops: &schedule.ops, machine: &mut self.machine, layout: self.layout, tokens: tokens.to_vec(), sparks: self.sparks,
+        let mut units = Units { ops: &schedule.ops, machine: &mut self.machine, layout: self.layout, tokens, sparks: self.sparks,
             units: self.units };
         prefill::run(&mut units, schedule, &mut self.pool, &spans, &Limits { rows: 128, waves: 2, logit_rows: 128 }, 1)?;
         self.units += 100;
         self.machine.drain(self.ahead)?;
         let done = std::mem::take(&mut self.machine.done);
-        self.commit(slot, tokens)?;
+        for &(slot, tokens) in parts { self.commit(slot, tokens)?; }
         Ok(done.into_values().flatten().collect())
     }
 }
@@ -469,6 +476,36 @@ fn prefill_and_decode(pair: &mut Pair, prefill: &Schedule, decode: &Schedule) ->
                 pair.commit(slot, &parts[slot].1[..kept])?;
                 for n in 0..kept { ensure!(planes[row + n] == pair.models[slot].out[start + n], "decode after prefill {n}"); }
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_prefill_after_restore_then_decode() -> Result<()> {
+    let (prefill, decode) = (list(Phase::Prefill), list(Phase::Decode));
+    for (ahead, sparks) in [(0, true), (1, true), (0, false), (1, false)] {
+        let mut pair = Pair::new(4, ahead, sparks);
+        for (slot, len) in [(0, 65), (1, 127), (2, 63)] {
+            pair.prefill(&prefill, slot, &(0..len as u64).collect::<Vec<_>>())?;
+            // One live page per owner, so restoring the map reuses the snapshot bytes in place.
+            let saved = pair.pool.pages(slot)?.collect::<Vec<_>>();
+            pair.pool.restore(slot, len)?;
+            assert_eq!(pair.pool.pages(slot)?.collect::<Vec<_>>(), saved);
+        }
+        let parts: [(usize, &[u64]); 4] = [(2, &[9, 8]), (1, &[7; 69]), (3, &[55]), (0, &[2; 43])];
+        let out = pair.packed(&prefill, &parts)?;
+        let mut first = 0;
+        for (slot, tokens) in parts {
+            let end = pair.texts[slot].len();
+            assert_eq!(out[first..first + tokens.len()], pair.models[slot].out[end - tokens.len()..]);
+            first += tokens.len();
+        }
+        let next = [(0, vec![1]), (3, vec![2]), (1, vec![3]), (2, vec![4])];
+        let out = pair.step(&decode.ops, &next, 64)?;
+        for (row, (slot, tokens)) in next.iter().enumerate() {
+            pair.commit(*slot, tokens)?;
+            assert_eq!(&out[row], pair.models[*slot].out.last().unwrap());
         }
     }
     Ok(())

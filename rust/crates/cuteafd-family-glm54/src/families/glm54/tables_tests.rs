@@ -77,7 +77,7 @@ impl Cards {
     fn prefill(&mut self, s: usize, rows: usize) -> Result<()> {
         let (rope, start) = (RopePositions::default(), self.lens[s]);
         self.window.reserve(s, start, rows)?;
-        let unit = Gathered::new(&LAYOUT, &self.window, &Span { slot: s, pages: &self.pages[s], start, rows, rope: &rope }, STAGING)?;
+        let unit = Gathered::new(&LAYOUT, &self.window, &[Span { slot: s, pages: &self.pages[s], start, rows, rope: &rope }], STAGING)?;
         let shape = unit.tables.sequences[0];
         let page = |memory: &Memory, id: usize| memory[id * PAGE_ROWS..][..PAGE_ROWS].to_vec();
         let mut stored = self.own.clone();
@@ -94,7 +94,7 @@ impl Cards {
                     staging[(unit.window_place(owner) + 2 * n) * PAGE_ROWS..][..PAGE_ROWS].clone_from_slice(&page(&self.own[owner], id as usize));
                 }
             }
-            for (owner, store) in unit.tail.iter().flat_map(|&(owner, stores)| stores.map(|store| (owner, store))) {
+            for (owner, store) in unit.tails.iter().flat_map(|&(owner, stores)| stores.map(|store| (owner, store))) {
                 let block = store.block(PAGE_ROWS, 0, 1);
                 staging[block.to..][..block.bytes].clone_from_slice(&self.own[owner][block.from..][..block.bytes]);
             }
@@ -165,12 +165,12 @@ fn both_gpus_choose_the_same_places_for_a_unit() {
     cards.prefill(0, 1000).unwrap();
     cards.window.reserve(0, 1000, 700).unwrap();
     let rope = RopePositions::default();
-    let unit = Gathered::new(&LAYOUT, &cards.window, &Span { slot: 0, pages: &cards.pages[0], start: 1000, rows: 700, rope: &rope }, STAGING).unwrap();
+    let unit = Gathered::new(&LAYOUT, &cards.window, &[Span { slot: 0, pages: &cards.pages[0], start: 1000, rows: 700, rope: &rope }], STAGING).unwrap();
     // 1000 rows are 15 pages and a part of one, which is gathered on its own; 1700 are 26 and a part of one.
     assert_eq!([0, 1].map(|gpu| (unit.pages(gpu, false), unit.pages(gpu, true))), [(8, 14), (7, 13)]);
     // Rows 873 to 999 are still read: pages 13, 14 and a part of 15.
     assert_eq!((unit.window[0].len(), unit.window[1].len()), (1, 1));
-    let (owner, [history, window]) = unit.tail.unwrap();
+    let (owner, [history, window]) = unit.tails[0];
     assert_eq!((owner, history), (1, Store { from: cards.pages[0][15] as usize / 2, to: 15, first: 0, rows: 40 }));
     assert_eq!((window.to, window.rows), (STAGING + 2, 40));
     assert_eq!([0, 1].map(|gpu| unit.window_place(gpu)), [STAGING + 1, STAGING]);
@@ -191,8 +191,8 @@ fn wrong_pages_are_refused() {
     cards.window.reserve(0, 0, 200).unwrap();
     let swapped = cards.pages[0].iter().map(|page| page ^ 1).collect::<Vec<_>>();
     let span = |pages| Span { slot: 0, pages, start: 0, rows: 200, rope: &rope };
-    assert!(Gathered::new(&LAYOUT, &cards.window, &span(&swapped), STAGING).is_err());
-    assert!(Gathered::new(&LAYOUT, &cards.window, &span(&cards.pages[0]), 3).is_err());
+    assert!(Gathered::new(&LAYOUT, &cards.window, &[span(&swapped)], STAGING).is_err());
+    assert!(Gathered::new(&LAYOUT, &cards.window, &[span(&cards.pages[0])], 3).is_err());
     assert!(StepTables::decode(&LAYOUT, &cards.window, &[Span { rows: 100, ..span(&swapped) }], 128, 0).is_err());
     assert!(StepTables::prefill(&LAYOUT, &cards.window, &[span(&cards.pages[0])]).is_err());
 }

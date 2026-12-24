@@ -422,9 +422,8 @@ impl<'a> Engine<'a> {
             }).transpose()?;
             return self.begin(Frame { wave, route, tables: vec![StepTables::prefill(&self.layout, window, spans)?], gathered: None, seals });
         }
-        let [span] = spans else { bail!("GLM-5.4 on two GPUs prefills one sequence per unit, not {}", spans.len()) };
         let half = self.lead().half.as_ref().context("the staging buffer")?;
-        let unit = Gathered::new(&self.layout, window, span, half.staging_pages)?;
+        let unit = Gathered::new(&self.layout, window, spans, half.staging_pages)?;
         let mut counts = [[0; 4]; 2];
         for (gpu, counts) in self.gpus.iter().zip(&mut counts) { *counts = gpu.upload_gathered(slot, &unit)?; }
         self.begin(Frame { wave, route, tables: vec![unit.tables.clone(); 2], gathered: Some((unit, counts)), seals: None })
@@ -639,10 +638,9 @@ impl<'a> Engine<'a> {
                             half.staging_pages * gpu.cache.layout.page_bytes)?;
                     }
                 }
-                // Of the page in which the unit begins only the rows in front of it: its owner may already be storing the others.
+                // Copy only each member’s partial prefix. Its owner may already be storing the new rows.
                 let parts = if second { 3..4 } else if keys.is_some() { 0..3 } else { 0..1 };
-                for plane in parts {
-                    let Some((owner, block)) = unit.tail(plane, &gpu.cache.layout) else { break };
+                for (plane, owner, block) in parts.flat_map(|plane| unit.tails(plane, &gpu.cache.layout).map(move |(owner, block)| (plane, owner, block))) {
                     let other = &self.gpus[owner].cache;
                     let (pool, staging) = if let (1 | 2, Some(keys)) = (plane, keys) { (other.index_bank(keys)?, "index") } else { (other.bank(bank)?, "kv") };
                     let (from, to) = (view(pool, block.from, block.bytes)?, view(named(&half.staging, staging)?, block.to, block.bytes)?);
@@ -979,7 +977,7 @@ mod tests {
                 pool.reserve(0, start, rows).unwrap();
                 let pages = (0..128).collect::<Vec<_>>();
                 let rope = Default::default();
-                let unit = Gathered::new(&layout, &pool, &Span { slot: 0, pages: &pages, start, rows, rope: &rope }, pair.staging_pages).unwrap();
+                let unit = Gathered::new(&layout, &pool, &[Span { slot: 0, pages: &pages, start, rows, rope: &rope }], pair.staging_pages).unwrap();
                 for gpu in 0..2 {
                     assert!(unit.history[gpu].len() * 4 <= bytes("gather") / 2 && unit.window[gpu].len() * 4 <= bytes("gather_windows.1") / 2);
                     let (table, counts) = unit.store_table(gpu, &cache, bytes("commit.1") / 96).unwrap();
@@ -1016,7 +1014,7 @@ mod tests {
                     for at in (0..start).step_by(256) { pool.reserve(0, at, 256.min(start - at)).unwrap(); }
                     pool.reserve(0, start, rows).unwrap();
                     let (pages, rope) = ((0..64).collect::<Vec<_>>(), Default::default());
-                    let unit = Gathered::new(&layout, &pool, &Span { slot: 0, pages: &pages, start, rows, rope: &rope }, 64).unwrap();
+                    let unit = Gathered::new(&layout, &pool, &[Span { slot: 0, pages: &pages, start, rows, rope: &rope }], 64).unwrap();
                     for owner in 0..2 {
                         let (table, counts) = unit.store_table(owner, &cache, 4).unwrap();
                         let stored = |planes: &[usize]| planes.iter().flat_map(|plane| (0..counts[*plane]).map(|n| {
@@ -1024,7 +1022,7 @@ mod tests {
                             part(1)..part(1) + part(2)
                         }).collect::<Vec<_>>()).collect::<Vec<_>>();
                         let gathered = |list: &[i32], bytes: usize, planes: &[usize]| list.iter().map(|&id| id as usize * bytes..(id as usize + 1) * bytes)
-                            .chain(planes.iter().filter_map(|&plane| unit.tail(plane, &cache)).filter(|&(of, _)| of == owner)
+                            .chain(planes.iter().flat_map(|&plane| unit.tails(plane, &cache)).filter(|&(of, _)| of == owner)
                                 .map(|(_, block)| block.from..block.from + block.bytes)).collect::<Vec<_>>();
                         let history = &unit.history[owner][..unit.pages(owner, false)];
                         let front = |from: usize| (from..start).filter(|row| row / 64 % 2 == owner).count();
