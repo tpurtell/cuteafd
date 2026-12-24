@@ -170,7 +170,7 @@ impl<'a> Fitq2RoutedSigns<'a> {
 }
 
 impl Builder {
-    fn fitq2_sources(
+    pub fn fitq2_sources(
         &self,
         snapshot: &Path,
     ) -> Result<impl FnMut(&PhysicalPart) -> Result<Source> + use<>> {

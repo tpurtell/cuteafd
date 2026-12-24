@@ -1,0 +1,603 @@
+//! Dense FITQ coordinator rank. The host tail is rebased past all routed sets
+//! by Combined. Only the local, unrebased plan is used to check delivery.
+use super::{
+    HostAllocation, Tag,
+    device::{Device, Stream},
+    push_consumer::PushDestination,
+    push_fitq2_exact::exact_views,
+    weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena, ReadyArena},
+};
+use crate::shared::experts::rtx::{
+    dense::{self, HostStaging, Rect},
+    push::DensePlan,
+};
+use anyhow::{Context, Result, ensure};
+use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_ffi::CuteafdDeviceBuffer;
+use cuteafd_loader_io::formats::{
+    dense_trellis::TrellisSide,
+    fitq2::{retile_plain8_tile_from_rows, stage_tile_words_into, unpack_signs_f16_range_into},
+};
+use cuteafd_loader_placement::{
+    formats::{
+        fitq2::{
+            DenseProjectionStaging as Projection, DenseTileTransform as Transform, PhysicalPart,
+            plan_dense_staging,
+        },
+        trellis_core::CoreSplit,
+    },
+    plan::checkpoint::CheckpointView,
+    push_load::{
+        builder::{Builder, Destination},
+        namespace,
+    },
+    serving_capacity::WeightArenaLayout,
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
+    path::PathBuf,
+    sync::Arc,
+};
+
+/// The family supplies the same geometry and allowed splits as mounted staging.
+/// Whole projections may be owned by a single rank. Split ones require both.
+pub struct DenseContract<'a> {
+    pub expected: &'a BTreeMap<String, Vec<usize>>,
+    pub widths: &'static [usize],
+    pub split: &'a dyn Fn(&str) -> Option<CoreSplit>,
+}
+
+struct Signs {
+    part: PhysicalPart,
+    packed: Range<usize>,
+    total: usize,
+    writes: HashMap<Range<usize>, Vec<usize>>,
+}
+
+struct Recipe {
+    snapshot: PathBuf,
+    layout: WeightArenaLayout,
+    exact: Vec<(Rect, usize)>,
+    projections: Vec<Projection>,
+    signs: Vec<Signs>,
+    tail: usize,
+    pinned: usize,
+}
+
+fn block_columns(p: &Projection) -> usize {
+    match p.side {
+        TrellisSide::Output => p.local_shape[1],
+        TrellisSide::Input => 128,
+    }
+}
+
+fn block(p: &Projection) -> usize {
+    match p.tile_transform {
+        Transform::Plain8LaneOrder => 128 * block_columns(p),
+        Transform::Planar => 0,
+        _ => p.tiles_bytes.min((64 << 10) / p.tile_bytes * p.tile_bytes),
+    }
+}
+
+impl Recipe {
+    fn new(
+        view: &CheckpointView,
+        layout: WeightArenaLayout,
+        projections: Vec<Projection>,
+    ) -> Result<Self> {
+        ensure!(
+            layout.bytes() == layout.view_bytes(),
+            "FITQ requires an ordinary packed arena"
+        );
+        let mut encoded = HashSet::new();
+        let mut signs = Vec::<Signs>::new();
+        let mut index = HashMap::new();
+        let mut tail = 0usize;
+        let mut pinned = 0;
+        for p in &projections {
+            for (name, bytes) in p.arena_regions() {
+                ensure!(
+                    layout.view(&name).is_some_and(|v| v.bytes() == bytes)
+                        && encoded.insert(name.clone()),
+                    "missing, duplicate or wrong-sized FITQ view {name}"
+                );
+            }
+            for (part, total, bands, suffix) in [
+                (
+                    &p.in_signs_part,
+                    p.global_shape[1],
+                    std::slice::from_ref(&p.input_range),
+                    "suh",
+                ),
+                (
+                    &p.out_signs_part,
+                    p.global_shape[0],
+                    p.output_bands.as_slice(),
+                    "svh",
+                ),
+            ] {
+                let key = (&part.shard, part.byte_offset, part.byte_length);
+                let i = *index.entry(key).or_insert(signs.len());
+                if i == signs.len() {
+                    let end = tail
+                        .checked_add(usize::try_from(part.byte_length)?)
+                        .context("FITQ sign tail overflow")?;
+                    signs.push(Signs {
+                        part: part.clone(),
+                        total,
+                        packed: tail..end,
+                        writes: HashMap::new(),
+                    });
+                    tail = end;
+                }
+                let sign = &mut signs[i];
+                ensure!(sign.total == total, "inconsistent FITQ sign identity");
+                let target = layout.view(&format!("{}.{suffix}", p.stem)).unwrap();
+                let mut at = target.offset();
+                for band in bands {
+                    sign.writes.entry(band.clone()).or_default().push(at);
+                    at += band.len() * 2;
+                    pinned = pinned.max(band.len() * 2);
+                }
+                ensure!(
+                    at == target.offset() + target.bytes(),
+                    "incomplete FITQ signs"
+                );
+            }
+            pinned = pinned.max(block(p).checked_mul(2).context("FITQ scratch overflow")?);
+        }
+        let exact = exact_views(view, &layout, |name| encoded.contains(name))?;
+        Ok(Self {
+            snapshot: view.snapshot().to_owned(),
+            layout,
+            exact,
+            projections,
+            signs,
+            tail,
+            pinned,
+        })
+    }
+
+    fn append(&self, b: &mut Builder, rank: u32, host: u64) -> Result<()> {
+        for (rect, at) in &self.exact {
+            dense::append(rect, b, rank, *at as u64)?;
+        }
+        let mut source = b.fitq2_sources(&self.snapshot)?;
+        for sign in &self.signs {
+            let bytes = sign.part.byte_length;
+            b.contiguous(
+                &source(&sign.part)?,
+                0,
+                bytes,
+                Destination {
+                    rank,
+                    offset: host
+                        .checked_add(sign.packed.start as u64)
+                        .context("FITQ tail offset overflow")?,
+                    bytes,
+                },
+            )?;
+        }
+        for p in &self.projections {
+            let weights = source(&p.weights_part)?;
+            let scales = source(&p.s_row_part)?;
+            let [n, k] = p.global_shape;
+            let k0 = p.input_range.start;
+            let width = p.local_shape[1];
+            let target = self.layout.view(&format!("{}.trellis", p.stem)).unwrap();
+            let mut at = target.offset();
+            let mut scale = at + p.tiles_bytes;
+            let dst = |at: usize, bytes: usize| Destination {
+                rank,
+                offset: at as u64,
+                bytes: bytes as u64,
+            };
+            for band in &p.output_bands {
+                let bytes = band.len() * 4;
+                b.contiguous(
+                    &scales,
+                    (band.start * 4) as u64,
+                    bytes as u64,
+                    dst(scale, bytes),
+                )?;
+                scale += bytes;
+                if p.tile_transform == Transform::Plain8LaneOrder {
+                    // Output: 128 x local K. Input: K-block first, then N-block.
+                    let cols = block_columns(p);
+                    for col in p.input_range.clone().step_by(cols) {
+                        let len = band.len() * cols;
+                        b.rows(
+                            &weights,
+                            (band.start * k + col) as u64,
+                            band.len().try_into()?,
+                            cols.try_into()?,
+                            k as u64,
+                            cols as u64,
+                            dst(at, len),
+                        )?;
+                        at += len;
+                    }
+                } else {
+                    // A run spans eight adjacent N tiles. Each entry must be monotone
+                    // in both source and destination, hence one per transposed block.
+                    let run = 8 * p.tile_bytes;
+                    let pitch = n / 16 * p.tile_bytes;
+                    let step = block_columns(p);
+                    for col in (k0..k0 + width).step_by(step) {
+                        for row in band.clone().step_by(128) {
+                            let start = col / 16 * pitch + row / 16 * p.tile_bytes;
+                            let len = step / 16 * run;
+                            b.rows(
+                                &weights,
+                                start as u64,
+                                (step / 16).try_into()?,
+                                run.try_into()?,
+                                pitch as u64,
+                                run as u64,
+                                dst(at, len),
+                            )?;
+                            at += len;
+                        }
+                    }
+                }
+            }
+            ensure!(
+                at == target.offset() + p.tiles_bytes && scale == target.offset() + target.bytes(),
+                "incomplete FITQ dense projection"
+            );
+        }
+        Ok(())
+    }
+
+    fn prepare<'a, 'd>(
+        self,
+        device: Device<'d>,
+        out: &'a mut Option<ReadyArena<'d>>,
+        budget: usize,
+    ) -> Result<(DensePlan, Receiver<'a, 'd>)> {
+        let bytes = self.layout.bytes();
+        let layout = ArenaLayout::new([bytes], bytes)?
+            .with_weights(self.layout.clone())?
+            .with_validation(self.tail, budget)?;
+        let mut builder = Builder::new(
+            &namespace(&self.snapshot)?.0,
+            vec![layout.logical_bytes() as u64],
+        );
+        self.append(&mut builder, 0, bytes as u64)?;
+        let coverage = ExpectedCoverage::from_plan(&builder.finish()?, 0)?;
+        for (name, target) in self.layout.views() {
+            if self.exact.iter().any(|(r, _)| &r.name == name) || name.ends_with(".trellis") {
+                ensure!(
+                    coverage.contains(target.offset() as u64, target.bytes() as u64),
+                    "missing FITQ payload {name}"
+                );
+            }
+        }
+        ensure!(
+            self.tail == 0 || coverage.contains(bytes as u64, self.tail as u64),
+            "missing packed FITQ signs"
+        );
+        let staging = HostStaging {
+            staging_bytes: self.pinned,
+            largest_step: self.pinned,
+            table_bytes: self
+                .tail
+                .checked_add(coverage.heap_bytes())
+                .context("FITQ host overflow")?,
+        };
+        ensure!(
+            staging.bytes()? <= budget,
+            "FITQ dense host admission exceeded"
+        );
+        let owner = LoadingArena::new(
+            device,
+            layout,
+            coverage,
+            ArenaTag::weights("fitq2/coordinator"),
+        )?;
+        let recipe = Arc::new(self);
+        let wire = recipe.clone();
+        let plan = DensePlan {
+            base: (bytes as u64)
+                .checked_next_multiple_of(256)
+                .context("FITQ rank base overflow")?,
+            host_bytes: recipe.tail as u64,
+            host_staging: staging,
+            peer_copies: vec![],
+            append: Box::new(move |b, rank, host| wire.append(b, rank, host)),
+        };
+        Ok((plan, Receiver { recipe, owner, out }))
+    }
+}
+
+pub(crate) struct Receiver<'a, 'd> {
+    recipe: Arc<Recipe>,
+    owner: LoadingArena<'d>,
+    out: &'a mut Option<ReadyArena<'d>>,
+}
+
+impl PushDestination for Receiver<'_, '_> {
+    type Delivered = ();
+    fn belongs_to(&self, device: Device<'_>) -> bool {
+        self.owner.belongs_to(device)
+    }
+    fn logical_bytes(&self) -> usize {
+        self.owner.logical_bytes()
+    }
+    fn device_bytes(&self) -> usize {
+        self.owner.device_bytes()
+    }
+    fn check_fragment(&self, offset: u64, bytes: u64) -> Result<()> {
+        self.owner.check_fragment(offset, bytes)
+    }
+    fn destination(&self, offset: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> {
+        self.owner.destination(offset, bytes)
+    }
+    fn inspect_device_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.owner.inspect_device_fragment(offset, bytes)
+    }
+    fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.owner.copy_validation(offset, bytes)
+    }
+    fn copied(&mut self, offset: u64, bytes: u64) -> Result<()> {
+        self.owner.copied(offset, bytes)
+    }
+    fn done(self) -> Result<()> {
+        let recipe = self.recipe;
+        *self.out = Some(self.owner.done()?.initialize(|arena| {
+            if recipe.pinned == 0 {
+                return Ok(());
+            }
+            let device = arena.device();
+            let stream = Stream::new(device)?;
+            let mut scratch = device.run(|| {
+                HostAllocation::new(
+                    device.library,
+                    recipe.pinned,
+                    Tag::staging("shared/fitq2-dense"),
+                )
+            })?;
+            let window = scratch.buffer;
+            let upload = |at: usize, len: usize| -> Result<()> {
+                let dst = arena.buffer(at..at + len)?;
+                device.run(|| device.library.copy_host_buffer_h2d(dst, window, len))
+            };
+            let scratch = scratch.bytes_mut();
+            for sign in &recipe.signs {
+                for (range, dests) in &sign.writes {
+                    let len = range.len() * 2;
+                    unpack_signs_f16_range_into(
+                        &arena.validation()[sign.packed.clone()],
+                        sign.total,
+                        range.clone(),
+                        &mut scratch[..len],
+                    )?;
+                    for at in dests {
+                        upload(*at, len)?;
+                    }
+                }
+            }
+            for p in &recipe.projections {
+                let width = block(p);
+                if width == 0 {
+                    continue;
+                }
+                let start = recipe
+                    .layout
+                    .view(&format!("{}.trellis", p.stem))
+                    .unwrap()
+                    .offset();
+                let (output, input) = scratch.split_at_mut(width);
+                for pos in (0..p.tiles_bytes).step_by(width) {
+                    let len = width.min(p.tiles_bytes - pos);
+                    let src = arena.buffer(start + pos..start + pos + len)?;
+                    if let Err(err) = stream.copy_d2h(&mut input[..len], src) {
+                        stream.drain_or_abort("FITQ dense readback");
+                        return Err(err);
+                    }
+                    for (i, tile) in output[..len].chunks_exact_mut(p.tile_bytes).enumerate() {
+                        if p.tile_transform == Transform::Plain8LaneOrder {
+                            retile_plain8_tile_from_rows(
+                                &input[..len],
+                                block_columns(p),
+                                i % 8 * 16,
+                                i / 8 * 16,
+                                tile,
+                            )?;
+                        } else {
+                            stage_tile_words_into(
+                                p.marker,
+                                &input[i * p.tile_bytes..(i + 1) * p.tile_bytes],
+                                tile,
+                            )?;
+                        }
+                    }
+                    upload(start + pos, len)?;
+                }
+            }
+            stream.destroy()
+        })?);
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare<'a, 'd>(
+    view: &CheckpointView,
+    layouts: [WeightArenaLayout; 2],
+    devices: [Device<'d>; 2],
+    contract: Option<DenseContract<'_>>,
+    budgets: [usize; 2],
+    outputs: &'a mut [Option<ReadyArena<'d>>; 2],
+) -> Result<(Vec<DensePlan>, Vec<Receiver<'a, 'd>>)> {
+    let mut ranks = Vec::new();
+    for (rank, (layout, out)) in layouts.into_iter().zip(outputs).enumerate() {
+        let mut projections = Vec::new();
+        if let Some(c) = &contract {
+            for p in plan_dense_staging(view, c.expected, c.widths, rank, 2, c.split)? {
+                if p.ranks == 1
+                    && p.arena_regions()
+                        .iter()
+                        .all(|(name, _)| layout.view(name).is_none())
+                {
+                    continue;
+                }
+                projections.push(p);
+            }
+        }
+        ranks.push(Recipe::new(view, layout, projections)?.prepare(
+            devices[rank],
+            out,
+            budgets[rank],
+        )?);
+    }
+    Ok(ranks.into_iter().unzip())
+}
+
+#[test]
+#[ignore = "requires SparkNest Qwen4 FITQ checkpoint"]
+fn real_spark_fitq2_dense() -> Result<()> {
+    use crate::shared::fitq2_staging::{
+        HostArenaSink, stage_dense_projections, stage_exact_tensors,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::plan_exact_staging, plan::checkpoint::CoreView,
+        push_load::builder::test_helpers::land,
+    };
+    let snapshot = PathBuf::from(std::env::var_os("FITQ_QWEN4_SNAPSHOT").context("snapshot")?);
+    let view = CheckpointView::select(&snapshot, CoreView::Original)?;
+    let (root, _) = namespace(&snapshot)?;
+    let expected = view
+        .fitq2()
+        .unwrap()
+        .records
+        .iter()
+        .map(|(key, r)| (key.clone(), r.shape.clone()))
+        .collect();
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
+    let library = fixture.load()?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let exact = plan_exact_staging(&view)?
+        .into_iter()
+        .min_by_key(|r| r.part.byte_length)
+        .context("missing exact tensor")?;
+    let whole = plan_dense_staging(&view, &expected, &[6, 8], 0, 1, |_| Some(CoreSplit::Whole))?;
+    for split in [CoreSplit::Input, CoreSplit::Output] {
+        // The indexer has N=640, so a TP2 output split would break H128.
+        let sample = whole
+            .iter()
+            .filter(|p| p.global_shape.iter().all(|n| n % 256 == 0))
+            .min_by_key(|p| p.tiles_bytes)
+            .context("missing TP2 sample")?;
+        let policy = |stem: &str| {
+            Some(if stem == sample.stem {
+                split
+            } else {
+                CoreSplit::Whole
+            })
+        };
+        let selected = (0..2)
+            .map(|rank| {
+                Ok(
+                    plan_dense_staging(&view, &expected, &[6, 8], rank, 2, policy)?
+                        .into_iter()
+                        .filter(|p| p.ranks == 2)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let layout = WeightArenaLayout::new(
+            "dense",
+            selected[0]
+                .iter()
+                .flat_map(Projection::arena_regions)
+                .chain([(exact.record_name.clone(), exact.part.byte_length as usize)]),
+        )?;
+        let contract = || {
+            Some(DenseContract {
+                expected: &expected,
+                widths: &[6, 8],
+                split: &policy,
+            })
+        };
+        let mut outputs = [None, None];
+        let (plans, receivers) = prepare(
+            &view,
+            [layout.clone(), layout.clone()],
+            [device; 2],
+            contract(),
+            [usize::MAX; 2],
+            &mut outputs,
+        )?;
+        let budget = plans[0].host_staging.bytes()?;
+        let err = prepare(
+            &view,
+            [layout.clone(), layout.clone()],
+            [device; 2],
+            contract(),
+            [budget - 1; 2],
+            &mut [None, None],
+        )
+        .err()
+        .context("accepted host underadmission")?;
+        ensure!(err.to_string() == "FITQ dense host admission exceeded");
+        for (plan, mut receiver) in plans.iter().zip(receivers) {
+            let mut builder = Builder::new(&root, vec![plan.base + plan.host_bytes]);
+            (plan.append)(&mut builder, 0, plan.base)?;
+            let checked = builder.finish()?;
+            let image = land(&checked, &root).pop().unwrap();
+            device.run(|| {
+                library.copy_h2d(
+                    receiver.destination(0, layout.bytes())?,
+                    &image[..layout.bytes()],
+                )
+            })?;
+            for entry in checked.plan.entries.iter().rev() {
+                let pattern = &checked.plan.patterns[entry.pattern as usize];
+                for (_, dst) in pattern.runs().into_iter().rev() {
+                    let at = entry.dst_base + dst;
+                    if at < plan.base {
+                        receiver.copied(at, pattern.run as u64)?;
+                    } else {
+                        receiver.copy_validation(
+                            at - plan.base + layout.bytes() as u64,
+                            &image[at as usize..at as usize + pattern.run as usize],
+                        )?;
+                    }
+                }
+            }
+            receiver.done()?;
+        }
+        for (rank, output) in outputs.into_iter().enumerate() {
+            let selected = &selected[rank];
+            let plan = &plans[rank];
+            let arena = output
+                .unwrap()
+                .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+            let mut oracle = HostArenaSink::new(layout.clone());
+            stage_dense_projections(&snapshot, selected, &mut oracle)?;
+            stage_exact_tensors(&snapshot, std::slice::from_ref(&exact), &mut oracle)?;
+            oracle.verify_complete()?;
+            for (name, target) in layout.views() {
+                let mut data = vec![0; target.bytes()];
+                library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
+                ensure!(
+                    data == oracle.view_bytes(name)?,
+                    "{split:?} {rank} {name} differs"
+                );
+            }
+            eprintln!(
+                "dense {split:?} {rank} host={budget} tail={} transforms={:?}",
+                plan.host_bytes,
+                selected
+                    .iter()
+                    .map(|p| p.tile_transform)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(())
+}
