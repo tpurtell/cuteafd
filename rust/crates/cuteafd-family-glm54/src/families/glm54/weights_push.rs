@@ -274,3 +274,7 @@ fn group_prices_both_cards_from_the_selected_package() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "weights_push_tests.rs"]
+mod tests;
