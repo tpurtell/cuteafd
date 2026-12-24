@@ -4,7 +4,10 @@ use cuteafd_loader_glm5_flash::{
     families::glm5_flash::GlmNextConfig, placement::families::glm5_flash::fixture::inputs,
 };
 use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_sparse_checkpoint};
-use cuteafd_loader_placement::{placement::inventory, plan::checkpoint::CoreView};
+use cuteafd_loader_placement::{
+    placement::inventory,
+    plan::{checkpoint::CoreView, fitq_prefill::Policy},
+};
 use serde_json::json;
 use std::path::Path;
 

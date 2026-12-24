@@ -27,13 +27,12 @@ use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{
     GlmfInputs,
     admission::{
         AdmittedGlmf, ProcessOwners,
-        fitq2::{Rtx, admit_rtx},
+        fitq2::{Rtx, admit_rtx, check_decode_codes},
     },
 };
 use cuteafd_loader_placement::plan::{
     checkpoint::CheckpointView,
     fitq_decode::RoutedPrograms,
-    fitq_prefill::Policy,
 };
 
 /// Resolve the same local package, TP width and row capacities as the RTX mount.
@@ -83,16 +82,8 @@ fn rtx_requests(
         input.decode_rows,
     );
     let programs = routed_programs(view)?;
-    if policy.decode == Policy::Int8 {
-        // A slot package's `bits` are its class menu, so ask about the checkpoint's own codes.
-        let decode = cuteafd_loader_placement::plan::fitq_decode::Decode {
-            core: Policy::Exact,
-            routed: Policy::Int8,
-        };
-        for codes in cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?.values() {
-            decode.check_tiers(&codes.iter().copied().collect::<Vec<_>>())?;
-        }
-    }
+    // Admission refuses these codes too. Asked before the package is read, the refusal names them and not a missing file.
+    check_decode_codes(view, policy.decode)?;
     let routed_policy = programs.map_or(policy, |p| p.rtx(policy.prefill, policy.decode));
     let rows_usize = usize::try_from(rows)?;
     let owners = routed::requests(package, input.gpus.len(), rows_usize, routed_policy)?.owners;
