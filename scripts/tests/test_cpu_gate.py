@@ -3955,6 +3955,9 @@ def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkey
         assert cmd[cmd.index('--network') + 1] == 'none'
         assert cmd[cmd.index('--pull') + 1] == 'never'
         assert cmd[cmd.index('--pids-limit') + 1] == '8192'  # #1250
+        assert cmd[cmd.index('--memory') + 1] == '24g'  # #1259
+        assert cmd[cmd.index('--memory-swap') + 1] == '24g'  # #1259
+        assert cmd.count('--memory') == 1 and cmd.count('--memory-swap') == 1
         assert '--read-only' in cmd and '--privileged' not in cmd
         assert 'CUDA_VISIBLE_DEVICES=' in cmd
         assert 'NVIDIA_VISIBLE_DEVICES=void' in cmd
@@ -3987,6 +3990,23 @@ def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkey
         assert (result['passed'], result['skipped']) == (12, 5)
         assert '5 skipped (see private log)' in gate.render(dict(
             task='mcq', verdict='pass', head='a' * 40, dirty=False, suites=[result]))
+
+
+def test_container_memory_default_reads_shared_constant_and_fails_closed(tmp_path, monkeypatch):
+    assert gate.container_memory_default() == '24g'
+    fake_repo = tmp_path / 'repo'
+    lib = fake_repo / 'scripts/lib/peerswarm-ephemeral.sh'
+    lib.parent.mkdir(parents=True)
+    monkeypatch.setattr(gate, 'REPO', fake_repo)
+    for bad_text in (
+        '',
+        'CUTEAFD_CONTAINER_MEMORY_DEFAULT=0g\n',
+        'CUTEAFD_CONTAINER_MEMORY_DEFAULT=24g\nCUTEAFD_CONTAINER_MEMORY_DEFAULT=16g\n',
+        'CUTEAFD_CONTAINER_MEMORY_DEFAULT=unlimited\n',
+    ):
+        lib.write_text(bad_text)
+        with pytest.raises(ValueError, match='CUTEAFD_CONTAINER_MEMORY_DEFAULT'):
+            gate.container_memory_default()
 
 
 def test_mcq_single_pass_wires_overlay_env_and_validates_mcq_timeout(tmp_path, monkeypatch):

@@ -141,6 +141,9 @@ if [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   peerswarm_ephemeral_admit "$suite_memory_cap" "${CUTEAFD_DEV_MEMORY:-}" || exit 2
   suite_memory_cap="$PEERSWARM_ADMITTED_CAP"
   args+=("${PEERSWARM_RECEIPT_ARGS[@]}" "${PEERSWARM_EPHEMERAL_ARGS[@]}" --memory "$suite_memory_cap" --memory-swap "$suite_memory_cap")
+else
+  suite_memory_cap="$(cuteafd_unmanaged_container_memory "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
+  args+=(--memory "$suite_memory_cap" --memory-swap "$suite_memory_cap")
 fi
 status=0
 docker run "${args[@]}" "$image" bash /out/state/runner.sh /out/state/files.txt "$workers" "$timeout_s" || status=$?

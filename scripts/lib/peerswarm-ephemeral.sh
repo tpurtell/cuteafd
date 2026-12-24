@@ -10,12 +10,44 @@
 # scripts/dev/cpu-gate reads this line for its MCQ container.
 CUTEAFD_CONTAINER_PIDS_LIMIT=8192
 
+# Default hard memory cap (RAM + swap) for test containers started outside peerswarm job run
+# (#1259). Without a limit, one buggy test container on raptor grew to 107 GiB at 1.3 GB/s.
+# Managed durable jobs (PEERSWARM_JOB_GEN) still admit against measured MemAvailable; explicit
+# CUTEAFD_DEV_MEMORY overrides this default in unmanaged cuteafd-dev.sh and sparkinfer-suite.
+# scripts/dev/cpu-gate reads this line for its MCQ container.
+CUTEAFD_CONTAINER_MEMORY_DEFAULT=24g
+
 # Docker arguments of every container cuteafd-dev.sh and sparkinfer-suite start.
 # MKL 2021.1 in the amd64 dev image fills in its vector-math function pointers without
 # a lock: the first exp, log or cos from several PyTorch threads can jump to address 0
 # (#825, #1249). One MKL thread per call skips that code. PyTorch keeps its own threads
 # and the results keep their bits. Remove the -e with #1107, which brings MKL 2021.4 into the image.
 CUTEAFD_CONTAINER_ARGS=(--pids-limit "$CUTEAFD_CONTAINER_PIDS_LIMIT" -e MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1)
+
+# Resolve the hard Docker memory cap for an unmanaged container (outside peerswarm job run).
+# Uses CUTEAFD_CONTAINER_MEMORY_DEFAULT when requested is empty, or validates an explicit
+# positive Docker size >= 6 MiB (e.g. 16g, 48g, 16384m). Rejects zero, negative, sub-6m,
+# and malformed sizes so --memory 0 can never silently disable the cap.
+cuteafd_unmanaged_container_memory() {
+  local requested="${1:-}"
+  if [[ -z "$requested" ]]; then
+    printf '%s\n' "$CUTEAFD_CONTAINER_MEMORY_DEFAULT"
+    return 0
+  fi
+  if [[ ! "$requested" =~ ^([1-9][0-9]*)([bBkKmMgG]?)$ ]]; then
+    echo "CUTEAFD_DEV_MEMORY must be a positive docker size such as 16g: $requested" >&2
+    return 2
+  fi
+  local num="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[2],,}"
+  if (( ${#num} > 18 )) ||
+     [[ "$unit" == m && ${#num} -eq 1 && "$num" -lt 6 ]] ||
+     [[ "$unit" == k && ( ${#num} -lt 4 || ( ${#num} -eq 4 && "$num" -lt 6144 ) ) ]] ||
+     [[ ( -z "$unit" || "$unit" == b ) && ( ${#num} -lt 7 || ( ${#num} -eq 7 && "$num" -lt 6291456 ) ) ]]; then
+    echo "CUTEAFD_DEV_MEMORY must be at least 6m and a valid docker size: $requested" >&2
+    return 2
+  fi
+  printf '%s\n' "$requested"
+}
 
 peerswarm_ephemeral_prepare() {
   PEERSWARM_EPHEMERAL_ARGS=()

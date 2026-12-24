@@ -1,7 +1,10 @@
 """CPU-only fixture tests for job-generation labels and cap admission."""
 import importlib.util
+import json
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -127,3 +130,205 @@ def test_partial_rollout_preserves_labels_and_blocks_old_callers():
         assert out.returncode == 0, out.stderr
         assert 'io.peerswarm.workspace='+WS in out.stdout.splitlines()
         assert 'v2:' not in out.stdout
+
+
+@pytest.mark.parametrize('requested,expected', [
+    ('', '24g'),
+    ('16g', '16g'),
+    ('48g', '48g'),
+    ('72g', '72g'),
+    ('16G', '16G'),
+    ('6m', '6m'),
+    ('512M', '512M'),
+    ('6144k', '6144k'),
+    ('6144K', '6144K'),
+    ('6291456', '6291456'),
+    ('6291456b', '6291456b'),
+    ('6291456B', '6291456B'),
+])
+def test_unmanaged_memory_helper_accepts_default_and_valid_caps(requested, expected):
+    # Caller-exported CUTEAFD_CONTAINER_MEMORY_DEFAULT must be overwritten on source.
+    env = {'PATH': '/usr/bin:/bin', 'CUTEAFD_CONTAINER_MEMORY_DEFAULT': '0'}
+    out = subprocess.run(
+        ['bash', '-euc', 'source "$1"; cuteafd_unmanaged_container_memory "$2"', 'test', str(LIB), requested],
+        env=env, capture_output=True, text=True,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == expected
+
+
+@pytest.mark.parametrize('bad', [
+    '0', '0g', '00g', '-16g', '5m', '6143k', '6291455', '16', '16gb', '10.5g',
+    'max', 'unlimited', ' 16g', '16g --privileged', '1' + '0' * 18,
+])
+def test_unmanaged_memory_helper_refuses_zero_and_malformed_caps(bad):
+    out = subprocess.run(
+        ['bash', '-euc', 'source "$1"; cuteafd_unmanaged_container_memory "$2"', 'test', str(LIB), bad],
+        env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True,
+    )
+    assert out.returncode == 2
+    assert out.stdout == ''
+    assert 'CUTEAFD_DEV_MEMORY' in out.stderr
+
+
+def _make_cuteafd_dev_fixture(tmp_path):
+    repo = tmp_path / 'repo'
+    for relative in ('scripts/build/cuteafd-dev.sh', 'scripts/lib/peerswarm-ephemeral.sh'):
+        dst = repo / relative
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / relative, dst)
+    (repo / 'scripts/lib/release-common.sh').write_text('release_ensure_dev_image() { :; }\n')
+    (repo / 'scripts/lib/peerswarm.sh').write_text(
+        'cuteafd_cache_root() { printf "%s/cache\\n" "$HOME"; }\n'
+        'peerswarm_repo_root() { printf "%s\\n" "$HOME"; }\n'
+    )
+    (repo / 'scripts/build/compiler-cache.sh').write_text('')
+    (repo / 'scripts/build/build-caches.sh').write_text(
+        'cuteafd_build_cache_defaults() { :; }\n'
+        'cuteafd_build_cache_docker_args() {\n'
+        '  if [[ "${CUTEAFD_BUILD_CACHES:-on}" == off ]]; then\n'
+        '    local cold="$1/cache/cold-$$"\n'
+        '    mkdir -p "$cold/x"\n'
+        '    printf "%s\\n" "--mount" "type=bind,src=$cold/x,dst=/tmp/cold"\n'
+        '  else\n'
+        '    printf "%s\\n" "-e" "CUTEAFD_FIXTURE_CACHE=1"\n'
+        '  fi\n'
+        '}\n'
+    )
+    fakebin = tmp_path / 'bin'
+    fakebin.mkdir()
+    py = fakebin / 'python3'
+    py.write_text(f'#!{sys.executable}\n' + '''
+import importlib.util, os, sys
+from pathlib import Path
+name = Path(sys.argv[1]).name
+args = sys.argv[2:]
+if name == "peerswarm-ephemeral-memory.py":
+    spec = importlib.util.spec_from_file_location("m", Path(os.environ["ORIGINAL"]) / "scripts/lib/peerswarm-ephemeral-memory.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    try:
+        print(m.resolve_cap(args[0], "MemAvailable: 67108864 kB\\n"))
+    except ValueError as err:
+        print(err, file=sys.stderr)
+        sys.exit(2)
+elif name in ("verify-sparkinfer-source.py", "assert-build-filesystem.py"):
+    pass
+elif name == "dev-toolchain.py":
+    print("fixture-toolchain")
+else:
+    raise AssertionError(name)
+''')
+    docker = fakebin / 'docker'
+    docker.write_text(f'#!{sys.executable}\n' + '''
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["DOCKER_CALLS"], "a") as out:
+    out.write(json.dumps(args) + "\\n")
+if args[:2] == ["image", "inspect"]:
+    print("sha256:fixture")
+elif args[0] != "run":
+    raise AssertionError(args)
+''')
+    for tool in (py, docker):
+        tool.chmod(0o755)
+    base_env = {
+        'PATH': f'{fakebin}:/usr/bin:/bin',
+        'HOME': str(tmp_path),
+        'DOCKER_CALLS': str(tmp_path / 'docker.jsonl'),
+        'ORIGINAL': str(ROOT),
+    }
+    return repo, base_env
+
+
+def _docker_run_calls(tmp_path):
+    log = tmp_path / 'docker.jsonl'
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().splitlines() if json.loads(line)[0] == 'run']
+
+
+@pytest.mark.parametrize('extra_env,expected_cap', [
+    ({}, '24g'),
+    ({'CUTEAFD_DEV_MEMORY': '16g'}, '16g'),
+    ({'CUTEAFD_DEV_MEMORY': '48g'}, '48g'),
+    ({'CUTEAFD_BUILD_CACHES': 'off'}, '24g'),
+])
+def test_cuteafd_dev_unmanaged_memory_cap_default_and_override(tmp_path, extra_env, expected_cap):
+    repo, env = _make_cuteafd_dev_fixture(tmp_path)
+    res = subprocess.run(
+        ['bash', str(repo / 'scripts/build/cuteafd-dev.sh'), 'cpu', '--', 'true'],
+        env={**env, **extra_env}, capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    runs = _docker_run_calls(tmp_path)
+    assert len(runs) == 1
+    argv = runs[0]
+    assert argv[argv.index('--pids-limit') + 1] == '8192'
+    assert argv[argv.index('--memory') + 1] == expected_cap
+    assert argv[argv.index('--memory-swap') + 1] == expected_cap
+    assert argv.count('--memory') == 1 and argv.count('--memory-swap') == 1
+    assert '--cidfile' not in argv
+
+
+@pytest.mark.parametrize('bad', ['0', '0g', '-16g', '5m', '16gb', 'max'])
+def test_cuteafd_dev_unmanaged_refuses_invalid_memory_before_docker_run(tmp_path, bad):
+    repo, env = _make_cuteafd_dev_fixture(tmp_path)
+    res = subprocess.run(
+        ['bash', str(repo / 'scripts/build/cuteafd-dev.sh'), 'cpu', '--', 'true'],
+        env={**env, 'CUTEAFD_DEV_MEMORY': bad}, capture_output=True, text=True,
+    )
+    assert res.returncode == 2
+    assert not _docker_run_calls(tmp_path)
+
+
+@pytest.mark.parametrize('requested,expect_flag,admitted_bytes', [
+    ('', '--auto', str(64 * 1024**3)),
+    ('16g', '', str(16 * 1024**3)),
+    ('100g', None, None),
+])
+def test_cuteafd_dev_managed_job_preserves_ephemeral_admission(tmp_path, requested, expect_flag, admitted_bytes):
+    repo, env = _make_cuteafd_dev_fixture(tmp_path)
+    cli = tmp_path / 'fake-peerswarm'
+    cli.write_text(
+        '#!/bin/bash\n'
+        'set -euo pipefail\n'
+        'printf "%s\\n" "$*" > "$ADMIT_LOG"\n'
+        'cap=""\n'
+        'while [[ $# -gt 0 ]]; do\n'
+        '  if [[ "$1" == --cap ]]; then cap="$2"; shift 2; else shift; fi\n'
+        'done\n'
+        'printf "%s %s/cid\\n" "$cap" "$HOME"\n'
+    )
+    cli.chmod(0o755)
+    managed_env = {
+        **env,
+        'ADMIT_LOG': str(tmp_path / 'admit.txt'),
+        'PEERSWARM_ROOT': str(tmp_path),
+        'PEERSWARM_EPHEMERAL_CLI': str(cli),
+        'PEERSWARM_JOB_GEN': GEN,
+        'PEERSWARM_JOB_WORKSPACE': 'v2:' + WS,
+        'PEERSWARM_JOB_UNIT': UNIT,
+        'PEERSWARM_JOB_ID': '99',
+    }
+    if requested:
+        managed_env['CUTEAFD_DEV_MEMORY'] = requested
+    res = subprocess.run(
+        ['bash', str(repo / 'scripts/build/cuteafd-dev.sh'), 'cpu', '--', 'true'],
+        env=managed_env, capture_output=True, text=True,
+    )
+    if admitted_bytes is None:
+        assert res.returncode == 2
+        assert not _docker_run_calls(tmp_path)
+        return
+    assert res.returncode == 0, res.stderr
+    admit_args = (tmp_path / 'admit.txt').read_text().strip()
+    assert f'--cap {admitted_bytes}' in admit_args
+    assert ('--auto' in admit_args) == (expect_flag == '--auto')
+    runs = _docker_run_calls(tmp_path)
+    assert len(runs) == 1
+    argv = runs[0]
+    assert argv[argv.index('--memory') + 1] == admitted_bytes
+    assert argv[argv.index('--memory-swap') + 1] == admitted_bytes
+    assert argv.count('--memory') == 1 and argv.count('--memory-swap') == 1
+    assert argv[argv.index('--cidfile') + 1] == f'{tmp_path}/cid'

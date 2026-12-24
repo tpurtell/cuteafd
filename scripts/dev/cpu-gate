@@ -4104,6 +4104,15 @@ def container_pids_limit():
     return found[0]
 
 
+def container_memory_default():
+    """The default hard memory cap cuteafd-dev.sh and sparkinfer-suite give their containers (#1259)."""
+    library = REPO / 'scripts/lib/peerswarm-ephemeral.sh'
+    found = re.findall(r'^CUTEAFD_CONTAINER_MEMORY_DEFAULT=([1-9][0-9]*[bBkKmMgG]?)$', library.read_text(), re.M)
+    if len(found) != 1:
+        raise ValueError(f'{library} must set CUTEAFD_CONTAINER_MEMORY_DEFAULT once, to a positive docker size')
+    return found[0]
+
+
 def _mcq_pythonpath(source):
     """PYTHONPATH for the MCQ container pass (pinned fork Transformers; overlay stays opt-in via env)."""
     return os.pathsep.join(
@@ -4167,6 +4176,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
     )
 
     pids_limit = container_pids_limit()
+    memory_limit = container_memory_default()
 
     def run_container(targets, path, *, collecting=False, active_marker_args=None):
         name = 'cuteafd-cpu-mcq-' + uuid.uuid4().hex
@@ -4177,6 +4187,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
                '--user', f'{os.getuid()}:{os.getgid()}', '--cpus', str(getattr(args, 'mcq_jobs', 1)),
                '--pids-limit', pids_limit,
+               '--memory', memory_limit, '--memory-swap', memory_limit,
                '--mount', f'type=bind,src={source},dst={source},readonly',
                '--mount', f'type=bind,src={home},dst=/gate-home',
                '--mount', f'type=bind,src={tmp},dst=/tmp', '--workdir', str(source),

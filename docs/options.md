@@ -54,8 +54,18 @@ caps; otherwise the managed container cap is the measured launch-time
 `MemAvailable`, with no extra swap. A malformed cap or an explicit cap larger
 than measured headroom refuses managed launch. This is one container's hard
 limit, not a host reservation or aggregate OOM guarantee. Existing jobs without
-a generation, nested SSH export legs and persistent WIP/serving are unchanged.
+a generation do not enroll in generation labels or measured `MemAvailable`
+admission; nested SSH export legs and persistent WIP/serving are unchanged.
 Best-effort bounded owned-container cleanup does not assert lease release.
+
+Outside a managed durable job (`PEERSWARM_JOB_GEN` unset),
+`scripts/build/cuteafd-dev.sh` and `scripts/dev/sparkinfer-suite` apply a
+default `24g` hard memory and no-extra-swap cap
+(`CUTEAFD_CONTAINER_MEMORY_DEFAULT` in `scripts/lib/peerswarm-ephemeral.sh`);
+setting `CUTEAFD_DEV_MEMORY` to a positive Docker size at least `6m` (for
+example `16g` or `48g`) overrides that default, while zero or malformed values
+refuse launch. `scripts/dev/cpu-gate`'s MCQ container always applies that same
+`24g` cap.
 
 Placement-input compilation (not metadata-only reattestation) requires a
 CPU dev wrapper with `CUTEAFD_PLACEMENT_EXPORT=1`, under a durable generated
