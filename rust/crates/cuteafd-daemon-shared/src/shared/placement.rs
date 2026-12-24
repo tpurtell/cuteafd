@@ -278,6 +278,12 @@ impl SparkAdmission {
             qwen4moe: None, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: push_view.clone() })
     }
 
+    /// The FITQ 2.0 slot class every rank runs. A Spark whose build lacks it refuses before it allocates.
+    pub fn with_fitq_slot_class(mut self, class: cuteafd_loader_io::formats::fitq2::slots::SlotClass) -> Self {
+        self.selection = self.selection.with_fitq_slot_class(class);
+        self
+    }
+
     /// Qwen4 MoE ranks, from the model geometry alone (it has no expert catalog): each
     /// rank's unit-major arena of the selected contiguous target layers, at exactly the
     /// bytes and sealed unit-map slices its worker loads and reports. On SparkNest the

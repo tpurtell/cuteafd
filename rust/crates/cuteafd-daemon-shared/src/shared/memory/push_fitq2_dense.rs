@@ -384,8 +384,12 @@ impl Recipe {
     }
 
     fn append(&self, b: &mut Builder, rank: u32, host: u64, base: u64) -> Result<()> {
+        let offset = |at: usize| {
+            base.checked_add(at as u64)
+                .context("FITQ destination offset overflow")
+        };
         for (rect, at) in &self.exact {
-            dense::append(rect, b, rank, base + *at as u64)?;
+            dense::append(rect, b, rank, offset(*at)?)?;
         }
         let mut source = b.fitq2_sources(&self.snapshot)?;
         for e in &self.matrices {
@@ -393,7 +397,7 @@ impl Recipe {
             for (rows, at, len, _) in e.blocks() {
                 let dst = Destination {
                     rank,
-                    offset: base + at as u64,
+                    offset: offset(at)?,
                     bytes: len as u64,
                 };
                 if let Some(tile) = e.tile_bytes() {
@@ -447,10 +451,12 @@ impl Recipe {
             let width = p.local_shape[1];
             let mut at = *start;
             let mut scale = at + p.tiles_bytes;
-            let dst = |at: usize, bytes: usize| Destination {
-                rank,
-                offset: base + at as u64,
-                bytes: bytes as u64,
+            let dst = |at: usize, bytes: usize| -> Result<Destination> {
+                Ok(Destination {
+                    rank,
+                    offset: offset(at)?,
+                    bytes: bytes as u64,
+                })
             };
             for band in &p.output_bands {
                 let bytes = band.len() * 4;
@@ -458,7 +464,7 @@ impl Recipe {
                     &scales,
                     (band.start * 4) as u64,
                     bytes as u64,
-                    dst(scale, bytes),
+                    dst(scale, bytes)?,
                 )?;
                 scale += bytes;
                 if p.tile_transform == Transform::Plain8LaneOrder {
@@ -473,7 +479,7 @@ impl Recipe {
                             cols.try_into()?,
                             k as u64,
                             cols as u64,
-                            dst(at, len),
+                            dst(at, len)?,
                         )?;
                         at += len;
                     }
@@ -494,7 +500,7 @@ impl Recipe {
                                 run.try_into()?,
                                 pitch as u64,
                                 run as u64,
-                                dst(at, len),
+                                dst(at, len)?,
                             )?;
                             at += len;
                         }
@@ -680,10 +686,12 @@ impl PushDestination for Receiver<'_, '_> {
             };
             let scratch = scratch.bytes_mut();
             for fix in &recipe.fixes {
-                let src = arena.buffer(fix.start..fix.start + fix.raw)?;
-                if let Err(err) = stream.copy_d2h(&mut scratch[..fix.raw], src) {
-                    stream.drain_or_abort("FITQ packed readback");
-                    return Err(err);
+                if fix.raw > 0 {
+                    let src = arena.buffer(fix.start..fix.start + fix.raw)?;
+                    if let Err(err) = stream.copy_d2h(&mut scratch[..fix.raw], src) {
+                        stream.drain_or_abort("FITQ packed readback");
+                        return Err(err);
+                    }
                 }
                 fix.expand(&mut scratch[..fix.extent]);
                 upload(fix.start, fix.extent)?;
@@ -1134,7 +1142,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
                 &view,
                 WeightArenaLayout::new("packed", [(key.into(), 256)])?,
                 256,
-                |_| ExactOperand {
+                |_| ExactOperand::Records {
                     records: vec![key.into()],
                     f32: true,
                 },
@@ -1182,11 +1190,12 @@ fn real_spark_fitq2_dense() -> Result<()> {
             let extra = packed()?;
             let budget = extra.staging().bytes()?;
             let (_, extra) = extra.prepare(device, &mut extra_out, budget)?;
-            let mut builder = Builder::new(&root, vec![wire.base + 512 + wire.host_bytes]);
+            let gap = (extra.logical_bytes() as u64 + 1).next_multiple_of(256);
+            let mut builder = Builder::new(&root, vec![wire.base + gap + wire.host_bytes]);
             dense::append(&extra.recipe.exact[0].0, &mut builder, 0, wire.base)?;
             let mut receiver = Combined::new(pair, wire.base, extra)?;
             let host = receiver.logical_bytes() as u64 - wire.host_bytes;
-            ensure!(host == wire.base + 512 && wire.host_bytes > 0);
+            ensure!(host == wire.base + gap && wire.host_bytes > 0);
             (wire.append)(&mut builder, 0, host)?;
             let checked = builder.finish()?;
             let image = land(&checked, &root).pop().unwrap();

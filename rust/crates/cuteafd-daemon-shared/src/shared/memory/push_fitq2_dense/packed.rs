@@ -4,9 +4,13 @@ use super::*;
 use cuteafd_core::DType;
 use cuteafd_loader_placement::formats::fitq2::plan_exact_staging;
 
-pub struct ExactOperand {
-    pub records: Vec<String>,
-    pub f32: bool,
+pub enum ExactOperand {
+    Records {
+        records: Vec<String>,
+        f32: bool,
+    },
+    /// A local scalar default, with no wire payload.
+    UnitF32,
 }
 
 pub(super) struct Fix {
@@ -29,7 +33,11 @@ impl Fix {
     }
 
     pub(super) fn expand(&self, dst: &mut [u8]) {
-        let used = if self.widen {
+        let used = if self.raw == 0 {
+            // Only UnitF32 can have no physical bytes.
+            dst[..4].copy_from_slice(&1.0f32.to_le_bytes());
+            4
+        } else if self.widen {
             // Traverse backwards to expand in place without clobbering input.
             for i in (0..self.raw / 2).rev() {
                 let bits = [0, 0, dst[i * 2], dst[i * 2 + 1]];
@@ -77,22 +85,36 @@ impl PackedPlan {
             pinned: 0,
         };
         for (name, target) in layout.views() {
-            let spec = operand(name);
+            let ExactOperand::Records { records: keys, f32 } = operand(name) else {
+                let extent = target.bytes();
+                ensure!(
+                    extent == 4.max(minimum),
+                    "invalid unit scalar extent {name}"
+                );
+                recipe.pinned = recipe.pinned.max(extent);
+                recipe.fixes.push(Fix {
+                    start: target.offset(),
+                    raw: 0,
+                    extent,
+                    widen: false,
+                });
+                continue;
+            };
             ensure!(
-                !spec.records.is_empty() && (!spec.f32 || spec.records.len() == 1),
+                !keys.is_empty() && (!f32 || keys.len() == 1),
                 "invalid packed operand {name}"
             );
             let mut raw = 0usize;
             let mut widen = false;
-            for key in spec.records {
+            for key in keys {
                 let r = records
                     .remove(&key)
                     .with_context(|| format!("missing or repeated exact record {key}"))?;
                 ensure!(
-                    r.dtype == DType::Bf16 || (spec.f32 && r.dtype == DType::F32),
+                    r.dtype == DType::Bf16 || (f32 && r.dtype == DType::F32),
                     "wrong exact dtype {key}"
                 );
-                widen = spec.f32 && r.dtype == DType::Bf16;
+                widen = f32 && r.dtype == DType::Bf16;
                 let len = usize::try_from(r.part.byte_length)?;
                 ensure!(
                     len > 0 && len % (if r.dtype == DType::Bf16 { 2 } else { 4 }) == 0,
@@ -193,20 +215,49 @@ fn real_spark_fitq2_packed() -> Result<()> {
         .collect::<Vec<_>>();
     assert!(log.len() < 256);
     log.resize(256, 0);
+    let ple = records
+        .iter()
+        .find(|r| {
+            r.record_name
+                .ends_with(".ple.ple_embedding.ngram_embedding.weight_scale")
+        })
+        .context("physical PLE scale")?;
+    let mut scalar = vec![0; ple.part.byte_length as usize];
+    std::fs::File::open(snapshot.join(&ple.part.shard))?
+        .read_exact_at(&mut scalar, ple.part.byte_offset)?;
+    if ple.dtype == DType::Bf16 {
+        scalar = (u32::from(u16::from_le_bytes(scalar.try_into().unwrap())) << 16)
+            .to_le_bytes()
+            .to_vec();
+    }
+    assert_eq!(scalar.len(), 4);
+    scalar.resize(256, 0);
+    let mut unit = 1.0f32.to_le_bytes().to_vec();
+    unit.resize(256, 0);
     let layout = WeightArenaLayout::new(
         "packed",
-        [("ba".into(), ba.len()), ("log".into(), log.len())],
+        [
+            ("ba".into(), ba.len()),
+            ("log".into(), log.len()),
+            ("scale".into(), 256),
+            ("unit".into(), 256),
+        ],
     )?;
     let plan = || {
         PackedPlan::new(&view, layout.clone(), 256, |name| match name {
-            "ba" => ExactOperand {
+            "unit" => ExactOperand::UnitF32,
+            "scale" => ExactOperand::Records {
+                records: vec![ple.record_name.clone()],
+                f32: true,
+            },
+            "ba" => ExactOperand::Records {
                 records: vec![
                     "model.language_model.layers.0.linear_attn.in_proj_b.weight".into(),
                     "model.language_model.layers.0.linear_attn.in_proj_a.weight".into(),
                 ],
                 f32: false,
             },
-            _ => ExactOperand {
+            _ => ExactOperand::Records {
                 records: vec!["model.language_model.layers.0.linear_attn.A_log".into()],
                 f32: true,
             },
@@ -242,7 +293,7 @@ fn real_spark_fitq2_packed() -> Result<()> {
     let arena = output
         .unwrap()
         .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
-    for (name, want) in [("ba", ba), ("log", log)] {
+    for (name, want) in [("ba", ba), ("log", log), ("scale", scalar), ("unit", unit)] {
         let mut got = vec![0; want.len()];
         library.copy_d2h_quiescent(&mut got, arena.view(name, want.len())?.buffer)?;
         ensure!(got == want, "packed {name} mismatch");

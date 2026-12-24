@@ -147,7 +147,7 @@ mod selection_tests {
         let mut config = NativeExpertServiceConfig { attention: Default::default(), encoder: None, audio_encoder: None,
             library: "/native.so".into(), exl3_aot_dir: None, exl3_schedule: Default::default(), fitq_programs: Default::default(), fp8_package: None,
             snapshot: dir.path().into(), exlr8_manifest: None, exlr8_prefill_activations: Default::default(), rank: 0, world: 6, model_admission: None, selected_layers: None, capacity: 4096, device_budget: 121 << 30, max_frame_bytes: 64 << 20,
-            rdma_endpoints: 3, declared_world: cuteafd_transport::expert::SparkWorld::canonical(6).unwrap(), native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None };
+            rdma_endpoints: 3, declared_world: cuteafd_transport::expert::SparkWorld::canonical(6).unwrap(), native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None, fitq_slot_class: None };
         let model = cuteafd_transport::worker_selection::ModelAdmission {
             executions: cuteafd_core::SparkExecutions::admit(&[80], 80, 80, 1, &[80]).unwrap(),
             endpoints: vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: 80,
@@ -268,7 +268,7 @@ mod selection_tests {
             rank: 0, world: 4, model_admission: None, selected_layers: None,
             capacity: 4096, device_budget: 120 << 30, max_frame_bytes: 64 << 20,
             rdma_endpoints: 1, declared_world: cuteafd_transport::expert::SparkWorld::canonical(4)?,
-            native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None,
+            native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None, fitq_slot_class: None,
         };
         let census = super::super::census::Census::new();
         let slice = attic::SLICE_BYTES as usize;
