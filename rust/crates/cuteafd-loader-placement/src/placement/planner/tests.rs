@@ -580,7 +580,7 @@ fn startup_graph_capture_replaces_opaque_estimate_without_reselection() {
 
 #[test]
 fn shared_draft_arena_reconciliation_maps_roots_views_and_derived_references() -> anyhow::Result<()> {
-    for prefix in ["qwen3_5/dspark/gpu", "glm/draft/", "glm5_flash/draft/", "kimi/draft/"] {
+    for prefix in ["qwen3_5/dspark/gpu", "glm/draft/", "glm54/draft/", "glm5_flash/draft/", "kimi/draft/"] {
         for physical in [&[1][..], &[0, 1], &[1, 0]] {
             let devices = CoordinatorDevices::new(physical)?;
             let mut contract = Linear::new().prepare(&request())?;

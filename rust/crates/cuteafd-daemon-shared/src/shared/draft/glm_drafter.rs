@@ -148,21 +148,37 @@ impl<'a> GlmDrafter<'a> {
     pub fn allocation_receipts(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>,
         prefix: &str) -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Phase};
+        use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Phase, Receipt};
         let mut receipts = (**self).allocation_receipts(devices, prefix)?;
         // The shared contract covers push: its draft survives later Load work.
+        let is_draft_arena = |id: &str| id.starts_with("glm/draft/") || id.starts_with("glm54/draft/");
         for receipt in &mut receipts {
             let allocation = &mut receipt.allocation;
-            if allocation.id.starts_with("glm/draft/") || allocation.view.as_ref()
-                .is_some_and(|view| view.backing.starts_with("glm/draft/")) {
+            if is_draft_arena(&allocation.id) || allocation.view.as_ref()
+                .is_some_and(|view| is_draft_arena(&view.backing)) {
                 allocation.lifetime = Lifetime::RESIDENT;
             }
         }
         if let Self::Remote(d) = self {
-            let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, &format!("{prefix}.bridge"),
-                Lifetime { first: Phase::DraftLoad, last: Phase::Growth }, Category::Drafter, "remote draft bridge");
-            for (name, buffer) in d.bridge_buffers() { inventory.device(name, buffer)?; }
-            receipts.extend(inventory.receipts);
+            let lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+            for (name, group, buffer) in d.bridge_target_owners() {
+                ensure!(!buffer.ptr.is_null() && buffer.bytes > 0, "empty remote draft bridge buffer {name}");
+                receipts.push(Receipt {
+                    allocation: Allocation::buffer(format!("{prefix}.bridge.{name}"),
+                        devices.location(buffer.device_id)?, buffer.bytes as u64,
+                        lifetime, Category::Drafter, group),
+                    address: buffer.ptr as u64,
+                });
+            }
+            let mut exchange = crate::shared::memory::receipts::Inventory::new(devices,
+                &format!("{prefix}.bridge.exchange"), lifetime, Category::Transport, "DFlash bridge exchange");
+            for (rank, name, buffer) in d.bridge_exchange_buffers() {
+                ensure!(devices.logical_rank(buffer.device_id)? as usize == rank,
+                    "remote draft bridge exchange {name} is on the wrong logical GPU");
+                let leaf = name.strip_prefix("peer.").unwrap_or(&name);
+                exchange.device(&format!("{rank}.{leaf}"), buffer)?;
+            }
+            receipts.extend(exchange.receipts);
         }
         Ok(receipts)
     }

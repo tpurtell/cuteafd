@@ -25,6 +25,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_engine::media::MediaChunk;
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsagePhase, UsageStorage}, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{DenseCard, GlmLoopConfig, LayerPlan};
+use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Receipt};
 use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind};
 use std::{collections::BTreeSet, ffi::c_void, rc::Rc, sync::Arc};
@@ -150,8 +151,8 @@ impl<'a> Host<'a> {
         Self::with(programs, engine, card, engine.layout.decode_rows, Some(cards), onboard, None)
     }
 
-    /// Everything allocated for the LM head, the experts on the cards and the counters of the routes. The Sparks' link and the
-    /// drafter report their own.
+    /// Everything allocated for the LM head, the experts on the cards and the counters of the routes. The drafter reports
+    /// via [`Self::draft_receipts`], and the Sparks' link verifies its own construction owners.
     pub fn owners(&self, devices: &[i32]) -> Result<Vec<Owner>> {
         let head = self.head.as_ref().and_then(|(head, _)| head.allocation_scratch()).into_iter().flat_map(|scratch| &scratch._owners)
             .map(|(name, owner)| Owner::device(format!("glm54.head.0.scratch.{}", name.replace(' ', "_")), owner.raw_buffer()));
@@ -169,6 +170,12 @@ impl<'a> Host<'a> {
             UsageStorage::Pinned(buffer) => Owner { id: counters.owner, card: None, address: buffer.ptr as u64, bytes: buffer.bytes as u64 },
         }));
         Ok(out)
+    }
+
+    /// Physical receipts of the loaded drafter and, when remote, its bridge.
+    pub fn draft_receipts(&self, devices: &[i32]) -> Result<Vec<Receipt>> {
+        let Some(drafter) = &self.drafter else { return Ok(Vec::new()); };
+        drafter.allocation_receipts(CoordinatorDevices::new(devices)?)
     }
 
     /// The experts of two GPUs, for their exchange and their route checks.

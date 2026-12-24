@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::{programs::Programs, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::draft::{DraftHome, DraftTaps, LoopDrafter};
-use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_placement::{placement::planner::{CoordinatorDevices, Receipt}, serving_capacity::WeightArenaLayout};
 use cuteafd_loader_plan::placement::draft::remote_dflash_bridge_demands;
 use std::ffi::c_void;
 
@@ -79,8 +79,8 @@ impl<'a> Drafter<'a> {
         };
         let common = device.own(|| {
             let arena = DeviceWeightArena::new(device,
-                WeightArenaLayout::new(format!("glm/draft/{}", device.id), admitted.weights.clone())?,
-                ArenaTag::drafter_weights("glm/draft"))?;
+                WeightArenaLayout::new(format!("glm54/draft/{}", device.id), admitted.weights.clone())?,
+                ArenaTag::drafter_weights("glm54/draft"))?;
             // Behind the bridge the head stays on GPU 0, so the drafter projects nothing itself.
             let own = if bridge.is_some() { TargetProjection::Native } else { projection };
             let drafter = DflashDrafter::load_with_config(library, programs, own, &admitted.snapshot, config, file, stream,
@@ -102,6 +102,11 @@ impl<'a> Drafter<'a> {
             }
         };
         Ok(Self { taps: admitted.taps.clone(), common })
+    }
+
+    /// Actual physical allocations of the drafter and, when remote, its bridge.
+    pub fn allocation_receipts(&self, devices: CoordinatorDevices<'_>) -> Result<Vec<Receipt>> {
+        self.common.allocation_receipts(devices, "glm54.draft")
     }
 
     /// Copies rows `[first, first + n)` of the stream at logical `boundary` to rows `to..` of the drafter's input. For

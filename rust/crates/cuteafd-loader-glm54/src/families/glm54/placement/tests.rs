@@ -470,3 +470,32 @@ fn a_gap_in_the_layers_on_the_cards_is_named() {
     placement.tp2 = Some(Tp2Range { first: 3, layers: 30, peak_bytes: [0; 2] });
     assert!(placement.summary().contains("halves ([3, 4, 26, 27, "), "{}", placement.summary());
 }
+
+#[test]
+fn draft_and_bridge_owners_use_aligned_physical_names() {
+    let (_, Admitted { solved: local, .. }) = admitted(Case { gpus: 1, sparks: 4, ..CASE });
+    let local_owners = owners(&local);
+    assert!(local_owners.contains_key("glm54/draft/0"));
+    assert!(local_owners.contains_key("glm54.draft.workspace.h"));
+    assert!(local_owners.contains_key("glm54.draft.mask_row"));
+    assert!(!local_owners.keys().any(|id| id.starts_with("glm54.draft.bridge.")));
+
+    let (inputs, Admitted { solved: remote, .. }) = admitted(Case { gpus: 2, sparks: 4, ..CASE });
+    let remote_owners = owners(&remote);
+    assert!(remote_owners.contains_key("glm54/draft/1"));
+    assert!(!remote_owners.contains_key("glm54/draft/0"));
+    for leaf in ["taps", "ids", "input", "hidden", "logits", "head_workspace"] {
+        assert!(remote_owners.contains_key(format!("glm54.draft.bridge.{leaf}").as_str()), "missing bridge {leaf}");
+    }
+    for gpu in 0..2 {
+        for leaf in ["recv.0", "recv.1", "recv.2", "recv.3", "control", "abort"] {
+            assert_eq!(remote_owners[format!("glm54.draft.bridge.exchange.{gpu}.{leaf}").as_str()], 256);
+        }
+    }
+    let bridge_planned: u64 = remote_owners.iter()
+        .filter(|(id, _)| id.starts_with("glm54.draft.bridge."))
+        .map(|(_, bytes)| *bytes)
+        .sum();
+    let bridge_expected: u64 = inputs.draft.as_ref().unwrap().drafter.bridge.iter().map(|d| d.bytes).sum();
+    assert_eq!(bridge_planned, bridge_expected);
+}

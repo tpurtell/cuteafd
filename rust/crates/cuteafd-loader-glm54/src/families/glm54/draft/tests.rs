@@ -159,6 +159,16 @@ fn the_drafter_has_one_owner_for_every_byte() {
         assert_eq!(drafter.weights.iter().map(|(_, bytes)| *bytes as u64).sum::<u64>(),
             weights * matrices + scales + plain);
         assert_eq!(drafter.layout.resident_weights().0, weights * matrices + scales + plain);
+        if fp8.is_none() {
+            let expected_w8a16 = GlmDflashPhysicalLayout::read_tp_with_config(dir.path(), &drafter.config,
+                drafter.representation, drafter.capacity, 188, 0, drafter.kv_cache, 0, 1).unwrap().owner_bytes("fp8_workspace").unwrap();
+            let wrong_w8a8 = GlmDflashPhysicalLayout::read_tp_with_config(dir.path(), &drafter.config,
+                drafter.representation, drafter.capacity, 188, 2, drafter.kv_cache, 0, 1).unwrap().owner_bytes("fp8_workspace").unwrap();
+            assert_eq!(drafter.layout.owner_bytes("fp8_workspace").unwrap(), expected_w8a16);
+            assert_ne!(expected_w8a16, wrong_w8a8);
+        } else {
+            assert!(drafter.layout.owner_bytes("fp8_workspace").is_err());
+        }
         // Five states of 2048 rows, and per context a window of 2048 keys and values in each layer.
         assert_eq!(drafter.layout.owner_bytes("taps").unwrap(), 2048 * 5 * 6144 * 2);
         let record = WindowedPlaneKvLayout::Fp8.plane_record_bytes(12, 64);
