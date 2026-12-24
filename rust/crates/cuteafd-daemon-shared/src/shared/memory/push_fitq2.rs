@@ -2,7 +2,7 @@
 use super::{
     HostAllocation, Tag,
     device::Stream,
-    weight_arena::{Coverage, DeliveredArena, ReadyArena},
+    weight_arena::{Coverage, DeliveredArena, ExpectedCoverage, ReadyArena},
 };
 use crate::shared::fitq2_staging::routed_initial_words;
 use anyhow::{Context, Result, ensure};
@@ -108,13 +108,21 @@ impl<'a> RoutedPush<'a> {
 
     /// Check the actual completed footprint independently from the transport
     /// plan. No header, guard, descriptor, rotation or padding may arrive.
-    fn verify_delivery(&self, arena: &DeliveredArena<'_>) -> Result<()> {
+    fn verify_delivery(
+        &self,
+        expected: &ExpectedCoverage,
+        device_bytes: usize,
+        tail_bytes: usize,
+        admitted_pinned: usize,
+    ) -> Result<()> {
         ensure!(
-            arena.region(0)?.bytes == self.device_bytes()
-                && arena.validation().len() == self.tail_bytes(),
+            self.pinned <= admitted_pinned,
+            "FITQ pinned scratch exceeds admission"
+        );
+        ensure!(
+            device_bytes == self.device_bytes() && tail_bytes == self.tail_bytes(),
             "FITQ rank extent mismatch"
         );
-        let expected = arena.footprint();
         let mut covered = Coverage::default();
         for layer in self.layers {
             // Tier extents are independent of projection offsets in Builder.
@@ -156,11 +164,12 @@ impl<'a> RoutedPush<'a> {
         owner: DeliveredArena<'d>,
         admitted_pinned: usize,
     ) -> Result<ReadyArena<'d>> {
-        ensure!(
-            self.pinned <= admitted_pinned,
-            "FITQ pinned scratch exceeds admission"
-        );
-        self.verify_delivery(&owner)?;
+        self.verify_delivery(
+            owner.footprint(),
+            owner.region(0)?.bytes,
+            owner.validation().len(),
+            admitted_pinned,
+        )?;
         owner.initialize(|arena| {
             let device = arena.device();
             let stream = Stream::new(device)?;
@@ -346,4 +355,102 @@ fn real_fitq2_push_initialize() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_placement::{
+        formats::{
+            fitq2::{ExpertTileOrder, Fitq2RoutedAbi, plan_routed_layer_staging_abi},
+            fitq2_writer_fixture::materialize_fitq2_writer_3code,
+        },
+        plan::checkpoint::{CheckpointView, CoreView},
+    };
+
+    fn writer_layer() -> Result<RoutedLayerStaging> {
+        let dir = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(dir.path())?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        plan_routed_layer_staging_abi(
+            &view,
+            "model.layers.0.mlp",
+            2,
+            1,
+            1,
+            0,
+            true,
+            false,
+            ExpertTileOrder::InputMajor,
+            Fitq2RoutedAbi::Slots,
+        )
+    }
+
+    #[test]
+    fn rejects_invalid_tile_transform() -> Result<()> {
+        let mut layer = writer_layer()?;
+        RoutedPush::new(&[&layer], 0)?;
+        layer.projections[0].tile_bytes += 1;
+        let Err(err) = RoutedPush::new(&[&layer], 0) else {
+            anyhow::bail!("accepted invalid tile width")
+        };
+        assert!(err.to_string().contains("invalid FITQ tile transform"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_incomplete_or_extra_delivery_and_underadmission() -> Result<()> {
+        let layer = writer_layer()?;
+        let layers = [&layer];
+        let plan = RoutedPush::new(&layers, 0)?;
+        // Reconstruct the builder's per-projection destinations independently
+        // of the initializer's per-tier checks. No mounted shard reads.
+        let mut spans = vec![];
+        for p in &layer.projections {
+            for (name, offset, len) in [
+                (&p.tiles_buffer, p.tiles_offset, p.tiles_bytes),
+                (&p.srow_buffer, p.srow_offset, p.row_scales_bytes),
+            ] {
+                spans.push((plan.offset(&layer, name, offset, len)? as u64, len as u64));
+            }
+        }
+        let (device, tail, pinned) = (plan.device_bytes(), plan.tail_bytes(), plan.pinned_bytes());
+        spans.push((device as u64, tail as u64));
+        spans.sort_unstable();
+        let expected = ExpectedCoverage::spans(&spans);
+        plan.verify_delivery(&expected, device, tail, pinned)?;
+        for (d, t, p, reason) in [
+            (device - 1, tail, pinned, "FITQ rank extent mismatch"),
+            (device, tail - 1, pinned, "FITQ rank extent mismatch"),
+            (
+                device,
+                tail,
+                pinned - 1,
+                "FITQ pinned scratch exceeds admission",
+            ),
+        ] {
+            let err = plan.verify_delivery(&expected, d, t, p).unwrap_err();
+            assert_eq!(err.to_string(), reason);
+        }
+
+        for index in [0, spans.len() - 1] {
+            let mut missing = spans.clone();
+            missing[index].1 -= 1;
+            let err = plan
+                .verify_delivery(&ExpectedCoverage::spans(&missing), device, tail, pinned)
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("fragment outside checked footprint")
+            );
+        }
+        // Descriptors must be generated locally, never delivered.
+        spans.push((plan.offset(&layer, "descriptor_map", 0, 1)? as u64, 1));
+        spans.sort_unstable();
+        let err = plan
+            .verify_delivery(&ExpectedCoverage::spans(&spans), device, tail, pinned)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "unexpected FITQ delivered bytes");
+        Ok(())
+    }
 }
