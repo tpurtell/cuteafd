@@ -9,6 +9,7 @@ use crate::shared::{
     placement::SparkAdmission,
 };
 use cuteafd_loader_glm54::families::glm54::launch::Launch;
+use cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging;
 use std::net::SocketAddr;
 
 fn select(
@@ -111,8 +112,9 @@ fn select(
     Ok(selections)
 }
 
-fn split(stem: &str) -> Option<CoreSplit> {
+fn split<const N: usize>(stem: &str) -> Option<CoreSplit> {
     core_split(stem, AttentionPlacement::Context)
+        .map(|split| if N == 1 { CoreSplit::Whole } else { split })
 }
 
 pub struct Delivered<'d> {
@@ -140,7 +142,12 @@ impl<'a, const N: usize> Group<'a, N> {
         Ok(Self { launch, expected })
     }
 
-    fn selection(&self, view: &CheckpointView, rank: usize) -> Result<BTreeMap<String, Selection>> {
+    fn selection(
+        &self,
+        view: &CheckpointView,
+        rank: usize,
+        staging: &[DenseProjectionStaging],
+    ) -> Result<BTreeMap<String, Selection>> {
         let launch = self.launch;
         ensure!(
             launch.view.snapshot() == view.snapshot()
@@ -148,11 +155,6 @@ impl<'a, const N: usize> Group<'a, N> {
             "GLM-5.4 group checkpoint differs from launch"
         );
         let card = &launch.dense.cards[rank];
-        let mut staging =
-            launch
-                .catalog
-                .dense_staging(view, rank, N, AttentionPlacement::Context)?;
-        staging.retain(|p| rank == 0 || p.record_name != catalog::HEAD);
         ensure!(
             staging == card.staging,
             "GLM-5.4 group staging differs from launch"
@@ -162,12 +164,16 @@ impl<'a, const N: usize> Group<'a, N> {
 
     fn contract<'c>(
         &'c self,
-        selection: &'c dyn Fn(&CheckpointView, usize) -> Result<BTreeMap<String, Selection>>,
+        selection: &'c dyn Fn(
+            &CheckpointView,
+            usize,
+            &[DenseProjectionStaging],
+        ) -> Result<BTreeMap<String, Selection>>,
     ) -> DenseContract<'c> {
         DenseContract {
             expected: &self.expected,
             widths: catalog::CORE_WIDTHS,
-            split: &split,
+            split: &split::<N>,
             selection: Some(selection),
         }
     }
@@ -180,7 +186,9 @@ impl<'a, const N: usize> Group<'a, N> {
         push_fitq2_dense::host_demand(
             &self.launch.view,
             &self.layouts(),
-            Some(&self.contract(&|view, rank| self.selection(view, rank))),
+            Some(
+                &self.contract(&|view, rank, projections| self.selection(view, rank, projections)),
+            ),
         )
     }
 
@@ -197,7 +205,7 @@ impl<'a, const N: usize> Group<'a, N> {
             peers,
             devices,
             self.layouts(),
-            Some(self.contract(&|view, rank| self.selection(view, rank))),
+            Some(self.contract(&|view, rank, projections| self.selection(view, rank, projections))),
             None,
             admitted_host,
             sets,
