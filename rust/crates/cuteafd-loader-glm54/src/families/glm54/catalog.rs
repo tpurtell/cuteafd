@@ -280,7 +280,7 @@ pub fn core_split(stem: &str, attention: AttentionPlacement) -> Option<CoreSplit
     }
 }
 
-fn stored(name: &str, record: &Record, forms: Forms) -> Result<Stored> {
+pub(super) fn stored(name: &str, record: &Record, forms: Forms) -> Result<Stored> {
     let unencoded = if forms == Forms::F32 { DType::F32 } else { DType::Bf16 };
     Ok(match (&record.kind, forms) {
         (Kind::Exact, Forms::Bf16 | Forms::F32 | Forms::Embedding | Forms::Core) => {
@@ -336,6 +336,19 @@ impl Catalog {
     pub fn vision(&self) -> impl Iterator<Item = (&str, &Tensor)> {
         self.tensors.iter().filter(|(_, t)| t.role == Role::Vision).map(|(name, t)| (name.as_str(), t))
     }
+    /// Refuse what `cards` cards can't run. Two cards split the input of `down_proj`, and only the FITQ programs do
+    /// that. [`Self::dense_slices`] and [`Self::dense_staging`] check it too.
+    pub fn check_cards(&self, cards: usize) -> Result<()> {
+        ensure!(matches!(cards, 1 | 2), "GLM-5.4 runs on 1 or 2 cards, not on {cards}");
+        for layer in 0..self.cfg.layers {
+            let name = layer_tensor(&self.cfg, layer, Operand::Down);
+            ensure!(cards == 1 || self.get(&name)?.stored != Stored::Exact(DType::Bf16),
+                "{name}: no GLM-5.4 program splits this matrix between two cards in BF16; it must be in fq6 or plain8, or \
+                 the model must run on one card");
+        }
+        Ok(())
+    }
+
     fn dense_shapes(&self) -> BTreeMap<String, Vec<usize>> {
         self.tensors.iter().map(|(name, tensor)| (name.clone(), tensor.shape.clone())).collect()
     }
@@ -344,12 +357,14 @@ impl Catalog {
     /// left out, and so are the experts.
     pub fn dense_slices(&self, view: &CheckpointView, ranks: usize, attention: AttentionPlacement)
         -> Result<BTreeMap<String, DenseSlice>> {
+        self.check_cards(ranks)?;
         dense_slices(view, ranks, &self.dense_shapes(), CORE_WIDTHS, |stem| core_split(stem, attention))
     }
 
     /// Where card `rank` of `ranks` reads its part of each encoded dense matrix from.
     pub fn dense_staging(&self, view: &CheckpointView, rank: usize, ranks: usize, attention: AttentionPlacement)
         -> Result<Vec<DenseProjectionStaging>> {
+        self.check_cards(ranks)?;
         plan_dense_staging(view, &self.dense_shapes(), CORE_WIDTHS, rank, ranks, |stem| core_split(stem, attention))
     }
 
