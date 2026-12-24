@@ -667,7 +667,7 @@ impl<'a> Pair<'a> {
     }
 
     /// For a model that calls some layers more than once per step: how often it calls each of [`Self::layers`]. The
-    /// route diagnostics then keep the routes of every call.
+    /// route diagnostics then keep the routes of every call, and refuse a unit that makes another number of calls.
     pub fn set_calls(&mut self, calls: impl Fn(usize) -> usize) -> Result<()> {
         let calls: Vec<usize> = self.layers.iter().map(|&layer| calls(layer)).collect();
         ensure!(calls.iter().all(|&calls| calls > 0), "a step calls every TP2 layer at least once, not {calls:?} times");
@@ -759,9 +759,8 @@ impl<'a> Pair<'a> {
             }
             let section = rows * topk * 4;
             let full = self.max_rows * topk * 4;
-            Ok(storage.iter_mut().flat_map(|(&layer, routes)| {
-                routes.restart();
-                let routes: &LayerRoutes<_> = routes;
+            for (&layer, routes) in storage.iter_mut() { routes.finish(layer)?; }
+            Ok(storage.iter().flat_map(|(&layer, routes)| {
                 routes.calls().iter().map(move |hosts| RouteCheck { layer, rows, topk,
                     ranks: hosts.each_ref().map(|h| {
                         let bytes = h.bytes();
@@ -1858,7 +1857,7 @@ mod tests {
 
     /// A pair's real route checks, broadcast, payloads and sums over both links, with host memory for both
     /// GPUs and host functions for the experts and the three sum kernels. A strict check refuses different
-    /// routes; a startup check moves both ranks to rank 0's.
+    /// routes; a startup check moves both ranks to rank 0's. Neither accepts a unit with fewer calls than announced.
     #[test]
     fn different_routes_are_refused_by_a_strict_check_and_replaced_by_a_startup_check() -> anyhow::Result<()> {
         use super::*;
@@ -1870,7 +1869,9 @@ mod tests {
         let ids: Vec<u32> = (0..ROWS * TOPK).map(|i| (i * 7 % 11) as u32).collect();
         let weights: Vec<f32> = (0..ROWS * TOPK).map(|i| 0.1 + (i % 5) as f32 / 7.0).collect();
         let shared = [0.3f32, 1.7].map(|scale| (0..ROWS * HIDDEN).map(|i| (i % 17) as f32 * scale / 9.0).collect::<Vec<_>>());
-        for link in [ExchangeDtype::F32, ExchangeDtype::Bf16] {
+        // The last two announce a second call of layer 4 that neither rank makes, or that only rank 0 makes.
+        for (link, calls) in [(ExchangeDtype::F32, None), (ExchangeDtype::Bf16, None), (ExchangeDtype::F32, Some([1, 1])),
+            (ExchangeDtype::F32, Some([2, 1]))] {
             let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
             let library = fixture.load()?;
             for id in 0..2 { fixture.configure_memory(&library, id, 1 << 28)?; }
@@ -1885,6 +1886,7 @@ mod tests {
             let mut pair = devices[0].run(|| Pair::new(&library, peers, [half(0)?, half(1)?], HIDDEN, TOPK, ROWS, ROWS, 1, link))?;
             pair.sum_on_host();
             pair.check_routes_every(1);
+            if calls.is_some() { pair.set_calls(|layer| if layer == 4 { 2 } else { 1 })?; }
             let exchange = devices[0].run(|| PeerExchange::new_abortable(&library, peers, 1, ROWS * HIDDEN * 4, ROWS * HIDDEN * 4))?;
             // Per rank: input, ids, weights, shared half, sum scratch, payload, route scratch, final sum.
             let planes = [0, 1].map(|rank| [HIDDEN * 2, TOPK * 4, TOPK * 4, HIDDEN * 4, HIDDEN * 4, HIDDEN * 4, TOPK * 8 + 32, HIDDEN * 2]
@@ -1933,17 +1935,31 @@ mod tests {
                 sent.map(|half| [half.iter().flat_map(|v| if link == ExchangeDtype::F32 { v.to_le_bytes().to_vec() }
                     else { bf16_of(*v).to_le_bytes().to_vec() }).collect::<Vec<u8>>(), total.clone()])
             };
+            if let Some(calls) = calls {
+                pair.begin_checks(&[ROWS], false)?;
+                for layer in [4, 5] { step(layer, ROWS)?; }
+                for rank in 0..2 { for _ in 1..calls[rank] {
+                    // SAFETY: live disjoint planes on a drained stream.
+                    unsafe { pair.enqueue(rank, 4, 0, ROWS, ExpertInput::Bf16(at(rank, 0)), routes(rank), planes[rank][6].buffer,
+                        half(rank), at(rank, 5), &mut || ())?; }
+                } }
+                let refused = pair.finish_checks().unwrap_err().to_string();
+                assert!(refused.contains("expects 2 calls of expert layer 4")
+                    && refused.contains(&format!("rank 0 queued {} and rank 1 queued {}", calls[0], calls[1])), "{refused}");
+                continue;
+            }
             for rows in 1..=ROWS {
                 pair.begin_checks(&[rows], true)?;
-                let got = step(4 + rows % 2, rows)?;
+                let got = [step(4, rows)?, step(5, rows)?];
                 pair.finish_checks()?;
-                assert!(got == expected(4 + rows % 2, rows), "{link:?}, {rows} rows");
+                assert!(got == [expected(4, rows), expected(5, rows)], "{link:?}, {rows} rows");
             }
             // Other routes on rank 1: the checked step still ran on them; every later one runs on rank 0's.
             write(1, 1, &bytes(&ids.iter().map(|id| id + 1).collect::<Vec<_>>()))?;
             pair.begin_checks(&[ROWS], false)?;
             assert!(pair.checking() && pair.source.get() == RouteSource::Replicated);
             let differing = step(4, ROWS)?;
+            step(5, ROWS)?;
             pair.finish_checks()?;
             assert!(differing[1][0] != expected(4, ROWS)[1][0], "{link:?}: rank 1 ran on its own routes");
             assert!(!pair.checking() && pair.source.get() == RouteSource::Broadcast);
@@ -1952,7 +1968,7 @@ mod tests {
             } }
             // A strict check compares the ranks' own routes and ends the run.
             pair.begin_checks(&[ROWS], true)?;
-            step(4, ROWS)?;
+            for layer in [4, 5] { step(layer, ROWS)?; }
             let refused = pair.finish_checks().unwrap_err().to_string();
             assert!(refused.contains("route mismatch in unit 0, slot 0, layer 4, row 0"), "{refused}");
         }
