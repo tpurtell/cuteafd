@@ -36,6 +36,10 @@ packages, for example::
     python3 -I decode_capacity_real.py --package /opt/cuteafd/lib/fp8/fp8-glm/tp4 \\
     --snapshot $HUB/models--zai-org--GLM-5.3/snapshots/REV --layer 40 --out $OUT/glm.jsonl
 
+For V4.1 ModelOpt NVFP4 mount the source tree, use --package /opt/cuteafd/lib and
+--v41-role spark, spark_tp3 or spark_tp6. --first selects the rank by its first intermediate
+row. The native manifest supplies the logical width, padding and decode capacities.
+
 Exit status 0 when every row matches and every check is seen; 4 when the qualification ran and
 failed (a row differs, the oracle or one of its controls fails, a control is missed, degenerate
 reference rows), each after a ``FAIL`` event in the log; 1 (or 2 for bad arguments) when it could
@@ -72,7 +76,8 @@ class QualificationFailed(Exception):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--package", required=True, help="directory holding libcuteafd_fp8moe.so, e.g. .../fp8-glm/tp4")
+    p.add_argument("--package", required=True, help="directory holding libcuteafd_fp8moe.so or libcuteafd_native.so")
+    p.add_argument("--v41-role", choices=("spark", "spark_tp3", "spark_tp6"), help="native V4.1 NVFP4 Spark export")
     p.add_argument("--snapshot", required=True, help="Hugging Face snapshot directory of the checkpoint")
     p.add_argument("--layer", type=int, required=True, help="absolute id of a routed-expert layer")
     p.add_argument("--first", type=int, default=0, help="first intermediate row of the rank's slice")
@@ -100,6 +105,7 @@ class Geometry:
     wire: bool
     capacities: tuple
     swiglu_limit: float = 0.0
+    v41_role: str = ""
 
     @classmethod
     def from_words(cls, words):
@@ -123,6 +129,8 @@ class Geometry:
 
     def decode_capacities(self):
         """Every capacity a wave of 1..128 rows can run in: all below 128 and the first from there."""
+        if self.v41_role:
+            return self.capacities
         caps = sorted(self.capacities)
         reach = [c for c in caps if c < DECODE_MAX_ROWS] + [c for c in caps if c >= DECODE_MAX_ROWS][:1]
         return tuple(reach)
@@ -132,7 +140,7 @@ class Geometry:
         decode = self.decode_capacities()
         if not decode:
             raise ValueError(f"package reports no decode capacity (capacities {list(self.capacities)})")
-        return min(DECODE_MAX_ROWS, max(decode))
+        return max(decode) if self.v41_role else min(DECODE_MAX_ROWS, max(decode))
 
 
 def first_fit(capacities, rows):
@@ -210,7 +218,22 @@ def load_layer(ckpt, layer, g, first=0, width=0):
         raise ValueError(f"--first and --width must be multiples of {align} for {g.kind} (got first={lo}, width={width})")
     if not 0 < width <= I or hi > lo + I:
         raise ValueError(f"rank rows {lo}..{hi} do not fit the stored slice {I}")
-    name, fused = expert_names(ckpt, layer)
+    if g.v41_role:
+        projections = {"gate": "w1", "up": "w3", "down": "w2"}
+        def name(e, p, leaf):
+            return f"layers.{layer}.ffn.experts.{e}.{projections[p]}.{leaf}"
+        # Reject a different checkpoint geometry even when the requested slice fits.
+        full = width * {"spark": 4, "spark_tp3": 3, "spark_tp6": 6}[g.v41_role]
+        for e in range(E):
+            for p in projections:
+                rows, cols = (H, full) if p == "down" else (full, H)
+                for leaf, divisor in (("weight", 2), ("weight_scale", 16)):
+                    key = name(e, p, leaf)
+                    if tuple(ckpt.slice(key).get_shape()) != (rows, cols // divisor):
+                        raise ValueError(f"unexpected V4.1 tensor extent for {key}")
+        fused = None
+    else:
+        name, fused = expert_names(ckpt, layer)
     if g.fused != (fused is not None):
         raise ValueError(f"package {g.kind} and checkpoint storage (fused={fused is not None}) disagree")
     pack = 2 if g.fp4 else 1
@@ -413,7 +436,10 @@ def compare(got, ref):
 def runs(g):
     """(label, rows, capacity or None for first fit, reversed) of every batch compared with m1."""
     decode, rows = g.decode_capacities(), g.rows()
-    out = [(f"n={n}", n, None, False) for n in BATCHES if n <= rows]
+    batches = set(BATCHES)
+    if g.v41_role:
+        batches.update(c + delta for c in decode for delta in (-1, 0, 1))
+    out = [(f"n={n}", n, None, False) for n in sorted(batches) if 2 <= n <= rows]
     out += [(f"first row alone in m{c}", 1, c, False) for c in decode if c > 1]
     out += [(f"n=16 in m{c}", 16, c, False) for c in decode if c > 16 and rows >= 16]
     out += [(f"n=17 in m{c}", 17, c, False) for c in decode if c == max(decode) and c > 17 and rows >= 17]
@@ -577,7 +603,13 @@ def _qualify(args, pk, weights, dev, say):
     if pk is None:
         torch.cuda.set_per_process_memory_fraction(args.memory_fraction)
         torch.zeros(1, device=dev)
-        pk = Package(args.package)
+        if args.v41_role:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from decode_capacity_v41 import NativePackage
+            sys.path.pop(0)
+            pk = NativePackage(args, Geometry)
+        else:
+            pk = Package(args.package)
     g = pk.g
     if g.kind not in SUPPORTED:
         raise SystemExit(f"{g.kind} packages are not covered by this qualification")
@@ -587,7 +619,7 @@ def _qualify(args, pk, weights, dev, say):
     W = [t.to(dev).contiguous() for t in weights]
     if dev == "cuda":
         torch.cuda.synchronize()
-    say(event="start", kind=g.kind, hidden=g.hidden, slice=g.slice, rank_rows=[args.first, args.first + (args.width or g.slice)],
+    say(event="start", kind=g.kind, **({"v41_role": g.v41_role} if g.v41_role else {}), hidden=g.hidden, slice=g.slice, rank_rows=[args.first, args.first + (args.width or g.slice)],
         experts=g.experts, topk=g.topk, wire=g.wire, input_amax=calibrated_amax(W, g), capacities=list(g.capacities),
         decode_capacities=list(g.decode_capacities()), seeds=args.seeds, snapshot=args.snapshot,
         weight_gb=round(sum(w.numel() * w.element_size() for w in W) / 1e9, 2), load_s=round(time.time() - t0, 1))

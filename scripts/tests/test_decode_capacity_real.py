@@ -356,3 +356,35 @@ def test_a_nan_score_fails_the_oracle_and_its_control_with_status_4(tmp_path, na
     scored = [e for e in events if e["event"] == check]
     assert scored and scored[-1]["ok"] is False
     assert events[-1]["event"] == "FAIL" and "summary" not in [e["event"] for e in events]
+
+
+def test_v41_native_nvfp4_slice_and_launch_planes(tmp_path):
+    spec = importlib.util.spec_from_file_location("v41", ROOT / "scripts/qualify/decode_capacity_v41.py")
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    source = {}
+    for name, tensor in per_expert("", 1, "nvfp4").items():
+        name = name.replace(".mlp.", ".ffn.").replace("gate_proj", "w1").replace("up_proj", "w3").replace("down_proj", "w2")
+        source[name] = tensor
+    g = dcr.Geometry("nvfp4", H, 256, E, 2, False, (1, 16, 64, 256), 10, "spark")
+    assert g.rows() == 256 and {65, 255, 256} <= {n for _, n, *_ in dcr.runs(g)}
+    weights = dcr.load_layer(write(tmp_path, source), 1, g, first=128, width=128)
+    with pytest.raises(ValueError, match="gate and up"):
+        native.pack(weights, g)
+    weights[3][-8 * E:] = weights[1][-8 * E:]
+    slots = native.pack(weights, g)
+    stem = "layers.1.ffn.experts.1."
+    for p, first in (("w3", 0), ("w1", 256)):
+        assert torch.equal(slots[22][1, first:first + 128], source[stem + p + ".weight"][128:256])
+        assert not slots[22][1, first + 128:first + 256].any()
+        # Independent byte offset from cuteafd_nvfp4_scale_offset.
+        for row, col in ((0, 0), (31, 4), (32, 11), (63, 15)):
+            offset = first * 16 + (col // 4) * 512 + (row % 32) * 16 + (row // 32) * 4 + col % 4
+            assert slots[23][1].flatten()[offset] == source[stem + p + ".weight_scale"].view(torch.uint8)[128 + row, col]
+    assert torch.equal(slots[24][1, :, :64], source[stem + "w2.weight"][:, 64:128])
+    assert not slots[24][1, :, 64:].any()
+    assert slots[25][1].flatten()[1027] == 0
+    for p, scale, alpha in (("w1", 37, 38), ("w2", 40, 39)):
+        value = source[stem + p + ".input_scale"]
+        assert slots[scale][1] == 1 / value
+        assert slots[alpha][1] == value * source[stem + p + ".weight_scale_2"]
