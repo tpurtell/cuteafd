@@ -1910,7 +1910,7 @@ independent of `EXL3_PREFILL` and takes the same form:
 
 | Value | What runs |
 | --- | --- |
-| `auto` (default) | On Qwen4 MoE, INT8 in the dense core and in the routed experts wherever `int8` would start and fit, and 16 bits elsewhere. On Hy4-flash, INT8 in the dense core where the build has its programs, and 16 bits in the experts. On every other family (including Muse-Glimmer), 16 bits. It never refuses a launch that 16-bit decode can serve, except that Hy4-flash counts the few MiB of INT8 scratch without a fallback. |
+| `auto` (default) | On Qwen4 MoE, INT8 in the dense core and in the routed experts wherever `int8` would start and fit, and 16 bits elsewhere. On Hy4-flash, INT8 in the dense core where the build has its programs, and 16 bits in the experts; a build with only some of the programs is refused. On every other family (including Muse-Glimmer), 16 bits. It never refuses a launch that 16-bit decode can serve, except that Hy4-flash counts the few MiB of INT8 scratch without a fallback. |
 | `int8` | INT8 in the dense core (and in the routed experts on MoE models), or the launch is refused. It never falls back to 16 bits. |
 | `exact` | 16 bits. The launch is the same with or without INT8 decode programs in the package. |
 
@@ -1954,7 +1954,7 @@ the routed experts. Hy4-flash takes `core:int8` only. GLM Flash FITQ 2.0 serving
     and no `fq5` or `fq5p5` routed tiers. `auto` keeps 16-bit decode until hardware qualification.
   - **Hy4-flash:** FITQ 2.0 checkpoints on 1 or 2 RTX cards, with or without Sparks. `auto` decodes the
     dense core in INT8, `DECODE_ROWS` up to 128 (launches of at most 64 rows), and keeps 16 bits where the build has no
-    programs for it. The experts have no INT8 decode programs, so `rtx:int8` and `int8` are refused. Decode graphs run exact
+    programs for it; the server log then says why. A build with only some of them is refused. The experts have no INT8 decode programs, so `rtx:int8` and `int8` are refused. Decode graphs run exact
     rows; with `DECODE_GRAPH_BUCKETS=on`, `auto` keeps 16 bits and `core:int8` is refused.
   - Routed INT8 with Sparks (including a vision-only Spark on NemoChonk), other families and codebooks, experts with
     `fq5` / `fq5p5` codes (under routed INT8), and unsupported `DECODE_ROWS` are refused with a message that names the

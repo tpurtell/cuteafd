@@ -411,6 +411,7 @@ shared_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_SPARK_INTAKE=$intak
 # Called after the plan, whose answer has replaced `auto` in fitq_decode; without an answer the server keeps its own default.
 if [[ $fitq_decode != *auto* ]]; then
   shared_env_args+=(-e "CUTEAFD_EXL3_DECODE=$fitq_decode")
+  [[ -z "${fitq_decode_why:-}" ]] || shared_env_args+=(-e "CUTEAFD_EXL3_DECODE_WHY=$fitq_decode_why")
 fi
 if [[ -n $spark_prefill_reply_format ]]; then
   shared_env_args+=(-e "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT=$spark_prefill_reply_format")
@@ -3929,6 +3930,8 @@ audio_encoder_hash=""
   if [[ "$fitq_decode" == *auto* && -n "$planned_decode" ]]; then
     echo "EXL3_DECODE=$fitq_decode -> $planned_decode ($(jq -r '.resolved_settings.exl3_decode.provenance' <<<"$deployment_json"))" >&2
     fitq_decode="$planned_decode"
+    # The server gets the answer, not `auto`: with the reason it can log why it decodes at 16 bits.
+    fitq_decode_why="$(jq -r '.resolved_settings.exl3_decode.provenance | capture("^auto: 16 bits, because (?<why>.*)$"; "s").why // empty' <<<"$deployment_json")"
   fi
   weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then

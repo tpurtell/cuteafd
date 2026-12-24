@@ -675,9 +675,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     prefill_reply: replies.prefill(false),
                 })
             }).transpose()?;
-            if let Some(cuteafd_loader_placement::plan::fitq_decode::Decision { decode, why_exact }) = launch.as_ref().map(|launch| &launch.decode) {
-                tracing::info!(requested = %worker_args.exl3_decode, %decode, why_exact = why_exact.as_deref(), "EXL3 decode");
-            }
+            if let Some(launch) = &launch { launch.decode.log(worker_args.exl3_decode); }
             let experts = match (&launch, &catalog) {
                 (Some(launch), _) => Experts::Fitq2(launch),
                 (None, Some(catalog)) => Experts::Exl3(catalog),

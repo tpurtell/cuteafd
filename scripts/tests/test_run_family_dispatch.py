@@ -3172,6 +3172,10 @@ def test_the_server_decodes_with_what_the_plan_made_of_auto(tmp_path, asked, pla
     assert all("--exl3-decode" not in plan for plan in plans), "the plan's own default is auto"
     assert served == [f"CUTEAFD_EXL3_DECODE={planned}"]
     assert f"EXL3_DECODE=auto -> {planned} ({why})" in result.stderr
+    # The server's own log gives the reason for 16 bits, and there is none for int8.
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert ("CUTEAFD_EXL3_DECODE_WHY=this launch has experts on Sparks" in serve.replace("\\", "")) == (planned == "exact"), serve
+    assert ("CUTEAFD_EXL3_DECODE_WHY" in serve) == (planned == "exact"), serve
 
 
 @pytest.mark.parametrize("asked,planned", [("core:auto", "core:int8,rtx:exact"), ("core:exact,rtx:auto", "core:exact,rtx:int8")])

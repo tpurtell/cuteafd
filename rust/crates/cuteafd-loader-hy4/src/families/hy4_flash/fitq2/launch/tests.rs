@@ -86,8 +86,9 @@ fn every_layout_has_a_plan_that_starts() -> Result<()> {
     Ok(())
 }
 
-/// `EXL3_DECODE`: `core:int8` is planned with its own scratch, `auto` stays at 16 bits, and what can't run is refused by
-/// name.
+/// `EXL3_DECODE`: `auto` decodes the core in INT8, planned with its own scratch, and takes 16 bits only where the launch or
+/// the whole build has no INT8 decode. What is asked by name and can't run is refused, and so is a build with a part of the
+/// programs.
 #[test]
 fn the_core_decodes_in_int8_where_it_has_the_programs() -> Result<()> {
     use cuteafd_loader_placement::plan::{fitq_decode::{Decision, Decode}, fitq_prefill::Policy};
@@ -143,13 +144,25 @@ fn the_core_decodes_in_int8_where_it_has_the_programs() -> Result<()> {
     manifest["programs"].as_array_mut().unwrap().retain(|program| !program["name"].as_str().unwrap().contains("_a8_decode"));
     std::fs::write(dir.path().join("PROGRAMS.json"), manifest.to_string())?;
     std::os::unix::fs::symlink(installed().programs.with_file_name("exl3"), dir.path().join("exl3"))?;
-    let other = |value: &'static str| plan(view, [1, 0], |plan, options| {
+    let with = |value: &'static str, file: &str| plan(view, [1, 0], |plan, options| {
         ask(value)(plan, options);
-        options.workspace_manifest = Some(dir.path().join("PROGRAMS.json"));
+        options.workspace_manifest = Some(dir.path().join(file));
     });
+    let other = |value| with(value, "PROGRAMS.json");
     let error = why(other("core:int8"));
     assert!(error.contains("INT8 decode program for") && error.contains("CUTEAFD_FITQ_A8_DECODE"), "{error}");
     exact(other("auto")?, "CUTEAFD_FITQ_A8_DECODE");
+    // One matrix without INT8 programs in a build that has the others.
+    let mut part: serde_json::Value = serde_json::from_slice(&std::fs::read(&installed().programs)?)?;
+    for policy in part["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+        if policy["shape"] == "hy4f_gate_swa" { policy.as_object_mut().unwrap().retain(|key, _| !key.starts_with("a8_decode")); }
+    }
+    std::fs::write(dir.path().join("PART.json"), part.to_string())?;
+    for value in ["auto", "core:int8"] {
+        let error = why(with(value, "PART.json"));
+        assert!(error.contains("linear_gate.weight: no INT8 decode program for") && error.contains("only some of the INT8 decode programs"), "{value}: {error}");
+    }
+    assert!(with("exact", "PART.json")?.executable());
     Ok(())
 }
 

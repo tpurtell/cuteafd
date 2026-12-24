@@ -333,6 +333,29 @@ fn a_missing_int8_decode_program_is_refused_by_tensor() -> Result<()> {
     assert!(lacks(&fixture::programs(|_| {})));
     assert!(!lacks(&without("trellis_hy4f_gate_swa_fitq_q4k6_a8_decode")));
     assert!(!lacks(&without("trellis_output_hy4f_dense_gate_up_stack")));
+    // The build lists no INT8 programs for some of the matrices or pairs, and has all the others.
+    type Entry = fn(&serde_json::Value) -> bool;
+    let unlist = |matrix: Entry, stack: Entry| fixture::build(&[], true, |programs| {
+        let dense = &mut programs["families"]["dense_trellis_k6"];
+        for policy in dense["row_policies"].as_array_mut().unwrap() {
+            if matrix(policy) { policy.as_object_mut().unwrap().retain(|key, _| !key.starts_with("a8_decode")); }
+        }
+        dense["a8_decode_stacks"].as_array_mut().unwrap().retain(|entry| !stack(entry));
+    });
+    let (none, all): (Entry, Entry) = (|_| false, |_| true);
+    let cases: [(&str, Entry, Entry, &str); 5] = [
+        ("one matrix", |policy| policy["shape"] == "hy4f_gate_swa", none, "10.self_attn.linear_gate.weight: no INT8 decode program for fitq_q4k6 K3072 N16384"),
+        ("one pair", none, |stack| stack["stack"] == "shared_gate_up_stack", "1.mlp.shared_experts.gate_proj.weight: no usable INT8 decode program for fitq_plain8 K3072 N[1536, 1536] in one launch"),
+        ("a matrix and a pair", |policy| policy["shape"] == "hy4f_gate_swa", |stack| stack["stack"] == "shared_gate_up_stack", "linear_gate.weight: no INT8"),
+        ("every pair", none, all, "0.mlp.gate_proj.weight: no usable INT8"),
+        ("every matrix", all, none, "0.mlp.down_proj.weight: no INT8"),
+    ];
+    for (missing, matrix, stack, names) in cases {
+        let programs = unlist(matrix, stack);
+        let error = refused(&programs);
+        assert!(!lacks(&programs) && error.contains(names) && error.contains("only some of the INT8 decode programs"), "{missing}: {error}");
+    }
+    assert!(lacks(&unlist(all, all)));
     // The code itself is missing: that is what to add first.
     let (_dir, view) = coded(|_| Some("fq4"));
     let error = resolve_modes(&view, &fixture::build(&[], true, |_| {}), 1, ROWS, INT8).unwrap_err().to_string();

@@ -256,13 +256,14 @@ def test_release_scope_check_inventory_verifies_published_fitq_a8_decode_program
                 {"family": "dense_trellis_k6", "name": f"dense_trellis_k6_{stack_core}"},
                 {"family": "dense_trellis_k6", "name": f"dense_trellis_k6_{stack_out}"},
             ])
-            stacks.append({"input_program": in_name, "core_program": stack_core, "output_program": stack_out})
+            stacks.append({"input_program": in_name, "core_program": stack_core, "output_program": stack_out,
+                           "input_features": 4096, "output_widths": [512, 512], "codebook": "fitq_q4k6"})
         good_manifest = {
             "programs": good_progs,
             "families": {"dense_trellis_k6": {
                 "fitq_abi": 1,
                 "row_policies": [{
-                    "shape": f"{prefix}_x", "codebook": "fitq_q4k6",
+                    "shape": f"{prefix}_x", "codebook": "fitq_q4k6", "input_features": 4096, "output_features": 512,
                     "a8_decode_input": in_name, "a8_decode_program": core_name,
                 }],
                 "a8_decode_stacks": stacks,
@@ -273,6 +274,20 @@ def test_release_scope_check_inventory_verifies_published_fitq_a8_decode_program
                 {"shape": "hy4f_kv_b_dsa", "codebook": "fitq_q4k6"})
         (root / "share/PROGRAMS.json").write_text(json.dumps(good_manifest))
         release.check_inventory(root, "coordinator", [entry], symbols=set())
+
+        # A complete stack is not enough: each of its matrices needs a row policy of its size and code with INT8 programs.
+        # The policy may carry the name of another family that has the same shape.
+        policies = good_manifest["families"]["dense_trellis_k6"]["row_policies"]
+        for edit, passes in (({"shape": "other_x"}, has_stacks), ({"shape": "other_x", "output_features": 1024}, False),
+                             ({"shape": "other_x", "codebook": "fitq_t4"}, False), ({"shape": "other_x", "a8_decode_program": None}, False),
+                             (None, False)):
+            good_manifest["families"]["dense_trellis_k6"]["row_policies"] = ([{**policies[0], **edit}] if edit else []) + policies[1:]
+            (root / "share/PROGRAMS.json").write_text(json.dumps(good_manifest))
+            if passes:
+                release.check_inventory(root, "coordinator", [entry], symbols=set())
+                continue
+            with pytest.raises(ValueError, match=f"missing {prefix} FITQ dense row_policies"):
+                release.check_inventory(root, "coordinator", [entry], symbols=set())
 
     # 2. Routed coordinator paired FITQ EXL3 package check for glmf, nemochonk_nano, nemochonk_flash.
     for geometry, bits in (("glmf", [4, 1046]), ("nemochonk_nano", [10325, 10235]), ("nemochonk_flash", [10325, 10235])):

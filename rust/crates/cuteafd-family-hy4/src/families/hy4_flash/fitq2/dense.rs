@@ -54,7 +54,7 @@ pub(in crate::families::hy4_flash) fn resolve(
     let modes = layer_modes(&catalog.cfg, gpus, AttentionPlacement::Heads);
     let (dense, resolved) = dense_programs(checkpoint, decode, buckets, rows, |decode| DensePrograms::resolve(&catalog, manifest,
         &programs, &modes, gpus, rows, DenseModes { prefill: prefill.fitq_core(), decode }))?;
-    tracing::info!(requested = %decode, decode = %resolved.decode, why_exact = resolved.why_exact.as_deref(), "EXL3 decode");
+    resolved.log(decode);
     Ok(Some(dense))
 }
 
