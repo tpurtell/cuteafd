@@ -65,7 +65,7 @@ Two things have to be there before the first start:
 ./run.sh --config examples/configs/hy4-flash-fitq2-4bpw-min.config --wip SLOT
 ```
 
-Prefill runs in INT8 on the RTX cards and on Sparks for both FITQ 2.0 slot packages and native two-code Q-pair packages (`EXL3_PREFILL=auto`; falling back to 16 bits on Sparks only when an installed Spark layout lacks A8 programs), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Decode runs the dense core in INT8 and the experts in 16 bits (`EXL3_DECODE=auto`); `EXL3_DECODE=exact` runs all of it in 16 bits.
+Prefill runs in INT8 on the RTX cards and on Sparks for both FITQ 2.0 slot packages and native two-code Q-pair packages (`EXL3_PREFILL=auto`; falling back to 16 bits on Sparks only when an installed Spark layout lacks A8 programs), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Decode runs in INT8 too (`EXL3_DECODE=auto`), the dense core and the experts. With expert layers on Sparks, all experts decode in 16 bits for now, those on the RTX cards included, and only the core in INT8; #1246 changes that. With `DECODE_ROWS` above 64 the experts stay in 16 bits too. The server log names the reason in both cases. `EXL3_DECODE=exact` runs all of it in 16 bits. See [FITQ INT8 decode](../options.md#fitq-int8-decode).
 
 Prompts that arrive together may be prefilled in one unit, which can change the wording of an answer.
 `PREFILL_PACKING=exact` prefills each prompt alone; it needs a build with #1240, older builds refuse to start with it.
@@ -77,21 +77,31 @@ positions (lower KL is closer):
 
 | | Positions | FITQ2-4bpw: mean KL | EXL3-K4-MC: mean KL | FITQ2-4bpw: same first choice | EXL3-K4-MC: same first choice |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Decode | 12,645 | 0.0070 | 0.0090 | 96.3% | 95.8% |
+| Decode | 12,645 | 0.0075 | 0.0090 | 96.5% | 95.8% |
 | Prefill | 11,731 | 0.0070 | 0.0088 | 96.8% | 96.2% |
 
 On text that was only given to the model, both packages are much further from the original, by about the same
-amount: mean KL 0.30 in decode and 0.48 in prefill for FITQ2-4bpw, 0.31 and 0.48 for EXL3-K4-MC. This comes from
+amount: mean KL 0.31 in decode and 0.49 in prefill for FITQ2-4bpw, 0.31 and 0.48 for EXL3-K4-MC. This comes from
 given text in agent sessions and around structured output; on source files both stay at about 0.01.
 
 Conditions: Standard-v2 on one RTX PRO 6000, 35 windows for decode and 35 others for prefill, against the F32
 reference `hy4-flash-v1_20261118_own-text-bf16-f32`.
 
-- **FITQ2-4bpw:** encoded core matrices in INT8 in prefill and decode; experts in INT8 in prefill steps above 128
-  rows, otherwise in 16 bits; INT8 KV cache. INT8 decode of the core needs a build with #1192; older builds decode it
-  in 16 bits. A run with 16 bits throughout, prefill included, gave practically the same result: mean KL 0.0069 in
-  decode and 0.0071 in prefill.
+- **FITQ2-4bpw:** encoded core matrices and experts in INT8 in prefill and decode; INT8 KV cache. INT8 decode needs a
+  build with #1192 for the core and with #1193 for the experts; older builds decode them in 16 bits.
 - **EXL3-K4-MC:** 8-bit core (`CORE_VIEW=k8-compact`) and FP8 KV cache, measured with v7.0.0-rc3.
+
+INT8 decode of the experts costs a little accuracy. One run each on the same positions, decode only:
+
+| Decode | Mean KL | Same first choice |
+| --- | ---: | ---: |
+| Core and experts in INT8 (`EXL3_DECODE=auto`) | 0.0075 | 96.5% |
+| Core in INT8, experts in 16 bits (`EXL3_DECODE=core:int8,rtx:exact`) | 0.0070 | 96.3% |
+| All in 16 bits, prefill included (`EXL3_DECODE=exact`, `EXL3_PREFILL=exact`) | 0.0069 | 96.6% |
+
+With INT8 experts, mean KL is 0.0004 higher than with 16-bit experts (95% interval 0.0002 to 0.0009), and higher in 22
+of the 30 windows. The share of equal first choices shows no measurable difference. Both runs used the same build.
+`EXL3_DECODE=core:int8,rtx:exact` brings back the 16-bit experts.
 
 ## Vision
 

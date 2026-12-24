@@ -26,7 +26,7 @@ use cuteafd_loader_io::{formats::fitq2::{Bf16Rows, Manifest}, Exl3Codebook};
 use cuteafd_loader_placement::{
     formats::{fitq2::dense_staging_arena_layout, trellis_core::ProjectionScratchLayout},
     placement::AttentionPlacement,
-    plan::{checkpoint::Checkpoint, fitq_decode, fitq_prefill::Request},
+    plan::{checkpoint::Checkpoint, fitq_decode, fitq_prefill::{Mode, Request}},
     serving_capacity::decode_graph_buckets::BucketsMode,
 };
 use std::{collections::{BTreeMap, BTreeSet}, ops::Range, path::Path};
@@ -48,6 +48,8 @@ pub(in crate::families::hy4_flash) fn resolve(
     };
     let prefill = prefill.for_a8_block(manifest.a8)?;
     prefill.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
+    ensure!(decode.routed != Mode::Int8, "{}={decode} asks for int8 decode of the experts, and this command runs only the dense \
+        part of a FITQ 2.0 package; core:int8 asks for that", fitq_decode::KEY);
     let catalog = Catalog::open(view)?;
     let bytes = std::fs::read(programs).with_context(|| format!("reading {}", programs.display()))?;
     let programs = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", programs.display()))?;

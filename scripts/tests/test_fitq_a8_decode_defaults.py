@@ -80,7 +80,7 @@ def test_every_fitq_a8_decode_family_is_in_exporter_and_cmake_defaults(monkeypat
     # 3. The release check runs without a checkout, so it repeats the exporter's lists.
     release = _load_module("fitq_a8_defaults_release_lists", RELEASE_SCOPE)
     assert release.FITQ_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_A8_DECODE_GEOMETRIES
-    assert release.FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES
+    assert release.FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES["coordinator"]
     assert release.FITQ_ROUTED_A8_DECODE_CAPACITIES == fitq_aot.FITQ_A8_DECODE_CAPACITIES
 
 
@@ -221,13 +221,13 @@ def test_release_scope_verifies_published_routed_fitq_a8_decode_variants():
     """Published coordinator inventory check must fail closed when default FITQ 2.0 INT8 decode variants are missing."""
     release = _load_module("fitq_a8_defaults_release_scope", RELEASE_SCOPE)
 
-    # Routed coordinator FITQ EXL3 package check: paired glmf, nemochonk_nano and nemochonk_flash, and glmf's slots.
+    # Paired glmf, nemochonk_nano and nemochonk_flash, and every slot class of qwen4moe, glmf and hy4f, fq5 and fq5p5 included.
     fitq_aot = _load_module("fitq_a8_defaults_slot_menus", ROOT / "python/tools/lib/_fitq_aot.py")
-    menus = fitq_aot.fitq_slot_classes("glmf")
-    glmf_slots = [("glmf", list(menu)) for name, menu in menus.items() if fitq_aot.fitq_slot_a8_decode("glmf", name)]
-    assert len(glmf_slots) == 3
+    slots = [(geometry, name, list(menu)) for geometry in fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES["coordinator"]
+             for name, menu in fitq_aot.fitq_slot_classes(geometry).items()]
+    assert "".join(name for geometry, name, _ in slots if geometry in ("glmf", "hy4f")) == "LMHX" * 2
     for geometry, bits in (("glmf", [4, 1046]), ("nemochonk_nano", [10325, 10235]), ("nemochonk_flash", [10325, 10235]),
-                           *glmf_slots):
+                           *((geometry, bits) for geometry, _, bits in slots)):
         missing_meta = {
             "geometry": geometry, "codebook": "fitq", "fitq_abi": 1,
             "files": {},
@@ -247,23 +247,12 @@ def test_release_scope_verifies_published_routed_fitq_a8_decode_variants():
         }
         release.check_default_fitq_routed_a8_decode(f"exl3-{geometry}-fitq", complete_meta, ["rtx-tp1"])
 
-    # fq5 pairs, slot class X and NemoChonk's slot packages do not require routed INT8 decode variants.
-    slot_x_meta = {
-        "geometry": "glmf", "codebook": "fitq", "fitq_abi": 1, "files": {},
-        "variants": [{"directory": "rtx-tp1/m1", "bits": list(menus["X"]), "activations": "a16", "fitq_abi": 1}],
-    }
-    release.check_default_fitq_routed_a8_decode("exl3-glmf-slotX-fitq", slot_x_meta, ["rtx-tp1"])
-    fq5_meta = {
-        "geometry": "glmf", "codebook": "fitq", "fitq_abi": 1, "files": {},
-        "variants": [{"directory": "rtx-tp1/m1", "bits": [4, 1035], "activations": "a16", "fitq_abi": 1}],
-    }
-    release.check_default_fitq_routed_a8_decode("exl3-glmf-k4q3k5-fitq", fq5_meta, ["rtx-tp1"])
-    slot_meta = {
-        "geometry": "nemochonk_nano", "codebook": "fitq", "fitq_abi": 1, "files": {},
-        "variants": [{"directory": "rtx-tp1/m1", "bits": [20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325],
-                      "activations": "a16", "fitq_abi": 1}],
-    }
-    release.check_default_fitq_routed_a8_decode("exl3-nemochonk_nano-slotL-fitq", slot_meta, ["rtx-tp1"])
+    # fq5 pairs, Hy4-flash's pairs and NemoChonk's slot packages have no routed INT8 decode.
+    for geometry, bits in (("glmf", [4, 1035]), ("hy4f", [4, 1046]), ("nemochonk_nano", list(fitq_aot.FITQ_SLOT_CLASSES["L"]))):
+        release.check_default_fitq_routed_a8_decode(f"exl3-{geometry}-fitq", {
+            "geometry": geometry, "codebook": "fitq", "fitq_abi": 1, "files": {},
+            "variants": [{"directory": "rtx-tp1/m1", "bits": bits, "activations": "a16", "fitq_abi": 1}],
+        }, ["rtx-tp1"])
 
 
 def _build_of(dense, families, monkeypatch, codes=()):

@@ -1895,10 +1895,10 @@ def test_grouped_package_options_reject_invalid_arguments(args):
         package_options({"exporter": "package_exl3_aot.py", "args": args})
 
 
-HY4F_SLOT_X_BITS = "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1035,10355,1046"
+SLOT_L_BITS = "20050,20075,20100,20125,20150,20175,2020,10325"
 
 
-@pytest.mark.parametrize("geometry,bits", [("qwen4moe", "10345,1035"), ("hy4f", "2020,2030"), ("hy4f", HY4F_SLOT_X_BITS)])
+@pytest.mark.parametrize("geometry,bits", [("qwen4moe", "10345,1035"), ("hy4f", "2020,2030"), ("nemochonk_nano", SLOT_L_BITS)])
 def test_fitq_int8_decode_rejects_unsupported_pairs_before_export(tmp_path, monkeypatch, geometry, bits):
     from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
     from scripts.tests.test_compare_sm_exports import _recorded_exl3

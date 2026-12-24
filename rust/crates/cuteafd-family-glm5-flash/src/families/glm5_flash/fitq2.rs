@@ -48,7 +48,7 @@ pub fn admit_local<'a>(
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
     let policy = policy.into();
     validate_geometry(&input)?;
-    let requests = rtx_requests(view, &input, package, policy)?;
+    let (requests, int8_codes) = rtx_requests(view, &input, package, policy)?;
     admit_rtx(
         view,
         input,
@@ -57,6 +57,7 @@ pub fn admit_local<'a>(
             devices,
             policy,
             requests,
+            int8_codes,
         },
         process,
     )
@@ -66,29 +67,37 @@ fn validate_geometry(input: &GlmfInputs<'_>) -> Result<()> {
     crate::shared::experts::service::glmf_fitq2::validate_geometry(input.cfg)
 }
 
+/// The scratch and output of the installed programs, and the expert codes their INT8 decode was checked for.
 fn rtx_requests(
     view: &CheckpointView,
     input: &GlmfInputs<'_>,
     package: &std::path::Path,
     policy: RoutedPrograms,
-) -> Result<Vec<(String, usize)>> {
+) -> Result<(Vec<(String, usize)>, Vec<usize>)> {
     use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
     use cuteafd_loader_io::Exl3Codebook;
     use cuteafd_loader_placement::{
         formats::fitq2::Fitq2RoutedPrograms, placement::rtx_onboard::routed_capacity_manifest,
+        plan::fitq_prefill::Policy,
     };
     let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
         input.prefill_rows,
         input.decode_rows,
     );
     let programs = routed_programs(view)?;
-    // Admission refuses these codes too. Asked before the package is read, the refusal names them and not a missing file.
-    check_decode_codes(view, policy.decode)?;
+    if programs.is_some_and(|programs| programs.abi().is_paired()) {
+        check_decode_codes(view, policy.decode, &[])?;
+    }
     let routed_policy = programs.map_or(policy, |p| p.rtx(policy.prefill, policy.decode));
     let rows_usize = usize::try_from(rows)?;
     let owners = routed::requests(package, input.gpus.len(), rows_usize, routed_policy)?.owners;
+    let mut int8_codes = Vec::new();
     if let Some(programs) = programs {
         let row_policy = Exl3RowPolicy::for_geometry(ExpertGeometry::GLM5_FLASH);
+        let codes: std::collections::BTreeSet<_> = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?
+            .into_values()
+            .flatten()
+            .collect();
         for capacity in routed_policy.capacities(row_policy, rows_usize)? {
             let meta =
                 routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, routed_policy)?;
@@ -96,6 +105,7 @@ fn rtx_requests(
             programs
                 .check_slot_export(&meta)
                 .with_context(|| format!("GLM Flash FITQ 2.0 routed export {export}"))?;
+            routed_policy.check_codes(capacity, &meta, codes.iter().copied())?;
             if let Fitq2RoutedPrograms::Paired(pair) = programs {
                 ensure!(
                     meta["bits"] == serde_json::json!(pair),
@@ -103,8 +113,11 @@ fn rtx_requests(
                 );
             }
         }
+        if policy.decode == Policy::Int8 {
+            int8_codes.extend(codes);
+        }
     }
-    Ok(owners)
+    Ok((owners, int8_codes))
 }
 
 /// Validate one explicit RTX prefix plus Spark TP suffix. Supply an RTX package
@@ -204,12 +217,12 @@ fn solve_split<'a>(
         spark_packages.len() == input.spark_ranks,
         "missing per-rank FITQ Spark package"
     );
-    let requests = if !needs_rtx {
+    let (requests, int8_codes) = if !needs_rtx {
         ensure!(
             rtx_package.is_none(),
             "unexpected RTX package without local expert layers"
         );
-        vec![]
+        Default::default()
     } else {
         rtx_requests(
             view,
@@ -237,6 +250,7 @@ fn solve_split<'a>(
         Rtx {
             devices,
             requests,
+            int8_codes,
             policy,
         },
         process,
@@ -319,7 +333,7 @@ pub fn load_local_with_mtp<'a>(
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
     let policy = policy.into();
     validate_geometry(&input)?;
-    let requests = rtx_requests(view, &input, package, policy)?;
+    let (requests, int8_codes) = rtx_requests(view, &input, package, policy)?;
     let ordinals = devices.iter().map(|d| d.id).collect::<Vec<_>>();
     let (admitted, plans, draft) = admit_rtx_with_mtp(
         view,
@@ -329,6 +343,7 @@ pub fn load_local_with_mtp<'a>(
             devices: &ordinals,
             policy,
             requests,
+            int8_codes,
         },
         process,
     )?;
@@ -1281,6 +1296,45 @@ mod tests {
         // Wrong slot class (L for M) and paired package both fail closed.
         assert!(bank_m.requests(pkg_l.path(), 80).is_err());
         assert!(bank_m.requests(pkg_paired.path(), 80).is_err());
+
+        // 3. INT8 decode asks the installed programs for the codes: class X's program has fq5 and fq5p5, class H's
+        //    refuses them by name, and 16 bits runs either way (#1193). fq6 and fq4 are the drafters of the published
+        //    4bpw-auto and 4bpw-cal-v5 packages, whose class H menu comes from the target's experts.
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_slot_a8_decode;
+        use cuteafd_loader_placement::plan::{fitq_decode::NoInt8, fitq_prefill::Policy};
+        let package = |class, program| -> Result<tempfile::TempDir> {
+            let dir = tempfile::tempdir()?;
+            write_rtx_slot_package(dir.path(), geometry, 1, class, order, [12, 0], "fp32", &[1, 80, 128], true, false)?;
+            write_rtx_slot_a8_decode(dir.path(), geometry, 1, [class, program], order)?;
+            Ok(dir)
+        };
+        let (h, h_with_x, x) = (package(SlotClass::H, SlotClass::H)?, package(SlotClass::H, SlotClass::X)?,
+            package(SlotClass::X, SlotClass::X)?);
+        for (codes, runs, refuses) in [
+            (&["fq6"][..], vec![&h, &h_with_x, &x], vec![]),
+            (&["fq4"], vec![&h, &h_with_x, &x], vec![]),
+            (&["fq4", "fq4p5", "fq5"], vec![&h_with_x, &x], vec![(&h, "fq5")]),
+            (&["fq4", "fq5", "fq5p5"], vec![&x], vec![]),
+        ] {
+            let (_dir, bank) = mount_native_mtp(codes)?;
+            assert_eq!(bank.abi(), Fitq2RoutedAbi::Slots);
+            for package in runs {
+                for rows in [1, 16, 64] {
+                    let [_, out] = bank.requests_for(package.path(), rows, Policy::Int8).with_context(|| format!("{codes:?}"))?;
+                    assert_eq!(out, rows * 4096 * 4, "{codes:?}");
+                }
+                // In 16 bits, fq4 and fq6 alone take the C6 programs, which a class X package doesn't have.
+                if codes.len() > 1 || package.path() != x.path() {
+                    bank.requests(package.path(), 80).with_context(|| format!("{codes:?} in 16 bits"))?;
+                }
+            }
+            for (package, code) in refuses {
+                let error = bank.requests_for(package.path(), 64, Policy::Int8).unwrap_err();
+                let NoInt8(why) = error.downcast_ref().context("auto needs a NoInt8 to fall back to 16 bits")?;
+                assert!(why.contains("slot class H") && why.contains(code), "{why}");
+                bank.requests(package.path(), 80)?;
+            }
+        }
         Ok(())
     }
 }

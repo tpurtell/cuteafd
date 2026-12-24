@@ -52,7 +52,8 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
     let worker = |sparks| WorkerIdentity::from_view(&alone, ExpertGeometry::HY4_FLASH, spark_topology::world(sparks)?, None);
     let layouts = [[1, 0], [1, 1], [1, 2], [1, 4], [2, 0], [2, 2]].map(|layout| (layout, fitq_decode::Request::AUTO));
     let int8 = [[1, 0], [1, 2], [2, 0]].map(|layout| (layout, fitq_decode::Request::CORE_INT8));
-    for ([gpus, sparks], decode) in layouts.into_iter().chain(int8) {
+    let both = [[1, 0], [2, 0]].map(|layout| (layout, fitq_decode::Request::INT8));
+    for ([gpus, sparks], decode) in layouts.into_iter().chain(int8).chain(both) {
         let at = format!("{gpus} RTX, {sparks} Sparks, decode {decode}");
         let report = plan(&installed, [gpus, sparks], decode)?;
         assert!(report.fits && report.executable(), "{at}: {:?}", report.hints);
@@ -62,9 +63,9 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
         let onboard = report.onboard_layers.context("no onboard count")? as usize;
         let attention = if gpus == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads };
         let rows = DenseRows { prefill: unit, decode: 64 };
-        // As `serve-hy4f` opens it.
+        // As `serve-hy4f` opens it: with the Sparks that hold experts, none if every layer is on the cards.
         let launch = Launch::open(&checkpoint, catalog.clone(), &LaunchRequest { programs: &installed.programs, gpus, attention,
-            sparks, rows, prefill: Request::Auto, decode, buckets: Default::default(), prefill_reply: cuteafd_core::spark_reply::requested().prefill(false) })?;
+            sparks: report.spark_expert_world(), rows, prefill: Request::Auto, decode, buckets: Default::default(), prefill_reply: cuteafd_core::spark_reply::requested().prefill(false) })?;
 
         let routed = catalog.cfg.routed_layers();
         let devices: Vec<i32> = (0..gpus as i32).collect();
@@ -89,6 +90,7 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
                 launch.dense.cards[gpu].scratch.as_ref().unwrap().packed_bytes()? as u64, "{at}, card {gpu}");
         }
 
+        assert_eq!(report.exl3_decode.as_ref(), Some(&launch.decode), "{at}");
         // Two cards hold every layer, so the plan starts no Spark.
         assert_eq!(spark_devices.len(), if gpus == 2 { 0 } else { sparks }, "{at}");
         assert_eq!(onboard == routed.len(), spark_devices.is_empty(), "{at}");

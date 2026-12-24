@@ -67,19 +67,17 @@ impl<'a> DraftBank<'a> {
     }
 
     fn routed_programs(&self, decode: Policy) -> Result<RoutedPrograms> {
-        if decode == Policy::Int8 {
-            fitq_decode::Decode {
-                core: Policy::Exact,
-                routed: Policy::Int8,
-            }
-            .check_tiers(self.tiers())?;
-        }
         match self.abi() {
-            Fitq2RoutedAbi::Paired => Ok(RoutedPrograms {
-                prefill: Policy::Exact,
-                decode,
-                c6_decode: false,
-            }),
+            Fitq2RoutedAbi::Paired => {
+                let routed = fitq_decode::Decode { core: Policy::Exact, routed: decode };
+                routed.check_tiers(self.tiers())?;
+                Ok(RoutedPrograms {
+                    prefill: Policy::Exact,
+                    decode,
+                    c6_decode: false,
+                })
+            }
+            // Which codes a slot package decodes in INT8 is for its installed programs to say (`requests_for`).
             Fitq2RoutedAbi::Slots => {
                 let slots = SlotPrograms::for_codes(self.tiers().iter().copied(), true)
                     .context("GLM Flash NextN slot draft codes")?;
@@ -133,6 +131,7 @@ impl<'a> DraftBank<'a> {
                 meta["output_dtype"] == "fp32",
                 "expected FP32 NextN token sums"
             );
+            programs.check_codes(capacity, &meta, self.tiers().iter().copied())?;
             Exl3Execution::validate_planned_residency(
                 &package.join(programs.export(capacity)),
                 layout,
