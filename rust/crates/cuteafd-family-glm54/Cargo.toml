@@ -27,6 +27,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["fs"] }
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-loader-glm54 = { path = "../cuteafd-loader-glm54", features = ["test-support"] }

@@ -223,12 +223,22 @@ pub struct Runtime<'r, 'a> {
     pub check_usage: &'r dyn Fn() -> Result<()>,
 }
 
+// Dense weights are mounted even when all routed layers live on Sparks.
+// Standalone tower and drafter pushes do not cover the main checkpoint.
+fn check_main_snapshot(snapshot: &std::path::Path) -> Result<()> {
+    ensure!(push::PushPolicy::for_snapshot(snapshot)? == push::PushPolicy::Mount,
+        "GLM-5.4 main snapshot {} requires SparkNest push, but group push for main weights is not implemented. \
+         Use a checkpoint outside the SparkNest namespace.", snapshot.display());
+    Ok(())
+}
+
 /// Plans the launch, loads it and hands it to `run`.
 pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>) -> Result<T> {
     // Refused before anything is loaded.
     let selections = selection_dump::shared(ID)?;
     if selections.is_some() && args.decode_graphs { return Err(super::selection::no_graphs()); }
     let view = args.attention.selected_view.clone().map_or_else(|| args.attention.select(&args.snapshot), Ok)?;
+    check_main_snapshot(view.snapshot())?;
     args.attention.validate_view(&view)?;
     crate::cli::publish_core_view(&view);
     cuteafd_bench::context::set_family(ID);
@@ -321,4 +331,28 @@ fn record(args: &EngineArgs, inventory: &RuntimeInventory, planned: &Planned) ->
         "graph_basis": { "basis": "bytes", "enabled": args.decode_graphs, "reserve_policy": planned.inputs.graph_reserve },
     }}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{setxattr, XattrFlags};
+
+    #[test]
+    fn main_snapshot_allows_only_ordinary_mounts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let snapshot = root.path().join("model");
+        std::fs::create_dir(&snapshot)?;
+        check_main_snapshot(&snapshot)?;
+
+        let identity = "user.sparknest.cluster";
+        setxattr(root.path(), identity, br#"{"me":"test"}"#, XattrFlags::empty())?;
+        let error = check_main_snapshot(&snapshot).unwrap_err();
+        assert!(error.to_string().contains("requires SparkNest push"), "{error:#}");
+
+        setxattr(root.path(), identity, b"broken", XattrFlags::empty())?;
+        let error = check_main_snapshot(&snapshot).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(push::PushStartupError::Namespace { .. })));
+        Ok(())
+    }
 }
