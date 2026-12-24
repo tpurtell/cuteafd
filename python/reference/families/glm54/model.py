@@ -36,6 +36,7 @@ CAST_LEDGER = Path(__file__).with_name("f32-cast-ledger.json")
 PREFIX = "model.language_model."
 EMBED, NORM, HEAD = PREFIX + "embed_tokens.weight", PREFIX + "norm.weight", "lm_head.weight"
 ROWS = 128
+SPAN = 1024  # key extent step of the attention tiles
 
 
 def sha256(path) -> str:
@@ -313,10 +314,11 @@ def step_forward(reference, config, step, module, rotary, hidden, carry):
 
 
 def causal_tiles(official):
-    """Official eager attention per 128-row query tile; each bank keeps the keys below the tile's end.
+    """Official eager attention per 128-row query tile over the keys below the next multiple of 1024.
 
-    A tile's shape depends only on its position, never on the window length. Cycle 1
-    passes two banks of the window's length side by side, still under one softmax.
+    A tile's shape depends only on its position, never on the window length, and the
+    banks are cut once per 1024 rows. Cycle 1 passes two banks of the window's length
+    side by side; every tile keeps both, still under one softmax.
     """
     def forward(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
         import torch
@@ -325,20 +327,24 @@ def causal_tiles(official):
         banks, rest = divmod(key.shape[-2], length)
         if module.training or dropout or rest or banks not in (1, 2) or attention_mask.shape[-1] != key.shape[-2]:
             raise ValueError("tiled attention expects masked, uncached inference")
-        outputs = []
-        for start in range(0, length, ROWS):
-            stop, extent = min(start + ROWS, length), start + ROWS
+        floor = torch.finfo(attention_mask.dtype).min
 
-            def keys(tensor, fill=0.0):
-                parts = tensor.split(length, dim=-2)
-                return torch.cat([F.pad(p[..., :extent, :], (0, 0, 0, extent - min(extent, length)), value=fill)
-                                  for p in parts], dim=-2)
-            floor = torch.finfo(attention_mask.dtype).min
-            mask = keys(attention_mask[..., start:stop, :].transpose(-1, -2), floor).transpose(-1, -2)
-            pad = ROWS - (stop - start)
-            result, _ = official(module, F.pad(query[..., start:stop, :], (0, 0, 0, pad)), keys(key), keys(value),
-                                 F.pad(mask, (0, 0, 0, pad), value=floor), scaling, dropout=0.0, **kwargs)
-            outputs.append(result[:, :stop - start])
+        def below(tensor, extent, fill=0.0):
+            parts = [part[..., :extent, :] for part in tensor.split(length, dim=-2)]
+            if extent > length:
+                parts = [F.pad(part, (0, 0, 0, extent - length), value=fill) for part in parts]
+            return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-2)
+        outputs = []
+        for first in range(0, length, SPAN):
+            keys, values = below(key, first + SPAN), below(value, first + SPAN)
+            masks = below(attention_mask[..., first:first + SPAN, :].transpose(-1, -2), first + SPAN, floor)
+            for start in range(first, min(first + SPAN, length), ROWS):
+                count = min(ROWS, length - start)
+                mask = masks[..., start - first:start - first + count].transpose(-1, -2)
+                result, _ = official(module, F.pad(query[..., start:start + count, :], (0, 0, 0, ROWS - count)),
+                                     keys, values, F.pad(mask, (0, 0, 0, ROWS - count), value=floor), scaling,
+                                     dropout=0.0, **kwargs)
+                outputs.append(result[:, :count])
         return torch.cat(outputs, dim=1), None
     return forward
 

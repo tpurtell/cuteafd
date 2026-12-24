@@ -5,16 +5,18 @@ official ``GlmLoopForConditionalGeneration`` loads it in F32 through its own wei
 conversion and runs whole; the adapter streams the same files layer by layer through
 ``layer_major``. Both sides must agree after every logical layer.
 
-Needs the pinned Transformers source on the path (families/glm54/model.py SOURCE_PINS);
-without it only the pure-Python tests run.
+Needs the pinned Transformers source (families/glm54/model.py SOURCE_PINS), which the
+third_party pin does not contain yet. CUTEAFD_GLM54_REFERENCE_PATH names it explicitly,
+with its newer huggingface-hub: <checkout>/src:<site directory>. Without the source the
+model tests skip; with the variable set a wrong source fails.
 """
 from __future__ import annotations
 
 import ast
-import contextlib
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -24,7 +26,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 REF = ROOT / "python/reference"
-sys.path.insert(0, str(REF))
+EXPLICIT = [p for p in os.environ.get("CUTEAFD_GLM54_REFERENCE_PATH", "").split(os.pathsep) if p]
+sys.path[:0] = [*EXPLICIT, str(REF)]
 
 import fidelity_windows
 from families.glm54 import model as glm
@@ -96,6 +99,8 @@ def official():
         glm.source_identity()
         from transformers.models.glm_loop import modeling_glm_loop
     except (ImportError, ValueError) as error:
+        if EXPLICIT:
+            raise
         pytest.skip(f"pinned GLM-5.4 Transformers source not on the path: {error}")
     return modeling_glm_loop
 
@@ -234,6 +239,33 @@ def run_adapter(family, windows, *, tiled, change=None):
     return outputs, logits
 
 
+@pytest.mark.parametrize("change", [None, "linears without fixed rows"])
+def test_tiles_do_not_depend_on_what_follows(family, monkeypatch, change):
+    """A longer text leaves the earlier rows bit-identical, as the runner's prefix gate demands.
+
+    One thread and multiples of 32 tokens: torch's CPU sigmoid and silu round the last
+    partial vector differently. Everything is selected, so no cutoff is involved.
+    """
+    import torch
+    monkeypatch.setattr(glm, "SPAN", 256)
+    monkeypatch.setattr(family.config, "index_topk", 1024)
+    if change:
+        import shape_invariant
+        monkeypatch.setattr(shape_invariant, "linear", shape_invariant._linear)
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        same = []
+        for short, long in ((96, 128), (512, 704)):
+            tokens = random_tokens(long, 9)
+            outputs, _ = run_adapter(family, [{"id": "long", "tokens": tokens}, {"id": "short", "tokens": tokens[:short]}],
+                                     tiled=True)
+            same += [torch.equal(a[:, :short], b) for a, b in zip(outputs["long"], outputs["short"])]
+    finally:
+        torch.set_num_threads(threads)
+    assert all(same) is (change is None)
+
+
 def error(a, b):
     return ((a - b).abs().max() / b.abs().max()).item()
 
@@ -243,9 +275,10 @@ LENGTHS = [9, 24, 25, 100, 128, 129, 300, 517]
 
 
 @pytest.mark.parametrize("tiled", [False, True])
-def test_every_logical_layer_matches_the_official_model(family, whole, tiled):
+def test_every_logical_layer_matches_the_official_model(family, whole, tiled, monkeypatch):
     """Several texts at once, each compared with its own whole-model forward: bit for bit without tiles."""
     import torch
+    monkeypatch.setattr(glm, "SPAN", 256)  # 300 and 517 tokens cross it
     windows = [{"id": f"w{n}", "tokens": random_tokens(n, n)} for n in LENGTHS]
     outputs, logits = run_adapter(family, windows, tiled=tiled)
     assert family.layers == 13 == whole.config.text_config.effective_num_hidden_layers

@@ -69,9 +69,11 @@ class Family:
         c = self.config
         heads, width = c.num_attention_heads, c.qk_head_dim + c.v_head_dim
         masks = 22 * tokens * tokens  # causal, window, selection and two-bank masks in F32, plus booleans
-        banks = 4 * tokens * heads * (2 * (c.qk_nope_head_dim + c.v_head_dim + c.qk_head_dim) + 2 * width)
+        # Both expanded banks, their concatenation, and the tiles' cut of it.
+        banks = 4 * heads * (tokens * (2 * (c.qk_nope_head_dim + c.v_head_dim + c.qk_head_dim) + 4 * width)
+                             + 2 * model.SPAN * width)
         queries = 4 * tokens * heads * (3 * c.qk_head_dim + 2 * c.v_head_dim)
-        tile = 4 * model.ROWS * tokens * (3 * 2 * heads + 3 * c.index_n_heads + 5)
+        tile = 4 * model.ROWS * (tokens + model.SPAN) * (3 * 2 * heads + 3 * c.index_n_heads + 5)
         routed = tokens * (12 * 4 * c.hidden_size + 16 * c.num_experts_per_tok * (c.n_routed_experts + 1))
         return masks + banks + queries + tile + routed
 
