@@ -77,7 +77,13 @@ fn stacked_int8_decode_and_its_scratch_are_part_of_the_plan() {
     assert_eq!(int8.cards[0].joined_bytes, 64 * 2 * 12_288 * 2);
     assert_eq!(int8.cards[0].stacks.len(), 78);
     assert!(int8.programs.iter().any(|name| name.contains("gate_up")));
-    let exact = package.resolve(1, EXACT, &programs).unwrap();
+    // A build without a stack is incomplete: it is refused, not run one matrix after the other.
+    let mut partial = programs.clone();
+    partial["families"]["dense_trellis_k6"]["a8_decode_stacks"].as_array_mut().unwrap().retain(|stack|
+        stack["output_widths"] != json!([12_288, 12_288]));
+    let error = package.resolve(1, INT8, &partial).unwrap_err().to_string();
+    assert!(error.contains("mlp.gate_proj and up_proj") && error.contains("in one launch"), "{error}");
+    let exact = package.resolve(1, EXACT, &partial).unwrap();
     assert!(exact.cards[0].joined_bytes == 0 && exact.cards[0].stacks.is_empty());
     assert!(!exact.programs.iter().any(|name| name.contains("_a8")));
     for core in [&int8, &exact] {
@@ -111,5 +117,7 @@ fn a_missing_int8_program_is_refused_by_tensor() {
     }
     let error = package.resolve(1, INT8, &programs).unwrap_err().to_string();
     assert!(error.contains("q_b_proj") && error.contains("no INT8 prefill program") && error.contains("77 more"), "{error}");
+    // `exact` alone would also ask for 16-bit experts, which GLM-5.4 refuses.
+    assert!(error.contains("EXL3_PREFILL=core:exact"), "{error}");
     package.resolve(1, EXACT, &programs).unwrap();
 }

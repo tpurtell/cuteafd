@@ -724,7 +724,7 @@ fn dense_shard_staging_matches_dense_trellis_outer_order_with_fitq2_transforms()
     let dummy_suh = vec![0u8; k * 2];
     let dummy_svh = vec![0u8; n * 2];
 
-    for marker in [4u32, FITQ_Q4K6 as u32] {
+    for marker in [2020u32, 10325, 2030, 10235, 4, FITQ_Q4K6 as u32] {
         let tbytes = tile_bytes(marker as usize);
         let src = patterned_bytes(marker as u64 + 7, "U32", (k / 16) * (n / 16) * tbytes);
         let mut pre_staged = vec![0u8; src.len()];
@@ -1280,14 +1280,16 @@ fn every_other_form_is_refused_by_name() {
     assert!(error.contains("lm_head.weight") && error.contains("no decoder for code \"fq3\""), "{error}");
 }
 
-/// Codes the engine knows in a dense core are the ones a head can have, and no others.
+/// The host BF16 head decoder covers a subset of the native dense programs.
 #[test]
-fn head_decoder_covers_the_dense_codes() {
+fn head_decoder_and_dense_program_coverage() {
     use crate::formats::exl3_storage::fitq_dense_code;
     for name in ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4",
         "fq4p5", "fq5", "fq5p5", "fq6"] {
         let marker = code(name).unwrap().0;
-        assert_eq!(rows::decodes(marker), fitq_dense_code(marker as usize), "{name}");
+        let host = matches!(name, "fq4" | "fq4p5" | "fq5" | "fq5p5" | "fq6");
+        assert_eq!(rows::decodes(marker), host, "{name}");
+        assert_eq!(fitq_dense_code(marker as usize), host || matches!(name, "fq2" | "fq2p5" | "fq3" | "fq3p5"), "{name}");
     }
     assert!(rows::decodes(8));
 }

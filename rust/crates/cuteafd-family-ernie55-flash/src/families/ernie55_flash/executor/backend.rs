@@ -3,7 +3,7 @@ use super::super::cache::{Placement, TargetPrefix};
 use super::{PairExecutor, startup};
 use crate::shared::{
     decode_graph::device::{Cycle, EventCycles},
-    prefill_packing::{self, Limits, MemberOutcome},
+    prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     bms_seal::call_units,
     prefill_pipeline::{Unit, UnitSegment},
     prefix::{HostCopyEngine, PrefixArgs, Toggle},
@@ -85,13 +85,14 @@ pub struct TargetBackend<'e, 'w, 'a> {
     graph_cycles: RefCell<Option<EventCycles<'a>>>,
     /// The MLA records are BMS pages: commits seal through every rank ([`Backend::bms_sealer`]).
     bms: bool,
+    packing: PackingMode,
 }
 impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
-    pub fn new(pair: &'e mut PairExecutor<'w, 'a>, fit: &'e Fit, owners: startup::StartupOwners) -> Self {
-        Self::from_target(Target::Pair(pair),fit,owners)
+    pub fn new(pair: &'e mut PairExecutor<'w, 'a>, fit: &'e Fit, owners: startup::StartupOwners, packing: PackingMode) -> Self {
+        Self::from_target(Target::Pair(pair), fit, owners, packing)
     }
-    pub fn for_spark(spark: &'e mut super::spark::SparkExecutor<'w,'a>, fit: &'e Fit, owners: startup::StartupOwners) -> Self {
-        Self::from_target(Target::Spark(spark),fit,owners)
+    pub fn for_spark(spark: &'e mut super::spark::SparkExecutor<'w,'a>, fit: &'e Fit, owners: startup::StartupOwners, packing: PackingMode) -> Self {
+        Self::from_target(Target::Spark(spark), fit, owners, packing)
     }
     /// Initialization alone owns this drain, including the graph-disabled
     /// path. The scheduler has not admitted any API request at this point.
@@ -104,11 +105,12 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
         Ok(())
     }
     pub fn admitted_fit(&self) -> &Fit { self.fit }
-    fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit, owners: startup::StartupOwners) -> Self {
+    fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit, owners: startup::StartupOwners, packing: PackingMode) -> Self {
         let library = target.ranks()[0].stream.device.library;
         let bms = target.ranks()[0].cache.mla_format().is_bms();
         Self {
             bms,
+            packing,
             target: RefCell::new(target),
             fit,
             preweight: owners.preweight,
@@ -465,6 +467,10 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
         ensure!(offset == rows, "ERNIE scoring coverage differs");
         Ok(Some(ScoreLogits::Recorded))
     }
+    fn coordinator_packed_cap(&self) -> Result<Option<usize>> {
+        Ok(self.packing.unattested_route_cap())
+    }
+
     /// BMS pages never pack: a packed member resuming mid-page would straddle its page.
     fn packed_limits(&self) -> Option<Limits> {
         (!self.bms).then(|| self.limits())
@@ -480,7 +486,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
                 .iter()
                 .map(|s| (s.start, s.tokens.len()))
                 .collect::<Vec<_>>(),
-            &self.limits(),
+            &self.checked_packed_limits()?.context("ERNIE packing disabled")?,
         )?;
         let rows = segments
             .last()

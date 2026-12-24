@@ -5,16 +5,36 @@
 use super::{
     dense::{DenseCore, DensePrecision},
     routed::{self, RoutedBank, RoutedRequest},
+    programs::{lists, Purpose, Twins, LIVE},
     step::StepShape,
     Catalog, ContextLayout, LayerPlan, StepLayout, StepPrograms,
 };
+use crate::plan::GLM54;
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
 use cuteafd_loader_placement::placement::{inventory::ProgramSet, SparkWorkingSet};
 use cuteafd_loader_placement::plan::{checkpoint::CheckpointView, fitq_decode, fitq_prefill::{self, Policy}};
-use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_placement::serving_capacity::{prefill_waves::PrefillLimits, WeightArenaLayout};
+use cuteafd_loader_plan::plan::Family;
 use std::path::Path;
 use std::sync::Arc;
+
+/// What a prefill call may be cut into. The plan and the server both ask here, so that they come to the same units: with BMS
+/// records one is in flight at a time, by default and at most, because the engine has only one table of open pages for units.
+pub fn prefill_limits(kv: MlaKvLayout, waves: Option<u64>) -> Result<PrefillLimits> {
+    let limits = Family::prefill_limits(&GLM54);
+    if !kv.is_bms() { return Ok(limits); }
+    ensure!(waves.is_none_or(|waves| waves <= 1), "GLM-5.4 prefills one unit at a time with {kv} KV, not {} (#1252); set PREFILL_WAVES=1 or leave it out",
+        waves.unwrap_or(1));
+    Ok(PrefillLimits { max_waves: 1, ..limits })
+}
+
+/// A graph is made for a bucket of rows, and the programs with open pages have no version that counts its rows on the card.
+pub fn check_decode_graphs(kv: MlaKvLayout, on: bool) -> Result<()> {
+    ensure!(!(on && kv.is_bms()), "GLM-5.4 decodes without graphs with {kv} KV: DECODE_GRAPHS=off");
+    Ok(())
+}
 
 /// The context that a launch is built for: all positions of the model, or as many as `requested`; 0 asks for none in particular.
 pub fn context(longest: usize, requested: usize) -> Result<usize> {
@@ -24,6 +44,7 @@ pub fn context(longest: usize, requested: usize) -> Result<usize> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct LaunchRequest<'a> {
+    pub purpose: Purpose,
     /// The installed `PROGRAMS.json`; the experts' programs lie beside it.
     pub programs: &'a Path,
     /// SMs of each card. Their number is the number of cards.
@@ -94,9 +115,17 @@ impl Launch {
             sparks: request.sparks, rows: shape.most_rows(), decode_rows: shape.decode_rows, prefill: request.prefill,
             decode: request.decode })?;
         let plan = LayerPlan::new(&catalog.cfg);
-        let steps = StepPrograms::resolve(&catalog.cfg, &programs, request.sms, shape.decode_rows)?;
         let precision = request.precision();
-        let dense = DenseCore::resolve(&catalog, view, &programs, &shape, precision)?;
+        let resolve = |twins| Ok::<_, anyhow::Error>((StepPrograms::resolve_with(&catalog.cfg, &programs, request.sms, shape.decode_rows, twins)?,
+            DenseCore::resolve_with(&catalog, view, &programs, &shape, precision, twins)?));
+        // A list with only some of the twins is a build that lacks the others: it is refused by their names.
+        let planned = if request.purpose == Purpose::Serve || lists(&programs, |name| name.starts_with("glm54_") && name.ends_with(LIVE)) { None }
+            else { Some(resolve(Twins::Planned)?) };
+        let (steps, dense) = match planned.filter(|(steps, dense): &(StepPrograms, DenseCore)| !lists(&programs, |name| name.ends_with(LIVE)
+            && (steps.names.contains(name) || dense.programs.contains(name)))) {
+            Some(planned) => planned,
+            None => resolve(Twins::Listed)?,
+        };
         Ok(Self { view: view.clone(), catalog, plan, shape, precision, dense, steps, bank })
     }
 
@@ -200,3 +229,6 @@ fn rising(staged: &[(usize, RoutedLayerStaging)]) -> Vec<&RoutedLayerStaging> {
     staged.sort_by_key(|(layer, _)| *layer);
     staged.into_iter().map(|(_, plan)| plan).collect()
 }
+
+#[cfg(test)]
+mod tests;

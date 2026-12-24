@@ -101,23 +101,22 @@ pub(super) fn layout(
     let (total, free) = layout::recipe_host_memory(opts)?;
     let entries = opts.prefix_entries("lfm3");
     let enabled = opts.host_cache_bytes != Some(0);
-    let marks = cuteafd_core::prefix::mark_slots_with_host(
-        slots as u64,
-        entries,
-        host_geom.mark_bytes,
-        opts.mimo_prefix_mark_bytes,
-        enabled,
-    );
     let host_prefix = if entries == 0 || !enabled {
         None
     } else {
         let chunk = host_geom.chunk_bytes();
         let quota = host_geom
             .resolve(opts.host_cache_bytes, context, slots as u64, total, chunk)
-            .context("LFM3 host prefix quota overflows")?;
-        ensure!(quota > 0, "LFM3 host prefix quota resolves to zero");
-        Some((quota, chunk.min(quota)))
+            .context("LFM3 host prefix quota")?;
+        (quota > 0).then(|| (quota, chunk.min(quota)))
     };
+    let marks = cuteafd_core::prefix::mark_slots_with_host(
+        slots as u64,
+        entries,
+        host_geom.mark_bytes,
+        opts.mimo_prefix_mark_bytes,
+        host_prefix.is_some(),
+    );
     let host_headroom = cuteafd_loader_placement::placement::reserve::host(total, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR);
     let (_, (plan, baseline)) = graph_selection.solve(&launch, |selection| {
         let mut programs = selected.clone();

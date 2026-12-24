@@ -19,6 +19,7 @@ use cuteafd_loader_hy4::{families::hy4_flash::admission, families::hy4_flash::ad
 use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::PrefillShape, placement::planner::Phase, placement::planner::Receipt, placement::planner::Recipe, placement::planner::ResolvedPlan, placement::ArchContext, placement::AttentionPlacement, placement::Onboard, plan::Checkpoint};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_hy4::families::hy4_flash::{fitq2::{dense::DenseRows, launch::{Launch, LaunchRequest}}, records::KvFormats};
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{self, Policy, Request, ROUTED_DECODE_ROWS}};
 use super::fitq2::experts::CardExperts;
 use std::{
     collections::BTreeMap,
@@ -52,9 +53,13 @@ pub struct ServeArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with on the cards (`auto`: INT8). Sparks and decode run at 16 bits.
+    /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with (`auto`: INT8 on the cards and on Sparks when the package ships INT8 programs).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    /// `EXL3_DECODE`: what decode and verify steps of a FITQ 2.0 package run in (`auto`: INT8 in the
+    /// dense core and in the experts, each where the launch and the build have it, else 16 bits).
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
+    pub exl3_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     #[arg(long, default_value_t = 0)]
     pub device: i32,
     #[arg(long)]
@@ -101,7 +106,7 @@ pub struct ServeArgs {
     pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub prefill_waves: Option<u8>,
-    /// `exact` needs an attested coordinator route cap, which Hy4 does not report yet.
+    /// `exact` prefills each request alone, keeping the configured prefill waves.
     #[arg(long, value_enum, default_value = "unrestricted")]
     pub prefill_packing: crate::shared::prefill_packing::PackingMode,
     /// Optional explicit path to `exl3-hy4f-k45-mul1/rtx-tp{1,2}` package directory.
@@ -555,11 +560,65 @@ fn reconcile_runtime_inventory(
     Ok(())
 }
 
+/// What `EXL3_DECODE=auto` comes to for this launch: the core in INT8, and the experts where the launch and the build can.
+/// A planned fallback reaches the server as `core:int8,rtx:exact` or `exact`, with the plan's reason. That is `auto`'s
+/// own answer; without a reason, 16 bits were asked for by name.
+fn decode_default(launch: &Launch) -> Result<fitq_decode::Decode> {
+    if launch.decode.fallback_reason().is_some() { return Ok(launch.decode.decode); }
+    let routed = launch.bank.auto_card_decode(&launch.view, launch.dense.rows.decode)?;
+    Ok(fitq_decode::Decode { core: Policy::Int8, routed })
+}
+
+/// Only the final placement tells us whether the cards' checked expert programs actually run.
+/// Older EXL3 checkpoints have no FITQ launch and run at 16 bits in both phases.
+fn publish_activations(launch: Option<&Launch>, requested: Request, rtx: bool, sparks: bool) -> Result<()> {
+    let core = launch.map_or(Policy::Exact, |l| l.dense.modes.prefill);
+    let card = launch.map_or(Policy::Exact, |l| l.bank.programs.prefill);
+    let spark = launch.map_or(Policy::Exact, |l| l.bank.spark_prefill);
+    let (prefill, default) = fitq_prefill::reported(requested, |request| {
+        let Some(launch) = launch else { return Ok(vec![]) };
+        let auto = request != requested;
+        let mut parts = vec![("core", if auto { request.fitq_core() } else { core })];
+        if rtx {
+            let policy = if auto && requested.routed() == Request::Exact {
+                launch.bank.auto_card_prefill(&launch.view, launch.dense.rows.decode)?
+            } else { card };
+            parts.push(("rtx", policy));
+        }
+        if sparks {
+            let policy = if auto && requested.routed() == Request::Exact {
+                launch.bank.auto_spark_prefill(&launch.view, launch.dense.rows.decode)?
+            } else { spark };
+            parts.push(("sparks", policy));
+        }
+        Ok(parts)
+    })?;
+    cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &default);
+    let decode = launch.map_or(fitq_decode::Decode::EXACT, |l| l.decode.decode);
+    let default = launch.map_or(Ok(fitq_decode::Decode::EXACT), decode_default)?;
+    cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), &default.to_string());
+
+    let core = if core.is_int8() { "INT8 (all rows)" } else { "A16" };
+    let experts = |active: bool, policy: Policy| {
+        if !active { "unused".to_owned() }
+        else if policy.is_int8() { format!("INT8 above {ROUTED_DECODE_ROWS} rows, A16 otherwise") }
+        else { "A16".to_owned() }
+    };
+    let rtx_experts = experts(rtx, card);
+    let spark_experts = experts(sparks, spark);
+    if let Some(missing) = launch.filter(|_| rtx).and_then(|l| l.bank.missing_card_a8.as_deref()) {
+        tracing::warn!(%requested, %prefill, core, %rtx_experts, %spark_experts, missing = %missing.display(),
+            "EXL3 prefill: auto fell back to 16-bit RTX experts because the build lacks INT8 programs");
+    } else {
+        tracing::info!(%requested, %prefill, core, %rtx_experts, %spark_experts, "EXL3 prefill");
+    }
+    Ok(())
+}
+
 pub async fn run(mut args: ServeArgs) -> Result<()> {
     ensure!(cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?.is_none(),
         "Hy4 MUL1 prefill qualification is restricted to the golden runners");
     cuteafd_core::concurrency::validate("hy4_flash", args.max_sequences as u64)?;
-    args.prefill_packing.require_unrestricted("Hy4-flash")?;
     ensure!(
         args.token_io.embed_placement == EmbedPlacement::Gpu && args.token_io.token_select == SelectPlacement::Device,
         "Hy4-flash serving requires GPU embedding and device token selection"
@@ -651,6 +710,9 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let model = cuteafd_loader_hy4::plan::families::hy4_flash::Model::open(&checkpoint)?;
             let catalog = model.fitq2.is_none().then(|| cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
                 &view, cuteafd_loader_hy4::FAMILIES)).transpose()?;
+            if model.fitq2.is_none() {
+                worker_args.exl3_decode.check_checkpoint(&checkpoint.snapshot, "hy4_flash", None)?;
+            }
             let replies = cuteafd_core::spark_reply::requested();
             // The programs of a FITQ 2.0 package, checked before anything is loaded.
             let launch = model.fitq2.clone().map(|catalog| {
@@ -663,9 +725,12 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     sparks: worker_args.peers.len(),
                     rows: DenseRows { prefill: usize::try_from(prefill.unit_rows)?, decode: decode_rows },
                     prefill: worker_args.exl3_prefill,
+                    decode: worker_args.exl3_decode,
+                    buckets: worker_args.decode_graph_buckets.into(),
                     prefill_reply: replies.prefill(false),
                 })
             }).transpose()?;
+            if let Some(launch) = &launch { launch.decode.log(worker_args.exl3_decode); }
             let experts = match (&launch, &catalog) {
                 (Some(launch), _) => Experts::Fitq2(launch),
                 (None, Some(catalog)) => Experts::Exl3(catalog),
@@ -994,6 +1059,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let onboard_count = admitted.onboard;
             let onboarded_layers = routed_layers[..onboard_count].to_vec();
             if onboarded_layers.len() != checked_layers { card_experts = check_cards(&admitted, &onboarded_layers)?; }
+            publish_activations(launch.as_ref(), worker_args.exl3_prefill, onboard_count > 0, onboard_count < routed_layers.len())?;
             let pool_tokens = admitted.solved.pool_tokens;
             let chosen_pages = usize::try_from(pool_tokens / admitted.solved.pool_page_rows)?;
             let served_context = usize::try_from(admitted.solved.served_context())?;
@@ -1201,8 +1267,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .value("speculator", if worker_args.dfly2 == Some(true) { "dfly2" } else { "off" })
                 .publish();
 
-            let backend = Hy4Backend::new(engine, served_context, unit_rows, host, &worker_args.snapshot,
-                media.preparer.is_some())?;
+            let backend = Hy4Backend::new(engine, served_context, unit_rows,
+                worker_args.prefill_packing, host, &worker_args.snapshot, media.preparer.is_some())?;
             let mut image = media.preparer.clone();
             let mut health = media.encoder.health_handle();
             backend.enable_expert_usage();
@@ -1324,6 +1390,123 @@ mod tests {
     }
 
     #[test]
+    fn prefill_log_and_fidelity_settings_use_the_admitted_programs() -> anyhow::Result<()> {
+        use super::{publish_activations, AttentionPlacement, Checkpoint, DenseRows, Launch, LaunchRequest, Request};
+        use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, Catalog};
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+        use std::sync::{Arc, Mutex};
+        use tracing::{span::{Attributes, Id, Record}, Event, Level, Metadata, Subscriber};
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<(Level, String)>>>);
+        impl Subscriber for Log {
+            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Vec::new();
+                event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    fields.push(format!("{}={value:?}", field.name()));
+                });
+                self.0.lock().unwrap().push((*event.metadata().level(), fields.join(" ")));
+            }
+        }
+        let report = |launch: Option<&Launch>, requested, rtx, sparks, prefill: &str, decode: &str, level| {
+            let log = Log::default();
+            let (result, settings) = cuteafd_bench::context::capture_resolved(|| tracing::subscriber::with_default(
+                log.clone(), || publish_activations(launch, requested, rtx, sparks)));
+            result.unwrap();
+            settings.assert_resolved();
+            assert_eq!(settings.0, [("exl3-prefill".into(), prefill.into()), ("exl3-decode".into(), decode.into())]);
+            let lines = log.0.lock().unwrap();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].0, level);
+            lines[0].1.clone()
+        };
+        let line = report(None, Request::Auto, true, false, "exact", "exact", Level::INFO);
+        assert!(line.contains("A16") && !line.contains("INT8"), "{line}");
+
+        let dir = tempfile::tempdir()?;
+        let installed = fixture::install(dir.path(), |_| None);
+        let checkpoint = Checkpoint::open_view(&installed.view)?;
+        let catalog = Arc::new(Catalog::open(&installed.view)?);
+        let open = |prefill, buckets| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest {
+            programs: &installed.programs, gpus: 1, attention: AttentionPlacement::Heads, sparks: 2,
+            rows: DenseRows { prefill: 1024, decode: 64 }, prefill, decode: Default::default(),
+            buckets, prefill_reply: cuteafd_core::SparkReplyFormat::Bf16,
+        });
+        let decode = "core:int8,rtx:exact";
+        let launch = open(Request::Auto, BucketsMode::Auto)?;
+        let line = report(Some(&launch), Request::Auto, true, true, "int8", decode, Level::INFO);
+        assert!(line.contains("INT8 (all rows)") && line.contains("rtx_experts=INT8 above 128 rows")
+            && line.contains("spark_experts=INT8 above 128 rows"), "{line}");
+        let bucketed = open(Request::Auto, BucketsMode::On)?;
+        report(Some(&bucketed), Request::Auto, true, false, "int8", "exact", Level::INFO);
+
+        // A partial bank refuses auto. Reporting what auto would do must still let exact start.
+        let card = launch.bank.card_dir();
+        std::fs::remove_dir_all(card.join("m1024-a8"))?;
+        assert!(card.join("m256-a8/v41_exl3.json").is_file());
+        let error = format!("{:#}", open(Request::Auto, BucketsMode::Auto).unwrap_err());
+        assert!(error.contains("only some") && error.contains("rtx-tp1/m1024-a8/v41_exl3.json"), "{error}");
+        let exact = open(Request::Exact, BucketsMode::Auto)?;
+        report(Some(&exact), Request::Exact, true, false, "exact", decode, Level::INFO);
+
+        std::fs::remove_dir_all(card.join("m256-a8"))?;
+        let launch = open(Request::Auto, BucketsMode::Auto)?;
+        let line = report(Some(&launch), Request::Auto, true, false, "core:int8,rtx:exact", decode, Level::WARN);
+        assert!(line.contains("rtx-tp1/m256-a8/v41_exl3.json"), "{line}");
+        report(Some(&launch), Request::Auto, false, true, "int8", decode, Level::INFO);
+        report(Some(&open(Request::Exact, BucketsMode::Auto)?), Request::Exact, true, true, "exact", decode, Level::INFO);
+        Ok(())
+    }
+
+    /// A launch that sets nothing shows no changed decode option, and 16 bits asked for by name do (#1193).
+    #[test]
+    fn the_decode_default_is_what_auto_runs() -> anyhow::Result<()> {
+        use super::{decode_default, AttentionPlacement, Checkpoint, DenseRows, Launch, LaunchRequest, Request};
+        use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, Catalog};
+        use cuteafd_loader_placement::{plan::fitq_decode, serving_capacity::decode_graph_buckets::BucketsMode};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let installed = fixture::install(dir.path(), |_| None);
+        let checkpoint = Checkpoint::open_view(&installed.view)?;
+        let catalog = Arc::new(Catalog::open(&installed.view)?);
+        let open = |sparks, decode_rows, decode: &str| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest {
+            programs: &installed.programs, gpus: 1, attention: AttentionPlacement::Heads, sparks,
+            rows: DenseRows { prefill: 1024, decode: decode_rows }, prefill: Request::Auto,
+            decode: decode.parse::<fitq_decode::Request>().unwrap(),
+            buckets: BucketsMode::Auto, prefill_reply: cuteafd_core::SparkReplyFormat::Bf16,
+        });
+        let check = |sparks, rows, auto: &str, others: &[&str]| -> anyhow::Result<()> {
+            let launch = open(sparks, rows, "auto")?;
+            assert_eq!((launch.decode.decode.to_string(), decode_default(&launch)?.to_string()), (auto.into(), auto.into()));
+            for asked in others {
+                let launch = open(sparks, rows, asked)?;
+                assert_eq!(launch.decode.decode.to_string(), *asked);
+                assert_eq!(decode_default(&launch)?.to_string(), auto, "{sparks} Sparks, {rows} rows, {asked}");
+            }
+            Ok(())
+        };
+        check(0, 64, "int8", &["int8", "exact", "core:int8,rtx:exact", "core:exact,rtx:int8"])?;
+        check(2, 64, "core:int8,rtx:exact", &["exact", "core:int8,rtx:exact"])?;
+        check(0, 128, "core:int8,rtx:exact", &["exact"])?;
+
+        // A build with only some of the programs refuses auto; exact starts and shows as a changed option.
+        let card = open(0, 64, "exact")?.bank.card_dir();
+        std::fs::remove_dir_all(card.join("m16-a8-decode"))?;
+        assert!(open(0, 64, "auto").is_err());
+        assert_eq!(decode_default(&open(0, 64, "exact")?)?, fitq_decode::Decode::INT8);
+        for capacity in [1, 64] { std::fs::remove_dir_all(card.join(format!("m{capacity}-a8-decode")))?; }
+        check(0, 64, "core:int8,rtx:exact", &["exact"])?;
+        Ok(())
+    }
+
+    #[test]
     fn serve_hy4f_cli_and_resolved_seam_match() -> anyhow::Result<()> {
         let argv = [
             "cuteafd",
@@ -1362,6 +1545,7 @@ mod tests {
             let prefill = args.prefill()?;
             let decode_rows = args.resolved_decode_rows(2)?;
             assert_eq!(decode_rows, 32);
+            super::publish_activations(None, args.exl3_prefill, true, false)?;
             cuteafd_bench::context::ResolvedSettings::default()
                 .value("decode-rows", decode_rows)
                 .value("dfly2", args.dfly2 == Some(true))
@@ -1389,7 +1573,9 @@ mod tests {
         }
         let base = ["cuteafd", "serve-hy4f", "--snapshot", "/not-opened", "--native-lib", "/not-opened.so",
             "--decode-rows", "256", "--dfly2=true", "--max-sequences", "64"];
-        for extra in [&["--attention-placement", "heads"][..], &["--split-device", "1", "--attention-placement", "context"][..]] {
+        // Both packing modes must reach decode validation before opening the checkpoint.
+        for extra in [&["--attention-placement", "heads"][..],
+            &["--split-device", "1", "--attention-placement", "context", "--prefill-packing", "exact"][..]] {
             let crate::cli::Commands::ServeHy4f(args) = crate::cli::Cli::try_parse_from(base.iter().chain(extra))?.command
                 else { anyhow::bail!("not serve-hy4f") };
             let error = super::run(args).await.unwrap_err();
@@ -1399,8 +1585,8 @@ mod tests {
     }
 
     #[test]
-    fn serve_hy4f_accepts_unrestricted_packing_and_refuses_exact_by_name() -> anyhow::Result<()> {
-        use crate::shared::prefill_packing::PackingMode;
+    fn serve_hy4f_exact_prefills_queued_requests_alone() -> anyhow::Result<()> {
+        use crate::shared::{prefill_packing::PackingMode, prefill_share::{Chunk, PrefillQueue}};
         let base = ["cuteafd", "serve-hy4f", "--snapshot", "/model", "--native-lib", "/lib.so"];
         for (extra, mode) in [(&[][..], PackingMode::Unrestricted),
             (&["--prefill-packing", "unrestricted"][..], PackingMode::Unrestricted),
@@ -1408,9 +1594,22 @@ mod tests {
             let crate::cli::Commands::ServeHy4f(args) =
                 crate::cli::Cli::try_parse_from(base.iter().chain(extra))?.command else { anyhow::bail!("not serve-hy4f") };
             assert_eq!(args.prefill_packing, mode);
-            let checked = args.prefill_packing.require_unrestricted("Hy4-flash");
-            assert_eq!(checked.is_ok(), mode == PackingMode::Unrestricted);
-            if let Err(error) = checked { assert!(error.to_string().contains("PREFILL_PACKING=exact")); }
+            let unit = usize::try_from(args.prefill()?.unit_rows)?;
+            let cap = args.prefill_packing.unattested_route_cap().unwrap_or(unit);
+            let mut queue = PrefillQueue::new(0.0);
+            queue.push(16);
+            queue.push(32);
+            let mut groups = Vec::new();
+            let finished = queue.round_packed_excluding(cap, 2, &Default::default(), |&rows| Some(rows),
+                |_, _| true, |group| {
+                    groups.push(group.len());
+                    group.iter().map(|_| Ok(Chunk::Done)).collect()
+                });
+            assert_eq!(finished.len(), 2);
+            match mode {
+                PackingMode::Unrestricted => assert_eq!(groups, [2]),
+                PackingMode::Exact => assert_eq!(groups, [1, 1]),
+            }
         }
         Ok(())
     }
@@ -1463,6 +1662,7 @@ mod tests {
     fn shared_scheduler_owns_lanes_and_typed_readiness() {
         let source = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
         assert!(source.contains("scheduler::schedule("));
+        assert!(source.contains("worker_args.prefill_packing"));
         assert!(source.contains("Checkpoint::open_view(&view)?"));
         assert!(source.contains("context::set_family(\"hy4_flash\")"));
         assert!(source.contains("shared::serve::forward_initialization("));

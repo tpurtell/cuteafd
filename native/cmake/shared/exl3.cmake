@@ -253,9 +253,9 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   list(LENGTH CUTEAFD_EXL3_FAMILY_TIERS tier_count)
   # Pre-C6 pins register the same tier markers but decode a different weight layout.
   # Only add the clamped A8 siblings of GLM Flash and Hy4-flash with the native routed decoder and
-  # FP32 row scales. The package retains A16 for exact prefill and decode.
-  if(CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
-     AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
+  # FP32 row scales (on both SM120 coordinator and SM121 Spark). The package retains A16 for exact
+  # prefill and decode.
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
      AND NOT CUTEAFD_EXL3_FAMILY_TAG STREQUAL "4q4k6"
      AND tier_count EQUAL 2
      AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"
@@ -265,14 +265,15 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
   endif()
-  # Mirror FITQ_A8_DECODE_GEOMETRIES and FITQ_SLOT_A8_DECODE_GEOMETRIES in python/tools/lib/_fitq_aot.py.
-  # The selection list can also include dense-only families. GLM-5.4's experts decode in no other way.
-  # SM121 ships both the paired and slot INT8 decode programs. The coordinator
-  # uses slot INT8 decode only for Qwen4 MoE and GLM-5.4. Neither kernel supports fq5/fq5p5.
-  if((CUTEAFD_EXL3_GEOMETRY STREQUAL "glm" OR (CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE
-         AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|nemochonk_nano|nemochonk_flash)$"))
-     AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)"
-     AND (CUTEAFD_EXL3_ROLE STREQUAL "spark" OR CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glm)$" OR tier_count EQUAL 2))
+  # The paired routed INT8 decode kernel has no fq5 or fq5p5 form; the slot kernel has one in class X (#1193). Slot
+  # packages of NemoChonk wait on paired 2x RTX whole-step measurements, and pairs of Hy4-flash have no engine path.
+  # The Sparks have it for glm (GLM-5.4) alone, whose experts decode in no other way; the other families' wait on #1105.
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
+     AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "glm"
+          OR (CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
+              AND ((tier_count GREATER 2 AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|hy4f)$")
+                   OR (tier_count EQUAL 2 AND NOT CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f"
+                       AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)")))))
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-a8-decode)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-a8-decode")
   endif()

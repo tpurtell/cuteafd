@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -150,6 +151,87 @@ def test_fitq_inventory_checks_tiers_and_int8_siblings(release):
     release.check_fitq_package(package, metadata, contract, ["tp1-rank0"], "expert")
     with pytest.raises(ValueError, match="wrong Qwen4 FITQ tiers"):
         release.check_fitq_package(package, metadata, contracts["qwen4moe:exl3-kfq34-fitq"], ["tp1-rank0"], "expert")
+
+
+@pytest.mark.parametrize("role", ("coordinator", "expert"))
+@pytest.mark.parametrize("item, complete", (("qwen4moe:exl3-kfq2fq3-fitq", True), ("qwen4moe:exl3-kfq2fq3-fitq", False),
+                                            ("glmf:exl3-k4q4k6-fitq", False)))
+def test_a_fitq_package_needs_every_16_bit_program_and_all_files_of_each_program(release, tmp_path, item, complete, role):
+    """A complete release and a build for named configs check a package in different ways; the engine reads the same
+    files (#1257)."""
+    contract = release.qwen4_fitq_packages(ROOT)["qwen4moe:exl3-kfq2fq3-fitq"]
+    layout = "rtx-tp1" if role == "coordinator" else "tp1-rank0"
+    entry = dict(name="files", family="files", programs=[], experts=[item], spark_experts=[item], spark_count=1, dual=False,
+                 spark_layouts={item: ["tp1-rank0"]}, context_split=False, audio=False)
+    if complete:
+        entry["fitq_packages"] = {item: contract}
+    path = tmp_path / "lib/exl3" / ("exl3-" + item.replace(":exl3-", "-"))
+    variants, files = [], {}
+    for program, extra in (*((f"m{rows}", {}) for rows in release.EXL3_CAPACITIES), ("m1024-a8", dict(schedule="a8")),
+                           *((f"m{rows}-a8-decode", dict(schedule="a8-decode", activations="a8")) for rows in (1, 16, 64))):
+        variants.append(dict(directory=f"{layout}/{program}", bits=contract["bits"], codebook="fitq", fitq_abi=1, **extra))
+        for name in ("v41_exl3.json", "trellis_lut.bin", "libcuteafd_exl3.so", "routes/v41_exl3_routes.json",
+                     "routes/libv41_exl3_routes.so"):
+            file = path / layout / program / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"x")
+            files[f"{layout}/{program}/{name}"] = dict(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
+    manifest = dict(schema="cuteafd.exl3-package.v1", role="spark" if role == "expert" else role, codebook="fitq", fitq_abi=1,
+                    geometry=item.split(":")[0], variants=variants, files=files)
+
+    def check(present, listed=variants):
+        (path / "manifest.json").write_text(json.dumps({**manifest, "files": present, "variants": listed}))
+        release.check_inventory(tmp_path, role, [entry], symbols=set())
+
+    check(files)
+    assert len(files) == 5 * 13
+    for gone in files:
+        with pytest.raises(ValueError, match="entry files .*missing FITQ 2.0 program files .*" + re.escape(gone)):
+            check({name: record for name, record in files.items() if name != gone})
+    for rows in release.EXL3_CAPACITIES:
+        gone = f"{layout}/m{rows}"
+        with pytest.raises(ValueError, match=rf"entry files .*missing (16-bit FITQ 2.0 programs|required variants) \['{gone}'\]"):
+            check({name: record for name, record in files.items() if not name.startswith(gone + "/")},
+                  [variant for variant in variants if variant["directory"] != gone])
+
+
+@pytest.mark.parametrize("role", ("coordinator", "expert"))
+def test_an_int8_only_package_needs_every_int8_program_and_no_16_bit_one(release, tmp_path, role):
+    """GLM-5.4's experts have no 16-bit programs, so the check above would refuse a whole package and pass a partial one."""
+    packager, registry = release.expert_packager(ROOT), release.scopes_module(ROOT)._load_fitq_aot_registry()
+    assert release.FITQ_INT8_ONLY_GEOMETRIES == registry.FITQ_SLOT_ONLY_GEOMETRIES == ("glm",)
+    name, menu = next(iter(registry.fitq_slot_classes("glm").items()))
+    item = f"glm:exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"
+    layout = "rtx-tp1" if role == "coordinator" else "tp1-rank0"
+    exports = packager["slot_exports"]("glm", "spark" if role == "expert" else role, 128, name, release.EXL3_CAPACITIES)
+    programs = [f"m{capacity}-{schedule}" for capacity, schedule, _ in exports]
+    assert len(programs) == 8 and all("-a8" in program for program in programs)
+    entry = dict(name="files", family="files", programs=[], experts=[item], spark_experts=[item], spark_count=1, dual=False,
+                 spark_layouts={item: ["tp1-rank0"]}, context_split=False, audio=False)
+    path = tmp_path / "lib/exl3" / ("exl3-" + item.replace(":exl3-", "-"))
+
+    def check(programs, files=release.FITQ_PROGRAM_FILES, geometry="glm"):
+        variants, records = [], {}
+        for program in programs:
+            variants.append(dict(directory=f"{layout}/{program}", bits=list(menu), codebook="fitq", fitq_abi=1,
+                                 schedule="a8-decode" if program.endswith("decode") else "a8", activations="a8"))
+            for file in files:
+                target = path / layout / program / file
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"x")
+                records[f"{layout}/{program}/{file}"] = dict(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
+        (path / "manifest.json").write_text(json.dumps(dict(
+            schema="cuteafd.exl3-package.v1", role="spark" if role == "expert" else role, codebook="fitq", fitq_abi=1,
+            geometry=geometry, variants=variants, files=records)))
+        release.check_inventory(tmp_path, role, [entry], symbols=set())
+
+    check(programs)
+    for gone in programs:
+        with pytest.raises(ValueError, match=rf"entry files .*missing (INT8 FITQ 2.0 programs|required variants) \['{layout}/{gone}'\]"):
+            check([program for program in programs if program != gone])
+    for gone in release.FITQ_PROGRAM_FILES:
+        with pytest.raises(ValueError, match="entry files .*missing FITQ 2.0 program files .*" + re.escape(gone)):
+            check(programs, [file for file in release.FITQ_PROGRAM_FILES if file != gone])
 
 
 def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):
@@ -455,35 +537,9 @@ def test_dense_glimmer_fitq_requires_abi_without_experts(release, tmp_path):
         release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
     manifest["families"]["dense_trellis_k6"]["fitq_abi"] = 1
     path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="missing glimmer FITQ dense row_policies"):
+    # Which programs it lacks: test_fitq_a8_decode_defaults.py removes them one at a time.
+    with pytest.raises(ValueError, match="lacks dense INT8 decode programs that its families need: glimmer"):
         release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
-    manifest["families"]["dense_trellis_k6"]["row_policies"] = [{
-        "shape": "glimmer_q", "codebook": "fitq_q4k6",
-        "a8_decode_input": "trellis_input_k6656_fitq_q4k6_a8_decode",
-        "a8_decode_program": "trellis_glimmer_q_fitq_q4k6_a8_decode",
-    }]
-    path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="missing glimmer FITQ dense INT8 decode programs"):
-        release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
-    manifest["programs"].extend([
-        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_input_k6656_fitq_q4k6_a8_decode"},
-        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode"},
-    ])
-    path.write_text(json.dumps(manifest))
-    release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
-    # When live twins are exported for glimmer, a8_decode *_live twins are also required.
-    manifest["programs"].append(
-        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_live"}
-    )
-    path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="missing glimmer FITQ dense INT8 decode live twin"):
-        release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
-    manifest["programs"].extend([
-        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_input_k6656_fitq_q4k6_a8_decode_live"},
-        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live"},
-    ])
-    path.write_text(json.dumps(manifest))
-    release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
 
 
 def test_cal_v5_offline_placement_matches_release_registry(release, tmp_path, monkeypatch):

@@ -16,6 +16,7 @@ use cuteafd_loader_placement::plan::fitq_decode::Request;
 /// requires a single stripe and all experts resident on RTX.
 pub fn check_decode(request: Request, rows: usize, sparks: bool) -> Result<()> {
     request.check_dense_rows(rows)?;
+    request.opt_in().check_routed_rows(rows)?;
     if request.opt_in().routed == Policy::Int8 {
         request.opt_in().check_shape(rows, sparks)?;
     }
@@ -56,17 +57,6 @@ pub fn stack_key<T: Eq>(matrices: &[([usize; 2], usize, &str, Option<T>)]) -> Re
     Ok(Some(A8StackKey::new(k, widths, bits, book).context("invalid GLM Flash INT8 stack geometry")?))
 }
 
-/// The BF16 input rotation plane is idle during INT8 decode. Borrow it for
-/// the joined output until the strided copies on this stream have consumed it.
-pub fn cover_stack(layout: &mut ProjectionScratchLayout, key: &A8StackKey, scratch: usize) -> Result<()> {
-    layout.cover_a8_decode_stack(layout.rows.min(FITQ_A8_DECODE_MAX_ROWS), key.output(), scratch)?;
-    let joined = layout.rows.checked_mul(key.output()).and_then(|n| n.checked_mul(2))
-        .context("GLM Flash joined output overflow")?;
-    let rotated = layout.extents.get_mut("rotated").context("missing GLM Flash rotation plane")?;
-    *rotated = (*rotated).max(joined);
-    layout.bytes()?;
-    Ok(())
-}
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +205,8 @@ impl CoreCharges {
         }
         let mut fused_keys = BTreeSet::new();
         let mut a8_bytes = BTreeMap::new();
+        let mut prefill_keys = BTreeSet::new();
+        let mut prefill_programs = cuteafd_loader_placement::plan::fitq_programs::Int8Programs::default();
         let mut decode_bytes = BTreeMap::new();
         const NEED_INT8: &str = "GLM Flash INT8 decode requires CUTEAFD_FITQ_A8_DECODE=glmf; set EXL3_DECODE=exact";
         let mut mul1_fused_head = false;
@@ -267,14 +259,18 @@ impl CoreCharges {
             }
             // FITQ A8 prefill: a separate typed bundle, never part of the exact chain's names.
             if fitq_prefill.dense() && !is_head && weight.codebook.is_fitq() {
-                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(manifest, weight.shape[1], weight.shape[0],
-                    side, weight.width(), book, unit.max(decode_rows))?
-                    .with_context(|| format!("int8 prefill: the package has no FITQ A8 prefill program for {} \
-                        ({book} K{} N{} side {side}); use placement inputs exported with the A8 ABI or set EXL3_PREFILL=exact",
-                        weight.stem, weight.shape[1], weight.shape[0]))?;
-                a8_bytes.insert((weight.shape[1], weight.shape[0], side, weight.width(), book), bundle.scratch);
-                programs.extend(bundle.programs);
+                let key = (weight.shape[1], weight.shape[0], side, weight.width(), book);
+                if prefill_keys.insert(key) {
+                    if let Some(bundle) = prefill_programs.dense_prefill(manifest, key, unit.max(decode_rows))? {
+                        a8_bytes.insert(key, bundle.scratch);
+                        programs.extend(bundle.programs);
+                    }
+                }
             }
+        }
+        if !prefill_keys.is_empty() {
+            ensure!(prefill_programs.prefill()?, "int8 prefill: the package has no FITQ A8 prefill programs for \
+                GLM Flash; use placement inputs exported with the A8 ABI or set EXL3_PREFILL=exact");
         }
         let entries = manifest["programs"].as_array().context("Flash K6 manifest programs")?;
         let lookup = |name: &str| -> Result<usize> {
@@ -391,7 +387,8 @@ impl CoreCharges {
             for key in &stacks[rank] {
                 let stack = package_a8_stack(manifest, key, decode_rows.min(FITQ_A8_DECODE_MAX_ROWS))
                     .context(NEED_INT8)?.context(NEED_INT8)?;
-                cover_stack(decode.as_mut().context("missing GLM Flash decode slot")?, key, stack.scratch)?;
+                let slot = decode.as_mut().context("missing GLM Flash decode slot")?;
+                slot.cover_joined_a8_decode_stack(slot.rows, key.output(), stack.scratch)?;
                 programs.extend(stack.programs);
             }
             let prefill = if mul1_prefill.as_ref().is_some_and(|owner| owner.precision == Precision::A8) {

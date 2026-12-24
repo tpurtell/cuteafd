@@ -24,6 +24,10 @@ pub fn config() -> serde_json::Value {
 }
 
 pub fn fixture(dir: &Path) -> Result<()> {
+    fixture_with_block(dir, None)
+}
+
+pub(super) fn fixture_with_block(dir: &Path, block: Option<Option<u64>>) -> Result<()> {
     let mut root = config();
     let cfg = Config::parse(&root)?;
     let shapes = inventory(&cfg);
@@ -50,7 +54,7 @@ pub fn fixture(dir: &Path) -> Result<()> {
         .iter()
         .map(|p| (p.sign_in.as_str(), p.shape[1], p.layer, 0))
         .collect::<Vec<_>>();
-    generate_sparse_checkpoint(dir, 1, 52, None, &signs, &linears, &exacts);
+    generate_sparse_checkpoint(dir, 1, 52, block, &signs, &linears, &exacts);
     let path = dir.join("config.json");
     let generated: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     root["quantization_config"] = generated["quantization_config"].clone();

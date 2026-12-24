@@ -40,11 +40,15 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from reference_precision import configure_reference_precision  # noqa: E402
 
 EPS = 1e-5
 
@@ -217,6 +221,7 @@ class Drafter:
 
 def mini_fixture(draft: Path, target: Path, out: Path, device: str):
     """Real checkpoint oracle on deterministic, fixed BF16 context inputs."""
+    precision = configure_reference_precision()
     model = Drafter(draft, target, device)
     assert model.inkling
     out.mkdir(parents=True, exist_ok=True)
@@ -234,7 +239,7 @@ def mini_fixture(draft: Path, target: Path, out: Path, device: str):
             logits = F.linear(h[1:], model.lm_head[:model.valid_vocab]).float()
             logits.cpu().numpy().tofile(out / f"logits-{anchor}.bin")
             result.append(dict(anchor=anchor, tokens=tokens, features=features))
-        (out / "meta.json").write_text(json.dumps(dict(rows=rows, results=result)))
+        (out / "meta.json").write_text(json.dumps(dict(rows=rows, results=result, precision=precision)))
 
 
 def parse_positions(spec: str) -> list[int]:
@@ -265,6 +270,7 @@ def main() -> None:
     if args.golden is None or args.positions is None:
         parser.error("--golden and --positions are required without --mini-fixture")
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    precision = configure_reference_precision()
     drafter = Drafter(args.draft, args.target, args.device)
     tokens = torch.frombuffer(bytearray((args.golden / "tokens.bin").read_bytes()), dtype=torch.int32)
     hidden_size = drafter.cfg["hidden_size"]
@@ -299,7 +305,7 @@ def main() -> None:
     truth = [[int(tokens[p + 1 + i]) if p + 1 + i < len(tokens) else -1 for i in range(drafter.block - 1)]
              for p in positions]
     accepted = [next((i for i, (d, t) in enumerate(zip(ds, ts)) if d != t), len(ds)) for ds, ts in zip(drafts, truth)]
-    (args.out / "meta.json").write_text(json.dumps({"positions": positions, "accepted_vs_tokens": accepted,
+    (args.out / "meta.json").write_text(json.dumps({"precision": precision, "positions": positions, "accepted_vs_tokens": accepted,
         "mean_accepted": sum(accepted) / len(accepted)}, indent=1))
     print(f"{len(positions)} anchors, mean accepted prefix vs golden tokens {sum(accepted) / len(accepted):.2f}")
 

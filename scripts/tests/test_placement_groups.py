@@ -1,4 +1,5 @@
 """Private, CPU-only group publication. Historical inputs are independent parity evidence."""
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import fcntl
@@ -11,10 +12,11 @@ import shutil
 import subprocess
 import sys
 import time
+from unittest.mock import MagicMock
 
 import pytest
 
-from scripts.lib.placement_groups import assembly, catalog, identity, normalizer, records, store
+from scripts.lib.placement_groups import assembly, catalog, declarations, identity, normalizer, recipes, records, sources, store
 from scripts.tests.test_kernel_records import generic_job
 from scripts.lib.placement_parity_receipt import archive_spec
 
@@ -73,9 +75,12 @@ def test_dense_union_and_package_owners():
     assert not dense.shared_codebooks([f for f in families if f != "nemochonk"]).get(("hy4f_gate_dsa_tp2", 6))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
     packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k4q4k6-fitq", "kfq2fq3-fitq")}
+    hy4f = [name for name in assigned if name.startswith("exl3/exl3-hy4f-") and name.endswith("-fitq")]
+    assert [assigned[name] for name in hy4f] == ["hy4"]  # slot class X (#1187)
     # GLM-5.4's experts: slot classes M (3 bits) and H (4 bits).
-    slots = {name for name in assigned if name.startswith("exl3/exl3-glm-kfq0p5")}
-    assert len(slots) == 2 and {assigned[name] for name in slots} == {"glm"}
+    glm = [name for name in assigned if name.startswith("exl3/exl3-glm-kfq0p5")]
+    assert [assigned[name] for name in glm] == ["glm", "glm"]
+    slots = hy4f + glm
     assert len(assigned) == 30 + len(packages) + len(slots)
     assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys(packages, "qwen")
     assert assigned["fp8/fp8-nemochonk_nano"] == "nemochonk"
@@ -83,21 +88,122 @@ def test_dense_union_and_package_owners():
     assert assigned["exl3/exl3-v41_dspark-k34-mul1"] == "v41"
 
 
-def test_dense_recipe_lists_glm54_int8_decode_alone():
-    pytest.importorskip("cutlass")
-    from scripts.lib.placement_groups import declarations
+def _int8_decode_of_recipe(dense, recipe):
+    """(needed, listed) INT8 decode programs per dense family that has any, as (matrix, codebook) pairs."""
+    listed = {(row["input_features"], row["output_features"], row["sharded_side"], row.get("bits", 6), row["codebook"])
+              for row in recipe["row_policies"] if "a8_decode_program" in row}
+    result = {}
+    for family in dense.FITQ_A8_DECODE_FAMILIES:
+        if family in recipe["architectures"]:
+            needed = {(item[1], item[2], item[3], dense._bits(item), book) for item in dense.shapes_for((family,))
+                      if dense._runs_a8(item[0]) for book in dense._codebooks(item[0], dense._bits(item))
+                      if dense._is_fitq_codebook(book)}
+            result[family] = needed, needed & listed
+    return result
 
+
+def test_placement_requests_dense_int8_decode_for_the_families_of_the_regular_build():
     args = JOBS["all"][0][2]
-    assert declarations.a8_decode_families(args) == ("glm54",)
-    assert declarations.a8_decode_families(["--geometry", "glm54"]) == ()
     dense, families = _dense()
-    plain, decode = catalog.dense_recipe(dense, families), catalog.dense_recipe(dense, families, ("glm54",))
-    assert "a8_decode_stacks" not in plain
-    assert {row["stack"] for row in decode["a8_decode_stacks"]} == {
-        "dense_gate_up_stack", "dense_gate_up_stack_tp2", "shared_gate_up_stack", "shared_gate_up_stack_tp2"}
-    added = [new for old, new in zip(plain["row_policies"], decode["row_policies"], strict=True) if new != old]
-    keys = {(item[1], item[2], item[3]) for item in dense.shapes_for(["glm54"])}
-    assert added and all((row["input_features"], row["output_features"], row["sharded_side"]) in keys for row in added)
+    assert set(declarations.a8_decode_families(args)) == set(dense.FITQ_A8_DECODE_DEFAULT_FAMILIES) & set(families)
+    assert declarations.a8_decode_families(["--dense-trellis-families", "glm"]) == ()
+    with pytest.raises(ValueError, match="missing or repeated catalog option --fitq-a8-decode-families"):
+        declarations.a8_decode_families(["--fitq-a8-decode"])
+    dsv4 = _module("grouped_dsv4_args", "python/tools/aot/export_b12x_dsv4_aot.py")
+    parsed = dsv4.parse_args(["--output-dir", "unused", *args])
+    assert parsed.fitq_a8_decode and tuple(parsed.fitq_a8_decode_families.split(",")) == declarations.a8_decode_families(args)
+
+
+def test_dense_recipe_has_all_int8_decode_programs_of_every_family(monkeypatch):
+    """Families share matrix shapes: with one of them missing from the list, it finds a part of its programs."""
+    # The recipe only names the programs. Their factories need the compiler, which a CPU host doesn't have.
+    for name in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
+    dense, families = _dense()
+    decode = declarations.a8_decode_families(JOBS["all"][0][2])
+    plain, recipe = catalog.dense_recipe(dense, families), catalog.dense_recipe(dense, families, decode)
+    assert "a8_decode_stacks" not in plain and not any("a8_decode_program" in row for row in plain["row_policies"])
+    # The INT8 programs are added; nothing else of the recipe changes.
+    names = ("a8_decode_input", "a8_decode_program")
+    assert [{k: v for k, v in row.items() if k not in names} for row in recipe["row_policies"]] == plain["row_policies"]
+    assert {k: v for k, v in recipe.items() if k not in ("row_policies", "a8_decode_stacks")} == {
+        k: v for k, v in plain.items() if k != "row_policies"}
+    found = _int8_decode_of_recipe(dense, recipe)
+    assert set(found) == set(decode) and all(needed and needed == listed for needed, listed in found.values())
+    stacks = {stack["core_program"] for stack in recipe["a8_decode_stacks"]}
+    for family in decode:
+        assert {stem for stem, *_ in dense.A8_DECODE_STACKS[family]} == {
+            stack["stack"] for stack in recipe["a8_decode_stacks"] if stack["core_program"].startswith(f"trellis_{family}_")}
+    assert len(stacks) == len(recipe["a8_decode_stacks"])
+    # NemoChonk without Hy4-flash: 10 of Hy4-flash's 38 programs, a build that it refuses.
+    without = catalog.dense_recipe(dense, families, tuple(family for family in decode if family != "hy4f"))
+    needed, listed = _int8_decode_of_recipe(dense, without)["hy4f"]
+    assert (len(needed), len(listed)) == (38, 10)
+
+
+def test_no_int8_decode_program_of_the_catalog_can_go_missing(monkeypatch):
+    """Every INT8 decode program that the exporter makes for the placement families, removed one at a time."""
+    for name in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
+    dense, families = _dense()
+    decode, header = declarations.a8_decode_families(JOBS["all"][0][2]), {"row_policies": dense.row_policies(families)}
+    dense.add_fitq_a8_decode(work := [], header, families, a8_families=decode)
+    int8 = [item[1] for item in work]
+    recipe = dict(architectures=families, **header)
+    fields = ("native_program", "native_input", "output_program", "input_mix_program", "a8_program", "a8_input_program",
+              "fused_program", "fused_f32_program")
+    regular = {row[field] for row in recipe["row_policies"] for field in fields if field in row}
+    assert len(set(int8)) == len(int8) and not regular & set(int8) and dense.QWEN4MOE_JOINED_ACT in int8
+    recipe["static_row_policies"] = static = dense.static_row_policies(families)
+    regular |= {row[field] for row in static for field in fields if field in row}
+
+    def split(names):
+        # The programs as the exporter names them; `split` reads nothing else of them here.
+        manifest = dict(schema=1, capability=[12, 0], sparkinfer_revision=LOCK["revision"], capacities={},
+                        families={"dense_trellis_k6": recipe}, family_capacities={},
+                        programs=[dict(name=f"dense_trellis_k6_{name}", family="dense_trellis_k6", op="trellis_linear",
+                                       labels=[f"dense_trellis_k6_{name}"]) for name in names])
+        return normalizer.split("all", manifest, LOCK["revision"], LOCK["source_tree_sha256"], recipe)
+
+    split([*regular, *int8])
+    for name in int8:
+        with pytest.raises(ValueError, match=f"missing dense program {name}$"):
+            split([*regular, *(other for other in int8 if other != name)])
+
+
+def test_group_worker_loads_the_int8_decode_kernels_before_it_seals_its_sources():
+    from scripts.lib.placement_groups.compiler import _generic_dependencies
+
+    # The factories of the INT8 decode programs import their kernels only when they compile.
+    factories = (ROOT / "third_party/sparkinfer/b12x/integration/cuteafd/trellis_linear.py").read_text()
+    kernels = {node.module for item in ast.parse(factories).body
+               if isinstance(item, (ast.FunctionDef, ast.ClassDef)) and "a8_decode" in item.name
+               for node in ast.walk(item) if isinstance(node, ast.ImportFrom)}
+    assert kernels == {"b12x.gemm.trellis_linear._fitq_a8_decode"}
+    assert kernels <= set(_generic_dependencies(
+        {"owner": "shared-core", "name": "all/programs/shared-core/dense_trellis_k6"}))
+
+
+def test_declarations_accept_stacks_only_with_the_int8_decode_option(monkeypatch):
+    monkeypatch.setattr(declarations.normalizer, "split", lambda *_: ("layout", {}))
+    base = ["--decode-rows", "64", "--prefill-rows", "4096", "--max-context", "1048576", "--dense-trellis-families", "hy4f"]
+    option = ["--fitq-a8-decode", "--fitq-a8-decode-families", "hy4f"]
+    manifest = dict(capacities=dict(decode_rows=64, prefill_rows=4096, max_context=1048576),
+                    families=dict(dense_trellis_k6={}), programs=[])
+    plain = dict(architectures=["hy4f"], row_policies=[])
+    stacked = dict(plain, a8_decode_stacks=[])
+
+    def accept(args, dense):
+        jobs = dict(all=[["programs", "export_b12x_dsv4_aot.py", args]], v4=[])
+        trees = dict(engine=sources.Tree({
+            recipes.JOBS: sources.File("100644", json.dumps(jobs).encode()),
+            sources.LOCK: sources.File("100644", json.dumps(LOCK).encode())}))
+        return declarations._generic(trees, "all", manifest, dense)
+
+    assert accept(base, plain) == accept(base + option, stacked) == ("layout", [])
+    for args, dense in ((base, stacked), (base + option, plain), (base + option, dict(stacked, other=[]))):
+        with pytest.raises(ValueError, match="missing or inconsistent shared dense recipe"):
+            accept(args, dense)
 
 
 def _archive(root, digest):
@@ -547,7 +653,7 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     expected_owners = set(catalog.FAMILIES)
     if "fp8/fp8-nemochonk_nano" not in {j[0] for j in JOBS["all"][1:]}:
         expected_owners.remove("nemochonk")
-    for owner in ("ling3", "ergo"):
+    for owner in ("ling3", "ergo", "glm54"):
         if set(catalog.FAMILIES[owner]).isdisjoint(PROGRAM_GEOMETRIES):
             expected_owners.remove(owner)
     assert {g.job.owner for g in groups} == expected_owners
@@ -1053,6 +1159,18 @@ def test_every_program_a_dense_policy_names_is_in_the_catalog():
         split(names[1:3], ergo, ergo)
     with pytest.raises(ValueError, match="Ergo static policies differ"):
         split(names[:3], dict(architectures=["ergo"], row_policies=[]), ergo)
+
+    # INT8 decode: the programs of a matrix, and those of a stack.
+    int8 = dict(architectures=["hy4f"], row_policies=[dict(policy, a8_decode_input="int8_in", a8_decode_program="int8_core")],
+                a8_decode_stacks=[dict(stack="pair", input_program="stack_in", core_program="stack_core", output_program="stack_out")])
+    int8_names = [*names[:3], "int8_in", "int8_core", "stack_in", "stack_core", "stack_out"]
+    split(int8_names, int8, int8)
+    for name in int8_names[3:]:
+        with pytest.raises(ValueError, match=f"missing dense program {name}"):
+            split([other for other in int8_names if other != name], int8, int8)
+    for key in ("row_policies", "a8_decode_stacks"):
+        with pytest.raises((KeyError, ValueError)):
+            split(int8_names, int8, dict(int8, **{key: []}))
 
     # Non-V4.1 fused MUL1 dense decode programs (`mul1_programs`) obey the exact same bijection.
     dense_mul1 = dict(
@@ -1769,8 +1887,68 @@ def test_immutable_tree_reads_linked_payload_once_per_walk(tmp_path, pair, monke
     assert len(opened) == 4
 
 
+@pytest.mark.parametrize("args", [
+    ["--role", "coordinator", "--fitq-a8-decode", "--fitq-a8-decode"],
+    ["--role", "coordinator", "--unknown"],
+    ["--role", "spark", "--fitq-a8-decode"],
+])
+def test_grouped_package_options_reject_invalid_arguments(args):
+    from scripts.lib.placement_groups.native_packages import package_options
+
+    with pytest.raises(ValueError, match="coordinator package"):
+        package_options({"exporter": "package_exl3_aot.py", "args": args})
+
+
+SLOT_L_BITS = "20050,20075,20100,20125,20150,20175,2020,10325"
+
+
+@pytest.mark.parametrize("geometry,bits", [("qwen4moe", "10345,1035"), ("hy4f", "2020,2030"), ("nemochonk_nano", SLOT_L_BITS)])
+def test_fitq_int8_decode_rejects_unsupported_pairs_before_export(tmp_path, monkeypatch, geometry, bits):
+    from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
+    from scripts.tests.test_compare_sm_exports import _recorded_exl3
+
+    package = _module("grouped_invalid_decode", "python/tools/aot/package_exl3_aot.py")
+    extra = ["--role", "coordinator", "--geometry", geometry, "--capacities", "128",
+             "--bits", bits, "--codebook", "fitq", "--fitq-a8-decode"]
+    options = package_options({"exporter": "package_exl3_aot.py", "args": extra})
+    monkeypatch.setattr(package, "profiles_for_role", lambda *_: pytest.fail("selected a profile before validation"))
+    with pytest.raises(ValueError, match="--fitq-a8-decode requires"):
+        next(exl3_variants(package, geometry, options))
+    with pytest.raises(ValueError, match="--fitq-a8-decode requires"):
+        _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+
+
+def test_group_worker_loads_the_slot_kernels_before_it_seals_its_sources():
+    """#1187: the slot kernels import each other only when they compile; the worker names all of them up front."""
+    kernels = ROOT / "third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16"
+    siblings = {path.stem for path in kernels.glob("*.py")}
+
+    def imports(tree, deferred):
+        functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        inside = {id(node) for function in functions for node in ast.walk(function)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and (id(node) in inside) == deferred:
+                names = [node.module.split(".")[0]] if node.module else [alias.name for alias in node.names]
+                yield from (name for name in names if name in siblings)
+
+    trees = {name: ast.parse((kernels / f"{name}.py").read_text()) for name in siblings}
+    compiler = ast.parse((ROOT / "scripts/lib/placement_groups/compiler.py").read_text())
+    setup, = (node for node in compiler.body if isinstance(node, ast.FunctionDef) and node.name == "_setup")
+    loaded = {alias.name for node in ast.walk(setup) if isinstance(node, ast.ImportFrom)
+              and node.module == "b12x.moe._shared.kernels.w4a16" for alias in node.names}
+    pending = list(loaded)
+    while pending:  # what those modules import at their top is loaded with them
+        for name in imports(trees[pending.pop()], deferred=False):
+            if name not in loaded:
+                loaded.add(name)
+                pending.append(name)
+    slots = {name for name in loaded if name.startswith("fitq2_slots")}
+    assert {"fitq2_slots", "fitq2_slots_a16_decode", "fitq2_slots_ws_a16_host", "fitq2_slots_ws_a8_host"} <= slots
+    assert {name for slot in slots for name in imports(trees[slot], deferred=True)} <= loaded
+
+
 def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch):
-    from scripts.lib.placement_groups.native_packages import exl3_variants
+    from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
     from scripts.tests.test_compare_sm_exports import _recorded_exl3
 
     package = _module("grouped_exl3", "python/tools/aot/package_exl3_aot.py")
@@ -1778,11 +1956,11 @@ def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch)
         if exporter != "package_exl3_aot.py":
             continue
         baseline = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
-        args = dict(zip(extra[::2], extra[1::2], strict=True))
+        args = package_options({"exporter": exporter, "args": extra})
         actual = []
         for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(
                 package, args["--geometry"], args):
-            assert "slot_class" in options or options.pop("compile_only") is True
+            assert options.pop("compile_only", None) is (None if "slot_class" in options else True)
             actual.append((f"{profile}/m{rows}{suffix}", json.dumps(
                 [width, experts, rows, topk, dtype, list(bits), options], sort_keys=True)))
         assert actual == baseline, name
@@ -1802,6 +1980,32 @@ def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch)
             actual.append((f"{profile}/m{rows}{suffix}", json.dumps(
                 [width, experts, rows, topk, dtype, list(bits), options], sort_keys=True)))
         assert actual == baseline, geom
+
+
+@pytest.mark.parametrize("geometry", ["nemochonk_nano", "nemochonk_flash", "qwen4moe"])
+def test_grouped_fitq_q_a8_matches_shipped_activation_and_routing(tmp_path, monkeypatch, geometry):
+    from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
+    from scripts.tests.test_compare_sm_exports import _recorded_exl3, _shipped_exl3
+
+    package = _module("grouped_fitq_q_a8", "python/tools/aot/package_exl3_aot.py")
+    extra = ["--role", "coordinator", "--geometry", geometry, "--capacities", "128,256",
+             "--bits", "2020,2030", "--codebook", "fitq", "--fitq-q-a8"]
+    args = package_options({"exporter": "package_exl3_aot.py", "args": extra})
+    grouped = []
+    for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(package, geometry, args):
+        if suffix != "-a8":
+            continue
+        assert rows == 256 and options.pop("compile_only") is True
+        if geometry == "qwen4moe":
+            assert "activation" not in options and "routing" not in options
+        else:
+            assert options["activation"] == "clamped_relu2" and options["routing"] == "packed"
+        grouped.append(json.dumps([width, experts, rows, topk, dtype, list(bits), options], sort_keys=True))
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+    shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
+    assert grouped
+    assert sorted(grouped) == sorted(spec for name, spec in recorded if name.endswith("-a8"))
+    assert sorted(grouped) == sorted(spec for spec in shipped if json.loads(spec)[-1].get("activations") == "a8")
 
 
 def test_pinned_miss_cannot_install_a_different_group(tmp_path, pair):

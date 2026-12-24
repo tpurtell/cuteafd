@@ -509,6 +509,8 @@ pub fn glmf_tp2_fixture(layers: usize, local: std::ops::Range<usize>, lanes: usi
 pub mod fixtures;
 #[cfg(any(test, feature = "test-support"))]
 pub mod host;
+#[cfg(any(test, feature = "test-support"))]
+pub mod recorded;
 
 #[cfg(test)]
 mod tests {

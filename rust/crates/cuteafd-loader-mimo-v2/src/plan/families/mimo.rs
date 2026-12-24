@@ -211,8 +211,10 @@ impl Family for MiMo {
     }
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
         use Component::*;
+        if name.starts_with("lm_head.") {
+            return Some(TensorRole::new(LmHead));
+        }
         match name {
-            "lm_head.weight" => return Some(TensorRole::new(LmHead)),
             "model.embed_tokens.weight" => return Some(TensorRole::new(Embedding)),
             "model.norm.weight" => return Some(TensorRole::new(Norm)),
             _ => {}

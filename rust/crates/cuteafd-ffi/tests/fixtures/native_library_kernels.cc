@@ -824,6 +824,24 @@ extern "C" int32_t cuteafd_glm_dflash_attention(const void* q, const void* k_blo
   return 0;
 }
 
+// 64-wide heads with the cache in FP8 take their operands and compute nothing. The block's own rows are in BF16.
+extern "C" int32_t cuteafd_glm_dflash_qk_rope_d64(const void* qkv, const void* q_norm, const void* k_norm,
+    const void* positions, const void*, void*, void* k_out, void* v_out, int32_t rows, int32_t heads,
+    int32_t kv_heads, float, float, void*) {
+  return !qkv || !q_norm || !k_norm || !positions || !k_out || !v_out || rows < 1 || kv_heads < 1 || heads < 0;
+}
+extern "C" int32_t cuteafd_glm_dflash_qk_rope_d64_fp8(const void* qkv, const void* q_norm, const void* k_norm,
+    const void* positions, const void* slots, void* q_out, void* k_out, void* v_out, int32_t rows, int32_t heads,
+    int32_t kv_heads, float theta, float eps, void* stream) {
+  return cuteafd_glm_dflash_qk_rope_d64(qkv, q_norm, k_norm, positions, slots, q_out, k_out, v_out, rows, heads, kv_heads,
+      theta, eps, stream);
+}
+extern "C" int32_t cuteafd_glm_dflash_attention_d64_fp8(const void* q, const void* k_block, const void* v_block,
+    const void* k_ring, const void* v_ring, const void* seq_slots, const void* ctx_lengths, const void* ctx_ends, void* out,
+    void*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float, void*) {
+  return !q || !k_block || !v_block || !k_ring || !v_ring || !seq_slots || !ctx_lengths || !ctx_ends || !out;
+}
+
 extern "C" int32_t cuteafd_glm_dflash_silu_mul(const void* gate_up, void* out, int32_t rows, int32_t inter,
                                                void* stream) {
   (void)stream;

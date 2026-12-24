@@ -9,7 +9,11 @@
 - ``cuteafd.json``: schema, source, ``base.weights_sha256`` equal to the manifest's stored field (never
   recomputed); the reply-reference entry against that source and the sidecar's header (schema metadata, tensor
   geometry, extents), outside every index.
-- Every row scale (``s_row``) a positive normal FP32 value (FITQ 2.0 rule 9).
+- Every row scale (``s_row``) a positive normal FP32 value (FITQ 2.0 rule 9), and every ``int8row`` scale finite
+  positive FP16.
+- Full streaming ``tensor_sha256`` payload verification: every manifest record's stored bytes across its shard
+  extents (in sorted part-name order) are hashed in bounded chunks and checked against ``meta.tensor_sha256`` so
+  bitflips in any shard (including older sealed layers after a resume) fail closed.
 - A decode sample: tiles of the first records of every code decoded by MCQ's reference (``fitq_reference``, written
   from the 2.0 spec) and by the engine's independent oracle (SparkInfer ``tests/_reference/fitq2_trellis.py``, the
   code values of each tile in 2.0 order), bit for bit, codes and rotated FP32 values; and whole matrices by the
@@ -17,13 +21,13 @@
   The codes below 2 bits (#1051) have no engine oracle yet (``ORACLE_CODES``): MCQ's reference and the fork's decoder
   hold each other to the bit, and the row says the oracle was not run.
 
-No hash and no exact-byte form is checked (TJ): not the manifest's canonical bytes or ``signature``, not
-``weights_sha256`` recomputed, not ``tensor_sha256`` against bytes, not the shard ``sha256``, not the sidecar's. The
-writer still writes them all, as the format requires. Quality is qualified only by the engine's generated-row
-verdict.
+Metadata-only digest fields (manifest canonical bytes / ``signature``, recomputed ``weights_sha256``, shard-level
+``sha256``, and sidecar digest) are not recomputed (TJ); the writer still writes them all as the format requires.
+Quality is qualified only by the engine's generated-row verdict.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -42,6 +46,7 @@ KIND_KEYS = {"packed": {"code", "effort", "unit", "rot_in", "rot_out", "sign_in"
 COMMON = {"kind", "layer", "role", "shape", "parts", "shard"}
 SAMPLE_TILES = 8
 PROGRESS_RECORDS = 4096   # records between progress calls in a per-record step
+HASH_CHUNK = 8 << 20      # bounded 8 MiB streaming buffer for tensor_sha256 payload verification
 MAX_HEADER = 100 << 20  # bytes: a safetensors header claiming more is refused before it is read
 ORACLE_CODES = {"fq2": "fitq_fq2", "fq2p5": "fitq_q3k2p5", "fq3": "fitq_fq3", "fq3p5": "fitq_q2k3p5",
                 "fq4": "fitq_t4", "fq4p5": "fitq_q3k4p5", "fq5": "fitq_q3k5", "fq5p5": "fitq_q3k5p5", "fq6": "fitq_q4k6"}
@@ -231,7 +236,7 @@ def _meta(check, meta, tensors):
           "meta.tensor_sha256 must name every record with 64 hex digits")
 
 
-def _shard(check, path, row, assigned, index):
+def _shard(check, path, row, assigned, index, headers=None):
     """One shard's header against the parts the manifest assigns to it (``assigned``; ``index`` names every part's
     record, to report a moved one); returns the parts it holds."""
     if not check(path.is_file(), f"{path.name} is missing"):
@@ -244,6 +249,8 @@ def _shard(check, path, row, assigned, index):
     check(text[:1] == b"{" and text[-1:] == b"}" and len(raw) - len(text) < fitq2.ALIGN,
           f"{path.name}: header padding")
     check(header.pop("__metadata__", None) == fitq2.SHARD_METADATA, f"{path.name}: __metadata__")
+    if headers is not None:
+        headers[path] = header, data_offset, size
     data_size = size - data_offset
     claimed = set()
     rows, geometry = extents(check, path.name, header, data_size)
@@ -306,7 +313,70 @@ def _loader_inventory(output, planner, stored_bytes):
     return dict(check="inventory_only", stored_bytes=stored_bytes)
 
 
-def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planner=None, progress=None):
+def _verify_tensor_sha256(check, output, shards, tensors, digests, headers, progress=None):
+    """Stream every record's stored payload bytes (in sorted part-name order) through SHA-256 and
+    compare against ``meta.tensor_sha256`` using a bounded ``HASH_CHUNK`` buffer."""
+    by_shard = [[] for _ in shards]
+    for rname, record in sorted(tensors.items()):
+        by_shard[record["shard"]].append((rname, record))
+    buf = bytearray(HASH_CHUNK)
+    view = memoryview(buf)
+    seen, total = 0, len(tensors)
+    for shard_idx, (row, members) in enumerate(zip(shards, by_shard)):
+        if not members:
+            continue
+        path = output / row["file"]
+        if path not in headers:
+            header, _, data_offset, size = read_header(path)
+            headers[path] = header, data_offset, size
+        header, data_offset, size = headers[path]
+        ordered = sorted(
+            members,
+            key=lambda item: min(header[part]["data_offsets"][0] for part in item[1]["parts"].values()),
+        )
+        with path.open("rb") as file:
+            for rname, record in ordered:
+                h = hashlib.sha256()
+                truncated = False
+                for field in sorted(record["parts"]):
+                    st_name = record["parts"][field]
+                    entry = header.get(st_name)
+                    if entry is None:
+                        check(False, f"{path.name}: no part {st_name}")
+                        truncated = True
+                        break
+                    start, end = entry["data_offsets"]
+                    if not start <= end <= size - data_offset:
+                        check(False, f"{path.name}: {st_name} lies outside the file")
+                        truncated = True
+                        break
+                    file.seek(data_offset + start)
+                    remaining = end - start
+                    while remaining > 0:
+                        want = HASH_CHUNK if remaining > HASH_CHUNK else remaining
+                        got = file.readinto(view[:want])
+                        if not got:
+                            check(False, f"{path.name}: {st_name} is truncated")
+                            truncated = True
+                            break
+                        h.update(view[:got])
+                        remaining -= got
+                    if truncated:
+                        break
+                if not truncated:
+                    actual = h.hexdigest()
+                    expected = digests[rname]
+                    check(actual == expected,
+                          f"{rname} ({row['file']}): tensor_sha256 mismatch (expected {expected}, got {actual})")
+                seen += 1
+                if progress is not None and seen % PROGRESS_RECORDS == 0:
+                    progress(f"tensor_sha256 {seen}/{total}")
+        if progress is not None and len(shards) > 1:
+            progress(f"tensor_sha256 shard {shard_idx + 1}/{len(shards)}")
+
+
+def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planner=None, progress=None,
+           verify_digests=True):
     """Check one FITQ 2.0 package directory; return the report, or raise ``Problems`` naming what fails.
     ``progress(step)`` is called as each step passes and every ``PROGRESS_RECORDS`` records of a long one."""
     output = Path(output)
@@ -355,7 +425,7 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
             weight_map[st] = shards[shard]["file"]
     check.done("record parts")
     for row, parts in zip(shards, assigned):
-        claimed = _shard(check, output / row["file"], row, parts, index)
+        claimed = _shard(check, output / row["file"], row, parts, index, headers=headers)
         check(claimed == set(parts), f"{row['file']}: parts missing: {sorted(set(parts) - claimed)[:3]}")
     document = _document(output / fitq2.INDEX)
     check(document.get("weight_map") == weight_map, "the index weight_map differs from the manifest")
@@ -389,11 +459,14 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
             check(bool(np.all(np.isfinite(scales) & (scales > np.float16(0.0)))),
                   f"{rname}: scale must hold finite positive FP16 scales (> 0)")
     check.done("row scales")
+    if verify_digests:
+        _verify_tensor_sha256(check, output, shards, tensors, meta["tensor_sha256"], headers, progress=progress)
+        check.done("tensor_sha256")
     report = dict(status="passed", output=str(output), weights_sha256=weights, records=len(tensors), shards=count,
                   bytes=sum(row["bytes"] for row in shards), groups=sorted({row["group"] for row in shards}),
                   codes=sorted({r.get("code", "plain8") for r in tensors.values()
                                 if r["kind"] in ("packed", "plain8")}))
-    report["addendum"] = _addendum(check, output, weights, weight_map)
+    report["addendum"] = _addendum(check, output, weights, weight_map, meta["tensor_sha256"])
     check.done(fitq2.ADDENDUM)
     if name is not None:
         try:
@@ -411,12 +484,12 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
     return report
 
 
-def _addendum(check, output, weights, weight_map):
+def _addendum(check, output, weights, weight_map, digests):
     path = output / fitq2.ADDENDUM
     if not check(path.is_file(), "cuteafd.json is missing"):
         return {}
     document = _document(path)
-    allowed = {"schema", "required_features", "source", "base", "provenance", "family", "reply_ref"}
+    allowed = {"schema", "required_features", "source", "base", "provenance", "family", "reply_ref", "engram_fp8"}
     check(set(document) <= allowed and {"schema", "source", "base", "provenance"} <= set(document),
           f"cuteafd.json keys {sorted(document)}")
     check(document.get("schema") == fitq2.ADDENDUM_SCHEMA, "cuteafd.json schema")
@@ -439,7 +512,44 @@ def _addendum(check, output, weights, weight_map):
                                                                    for n in weight_map),
               "the reply_ref sidecar is listed in the index")
         reply = _reply_ref_header(check, output / entry["file"], entry)
-    return dict(source=source, family=document.get("family"), reply_ref=reply)
+    engram = document.get("engram_fp8")
+    if engram is not None:
+        engram = engram_fp8(check, output, engram, source, digests, weight_map)
+    return dict(source=source, family=document.get("family"), reply_ref=reply, engram_fp8=engram)
+
+
+def engram_fp8(check, directory, entry, source, digests, weight_map):
+    """FP8 Engram tables beside the package's BF16 ones, against their ``cuteafd.json`` entry: made from the package's
+    source and from its own tables (``tensor_sha256``), in no index, every file in ``directory`` with the declared
+    tensor and extent. No byte is hashed."""
+    from .mc_package import mc_manifest
+    if not check(isinstance(entry, dict) and entry.get("source") == source,
+                 f"engram_fp8 was not made from the package's source {source}"):
+        return None
+    try:
+        mc_manifest.validate_engram_fp8({key: value for key, value in entry.items() if key != "source"})
+    except ValueError as error:
+        check(False, f"engram_fp8: {error}")
+        return None
+    parts = 0
+    for layer in entry["layers"]:
+        check(digests.get(layer["tensor"]) == layer["sha256"],
+              f"engram_fp8 was made from another {layer['tensor']} than the package's")
+        row = 0
+        for part in layer["parts"]:
+            path = directory / part["file"]
+            check(part["file"] not in weight_map.values() and part["tensor"] not in weight_map,
+                  f"{part['file']} is listed in the index")
+            if not check(path.is_file(), f"{part['file']} is missing"):
+                continue
+            header, _, data_offset, size = read_header(path)
+            check(header.pop("__metadata__", None) == dict(engram_layout=entry["layout"], row_start=str(row)),
+                  f"{part['file']} layout or first row")
+            check({name: (value["dtype"], value["shape"]) for name, value in header.items()}
+                  == {part["tensor"]: ("U8", [part["rows"], entry["row_bytes"]])}, f"{part['file']} tensors")
+            extents(check, part["file"], header, size - data_offset)
+            row, parts = row + part["rows"], parts + 1
+    return dict(layers=len(entry["layers"]), parts=parts)
 
 
 def _reply_ref_header(check, path, entry):

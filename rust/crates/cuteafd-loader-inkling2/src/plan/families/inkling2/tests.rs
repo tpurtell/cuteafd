@@ -1321,3 +1321,102 @@ fn installed_small_bms_commit_oracle_admits_eager_rank_owners() -> anyhow::Resul
     }
     Ok(())
 }
+
+#[test]
+fn inkling2_plan_and_gather_refuse_undersized_host_cache_and_accept_zero_and_minimum() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::placement::AttentionPlacement;
+    let (dir, config, _) = fixture_with_experts(Fixture::Mxfp8, 384, 8);
+    let draft = crate::families::inkling2::recurrent_draft::source_shapes(
+        &crate::families::inkling2::recurrent_draft::RecurrentBlockConfig::from_hf(&config)?,
+    )?
+    .into_iter()
+    .map(|(name, shape)| testing::t(name, "BF16", &shape))
+    .collect::<Vec<_>>();
+    testing::write_safetensors(&dir.path().join("mtp.safetensors"), &draft);
+    let run = |host_cache_bytes, draft_ownership: cuteafd_loader_plan::plan::spec::DraftOwnership| {
+        cuteafd_loader_plan::plan::testing::plan_with_families(
+            dir.path(),
+            &PlanOptions {
+                placement: plan::ExpertPlacement::from_spark_ranks(4),
+                attention_placement: Some(AttentionPlacement::Heads),
+                draft_ownership: Some(draft_ownership),
+                vision: plan::MediaMode::Off,
+                audio: plan::MediaMode::Off,
+                layout: Some(plan::layout::LayoutOptions {
+                    host_memory: Some(testing::SimulatedHost::raptor().host_ram),
+                    rtx_bytes: vec![96 << 30],
+                    mimo_prefix_entries: 8,
+                    inkling_dspark: draft_ownership == cuteafd_loader_plan::plan::spec::DraftOwnership::BundledDspark,
+                    host_cache_bytes,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            crate::FAMILIES,
+        )
+    };
+    for (draft_ownership, min_mib) in [
+        (cuteafd_loader_plan::plan::spec::DraftOwnership::None, 512u64),
+        (cuteafd_loader_plan::plan::spec::DraftOwnership::BundledDspark, 768u64),
+    ] {
+        let min_bytes = min_mib << 20;
+        let off = run(Some(0), draft_ownership)?;
+        assert!(off.fits && off.placement_supported, "{draft_ownership:?} off: {:?}", off.hints);
+        for (bad, size_text) in [(1u64, "1 B".to_string()), (min_bytes - (1 << 20), format!("{} MiB", min_mib - 1))] {
+            let msg = match run(Some(bad), draft_ownership) {
+                Err(err) => format!("{err:#}"),
+                Ok(report) => {
+                    assert!(!report.fits || !report.placement_supported, "inkling2 {draft_ownership:?} must refuse {bad}");
+                    report.hints.iter().map(|h| format!("{}: {}", h.what, h.how)).collect::<Vec<_>>().join(" | ")
+                }
+            };
+            assert!(
+                msg.contains(&size_text)
+                    && msg.contains(&format!("HOST_CACHE_BYTES to at least {min_mib} MiB"))
+                    && msg.contains("or to 0 to turn it off"),
+                "inkling2 {draft_ownership:?} bad={bad}: {msg}"
+            );
+        }
+        let at_min = run(Some(min_bytes), draft_ownership)?;
+        assert!(at_min.fits && at_min.placement_supported, "{draft_ownership:?} min: {:?}", at_min.hints);
+        // Auto on a 1 GiB host cleanly disables the host tier instead of failing as undersized.
+        let small_auto = cuteafd_loader_plan::plan::testing::plan_with_families(
+            dir.path(),
+            &PlanOptions {
+                placement: plan::ExpertPlacement::from_spark_ranks(4),
+                attention_placement: Some(AttentionPlacement::Heads),
+                draft_ownership: Some(draft_ownership),
+                vision: plan::MediaMode::Off,
+                audio: plan::MediaMode::Off,
+                layout: Some(plan::layout::LayoutOptions {
+                    host_memory: Some((1 << 30, 900 << 20)),
+                    rtx_bytes: vec![96 << 30],
+                    mimo_prefix_entries: 8,
+                    inkling_dspark: draft_ownership == cuteafd_loader_plan::plan::spec::DraftOwnership::BundledDspark,
+                    host_cache_bytes: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            crate::FAMILIES,
+        );
+        match small_auto {
+            Ok(report) => {
+                assert_eq!(report.host_budget_bytes, 0);
+                assert!(
+                    report.hints.iter().all(|h| !h.what.contains("can store nothing") && !h.what.contains("resolves to zero")),
+                    "{draft_ownership:?} small auto: {:?}",
+                    report.hints
+                );
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                assert!(
+                    !msg.contains("can store nothing") && !msg.contains("resolves to zero"),
+                    "{draft_ownership:?} small auto err: {msg}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

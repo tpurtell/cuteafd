@@ -268,6 +268,53 @@ fn launches(cfg: &GlmNextConfig, core: &CoreInventory) -> Result<(Vec<(usize, us
 
 #[cfg(test)]
 #[test]
+fn glmf_dense_int8_prefill_names_partial_programs() -> Result<()> {
+    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
+    hf["text_config"]["vocab_size"] = json!(154880);
+    let cfg = GlmNextConfig::from_hf(&hf)?;
+    let (_, core) = coded_inventory(&hf, &cfg, |_| "", |_| "fq6")?;
+    let (shapes, groups) = launches(&cfg, &core)?;
+    let mut manifest = package(&cfg, &[FITQ_Q4K6], &shapes, Some((4096, 154880)), &groups)?;
+    let admit = |manifest: &Value, request: cuteafd_loader_placement::plan::fitq_prefill::Request| {
+        CoreCharges::from_package(&cfg, &core, cfg.layers, 1, None, 64, 1, 64, None, false,
+            request.core_prefill(), &[188], manifest)
+    };
+    use cuteafd_loader_placement::plan::fitq_prefill::Request;
+    assert!(admit(&manifest, Request::Auto).is_err());
+    let mut specs = Vec::new();
+    for row in manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+        if row["output_features"] == 154880 { continue; }
+        let k = row["input_features"].as_u64().unwrap() as usize;
+        let name = format!("{}_a8", row["native_program"].as_str().unwrap());
+        row["a8_program"] = json!(name);
+        let spec = json!({"name":format!("dense_trellis_k6_{name}"), "capacity_rows":4096,
+            "pointers":(["x","suh","payload","scratch","output"].map(|name| json!({"name":name}))),
+            "scalars":[{"type":"int32"},{"type":"int32"}],
+            "scratch_bytes_at_capacity":{"scratch":cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096,k)?},
+            "geometry":{"abi_version":1,"fitq_abi":1,"input_features":k,"output_features":row["output_features"],
+                "bits":6,"codebook":"fitq_q4k6","sharded_side":row["sharded_side"],"rotation_count":1,
+                "max_rows":4096,"exact_row_cap":4096,"input_dtype":"bf16","ctas_per_sm":4,
+                "activation_precision":"int8_k128","fused_h128_ingress":true}});
+        specs.push(spec);
+    }
+    manifest["programs"].as_array_mut().unwrap().extend(specs);
+    admit(&manifest, Request::Auto)?;
+    let rows = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap();
+    // launches() lists the single-card geometries first.
+    let (k, n, side) = shapes[0];
+    let row = rows.iter_mut().find(|row| row["input_features"] == k && row["output_features"] == n
+        && row["sharded_side"] == side).unwrap();
+    let missing = row.as_object_mut().unwrap().remove("a8_program").unwrap();
+    for req in [Request::Auto, Request::Int8] {
+        let err = admit(&manifest, req).err().unwrap().to_string();
+        assert!(err.contains("only some") && err.contains(missing.as_str().unwrap()), "{err}");
+    }
+    admit(&manifest, Request::Exact)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result<()> {
     let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
     hf["text_config"]["vocab_size"] = json!(154880);
@@ -474,13 +521,17 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
 
 /// The codes a build adds with `CUTEAFD_FITQ_DENSE_CODES`: code, marker, bytes of 16 x 16 values.
 #[cfg(test)]
-const EXTRA_CODES: [(&str, usize, usize); 4] = {
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5};
+const EXTRA_CODES: [(&str, usize, usize); 8] = {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5};
     [
         ("fq5p5", FITQ_Q3K5P5, 176),
         ("fq5", FITQ_Q3K5, 160),
         ("fq4p5", FITQ_Q3K4P5, 144),
         ("fq4", 4, 128),
+        ("fq3p5", FITQ_Q2K3P5, 112),
+        ("fq3", FITQ_FQ3, 96),
+        ("fq2p5", FITQ_Q3K2P5, 80),
+        ("fq2", FITQ_FQ2, 64),
     ]
 };
 

@@ -344,8 +344,20 @@ fn v4_inputs(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     let attention = report.requested_attention.unwrap_or(if devices.len() == 2 && context.is_some() {
         cuteafd_loader_placement::placement::AttentionPlacement::Context
     } else { cuteafd_loader_placement::placement::AttentionPlacement::Heads });
+    let host_cache_active = options.prefix_entries("deepseek_v4") > 0 && {
+        let cache = crate::serving_capacity::deepseek_v4_cache_geometry(&cfg, devices.len(),
+            shape.prefill_rows, shape.native_layers)?;
+        let geom = cuteafd_core::prefix::HostCacheGeometry {
+            unit_rows: cache.logical_unit_rows,
+            page_bytes: cache.ranks[0].persistent_unit_bytes,
+            mark_bytes: cache.ranks[0].retained_mark_bytes,
+            draft_bytes: 0,
+            draft_page_bytes: 0,
+        };
+        geom.host_tier_active(options.host_cache_bytes, host.0, geom.chunk_bytes())
+    };
     let host_marks = v4::host_marks_enabled(devices.len(), attention != cuteafd_loader_placement::placement::AttentionPlacement::Heads,
-        options.host_cache_bytes != Some(0));
+        host_cache_active);
     let mark_slots = if let Some(slots) = options.prefix_slots { slots }
         else { v4::mark_slots(&cfg, devices.len(), shape.prefill_rows,
             shape.native_layers, shape.concurrency, options.prefix_entries("deepseek_v4"), options.mimo_prefix_mark_bytes, host_marks)? };

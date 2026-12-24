@@ -4,7 +4,7 @@ use super::execution::{HeadMode, Hy4Engine};
 use crate::families::hy4_common::ContiguousLogits;
 use crate::shared::{
     prefix::{HostCopyEngine, PrefixArgs},
-    prefill_packing::{Limits, MemberOutcome},
+    prefill_packing::{Limits, MemberOutcome, PackingMode},
     bms_seal::call_units,
     prefill_pipeline::{sequence_units, Unit, UnitSegment},
     probe,
@@ -130,6 +130,7 @@ pub struct Hy4Backend<'a> {
     decode_rows: usize,
     unit_rows: usize,
     prefill_waves: usize,
+    packing: PackingMode,
     vocab: usize,
     pad_id: u32,
     host: Option<cuteafd_hostcache::config::Config>,
@@ -149,6 +150,7 @@ impl<'a> Hy4Backend<'a> {
         engine: Hy4Engine<'a>,
         context: usize,
         unit_rows: usize,
+        packing: PackingMode,
         host: Option<cuteafd_hostcache::config::Config>,
         snapshot: &Path,
         vision: bool,
@@ -176,6 +178,7 @@ impl<'a> Hy4Backend<'a> {
             decode_rows,
             unit_rows,
             prefill_waves,
+            packing,
             vocab,
             pad_id,
             host,
@@ -557,6 +560,12 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         Ok((rows > 0).then_some(probe::ScoreLogits::Recorded))
     }
 
+    // Hy4-flash has no attested route boundary. Only cap cross-request packing,
+    // leaving the full multi-wave span available to each singleton.
+    fn coordinator_packed_cap(&self) -> Result<Option<usize>> {
+        Ok(self.packing.unattested_route_cap())
+    }
+
     /// BMS pages never pack: a packed member resuming mid-page would straddle its page.
     fn packed_limits(&self) -> Option<Limits> {
         self.bms.is_none().then_some(Limits {
@@ -575,7 +584,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
     ) -> Result<Vec<Result<()>>> {
         ensure!(!sequences.is_empty(), "Hy4 packed submission is empty");
         ensure!(sequences.len() <= 64, "Hy4 packed member count exceeds 64-row head");
-        let limits = self.packed_limits().unwrap();
+        let limits = self.checked_packed_limits()?.context("Hy4-flash packing disabled")?;
         ensure!(
             sequences.iter().map(|s| s.placement.slot).collect::<BTreeSet<_>>().len() == sequences.len(),
             "Hy4 packed members alias a request state slot"
@@ -847,6 +856,7 @@ mod tests {
         assert!(backend.contains("fn read_ahead("));
         assert!(backend.contains("fn prefetch_decode("));
         assert!(backend.contains("streamed_prefill_scoring(&self) -> bool { true }"));
+        assert!(backend.contains("self.packing.unattested_route_cap()"));
         assert!(backend.contains("prefill_packing::plan("));
         assert!(backend.contains("registered_retained("));
         assert!(!backend.contains("tokio::select!"));
@@ -932,7 +942,7 @@ mod tests {
         // Source contract: Hy4-flash decode/verify uses HeadMode::Contiguous + ContiguousLogits,
         // and golden verify extends tiles instead of overwriting.
         let backend = include_str!("backend.rs").split("#[cfg(test)]").next().unwrap();
-        let golden = include_str!("golden.rs").split("#[cfg(test)]").next().unwrap();
+        let golden = include_str!("golden.rs").split("\n#[cfg(test)]\nmod tests {").next().unwrap();
         assert!(backend.contains("HeadMode::Contiguous"));
         assert!(backend.contains("ContiguousLogits::default()"));
         assert!(!backend.contains("logits = Some(tile)"));

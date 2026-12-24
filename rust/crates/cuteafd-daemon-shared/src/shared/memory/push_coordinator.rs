@@ -25,6 +25,7 @@ pub struct CoordinatorExpertPlan {
     pub layout: ArenaLayout,
     pub validation: ValidationLayout,
     pub scales: super::push_native::ScalePlan,
+    pub fitq2: Option<super::push_fitq2::RtxSet>,
     /// A Qwen4 MoE rank set: its unit-major arena delivered as one region.
     pub qwen4moe: Option<Qwen4MoeSet>,
 }
@@ -36,6 +37,15 @@ pub struct Qwen4MoeSet {
 }
 
 impl CoordinatorExpertPlan {
+    pub(crate) fn fitq2(set: super::push_fitq2::RtxSet, gpu: usize) -> Result<Self> {
+        set.check_rank(gpu)?;
+        let layout = set.layout();
+        let validation = ValidationLayout::exl3(&[], layout.bytes() as u64, usize::MAX)?;
+        Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: Vec::new(), native: Vec::new(),
+            native_layers: Vec::new(), fp8: None, layers: Vec::new(), gpu, world: 2, layout,
+            validation, scales: Default::default(), fitq2: Some(set), qwen4moe: None })
+    }
+
     pub fn new(catalog: &OfficialV41Catalog, layers: &[usize], gpu: usize, admitted: usize) -> Result<Self> {
         ensure!(gpu < 2, "coordinator TP2 has two GPUs");
         if catalog.exl3().is_none() { return Self::native(catalog, layers, 2, gpu, admitted); }
@@ -55,7 +65,7 @@ impl CoordinatorExpertPlan {
         let validation=ValidationLayout::exl3(&[],layout.bytes() as u64,usize::MAX)?;
         Ok(Self { pmul1x:Some((plan,programs.clone())), exlr8:Vec::new(), residencies:Vec::new(),
             native:Vec::new(),native_layers:Vec::new(),fp8:None,layers:layers.to_vec(),gpu,world,layout,
-            validation,scales:Default::default(),qwen4moe:None })
+            validation,scales:Default::default(),fitq2: None, qwen4moe:None })
     }
 
     pub fn exlr8(catalog: &OfficialV41Catalog, manifest: &str, layers: &[usize], world: usize, gpu: usize,
@@ -65,7 +75,7 @@ impl CoordinatorExpertPlan {
         let plan = super::push_exlr8::RankPlan::new(catalog.snapshot(), manifest, layers, world, gpu, admitted)?;
         let validation = ValidationLayout::exl3(&[], plan.layout.bytes() as u64, usize::MAX)?;
         Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: plan.residencies, native: Vec::new(), native_layers: Vec::new(), fp8: None,
-            layers: layers.to_vec(), gpu, world, layout: plan.layout, validation, scales: Default::default(), qwen4moe: None })
+            layers: layers.to_vec(), gpu, world, layout: plan.layout, validation, scales: Default::default(), fitq2: None, qwen4moe: None })
     }
 
     /// Whole (world 1) EXL3 residencies on one coordinator GPU, backbone
@@ -100,7 +110,7 @@ impl CoordinatorExpertPlan {
         let layout = layout.with_validation(validation.bytes(), validation.bytes())?;
         let world = residencies.first().map_or(1, |r| r.world);
         Ok(Self { residencies, pmul1x: None, exlr8: Vec::new(), native: Vec::new(), native_layers: Vec::new(), fp8: None, layers, gpu, world,
-            layout, validation, scales: Default::default(), qwen4moe: None })
+            layout, validation, scales: Default::default(), fitq2: None, qwen4moe: None })
     }
 
     /// A Qwen4 MoE rank set (target prefix or MTP shard of coordinator `gpu`): the plan's
@@ -113,7 +123,7 @@ impl CoordinatorExpertPlan {
         ensure!(maps.iter().all(|map| map.world == world && map.rank == gpu), "Qwen4 MoE set differs from its GPU");
         Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: Vec::new(), native: Vec::new(), native_layers: Vec::new(), fp8: None,
             layers: maps.iter().map(|map| map.layer).collect(), gpu, world, layout, validation,
-            scales: Default::default(), qwen4moe: Some(set) })
+            scales: Default::default(), fitq2: None, qwen4moe: Some(set) })
     }
 
     /// Native MXFP4 halves: each layer's four planes for intermediate half
@@ -160,7 +170,7 @@ impl CoordinatorExpertPlan {
             let validation = ValidationLayout::exl3(&[], plan.layout.bytes() as u64, usize::MAX)?;
             return Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: Vec::new(), native: Vec::new(),
                 native_layers: selections.to_vec(), layers: selected.iter().map(|&(layer, _)| layer).collect(),
-                gpu, world, layout: plan.layout.clone(), validation, scales: Default::default(), fp8: Some(plan), qwen4moe: None });
+                gpu, world, layout: plan.layout.clone(), validation, scales: Default::default(), fp8: Some(plan), fitq2: None, qwen4moe: None });
         }
         let nvfp4 = catalog.nvfp4().is_some();
         let mut seen = Vec::new();
@@ -196,7 +206,7 @@ impl CoordinatorExpertPlan {
         let layout = layout.with_generated(generated)?;
         let scales = super::push_native::ScalePlan::selected(catalog, scale_layers)?;
         Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: Vec::new(), native, native_layers: selections.to_vec(),
-            fp8: None, layers: Vec::new(), gpu, world: 1, layout, validation, scales, qwen4moe: None })
+            fp8: None, layers: Vec::new(), gpu, world: 1, layout, validation, scales, fitq2: None, qwen4moe: None })
     }
 
     /// EXLR8 keeps its source/index metadata through serving and constructs one
@@ -236,6 +246,7 @@ impl CoordinatorExpertPlan {
 
     /// Expert-owned host storage, independent of the family DenseArena and ring.
     pub fn host_bytes(&self) -> Result<usize> {
+        if let Some(set) = &self.fitq2 { return set.host_bytes(); }
         let scales = self.scales.host_peak()?;
         self.exlr8_host_bytes()?.checked_add(self.validation.bytes())
             .and_then(|bytes| bytes.checked_add(scales))
@@ -283,8 +294,9 @@ impl CoordinatorExpertPlan {
     /// Catalog-backed packages need `catalog`; a Qwen4 MoE set reads its own sources.
     pub fn append_split(&self, builder: &mut Builder, catalog: Option<&OfficialV41Catalog>,
         rank: u32, base: u64, host: u64) -> Result<()> {
-        ensure!(host >= base + self.layout.bytes() as u64, "expert host tail overlaps device planes");
+        ensure!(base.checked_add(self.layout.bytes() as u64).is_some_and(|end| host >= end), "expert host tail overlaps device planes");
         if let Some((plan,_)) = &self.pmul1x { return plan.append(builder,rank,base); }
+        if let Some(set) = &self.fitq2 { return set.append(builder, rank, base, host); }
         if let Some(set) = &self.qwen4moe {
             return set.sources.append_push(&set.arena, builder, rank, base);
         }

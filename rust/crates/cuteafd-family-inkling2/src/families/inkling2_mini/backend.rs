@@ -5,7 +5,7 @@ use super::{
 };
 use crate::shared::{
     prefix::{HostCopyEngine, PrefixArgs},
-    prefill_packing::{Limits, MemberOutcome},
+    prefill_packing::{Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{Unit, UnitSegment},
     probe,
     qwen::scheduler::{self, Backend},
@@ -152,6 +152,7 @@ pub struct MiniBackend<'a> {
     context: usize,
     concurrency: usize,
     unit_rows: usize,
+    packing: PackingMode,
     waves: usize,
     vocab: usize,
     host: Option<cuteafd_hostcache::config::Config>,
@@ -166,6 +167,7 @@ impl<'a> MiniBackend<'a> {
     pub fn new(
         execution: Execution<'a>,
         context: usize,
+        packing: PackingMode,
         host: Option<cuteafd_hostcache::config::Config>,
         plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
     ) -> Result<Self> {
@@ -195,6 +197,7 @@ impl<'a> MiniBackend<'a> {
             context,
             concurrency,
             unit_rows,
+            packing,
             waves,
             vocab,
             host,
@@ -600,6 +603,10 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
         Ok((rows > 0).then_some(probe::ScoreLogits::Recorded))
     }
 
+    fn coordinator_packed_cap(&self) -> Result<Option<usize>> {
+        Ok(self.packing.unattested_route_cap())
+    }
+
     fn packed_limits(&self) -> Option<Limits> {
         Some(Limits {
             rows: self.unit_rows,
@@ -616,7 +623,7 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
         ensure!(!sequences.is_empty(), "Mini packed submission is empty");
-        let limits = self.packed_limits().unwrap();
+        let limits = self.checked_packed_limits()?.context("Mini packing disabled")?;
         ensure!(
             sequences.iter().map(|s| s.placement.slot).collect::<BTreeSet<_>>().len() == sequences.len(),
             "Mini packed members alias a request state slot"

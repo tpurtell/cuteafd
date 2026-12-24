@@ -188,13 +188,29 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         manifest_json.as_ref(),
         width.max(prefill),
     )?;
-    let fitq_decode = admission::fitq_decode_policy_with_manifest(
+    let (fitq_decode, fitq_decode_decision) = admission::fitq_decode_decision_with_manifest(
         &checkpoint.source,
         args.fitq_decode,
         width as u32,
         fitq_dense,
         manifest_json.as_ref(),
     )?;
+    if let Some(decision) = &fitq_decode_decision {
+        if let Some(why) = &decision.why_exact {
+            tracing::warn!(
+                requested = %args.fitq_decode,
+                decode = %decision.decode,
+                "EXL3 decode: EXL3_DECODE={} runs at 16 bits, because {why}",
+                args.fitq_decode
+            );
+        } else {
+            tracing::info!(
+                requested = %args.fitq_decode,
+                decode = %decision.decode,
+                "EXL3 decode"
+            );
+        }
+    }
     // SAFETY: operator-selected native ABI. Library outlives streams, executables and all device owners.
     let lib = unsafe { NativeLibrary::load(&args.native_lib)? };
     lib.cuda_set_device(ids[0])?;
@@ -252,8 +268,15 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     )?
     .ring
     .rows;
+    let buckets_req = if !args.decode_graphs
+        && args.decode_graph_buckets == DecodeGraphBuckets::Auto
+    {
+        cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Off
+    } else {
+        args.decode_graph_buckets.into()
+    };
     let (effective_buckets, decode_bucket_note) = admission::buckets_for_fitq_decode_with_manifest(
-        args.decode_graph_buckets.into(),
+        buckets_req,
         fitq_decode,
         fitq_dense,
         manifest_json.as_ref(),
@@ -437,6 +460,11 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         budgets,
         &sms,
     )?;
+    ensure!(
+        admitted.fitq_decode == fitq_decode,
+        "Glimmer FITQ decode policy ({}) differs from startup selection ({fitq_decode})",
+        admitted.fitq_decode
+    );
     if let Some(layout) = draft::drafter_report(&admitted, &ids)? {
         crate::shared::draft::report::publish(layout);
     }
@@ -512,10 +540,25 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         &prefill_value,
         &prefill_default,
     );
+    let decode_default = if !has_dense {
+        "exact".to_owned()
+    } else if args.fitq_decode == cuteafd_loader_placement::plan::fitq_decode::Request::AUTO {
+        fitq_decode.to_string()
+    } else {
+        admission::fitq_decode_policy_with_manifest(
+            &checkpoint.source,
+            cuteafd_loader_placement::plan::fitq_decode::Request::AUTO,
+            width as u32,
+            fitq_dense,
+            manifest_json.as_ref(),
+        )
+        .unwrap_or(cuteafd_loader_placement::plan::fitq_decode::Policy::Int8)
+        .to_string()
+    };
     cuteafd_bench::context::set_resolved_with_default(
         "exl3-decode",
         &fitq_decode.to_string(),
-        "exact",
+        &decode_default,
     );
     let mut ready = serve::Ready::load(
         args,
@@ -942,6 +985,167 @@ mod tests {
 
         let tp1_both = test_filter(false, true, true);
         assert_eq!(programs.load_matching(|n| tp1_both.matches(n))?, (6, 7));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_fitq_decode_auto_resolves_complete_empty_and_partial_manifests() -> Result<()> {
+        use cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::GLIMMER_EXPORT_SHAPES;
+        use cuteafd_loader_placement::{
+            plan::fitq_decode::{Decode, Policy, Request},
+            serving_capacity::decode_graph_buckets::BucketsMode,
+        };
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::fixture(dir.path())?;
+        let ck = Checkpoint::open(dir.path())?;
+        let tp1_weights = ck.weights(0, 1)?;
+
+        let build = |with_a8_decode: bool, with_live: bool| -> serde_json::Value {
+            let mut policies = Vec::new();
+            let mut programs = Vec::new();
+            let mut seen_in = BTreeSet::new();
+            let mut seen_out = BTreeSet::new();
+            let mut seen_a8d_in = BTreeSet::new();
+            let mut owners = std::collections::BTreeMap::<usize, usize>::new();
+            for &(_, k, n, _, _) in GLIMMER_EXPORT_SHAPES {
+                owners.entry(k).and_modify(|v| *v = (*v).max(n)).or_insert(n);
+            }
+            let push_live = |programs: &mut Vec<serde_json::Value>, spec: serde_json::Value, add: bool| {
+                if add {
+                    let mut live = spec.clone();
+                    live["name"] = json!(cuteafd_ffi::live_program_name(spec["name"].as_str().unwrap()));
+                    live["pointers"].as_array_mut().unwrap().push(json!({"name": cuteafd_ffi::LIVE_ROWS_POINTER}));
+                    live["geometry"]["live_rows"] = json!(true);
+                    programs.push(live);
+                }
+                programs.push(spec);
+            };
+            for &(name, k, n, side, out_dtype) in GLIMMER_EXPORT_SHAPES {
+                let native = format!("trellis_{name}_fitq_q4k6");
+                let input = format!("trellis_input_k{k}_bf16_fitq2");
+                let output = format!("trellis_output_n{n}_{out_dtype}");
+                let mut policy = json!({
+                    "shape": name, "input_features": k, "output_features": n, "sharded_side": side,
+                    "codebook": "fitq_q4k6", "native_program": native, "native_input": input,
+                    "output_program": output,
+                });
+                if with_a8_decode {
+                    let a8d_in = format!("trellis_input_k{k}_fitq_q4k6_a8_decode");
+                    let a8d = format!("{native}_a8_decode");
+                    let owner = owners[&k];
+                    let counter_owner = n == owner;
+                    policy["a8_decode_input"] = json!(a8d_in);
+                    policy["a8_decode_program"] = json!(a8d);
+                    if seen_a8d_in.insert(k) {
+                        let scratch = cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, k, owner).unwrap();
+                        push_live(&mut programs, json!({
+                            "name": format!("dense_trellis_k6_{a8d_in}"), "capacity_rows": 64,
+                            "pointers": [{"name": "x"}, {"name": "suh"}, {"name": "scratch"}],
+                            "scalars": [{"type": "int32"}, {"type": "int32"}],
+                            "scratch_bytes_at_capacity": {"scratch": scratch},
+                            "geometry": {"input_features": k, "output_features": owner, "codebook": "fitq_q4k6",
+                                "max_rows": 64, "exact_row_cap": 64, "activation_precision": "int8_k128"}
+                        }), with_live);
+                    }
+                    let core_scratch = cuteafd_ffi::dense_trellis::fitq_a8_decode_core_scratch_bytes(
+                        64, k, n, counter_owner,
+                    ).unwrap();
+                    push_live(&mut programs, json!({
+                        "name": format!("dense_trellis_k6_{a8d}"), "capacity_rows": 64,
+                        "pointers": [{"name": "payload"}, {"name": "scratch"}, {"name": "output"}],
+                        "scalars": [{"type": "int32"}, {"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"scratch": core_scratch},
+                        "geometry": {"abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
+                            "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
+                            "activation_precision": "int8_k128", "prequant_input": true,
+                            "counter_owner": counter_owner, "max_rows": 64, "exact_row_cap": 64,
+                            "decode_route_thresholds": [], "input_dtype": "bf16", "fitq_abi": 1}
+                    }), with_live);
+                }
+                if seen_in.insert(k) {
+                    push_live(&mut programs, json!({
+                        "name": format!("dense_trellis_k6_{input}"), "capacity_rows": 4096,
+                        "pointers": [{"name": "input"}, {"name": "suh"}, {"name": "rotated"}, {"name": "input_block_scales"}],
+                        "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                        "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"}
+                    }), true);
+                }
+                if seen_out.insert((n, out_dtype)) {
+                    push_live(&mut programs, json!({
+                        "name": format!("dense_trellis_k6_{output}"), "capacity_rows": 4096,
+                        "pointers": [{"name": "input"}, {"name": "svh"}, {"name": "output"}],
+                        "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                        "geometry": {"features": n, "output_dtype": out_dtype, "max_rows": 4096}
+                    }), true);
+                }
+                policies.push(policy);
+            }
+            json!({"families": {"dense_trellis_k6": {"abi_version": 1, "fitq_abi": 1, "row_policies": policies}}, "programs": programs})
+        };
+
+        let complete = build(true, true);
+        let empty = build(false, false);
+
+        // Complete bank: auto selects Int8 and feeds include_a8_decode=true into FitqProgramFilter.
+        let (p_auto, d_auto) = admission::fitq_decode_decision_with_manifest(
+            &ck.source, Request::AUTO, 64, Some(&tp1_weights.dense), Some(&complete),
+        )?;
+        assert_eq!(p_auto, Policy::Int8);
+        assert_eq!(d_auto.as_ref().map(|d| (d.decode, d.why_exact.as_deref())),
+            Some((Decode { core: Policy::Int8, routed: Policy::Int8 }, None)));
+        let filter_auto = FitqProgramFilter::for_rank(&tp1_weights.dense, false, true, p_auto.is_int8());
+        assert!(filter_auto.matches("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live"));
+        assert_eq!(
+            admission::buckets_for_fitq_decode_with_manifest(
+                BucketsMode::On, p_auto, Some(&tp1_weights.dense), Some(&complete), 64,
+            )?,
+            (BucketsMode::On, None)
+        );
+
+        // Empty bank: auto cleanly falls back to Exact with explicit reason; int8 fails closed.
+        let (p_empty, d_empty) = admission::fitq_decode_decision_with_manifest(
+            &ck.source, Request::AUTO, 64, Some(&tp1_weights.dense), Some(&empty),
+        )?;
+        assert_eq!(p_empty, Policy::Exact);
+        assert!(d_empty.as_ref().and_then(|d| d.why_exact.as_deref()).is_some_and(|w| w.contains("no FITQ INT8 decode programs")));
+        let filter_empty = FitqProgramFilter::for_rank(&tp1_weights.dense, false, true, p_empty.is_int8());
+        assert!(!filter_empty.matches("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode"));
+        assert!(admission::fitq_decode_decision_with_manifest(
+            &ck.source, Request::INT8, 64, Some(&tp1_weights.dense), Some(&empty),
+        ).is_err());
+
+        // Partial exact bank (strip one matrix policy): auto fails closed naming the missing program.
+        let mut partial_exact = complete.clone();
+        for p in partial_exact["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+            if p["shape"] == "glimmer_q" {
+                p.as_object_mut().unwrap().retain(|k, _| !k.starts_with("a8_decode"));
+            }
+        }
+        let err = admission::fitq_decode_decision_with_manifest(
+            &ck.source, Request::AUTO, 64, Some(&tp1_weights.dense), Some(&partial_exact),
+        ).unwrap_err().to_string();
+        assert!(err.contains("trellis_glimmer_q_fitq_q4k6_a8_decode"), "{err}");
+
+        // Partial live bank (drop one live twin): startup buckets check refuses under auto & on.
+        let mut partial_live = complete.clone();
+        partial_live["programs"].as_array_mut().unwrap().retain(|p| {
+            p["name"].as_str() != Some("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live")
+        });
+        for mode in [BucketsMode::Auto, BucketsMode::On] {
+            let err = admission::buckets_for_fitq_decode_with_manifest(
+                mode, p_auto, Some(&tp1_weights.dense), Some(&partial_live), 64,
+            ).unwrap_err().to_string();
+            assert!(err.contains("trellis_glimmer_q_fitq_q4k6_a8_decode_live"), "{mode:?}: {err}");
+        }
+        // Buckets=off stays accepted on partial live bank because live twins are not used.
+        assert_eq!(
+            admission::buckets_for_fitq_decode_with_manifest(
+                BucketsMode::Off, p_auto, Some(&tp1_weights.dense), Some(&partial_live), 64,
+            )?,
+            (BucketsMode::Off, None)
+        );
         Ok(())
     }
 }

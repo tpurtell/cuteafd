@@ -248,8 +248,8 @@ class PackageProfileTests(unittest.TestCase):
                        'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
                        'row_addresses', 'codebook', 'activations',
                        'shared_fc1_rotation', 'broadcast_suh', 'mul1_routed_decode'}
-            if fitq_q_a8 and role == 'coordinator' and options.get('activations') == 'a8' \
-                    and not options.get('a8_decode'):
+            if fitq_q_a8 and options.get('activations') == 'a8' and not options.get('a8_decode') \
+                    and (role == 'coordinator' or geometry in package.FITQ_CLAMPED_PAIR_A8_GEOMETRIES):
                 allowed.add('fitq_q_geometry')
                 self.assertEqual(options['fitq_q_geometry'], geometry)
             if fitq_a8_decode:
@@ -350,7 +350,8 @@ class PackageProfileTests(unittest.TestCase):
             return meta
 
         def export_slots(raw, width, experts, capacity, slot_class, path, *, topk, output_dtype, hidden, swiglu_limit,
-                         tile=None, activation='silu', slot_kernel=None, ws_dynamic_tiles=False, shared_fc1_rotation=False):
+                         tile=None, activation='silu', slot_kernel=None, ws_dynamic_tiles=False, shared_fc1_rotation=False,
+                         package_class=None):
             prefill = path.endswith('_prefill')
             raw.mkdir(parents=True)
             for label in ('v41_exl3_core', 'v41_exl3_sum'):
@@ -360,7 +361,7 @@ class PackageProfileTests(unittest.TestCase):
             objects = [dict(label=label, pointer_slots=pointers, scalar_slots=scalars) for label, (pointers, scalars) in zip(
                 ('v41_exl3_core', 'v41_exl3_sum'), package.fitq_slot_arguments(reduce))]
             meta = dict(capacity=capacity, intermediate=width, experts=experts, top_k=topk, output_dtype=output_dtype,
-                        bits=list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
+                        bits=list(package.FITQ_SLOT_CLASSES[package_class or slot_class]), blocks_per_sm=1, compute=compute,
                         sparkinfer_revision=pinned.REVISION, hidden=hidden, decode_capacity=not prefill, objects=objects,
                         swiglu_limit=swiglu_limit, codebook='fitq', fitq_abi=1, native_info_version=4, direct=False,
                         requires_route_preparation=True, tile=list(tile or NEUTRAL_POLICY_TILE),
@@ -2234,15 +2235,24 @@ class PackageProfileTests(unittest.TestCase):
                                  {'m1', 'm16', 'm256', 'm256-a8'} | (
                                      {'m1-c6', 'm16-c6'} if role == 'coordinator' else set()))
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
-        with tempfile.TemporaryDirectory() as root:
-            out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', (2020, 2030), geometry='hy4f',
-                                                     capacities=(16, 256), codebook='fitq', fitq_q_a8=True)
-            self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
-                             {'rtx-tp1/m256-a8', 'rtx-tp2/m256-a8'})
-            package.verify(out)
-        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, 'for hy4f requires SM120'):
-            self.build_fixture(Path(root), 'spark', (2020, 2030), geometry='hy4f', capacities=(16, 256),
-                               codebook='fitq', fitq_q_a8=True)
+        for role, expected_a8 in (
+            ('coordinator', {'rtx-tp1/m256-a8', 'rtx-tp2/m256-a8'}),
+            ('spark', {f'tp{w}-rank{r}/m256-a8' for w in (1, 2, 3, 4, 6) for r in range(w)}),
+        ):
+            with self.subTest(pair_role=role), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), role, (2020, 2030), geometry='hy4f',
+                    capacities=(16, 256), codebook='fitq', fitq_q_a8=True)
+                self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                                 expected_a8)
+                a8_calls = [c for c in calls if c.kwargs.get('activations') == 'a8']
+                self.assertTrue(a8_calls)
+                for c in a8_calls:
+                    self.assertEqual(c.kwargs.get('swiglu_limit', 10.0), 10.0)
+                    self.assertEqual(c.kwargs.get('fitq_q_geometry'), 'hy4f')
+                    self.assertEqual(bool(c.kwargs.get('shared_fc1_rotation')), role == 'spark')
+                    self.assertEqual(bool(c.kwargs.get('broadcast_suh')), role == 'coordinator')
+                package.verify(out)
         for codebook, bits in (('mcg', [4, 5]), ('fitq', [4, 5])):
             with self.subTest(codebook=codebook), self.assertRaises(ValueError):
                 package.check_codebook('hy4f', codebook, bits, 'coordinator')
@@ -2434,10 +2444,39 @@ class PackageProfileTests(unittest.TestCase):
                     path.write_bytes(original)
                     manifest['files'][str(path.relative_to(out))] = {
                         'bytes': path.stat().st_size, 'sha256': package.digest(path)}
-        with tempfile.TemporaryDirectory() as root:
-            with self.assertRaisesRegex(ValueError, 'SM120 coordinator and FP32 row scales'):
-                self.build_fixture(Path(root), 'spark', (2020, 2030), geometry='glmf', capacities=(1024,),
-                                   codebook='fitq', fitq_q_a8=True)
+        for bits in ((2020, 2030), (2030, 4), (10325, 10235)):
+            with self.subTest(spark_bits=bits), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), 'spark', bits, geometry='glmf', capacities=(128, 256, 1024, 4096),
+                    codebook='fitq', fitq_q_a8=True)
+                self.assertEqual(package.verify(out)['fitq_abi'], 1)
+                self.caps.require_routed_fitq_q_spark_a8.assert_called_once_with()
+                self.caps.require_routed_fitq_q_a8.assert_not_called()
+                self.assertEqual(
+                    {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                    {f'tp{w}-rank{r}/m{m}-a8' for w in (2, 4, 8) for r in range(w) for m in (256, 1024, 4096)},
+                )
+                for call in calls:
+                    self.assertEqual(call.kwargs.get('swiglu_limit', 10.0), 10.0)
+                    if call.kwargs.get('activations') == 'a8':
+                        self.assertTrue(call.kwargs['shared_fc1_rotation'])
+                        self.assertTrue(call.kwargs['ws_dynamic_tiles'])
+                        self.assertEqual(call.kwargs['fitq_q_geometry'], 'glmf')
+                        self.assertEqual(call.kwargs['route_block'], 64)
+                for suffix, limit, error in (('-a8', None, 'in its spark form'),
+                                             ('-a8', 7.0, 'in its spark form'),
+                                             ('', None, 'matched A16 and A8 siblings')):
+                    path = out / f'tp2-rank0/m1024{suffix}/v41_exl3.json'
+                    original = path.read_bytes()
+                    path.write_text(json.dumps({**json.loads(original), 'swiglu_limit': limit}))
+                    manifest['files'][str(path.relative_to(out))] = {
+                        'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                    (out / 'manifest.json').write_text(json.dumps(manifest))
+                    with self.assertRaisesRegex(ValueError, error):
+                        package.verify(out)
+                    path.write_bytes(original)
+                    manifest['files'][str(path.relative_to(out))] = {
+                        'bytes': path.stat().st_size, 'sha256': package.digest(path)}
 
     def test_qwen4moe_fitq_q_packages_add_only_coordinator_ws_a8_prefill(self):
         capacities = (1, 16, 80, 128, 256, 1024, 4096)
@@ -2738,7 +2777,8 @@ class PackageProfileTests(unittest.TestCase):
             for geometry in ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f'):
                 for cls, bits in package.FITQ_SLOT_CLASSES.items():
                     with self.subTest(role=role, geometry=geometry, cls=cls):
-                        allowed = cls != 'X' and (geometry == 'qwen4moe' or role == 'spark' and geometry != 'hy4f')
+                        allowed = (geometry in ('glmf', 'hy4f') or geometry == 'qwen4moe' and cls != 'X'
+                                   if role == 'coordinator' else cls != 'X' and geometry != 'hy4f')
                         self.assertEqual(package.supports_a8_decode(geometry, role, bits), allowed)
 
     def test_spark_int8_decode_adds_native_bf16_siblings_to_every_layout(self):
@@ -2966,18 +3006,28 @@ class PackageProfileTests(unittest.TestCase):
         names = {package.package_name('hy4f', list(menu), 'fitq') for menu in menus.values()}
         self.assertEqual(len(names), len(menus), 'every class has its own package name')
         self.assertIn('exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq', names)
-        # Class X has no INT8 decode, also for a geometry that has it for its other classes.
-        self.assertTrue(package.fitq_slot_a8_decode('qwen4moe', 'H'))
-        self.assertFalse(package.fitq_slot_a8_decode('qwen4moe', 'X'))
-        self.assertFalse(any(schedule == package.A8_DECODE_SCHEDULE for _, schedule, _ in package.slot_exports(
-            'hy4f', 'coordinator', 1536, 'X', (16,), a8_decode=True)))
+        # The class of the INT8 decode programs in a package (#1193): fq5 has a body in class X only, so the class H
+        # packages of the geometries with X hold X's.
+        for geometry, classes in (('qwen4moe', 'LMH-'), ('glmf', 'LMXX'), ('hy4f', 'LMXX'), ('nemochonk_nano', '----'),
+                                  ('glm', 'LMH-')):
+            self.assertEqual([package.fitq_slot_a8_decode(geometry, name) or '-' for name in 'LMHX'], list(classes))
+        # The Sparks can have it for the paired geometries too, but builds ship theirs for glm only (#1105).
+        for geometry, classes in (('qwen4moe', 'LMH-'), ('glmf', 'LMH-'), ('nemochonk_nano', 'LMH-'), ('hy4f', '----'),
+                                  ('glm', 'LMH-')):
+            self.assertEqual([package.fitq_slot_a8_decode(geometry, name, role='spark') or '-' for name in 'LMHX'], list(classes))
+        for name in 'HX':
+            int8 = [options for _, schedule, options in package.slot_exports('hy4f', 'coordinator', 1536, name, (16,),
+                    a8_decode=True) if schedule == package.A8_DECODE_SCHEDULE]
+            self.assertEqual([options['slot_class'] for options in int8], ['X'] * 3)
+            self.assertEqual({options.get('package_class', 'X') for options in int8}, {name})
+            self.assertFalse(any(schedule == package.A8_DECODE_SCHEDULE for _, schedule, _ in package.slot_exports(
+                'hy4f', 'spark', 1536, name, (16,), a8_decode=True)))
         with self.assertRaises(ValueError):
             package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
         with self.assertRaisesRegex(ValueError, 'glm takes FITQ 2.0 slot packages only'):
             package.check_codebook('glm', 'fitq', [2020, 2030], 'coordinator')
         package.check_codebook('glm', 'mul1', [4, 5], 'coordinator')
         for change, message in ((dict(fitq_q_a8=True), '--fitq-q-a8 requires'), (dict(loopback=True), 'slot packages take no'),
-                                (dict(geometry='glmf', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='nemochonk_nano', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='nemochonk_flash', fitq_a8_decode=True), '--fitq-a8-decode requires')):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
@@ -2985,6 +3035,35 @@ class PackageProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.build_fixture(Path(root), role, menus['L'], capacities=(1,), codebook='fitq',
                                        **{'geometry': 'qwen4moe', **change})
+
+    def test_class_h_packages_of_glm_flash_and_hy4_flash_hold_the_int8_decode_of_class_x(self):
+        menus = package.FITQ_SLOT_CLASSES
+        for geometry, program in (('glmf', 'X'), ('hy4f', 'X'), ('qwen4moe', 'H')):
+            with self.subTest(geometry=geometry), tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', menus['H'], geometry=geometry,
+                                                         capacities=(1, 80, 256), codebook='fitq', fitq_a8_decode=True)
+                metas = {v['directory']: json.loads((out / v['directory'] / 'v41_exl3.json').read_text())
+                         for v in manifest['variants']}
+                int8 = {name for name in metas if name.endswith('-a8-decode')}
+                self.assertEqual(int8, {f'rtx-tp{w}/m{c}-a8-decode' for w in (1, 2) for c in (1, 16, 64)})
+                for name, meta in metas.items():
+                    self.assertEqual(meta['bits'], list(menus['H']))
+                    self.assertEqual(meta['fitq2_slots']['slot_class'], program if name in int8 else 'H')
+                with patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps}):
+                    package.verify(out)
+                    # Nor may it hold the other class's INT8 decode, or a class X program of another path.
+                    for name, other in (('rtx-tp2/m16-a8-decode', 'H' if program == 'X' else 'X'), ('rtx-tp2/m1', 'X')):
+                        path = out / name / 'v41_exl3.json'
+                        record = json.loads(path.read_text())
+                        menu, mask = self.caps.routed_fitq2_slot_menus()['a8_decode', None][other]
+                        record['fitq2_slots'].update(slot_class=other, menu=menu, fitq_code_menu=mask)
+                        signed, before = json.loads(json.dumps(manifest)), path.read_bytes()
+                        path.write_text(json.dumps(record))
+                        signed['files'][f'{name}/v41_exl3.json'] = {'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                        (out / 'manifest.json').write_text(json.dumps(signed))
+                        with self.assertRaisesRegex(ValueError, 'fitq2_slots record'):
+                            package.verify(out)
+                        path.write_bytes(before)
 
     def test_fitq_q_ws_a8_refuses_mismatched_siblings_and_wrong_rotation(self):
         with tempfile.TemporaryDirectory() as root:

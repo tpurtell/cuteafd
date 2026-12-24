@@ -79,13 +79,17 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     let spark_bytes = opts.spark_capacities(ranks).into_iter().max().unwrap_or(0);
     let sequences = opts.resolved_concurrency("minimax_m3");
     let physical_devices = (0..gpus as i32).collect::<Vec<_>>();
+    let host_active = crate::families::minimax_m3::admission::host_tier_active(
+        cfg, opts.minimax_kv, attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads,
+        gpus, opts.host_cache_bytes, opts.prefix_entries("minimax_m3"), host.0,
+    );
     let drafter=if opts.minimax_dspark {
         match cuteafd_loader_plan::formats::block_dspark::NativeDsparkLayout::new_with_decode_rows(&input.checkpoint().snapshot.join("dspark"),
             sequences as usize,shape.rows as usize,shape.waves as usize,
             opts.physical_sms.unwrap_or(cuteafd_loader_placement::placement::ArchContext::for_device("sm_120",
                 cards.last().map_or(96 << 30,|card| card.physical_bytes)).sms) as usize,
             opts.prefix_entries("minimax_m3") as usize,opts.mimo_prefix_mark_bytes,
-            opts.host_cache_bytes != Some(0), opts.decode_rows as usize, opts.minimax_draft_kv) {
+            host_active, opts.decode_rows as usize, opts.minimax_draft_kv) {
             Ok(layout) => Some(layout),
             Err(error) => { report.refuse_placement(format!("MiniMax bundled DSpark inventory refused: {error:#}"),
                 "Supply the bundled dspark/config.json and native safetensors headers.");return empty(notes); }

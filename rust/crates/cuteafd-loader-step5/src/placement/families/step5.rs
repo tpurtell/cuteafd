@@ -420,8 +420,31 @@ impl<'a> Step5Recipe<'a> {
             inputs.full_format,
             inputs.kv_format,
         )?;
-        let mark_bytes = usize::try_from(checked_sum(cache.ranks.iter().map(|r| r.mark_bytes))?)?;
-        let marks = inputs.marks.slots(mark_bytes) as u64;
+        let mark_bytes_u64 = checked_sum(cache.ranks.iter().map(|r| r.mark_bytes))?;
+        let page_bytes = checked_sum(cache.geometry.ranks.iter().map(|r| r.persistent_unit_bytes))?;
+        let host_geometry = cuteafd_core::prefix::HostCacheGeometry {
+            unit_rows: PAGE_ROWS,
+            page_bytes,
+            mark_bytes: mark_bytes_u64,
+            draft_bytes: 0,
+            draft_page_bytes: 0,
+        };
+        let host_active = inputs.marks.host
+            && if inputs.host.cache_bytes.is_none() {
+                host_geometry.host_tier_active(
+                    None,
+                    inputs.host.memory.0,
+                    host_geometry.chunk_bytes(),
+                )
+            } else {
+                true
+            };
+        let mark_bytes = usize::try_from(mark_bytes_u64)?;
+        let marks = crate::plan::families::step5::admission::MarkRule {
+            host: host_active,
+            ..inputs.marks
+        }
+        .slots(mark_bytes) as u64;
         let hops = cuteafd_loader_placement::placement::hop_buffer_bytes(
             &cuteafd_loader_placement::placement::plan_hops(ownership.execution().modes(), &inputs.hops())?,
             &inputs.hops(),

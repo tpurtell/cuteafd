@@ -606,6 +606,10 @@ impl<'a> DenseRank<'a> {
         })
     }
 
+    pub fn a8_block(&self) -> cuteafd_loader_io::formats::fitq2::A8Block {
+        self.manifest.a8
+    }
+
     pub fn mtp_routed(&self) -> Option<&RoutedLayerStaging> {
         self.mtp_routed.as_ref()
     }
@@ -833,55 +837,45 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     };
 
     let order = ExpertTileOrder::InputMajor;
+    let block = ctx.view.fitq2().context("GLM Flash FITQ 2.0 manifest missing")?.a8;
     let decode = ctx
         .options
         .layout
         .as_ref()
-        .map_or(ctx.options.fitq_decode, |l| l.fitq_decode);
+        .map_or(ctx.options.fitq_decode, |l| l.fitq_decode)
+        .for_a8_block(block)?;
+    let decode_rows = ctx.options.layout.as_ref().map_or_else(
+        || ctx.options.decode_rows.unwrap_or(crate::serving_capacity::GLMF_DECODE_ROWS as u32),
+        |layout| layout.decode_rows,
+    ).max(1);
+    let prefill = ctx
+        .options
+        .layout
+        .as_ref()
+        .map_or(ctx.options.fitq_prefill, |l| l.fitq_prefill)
+        .for_a8_block(block)?
+        .for_decode_rows(decode_rows)?;
     if decode.int8() {
         decode.check_checkpoint(
             ctx.view.snapshot(),
             "glm5_flash",
             Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
         )?;
-        let decode_rows = match ctx.options.layout.as_ref() {
-            Some(l) => usize::try_from(l.decode_rows.max(1))?,
-            None => usize::try_from(
-                ctx.options
-                    .decode_rows
-                    .unwrap_or(crate::serving_capacity::GLMF_DECODE_ROWS as u32)
-                    .max(1),
-            )?,
-        };
         crate::families::glm5_flash::core_admission::check_decode(
             decode,
-            decode_rows,
+            usize::try_from(decode_rows)?,
             ctx.options.placement.spark_ranks() > 0,
         )?;
-        ctx.view
-            .fitq2()
-            .context("GLM Flash FITQ 2.0 manifest missing")?
-            .a8
-            .require_a8()?;
-        for codes in inv.routed_codes.values() {
-            decode.opt_in().check_tiers(codes)?;
+        // Which codes a slot package decodes at INT8 is for its installed programs to say (`exl3_workspace_with_decode`).
+        if inv.routed_abi.is_paired() {
+            for codes in inv.routed_codes.values() {
+                decode.opt_in().check_tiers(codes)?;
+            }
         }
-        ensure!(
-            decode.opt_in().routed == cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact
-                || inv.routed_abi.is_paired(),
-            "GLM Flash FITQ 2.0 {}={decode} refused: slot-package INT8 decode is not supported; set {}=exact",
-            cuteafd_loader_placement::plan::fitq_decode::KEY,
-            cuteafd_loader_placement::plan::fitq_decode::KEY,
-        );
     }
     if decode.opt_in().core.dense() {
         check_stack_signs(&dense)?;
     }
-    let prefill = ctx
-        .options
-        .layout
-        .as_ref()
-        .map_or(ctx.options.fitq_prefill, |l| l.fitq_prefill);
     use crate::placement::families::glm5_flash::admission::fitq2::routed_arena;
 
     // The inventory reports one shard. Check every rank against admission
@@ -894,7 +888,7 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
             inv.routed_tp,
             rank,
             spark,
-            prefill == Request::Int8,
+            prefill.routed() == Request::Int8,
             order,
             programs.abi(),
         )?;
@@ -956,6 +950,21 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         }],
         deployment: Default::default(),
     }))
+}
+
+/// Rewrite only the activation metadata of a generated checkpoint, preserving
+/// its tensor records. None means the legacy default, JSON null means whole-token.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_activation_block(dir: &std::path::Path, block: Option<serde_json::Value>) -> Result<()> {
+    let path = dir.join(cuteafd_loader_io::formats::fitq2::MANIFEST);
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    doc["meta"].as_object_mut().unwrap().remove("a8_block_size");
+    if let Some(block) = block {
+        doc["meta"]["a8_block_size"] = block;
+    }
+    std::fs::write(path, serde_json::to_vec(&doc)?)?;
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1554,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn glmf_dense_int8_staging_keeps_slot_experts_exact_and_serving_unavailable() -> Result<()> {
+    fn glmf_int8_staging_of_slot_experts_leaves_serving_unavailable() -> Result<()> {
         use cuteafd_loader_placement::plan::fitq_decode::Request;
         let dir = tempfile::tempdir()?;
         generate_fixture_with_codes(
@@ -1577,8 +1586,10 @@ mod tests {
         assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
         assert!(!report.fits && !report.placement_supported && !report.executable());
         assert_eq!(report.fitq2.unwrap().routed_abi, Fitq2RoutedAbi::Slots);
-        let error = plan(Request::INT8, 64).err().context("accepted slot routed INT8")?;
-        assert!(format!("{error:#}").contains("slot-package"), "{error:#}");
+        // Which codes decode at INT8 is for the installed programs to say; this plan has none.
+        assert_eq!(plan(Request::INT8, 64)?.runtime, Some(RuntimeStatus::Planned));
+        let error = plan(Request::INT8, 128).err().context("accepted 128 rows of routed INT8")?;
+        assert!(format!("{error:#}").contains("int8 decode programs of the routed experts stop at 64 rows"), "{error:#}");
 
         let mut draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;
         check_stack_signs(&draft.projections)?;
@@ -1586,6 +1597,52 @@ mod tests {
             .find(|p| p.stem.ends_with("mlp.shared_experts.gate_proj")).unwrap();
         gate.sign_in_record.push_str("-different");
         assert!(check_stack_signs(&draft.projections).unwrap_err().to_string().contains("sign_in"));
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_activation_blocks_limit_each_int8_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate_dense_checkpoint(dir.path())?;
+        for (block, allowed) in [
+            (None, true), (Some(128.into()), true),
+            (Some(64.into()), false), (Some(serde_json::Value::Null), false),
+        ] {
+            set_activation_block(dir.path(), block)?;
+            let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            if allowed {
+                for prefill in ["auto", "core:int8,rtx:exact"] {
+                    let opts = PlanOptions {
+                        fitq_prefill: prefill.parse().unwrap(),
+                        decode_rows: Some(128),
+                        spark_budget_bytes: Some(1 << 30),
+                        inventory_host_memory: Some((16 << 30, 8 << 30)),
+                        ..Default::default()
+                    };
+                    assert_eq!(input.plan_spark_count(&opts, 2, Some(0))?.runtime, Some(RuntimeStatus::Planned));
+                }
+            }
+            for (prefill, decode) in [
+                ("auto", "auto"), ("exact", "exact"), ("int8", "exact"), ("core:int8", "exact"),
+                ("core:exact,rtx:int8", "exact"), ("exact", "core:int8"), ("exact", "rtx:int8"), ("exact", "int8"),
+            ] {
+                let opts = PlanOptions {
+                    fitq_prefill: prefill.parse().unwrap(),
+                    fitq_decode: decode.parse().unwrap(),
+                    decode_rows: Some(64),
+                    spark_budget_bytes: Some(1 << 30),
+                    inventory_host_memory: Some((16 << 30, 8 << 30)),
+                    ..Default::default()
+                };
+                let report = input.plan_spark_count(&opts, 2, Some(0));
+                if allowed || !(prefill.contains("int8") || decode.contains("int8")) {
+                    assert_eq!(report?.runtime, Some(RuntimeStatus::Planned));
+                } else {
+                    let error = report.err().context("accepted incompatible activations")?;
+                    assert!(format!("{error:#}").contains("a8_block_size=128"), "{error:#}");
+                }
+            }
+        }
         Ok(())
     }
 

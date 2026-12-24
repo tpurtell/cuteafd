@@ -434,6 +434,7 @@ impl InputWorkspace {
 /// Bind the exact-row decode programs before accepting any workspace.
 /// The caller owns the draft arena independently of the target.
 pub struct InputProjection<'w, 'a> {
+    routed_decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     weights: InputWeights<'w, 'a>,
     rows: usize,
     workspace: InputWorkspace,
@@ -457,8 +458,9 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         rows: usize,
         request: Request,
     ) -> Result<Self> {
-        request.check_dense_rows(rows)?;
-        let int8 = request.opt_in().core.dense();
+        let decode = weights.mtp_routed.as_ref().context("missing NextN bank")?.decode(request)?;
+        decode.check_dense_rows(rows)?;
+        let int8 = decode.core.dense();
         let (weights, eh) = InputWeights::new(weights, target, cfg)?;
         let device = weights.norms[0].device;
         ensure!(rows > 0, "empty MTP projection capacity");
@@ -585,17 +587,18 @@ impl<'w, 'a> InputProjection<'w, 'a> {
                             )
                         }),
                 )?;
-                stacks.bind_group(programs, rows, &[gate, up], &classes)?;
+                decode::bind_group(&mut stacks, programs, rows, &[gate, up], &classes)?;
                 reuse_mla = classes[&(weights.mla[0].suh.buffer.ptr as usize)]
                     == classes[&(weights.mla[1].suh.buffer.ptr as usize)]
                     && mla[1].program.reuses_input(DispatchStep::Decode);
                 Ok(())
             })?;
-            stacks.cover(&mut scratch)?;
+            stacks.cover(scratch.rows, &mut scratch)?;
             layout.extents = scratch.extents;
         }
         let workspace = InputWorkspace::plan(&weights, rows, &layout)?;
         Ok(Self {
+            routed_decode: decode.routed,
             stacks,
             reuse_mla,
             weights,
@@ -1165,6 +1168,46 @@ fn glmf_dense_int8_nextn_startup_workspace_and_launches() -> Result<()> {
     fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
     fixture.accept_program_launches(&library)?;
     let programs = library.programs()?.with_manifest_value(manifest)?;
+    // Hold the target fixed. The draft must consult its own mounted manifest even
+    // when only the routed part requests INT8 and the dense part stays exact.
+    use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::set_activation_block;
+    for (block, allowed) in [
+        (None, true), (Some(128.into()), true),
+        (Some(64.into()), false), (Some(serde_json::Value::Null), false),
+    ] {
+        set_activation_block(dir.path(), block)?;
+        let draft = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let plan = DenseRank::mtp(&draft, ExpertTileOrder::InputMajor)?;
+        let arena = super::DeviceWeightArena::new(device, plan.layout().clone(), ArenaTag::drafter_weights("glmf/draft"))?;
+        let draft = super::load_dense(&plan, device, &arena)?;
+        let bank = draft.mtp_routed.as_ref().unwrap();
+        let bind = |request| InputProjection::load(&draft, &mounted[0], &cfg, &programs, 64, request);
+        let exact = bind(Request::EXACT)?;
+        for request in [Request::AUTO, Request::CORE_INT8, "rtx:int8".parse().unwrap(), Request::INT8] {
+            let result = bind(request);
+            if !allowed && request.int8() {
+                let mla = kv::MlaProjection::load(
+                    &draft, &mounted[0], &cfg, &programs, dir.path(), 64, 64, request,
+                );
+                let err = mla.err().context("incompatible NextN MLA accepted")?;
+                assert!(format!("{err:#}").contains("a8_block_size=128"), "{err:#}");
+                let err = result.err().context("incompatible NextN accepted")?;
+                assert!(format!("{err:#}").contains("a8_block_size=128"), "{err:#}");
+                continue;
+            }
+            let input = result?;
+            let decode = request.opt_in();
+            assert_eq!(input.routed_decode, decode.routed);
+            assert_eq!(input.mla[0].has_a8_decode(), decode.core.dense());
+            assert_eq!(input.workspace_bytes() > exact.workspace_bytes(), decode.core.dense());
+            let bytes = input.workspace_bytes();
+            input.bind(bytes)?;
+        }
+        if !allowed {
+            let err = bank.requests_for(dir.path(), 64, super::Policy::Int8).unwrap_err();
+            assert!(format!("{err:#}").contains("a8_block_size=128"), "{err:#}");
+        }
+    }
     let bind =
         |request| InputProjection::load(&weights, &mounted[0], &cfg, &programs, 128, request);
     let exact = bind(Request::EXACT)?;

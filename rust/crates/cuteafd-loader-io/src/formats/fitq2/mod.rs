@@ -2,7 +2,7 @@
 mod integrity;
 pub use integrity::parse as unique_json;
 mod rows;
-pub use rows::{Bf16Rows, DECODE_ROWS, DECODE_THREADS};
+pub use rows::{Bf16Rows, RotatedRows, DECODE_ROWS, DECODE_THREADS};
 pub mod slots;
 mod storage;
 pub mod transform;
@@ -152,6 +152,8 @@ pub struct Record {
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub records: BTreeMap<String, Record>,
+    /// Physical shard filenames validated by [`Manifest::read`] in manifest order.
+    pub shards: Vec<String>,
     pub a8: A8Block,
     pub weights_sha256: String,
     pub addendum: Option<Value>,
@@ -404,9 +406,10 @@ impl Manifest {
         let addendum = addendum
             .map(|b| check_addendum(b, &weights_sha256))
             .transpose()?;
-        let records = storage::read(snapshot, &root, &unique_json(index)?, forms)?;
+        let (records, shards) = storage::read(snapshot, &root, &unique_json(index)?, forms)?;
         Ok(Self {
             records,
+            shards,
             a8,
             weights_sha256,
             addendum,

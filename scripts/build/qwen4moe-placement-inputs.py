@@ -155,7 +155,7 @@ def dense_rows(path, dense):
     shapes = {shape(p) for p in dense["row_policies"](("qwen4moe",))}
     policies = [p for p in family["row_policies"] if shape(p) in shapes]
     # Regenerate aliases in this union's order before comparing ABIs across
-    # unions. The placement exporter does not request optional FITQ A8 decode.
+    # unions. FITQ A8 decode is left out: an older placement export has none.
     base = [{k: v for k, v in p.items() if k not in ("a8_decode_input", "a8_decode_program")} for p in policies]
     recipe = [p for p in dense["row_policies"](architectures) if shape(p) in shapes]
     if canonical(base) != canonical(recipe):

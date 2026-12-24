@@ -1788,8 +1788,7 @@ int cuteafd_copy_device_rows_async(struct device_buffer dst, struct device_buffe
 
 int cuteafd_cuda_kv_cache_write_blocks_async(const uint8_t *src, uint8_t *cache, const uint64_t *src_offsets,
                                              const uint64_t *cache_offsets, const uint64_t *block_bytes, size_t count, void *stream) {
-    (void)stream;
-    if (!src || !cache || !src_offsets || !cache_offsets || !block_bytes || !count) return 1;
+    if (!src || !cache || !src_offsets || !cache_offsets || !block_bytes || !count || !stream) return 1;
     for (size_t n = 0; n < count; ++n) fixture_copy(cache + cache_offsets[n], src + src_offsets[n], block_bytes[n]);
     event('C');
     return 0;
@@ -2068,6 +2067,11 @@ int cuteafd_cuda_embed_gather_bf16_async(const uint16_t *table, size_t vocab, si
     (void)vocab; (void)hidden; (void)index; (void)copies; (void)fallback; (void)stream;
     return peer_model && table && ids && out && rows > 0 ? 0 : 1;
 }
+/* Queue-only stand-in for the peer model: it checks its operands, and the order tests read the stream log. */
+int cuteafd_glm_mla_prefill(const void *query, const void *cache, const void *indices, const void *lengths,
+    void *out) {
+    return peer_model && query && cache && indices && lengths && out ? 0 : 1;
+}
 int cuteafd_cuda_embedding_lookup_bf16_async(const uint16_t *table, const uint32_t *ids, uint16_t *out,
     size_t rows, size_t vocab, size_t hidden, void *stream) {
     (void)stream;
@@ -2217,10 +2221,12 @@ int cuteafd_v41_hc_mixes_workspace(const uint16_t *residual, const float *projec
     (void)scratch; (void)bytes;
     return cuteafd_v41_hc_mixes(residual, projection, scale, base, pre, post, comb, rows, stream);
 }
+static int accept_fp8_linear;
+void fixture_accept_fp8_linear(void) { accept_fp8_linear = 1; }
 int cuteafd_fp8_w8a16_linear(const void *x, const void *w, const void *s, void *out,
         int f32, int rows, int k, int n, void *scratch, size_t bytes, void *stream) {
     (void)x; (void)w; (void)s; (void)out; (void)f32; (void)rows;
-    (void)k; (void)n; (void)scratch; (void)bytes; (void)stream; return 98;
+    (void)k; (void)n; (void)scratch; (void)bytes; (void)stream; return accept_fp8_linear ? 0 : 98;
 }
 int cuteafd_fp8_linear(const void *x, const void *w, const void *s, void *out,
         int f32, int rows, int k, int n, int mode, void *scratch, size_t bytes, void *stream) {

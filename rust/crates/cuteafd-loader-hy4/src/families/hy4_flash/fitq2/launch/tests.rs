@@ -1,9 +1,9 @@
-use super::super::fixture::{install, package_with_source, Installed};
+use super::super::fixture::{install, package_with_source, with_own_tables, write_programs, write_with, Installed};
 use super::*;
 use crate::families::hy4_flash::admission::{self, Coordinator, Experts, FactsRequest};
 use crate::families::hy4_flash::fitq2::routed::package_name;
 use crate::placement::families::hy4_flash as place;
-use cuteafd_core::MlaKvLayout;
+use cuteafd_core::{remote_arena::EngramPlacementMode, MlaKvLayout};
 use cuteafd_loader_placement::placement::{planner::{Operation, PrefillShape}, ArchContext, Onboard};
 use cuteafd_loader_plan::plan::deployment::{DeploymentOptions, DeploymentSpec};
 use cuteafd_loader_plan::plan::{layout::LayoutOptions, spec::DraftOwnership, testing::SimulatedHost, ExpertPlacement,
@@ -45,6 +45,7 @@ fn options([gpus, sparks]: [usize; 2], edit: impl Fn(&mut PlanOptions, &mut Layo
 }
 
 /// Why a launch is refused, from the error or from the hints of a plan that does not start.
+#[track_caller]
 fn why(plan: Result<PlanReport>) -> String {
     match plan {
         Ok(report) => {
@@ -77,12 +78,240 @@ fn every_layout_has_a_plan_that_starts() -> Result<()> {
             assert!(layouts.iter().all(|layout| installed().programs.with_file_name(&package).join(layout).is_dir()), "{package} {layouts:?}");
             let want = if sparks == 0 { Default::default() } else { BTreeMap::from([(package, layouts)]) };
             assert_eq!(deployment.artifact_requirements.spark_packages, want);
-            workspace.push(["RTX expert workspace", "native compact-core scratch"].map(|group| report.memory_layout.as_ref().unwrap()
-                .devices[0].items.iter().filter(|item| item.group.contains(group)).map(|item| item.bytes).sum::<u64>()));
+            let layout_report = report.memory_layout.as_ref().unwrap();
+            let spark_ws: u64 = if sparks > 0 {
+                layout_report.devices[layout[0]].items.iter()
+                    .filter(|item| item.category == cuteafd_core::memory_layout::Category::Workspace)
+                    .map(|item| item.bytes)
+                    .sum()
+            } else { 0 };
+            workspace.push([
+                layout_report.devices[0].items.iter().filter(|item| item.group.contains("RTX expert workspace")).map(|item| item.bytes).sum::<u64>(),
+                layout_report.devices[0].items.iter().filter(|item| item.group.contains("native compact-core scratch")).map(|item| item.bytes).sum::<u64>(),
+                spark_ws,
+            ]);
         }
-        // INT8 prefill needs less scratch, for the experts and for the core.
+        // INT8 prefill needs less scratch, for the experts (RTX and Sparks) and for the core.
         assert!(workspace[0][0] < workspace[1][0] && workspace[0][1] < workspace[1][1], "{layout:?}: {workspace:?}");
+        if layout[0] == 1 && layout[1] > 0 {
+            assert!(workspace[0][2] < workspace[1][2], "{layout:?} Spark workspace should shrink under auto INT8: {workspace:?}");
+        }
     }
+    Ok(())
+}
+
+/// A build with class X alone runs a package that needs less, and the plan names the programs it takes.
+#[test]
+fn the_plan_names_the_wider_class_it_takes() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotPrograms};
+    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+    let dir = tempfile::tempdir()?;
+    let low = install(dir.path(), |name| {
+        let (_, tail) = name.split_once(".mlp.experts.")?;
+        Some(["fq3", "fq4", "fq4p5"][tail.split('.').next()?.parse::<usize>().ok()? % 3])
+    });
+    let needed = Catalog::open(&low.view)?.routed_programs()?;
+    let wider = Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::X, c6_decode: false });
+    assert_eq!(needed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode: false }));
+    let exl3 = low.programs.with_file_name("exl3");
+    for (installed, noted) in [(needed, false), (wider, true)] {
+        if noted {
+            let build = tempfile::tempdir_in(dir.path())?;
+            write_programs(build.path(), wider, &[1], &[2]);
+            std::fs::remove_dir_all(exl3.join(package_name(needed)))?;
+            std::fs::rename(build.path().join("exl3").join(package_name(wider)), exl3.join(package_name(wider)))?;
+        }
+        let report = PlanInput::open_view_with_families(&low.view, crate::FAMILIES)?.plan(&options([1, 2], |_, options| {
+            options.workspace_manifest = Some(low.programs.clone());
+            options.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
+        }))?;
+        assert!(report.fits && report.executable(), "{:?}", report.hints);
+        let name = package_name(installed);
+        assert_eq!(report.experts.as_ref().unwrap().package, name.replacen("exl3-hy4f-", "hy4f:exl3-", 1));
+        let notes = &report.memory_layout.as_ref().unwrap().notes;
+        assert_eq!(notes.iter().any(|note| note.contains("of a wider class run it")), noted, "{notes:?}");
+        // The launcher asks the Sparks for the same package.
+        let options = DeploymentOptions { rtx_gpus: 1, speculator: "dfly2".into(), ..Default::default() };
+        let deployment = DeploymentSpec::from_report(&report, &options)?;
+        assert_eq!(deployment.artifact_requirements.spark_packages.into_keys().collect::<Vec<_>>(), [format!("exl3/{name}")]);
+    }
+    Ok(())
+}
+
+/// Two-code Q-pair packages also default to Spark INT8 prefill and shrink Spark workspace accordingly (#1194).
+#[test]
+fn a_paired_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pair = install(dir.path(), |name| {
+        let (_, tail) = name.split_once(".mlp.experts.")?;
+        Some(if tail.split('.').next()?.parse::<usize>().ok()? % 2 == 0 { "fq3" } else { "fq3p5" })
+    });
+    assert!(matches!(Catalog::open(&pair.view)?.routed_programs()?,
+        cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Paired(_)));
+    for layout in [[1, 1], [1, 2], [1, 4]] {
+        let mut spark_ws = Vec::new();
+        for prefill in [Request::Auto, Request::Int8, Request::Exact] {
+            let report = PlanInput::open_view_with_families(&pair.view, crate::FAMILIES)?.plan(&options(
+                layout,
+                |_, opts| {
+                    opts.workspace_manifest = Some(pair.programs.clone());
+                    opts.fitq_prefill = prefill;
+                    // Keep routed layers on Sparks so the 3.25-bit pair does not onboard all 41 layers onto 1x RTX.
+                    opts.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
+                },
+            ))?;
+            assert!(report.fits && report.executable(), "{layout:?} {prefill}: {:?}", report.hints);
+            assert_eq!(report.spark_ranks, layout[1], "{layout:?} {prefill}");
+            let layout_report = report.memory_layout.as_ref().unwrap();
+            let ws: u64 = layout_report.devices[layout[0]].items.iter()
+                .filter(|item| item.category == cuteafd_core::memory_layout::Category::Workspace)
+                .map(|item| item.bytes)
+                .sum();
+            spark_ws.push(ws);
+        }
+        assert_eq!(spark_ws[0], spark_ws[1], "{layout:?}: paired auto matches int8: {spark_ws:?}");
+        assert!(spark_ws[0] < spark_ws[2], "{layout:?}: paired Spark workspace shrinks under auto INT8: {spark_ws:?}");
+    }
+    Ok(())
+}
+
+/// Copies the experts' programs without the INT8 decode of `capacities`, and counts what it leaves out.
+fn without_int8_experts(from: &std::path::Path, to: &std::path::Path, capacities: &[&str]) -> Result<usize> {
+    std::fs::create_dir_all(to)?;
+    let mut left_out = 0;
+    for entry in std::fs::read_dir(from)? {
+        let (path, name) = { let entry = entry?; (entry.path(), entry.file_name().into_string().unwrap()) };
+        if name.strip_suffix("-a8-decode").is_some_and(|capacity| capacities.contains(&capacity)) { left_out += 1; }
+        else if path.is_dir() { left_out += without_int8_experts(&path, &to.join(name), capacities)?; }
+        else { std::fs::copy(&path, to.join(name))?; }
+    }
+    Ok(left_out)
+}
+
+/// `EXL3_DECODE`: `auto` decodes the core and the experts in INT8, and takes 16 bits, for each of them alone, only where the
+/// launch or the whole build has no INT8 decode for it. What is asked by name and can't run is refused, and so is a build with
+/// a part of the programs.
+#[test]
+fn the_core_and_the_experts_decode_in_int8_where_each_has_the_programs() -> Result<()> {
+    use cuteafd_loader_placement::plan::{fitq_decode::{Decision, Decode}, fitq_prefill::Policy};
+    let view = &installed().view;
+    let ask = |value: &'static str| move |_: &mut PlanOptions, options: &mut LayoutOptions| options.fitq_decode = value.parse().unwrap();
+    let core = Decode { core: Policy::Int8, routed: Policy::Exact };
+    for layout in [[1, 0], [1, 2], [2, 0]] {
+        let scratch = |report: &PlanReport| report.memory_layout.as_ref().unwrap().devices[..layout[0]].iter().map(|card| card.items.iter()
+            .filter(|item| item.group.contains("native compact-core scratch")).map(|item| item.bytes).sum::<u64>()).collect::<Vec<_>>();
+        let [auto, exact, int8] = ["auto", "exact", "core:int8"].map(|value| plan(view, layout, ask(value)));
+        let (auto, exact, int8) = (auto?, exact?, int8?);
+        // The experts on Sparks have no INT8 decode; the core beside them does.
+        let best = if layout[1] == 0 { Decision { decode: Decode::INT8, why_exact: None } } else {
+            Decision { decode: core, why_exact: Some("this launch has experts on Sparks, which have no int8 decode path".into()) } };
+        for (report, decision) in [(&auto, best.clone()), (&exact, Decision { decode: Decode::EXACT, why_exact: None }),
+            (&int8, Decision { decode: core, why_exact: None })] {
+            assert!(report.fits && report.executable(), "{layout:?}: {:?}", report.hints);
+            assert_eq!(report.exl3_decode, Some(decision), "{layout:?}");
+        }
+        assert_eq!(scratch(&auto), scratch(&int8));
+        let launch = Launch::open(&Checkpoint::open_view(view)?, Arc::new(Catalog::open(view)?), &LaunchRequest {
+            programs: &installed().programs, gpus: layout[0], attention: AttentionPlacement::Heads, sparks: layout[1],
+            rows: DenseRows { prefill: int8.prefill_unit_rows.context("no unit")? as usize, decode: 64 }, prefill: Request::Auto,
+            decode: "auto".parse().unwrap(), buckets: Default::default(), prefill_reply: SparkReplyFormat::Bf16 })?;
+        assert_eq!(launch.decode, best);
+        assert_eq!(launch.bank.programs.decode, best.decode.routed);
+        let bound: Vec<_> = launch.dense.cards.iter().map(|card| card.scratch.as_ref().unwrap().packed_bytes().unwrap() as u64).collect();
+        assert_eq!(scratch(&int8), bound, "{layout:?}");
+        assert_ne!(scratch(&int8), scratch(&exact), "{layout:?}");
+    }
+    // The experts too, or alone, on cards that hold every layer.
+    for (value, decode) in [("int8", Decode::INT8), ("rtx:int8", Decode { routed: Policy::Int8, ..Decode::EXACT })] {
+        for layout in [[1, 0], [2, 0]] {
+            let report = plan(view, layout, ask(value))?;
+            assert!(report.fits && report.executable(), "{value} {layout:?}: {:?}", report.hints);
+            assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{value} {layout:?}");
+        }
+        // Beside Sparks, the experts all go on the card; a launch that keeps some on the Sparks is refused by name.
+        let report = plan(view, [1, 2], ask(value))?;
+        assert!(report.executable() && report.spark_expert_world() == 0, "{value}: {:?}", report.hints);
+        assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{value}");
+        let error = why(plan(view, [1, 2], |options, layout| {
+            ask(value)(options, layout);
+            layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(1));
+        }));
+        assert!(error.contains("experts on Sparks, which have no int8 decode path"), "{value}: {error}");
+        let error = why(plan(view, [1, 0], |options, layout| {
+            ask(value)(options, layout);
+            (options.decode_rows, layout.decode_rows) = (Some(128), 128);
+        }));
+        assert!(error.contains("DECODE_ROWS is 128 and the int8 decode programs of the routed experts stop at 64 rows"), "{value}: {error}");
+    }
+    use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+    let buckets = |value: &'static str| plan(view, [1, 0], move |plan, options| {
+        ask(value)(plan, options);
+        options.decode_graph_buckets = BucketsMode::On;
+    });
+    let error = why(buckets("core:int8"));
+    assert!(error.contains("DECODE_GRAPH_BUCKETS=on needs live-row decode programs"), "{error}");
+    assert!(buckets("exact")?.executable());
+    // Where INT8 can't run, auto takes 16 bits and says why; what is asked by name is refused.
+    let runs = |report: PlanReport, decode: Decode, says: &str| {
+        let decision = report.exl3_decode.clone().unwrap();
+        let why = decision.why_exact.unwrap_or_default();
+        assert!(report.executable() && decision.decode == decode && why.matches(says).count() == 1, "{} {why}", decision.decode);
+    };
+    runs(buckets("auto")?, Decode::EXACT, "DECODE_GRAPH_BUCKETS=on needs live-row decode programs");
+    // The core takes 128 rows in two launches, the experts stop at 64.
+    runs(plan(view, [1, 0], |options, layout| (options.decode_rows, layout.decode_rows) = (Some(128), 128))?, core, "DECODE_ROWS is 128");
+    let dir = tempfile::tempdir()?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&installed().programs)?)?;
+    let dense = &mut manifest["families"]["dense_trellis_k6"];
+    dense["a8_decode_stacks"] = serde_json::json!([]);
+    for policy in dense["row_policies"].as_array_mut().unwrap() {
+        policy.as_object_mut().unwrap().retain(|key, _| !key.starts_with("a8_decode"));
+    }
+    manifest["programs"].as_array_mut().unwrap().retain(|program| !program["name"].as_str().unwrap().contains("_a8_decode"));
+    std::fs::write(dir.path().join("PROGRAMS.json"), manifest.to_string())?;
+    std::os::unix::fs::symlink(installed().programs.with_file_name("exl3"), dir.path().join("exl3"))?;
+    let with = |value: &'static str, file: &str| plan(view, [1, 0], |plan, options| {
+        ask(value)(plan, options);
+        options.workspace_manifest = Some(dir.path().join(file));
+    });
+    let other = |value| with(value, "PROGRAMS.json");
+    let error = why(other("core:int8"));
+    assert!(error.contains("INT8 decode program for") && error.contains("CUTEAFD_FITQ_A8_DECODE"), "{error}");
+    runs(other("auto")?, Decode { routed: Policy::Int8, ..Decode::EXACT }, "CUTEAFD_FITQ_A8_DECODE");
+    // A build with the core's programs and none of the experts', and one with only some of the experts'.
+    let bare = tempfile::tempdir()?;
+    let names = without_int8_experts(&installed().programs.with_file_name("exl3"), &bare.path().join("exl3"), &["m1", "m16", "m64"])?;
+    assert_eq!(names % 3, 0);
+    std::fs::copy(&installed().programs, bare.path().join("PROGRAMS.json"))?;
+    let part = tempfile::tempdir()?;
+    assert!(without_int8_experts(&installed().programs.with_file_name("exl3"), &part.path().join("exl3"), &["m16"])? > 0);
+    std::fs::copy(&installed().programs, part.path().join("PROGRAMS.json"))?;
+    let at = |dir: &std::path::Path, value: &'static str| {
+        let programs = dir.join("PROGRAMS.json");
+        plan(view, [1, 0], move |plan, options| {
+            ask(value)(plan, options);
+            options.workspace_manifest = Some(programs.clone());
+        })
+    };
+    runs(at(bare.path(), "auto")?, core, "no INT8 decode program for the experts");
+    let error = why(at(bare.path(), "rtx:int8"));
+    assert!(error.contains("m1-a8-decode") && error.contains("CUTEAFD_FITQ_A8_DECODE"), "{error}");
+    for value in ["auto", "int8"] {
+        let error = why(at(part.path(), value));
+        assert!(error.contains("only some of the INT8 decode programs") && error.contains("m16-a8-decode"), "{value}: {error}");
+    }
+    assert!(at(part.path(), "core:int8")?.executable());
+    // One matrix without INT8 programs in a build that has the others.
+    let mut part: serde_json::Value = serde_json::from_slice(&std::fs::read(&installed().programs)?)?;
+    for policy in part["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+        if policy["shape"] == "hy4f_gate_swa" { policy.as_object_mut().unwrap().retain(|key, _| !key.starts_with("a8_decode")); }
+    }
+    std::fs::write(dir.path().join("PART.json"), part.to_string())?;
+    for value in ["auto", "core:int8"] {
+        let error = why(with(value, "PART.json"));
+        assert!(error.contains("linear_gate.weight: no INT8 decode program for") && error.contains("only some of the INT8 decode programs"), "{value}: {error}");
+    }
+    assert!(with("exact", "PART.json")?.executable());
     Ok(())
 }
 
@@ -133,6 +362,39 @@ fn a_launch_that_cannot_run_is_refused_by_name() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn activation_blocks_limit_prefill_of_the_core_and_experts() -> Result<()> {
+    use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_prefill::Policy};
+    for (block, allowed) in [(128.into(), true), (64.into(), false), (serde_json::Value::Null, false)] {
+        let dir = tempfile::tempdir()?;
+        super::super::fixture::write_with(dir.path(), codes, |m| m["meta"]["a8_block_size"] = block.clone());
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let checkpoint = Checkpoint::open_view(&view)?;
+        let catalog = Arc::new(Catalog::open(&view)?);
+        let open = |prefill: &str| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest {
+            programs: &installed().programs, gpus: 1, attention: AttentionPlacement::Heads, sparks: 0,
+            rows: DenseRows { prefill: 4096, decode: 64 }, prefill: prefill.parse().unwrap(),
+            decode: fitq_decode::Request::EXACT, buckets: Default::default(), prefill_reply: SparkReplyFormat::Bf16 });
+        let auto = open("auto")?;
+        let expected = if allowed { Policy::Int8 } else { Policy::Exact };
+        assert_eq!(auto.dense.modes.prefill, expected, "{block}");
+        assert_eq!(auto.bank.programs.prefill, expected, "{block}");
+        let exact = open("exact")?;
+        assert_eq!(exact.dense.modes.prefill, Policy::Exact);
+        if !allowed {
+            assert_eq!(auto.dense.cards[0].scratch, exact.dense.cards[0].scratch);
+            assert_eq!(auto.dense.programs, exact.dense.programs);
+        }
+        for request in ["int8", "core:int8", "core:int8,rtx:exact", "rtx:int8"] {
+            match open(request) {
+                Ok(_) => assert!(allowed, "{block} {request}"),
+                Err(error) => assert!(!allowed && error.to_string().contains("a8_block_size=128"), "{block} {request}: {error:#}"),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Missing programs are found before anything is loaded: the experts', the dense part's, and the list itself.
 #[test]
 fn missing_programs_are_named() -> Result<()> {
@@ -151,12 +413,41 @@ fn missing_programs_are_named() -> Result<()> {
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&installed().programs)?)?;
     let launch = Launch::open(&Checkpoint::open_view(view)?, Arc::new(Catalog::open(view)?), &LaunchRequest {
         programs: &installed().programs, gpus: 1, attention: AttentionPlacement::Heads, sparks: 0,
-        rows: DenseRows { prefill: 4096, decode: 64 }, prefill: Request::Auto, prefill_reply: SparkReplyFormat::Bf16 })?;
+        rows: DenseRows { prefill: 4096, decode: 64 }, prefill: Request::Auto, decode: Default::default(), buckets: Default::default(), prefill_reply: SparkReplyFormat::Bf16 })?;
     let gone = launch.dense.programs.iter().next().context("no dense program")?;
     manifest["programs"].as_array_mut().unwrap().retain(|program| program["name"] != **gone);
     std::fs::write(build.join("PROGRAMS.json"), manifest.to_string())?;
     let error = with(Some(build.join("PROGRAMS.json")));
     assert!(error.contains("FITQ 2.0 package refused") && error.contains("--manifest"), "{error}");
+    Ok(())
+}
+
+/// A package made for other activation blocks decodes in 16 bits throughout, and INT8 that is asked for is refused.
+#[test]
+fn activation_blocks_that_rule_out_int8_decode_are_respected() -> Result<()> {
+    use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode::{Decision, Decode, NoInt8}};
+    for (block, allowed) in [(128.into(), true), (64.into(), false), (serde_json::Value::Null, false)] {
+        let dir = tempfile::tempdir()?;
+        write_with(dir.path(), codes, |manifest| manifest["meta"]["a8_block_size"] = block.clone());
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let (checkpoint, catalog) = (Checkpoint::open_view(&view)?, Arc::new(Catalog::open(&view)?));
+        let open = |decode: &str| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest { programs: &installed().programs,
+            gpus: 1, attention: AttentionPlacement::Heads, sparks: 0, rows: DenseRows { prefill: 4096, decode: 64 },
+            prefill: Request::Exact, decode: decode.parse().unwrap(), buckets: Default::default(),
+            prefill_reply: SparkReplyFormat::Bf16 });
+        let auto = open("auto")?;
+        let why = "the checkpoint's activation blocks rule it out (A8 requires a8_block_size=128)";
+        assert_eq!(auto.decode, if allowed { Decision { decode: Decode::INT8, why_exact: None } }
+            else { Decision { decode: Decode::EXACT, why_exact: Some(why.into()) } }, "{block}");
+        assert_eq!(auto.bank.programs.decode, auto.decode.decode.routed, "{block}");
+        for value in ["int8", "core:int8", "rtx:int8"] {
+            match open(value) {
+                Ok(launch) => assert!(allowed && launch.decode.decode.int8(), "{block} {value}"),
+                Err(error) => assert!(!allowed && error.is::<NoInt8>() && error.to_string().contains(why), "{block} {value}: {error:#}"),
+            }
+        }
+        assert_eq!(open("exact")?.decode.decode, Decode::EXACT, "{block}");
+    }
     Ok(())
 }
 
@@ -176,6 +467,30 @@ fn a_missing_vision_tower_leaves_text() -> Result<()> {
     Ok(())
 }
 
+/// FP8 tables in the package itself cost what those of a second checkpoint do, and its BF16 ones nothing. The Sparks
+/// can read them too.
+#[test]
+fn own_tables_plan_like_a_second_checkpoints() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let theirs = package_with_source(dir.path(), codes, false);
+    let own = with_own_tables(dir.path());
+    assert!(theirs.companion().is_some() && own.companion().is_none());
+    let memory = |view, layout, placement| -> Result<_> {
+        let report = plan(view, layout, |_, options| options.engram_placement = placement)?;
+        assert!(report.fits && report.executable(), "{layout:?}: {:?}", report.hints);
+        let mut memory = report.memory_layout.context("no layout")?;
+        // They name where the tables come from.
+        memory.notes.clear();
+        Ok(serde_json::to_value(memory)?)
+    };
+    for layout in [[1, 0], [1, 2], [2, 0]] {
+        assert_eq!(memory(&theirs, layout, EngramPlacementMode::Local)?, memory(&own, layout, EngramPlacementMode::Local)?, "{layout:?}");
+    }
+    memory(&own, [1, 2], EngramPlacementMode::Spark)?;
+    assert!(why(plan(&theirs, [1, 2], |_, options| options.engram_placement = EngramPlacementMode::Spark)).contains("ENGRAM_PLACEMENT=spark"));
+    Ok(())
+}
+
 /// The server measures its cards, the plan forecasts them. Both admit the same, and both count what only loading needs.
 #[test]
 fn a_measured_start_admits_the_plan() -> Result<()> {
@@ -190,7 +505,7 @@ fn a_measured_start_admits_the_plan() -> Result<()> {
     for [gpus, sparks] in [[1, 0], [1, 2], [2, 0]] {
         let attention = if gpus == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads };
         let launch = Launch::open(&checkpoint, catalog.clone(), &LaunchRequest { programs: &installed().programs, gpus, attention,
-            sparks, rows: DenseRows { prefill: 4096, decode: 64 }, prefill: Request::Auto, prefill_reply: replies.prefill(false) })?;
+            sparks, rows: DenseRows { prefill: 4096, decode: 64 }, prefill: Request::Auto, decode: Default::default(), buckets: Default::default(), prefill_reply: replies.prefill(false) })?;
         let facts = |launch, coordinator| admission::gather(&FactsRequest {
             checkpoint: &checkpoint, experts: Experts::Fitq2(launch), cfg: &model.cfg, model_core: &model.core,
             kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, dfly2: true, tp2_dflash: gpus == 2,

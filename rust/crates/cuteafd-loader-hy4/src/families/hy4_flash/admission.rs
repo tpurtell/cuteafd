@@ -488,20 +488,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Check concurrency and config.",
         )
     })?;
-    let prefix_mark_slots = request.prefix_slots.unwrap_or_else(|| {
-        if request.prefix_entries == 0 {
-            0
-        } else {
-            cuteafd_core::prefix::mark_slots_with_host(
-                request.sequences,
-                request.prefix_entries,
-                cache0.mark_bytes_per_slot as u64,
-                request.prefix_mark_budget,
-                request.host_cache_bytes != Some(0),
-            )
-        }
-    }) as usize;
-
     let host_chunk_bytes = {
         let geom = cuteafd_core::prefix::HostCacheGeometry {
             unit_rows: page_rows,
@@ -527,13 +513,26 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             host_total,
             host_chunk_bytes,
         )
-        .ok_or_else(|| {
+        .map_err(|error| {
             refused(
-                "Hy4-flash host prefix quota overflow",
-                "Disable host retention or supply a supported quota.",
+                format!("Hy4-flash host prefix cache refused: {error}"),
+                "Set HOST_CACHE_BYTES to at least the required minimum, or to 0 to turn it off.",
             )
         })?
     };
+    let prefix_mark_slots = request.prefix_slots.unwrap_or_else(|| {
+        if request.prefix_entries == 0 {
+            0
+        } else {
+            cuteafd_core::prefix::mark_slots_with_host(
+                request.sequences,
+                request.prefix_entries,
+                cache0.mark_bytes_per_slot as u64,
+                request.prefix_mark_budget,
+                host_quota > 0,
+            )
+        }
+    }) as usize;
     let host_prefix = cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
         quota_bytes: host_quota,
         chunk_bytes: host_chunk_bytes.min(host_quota.max(1)),
@@ -542,7 +541,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let engram_mapped = engram_placement(request.checkpoint, cfg).map_err(|error| {
         refused(
             format!("Hy4-flash Engram table inventory refused: {error:#}"),
-            "Provide FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json.",
+            "Provide FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json.",
         )
     })?;
     let engram_shape = Hy4EngramShape::new(

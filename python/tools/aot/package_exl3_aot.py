@@ -151,8 +151,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 act = meta.get('activation', 'silu')
                 valid_act = (
                     (act == 'silu' and meta.get('swiglu_limit') == swiglu_limit(manifest['geometry'])
-                     and (manifest['geometry'] == 'qwen4moe' or (
-                         manifest['geometry'] in FITQ_CLAMPED_PAIR_A8_GEOMETRIES and not spark)))
+                     and (manifest['geometry'] == 'qwen4moe'
+                          or manifest['geometry'] in FITQ_CLAMPED_PAIR_A8_GEOMETRIES))
                     or (
                         not spark
                         and act == 'clamped_relu2'
@@ -1406,7 +1406,7 @@ def supports_a8_decode(geometry: str, role: str, bits) -> bool:
     slot = fitq_slot_class('fitq', bits)
     if slot is None:
         return geometry in FITQ_A8_DECODE_GEOMETRIES and tuple(bits) in FITQ_A8_DECODE_PAIRS
-    return fitq_slot_a8_decode(geometry, slot, role=role)
+    return fitq_slot_a8_decode(geometry, slot, role=role) is not None
 
 
 def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
@@ -1482,8 +1482,10 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         if not ungated:
             exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
                                              **({'shared_fc1_rotation': True} if role == 'spark' else {})}))
-    if (a8_decode or int8_only) and fitq_slot_a8_decode(geometry, slot_class, role=role):
-        exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
+    program = fitq_slot_a8_decode(geometry, slot_class, role=role) if a8_decode or int8_only else None
+    if program is not None:
+        own = {} if program == slot_class else {'slot_class': program, 'package_class': slot_class}
+        exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode', **own})
                     for capacity in FITQ_A8_DECODE_CAPACITIES]
     if int8_only:
         exports = [export for export in exports if export[2]['path'].startswith('a8_')]
@@ -1505,9 +1507,10 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
         refuse('no such program')
     path, kernel = options['path'], options.get('slot_kernel')
     spark, prefill, int8_prefill = role == 'spark', path.endswith('_prefill'), path == 'a8_prefill'
-    menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][slot_class]
+    program = options['slot_class']
+    menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][program]
     if meta.get('fitq2_slots') != dict(
-            abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
+            abi_version=1, slot_count=4, slot_class=program, menu=menu, fitq_code_menu=mask,
             tile_order='input_major', path=path, **({'kernel': kernel} if kernel else {})):
         refuse('fitq2_slots record')
     experts, topk, dtype = next((entry[2:5] for entry in profiles_for_role(role, geometry)
@@ -1646,6 +1649,8 @@ def fitq_ws_a8_options(role: str, options: dict, *, geometry: str | None = None,
         a8.update(broadcast_suh=True, ws_dynamic_tiles=True)
     if role == 'spark' and _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8_shared_rotation():
         a8.update(shared_fc1_rotation=True, ws_dynamic_tiles=True)
+        if fitq_q('fitq', bits) and geometry in FITQ_CLAMPED_PAIR_A8_GEOMETRIES:
+            a8['fitq_q_geometry'] = geometry
     return a8
 
 
@@ -2422,8 +2427,6 @@ def build(args: argparse.Namespace) -> None:
     q_a8 = getattr(args, 'fitq_q_a8', False)
     if q_a8 and not q:
         raise ValueError('--fitq-q-a8 requires a FITQ Q pair')
-    if q_a8 and geometry in FITQ_CLAMPED_PAIR_A8_GEOMETRIES and args.role != 'coordinator':
-        raise ValueError(f'--fitq-q-a8 for {geometry} requires SM120 coordinator and FP32 row scales')
     if q_a8 and args.role == 'spark' and activation(geometry) in UNGATED_ACTIVATIONS:
         raise ValueError(
             f'--fitq-q-a8 is unsupported on Spark for ungated {geometry} '

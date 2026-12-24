@@ -203,14 +203,14 @@ pub const fn fitq_low_code(bits: usize) -> bool {
 /// Mixed half-step FITQp pair (2.5 + 3.5 = 2.75 bpw effective, e.g. NemoChonk Flash FITQp-K2.75-MC).
 pub const FITQ_Q3K2P5_Q2K3P5_TIERS: [usize; 2] = [FITQ_Q3K2P5, FITQ_Q2K3P5];
 
-/// Whether a FITQ routed decoder tier set is eligible for Spark A8 prefill:
-/// only shipped A8 pairs (`[4, FITQ_Q4K6]` and `[FITQ_FQ2, FITQ_FQ3]`) qualify;
-/// half-step FITQ pairs including `2.5+3.5` (`[FITQ_Q3K2P5, FITQ_Q2K3P5]`) run Spark A16 under
-/// `auto` and refuse forced `EXL3_PREFILL=int8`.
+/// Whether a FITQ routed decoder tier set is eligible for Spark A8 prefill (#1194):
+/// all 12 native FITQ routed pairs (`cuteafd_ffi::FITQ_ROUTED_PAIRS`: `[4, FITQ_Q4K6]`
+/// plus all 11 native Q-pairs) qualify on gated checkpoints; ungated experts remain
+/// A16-only via `is_gated = false` in `fitq_prefill::Request::routed_for_spark_tiers`.
 pub fn fitq_supports_spark_a8(tiers: &[usize]) -> bool {
     !tiers.is_empty()
-        && [FITQ_SPLIT_TIERS, FITQ_FQ_TIERS]
-            .into_iter()
+        && cuteafd_ffi::FITQ_ROUTED_PAIRS
+            .iter()
             .any(|shipped| tiers.iter().all(|b| shipped.contains(b)))
 }
 
@@ -292,24 +292,27 @@ pub const fn trellis_bytes(k: usize, n: usize, bits: usize) -> usize {
     (k / 16) * (n / 16) * tile_bytes(bits)
 }
 
-/// Dense AOT program selector. Fractional Q3 streams (including q3k5)
+/// Dense AOT program selector. Planar FITQ streams (including fq2 and fq3)
 /// use their marker id. K4, q4k6, plain8 and integer EXL3 use their rate.
 /// Compute storage from tile_bytes, never from this selector.
 pub const fn core_width(bits: usize) -> usize {
     match bits {
-        FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5 => bits,
         FITQ_Q4K6 => 6,
-        EXL3_K2P5 | FITQ_FQ2 | FITQ_FQ3 | FITQ_Q3K2P5 | FITQ_Q2K3P5 => 0,
+        EXL3_K2P5 => 0,
         _ => bits,
     }
 }
 
 pub const fn fitq_dense_code(bits: usize) -> bool {
-    matches!(bits, 4 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5 | FITQ_Q4K6 | 8)
+    matches!(bits, 4 | FITQ_Q4K6 | 8) || fitq_dense_stream(bits)
 }
 
 pub const fn dense_program_width(bits: usize) -> bool {
-    matches!(bits, 3 | 4 | 5 | 6 | 8 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5)
+    matches!(bits, 3 | 4 | 5 | 6 | 8) || fitq_dense_stream(bits)
+}
+
+const fn fitq_dense_stream(bits: usize) -> bool {
+    matches!(bits, FITQ_FQ2 | FITQ_Q3K2P5 | FITQ_FQ3 | FITQ_Q2K3P5 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5)
 }
 
 /// A width key's bits per weight as written to JSON (`bits_per_weight`, base `bits`):

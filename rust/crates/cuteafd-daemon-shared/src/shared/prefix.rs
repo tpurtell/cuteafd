@@ -160,6 +160,26 @@ impl PrefixArgs {
         }
     }
 
+    /// Whether the host prefix tier is active for `geometry` on a host with `host_total` bytes of
+    /// RAM (`HostBudget::Auto` disables cleanly when the automatic RAM cap falls below `min_bytes`).
+    pub fn host_tier_active(&self, geometry: cuteafd_core::prefix::HostCacheGeometry, host_total: u64) -> bool {
+        let explicit = match self.host_cache_bytes {
+            HostBudget::Auto => None,
+            HostBudget::Bytes(bytes) => Some(bytes),
+        };
+        geometry.host_tier_active(explicit, host_total, geometry.chunk_bytes())
+    }
+
+    /// [`Self::mark_rule`] using the resolved host tier state for `geometry` and `host_total`.
+    pub fn mark_rule_for_host(
+        &self,
+        lanes: usize,
+        geometry: cuteafd_core::prefix::HostCacheGeometry,
+        host_total: u64,
+    ) -> MarkRule {
+        self.mark_rule_with_host(lanes, self.host_tier_active(geometry, host_total))
+    }
+
     /// The device mark arena's knobs for `lanes` decoding sequences.
     pub fn mark_rule(&self, lanes: usize) -> MarkRule {
         self.mark_rule_with_host(lanes, self.host_cache_bytes.enabled())
@@ -228,11 +248,25 @@ impl PrefixArgs {
         }
         let chunk = Self::host_chunk_bytes(layout);
         let bytes = match self.host_cache_bytes {
-            HostBudget::Bytes(bytes) => bytes,
+            HostBudget::Bytes(bytes) => {
+                layout.host_geometry().validate_quota(bytes, chunk)?;
+                bytes
+            }
             HostBudget::Auto => {
                 let memory = memory()?;
                 let required = budget::retained_bytes(layout, concurrency, max_context, chunk)?;
                 let bytes = budget::resolve_bytes(layout, None, concurrency, max_context, chunk, memory)?;
+                if bytes == 0 {
+                    let min_bytes = layout.host_geometry().min_bytes(chunk).unwrap_or(0);
+                    tracing::warn!(
+                        required_bytes = required,
+                        available_bytes = memory.available,
+                        total_bytes = memory.total,
+                        min_bytes,
+                        "automatic retained-prefix host cap is below minimum usable size; disabling host tier and retaining prefixes on device"
+                    );
+                    return Ok(None);
+                }
                 tracing::info!(required_bytes = required, resolved_bytes = bytes, available_bytes = memory.available,
                     total_bytes = memory.total, headroom_bytes = self.host_cache_headroom_bytes,
                     "automatic retained-prefix host budget (does not add active KV capacity)");
@@ -274,10 +308,12 @@ impl PrefixArgs {
         }
         anyhow::ensure!(bytes > 0,
             "host prefix quota resolves to zero; provide a positive quota or disable it explicitly for device retention");
+        let chunk = Self::host_chunk_bytes(layout);
+        layout.host_geometry().validate_quota(bytes, chunk)?;
         let config = cuteafd_hostcache::config::Config {
             bytes,
             eviction_headroom: budget::eviction_headroom(layout, self.host_cache_evict_tokens)?,
-            chunk_bytes: Self::host_chunk_bytes(layout).min(bytes),
+            chunk_bytes: chunk.min(bytes),
             min_tokens: self.host_cache_min_tokens,
             max_tokens: u32::try_from(max_context)?,
             ..Default::default()
@@ -404,14 +440,14 @@ mod tests {
 
     #[test]
     fn resolve_host_config_defers_admission_but_still_validates_geometry() {
-        let prefix = Cli::parse_from(["serve", "--host-cache-bytes", "1MiB"]).prefix;
+        let prefix = Cli::parse_from(["serve", "--host-cache-bytes", "512MiB"]).prefix;
         let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
             mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         let mut impossible = prefix.clone();
         impossible.scoring_host_bytes = u64::MAX;
         let config = impossible.resolve_host_config(layout, 32768, 1).unwrap().unwrap();
-        assert_eq!((config.bytes, config.max_tokens), (1 << 20, 32768));
+        assert_eq!((config.bytes, config.max_tokens), (512 << 20, 32768));
         assert!(impossible.host_config(layout, 32768, 1).is_err());
         let admitted = prefix.host_config(layout, 32768, 1).unwrap().unwrap();
         assert_eq!(config, admitted);
@@ -428,11 +464,91 @@ mod tests {
         let invalid = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 0, pages: 0, page_bytes: 0, mark_bytes: 0,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         assert!(cli.prefix.host_config(invalid, 0, 1).unwrap().is_none());
-        let cli = Cli::parse_from(["serve", "--host-cache-bytes", "1MiB", "--host-cache-headroom-bytes", "0"]);
+        let cli = Cli::parse_from(["serve", "--host-cache-bytes", "512MiB", "--host-cache-headroom-bytes", "0"]);
         let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         let config = cli.prefix.host_config(layout, 32768, 1).unwrap().unwrap();
-        assert_eq!((config.bytes, config.max_tokens), (1 << 20, 32768));
+        assert_eq!((config.bytes, config.max_tokens), (512 << 20, 32768));
+    }
+
+    #[test]
+    fn undersized_host_cache_refuses_in_resolve_and_host_config_for() {
+        let two_class = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+            page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
+            mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
+        let three_class = FamilyLayout { draft_page_bytes: 32768, ..two_class };
+        for (raw, expected_label) in [("1", "1 B"), ("1KiB", "1 KiB"), ("1MiB", "1 MiB"), ("511MiB", "511 MiB")] {
+            let cli = Cli::parse_from(["serve", "--host-cache-bytes", raw]);
+            let err = cli.prefix.resolve_host_config(two_class, 32768, 1).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected_label) && msg.contains("HOST_CACHE_BYTES to at least 512 MiB")
+                && msg.contains("or to 0 to turn it off"), "{raw}: {msg}");
+            let bytes = cli.prefix.host_cache_bytes.explicit_bytes();
+            let err2 = cli.prefix.host_config_for(two_class, 32768, bytes).unwrap_err();
+            assert_eq!(format!("{err2:#}"), msg);
+            let err3 = cli.prefix.host_config_for_placement(two_class, 32768, bytes, true).unwrap_err();
+            assert_eq!(format!("{err3:#}"), msg);
+        }
+        // 512 MiB works for 2-class, but is too small for 3-class (needs 768 MiB).
+        let cli512 = Cli::parse_from(["serve", "--host-cache-bytes", "512MiB"]);
+        assert_eq!(cli512.prefix.resolve_host_config(two_class, 32768, 1).unwrap().unwrap().bytes, 512 << 20);
+        let err = cli512.prefix.resolve_host_config(three_class, 32768, 1).unwrap_err();
+        assert!(format!("{err:#}").contains("HOST_CACHE_BYTES to at least 768 MiB"), "{err:#}");
+        let cli768 = Cli::parse_from(["serve", "--host-cache-bytes", "768MiB"]);
+        assert_eq!(cli768.prefix.resolve_host_config(three_class, 32768, 1).unwrap().unwrap().bytes, 768 << 20);
+        // 0 still disables the host tier cleanly.
+        let cli0 = Cli::parse_from(["serve", "--host-cache-bytes", "0"]);
+        assert!(cli0.prefix.resolve_host_config(two_class, 32768, 1).unwrap().is_none());
+        assert!(cli0.prefix.resolve_host_config(three_class, 32768, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_host_cache_disables_cleanly_on_small_host_while_explicit_still_refuses() {
+        let two_class = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+            page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
+            mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
+        let three_class = FamilyLayout { draft_page_bytes: 32768, ..two_class };
+        let cli_auto = Cli::parse_from(["serve"]);
+        let mem_1g = budget::HostMemory { total: 1 << 30, available: 900 << 20 };
+        let mem_2g = budget::HostMemory { total: 2 << 30, available: 1800 << 20 };
+        let mem_3g = budget::HostMemory { total: 3 << 30, available: 2700 << 20 };
+
+        // 1 GiB host -> 25% cap is 256 MiB < 512 MiB min -> Auto disables host tier cleanly and
+        // `mark_rule_for_host` falls back to device-budgeted marks (matching HOST_CACHE_BYTES=0).
+        assert!(cli_auto.prefix.resolve_host_config_with(two_class, 32768, 4, || Ok(mem_1g)).unwrap().is_none());
+        let cli_off = Cli::parse_from(["serve", "--host-cache-bytes", "0"]);
+        assert_eq!(
+            cli_auto.prefix.mark_rule_for_host(4, two_class.host_geometry(), mem_1g.total),
+            cli_off.prefix.mark_rule(4)
+        );
+        assert!(
+            cli_auto.prefix.mark_rule_for_host(4, two_class.host_geometry(), mem_1g.total).slots(two_class.mark_bytes)
+                > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize
+        );
+        // 2 GiB host -> 25% cap is 512 MiB == min for 2-class, but < 768 MiB min for 3-class.
+        assert_eq!(
+            cli_auto.prefix.resolve_host_config_with(two_class, 32768, 4, || Ok(mem_2g)).unwrap().unwrap().bytes,
+            512 << 20
+        );
+        assert_eq!(
+            cli_auto.prefix.mark_rule_for_host(4, two_class.host_geometry(), mem_2g.total).slots(two_class.mark_bytes),
+            cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize
+        );
+        assert!(cli_auto.prefix.resolve_host_config_with(three_class, 32768, 4, || Ok(mem_2g)).unwrap().is_none());
+        assert_eq!(
+            cli_auto.prefix.mark_rule_for_host(4, three_class.host_geometry(), mem_2g.total),
+            cli_off.prefix.mark_rule(4)
+        );
+        assert_eq!(
+            cli_auto.prefix.resolve_host_config_with(three_class, 32768, 4, || Ok(mem_3g)).unwrap().unwrap().bytes,
+            768 << 20
+        );
+        // Explicit undersized quota still fails closed on small hosts.
+        let cli_256 = Cli::parse_from(["serve", "--host-cache-bytes", "256MiB"]);
+        let err = cli_256.prefix.resolve_host_config_with(two_class, 32768, 4, || Ok(mem_1g)).unwrap_err();
+        assert!(format!("{err:#}").contains("HOST_CACHE_BYTES to at least 512 MiB"), "{err:#}");
     }
 
     /// Review #1298 I4: `--host-cache-placement spark` MUST fail closed in local-only `PrefixArgs`
@@ -453,7 +569,7 @@ mod tests {
             draft_page_bytes: 0,
         };
         for argv in [
-            vec!["serve", "--host-cache-placement", "spark", "--host-cache-bytes", "1MiB"],
+            vec!["serve", "--host-cache-placement", "spark", "--host-cache-bytes", "512MiB"],
             vec!["serve", "--host-cache-placement", "spark", "--host-cache-bytes", "0"],
             vec!["serve", "--host-cache-placement", "spark", "--prefix-cache-entries", "0"],
         ] {
@@ -462,14 +578,14 @@ mod tests {
             assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
             let err = cli.prefix.host_config(layout, 32768, 1).unwrap_err();
             assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
-            let err = cli.prefix.host_config_for(layout, 32768, 1 << 20).unwrap_err();
+            let err = cli.prefix.host_config_for(layout, 32768, 512 << 20).unwrap_err();
             assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
             // V4.1 Spark-capable path succeeds!
             let ok = cli
                 .prefix
-                .host_config_for_placement(layout, 32768, 1 << 20, true)
+                .host_config_for_placement(layout, 32768, 512 << 20, true)
                 .unwrap();
-            assert_eq!(ok.bytes, 1 << 20);
+            assert_eq!(ok.bytes, 512 << 20);
         }
         for mode in ["auto", "local"] {
             let cli = Cli::parse_from([
@@ -477,10 +593,10 @@ mod tests {
                 "--host-cache-placement",
                 mode,
                 "--host-cache-bytes",
-                "1MiB",
+                "512MiB",
             ]);
             assert!(cli.prefix.resolve_host_config(layout, 32768, 1).unwrap().is_some());
-            assert!(cli.prefix.host_config_for(layout, 32768, 1 << 20).is_ok());
+            assert!(cli.prefix.host_config_for(layout, 32768, 512 << 20).is_ok());
         }
     }
 }

@@ -11,7 +11,7 @@ use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_stora
 use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::formats::native_attention::NativeLayout;
 use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
-use cuteafd_loader_placement::plan::{fitq_decode::NoInt8, fitq_prefill::{CorePrecision, Policy}};
+use cuteafd_loader_placement::plan::{fitq_decode::NoInt8, fitq_programs::Int8Programs, fitq_prefill::{CorePrecision, Policy}};
 use cuteafd_ffi::{dense_trellis::A8StackKey, draft_projection::ProjectionOutput};
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -274,6 +274,15 @@ impl CoreCharges {
     pub fn from_package(cfg: &Qwen4Config, core: SplitCore<'_>, owners: &[usize],
         ranks: usize, decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
         prefill: CorePrecision, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
+        Self::from_package_with_routed(cfg, core, owners, ranks, decode_rows, prefill_rows, draft_rows, prefill,
+            sms, manifest, Int8Programs::default())
+    }
+
+    /// Count the core and active routed exports together before allowing a retry at 16 bits.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_package_with_routed(cfg: &Qwen4Config, core: SplitCore<'_>, owners: &[usize],
+        ranks: usize, decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
+        prefill: CorePrecision, sms: &[usize], manifest: &serde_json::Value, routed: Int8Programs) -> Result<Self> {
         ensure!(sms.len() >= ranks && sms[..ranks].iter().all(|&sms| sms > 0), "Qwen4 MoE split core needs each rank's SM count");
         ensure!(matches!(ranks, 1 | 2) && !owners.is_empty() && owners.len() <= cfg.layers
             && owners.iter().all(|&rank| rank < ranks) && (0..ranks).all(|rank| owners.contains(&rank))
@@ -291,6 +300,8 @@ impl CoreCharges {
                 Some(layer) if layer < owners.len() => bodies[owners[layer]]
                     .push(CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)?),
                 Some(_) => {}
+                None if stem.starts_with("mtp.") => bodies[0]
+                    .push(CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)?),
                 None => {
                     ensure!(stem == "lm_head", "{stem}: not a Qwen4 MoE keep-list projection");
                     head = Some(CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)?);
@@ -298,7 +309,7 @@ impl CoreCharges {
             }
         }
         ensure!(bodies.iter().all(|body| !body.is_empty()), "every Qwen4 MoE coordinator owns a compact layer");
-        Self::trellis_charges(cfg, bodies, head, decode_rows, prefill_rows, draft_rows, prefill, sms, manifest)
+        Self::trellis_charges(cfg, bodies, head, decode_rows, prefill_rows, draft_rows, prefill, sms, manifest, routed)
     }
 
     /// The whole draft shares the entry rank's two projection slots. Resolve the union
@@ -318,13 +329,14 @@ impl CoreCharges {
         }
         bodies[0].extend(plan.dense().iter().map(|p| p.core_weight_layout()));
         Self::trellis_charges(plan.geometry(), bodies, self.head.as_ref().map(trellis).transpose()?,
-            decode_rows, prefill_rows, None, precision, sms, manifest)
+            decode_rows, prefill_rows, None, precision, sms, manifest, Int8Programs::default())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn trellis_charges(cfg: &Qwen4Config, bodies: Vec<Vec<CoreWeightLayout>>, head: Option<CoreWeightLayout>,
         decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
-        prefill: CorePrecision, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
+        prefill: CorePrecision, sms: &[usize], manifest: &serde_json::Value,
+        mut int8: Int8Programs) -> Result<Self> {
         let fitq_prefill = prefill.fitq;
         let body_rows = prefill_rows.max(decode_rows);
         // The target head runs prefill logits in spans of `head_rows` (compact_logits): a prefill-wide
@@ -333,6 +345,7 @@ impl CoreCharges {
         let mut programs = BTreeSet::new();
         let mut fused = BTreeSet::new();
         let (mut a8, mut a8_decode) = (BTreeMap::new(), BTreeMap::new());
+        let mut missing = BTreeSet::new();
         let mut mul1_fused_head = false;
         for (weight, is_head) in bodies.iter().flatten().map(|w| (w, false)).chain(head.iter().map(|w| (w, true))) {
             if weight.codebook.is_fitq() { cuteafd_ffi::dense_trellis::validate_fitq_abi(manifest)?; }
@@ -370,9 +383,14 @@ impl CoreCharges {
             }
             // FITQ INT8 decode, likewise: the decode slot's core (the head decodes at 16 bits).
             if prefill.fitq_decode == Policy::Int8 && !is_head && weight.codebook.is_fitq() {
-                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_decode(manifest, k, n, 1, weight.width(),
-                    book, decode_rows)?.ok_or_else(|| NoInt8(format!("this build has no int8 decode program for {} \
-                        ({book} K{k} N{n}), as CUTEAFD_FITQ_A8_DECODE exports them", weight.stem)))?;
+                let Some(bundle) = cuteafd_ffi::dense_trellis::validate_package_a8_decode(manifest, k, n, 1, weight.width(),
+                    book, decode_rows)? else {
+                    if missing.insert((k, n, weight.width(), book)) {
+                        int8.missing(format!("this build has no int8 decode program for {} ({book} K{k} N{n})", weight.stem));
+                    }
+                    continue;
+                };
+                int8.found();
                 a8_decode.insert((k, n, weight.width(), book), bundle.scratch);
                 programs.extend(bundle.programs);
             }
@@ -440,18 +458,23 @@ impl CoreCharges {
         let mut stacks = BTreeMap::new();
         if prefill.fitq_decode == Policy::Int8 {
             for key in bodies.iter().flat_map(|body| stack_keys(body)).collect::<BTreeSet<_>>() {
-                let bundle = cuteafd_ffi::dense_trellis::package_a8_stack(manifest, &key, decode_rows)?
-                    .ok_or_else(|| NoInt8(format!("this build has no stacked int8 decode program for K{} N{:?} ({}), as \
-                        CUTEAFD_FITQ_A8_DECODE exports them", key.input(), key.widths(), key.codebook())))?;
+                let Some(bundle) = cuteafd_ffi::dense_trellis::package_a8_stack(manifest, &key, decode_rows)? else {
+                    int8.missing(format!("this build has no stacked int8 decode program for K{} N{:?} ({})",
+                        key.input(), key.widths(), key.codebook()));
+                    continue;
+                };
+                int8.found();
                 programs.extend(bundle.programs);
                 if key.widths() == [cfg.shared_intermediate; 2] {
-                    ensure!(manifest["programs"].as_array().is_some_and(|all| all.iter().any(|p| p["name"] == A8_JOINED_ACT)),
-                        NoInt8(format!("this build lacks {A8_JOINED_ACT}, which reads the stacked gate and up rows")));
+                    if !manifest["programs"].as_array().is_some_and(|all| all.iter().any(|p| p["name"] == A8_JOINED_ACT)) {
+                        int8.missing(format!("this build lacks {A8_JOINED_ACT}, which reads the stacked gate and up rows"));
+                    }
                     programs.insert(A8_JOINED_ACT.to_owned());
                 }
                 stacks.insert(key, bundle.scratch);
             }
         }
+        int8.decode("qwen4moe")?;
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
             let a8_stacks = if stacks.is_empty() { BTreeSet::new() } else { stack_keys(&body) };
             let mut decode = projection(&body, decode_rows, false)?;

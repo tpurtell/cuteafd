@@ -1,8 +1,8 @@
 //! The dense part of a FITQ 2.0 package on the cards: the encoded core, `kv_b` and the Engram projections decoded to
 //! BF16 while loading, and the vocabulary decoded on the host. The plain tensors load as for every other checkpoint.
-use super::super::native::{decode_to_bf16, DecodedOrder, Hy4NativeCore, Hy4NativeLinear, HY4_FLASH_NATIVE_TAGS};
+use super::super::native::{decode_to_bf16, DecodedOrder, Hy4NativeCore, Hy4NativeLinear, Int8Decode, HY4_FLASH_NATIVE_TAGS};
 use crate::shared::{
-    dense_trellis::{CoreWeights, Projection},
+    dense_trellis::{a8_pairs::Stacks, CoreWeights, Projection},
     fitq2_staging::{stage_dense_in_combined_arena, stage_dense_projections_to_device_arena, upload_bf16_rows},
     memory::{device::Device, weight_arena::DeviceWeightArena},
     prefix::view,
@@ -14,7 +14,8 @@ use cuteafd_ffi::{dense_trellis::TrellisDType, programs::Programs};
 use cuteafd_loader_hy4::{
     families::hy4_flash::{
         fitq2::{
-            dense::{DenseCard, DensePrograms, DenseRows, ProgramKey},
+            dense::{DenseCard, DenseModes, DensePair, DensePrograms, DenseRows, ProgramKey},
+            launch::dense_programs,
             Catalog, DecodedMatrix, EMBEDDING,
         },
         Hy4FlashConfig,
@@ -25,9 +26,10 @@ use cuteafd_loader_io::{formats::fitq2::{Bf16Rows, Manifest}, Exl3Codebook};
 use cuteafd_loader_placement::{
     formats::{fitq2::dense_staging_arena_layout, trellis_core::ProjectionScratchLayout},
     placement::AttentionPlacement,
-    plan::{checkpoint::Checkpoint, fitq_prefill::{Policy, Request}},
+    plan::{checkpoint::Checkpoint, fitq_decode, fitq_prefill::{Mode, Request}},
+    serving_capacity::decode_graph_buckets::BucketsMode,
 };
-use std::{collections::BTreeMap, ops::Range, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, ops::Range, path::Path};
 
 /// The programs of the dense part for this launch, from the installed `PROGRAMS.json`. `None` for a checkpoint that
 /// is no FITQ 2.0 package. Call it before any weight is loaded.
@@ -37,15 +39,26 @@ pub(in crate::families::hy4_flash) fn resolve(
     gpus: usize,
     rows: DenseRows,
     prefill: Request,
+    decode: fitq_decode::Request,
+    buckets: BucketsMode,
 ) -> Result<Option<DensePrograms>> {
-    let Some((view, manifest)) = checkpoint.view.as_ref().and_then(|view| Some((view, view.fitq2()?))) else { return Ok(None) };
+    let Some((view, manifest)) = checkpoint.view.as_ref().and_then(|view| Some((view, view.fitq2()?))) else {
+        decode.check_checkpoint(&checkpoint.snapshot, "hy4_flash", None)?;
+        return Ok(None);
+    };
+    let prefill = prefill.for_a8_block(manifest.a8)?;
     prefill.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
+    ensure!(decode.routed != Mode::Int8, "{}={decode} asks for int8 decode of the experts, and this command runs only the dense \
+        part of a FITQ 2.0 package; core:int8 asks for that", fitq_decode::KEY);
     let catalog = Catalog::open(view)?;
     let bytes = std::fs::read(programs).with_context(|| format!("reading {}", programs.display()))?;
     let programs = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", programs.display()))?;
     // The engine splits every layer over two cards, whatever the attention placement.
     let modes = layer_modes(&catalog.cfg, gpus, AttentionPlacement::Heads);
-    DensePrograms::resolve(&catalog, manifest, &programs, &modes, gpus, rows, prefill.fitq_core()).map(Some)
+    let (dense, resolved) = dense_programs(checkpoint, decode, buckets, rows, |decode| DensePrograms::resolve(&catalog, manifest,
+        &programs, &modes, gpus, rows, DenseModes { prefill: prefill.fitq_core(), decode }))?;
+    resolved.log(decode);
+    Ok(Some(dense))
 }
 
 /// Where the encoded matrices of a package come from. They fill their arena views after the plain tensors.
@@ -85,7 +98,7 @@ impl<'c> DenseSource<'c> {
         -> Result<(Hy4NativeCore<'a>, Option<TokenEmbedding<'a>>)> {
         let card = &self.dense.cards[rank];
         let (staged, _) = stage_dense_in_combined_arena(device, self.snapshot, arena, &card.staging.native)?;
-        let core = load_core(device, programs, staged, card, self.dense.rows, self.dense.prefill)?;
+        let core = load_core(device, programs, staged, card, self.dense.rows, self.dense.modes)?;
         for matrix in &card.staging.decoded {
             self.decode(device, arena, programs, matrix)
                 .with_context(|| format!("decoding {} to BF16", matrix.source.record_name))?;
@@ -130,14 +143,15 @@ impl<'c> DenseSource<'c> {
 }
 
 /// The core of a FITQ 2.0 package, from its staged weights. Each matrix loads the programs of its own code.
-/// Together they must need exactly the scratch `card` was resolved with.
+/// Together they must need exactly the scratch `card` was resolved with. INT8 decode programs load only for a core that
+/// decodes in INT8.
 fn load_core<'a>(
     device: Device<'a>,
     programs: &'a Programs<'a>,
     mut weights: BTreeMap<String, CoreWeights<'a>>,
     card: &DenseCard,
     rows: DenseRows,
-    prefill: Policy,
+    runs: DenseModes,
 ) -> Result<Hy4NativeCore<'a>> {
     let mut linears = BTreeMap::new();
     let mut scratch = None::<ProjectionScratchLayout>;
@@ -148,12 +162,16 @@ fn load_core<'a>(
         let projection = device.run(|| {
             let mut projection = Projection::load_geometry_bits(programs, key.input, key.output, key.side,
                 key.width, key.codebook, rows.most(), TrellisDType::Bf16)?;
-            if prefill.dense() {
+            if runs.prefill.dense() {
                 projection.program.bind_a8(programs)?;
+            }
+            if runs.decode.dense() {
+                projection.bind_a8_decode(programs)?;
             }
             Ok(projection)
         }).with_context(|| format!("{stem}: loading the programs of {key}"))?;
-        let one = key.scratch(rows, projection.program.has_fused(), projection.program.a8_scratch_bytes())?;
+        let one = key.scratch(rows, projection.program.has_fused(), projection.program.a8_scratch_bytes(),
+            projection.program.a8_decode_scratch_bytes())?;
         match &mut scratch {
             Some(all) => all.merge(&one)?,
             None => scratch = Some(one),
@@ -161,9 +179,48 @@ fn load_core<'a>(
         linears.insert(stem.clone(), Hy4NativeLinear::Trellis { weights, projection });
     }
     ensure!(weights.is_empty(), "staged matrices without a place: {:?}", weights.keys());
+    let int8_decode = if runs.decode.dense() { Some(bind_int8_decode(device, programs, card, rows, &linears)?) } else { None };
+    if let (Some(int8), Some(scratch)) = (&int8_decode, &mut scratch) { int8.pairs.cover(rows.decode, scratch)?; }
     ensure!(scratch == card.scratch, "the loaded FITQ 2.0 programs need other scratch than was resolved: {scratch:?}, not {:?}",
         card.scratch);
-    Ok(Hy4NativeCore { linears, fitq2_scratch: scratch })
+    Ok(Hy4NativeCore { linears, fitq2_scratch: scratch, int8_decode })
+}
+
+/// Bind the pairs `card` was resolved with, and find the matrices that can take the INT8 rows of the one launched before.
+fn bind_int8_decode<'a>(
+    device: Device<'a>,
+    programs: &'a Programs<'a>,
+    card: &DenseCard,
+    rows: DenseRows,
+    linears: &BTreeMap<String, Hy4NativeLinear<'a>>,
+) -> Result<Int8Decode<'a>> {
+    let trellis = |stem: &str| match linears.get(stem) {
+        Some(Hy4NativeLinear::Trellis { weights, projection }) => Ok((weights, projection)),
+        _ => bail!("{stem}: not loaded"),
+    };
+    let mut pairs = Stacks::default();
+    for DensePair { stems, key } in &card.pairs {
+        let [(gate, _), (up, _)] = [trellis(&stems[0])?, trellis(&stems[1])?];
+        device.run(|| pairs.bind_pair(programs, rows.decode, key.clone(), [gate, up]))
+            .with_context(|| format!("{}: loading the programs of {key:?}", stems[0]))?;
+    }
+    let sources: BTreeMap<_, _> = card.staging.native.iter().map(|source| (source.stem.as_str(), source)).collect();
+    let mut shares = BTreeSet::new();
+    for (stem, source) in &sources {
+        // The matrix launched right before, on the same rows.
+        let before = [("shared_experts.gate_proj", "routed_expert_down_proj"), ("up_proj", "gate_proj")].into_iter()
+            .find_map(|(end, before)| Some(format!("{}{before}", stem.strip_suffix(end)?)))
+            .and_then(|before| sources.get(before.as_str()));
+        let Some(before) = before else { continue };
+        let ((_, one), (_, two)) = (trellis(&before.stem)?, trellis(stem)?);
+        // The INT8 rows depend on the input, its signs and the kernels' row capacity, not on the matrix's code.
+        if before.sign_in_record == source.sign_in_record && before.local_shape[1] == source.local_shape[1]
+            && one.program.a8_decode_max_rows() == two.program.a8_decode_max_rows()
+            && one.program.policy().side == 1 && two.program.policy().side == 1 {
+            shares.insert((*stem).to_owned());
+        }
+    }
+    Ok(Int8Decode { pairs, shares })
 }
 
 #[cfg(test)]

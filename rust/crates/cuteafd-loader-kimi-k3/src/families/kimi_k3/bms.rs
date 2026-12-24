@@ -1,6 +1,6 @@
 //! Kimi BMS candidate admission geometry. The fused rank-norm writes the
 //! BMS launch rows itself: no separate latent/RoPE pre-pass arena is needed.
-//! These owners remain a plan, not allocations, until Kimi's BMS rollout is enabled.
+//! Private prefill binds these exact owners. Public BMS admission remains disabled.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{BmsLaunchRows, BmsMarkSegment, BmsSealList, BmsStaging, MlaKvLayout,
     KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_MLA_CHANNELS, KV_BMS_SEAL_LIST_OWNER,
@@ -95,7 +95,7 @@ impl KimiBmsOwners {
                 Category::Kv, KV_BMS_SEAL_LIST_OWNER),
             p(format!("kimi_k3.bms.{rank}.seal_list.upload"), Location::PINNED, self.seals.bytes()?,
                 Category::Staging, "BMS seal list upload"),
-            p(self.metadata.id().into(), gpu, self.metadata.bytes() as u64, Category::Workspace, "BMS writer and page commit metadata"),
+            p(self.metadata.id().into(), gpu, self.metadata.bytes() as u64, Category::Workspace, cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER),
             p(self.uploads.id().into(), Location::PINNED, self.uploads.bytes() as u64, Category::Staging, "BMS metadata uploads"),
         ];
         if self.marks > 0 {

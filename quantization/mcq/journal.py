@@ -368,13 +368,13 @@ class RecordStore:
     def __len__(self):
         return len(self.index)
 
-    def records(self, *keys, start=0, device="cpu"):
+    def records(self, *keys, start=0, stop=None, device="cpu"):
         """Yield ``(ordinal, {name: tensor})`` in order, reading only the named tensors."""
         import torch
         if not self._complete:
             raise ValueError("record store is still being written")
         device = torch.device(device)
-        reader = _Reader(self, keys, start, pin=device.type == "cuda")
+        reader = _Reader(self, keys, start, stop=stop, pin=device.type == "cuda")
         try:
             for ordinal, buffer, base, entry in reader:
                 values = {}
@@ -480,8 +480,8 @@ class _Reader:
     """Read-ahead for one ``records`` stream: whole records of the wanted tensors, in order, into
     staging buffers; with ``verify`` every tensor of the record is read and checked."""
 
-    def __init__(self, store, keys, start, *, pin):
-        self.store, self.keys, self.start = store, keys, start
+    def __init__(self, store, keys, start, *, stop=None, pin):
+        self.store, self.keys, self.start, self.stop = store, keys, start, stop
         self._pool = _Pool(STAGE_DEPTH, pin)
         self._queue = queue.Queue(STAGE_DEPTH)
         self._stop = threading.Event()
@@ -492,7 +492,8 @@ class _Reader:
         fd = segment = None
         try:
             index, keys, checked = self.store.index, self.keys, self.store._verify
-            for ordinal in range(self.start, len(index)):
+            end_ordinal = len(index) if self.stop is None else min(len(index), self.stop)
+            for ordinal in range(self.start, end_ordinal):
                 entry = index[ordinal]
                 # The record's XXH3 covers every tensor in written (offset) order, so a checked read
                 # of selected keys still reads and hashes the others; it only does not return them.

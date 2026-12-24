@@ -2,51 +2,21 @@
 //! The draft has its own mixed-tier routed bank, independent of target onboarding.
 use super::super::engine::{HybridExperts, MtpExperts};
 use super::*;
-use crate::shared::experts::rtx::dense::{DenseLoad, TRANSFORM_BYTES};
+use crate::shared::experts::rtx::dense::DenseLoad;
 use crate::shared::experts::rtx::{
     exl3::{Exl3Tp2Weights, fitq2::fitq2_rtx_workspace_requests},
     pair::Whole,
 };
 use cuteafd_core::ExpertGeometry;
-use cuteafd_loader_placement::shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES};
 use cuteafd_loader_placement::{
     formats::fitq2::{RtxWorkspace, rank_arena_layout},
-    plan::{checkpoint::CheckpointView, fitq_decode::{Decode, RoutedPrograms}, fitq_prefill::Policy},
+    plan::{checkpoint::CheckpointView, fitq_decode::Decode, fitq_prefill::Policy},
 };
 use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative;
 use cuteafd_loader_plan::plan::fitq_bank::package_root_beside;
 use cuteafd_loader_qwen4::families::qwen4::fitq2::package_name;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-/// The mount uses mapped host input windows and a reusable FP8 quantization
-/// table. Block conversion writes into final arena views with no device copy
-/// of the BF16 source. Each operation drains before its window is reused.
-pub fn mount_load(plan: &MtpNative) -> Result<MountLoad> {
-    let mut load = MountLoad::default();
-    for t in &plan.checkpoint().tensors {
-        let m = &t.meta;
-        let rows = if m.shape.len() == 2 { m.shape[0] } else { 1 };
-        let width = usize::try_from(m.byte_length)? / rows;
-        let stem = m.name.strip_suffix(".weight").context("MTP operand name")?;
-        let rows = if plan.fp8().contains_key(stem) {
-            let n = rows.min((TRANSFORM_BYTES / width / 128).max(1) * 128);
-            ensure!(
-                n * width <= STEP_BYTES,
-                "MTP transform exceeds the pinned staging window"
-            );
-            let table = cuteafd_ffi::programs::fp8_load_table_bytes(n, 128)?;
-            load.pinned_tables = load.pinned_tables.max(table as u64);
-            n
-        } else {
-            rows
-        };
-        load.merge(MountLoad::read(ReadBatch::new(
-            rows, width, width, STEP_BYTES,
-        )?));
-    }
-    Ok(load)
-}
 
 /// The draft's pair can differ from the backbone's, even when the target
 /// routes exclusively to Sparks. Always bind the independent TP1 export.
@@ -273,7 +243,7 @@ pub fn mount<'a>(
 ) -> Result<MtpWeights<'a>> {
     let cfg = plan.geometry();
     let dense = Rc::new(DenseLoad::mount(device.library));
-    dense.admit_mount(mount_load(plan)?)?;
+    dense.admit_mount(plan.mount_load()?)?;
     let loader = Qwen4Loader {
         library: device.library,
         checkpoint: plan.checkpoint(),
@@ -310,20 +280,9 @@ pub fn mount<'a>(
                 trellis.remove(stem).map(SplitWeights::Trellis)
                     .with_context(|| format!("missing MTP projection {stem}"))
             };
-            let layer = loader.compact_layer_with("mtp.layers.0", Qwen4Attention::Full, false, &mut projection)?;
-            let feedback = if plan.split_feedback() {
-                MtpFeedback::Split([projection("mtp.fc_hidden")?, projection("mtp.fc_embedding")?])
-            } else {
-                MtpFeedback::Fused([loader.one("mtp.fc_hidden.weight")?, loader.one("mtp.fc_embedding.weight")?])
-            };
+            let weights = loader.compact_mtp(plan.split_feedback(), &mut projection)?;
             ensure!(trellis.is_empty(), "unused MTP trellis projections");
-            MtpWeights {
-                layer,
-                norm_hidden: loader.one("mtp.pre_fc_norm_hidden.weight")?,
-                norm_embed: loader.one("mtp.pre_fc_norm_embedding.weight")?,
-                feedback,
-                mixer: loader.hc("mtp.hyper_connection_mixer", false)?,
-            }
+            weights
         };
         loader.dense.release();
         weights.residency(cfg.hidden)?;
@@ -505,8 +464,8 @@ mod tests {
         assert_eq!(fp8.routed, bf16.routed);
         assert_eq!(fp8.fp8().len(), 10);
         assert!(fp8.arena().bytes() < bf16.arena().bytes());
-        assert_eq!(mount_load(&bf16)?.pinned_tables, 0);
-        assert!(mount_load(&fp8)?.pinned_tables > 0);
+        assert_eq!(bf16.mount_load()?.pinned_tables, 0);
+        assert!(fp8.mount_load()?.pinned_tables > 0);
         let fc = "mtp.fc_hidden.weight";
         let mut source = Vec::new();
         for (i, t) in bf16.checkpoint().tensors.iter().enumerate() {

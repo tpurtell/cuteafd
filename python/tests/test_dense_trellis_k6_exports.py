@@ -542,8 +542,10 @@ def _live(monkeypatch, work, families):
 def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
     # The fake compilers take what the real ones do.
-    books = {4: "fitq_t4", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5", 10355: "fitq_q3k5p5"}
-    codes = {"fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq5p5": 10355}
+    books = {2020: "fitq_fq2", 10325: "fitq_q3k2p5", 2030: "fitq_fq3", 10235: "fitq_q2k3p5",
+             4: "fitq_t4", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5", 10355: "fitq_q3k5p5"}
+    codes = {"fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235,
+             "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq5p5": 10355}
     for families, asked, cores, a8 in ((("hy4f",), ("fq5p5",), 22, 19), (("glmf",), ("fq5p5", "fq4"), 19, 18),
                                        (("hy4", "glm", "glmf", "hy4f"), tuple(codes), 41, 37)):
         def build(extra=()):
@@ -589,7 +591,7 @@ def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch)
 
 def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
-    for families, codes, message in ((("hy4f",), ("fq5p5", "fq6"), "no extra dense FITQ code fq6; takes fq4, fq4p5, fq5, fq5p5"),
+    for families, codes, message in ((("hy4f",), ("fq5p5", "fq6"), "no extra dense FITQ code fq6; takes fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5"),
                                      (("qwen4moe",), ("fq5",), "need one of the dense families hy4f, glmf")):
         work, manifest = [], {"row_policies": []}
         with pytest.raises(ValueError, match=message):
@@ -606,7 +608,7 @@ def test_extra_fitq_codes_are_checked_whatever_the_geometry(monkeypatch, tmp_pat
     exporter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(exporter)
     props = SimpleNamespace(major=12, minor=0)
-    for geometry, families, codes, message in (("glmf", "glmf", "fq3", "no extra dense FITQ code fq3"),
+    for geometry, families, codes, message in (("glmf", "glmf", "fq1", "no extra dense FITQ code fq1"),
                                                ("glmf", "qwen4moe", "fq5", "need one of the dense families"),
                                                ("glmf", "glmf", "fq5", "needs the geometry dense_trellis_k6")):
         args = exporter.parse_args(["--output-dir", str(tmp_path), "--geometry", geometry,
@@ -962,6 +964,82 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
     for stem, (op, params) in comb_live.items():
         base_op, base_params = comb_exact[stem.removesuffix("_live")]
         assert op == base_op and params == {**base_params, "live_rows": True}
+
+
+def test_a_build_of_all_families_has_the_int8_decode_programs_of_each(monkeypatch):
+    """Families share geometries under the name and codebooks of the first one: none may lose programs to another."""
+    module = _fitq_exporter(monkeypatch, True, a8=True)
+    caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
+    caps.require_fitq_a8_decode = lambda: None
+    api = sys.modules["b12x.integration.cuteafd.trellis_linear"]
+    same = lambda **params: params
+    api.compile_trellis_linear_a8_decode_prequant_aot = api.compile_trellis_input_a8_decode_aot = same
+    api.compile_trellis_linear_a8_decode_stacked_aot = same
+    split = SimpleNamespace(compile_qwen4moe_shared_act_joined_aot=same)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_split", split)
+    transform = sys.modules["b12x.integration.cuteafd.trellis_transform"]
+    monkeypatch.setattr(transform, "compile_trellis_output_stacked_aot", same, raising=False)
+
+    def decode(families):
+        manifest = {"row_policies": module["row_policies"](families)}
+        module["add_fitq_a8_decode"]([], manifest, families)
+        matrices = {(p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6), p["codebook"])
+                    for p in manifest["row_policies"] if "a8_decode_program" in p}
+        return matrices, {stack["core_program"] for stack in manifest["a8_decode_stacks"]}
+
+    # The order of `CUTEAFD_DENSE_TRELLIS_FAMILIES`, and the reverse.
+    order = ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
+    assert set(order) == set(module["FITQ_A8_DECODE_FAMILIES"])
+    alone = {family: decode((family,)) for family in order}
+    for families in (order, order[::-1]):
+        matrices, stacks = decode(families)
+        for family, (own, own_stacks) in alone.items():
+            assert own and own <= matrices, (family, sorted(own - matrices))
+            assert own_stacks <= stacks, (family, sorted(own_stacks - stacks))
+        assert matrices == set().union(*(own for own, _ in alone.values()))
+
+
+def test_a_later_family_changes_no_int8_decode_program_of_the_earlier_ones(monkeypatch):
+    """The widest matrix with an input owns its arrival counters, so a new family with a wider one could move another
+    family's program to other routes, in every build that has both (#1258)."""
+    module = _fitq_exporter(monkeypatch, True, a8=True)
+    caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
+    caps.require_fitq_a8_decode = lambda: None
+    api = sys.modules["b12x.integration.cuteafd.trellis_linear"]
+    same = lambda **params: params
+    api.compile_trellis_linear_a8_decode_prequant_aot = api.compile_trellis_input_a8_decode_aot = same
+    api.compile_trellis_linear_a8_decode_stacked_aot = same
+    split = SimpleNamespace(compile_qwen4moe_shared_act_joined_aot=same)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_split", split)
+    transform = sys.modules["b12x.integration.cuteafd.trellis_transform"]
+    monkeypatch.setattr(transform, "compile_trellis_output_stacked_aot", same, raising=False)
+
+    def decode(families):
+        module["add_fitq_a8_decode"](work := [], {"row_policies": module["row_policies"](families)}, families)
+        return {stem: params for _, stem, _, params, _ in work}
+
+    order = module["A8_DECODE_COUNTER_ORDER"]
+    assert order[0] == ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f"), "a new family has a group of its own at the end"
+    assert sorted(sum(order, ())) == sorted(module["FITQ_A8_DECODE_FAMILIES"])
+    for n in range(1, len(order)):
+        earlier, later = sum(order[:n], ()), sum(order[n:], ())
+        for families in (earlier, *((family,) for family in earlier)):
+            without, both = decode(families), decode((*families, *later))
+            assert without and without.items() <= both.items(), families
+            # In front of them in the build, a later family may give a shared matrix its name, and nothing else.
+            programs = lambda work: {json.dumps(params, sort_keys=True) for params in work.values()}
+            assert programs(without) <= programs(decode((*later, *families))), families
+            # Every input step has one owner, of the size that the step was compiled for.
+            steps = [p for p in both.values() if "codebook" in p and not {"bits", "output_widths"} & p.keys()]
+            owners = [p for p in both.values() if p.get("counter_owner")]
+            for step in steps:
+                widths = {p.get("output_features") or sum(p["output_widths"]) for p in owners
+                          if (p["input_features"], p["codebook"]) == (step["input_features"], step["codebook"])}
+                assert step["output_features"] in widths, step
+    # Alone, GLM-5.4 has the counters of its own widest matrices.
+    alone = decode(("glm54",))
+    assert alone["trellis_input_k8192_fitq_q4k6_a8_decode"]["output_features"] == 6144
+    assert alone["trellis_glm54_o_tp2_fitq_q4k6_a8_decode"]["counter_owner"]
 
 
 def test_fitq_int8_decode_adds_input_steps_cores_and_stacks_for_selected_and_default_families(monkeypatch):
@@ -2365,13 +2443,57 @@ include("{tmp_path / 'native/cmake/shared/dsv4_programs.cmake'}")
     assert exports("CUTEAFD_ENABLE_GLM_AOT") == [1, 1, 1]
 
 
-@pytest.mark.parametrize("families", [("glmf",), ("hy4f", "glmf", "qwen4moe", "nemochonk")])
-def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, families):
+@pytest.mark.parametrize("families", [("hy4f",), ("hy4", "hy4f", "glmf", "qwen4moe", "nemochonk")])
+def test_hy4f_fitq_a8_decode_programs(monkeypatch, families):
+    """INT8 decode of Hy4-flash: every matrix that also prefills in INT8, one input step per input width, and the
+    pairs of gate and up. Other families keep their programs."""
+    module = _stack_exporter(monkeypatch)
+    assert "hy4f" in module["FITQ_A8_DECODE_DEFAULT_FAMILIES"] and "hy4f" not in module["FITQ_A8_DECODE_LIVE_CONSUMERS"]
+    work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
+    before = len(work)
+    manifest = {"row_policies": module["row_policies"](families)}
+    module["add_fitq_a8_decode"](work, manifest, families, a8_families=("hy4f",))
+    module["bind_fitq_abi"](work, manifest)
+    names = [name for _, name, *_ in work]
+    assert len(names) == len(set(names)) and all(len(f"dense_trellis_k6_{name}".encode()) < 128 for name in names)
+    added = {name: params for _, name, _, params, _ in work[before:]}
+    assert not any("kv_b" in name or "lm_head" in name or "draft" in name or name.endswith("_live") for name in added)
+    shapes = {name: (k, n, side) for name, k, n, side in module["HY4F_SHAPES"]
+              if name in module["HY4F_FITQ_STEMS"] and "kv_b" not in name}
+    policies = {(p["input_features"], p["output_features"], p["sharded_side"], p["codebook"]): p
+                for p in manifest["row_policies"] if "a8_decode_program" in p}
+    books = {"fitq_q4k6": 6, "fitq_plain8": 8}
+    assert len(shapes) == 19 and set(policies) == {(*shape, book) for shape in shapes.values() for book in books}
+    widest = {k: max(n for other, n, _ in shapes.values() if other == k) for k, _, _ in shapes.values()}
+    for (k, n, side, book), policy in policies.items():
+        step, core = added[policy["a8_decode_input"]], added[policy["a8_decode_program"]]
+        assert step == dict(input_features=k, output_features=widest[k], codebook=book, max_rows=64)
+        assert core == dict(input_features=k, output_features=n, bits=books[book], codebook=book, sharded_side=side,
+                            max_rows=64, input_dtype="bf16", counter_owner=n == widest[k], fitq_abi=1)
+        assert policy["a8_program"] in names
+    stacks = {(s["output_widths"][0], s["codebook"]): s for s in manifest["a8_decode_stacks"]}
+    assert set(stacks) == {(n, book) for n in (13824, 6912, 1536, 768) for book in books}
+    for (n, book), stack in stacks.items():
+        # The wide pair counts arrivals behind an input step of its own; the narrow one shares that of its input width.
+        counters, core = n in (13824, 6912), added[stack["core_program"]]
+        assert (stack["input_features"], stack["output_widths"], stack["bits"]) == (3072, [n, n], books[book])
+        assert stack["input_owner"] == added[stack["input_program"]]["output_features"] == (2 * n if counters else 16384)
+        assert (stack["input_program"] == f"trellis_input_k3072_{book}_a8_decode") == (not counters)
+        assert core["counter_owner"] == counters and tuple(core["output_widths"]) == (n, n)
+        assert added[stack["output_program"]] == dict(widths=(n, n), max_rows=64)
+    assert len(added) == 2 * (len(widest) + len(shapes) + 4 + 2) + 4
+
+
+@pytest.mark.parametrize("family, families, singles, pairs", [
+    ("glmf", ("glmf",), 18, 6), ("glmf", ("hy4f", "glmf", "qwen4moe", "nemochonk"), 18, 6),
+    ("hy4f", ("hy4f",), 19, 4), ("hy4f", ("hy4f", "glmf", "qwen4moe", "nemochonk"), 19, 4)])
+def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, family, families, singles, pairs):
     """The programs of each code a build adds mirror those of fq6, one by one. The others stay as they are."""
     module = _stack_exporter(monkeypatch)
-    books = {"fitq_t4": 4, "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
+    books = {"fitq_fq2": 2020, "fitq_q3k2p5": 10325, "fitq_fq3": 2030, "fitq_q2k3p5": 10235,
+             "fitq_t4": 4, "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
 
-    def build(codes, a8_families=("glmf",), live=()):
+    def build(codes, a8_families=(family,), live=()):
         work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
         manifest = {"row_policies": module["row_policies"](families)}
         if codes:
@@ -2386,24 +2508,24 @@ def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, families):
         text = json.dumps(items, sort_keys=True)
         return json.loads(text.replace(book, "fitq_q4k6").replace(f'"bits": {books[book]}', '"bits": 6'))
 
-    for live in ((), ("glmf",)):
+    for live in ((), (family,)):
         plain, before = build((), live=live)
-        programs, manifest = build(("fq5p5", "fq5", "fq4p5", "fq4"), live=live)
+        programs, manifest = build(("fq5p5", "fq5", "fq4p5", "fq4", "fq3p5", "fq3", "fq2p5", "fq2"), live=live)
         assert {name: programs[name] for name in plain} == plain
         added = {name: entry for name, entry in programs.items() if name not in plain}
         fq6 = {name: entry for name, entry in plain.items() if "fitq_q4k6" in name}
-        assert len(added) == len(books) * len(fq6) and len(fq6) == (1 + bool(live)) * (8 + 18 + 6 + 2)
+        assert len(added) == len(books) * len(fq6) and len(fq6) == (1 + bool(live)) * 34
         named = lambda manifest, book: {(p["input_features"], p["output_features"], p["sharded_side"]): [
             p["a8_decode_input"], p["a8_decode_program"]] for p in manifest["row_policies"]
             if p["codebook"] == book and "a8_decode_program" in p}
         stacks = lambda manifest, book: [s for s in manifest["a8_decode_stacks"] if s["codebook"] == book]
-        assert len(manifest["a8_decode_stacks"]) == 36 and len(named(before, "fitq_q4k6")) == 18
+        assert len(manifest["a8_decode_stacks"]) == (2 + len(books)) * pairs and len(named(before, "fitq_q4k6")) == singles
         for book in books:
             assert of({name: entry for name, entry in added.items() if re.search(rf"{book}(?!p)", name)}, book) == json.loads(json.dumps(fq6))
             strings = lambda rows: {str(key): value for key, value in rows.items()}
             assert of(strings(named(manifest, book)), book) == strings(named(before, "fitq_q4k6"))
             assert of(stacks(manifest, book), book) == stacks(before, "fitq_q4k6")
-    # Only GLM Flash decodes them in INT8.
+    # Only the families that can have these codes decode them in INT8.
     if "nemochonk" in families:
         assert build(("fq5",), ("nemochonk",))[0] == build((), ("nemochonk",))[0]
 

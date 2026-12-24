@@ -440,7 +440,7 @@ fn check_hy4_flash_record(
             &text,
         )?
         .context("Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 config")?;
-        dfly.validate_serving(checkpoint_config, &text)?;
+        dfly.validate_serving(&text)?;
     }
     cuteafd_loader_plan::plan::resolve_decode_rows(
         "hy4_flash",
@@ -811,10 +811,8 @@ fn exl3_decode_setting(args: &PlanArgs, decision: &cuteafd_loader_placement::pla
     use cuteafd_loader_placement::plan::{fitq_decode::Request, fitq_prefill::Mode};
     let Request { core, routed } = args.fitq_decode;
     let explicit = ![core, routed].contains(&Mode::Auto);
-    let rule = decision.why_exact.as_ref().map_or("int8, which this launch and its programs can run".into(),
-        |why| format!("16 bits, because {why}"));
     let value = decision.decode.to_string();
-    cuteafd_core::launch_settings::selected(explicit.then(|| value.clone()), None, value, &rule)
+    cuteafd_core::launch_settings::selected(explicit.then(|| value.clone()), None, value, &decision.rule())
 }
 
 fn settings_only_output(
@@ -1193,7 +1191,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             // GLM Flash records are NoPE: a RoPE component names a part they do not store.
             "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve_with_bms))
                 .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm_flash()?,
-            "glm54" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
+            // Also BMS pages (`i4m`, `i4m:i8`, #1206): one RTX without graphs, which the plan itself checks.
+            "glm54" => kv.mla = set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?,
             // The six ERNIE MLA-DSA layers share this record. HCA has no format key.
             "ernie55_flash" => kv.ernie_mla = cuteafd_loader_ernie55_flash::families::ernie55_flash::KvFormats::resolve(&set)?.mla,
             // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default) and their opt-in K1
@@ -2037,7 +2036,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             }
         } else {
             let mut headers = 0;
-            for role in &roles { headers += cuteafd_loader::plan::files::open_role_view(&view, *role)?.tensors.len(); }
+            let open_view = if roles.iter().any(|r| matches!(r, ReadRole::Coordinator { .. })) {
+                with_engram_source(&args, view.clone())?
+            } else {
+                view.clone()
+            };
+            for role in &roles { headers += cuteafd_loader::plan::files::open_role_view(&open_view, *role)?.tensors.len(); }
             if args.json { println!("{}", serde_json::to_string_pretty(&manifest)?); }
             else { println!("role {} HEADERS READY: {headers} tensor headers, {} required files",
                 manifest.role, manifest.files.len()); }
@@ -2714,10 +2718,40 @@ fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifes
     view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<()> {
     use cuteafd_loader_plan::{plan::files::manifest_standalone, plan::files::ReadRole};
     let coordinator = roles.iter().any(|r| matches!(r, ReadRole::Coordinator { .. }));
-    if (coordinator || roles.contains(&ReadRole::Drafter) || roles.contains(&ReadRole::ExternalDrafter)) && args.speculator == "dflash2"
-        && args.drafter_snapshot.is_none() {
-        let root = PathBuf::from(&manifest.snapshot);
+    let spark = roles.iter().any(|r| matches!(r, ReadRole::Spark { .. }));
+    let drafter_role = coordinator || roles.contains(&ReadRole::Drafter) || roles.contains(&ReadRole::ExternalDrafter);
+    let root = PathBuf::from(&manifest.snapshot);
+    if drafter_role && args.speculator == "dflash2" && args.drafter_snapshot.is_none() {
         cuteafd_loader_plan::plan::files::include_directory(manifest, &root, "dflash")?;
+    }
+    if drafter_role && args.speculator == "dspark" && args.drafter_snapshot.is_none() && root.join("dspark").is_dir() {
+        cuteafd_loader_plan::plan::files::include_directory(manifest, &root, "dspark")?;
+    }
+    let spark_engram = spark && match args.engram_placement {
+        crate::cli::EngramPlacementArg::Spark => true,
+        crate::cli::EngramPlacementArg::Auto => !args.engram_warm && args.mapped_scale_preload_gib == 0.0,
+        crate::cli::EngramPlacementArg::Local => false,
+    };
+    if spark_engram {
+        let fp8 = view.primary_engram_fp8_files();
+        if !fp8.is_empty() {
+            cuteafd_loader_plan::plan::files::include_files(manifest, &root, fp8);
+        } else if view.fitq2().is_none() {
+            let inventory = cuteafd_loader_placement::plan::checkpoint::Checkpoint::inventory_view(view)?;
+            if let Some(family) = cuteafd_loader::plan::family_registry::detect(&inventory) {
+                if matches!(family.id(), "deepseek_v41" | "qwen4" | "qwen4_moe") {
+                    let model = family.open(&inventory)?;
+                    let mapped: std::collections::BTreeSet<String> = inventory.tensor_names()
+                        .filter(|name| family.classify(model.spec(), name)
+                            .is_some_and(|role| role.component == cuteafd_loader_plan::plan::Component::MappedTable))
+                        .filter_map(|name| inventory.weight_map.get(name).cloned())
+                        .collect();
+                    if !mapped.is_empty() {
+                        cuteafd_loader_plan::plan::files::include_files(manifest, &root, mapped);
+                    }
+                }
+            }
+        }
     }
     let configured = [
         ("drafter", &args.drafter_snapshot, coordinator && args.speculator != "off"
@@ -2732,9 +2766,20 @@ fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifes
         if let Some(companion) = with_engram_source(args, view.clone())?.companion() {
             let mut files = companion.shards().into_iter().map(|shard| Ok(std::path::Path::new(shard)
                 .strip_prefix(companion.snapshot())?.to_string_lossy().into_owned())).collect::<Result<std::collections::BTreeSet<_>>>()?;
-            if companion.engram_fp8().is_some() { files.insert(cuteafd_loader_placement::plan::checkpoint::mc::MC_MANIFEST.into()); }
-            manifest.additional_snapshots.push(cuteafd_loader_plan::plan::files::manifest_from_files(
-                companion.snapshot(), "engram".into(), files)?);
+            let companion_view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+                companion.snapshot(),
+                cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+            )?;
+            files.extend(companion_view.open_required_files());
+            let mut extra = cuteafd_loader_plan::plan::files::manifest_from_files_view(
+                companion.snapshot(), "engram".into(), files, Some(&companion_view))?;
+            if extra.repo_id.is_none() {
+                extra.repo_id = companion.id().map(str::to_owned);
+            }
+            if extra.revision.is_none() {
+                extra.revision = companion.revision().map(str::to_owned);
+            }
+            manifest.additional_snapshots.push(extra);
         }
     }
     manifest.total_bytes = manifest.additional_snapshots.iter().fold(manifest.total_bytes, |sum, repo|
@@ -4076,6 +4121,13 @@ mod tests {
         for family in ["glm5", "mistral_large4", "glm5_flash"] {
             for value in ["fp8", "fp8:bf16"] { assert_eq!(resolved_kv(family, &[("MLA_KV_CACHE", value)]).unwrap().mla, Mla::Fp8); }
         }
+        // Whatever the launcher offers for GLM-5.4, the plan sizes under the same name.
+        let launcher = include_str!("../../../../../scripts/lib/family-keys.sh");
+        let offered = launcher.lines().find(|line| line.trim_start().starts_with("glm54) printf")).unwrap().split('\'')
+            .find_map(|part| part.strip_prefix("MLA_KV_CACHE ")).unwrap().split(' ').collect::<Vec<_>>();
+        assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
+        for value in offered { assert_eq!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
+        for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
         // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
         // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).
@@ -4619,6 +4671,7 @@ mod tests {
             ("auto", Decode { core: Int8, routed: Int8 }, None, "auto: int8, which this launch and its programs can run"),
             ("auto", Decode::EXACT, Some("this launch has experts on Sparks"), "auto: 16 bits, because this launch has experts on Sparks"),
             ("core:auto", Decode::EXACT, Some("no program"), "auto: 16 bits, because no program"),
+            ("auto", Decode { core: Int8, routed: Exact }, Some("no program"), "auto: 16 bits for the experts, because no program"),
             ("int8", Decode { core: Int8, routed: Int8 }, None, "explicit"),
             ("exact", Decode::EXACT, None, "explicit"),
             ("rtx:int8", Decode { core: Exact, routed: Int8 }, None, "explicit"),
@@ -5122,6 +5175,7 @@ mod tests {
             map.insert("dfly_enable_hidden_correction".into(), serde_json::json!(true));
             map.insert("dfly_mtp_fusion".into(), serde_json::json!("slot0"));
             map.insert("dfly_context_local_window".into(), serde_json::Value::Null);
+            map.insert("speculative_config".into(), serde_json::json!({"method": "dfly", "num_speculative_tokens": 5}));
         }
         cfg
     }
@@ -5647,7 +5701,8 @@ mod tests {
             invalid_dfly["dfly_context_local_window"] = serde_json::json!(512);
             write_mc_metadata_only(&snap, &orig_cfg, Some(&invalid_dfly));
             let err = run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "dfly2", &manifest).unwrap_err();
-            assert!(err.contains("shared full recall"), "{family} invalid dfly2 in k8-compact: {err}");
+            let refusal = if family == "hy4_flash" { "dfly_context_local_window=512" } else { "shared full recall" };
+            assert!(err.contains(refusal), "{family} invalid dfly2 in k8-compact: {err}");
             run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "off", &target_only_manifest)
                 .unwrap_or_else(|e| panic!("{family} invalid dfly2 speculator=off: {e}"));
 
@@ -9570,5 +9625,388 @@ mod tests {
         resolve_config(&mut v41_warm_cfg, &warm_cfg).unwrap();
         assert!(v41_warm_cfg.engram_warm);
         resolve_family_config(&mut v41_warm_cfg, "deepseek_v41", &warm_cfg).unwrap();
+    }
+
+    fn copy_sparse_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<u64> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::unix::io::AsRawFd;
+
+        let mut src = std::fs::File::open(from)?;
+        let len = src.metadata()?.len();
+        let mut dst = std::fs::File::create(to)?;
+        dst.set_len(len)?;
+        if len == 0 { return Ok(0); }
+        let fd = src.as_raw_fd();
+        let mut pos: i64 = 0;
+        let end = i64::try_from(len).expect("file length fits in i64");
+        let mut buf = [0u8; 64 * 1024];
+        while pos < end {
+            // SAFETY: `fd` is a live open file descriptor owned by `src`.
+            let data = unsafe { libc::lseek(fd, pos, libc::SEEK_DATA) };
+            if data < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENXIO) { break; }
+                return Err(err);
+            }
+            // SAFETY: `fd` is a live open file descriptor owned by `src`.
+            let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
+            if hole < 0 { return Err(std::io::Error::last_os_error()); }
+            if hole <= data { break; }
+            let mut cur = data as u64;
+            let extent_end = (hole as u64).min(len);
+            src.seek(SeekFrom::Start(cur))?;
+            dst.seek(SeekFrom::Start(cur))?;
+            while cur < extent_end {
+                let want = usize::try_from((extent_end - cur).min(buf.len() as u64)).unwrap();
+                let n = src.read(&mut buf[..want])?;
+                if n == 0 { break; }
+                dst.write_all(&buf[..n])?;
+                cur += n as u64;
+            }
+            pos = hole;
+        }
+        Ok(len)
+    }
+
+    fn copy_manifest_files(src: &std::path::Path, dst: &std::path::Path, manifest: &cuteafd_loader_plan::plan::files::FileManifest) -> std::collections::BTreeSet<String> {
+        let mut copied = std::collections::BTreeSet::new();
+        for entry in &manifest.files {
+            assert!(copied.insert(entry.path.clone()), "duplicate file {}", entry.path);
+            let from = src.join(&entry.path);
+            let to = dst.join(&entry.path);
+            if let Some(parent) = to.parent() { std::fs::create_dir_all(parent).unwrap(); }
+            let len = copy_sparse_file(&from, &to).unwrap_or_else(|e| panic!("missing {}: {e}", from.display()));
+            if let Some(expected) = entry.bytes { assert_eq!(len, expected, "size mismatch for {}", entry.path); }
+        }
+        assert!(!dst.join("unused_decoy.bin").exists(), "manifest must not copy decoy file");
+        copied
+    }
+
+    #[test]
+    fn hy4_flash_fitq2_plan_files_lists_fitq_manifest_cuteafd_json_and_separate_engram_repo_and_opens_copy_only() {
+        use cuteafd_loader_hy4::families::hy4_flash::engram::engram_placement;
+        use cuteafd_loader_hy4::families::hy4_flash::second_source::{
+            self,
+            test_fixture::{hub, package, source, tower_shapes, Vit},
+        };
+        use cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig;
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use cuteafd_loader_plan::plan::{files::ReadRole, MediaMode};
+
+        let home = tempfile::tempdir().unwrap();
+        let pkg_rev = "1111111111111111111111111111111111111111";
+        let eng_rev = "2222222222222222222222222222222222222222";
+        let pkg_dir = hub(home.path(), "local/Hy4-flash-FITQ", pkg_rev);
+        let eng_dir = hub(home.path(), "local/Hy4-flash-EXL3-MC", eng_rev);
+        package(&pkg_dir, Vit::Encoded);
+        std::fs::write(pkg_dir.join("unused_decoy.bin"), b"decoy").unwrap();
+        source(&eng_dir, &tower_shapes());
+        std::fs::write(eng_dir.join("processor_config.json"), b"{}").unwrap();
+        std::fs::write(eng_dir.join("unused_decoy.bin"), b"decoy").unwrap();
+
+        let view = CheckpointView::select(&pkg_dir, CoreView::Original).unwrap();
+        let coord = ReadRole::Coordinator { local_experts: true, speculator: false };
+
+        let mut plan_args = args(&pkg_dir, 0, false);
+        plan_args.speculator = "off".into();
+        plan_args.engram_snapshot = Some(eng_dir.clone());
+        plan_args.vision = MediaMode::Auto;
+
+        let mut manifest = cuteafd_loader::plan::files::manifest_roles_view(&view, &[coord]).unwrap();
+        attach_snapshots(&mut manifest, &[coord], &plan_args, &view).unwrap();
+        assert_eq!(manifest.repo_id.as_deref(), Some("local/Hy4-flash-FITQ"));
+        assert_eq!(manifest.revision.as_deref(), Some(pkg_rev));
+        assert_eq!(manifest.additional_snapshots.len(), 1);
+        let engram_manifest = &manifest.additional_snapshots[0];
+        assert_eq!(engram_manifest.role, "engram");
+        assert_eq!(engram_manifest.repo_id.as_deref(), Some("local/Hy4-flash-EXL3-MC"));
+        assert_eq!(engram_manifest.revision.as_deref(), Some(eng_rev));
+
+        // Copy ONLY listed files into two separate fresh directories (preserving repo separation).
+        let copy_pkg = tempfile::tempdir().unwrap();
+        let copy_eng = tempfile::tempdir().unwrap();
+        let pkg_files = copy_manifest_files(&pkg_dir, copy_pkg.path(), &manifest);
+        let eng_files = copy_manifest_files(&eng_dir, copy_eng.path(), engram_manifest);
+
+        for req in [
+            "config.json",
+            "fitq_manifest.json",
+            "cuteafd.json",
+            "model.safetensors.index.json",
+            "model-00001-of-00003.safetensors",
+            "model-00002-of-00003.safetensors",
+            "model-00003-of-00003.safetensors",
+        ] {
+            assert!(pkg_files.contains(req), "primary missing {req}");
+        }
+        for req in [
+            "cuteafd-mc.json",
+            "config.json",
+            "model.safetensors.index.json",
+            "quantize_config.json",
+            "processor_config.json",
+            "engram-lookup.safetensors",
+            "native-globals-0001.safetensors",
+            "engram-fp8-layer-01-part-00000.safetensors",
+            "engram-fp8-layer-11-part-00000.safetensors",
+            "engram-fp8-layer-21-part-00000.safetensors",
+            "engram-fp8-layer-31-part-00000.safetensors",
+        ] {
+            assert!(eng_files.contains(req), "companion engram repo missing {req}");
+        }
+
+        // Open BOTH copied directories cleanly without a GPU.
+        let opened_view = CheckpointView::select(copy_pkg.path(), CoreView::Original).unwrap();
+        assert!(opened_view.fitq2().unwrap().addendum.is_some());
+        let bound = second_source::with_source(opened_view, Some(copy_eng.path()), MediaMode::Auto).unwrap();
+        assert_eq!(second_source::tower(&bound).unwrap(), second_source::Tower::Source);
+        let cp = Checkpoint::open_view(&bound).unwrap();
+        let cfg = Hy4FlashConfig::from_hf(&cp.config).unwrap();
+        engram_placement(&cp, &cfg).unwrap();
+
+        // VISION=off omits the companion's vision shard while keeping FP8 Engram tables & lookup tables.
+        let mut vision_off_args = plan_args.clone();
+        vision_off_args.vision = MediaMode::Off;
+        let mut vision_off_manifest = cuteafd_loader::plan::files::manifest_roles_view(&view, &[coord]).unwrap();
+        attach_snapshots(&mut vision_off_manifest, &[coord], &vision_off_args, &view).unwrap();
+        let off_eng_files: std::collections::BTreeSet<&str> = vision_off_manifest.additional_snapshots[0]
+            .files.iter().map(|f| f.path.as_str()).collect();
+        assert!(!off_eng_files.contains("native-globals-0001.safetensors"));
+        assert!(off_eng_files.contains("engram-fp8-layer-01-part-00000.safetensors"));
+
+        // Plain `--files` refuses mixed roots; `--files --json` succeeds.
+        let mut cli_plain = plan_args.clone();
+        cli_plain.files = true;
+        cli_plain.json = false;
+        let err = run_plan(cli_plain).unwrap_err().to_string();
+        assert!(err.contains("multiple snapshot roots need --json"), "{err}");
+        let mut cli_json = plan_args.clone();
+        cli_json.files = true;
+        cli_json.json = true;
+        run_plan(cli_json).unwrap();
+
+        // Spark-only role on FITQ 2.0 has no additional_snapshots and still opens copy-only cleanly.
+        let spark_role = ReadRole::Spark { rank: 0, world: 2 };
+        let mut spark_manifest = cuteafd_loader::plan::files::manifest_roles_view(&view, &[spark_role]).unwrap();
+        attach_snapshots(&mut spark_manifest, &[spark_role], &plan_args, &view).unwrap();
+        assert!(spark_manifest.additional_snapshots.is_empty());
+        let copy_spark = tempfile::tempdir().unwrap();
+        copy_manifest_files(&pkg_dir, copy_spark.path(), &spark_manifest);
+        assert!(CheckpointView::select(copy_spark.path(), CoreView::Original).is_ok());
+
+        // Negative mutations: removing cuteafd.json, fitq_manifest.json, or an FP8 Engram shard fails closed.
+        std::fs::remove_file(copy_eng.path().join("engram-fp8-layer-11-part-00000.safetensors")).unwrap();
+        let retry = CheckpointView::select(copy_pkg.path(), CoreView::Original).unwrap();
+        assert!(second_source::with_source(retry, Some(copy_eng.path()), MediaMode::Auto).is_err());
+        std::fs::remove_file(copy_pkg.path().join("cuteafd.json")).unwrap();
+        let no_addendum = CheckpointView::select(copy_pkg.path(), CoreView::Original).unwrap();
+        assert!(no_addendum.fitq2().unwrap().addendum.is_none());
+        std::fs::remove_file(copy_pkg.path().join("fitq_manifest.json")).unwrap();
+        assert!(CheckpointView::select(copy_pkg.path(), CoreView::Original).is_err());
+    }
+
+    #[test]
+    fn hy4_flash_exl3_mc_plan_files_handles_spark_engram_placement_and_negative_mutation() {
+        use cuteafd_loader_hy4::families::hy4_flash::engram_remote::prepare_hy4_flash_engram_from_snapshot;
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_loader_plan::plan::files::ReadRole;
+
+        let (src, _) = cuteafd_loader_hy4::plan::families::hy4_flash::tests::concurrency_matrix_snapshot();
+        let view = CheckpointView::select(src.path(), CoreView::Original).unwrap();
+        let engram = view.engram_fp8().unwrap();
+        for layer in &engram.layers {
+            use std::io::Write;
+            let mut row_start = 0u64;
+            for part in &layer.parts {
+                let bytes = part.rows * engram.row_bytes as u64;
+                let header = serde_json::to_vec(&serde_json::json!({
+                    "__metadata__": {
+                        "engram_layout": cuteafd_loader_placement::plan::checkpoint::mc::ENGRAM_FP8_LAYOUT,
+                        "row_start": row_start.to_string(),
+                    },
+                    &part.tensor: {
+                        "dtype": "U8",
+                        "shape": [part.rows, engram.row_bytes],
+                        "data_offsets": [0, bytes],
+                    }
+                })).unwrap();
+                let mut f = std::fs::File::create(src.path().join(&part.file)).unwrap();
+                f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+                f.write_all(&header).unwrap();
+                f.set_len(8 + header.len() as u64 + bytes).unwrap();
+                row_start += part.rows;
+            }
+        }
+        std::fs::write(src.path().join("unused_decoy.bin"), b"decoy").unwrap();
+        let spark = ReadRole::Spark { rank: 0, world: 2 };
+
+        // Default ENGRAM_PLACEMENT=auto (engram_warm=false) and explicit ENGRAM_PLACEMENT=spark
+        // both include all 4 FP8 Engram shards for Spark workers.
+        for placement in [crate::cli::EngramPlacementArg::Auto, crate::cli::EngramPlacementArg::Spark] {
+            let mut plan_args = args(src.path(), 2, false);
+            plan_args.engram_placement = placement;
+            let mut manifest = cuteafd_loader::plan::files::manifest_roles_view(&view, &[spark]).unwrap();
+            attach_snapshots(&mut manifest, &[spark], &plan_args, &view).unwrap();
+            let dst = tempfile::tempdir().unwrap();
+            let copied = copy_manifest_files(src.path(), dst.path(), &manifest);
+            for layer in [1usize, 11, 21, 31] {
+                assert!(copied.contains(&format!("engram-fp8-layer-{layer:02}-part-00000.safetensors")));
+            }
+            prepare_hy4_flash_engram_from_snapshot(dst.path(), 2).unwrap();
+            std::fs::remove_file(dst.path().join("engram-fp8-layer-21-part-00000.safetensors")).unwrap();
+            assert!(prepare_hy4_flash_engram_from_snapshot(dst.path(), 2).is_err());
+        }
+
+        // ENGRAM_PLACEMENT=local or ENGRAM_WARM=on omits FP8 Engram shards from Spark role.
+        for (placement, warm) in [
+            (crate::cli::EngramPlacementArg::Local, false),
+            (crate::cli::EngramPlacementArg::Auto, true),
+        ] {
+            let mut plan_args = args(src.path(), 2, false);
+            plan_args.engram_placement = placement;
+            plan_args.engram_warm = warm;
+            let mut manifest = cuteafd_loader::plan::files::manifest_roles_view(&view, &[spark]).unwrap();
+            attach_snapshots(&mut manifest, &[spark], &plan_args, &view).unwrap();
+            assert!(
+                !manifest.files.iter().any(|f| f.path.starts_with("engram-fp8-")),
+                "placement={placement:?} warm={warm} should omit FP8 Engram shards from Spark role"
+            );
+        }
+    }
+
+    #[test]
+    fn v41_exl3_engram_companion_and_minimax_bundled_dspark_open_copy_only() {
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_loader_placement::plan::testing::{write_v41_exl3_hub, V41_EXL3_MAX};
+        use cuteafd_loader_plan::plan::files::ReadRole;
+
+        // 1. DeepSeek V4.1 EXL3 + ENGRAM_MODEL_ID companion copy-only open + negative mutation.
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+        std::fs::write(snapshot.join("unused_decoy.bin"), b"decoy").unwrap();
+        let mut plan_args = args(&snapshot, 2, false);
+        plan_args.speculator = "dspark".into();
+        plan_args.hf_home = Some(home.path().into());
+        let coord = ReadRole::Coordinator { local_experts: false, speculator: true };
+        let view = original_view(&snapshot);
+        let mut manifest = cuteafd_loader::plan::files::manifest_roles_view(&view, &[coord]).unwrap();
+        attach_snapshots(&mut manifest, &[coord], &plan_args, &view).unwrap();
+        assert_eq!(manifest.additional_snapshots.len(), 1);
+        let eng_manifest = &manifest.additional_snapshots[0];
+        let eng_src = std::path::PathBuf::from(&eng_manifest.snapshot);
+        std::fs::write(eng_src.join("unused_decoy.bin"), b"decoy").unwrap();
+
+        let copy_primary = tempfile::tempdir().unwrap();
+        let copy_eng = tempfile::tempdir().unwrap();
+        copy_manifest_files(&snapshot, copy_primary.path(), &manifest);
+        copy_manifest_files(&eng_src, copy_eng.path(), eng_manifest);
+
+        let copied_view = CheckpointView::select(copy_primary.path(), CoreView::Original).unwrap();
+        let bound = exl3::with_engram_source(copied_view, Some(copy_eng.path())).unwrap();
+        cuteafd_loader::plan::files::open_role_view(&bound, coord).unwrap();
+
+        // Negative mutation: deleting one companion shard fails exl3::with_engram_source.
+        std::fs::remove_file(copy_eng.path().join("model-00047-of-00048.safetensors")).unwrap();
+        let retry = CheckpointView::select(copy_primary.path(), CoreView::Original).unwrap();
+        assert!(exl3::with_engram_source(retry, Some(copy_eng.path())).is_err());
+
+        // 2. MiniMax M3 bundled dspark/ directory included when speculator=dspark, omitted when off.
+        let mm_src = tempfile::tempdir().unwrap();
+        let mut mm_cfg: serde_json::Value = serde_json::from_str(
+            include_str!("../../../cuteafd-loader/src/families/minimax_m3/fixtures/config.json"),
+        ).unwrap();
+        let experts = 4usize;
+        mm_cfg["text_config"]["num_hidden_layers"] = 4.into();
+        mm_cfg["text_config"]["num_local_experts"] = experts.into();
+        mm_cfg["text_config"]["moe_layer_freq"].as_array_mut().unwrap().truncate(4);
+        for key in ["sparse_attention_freq", "sparse_disable_index_value"] {
+            mm_cfg["text_config"]["sparse_attention_config"][key].as_array_mut().unwrap().truncate(4);
+        }
+        mm_cfg.as_object_mut().unwrap().remove("vision_config");
+        let vocab = mm_cfg["text_config"]["vocab_size"].as_u64().unwrap() as usize;
+        let hidden = mm_cfg["text_config"]["hidden_size"].as_u64().unwrap() as usize;
+        use cuteafd_loader_placement::plan::testing::t;
+        let mut mm_tensors = vec![
+            t("language_model.model.embed_tokens.weight", "BF16", &[vocab, hidden]),
+            t("language_model.lm_head.weight", "BF16", &[vocab, hidden]),
+            t("language_model.model.norm.weight", "BF16", &[hidden]),
+        ];
+        for layer in 0..4usize {
+            let p = format!("language_model.model.layers.{layer}.");
+            for norm in ["input_layernorm", "post_attention_layernorm"] {
+                mm_tensors.push(t(format!("{p}{norm}.weight"), "BF16", &[hidden]));
+            }
+            for (name, n, k) in [("q_proj", 8192, 6144), ("k_proj", 512, 6144), ("v_proj", 512, 6144),
+                ("o_proj", 6144, 8192), ("index_q_proj", 512, 6144), ("index_k_proj", 128, 6144)] {
+                mm_tensors.push(t(format!("{p}self_attn.{name}.weight"), "F8_E4M3", &[n, k]));
+                mm_tensors.push(t(format!("{p}self_attn.{name}.weight_scale_inv"), "U8", &[n, k / 32]));
+            }
+            let (stem, inter) = if layer == 3 { ("block_sparse_moe.shared_experts", 3072) } else { ("mlp", 12288) };
+            for (proj, n, k) in [("gate", inter, 6144), ("up", inter, 6144), ("down", 6144, inter)] {
+                mm_tensors.push(t(format!("{p}{stem}.{proj}_proj.weight"), "F8_E4M3", &[n, k]));
+                mm_tensors.push(t(format!("{p}{stem}.{proj}_proj.weight_scale_inv"), "U8", &[n, k / 32]));
+            }
+            for norm in ["q_norm", "k_norm", "index_q_norm", "index_k_norm"] {
+                mm_tensors.push(t(format!("{p}self_attn.{norm}.weight"), "BF16", &[128]));
+            }
+            if layer == 3 {
+                mm_tensors.push(t(format!("{p}block_sparse_moe.gate.weight"), "F32", &[experts, 6144]));
+                mm_tensors.push(t(format!("{p}block_sparse_moe.e_score_correction_bias"), "F32", &[experts]));
+                for e in 0..experts {
+                    for (w, n, k) in [("w1", 3072, 6144), ("w3", 3072, 6144), ("w2", 6144, 3072)] {
+                        let s = format!("{p}block_sparse_moe.experts.{e}.{w}");
+                        mm_tensors.push(t(format!("{s}.weight_packed"), "U8", &[n, k / 2]));
+                        mm_tensors.push(t(format!("{s}.weight_scale"), "F8_E4M3", &[n, k / 16]));
+                        mm_tensors.push(t(format!("{s}.weight_global_scale"), "F32", &[]));
+                        mm_tensors.push(t(format!("{s}.input_global_scale"), "F32", &[]));
+                    }
+                }
+            }
+        }
+        write_snapshot(mm_src.path(), &mm_cfg, &mm_tensors, None);
+        std::fs::create_dir_all(mm_src.path().join("dspark")).unwrap();
+        std::fs::write(
+            mm_src.path().join("dspark/config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "architectures": ["DSparkMiniMaxDraftModel"],
+                "dspark_markov_head_type": "vanilla",
+                "dspark_use_dense_ffn": true,
+                "num_hidden_layers": 1,
+                "layer_types": ["sliding_attention"],
+                "dspark_target_layer_ids": [1, 2],
+                "dspark_block_size": 8,
+                "dspark_markov_rank": 256,
+                "dspark_noise_token_id": 1,
+                "sliding_window": 256,
+                "dspark_ffn_hidden_size": 1024,
+                "enable_confidence_head": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(mm_src.path().join("dspark/model.safetensors"), b"dspark-fixture").unwrap();
+        std::fs::write(mm_src.path().join("unused_decoy.bin"), b"decoy").unwrap();
+        let mm_view = original_view(mm_src.path());
+        let mm_coord = ReadRole::Coordinator { local_experts: true, speculator: true };
+
+        let mut mm_on = args(mm_src.path(), 0, false);
+        mm_on.speculator = "dspark".into();
+        let mut mm_manifest = cuteafd_loader::plan::files::manifest_roles_view(&mm_view, &[mm_coord]).unwrap();
+        attach_snapshots(&mut mm_manifest, &[mm_coord], &mm_on, &mm_view).unwrap();
+        let copy_mm = tempfile::tempdir().unwrap();
+        let mm_files = copy_manifest_files(mm_src.path(), copy_mm.path(), &mm_manifest);
+        assert!(mm_files.contains("dspark/config.json") && mm_files.contains("dspark/model.safetensors"));
+        assert!(cuteafd_loader_plan::formats::block_dspark::MiniMaxM3DsparkConfig::read(copy_mm.path()).unwrap().is_some());
+
+        // Negative mutation: deleting dspark/config.json drops bundled dSpark discovery.
+        std::fs::remove_file(copy_mm.path().join("dspark/config.json")).unwrap();
+        assert!(cuteafd_loader_plan::formats::block_dspark::MiniMaxM3DsparkConfig::read(copy_mm.path()).unwrap().is_none());
+
+        let mut mm_off = args(mm_src.path(), 0, false);
+        mm_off.speculator = "off".into();
+        let mut mm_off_manifest = cuteafd_loader::plan::files::manifest_roles_view(&mm_view, &[mm_coord]).unwrap();
+        attach_snapshots(&mut mm_off_manifest, &[mm_coord], &mm_off, &mm_view).unwrap();
+        assert!(!mm_off_manifest.files.iter().any(|f| f.path.starts_with("dspark/")));
     }
 }

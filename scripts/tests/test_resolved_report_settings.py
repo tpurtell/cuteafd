@@ -12,7 +12,7 @@ def production(source):
     tokens = re.compile(r'''//[^\n]*|/\*[\s\S]*?\*/|\b(?:br|r)(\#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\])' '''.rstrip())
     masked = tokens.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
     # Attributes contain no strings here; keep them available for cfg discovery.
-    for match in reversed(list(re.finditer(r'#\[cfg\(test\)\]', masked))):
+    for match in reversed(list(re.finditer(r'#\[(?:cfg\(test\)|test)\]', masked))):
         item = masked[match.end():].lstrip()
         if not re.match(r'(?:(?:pub(?:\([^)]*\))?|async|unsafe)\s+)*(?:mod|fn)\b', item):
             continue
@@ -105,9 +105,11 @@ def test_rewrite_scan_keeps_production_after_tests_and_ignores_test_mutations():
     source = '''#[cfg(test)] mod tests { fn fixture() { args.slots = 1; } }
 fn normalize() { args.rings = 16; }
 #[cfg(test)] fn test() { args.rings = 2; }
+#[test] fn standalone() { args.snapshot = fixture(); }
 fn later() { args.max_context = 512; }'''
     _, code = production(source)
     assert 'args.slots' not in code
+    assert 'args.snapshot' not in code
     assert 'args.rings = 16' in code
     assert 'args.rings = 2' not in code
     assert 'args.max_context = 512' in code
@@ -123,7 +125,7 @@ def test_registry_names_have_runtime_publication_and_family_seam_coverage():
     # Publication records may be emitted centrally (KV, placement, prefix and prefill).
     published = set()
     for source in sources:
-        published.update(re.findall(r'(?:set_resolved|\.value)\(\s*"([^"]+)"', source))
+        published.update(re.findall(r'(?:set_resolved(?:_with_default)?|\.value)\(\s*"([^"]+)"', source))
         # Compact loops publish one (name, value) record per element.
         for loop in re.finditer(r'for \(name, value(?:, default)?\) in \[([\s\S]*?)\]\s*\{', source):
             published.update(re.findall(r'\(\s*"([^"]+)"\s*,', loop[1]))

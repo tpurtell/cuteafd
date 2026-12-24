@@ -959,9 +959,19 @@ pub(super) fn with_runtime<T>(
         prefix_entries: req.prefix.prefix_cache_entries as u64,
         device_sampling: req.device_sampling,
     };
+    let draft_page_bytes = draft_owners
+        .as_ref()
+        .map(fit::draft::DraftOwners::page_bytes)
+        .transpose()?
+        .unwrap_or(0);
+    let host_active = host
+        .quotas_for_layout(&cfg, context as u64, req.max_sequences as u64, &cache, draft_page_bytes)
+        .map_err(anyhow::Error::msg)?
+        .prefix_bytes
+        > 0;
     let mark_slots = req.mark_slots.unwrap_or_else(|| {
         req.prefix
-            .mark_rule(req.max_sequences)
+            .mark_rule_with_host(req.max_sequences, host_active)
             .slots(cache.total_mark_bytes as usize)
     });
     let sparknest = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&checkpoint.snapshot)?

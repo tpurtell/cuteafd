@@ -2,7 +2,7 @@
 //!
 //! The memory plan and the engine both call [`DenseCore::resolve`], so what is priced is what runs, and a missing
 //! program is refused by tensor before any weight is loaded.
-use super::{catalog::{self, core_split, Operand, Role}, step::StepShape, Catalog, Stored, Tensor};
+use super::{catalog::{self, core_split, Operand, Role}, programs::{lists, Twins}, step::StepShape, Catalog, Stored, Tensor};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cuteafd_ffi::draft_projection::validate_package_geometry as validate_bf16_geometry;
 use cuteafd_ffi::{live_program_name, dense_trellis::{package_a8_stack, package_a8_stack_live, validate_fitq_abi, validate_package_a8,
@@ -94,24 +94,24 @@ fn key(staging: &DenseProjectionStaging) -> Key {
 }
 
 /// The live twin of `name`. A decode step runs in a row bucket, and its programs read from the card how many rows count.
-fn live_twin(programs: &Value, name: &str) -> Result<String> {
+fn live_twin(programs: &Value, name: &str, twins: Twins) -> Result<String> {
     let live = live_program_name(name);
-    ensure!(programs["programs"].as_array().is_some_and(|all| all.iter().any(|program| program["name"] == *live)), "no program {live}");
+    ensure!(twins == Twins::Planned || lists(programs, |name| name == live), "no program {live}");
     Ok(live)
 }
 
 /// The scratch of one matrix of the layers in a slot that both prefill units and decode steps use.
-fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: DensePrecision)
+fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: DensePrecision, twins: Twins)
     -> Result<(ProjectionScratchLayout, Vec<String>)> {
     let (k, n, side, width, book) = key;
     let rows = shape.most_rows();
     let mut names = validate_package_geometry_bits(programs, k, n, side, width, book, rows, TrellisDType::Bf16)?;
     let fused = names.len() == 4;
     let prefill = precision.prefill.dense().then(|| validate_package_a8(programs, k, n, side, width, book, rows)?
-        .with_context(|| format!("no INT8 prefill program; {}=exact prefills in 16 bits", fitq_prefill::KEY))).transpose()?;
+        .with_context(|| format!("no INT8 prefill program; {}=core:exact prefills the dense core in 16 bits", fitq_prefill::KEY))).transpose()?;
     let decode = precision.decode.dense().then(||
         validate_package_a8_decode_striped(programs, k, n, side, width, book, shape.decode_rows)?
-            .with_context(|| format!("no INT8 decode program; {}=exact decodes in 16 bits", fitq_decode::KEY))).transpose()?;
+            .with_context(|| format!("no INT8 decode program; {}=core:exact,rtx:int8 decodes the dense core in 16 bits", fitq_decode::KEY))).transpose()?;
     let layout = match (&prefill, &decode) {
         (Some(prefill), Some(decode)) => ProjectionScratchLayout::for_a8_prefill_a8_decode(k, n, shape.decode_rows, rows,
             fused, book, width, prefill.scratch, decode.scratch)?,
@@ -122,11 +122,15 @@ fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: Dens
             match decode { Some(decode) => exact.with_a8_decode(decode.scratch)?, None => exact }
         }
     };
-    if decode.is_some() {
-        let live = validate_package_a8_decode_live_striped(programs, k, n, side, width, book, shape.decode_rows)?;
+    if let Some(decode) = &decode {
         // The output step is the third of the plain chain.
-        names.push(live_twin(programs, &names[2])?);
-        names.extend(live.context("no INT8 decode program for a row bucket")?.programs);
+        names.push(live_twin(programs, &names[2], twins)?);
+        names.extend(match twins {
+            // This also checks that they take the scratch of the plain ones.
+            Twins::Listed => validate_package_a8_decode_live_striped(programs, k, n, side, width, book, shape.decode_rows)?
+                .context("no INT8 decode program for a row bucket")?.programs,
+            Twins::Planned => decode.programs.iter().map(|name| live_program_name(name)).collect(),
+        });
     }
     for bundle in prefill.into_iter().chain(decode) { names.extend(bundle.programs); }
     Ok((layout, names))
@@ -149,6 +153,12 @@ impl DenseCore {
     /// `programs` is the installed `PROGRAMS.json`, `shape` that of any card of the launch.
     pub fn resolve(catalog: &Catalog, view: &CheckpointView, programs: &Value, shape: &StepShape, precision: DensePrecision)
         -> Result<Self> {
+        Self::resolve_with(catalog, view, programs, shape, precision, Twins::Listed)
+    }
+
+    /// The programs are those of a server, whichever `twins` says.
+    pub fn resolve_with(catalog: &Catalog, view: &CheckpointView, programs: &Value, shape: &StepShape, precision: DensePrecision,
+        twins: Twins) -> Result<Self> {
         let gpus = shape.gpus;
         validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         let mut out = Self { cards: Vec::new(), programs: BTreeSet::new() };
@@ -177,7 +187,7 @@ impl DenseCore {
                 }
                 let layout = match found.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(match layer_programs(programs, key, shape, precision) {
+                    Entry::Vacant(entry) => entry.insert(match layer_programs(programs, key, shape, precision, twins) {
                         Ok((layout, names)) => { out.programs.extend(names); Ok(layout) }
                         Err(error) => Err(format!("{error:#}")),
                     }),
@@ -193,11 +203,25 @@ impl DenseCore {
                 let stacks = stacks(&staging)?;
                 for stack in stacks.values().collect::<BTreeSet<_>>() {
                     let rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
-                    // Without a stacked program the two matrices run one after the other.
-                    let (Some(bundle), Some(live)) = (package_a8_stack(programs, stack, rows)?, package_a8_stack_live(programs, stack, rows)?) else { continue };
+                    // Without them the two matrices could only run one after the other, and nobody would notice.
+                    let bundle = package_a8_stack(programs, stack, rows)?;
+                    let named = bundle.as_ref().map(|bundle| bundle.programs.each_ref().map(|name| live_program_name(name)));
+                    let live = match twins {
+                        Twins::Listed => package_a8_stack_live(programs, stack, rows).with_context(|| format!("gate_proj and up_proj in one launch: \
+                            this build lacks {:?}", named.iter().flatten().filter(|live| !lists(programs, |name| name == **live)).collect::<Vec<_>>()))?
+                            .map(|live| live.programs),
+                        Twins::Planned => named,
+                    };
+                    let (Some(bundle), Some(live)) = (bundle, live) else {
+                        for (stem, _) in stacks.iter().filter(|(_, key)| *key == stack) {
+                            refused.insert(format!("{stem} and up_proj"), format!("({} K{} N{:?}): no INT8 decode program for both in one \
+                                launch; {}=core:exact,rtx:int8 decodes the dense core in 16 bits", stack.codebook(), stack.input(), stack.widths(), fitq_decode::KEY));
+                        }
+                        continue;
+                    };
                     scratch.cover_a8_decode_stack(rows, stack.output(), bundle.scratch)?;
                     joined_bytes = joined_bytes.max(shape.decode_rows * stack.output() * 2);
-                    out.programs.extend(bundle.programs.into_iter().chain(live.programs));
+                    out.programs.extend(bundle.programs.into_iter().chain(live));
                     stacked.extend(stacks.iter().filter(|(_, key)| *key == stack).map(|(stem, key)| (stem.clone(), key.clone())));
                 }
             }
@@ -213,7 +237,7 @@ impl DenseCore {
                 let element = if dtype == cuteafd_core::DType::F32 { 4 } else { 2 };
                 let bytes = share.iter().product::<usize>() * element;
                 let mut bf16 = |[n, k]: [usize; 2]| match validate_bf16_geometry(programs, k, n, shape.most_rows()).map_err(anyhow::Error::from)
-                    .and_then(|program| Ok([live_twin(programs, &program)?, program])) {
+                    .and_then(|program| Ok([live_twin(programs, &program, twins)?, program])) {
                     Ok(found) => out.programs.extend(found),
                     Err(error) => { refused.insert(name.clone(), format!("(BF16 K{k} N{n}): {error:#}")); }
                 };

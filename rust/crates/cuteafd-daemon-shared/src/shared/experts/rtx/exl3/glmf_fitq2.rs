@@ -30,6 +30,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         workspace: RtxWorkspace,
         budget: usize,
     ) -> Result<Self> {
+        super::fitq2::check_activation_blocks(view, workspace.policy)?;
         let geometry = ExpertGeometry::GLM5_FLASH;
         ensure!(
             geometry == expert_geometry(),
@@ -42,12 +43,6 @@ impl<'a> Exl3Tp2Weights<'a> {
         validate_layers(&layers, rank)?;
         let programs = routed_programs(view)?
             .context("missing GLM Flash FITQ 2.0 routed layers")?;
-        if workspace.policy.decode == Policy::Int8 {
-            ensure!(
-                programs.abi().is_paired(),
-                "GLM Flash FITQ 2.0 slot-package INT8 decode is not supported"
-            );
-        }
         let expected_policy = programs.rtx(workspace.policy.prefill, workspace.policy.decode);
         ensure!(
             workspace.policy == expected_policy,

@@ -580,12 +580,12 @@ impl Hy4EngramTable {
             .and_then(|v| v.engram_fp8())
             .with_context(|| {
                 format!(
-                    "Hy4-flash requires FP8 Engram shards (engram-fp8-layer-{layer:02}-part-*.safetensors) declared in cuteafd-mc.json"
+                    "Hy4-flash requires FP8 Engram shards (engram-fp8-layer-{layer:02}-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json"
                 )
             })?;
         let entry = engram_fp8.layer(layer).with_context(|| {
             format!(
-                "cuteafd-mc.json engram_fp8 lacks layer {layer} (expected engram-fp8-layer-{layer:02}-part-*.safetensors)"
+                "engram_fp8 lacks layer {layer} (expected engram-fp8-layer-{layer:02}-part-*.safetensors)"
             )
         })?;
         // SAFETY: forwarded from caller.
@@ -823,24 +823,24 @@ pub fn engram_placement(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig) -> Result
         .view
         .as_ref()
         .and_then(|v| v.engram_fp8())
-        .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json")?;
+        .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json")?;
     let mut total = 0u64;
     for &layer in &cfg.engram_layers {
         let rows = cfg.engram_rows(layer).context("missing engram rows")?;
         let entry = engram_fp8.layer(layer).with_context(|| {
-            format!("cuteafd-mc.json engram_fp8 lacks layer {layer} (expected engram-fp8-layer-{layer:02}-part-*.safetensors)")
+            format!("engram_fp8 lacks layer {layer} (expected engram-fp8-layer-{layer:02}-part-*.safetensors)")
         })?;
         ensure!(
             entry.total_rows()? == rows,
-            "cuteafd-mc.json engram_fp8 layer {layer} rows differ from config ({rows})"
+            "engram_fp8 layer {layer} rows differ from config ({rows})"
         );
         let bytes = rows.checked_mul(ENGRAM_FP8_ROW_BYTES as u64).context("engram bytes overflow")?;
         total = total.checked_add(bytes).context("total engram bytes overflow")?;
     }
-    let declared = engram_fp8.total_bytes().context("invalid cuteafd-mc.json engram_fp8 byte total")?;
+    let declared = engram_fp8.total_bytes().context("invalid engram_fp8 byte total")?;
     ensure!(
         declared == total,
-        "cuteafd-mc.json engram_fp8 total bytes ({declared}) differs from config rows * {ENGRAM_FP8_ROW_BYTES} ({total})"
+        "engram_fp8 total bytes ({declared}) differs from config rows * {ENGRAM_FP8_ROW_BYTES} ({total})"
     );
     Ok(MappedPlacement {
         mapped: cfg.engram_layers.len(),

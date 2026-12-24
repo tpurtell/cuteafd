@@ -42,6 +42,46 @@ pub struct HostCacheGeometry {
     pub draft_page_bytes: u64,
 }
 
+/// Formats a byte count for host prefix cache messages without rounding down below the exact value.
+#[derive(Debug, Clone, Copy)]
+struct FormatHostCacheBytes(u64);
+
+impl std::fmt::Display for FormatHostCacheBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = self.0;
+        if bytes > 0 && bytes % (1 << 20) == 0 {
+            write!(f, "{} MiB", bytes >> 20)
+        } else if bytes > 0 && bytes % (1 << 10) == 0 {
+            write!(f, "{} KiB", bytes >> 10)
+        } else {
+            write!(f, "{bytes} B")
+        }
+    }
+}
+
+/// Formats a host prefix cache byte size exactly (`MiB` / `KiB` when evenly divisible, else `B`).
+pub fn format_host_cache_bytes(bytes: u64) -> String {
+    FormatHostCacheBytes(bytes).to_string()
+}
+
+/// Why a host prefix cache quota could not be resolved or cannot store any conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum HostCacheQuotaError {
+    /// Geometry or arithmetic prevented sizing a usable host prefix cache.
+    #[error("invalid host prefix cache geometry or quota overflow")]
+    InvalidGeometry,
+    /// Quota is below the smallest size that can store at least one conversation.
+    #[error(
+        "a host prefix cache of {} can store nothing; set HOST_CACHE_BYTES to at least {}, or to 0 to turn it off",
+        FormatHostCacheBytes(*.quota_bytes),
+        FormatHostCacheBytes(*.min_bytes)
+    )]
+    TooSmall {
+        quota_bytes: u64,
+        min_bytes: u64,
+    },
+}
+
 /// Extra KV kept free after a pressure eviction, independently of the quota.
 pub const DEFAULT_HOST_CACHE_EVICT_TOKENS: u64 = 16 * 1024;
 
@@ -67,6 +107,27 @@ impl HostCacheGeometry {
             chunks = chunks.checked_add(count.checked_mul(conversations)?.div_ceil(per))?;
         }
         Some(chunks)
+    }
+
+    /// Smallest host prefix cache quota able to store one conversation (one page per active
+    /// paged class, two positional marks, optional drafter rings), in whole `chunk`s.
+    ///
+    /// Exact threshold of `self.conversations(bytes, 1, chunk) > 0`: `conversations(min, 1, chunk) >= 1`
+    /// and `conversations(min - 1, 1, chunk) == 0`.
+    pub fn min_bytes(self, chunk: u64) -> Option<u64> {
+        if chunk == 0 { return None; }
+        self.chunks_for(1, 1, chunk)?.checked_mul(chunk)
+    }
+
+    /// Reject a non-zero host prefix cache quota that cannot store at least one conversation under
+    /// `chunk`. Zero (`0`) disables the host tier and is always allowed.
+    pub fn validate_quota(self, bytes: u64, chunk: u64) -> Result<(), HostCacheQuotaError> {
+        if bytes == 0 { return Ok(()); }
+        let min_bytes = self.min_bytes(chunk).ok_or(HostCacheQuotaError::InvalidGeometry)?;
+        if bytes < min_bytes {
+            return Err(HostCacheQuotaError::TooSmall { quota_bytes: bytes, min_bytes });
+        }
+        Ok(())
     }
 
     /// Full-context inactive KV for `concurrency` plus four sequences of overage, in whole chunks.
@@ -110,12 +171,46 @@ impl HostCacheGeometry {
         Some(Self { mark_bytes: u64::try_from(bytes).ok()?, ..self })
     }
 
-    /// Explicit quotas bypass geometry and caps; automatic quotas hold whole chunks.
+    /// Whether the host prefix tier is active for `explicit` (`None` = `auto`, `Some(0)` = off)
+    /// on a host with `host_total` bytes of RAM under `chunk`.
+    ///
+    /// For every valid quota input (`None`, `Some(0)`, or `Some(bytes >= min_bytes)`), `context >= 1`,
+    /// and non-overflowing `concurrency`, matches
+    /// `self.resolve(explicit, context, concurrency, host_total, chunk).is_ok_and(|q| q > 0)` without
+    /// needing a solved `context` first. Callers still validate explicit non-zero quotas via
+    /// [`Self::validate_quota`] or [`Self::resolve`], which fail closed when `0 < bytes < min_bytes`
+    /// (whereas this predicate returns `true` for any `Some(nonzero)`).
+    pub fn host_tier_active(self, explicit: Option<u64>, host_total: u64, chunk: u64) -> bool {
+        match explicit {
+            Some(0) => false,
+            Some(_) => true,
+            None => self.min_bytes(chunk).is_some_and(|min| default_host_cache_bytes(host_total) >= min),
+        }
+    }
+
+    /// Resolve an explicit or automatic host prefix cache quota in bytes.
+    ///
+    /// - `Some(0)` disables the host tier (`Ok(0)`).
+    /// - `Some(bytes)` preserves the requested size after verifying it can store at least one
+    ///   conversation under `chunk` (`Err(HostCacheQuotaError::TooSmall)` otherwise).
+    /// - `None` sizes full-context KV for `concurrency + 4` capped at
+    ///   [`default_host_cache_bytes`], rounded down to whole `chunk`s; when that automatic cap
+    ///   falls below [`Self::min_bytes`], it returns `Ok(0)` so the host tier disables cleanly
+    ///   and prefixes stay on device.
     pub fn resolve(self, explicit: Option<u64>, context: u64, concurrency: u64,
-        host_total: u64, chunk: u64) -> Option<u64> {
-        if let Some(bytes) = explicit { return Some(bytes); }
-        let required = self.required_bytes(context, concurrency, chunk)?;
-        Some(required.min(default_host_cache_bytes(host_total)) / chunk * chunk)
+        host_total: u64, chunk: u64) -> Result<u64, HostCacheQuotaError> {
+        if let Some(bytes) = explicit {
+            self.validate_quota(bytes, chunk)?;
+            return Ok(bytes);
+        }
+        let min_bytes = self.min_bytes(chunk).ok_or(HostCacheQuotaError::InvalidGeometry)?;
+        let required = self.required_bytes(context, concurrency, chunk)
+            .ok_or(HostCacheQuotaError::InvalidGeometry)?;
+        let quota = required.min(default_host_cache_bytes(host_total)) / chunk * chunk;
+        if quota < min_bytes {
+            return Ok(0);
+        }
+        Ok(quota)
     }
 }
 
@@ -144,11 +239,108 @@ mod host_budget_tests {
     #[test]
     fn shared_resolver_preserves_explicit_overrides_and_whole_chunk_caps() {
         let g = geometry(64, 512, 140, 0, 0);
-        assert_eq!(g.resolve(None, 65, 2, 32768, 1024), Some(8 * 1024));
-        assert_eq!(g.resolve(None, 4096, 16, 32768, 1024), Some(8 * 1024));
-        assert_eq!(g.resolve(Some(40001), 0, u64::MAX, 1, 0), Some(40001));
-        assert_eq!(g.resolve(Some(0), 0, 0, 0, 0), Some(0));
-        assert_eq!(g.resolve(None, 0, 1, 32768, 1024), None);
+        assert_eq!(g.resolve(None, 65, 2, 32768, 1024), Ok(8 * 1024));
+        assert_eq!(g.resolve(None, 4096, 16, 32768, 1024), Ok(8 * 1024));
+        assert_eq!(g.resolve(Some(40001), 0, u64::MAX, 1, 1024), Ok(40001));
+        assert_eq!(g.resolve(Some(40001), 0, u64::MAX, 1, 0), Err(HostCacheQuotaError::InvalidGeometry));
+        assert_eq!(g.resolve(Some(0), 0, 0, 0, 0), Ok(0));
+        assert_eq!(g.resolve(None, 0, 1, 32768, 1024), Err(HostCacheQuotaError::InvalidGeometry));
+    }
+
+    #[test]
+    fn minimum_quota_matches_exact_one_conversation_threshold_across_slab_classes() {
+        let mib = 1u64 << 20;
+        let cases = [
+            // 1 active class (synthetic marks-only): 1 chunk = 256 MiB.
+            ("marks-only", geometry(64, 0, 4096, 0, 0), 256 * mib, 256 * mib),
+            // 2 active classes (pages-only still carves a 1-byte mark slab): 2 chunks = 512 MiB.
+            ("pages-only", geometry(64, 1 * mib, 0, 0, 0), 256 * mib, 512 * mib),
+            // 2 active classes (pages + small marks, e.g. GLM-5.4): 2 chunks = 512 MiB.
+            ("pages+marks", geometry(64, 2 * mib, 4 * mib, 0, 0), 256 * mib, 512 * mib),
+            // 2 active classes where mark > chunk/2: 1 page chunk + 2 mark chunks (2 marks/conv) = 768 MiB.
+            ("pages+large-marks", geometry(64, 2 * mib, 200 * mib, 0, 0), 256 * mib, 768 * mib),
+            // Mark exceeds default 256 MiB chunk -> chunk grows to mark_bytes, 1 page + 2 mark chunks = 900 MiB.
+            ("oversized-mark", geometry(64, 2 * mib, 300 * mib, 0, 0), 300 * mib, 900 * mib),
+            // 3 active classes (pages + marks + draft rings, e.g. ERNIE dSpark): 3 chunks = 768 MiB.
+            ("pages+marks+draft-rings", geometry(256, 2 * mib, 4 * mib, 8 * mib, 0), 256 * mib, 768 * mib),
+            // 3 active classes (pages + marks + draft pages, e.g. Inkling/Kimi/Ling/NemoChonk): 3 chunks = 768 MiB.
+            ("pages+marks+draft-pages", geometry(64, 2 * mib, 4 * mib, 0, 1 * mib), 256 * mib, 768 * mib),
+            // 4 active classes (pages + marks + draft rings + draft pages): 4 chunks = 1024 MiB.
+            ("four-classes", geometry(256, 2 * mib, 4 * mib, 8 * mib, 1 * mib), 256 * mib, 1024 * mib),
+            // 4 active classes with large marks (> chunk/2): 1 + 2 + 1 + 1 = 5 chunks = 1280 MiB.
+            ("four-classes-large-marks", geometry(256, 2 * mib, 200 * mib, 8 * mib, 1 * mib), 256 * mib, 1280 * mib),
+        ];
+        for (name, g, expected_chunk, expected_min) in cases {
+            let chunk = g.chunk_bytes();
+            assert_eq!(chunk, expected_chunk, "{name}");
+            let min = g.min_bytes(chunk).unwrap();
+            assert_eq!(min, expected_min, "{name}");
+            assert!(g.conversations(min, 1, chunk) >= 1, "{name}: min must store >= 1 conversation");
+            assert_eq!(g.conversations(min - 1, 1, chunk), 0, "{name}: min-1 must store 0 conversations");
+            assert_eq!(g.resolve(Some(0), 4096, 4, 128 << 30, chunk), Ok(0), "{name}: 0 stays off");
+            assert_eq!(g.resolve(Some(min), 4096, 4, 128 << 30, chunk), Ok(min), "{name}: min accepted");
+            let err = g.resolve(Some(min - 1), 4096, 4, 128 << 30, chunk).unwrap_err();
+            assert_eq!(err, HostCacheQuotaError::TooSmall { quota_bytes: min - 1, min_bytes: min }, "{name}");
+            let msg = err.to_string();
+            assert!(msg.contains(&format!("HOST_CACHE_BYTES to at least {}", format_host_cache_bytes(min))),
+                "{name}: {msg}");
+            assert!(msg.contains("or to 0 to turn it off"), "{name}: {msg}");
+        }
+
+        // Sub-MiB and non-MiB formatting never rounds confusingly down to "0 MiB".
+        let g = geometry(64, 2 * mib, 4 * mib, 0, 0);
+        let chunk = g.chunk_bytes();
+        assert_eq!(
+            g.resolve(Some(511 * mib), 4096, 4, 128 << 30, chunk).unwrap_err().to_string(),
+            "a host prefix cache of 511 MiB can store nothing; set HOST_CACHE_BYTES to at least 512 MiB, or to 0 to turn it off"
+        );
+        assert_eq!(
+            g.resolve(Some(1024), 4096, 4, 128 << 30, chunk).unwrap_err().to_string(),
+            "a host prefix cache of 1 KiB can store nothing; set HOST_CACHE_BYTES to at least 512 MiB, or to 0 to turn it off"
+        );
+        assert_eq!(
+            g.resolve(Some(1), 4096, 4, 128 << 30, chunk).unwrap_err().to_string(),
+            "a host prefix cache of 1 B can store nothing; set HOST_CACHE_BYTES to at least 512 MiB, or to 0 to turn it off"
+        );
+        // Non-MiB-aligned minimum prints exact bytes so following the message always succeeds.
+        let unaligned = geometry(64, 2 * mib, 270_000_000, 0, 0);
+        let uc = unaligned.chunk_bytes();
+        assert_eq!(uc, 270_000_000);
+        assert_eq!(unaligned.min_bytes(uc), Some(3 * 270_000_000));
+        assert_eq!(
+            unaligned.resolve(Some(512 * mib), 4096, 4, 128 << 30, uc).unwrap_err().to_string(),
+            "a host prefix cache of 512 MiB can store nothing; set HOST_CACHE_BYTES to at least 810000000 B, or to 0 to turn it off"
+        );
+        // Auto-sizing disables the host tier cleanly (`Ok(0)`) when the host's 25% rounded cap
+        // cannot hold even one conversation, instead of starting an unusable non-zero cache or
+        // crashing default startup on small-RAM hosts. Explicit undersized values still refuse.
+        assert_eq!(g.resolve(None, 4096, 4, 1 << 30, chunk), Ok(0));
+        assert!(!g.host_tier_active(None, 1 << 30, chunk));
+        assert_eq!(g.resolve(None, 4096, 4, 512 * mib, chunk), Ok(0));
+        assert!(!g.host_tier_active(None, 512 * mib, chunk));
+        assert_eq!(g.resolve(None, 4096, 4, 2 << 30, chunk), Ok(512 * mib));
+        assert!(g.host_tier_active(None, 2 << 30, chunk));
+        assert!(!g.host_tier_active(Some(0), 128 << 30, chunk));
+        assert!(g.host_tier_active(Some(512 * mib), 1 << 30, chunk));
+        assert_eq!(
+            g.resolve(Some(256 * mib), 4096, 4, 1 << 30, chunk),
+            Err(HostCacheQuotaError::TooSmall { quota_bytes: 256 * mib, min_bytes: 512 * mib })
+        );
+        // Same automatic fallback for a 3-class layout (`min = 768 MiB`): 2 GiB host (cap 512 MiB) -> off, 3 GiB -> 768 MiB.
+        let three_class = geometry(64, 2 * mib, 4 * mib, 0, 1 * mib);
+        let tc = three_class.chunk_bytes();
+        assert_eq!(three_class.resolve(None, 4096, 4, 2 << 30, tc), Ok(0));
+        assert!(!three_class.host_tier_active(None, 2 << 30, tc));
+        assert_eq!(three_class.resolve(None, 4096, 4, 3 << 30, tc), Ok(768 * mib));
+        assert!(three_class.host_tier_active(None, 3 << 30, tc));
+        assert_eq!(
+            three_class.resolve(Some(512 * mib), 4096, 4, 2 << 30, tc),
+            Err(HostCacheQuotaError::TooSmall { quota_bytes: 512 * mib, min_bytes: 768 * mib })
+        );
+        // Invalid geometry / slab larger than chunk fails closed.
+        assert_eq!(geometry(0, 1, 1, 0, 0).min_bytes(chunk), None);
+        assert_eq!(g.min_bytes(0), None);
+        assert_eq!(geometry(64, 2048, 64, 0, 0).min_bytes(1024), None);
     }
 
     #[test]

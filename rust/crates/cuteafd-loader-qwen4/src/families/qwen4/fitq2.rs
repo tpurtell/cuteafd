@@ -14,11 +14,11 @@
 //! - Three-state `a8_block_size`: `Default` and `Block(128)` permit A8; `WholeToken`
 //!   (`null`) and any other `Block(n != 128)` refuse forced A8 and downgrade `auto`
 //!   to A16.
-//! - `#31367` Spark routed prefill policy: `auto` selects Spark A16 for general FITQ
-//!   pairs (`fq2p5+fq3p5`, `fq3p5+fq4p5`, `fq3+fq3p5`, flat `fq3p5`, `fq3p5+fq4`),
-//!   preserves shipped legacy `fq2/fq3` (`[2020, 2030]`) and split `[4, 1046]` Spark
-//!   A8 when shipped and permitted by `a8_block_size`, and refuses forced A8 wherever
-//!   unsupported.
+//! - `#31367` / `#1194` Spark routed prefill policy: `auto` selects Spark INT8 for all 12
+//!   native gated FITQ pairs (`FITQ_ROUTED_PAIRS`, including `fq2p5+fq3p5`, `fq3p5+fq4p5`,
+//!   `fq3+fq3p5`, flat `fq3p5`, `fq3p5+fq4`, `fq2+fq3`, and `[4, 1046]`) and slot packages
+//!   when shipped and permitted by `a8_block_size`, falls back to Spark A16 when an installed
+//!   Spark layout lacks A8 programs, and refuses forced A8 wherever unsupported.
 //! - Spark worlds `1, 2, 4, 8`:
 //!   - `1`: `ep=1, tp=1, width=512, experts=256` (`tp1-rank0`)
 //!   - `2`: `ep=1, tp=2, width=256, experts=256` (`tp2-rank{0..1}`)
@@ -1828,7 +1828,9 @@ pub fn spark_census_workspace_bound(
     if programs.decode.routed() {
         match routed {
             Fitq2RoutedPrograms::Paired(pair) => programs.check_decode_tiers(&pair)?,
-            Fitq2RoutedPrograms::Slots(slots) => ensure!(SlotKernel::A8Decode.serves(slots.class),
+            // Class X has INT8 decode on the cards only (#1246).
+            Fitq2RoutedPrograms::Slots(slots) => ensure!(slots.class != cuteafd_loader_io::formats::fitq2::slots::SlotClass::X
+                && SlotKernel::A8Decode.serves(slots.class),
                 fitq_decode::NoInt8(format!("Spark slot class {} has no INT8 decode program", slots.class.name()))),
         }
     }
@@ -2314,13 +2316,34 @@ pub fn resolve_decode(
     rank_sms: &[usize],
     external_draft: Option<Fitq2ExternalDraftBank<'_>>,
 ) -> Result<(Qwen4Fitq2Topology, ProgramBankVerification, Option<String>)> {
-    let ((topology, bank), why_exact) = decode.resolve(|decode| {
-        let topology = topology.clone().with_decode(catalog, decode)?;
-        let bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, rank_sms,
-            external_draft)?;
-        Ok((topology, bank))
-    })?;
+    let ((topology, bank, ()), why_exact) = resolve_decode_and(
+        catalog, topology, manifest_path, decode, prefill, spark_reply, rank_sms, external_draft,
+        |_, _| Ok(()),
+    )?;
     Ok((topology, bank, why_exact))
+}
+
+// Keep the draft inside the same auto-decode decision as the target. A
+// missing INT8 draft export alongside installed target exports is a partial build.
+#[allow(clippy::too_many_arguments)]
+fn resolve_decode_and<T>(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    manifest_path: &Path,
+    decode: fitq_decode::Request,
+    prefill: Request,
+    spark_reply: SparkReplyFormat,
+    rank_sms: &[usize],
+    external_draft: Option<Fitq2ExternalDraftBank<'_>>,
+    bind: impl Fn(&Qwen4Fitq2Topology, &mut ProgramBankVerification) -> Result<T>,
+) -> Result<((Qwen4Fitq2Topology, ProgramBankVerification, T), Option<String>)> {
+    decode.resolve(|decode| {
+        let topology = topology.clone().with_decode(catalog, decode)?;
+        let mut bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, rank_sms,
+            external_draft)?;
+        let draft = bind(&topology, &mut bank)?;
+        Ok((topology, bank, draft))
+    })
 }
 
 /// Variant of [`verify_program_bank`] that also validates an optional external DFlash2 drafter's
@@ -2433,7 +2456,45 @@ pub fn verify_program_bank_with_draft(
         spark_reply,
     )?;
 
-    // 3. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_abi == 1`).
+    // 3. Verify RTX routed program bank when any layers are onboarded.
+    let mut int8 = cuteafd_loader_placement::plan::fitq_programs::Int8Programs::default();
+    let mut resolved_tile_order = TileOrder::default();
+    let layout = |part: &Qwen4Fitq2RankPartition, spark| RoutedLayout {
+        geometry: ExpertGeometry::QWEN4_MOE,
+        width: part.width,
+        experts: part.expert_count,
+        routed: catalog.routed,
+        spark,
+    };
+    let rtx_layout = layout(&rtx_part0, false);
+    let mut rtx_layouts = Vec::new();
+    let programs = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed);
+    if topology.onboard_layers > 0 {
+        ensure!(
+            rtx_dir.is_dir(),
+            "missing Qwen4 MoE FITQ 2.0 RTX layout directory {}",
+            rtx_dir.display()
+        );
+        rtx_layout.check_bank(&rtx_dir, &capacities, resolved_prefill.rtx_routed, &mut resolved_tile_order)?;
+        if topology.decode.routed == Policy::Int8 {
+            for cap in fitq_decode::ROUTED_CAPACITIES {
+                let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
+                let bytes = match fs::read(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        int8.missing(format!("this build has no routed int8 decode program {}", path.display()));
+                        continue;
+                    }
+                    read => read.with_context(|| path.display().to_string())?,
+                };
+                let value: Value = serde_json::from_slice(&bytes).with_context(|| path.display().to_string())?;
+                let order = rtx_layout.check_manifest(&value, &path, cap, SlotKernel::A8Decode)?;
+                resolved_tile_order.record(order, &path)?;
+                int8.found();
+            }
+        }
+    }
+
+    // 4. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_abi == 1`).
     let core_charges = {
         ensure!(
             !catalog.core_codes_present.is_empty()
@@ -2452,7 +2513,7 @@ pub fn verify_program_bank_with_draft(
         } else {
             rank_sms.to_vec()
         };
-        CoreCharges::from_package(
+        CoreCharges::from_package_with_routed(
             &catalog.geometry,
             SplitCore::Trellis(&core_projs),
             &owners,
@@ -2467,6 +2528,7 @@ pub fn verify_program_bank_with_draft(
             },
             &sms,
             &manifest,
+            int8,
         )
         .with_context(|| format!("Qwen4 MoE FITQ 2.0 dense core program verification ({})", manifest_path.display()))?
     };
@@ -2481,38 +2543,7 @@ pub fn verify_program_bank_with_draft(
     }
     let dense_core_programs = core_charges.programs.clone();
 
-    // 4. Verify RTX routed program bank when any layers are onboarded.
-    let mut resolved_tile_order = TileOrder::default();
-    let layout = |part: &Qwen4Fitq2RankPartition, spark| RoutedLayout {
-        geometry: ExpertGeometry::QWEN4_MOE,
-        width: part.width,
-        experts: part.expert_count,
-        routed: catalog.routed,
-        spark,
-    };
-    let rtx_layout = layout(&rtx_part0, false);
-    let mut rtx_layouts = Vec::new();
     if topology.onboard_layers > 0 {
-        ensure!(
-            rtx_dir.is_dir(),
-            "missing Qwen4 MoE FITQ 2.0 RTX layout directory {}",
-            rtx_dir.display()
-        );
-        rtx_layout.check_bank(&rtx_dir, &capacities, resolved_prefill.rtx_routed, &mut resolved_tile_order)?;
-        let programs = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed);
-        if topology.decode.routed == Policy::Int8 {
-            for cap in fitq_decode::ROUTED_CAPACITIES {
-                let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
-                let bytes = match fs::read(&path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(fitq_decode::NoInt8(format!(
-                        "this build has no routed int8 decode program {}, as CUTEAFD_FITQ_A8_DECODE exports them", path.display()))),
-                    read => read.with_context(|| path.display().to_string())?,
-                };
-                let value: Value = serde_json::from_slice(&bytes).with_context(|| path.display().to_string())?;
-                let order = rtx_layout.check_manifest(&value, &path, cap, SlotKernel::A8Decode)?;
-                resolved_tile_order.record(order, &path)?;
-            }
-        }
         // A slot package: every program this launch binds is the kernel its capacity needs.
         if catalog.routed.abi() == Fitq2RoutedAbi::Slots {
             for cap in programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), topology.bound_rows())? {
@@ -2840,6 +2871,22 @@ pub mod test_fixture {
     /// snapshot (`config.json`, `fitq_manifest.json`, `model.safetensors.index.json`, and
     /// sparse 16 KiB-aligned safetensors shards) under `dir`.
     pub fn write_qwen4_fitq2_snapshot(dir: &Path, spec: &Qwen4Fitq2FixtureSpec) -> Result<()> {
+        write_qwen4_fitq2_snapshot_with_mtp(dir, spec, None)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MtpFixtureCore {
+        Bf16,
+        Fq6WithBf16Feedback,
+        Fq6,
+    }
+
+    /// Extend the same checkpoint with a whole draft and its independent expert allocation.
+    pub fn write_qwen4_fitq2_snapshot_with_mtp(
+        dir: &Path,
+        spec: &Qwen4Fitq2FixtureSpec,
+        draft: Option<(MtpFixtureCore, &[usize])>,
+    ) -> Result<()> {
         fs::create_dir_all(dir)?;
         let config = qwen4_moe_fitq2_config();
         let cfg = Qwen4MoeFp8::geometry(&config)
@@ -3003,6 +3050,7 @@ pub mod test_fixture {
         add_signs(&mut part_id, 0, "signs.value.4096", 4096, -1, &mut shards, &mut weight_map, &mut tensors);
         add_signs(&mut part_id, 0, "signs.inter.512", cfg.moe_intermediate, -1, &mut shards, &mut weight_map, &mut tensors);
 
+        let mut draft_dense = BTreeMap::new();
         // Real Qwen4 MoE exact coordinator tensors matching `plan_fitq2_exact_coordinator_arenas`
         // (1,799,231,232 B GPU-resident arena on 1x RTX for 40-layer Qwen4-35B-A3B).
         {
@@ -3059,10 +3107,35 @@ pub mod test_fixture {
                 );
             }
 
-            for layer in 0..cfg.layers {
+            if let Some((core, codes)) = draft {
+                ensure!(!codes.is_empty() && spec.core_code == "fq6", "expected draft codes and an fq6 target");
+                let layer = cfg.layers as i64;
+                for (name, shape) in super::super::core::mtp_expected(&cfg) {
+                    if core == MtpFixtureCore::Bf16
+                        || (core == MtpFixtureCore::Fq6WithBf16Feedback && name.starts_with("mtp.fc_"))
+                    {
+                        add_exact(0, name, shape, layer, "native");
+                    } else {
+                        draft_dense.insert(name, shape);
+                    }
+                }
+                for stem in ["mtp.pre_fc_norm_hidden", "mtp.pre_fc_norm_embedding",
+                    "mtp.hyper_connection_mixer.hc_norm", "mtp.hyper_connection_mixer.input_mix_weight_down",
+                    "mtp.hyper_connection_mixer.input_mix_weight_up"] {
+                    let shape = crate::plan::families::qwen4_moe::mtp_dense_shape(&cfg, stem).context("MTP shape")?;
+                    add_exact(0, format!("{stem}.weight"), shape, layer, "native");
+                }
+            }
+
+            let draft_attention = draft.map(|_| super::super::Qwen4Attention::Full);
+            for (layer, attention) in cfg.attention.iter().copied().chain(draft_attention).enumerate() {
                 let shard_idx = (layer / 10).min(total_shards - 1);
                 let l = layer as i64;
-                let p = format!("model.language_model.layers.{layer}");
+                let p = if layer == cfg.layers {
+                    "mtp.layers.0".into()
+                } else {
+                    format!("model.language_model.layers.{layer}")
+                };
                 for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
                     let sp = format!("{p}.{site}");
                     for (suffix, shape) in [
@@ -3074,7 +3147,7 @@ pub mod test_fixture {
                         add_exact(shard_idx, format!("{sp}.{suffix}"), shape, l, "native");
                     }
                 }
-                match cfg.attention[layer] {
+                match attention {
                     super::super::Qwen4Attention::Gdn => {
                         for (leaf, shape) in [
                             ("in_proj_b.weight", vec![cfg.gdn_value_heads, h]),
@@ -3143,14 +3216,14 @@ pub mod test_fixture {
             }
         }
 
-        // Dense core keep-list (all 261 projections: lm_head + 40 layers).
+        // Dense core keep-list (lm_head + 40 layers) and any fq6 draft projections.
         let (core_w, core_unit) = dense_spec(spec.core_code)?;
-        for (name, shape) in keep_list_expected(&cfg) {
+        for (name, shape) in keep_list_expected(&cfg).into_iter().chain(draft_dense) {
             let [n, k] = [shape[0], shape[1]];
             let stem = name.strip_suffix(".weight").unwrap_or(&name);
-            let layer = super::super::core_admission::stem_layer(stem)
-                .map(|l| l as i64)
-                .unwrap_or(-1);
+            let layer = if name.starts_with("mtp.") { cfg.layers as i64 } else {
+                super::super::core_admission::stem_layer(stem).map_or(-1, |l| l as i64)
+            };
             let shard_idx = if layer < 0 { 0 } else { (layer as usize / 10).min(total_shards - 1) };
             let sign_in = match k {
                 2048 if spec.own_sign == Some(stem) => "signs.own.2048",
@@ -3169,14 +3242,15 @@ pub mod test_fixture {
             }
         }
 
-        // Routed experts across all 40 layers x 256 experts.
-        for layer in 0..cfg.layers {
+        // Routed experts across the target layers and optional draft.
+        let target_layers = (0..cfg.layers).map(|layer| {
+            let codes = spec.layer_routed_codes.get(&layer).unwrap_or(&spec.routed_codes);
+            (format!("model.language_model.layers.{layer}"), codes.as_slice())
+        });
+        let draft_layer = draft.map(|(_, codes)| ("mtp.layers.0".into(), codes));
+        for (layer, (prefix, codes)) in target_layers.chain(draft_layer).enumerate() {
             let shard_idx = (layer / 10).min(total_shards - 1);
-            let routed_specs: Vec<(&'static str, usize, u32)> = spec
-                .layer_routed_codes
-                .get(&layer)
-                .unwrap_or(&spec.routed_codes)
-                .iter()
+            let routed_specs: Vec<(&'static str, usize, u32)> = codes.iter()
                 .map(|&c| code_spec(c))
                 .collect::<Result<_>>()?;
             for expert in 0..cfg.experts {
@@ -3188,7 +3262,7 @@ pub mod test_fixture {
                 let (cname, words, unit) = routed_specs[code_idx];
                 let (down_name, down_words, down_unit) =
                     routed_specs[(code_idx + spec.down_code_shift) % routed_specs.len()];
-                let base = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
+                let base = format!("{prefix}.mlp.experts.{expert}");
                 if spec.fused_gate_up {
                     add_packed(
                         &mut part_id,
@@ -3260,7 +3334,7 @@ pub mod test_fixture {
         }
 
         // Optional inactive MTP record (ignored for target arenas).
-        if spec.include_mtp {
+        if draft.is_none() && spec.include_mtp {
             let (cname, words, unit) = code_spec(spec.routed_codes[0])?;
             add_packed(
                 &mut part_id,
@@ -4892,7 +4966,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
                     let table = Qwen4Fitq2MemoryTable::build(
                         &catalog, &topo, None, Request::Auto, Some(&bank), SparkReplyFormat::Bf16,
                     )?;
-                    assert_eq!(table.resolved_prefill.spark_routed, (sparks > 0).then_some(Policy::Exact));
+                    assert_eq!(table.resolved_prefill.spark_routed, (sparks > 0).then_some(Policy::Int8));
                     assert_eq!(table.spark_ranks.len(), sparks);
                     assert_eq!(table.rtx_ranks.len(), rtx);
                 }
@@ -5190,8 +5264,33 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             fs::write(&path, original)?;
         }
         verify(&int8)?;
+        let partial = |part: &str, name: &str| -> Result<()> {
+            let err = resolve_decode(&catalog, &topology(1)?, &manifest, part.parse().map_err(anyhow::Error::msg)?,
+                Request::Auto, SparkReplyFormat::Bf16, &[188], None).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains("only some of the INT8 decode programs") && message.contains(name), "{message}");
+            Ok(())
+        };
+        let original = fs::read(&manifest)?;
+        for name in ["no int8 decode program for", "N[512, 512]", super::super::core_admission::A8_JOINED_ACT] {
+            let mut broken: Value = serde_json::from_slice(&original)?;
+            let dense = &mut broken["families"]["dense_trellis_k6"];
+            match name {
+                "no int8 decode program for" => {
+                    let matrix = dense["row_policies"].as_array_mut().unwrap().iter_mut()
+                        .find(|row| row["a8_decode_program"].is_string()).unwrap();
+                    matrix.as_object_mut().unwrap().retain(|key, _| !key.starts_with("a8_decode"));
+                }
+                "N[512, 512]" => dense["a8_decode_stacks"].as_array_mut().unwrap()
+                    .retain(|stack| stack["stack"] != "shared_gate_up"),
+                _ => broken["programs"].as_array_mut().unwrap().retain(|p| p["name"] != name),
+            }
+            fs::write(&manifest, serde_json::to_vec(&broken)?)?;
+            partial("core:auto", name)?;
+            fs::write(&manifest, &original)?;
+        }
         fs::remove_dir_all(package.join("m64-a8-decode"))?;
-        assert!(format!("{:#}", verify(&int8).unwrap_err()).contains("m64-a8-decode"));
+        partial("rtx:auto", "m64-a8-decode")?;
         // Sparks have no routed INT8 decode.
         let sparks = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
         assert!(sparks.clone().with_decode(&catalog, request("int8")?).unwrap_err().to_string().contains("Sparks"));
@@ -5288,7 +5387,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             bank_dir.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
-            false,
+            true,
             1,
             true,
         )?;
@@ -5350,8 +5449,8 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
                 SparkReplyFormat::Bf16,
             )?;
             assert_eq!(table.spark_ranks.len(), sparks);
-            // #31367: fq2p5+fq3p5 auto-selects Spark A16 (`Policy::Exact`).
-            assert_eq!(table.resolved_prefill.spark_routed, Some(Policy::Exact));
+            // #1194: gated native Q-pairs (including fq2p5+fq3p5) auto-select Spark INT8 when shipped.
+            assert_eq!(table.resolved_prefill.spark_routed, Some(Policy::Int8));
             let expected_width = if sparks == 8 { 128 } else { 512 / sparks };
             let expected_experts = if sparks == 8 { 128 } else { 256 };
             for (rank, s) in table.spark_ranks.iter().enumerate() {
@@ -5374,7 +5473,16 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
                 &[188],
             )?;
             assert_eq!(verified.spark_layouts.len(), sparks);
-            assert_eq!(verified.resolved_prefill.spark_routed, Some(Policy::Exact));
+            assert_eq!(verified.resolved_prefill.spark_routed, Some(Policy::Int8));
+            let exact_verified = verify_program_bank(
+                &catalog,
+                &topo,
+                &manifest,
+                Request::Exact,
+                SparkReplyFormat::Bf16,
+                &[188],
+            )?;
+            assert_eq!(exact_verified.resolved_prefill.spark_routed, Some(Policy::Exact));
             table.check_weight_and_workspace_lower_bound_budgets(&[96 << 30], &vec![128 << 30; sparks])?;
         }
 
@@ -5410,15 +5518,32 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             assert!(err.contains("CORE_VIEW") || err.contains("FITQ"), "{view_kind:?}: {err}");
         }
 
-        // 3. #31367: general pairs (3 bpw, 4 bpw, flat 3.5) run Spark A16 on auto and refuse forced A8.
+        // 3. #1194: all gated native FITQ pairs (including 3 bpw, 4 bpw, flat 3.5) run Spark INT8
+        //    on auto/int8 when Spark A8 is shipped, fall back to A16 on auto when unshipped, and
+        //    refuse forced A8 when unshipped.
         let topo_sparks = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        assert_eq!(
+            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Auto, true, true, SparkReplyFormat::Bf16)?
+                .spark_routed,
+            Some(Policy::Int8)
+        );
+        assert_eq!(
+            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Int8, true, true, SparkReplyFormat::Bf16)?
+                .spark_routed,
+            Some(Policy::Int8)
+        );
+        assert_eq!(
+            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Exact, true, true, SparkReplyFormat::Bf16)?
+                .spark_routed,
+            Some(Policy::Exact)
+        );
         assert_eq!(
             resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Auto, true, false, SparkReplyFormat::Bf16)?
                 .spark_routed,
             Some(Policy::Exact)
         );
         assert!(
-            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Int8, true, true, SparkReplyFormat::Bf16).is_err()
+            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Int8, true, false, SparkReplyFormat::Bf16).is_err()
         );
         // Compressed Spark prefill replies refused for FITQ 2.0.
         assert!(
@@ -5648,7 +5773,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             bank_dir.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
-            false,
+            true,
             1,
             true,
         )?;
@@ -5744,7 +5869,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             bank_dir.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
-            false,
+            true,
             1,
             true,
         )?;

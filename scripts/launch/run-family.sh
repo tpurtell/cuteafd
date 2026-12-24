@@ -226,12 +226,13 @@ exl3_prefill_part='(core|rtx|sparks):(auto|int8|exact)'
 exl3_plan_args=()
 [[ "$fitq_prefill" == auto ]] || exl3_plan_args=(--exl3-prefill "$fitq_prefill")
 # EXL3_DECODE: auto (default) runs decode and verify steps on INT8 activations where the launch can, which is Qwen4
-# MoE's FITQ 2.0 checkpoints with every expert on RTX cards and a package with the INT8 decode programs, and at 16
-# bits elsewhere. int8 asks for it, and the plan refuses it where it can't run; NemoChonk's FITQ 2.0 checkpoints
+# MoE's FITQ 2.0 checkpoints with every expert on RTX cards, Muse-Glimmer's FITQ 2.0 checkpoints, and the dense core
+# of Hy4-flash's, each with a build that has the INT8 decode programs (refusing partial builds on Muse-Glimmer and
+# Hy4-flash), and at 16 bits elsewhere. int8 asks for it, and the plan refuses it where it can't run; NemoChonk's FITQ 2.0 checkpoints
 # support opt-in core:int8 (dense core, 1–2 RTX with or without Sparks), rtx:int8 (paired routed experts, 0 Sparks),
-# and int8 (both, paired, 0 Sparks). Muse-Glimmer supports opt-in core:int8/int8. GLM 5.3 Flash prepares core:int8,
-# rtx:int8 and int8 pending FITQ 2.0 serving. exact decodes at 16 bits. The plan resolves auto, and the server
-# gets its answer.
+# and int8 (both, paired, 0 Sparks). Muse-Glimmer also accepts int8/core:int8 explicitly. GLM 5.3 Flash prepares
+# core:int8, rtx:int8 and int8 pending FITQ 2.0 serving. Hy4-flash takes core:int8. exact decodes at 16 bits.
+# The plan resolves auto, and the server gets its answer.
 fitq_decode="$(get EXL3_DECODE auto)"
 exl3_decode_part='(core|rtx|sparks):(auto|int8|exact)'
 [[ "$fitq_decode" =~ ^(auto|int8|exact)$ || "$fitq_decode" =~ ^$exl3_decode_part(,$exl3_decode_part)*$ ]] ||
@@ -411,6 +412,7 @@ shared_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_SPARK_INTAKE=$intak
 # Called after the plan, whose answer has replaced `auto` in fitq_decode; without an answer the server keeps its own default.
 if [[ $fitq_decode != *auto* ]]; then
   shared_env_args+=(-e "CUTEAFD_EXL3_DECODE=$fitq_decode")
+  [[ -z "${fitq_decode_why:-}" ]] || shared_env_args+=(-e "CUTEAFD_EXL3_DECODE_WHY=$fitq_decode_why")
 fi
 if [[ -n $spark_prefill_reply_format ]]; then
   shared_env_args+=(-e "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT=$spark_prefill_reply_format")
@@ -1773,17 +1775,25 @@ if [[ "$family" == qwen4_moe && ${#ring_profile_env[@]} -gt 0 ]]; then
     release_die "Spark ring overrides require a Qwen4 MoE FP8, EXL3 or FITQ checkpoint"
 fi
 if [[ "$family" == hy4_flash ]]; then
-  # A FITQ 2.0 package has BF16 Engram tables and maybe an encoded vision tower; the engine takes FP8
-  # tables and an unencoded tower from a second checkpoint (hy4_flash/second_source.rs).
+  # A FITQ 2.0 package without FP8 Engram tables (engram_fp8 in its cuteafd.json) takes them, and an
+  # unencoded vision tower, from a second checkpoint (hy4_flash/second_source.rs).
   hy4f_quant="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
     jq -r '.quantization_config.quant_method // ""' "$snapshot/$selected_config")" ||
     release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/$selected_config failed or did not answer in time"
   if [[ "$hy4f_quant" == fitq ]]; then
-    [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
-      release_die "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
-    engram_source_select "$model" "$HY4_FLASH_ENGRAM_MODEL" "$HY4_FLASH_ENGRAM_MODEL_REVISION"
-    # Release images have no FITQ 2.0 programs for Hy4-flash.
-    build_hint="$model needs expert programs that release images do not have: build a slot that has them (./wip.sh --slot SLOT --config CONFIG, which reads the checkpoint's codes), then start with ./run.sh --config CONFIG --wip SLOT"
+    # One limit for finding and reading the file: both can hang on a stalled SparkNest mount.
+    hy4f_tables="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" sh -c \
+      '[ ! -f "$1" ] || exec jq ".engram_fp8 != null" "$1"' sh "$snapshot/cuteafd.json")" ||
+      release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/cuteafd.json failed or did not answer in time"
+    if [[ "$hy4f_tables" == true ]]; then
+      [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
+        release_die "ENGRAM_PLACEMENT=spark is not supported yet for a Hy4-flash FITQ 2.0 checkpoint with its own FP8 Engram tables: it has not been tested; use ENGRAM_PLACEMENT=local"
+      engram_source_refuse "$model"
+    else
+      [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
+        release_die "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
+      engram_source_select "$model" "$HY4_FLASH_ENGRAM_MODEL" "$HY4_FLASH_ENGRAM_MODEL_REVISION"
+    fi
   else
     engram_source_refuse "$model"
   fi
@@ -1893,7 +1903,6 @@ sys.exit(not loopback)
   esac
   [[ -n "$(get GRAPH_PREWARM)" ]] || cfg[GRAPH_PREWARM]=off
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "ERNIE requires exact prefix frontiers (PREFIX_PARTIAL=off)"
-  [[ "$(get PREFILL_PACKING unrestricted)" == unrestricted ]] || release_die "ERNIE requires unrestricted prefill packing"
   # 1 RTX + Sparks runs the shared prefill depth; the planner admits the waves (one unit without Sparks).
   [[ "$(get PREFILL_WAVES 1)" =~ ^[1-4]$ ]] || release_die "ERNIE PREFILL_WAVES must be 1 to 4"
   [[ -z "$(get SPARK_PREFILL_REPLY_FORMAT)$(get SPARK_DECODE_REPLY_FORMAT)" ]] ||
@@ -2288,6 +2297,10 @@ if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto )
   speculator=dflash2
   echo "note: Muse-Glimmer drafts with DFlash-2 (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); SPECULATOR=off disables it" >&2
 fi
+if [[ "$family" == glm54 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
+  speculator=dflash2
+  echo "note: GLM-5.4 drafts with DFlash2 (Inferact/GLM-5.4-DFlash2); SPECULATOR=off disables it" >&2
+fi
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 # Ling-3.2-flash resolves SPECULATOR=auto after coordinator GPUs are known:
 # 1 RTX defaults to native MTP when layer-N eh_proj weights exist (#516);
@@ -2350,10 +2363,6 @@ if [[ -z "$speculator" ]]; then
   if [[ $speculator == off && $family == muse_spark ]]; then
     speculator=dflash2
     echo "note: Muse Spark drafts with DFlash2 ($default_drafter); SPECULATOR=off disables it" >&2
-  fi
-  if [[ $speculator == off && $family == glm54 ]]; then
-    speculator=dflash2
-    echo "note: GLM-5.4 drafts with DFlash2 ($default_drafter); SPECULATOR=off disables it" >&2
   fi
   if [[ $speculator == off && $family == step5 ]]; then
     speculator=mtp
@@ -2532,7 +2541,7 @@ case "$(get EXPERT_USAGE on)" in
   on|off) ;;
   *) release_die "EXPERT_USAGE must be on or off" ;;
 esac
-if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 ]]; then
+if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $family == glm54 ]]; then
   case "$(get EXPERT_USAGE on)" in
     on) family_args+=(--expert-usage) ;;
     off) family_args+=(--expert-usage=false) ;;
@@ -3090,8 +3099,8 @@ if [[ $serve == serve-dsv4 || $serve == serve-glm || $serve == serve-mimo ]]; th
     *) family_args+=("$onboard_flag" "$local_layers") ;;
   esac
 fi
-# GLM 5.3 / ML4 and GLM Flash MLA records: Rust resolves MLA_KV_CACHE. GLM Flash serves fp8
-# (default), bf16, i8, i4 and the opt-in BMS pages i4m (MlaKvLayout::glm_flash). GLM 5.3 / ML4
+# GLM 5.3 / ML4, GLM-5.4 and GLM Flash MLA records: Rust resolves MLA_KV_CACHE. GLM Flash serves fp8
+# (default), bf16, i8, i4 and the opt-in BMS pages i4m (MlaKvLayout::glm_flash). GLM 5.3 / ML4 and GLM-5.4
 # serve fp8 (default), bf16, i8, i8:i8, i4, i4:i8 and the opt-in BMS pages i4m, i4m:i8
 # (MlaKvLayout::glm). Serve takes
 # the record the deployment plan names (below). ML4's mtp_dspark ring (an MLA drafter,
@@ -3551,7 +3560,7 @@ audio_encoder_hash=""
     fi
   done
   plan_draft_args+=(--host-cache-bytes "$plan_host_cache")
-  if [[ "$family" != ernie55_flash && "$family" != glm54 ]]; then
+  if [[ "$family" != ernie55_flash ]]; then
     case "$(get EXPERT_USAGE on)" in
       on) plan_draft_args+=(--expert-usage) ;;
       off) plan_draft_args+=(--expert-usage=false) ;;
@@ -3877,24 +3886,7 @@ audio_encoder_hash=""
       "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
       --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
   }
-  if [[ -z "${build_hint:-}" ]]; then
-    plan_json="$(deployment_plan)"
-  else
-    # An image from before the package format fails with a message about something else. Its error stays
-    # as it is, and so does the exit status; only such an image gets the hint.
-    plan_errors="$(mktemp "$plan_config_dir/plan-errors.XXXXXX")"
-    plan_json="$({ deployment_plan 2>&1 >&3 3>&- | tee "$plan_errors" >&2; exit "${PIPESTATUS[0]}"; } 3>&1)" || {
-      plan_status=$?
-      ! grep -qE "takes no separate Engram tables; unset ENGRAM_MODEL_ID|unexpected argument '--engram-snapshot'" "$plan_errors" ||
-        echo "cuteafd release: $build_hint" >&2
-      rm -f "$plan_errors"
-      exit "$plan_status"
-    }
-    rm -f "$plan_errors"
-  fi
-  if [[ -n "${build_hint:-}" ]] && jq -e 'any(.report.hints[]?; tostring | contains("no expert programs"))' <<<"$plan_json" >/dev/null; then
-    echo "cuteafd release: $build_hint" >&2
-  fi
+  plan_json="$(deployment_plan)"
   release_validate_deployment "$plan_json" "$checkpoint_family" ||
     { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }
   RELEASE_RECLAIM_ARGS=()
@@ -3948,6 +3940,8 @@ audio_encoder_hash=""
   if [[ "$fitq_decode" == *auto* && -n "$planned_decode" ]]; then
     echo "EXL3_DECODE=$fitq_decode -> $planned_decode ($(jq -r '.resolved_settings.exl3_decode.provenance' <<<"$deployment_json"))" >&2
     fitq_decode="$planned_decode"
+    # The server gets the answer, not `auto`: with the reason it can log why it decodes at 16 bits.
+    fitq_decode_why="$(jq -r '.resolved_settings.exl3_decode.provenance | capture("^auto: 16 bits(?: for the (?:experts|dense core))?, because (?<why>.*)$"; "s").why // empty' <<<"$deployment_json")"
   fi
   weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then

@@ -267,9 +267,14 @@ impl<'a> NemoChonkPrefix<'a> {
             identity,
             copies,
         };
-        let rule = args.mark_rule(lanes);
+        let rule = args.mark_rule_with_host(lanes, admitted_host_bytes > 0);
+        let explicit_nonzero = matches!(
+            args.host_cache_bytes,
+            crate::shared::prefix::HostBudget::Bytes(bytes) if bytes > 0
+        );
         ensure!(
-            (admitted_host_bytes > 0) == (rule.entries > 0 && rule.host)
+            (admitted_host_bytes == 0 || (rule.entries > 0 && args.host_cache_bytes.enabled()))
+                && (!explicit_nonzero || rule.entries == 0 || admitted_host_bytes > 0)
                 && config.mark_slots == rule.slots(family.layout.mark_bytes),
             "NemoChonk prefix owners differ from the requested host tier or GDP mark count"
         );

@@ -66,9 +66,18 @@ class Event:
     """Stands in for torch.cuda.Event: an H2D copy that completes when the test says so."""
     def __init__(self):
         self.done = False
+        self.queried = threading.Event()
 
     def query(self):
+        self.queried.set()
         return self.done
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
 
 
 def test_streams_exact_bytes_in_adapter_order_and_deletes_scratch(snapshot, tmp_path):
@@ -226,15 +235,28 @@ def test_ram_window_counts_active_leases_and_waits_for_the_h2d_event(snapshot, t
     size = plan[0].buffer_bytes
     with source.open(plan, tmp_path / "scratch", ram_bytes=2 * size) as prefetcher:
         first, second = prefetcher.take(plan[0].id), prefetcher.take(plan[1].id)
+        # Wait for plan[2] to finish disk staging before timing the RAM-window wait.
+        wait_until(lambda: prefetcher.stats()["units"] == len(plan))
         kept = first.tensors[plan[0].extents[0].name]
         expected = kept.clone()
         result = {}
+        ram_blocked = threading.Event()
+        cv_wait = prefetcher._cv.wait
+
+        def wait_on_ram(timeout=None):
+            if plan[2].id in prefetcher._taken:
+                ram_blocked.set()
+            return cv_wait(timeout)
+
+        prefetcher._cv.wait = wait_on_ram
         thread = threading.Thread(target=lambda: result.update(lease=prefetcher.take(plan[2].id)))
         thread.start()
+        assert ram_blocked.wait(10)
         time.sleep(0.15)
         assert thread.is_alive()                # both buffers leased: the cap includes active leases
         event = Event()
         first.release(after=event)
+        assert event.queried.wait(10)
         time.sleep(0.15)
         assert thread.is_alive()                # released, but its H2D copy is still in flight
         assert torch.equal(kept, expected)      # so the buffer was not refilled
@@ -410,13 +432,6 @@ class StalledIO(src.PosixIO):
         if offset == self.offset:
             self.gate.wait()
         return os.preadv(fd, buffers, offset)
-
-
-def wait_until(condition):
-    deadline = time.monotonic() + 10
-    while not condition():
-        assert time.monotonic() < deadline
-        time.sleep(0.005)
 
 
 def test_close_during_a_copy_removes_its_partial_file(snapshot, tmp_path, monkeypatch):

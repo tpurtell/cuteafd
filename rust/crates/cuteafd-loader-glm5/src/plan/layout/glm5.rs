@@ -539,10 +539,6 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
     // One mark: a window-ring drafter's windows and, on BMS pages, the open page's staging (#419).
     let bms = glm::bms_mark_segment(cfg, cfg.layers);
     let mark_bytes = draft_mark_bytes + bms.map_or(0, |segment| segment.bytes() as u64);
-    let mark_slots = if options.mimo_prefix_entries == 0 || mark_bytes == 0 { 0 } else {
-        options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-            concurrency as u64, options.mimo_prefix_entries, mark_bytes, options.mimo_prefix_mark_bytes, host_enabled))
-    };
     let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
     let cache = if let Some(ml4) = cfg.variant.ml4() {
         crate::serving_capacity::mistral_large4_cache_geometry(ml4, cfg.kv_cache, 1)?
@@ -552,6 +548,10 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
     let quota = if !host_enabled { 0 }
         else { geometry.resolve(options.host_cache_bytes, context, concurrency as u64, host.0, geometry.chunk_bytes())
             .context("invalid GLM host prefix geometry or quota")? };
+    let mark_slots = if options.mimo_prefix_entries == 0 || mark_bytes == 0 { 0 } else {
+        options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
+            concurrency as u64, options.mimo_prefix_entries, mark_bytes, options.mimo_prefix_mark_bytes, quota > 0))
+    };
     let serving = ServingOwners { selector: SelectorOwners { location: Location::coordinator(0),
         capacity: decode_rows as usize, vocab: cfg.vocab_size, device_sampling: true },
         prefix: HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota) } };
@@ -704,8 +704,7 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
         blas_head: if core.is_some_and(|core| core.ranks[0].target_head.is_some() || core.ranks[0].fp8_head_scratch.is_some()) { serving::BlasHead::Native }
             else { options.bf16_target_head }, blas: vec![], target, draft, scratch: scratch.unwrap_or_default(), context_scratch: context_programs,
         exchange_element_bytes: if exchange_f32 { 4 } else { 2 }, peer_diagnostics: false,
-        prefix_host: crate::families::glm5::host_prefix_enabled(gpus, attention,
-            options.host_cache_bytes != Some(0), options.mimo_prefix_entries),
+        prefix_host: prefix_quota > 0,
         local: source.as_ref().map(|source| (source, physical)), spark_ranks, decode_link, prefill_link,
         skip_routed_experts: false, operation, sync_upload_bytes: 0, owners: additional, budgets,
     }.prepare()?;
@@ -874,8 +873,7 @@ pub fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &LayoutOpti
         expert_usage: options.expert_usage, cfg: &cfg, layers: cfg.layers, context, pool,
         attention, gpus: gpu_count, decode_rows, prefill, blas_head: serving::BlasHead::Native, blas: vec![], target, draft, scratch, context_scratch: context_programs,
         exchange_element_bytes: if glm::local_exchange_f32()? { 4 } else { 2 }, peer_diagnostics: false,
-        prefix_host: crate::families::glm5::host_prefix_enabled(gpu_count, attention,
-            options.host_cache_bytes != Some(0), options.mimo_prefix_entries),
+        prefix_host: prefix_quota > 0,
         local: source.as_ref().map(|source| (source, physical)), spark_ranks, decode_link, prefill_link,
         skip_routed_experts: false, operation, sync_upload_bytes: 0, owners: additional, budgets,
     }.prepare()?;

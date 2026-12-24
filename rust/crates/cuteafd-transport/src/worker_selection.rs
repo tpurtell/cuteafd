@@ -5,6 +5,7 @@ use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::{BufRead, BufReader, Read, Write}, net::{SocketAddr, TcpStream},
     path::Path, sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 
 pub mod push;
 
@@ -142,6 +143,10 @@ pub struct WorkerSelection {
     /// process matches `expected_worker_sessions[rank]` before loading weights.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_worker_sessions: Option<Vec<u64>>,
+    /// The FITQ 2.0 slot class every rank runs, where the coordinator chose among the installed ones. A rank without
+    /// it refuses; absent, a rank runs the class its checkpoint needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fitq_slot_class: Option<SlotClass>,
     /// Optional Remote Engram Spark host-arena contract (Decision #163). Absent
     /// when Remote Engram is inactive (preserving exact wire bytes for all other launches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +274,7 @@ impl WorkerSelection {
             ranges,
             model: None,
             push_weights: false,
+            fitq_slot_class: None,
             expected_worker_sessions: None,
             remote_engram: None,
             fitq_prefill: None,
@@ -321,6 +327,8 @@ impl WorkerSelection {
         self.validate()?;
         Ok(self)
     }
+    pub fn fitq_slot_class(&self) -> Option<SlotClass> { self.fitq_slot_class }
+    pub fn with_fitq_slot_class(mut self, class: SlotClass) -> Self { self.fitq_slot_class = Some(class); self }
     pub fn geometry(&self) -> cuteafd_core::ExpertGeometry {
         let [hidden, experts, topk, intermediate, layers] = self.identity.geometry;
         cuteafd_core::ExpertGeometry::from_wire_dims(hidden, experts, topk, intermediate, layers)
@@ -2569,6 +2577,19 @@ mod tests {
                 rings: SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 } }).unwrap()
     }
 
+    #[test]
+    fn the_chosen_slot_class_travels_with_the_selection() -> Result<()> {
+        let plain = admission_selection();
+        assert!(serde_json::to_value(&plain)?.get("fitq_slot_class").is_none());
+        for class in SlotClass::ALL {
+            let sealed = plain.clone().with_fitq_slot_class(class);
+            assert_ne!(sealed.digest()?, plain.digest()?);
+            let received: WorkerSelection = serde_json::from_slice(&serde_json::to_vec(&sealed)?)?;
+            assert_eq!((received.fitq_slot_class(), &received), (Some(class), &sealed));
+        }
+        Ok(())
+    }
+
     /// Seals one compact single-endpoint `ModelAdmission` for `peer` so sibling
     /// unit tests can exercise real `connect_local` endpoint-credit lifecycle.
     pub(crate) fn seal_test_single_endpoint(peer: SocketAddr) -> Result<()> {
@@ -2590,7 +2611,7 @@ mod tests {
             peer,
             PeerSeal {
                 digest: selection.digest()?,
-                admission: None,
+                admission: installed.report,
                 worker_session_id: None,
                 endpoints: installed.endpoints,
             },

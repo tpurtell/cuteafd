@@ -16,6 +16,7 @@ use crate::families::hy4_flash::fitq2::{routed, Catalog, Role};
 use cuteafd_loader_plan::plan::fitq2::code_name;
 use crate::{families::hy4_flash::weight_layout::core_contract, families::hy4_flash::weight_layout::HEAD_STEM};
 use crate::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig, families::hy4_flash::Hy4VisionConfig};
+use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
@@ -216,12 +217,11 @@ impl Model {
             core_contract,
         )?;
 
-        let second_tables = checkpoint.view.as_ref().and_then(|view| view.companion())
-            .is_some_and(|source| source.engram_fp8().is_some());
+        let fp8_tables = checkpoint.view.as_ref().is_some_and(|view| view.engram_fp8().is_some());
         // Structural presence check on every target contract member.
         for (stem, contract) in &contracts {
-            // `engram_placement` checks the tables of a second checkpoint; they are in no index.
-            if core.contains_key(stem) || contract.storage == Storage::MappedEngram && second_tables {
+            // `engram_placement` checks the FP8 tables; they are in no index.
+            if core.contains_key(stem) || contract.storage == Storage::MappedEngram && fp8_tables {
                 continue;
             }
             let name = if contract.bare { stem.clone() } else { format!("{stem}.weight") };
@@ -278,19 +278,18 @@ impl Model {
         })
     }
 
-    /// The Spark and card programs of a FITQ 2.0 package's experts.
-    fn fitq2_experts(&self) -> Option<ExpertContract> {
-        let name = routed::package_name(self.fitq2.as_ref()?.routed?);
-        Some(ExpertContract {
-            package: name.replacen("exl3-hy4f-", "hy4f:exl3-", 1),
-            block: 128,
-            spark_worlds: routed::SPARK_WORLDS.to_vec(),
-            local: Ok("Hy4-flash RTX FITQ 2.0 experts (whole 1x or TP2 768+768)".into()),
-        })
-    }
-
     pub fn routed(&self) -> Vec<usize> {
         self.cfg.routed_layers()
+    }
+}
+
+/// The Spark and card programs of a FITQ 2.0 package's experts.
+fn fitq2_experts(programs: Fitq2RoutedPrograms) -> ExpertContract {
+    ExpertContract {
+        package: routed::package_name(programs).replacen("exl3-hy4f-", "hy4f:exl3-", 1),
+        block: 128,
+        spark_worlds: routed::SPARK_WORLDS.to_vec(),
+        local: Ok("Hy4-flash RTX FITQ 2.0 experts (whole 1x or TP2 768+768)".into()),
     }
 }
 
@@ -375,7 +374,7 @@ fn build_spec(
         ),
         format!(
             "Engram: 4 host-mapped FP8 tables at layers {:?} ({} heads x {} dims, {} total rows); \
-             storage: engram_fp8 strided shards declared in cuteafd-mc.json (61.5 GiB, bitwise-exact to BF16 roundtrip)",
+             storage: engram_fp8 strided shards (61.5 GiB, bitwise-exact to BF16 roundtrip)",
             cfg.engram_layers, cfg.engram_total_heads(), cfg.engram_head_width(),
             cfg.engram_layers.iter().filter_map(|&l| cfg.engram_rows(l)).sum::<u64>(),
         ),

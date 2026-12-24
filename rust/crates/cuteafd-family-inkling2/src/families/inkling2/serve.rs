@@ -76,7 +76,6 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             draft_length: args.draft_length.draft_length.map(|n| n as u32),
         },
     )?;
-    args.prefill_packing.require_unrestricted("Inkling")?;
     ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu
         && args.token_io.token_select == crate::shared::token_io::SelectPlacement::Device,
         "Inkling initial serving requires admitted GPU embedding and selection");
@@ -133,7 +132,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 scheduler::Drafts::Neural { depth: draft.layout.config.transformer.block - 1 });
             let binding = crate::shared::vision::perception::Binding::new(&worker_args.snapshot,
                 cuteafd_loader_io::media::ImageFamily::Inkling2, media.preparer.is_some(), cfg.unpadded_vocab_size as u32)?;
-            let backend = super::backend::InklingBackend::new(execution, context, host, &admitted.solved)?.with_vision(binding);
+            let backend = super::backend::InklingBackend::new(execution, context, worker_args.prefill_packing, host, &admitted.solved)?
+                .with_vision(binding);
             let mut media_admission = cuteafd_engine::media::MediaAdmission::new(
                 cuteafd_engine::media::EmbeddingCache::new(media.cache_bytes), media.encoder, worker_args.max_sequences);
             library.cuda_set_device(worker_args.device)?;
@@ -208,7 +208,8 @@ mod tests {
         exact.extend(["--prefill-packing", "exact"]);
         let crate::cli::Commands::ServeInkling2(exact) = crate::cli::Cli::try_parse_from(exact)?.command
             else { anyhow::bail!("Inkling command not parsed") };
-        assert!(exact.prefill_packing.require_unrestricted("Inkling").is_err());
+        assert_eq!(exact.prefill_packing.unattested_route_cap(), Some(0));
+        assert_eq!(exact.prefill()?, args.prefill()?);
         crate::commands::bench::assert_resolved_family_seam("serve-inkling2", &[], || {
             args.prefix.resolve_entries(args.max_sequences);
             let prefill = args.prefill()?;

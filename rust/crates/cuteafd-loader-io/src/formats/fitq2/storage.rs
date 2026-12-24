@@ -85,7 +85,7 @@ pub(super) fn read(
     root: &Value,
     index: &Value,
     forms: Forms,
-) -> Result<BTreeMap<String, Record>> {
+) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
     let shards: Vec<Shard> = serde_json::from_value(root["meta"]["shards"].clone())?;
     ensure!(!shards.is_empty(), "missing FITQ shards");
     let weights = index["weight_map"]
@@ -219,5 +219,6 @@ pub(super) fn read(
         "missing FITQ part {:?}",
         parts.keys().next()
     );
-    Ok(records)
+    let shard_files = shards.into_iter().map(|s| s.file).collect();
+    Ok((records, shard_files))
 }

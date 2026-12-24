@@ -145,7 +145,7 @@ fn collect(tables: &StepTables, job: &super::host::Job, rows: &mut BTreeMap<usiz
 impl Runner for Recorder<'_> {
     type Frame = ();
     fn route(&self, _: usize) -> FfnRoute { FfnRoute::Local }
-    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<()> {
+    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>], _: &[usize]) -> Result<()> {
         self.units.push(spans[0].start..spans[0].start + spans[0].rows);
         collect(&StepTables::prefill(self.layout, window, spans)?, &self.set.job(unit, false)?, self.rows)
     }
@@ -568,7 +568,7 @@ fn the_tower_starts_as_planned() -> Result<()> {
 #[test]
 #[ignore = "requires what small_tests::a_small_model_matches_the_reference does"]
 fn a_small_model_with_an_image_matches_the_reference() -> Result<()> {
-    small_tests::matches_reference("image", |reference| {
+    small_tests::matches_reference("image", &[cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8], |reference| {
         let tokens = reference.tokens()?;
         let i64s = |bytes: Vec<u8>| bytes.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
         let [first, end] = i64s(reference.rows("image_rows", 0..2)?)[..] else { anyhow::bail!("image_rows") };
@@ -593,4 +593,81 @@ fn a_small_model_with_an_image_matches_the_reference() -> Result<()> {
         media.write_chunk(0, tokens.len(), &mut chunk)?;
         Ok(small_tests::Prompt { tokens, rope, media: chunk, unit: 60, snapshots: vec![90, first, 230] })
     })
+}
+
+#[test]
+fn reference_scoring_skips_the_encoder_and_keeps_live_keys_cold() -> Result<()> {
+    use super::media::{probe_features, snapshot_identity};
+    use cuteafd_api::openai::probe::{Probe, ProbeFixture, ProbeImageUrl, ProbeMedia, ProbeSpec};
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    std::fs::write(root.join("config.json"), serde_json::to_vec(&testing::config())?)?;
+    std::fs::write(root.join("processor_config.json"), include_bytes!("../../../../cuteafd-loader-glm54/tests/a546af7b-processor_config.json"))?;
+    std::fs::write(root.join("tokenizer.json"), b"{}")?;
+    let addendum = root.join(cuteafd_loader_io::formats::fitq2::ADDENDUM);
+    for (document, reason) in [
+        (r#"{}"#, "missing source"),
+        (r#"{"source":null}"#, "source must be an object"),
+        (r#"{"source":{}}"#, "missing source.repo"),
+        (r#"{"source":{"repo":1}}"#, "source.repo must be a nonempty string"),
+        (r#"{"source":{"repo":"zai-org/GLM-5.4-BF16"}}"#, "missing source.revision"),
+        (r#"{"source":{"repo":"zai-org/GLM-5.4-BF16","revision":""}}"#, "source.revision must be a nonempty string"),
+        (r#"{"source":{"repo":"zai-org/GLM-5.4-BF16","revision":"another"}}"#, "source differs"),
+    ] {
+        std::fs::write(&addendum, document)?;
+        assert!(snapshot_identity(root).unwrap_err().to_string().contains(reason), "{document}");
+    }
+    std::fs::remove_file(addendum)?;
+    assert_eq!(snapshot_identity(root)?["config_sha256"], "ba027299a802475dab5c850239736383e191098fe92ab003166aa18e67ea8ff0");
+    let picture = picture(7, 4, 5);
+    let key = "07".repeat(32);
+    let fixture = format!("{:x}", Sha256::digest(&picture.rgb8));
+    let mut tokens = vec![9, BEGIN];
+    tokens.extend(std::iter::repeat_n(IMAGE, picture.tokens));
+    tokens.extend([END, 9]);
+    let probe = Probe::new(ProbeSpec {
+        cold: true, no_speculation: true, prompt_ids: Some(tokens.clone()), score_from: Some(tokens.len() - 1),
+        media: vec![ProbeMedia { start: 2, len: picture.tokens, kind: "image".into(), grid: [1, 8, 10],
+            key: key.clone(), identity: None, input_key: None,
+            fixture: Some(ProbeFixture { path: "image.rgb8".into(), sha256: fixture.clone() }),
+            image_url: Some(ProbeImageUrl { url: "fixture".into(), detail: None }) }],
+        ..Default::default()
+    });
+    let mut job = request(std::slice::from_ref(&picture));
+    job.probe = Some(probe.clone());
+    let (prompt, mut media, jobs) = images().prepare(job, tokens, 128)?;
+    let payload = FakeEncoder::features(&jobs[0])?;
+    let metadata = serde_json::json!({"schema":"cuteafd.media.features/1", "key":key, "grid":[1,8,10],
+        "shape":[picture.tokens,HIDDEN], "dtype":"bf16-le", "tower_dtype":"bf16", "fixture_sha256":fixture,
+        "sha256":format!("{:x}", Sha256::digest(&payload)), "snapshot_identity":snapshot_identity(root)?});
+    std::fs::write(root.join(format!("{key}.json")), serde_json::to_vec(&metadata)?)?;
+    std::fs::write(root.join(format!("{key}.bf16")), &payload)?;
+    let mut server = Server::new(images());
+    let admission = &mut server.vision.admission;
+    admission.cache = EmbeddingCache::new(payload.len());
+    probe_features(&prompt, &mut media, &mut admission.cache, root, None)?;
+    assert!(probe.record().provenance.is_none());
+    for (cold, no_speculation) in [(false, true), (true, false)] {
+        let mut job = request(std::slice::from_ref(&picture));
+        job.probe = Some(Probe::new(ProbeSpec { cold, no_speculation, ..probe.spec.clone() }));
+        let (other, mut request, _) = images().prepare(job, prompt.tokens.clone(), 128)?;
+        assert!(probe_features(&other, &mut request, &mut admission.cache, root, Some(root)).is_err());
+    }
+    std::fs::write(root.join("tokenizer.json"), b"changed")?;
+    assert!(probe_features(&prompt, &mut media, &mut admission.cache, root, Some(root)).is_err());
+    std::fs::write(root.join("tokenizer.json"), b"{}")?;
+    probe_features(&prompt, &mut media, &mut admission.cache, root, Some(root))?;
+    assert_eq!(probe.record().provenance.unwrap()["encoder_bypassed"], true);
+    assert!(!admission.cache.contains(picture.key));
+    admission.enqueue(MediaWaiter::new(prompt, media, jobs, 0)?).map_err(|(_, error)| error)?;
+    let MediaPoll::Ready(ready) = admission.poll(|_| false) else { anyhow::bail!("override must be ready immediately") };
+    assert_eq!(server.submitted(), 0);
+    let mut chunk = MediaChunk::default();
+    ready.media().write_chunk(0, 11, &mut chunk)?;
+    assert_eq!(chunk.features, payload[..9 * 2 * HIDDEN]);
+    ready.media().write_chunk(11, 24, &mut chunk)?;
+    assert_eq!(chunk.features, payload[9 * 2 * HIDDEN..]);
+    Ok(())
 }

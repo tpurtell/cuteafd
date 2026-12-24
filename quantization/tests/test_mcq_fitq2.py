@@ -619,6 +619,100 @@ def test_reply_ref_goes_in_the_addendum(tmp_path):
         fitq2.attach_reply_ref(later, other, store / reply_ref.SIDECAR)
 
 
+def test_fp8_engram_tables_join_a_finished_package(tmp_path):
+    """They come from the package's own BF16 tables; the base, its index and a reply reference stay as they are."""
+    import torch
+    from safetensors.torch import save_file
+    from mcq import engram_fp8
+    original = tmp_path / f"models--{SOURCE[0].replace('/', '--')}" / "snapshots" / SOURCE[1]
+    original.mkdir(parents=True)
+    rows = {1: 19, 2: 7}
+    (original / "config.json").write_text(json.dumps(dict(model_type="hy_v4_flash", text_config=dict(
+        engram_layer_ids=[2, 3], engram_layer_head_vocab_sizes={str(n + 1): [[count]] for n, count in rows.items()}))))
+    tables = {engram_fp8.TENSOR.format(n): torch.randn(count, 96).to(torch.bfloat16) for n, count in rows.items()}
+    save_file(tables, original / "model.safetensors")
+    store = tmp_path / "store"
+    engram_fp8.write(original, store)
+    data = {tuple(table.shape): table.view(torch.uint8).numpy().reshape(-1) for table in tables.values()}
+
+    class WithTables(Records):
+        def exact(self, record):
+            return data[tuple(record["shape"])] if tuple(record["shape"]) in data else super().exact(record)
+
+    def package(name, records):
+        entries = [Exact(engram_fp8.TENSOR.format(n), "BF16", (count, 96), f"layer-{n:02d}", n, "tables", "table")
+                   for n, count in rows.items()]
+        entries = sorted(items() + entries, key=lambda item: item.layer if item.layer >= 0 else 99 * (item.unit == "head"))
+        plan = fitq2.Plan(entries, names=NAMES, model_type="qwen4_moe", min_bytes=1, max_bytes=200_000)
+        return write(tmp_path / name, plan, records=records)[0]
+
+    ours = package("ours", WithTables())
+    before = {f.name: f.read_bytes() for f in ours.iterdir()}
+    engram_fp8.attach(store, ours)
+    added = {f"engram-fp8-layer-{n:02d}-part-00000.safetensors" for n in rows}
+    after = {f.name: f.read_bytes() for f in ours.iterdir()}
+    assert after.keys() - before.keys() == added
+    assert {name for name in before if after[name] != before[name]} == {fitq2.ADDENDUM}
+    old, new = json.loads(before[fitq2.ADDENDUM]), json.loads(after[fitq2.ADDENDUM])
+    entry = new.pop("engram_fp8")
+    assert new == old and entry["source"] == old["source"]
+    assert fitq2_verify.verify(ours)["addendum"]["engram_fp8"] == dict(layers=2, parts=2)
+    assert {layer: row["of"] for layer, row in engram_fp8.check(original, ours).items()} == rows
+
+    # Another model's tables, by their bytes and by their origin; nothing is copied.
+    other = package("other", Records())
+    with pytest.raises(fitq2_verify.Problems, match="made from another model.layers.1.engram_layer"):
+        engram_fp8.attach(store, other)
+    renamed = json.loads((store / engram_fp8.MANIFEST).read_text())
+    renamed["source"]["revision"] = "b" * 40
+    (tmp_path / "renamed").mkdir()
+    (tmp_path / "renamed" / engram_fp8.MANIFEST).write_text(json.dumps(renamed))
+    with pytest.raises(fitq2_verify.Problems, match="not made from the package's source"):
+        engram_fp8.attach(tmp_path / "renamed", other)
+    assert not list(other.glob("engram*")) and "engram_fp8" not in json.loads((other / fitq2.ADDENDUM).read_text())
+
+    # Attached again nothing changes, and no table is taken from a package that contradicts itself.
+    engram_fp8.attach(store, ours)
+    assert {f.name: f.read_bytes() for f in ours.iterdir()} == after
+    split = json.loads(after[fitq2.ADDENDUM])
+    split["engram_fp8"]["source"]["revision"] = "b" * 40
+    (ours / fitq2.ADDENDUM).write_text(json.dumps(split))
+    fresh = package("fresh", WithTables())
+    for use in (lambda: engram_fp8.attach(ours, fresh), lambda: engram_fp8.check(original, ours)):
+        with pytest.raises(ValueError, match=f"engram_fp8 was made from .*{'b' * 40}.*, the package from .*{SOURCE[1]}"):
+            use()
+    (ours / fitq2.ADDENDUM).write_bytes(after[fitq2.ADDENDUM])
+
+    # Stopped after the first table, run again.
+    first, second = (f"engram-fp8-layer-{n:02d}-part-00000.safetensors" for n in rows)
+    good = (store / second).read_bytes()
+    (store / second).write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
+    was = {f.name for f in fresh.iterdir()}
+    with pytest.raises(ValueError, match=f"{second} has SHA256"):
+        engram_fp8.attach(store, fresh)
+    assert {f.name for f in fresh.iterdir()} == was | {first}
+    assert "engram_fp8" not in json.loads((fresh / fitq2.ADDENDUM).read_text())
+    (store / second).write_bytes(good)
+    (fresh / second).write_bytes(b"other")
+    with pytest.raises(ValueError, match=f"{second} is there with other content"):
+        engram_fp8.attach(store, fresh)
+    (fresh / second).unlink()
+    engram_fp8.attach(store, fresh)
+    assert {f.name for f in fresh.iterdir()} == was | added
+    assert fitq2_verify.verify(fresh)["addendum"]["engram_fp8"] == dict(layers=2, parts=2)
+
+    # What the verifier finds in a finished package.
+    first = ours / "engram-fp8-layer-01-part-00000.safetensors"
+    whole = first.read_bytes()
+    for damage, match in ((lambda: first.write_bytes(whole[:-1]), "tensors end at"), (first.unlink, "is missing"),
+                          (lambda: first.write_bytes(whole.replace(b"row_start", b"row_stort")), "layout or first row")):
+        damage()
+        with pytest.raises(fitq2_verify.Problems, match=match):
+            fitq2_verify.verify(ours)
+        first.write_bytes(whole)
+    assert fitq2_verify.verify(ours)["status"] == "passed"
+
+
 def test_names_and_release_checks(tmp_path):
     for repo, bits, widths, name in (
             ("Qwen/Qwen4-35B-A3B", 4, None, "Qwen4-35B-A3B-FITQ2-K4"),
@@ -1426,3 +1520,84 @@ def test_fitq2_has_experts_fails_closed_on_missing_or_corrupt_manifest(tmp_path)
             release.fitq2_has_experts(output)
         with pytest.raises(release.Refused, match=match):
             release.check_card(card, output, "Model-FITQ2-K4")
+
+
+def test_verify_catches_single_bit_flip_across_all_record_kinds(tmp_path, monkeypatch):
+    """Streaming ``tensor_sha256`` verification catches a 1-bit flip in any record kind (dense core
+    packed streams/s_row/out_signs, routed expert packed streams/out_signs, exact native tensor,
+    input signs record, plain8 q, and int8row q) even across bounded multi-chunk reads."""
+    monkeypatch.setattr(fitq2_verify, "HASH_CHUNK", 128)  # exercise multi-chunk streaming reads
+    output, _, _ = write(tmp_path / "std", small_plan())
+    manifest = json.loads((output / fitq2.MANIFEST).read_text())
+    shards = manifest["meta"]["shards"]
+    tensors = manifest["tensors"]
+
+    targets = [
+        ("model.layers.0.self_attn.q_proj.weight", "streams", 17),       # dense core packed streams
+        ("model.layers.0.self_attn.q_proj.weight", "s_row", 0),          # dense core s_row mantissa LSB (stays positive normal)
+        ("model.layers.0.self_attn.q_proj.weight", "out_signs", 3),      # dense core out_signs
+        ("model.layers.1.mlp.experts.2.down_proj.weight", "streams", 99),  # routed expert packed streams
+        ("model.layers.1.mlp.experts.2.down_proj.weight", "out_signs", 1),  # routed expert out_signs
+        ("model.layers.0.input_layernorm.weight", "data", 5),            # exact native tensor
+        ("L0.in.core.k256", "bits", 2),                                  # input signs record
+    ]
+    for rname, part_field, rel_offset in targets:
+        rec = tensors[rname]
+        shard = shards[rec["shard"]]
+        path, start, end = fitq2_verify._part_extent(output, shard, rec["parts"][part_field])
+        assert start + rel_offset < end
+        orig = path.read_bytes()
+        damaged = bytearray(orig)
+        damaged[start + rel_offset] ^= 1
+        path.write_bytes(damaged)
+        try:
+            with pytest.raises(fitq2_verify.Problems, match=rf"{re.escape(rname)}.*tensor_sha256 mismatch"):
+                fitq2_verify.verify(output)
+        finally:
+            path.write_bytes(orig)
+
+    # Also cover plain8 and int8row records.
+    plan_p8 = fitq2.Plan(
+        [
+            fitq2.Int8Row("model.embed_tokens.weight", (VOCAB, HIDDEN), "embed", -1, "native", "embedding"),
+            Linear("lm_head.weight", "plain8", (VOCAB, HIDDEN), "head", -1, "core", "head"),
+        ],
+        names=NAMES,
+        model_type="qwen4_moe",
+        min_bytes=1,
+        max_bytes=200_000,
+    )
+    recs = Records(seed=19)
+    j2 = journaling.Journal(tmp_path / "p8/journal", tmp_path / "p8/out", dict(test="p8"),
+                            [f"pkg/{f}" for f in plan_p8.files])
+    try:
+        w2 = fitq2.Writer(j2, plan_p8, adapter(tmp_path / "p8"), directory="pkg", provenance=dict(schema="test"))
+        scales = np.full((VOCAB,), 0.125, dtype="<f2")
+        u8 = np.full((VOCAB, HIDDEN), 130, dtype=np.uint8)
+        w2.int8row("embed", "model.embed_tokens.weight", scales, u8)
+        w2.seal("embed")
+        j2.seal("embed")
+        w2.linear("head", "lm_head.weight", recs("plain8", (VOCAB, HIDDEN)))
+        w2.seal("head")
+        j2.seal("head")
+        w2.finalize(None)
+    finally:
+        j2.close()
+    p8_out = tmp_path / "p8/out/pkg"
+    steps = []
+    assert fitq2_verify.verify(p8_out, progress=steps.append)["status"] == "passed"
+    assert "tensor_sha256" in steps
+    m2 = json.loads((p8_out / fitq2.MANIFEST).read_text())
+    for rname, part_field in (("model.embed_tokens.weight", "u8"), ("lm_head.weight", "u8")):
+        rec = m2["tensors"][rname]
+        shard = m2["meta"]["shards"][rec["shard"]]
+        path, start, _ = fitq2_verify._part_extent(p8_out, shard, rec["parts"][part_field])
+        orig = path.read_bytes()
+        damaged = bytearray(orig)
+        damaged[start + 200] ^= 1
+        path.write_bytes(damaged)
+        try:
+            with pytest.raises(fitq2_verify.Problems, match=rf"{re.escape(rname)}.*tensor_sha256 mismatch"):
+                fitq2_verify.verify(p8_out)
+        finally:
+            path.write_bytes(orig)

@@ -4,19 +4,17 @@
 //! and everything that is built afterwards takes its sizes, formats and activations from it, never from the options.
 use super::{
     backend::{Backend, Memory, Sizes},
-    draft::{Drafter, Target},
+    draft::Drafter,
     engine::Engine,
     experts,
     host::Host,
     media::{self, Vision},
     options::EngineArgs,
     prefill::Limits,
-    weights::Loaded,
 };
 use crate::shared::{
     draft::report,
     experts::rtx::push,
-    fp8_linear::Fp8Scales,
     inventory::{pending_code, InventoryPhase, RuntimeInventory},
     memory::{budget, device::Device},
     memory_report,
@@ -24,6 +22,7 @@ use crate::shared::{
     placement::{load_while_admitting, spark_rings},
     prefix::{budget::HostBudget, PrefixArgs},
     qwen::{scheduler::Prompt, Encoder},
+    selection_dump,
     spark_intake::SparkLink,
     vision::glm54::Glm54Images,
 };
@@ -32,10 +31,10 @@ use cuteafd_api::openai::media::MediaPreparer;
 use cuteafd_bench::context::{set_resolved_with_default, ResolvedSettings};
 use cuteafd_core::{memory_policy::MemoryPolicy, spark_reply::{self, SparkReplyFormats}, SparkEndpoint, SparkIngress};
 use cuteafd_engine::media::MediaAdmission;
-use cuteafd_ffi::NativeLibrary;
+use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, NativeLibrary};
 use cuteafd_loader_glm54::{families::glm54::{
     admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, draft::{DraftHome, DraftRequest}, launch::{self, LaunchRequest}, placement::{Admitted, Draft, Glm54Inputs},
-    routed, Catalog, Launch}, plan::ID};
+    programs::Purpose, routed, Catalog, Launch}, plan::ID};
 use cuteafd_loader_io::formats::mapped_preload;
 use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use cuteafd_loader_placement::{
@@ -80,7 +79,7 @@ pub(super) fn open_catalog(args: &EngineArgs, view: &CheckpointView, catalog: Ca
     let (_, sparks) = args.onboard((0..cfg.layers).filter(|&layer| cfg.is_moe(layer)).count());
     let prefill = args.prefill(sparks)?;
     let context = launch::context(cfg.max_position_embeddings, args.max_context)?;
-    let request = LaunchRequest { programs: &args.manifest, sms, sparks, decode_rows: args.resolved_decode_rows()?,
+    let request = LaunchRequest { purpose: Purpose::Serve, programs: &args.manifest, sms, sparks, decode_rows: args.resolved_decode_rows()?,
         prefill_rows: prefill.unit_rows.try_into()?, waves: prefill.waves.try_into()?,
         context, sequences: args.max_sequences,
         prefill: args.exl3_prefill, decode: args.exl3_decode };
@@ -98,7 +97,8 @@ impl Planned {
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, draft, vision: args.media.vision,
             vision_replicas: args.media.vision_replicas, media_cache_bytes: args.media.media_cache_bytes, host: machine.host,
             host_cache_bytes: args.host_cache_bytes(), prefix_entries: args.prefix.prefix_cache_entries as u64,
-            prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs, expert_usage: false,
+            prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs,
+            expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
             resident_weight_limit: Some(budget::resident_weight_limit()) })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let admitted = admission::admit(&launch, &inputs, onboard, replies).map_err(|error| match error.downcast::<TooSmall>() {
@@ -142,6 +142,12 @@ impl Planned {
     /// The engine as planned, on `devices`. Loads the dense weights.
     pub fn engine<'a>(&self, programs: &'a cuteafd_ffi::programs::Programs<'a>, devices: &[Device<'a>]) -> Result<Engine<'a>> {
         Engine::open(programs, devices, &self.launch, self.pages()?, self.taps())
+    }
+
+    /// The counters of the routes, if the plan has room for them. Card 0 routes for both.
+    pub fn usage<'a>(&self, args: &EngineArgs, library: &'a NativeLibrary) -> Result<Option<ExpertUsage<'a>>> {
+        self.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(library, geometry, &[UsageDevice { logical: 0, cuda: args.device }],
+            args.expert_usage_reader.clone())).transpose()
     }
 
     /// Says what this launch runs, and records it for the server's reports.
@@ -219,6 +225,9 @@ pub struct Runtime<'r, 'a> {
 
 /// Plans the launch, loads it and hands it to `run`.
 pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>) -> Result<T> {
+    // Refused before anything is loaded.
+    let selections = selection_dump::shared(ID)?;
+    if selections.is_some() && args.decode_graphs { return Err(super::selection::no_graphs()); }
     let view = args.attention.selected_view.clone().map_or_else(|| args.attention.select(&args.snapshot), Ok)?;
     args.attention.validate_view(&view)?;
     crate::cli::publish_core_view(&view);
@@ -273,15 +282,16 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let link = remote.then(|| planned.link(args, &library, devices[0])).transpose()?;
     let sizes = planned.sizes()?;
     let mut host = Host::new(&programs, &engine, &planned.launch.dense.cards[0], sizes.prefill.logit_rows, mounted, link)?;
+    host.usage = planned.usage(args, &library)?;
     if let Some(draft) = &planned.inputs.draft {
-        let target = Target { embedding: engine.lead().weights.embedding()?, bf16_head: matches!(engine.lead().weights.head()?, Loaded::Bf16(_)),
-            gpu0: engine.lead().rank_device(), gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()) };
-        host.drafter = Some(push::load_alone(&draft.drafter.snapshot, &devices, || Drafter::load(&library, &programs, &draft.drafter, &target, Fp8Scales::Amax))?);
+        let drafter = Drafter::start(&library, &programs, &draft.drafter, &engine, &host, |load| push::load_alone(&draft.drafter.snapshot, &devices, load))?;
+        host.drafter = Some(drafter);
         let lead = u8::from(draft.drafter.home == DraftHome::Gpu1);
         let placed = if lead == 1 { report::Placement::Remote } else { report::Placement::Whole };
         report::publish(report::admitted(report::Kind::Dflash2, placed, lead, &ids, solved)?);
     }
     memory_report::release_load_staging(&library)?;
+    if let Some(dump) = selections { engine.attach_selection_dump(dump)?; }
     if args.decode_graphs { engine.record_graphs(&planned.inputs.graph_reserve)?; }
     let window = engine.window_pool(sizes.slots)?;
     let backend = Backend::new(engine, host, window, images, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);

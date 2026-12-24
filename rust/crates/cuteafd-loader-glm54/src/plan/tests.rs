@@ -44,6 +44,32 @@ fn a_plan_reports_every_device_and_the_host() {
     }
 }
 
+/// The counters of the routes are the shared ones, on the first card and on the host, and only there if they are asked for.
+#[test]
+fn a_plan_has_the_counters_of_the_routes_or_nothing_of_them() {
+    let geometry = cuteafd_core::expert_usage::Geometry { layers: 78, experts: 256, topk: 8, routed_layers: (3..78).collect() };
+    let (table, history) = (geometry.table_bytes().unwrap() as u64, geometry.host_bytes(1).unwrap() as u64);
+    for (gpus, sparks) in [(1, 4), (2, 2)] {
+        // The pool is given, so that the rest of the memory is the same.
+        let report = |expert_usage| plan(gpus, sparks, |options| {
+            let layout = options.layout.as_mut().unwrap();
+            (layout.expert_usage, layout.context_tokens, layout.pool_tokens) = (expert_usage, 262_144, Some(524_288));
+        });
+        let bytes = |report: &PlanReport, group: &str| {
+            let sum = |items: &[cuteafd_core::memory_layout::Item]| items.iter().filter(|item| item.group.contains(group)).map(|item| item.bytes).sum::<u64>();
+            report.memory_layout.as_ref().unwrap().devices.iter().map(|device| sum(&device.items)).chain([sum(&report.host_ledger.as_ref().unwrap().items)]).collect::<Vec<_>>()
+        };
+        let (on, off) = (report(true), report(false));
+        let mut wanted = vec![0; gpus + sparks + 1];
+        assert_eq!(bytes(&off, "expert usage"), wanted);
+        (wanted[0], wanted[gpus + sparks]) = (2 * table, table + history);
+        assert_eq!(bytes(&on, "expert usage"), wanted);
+        // Nothing else moves.
+        assert_eq!(on.solver_placement.as_ref().unwrap().pool_tokens, off.solver_placement.as_ref().unwrap().pool_tokens);
+        assert_eq!(on.solver_placement.as_ref().unwrap().onboard_layers, off.solver_placement.as_ref().unwrap().onboard_layers);
+    }
+}
+
 /// The launcher hands the server this decision in place of `auto`.
 #[test]
 fn a_plan_names_the_activations_of_decode() {
@@ -114,4 +140,25 @@ fn the_refusal_itself_is_always_there() {
 fn a_record_format_needs_its_programs() {
     let error = refusal(&plan(1, 4, |options| options.layout.as_mut().unwrap().mla_kv = MlaKvLayout::I8));
     assert!(error.contains("_kvi8"), "{error}");
+}
+
+/// With BMS records a prefill has one unit in flight, also when nobody says so, and a plan refuses what the engine cannot do.
+#[test]
+fn i4m_records_prefill_one_unit_at_a_time() {
+    use cuteafd_loader_placement::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    let waves = |kv| prefill_shape(4, launch::prefill_limits(kv, None).unwrap(), PrefillOverrides::default()).unwrap().waves;
+    assert_eq!([MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8, MlaKvLayout::Fp8].map(waves), [1, 1, 3]);
+    let with = |waves, graphs| refusal(&plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        (layout.mla_kv, layout.prefill_lanes, layout.decode_graphs) = (MlaKvLayout::I4m, waves, graphs);
+    }));
+    let error = with(3, false);
+    assert!(error.contains("one unit at a time with i4m KV, not 3") && error.contains("PREFILL_WAVES=1"), "{error}");
+    let error = with(0, true);
+    assert!(error.contains("DECODE_GRAPHS=off"), "{error}");
+    // Nothing else is in the way than the programs, which this package does not have.
+    for waves in [0, 1] {
+        let error = with(waves, false);
+        assert!(error.contains("_kvi4m") && !error.contains("PREFILL_WAVES"), "{error}");
+    }
 }

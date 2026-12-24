@@ -2,34 +2,39 @@
 //! The kernels run at their real widths; the experts are a stand-in that both sides compute.
 use super::{
     engine::{poison, Engine, Frame, ExpertCall, Part, Plan, StepHost},
+    host::count_routes,
+    host_cache_tests::{came_from, leave, on_card, Cache as HostCache, Forgetful, From, Lost},
     memory::row_bytes,
     prefix::{Placement, Prefix},
+    record_tests::{self, KEY},
     schedule::{Buf, Op},
     tables::Span,
     weights::{Loaded, Weights},
     window::WindowPool,
 };
-use crate::shared::{memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena, TEST}, prefix::view, vision::still};
+use crate::shared::{bms_seal::commit_seals, memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena, TEST}, prefix::{budget::HostBudget, view, PrefixArgs}, vision::still};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, test_support::CudaStreamGate, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_core::{expert_usage::{Geometry, Reader}, memory_layout::ArenaTag, MlaKvLayout as Kv};
+use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice, UsagePhase, UsageStorage}, native_library_lifetime_fixture::Fixture, programs::Programs, test_support::CudaStreamGate, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, routed, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
+use cuteafd_engine::{media::MediaChunk, prefix::{After, MarkSlot, PrefixFamily, SnapshotKind, TailCopy}};
+use cuteafd_hostcache::{copy::{CopyEngine, Stream}, pool::{HostRange, PinnedMemory}};
 use cuteafd_loader_placement::placement::graph_reserve;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
-use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc, sync::atomic::Ordering, time::{Duration, Instant}};
+use sha2::{Digest, Sha256};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc, sync::atomic::Ordering, time::{Duration, Instant}};
 
 const UNIT: usize = 1024;
 const DECODE: usize = 64;
-const PAGE: usize = 64;
+pub(super) const PAGE: usize = 64;
 /// Error of a layer that starts from the reference's state. Rough: the shares find the known mistakes, this the others.
 const LIMIT: f64 = 0.1;
 
 fn f32s(bytes: &[u8]) -> Vec<f32> { bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() }
 fn i32s(bytes: &[u8]) -> Vec<i32> { bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect() }
-fn from_bf16(bytes: &[u8]) -> Vec<f32> { bytes.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect() }
+pub(super) fn from_bf16(bytes: &[u8]) -> Vec<f32> { bytes.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect() }
 
 /// Nearest BF16, ties to even.
 fn to_bf16(values: &[f32]) -> Vec<u8> {
@@ -40,7 +45,7 @@ fn to_bf16(values: &[f32]) -> Vec<u8> {
     }).collect()
 }
 
-fn e4m3(byte: u8) -> f32 {
+pub(super) fn e4m3(byte: u8) -> f32 {
     let (exponent, fraction) = (i32::from(byte >> 3 & 15), f32::from(byte & 7));
     let size = if exponent == 0 { fraction / 8.0 * 2f32.powi(-6) } else { (1.0 + fraction / 8.0) * 2f32.powi(exponent - 7) };
     if byte & 0x80 == 0 { size } else { -size }
@@ -75,6 +80,9 @@ pub(super) struct Prompt {
 impl Prompt {
     fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default(), unit: UNIT, snapshots: Vec::new() } }
 
+    /// As long and in the same units.
+    fn with_other_text(&self) -> Self { Self { unit: self.unit, ..Self::text(self.tokens.iter().map(|token| 16 + (token + 1) % 4000).collect()) } }
+
     /// The text again and again, up to `rows` rows.
     fn repeated(&self, rows: usize) -> Self { Self { unit: self.unit, ..Self::text(self.tokens.iter().copied().cycle().take(rows).collect()) } }
 
@@ -108,6 +116,8 @@ struct Host<'e, 'a> {
     logits: Vec<u8>,
     /// Two cards: the first boundary at which they have another residual stream.
     differs: Option<String>,
+    /// The server's counters, and the phase they count.
+    usage: Option<(&'e ExpertUsage<'a>, UsagePhase)>,
 }
 
 /// Both cards have the same bits in the first `rows` rows of `buf`; or how many values differ, by how much, and where.
@@ -164,7 +174,9 @@ impl StepHost for Host<'_, '_> {
         lead.weights.embedding()?.embed(&self.tokens, lead.wave_buffer(wave, "ids")?, 1, hidden, stream)?;
         still::inject(&lead.stream, &self.media, lead.wave_buffer(wave, "delta")?, lead.wave_buffer(wave, "select")?, hidden, rows, self.engine.cfg.hidden)
     }
-    fn send(&mut self, _: ExpertCall, _: *mut c_void) -> Result<()> { Ok(()) }
+    fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
+        self.usage.filter(|_| call.gpu == 0).map_or(Ok(()), |(usage, phase)| count_routes(usage, &call, phase, stream))
+    }
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
         let cfg = &self.engine.cfg;
         let (h, k, rows) = (cfg.hidden, cfg.topk, call.rows);
@@ -306,9 +318,12 @@ fn save(folder: &Path, name: &str, run: &Run) -> Result<()> {
 
 /// Every layer alone against the reference, and against the reference with one planted mistake at a time.
 struct Check {
-    /// Where the rows go that are checked, as `alone.{state}.f32`.
-    saved: PathBuf,
+    /// Where the rows go that are checked, as `alone.{state}.f32`; without it they are not kept.
+    saved: Option<PathBuf>,
     reference: Reference,
+    /// The same layers with keys and values from BMS records. 4 bits a value change the first layer's output by 0.11, whether
+    /// the engine is right or not, so the size of its error is taken from these.
+    records: Option<Reference>,
     mistakes: Vec<(String, Reference)>,
     errors: BTreeMap<String, Error>,
     /// By mistake and state.
@@ -316,7 +331,7 @@ struct Check {
 }
 
 impl Check {
-    fn open(folder: &Path, saved: PathBuf) -> Result<Self> {
+    fn open(folder: &Path, saved: Option<PathBuf>) -> Result<Self> {
         // They are calculated after the reference. Until they are there, only the size of the errors is checked.
         let planted = folder.join("single");
         let entries = if planted.exists() { std::fs::read_dir(&planted)?.collect::<Vec<_>>() } else { Vec::new() };
@@ -328,7 +343,7 @@ impl Check {
         // Far smaller than rounding in a text this short, so its share is chance. The test of `mrope_axes` checks the axes.
         mistakes.retain(|(name, _)| name != "axes-strictly-by-turns");
         mistakes.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Self { saved, reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
+        Ok(Self { saved, reference: Reference::open(&folder.join("reference.safetensors"))?, records: None, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
     }
 
     /// Every state that the comparison asks for is there, and every mistake shows in one of them.
@@ -344,12 +359,15 @@ impl Check {
     }
 
     fn add(&mut self, state: &str, rows: Range<usize>, found: &[f32], hidden: usize) -> Result<()> {
-        let file = File::options().create(true).truncate(rows.start == 0).write(true).open(self.saved.join(format!("alone.{state}.f32")))?;
-        let bytes = found.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
-        ensure!(file.metadata()?.len() == (rows.start * hidden * 4) as u64, "{state}: the rows before {} are not saved", rows.start);
-        file.write_all_at(&bytes, (rows.start * hidden * 4) as u64)?;
+        if let Some(saved) = &self.saved {
+            let file = File::options().create(true).truncate(rows.start == 0).write(true).open(saved.join(format!("alone.{state}.f32")))?;
+            let bytes = found.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+            ensure!(file.metadata()?.len() == (rows.start * hidden * 4) as u64, "{state}: the rows before {} are not saved", rows.start);
+            file.write_all_at(&bytes, (rows.start * hidden * 4) as u64)?;
+        }
         let wanted = self.reference.states(state, rows.clone())?;
-        self.errors.entry(state.to_owned()).or_default().add(found, &wanted, hidden);
+        let read = self.records.as_ref().map(|records| records.states(state, rows.clone())).transpose()?;
+        self.errors.entry(state.to_owned()).or_default().add(found, read.as_ref().unwrap_or(&wanted), hidden);
         for (mistake, states) in self.mistakes.iter().filter(|(_, states)| states.has(state)) {
             self.shares.entry((mistake.clone(), state.to_owned())).or_default().add(found, &wanted, &states.states(state, rows.clone())?, hidden);
         }
@@ -374,6 +392,30 @@ impl Run {
         for (boundary, state) in next.states { self.states.entry(boundary).or_default().extend(state); }
         self.logits.extend(next.logits);
     }
+
+    fn same(&self, plain: &Run) -> Result<()> {
+        for (boundary, state) in &self.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
+        ensure!(self.logits == plain.logits, "other logits");
+        Ok(())
+    }
+}
+
+/// Holds back what is queued on `stream` after this, for a time or until it is dropped. The stand-in has no copies that could wait.
+struct Hold<'a> { _gate: CudaStreamGate<'a>, timer: Option<std::thread::JoinHandle<()>> }
+
+impl<'a> Hold<'a> {
+    fn new(library: &'a NativeLibrary, stream: *mut c_void, time: Option<Duration>) -> Result<Option<Self>> {
+        if rehearsal() { return Ok(None); }
+        // SAFETY: the callers' streams outlive the gate. The thread releases it whatever this one waits for, and without a time nobody waits.
+        let gate = unsafe { CudaStreamGate::new(library, stream)? };
+        let release = gate.release_handle();
+        let timer = time.map(|time| std::thread::spawn(move || { std::thread::sleep(time); release.store(true, Ordering::Release); }));
+        Ok(Some(Self { _gate: gate, timer }))
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) { if let Some(timer) = self.timer.take() { let _ = timer.join(); } }
 }
 
 struct Model<'a> {
@@ -382,9 +424,21 @@ struct Model<'a> {
     layers: usize,
     /// In a rehearsal with two cards: the stand-in has a list of their exchanges, which a long test would fill.
     exchanges: Option<(&'a Fixture, &'a NativeLibrary)>,
+    /// By slot, the pages that a prefix cache has given it.
+    placed: BTreeMap<usize, Vec<u32>>,
+    /// The server's counters, and what they have to be by phase, physical layer and expert. After the engine, which drains.
+    usage: Option<(ExpertUsage<'a>, Vec<u64>)>,
 }
 
-impl Model<'_> {
+impl<'a> Model<'a> {
+    /// On one card.
+    fn new(engine: Engine<'a>) -> Result<Self> {
+        let window = engine.window_pool(4)?;
+        Ok(Self { layers: engine.lists.decode.layers.len(), engine, window, exchanges: None, placed: BTreeMap::new(), usage: None })
+    }
+}
+
+impl<'a> Model<'a> {
     /// The comparison of two cards after every step notices one changed value on card 1.
     fn sees_another_value(&self) -> Result<()> {
         let gpu = &self.engine.gpus[1];
@@ -398,8 +452,10 @@ impl Model<'_> {
         Ok(())
     }
 
-    /// The pages of a quarter of the pool. On two GPUs their numbers alternate between them, as those of the pool do.
+    /// The pages of a slot: a quarter of the pool, if no prefix cache gives them. On two GPUs their numbers alternate between them,
+    /// as those of the pool do.
     fn pages(&self, slot: usize) -> Vec<u32> {
+        if let Some(pages) = self.placed.get(&slot) { return pages.clone(); }
         let each = self.engine.layout.history_pages * self.engine.gpus.len() / 4;
         ((slot * each) as u32..((slot + 1) * each) as u32).collect()
     }
@@ -417,10 +473,11 @@ impl Model<'_> {
         let tokens = parts.iter().flat_map(|(_, _, tokens, _)| tokens.iter().copied()).collect::<Vec<_>>();
         let (start, keep) = (parts[0].1, parts[0].3);
         let engine = &self.engine;
-        let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans)? };
+        let frame = if prefill { engine.begin_prefill(0, &self.window, &spans, &[start + tokens.len()])? } else { engine.begin_decode(&self.window, &spans)? };
         let wave = if prefill { frame_wave() } else { 0 };
         let new = || Ok::<_, anyhow::Error>(Host { engine, wave, tokens: tokens.clone(), media: prompt.features(start..start + keep), states: BTreeMap::new(),
-            routes: BTreeMap::new(), logits: Vec::new(), differs: None });
+            routes: BTreeMap::new(), logits: Vec::new(), differs: None,
+            usage: self.usage.as_ref().map(|(usage, _)| (usage, if prefill { UsagePhase::Prefill } else { UsagePhase::Decode })) });
         let mut host = new()?;
         engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut host)?;
         if engine.gpus.len() == 2 {
@@ -432,15 +489,69 @@ impl Model<'_> {
                 anyhow::bail!("the cards differ in {} rows from {start} on, {differs}", tokens.len());
             }
         }
-        for &(slot, start, _, keep) in parts { self.window.commit(slot, start + keep)?; }
-        Ok((host.states, host.logits))
+        for (&(slot, start, _, keep), pages) in parts.iter().zip(&pages) {
+            self.window.commit(slot, start + keep)?;
+            if let (false, Some(bms)) = (prefill, &engine.lead().bms) { bms.seal_committed(&commit_seals(slot as i32, pages, PAGE, start, start + keep)?, &self.window)?; }
+        }
+        let Host { states, logits, routes, .. } = host;
+        if let Some((_, wanted)) = &mut self.usage {
+            let cfg = &engine.cfg;
+            for (logical, ids) in routes {
+                let layer = usize::from(!prefill) * cfg.layers + engine.lists.decode.layers[logical].physical;
+                for id in ids { wanted[layer * cfg.experts + id as usize] += 1; }
+            }
+        }
+        Ok((states, logits))
+    }
+
+    /// Counts the routes from now on, as the server does.
+    fn count(&mut self, library: &'a NativeLibrary) -> Result<()> {
+        let cfg = &self.engine.cfg;
+        let geometry = Geometry { layers: cfg.layers, experts: cfg.experts, topk: cfg.topk, routed_layers: (0..cfg.layers).filter(|&layer| cfg.is_moe(layer)).collect() };
+        let usage = ExpertUsage::new(library, geometry, &[UsageDevice { logical: 0, cuda: self.engine.lead().stream.device.id }], Reader::default())?;
+        self.usage = Some((usage, vec![0; 2 * cfg.layers * cfg.experts]));
+        Ok(())
+    }
+
+    /// The counters hold what the router chose.
+    fn counted(&self) -> Result<()> {
+        let (usage, wanted) = self.usage.as_ref().context("nothing counts")?;
+        let UsageStorage::Device(buffer) = usage.allocation_receipts()[0].storage else { anyhow::bail!("the counters are on the host") };
+        let mut found = vec![0; buffer.bytes];
+        self.engine.lead().stream.copy_d2h(&mut found, buffer)?;
+        let found = found.chunks_exact(8).map(|word| u64::from_ne_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
+        let used = wanted.iter().filter(|&&count| count > 0).count();
+        println!("{} routes to {used} pairs of phase, layer and expert", wanted.iter().sum::<u64>());
+        // A stand-in for the card always chooses the same expert.
+        ensure!(rehearsal() || used > 1000, "the routes are all alike");
+        let wrong = found.iter().zip(wanted).filter(|(found, wanted)| found != wanted).count();
+        ensure!(wrong == 0, "{wrong} of {} counters are wrong", wanted.len());
+        Ok(())
+    }
+
+    /// A decode step, and what it gives for the `keep` accepted rows. With BMS records no step crosses the end of a page, so there
+    /// it takes several.
+    fn decode(&mut self, slot: usize, start: usize, tokens: &[u32], keep: usize, prompt: &Prompt) -> Result<Run> {
+        let (hidden, vocab) = (self.engine.cfg.hidden * 2, self.engine.cfg.vocab_size * 4);
+        let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
+        let mut at = 0;
+        while at < keep {
+            let room = if self.engine.cfg.kv_cache.is_bms() { PAGE - (start + at) % PAGE } else { usize::MAX };
+            let rows = room.min(tokens.len() - at);
+            let kept = rows.min(keep - at);
+            let (states, logits) = self.step(slot, start + at, &tokens[at..at + rows], kept, false, prompt)?;
+            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(&state[..kept * hidden]); }
+            run.logits.extend_from_slice(&logits[..kept * vocab]);
+            at += kept;
+        }
+        Ok(run)
     }
 
     /// The prompt in units and its last 64 rows as decode steps of three kinds, which must all give the same bits: one row a
     /// step, all at once, and drafts of which a part is rejected.
     fn whole(&mut self, prompt: &Prompt) -> Result<Run> {
         let tokens = &prompt.tokens;
-        let (hidden, vocab, total) = (self.engine.cfg.hidden * 2, self.engine.cfg.vocab_size * 4, tokens.len());
+        let total = tokens.len();
         let split = total - DECODE;
         let mut first: Option<Run> = None;
         for (slot, steps) in [(1usize, vec![(1usize, 1usize); DECODE]), (2, vec![(DECODE, DECODE)]),
@@ -450,9 +561,7 @@ impl Model<'_> {
             for (rows, keep) in steps {
                 // Rejected rows hold other tokens, as a wrong draft does.
                 let draft = (0..rows).map(|n| if n < keep { tokens[at + n] } else { 16 + (tokens[(at + n) % total] + 1) % 4000 }).collect::<Vec<_>>();
-                let (found, scores) = self.step(slot, at, &draft, keep, false, prompt)?;
-                for (boundary, state) in found { run.states.entry(boundary).or_default().extend(&state[..keep * hidden]); }
-                run.logits.extend_from_slice(&scores[..keep * vocab]);
+                run.append(self.decode(slot, at, &draft, keep, prompt)?);
                 at += keep;
             }
             assert_eq!(at, total, "the steps of slot {slot}");
@@ -531,7 +640,7 @@ impl Model<'_> {
                 };
                 poison(gpu.stream.device, rows, poisoned())?;
             }
-            let (_, logits) = self.step(2, split, &prompt.tokens[split..], DECODE, false, prompt)?;
+            let logits = self.decode(2, split, &prompt.tokens[split..], DECODE, prompt)?.logits;
             let missed = logits != plain.logits;
             println!("without the {what} of one layer: {}", if missed { "noticed" } else { "NOT noticed" });
             ensure!(missed || rehearsal(), "nobody misses the {what}");
@@ -543,23 +652,21 @@ impl Model<'_> {
     /// The steps of 17 and of 20 rows share the bucket of 32, and so its graphs. `units_first`: without the first decode steps.
     fn rest(&mut self, slot: usize, mut at: usize, prompt: &Prompt, units_first: bool) -> Result<Run> {
         let split = prompt.tokens.len() - DECODE;
-        let (hidden, vocab) = (self.engine.cfg.hidden * 2, self.engine.cfg.vocab_size * 4);
         let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
         for (rows, keep) in [(1, 1), (17, 5), (64, 30), (20, 3), (1, 1)].into_iter().filter(|_| !units_first) {
             let draft = (0..rows).map(|n| if n < keep { prompt.tokens[at + n] } else { 16 + (prompt.tokens[at + n] + 1) % 4000 }).collect::<Vec<_>>();
-            let (states, logits) = self.step(slot, at, &draft, keep, false, prompt)?;
-            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(&state[..keep * hidden]); }
-            run.logits.extend_from_slice(&logits[..keep * vocab]);
+            run.append(self.decode(slot, at, &draft, keep, prompt)?);
             at += keep;
         }
-        for start in (at..split).step_by(prompt.unit) {
-            let rows = start..split.min(start + prompt.unit);
+        while at < split {
+            // As the backend cuts a call: with BMS records a unit that begins inside a page ends with it.
+            let unit = if self.engine.cfg.kv_cache.is_bms() && at % PAGE > 0 { PAGE - at % PAGE } else { prompt.unit };
+            let rows = at..split.min(at + unit);
+            let start = std::mem::replace(&mut at, rows.end);
             let (states, _) = self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
             for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
         }
-        let (states, logits) = self.step(slot, split, &prompt.tokens[split..], DECODE, false, prompt)?;
-        for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
-        run.logits.extend(logits);
+        run.append(self.decode(slot, split, &prompt.tokens[split..], DECODE, prompt)?);
         Ok(run)
     }
 
@@ -574,16 +681,35 @@ impl Model<'_> {
             out.push((format!("card {gpu}: {what}"), bytes));
             Ok(())
         };
+        let bms = self.engine.cfg.kv_cache.is_bms();
+        // Behind the 64 records of a page are its headers.
+        let record = self.engine.cfg.kv_cache.bms_page(self.engine.cfg.qk_rope_head_dim, PAGE).map_or(0, |page| page.record);
+        let open_page = |bytes: usize, rows: usize| vec![("records", 0, rows * record), ("headers", PAGE * record, bytes - PAGE * record)];
         for (n, page) in self.pages(slot).into_iter().take(len.div_ceil(PAGE)).enumerate() {
             let (rows, gpu) = (PAGE.min(len - n * PAGE), page as usize % gpus.len());
             let places = self.places(prefix, page);
             ensure!(places.len() == layout.banks + layout.index_banks && layout.index_banks > 0, "a page of {} places", places.len());
             for (bank, place) in places.into_iter().enumerate() {
                 // Each key has 128 bytes, and behind the 64 keys of a page are their scales.
-                let parts = if bank < layout.banks { vec![("records", 0, rows * place.bytes / PAGE)] }
+                let parts = if bank < layout.banks && bms { open_page(place.bytes, rows) }
+                    else if bank < layout.banks { vec![("records", 0, rows * place.bytes / PAGE)] }
                     else { vec![("keys", 0, rows * 128), ("scales", PAGE * 128, rows * 4)] };
                 for (what, at, bytes) in parts { read(gpu, format!("{what} of page {n}, bank {bank}"), view(place, at, bytes)?)?; }
             }
+        }
+        if let Some(open) = &gpus[0].cache.open {
+            // The rows of the open page also lie elsewhere, bank by bank.
+            for (bank, page) in layout.looped.clone().flat_map(|bank| (len.saturating_sub(127) / PAGE..len.div_ceil(PAGE)).map(move |page| (bank, page))) {
+                let at = self.window.slot(slot, 0, page * PAGE)?.context("a window page on another card")? as usize / PAGE * layout.page_bytes;
+                for (what, from, bytes) in open_page(layout.page_bytes, PAGE.min(len - page * PAGE)) {
+                    read(0, format!("{what} of window page {page}, bank {bank}"), view(gpus[0].cache.bank(bank)?, at + from, bytes)?)?;
+                }
+            }
+            let (rows, each) = (open.slot(slot)?, open.segment().bytes() / (layout.banks + layout.looped.len()));
+            for bank in 0..layout.banks + layout.looped.len() {
+                if len % PAGE > 0 { read(0, format!("open rows of bank {bank}"), view(rows, bank * each, len % PAGE * each / PAGE)?)?; }
+            }
+            return Ok(out);
         }
         let record = layout.page_bytes / PAGE;
         for (bank, position) in layout.looped.clone().flat_map(|bank| (len.saturating_sub(127)..len).map(move |position| (bank, position))) {
@@ -592,6 +718,60 @@ impl Model<'_> {
             read(gpu, format!("window row {position}, bank {bank}"), view(gpus[gpu].cache.bank(bank)?, at, record)?)?;
         }
         Ok(out)
+    }
+
+    /// Each layer from the reference's state, for all rows in slot 0.
+    fn all_alone(&mut self, prompt: &Prompt, check: &mut Check) -> Result<()> {
+        let total = prompt.tokens.len();
+        self.engine.poison(poisoned())?;
+        (0..total).step_by(prompt.unit).try_for_each(|start| self.layers_alone(0, start..total.min(start + prompt.unit), prompt, check, false))
+    }
+
+    /// The pages with the keys of a sequence of `len` rows, and the place of each in its bank. `first`: only of the first layer, whose
+    /// input is the same in every run. Otherwise of all layers, and the window's as well; all of them depend on the KV format unless
+    /// every layer starts from the reference. The pages are those of one card.
+    fn key_pages(&self, slot: usize, len: usize, first: bool) -> Result<BTreeMap<KeyPage, usize>> {
+        let (layout, history) = (&self.engine.gpus[0].cache.layout, self.pages(slot));
+        let mut found = BTreeMap::new();
+        for bank in 0..if first { 1 } else { layout.banks } {
+            for page in 0..len.div_ceil(PAGE) { found.insert(KeyPage { bank, second: false, page }, history[page] as usize); }
+        }
+        if first { return Ok(found); }
+        for bank in layout.looped.clone() {
+            for page in len.saturating_sub(127) / PAGE..len.div_ceil(PAGE) {
+                let place = self.window.slot(slot, 0, page * PAGE)?.context("a window page on another card")? as usize / PAGE;
+                found.insert(KeyPage { bank, second: true, page }, place);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Page `place` of a bank in which every page has the size of `kv`.
+    fn key_page(&self, kv: Kv, bank: usize, place: usize) -> Result<Vec<u8>> {
+        let (gpu, size) = (&self.engine.gpus[0], kv.page_bytes(self.engine.cfg.qk_rope_head_dim, PAGE));
+        let mut bytes = vec![0; size];
+        gpu.stream.copy_d2h(&mut bytes, view(gpu.cache.bank(bank)?, place * size, size)?)?;
+        Ok(bytes)
+    }
+
+    /// The keys of a sequence of `len` rows, from an engine that keeps them in BF16: what every other format has to encode.
+    fn keys(&self, slot: usize, len: usize, first: bool) -> Result<Keys> {
+        ensure!(self.engine.cfg.kv_cache == Kv::Bf16, "keys from {} records", self.engine.cfg.kv_cache);
+        self.key_pages(slot, len, first)?.into_iter()
+            .map(|(at, place)| Ok((at, from_bf16(&self.key_page(Kv::Bf16, at.bank, place)?[..PAGE.min(len - at.page * PAGE) * KEY * 2])))).collect()
+    }
+
+    /// The bytes on the card are records of `asked`, the format that the test wants from the engine, with these keys. No other format
+    /// would pass. What the engine itself says about its format is not used.
+    fn stores(&self, asked: Kv, slot: usize, len: usize, first: bool, keys: &Keys) -> Result<()> {
+        let places = self.key_pages(slot, len, first)?;
+        ensure!(places.keys().eq(keys.keys()), "keys of other pages");
+        let found = record_tests::only(asked, |kv| places.iter().map(|(at, &place)| Ok((format!("{at:?}"), self.key_page(kv, at.bank, place)?, keys[at].as_slice()))).collect());
+        // The stand-in writes no records.
+        if rehearsal() { ensure!(found.is_err(), "records without a card"); return Ok(()); }
+        found?;
+        println!("{} pages hold {asked} records, and pass as no other format", places.len());
+        Ok(())
     }
 
     /// The places of a history page, on the card that has it.
@@ -623,6 +803,12 @@ impl Model<'_> {
         std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
         prefix.capture(MarkSlot(0), &Placement { slot: source, pages: self.pages(source), len: at, ..Default::default() }, at).map_err(failed)?;
         std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+        // As the cache does it: the source goes on in the page in which the snapshot ends, so its rows get a page of their own.
+        let mut kept = self.pages(source);
+        if at % PAGE > 0 {
+            let (n, to) = (at / PAGE, self.pages(0)[at / PAGE]);
+            prefix.copy_rows(TailCopy { from: std::mem::replace(&mut kept[n], to), to, rows: at % PAGE, owner: None }).map_err(failed)?;
+        }
         prefix.drain().map_err(failed)?;
         self.finish()?;
         let stored = self.stored(&prefix, source, at)?;
@@ -630,19 +816,17 @@ impl Model<'_> {
         let mut plain = Vec::new();
         for units_first in [false, true].into_iter().take(gpus) {
             self.window.release(cold)?;
-            for start in (0..at).step_by(prompt.unit) {
-                let rows = start..at.min(start + prompt.unit);
-                self.step(cold, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
-            }
+            self.units(cold, at, prompt)?;
             plain.push(self.rest(cold, at, prompt, units_first)?);
             self.finish()?;
         }
         self.engine.graphs = graphs;
-        let other = Prompt::text(prompt.tokens.iter().map(|token| 16 + (token + 1) % 4000).collect());
-        self.rest(source, at, &Prompt { unit: prompt.unit, ..other }, false)?;
+        self.rest(source, at, &prompt.with_other_text(), false)?;
 
         let (pages, long) = (prompt.tokens.len().div_ceil(PAGE), prompt.tokens.len() > self.engine.cfg.index_topk);
         let banks = self.engine.gpus[0].cache.layout.banks;
+        let (bms, pages_open) = (self.engine.cfg.kv_cache.is_bms(), self.engine.gpus[0].cache.open.clone());
+        let open = |slot| pages_open.iter().map(|open| open.slot(slot)).collect::<Result<Vec<_>>>();
         let mut go_on = |prompt: &Prompt, fault: Option<Fault>, held: Option<usize>| -> Result<Run> {
             self.finish()?;
             prefix.drain().map_err(failed)?;
@@ -651,18 +835,13 @@ impl Model<'_> {
             // Slot `warm` has held these very rows before. Nothing of them may be left, and no window page is needed any more.
             for page in self.pages(warm).into_iter().take(pages) { fill(page as usize % gpus, self.places(&prefix, page))?; }
             for gpu in 0..gpus { fill(gpu, self.windows(gpu)?)?; }
-            // The stand-in has no copies that could wait.
-            let gate = held.filter(|_| !rehearsal()).map(|gpu| -> Result<_> {
-                // SAFETY: the stream outlives the gate, and the thread releases it whatever this one waits for.
-                let gate = unsafe { CudaStreamGate::new(self.engine.lead().stream.device.library, prefix.copy_streams()?[gpu])? };
-                let release = gate.release_handle();
-                Ok((gate, std::thread::spawn(move || { std::thread::sleep(HOLD); release.store(true, Ordering::Release); })))
-            }).transpose()?;
+            fill(0, open(warm)?)?;
+            let hold = held.map(|gpu| Hold::new(self.engine.lead().stream.device.library, prefix.copy_streams()?[gpu], Some(HOLD))).transpose()?.flatten();
             let started = Instant::now();
             let mut placement = Placement { slot: warm, pages: self.pages(warm), ..Default::default() };
             std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
             // The cache would share the full pages. Copying them all is the same for the reader.
-            for (n, (from, to)) in self.pages(source).into_iter().zip(self.pages(warm)).take(at.div_ceil(PAGE)).enumerate() {
+            for (n, (from, to)) in kept.iter().copied().zip(self.pages(warm)).take(at.div_ceil(PAGE)).enumerate() {
                 if fault == Some(Fault::Page(n)) { continue; }
                 prefix.copy_rows(TailCopy { from, to, rows: PAGE.min(at - n * PAGE), owner: None }).map_err(failed)?;
             }
@@ -672,11 +851,7 @@ impl Model<'_> {
             if held.is_some() {
                 let run = self.rest(warm, placement.len, prompt, true)?;
                 let took = started.elapsed();
-                if let Some((gate, thread)) = gate {
-                    drop(gate);
-                    thread.join().map_err(|_| anyhow::anyhow!("the thread of the gate has panicked"))?;
-                    ensure!(took >= HOLD, "nothing has waited for the copies ({took:?})");
-                }
+                ensure!(hold.is_none() || took >= HOLD, "nothing has waited for the copies ({took:?})");
                 return Ok(run);
             }
             prefix.drain().map_err(failed)?;
@@ -690,23 +865,19 @@ impl Model<'_> {
                     fill(gpu, self.places(&prefix, page).split_off(banks))?;
                 },
                 Some(Fault::Window(gpu)) => fill(gpu, self.windows(gpu)?)?,
+                Some(Fault::OpenPage) => fill(0, open(warm)?)?,
                 _ => {}
             }
             self.rest(warm, placement.len, prompt, false)
         };
-        let same = |run: &Run, plain: &Run| -> Result<()> {
-            for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
-            ensure!(run.logits == plain.logits, "other logits");
-            Ok(())
-        };
         // Twice: a graph may be recorded in the first run and is there from the start in the second.
         for _ in 0..2 {
             let run = go_on(prompt, None, None)?;
-            if prompt.gives_bits() { same(&run, &plain[0])?; }
+            if prompt.gives_bits() { run.same(&plain[0])?; }
         }
         for gpu in (0..gpus).filter(|_| gpus > 1) {
             let run = go_on(prompt, None, Some(gpu))?;
-            if prompt.gives_bits() { same(&run, &plain[1]).with_context(|| format!("while the copies on card {gpu} wait"))?; }
+            if prompt.gives_bits() { run.same(&plain[1]).with_context(|| format!("while the copies on card {gpu} wait"))?; }
             println!("  with the copies on card {gpu} held up: {}", if rehearsal() { "ran" } else { "the same bits" });
         }
         // Each of these must show, or the comparison above proves nothing.
@@ -720,12 +891,170 @@ impl Model<'_> {
             wrong.push((format!("no window on card {gpu}"), prompt, Some(Fault::Window(gpu))));
             if long { wrong.push((format!("no index keys on card {gpu}"), prompt, Some(Fault::Keys(gpu)))); }
         }
+        if bms && at % PAGE > 0 { wrong.push(("no open page".into(), prompt, Some(Fault::OpenPage))); }
         for (what, prompt, fault) in wrong {
             let run = go_on(prompt, fault, None).with_context(|| format!("with {what}"))?;
-            ensure!(rehearsal() || same(&run, &plain[0]).is_err(), "with {what} everything is the same");
+            ensure!(rehearsal() || run.same(&plain[0]).is_err(), "with {what} everything is the same");
             println!("  with {what}: {}", if rehearsal() { "ran" } else { "noticed" });
         }
         Ok(())
+    }
+
+    /// The first `end` rows of a request, in units.
+    fn units(&mut self, slot: usize, end: usize, prompt: &Prompt) -> Result<()> {
+        (0..end).step_by(prompt.unit).try_for_each(|start| {
+            let rows = start..end.min(start + prompt.unit);
+            self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt).map(|_| ())
+        })
+    }
+
+    /// A request goes on from a snapshot at row `at` that a server's prefix cache has in main memory, with the bits of a request that
+    /// computed all rows. All memory of the cards that isn't still a snapshot's is overwritten in between. `waits`: also with copies
+    /// that are held up on every card. `faults`: also with parts that are missing in main memory.
+    fn comes_back(&mut self, prompt: &Prompt, at: usize, waits: bool, faults: bool) -> Result<()> {
+        let gpus = self.engine.gpus.len();
+        // An indexer that may select every row there is reads no key that matters, and a full page has no open rows.
+        ensure!(!faults || at > self.engine.cfg.index_topk && at % PAGE > 0, "a snapshot at row {at} doesn't need all of its parts");
+        self.finish()?;
+        self.engine.poison(poisoned())?;
+        self.window.release(2)?;
+        self.units(2, at, prompt)?;
+        let plain = self.rest(2, at, prompt, false)?;
+        let mut trips = Vec::new();
+        for from in [From::All, From::Window] {
+            trips.push((from, Trip::Served));
+            if waits { trips.extend([(from, Trip::Slow), (from, Trip::TooSlow)]); }
+            if !faults { continue; }
+            trips.extend((0..gpus).map(|gpu| (from, Trip::Loses(Lost::Window(gpu)))));
+            if self.engine.cfg.kv_cache.is_bms() { trips.push((from, Trip::Loses(Lost::OpenPage))); }
+            if from == From::All { trips.extend((0..gpus).flat_map(|gpu| [Lost::Page(gpu), Lost::Keys(gpu)]).map(|lost| (from, Trip::Loses(lost)))); }
+        }
+        if waits { trips.push((From::All, Trip::NobodyWaits)); }
+        for (from, trip) in trips {
+            let what = format!("{from:?} from main memory, {trip:?}");
+            let run = self.trip(prompt, at, from, trip).with_context(|| what.clone())?;
+            let same = run.same(&plain);
+            let wrong = matches!(trip, Trip::Loses(_) | Trip::NobodyWaits);
+            if wrong && !rehearsal() { ensure!(same.is_err(), "{what}: everything is the same"); } else { same.with_context(|| what.clone())?; }
+            println!("  {what}: {}", if rehearsal() { "ran" } else if wrong { "noticed" } else { "the same bits" });
+        }
+        Ok(())
+    }
+
+    /// The rows after a snapshot that has made the `trip`. The prefix cache is the one that the server makes.
+    fn trip(&mut self, prompt: &Prompt, at: usize, from: From, trip: Trip) -> Result<Run> {
+        self.finish()?;
+        let window = Rc::new(RefCell::new(self.engine.window_pool(4)?));
+        let caches = self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect();
+        // With main memory the server has two places for snapshots on the cards.
+        let prefix = Prefix::new(&self.engine.cfg, caches, window.clone(), 2)?;
+        let mut cache = prefix.cache(&served_prefix()?, 4096, 4)?;
+        let lead = self.engine.lead().cache.clone();
+        let open = lead.open.as_ref().map_or(0, |open| open.segment().bytes());
+        let run = match trip {
+            Trip::Loses(lost) => {
+                let family = Forgetful { prefix: &prefix, lost, gpus: self.engine.gpus.len(), pages: at.div_ceil(PAGE), banks: lead.layout.banks, open, asked: Cell::new(0) };
+                self.trip_as(&family, &prefix, &mut cache, &window, prompt, at, from, trip)
+            }
+            _ => self.trip_as(&prefix, &prefix, &mut cache, &window, prompt, at, from, trip),
+        };
+        self.placed.clear();
+        self.finish()?;
+        run
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trip_as<'p, F: PrefixFamily<Placement = Placement>>(&mut self, family: &F, prefix: &Prefix<'p>, cache: &mut HostCache<'p>, window: &RefCell<WindowPool>,
+        prompt: &Prompt, at: usize, from: From, trip: Trip) -> Result<Run> {
+        // The cache waits up to a second for a copy to main memory, and half a second for one from there.
+        const SLOW: Duration = Duration::from_millis(250);
+        const TOO_SLOW: Duration = Duration::from_secs(2);
+        let (source, warm, total) = (1, 3, prompt.tokens.len());
+        let library = self.engine.lead().stream.device.library;
+        let streams = cache.host_engine().context("no host cache")?.terminal_fixture_streams();
+        ensure!(streams.len() == 2 * self.engine.gpus.len(), "{} streams for the copies", streams.len());
+        let hold = |stream: Stream, time| streams.chunks_exact(2).map(|card| Hold::new(library, card[stream as usize].1, time)).collect::<Result<Vec<_>>>();
+        let place = |slot| move |pages| {
+            window.borrow_mut().release(slot).expect("a slot of the pool");
+            Placement { slot, pages, ..Placement::default() }
+        };
+        // The prefix cache works on the pool that it shares with the backend.
+        macro_rules! shared { ($call:expr) => {{
+            std::mem::swap(&mut *window.borrow_mut(), &mut self.window);
+            let done = $call;
+            std::mem::swap(&mut *window.borrow_mut(), &mut self.window);
+            done?
+        }} }
+
+        let first = shared!(cache.admit(family, &prompt.tokens[..at], total, true, place(source)));
+        ensure!(first.resume == 0 && first.source.is_none(), "an empty cache has a snapshot");
+        let mut first = first.placement;
+        self.placed.insert(source, first.pages.clone());
+        self.units(source, at, prompt)?;
+        first.len = at;
+        let stored = self.stored(prefix, source, at)?;
+        // While its snapshot is on the way to main memory, the request goes on with other text.
+        let (started, held) = (Instant::now(), if trip == Trip::Served { hold(Stream::Store, Some(SLOW))? } else { Vec::new() });
+        let kept = shared!(cache.capture(family, SnapshotKind::Prompt, &prompt.tokens[..at], &first, After::from_logits(&[1.0], true)));
+        ensure!(kept, "no snapshot was kept");
+        if trip == Trip::Served { self.rest(source, at, &prompt.with_other_text(), false)?; }
+        self.finish()?;
+        cache.release(family, &first.pages)?;
+        leave(from, family, prefix, cache, &self.engine, poisoned())?;
+        ensure!(held.iter().all(Option::is_none) || started.elapsed() >= SLOW, "nothing has waited for the copies to main memory");
+        drop(held);
+
+        let time = match trip { Trip::Slow => Some(SLOW), Trip::TooSlow => Some(TOO_SLOW), _ => None };
+        let (started, held) = (Instant::now(), if time.is_some() { hold(Stream::Restore, time)? } else { Vec::new() });
+        let second = shared!(cache.admit(family, &prompt.tokens, total, true, place(warm)));
+        let took = started.elapsed();
+        ensure!(held.iter().all(Option::is_none) || time.is_none_or(|time| took >= time), "nothing has waited for the copies from main memory ({took:?})");
+        drop(held);
+        let pages = second.placement.pages.clone();
+        self.placed.insert(warm, pages.clone());
+        ensure!((second.resume, self.window.len(warm)?) == (second.placement.len, second.resume), "goes on at {}, and its window at {}", second.resume, self.window.len(warm)?);
+        if trip == Trip::TooSlow && !rehearsal() {
+            // It is given up, but only once the late copies are over: they would overwrite the rows that are now computed again.
+            let stats = cache.stats();
+            ensure!(second.source.is_none() && second.resume == 0 && stats.restore_failures == 1, "from {:?}, {stats:?}", second.source);
+            self.units(warm, at, prompt)?;
+        } else {
+            came_from(from, cache)?;
+            let found = second.source.context("no snapshot found")?;
+            ensure!(found.host && !found.partial && (found.frontier, second.resume) == (at, at), "{found:?}, then row {}", second.resume);
+        }
+        if matches!(trip, Trip::Served | Trip::Slow) {
+            let copied = self.stored(prefix, warm, at)?;
+            ensure!(copied.len() == stored.len(), "{} places instead of {}", copied.len(), stored.len());
+            if let Some(((what, _), _)) = copied.iter().zip(&stored).find(|(copied, stored)| copied != stored) { anyhow::bail!("other bytes after the way through main memory: {what}"); }
+        }
+        if trip != Trip::NobodyWaits {
+            let run = self.rest(warm, at, prompt, false)?;
+            cache.release(family, &pages)?;
+            return Ok(run);
+        }
+        let gpus = self.engine.gpus.len();
+        // The same copies of the history on the same streams, but the request goes on without waiting for them.
+        let parts = pages.iter().take(at.div_ceil(PAGE)).flat_map(|&page| prefix.page_segments(page).into_iter().map(move |part| (page as usize % gpus, part))).collect::<Vec<_>>();
+        let copy = cache.host_engine_mut().context("no host cache")?;
+        let chunk = copy.allocate_chunk(parts.iter().map(|(_, part)| part.bytes).sum())?;
+        let mut offset = 0;
+        let ranges = parts.iter().map(|&(_, part)| {
+            let range = HostRange { chunk: chunk.id, offset, bytes: part.bytes };
+            offset += part.bytes;
+            (part, range)
+        }).collect::<Vec<_>>();
+        copy.d2h_many(Stream::Store, &ranges)?;
+        copy.release_barrier(Stream::Store)?;
+        for &(gpu, part) in &parts { poison(self.engine.gpus[gpu].stream.device, on_card(&self.engine, gpu, part), poisoned())?; }
+        let held = hold(Stream::Restore, None)?;
+        copy.h2d_many(Stream::Restore, &ranges.into_iter().map(|(part, range)| (range, part)).collect::<Vec<_>>())?;
+        let run = self.rest(warm, at, prompt, false);
+        drop(held);
+        copy.release_barrier(Stream::Restore)?;
+        copy.release_chunk(chunk)?;
+        cache.release(family, &pages)?;
+        run
     }
 
     /// A long request that passes the most rows of the narrowest page table, 64 pages, and a short one. By step, the results of the
@@ -813,11 +1142,11 @@ impl Model<'_> {
     /// Goes on from every snapshot of `prompt`, with graphs from before it.
     fn goes_on(&mut self, prompt: &Prompt) -> Result<()> {
         for &at in &prompt.snapshots {
-            let ran = |model: &Self| model.engine.graphs.as_ref().map(|graphs| graphs.ran.take()).context("no graphs");
-            ran(self)?;
+            let ran = |model: &Self| model.engine.graphs.as_ref().map(|graphs| graphs.ran.take());
+            ran(self);
             self.resumed(prompt, at).with_context(|| format!("from a snapshot at row {at}"))?;
-            let [old, new, without] = ran(self)?;
             println!("from a snapshot at row {at}: {}", if prompt.gives_bits() { "the same bits" } else { "ran, nothing compared" });
+            let Some([old, new, without]) = ran(self) else { ensure!(self.engine.cfg.kv_cache.is_bms(), "no graphs"); continue };
             println!("  sections as graphs from before {old}, recorded {new}, without a graph {without}");
             ensure!(rehearsal() || old > 0, "no graph from before the snapshot has run after it");
         }
@@ -831,7 +1160,7 @@ impl Model<'_> {
         self.window.reserve(slot, start, tokens.len())?;
         let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
-        let frame = engine.begin_prefill(0, &self.window, &spans)?;
+        let frame = engine.begin_prefill(0, &self.window, &spans, &[rows.end])?;
         if shifted {
             // Only the window reads them. A unit starts with a page, so the row before its first window is on a page that it has.
             ensure!(rows.start.is_multiple_of(PAGE), "a unit from row {} on", rows.start);
@@ -840,7 +1169,7 @@ impl Model<'_> {
         }
         let list = engine.list(&frame);
         let mut host = Host { engine, wave: frame_wave(), tokens: tokens.to_vec(), media: prompt.features(rows.clone()), states: BTreeMap::new(), routes: BTreeMap::new(),
-            logits: Vec::new(), differs: None };
+            logits: Vec::new(), differs: None, usage: None };
         engine.run(&frame, list.entry.clone(), &mut host)?;
         let hidden = engine.cfg.hidden;
         // A blend comes at the start of the layer after it, so such a layer takes the state before the blend.
@@ -861,6 +1190,13 @@ impl Model<'_> {
     }
 }
 
+/// A page of records: of a physical layer, from the first or the `second` pass, and which one of the sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct KeyPage { bank: usize, second: bool, page: usize }
+
+/// The keys in each page as BF16 records keep them, [`KEY`] values a row.
+type Keys = BTreeMap<KeyPage, Vec<f32>>;
+
 /// What a request finds that goes on from a snapshot nobody has copied completely.
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -869,6 +1205,33 @@ enum Fault {
     /// On this card.
     Window(usize),
     Keys(usize),
+    /// The rows of the page in which the snapshot ends, with BMS records.
+    OpenPage,
+}
+
+/// How a snapshot gets to main memory and back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trip {
+    /// As in a server. The request that the snapshot is of runs on while the copy to main memory is still under way.
+    Served,
+    /// The copies from main memory take a while, but less than the cache waits.
+    Slow,
+    /// More than that.
+    TooSlow,
+    /// A mistake: the request goes on while the copies are under way.
+    NobodyWaits,
+    /// A mistake: a part is not copied.
+    Loses(Lost),
+}
+
+/// The settings of a server that sets none, with the least main memory for snapshots.
+fn served_prefix() -> Result<PrefixArgs> {
+    #[derive(clap::Parser)]
+    struct Line { #[command(flatten)] prefix: PrefixArgs }
+    let mut args = <Line as clap::Parser>::try_parse_from(["glm54"])?.prefix;
+    args.resolve_entries(4);
+    args.host_cache_bytes = HostBudget::Bytes(512 << 20);
+    Ok(args)
 }
 
 /// The arena of the first prefill slot.
@@ -876,10 +1239,20 @@ fn frame_wave() -> usize { 1 }
 
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB, CUTEAFD_GLM54_PROGRAMS (PROGRAMS.json), CUTEAFD_GLM54_SMALL (glm54-mini), CUTEAFD_GLM54_OUT (a folder with 3 GB free) and one CUDA GPU"]
-fn a_small_model_matches_the_reference() -> Result<()> { matches_reference("", |reference| Ok(Prompt { snapshots: vec![1000, 2100], ..Prompt::text(reference.tokens()?) })) }
+fn a_small_model_matches_the_reference() -> Result<()> {
+    // BF16 records round least, so small mistakes stand out; FP8 is what ships.
+    matches_reference("", &[Kv::Bf16, Kv::Fp8], |reference| Ok(Prompt { snapshots: vec![1000, 2100], ..Prompt::text(reference.tokens()?) }))
+}
+
+/// The same with BMS records, whose steps end with a page.
+#[test]
+#[ignore = "requires what the first test does"]
+fn a_small_model_with_bms_records_matches_the_reference() -> Result<()> {
+    matches_reference("", &[Kv::I4m, Kv::I4mRopeI8], |reference| Ok(Prompt { snapshots: vec![1000, 2100], ..Prompt::text(reference.tokens()?) }))
+}
 
 /// The small model on one card against the reference in the subfolder `part`, for the request that `prompt` reads from it.
-pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Result<Prompt>) -> Result<()> {
+pub(super) fn matches_reference(part: &str, formats: &[Kv], prompt: impl Fn(&Reference) -> Result<Prompt>) -> Result<()> {
     let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     // Not into /tmp: it is as large as the checkpoint.
@@ -894,8 +1267,9 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
     let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
     let compared = folder.join(part);
-    let check = Check::open(&compared, saved(part, Kv::Bf16)?)?;
+    let mut check = Check::open(&compared, None)?;
     check.complete()?;
+    if formats.iter().any(|kv| kv.is_bms()) { bms_records(&compared, true)?; }
     let prompt = prompt(&check.reference)?;
     println!("package, plan and {} planted mistakes are ready", check.mistakes.len());
     let (_fixture, library) = cards(1, &manifest)?;
@@ -913,12 +1287,17 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
     ensure!(failed.is_empty(), "{} programs do not load on this card: {failed:#?}", failed.len());
     let devices = [Device { library: &library, id: 0 }];
     let mut faults = unloadable(&programs, rest);
-    // BF16 records round least, so small mistakes stand out; FP8 is what ships.
-    for kv in [Kv::Bf16, Kv::Fp8] {
+    let keys = {
+        let catalog = catalog(Kv::Bf16)?;
+        let mut model = Model::new(engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?)?;
+        model.all_alone(&prompt, &mut check)?;
+        model.keys(0, prompt.tokens.len(), false)?
+    };
+    for &kv in formats {
         println!("== {kv} KV");
         let catalog = catalog(kv)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
-        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
+        faults.extend(compare(engine, kv, &keys, &compared, &prompt, saved(part, kv)?)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
     }
     conclude(faults)
 }
@@ -952,6 +1331,7 @@ fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrar
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;
     fixture.configure_device_flags(&library, 0)?;
     fixture.peer_ordering_model(&library)?;
+    fixture.immediate_copies(&library)?;
     fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
     fixture.accept_program_launches(&library)?;
     Ok((Some(fixture), library))
@@ -1031,7 +1411,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, view)?;
             let engine = engine(&devices[..*gpus], &programs, &manifest, &catalog, view, core, &shape(*gpus), precision)?;
             let window = engine.window_pool(4)?;
-            let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)) };
+            let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)), placed: BTreeMap::new(), usage: None };
             let run = model.whole(&prompt)?;
             if *gpus == 2 { model.sees_another_value()?; }
             model.whole_as_graphs(&run, &prompt)?;
@@ -1062,10 +1442,11 @@ fn encoded_core(gpus: usize) -> Result<()> {
 #[test]
 #[ignore = "requires what the first test does, CUTEAFD_GLM54_WORK and two CUDA GPUs"]
 fn two_cards_go_on_from_a_snapshot() -> Result<()> {
-    on_cards(2, &[Kv::Bf16, Kv::Fp8], |model, prompt| {
+    on_cards(2, 8192, &[Kv::Fp8, Kv::Bf16], |_, model, prompt| {
         model.record_graphs()?;
-        model.goes_on(prompt)?;
-        model.graphs_follow_the_page_table(&prompt.repeated(4400))
+        // One format is enough for the graphs of another page table. Both cards wait for this test.
+        if model.engine.cfg.kv_cache == Kv::Fp8 { model.graphs_follow_the_page_table(&prompt.repeated(4400))?; }
+        model.goes_on(prompt)
     })
 }
 
@@ -1073,18 +1454,87 @@ fn two_cards_go_on_from_a_snapshot() -> Result<()> {
 #[test]
 #[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
 fn graphs_follow_the_page_table() -> Result<()> {
-    on_cards(1, &[Kv::Fp8, Kv::Bf16], |model, prompt| model.graphs_follow_the_page_table(&prompt.repeated(4400)))
+    on_cards(1, 8192, &[Kv::Fp8, Kv::Bf16], |_, model, prompt| model.graphs_follow_the_page_table(&prompt.repeated(4400)))
 }
 
-/// The small model with the 6-bit core, once with each of `formats`, and a request with snapshots at rows 1,000 and 2,100.
-fn on_cards(gpus: usize, formats: &[Kv], run: impl Fn(&mut Model<'_>, &Prompt) -> Result<()>) -> Result<()> {
+/// A request that goes on from a snapshot in main memory, through the prefix cache of the server, in every KV format that it takes:
+/// with the bytes of the source and the results of a request that computed all rows. What isn't copied or waited for is noticed.
+#[test]
+#[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
+fn a_snapshot_comes_back_from_main_memory() -> Result<()> {
+    on_cards(1, 4096, &[Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8, Kv::I4m, Kv::I4mRopeI8], comes_back)
+}
+
+/// The first layer's records are those of the format that was asked for, and no other format's: from prefill units and from decode
+/// steps, in full pages and in an open one.
+#[test]
+#[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
+fn every_format_stores_its_own_records() -> Result<()> {
+    let mut keys = None;
+    ensure!(record_tests::FORMATS[0] == Kv::Bf16, "the other formats are compared with BF16");
+    on_cards(1, 4096, &record_tests::FORMATS, |kv, model, prompt| {
+        let (slot, len) = (1, prompt.tokens.len());
+        model.prefilled(slot, len - DECODE, prompt)?;
+        model.decode(slot, len - DECODE, &prompt.tokens[len - DECODE..], DECODE, prompt)?;
+        if kv == Kv::Bf16 { keys = Some(model.keys(slot, len, true)?); }
+        let keys = keys.as_ref().context("no keys")?;
+        model.stores(kv, slot, len, true, keys)?;
+        if rehearsal() { return Ok(()); }
+        // An engine that was asked for another format and has this one is refused by the same check.
+        for asked in record_tests::FORMATS.into_iter().filter(|&asked| asked != kv) {
+            let error = format!("{:#}", model.stores(asked, slot, len, true, keys).err().with_context(|| format!("{kv} records instead of {asked} are not noticed"))?);
+            ensure!(error.contains(&format!("these are no {asked} records")), "{error}");
+            println!("  asked for {asked}: {error}");
+        }
+        Ok(())
+    })
+}
+
+/// The same on two cards, where every part lies on one of them. A format has the same places there as on one card, so two are enough.
+#[test]
+#[ignore = "requires what the test on one card does, and two CUDA GPUs"]
+fn two_cards_get_a_snapshot_back_from_main_memory() -> Result<()> {
+    on_cards(2, 4096, &[Kv::Fp8, Kv::I4RopeI8], comes_back)
+}
+
+/// Every format has the same copies to wait for, and all but those with open pages have the same parts, so not each of them makes all
+/// mistakes.
+fn comes_back(kv: Kv, model: &mut Model<'_>, prompt: &Prompt) -> Result<()> {
+    for (at, waits, faults) in [(1000, kv == Kv::Fp8, false), (2100, false, matches!(kv, Kv::Fp8 | Kv::I4m))] {
+        println!("from a snapshot at row {at}");
+        let prompt = Prompt { unit: prompt.unit, ..Prompt::text(prompt.tokens[..at + 200].to_vec()) };
+        model.comes_back(&prompt, at, waits, faults).with_context(|| format!("from a snapshot at row {at}"))?;
+    }
+    Ok(())
+}
+
+/// The server's counters of the routes hold what the router of a card chose for every row of both passes: in units, in decode
+/// steps of any size and with rejected drafts, then with decode steps as graphs.
+#[test]
+#[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
+fn the_counters_hold_the_routes_of_a_card() -> Result<()> {
+    on_cards(1, 4096, &[Kv::Fp8], |_, model, prompt| {
+        model.count(model.engine.lead().stream.device.library)?;
+        for graphs in [false, true] {
+            if graphs { model.record_graphs()?; }
+            model.prefilled(1, 1000, prompt)?;
+            model.rest(1, 1000, prompt, false)?;
+            model.counted()?;
+        }
+        Ok(())
+    })
+}
+
+/// The small model with the 6-bit core for `context` rows, once with each of `formats`, and a request with snapshots at rows 1,000
+/// and 2,100.
+fn on_cards(gpus: usize, context: usize, formats: &[Kv], mut run: impl FnMut(Kv, &mut Model<'_>, &Prompt) -> Result<()>) -> Result<()> {
     let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     let [encoded, _] = packages(&cfg, &folder)?;
     let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
     let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
-    let shape = StepShape { gpus, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 8192, sequences: 4 };
+    let shape = StepShape { gpus, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context, sequences: 4 };
     let view = CheckpointView::select(&encoded, CoreView::Original)?;
     let core = DenseCore::resolve(&testing::open(cfg.clone(), &view)?, &view, &manifest, &shape, precision)?;
     // On two cards the page in which a snapshot ends is on card 1, then on card 0.
@@ -1097,9 +1547,8 @@ fn on_cards(gpus: usize, formats: &[Kv], run: impl Fn(&mut Model<'_>, &Prompt) -
         println!("== {kv} KV");
         let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, &view)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &view, &core, &shape, precision)?;
-        let window = engine.window_pool(4)?;
-        let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)) };
-        run(&mut model, &prompt).with_context(|| format!("{kv} KV"))?;
+        let mut model = Model { exchanges: fixture.as_ref().map(|fixture| (fixture, &library)), ..Model::new(engine)? };
+        run(kv, &mut model, &prompt).with_context(|| format!("{kv} KV"))?;
         model.finish()?;
         println!("  {:.0?}", started.elapsed());
     }
@@ -1203,44 +1652,74 @@ fn engine<'a>(devices: &[Device<'a>], programs: &'a Programs<'a>, manifest: &Val
             step: shape.layout(cfg)?, pair: (gpus == 2).then(|| ContextLayout::new(cfg, &shape)).transpose()? })
     }).collect::<Result<_>>()?;
     let plan = Plan { precision, cache: CacheLayout::new(cfg, gpus, 4 * shape.context / PAGE / gpus, 4, UNIT)?, programs: &resolved,
-        decode_rows: DECODE, prefill_rows: UNIT, context: shape.context };
+        decode_rows: DECODE, prefill_rows: UNIT, context: shape.context, sequences: shape.sequences };
     Engine::new(programs, cfg.clone(), parts, plan, &(0..=13).collect::<Vec<_>>())
+}
+
+/// Of the file that `mini_bms.py` has made for these tests. Its description says in which environment it makes exactly this one.
+const BMS_RECORDS: &str = "4a5940877c7b57ef29cefc74b427517e363c8815e72871f86d7ce8f80c4b568e";
+
+/// Every layer of the reference with i4m records. i4m:i8 differs from it by less than the engine does, so it serves both, and
+/// [`Model::stores`] tells which of them the engine has. `check`: whether to
+/// read the whole file and compare it with [`BMS_RECORDS`].
+fn bms_records(folder: &Path, check: bool) -> Result<Reference> {
+    let path = folder.join("i4m.safetensors");
+    ensure!(path.exists(), "{} is missing: the reference with i4m records, which BMS formats are compared with. \
+        python/reference/families/glm54/mini_bms.py --mini {} makes it, and says where it is kept and in which environment it gets the right bytes",
+        path.display(), folder.display());
+    if check {
+        let mut hash = Sha256::new();
+        std::io::copy(&mut File::open(&path)?, &mut hash)?;
+        let found = format!("{:x}", hash.finalize());
+        ensure!(found == BMS_RECORDS, "{} is not the reference with i4m records that belongs to this test: its SHA-256 is {found}, not {BMS_RECORDS}", path.display());
+    }
+    Reference::open(&path)
+}
+
+#[test]
+fn a_missing_or_other_reference_with_bms_records_is_named() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let error = || format!("{:#}", bms_records(folder.path(), true).err().expect("a reference that is not there"));
+    for part in ["i4m.safetensors is missing", "mini_bms.py --mini"] { assert!(error().contains(part), "{}", error()); }
+    std::fs::write(folder.path().join("i4m.safetensors"), b"other")?;
+    // Of "other".
+    for part in ["d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa", BMS_RECORDS] { assert!(error().contains(part), "{}", error()); }
+    Ok(())
 }
 
 /// The planted mistake that [`Model::layers_alone`] can make.
 const SHIFTED: &str = "window-shifted-by-one-without-the-row-itself";
 
-/// Runs every layer alone and the whole model, and returns what the engine gets wrong. `shares`: whether those of the planted
+/// Runs every layer alone and the whole model, and returns what the engine gets wrong. `keys`: what the records of the KV format
+/// that was `asked` for must hold after every layer has run alone. `shares`: whether those of the planted
 /// mistakes judge, or are only printed.
-fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
+fn compare(engine: Engine<'_>, asked: Kv, keys: &Keys, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
-    let window = engine.window_pool(4)?;
-    let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: None };
+    let mut model = Model::new(engine)?;
     assert_eq!(model.layers, 13);
 
-    let mut check = Check::open(folder, saved)?;
+    let mut check = Check::open(folder, Some(saved.clone()))?;
+    if asked.is_bms() { check.records = Some(bms_records(folder, false)?); }
     let reference = Reference::open(&folder.join("reference.safetensors"))?;
     let total = prompt.tokens.len();
 
-    // Each layer from the reference's state.
-    model.engine.poison(poisoned())?;
-    for start in (0..total).step_by(prompt.unit) {
-        model.layers_alone(0, start..total.min(start + prompt.unit), prompt, &mut check, false)?;
-    }
+    model.all_alone(prompt, &mut check)?;
+    let stored = model.stores(asked, 0, total, false, keys);
     println!("each layer alone (all rows, worst row):");
     for (name, error) in &check.errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
     println!("share of each planted mistake:");
     for ((mistake, state), share) in &check.shares { println!("  {mistake} {state}: {:.4}", share.value()); }
 
     let run = model.whole(prompt)?;
-    model.whole_as_graphs(&run, prompt)?;
-    save(&check.saved, "whole", &run)?;
+    if !cfg.kv_cache.is_bms() { model.whole_as_graphs(&run, prompt)?; }
+    save(&saved, "whole", &run)?;
     let mut faults = check.faults();
+    faults.extend(stored.err().map(|error| format!("{error:#}")));
     if check.mistakes.iter().any(|(name, _)| name == SHIFTED) {
         // The same once more, but the engine makes this mistake.
-        let folder_of_it = check.saved.join("shifted");
+        let folder_of_it = saved.join("shifted");
         std::fs::create_dir_all(&folder_of_it)?;
-        let mut planted = Check::open(folder, folder_of_it)?;
+        let mut planted = Check::open(folder, Some(folder_of_it))?;
         planted.mistakes.retain(|(name, _)| name == SHIFTED);
         model.engine.poison(poisoned())?;
         model.window.release(0)?;
@@ -1312,7 +1791,7 @@ fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
     // Exactly half of the rows with the mistake.
     let half = [&sum(&mistaken, &rounding)[..4096], &sum(&wanted, &rounding)[4096..]].concat();
     for (found, faults) in [(sum(&wanted, &rounding), 0), (outlier, 0), (half, 1), (sum(&mistaken, &rounding), 1), (values(4, 1.0), 1)] {
-        let mut check = Check::open(dir.path(), tempfile::tempdir_in(dir.path())?.keep())?;
+        let mut check = Check::open(dir.path(), None)?;
         // In two parts, as units come.
         for rows in [0..1, 1..4] { check.add("hidden.03", rows.clone(), &found[rows.start * 2048..rows.end * 2048], 2048)?; }
         let found = check.faults();

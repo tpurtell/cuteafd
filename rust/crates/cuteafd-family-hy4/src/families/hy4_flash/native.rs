@@ -11,6 +11,7 @@ use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 
 pub use shared::{decode_to_bf16, DecodedOrder, Hy4HeadScratchSpec, Hy4NativeCore, Hy4NativeLinear, Hy4NativeScratch,
     HY4_FLASH_NATIVE_TAGS};
+pub(crate) use shared::Int8Decode;
 
 pub fn load_native_core<'a>(
     device: Device<'a>,

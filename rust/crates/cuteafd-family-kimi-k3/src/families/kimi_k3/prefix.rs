@@ -123,11 +123,13 @@ impl<'a> KimiPrefix<'a> {
         ensure!(page_bytes > 0, "Kimi prefix has no resident MLA pages");
         let copies = PrefixCopies::new(kda[0].stream.device.library, kda.iter().map(|bank| bank.readers().iter()
             .map(|reader| Reader { device: reader.device.id, stream: reader.raw }).collect()).collect())?;
+        if parity { PrefixCopies::pair([(&copies, 0, &[]), (&copies, 1, &[])])?; }
         let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(mla[0].format().is_bms(), kda[0].marks() > 0),
             page_rows: MLA_PAGE_ROWS, pages: mla[0].pages(), page_bytes,
             mark_bytes, draft_bytes: 0,
             rule: PREFIX_REUSE, mark_store: MarkStore::Arena,
             page_owners: if parity { cuteafd_engine::prefix::PageOwners::Parity } else { Default::default() }, draft_page_bytes: 0 };
+        copies.check_layout(&layout)?;
         let live = RefCell::new(vec![None; kda[0].slots()]);
         Ok(Self(Rc::new(Inner { kda, mla, cfg: cfg.clone(), context, layout, split, copies, live, draft: None })))
     }
@@ -204,7 +206,19 @@ impl<'a> KimiPrefix<'a> {
         let mut digest = Sha256::new();
         for rank in 0..self.0.kda.len() {
             let stream = &self.0.kda[rank].stream;
-            let mut buffers = self.live_buffers(rank, placement.slot)?;
+            let mut buffers = self.state_buffers(rank, placement.slot)?;
+            let bank = &self.0.mla[rank];
+            if let Some(open) = &bank.open {
+                // Mark capture clears stale rows. Only live BF16 staging participates in equality.
+                let rows = super::bms::rank_mark_live_len(placement.len, rank, bank.parity()) % MLA_PAGE_ROWS;
+                if rows > 0 {
+                    let slot = open.slot(placement.slot)?;
+                    let stride = open.layout.layer_bytes()?;
+                    for layer in 0..open.layout.layers {
+                        buffers.push(crate::shared::prefix::view(slot, layer * stride, rows * (stride / MLA_PAGE_ROWS))?);
+                    }
+                }
+            }
             for (index, &page) in placement.units.iter().enumerate() {
                 let rows = placement.len.saturating_sub(index * MLA_PAGE_ROWS).min(MLA_PAGE_ROWS);
                 if rows > 0 { buffers.extend(self.page_buffers(rank, page, rows)?); }
@@ -216,6 +230,17 @@ impl<'a> KimiPrefix<'a> {
             }
         }
         Ok(format!("{:x}", digest.finalize()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn poison_open_slot(&self, slot: usize) -> Result<()> {
+        self.drain().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        for bank in &self.0.mla {
+            let device = bank.stream.device;
+            let live = bank.open.as_ref().context("BMS open slot")?.slot(slot)?;
+            device.run(|| device.library.copy_h2d(live, &vec![0xa5; live.bytes]))?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1105,7 +1130,9 @@ mod tests {
             family.capture(MarkSlot(0), &original, 65).map_err(boxed)?;
             let events = fixture.events()?;
             assert!(!events[before..].contains('S'), "capture must use event joins, not compute drains");
-            assert_eq!(events[before..].matches('W').count(), 8);
+            // Per rank, one wait before and one after the copies for each reader: two lanes, on both GPUs for split pages (#1231).
+            let joins = if family.layout().page_owners == cuteafd_engine::prefix::PageOwners::Parity { 16 } else { 8 };
+            assert_eq!(events[before..].matches('W').count(), joins);
             assert!(family.capture(MarkSlot(0), &original, 64).is_err());
             assert!(family.capture(MarkSlot(1), &original, 65).is_err());
             for rank in 0..2 {
@@ -1138,7 +1165,7 @@ mod tests {
             let before = fixture.events()?.len();
             family.drain().map_err(boxed)?;
             let events = fixture.events()?;
-            assert_eq!(events[before..].matches('W').count(), 8,
+            assert_eq!(events[before..].matches('W').count(), joins,
                 "page release must join every exact reader even without a pending capture");
             assert_eq!(events[before..].matches('S').count(), 2);
             let actual = (0..2).flat_map(|rank| family.state_buffers(rank, 1).unwrap()).map(read).collect::<Result<Vec<_>>>()?;
@@ -1188,7 +1215,7 @@ mod tests {
             assert!(family.capture(MarkSlot(0), &original, 65).is_err());
             let events = fixture.events()?;
             assert!(!events[before..].contains('S'));
-            assert_eq!(events[before..].matches('W').count(), 4,
+            assert_eq!(events[before..].matches('W').count(), joins / 2,
                 "a failed copy must still order its queued work before every consumer");
             fixture.configure_pack(&library, 0, 0)?;
             family.drain().map_err(boxed)?;

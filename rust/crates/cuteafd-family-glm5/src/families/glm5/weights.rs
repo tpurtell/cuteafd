@@ -193,6 +193,19 @@ impl GlmLayer<'_> {
     pub fn is_native(&self) -> bool { !self.native.is_empty() }
 }
 
+#[cfg(test)]
+impl<'a> GlmLayer<'a> {
+    /// One GPU's half of a dense BF16 layer whose operands hold no values, for order tests on the stand-in library.
+    pub(super) fn stand_in(operand: impl Fn() -> Result<DeviceAllocation<'a>>) -> Result<Self> {
+        let names = ["input_norm", "w_qkv_a", "q_a_norm", "kv_a_norm", "w_q_b", "w_uk", "w_iq", "w_ik", "k_norm_w", "k_norm_b",
+            "w_uv", "w_o", "post_norm", "w_gate_up", "w_down"];
+        Ok(Self { dense: true, full_indexer: true, mlp_numerics: cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::CheckpointPrecision,
+            split: true, attention_split: true, attention_owner: None, attention_resident: true,
+            operands: names.into_iter().map(|name| Ok((name, operand()?))).collect::<Result<_>>()?,
+            native: HashMap::new(), native_projections: HashMap::new(), core: Default::default(), attention_native: Default::default() })
+    }
+}
+
 pub struct GlmWeights<'a> {
     pub layers: Vec<GlmLayer<'a>>,
     pub norm: DeviceAllocation<'a>,

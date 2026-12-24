@@ -562,6 +562,8 @@ class Plan:
         drafter_units = [u for u in adapter.units() if any(m.drafter for m in adapter.modules(u))]
         items, seen, sources = [], set(), set()
         for unit in adapter.units():
+            if getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit):
+                continue
             layer = unit_layer(adapter, unit, drafter_units)
             modules = adapter.modules(unit)
             native_stack = "mtp" if unit in drafter_units else "native"
@@ -632,6 +634,8 @@ class Plan:
         quantized_vision = resolved.quantized_vision
         items, seen, sources = [], set(), set()
         for unit in adapter.units():
+            if getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit):
+                continue
             layer = unit_layer(adapter, unit, drafter_units)
             modules = adapter.modules(unit)
             by_source = {m.source: m for m in modules if not m.expert}
@@ -807,20 +811,26 @@ def addendum(*, source, weights, provenance, family=None, reply_ref=None):
     return (canonical(document) + "\n").encode()
 
 
+def extend_addendum(document, **entries):
+    """``cuteafd.json`` with further entries, everything else as it is."""
+    if document.get("schema") != ADDENDUM_SCHEMA:
+        raise ValueError(f"the package has no {ADDENDUM_SCHEMA} addendum")
+    return (canonical({**document, **entries}) + "\n").encode()
+
+
 def attach_reply_ref(package, entry, sidecar):
     """Add a reply-reference sidecar to a finished FITQ 2.0 package: the file beside the base (in no index), the entry
     in ``cuteafd.json``. The base, its manifest and its signature do not change. The entry must bind to the package's
     source; the sidecar's header must match the entry (schema metadata, tensor geometry). No byte is hashed."""
     from . import fitq2_verify
+    from .mc_package import mc_manifest
     package = Path(package)
     document = json.loads((package / ADDENDUM).read_text())
-    if document.get("schema") != ADDENDUM_SCHEMA:
-        raise ValueError(f"{package} has no {ADDENDUM_SCHEMA} addendum")
+    data = extend_addendum(document, reply_ref=entry)
+    mc_manifest.validate_reply_ref(entry, document["source"])
     check = fitq2_verify.Check()
     fitq2_verify._reply_ref_header(check, Path(sidecar), entry)
     check.done("reply_ref sidecar")
-    data = addendum(source=document["source"], weights=document["base"]["weights_sha256"],
-                    provenance=document["provenance"], family=document.get("family"), reply_ref=entry)
     _write(package / entry["file"], Path(sidecar).read_bytes())
     _write(package / ADDENDUM, data)
     fsync_directory(package)
@@ -844,6 +854,11 @@ class Writer:
         mine = [f"{self.directory}/{filename}" for filename in plan.files]
         if [name for name in journal.planned if name.startswith(self.directory + "/")] != mine:
             raise ValueError("the journal was opened with a different file plan")
+        missing_assets = [asset for asset in adapter.assets if not (adapter.source.snapshot / asset).is_file()]
+        if missing_assets:
+            raise FileNotFoundError(
+                f"source snapshot {adapter.source.snapshot} is missing required package assets: {missing_assets}"
+            )
         source = adapter.source
         if not source.repo or not source.revision:
             raise ValueError("a package needs its pinned source repository and revision")
@@ -1121,7 +1136,9 @@ class Writer:
         """Indexes, config, manifest, per-module errors, assets, the reply-reference sidecar, and ``cuteafd.json``
         last. Idempotent. ``reply_ref``: the pass's ``(manifest entry, sidecar path)``, or None."""
         journal, plan, adapter = self.journal, self.plan, self.adapter
-        if not adapter.complete or journal.sealed != plan.units:
+        sealed = [u for u in journal.sealed
+                  if not (getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(u))]
+        if not adapter.complete or sealed != plan.units:
             raise ValueError("only a complete pass over every unit becomes a package")
         committed = journal.committed()
         if {f: committed[f"{self.directory}/{f}"] for f in plan.files} != plan.sizes:

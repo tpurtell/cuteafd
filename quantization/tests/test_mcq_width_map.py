@@ -1072,7 +1072,15 @@ def test_e2e_width_map_mixed_dense_experts_int8row_vision_exact_hessians_and_res
     subnormal_shard = bytearray(orig_shard)
     subnormal_shard[scale_start:scale_start + 2] = struct.pack("<H", 0x0001)  # positive subnormal FP16 (2^-24)
     scale_path.write_bytes(subnormal_shard)
+    orig_manifest = (patch_dir / fitq2.MANIFEST).read_bytes()
+    sub_manifest = json.loads(orig_manifest)
+    h_sub = hashlib.sha256()
+    h_sub.update(fitq2_verify._read_part(patch_dir, shards[emb_rec["shard"]], emb_rec["parts"]["scale"]))
+    h_sub.update(fitq2_verify._read_part(patch_dir, shards[emb_rec["shard"]], emb_rec["parts"]["u8"]))
+    sub_manifest["meta"]["tensor_sha256"][emb_name] = h_sub.hexdigest()
+    (patch_dir / fitq2.MANIFEST).write_text(json.dumps(sub_manifest))
     assert fitq2_verify.verify(patch_dir, name=pkg_name, fork_decode=fitq2_verify.fork_decoder())["status"] == "passed"
+    (patch_dir / fitq2.MANIFEST).write_bytes(orig_manifest)
     for bad_bits in (0x0000, 0x8000, 0x8001, 0xBC00, 0x7C00, 0x7E00):
         bad_shard = bytearray(orig_shard)
         bad_shard[scale_start:scale_start + 2] = struct.pack("<H", bad_bits)

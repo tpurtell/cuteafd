@@ -217,9 +217,21 @@ fn serve_loop(
     let eos = eos_token(&args.snapshot)?;
     let mut ready = Some(ready);
     // The mark arena is allocated before local experts fill the device.
+    let host_total = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()
+        .map_or(u64::MAX, |(total, _)| total);
     let arena = |engine: &super::engine::Engine<'_>| -> Result<usize> {
         let (budget_mark, physical_mark) = Dsv4Prefix::mark_geometry_of(engine)?;
-        Ok(mark_slots(engine, &prefix, budget_mark) * physical_mark)
+        let host_active = prefix.host_tier_active(
+            cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: 512,
+                page_bytes: 1,
+                mark_bytes: budget_mark as u64,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+            },
+            host_total,
+        );
+        Ok(mark_slots(engine, &prefix, budget_mark, host_active) * physical_mark)
     };
     let result = with_engine(&loaded, &args, Some(&prefix), arena, |engine, transports, runtime, host_config| {
         if engine.skip_routed {
@@ -597,8 +609,8 @@ fn speculative_step(
 }
 
 /// Host staging slots, or legacy retention when this layout cannot use the host tier.
-fn mark_slots(engine: &super::engine::Engine<'_>, args: &PrefixArgs, mark: usize) -> usize {
-    let mut rule = args.mark_rule(engine.shape.sequences);
+fn mark_slots(engine: &super::engine::Engine<'_>, args: &PrefixArgs, mark: usize, host_active: bool) -> usize {
+    let mut rule = args.mark_rule_with_host(engine.shape.sequences, host_active);
     rule.host = cuteafd_loader_deepseek::placement::families::deepseek_v4::host_marks_enabled(
         engine.ranks(), engine.context_kv(), rule.host);
     rule.slots(mark)
@@ -611,7 +623,7 @@ fn prefix_cache<'e, 'a>(engine: &'e super::engine::Engine<'a>, args: &PrefixArgs
     anyhow::ensure!(args.prefix_partial == Toggle::Off,
         "DeepSeek V4 restores exact snapshots only (window and compressor state)");
     let entries = args.prefix_cache_entries;
-    let family = Dsv4Prefix::new(engine, |mark| mark_slots(engine, args, mark))?;
+    let family = Dsv4Prefix::new(engine, |mark| mark_slots(engine, args, mark, host_config.is_some()))?;
     // The pinned host tier copies through registered `Regions` (1 or 2 GPUs); a heads split keeps
     // its (replicated) state on both GPUs, so it keeps device-resident snapshots only. Under
     // context each unit's C4 pages come from their owner and the replicated bytes from GPU0.

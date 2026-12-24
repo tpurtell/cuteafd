@@ -473,7 +473,7 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
         ensure!(args.prefix_partial == Toggle::Off, "Muse restores exact frontiers only");
         let family = MusePrefix::new(self.cfg, self.ranks, &self.streams, self.slots as u64, self.pages,
-            args.mark_rule(lanes).slots(super::prefix::mark_bytes_with_formats(self.cfg, self.ranks.len(),
+            args.mark_rule_with_host(lanes, self.host_prefix_bytes > 0).slots(super::prefix::mark_bytes_with_formats(self.cfg, self.ranks.len(),
                 self.ranks[0].kv.full_format, self.ranks[0].kv.sliding_format)?))?;
         let layout = family.layout();
         // The host tier copies the registered record pools and mark arenas.

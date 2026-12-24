@@ -719,12 +719,21 @@ def test_release_requires_the_glm54_programs(tmp_path: Path, monkeypatch) -> Non
     assert one["programs"] == ["dense_trellis_k6", "glm54"] and not one["context_split"]
     assert two["programs"] == ["dense_trellis_k6", "glm54", "glm54_tp2"] and two["context_split"]
 
-    cores = [f"trellis_glm54_{shape}_fitq_plain8_k8_a8_decode" for shape in "xy"]
-    stack = dict(input_program="in_a8_decode", core_program="trellis_glm54_stack_a8_decode", output_program="out")
-    dense = {"fitq_abi": 1, "a8_decode_stacks": [stack], "row_policies": [
-        {"shape": f"glm54_{shape}", "codebook": "fitq_plain8", "a8_decode_input": "in_a8_decode",
-         "a8_decode_program": core} for shape, core in zip("xy", cores)]}
-    decode = [*stack.values(), *cores, *(name + "_live" for name in ("in_a8_decode", *cores))]
+    # Every matrix and stack that the family needs, as the release check reads them from the exporter's tables.
+    need = one["fitq_dense_int8_decode"]["glm54"]
+    row_policies = [
+        {"shape": f"glm54_{n}", "input_features": k, "output_features": width, "sharded_side": side, "bits": bits,
+         "codebook": book, "a8_decode_input": f"in_{k}_{book}", "a8_decode_program": f"trellis_glm54_{n}_a8_decode",
+         "output_program": f"out_{width}"} for n, (k, width, side, bits, book) in enumerate(need["matrices"])]
+    stacks = [
+        {"input_features": k, "output_widths": widths, "bits": bits, "codebook": book, "input_program": f"in_{k}_{book}",
+         "core_program": f"trellis_glm54_stack_{n}_a8_decode", "output_program": f"out_stack_{n}"}
+        for n, (k, widths, bits, book) in enumerate(need["stacks"])]
+    dense = {"fitq_abi": 1, "a8_decode_stacks": stacks, "row_policies": row_policies}
+    exact = {row[key] for row in row_policies for key in ("a8_decode_input", "a8_decode_program")}
+    exact |= {stack[key] for stack in stacks for key in ("input_program", "core_program", "output_program")}
+    exact |= {row["output_program"] for row in row_policies}
+    decode = sorted(exact | {name + "_live" for name in exact})
     programs = [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in decode]
     programs += [{"family": "glm54", "name": "glm54_norm", "op": "norm"},
                  {"family": "glm54", "name": "glm54_topk", "op": "scored_index_topk"},
@@ -747,7 +756,7 @@ def test_release_requires_the_glm54_programs(tmp_path: Path, monkeypatch) -> Non
     with pytest.raises(ValueError, match="missing context-split programs"):
         check(two, "glm54_topk")
     for name in decode:
-        with pytest.raises(ValueError, match="glm54 FITQ dense"):
+        with pytest.raises(ValueError, match=r"need: glm54 \(\d+\): "):
             check(one, "dense_trellis_k6_" + name)
     programs = [program for program in programs if program["family"] != "glm54"]
     with pytest.raises(ValueError, match="missing program families .'glm54'"):

@@ -15,7 +15,7 @@
 //!   excludes KV-cache capacity and coordinator serving overhead, which remain gated on
 //!   `#1061` and coordinator KV-pool admission).
 
-use super::{check_draft_target, engine, weights::fitq2_mtp::{DraftExecution, mount_load}, EngineArgs};
+use super::{check_draft_target, engine, weights::fitq2_mtp::DraftExecution, EngineArgs};
 use crate::shared::{
     experts::{
         rtx::exl3::fitq2::RtxRoutedPreflight,
@@ -939,19 +939,8 @@ pub struct Fitq2AdmittedHost {
 pub(super) fn draft_load_staging(
     plan: &cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative,
 ) -> Result<cuteafd_loader_placement::placement::planner::Sequential> {
-    use cuteafd_loader_placement::{
-        formats::fitq2::dense_batch_peak_transient_bytes,
-        placement::planner::Sequential,
-    };
-    let reader = mount_load(plan)?;
-    let reader_bytes = reader.pinned_source.checked_add(reader.full_row_cache)
-        .and_then(|n| n.checked_add(reader.pinned_tables))
-        .context("MTP dense reader size overflow")?;
-    let members = [
-        ("dense", dense_batch_peak_transient_bytes(plan.dense())?),
-        ("reader", reader_bytes),
-        ("routed", plan.routed.transient_expert_staging_bytes),
-    ].into_iter().filter(|(_, bytes)| *bytes > 0).map(|(name, bytes)| {
+    use cuteafd_loader_placement::placement::planner::Sequential;
+    let members = plan.staging_bytes()?.into_iter().filter(|(_, bytes)| *bytes > 0).map(|(name, bytes)| {
         Allocation::buffer(
             format!("qwen.host.fitq2.mtp.{name}"),
             Location::HOST,
@@ -981,9 +970,10 @@ pub fn admit_fitq2_host_memory(
     pool_tokens: usize,
     max_context: usize,
     draft: Option<Fitq2HostDraft<'_>>,
+    push: Option<&super::fitq2_weights::dense_push::StartupPush<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
     let (total, available) = host_memory_before_process()?;
-    admit_fitq2_host_memory_with_sample(
+    assess_fitq2_host(
         args,
         cfg,
         checkpoint,
@@ -992,6 +982,7 @@ pub fn admit_fitq2_host_memory(
         max_context,
         HostMemory { total, available },
         draft,
+        push,
     )
 }
 
@@ -1012,6 +1003,21 @@ pub fn admit_fitq2_host_memory_with_sample(
     max_context: usize,
     memory: HostMemory,
     draft: Option<Fitq2HostDraft<'_>>,
+) -> Result<Fitq2AdmittedHost> {
+    assess_fitq2_host(args, cfg, checkpoint, live_fitq2, pool_tokens, max_context, memory, draft, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assess_fitq2_host(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    checkpoint: &Checkpoint,
+    live_fitq2: &OpenedFitq2,
+    pool_tokens: usize,
+    max_context: usize,
+    memory: HostMemory,
+    draft: Option<Fitq2HostDraft<'_>>,
+    push: Option<&super::fitq2_weights::dense_push::StartupPush<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
     let native_mtp = match draft {
         Some(Fitq2HostDraft::NativeMtp(mtp)) => Some(mtp),
@@ -1158,13 +1164,12 @@ pub fn admit_fitq2_host_memory_with_sample(
 
     // Charge #1061 transient coordinator weight-staging peak during Phase::Load (released
     // before target KV / warmup / ready).
-    let load_staging_peak_bytes = live_fitq2
-        .staging
-        .rtx_accounting
-        .iter()
-        .map(|a| a.peak_transient_staging_bytes)
-        .max()
-        .unwrap_or(0);
+    // Mounted uploads are serial. Both push ranks receive concurrently.
+    let load_staging_peak_bytes = match push {
+        Some(group) => group.staging_bytes()?,
+        None => live_fitq2.staging.rtx_accounting.iter()
+            .map(|a| a.peak_transient_staging_bytes).max().unwrap_or(0),
+    };
     if load_staging_peak_bytes > 0 {
         facts.allocations.push(Allocation::buffer(
             "qwen.host.fitq2.load_staging",
@@ -1384,10 +1389,14 @@ pub(super) mod tests {
             &live.catalog, &live.topology, None, args.fitq_prefill, Some(&manifest), live.spark_reply,
         )?;
         let draft = DraftExecution::plan(draft_view, plan, &manifest, live.topology.bound_rows(), live.topology.decode)?;
+        let workspace = plan.installed_workspace(&manifest, &live.topology)?;
+        assert_eq!(workspace, draft.workspace(), "offline TP1 sizing must match runtime binding");
         let memory = Fitq2DraftMemory {
-            plan, workspace: draft.workspace(),
-            // The generated stage programs declare no scratch.
-            prefill_scratch: (0, 0),
+            plan, workspace,
+            prefill_scratch: cuteafd_loader_qwen4::families::qwen4::qwen4_moe_step_scratch_from_manifest(
+                &kit, false, live.topology.decode_rows, live.topology.prefill_rows,
+                args.kv_format, None, true, false,
+            )?,
         };
         let total = 96u64 << 30;
         let (ctx, code) = fitq2_rtx_modeled_startup_bytes(total, 2, 0);
@@ -1462,7 +1471,7 @@ pub(super) mod tests {
         let staging = draft_load_staging(plan)?;
         assert_eq!(staging.members.len(), 2 + usize::from(!plan.dense().is_empty()));
         assert!(staging.members.iter().all(|a| a.lifetime == Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }));
-        let reader = mount_load(plan)?;
+        let reader = plan.mount_load()?;
         let read_bytes = reader.pinned_source + reader.full_row_cache + reader.pinned_tables;
         let dense_bytes = cuteafd_loader_placement::formats::fitq2::dense_batch_peak_transient_bytes(plan.dense())?;
         let routed_bytes = plan.routed.transient_expert_staging_bytes;
@@ -1471,6 +1480,15 @@ pub(super) mod tests {
                 .map(|m| m.bytes), (expected > 0).then_some(expected));
         }
         assert_eq!(staging.peak(), dense_bytes.max(read_bytes).max(routed_bytes));
+
+        // This two-card target still has every TP2 program. Losing a single
+        // draft capacity must refuse the independent TP1 workspace.
+        let package = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(plan.programs.bits());
+        let path = package_root_beside(&manifest, &package)?.join("rtx-tp1")
+            .join(workspace.policy.export(1)).join("v41_exl3.json");
+        fs::remove_file(&path)?;
+        let err = plan.installed_workspace(&manifest, &live.topology).unwrap_err();
+        assert!(format!("{err:#}").contains(&path.display().to_string()), "{err:#}");
         Ok(())
     }
 
@@ -1529,49 +1547,57 @@ pub(super) mod tests {
 
     #[test]
     fn qwen4_fitq2_startup_1_2_4_8_sparks_and_1_2_rtx_across_all_target_pairs() -> Result<()> {
-        // Test all required Ask #333 mixes, flat half-steps, and legacy Q pair.
+        // Test all required Ask #333 mixes, flat half-steps, and legacy Q pair (with Spark A8
+        // shipped -> INT8 under auto, plus a no-Spark-A8 fallback check -> Exact under auto).
         let cases: &[(&str, Qwen4Fitq2FixtureSpec, [usize; 2], bool, Policy)] = &[
             (
                 "3bpw fq2p5+fq3p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
                 QWEN4_FITQ2_3BPW_PAIR,
+                true,
+                Policy::Int8, // #1194: native gated Q-pair auto -> Spark INT8 when shipped
+            ),
+            (
+                "3bpw fq2p5+fq3p5 (no Spark A8 fallback)",
+                Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+                QWEN4_FITQ2_3BPW_PAIR,
                 false,
-                Policy::Exact, // #31367: general FITQ pair auto -> Spark A16
+                Policy::Exact,
             ),
             (
                 "4bpw fq3p5+fq4p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
                 QWEN4_FITQ2_4BPW_PAIR,
-                false,
-                Policy::Exact,
+                true,
+                Policy::Int8,
             ),
             (
                 "flat 3.5 fq3p5",
                 Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5),
                 QWEN4_FITQ2_FLAT_3P5_PAIR,
-                false,
-                Policy::Exact,
+                true,
+                Policy::Int8,
             ),
             (
                 "3.25bpw fq3+fq3p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3P25_PAIR),
                 QWEN4_FITQ2_3P25_PAIR,
-                false,
-                Policy::Exact,
+                true,
+                Policy::Int8,
             ),
             (
                 "3.75bpw fq3p5+fq4",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3P75_PAIR),
                 QWEN4_FITQ2_3P75_PAIR,
-                false,
-                Policy::Exact,
+                true,
+                Policy::Int8,
             ),
             (
                 "legacy fq2+fq3",
                 Qwen4Fitq2FixtureSpec::for_pair([FITQ_FQ2, FITQ_FQ3]),
                 [FITQ_FQ2, FITQ_FQ3],
                 true,
-                Policy::Int8, // #31367: legacy Q pair preserves Spark A8 when shipped
+                Policy::Int8,
             ),
         ];
 
@@ -1710,7 +1736,9 @@ pub(super) mod tests {
         std::fs::create_dir(&layouts)?;
         assert!(format!("{:#}", start("auto").unwrap_err()).contains("m16-a8-decode/v41_exl3.json"));
         std::fs::remove_dir(&layouts)?;
-        assert_eq!(start("auto")?, "exact");
+        let error = format!("{:#}", start("auto").unwrap_err());
+        assert!(error.contains("only some of the INT8 decode programs") && error.contains("m16-a8-decode"), "{error}");
+        assert_eq!(start("exact")?, "exact");
         Ok(())
     }
 
@@ -3395,6 +3423,29 @@ pub(super) mod tests {
                 "{label}: pinned logits overrun must fail"
             );
 
+            if *expected_rtx == 2 && *expected_sparks > 0 {
+                use super::super::fitq2_weights::dense_push::{StartupPush, validate_qualification};
+                assert!(validate_qualification(&live.topology, false).is_err());
+                crate::shared::placement::fitq2_fixture::mark_namespace(snap_dir.path())?;
+                let pushed = prepare_fitq2_execution_gate(
+                    &args, &cfg, live.view.clone(), MountMode::PushGroup, &[188, 188],
+                )?;
+                assert_eq!(pushed.topology.onboard_layers, 0);
+                validate_qualification(&pushed.topology, false)?;
+                assert!(validate_qualification(&pushed.topology, true).is_err());
+                let push = StartupPush::plan(&pushed)?;
+                let assess = |available| assess_fitq2_host(
+                    &args, &cfg, &checkpoint, &pushed, pool_tokens, max_context,
+                    HostMemory { total: ample_host.total, available }, None, Some(&push),
+                );
+                let host = assess(ample_host.available)?;
+                assert_eq!(host.load_staging_peak_bytes, push.staging_bytes()?);
+                let exact = ample_host.reserve() + host.peak_required_bytes;
+                assess(exact)?;
+                let err = assess(exact - 1).unwrap_err();
+                assert!(format!("{err:#}").contains("coordinator host admission refused launch"));
+            }
+
             // Host budget boundary: reserve + peak succeeds; reserve + peak - 1 fails closed!
             let reserve_bytes = ample_host.reserve();
             let exact_avail = reserve_bytes + admitted.peak_required_bytes;
@@ -5066,8 +5117,15 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
 
+        // The slot fixture has routed INT8 programs but no dense INT8 bank.
+        let auto = make_args(snap.path(), &manifest, &["--local-experts"])?;
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let err = prepare_fitq2_execution_gate(&auto, &cfg, view, MountMode::DirectMount, &[188]).err()
+            .context("auto accepted an incomplete INT8 bank")?;
+        assert!(format!("{err:#}").contains("only some of the INT8 decode programs"), "{err:#}");
+
         // 1 RTX, all layers local.
-        let args = make_args(snap.path(), &manifest, &["--local-experts"])?;
+        let args = make_args(snap.path(), &manifest, &["--local-experts", "--exl3-decode", "exact"])?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         let (catalog, topology) = validate_qwen4_fitq2_cli_and_catalog(&args, &cfg, &view, MountMode::DirectMount)?;
         assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }));

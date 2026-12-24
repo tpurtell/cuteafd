@@ -927,6 +927,12 @@ impl Rejection {
     }
     fn retry(mut self) -> Self { self.retry = true; self }
     fn bad(message: impl ToString) -> Self { Self::new(StatusCode::BAD_REQUEST, message) }
+    fn visual_media(error: anyhow::Error) -> Self {
+        match error.downcast_ref::<media::glimmer::DecoderUnavailable>() {
+            Some(reason) => Self::unavailable(reason),
+            None => Self::bad(error),
+        }
+    }
     fn unavailable(message: impl ToString) -> Self { Self::new(StatusCode::SERVICE_UNAVAILABLE, message) }
     /// Structured terminal-engine `503 Service Unavailable` matching `health::require_ready`
     /// (`{"status":"unavailable","reason":"..."}`) for chat while exposing `SERVICE_UNAVAILABLE`
@@ -1791,7 +1797,7 @@ async fn prepare_media(profile: &ModelProfile, decoder: &images::ImageDecoder, w
             }
         }).await {
             Ok(Ok(prepared)) => prepared,
-            Ok(Err(message)) => return Err(Rejection::bad(message)),
+            Ok(Err(message)) => return Err(Rejection::visual_media(message)),
             Err(message) => return Err(Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, message)),
         }
     };

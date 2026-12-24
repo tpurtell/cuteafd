@@ -77,15 +77,6 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     };
     // GPU marks follow the shared prefix rule: host-tier retention keeps only staging slots.
     let mark_bytes = crate::placement::families::muse_spark::total_mark_bytes(cfg, gpus, opts.muse_kv);
-    let mark_slots = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots,
-        opts.mimo_prefix_entries, mark_bytes,
-        opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)));
-    if opts.host_cache_bytes == Some(0) {
-        memory.notes.push(format!("Muse host prefix tier off: retains {mark_slots} exact prefix marks; \
-            {} B/mark across {gpus} GPU(s), device mark budget {} B{}",
-            mark_bytes, opts.mimo_prefix_mark_bytes,
-            if opts.prefix_slots.is_some() { " (explicit slot override)" } else { "" }));
-    }
     let onboard = opts.resolve_onboard(catalog.routed_experts().routed_layers()).unwrap_or(Onboard::Auto);
     let manifest_path = opts.workspace_manifest.as_deref().or_else(|| {
         let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
@@ -189,6 +180,24 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     let host = shared::HostInput { total, available, reserve: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR,
         prefix_bytes: opts.host_cache_bytes, prefix_entries: opts.mimo_prefix_entries,
         media_bytes: opts.media_cache_bytes, device_sampling: true };
+    let host_quota = match host.quotas_for_layout(cfg, context, slots, &cache) {
+        Ok(quota) => quota,
+        Err(error) => {
+            report.refuse_placement(format!("Muse Spark joint admission refused: {error}"),
+                "Set HOST_CACHE_BYTES to at least the required minimum, or to 0 to turn it off.");
+            return memory;
+        }
+    };
+    let host_active = host_quota.prefix_bytes > 0;
+    let mark_slots = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots,
+        opts.mimo_prefix_entries, mark_bytes,
+        opts.mimo_prefix_mark_bytes, host_active));
+    if !host_active {
+        memory.notes.push(format!("Muse host prefix tier off: retains {mark_slots} exact prefix marks; \
+            {} B/mark across {gpus} GPU(s), device mark budget {} B{}",
+            mark_bytes, opts.mimo_prefix_mark_bytes,
+            if opts.prefix_slots.is_some() { " (explicit slot override)" } else { "" }));
+    }
     // Even a typed placement refusal carries the requested encoder facts.
     for (component, mode, bytes) in [(Component::Vision, report.vision, media.vision_bytes),
         (Component::Audio, report.audio, media.audio_bytes)] {

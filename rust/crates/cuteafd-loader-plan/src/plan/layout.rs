@@ -2072,8 +2072,15 @@ pub fn charge_host(report: &mut PlanReport, options: &LayoutOptions, input: &sup
             selected_host_geometry(report, options, checkpoint, model, input)).and_then(|(geometry, context, concurrency)| {
             let chunk = geometry.chunk_bytes();
             let bytes = geometry.resolve(options.host_cache_bytes, context, concurrency, total, chunk)
-                .with_context(|| format!("invalid host snapshot geometry {geometry:?}, context {context}, concurrency {concurrency}"))?;
-            ensure!(bytes > 0, "host prefix quota resolves to zero; use a positive quota or explicitly disable host retention");
+                .map_err(|error| match error {
+                    cuteafd_core::prefix::HostCacheQuotaError::InvalidGeometry => anyhow::anyhow!(
+                        "invalid host snapshot geometry {geometry:?}, context {context}, concurrency {concurrency}: {error}"
+                    ),
+                    other => anyhow::Error::new(other),
+                })?;
+            if bytes == 0 {
+                return Ok::<_, anyhow::Error>(0);
+            }
             if let Some(f) = input.family() {
                 f.validate_host_quota(geometry, bytes, geometry.unit_rows.min(context))?;
             }
@@ -2093,11 +2100,19 @@ pub fn charge_host(report: &mut PlanReport, options: &LayoutOptions, input: &sup
             Err(error) => {
                 report.fits = false;
                 report.placement_supported = false;
-                report.hints.push(super::Hint {
-                    what: format!("{family} host prefix cache unsupported (requested {}): {error:#}",
-                        options.host_cache_bytes.map_or_else(|| "auto bytes".into(), |n| format!("{n} bytes"))),
-                    how: "Add exact retained page and mark geometry and a host restore implementation for this family/shape, or disable the host tier with --host-cache-bytes 0.".into(),
-                });
+                let (what, how) = match error.chain().find_map(|cause| cause.downcast_ref::<cuteafd_core::prefix::HostCacheQuotaError>()) {
+                    Some(cuteafd_core::prefix::HostCacheQuotaError::TooSmall { min_bytes, .. }) => (
+                        format!("{family} host prefix cache refused: {error:#}"),
+                        format!("Set HOST_CACHE_BYTES to at least {}, or to 0 to turn it off.",
+                            cuteafd_core::prefix::format_host_cache_bytes(*min_bytes)),
+                    ),
+                    _ => (
+                        format!("{family} host prefix cache unsupported (requested {}): {error:#}",
+                            options.host_cache_bytes.map_or_else(|| "auto bytes".into(), |n| format!("{n} bytes"))),
+                        "Add exact retained page and mark geometry and a host restore implementation for this family/shape, or disable the host tier with --host-cache-bytes 0.".into(),
+                    ),
+                };
+                report.hints.push(super::Hint { what, how });
                 options.host_cache_bytes.unwrap_or(0)
             }
         }

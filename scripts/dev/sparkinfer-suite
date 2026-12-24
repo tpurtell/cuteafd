@@ -100,7 +100,7 @@ source_hash=$(cd "$source" && find . -type f ! -name '*.pyc' ! -path './.git/*' 
 inputs=$(
   printf 'HF_HOME=%s\n' "$(printf '%s' "$hf_home" | sha256sum | cut -c1-16)"
   while IFS='=' read -r name value; do
-    [[ "$name" != CUTEAFD_SOURCE_ROOT ]] || continue
+    [[ "$name" != CUTEAFD_SOURCE_ROOT && "$name" != CUTEAFD_DEV_MEMORY ]] || continue
     [[ "$name" =~ ^(CUTEAFD|B12X)_[A-Z0-9_]+$ || " ${extra_env[*]} " == *" $name "* ]] || continue
     printf '%s=%s\n' "$name" "$(printf '%s' "$value" | sha256sum | cut -c1-16)"
   done < <(env | sort)
@@ -120,7 +120,7 @@ echo "$provenance" > "$out/state/provenance.txt"
 mv "$out/state/files.new" "$out/state/files.txt"
 cp "$repo_root/scripts/dev/sparkinfer-suite-runner.sh" "$out/state/runner.sh"
 case "$gpu" in all) gpus=all ;; *) gpus="device=$gpu" ;; esac
-args=(--rm --init --gpus "$gpus" -u "$(id -u):$(id -g)"
+args=(--rm --init --gpus "$gpus" -u "$(id -u):$(id -g)" "${CUTEAFD_CONTAINER_ARGS[@]}"
   -e USER="$(id -un)" -e LOGNAME="$(id -un)" -e HOME=/tmp
   -e PYTHONPATH=/work:/workspace/cuteafd/third_party/transformers/src
   -e CUTEAFD_SOURCE_ROOT=/workspace/cuteafd
@@ -131,7 +131,7 @@ fi
 # Checkpoint, fixture and vendor paths the tests read by name: pass each one
 # through and mount it read-only when it is a path on this host.
 while IFS='=' read -r name value; do
-  [[ "$name" != CUTEAFD_SOURCE_ROOT ]] || continue
+  [[ "$name" != CUTEAFD_SOURCE_ROOT && "$name" != CUTEAFD_DEV_MEMORY ]] || continue
   [[ "$name" =~ ^(CUTEAFD|B12X)_[A-Z0-9_]+$ || " ${extra_env[*]} " == *" $name "* ]] || continue
   args+=(-e "$name=$value")
   [[ "$value" == /* && -e "$value" ]] && args+=(-v "$value:$value:ro")
@@ -141,6 +141,9 @@ if [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   peerswarm_ephemeral_admit "$suite_memory_cap" "${CUTEAFD_DEV_MEMORY:-}" || exit 2
   suite_memory_cap="$PEERSWARM_ADMITTED_CAP"
   args+=("${PEERSWARM_RECEIPT_ARGS[@]}" "${PEERSWARM_EPHEMERAL_ARGS[@]}" --memory "$suite_memory_cap" --memory-swap "$suite_memory_cap")
+else
+  suite_memory_cap="$(cuteafd_unmanaged_container_memory "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
+  args+=(--memory "$suite_memory_cap" --memory-swap "$suite_memory_cap")
 fi
 status=0
 docker run "${args[@]}" "$image" bash /out/state/runner.sh /out/state/files.txt "$workers" "$timeout_s" || status=$?

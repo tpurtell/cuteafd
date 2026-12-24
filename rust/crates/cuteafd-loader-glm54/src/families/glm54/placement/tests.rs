@@ -1,5 +1,5 @@
 use super::*;
-use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, step::pinned_tables,
+use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, programs::Purpose, step::pinned_tables,
     testing::{self, exported_scratch, INDEX_PREFILL_SCRATCH}, Catalog, Launch};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}, fitq_decode, fitq_prefill};
@@ -56,7 +56,7 @@ impl Case {
         let package = package(self.code);
         let mut catalog = package.catalog.clone();
         catalog.cfg = catalog.cfg.with_kv_cache(self.kv);
-        let request = LaunchRequest { programs: &package.programs, sms: &[188, 188][..self.gpus], sparks: self.sparks, decode_rows: 64,
+        let request = LaunchRequest { purpose: Purpose::Serve, programs: &package.programs, sms: &[188, 188][..self.gpus], sparks: self.sparks, decode_rows: 64,
             prefill_rows: 2752, waves: if self.sparks == 0 { 1 } else { 3 }, context: self.context, sequences: self.sequences,
             prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO };
         let view = package.checkpoint.view.as_ref().unwrap();
@@ -469,4 +469,98 @@ fn a_gap_in_the_layers_on_the_cards_is_named() {
     }
     placement.tp2 = Some(Tp2Range { first: 3, layers: 30, peak_bytes: [0; 2] });
     assert!(placement.summary().contains("halves ([3, 4, 26, 27, "), "{}", placement.summary());
+}
+
+#[test]
+fn draft_and_bridge_owners_use_aligned_physical_names() {
+    let (_, Admitted { solved: local, .. }) = admitted(Case { gpus: 1, sparks: 4, ..CASE });
+    let local_owners = owners(&local);
+    assert!(local_owners.contains_key("glm54/draft/0"));
+    assert!(local_owners.contains_key("glm54.draft.workspace.h"));
+    assert!(local_owners.contains_key("glm54.draft.mask_row"));
+    assert!(!local_owners.keys().any(|id| id.starts_with("glm54.draft.bridge.")));
+
+    let (inputs, Admitted { solved: remote, .. }) = admitted(Case { gpus: 2, sparks: 4, ..CASE });
+    let remote_owners = owners(&remote);
+    assert!(remote_owners.contains_key("glm54/draft/1"));
+    assert!(!remote_owners.contains_key("glm54/draft/0"));
+    for leaf in ["taps", "ids", "input", "hidden", "logits", "head_workspace"] {
+        assert!(remote_owners.contains_key(format!("glm54.draft.bridge.{leaf}").as_str()), "missing bridge {leaf}");
+    }
+    for gpu in 0..2 {
+        for leaf in ["recv.0", "recv.1", "recv.2", "recv.3", "control", "abort"] {
+            assert_eq!(remote_owners[format!("glm54.draft.bridge.exchange.{gpu}.{leaf}").as_str()], 256);
+        }
+    }
+    let bridge_planned: u64 = remote_owners.iter()
+        .filter(|(id, _)| id.starts_with("glm54.draft.bridge."))
+        .map(|(_, bytes)| *bytes)
+        .sum();
+    let bridge_expected: u64 = inputs.draft.as_ref().unwrap().drafter.bridge.iter().map(|d| d.bytes).sum();
+    assert_eq!(bridge_planned, bridge_expected);
+}
+
+/// Item #1256: GLM-5.4 delegates host prefix cache quota validation and mark-slot derivation to
+/// `HostCacheGeometry::resolve`: `0` disables cleanly with full device-budgeted marks, undersized
+/// explicit quotas refuse with the exact minimum and `0` hint, the minimum is accepted with 2
+/// staging slots, and small-host `Auto` disables cleanly (`0`) while retaining full device marks.
+#[test]
+fn host_prefix_cache_quota_and_mark_slots_follow_shared_contract() {
+    const MIB: u64 = 1 << 20;
+    let package = package("fq4");
+    for gpus in [1, 2] {
+        let case = Case { gpus, ..CASE };
+        let launch = case.launch().unwrap();
+        let gather_host = |host: (u64, u64), host_cache_bytes: Option<u64>| {
+            gather(&FactsRequest {
+                checkpoint: &package.checkpoint,
+                launch: &launch,
+                cards: Cards::Planned(vec![CARD; gpus]),
+                sparks: vec![SPARK; case.sparks],
+                explicit_context: false,
+                pool_tokens: None,
+                target_pool_tokens: None,
+                draft: None,
+                vision: MediaMode::Off,
+                vision_replicas: 1,
+                media_cache_bytes: None,
+                host,
+                host_cache_bytes,
+                prefix_entries: 20,
+                prefix_mark_budget: 2 * GIB,
+                prefix_slots: None,
+                replies: SparkReplyFormats::default(),
+                decode_graphs: false,
+                expert_usage: false,
+                resident_weight_limit: None,
+            })
+        };
+        let off = gather_host((256 * GIB, 240 * GIB), Some(0)).unwrap();
+        assert_eq!(off.host_prefix.quota_bytes, 0, "{gpus} GPUs");
+        assert!(off.mark_slots > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize, "{gpus} GPUs: {}", off.mark_slots);
+
+        for (bad, label) in [(1u64, "1 B"), (511 * MIB, "511 MiB"), (512 * MIB - 1, "536870911 B")] {
+            let err = format!("{:#}", gather_host((256 * GIB, 240 * GIB), Some(bad)).unwrap_err());
+            assert!(
+                err.contains(label)
+                    && err.contains("HOST_CACHE_BYTES to at least 512 MiB")
+                    && err.contains("or to 0 to turn it off"),
+                "{gpus} GPUs bad={bad}: {err}"
+            );
+        }
+
+        let at_min = gather_host((256 * GIB, 240 * GIB), Some(512 * MIB)).unwrap();
+        assert_eq!(at_min.host_prefix.quota_bytes, 512 * MIB, "{gpus} GPUs");
+        assert_eq!(at_min.mark_slots, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize, "{gpus} GPUs");
+
+        let auto_normal = gather_host((256 * GIB, 240 * GIB), None).unwrap();
+        assert!(auto_normal.host_prefix.quota_bytes >= 512 * MIB, "{gpus} GPUs");
+        assert_eq!(auto_normal.mark_slots, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize, "{gpus} GPUs");
+
+        // Small host (1 GiB -> 25% cap 256 MiB < 512 MiB min): Auto cleanly disables the host tier
+        // and retains full device-budgeted mark slots matching HOST_CACHE_BYTES=0 (not 2 staging slots).
+        let auto_small = gather_host((GIB, 900 * MIB), None).unwrap();
+        assert_eq!(auto_small.host_prefix.quota_bytes, 0, "{gpus} GPUs small-host Auto");
+        assert_eq!(auto_small.mark_slots, off.mark_slots, "{gpus} GPUs small-host Auto marks");
+    }
 }

@@ -149,7 +149,9 @@ pub struct GoldenArgs {
     /// `cuteafd bench` fidelity scoring to qualify INT8 prefill).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "exact")]
     pub fitq_prefill: fitq_prefill::Request,
-    /// Dense FITQ2-K6 decode activation precision (`exact` default, `int8`, or `core:int8`).
+    /// Dense FITQ2-K6 decode activation precision (`exact` default in `muse-glimmer-golden` so
+    /// bytewise `--route both` compares exact A16 prefill against exact A16 decode cleanly; pass
+    /// `auto`, `int8`, or `core:int8` to exercise INT8 decode).
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
     pub fitq_decode: fitq_decode::Request,
     /// Token input file: LE u32 `.bin`, JSON array `[u32, ...]`, or JSON object with
@@ -2144,13 +2146,29 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         width.max(prefill),
     )?;
     validate_fitq_prefill_for_run(fitq_prefill, &args)?;
-    let fitq_decode = admission::fitq_decode_policy_with_manifest(
+    let (fitq_decode, fitq_decode_decision) = admission::fitq_decode_decision_with_manifest(
         &checkpoint.source,
         args.fitq_decode,
         width as u32,
         fitq_dense,
         manifest_json.as_ref(),
     )?;
+    if let Some(decision) = &fitq_decode_decision {
+        if let Some(why) = &decision.why_exact {
+            tracing::warn!(
+                requested = %args.fitq_decode,
+                decode = %decision.decode,
+                "EXL3 decode: EXL3_DECODE={} runs at 16 bits, because {why}",
+                args.fitq_decode
+            );
+        } else {
+            tracing::info!(
+                requested = %args.fitq_decode,
+                decode = %decision.decode,
+                "EXL3 decode"
+            );
+        }
+    }
     let (effective_buckets, decode_bucket_note) = admission::buckets_for_fitq_decode_with_manifest(
         args.decode_graph_buckets.into(),
         fitq_decode,
@@ -4483,9 +4501,11 @@ mod tests {
                 );
             }
         }
-        // Explicit --exl3-decode auto resolves to Exact on Muse-Glimmer (opt-in INT8 decode);
-        // with #1147 dense INT8 *_live twins, --exl3-decode int8 + --decode-graph-buckets on is
-        // accepted in manifest-free check-headers for decode_rows <= 128 and refused above 128.
+        // Explicit --exl3-decode auto resolves to Int8 on Muse-Glimmer FITQ2-K6 (when offline
+        // or when INT8 decode programs are installed); golden's own default remains exact so
+        // bytewise `--route both` compares exact A16 vs exact A16 cleanly.
+        // With #1147 dense INT8 *_live twins, --exl3-decode auto/int8 + --decode-graph-buckets on
+        // is accepted in manifest-free check-headers for decode_rows <= 128 and refused above 128.
         let args_dec_auto = parse(&[
             "--snapshot",
             snap,
@@ -4493,7 +4513,7 @@ mod tests {
             "--exl3-decode",
             "auto",
         ])?;
-        assert_eq!(check_headers(&args_dec_auto)?.fitq_decode, fitq_decode::Policy::Exact);
+        assert_eq!(check_headers(&args_dec_auto)?.fitq_decode, fitq_decode::Policy::Int8);
         let args_swa_edge = parse(&[
             "--snapshot",
             snap,

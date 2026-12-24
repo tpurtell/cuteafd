@@ -7,15 +7,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions, SparkReplyFormat};
 use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q4K6};
+use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
 use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging};
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
-use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
+use cuteafd_loader_placement::plan::fitq_decode::{Decode, NoInt8, RoutedPrograms};
 use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy, Request};
 use cuteafd_loader_placement::serving_capacity::{
     exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
 };
 use cuteafd_loader_plan::plan::fitq_bank::{
-    bank_ships_a8, load_installed_manifests, offline_capacity_manifest, package_root_beside,
+    bank_a8_decode, bank_ships_a8, load_installed_manifests, offline_capacity_manifest, package_root_beside,
     pkg_root_has_spark_layouts, spark_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
 };
 use serde_json::Value;
@@ -40,6 +41,8 @@ pub struct RoutedRequest<'a> {
     pub rows: usize,
     pub decode_rows: usize,
     pub prefill: Request,
+    /// What the experts decode in.
+    pub decode: Policy,
     pub prefill_reply: SparkReplyFormat,
 }
 
@@ -54,6 +57,8 @@ pub struct RoutedBank {
     pub rows: usize,
     /// What the cards run, by row count.
     pub programs: RoutedPrograms,
+    /// First absent program when the build alone made automatic RTX prefill fall back to A16.
+    pub missing_card_a8: Option<PathBuf>,
     pub spark_prefill: Policy,
     pub tile_order: ExpertTileOrder,
     /// This build holds the Sparks' layouts. Without them each Spark checks its own, and
@@ -63,13 +68,16 @@ pub struct RoutedBank {
 
 impl RoutedBank {
     pub fn open(view: &CheckpointView, catalog: &Catalog, launch: &RoutedRequest<'_>) -> Result<Self> {
-        let routed = catalog.routed_programs()?;
+        let routed = installed_programs(catalog.routed_programs()?,
+            |name| Ok(package_root_beside(launch.programs, name)?.is_dir()))?;
         let RoutedRequest { cards, sparks, rows, decode_rows, .. } = *launch;
         ensure!(matches!(cards, 1 | 2), "Hy4-flash FITQ 2.0 experts run on 1 or 2 cards, not on {cards}");
         ensure!(sparks == 0 || SPARK_WORLDS.contains(&sparks),
             "Hy4-flash FITQ 2.0 experts run on {SPARK_WORLDS:?} Sparks, not on {sparks}");
         ensure!((1..=rows).contains(&decode_rows), "{decode_rows} decode rows do not fit expert batches of {rows} rows");
         if sparks > 0 { check_spark_programs(routed)?; }
+        Decode { core: Policy::Exact, routed: launch.decode }.check_shape(decode_rows, sparks > 0)?;
+        if launch.decode == Policy::Int8 { check_decode_blocks(view)?; }
         fitq_prefill::check_spark_replies(launch.prefill, Some(Exl3Codebook::FitqF32), sparks > 0, launch.prefill_reply)?;
 
         let name = package_name(routed);
@@ -79,11 +87,7 @@ impl RoutedBank {
         let sparks_installed = pkg_root_has_spark_layouts(&package, sparks)?;
         let spark_dirs = || (0..sparks).map(|rank| package.join(spark_layout(sparks, rank)));
 
-        let mut prefill = launch.prefill.for_decode_rows(decode_rows.try_into()?)?;
-        if let Err(why) = view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8() {
-            ensure!(prefill.routed() != Request::Int8, "{}={} refused: {why:#}", fitq_prefill::KEY, launch.prefill);
-            prefill = Request::Exact;
-        }
+        let prefill = eligible_prefill(view, decode_rows, launch.prefill)?;
         let card_dir = package.join(card_layout(cards));
         ensure!(card_dir.is_dir(), "this build has no expert programs for {cards} cards: {} is missing", card_dir.display());
         for dir in spark_dirs().filter(|_| sparks_installed) {
@@ -91,24 +95,39 @@ impl RoutedBank {
         }
         let card_a8 = bank_ships_a8(prefill, std::iter::once(card_dir.clone()), &capacities)?;
         let card_prefill = prefill.routed_for(Some(Exl3Codebook::FitqF32), card_a8)?;
+        // Partial banks were refused above. A narrow launch may need no A8 programs at all.
+        let missing_card_a8 = if prefill.routed() == Request::Auto && !card_a8 {
+            capacities.iter().copied().find(|&c| Policy::Int8.routed_a8(c))
+                .map(|c| card_dir.join(Policy::Int8.routed_export(c)).join("v41_exl3.json"))
+        } else { None };
         let spark_prefill = if sparks == 0 { Policy::Exact } else {
+            // A Spark without local layouts here checks its own INT8 programs when it loads.
+            let spark_ships_a8 = !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?;
             match routed {
-                // A Spark without local layouts here checks its own INT8 programs when it loads.
-                Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true,
-                    !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?)?,
-                // The two-code packages have no INT8 programs for Sparks.
+                Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true, spark_ships_a8)?,
                 Fitq2RoutedPrograms::Paired(pair) =>
-                    prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, false)?,
+                    prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, spark_ships_a8)?,
             }
         };
 
         // The cards' layout is checked even when the Sparks hold every layer: it fixes the tile order.
         let mut order = TileOrder::default();
-        let programs = routed.rtx(card_prefill, Policy::Exact);
+        let programs = routed.rtx(card_prefill, launch.decode);
+        let ladder = Exl3RowPolicy::for_geometry(GEOMETRY);
+        if launch.decode == Policy::Int8 {
+            ensure!(routed.pair().is_none(), NoInt8("the two-code packages of Hy4-flash have no int8 decode programs for their \
+                experts".into()));
+            let int8 = int8_decode_capacities(programs, rows)?;
+            bank_a8_decode(&card_dir, &int8)?.decode("hy4f")?;
+        }
         let card = layout(routed, cards, false);
         card.check_bank(&card_dir, &capacities, card_prefill, &mut order)?;
-        for &capacity in capacities.iter().filter(|&&capacity| programs.c6(capacity)) {
-            card.check_installed(&card_dir, &programs.export(capacity), capacity, programs.slot_kernel(capacity), &mut order)?;
+        let codes = || catalog.experts.values().flat_map(|layer| layer.codes());
+        for capacity in programs.capacities(ladder, rows)? {
+            if !programs.c6(capacity) && !programs.a8_decode(capacity) && capacities.contains(&capacity) { continue; }
+            let export = card.check_installed(&card_dir, &programs.export(capacity), capacity, programs.slot_kernel(capacity),
+                &mut order)?;
+            programs.check_codes(capacity, &export, codes())?;
         }
         if sparks_installed {
             for dir in spark_dirs() {
@@ -116,7 +135,39 @@ impl RoutedBank {
             }
         }
         let tile_order = order.get().context("no expert program was checked")?;
-        Ok(Self { package, routed, cards, sparks, rows, programs, spark_prefill, tile_order, sparks_installed })
+        Ok(Self { package, routed, cards, sparks, rows, programs, missing_card_a8, spark_prefill, tile_order, sparks_installed })
+    }
+
+    /// The setting default for a launch that explicitly requested A16. Only the report asks for this.
+    pub fn auto_card_prefill(&self, view: &CheckpointView, decode_rows: usize) -> Result<Policy> {
+        let prefill = eligible_prefill(view, decode_rows, Request::Auto)?;
+        let capacities = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(self.rows)?;
+        let ships = bank_ships_a8(prefill, std::iter::once(self.card_dir()), &capacities)?;
+        prefill.routed_for(Some(Exl3Codebook::FitqF32), ships)
+    }
+
+    /// What `EXL3_DECODE=auto` gives the experts of this launch. A build with only some of the programs, which `auto`
+    /// refuses, counts as INT8, as it does for prefill. Only the report asks for this.
+    pub fn auto_card_decode(&self, view: &CheckpointView, decode_rows: usize) -> Result<Policy> {
+        let int8 = Decode { core: Policy::Exact, routed: Policy::Int8 };
+        if self.routed.pair().is_some() || int8.check_shape(decode_rows, self.sparks > 0).is_err()
+            || check_decode_blocks(view).is_err() { return Ok(Policy::Exact); }
+        let programs = RoutedPrograms { decode: Policy::Int8, ..self.programs };
+        Ok(if bank_a8_decode(&self.card_dir(), &int8_decode_capacities(programs, self.rows)?)?.has_any() { Policy::Int8 } else { Policy::Exact })
+    }
+
+    /// The Spark setting default for a launch that explicitly requested A16. Only the report asks for this.
+    pub fn auto_spark_prefill(&self, view: &CheckpointView, decode_rows: usize) -> Result<Policy> {
+        if self.sparks == 0 { return Ok(Policy::Exact); }
+        let prefill = eligible_prefill(view, decode_rows, Request::Auto)?;
+        let capacities = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(self.rows)?;
+        let spark_dirs = (0..self.sparks).map(|rank| self.spark_dir(rank));
+        let ships = !self.sparks_installed || bank_ships_a8(prefill, spark_dirs, &capacities)?;
+        match self.routed {
+            Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true, ships),
+            Fitq2RoutedPrograms::Paired(pair) =>
+                prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, ships),
+        }
     }
 
     /// The programs of every card.
@@ -158,25 +209,48 @@ impl RoutedBank {
         offline_capacity_manifest(GEOMETRY, recipe, rank.width, rank.experts, capacity, self.spark_prefill.routed_a8(capacity))
     }
 
-    /// The experts of `layers` on one card.
+    /// The experts of `layers` on one card. Prefill and decode are resolved apart, and either in INT8 needs its blocks.
     pub fn card_layers(&self, view: &CheckpointView, catalog: &Catalog, rank: usize, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
-        self.staged(view, catalog, ExpertRank { rank, world: self.cards, spark: false }, self.programs.prefill, layers)
+        self.staged(view, catalog, ExpertRank { rank, world: self.cards, spark: false },
+            self.programs.prefill.routed() || self.programs.decode.routed(), layers)
     }
 
     /// The experts of `layers` on one Spark.
     pub fn spark_layers(&self, view: &CheckpointView, catalog: &Catalog, rank: usize, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
-        self.staged(view, catalog, ExpertRank { rank, world: self.sparks, spark: true }, self.spark_prefill, layers)
+        self.staged(view, catalog, ExpertRank { rank, world: self.sparks, spark: true }, self.spark_prefill.routed(), layers)
     }
 
-    fn staged(&self, view: &CheckpointView, catalog: &Catalog, at: ExpertRank, prefill: Policy, layers: &[usize])
+    fn staged(&self, view: &CheckpointView, catalog: &Catalog, at: ExpertRank, a8: bool, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
         ensure!(at.rank < at.world, "expert rank {} of {}", at.rank, at.world);
         layers.iter().map(|&layer| {
-            Ok((layer, catalog.routed_layer(view, layer, at, prefill.routed(), self.tile_order)?))
+            Ok((layer, catalog.routed_layer(view, layer, at, a8, self.tile_order)?))
         }).collect()
     }
+}
+
+/// The INT8 decode programs an executor of `rows` rows binds.
+fn int8_decode_capacities(programs: RoutedPrograms, rows: usize) -> Result<Vec<u32>> {
+    Ok(programs.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?.into_iter()
+        .filter(|&capacity| programs.a8_decode(capacity)).collect())
+}
+
+fn eligible_prefill(view: &CheckpointView, decode_rows: usize, requested: Request) -> Result<Request> {
+    let prefill = requested.for_decode_rows(decode_rows.try_into()?)?;
+    if let Err(why) = view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8() {
+        ensure!(prefill.routed() != Request::Int8, "{}={requested} refused: {why:#}", fitq_prefill::KEY);
+        return Ok(Request::Exact);
+    }
+    Ok(prefill)
+}
+
+/// INT8 decode quantizes activations per (row, 128 columns), in the dense core and in the experts, so a package made for
+/// other blocks decodes in 16 bits. One that declares no block size has 128.
+pub fn check_decode_blocks(view: &CheckpointView) -> Result<()> {
+    view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8()
+        .map_err(|error| NoInt8(format!("the checkpoint's activation blocks rule it out ({error:#})")).into())
 }
 
 /// Refuses the package that has no programs for Sparks. The coordinator and every Spark check it.
@@ -185,6 +259,21 @@ pub fn check_spark_programs(routed: Fitq2RoutedPrograms) -> Result<()> {
     ensure!(routed.pair() != Some([4, FITQ_Q4K6]),
         "a FITQ 2.0 package whose experts are all fq4 and fq6 has no Spark programs; it runs on RTX cards");
     Ok(())
+}
+
+/// `needed`, or on the slot layout the smallest class that is `installed` and decodes the same codes. With none of them,
+/// it is `needed` again, whose package the caller finds missing. Only the coordinator chooses; the Sparks get the class
+/// with their layers.
+pub fn installed_programs(needed: Fitq2RoutedPrograms, installed: impl Fn(&str) -> Result<bool>)
+    -> Result<Fitq2RoutedPrograms> {
+    let Fitq2RoutedPrograms::Slots(slots) = needed else { return Ok(needed) };
+    for class in SlotClass::ALL.into_iter().filter(|class| *class >= slots.class) {
+        // C6 has no class X programs: the generic 16-bit decode runs there.
+        let found = Fitq2RoutedPrograms::Slots(SlotPrograms { class,
+            c6_decode: slots.c6_decode && SlotKernel::C6Decode.serves(class) });
+        if installed(&package_name(found))? { return Ok(found); }
+    }
+    Ok(needed)
 }
 
 /// The directory of the routed package that `routed` runs.

@@ -155,6 +155,8 @@ class Plan:
         seen, drafted = set(), set()
         stored, extras = adapter_stored(adapter), adapter_extras(adapter)
         for unit in adapter.units():
+            if getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit):
+                continue
             # Tensors the package holds that the source does not (a conversion's scale) come first.
             for name, tensor in extras(unit).items():
                 if self.plain:
@@ -255,7 +257,8 @@ class Plan:
                 self.unit_lengths.setdefault(entry.unit, {})[filename] = start + entry.nbytes
             self.sizes[filename] = base + cursor
         self.files = sorted(files)
-        self.units = adapter.units()
+        self.units = [u for u in adapter.units()
+                      if not (getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(u))]
         self.open_files = frozenset(self.entries[key].file for key in self._keys(self.undecided))
 
     def _keys(self, modules):
@@ -431,6 +434,11 @@ class Writer:
         mine = [self._file(filename) for filename in plan.files]
         if [name for name in journal.planned if name.startswith(self.directory + "/")] != mine:
             raise ValueError("the journal was opened with a different file plan")
+        missing_assets = [asset for asset in adapter.assets if not (adapter.source.snapshot / asset).is_file()]
+        if missing_assets:
+            raise FileNotFoundError(
+                f"source snapshot {adapter.source.snapshot} is missing required package assets: {missing_assets}"
+            )
         source = adapter.source
         if not source.repo or not source.revision:
             raise ValueError("a package needs its pinned source repository and revision")
@@ -650,7 +658,9 @@ class Writer:
         manifest, or a plain package's ``config.json``. Idempotent. ``reply_ref`` is the pass's
         reply-reference ``(manifest entry, sidecar path)``, or None."""
         journal, plan = self.journal, self.plan
-        if not self.adapter.complete or journal.sealed != plan.units:
+        sealed = [u for u in journal.sealed
+                  if not (getattr(self.adapter, "is_forward_only", None) and self.adapter.is_forward_only(u))]
+        if not self.adapter.complete or sealed != plan.units:
             raise ValueError("only a complete pass over every unit becomes a package")
         committed = journal.committed()
         if {filename: committed[self._file(filename)] for filename in plan.files} != plan.sizes:

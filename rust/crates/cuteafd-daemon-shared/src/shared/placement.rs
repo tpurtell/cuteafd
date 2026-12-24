@@ -278,6 +278,12 @@ impl SparkAdmission {
             qwen4moe: None, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: push_view.clone() })
     }
 
+    /// The FITQ 2.0 slot class every rank runs. A Spark whose build lacks it refuses before it allocates.
+    pub fn with_fitq_slot_class(mut self, class: cuteafd_loader_io::formats::fitq2::slots::SlotClass) -> Self {
+        self.selection = self.selection.with_fitq_slot_class(class);
+        self
+    }
+
     /// Qwen4 MoE ranks, from the model geometry alone (it has no expert catalog): each
     /// rank's unit-major arena of the selected contiguous target layers, at exactly the
     /// bytes and sealed unit-map slices its worker loads and reports. On SparkNest the
@@ -1025,8 +1031,82 @@ impl SparkAdmission {
 
     /// `coordinator`: in-process coordinator-GPU ranks joining the Spark push
     /// group (loopback streams in rank order, and their plan entries).
-    pub fn start_with(mut self, peers: &[SocketAddr],
+    pub fn start_with(self, peers: &[SocketAddr],
         coordinator: Option<(Vec<std::net::TcpStream>, super::memory::push_exl3::CoordinatorRanks)>)
+        -> Result<PendingSparkAdmission> {
+        self.start_group(peers, coordinator, None)
+    }
+
+    /// One provisional core arena, an optional packed exact arena and separately retired routed sets per GPU.
+    /// Without a contract every view must be an exact record. Host budgets
+    /// cover each rank’s recipe, packed tail, expected coverage and transform scratch.
+    pub fn load_fitq2_core_routed<'d>(mut self, peers: &[SocketAddr],
+        devices: [super::memory::device::Device<'d>; 2],
+        layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; 2],
+        contract: Option<super::memory::push_fitq2_dense::DenseContract<'_>>,
+        packed: Option<[super::memory::push_fitq2_dense::PackedPlan; 2]>,
+        dense_host_bytes: [usize; 2],
+        sets: Vec<[super::memory::push_fitq2::RtxSet; 2]>,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)
+        -> Result<Vec<super::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
+        use super::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushPolicy, PushedExperts};
+        use super::memory::{push_fitq2_exact::CoordinatorWeights, push_fitq2_dense};
+        use cuteafd_core::memory_layout::ArenaTag;
+        let sparks = self.assignments.len();
+        ensure!(sparks > 0 && sparks == peers.len() && !self.selection.layers().is_empty()
+            && self.execution_owners.is_some() && self.push_view.fitq2().is_some()
+            && self.engram_load.is_none() && !self.pushes(),
+            "mixed FITQ push requires active FITQ Spark admission");
+        ensure!(devices[0].id != devices[1].id && std::ptr::eq(devices[0].library, devices[1].library),
+            "FITQ TP2 needs distinct coordinator devices in one library");
+        let snapshot = self.push_view.snapshot();
+        ensure!(PushPolicy::for_snapshot(snapshot)? == PushPolicy::Required,
+            "mixed FITQ push requires SparkNest");
+        let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory_view(&self.push_view)?;
+        let family = cuteafd_loader::plan::family_registry::detect(&inventory)
+            .context("unknown FITQ push family")?.id();
+        // The ranks stage for both paths: INT8 decode needs the INT8 form beside a 16-bit prefill too.
+        let programs = self.selection.fitq_programs().context("missing FITQ Spark program policy")?;
+        let experts = CoordinatorExperts::fitq2_sets(sets);
+        let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, 2, experts)?;
+        let mut core = [None, None];
+        let mut exact = [None, None];
+        let has_exact = packed.is_some();
+        enum Arenas<P, S> { Packed(P), Single(S) }
+        let dense = match packed {
+            Some(plans) => Arenas::Packed(push_fitq2_dense::prepare_packed(&self.push_view, layouts, plans,
+                devices, contract, dense_host_bytes, &mut core, &mut exact)?),
+            None => Arenas::Single(push_fitq2_dense::prepare(&self.push_view, layouts, devices, contract,
+                dense_host_bytes, &mut core)?),
+        };
+        self.push_snapshot = Some(snapshot.to_owned());
+        self.selection = self.selection.with_push_weights();
+        let pending = self.start_group(peers, Some((streams, ranks)), Some((family, programs, tile_order)))?;
+        let received = load_while_admitting(Some(pending), || {
+            let (received, ()) = match dense {
+                Arenas::Packed(pair) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(pair)), || ()),
+                Arenas::Single(single) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(single)), || ()),
+            };
+            received?.context("FITQ TP2 group did not commit")
+        })?;
+        ensure!(received.len() == core.len(), "FITQ coordinator rank count changed");
+        core.into_iter().zip(exact).zip(received).map(|((ready, exact), sets)| {
+            ensure!(exact.is_some() == has_exact, "missing delivered FITQ exact arena");
+            let exact = exact.map(|owner| owner.into_weights(ArenaTag::weights("fitq2/coordinator"))).transpose()?;
+            let core = ready.context("missing delivered FITQ core")?
+                .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+            let routed = sets.into_iter().map(|set| match set {
+                PushedExperts::Fitq2(owner) => Ok(owner),
+                _ => anyhow::bail!("non-FITQ owner in FITQ TP2 group"),
+            }).collect::<Result<_>>()?;
+            Ok(CoordinatorWeights { core, exact, routed })
+        }).collect()
+    }
+
+    fn start_group(mut self, peers: &[SocketAddr],
+        coordinator: Option<(Vec<std::net::TcpStream>, super::memory::push_exl3::CoordinatorRanks)>,
+        fitq: Option<(&'static str, RoutedPrograms,
+            cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)>)
         -> Result<PendingSparkAdmission> {
         ensure!(coordinator.is_none() || self.pushes(),
             "coordinator push ranks without a Spark push group");
@@ -1064,6 +1144,11 @@ impl SparkAdmission {
                 let mut pending = pending;
                 if let Some(snapshot) = snapshot {
                     if let Err(err) = pending.push_weights(streams, |offers| {
+                        if let Some((family, programs, tile_order)) = fitq {
+                            return super::experts::service::Fitq2SparkGroup {
+                                view: &view, family, layers: &layers, assignments: &assignments, programs, tile_order,
+                            }.prepare(offers, ranks.as_ref(), &cuteafd_loader_placement::push_load::PushClient::default());
+                        }
                         if let Some(layers) = qwen4moe.clone() {
                             return super::memory::push_qwen4moe::prepare(&snapshot, layers, &assignments, offers);
                         }
@@ -1716,6 +1801,25 @@ pub fn load_while_admitting<T>(pending: Option<PendingSparkAdmission>,
 pub mod fitq2_fixture {
     use super::*;
     use std::path::Path;
+    /// Marks `root` a SparkNest namespace with every file a hosted shard, so a
+    /// populated Spark admission opens a push group.
+    pub fn mark_namespace(root: &Path) -> Result<()> {
+        let mark = |path: &Path, name: &std::ffi::CStr, value: &[u8]| -> Result<()> {
+            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+            // SAFETY: both strings are NUL-terminated and live across the call; the
+            // value pointer and length describe one live buffer.
+            let status = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+            ensure!(status == 0, "setxattr: {}", std::io::Error::last_os_error());
+            Ok(())
+        };
+        mark(root, c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
+        for entry in std::fs::read_dir(root)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "safetensors") { mark(&path, c"user.sparknest.hosts", b"coordinator")?; }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn write_spark_fitq2_package(
         root: &Path,
@@ -2421,24 +2525,7 @@ mod tests {
         check_reports(&plan)
     }
 
-    /// Marks `root` a SparkNest namespace with every file a hosted shard, so a
-    /// populated Spark admission opens a push group.
-    fn mark_namespace(root: &Path) -> Result<()> {
-        let mark = |path: &Path, name: &std::ffi::CStr, value: &[u8]| -> Result<()> {
-            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-            // SAFETY: both strings are NUL-terminated and live across the call; the
-            // value pointer and length describe one live buffer.
-            let status = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
-            ensure!(status == 0, "setxattr: {}", std::io::Error::last_os_error());
-            Ok(())
-        };
-        mark(root, c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
-        for entry in std::fs::read_dir(root)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "safetensors") { mark(&path, c"user.sparknest.hosts", b"coordinator")?; }
-        }
-        Ok(())
-    }
+    use super::fitq2_fixture::mark_namespace;
 
     /// Every Spark push format accepts coordinator ranks after its Spark prefix.
     #[test]

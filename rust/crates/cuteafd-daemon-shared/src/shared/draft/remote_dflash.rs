@@ -171,9 +171,24 @@ impl<'a> RemoteDflash<'a> {
 
     /// The bridge's target-side owners, for the startup census.
     pub fn bridge_buffers(&self) -> [(&'static str, CuteafdDeviceBuffer); 6] {
-        [("taps", self.target.taps.buffer), ("ids", self.target.ids.buffer),
-            ("input", self.target.input.buffer), ("hidden", self.target.hidden.buffer),
-            ("logits", self.target.logits.buffer), ("head_workspace", self.target._head_workspace.buffer)]
+        self.bridge_target_owners().map(|(name, _, buffer)| (name, buffer))
+    }
+
+    /// The bridge's target-side owners paired with their planner group labels.
+    pub fn bridge_target_owners(&self) -> [(&'static str, &'static str, CuteafdDeviceBuffer); 6] {
+        [
+            ("taps", "DFlash bridge taps", self.target.taps.buffer),
+            ("ids", "DFlash bridge input ids", self.target.ids.buffer),
+            ("input", "DFlash bridge gathered input", self.target.input.buffer),
+            ("hidden", "DFlash bridge normalized hidden", self.target.hidden.buffer),
+            ("logits", "DFlash bridge logits", self.target.logits.buffer),
+            ("head_workspace", "DFlash bridge head scratch", self.target._head_workspace.buffer),
+        ]
+    }
+
+    /// The bridge's peer-exchange control, receive, and abort owners on both GPUs.
+    pub fn bridge_exchange_buffers(&self) -> Vec<(usize, String, CuteafdDeviceBuffer)> {
+        self.bridge.exchange.allocation_buffers()
     }
 
     /// Target graph segments write only their own staging. Remote work is

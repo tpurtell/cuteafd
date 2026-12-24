@@ -365,8 +365,18 @@ impl MtpFeedback<'_> {
         match self {
             Self::Fused(_) => "bf16",
             Self::Split([SplitWeights::Fp8 { .. }, _]) => "block-fp8",
-            Self::Split([SplitWeights::Trellis(_), _]) => "fq6",
+            Self::Split([SplitWeights::Trellis(w), _]) => trellis_format(w),
         }
+    }
+}
+
+fn trellis_format(w: &CoreWeights<'_>) -> &'static str {
+    use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q4K6};
+    match (w.codebook, w.bits) {
+        (Exl3Codebook::FitqF32, FITQ_Q4K6) => "fq6",
+        (Exl3Codebook::Mcg | Exl3Codebook::Mul1, 6) => "k6",
+        (Exl3Codebook::Mcg | Exl3Codebook::Mul1, 8) => "k8",
+        _ => "unsupported",
     }
 }
 
@@ -404,17 +414,19 @@ impl<'a> MtpWeights<'a> {
         }
         self.layer.check_compact_residency()?;
         let fp8 = self.layer.fp8_split();
+        let trellis = self.layer.trellis_projections().next().map(|(_, w)| w);
         for (name, weight) in self.split_projections() {
             match weight {
                 SplitWeights::Fp8 { .. } if fp8 => (),
-                SplitWeights::Trellis(w) if !fp8 && w.codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 && w.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 => (),
+                SplitWeights::Trellis(w) if trellis.is_some_and(|first|
+                    first.codebook == w.codebook && first.bits == w.bits && trellis_format(w) != "unsupported") => (),
                 _ => anyhow::bail!("{name}: inconsistent MTP projection representation"),
             }
         }
         match &self.feedback {
             MtpFeedback::Fused(pair) => {
                 ensure!(!fp8 && pair.iter().all(|a| a.buffer.bytes == hidden * hidden * 2),
-                    "expected BF16 feedback matrices for fq6 MTP");
+                    "expected BF16 feedback matrices for trellis MTP");
             }
             MtpFeedback::Split(pair) => {
                 for weight in pair {
@@ -426,7 +438,7 @@ impl<'a> MtpWeights<'a> {
                 }
             }
         }
-        Ok(if fp8 { "block-fp8" } else { "fq6" })
+        Ok(trellis.map_or("block-fp8", trellis_format))
     }
 }
 
@@ -909,7 +921,16 @@ impl<'a> Qwen4Loader<'a> {
             fp8: cuteafd_loader_qwen4::families::qwen4::weight_layout::fp8_core(self.checkpoint, cfg)?,
         };
         let head = self.head(cfg, &core, fp8_head)?;
-        let mtp = if mtp { Some(self.mtp(cfg)?) } else { None };
+        let mtp = if mtp {
+            let trellis = cuteafd_loader_qwen4::families::qwen4::core::compact_mtp_projections(
+                cfg, self.checkpoint, &core.trellis)?;
+            Some(if trellis.is_empty() {
+                self.mtp(cfg)?
+            } else {
+                let draft = SplitKeep { trellis, fp8: BTreeMap::new() };
+                self.compact_mtp(draft.contains("mtp.fc_hidden"), |stem| self.split(&draft, stem))?
+            })
+        } else { None };
         Ok(Qwen4Weights {
             layers: owners.iter().enumerate().map(|(layer, &owner)| {
                 let (device, stream) = ranks[owner];
@@ -921,6 +942,23 @@ impl<'a> Qwen4Loader<'a> {
             mixer: self.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?,
             head,
             mtp,
+        })
+    }
+
+    fn compact_mtp(&self, split_feedback: bool,
+        mut projection: impl FnMut(&str) -> Result<SplitWeights<'a>>) -> Result<MtpWeights<'a>> {
+        let layer = self.compact_layer_with("mtp.layers.0", Qwen4Attention::Full, false, &mut projection)?;
+        let feedback = if split_feedback {
+            MtpFeedback::Split([projection("mtp.fc_hidden")?, projection("mtp.fc_embedding")?])
+        } else {
+            MtpFeedback::Fused([self.one("mtp.fc_hidden.weight")?, self.one("mtp.fc_embedding.weight")?])
+        };
+        Ok(MtpWeights {
+            layer,
+            norm_hidden: self.one("mtp.pre_fc_norm_hidden.weight")?,
+            norm_embed: self.one("mtp.pre_fc_norm_embedding.weight")?,
+            feedback,
+            mixer: self.hc("mtp.hyper_connection_mixer", false)?,
         })
     }
 

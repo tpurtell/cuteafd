@@ -1003,30 +1003,17 @@ pub(super) fn exl3_execution_workspace(catalog: &OfficialV41Catalog, config: &Na
     })
 }
 
-pub(super) fn load_fitq2<'a>(
-    library: &'a NativeLibrary,
+pub(super) fn fitq2_workspace(
     source: &super::Fitq2SparkSource,
     config: &NativeExpertServiceConfig,
-    prepared: super::modules::Fitq2PreparedRank,
-    push: Option<&mut std::net::TcpStream>,
-) -> Result<(Weights<'a>, usize)> {
-    ensure!(
-        push.is_none(),
-        "native FITQ 2.0 Spark worker mounts directly from fitq_manifest.json; push_weights is unsupported"
-    );
-    let super::modules::Fitq2PreparedRank {
-        directory,
-        exports,
-        staged_layers,
-        rank_plan,
-    } = prepared;
-
+    prepared: &super::modules::Fitq2PreparedRank,
+) -> Result<usize> {
     let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
     let ws = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
         let device = Exl3Worker::plan_for_extent(
-            &directory,
+            &prepared.directory,
             capacity,
-            exports,
+            prepared.exports,
             Exl3Epilogue::Sum,
             input_format,
             Some(extent),
@@ -1037,7 +1024,27 @@ pub(super) fn load_fitq2<'a>(
             .context("FITQ 2.0 Spark route staging overflow")?;
         Ok((device, 0, staging))
     })?;
-    let workspace = usize::try_from(ws.total().context("FITQ 2.0 Spark workspace overflow")?)?;
+    Ok(usize::try_from(ws.total().context("FITQ 2.0 Spark workspace overflow")?)?)
+}
+
+pub(super) fn load_fitq2<'a>(
+    library: &'a NativeLibrary,
+    source: &super::Fitq2SparkSource,
+    config: &NativeExpertServiceConfig,
+    prepared: super::modules::Fitq2PreparedRank,
+    push: Option<&mut std::net::TcpStream>,
+) -> Result<(Weights<'a>, usize)> {
+    if let Some(stream) = push {
+        return super::push_fitq2::load(library, source, config, prepared, stream);
+    }
+    let workspace = fitq2_workspace(source, config, &prepared)?;
+    let super::modules::Fitq2PreparedRank {
+        directory,
+        exports: _,
+        staged_layers,
+        rank_plan,
+    } = prepared;
+
     let resident = usize::try_from(rank_plan.resident_bytes)?;
     let transient = usize::try_from(rank_plan.transient_staging_bytes)?;
     ensure!(

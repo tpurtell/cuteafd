@@ -210,7 +210,7 @@ fn glm_flash_unsupported_native_core_width_is_actionable() {
     let reasons = rejected(&report, Component::Attention);
     assert!(reasons.iter().any(|reason| reason.contains(stem)
         && reason.contains("unsupported dense core width K5")
-        && reason.contains("shipping widths [4, 6, 8, fq4p5, fq5, fq5p5]")
+        && reason.contains("shipping widths [4, 6, 8, fq2, fq2p5, fq3, fq3p5, fq4p5, fq5, fq5p5]")
         && reason.contains("trellis_linear exporter program and family dispatch")), "{reasons:?}");
 }
 
@@ -1219,6 +1219,12 @@ fn boot_concurrency_full_plan_matrix_glm54() {
             for gpus in [1, 2] {
                 scope.spawn(move || {
                     let input = crate::plan::open(dir.path()).unwrap();
+                    // The experts' programs as a build for the Sparks installs them.
+                    let installed = tempfile::tempdir().unwrap();
+                    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(dir.path(),
+                        cuteafd_loader_placement::plan::checkpoint::CoreView::Original).unwrap();
+                    let routed = cuteafd_loader_glm54::families::glm54::catalog::Catalog::open(&view).unwrap().routed_programs(&view).unwrap();
+                    cuteafd_loader_glm54::families::glm54::testing::write_programs(installed.path(), routed, &[], &[2, 4]);
                     for ranks in [2, 4] {
                         let mut options = PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks), ..base.clone() };
                         options.layout.as_mut().unwrap().rtx_bytes =
@@ -1235,6 +1241,15 @@ fn boot_concurrency_full_plan_matrix_glm54() {
                             assert_eq!(report.decode_rows, 64);
                             let pool = report.solver_placement.as_ref().unwrap().pool_tokens;
                             assert!(pool >= 262_144, "{label} C{c} GPUs={gpus} Sparks={ranks}: {pool}");
+                            // What the launcher looks for on every Spark before a start is there.
+                            let options = deployment::DeploymentOptions { rtx_gpus: gpus, ..Default::default() };
+                            let deployment = deployment::DeploymentSpec::from_report(&report, &options).unwrap();
+                            let packages = &deployment.artifact_requirements.spark_packages;
+                            let wanted = packages.iter().flat_map(|(package, layouts)| {
+                                let package = installed.path().join(package);
+                                layouts.iter().map(move |layout| package.join(layout).join("v41_exl3.json"))
+                            }).collect::<Vec<_>>();
+                            assert!(wanted.len() == ranks && wanted.iter().all(|path| path.is_file()), "{packages:?}");
                         }
                     }
                 });
@@ -8580,16 +8595,18 @@ fn mixed_fitq_spark_recipes_have_exact_owner_censuses() -> anyhow::Result<()> {
 #[test]
 fn glm_flash_fitq_spark_census_prices_the_exported_prefill_modes() -> anyhow::Result<()> {
     use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
+    use cuteafd_loader_io::formats::exl3_storage::{
+        FITQ_FQ_TIERS, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K5, FITQ_SPLIT_TIERS,
+    };
     use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
     use layout::spark_slots::{exl3_census, recorded_exl3_owner};
     let extent = OwnerExtent {
         owner: ExecutionOwner::Prefill, capacity: 4096, compiled: 4096,
         staging_rows: 4096, buffered_units: 1,
     };
-    // #31480 SM121/48, shared buffer maxima + private allocations and LUTs
+    // #31480 / #1194 SM121/48, shared buffer maxima + private allocations and LUTs
     // for the eight retained capacities (GLM Flash skips m16), including K32 decode.
-    for (world, split_a16, split_a8, fq_a16) in [
+    for (world, split_a16, a8, fq_a16) in [
         (1, 772_015_940, 199_391_020, 772_000_068),
         (2, 570_754_372, 159_545_132, 570_673_476),
         (4, 470_091_076, 139_622_188, 470_010_180),
@@ -8602,11 +8619,386 @@ fn glm_flash_fitq_spark_census_prices_the_exported_prefill_modes() -> anyhow::Re
             anyhow::Ok((bytes.scratch, policy))
         };
         assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Exact)?, (split_a16, Policy::Exact));
-        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Auto)?, (split_a8, Policy::Int8));
-        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Int8)?, (split_a8, Policy::Int8));
-        assert_eq!(owner(FITQ_FQ_TIERS, Request::Exact)?, (fq_a16, Policy::Exact));
-        assert_eq!(owner(FITQ_FQ_TIERS, Request::Auto)?, (fq_a16, Policy::Exact));
-        assert!(owner(FITQ_FQ_TIERS, Request::Int8).is_err());
+        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Auto)?, (a8, Policy::Int8));
+        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Int8)?, (a8, Policy::Int8));
+        for pair in [FITQ_FQ_TIERS, [FITQ_Q3K2P5, FITQ_Q2K3P5], [4, FITQ_Q3K5]] {
+            assert_eq!(owner(pair, Request::Exact)?, (fq_a16, Policy::Exact));
+            assert_eq!(owner(pair, Request::Auto)?, (a8, Policy::Int8));
+            assert_eq!(owner(pair, Request::Int8)?, (a8, Policy::Int8));
+        }
     }
     Ok(())
+}
+
+/// Item #1256: every serving family's `plan()` path must refuse an explicit non-zero
+/// `HOST_CACHE_BYTES` too small to store one conversation (reporting the exact smallest usable
+/// size and `0` to turn it off), accept `0` (off), and accept the reported minimum size.
+/// (`lfm3`, `inkling2`, and `inkling2_mini` are verified by their crate-local plan tests, so
+/// together all 24 serving families in `family_registry::registry()` are covered.)
+#[test]
+fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_minimum() {
+    const MIB: u64 = 1 << 20;
+    const KIB: u64 = 1 << 10;
+    struct Case {
+        family: &'static str,
+        label: &'static str,
+        dir: tempfile::TempDir,
+        gpus: usize,
+        ranks: usize,
+        manifest: Option<std::path::PathBuf>,
+        base_options: Option<PlanOptions>,
+        expected_min_bytes: u64,
+    }
+    type Builder = Box<dyn FnOnce() -> Case + Send>;
+    let builders: Vec<Builder> = vec![
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::fixture(dir.path()).unwrap();
+            Case {
+                family: "muse_glimmer", label: "muse_glimmer", dir, gpus: 1, ranks: 0, manifest: None,
+                base_options: Some(cuteafd_loader_plan::plan::testing::SimCluster::zero_spark(1).plan_options()),
+                expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let (dir, manifest) = cuteafd_loader_minimax_m3::plan::families::minimax::tests::concurrency_matrix_snapshot();
+            let mut options = wave_plan_options(dir.path(), 2);
+            options.attention_placement = None;
+            options.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
+            Case {
+                family: "minimax_m3", label: "minimax_m3", dir, gpus: 1, ranks: 2,
+                manifest: Some(manifest), base_options: Some(options), expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_kimi_snapshot(dir.path(), true);
+            let manifest = write_kimi_installed_inventory(dir.path(), false);
+            // Kimi K3 TP2 mark exceeds 256 MiB (438,840 KiB), so chunk grows to mark_bytes
+            // and one conversation needs 1 page chunk + 2 mark chunks = 1,316,520 KiB.
+            Case {
+                family: "kimi_k3", label: "kimi_k3", dir, gpus: 2, ranks: 6,
+                manifest: Some(manifest), base_options: None, expected_min_bytes: 1_316_520 * KIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = cuteafd_loader_step5::plan::families::step5::tests::exl3_snapshot();
+            let manifest = testing::step5_native_manifest(dir.path());
+            testing::install_step5_exl3_rtx_package(&manifest);
+            Case {
+                family: "step5", label: "step5", dir, gpus: 1, ranks: 4,
+                manifest: Some(manifest), base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            Case {
+                family: "deepseek_v41", label: "deepseek_v41", dir: strict_v41_snapshot(false),
+                gpus: 1, ranks: 3, manifest: None, base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
+            let manifest = write_muse_exl3_capacities(dir.path());
+            // Muse Spark's positional mark exceeds 128 MiB (1 mark per 256 MiB chunk -> 2 mark
+            // chunks + 1 page chunk = 768 MiB minimum for one conversation).
+            Case {
+                family: "muse_spark", label: "muse_spark", dir, gpus: 1, ranks: 4,
+                manifest: Some(manifest), base_options: None, expected_min_bytes: 768 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_ergo_mxfp4_snapshot(dir.path());
+            let manifest = write_ergo_installed_inventory(dir.path());
+            Case {
+                family: "ergo", label: "ergo", dir, gpus: 2, ranks: 4,
+                manifest: Some(manifest), base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_mistral_large4_snapshot(dir.path(), None, true);
+            let manifest = write_mistral_large4_matrix_manifest(dir.path());
+            Case {
+                family: "mistral_large4", label: "mistral_large4", dir, gpus: 1, ranks: 6,
+                manifest: Some(manifest), base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let (dir, manifest) = qwen4_matrix_snapshot();
+            Case {
+                family: "qwen4", label: "qwen4", dir, gpus: 1, ranks: 0,
+                manifest: Some(manifest), base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let kit_dir = dir.path().join("kit");
+            let manifest = cuteafd_loader_qwen4::plan::testing::write_qwen4_moe_fixture(dir.path(), &kit_dir, false).unwrap();
+            let mut options = wave_plan_options(dir.path(), 0);
+            options.attention_placement = None;
+            options.vision = MediaMode::Off;
+            let layout = options.layout.as_mut().unwrap();
+            layout.context_tokens = 32768;
+            layout.prefill_rows = 128;
+            layout.native_mtp_layers = 0;
+            layout.pool_tokens = Some(32768);
+            layout.target_pool_tokens = Some(32768);
+            Case {
+                family: "qwen4_moe", label: "qwen4_moe", dir, gpus: 1, ranks: 0,
+                manifest: Some(manifest), base_options: Some(options), expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = snapshot(glm5_config(), &glm5_tensors(|name, n, k| fp8(name, n, k, None)));
+            Case {
+                family: "glm5", label: "glm5", dir, gpus: 1, ranks: 4,
+                manifest: None, base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let flash = glm5_flash_config(2);
+            let dir = snapshot(flash.clone(), &glm5_flash_tensors(&flash));
+            Case {
+                family: "glm5_flash", label: "glm5_flash", dir, gpus: 1, ranks: 4,
+                manifest: None, base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut options = glm54_plan_options(dir.path(), |_| "fq4");
+            options.vision = MediaMode::Off;
+            Case {
+                family: "glm54", label: "glm54", dir, gpus: 1, ranks: 4,
+                manifest: None, base_options: Some(options), expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            Case {
+                family: "deepseek_v4", label: "deepseek_v4", dir: v4_snapshot(), gpus: 1, ranks: 4,
+                manifest: None, base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
+            Case {
+                family: "mimo_v2", label: "mimo_v2", dir, gpus: 1, ranks: 4,
+                manifest: None, base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let (dir, options, _, _) = cuteafd_loader_qwen3_5::families::qwen3_5::tests::native_planner_fixture();
+            Case {
+                family: "qwen3_5", label: "qwen3_5", dir, gpus: 1, ranks: 0,
+                manifest: None, base_options: Some(options), expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let (dir, manifest) = cuteafd_loader_hy4::plan::families::hy4_flash::tests::concurrency_matrix_snapshot();
+            let mut options = wave_plan_options(dir.path(), 0);
+            options.attention_placement = None;
+            Case {
+                family: "hy4_flash", label: "hy4_flash", dir, gpus: 2, ranks: 0,
+                manifest: Some(manifest), base_options: Some(options), expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let (dir, manifest) = cuteafd_loader_hy4::plan::families::hy4::tests::concurrency_matrix_snapshot();
+            let mut options = wave_plan_options(dir.path(), 4);
+            options.attention_placement = None;
+            Case {
+                family: "hy4", label: "hy4", dir, gpus: 1, ranks: 4,
+                manifest: Some(manifest), base_options: Some(options), expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let (dir, manifest) = cuteafd_loader_ernie55_flash::plan::families::ernie55_flash::tests::concurrency_matrix_snapshot();
+            let mut options = wave_plan_options(dir.path(), 0);
+            options.attention_placement = None;
+            options.draft_ownership = Some(spec::DraftOwnership::None);
+            let layout = options.layout.as_mut().unwrap();
+            layout.native_mtp_layers = 0;
+            layout.decode_graphs = false;
+            layout.prefix_slots = None;
+            Case {
+                family: "ernie55_flash", label: "ernie55_flash", dir, gpus: 2, ranks: 0,
+                manifest: Some(manifest), base_options: Some(options), expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let (dir, options) = cuteafd_loader_ling3::plan::families::ling3::tests::concurrency_matrix_case();
+            Case {
+                family: "ling3", label: "ling3", dir, gpus: 1, ranks: 2,
+                manifest: None, base_options: Some(options), expected_min_bytes: 768 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let (dir, options) = cuteafd_loader_nemochonk::plan::families::nemochonk::tests::concurrency_matrix_case();
+            Case {
+                family: "nemochonk", label: "nemochonk", dir, gpus: 1, ranks: 0,
+                manifest: None, base_options: Some(options), expected_min_bytes: 512 * MIB,
+            }
+        }),
+    ];
+
+    let plan_refusal_message = |result: &Result<PlanReport, cuteafd_loader_plan::plan::PlanError>| -> Option<String> {
+        match result {
+            Err(error) => Some(format!("{error:#}")),
+            Ok(report) if !report.fits || !report.placement_supported => Some(
+                report
+                    .hints
+                    .iter()
+                    .map(|hint| format!("{}: {}", hint.what, hint.how))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            ),
+            Ok(_) => None,
+        }
+    };
+
+    let queue = std::sync::Mutex::new(builders.into_iter());
+    let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let Some(build) = ({
+                        let mut guard = queue.lock().unwrap();
+                        guard.next()
+                    }) else {
+                        break;
+                    };
+                    let case = build();
+                    let family = case.family;
+                    let label = case.label;
+                    seen.lock().unwrap().insert(family);
+                    let input = crate::plan::open(case.dir.path()).unwrap();
+                    let mut options = case.base_options.clone()
+                        .unwrap_or_else(|| wave_plan_options(case.dir.path(), case.ranks));
+                    options.placement = ExpertPlacement::from_spark_ranks(case.ranks);
+                    if family == "kimi_k3" { options.vision = MediaMode::Off; }
+                    if family == "step5" {
+                        options.draft_ownership = Some(spec::DraftOwnership::None);
+                    }
+                    let layout = options.layout.as_mut().unwrap();
+                    layout.state_slots = None;
+                    layout.prefix_slots = None;
+                    layout.rtx_bytes = vec![96 << 30; case.gpus];
+                    layout.concurrency = 16;
+                    layout.mimo_prefix_entries = layout.mimo_prefix_entries.max(8);
+                    if let Some(manifest) = &case.manifest {
+                        layout.workspace_manifest = Some(manifest.clone());
+                    }
+                    if family == "deepseek_v41" {
+                        layout.workspace_manifest = v41_workspace(case.dir.path());
+                        layout.native_mtp_layers = 3;
+                        layout.pool_tokens = Some(262_144);
+                    } else if family == "kimi_k3" {
+                        layout.context_tokens = 262_144;
+                        layout.pool_tokens = Some(262_144);
+                    } else if family == "step5" {
+                        layout.context_tokens = 262_144;
+                        layout.pool_tokens = Some(262_144);
+                    } else if family == "ling3" {
+                        layout.native_mtp_layers = 1;
+                    } else if family == "nemochonk" {
+                        layout.native_mtp_layers = 0;
+                    }
+
+                    // 1. 0 disables the host prefix cache cleanly.
+                    let mut off = options.clone();
+                    off.layout.as_mut().unwrap().host_cache_bytes = Some(0);
+                    let off_report = input.plan(&off).unwrap_or_else(|e| panic!("{label} HOST_CACHE_BYTES=0 failed: {e:#}"));
+                    assert!(
+                        off_report.fits && off_report.placement_supported,
+                        "{label} HOST_CACHE_BYTES=0 refused: {:?}",
+                        off_report.hints
+                    );
+
+                    // 2. Explicit 1 B and (min - 1) are refused with the exact minimum and 0-off hint.
+                    let min_bytes = case.expected_min_bytes;
+                    let expected_min_phrase = format!(
+                        "HOST_CACHE_BYTES to at least {}",
+                        cuteafd_core::prefix::format_host_cache_bytes(min_bytes)
+                    );
+                    for bad_bytes in [1u64, min_bytes - 1, min_bytes - MIB] {
+                        let expected_size_text = cuteafd_core::prefix::format_host_cache_bytes(bad_bytes);
+                        let mut bad = options.clone();
+                        bad.layout.as_mut().unwrap().host_cache_bytes = Some(bad_bytes);
+                        let bad_result = input.plan(&bad);
+                        let msg = plan_refusal_message(&bad_result)
+                            .unwrap_or_else(|| panic!("{label} must refuse HOST_CACHE_BYTES={bad_bytes}"));
+                        assert!(
+                            msg.contains(&expected_size_text)
+                                && msg.contains(&expected_min_phrase)
+                                && msg.contains("or to 0 to turn it off"),
+                            "{label} HOST_CACHE_BYTES={bad_bytes} message mismatch: {msg}"
+                        );
+                    }
+
+                    // 3. The exact reported minimum size is accepted.
+                    let mut at_min = options.clone();
+                    at_min.layout.as_mut().unwrap().host_cache_bytes = Some(min_bytes);
+                    let min_report = input.plan(&at_min)
+                        .unwrap_or_else(|e| panic!("{label} HOST_CACHE_BYTES={min_bytes} failed: {e:#}"));
+                    assert!(
+                        min_report.fits && min_report.placement_supported,
+                        "{label} HOST_CACHE_BYTES={min_bytes} refused: {:?}",
+                        min_report.hints
+                    );
+
+                    // 4. Auto (`None`) on a 1 GiB host (25% cap = 256 MiB < min) cleanly disables
+                    //    the host tier (`0`) rather than refusing as an undersized host quota.
+                    let mut small_auto = options.clone();
+                    {
+                        let small_layout = small_auto.layout.as_mut().unwrap();
+                        small_layout.host_cache_bytes = None;
+                        small_layout.host_memory = Some((1 << 30, 900 << 20));
+                    }
+                    let small_result = input.plan(&small_auto);
+                    if let Some(msg) = plan_refusal_message(&small_result) {
+                        assert!(
+                            !msg.contains("can store nothing")
+                                && !msg.contains("resolves to zero")
+                                && !msg.contains("resolved to zero"),
+                            "{label} small-host Auto must disable host tier instead of refusing host quota: {msg}"
+                        );
+                    }
+                    if let Ok(report) = small_result {
+                        assert_eq!(
+                            report.host_budget_bytes, 0,
+                            "{label} small-host Auto must disable host tier (host_budget_bytes == 0)"
+                        );
+                        // Verify Muse Spark's planner derives device-budgeted mark slots from the
+                        // admitted quota (matching HOST_CACHE_BYTES=0), not the 2 host-staging slots.
+                        if family == "muse_spark" {
+                            let off_note = off_report
+                                .memory_layout
+                                .as_ref()
+                                .and_then(|m| m.notes.iter().find(|n| n.contains("host prefix tier off: retains")))
+                                .unwrap_or_else(|| panic!("{label} off report missing host-off mark note"));
+                            let small_notes = &report
+                                .memory_layout
+                                .as_ref()
+                                .unwrap_or_else(|| panic!("{label} small-host Auto missing memory_layout"))
+                                .notes;
+                            assert!(
+                                small_notes.iter().any(|n| n == off_note),
+                                "{label} small-host Auto must retain exact host-off device marks ({off_note:?}), got {small_notes:?}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let seen = seen.into_inner().unwrap();
+    let expected: std::collections::BTreeSet<&'static str> = family_registry::registry()
+        .iter()
+        .map(|f| f.id())
+        .filter(|id| !matches!(*id, "dflash2" | "dspark" | "lfm3" | "inkling2" | "inkling2_mini"))
+        .collect();
+    assert_eq!(seen, expected, "every serving family outside lfm3/inkling2/inkling2_mini must be covered here");
 }

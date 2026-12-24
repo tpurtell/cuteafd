@@ -310,6 +310,15 @@ impl V41Exl3Manifest {
         &self.decoder_tiers
     }
 
+    /// Every code of the target's routed experts. [`Self::decoder_tiers`] names the programs instead: for slot layers
+    /// it is the menu of their class.
+    pub fn routed_codes(&self) -> BTreeSet<usize> {
+        let kinds = [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down];
+        (0..self.experts.layers).flat_map(|layer| (0..self.experts.experts).map(move |expert| (layer, expert)))
+            .flat_map(|(layer, expert)| kinds.map(|kind| self.naming.projection(false, layer, expert, kind)))
+            .filter_map(|name| Some(self.projections.get(&name?)?.bits)).collect()
+    }
+
     /// Draft/MTP routed-expert decoder tiers: independent when decoupled from the
     /// backbone (`draft_decoder_tiers`), otherwise sharing `decoder_tiers`.
     pub fn draft_decoder_tiers(&self) -> &[usize] {

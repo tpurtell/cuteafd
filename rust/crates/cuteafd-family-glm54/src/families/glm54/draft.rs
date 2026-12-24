@@ -6,10 +6,11 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::{programs::Programs, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::draft::{DraftHome, DraftTaps, LoopDrafter};
-use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_placement::{placement::planner::{CoordinatorDevices, Receipt}, serving_capacity::WeightArenaLayout};
 use cuteafd_loader_plan::placement::draft::remote_dflash_bridge_demands;
 use std::ffi::c_void;
 
+use super::{engine::Engine, host::Host, weights::Loaded};
 use crate::shared::{
     draft::{glm_drafter::{self, GlmDrafter}, remote, remote_dflash::RemoteDflash},
     experts::rtx::dense::is_recording,
@@ -37,6 +38,26 @@ pub struct Drafter<'a> {
 }
 
 impl<'a> Drafter<'a> {
+    /// The drafter of a loaded target, ready to draft. `land` runs the load it is given and returns when the weights are on
+    /// the card.
+    ///
+    /// Pushed weights are only there once their group is complete, so a drafter that loads them prepares nothing itself.
+    /// Without the two steps after `land`, the first draft would allocate the drafter's workspace, after the check of the
+    /// memory at the start.
+    pub fn start(library: &'a NativeLibrary, programs: &'a Programs<'a>, admitted: &LoopDrafter, engine: &Engine<'a>, host: &Host<'a>,
+        land: impl FnOnce(Box<dyn FnOnce() -> Result<Self> + '_>) -> Result<Self>) -> Result<Self> {
+        let lead = engine.lead();
+        let target = Target { embedding: lead.weights.embedding()?, bf16_head: matches!(lead.weights.head()?, Loaded::Bf16(_)),
+            gpu0: lead.rank_device(), gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()) };
+        let drafter = land(Box::new(|| Self::load(library, programs, admitted, &target, Fp8Scales::Amax)))?;
+        lead.stream.device.run(|| {
+            drafter.common.prepare_workspace()?;
+            // On GPU 1 it borrows the embedding and the head of GPU 0, which also run once before anything waits for them.
+            target.gpu1.map_or(Ok(()), |gpu1| drafter.common.bind_target(gpu1, target.embedding, host.target_head(engine)))
+        })?;
+        Ok(drafter)
+    }
+
     pub fn load(library: &'a NativeLibrary, programs: &'a Programs<'a>, admitted: &LoopDrafter, target: &Target<'_, 'a>,
         scales: Fp8Scales) -> Result<Self> {
         let projection = TargetProjection::from_bf16(target.bf16_head);
@@ -58,8 +79,8 @@ impl<'a> Drafter<'a> {
         };
         let common = device.own(|| {
             let arena = DeviceWeightArena::new(device,
-                WeightArenaLayout::new(format!("glm/draft/{}", device.id), admitted.weights.clone())?,
-                ArenaTag::drafter_weights("glm/draft"))?;
+                WeightArenaLayout::new(format!("glm54/draft/{}", device.id), admitted.weights.clone())?,
+                ArenaTag::drafter_weights("glm54/draft"))?;
             // Behind the bridge the head stays on GPU 0, so the drafter projects nothing itself.
             let own = if bridge.is_some() { TargetProjection::Native } else { projection };
             let drafter = DflashDrafter::load_with_config(library, programs, own, &admitted.snapshot, config, file, stream,
@@ -81,6 +102,11 @@ impl<'a> Drafter<'a> {
             }
         };
         Ok(Self { taps: admitted.taps.clone(), common })
+    }
+
+    /// Actual physical allocations of the drafter and, when remote, its bridge.
+    pub fn allocation_receipts(&self, devices: CoordinatorDevices<'_>) -> Result<Vec<Receipt>> {
+        self.common.allocation_receipts(devices, "glm54.draft")
     }
 
     /// Copies rows `[first, first + n)` of the stream at logical `boundary` to rows `to..` of the drafter's input. For

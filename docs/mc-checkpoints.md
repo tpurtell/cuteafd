@@ -125,6 +125,32 @@ Decode multiplies in F32 and casts to BF16. The exporter compares every row
 bitwise with the pinned stock BF16 lookup expression, including signed zero.
 All standard indexes use the original BF16 tables.
 
+### FP8 Engram tables in a FITQ 2.0 package
+
+A Hy4-flash FITQ 2.0 package has its Engram tables in BF16, which the engine does not run. It can carry the FP8 tables
+too, in the same files as above and in no index, so Morrow's tools and Transformers do not read them:
+
+```bash
+python -m quantization.mcq.engram_fp8 write --source SNAPSHOT --output DIR
+python -m quantization.mcq.engram_fp8 attach --tables DIR --package PACKAGE
+python -m quantization.mcq.engram_fp8 check --source SNAPSHOT --tables PACKAGE
+```
+
+`write` converts the tables of the original checkpoint. `attach` copies them into the finished package, reads every
+file whole against its SHA-256 and adds `engram_fp8` to its `cuteafd.json`: the object above plus `source`, the
+original's `repo` and `revision`. Each layer's `sha256` is that of its BF16 table and must be the one in
+`fitq_manifest.json`. `check` converts blocks of every table again and compares the bytes; each table must be in one
+file.
+
+`attach` is an offline step for one writer. Replacing `cuteafd.json` commits it; until then the package has no FP8
+tables. After an interruption, run it again: files in place with the declared SHA-256 are kept, any other content is
+refused. A killed run can leave its `.engram-fp8.*` folder in the package; delete it.
+
+The engine requires the same `source` as the package's own. It also compares the scales, not the codes, of each table's
+first 1,024 rows with those of the package's BF16 rows. The BF16 tables are then neither read nor charged. A package
+without FP8 tables takes them from an MC package of the same original ([`ENGRAM_MODEL_ID`](options.md)), with the same
+two checks; without a `cuteafd.json` the rows alone decide.
+
 ### Reply-reference sidecar
 
 The optional top-level `reply_ref` object names one more file of the package,

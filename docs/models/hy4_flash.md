@@ -8,10 +8,13 @@ support, `VISION=auto` admits the tower whenever the KV pool still meets
 `KV_MIN_TOKENS`.
 
 A FITQ 2.0 package stores its Engram tables in BF16 and may store its vision tower encoded; the
-engine runs neither. Both come from a second checkpoint, by default the one above
-(`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be downloaded too. Its FP8 tables are
-61.5 GiB of page cache, as when that checkpoint is served itself. `ENGRAM_PLACEMENT=spark` is
-refused. How to start such a package: [FITQ 2.0 package](#fitq-20-package).
+engine runs neither. A package that also carries [FP8 tables](../mc-checkpoints.md#fp8-engram-tables-in-a-fitq-20-package)
+needs no other checkpoint; if its tower is encoded, it serves text only. For a package without them,
+both come from a second checkpoint, by default the one above
+(`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be downloaded too. It must be made from the same original
+checkpoint and revision as the package; any other is refused by name, and so is `ENGRAM_PLACEMENT=spark` with it.
+The FP8 tables are 61.5 GiB of page cache either way. How to start such a package:
+[FITQ 2.0 package](#fitq-20-package).
 
 On two RTX GPUs, `ATTENTION_PLACEMENT=auto` (default) resolves to mixed
 placement through the family resolver: ContextSplit (`context`) on the 12
@@ -38,8 +41,10 @@ configs, and archived reports stay in the
 
 ## FITQ 2.0 package
 
-`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw` (native FITQ 2.0 experts and core, #1155) is not published yet, and
-its speed and quality are not measured yet. Its starting configs are for qualification:
+[`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw`](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw) has
+native FITQ 2.0 experts and core (#1155). It needs CuteAFD newer than v9.0.0. Its [speed](#speed) is measured on 1 RTX only.
+Tested layouts: 1 RTX PRO 6000 alone, 2 RTX PRO 6000 without Sparks, and 1 RTX PRO 6000 with 2 Sparks. With 1 or
+4 Sparks, or with 2 RTX and Sparks, it is not tested yet. Starting configs:
 
 | Layout | Starting config |
 |---|---|
@@ -52,11 +57,11 @@ unless `RTX_EXPERT_LAYERS` moves layers to them.
 
 Two things have to be there before the first start:
 
-1. The second checkpoint with the FP8 Engram tables and the vision tower. The launcher names the exact
-   revision and the download command if it is missing.
-2. A build with the package's expert programs. Release images have none for this package: the programs with
-   a 5.5-bit expert code (`q3k5p5`) are only built on request. `wip.sh` reads the package's codes and
-   chooses the programs itself; leave out `--role coordinator` for a layout with Sparks:
+1. For a package without FP8 Engram tables, the second checkpoint with them and the vision tower. The launcher
+   names the exact revision and the download command if it is missing.
+2. A build newer than v9.0.0. Regular builds of `dev` have the package's expert programs. Until the next
+   release, build a slot; `wip.sh` reads the package's codes and chooses the programs itself. Leave out
+   `--role coordinator` for a layout with Sparks:
 
 ```bash
 ./wip.sh --slot SLOT --role coordinator --config examples/configs/hy4-flash-fitq2-4bpw-min.config
@@ -64,8 +69,85 @@ Two things have to be there before the first start:
 ./run.sh --config examples/configs/hy4-flash-fitq2-4bpw-min.config --wip SLOT
 ```
 
-Prefill runs in INT8 on the RTX cards and in 16 bits on Sparks (`EXL3_PREFILL=auto`); `EXL3_PREFILL=exact`
-runs all of it in 16 bits. Decode always runs in 16 bits: `EXL3_DECODE` is not a key of this family.
+Prefill runs in INT8 on the RTX cards and on Sparks for both FITQ 2.0 slot packages and native two-code Q-pair packages (`EXL3_PREFILL=auto`; falling back to 16 bits on Sparks only when an installed Spark layout lacks A8 programs), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Decode runs in INT8 too (`EXL3_DECODE=auto`), the dense core and the experts. With expert layers on Sparks, all experts decode in 16 bits for now, those on the RTX cards included, and only the core in INT8; #1246 changes that. With `DECODE_ROWS` above 64 the experts stay in 16 bits too. The server log names the reason in both cases. `EXL3_DECODE=exact` runs all of it in 16 bits. See [FITQ INT8 decode](../options.md#fitq-int8-decode).
+
+Prompts that arrive together may be prefilled in one unit, which can change the wording of an answer.
+`PREFILL_PACKING=exact` prefills each prompt alone; it needs a build with #1240, older builds refuse to start with it.
+
+### Speed
+
+`Hy4-flash-FITQ2-4bpw` on one RTX PRO 6000, next to the v9 card of `Hy4-flash-EXL3-K4-MC`:
+
+| | [FITQ2-4bpw](../../benchmarks/hy4_flash/2026-12-25-smoke-hy4-flash-fitq2-4bpw-1rtx-hy4-flash-fitq2-4bpw-min/report.svg) | [EXL3-K4-MC](../../benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-hy4-flash-exl3-min/report.svg) |
+| --- | ---: | ---: |
+| 1 request, code | 172.5 tok/s, 19.1 ms per step | 212.5 tok/s, 17.3 ms per step |
+| 1 request, prose | 98.3 tok/s | 108.5 tok/s |
+| 1 request, JSON | 190.0 tok/s | 203.6 tok/s |
+| 4 requests together | 264.3 tok/s | 278.3 tok/s |
+| 8 requests together | 404.8 tok/s | 434.0 tok/s |
+| 16 requests together | 596.3 tok/s | 584.6 tok/s |
+| Prefill, 8,192 tokens | 7,874 tok/s | 5,671 tok/s |
+
+With one request the FITQ 2.0 package is slower, with 16 requests it is about as fast, and its prefill is clearly
+faster. This is not a matched comparison:
+
+- **Build:** `dev` at 77ebac0145 (24 December 2026) for FITQ2-4bpw, v9.0.0-rc2 (17 December 2026) for EXL3-K4-MC.
+- **Power limit:** 425 W throughout for FITQ2-4bpw; 425 to 600 W, 482 W on average, for EXL3-K4-MC.
+- **Drafts:** on code, 53% of the drafted tokens were accepted for FITQ2-4bpw and 63% for EXL3-K4-MC.
+
+FITQ2-4bpw ran with the defaults: core and experts in INT8 in prefill and decode, and the DFly2 drafter.
+
+### Quality
+
+Distance from the BF16 original on text that Hy4-flash wrote itself, next to `Hy4-flash-EXL3-K4-MC` on the same
+positions (lower KL is closer):
+
+| | Positions | FITQ2-4bpw: mean KL | EXL3-K4-MC: mean KL | FITQ2-4bpw: same first choice | EXL3-K4-MC: same first choice |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decode | 12,645 | 0.0075 | 0.0090 | 96.5% | 95.8% |
+| Prefill | 11,731 | 0.0070 | 0.0088 | 96.8% | 96.2% |
+
+On text that was only given to the model, both packages are much further from the original, by about the same
+amount: mean KL 0.31 in decode and 0.49 in prefill for FITQ2-4bpw, 0.31 and 0.48 for EXL3-K4-MC. This comes from
+given text in agent sessions and around structured output; on source files both stay at about 0.01.
+
+Conditions: Standard-v2 on one RTX PRO 6000, 35 windows for decode and 35 others for prefill, against the F32
+reference `hy4-flash-v1_20261118_own-text-bf16-f32`.
+
+- **FITQ2-4bpw:** encoded core matrices and experts in INT8 in prefill and decode; INT8 KV cache. INT8 decode needs a
+  build with #1192 for the core and with #1193 for the experts; older builds decode them in 16 bits.
+- **EXL3-K4-MC:** 8-bit core (`CORE_VIEW=k8-compact`) and FP8 KV cache, measured with v7.0.0-rc3.
+
+INT8 decode of the experts costs a little accuracy. One run each on the same positions, decode only:
+
+| Decode | Mean KL | Same first choice |
+| --- | ---: | ---: |
+| Core and experts in INT8 (`EXL3_DECODE=auto`) | 0.0075 | 96.5% |
+| Core in INT8, experts in 16 bits (`EXL3_DECODE=core:int8,rtx:exact`) | 0.0070 | 96.3% |
+| All in 16 bits, prefill included (`EXL3_DECODE=exact`, `EXL3_PREFILL=exact`) | 0.0069 | 96.6% |
+
+With INT8 experts, mean KL is 0.0004 higher than with 16-bit experts (95% interval 0.0002 to 0.0009), and higher in 22
+of the 30 windows. The share of equal first choices shows no measurable difference. Both runs used the same build.
+`EXL3_DECODE=core:int8,rtx:exact` brings back the 16-bit experts.
+
+## Hy4.1-flash
+
+Hy4.1-flash runs in the same family: the body has the same shapes as Hy4-flash. The engine tells the two apart by
+their config, never by their name. What differs:
+
+- **Drafter (DFly2.1):** seven draft tokens a step instead of five. Each token's logits are corrected with the token
+  drafted before it. `DRAFT_LENGTH` can shorten the draft.
+- **Engram tables:** other contents in the same shapes. The package carries its own FP8 tables and an unencoded vision
+  tower, so it needs no second checkpoint. Tables of Hy4-flash are refused.
+- **Reasoning effort:** the chat template knows `no_think` and `high`, not `max`.
+
+`wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw` is not published yet, and its speed and quality are not measured yet. Build
+and start it as described [above](#fitq-20-package), without the second checkpoint, with one of these configs:
+
+| Layout | Starting config |
+|---|---|
+| 1 RTX PRO 6000, no Sparks | [Min](../../examples/configs/hy4.1-flash-fitq2-4bpw-min.config) |
+| 2 RTX PRO 6000, no Sparks | [Max](../../examples/configs/hy4.1-flash-fitq2-4bpw-max.config) |
 
 ## Vision
 

@@ -44,7 +44,7 @@ fn paired() -> &'static Package {
 
 fn launch(programs: &Path) -> RoutedRequest<'_> {
     RoutedRequest { programs, cards: 1, sparks: 0, rows: 4096, decode_rows: 64, prefill: Request::Auto,
-        prefill_reply: SparkReplyFormat::Bf16 }
+        decode: Policy::Exact, prefill_reply: SparkReplyFormat::Bf16 }
 }
 
 fn refusal(package: &Package, launch: RoutedRequest<'_>) -> String {
@@ -74,7 +74,7 @@ fn recipes_give_the_buffers_of_every_recorded_export() {
         *seen.entry((row.package.as_str(), row.spark)).or_insert(0) += 1;
     }
     assert_eq!(seen.into_iter().collect::<Vec<_>>(),
-        [(("k4", false), 28), (("pair", false), 28), (("pair", true), 27), (("slots", false), 28), (("slots", true), 42)]);
+        [(("k4", false), 28), (("pair", false), 28), (("pair", true), 42), (("slots", false), 28), (("slots", true), 42)]);
 }
 
 /// The totals are sums over the exported files, made outside this code.
@@ -115,6 +115,7 @@ fn spark_scratch(slots: bool, sparks: usize, rows: u32, int8: bool) -> u64 {
         (false, 1, 80, _) => 26_487_852, (false, 2, 80, _) => 20_589_612, (false, 4, 80, _) => 17_640_492,
         (false, 1, 128, _) => 38_584_116, (false, 2, 128, _) => 29_146_932, (false, 4, 128, _) => 24_428_340,
         (false, 1, 4096, false) => 862_374_716, (false, 2, 4096, false) => 560_384_828, (false, 4, 4096, false) => 409_389_884,
+        (false, 1, 4096, true) => 184_908_068, (false, 2, 4096, true) => 125_139_236, (false, 4, 4096, true) => 95_779_108,
         other => panic!("no recorded total for {other:?}"),
     }
 }
@@ -129,9 +130,15 @@ fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> R
         write_programs(with.path(), routed, &[1], &SPARK_WORLDS);
         write_programs(without.path(), routed, &[1], &[]);
         for sparks in SPARK_WORLDS {
-            for prefill in [Request::Auto, Request::Int8] {
-                if !slots && prefill == Request::Int8 { continue; }
-                let int8 = prefill == Request::Int8;
+            for prefill in [
+                Request::Auto,
+                Request::Int8,
+                Request::Exact,
+                "sparks:int8".parse().unwrap(),
+                "sparks:exact".parse().unwrap(),
+                "core:int8,sparks:exact".parse().unwrap(),
+            ] {
+                let int8 = prefill.routed() != Request::Exact;
                 let mut expected = SparkWorkspaceBytes::default();
                 for owner in executions.owners() {
                     let compiled = if owner.owner == ExecutionOwner::Prefill { 4096 } else { owner.capacity.max(80) };
@@ -156,7 +163,8 @@ fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> R
     Ok(())
 }
 
-/// Cards prefill in INT8 unless told otherwise, Sparks in 16 bits; decode stays at 16 bits, with the C6 kernel where
+/// Cards and Sparks prefill in INT8 unless told otherwise, for both FITQ 2.0 slot and
+/// native two-code Q-pair packages (#1194); decode stays at 16 bits, with the C6 kernel where
 /// it knows every code.
 #[test]
 fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
@@ -178,16 +186,115 @@ fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
             assert_eq!(bank.package, dir.path().join("exl3").join(name));
             assert_eq!(bank.card_dir(), bank.package.join(format!("rtx-tp{cards}")));
             assert_eq!(bank.spark_dir(1), bank.package.join(format!("tp{sparks}-rank1")));
-            assert_eq!((bank.programs.prefill, bank.programs.decode, bank.spark_prefill), (Policy::Int8, Policy::Exact, Policy::Exact));
+            let expected_spark = if sparks > 0 { Policy::Int8 } else { Policy::Exact };
+            assert_eq!((bank.programs.prefill, bank.programs.decode, bank.spark_prefill), (Policy::Int8, Policy::Exact, expected_spark));
             assert_eq!(bank.tile_order, ExpertTileOrder::InputMajor);
             assert_eq!([1, 80, 128, 256].map(|rows| bank.programs.slot_kernel(rows)),
                 [decode, decode, SlotKernel::A16Decode, SlotKernel::A8Prefill]);
         }
         // Prefill in decode batches of over 128 rows would run decode in INT8.
-        let wide = RoutedRequest { decode_rows: 129, ..launch(&programs) };
-        assert_eq!(RoutedBank::open(&package.view, &package.catalog, &wide)?.programs.prefill, Policy::Exact);
+        let wide = RoutedRequest { decode_rows: 129, sparks: 2, ..launch(&programs) };
+        for request in [wide, RoutedRequest { rows: 128, sparks: 2, ..launch(&programs) }] {
+            let bank = RoutedBank::open(&package.view, &package.catalog, &request)?;
+            assert_eq!((bank.programs.prefill, bank.spark_prefill, bank.missing_card_a8),
+                (Policy::Exact, Policy::Exact, None));
+        }
         assert!(refusal(package, RoutedRequest { prefill: Request::Int8, ..wide }).contains("DECODE_ROWS"));
     }
+    Ok(())
+}
+
+/// The experts decode in INT8 with the programs the package holds for it. Which codes those decode is theirs to say:
+/// a class H package decodes fq5 with class X's program and refuses it by name with the class's own.
+#[test]
+fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Result<()> {
+    fn int8(programs: &Path) -> RoutedRequest<'_> { RoutedRequest { decode: Policy::Int8, ..launch(programs) } }
+    let (h, h5) = (package(pair(["fq2", "fq4"])), package(pair(["fq2", "fq5"])));
+    let low = package(pair(["fq2", "fq1p5"]));
+    for (package, class) in [(&low, SlotClass::L), (&h, SlotClass::H), (&h5, SlotClass::H), (mixed(), SlotClass::X)] {
+        let dir = tempfile::tempdir()?;
+        let routed = package.catalog.routed_programs()?;
+        assert!(matches!(routed, Fitq2RoutedPrograms::Slots(slots) if slots.class == class), "{routed:?}");
+        let programs = write_programs(dir.path(), routed, &[1, 2], &[2]);
+        for cards in [1, 2] {
+            let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { cards, ..int8(&programs) })?;
+            let exact = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { cards, ..launch(&programs) })?;
+            assert_eq!((bank.programs.decode, exact.programs.decode), (Policy::Int8, Policy::Exact));
+            assert_eq!([1, 16, 64, 256].map(|rows| bank.programs.slot_kernel(rows)),
+                [SlotKernel::A8Decode, SlotKernel::A8Decode, SlotKernel::A8Decode, SlotKernel::A8Prefill]);
+            // An INT8 launch binds neither m80 nor m128: steps above 64 rows run the prefill programs.
+            let [[int8, output], [exact, exact_output]] = [bank.card_workspace()?, exact.card_workspace()?];
+            assert!(int8 < exact && output == exact_output, "{int8} {exact}");
+        }
+        // The Sparks and wider steps have no INT8 decode, and nothing falls back to 16 bits.
+        for (request, says) in [(RoutedRequest { sparks: 2, ..int8(&programs) }, "experts on Sparks"),
+            (RoutedRequest { decode_rows: 128, ..int8(&programs) }, "DECODE_ROWS is 128")] {
+            let error = refusal(package, request);
+            assert!(error.contains(says) && error.contains("EXL3_DECODE=exact"), "{error}");
+        }
+        // A build whose class H packages hold class H's own program: as before #1193.
+        let card = dir.path().join("exl3").join(package_name(routed)).join("rtx-tp1");
+        if class == SlotClass::H {
+            for capacity in [1, 16, 64] {
+                let path = card.join(format!("m{capacity}-a8-decode/v41_exl3.json"));
+                let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                let (kernel, class) = (SlotKernel::A8Decode, SlotClass::H);
+                for (key, value) in [("slot_class", class.name().into()), ("menu", serde_json::json!(kernel.menu(class))),
+                    ("fitq_code_menu", kernel.menu_mask(class).into())] { manifest["fitq2_slots"][key] = value; }
+                std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+            }
+            let opened = RoutedBank::open(&package.view, &package.catalog, &int8(&programs));
+            if std::ptr::eq(package, &h) { opened?; } else {
+                let error = format!("{:#}", opened.unwrap_err());
+                assert!(error.contains("m1-a8-decode") && error.contains("slot class H") && error.contains("fq5")
+                    && error.contains("EXL3_DECODE=exact"), "{error}");
+            }
+        }
+        std::fs::remove_dir_all(card.join("m64-a8-decode"))?;
+        assert!(refusal(package, int8(&programs)).contains("m64-a8-decode"));
+        RoutedBank::open(&package.view, &package.catalog, &launch(&programs))?;
+    }
+    // The two-code packages have none.
+    let dir = tempfile::tempdir()?;
+    let programs = write_programs(dir.path(), paired().catalog.routed_programs()?, &[1], &[]);
+    let error = refusal(paired(), int8(&programs));
+    assert!(error.contains("two-code packages of Hy4-flash have no int8 decode programs") && error.contains("EXL3_DECODE=exact"), "{error}");
+    Ok(())
+}
+
+/// Of the installed classes the smallest that decodes every code runs, with the memory its own files record.
+#[test]
+fn the_smallest_installed_class_runs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let low = package(pair(["fq2", "fq1p5"]));
+    let of = |class, c6_decode| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode });
+    let open = |package: &Package| RoutedBank::open(&package.view, &package.catalog,
+        &RoutedRequest { sparks: 2, ..launch(&dir.path().join("PROGRAMS.json")) });
+    let mut scratch = None;
+    // From the widest class down, so each one is installed beside the wider ones. X has no C6 decode.
+    for (class, c6) in [(SlotClass::X, false), (SlotClass::H, true), (SlotClass::L, true)] {
+        write_programs(dir.path(), of(class, c6), &[1], &[2]);
+        let bank = open(&low)?;
+        assert_eq!((bank.routed, bank.programs.c6_decode), (of(class, c6), c6));
+        assert!(bank.card_dir().starts_with(dir.path().join("exl3").join(package_name(of(class, c6)))));
+        let recorded = bank.card_workspace()?[0];
+        assert_eq!(*scratch.get_or_insert(recorded), recorded, "{class:?}");
+        let int8 = RoutedBank::open(&low.view, &low.catalog, &RoutedRequest { decode: Policy::Int8, ..launch(&dir.path().join("PROGRAMS.json")) })?;
+        assert_eq!((int8.routed, int8.programs.decode), (of(class, c6), Policy::Int8));
+        // This class alone gets larger buffers: the plan charges them, and the next class doesn't.
+        let path = bank.card_dir().join("m4096-a8/v41_exl3.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        for buffer in manifest["buffers"].as_object_mut().unwrap().values_mut() {
+            buffer["bytes"] = (buffer["bytes"].as_u64().unwrap() + (1 << 20)).into();
+        }
+        std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        assert!(open(&low)?.card_workspace()?[0] > recorded, "{class:?}");
+        // A package that needs X never takes a narrower class.
+        assert_eq!(open(mixed())?.routed, of(SlotClass::X, false));
+    }
+    std::fs::remove_dir_all(dir.path().join("exl3").join(package_name(of(SlotClass::X, false))))?;
+    let error = refusal(mixed(), launch(&dir.path().join("PROGRAMS.json")));
+    assert!(error.contains("no expert programs exl3-hy4f-k") && error.contains("q3k5p5"), "{error}");
     Ok(())
 }
 
@@ -249,7 +356,12 @@ fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
         }
         refused(mixed(), &remove_int8(&["tp2-rank1"]), &on(mixed(), 1, 2, prefill), &["only some", "tp2-rank1/m256-a8"]);
     }
-    refused(paired(), &keep, &on(paired(), 1, 2, int8), &["Spark routed experts run A16 only"]);
+    refused(paired(), &remove_int8(&["tp2-rank0", "tp2-rank1"]), &on(paired(), 1, 2, int8),
+        &["EXL3_PREFILL=int8", "has none"]);
+    for prefill in [auto, int8] {
+        refused(paired(), &remove("tp2-rank1/m4096-a8"), &on(paired(), 1, 2, prefill),
+            &["only some", "tp2-rank1/m4096-a8", "EXL3_PREFILL=exact"]);
+    }
 
     // Programs of another shape, chip, code set or capacity.
     for (path, key, value, says) in [
@@ -286,7 +398,7 @@ fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
     Ok(())
 }
 
-/// Without any INT8 programs auto prefills in 16 bits, and `exact` does not ask for them.
+/// Without any INT8 programs auto prefills in 16 bits, and `exact` / `sparks:exact` does not ask for them.
 #[test]
 fn a_build_without_int8_programs_prefills_in_16_bits() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -296,12 +408,27 @@ fn a_build_without_int8_programs_prefills_in_16_bits() -> Result<()> {
         let bank = RoutedBank::open(&mixed().view, &mixed().catalog, &RoutedRequest { sparks: 2, prefill, ..launch(&programs) })?;
         Ok((bank.programs.prefill, bank.spark_prefill))
     };
+    assert_eq!(open(Request::Auto)?, (Policy::Int8, Policy::Int8));
+    assert_eq!(open("sparks:exact".parse().unwrap())?, (Policy::Exact, Policy::Exact));
+    // Partial Spark A8 fails closed under auto and int8, while exact / sparks:exact still open.
+    std::fs::remove_dir_all(package.join("tp2-rank1/m1024-a8"))?;
+    assert!(open(Request::Auto).unwrap_err().to_string().contains("tp2-rank1/m1024-a8"));
+    assert_eq!(open(Request::Exact)?, (Policy::Exact, Policy::Exact));
+    assert_eq!(open("sparks:exact".parse().unwrap())?, (Policy::Exact, Policy::Exact));
+    // Removing all Spark A8 falls back to Spark A16 under auto while keeping RTX INT8, and refuses forced int8.
+    for capacity in [256, 1024, 2048, 2752, 4096] {
+        for rank in 0..2 {
+            let path = package.join(format!("tp2-rank{rank}/m{capacity}-a8"));
+            if path.exists() { std::fs::remove_dir_all(path)?; }
+        }
+    }
+    assert_eq!(open(Request::Auto)?, (Policy::Int8, Policy::Exact));
+    assert!(open(Request::Int8).unwrap_err().to_string().contains("slot package"));
+    assert!(open("sparks:int8".parse().unwrap()).unwrap_err().to_string().contains("slot package"));
+    // Removing RTX A8 too puts both cards and Sparks at 16 bits under auto.
     std::fs::remove_dir_all(package.join("rtx-tp1/m1024-a8"))?;
     assert_eq!(open(Request::Exact)?, (Policy::Exact, Policy::Exact));
     for capacity in [256, 2048, 2752, 4096] { std::fs::remove_dir_all(package.join(format!("rtx-tp1/m{capacity}-a8")))?; }
-    for capacity in [256, 1024, 2048, 2752, 4096] {
-        for rank in 0..2 { std::fs::remove_dir_all(package.join(format!("tp2-rank{rank}/m{capacity}-a8")))?; }
-    }
     assert_eq!(open(Request::Auto)?, (Policy::Exact, Policy::Exact));
     Ok(())
 }
@@ -317,34 +444,93 @@ fn activations_that_rule_out_int8_are_respected() -> Result<()> {
         let programs = write_programs(dir.path(), catalog.routed_programs()?, &[1], &[]);
         let bank = |prefill| RoutedBank::open(&view, &catalog, &RoutedRequest { sparks: 2, prefill, ..launch(&programs) });
         let auto = bank(Request::Auto)?;
-        assert_eq!(auto.programs.prefill, if allowed { Policy::Int8 } else { Policy::Exact }, "{block}");
-        assert_eq!(auto.spark_prefill, Policy::Exact, "{block}");
+        let expected = if allowed { Policy::Int8 } else { Policy::Exact };
+        assert_eq!((auto.programs.prefill, auto.spark_prefill, auto.missing_card_a8),
+            (expected, expected, None), "{block}");
         match bank(Request::Int8) {
             Ok(bank) => assert!(allowed && (bank.programs.prefill, bank.spark_prefill) == (Policy::Int8, Policy::Int8), "{block}"),
             Err(error) => assert!(!allowed && format!("{error:#}").contains("a8_block_size=128"), "{block}: {error:#}"),
+        }
+        // INT8 decode on cards alone, with all its programs installed, whatever prefill runs in.
+        for prefill in [Request::Auto, Request::Exact] {
+            let request = RoutedRequest { prefill, decode: Policy::Int8, ..launch(&programs) };
+            match RoutedBank::open(&view, &catalog, &request) {
+                Ok(bank) => assert!(allowed && bank.programs.decode == Policy::Int8, "{block} {prefill:?}"),
+                Err(error) => assert!(!allowed && error.is::<NoInt8>() && error.to_string().contains("a8_block_size=128"),
+                    "{block} {prefill:?}: {error:#}"),
+            }
+            let mut exact = RoutedBank::open(&view, &catalog, &RoutedRequest { decode: Policy::Exact, ..request })?;
+            assert_eq!(exact.programs.decode, Policy::Exact, "{block} {prefill:?}");
+            // The layers' own check asks about decode too, not only about prefill.
+            exact.card_layers(&view, &catalog, 0, &[1])?;
+            exact.programs.decode = Policy::Int8;
+            assert_eq!(exact.card_layers(&view, &catalog, 0, &[1]).is_ok(), allowed, "{block} {prefill:?}");
         }
     }
     Ok(())
 }
 
-/// Other families prefill this pair in INT8 on Sparks. Hy4-flash does not, even with such programs in the build.
+/// INT8 decode needs all of its programs, checked, in whatever prefill runs.
 #[test]
-fn an_fq2_fq3_pair_prefills_in_16_bits_on_sparks() -> Result<()> {
+fn int8_decode_beside_16_bit_prefill_checks_its_programs() -> Result<()> {
+    let package = mixed();
+    let routed = package.catalog.routed_programs()?;
+    for (prefill, runs, kernel) in [(Request::Exact, Policy::Exact, SlotKernel::A16Prefill), (Request::Auto, Policy::Int8, SlotKernel::A8Prefill)] {
+        for cards in [1, 2] {
+            let dir = tempfile::tempdir()?;
+            let programs = write_programs(dir.path(), routed, &[cards], &[]);
+            let request = RoutedRequest { cards, prefill, decode: Policy::Int8, ..launch(&programs) };
+            let bank = RoutedBank::open(&package.view, &package.catalog, &request)?;
+            assert_eq!((bank.programs.prefill, bank.programs.decode), (runs, Policy::Int8));
+            assert_eq!([1, 16, 64, 256].map(|rows| bank.programs.slot_kernel(rows)),
+                [SlotKernel::A8Decode, SlotKernel::A8Decode, SlotKernel::A8Decode, kernel]);
+            for rank in 0..cards { bank.card_layers(&package.view, &package.catalog, rank, &[1, 41])?; }
+            for capacity in [1, 16, 64] {
+                let export = bank.card_dir().join(format!("m{capacity}-a8-decode"));
+                let path = export.join("v41_exl3.json");
+                let good = std::fs::read(&path)?;
+                // Another kernel's program under this name, and none.
+                let mut manifest: Value = serde_json::from_slice(&good)?;
+                manifest["fitq2_slots"]["path"] = "a16_decode".into();
+                std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+                let error = refusal(package, request);
+                assert!(error.contains(&format!("m{capacity}-a8-decode")), "{prefill:?}, {cards} cards: {error}");
+                std::fs::remove_file(&path)?;
+                let error = refusal(package, request);
+                assert!(error.contains(&format!("m{capacity}-a8-decode")) && error.contains("only some"), "{prefill:?}, {cards} cards: {error}");
+                std::fs::write(&path, &good)?;
+            }
+            RoutedBank::open(&package.view, &package.catalog, &request)?;
+        }
+    }
+    Ok(())
+}
+
+/// Native Q-pair packages prefill in INT8 on Sparks when A8 programs are present, fall back to
+/// A16 under `auto` when absent, and refuse forced `int8` without them (#1194).
+#[test]
+fn an_fq2_fq3_pair_prefills_in_int8_on_sparks_and_falls_back_when_absent() -> Result<()> {
     let k2 = package(pair(["fq2", "fq3"]));
     let routed = k2.catalog.routed_programs()?;
     assert_eq!(routed, Fitq2RoutedPrograms::Paired([FITQ_FQ2, FITQ_FQ3]));
     let dir = tempfile::tempdir()?;
     let programs = write_programs(dir.path(), routed, &[1], &[2]);
-    for rank in 0..2 {
-        for capacity in [256, 1024, 2048, 2752, 4096] {
-            let int8 = dir.path().join("exl3").join(package_name(routed)).join(format!("tp2-rank{rank}/m{capacity}-a8"));
-            std::fs::create_dir_all(&int8)?;
-            std::fs::write(int8.join("v41_exl3.json"), "{}")?;
-        }
-    }
     let launch = RoutedRequest { sparks: 2, ..launch(&programs) };
     let bank = RoutedBank::open(&k2.view, &k2.catalog, &launch)?;
-    assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, Policy::Exact));
+    assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, Policy::Int8));
+    let int8_bank = RoutedBank::open(&k2.view, &k2.catalog, &RoutedRequest { prefill: Request::Int8, ..launch })?;
+    assert_eq!((int8_bank.programs.prefill, int8_bank.spark_prefill), (Policy::Int8, Policy::Int8));
+    let exact_bank = RoutedBank::open(&k2.view, &k2.catalog, &RoutedRequest { prefill: Request::Exact, ..launch })?;
+    assert_eq!((exact_bank.programs.prefill, exact_bank.spark_prefill), (Policy::Exact, Policy::Exact));
+    for rank in 0..2 {
+        for capacity in [256, 1024, 2048, 2752, 4096] {
+            std::fs::remove_dir_all(
+                dir.path().join("exl3").join(package_name(routed)).join(format!("tp2-rank{rank}/m{capacity}-a8")),
+            )?;
+        }
+    }
+    let fallback = RoutedBank::open(&k2.view, &k2.catalog, &launch)?;
+    assert_eq!((fallback.programs.prefill, fallback.spark_prefill), (Policy::Int8, Policy::Exact));
     assert!(refusal(&k2, RoutedRequest { prefill: Request::Int8, ..launch }).contains("EXL3_PREFILL=int8"));
     Ok(())
 }
@@ -352,13 +538,22 @@ fn an_fq2_fq3_pair_prefills_in_16_bits_on_sparks() -> Result<()> {
 /// Without Spark programs in this build a Spark checks its own, so it must be told what was asked for.
 #[test]
 fn sparks_without_layouts_here_get_the_prefill_that_was_asked_for() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let programs = write_programs(dir.path(), mixed().catalog.routed_programs()?, &[1], &[]);
-    for sparks in [1, 2, 4] {
-        for (prefill, card, spark) in [(Request::Int8, Policy::Int8, Policy::Int8), (Request::Auto, Policy::Int8, Policy::Exact),
-            (Request::Exact, Policy::Exact, Policy::Exact)] {
-            let bank = RoutedBank::open(&mixed().view, &mixed().catalog, &RoutedRequest { sparks, prefill, ..launch(&programs) })?;
-            assert_eq!((bank.programs.prefill, bank.spark_prefill), (card, spark), "{sparks} Sparks, {prefill:?}");
+    for pkg in [mixed(), paired()] {
+        let dir = tempfile::tempdir()?;
+        let programs = write_programs(dir.path(), pkg.catalog.routed_programs()?, &[1], &[]);
+        for sparks in [1, 2, 4] {
+            for (prefill, card, spark) in [
+                (Request::Int8, Policy::Int8, Policy::Int8),
+                (Request::Auto, Policy::Int8, Policy::Int8),
+                ("sparks:auto".parse().unwrap(), Policy::Int8, Policy::Int8),
+                ("sparks:int8".parse().unwrap(), Policy::Int8, Policy::Int8),
+                (Request::Exact, Policy::Exact, Policy::Exact),
+                ("sparks:exact".parse().unwrap(), Policy::Exact, Policy::Exact),
+                ("core:int8,sparks:exact".parse().unwrap(), Policy::Exact, Policy::Exact),
+            ] {
+                let bank = RoutedBank::open(&pkg.view, &pkg.catalog, &RoutedRequest { sparks, prefill, ..launch(&programs) })?;
+                assert_eq!((bank.programs.prefill, bank.spark_prefill), (card, spark), "{sparks} Sparks, {prefill:?}");
+            }
         }
     }
     Ok(())

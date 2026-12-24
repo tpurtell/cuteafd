@@ -5,7 +5,7 @@
 //! - Attention heads (16/16) and MLP neurons (4608/4608) split across both GPUs.
 //! - Each rank gathers directly from its own target DSA KV cache (zero KV copy).
 //! - Norms, `q_a_proj`, and `kv_a_proj_with_mqa` are replicated; `mtp_fusion`,
-//!   `hidden_correction`, `final_norm`, and token argmax stay on lead rank 0.
+//!   the correction, `final_norm`, and token argmax stay on lead rank 0.
 //! - Reuses the target's existing device-driven `PeerExchange` (`PEER_SLOT_ATTN`,
 //!   `PEER_SLOT_FFN`, `DIRECT`) strictly outside rank-local graph capture and
 //!   `shared::dense_trellis::Projection::{core_into, reduced_f32}` for K8 F32
@@ -27,7 +27,7 @@ use cuteafd_core::memory_layout::{ArenaTag, Tag};
 use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, F32Add};
-use cuteafd_loader_hy4::{families::hy4_flash::draft::attention_scratch_bytes, families::hy4_flash::draft::matrix_split, families::hy4_flash::draft::trellis_id, families::hy4_flash::draft::Admission, families::hy4_flash::draft::RankAdmission, families::hy4_flash::draft::MAX_BATCH, families::hy4_flash::draft::MLP_WIDTH, families::hy4_flash::draft::PREFIX, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig};
+use cuteafd_loader_hy4::{families::hy4_flash::draft::attention_scratch_bytes, families::hy4_flash::draft::matrix_split, families::hy4_flash::draft::trellis_id, families::hy4_flash::draft::Admission, families::hy4_flash::draft::FUSION_GATES, families::hy4_flash::draft::HEAD_ROWS, families::hy4_flash::draft::LOGIT_RANK, families::hy4_flash::draft::MAX_BLOCK, families::hy4_flash::draft::SLOT_SCALE, families::hy4_flash::draft::RankAdmission, families::hy4_flash::draft::MAX_BATCH, families::hy4_flash::draft::MLP_WIDTH, families::hy4_flash::draft::PREFIX, families::hy4_flash::DflyCorrection, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_hy4::families::hy4_flash::records::draft_record_programs;
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
@@ -182,6 +182,8 @@ impl<'a> DraftRank<'a> {
                             ((u16::from_le_bytes([v[0], v[1]]) as u32) << 16).to_le_bytes()
                         })
                         .collect()
+                } else if name.strip_prefix(PREFIX) == Some(SLOT_SCALE) {
+                    raw.chunks_exact(2).flat_map(|scale| scale.repeat(LOGIT_RANK)).collect()
                 } else if let Some(suffix) = layer_matrix_suffix(name) {
                     slice_bf16_matrix(&raw, &shape, matrix_split(suffix), rank, tp)?
                 } else {
@@ -241,6 +243,7 @@ impl<'a> DraftRank<'a> {
         let norm: &[&str] = &["x", "weight", "bias", "cos", "sin", "positions", "out"];
         let proj: &[&str] = &["x", "w", "out"];
         let silu: &[&str] = &["gate", "up", "out"];
+        let gated: &[&str] = &["residual", "delta", "gate", "out"];
         for (key, suffix, args) in [
             ("norm", "rms_norm_3072", norm),
             ("q_a", "q_a", proj),
@@ -267,15 +270,21 @@ impl<'a> DraftRank<'a> {
         if rank == 0 {
             for (key, suffix, args) in [
                 ("join", "draft_proj_join", proj),
-                ("correction_down", "draft_proj_correction_down", proj),
                 ("correction_silu", "draft_correction_silu", silu),
-                (
-                    "fusion",
-                    "draft_gated_residual",
-                    &["residual", "delta", "gate", "out"][..],
-                ),
+                ("fusion", "draft_gated_residual", gated),
             ] {
                 bound.insert(key, programs.program(&format!("hy4f_{suffix}"), args)?);
+            }
+            let correction: &[(&str, &str, &[&str])] = match cfg.correction {
+                DflyCorrection::Hidden => &[("correction_down", "hy4f_draft_proj_correction_down", proj)],
+                DflyCorrection::Logit => &[
+                    ("correction_down", "hy4f_indexer_wk", proj),
+                    ("slot_scale", "hy4f_draft_slot_scale", gated),
+                    ("logit_out", "draft_bf16_k128_n120832_f32", proj),
+                ],
+            };
+            for &(key, name, args) in correction {
+                bound.insert(key, programs.program(name, args)?);
             }
         }
         // DFly2 recalls DSA layers only, so it reads and extends the DSA record.
@@ -331,7 +340,7 @@ impl<'a> DraftRank<'a> {
                 .unwrap_or(&0),
         )?;
         ensure!(
-            attn <= attention_scratch_bytes(MAX_BATCH, tp),
+            attn <= attention_scratch_bytes(MAX_BLOCK, MAX_BATCH, tp),
             "DFly2 TP{tp} attention scratch {attn} exceeds admission"
         );
         let run = DeviceArena::new(
@@ -347,7 +356,10 @@ impl<'a> DraftRank<'a> {
             .collect::<Result<BTreeMap<_, _>>>()?;
         let has_peer_recall = views.contains_key("tap_recall_peer");
         let add = device.run(|| device.library.bf16_add())?;
-        let f32_add = if tp == 2 {
+        if let Some(zero) = views.get("logit_zero") {
+            device.run(|| device.library.copy_h2d(zero.buffer, &vec![0; zero.buffer.bytes]))?;
+        }
+        let f32_add = if tp == 2 || cfg.correction == DflyCorrection::Logit {
             Some(device.run(|| device.library.f32_add())?)
         } else {
             None
@@ -984,6 +996,39 @@ impl<'a> Drafter<'a> {
         lead.copy(lead.hidden(verify, row)?, src, stream)
     }
 
+    /// Write what a proposal for `member` reads, for `python/reference/families/hy4_flash/dfly_replay.py`: the target's
+    /// hidden row and each layer's recalled BF16 records. Overwrites the KV staging.
+    pub fn dump_inputs(
+        &self,
+        dir: &std::path::Path,
+        member: Member,
+        drafts: &[u32],
+        stream: &Stream<'a>,
+        cache: impl Fn(usize) -> Result<Buffer>,
+    ) -> Result<()> {
+        ensure!(self.ranks.len() == 1 && self.format == MlaKvLayout::Bf16, "DFly2 inputs are written for one GPU and BF16 KV");
+        ensure!(self.valid(member.slot, member.pos), "DFly2 has no taps for this position");
+        std::fs::create_dir_all(dir)?;
+        let r0 = &self.ranks[0];
+        let recall = recalled(member.pos);
+        let save = |name: &str, plane: Buffer| -> Result<()> {
+            let mut raw = vec![0; plane.bytes];
+            stream.copy_d2h(&mut raw, plane)?;
+            Ok(std::fs::write(dir.join(name), raw)?)
+        };
+        r0.device.run(|| {
+            for (stage, &target) in self.cfg.target_kv_layers.iter().enumerate() {
+                let args = [cache(target)?, r0.recall(self.cfg.layers, false, member.slot, stage)?, r0.b("kv")];
+                r0.launch("gather", &args, &[Scalar::I32(recall as i32), Scalar::I32(1), Scalar::I32(0)], stream)?;
+                save(&format!("records.{stage}.bf16"), slice_buf(r0.b("kv"), 0, recall * self.format.record_bytes())?)?;
+            }
+            save("hidden.bf16", r0.hidden(false, member.slot)?)
+        })?;
+        let request = serde_json::json!({"bonus": member.bonus, "position": member.pos, "rope_delta": member.rope_delta,
+            "drafts": drafts});
+        Ok(std::fs::write(dir.join("request.json"), request.to_string())?)
+    }
+
     pub fn accept(
         &self,
         slot: usize,
@@ -1046,14 +1091,16 @@ impl<'a> Drafter<'a> {
         r0.norm(&format!("{f}.hnorm.weight"), features, right, count, s0)?;
         r0.join_rows(join, left, right, count, s0)?;
         r0.proj("join", &format!("{f}.eh_proj"), join, delta, count, s0)?;
-        r0.rows(
-            "fusion",
-            &[anchor, delta, r0.w(&format!("{f}.gate"))?, residual],
-            count,
-            s0,
-        )?;
-        for i in 0..count {
-            r0.copy(row(state, i * width)?, row(residual, i)?, s0)?;
+        for (offset, gate) in FUSION_GATES[..self.cfg.fused_rows.min(width)].iter().enumerate() {
+            // Row 0 is already gathered in `anchor`; the others are the masks' embeddings.
+            let input = if offset == 0 { anchor } else { left };
+            for i in 0..if offset == 0 { 0 } else { count } {
+                r0.copy(row(input, i)?, row(state, i * width + offset)?, s0)?;
+            }
+            r0.rows("fusion", &[input, delta, r0.w(&format!("{PREFIX}{gate}"))?, residual], count, s0)?;
+            for i in 0..count {
+                r0.copy(row(state, i * width + offset)?, row(residual, i)?, s0)?;
+            }
         }
         Ok(())
     }
@@ -1102,6 +1149,22 @@ impl<'a> Drafter<'a> {
         Ok(())
     }
 
+    /// The block row that drafts step 0.
+    fn first_row(&self) -> usize {
+        usize::from(!self.cfg.sample_from_anchor)
+    }
+
+    /// The requests one correction pass takes: the logit correction keeps the LM head's logits of all their rows.
+    fn correction_batch(&self) -> usize {
+        match self.cfg.correction {
+            DflyCorrection::Hidden => self.batch_capacity,
+            DflyCorrection::Logit => HEAD_ROWS / self.cfg.num_speculative_tokens,
+        }
+    }
+
+    /// One correction step of `count` requests, from the previously drafted tokens.
+    /// `Hidden` leaves the corrected hidden rows in `residual`. `Logit` finds the step's hidden rows there
+    /// ([`Self::gather_steps`]) and leaves what to add to their logits in `logit_delta`.
     fn record_correction(
         &self,
         embedding: &TokenEmbedding<'a>,
@@ -1112,18 +1175,23 @@ impl<'a> Drafter<'a> {
     ) -> Result<()> {
         let r0 = &self.ranks[0];
         let row = |b: Buffer, i: usize| slice_buf(b, i * H * 2, H * 2);
-        let c = format!("{PREFIX}hidden_correction");
-        let norm = r0.b("norm");
         let residual = r0.b("residual");
         let delta = r0.b("delta");
         let join = r0.b("joined");
         let left = r0.b("join_left");
         let right = r0.b("join_right");
         let anchor = r0.b("anchor");
-        let features = r0.b("features");
-        for i in 0..count {
-            r0.copy(row(features, i)?, row(norm, i * width + step + 1)?, s0)?;
-        }
+        let (c, features) = match self.cfg.correction {
+            DflyCorrection::Hidden => {
+                let features = r0.b("features");
+                for i in 0..count {
+                    r0.copy(row(features, i)?, row(r0.b("norm"), i * width + step + self.first_row())?, s0)?;
+                }
+                (format!("{PREFIX}hidden_correction"), features)
+            }
+            DflyCorrection::Logit => (format!("{PREFIX}logit_correction"),
+                slice_buf(residual, step * count * H * 2, count * H * 2)?),
+        };
         let previous = if step == 0 {
             r0.b("anchor_ids")
         } else {
@@ -1148,18 +1216,56 @@ impl<'a> Drafter<'a> {
         r0.norm(&format!("{c}.hidden_norm.weight"), features, left, count, s0)?;
         r0.norm(&format!("{c}.embed_norm.weight"), anchor, right, count, s0)?;
         r0.join_rows(join, left, right, count, s0)?;
+        let out = match self.cfg.correction {
+            DflyCorrection::Hidden => delta,
+            DflyCorrection::Logit => r0.b("logit_low"),
+        };
         r0.ffn_whole(
             &c,
             "join",
             "correction_down",
             "correction_silu",
             join,
-            delta,
+            out,
             count,
             H,
             s0,
         )?;
-        r0.add(residual, features, delta, count, s0)?;
+        match self.cfg.correction {
+            DflyCorrection::Hidden => r0.add(residual, features, delta, count, s0),
+            DflyCorrection::Logit => {
+                let bytes = LOGIT_RANK * 2;
+                let scale = slice_buf(r0.w(&format!("{PREFIX}{SLOT_SCALE}"))?, step * bytes, bytes)?;
+                let scaled = r0.b("logit_scaled");
+                r0.rows("slot_scale", &[r0.b("logit_zero"), out, scale, scaled], count, s0)?;
+                r0.proj("logit_out", &format!("{c}.out_proj"), scaled, r0.b("logit_delta"), count, s0)
+            }
+        }
+    }
+
+    /// Move the hidden rows of requests `first..first + count` to `residual`, step by step, and their bonus tokens to
+    /// the front, where the correction's graphs read them.
+    fn gather_steps(&self, first: usize, count: usize, width: usize, depth: usize, s0: &Stream<'a>) -> Result<()> {
+        let r0 = &self.ranks[0];
+        let (norm, residual, anchors) = (r0.b("norm"), r0.b("residual"), r0.b("anchor_ids"));
+        if first > 0 {
+            r0.copy(slice_buf(anchors, 0, count * 4)?, slice_buf(anchors, first * 4, count * 4)?, s0)?;
+        }
+        for step in 0..depth {
+            let from = (first * width + step + self.first_row()) * H * 2;
+            // SAFETY: `count` pitched rows of the admitted `[rows, H]` plane into a disjoint one, ordered on the lead stream.
+            unsafe {
+                r0.device.library.copy_d2d_2d_async(
+                    slice_buf(residual, step * count * H * 2, count * H * 2)?,
+                    H * 2,
+                    slice_buf(norm, from, norm.bytes - from)?,
+                    width * H * 2,
+                    H * 2,
+                    count,
+                    s0.raw,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -1218,6 +1324,9 @@ impl<'a> Drafter<'a> {
                     return Ok(summary);
                 }
             }
+        }
+        if count > self.correction_batch() {
+            return Ok(summary);
         }
         for step in 0..depth {
             let outcome = run_step(&mut || {
@@ -1594,52 +1703,76 @@ impl<'a> Drafter<'a> {
             })?;
         }
 
-        // 5. Lead-rank sequential hidden_correction + shared sharded lm_head + argmax.
-        let residual = r0.b("residual");
-        for step in 0..depth {
-            r0.device.run(|| {
-                let body = || self.record_correction(embedding, count, width, step, s0);
-                match g0 {
-                    Some(graphs) => graphs.draft(rows, step, Section::DraftCorrection, s0, body),
-                    None => body(),
-                }
-            })?;
-            let logits = head(slice_buf(residual, 0, count * H * 2)?, count)?;
+        // 5. Lead-rank correction, one step after the other, with the shared sharded lm_head and argmax.
+        let greedy = r0.b("greedy_ids");
+        let correct = |count: usize, step: usize| r0.device.run(|| {
+            let body = || self.record_correction(embedding, count, width, step, s0);
+            match g0 {
+                Some(graphs) => graphs.draft(count * width, step, Section::DraftCorrection, s0, body),
+                None => body(),
+            }
+        });
+        let argmax = |logits: Buffer, vocab: usize, count: usize, step: usize| r0.device.run(|| unsafe {
+            r0.device.library.cuda_logits_argmax_checked_f32_async(
+                Buffer { bytes: count * vocab * 4, ..logits },
+                slice_buf(greedy, step * count * 4, count * 4)?,
+                slice_buf(r0.b("greedy_scores"), step * count * 4, count * 4)?,
+                count,
+                vocab,
+                s0.raw,
+            )
+        });
+        let mut project = |hidden: Buffer, rows: usize| -> Result<(Buffer, usize)> {
+            let logits = head(slice_buf(hidden, 0, rows * H * 2)?, rows)?;
             ensure!(
-                logits.rows == count && logits.vocab == logits.stride && logits.stream == s0.raw,
+                logits.rows == rows && logits.vocab == logits.stride && logits.stream == s0.raw,
                 "DFly2 shared head returned the wrong batch or stream"
             );
-            r0.device.run(|| unsafe {
-                let buffer = Buffer {
-                    ptr: logits.ptr.cast_mut(),
-                    bytes: count * logits.vocab * 4,
-                    ..r0.b("greedy_ids")
-                };
-                r0.device.library.cuda_logits_argmax_checked_f32_async(
-                    buffer,
-                    slice_buf(r0.b("greedy_ids"), step * count * 4, count * 4)?,
-                    slice_buf(r0.b("greedy_scores"), step * count * 4, count * 4)?,
-                    count,
-                    logits.vocab,
-                    s0.raw,
-                )
-            })?;
+            Ok((Buffer { ptr: logits.ptr.cast_mut(), bytes: rows * logits.vocab * 4, ..greedy }, logits.vocab))
+        };
+        // Step-major token ids of each correction batch.
+        let mut batches: Vec<(usize, Vec<u8>)> = Vec::new();
+        for first in (0..count).step_by(self.correction_batch()) {
+            let count = self.correction_batch().min(count - first);
+            match self.cfg.correction {
+                DflyCorrection::Hidden => for step in 0..depth {
+                    correct(count, step)?;
+                    let (logits, vocab) = project(r0.b("residual"), count)?;
+                    argmax(logits, vocab, count, step)?;
+                },
+                DflyCorrection::Logit => {
+                    r0.device.run(|| self.gather_steps(first, count, width, depth, s0))?;
+                    let (logits, vocab) = project(r0.b("residual"), depth * count)?;
+                    let add = r0.f32_add.as_ref().context("DFly2 F32 addition missing")?;
+                    let bytes = count * vocab * 4;
+                    let sum = slice_buf(r0.b("logit_sum"), 0, bytes)?;
+                    for step in 0..depth {
+                        correct(count, step)?;
+                        // SAFETY: three disjoint live F32 planes, ordered on the lead stream.
+                        r0.device.run(|| unsafe {
+                            add.launch(slice_buf(logits, step * bytes, bytes)?, r0.b("logit_delta"), sum, count * vocab, s0.raw)
+                        })?;
+                        argmax(sum, vocab, count, step)?;
+                    }
+                }
+            }
+            // The copy waits for the lead stream.
+            let mut ids = vec![0u8; depth * count * 4];
+            s0.copy_d2h(&mut ids, slice_buf(greedy, 0, depth * count * 4)?)?;
+            batches.push((count, ids));
         }
-        r0.device.run(|| s0.drain())?;
         completed0.complete = true;
         if let Some(mut c1) = completed1.take() {
             self.ranks[1].device.run(|| streams[1].drain())?;
             c1.complete = true;
         }
-        let mut ids = vec![0u8; depth * count * 4];
-        let bytes = ids.len();
-        s0.copy_d2h(&mut ids, slice_buf(r0.b("greedy_ids"), 0, bytes)?)?;
+        let drafted = batches.iter().flat_map(|(count, ids)| (0..*count).map(move |member| (*count, member, ids)));
         // A token outside the vocabulary (a non-finite draft row) ends that member's
         // proposal; the target verifies its valid prefix and serving continues (#492).
         Ok(members
             .iter()
-            .enumerate()
-            .map(|(member, m)| {
+            .zip(drafted)
+            .map(|(m, (count, member, ids))| {
                 let mut tokens: Vec<u32> = (0..m.depth)
                     .map(|step| {
                         let off = (step * count + member) * 4;
@@ -1703,10 +1836,16 @@ impl LeBytes<8> for i64 {
     }
 }
 
+/// The records a tap recalls for a request with `pos` committed rows: all of them, or 511 whole groups of four and the
+/// last committed row's own, as far as it is filled.
+fn recalled(pos: usize) -> usize {
+    if pos <= TOPK { pos } else { TOPK - 4 + (pos - 1) % 4 + 1 }
+}
+
 impl BatchMeta {
     fn new(members: &[Member], block: usize, mask: u32) -> Result<Self> {
         ensure!(
-            (2..=6).contains(&block) && members.len() <= MAX_BATCH,
+            (2..=MAX_BLOCK).contains(&block) && members.len() <= MAX_BATCH,
             "invalid DFly2 batch extent"
         );
         let stride = TOPK + block;
@@ -1722,11 +1861,7 @@ impl BatchMeta {
         };
         for (i, member) in members.iter().enumerate() {
             ensure!(member.pos > 0, "DFly2 requires a committed target row");
-            let recall = if member.pos <= TOPK {
-                member.pos
-            } else {
-                TOPK - 4 + (member.pos - 1) % 4 + 1
-            };
+            let recall = recalled(member.pos);
             let base = i * stride;
             out.ids[i * block] = member.bonus;
             out.anchors.push(member.bonus);
@@ -1751,12 +1886,15 @@ impl BatchMeta {
 }
 
 #[cfg(test)]
+mod card_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn mixed_context_batch_has_disjoint_causal_latent_regions() -> Result<()> {
-        for count in [1, 2, 16, MAX_BATCH] {
+        for (count, block) in [1, 2, 16, MAX_BATCH].into_iter().flat_map(|count| [(count, 6), (count, MAX_BLOCK)]) {
             let members = (0..count)
                 .map(|i| Member {
                     slot: i,
@@ -1766,13 +1904,13 @@ mod tests {
                     rope_delta: 0,
                 })
                 .collect::<Vec<_>>();
-            let meta = BatchMeta::new(&members, 6, 120009)?;
-            let stride = TOPK + 6;
+            let meta = BatchMeta::new(&members, block, 120009)?;
+            let stride = TOPK + block;
             for (i, m) in members.iter().enumerate() {
                 let recall = [7, 2048, 2045, 2048][i % 4];
                 assert_eq!(meta.recall[i], recall);
-                for offset in 0..6 {
-                    let row = i * 6 + offset;
+                for offset in 0..block {
+                    let row = i * block + offset;
                     let table = &meta.table[row * stride..(row + 1) * stride];
                     let live = recall + offset + 1;
                     assert_eq!(meta.ids[row], if offset == 0 { m.bonus } else { 120009 });

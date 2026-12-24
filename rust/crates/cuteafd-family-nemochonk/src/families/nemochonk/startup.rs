@@ -1939,17 +1939,22 @@ pub(super) fn serve(
 ) -> Result<()> {
     let args = request.args;
     let cfg = request.cfg;
-    let core = request.input.checkpoint().core_view();
+    let checkpoint = request.input.checkpoint();
     with_runtime(request, |runtime| {
         // Report the admitted layout once at serving readiness, outside golden runs.
         let cell = plan::measured::ServingCell {
             cfg,
-            core,
+            checkpoint,
             rtx: runtime.resolved.ranks(),
             sparks: args.peers.len(),
             concurrency: runtime.resolved.concurrency as u64,
             decode_rows: runtime.resolved.decode_rows as u64,
-            drafted: runtime.resolved.mtp > 0,
+            mtp_depth: runtime.resolved.mtp,
+            decode_graphs: runtime.resolved.decode_graphs,
+            prefill_rows: runtime.resolved.prefill.unit_rows,
+            prefill_waves: runtime.resolved.prefill.waves,
+            replies: spark_reply::requested(),
+            fitq_prefill: runtime.resolved.fitq_prefill,
             vision: runtime.vision_placement.as_ref().is_some_and(EncoderPlacement::vision_on),
             kv: runtime.resolved.kv,
             host_prefix: runtime.adapter.shape().host_prefix_bytes > 0,

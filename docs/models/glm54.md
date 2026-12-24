@@ -2,10 +2,10 @@
 
 `zai-org/GLM-5.4` (`model_type` `glm_loop`, family `glm54`, `cuteafd serve-glm54`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-24: started and answered on hardware, but only with a package whose weights are all zero.** That shows
-loading, memory and connections, not right answers. The engine has been compared with the reference on one RTX PRO 6000
-with a small model of random weights. No package with the real weights exists yet, so there are no speed or quality
-numbers. [What has run on hardware](#what-has-run-on-hardware) says exactly how far each part is.
+**Status, 2026-12-25: not tested with real weights.** No package with the real weights exists yet, so nothing is known
+about the quality of its answers or its speed. The server has started and answered on hardware, but only with a package
+whose weights are all zero. That shows loading, memory and connections, not right answers. The engine has been compared
+with the reference on one RTX PRO 6000 with a small model of random weights. [What has run on hardware](#what-has-run-on-hardware) says exactly how far each part is.
 
 ## The model
 
@@ -41,6 +41,26 @@ refused by name. The packages hold the vision tower; the drafter is a checkpoint
   because each of them saves two round trips to the Sparks per step. `RTX_EXPERT_LAYERS` sets their number.
 - Two cards split the context (`ATTENTION_PLACEMENT=context`); `heads` and `layers` are refused.
 
+## Start it
+
+The example configs leave every setting at its default. The packages are not published yet, and their names can still
+change:
+
+| Package | Layout | Config |
+| --- | --- | --- |
+| `GLM-5.4-FITQ2-K3`, experts at 3 bits | 1 RTX + 2 Sparks | [min](../../examples/configs/glm54-fitq2-k3-min.config) |
+| `GLM-5.4-FITQ2-K4`, experts at 4 bits | 2 RTX + 4 Sparks | [max](../../examples/configs/glm54-fitq2-k4-max.config) |
+| `GLM-5.4-FITQ2-K4`, experts at 4 bits | 1 RTX + 4 Sparks | [1 RTX + 4 Sparks](../../examples/configs/glm54-fitq2-k4-1rtx-4spark.config) |
+
+GLM-5.4 starts from a build slot only; `./run.sh` without `--wip` refuses it. `wip.sh` reads the package to choose the
+expert programs, so the package has to be downloaded first:
+
+```bash
+./wip.sh --slot SLOT --role both --config examples/configs/glm54-fitq2-k3-min.config
+./run.sh --config examples/configs/glm54-fitq2-k3-min.config --wip SLOT --dry-run
+./run.sh --config examples/configs/glm54-fitq2-k3-min.config --wip SLOT
+```
+
 ## Precision
 
 The core and the experts run in INT8, in prefill and in decode. `EXL3_PREFILL=core:exact` and
@@ -53,6 +73,12 @@ GLM-5.4 activations in prefill: dense core INT8, routed experts INT8; LM head 16
 GLM-5.4 activations in decode: dense core INT8, routed experts INT8; LM head 16 bits
 ```
 
+**Speed of INT8 decode depends on the build.** With other models in the build, as in a release, these matrices take
+another route through the same kernel than in a build of GLM-5.4 alone: the attention output (two cards: 6 bits at every
+row count, 8 bits up to 16 and from 49 rows; one card: 8 bits from 49 rows), and from 17 rows (6 bits) or 49 rows (8 bits)
+the dense layers' down projection and, on one card, `q_b`. The kernel is built to give the same bits on every route.
+What it costs is not measured yet (#1258), so say which build a speed was measured with.
+
 **Replies of the Sparks** are BF16. `SPARK_DECODE_REPLY_FORMAT=fp8` or `nvfp4` compresses those of decode, with release
 builds only. Tests of the expert programs on 2 and 4 Sparks, with made-up rows, compared the summed replies with BF16
 ones: a row differs by at most 2.7% of its length with FP8, and by at most 14.6% with NVFP4, which cuts off values above
@@ -62,8 +88,9 @@ is refused.
 
 ## KV and prefix cache
 
-- `MLA_KV_CACHE`: `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`. The block formats `i4m` and `i4m:i8` are
-  refused.
+- `MLA_KV_CACHE`: `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`, and the block formats `i4m` and `i4m:i8`.
+  The block formats need one RTX, `DECODE_GRAPHS=off` and `PREFILL_WAVES=1`, which is their default. Everything else is
+  refused at the start. They have run on a card with a small model, not yet with GLM-5.4's weights.
 - A request goes on from a stored one only where a snapshot was taken, because the second pass keeps just its last
   rows. `PREFIX_PARTIAL=on` is refused. Snapshots are taken at the end of the prompt and of the answer, and in front of
   the last two messages (`PREFIX_POINT_BOUNDARIES=2`, the default of `run.sh`). The first of those two is the end of a
@@ -83,6 +110,15 @@ is refused.
 default. With two cards it runs on the second one. `SPECULATOR=off` turns it off. The package's own draft layer isn't
 used, and `TP2_DFLASH=on` is refused.
 
+## Use of the experts
+
+`EXPERT_USAGE=on` (default) counts which experts the rows of each layer go to, on the cards and on the Sparks, for the
+console's `/experts` page and `/v1/stats`. The layers are the 78 physical ones, because an expert's weights exist once per
+physical layer: the looped layers 26 to 53 count both passes in one row, so they have twice as many rows as the others.
+The shared counters have no place to keep the passes apart. Rows of rejected drafts count, the server's first step
+doesn't. The counters take 0.6 MiB on the first card and about 20 MiB on the host; `off` leaves them out of the plan and
+the server.
+
 ## Limits
 
 | Setting | Limit |
@@ -90,7 +126,7 @@ used, and `TP2_DFLASH=on` is refused.
 | `DECODE_ROWS` | 64, the default |
 | `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. What they gain is not measured yet |
 | `EMBEDDING` | `gpu` |
-| `EXPERT_USAGE`, `L2_PREFETCH` | not supported |
+| `L2_PREFETCH` | omit this key. The launcher rejects even `off` |
 | `PREFILL_PACKING` | one card only; two cards run each prompt on its own |
 
 ## Check of a launch
@@ -103,6 +139,88 @@ second. It needs no reference; how good the answers are is the fidelity bench's 
 
 A prompt that is cut into other prefill units can differ in the last bits, because INT8 prefill rounds differently in
 units of another size. The check reports that and doesn't fail.
+
+## Which tokens the index selects
+
+Only prompts of more than 2,048 tokens choose. A wrong choice in the second pass hardly moves the answers: with a test
+prompt of 3,177 tokens it changes the log probabilities by at most 0.13, which is what rounding does as well. So the
+server can write its lists to files, and a script compares them with the reference's:
+
+```bash
+CUTEAFD_DIAG_SELECTION_DUMP=/abs/empty/dir CUTEAFD_DIAG_SELECTION_DUMP_FROM=2048 ./run.sh --wip SLOT   # mount the folder
+scripts/bench/glm54_selection_compare.py mark /abs/empty/dir > MARK.json                                # before every request
+scripts/bench/glm54_selection_compare.py compare /abs/empty/dir REFERENCE.npz --inputs same --since MARK.json
+```
+
+[options.md](../options.md) says what the files hold. The variable is off by default, and then nothing is read back and
+nothing allocated. It needs `DECODE_GRAPHS=off`, the default, and works on one card and on two, in prefill and in decode,
+with drafts on. Send one request at a time, because the files don't say whose row it is.
+
+**Every request needs a mark of its own**, made while the server has nothing else to do. The files are only ever added to, and
+a row that was run again, as after a rejected draft, counts as it was run last; without a fresh mark that could be another
+request's row. After a hit in the prefix cache, or when a cancelled request is asked again, `--from` has to be the first
+position that the request has computed itself, if that is above 2,048. Ask for a few tokens more than the text has, because
+drafts of the very last step are not run again.
+
+**Hard checks** need no reference, allow no difference and always decide:
+
+- All 49 files are there, each with the right source, and every row that has to choose is in each of them.
+- All layers have run the same rows in the same steps, repeated ones too, and the steps are those of one request that
+  begins at `--from`: no gap, no step missing, nothing taken back but drafts.
+- Every row names 2,048 tokens, each once and none behind the row. A row before that names all of its tokens.
+- A list of the second pass is exactly the one that the first pass has selected for this layer, and the last 128 rows.
+
+**Misses** are the reference's tokens that a list does not have, counted against those of a list drawn by chance, because just
+past 2,048 tokens all lists are nearly the same. The reference's scores come from `python/reference/families/glm54/selection.py`,
+on the CPU. What a server may miss depends on what its indexers get, so there are two cases, and `--inputs` says which:
+
+- `same`: the server computes with the reference's own values, as with the package of known tokens. Only rounding is left: the
+  index's keys and queries are FP8, so tokens next to the cut change places. The limit comes from the reference alone, before
+  any server had written a list. It ran with FP8 keys and queries as the server has them, and with 0.5 to 1% noise on the inputs of
+  the INT8 matrices and 3 to 4% on the FP8 keys and values:
+
+  | List (text of 3,177 tokens, three layers with weights) | Matching tokens, all rows | Worst row | Misses, all rows | Worst row |
+  | --- | --- | --- | --- | --- |
+  | The reference with the server's rounding | 98.5 to 99.3% | 94.9% | 0.03 to 0.07 | 0.20 |
+  | Allowed (twice that) | | | 0.147 | 0.390 |
+  | List of the row before, of another layer, or one token off | 79.6 to 80.4% | 58.6% | 0.98 to 1.00 | |
+
+  One wrong row is noticed from about position 2,115 on; between 2,048 and there only many of them are.
+- `quantized`: a package made from the real weights. The layers in front of an indexer are quantized and the reference's are not,
+  which moves its input, and nobody has measured how far. The misses are printed and decide nothing. For orientation, the
+  reference with FP8 keys and queries, and with noise on the input of all 21 indexers (text of 3,226 tokens):
+
+  | Noise, as a share of the row's rms | none | 3% | 10% | 20% | 40% |
+  | --- | --- | --- | --- | --- | --- |
+  | Misses over all rows, best to worst layer | 0.02 to 0.05 | 0.02 to 0.05 | 0.03 to 0.06 | 0.04 to 0.07 | 0.07 to 0.13 |
+
+  The lists of the row before miss 0.11 to 0.39 there, those of the nearest other layer 0.23 to 0.85. So a limit that lets 40%
+  pass would let a wrong list pass, and it is not known that less is enough.
+
+With `quantized`, a wrong list goes unnoticed if it is as long as it should be, names no later token and is shared by both passes: the
+lists of two indexers swapped, or those of the row before. The package of known tokens is what shows these.
+
+**The reference's scores for the real weights** are recalculated on the CPU from the inputs that the reference run has stored. Of
+24,738 rows (21 indexers, 1,178 rows each) 24,735 select exactly what that run selected; in three rows one token differs. Such
+a swap counts as rounding if the FP32 gap of the two tokens is no larger than the larger FP32 error of the two, measured
+against FP64, and if FP64 makes the same choice or its gap is within that error, too:
+
+| Logical layer, position | Gap in FP32 | FP32 error of the two tokens | Gap in FP64 | FP64 chooses | Rounding |
+| --- | --- | --- | --- | --- | --- |
+| 22, 2,106 | 3.05e-5 | 9.1e-6 and 1.85e-4 | 1.63e-4 | as stored | yes |
+| 82, 2,824 | 0 | 1.17e-5 and 1.92e-5 | 3.08e-5 | as stored | not by this rule: the gap in FP64 is larger than either error |
+| 98, 3,186 | 1.4e-6 | 3.30e-5 and 3.9e-6 | 2.77e-5 | as stored | yes |
+
+Layer 82 does not meet the rule, and the rule stays as it is: this row is an exception, one token of one row. The reason that the
+scores are used all the same is that between the two tokens FP64 chooses the stored one in all three rows. So there the
+stored selection, which is what a server is compared with, is right, and only the recalculation in FP32 went the other way. That
+is said of these three pairs, not of every token next to a cut: in FP64 the stored selection of these layers differs in 2, 1 and 1 rows.
+
+The first limits for this were a gap of about 1e-6, once absolute and once relative to the row's largest score. Both were too
+tight: the two tokens of layer 22 have scores of -143, where one FP32 step is already 1.5e-5.
+
+**Status, 2026-12-25:** tested on the CPU only, with the real engine on stand-in kernels: one card with `fp8` and `i4m` KV, two
+cards with `fp8`. No server has written its lists yet.
 
 ## What has run on hardware
 
@@ -117,8 +235,8 @@ As of 2026-12-24:
 | Core in 16 bits | 36 of its programs never |
 | Small model going on from a snapshot on the cards, decode steps as CUDA graphs, FP8 and BF16 KV | one and two RTX PRO 6000: the same bits as without |
 | Small model going on from the host cache | one and two RTX PRO 6000: the same bits, and missing parts are noticed. One card in every KV format, two cards in `fp8` and `i4:i8` |
-| Compressed replies of the Sparks | not yet |
+| Compressed replies of the Sparks | expert programs on 2 and 4 Sparks with made-up rows; never in a server |
 | The server on one RTX PRO 6000 and two Sparks, 3-bit package of the full size, all weights zero, images off | loads, answers prompts of up to 12,013 tokens and four requests at once; every device within 0.7 GiB of its plan |
 | The server on one RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, 40 GiB container with 10 GiB of host cache | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from the host cache; the card within 0.1 GiB of its plan, the Sparks within 0.6 GiB by their free memory |
-| The server on two cards | not yet |
+| The server on two RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, host cache off | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from a snapshot on the cards; both cards within 0.1 GiB of their plan. Several requests at once: not yet |
 | The server with the real weights | not yet |

@@ -297,7 +297,7 @@ impl Qwen4MoeMc {
         }
         let codebook = Qwen4MoeFp8::mc_codebook(&checkpoint.config)?;
         let core_view = checkpoint.core_view();
-        let (core, fp8_core) = match core_view {
+        let (mut core, fp8_core) = match core_view {
             CoreView::Original => (BTreeMap::new(), BTreeMap::new()),
             CoreView::K8Compact | CoreView::K6Compact => (super::core::compact_projections(&cfg, checkpoint, codebook)
                 .map_err(|e| Config(format!("{e:#}")))?, BTreeMap::new()),
@@ -305,6 +305,10 @@ impl Qwen4MoeMc {
             CoreView::Fp8Compact => (BTreeMap::new(), super::core::fp8_projections(&cfg, checkpoint)
                 .map_err(|e| Config(format!("{e:#}")))?),
         };
+        // This inventory validates the entire publication, including the drafter.
+        // Only active draft weights enter the serving plan.
+        core.extend(super::core::compact_mtp_projections(&cfg, checkpoint, &core)
+            .map_err(|e| Config(format!("{e:#}")))?);
         let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded: None, routed: Publication::Exl3,
             core: &core };
         let (bytes, ple_table_rows, ple_table_bytes) = headers.publication(&cfg)?;

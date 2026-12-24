@@ -606,7 +606,7 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
         let total_mark = usize::try_from(state.mark_bytes()?)?
             .checked_mul(ranks.len())
             .context("Ergo total mark overflow")?;
-        let slots = args.mark_rule(lanes).slots(total_mark);
+        let slots = args.mark_rule_with_host(lanes, admitted_host_bytes > 0).slots(total_mark);
         let family = Self::new(cfg, ranks, readers, slots,
             PrefixDraft::new(drafter.as_ref().map(|d| d.pages.clone())))?;
         let layout = family.layout();

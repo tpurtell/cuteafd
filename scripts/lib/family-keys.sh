@@ -47,8 +47,9 @@ family_kv_caches() {
     ernie55_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8 i4m i4m:i8' 'DRAFT_KV_CACHE fp8' ;;
     # NoPE records: no RoPE storage to name.
     glm5_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i4 i4m' 'DRAFT_KV_CACHE fp8 bf16' ;;
-    # BMS pages (i4m, i4m:i8) wait for their first run with the engine; the drafter's ring is windowed (no i4).
-    glm54) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
+    # The plan refuses BMS pages (i4m, i4m:i8) on two RTX, with decode graphs or with several prefill waves. The drafter's
+    # ring is windowed (no i4).
+    glm54) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8 i4m i4m:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     # Kimi's DRAFT_KV_CACHE names the block dSpark's GQA planes (fp8, bf16) or the MLA
     # DFlash2 drafters' windowed MLA records (also i8; no i4).
     kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
@@ -276,7 +277,7 @@ EOF
     _spark_slot_keys HOST LANE_A
     return
   fi
-  if [[ "$1" == deepseek_v4 || "$1" == mimo_v2 || "$1" == glm5 || "$1" == kimi_k3 || "$1" == minimax_m3 || "$1" == hy4_flash || "$1" == hy4 ]]; then
+  if [[ "$1" == deepseek_v4 || "$1" == mimo_v2 || "$1" == glm5 || "$1" == kimi_k3 || "$1" == minimax_m3 || "$1" == hy4_flash || "$1" == hy4 || "$1" == glm54 ]]; then
     printf '%s\n' EXPERT_USAGE
   fi
   # Kimi K3, Step-5 and Muse Spark (WIP slots only): the shared serve contract
@@ -330,7 +331,7 @@ EOF
     [[ "$1" != inkling2 && "$1" != inkling2_mini && "$1" != step5 && "$1" != kimi_k3 && "$1" != minimax_m3 && "$1" != hy4_flash && "$1" != hy4 && "$1" != nemochonk ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES
     [[ "$1" != inkling2 ]] || printf '%s\n' SPECULATION_TRACE DRAFT_POLICY SPECULATOR_FP8 RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != inkling2_mini ]] || printf '%s\n' SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE DRAFT_POLICY PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
-    [[ "$1" != hy4_flash ]] || printf '%s\n' EXL3_PREFILL TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH ENGRAM_PLACEMENT ENGRAM_WARM ENGRAM_MODEL_ID ENGRAM_MODEL_REVISION
+    [[ "$1" != hy4_flash ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH ENGRAM_PLACEMENT ENGRAM_WARM ENGRAM_MODEL_ID ENGRAM_MODEL_REVISION
     [[ "$1" != hy4 ]] || printf '%s\n' TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
     [[ "$1" != ernie55_flash ]] || printf '%s\n' TP2_DFLASH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GRAPH_TRACE SPECULATION_TRACE
     [[ "$1" != ergo ]] || printf '%s\n' ERGO_EXPERT_ACTIVATIONS ERGO_EXPERT_INPUT ERGO_SPARK_EXL3 SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATION_TRACE

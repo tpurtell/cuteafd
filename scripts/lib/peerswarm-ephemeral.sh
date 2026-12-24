@@ -3,6 +3,97 @@
 # Generic commands, persistent WIP and serving wrappers must not source this.
 # No cleanup authority is inferred from a container name. New job generations
 # are emitted by the PeerSwarm launcher; legacy job ID/unit env alone is inert.
+
+# Processes and threads one test or build container may hold. Without a limit, one looping
+# test used up maxq's roughly 32,000 threads and nothing on that machine could start a
+# process (#1250). All containers on raptor together peaked at 2,916 from 2026-12-22 to 12-24.
+# scripts/dev/cpu-gate reads this line for its MCQ container.
+CUTEAFD_CONTAINER_PIDS_LIMIT=8192
+
+# Default hard memory cap ceiling (RAM + swap) for test containers started outside
+# peerswarm job run (#1259). Unmanaged defaults resolve to min(24g, floor(MemTotal / 2))
+# clamped >= 6 MiB (exact 24g on hosts with >= 48 GiB RAM). Without a limit, one buggy
+# test container on raptor grew to 107 GiB at 1.3 GB/s. Managed durable jobs
+# (PEERSWARM_JOB_GEN) still admit against measured MemAvailable; explicit CUTEAFD_DEV_MEMORY
+# overrides this default in unmanaged cuteafd-dev.sh and sparkinfer-suite.
+# scripts/dev/cpu-gate reads this line for its MCQ container.
+CUTEAFD_CONTAINER_MEMORY_DEFAULT=24g
+
+# Docker arguments of every container cuteafd-dev.sh and sparkinfer-suite start.
+# MKL 2021.1 in the amd64 dev image fills in its vector-math function pointers without
+# a lock: the first exp, log or cos from several PyTorch threads can jump to address 0
+# (#825, #1249). One MKL thread per call skips that code. PyTorch keeps its own threads
+# and the results keep their bits. Remove the -e with #1107, which brings MKL 2021.4 into the image.
+CUTEAFD_CONTAINER_ARGS=(--pids-limit "$CUTEAFD_CONTAINER_PIDS_LIMIT" -e MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1)
+
+# Parse a positive Docker size ([1-9][0-9]*[bBkKmMgG]?) into signed 64-bit integer bytes.
+_cuteafd_docker_size_bytes() {
+  local size="$1"
+  [[ "$size" =~ ^([1-9][0-9]*)([bBkKmMgG]?)$ ]] || return 1
+  local num="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[2],,}" mult=1
+  case "$unit" in
+    ''|b) mult=1 ;;
+    k) mult=1024 ;;
+    m) mult=1048576 ;;
+    g) mult=1073741824 ;;
+  esac
+  (( ${#num} <= 18 )) || return 1
+  local max_num=$(( 9223372036854775807 / mult ))
+  (( num <= max_num )) || return 1
+  printf '%s\n' "$(( num * mult ))"
+}
+
+# Resolve the hard Docker memory cap for an unmanaged container (outside peerswarm job run).
+# When requested is empty, uses min(CUTEAFD_CONTAINER_MEMORY_DEFAULT, floor(MemTotal / 2))
+# clamped >= 6 MiB (falling back to CUTEAFD_CONTAINER_MEMORY_DEFAULT if meminfo is unreadable).
+# Otherwise validates an explicit positive Docker size >= 6 MiB (e.g. 16g, 48g, 16384m).
+# Rejects zero, negative, sub-6m, overflowing, and malformed sizes so --memory 0 can never
+# silently disable the cap. The optional second argument (meminfo path) is for fixtures only.
+cuteafd_unmanaged_container_memory() {
+  local requested="${1:-}" meminfo="${2:-/proc/meminfo}"
+  local min_bytes=6291456
+  if [[ -z "$requested" ]]; then
+    local default_bytes
+    if ! default_bytes="$(_cuteafd_docker_size_bytes "$CUTEAFD_CONTAINER_MEMORY_DEFAULT")" || (( default_bytes < min_bytes )); then
+      echo "invalid CUTEAFD_CONTAINER_MEMORY_DEFAULT: $CUTEAFD_CONTAINER_MEMORY_DEFAULT" >&2
+      return 2
+    fi
+    if [[ -f "$meminfo" && -r "$meminfo" ]]; then
+      local line mem_kb='' count=0
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^MemTotal:[[:space:]]+([0-9]+)[[:space:]]+kB[[:space:]]*$ ]]; then
+          mem_kb="${BASH_REMATCH[1]}"
+          count=$((count + 1))
+        fi
+      done < "$meminfo"
+      if (( count == 1 )) && [[ "$mem_kb" =~ ^[1-9][0-9]{0,15}$ ]]; then
+        # floor(MemTotal_bytes / 2) = floor(mem_kb * 1024 / 2) = mem_kb * 512.
+        local half_bytes=$(( mem_kb * 512 ))
+        if (( half_bytes < default_bytes )); then
+          if (( half_bytes < min_bytes )); then
+            printf '%s\n' "$min_bytes"
+          else
+            printf '%s\n' "$half_bytes"
+          fi
+          return 0
+        fi
+      fi
+    fi
+    printf '%s\n' "$CUTEAFD_CONTAINER_MEMORY_DEFAULT"
+    return 0
+  fi
+  if [[ ! "$requested" =~ ^[1-9][0-9]*[bBkKmMgG]?$ ]]; then
+    echo "CUTEAFD_DEV_MEMORY must be a positive docker size such as 16g: $requested" >&2
+    return 2
+  fi
+  local bytes
+  if ! bytes="$(_cuteafd_docker_size_bytes "$requested")" || (( bytes < min_bytes )); then
+    echo "CUTEAFD_DEV_MEMORY must be at least 6m and a valid docker size: $requested" >&2
+    return 2
+  fi
+  printf '%s\n' "$requested"
+}
+
 peerswarm_ephemeral_prepare() {
   PEERSWARM_EPHEMERAL_ARGS=()
   [[ -n "${PEERSWARM_JOB_GEN:-}" ]] || return 0

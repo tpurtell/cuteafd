@@ -45,9 +45,9 @@ class SourceForward:
     """One unit's source forward over ``adapter``'s own records: ``build`` (and ``gather``) from the unit's leases,
     ``dense`` up to the routed layer's input, ``expert`` for every expert in ascending order, then ``finish``."""
 
-    def __init__(self, adapter, unit, edge, scratch, device, captures=None):
+    def __init__(self, adapter, unit, edge, scratch, device, captures=None, *, persistent=None):
         self.adapter, self.unit, self.captures = adapter, unit, captures
-        self.context = calibrate.UnitContext(unit, torch.device(device), edge, scratch)
+        self.context = calibrate.UnitContext(unit, torch.device(device), edge, scratch, persistent=persistent)
         self.spec = adapter.expert_groups(unit)
         self.module = self.bank = self.reducer = self.witness = None
 
@@ -70,7 +70,7 @@ class SourceForward:
             self.adapter.routes(self.module, self.context), tokens=self.adapter.tokens(self.unit), width=spec.width,
             experts=spec.count, top_k=spec.top_k, device=self.context.device, input_dtype=spec.input_dtype,
             prior_weight=0)
-        self.reducer = self.bank.reducer()
+        self.reducer = self.bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None)
         if self.captures is not None:
             # The expert with the most real held-out rows.
             bounds = self.bank.native.bounds
@@ -114,13 +114,14 @@ class Carried:
     def begin(self, unit):
         journal, previous = self.journal, self.journal.edge_unit
 
-        def edge(*keys, start=0):
+        def edge(*keys, start=0, stop=None):
             if previous is None:
                 raise ValueError("no held-out boundary yet")
             return journaling.RecordStore.load(self._edge(previous), verify=journal.resumed).records(
-                *keys, start=start, device=self.device)
+                *keys, start=start, stop=stop, device=self.device)
         return SourceForward(self.adapter, unit, edge, lambda name: journal.scratch(unit, f"heldout-{name}"), self.device,
-                             Captures(self.directory / unit) if unit in self.first else None)
+                             Captures(self.directory / unit) if unit in self.first else None,
+                             persistent=lambda name: self.directory / "stores" / name)
 
     def finish(self, forward):
         directory = self._edge(forward.unit)
@@ -131,6 +132,27 @@ class Carried:
         boundary.complete()
 
     def sealed(self, unit):
-        for path in (self.directory / "edge").iterdir():
-            if path.name != unit:
-                shutil.rmtree(path)
+        edge_dir = self.directory / "edge"
+        if edge_dir.exists():
+            for path in edge_dir.iterdir():
+                if path.name != unit:
+                    shutil.rmtree(path)
+        on_sealed = getattr(self.adapter, "on_sealed", None)
+        if on_sealed is not None:
+            on_sealed(unit, calibrate.UnitContext(
+                unit, torch.device(self.device), None, None,
+                persistent=lambda name: self.directory / "stores" / name))
+
+    def cleanup_sealed(self, units, edge_unit):
+        """Idempotent startup cleanup for already-sealed units after a crash between seal and cleanup."""
+        edge_dir = self.directory / "edge"
+        if edge_dir.exists() and edge_unit is not None:
+            for path in edge_dir.iterdir():
+                if path.name != edge_unit:
+                    shutil.rmtree(path)
+        on_sealed = getattr(self.adapter, "on_sealed", None)
+        if on_sealed is not None:
+            for unit in units:
+                on_sealed(unit, calibrate.UnitContext(
+                    unit, torch.device(self.device), None, None,
+                    persistent=lambda name: self.directory / "stores" / name))

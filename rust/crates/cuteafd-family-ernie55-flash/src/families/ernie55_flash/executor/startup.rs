@@ -3,7 +3,7 @@
 use super::{PairExecutor, RankExecutor, RankWeights};
 use crate::families::ernie55_flash::{attribution::{Site, StartupAttribution}, experts};
 use crate::shared::{inventory::{InventoryPhase, RuntimeInventory},
-    memory::device::Device};
+    memory::device::Device, prefill_packing::PackingMode};
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::fit};
@@ -37,6 +37,9 @@ fn admitting_fit(
     let Some(prefix) = prefix.filter(|_| request.host_cache_enabled) else { return Ok((solve(request)?, None)); };
     request.host_mapping = fit::HostMapping::for_staging();
     let mut selected = solve(request)?;
+    if selected.host_cache_bytes == 0 {
+        return Ok((selected, None));
+    }
     let mut staged = StagedChunks::new(library.clone(), devices)?;
     let mut costs = Vec::new();
     let mut inspected = std::collections::BTreeSet::new();
@@ -410,10 +413,16 @@ pub fn serving_cache<'a>(
     use crate::shared::prefix::HostCopyEngine;
     let layout = family.layout();
     let admitted = fit.target_ranks.first().context("missing ERNIE cache rank")?.cache;
+    let explicit_nonzero = matches!(
+        args.host_cache_bytes,
+        crate::shared::prefix::HostBudget::Bytes(bytes) if bytes > 0
+    );
     ensure!(fit.target_ranks.len() == family.rank_count() && fit.target_ranks.iter().all(|r|
         r.cache.pages == layout.pages && r.cache.marks == admitted.marks)
         && layout.host_geometry() == fit.host_geometry
-        && fit.host_cache_enabled == (args.prefix_cache_entries > 0 && args.host_cache_bytes.enabled()),
+        && fit.host_cache_enabled == (fit.host_cache_bytes > 0)
+        && (!fit.host_cache_enabled || (args.prefix_cache_entries > 0 && args.host_cache_bytes.enabled()))
+        && (!explicit_nonzero || args.prefix_cache_entries == 0 || fit.host_cache_enabled),
         "ERNIE scheduler cache differs from allocating fit");
     ensure!(slabs.is_some() == fit.measured_host_mapping.is_some(), "missing or unexpected live prefix slabs");
     let host = if fit.host_cache_enabled {
@@ -452,6 +461,7 @@ pub unsafe fn with_resident_backend<T>(
     input: &PlanInput, request: &fit::FitRequest, devices: [i32; 2], peers: &[std::net::SocketAddr],
     native_library: &Path, program_manifest: &Path, prefix: &crate::shared::prefix::PrefixArgs,
     bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    packing: PackingMode,
     session: impl FnOnce(&super::backend::TargetBackend<'_, '_, '_>) -> Result<T>,
 ) -> Result<T> {
     ensure!(request.device_sampling.is_some(), "ERNIE scheduler requires selection admission");
@@ -460,7 +470,7 @@ pub unsafe fn with_resident_backend<T>(
     unsafe { with_resident_pair(input, request, devices, peers, native_library, program_manifest, Some(prefix), bucket_mode, |pair, fit, preweight| {
         let device = pair.ranks[0].stream.device;
         let _current = device.enter()?;
-        session(&super::backend::TargetBackend::new(pair, fit, preweight))
+        session(&super::backend::TargetBackend::new(pair, fit, preweight, packing))
     }) }
 }
 
@@ -565,7 +575,8 @@ pub unsafe fn serve_resident(
     select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     unsafe { serve_target(input, request, Topology::Pair(devices, &[]), native_library, program_manifest, receive, stats,
-        max_sequences, eos, crate::shared::draft::length::DraftLength::default(), false, crate::shared::decode_graph::DecodeGraphBuckets::Off, decode_share, prefix, loop_abort, select, |_| initialized()) }
+        max_sequences, eos, crate::shared::draft::length::DraftLength::default(), false, crate::shared::decode_graph::DecodeGraphBuckets::Off,
+        PackingMode::default(), decode_share, prefix, loop_abort, select, |_| initialized()) }
 }
 
 pub enum Topology<'p> { Pair([i32; 2], &'p [std::net::SocketAddr]), Spark { coordinator: i32, peers: &'p [std::net::SocketAddr] } }
@@ -580,12 +591,13 @@ pub fn prepare_eager_request(cfg: &Ernie55FlashConfig, view: cuteafd_loader_plac
     ensure!(fit::serving_topology(request.gpu_bytes.len(), request.spark_bytes.len()),
         "ERNIE serving requires 1 RTX + 1–8 Sparks or 2 RTX + 0–8 Sparks");
     prefix.resolve_entries(max_sequences);
+    let host_cache_enabled = prefix.host_cache_bytes.enabled() && request.host_quota.is_some();
     request.for_eager_serving(cfg, view, fit::EagerServing {
         concurrency: max_sequences as u64,
         prefix_entries: prefix.prefix_cache_entries as u64,
         prefix_mark_budget: (prefix.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
         explicit_mark_slots: None,
-        host_cache_enabled: prefix.host_cache_bytes.enabled(),
+        host_cache_enabled,
         decode_graphs,
         device_sampling: matches!(select, SelectPlacement::Device),
     })
@@ -601,6 +613,7 @@ pub unsafe fn serve_target(
     draft_length: crate::shared::draft::length::DraftLength,
     decode_graphs: bool,
     bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    packing: PackingMode,
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
     mut prefix: crate::shared::prefix::PrefixArgs, loop_abort: crate::shared::loop_abort::LoopAbortConfig,
     select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce(&fit::Fit) -> Result<()>,
@@ -638,12 +651,12 @@ pub unsafe fn serve_target(
             })
     };
     match topology {
-        Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, &prefix, bucket_mode, run) },
+        Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, &prefix, bucket_mode, packing, run) },
         Topology::Spark { coordinator, peers } => unsafe {
             with_spark_target(input, &request, coordinator, peers, native_library, program_manifest, &prefix, bucket_mode, |spark, fit, preweight| {
                 let device = spark.rank.stream.device;
                 let _current = device.enter()?;
-                run(&super::backend::TargetBackend::for_spark(spark, fit, preweight))
+                run(&super::backend::TargetBackend::for_spark(spark, fit, preweight, packing))
             })
         }
     }

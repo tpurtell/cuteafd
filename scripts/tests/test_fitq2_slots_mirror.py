@@ -23,9 +23,9 @@ SLOTS_RS = ROOT / "rust/crates/cuteafd-loader-io/src/formats/fitq2/slots.rs"
 STORAGE_RS = ROOT / "rust/crates/cuteafd-loader-io/src/formats/exl3_storage.rs"
 W4A16 = Path("b12x/moe/_shared/kernels/w4a16")
 FITQ_WS_A8_RS = ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/exl3/fitq_ws_a8.rs"
-# Every kernel's Rust (L, M, H, X) menus, and the SparkInfer module and table they copy. The INT8 decode and C6 have no X.
+# Every kernel's Rust (L, M, H, X) menus, and the SparkInfer module and table they copy. C6 has no X.
 KERNELS = {
-    "a8_decode": (("CLASS_L", "CLASS_M", "CLASS_H"), "fitq2_slots_a8_decode.py", "A8S_CLASSES"),
+    "a8_decode": (("CLASS_L", "CLASS_M", "CLASS_H", "CLASS_X"), "fitq2_slots_a8_decode.py", "A8S_CLASSES"),
     "a16_decode c6": (("C6_L", "C6_M", "C6_H"), "fitq2_slots_c6_decode.py", "C6S_CLASSES"),
     "a16_decode generic": (("CLASS_L", "CLASS_M", "A16_H", "CLASS_X"), "fitq2_slots_a16_decode.py", "A16G_CLASSES"),
     "a8_prefill": (("CLASS_L", "WS_M", "A16_H", "CLASS_X"), "fitq2_slots_ws_a8.py", "WS8S_CLASSES"),
@@ -122,13 +122,22 @@ def test_exporter_registry_has_the_engines_classes_names_and_families() -> None:
         block = re.search(rf"const {tables[cls]}: \[usize; \d+\] = \[(.*?)\];", source, re.S)[1]
         assert tuple(symbols[s.strip()] for s in block.split(",") if s.strip()) == bits, cls
         assert {package[geometry] for geometry in registry.FITQ_SLOT_CLASS_GEOMETRIES[cls]} == geometries[cls], cls
-    # A name per class: X's INT8 decode menu would be H's.
+    # A name per class.
     assert len(set(registry.FITQ_SLOT_TAGS.values())) == len(registry.FITQ_SLOT_CLASSES)
     # The classes of the families without X, whose package lists must not grow with it.
     for geometry in ("qwen4moe", "nemochonk_nano", "nemochonk_flash", "glm"):
         assert list(registry.fitq_slot_classes(geometry)) == ["L", "M", "H"]
     int8 = _rust_tables()[1]["a8_decode"]
     assert registry.FITQ_SLOT_A8_DECODE_CLASSES == tuple(int8)
+    # The INT8 decode in a package of class H is X's, whose menu has fq5, for the families that have X; the engine
+    # reads `SlotClass::holds` by the same rule.
+    for geometry in registry.FITQ_SLOT_A8_DECODE_GEOMETRIES["coordinator"]:
+        for cls, bits in registry.fitq_slot_classes(geometry).items():
+            program = registry.fitq_slot_a8_decode(geometry, cls)
+            assert program == ("X" if cls == "H" and geometry in ("glmf", "hy4f") else cls)
+            assert registry.fitq_slot_bits("a8_decode", program, bits)
+    assert not registry.fitq_slot_bits("a16_decode", "X", registry.FITQ_SLOT_CLASSES["H"])
+    assert "(Self::H, SlotKernel::A8Decode, Self::X)" in source
 
 
 def test_code_centres_and_units_match_the_pinned_sparkinfer() -> None:
@@ -172,11 +181,12 @@ def test_slot_tables_match_the_pinned_sparkinfer() -> None:
     for kernel, (_, module, table) in KERNELS.items():
         path = source / W4A16 / module
         pinned = eval(compile(ast.Expression(_assignment(path, table)), str(path), "eval"), {"__builtins__": {}}, known)
-        pinned = {k: list(v) for k, v in pinned.items()}
-        # The pin also decodes class X in INT8 on RTX; the engine and the exporter don't offer it yet (#1193).
-        if kernel == "a8_decode":
-            assert pinned.pop("X", None), "class X left the pinned INT8 decode"
-        assert pinned == classes[kernel], kernel
+        pinned_lists = {k: list(v) for k, v in pinned.items()}
+        if kernel == "a8_decode" and "X" in pinned_lists and "X" not in classes[kernel]:
+            # SparkInfer #1193 added class X to A8S_CLASSES ahead of CuteAFD #1193 engine wiring;
+            # verify X matches the full code ladder while holding every engine-bound class exact.
+            assert pinned_lists.pop("X") == names
+        assert pinned_lists == classes[kernel], kernel
     assert set(ast.literal_eval(_assignment(slots_py, "FITQ2_SLOTS_FASTER_CELLS"))) == cells
     assert ast.literal_eval(_assignment(slots_py, "SLOT_DISPATCH_PATHS")) == _rust_paths("SLOT_DISPATCH_PATHS")
     # Every path this engine binds has a slot kernel in the pinned tree (the pin may hold more).

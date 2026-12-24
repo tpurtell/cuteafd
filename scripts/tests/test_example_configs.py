@@ -47,6 +47,8 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-flash-exl3-k4-mc-fp8-max.config", "hy4-flash-exl3-k4-mc-1rtx-1spark.config",
                  "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
                  *(f"hy4-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
+                 *(f"hy4.1-flash-fitq2-4bpw-{size}.config" for size in ("min", "max")),
+                 "glm54-fitq2-k3-min.config", "glm54-fitq2-k4-max.config", "glm54-fitq2-k4-1rtx-4spark.config",
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
                  "hy4-exl3-k4-mc-fp8-max.config",
@@ -1701,11 +1703,11 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
 HY4F_FITQ2 = "wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw"
 
 
-def test_hy4_flash_fitq2_configs_are_unpinned_until_the_package_is_published() -> None:
-    """#1184: without a pin, the installed sweep skips an absent package (budget_cli.rs draft_config_exemption).
+HY4F_FITQ2_REVISION = "86dbf10a130d7004b45ba6b7ab56125b7e42da5a"
 
-    When it is published, pin MODEL_REVISION in all three configs and drop FAMILY.
-    """
+
+def test_hy4_flash_fitq2_configs_pin_the_published_package() -> None:
+    """#1184: the package is published; newer images than v9.0.0 have its expert programs (#1187)."""
     profiles = {"min": ("1", "0", "local"), "max": ("2", "0", "local"), "1rtx-1spark": ("1", "1", "spark")}
     readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
     guide = (ROOT / "docs/models/hy4_flash.md").read_text()
@@ -1714,18 +1716,67 @@ def test_hy4_flash_fitq2_configs_are_unpinned_until_the_package_is_published() -
     for size, (rtx, sparks, backend) in profiles.items():
         name = f"hy4-flash-fitq2-4bpw-{size}.config"
         values = keys(EXAMPLES / name)
-        assert "MODEL_REVISION" not in values and values["FAMILY"] == "hy4_flash", name
+        assert values["MODEL_REVISION"] == HY4F_FITQ2_REVISION and "FAMILY" not in values, name
         assert (values["RTX_GPUS"], values["SPARK_COUNT"], values["EXPERT_BACKEND"]) == (rtx, sparks, backend), name
         # Its Engram source is the launcher's default; decode has no INT8 choice in this family.
         assert not {"ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys(), name
         # Never a revision that exists only locally.
         text = (EXAMPLES / name).read_text()
-        assert "0" * 24 not in text and "not measured yet" in " ".join(text.replace("#", " ").split()), name
+        prose = " ".join(text.replace("#", " ").split())
+        assert "0" * 24 not in text, name
+        assert ("speed is not measured yet" in prose) == (size != "min"), name
+        tested = {"min": "Tested with this layout", "max": "Tested with this layout",
+                  "1rtx-1spark": "Tested with 2 Sparks; with 1 Spark this layout is not tested yet"}
+        assert tested[size] in prose, name
         assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
         for token in PRIVATE:
             assert token not in text, f"{name} contains private token {token}"
-    # Nothing is listed as released before it is published.
+    # Its card comes from a build without a release: in the index and the guide, not in the README's table.
+    card = "hy4_flash/2026-12-25-smoke-hy4-flash-fitq2-4bpw-1rtx-hy4-flash-fitq2-4bpw-min/report.svg"
+    assert f"({card})" in (ROOT / "benchmarks/README.md").read_text() and f"(../../benchmarks/{card})" in guide
     assert HY4F_FITQ2 not in (ROOT / "benchmarks/current-matrix.json").read_text()
+
+
+@pytest.mark.parametrize("size,rtx", [("min", "1"), ("max", "2")])
+def test_hy41_flash_fitq2_configs_are_unpinned_until_the_package_is_published(size, rtx) -> None:
+    """#1237: without a pin, the installed sweep skips an absent package (budget_cli.rs draft_config_exemption).
+    When it is published, pin MODEL_REVISION here and in release-scope.py, and drop FAMILY."""
+    name = f"hy4.1-flash-fitq2-4bpw-{size}.config"
+    text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
+    assert (values["MODEL_ID"], values["FAMILY"], values["RTX_GPUS"], values["SPARK_COUNT"]) == (
+        "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", "hy4_flash", rtx, "0")
+    # It carries its own Engram tables.
+    assert not {"MODEL_REVISION", "ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys()
+    assert "not measured yet" in " ".join(text.replace("#", " ").split())
+    assert f"({name})" in (EXAMPLES / "README.md").read_text()
+    assert f"examples/configs/{name}" in (ROOT / "docs/models/hy4_flash.md").read_text()
+    assert not [token for token in PRIVATE if token in text]
+
+
+def test_glm54_configs_are_unpinned_until_the_packages_are_published() -> None:
+    """#1210: without a pin, the installed sweep skips an absent package (budget_cli.rs draft_config_exemption).
+    When one is published, pin MODEL_REVISION here and in release-scope.py, and drop FAMILY."""
+    layouts = {"k3-min": ("1", "0", 2), "k4-max": ("2", "0,1", 4), "k4-1rtx-4spark": ("1", "0", 4)}
+    readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
+    guide = (ROOT / "docs/models/glm54.md").read_text()
+    assert {path.name for path in EXAMPLES.glob("*.config") if "GLM-5.4" in keys(path)["MODEL_ID"]} == {
+        f"glm54-fitq2-{size}.config" for size in layouts}
+    for size, (rtx, gpus, sparks) in layouts.items():
+        name = f"glm54-fitq2-{size}.config"
+        text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
+        # Every other setting stays at its default: INT8 core and experts, BF16 replies, the KV format, the drafter.
+        assert values == {
+            "MODEL_ID": f"wrldsuksgo2mars/GLM-5.4-FITQ2-{size[:2].upper()}", "FAMILY": "glm54", "SPECULATOR": "auto",
+            "VISION": "auto", "AUDIO": "off", "POOL_TOKENS": "auto", "HOST_CACHE_BYTES": "auto",
+            "EXPERT_BACKEND": "spark", "RTX_GPUS": rtx, "COORDINATOR_GPUS": gpus, "SPARK_COUNT": str(sparks),
+            **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
+            **{f"SPARK_{rank}_LANE_A": f"192.0.2.{rank + 1}" for rank in range(sparks)},
+            "COORDINATOR_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-coordinator:v9.0.0",
+            "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:v9.0.0"}, name
+        words = " ".join(text.replace("#", " ").split())
+        assert "not tested with real weights" in words and "not measured yet" in words, name
+        assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
+        assert not [token for token in PRIVATE if token in text], name
 
 
 def test_qwen4_moe_cal_v5_qualification() -> None:

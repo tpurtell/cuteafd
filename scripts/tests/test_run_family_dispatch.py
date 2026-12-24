@@ -1216,6 +1216,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           checkpoint_source: Path | None = None,
                           execute_workers: bool = False,
                           native_fixture: Path | None = None,
+                          addendum: dict | None = None,
                           stage_qwen4_dflash2: bool = True,
                           launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
@@ -1259,6 +1260,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         (repo / "scripts" / "build" / "verify-sparkinfer-source.py").write_text("print('test-pin')\n")
     hf = tmp_path / "hf"
     _snapshot(hf, model, family_config, "a" * 40 if native_v41 else "abc")
+    if addendum is not None:
+        (hf / "hub" / f"models--{model.replace('/', '--')}" / "snapshots" / "abc" / "cuteafd.json").write_text(json.dumps(addendum))
     if family_config.get("model_type") == "mimo_v2":
         (hf / "hub" / f"models--{model.replace('/', '--')}" / "snapshots/abc/dflash").mkdir(exist_ok=True)
 
@@ -3169,12 +3172,17 @@ def _qwen4_fitq2_launch(tmp_path, keys, planned):
 
 @pytest.mark.parametrize("asked", ["", "EXL3_DECODE=auto\n"])
 @pytest.mark.parametrize("planned,why", [("int8", "auto: int8, which this launch and its programs can run"),
-                                         ("exact", "auto: 16 bits, because this launch has experts on Sparks")])
+                                         ("exact", "auto: 16 bits, because this launch has experts on Sparks"),
+                                         ("core:int8,rtx:exact", "auto: 16 bits for the experts, because this launch has experts on Sparks")])
 def test_the_server_decodes_with_what_the_plan_made_of_auto(tmp_path, asked, planned, why):
     result, plans, served = _qwen4_fitq2_launch(tmp_path, asked, f"{planned}|{why}")
     assert all("--exl3-decode" not in plan for plan in plans), "the plan's own default is auto"
     assert served == [f"CUTEAFD_EXL3_DECODE={planned}"]
     assert f"EXL3_DECODE=auto -> {planned} ({why})" in result.stderr
+    # The server's own log gives the reason for 16 bits, also of one part, and there is none for int8.
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert ("CUTEAFD_EXL3_DECODE_WHY=this launch has experts on Sparks" in serve.replace("\\", "")) == (planned != "int8"), serve
+    assert ("CUTEAFD_EXL3_DECODE_WHY" in serve) == (planned != "int8"), serve
 
 
 @pytest.mark.parametrize("asked,planned", [("core:auto", "core:int8,rtx:exact"), ("core:exact,rtx:auto", "core:exact,rtx:int8")])
@@ -3768,6 +3776,19 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
     )
     assert result.returncode != 0
     assert "inkling2_mini_*_m256" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["exact", "unrestricted"])
+def test_ernie_forwards_prefill_packing(tmp_path, mode):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(
+        tmp_path, config, "test/ernie",
+        f"CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=0\nADDR=127.0.0.1:8000\nPREFILL_PACKING={mode}\n",
+        extra_args=("--wip", "ernie-packing"),
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    assert _kv_flag(serve, "--prefill-packing") == mode
 
 
 # Graphs charge the topology's working set at every prefill shape: the automatic ones
@@ -4763,6 +4784,29 @@ def test_hy4_flash_fitq_plans_and_serves_one_engram_source(tmp_path: Path, keys:
     assert f"Engram tables: {source[0]}@{source[1]}" in result.stdout
 
 
+def test_hy4_flash_fitq_with_its_own_fp8_tables_starts_without_a_second_checkpoint(tmp_path: Path) -> None:
+    """#1237: nothing else is downloaded, and naming another source is an error."""
+    own = {"engram_fp8": {"format": "fp8"}}
+    result = _family_launch_result(tmp_path / "own", HY4F_FITQ_CONFIG, "test/hy41f-fitq", HY4F_KEYS, addendum=own)
+    assert result.returncode == 0, result.stderr
+    assert "--engram-snapshot" not in result.stderr and "Engram tables:" not in result.stdout
+    for name, key, error in (("named", "ENGRAM_MODEL_ID=test/engram\n", "has its own Engram tables; unset ENGRAM_MODEL_ID"),
+                             ("spark", "ENGRAM_PLACEMENT=spark\n", "with its own FP8 Engram tables: it has not been tested")):
+        result = _family_launch_result(tmp_path / name, HY4F_FITQ_CONFIG, "test/hy41f-fitq", HY4F_KEYS + key, addendum=own)
+        assert result.returncode != 0 and error in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("addendum", [{"source": {}}, {"source": {}, "engram_fp8": None}])
+def test_hy4_flash_fitq_that_lists_no_fp8_tables_takes_them_from_the_second_checkpoint(tmp_path: Path, addendum: dict) -> None:
+    """The published Hy4-flash package has such an addendum; null counts as absent, as in the engine."""
+    result = _family_launch_result(tmp_path / "default", HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS, addendum=addendum)
+    assert result.returncode != 0 and f"come from {HY4F_ENGRAM[0]}@{HY4F_ENGRAM[1]}, which is missing" in result.stderr, result.stderr
+    _snapshot(tmp_path / "named" / "hf", "test/engram", {"model_type": "hy_v4_flash"}, "d" * 40)
+    result = _family_launch_result(tmp_path / "named", HY4F_FITQ_CONFIG, "test/hy4f-fitq",
+                                   HY4F_KEYS + "ENGRAM_MODEL_ID=test/engram\n", addendum=addendum)
+    assert result.returncode == 0 and f"Engram tables: test/engram@{'d' * 40}" in result.stdout, result.stderr
+
+
 @pytest.mark.parametrize("config, keys, error", [
     (HY4F_FITQ_CONFIG, "", f"come from {HY4F_ENGRAM[0]}@{HY4F_ENGRAM[1]}, which is missing: download it (nest hf download "
                            f"{HY4F_ENGRAM[0]} --revision {HY4F_ENGRAM[1]}) or set ENGRAM_MODEL_ID"),
@@ -4774,49 +4818,6 @@ def test_hy4_flash_refuses_an_unusable_engram_source_before_planning(tmp_path: P
     result = _family_launch_result(tmp_path, config, "test/hy4f-fitq", HY4F_KEYS + keys)
     assert result.returncode != 0 and error in result.stderr, result.stderr
     assert not any("cuteafd plan " in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
-
-
-HY4F_BUILD_HINT = ("needs expert programs that release images do not have: build a slot that has them "
-                   "(./wip.sh --slot SLOT --config CONFIG")
-
-
-@pytest.mark.parametrize("quant, hint, shown", [
-    ("fitq", "this build has no expert programs exl3-hy4f-x-fitq for Hy4-flash", True),
-    ("fitq", "KV pool too small", False),
-    ("exl3", "this build has no expert programs exl3-hy4f-x", False),
-])
-def test_hy4_flash_fitq_plan_without_programs_says_how_to_build_them(
-        tmp_path: Path, quant: str, hint: str, shown: bool) -> None:
-    """#1184: the plan names the missing package; the launcher adds how to get it, and only then."""
-    _snapshot(tmp_path / "hf", HY4F_ENGRAM[0], {"model_type": "hy_v4_flash"}, HY4F_ENGRAM[1])
-    plan = {"placement_supported": False, "fits": False, "hints": [{"what": hint, "how": "Use another build."}]}
-    result = _family_launch_result(tmp_path, {**HY4F_FITQ_CONFIG, "quantization_config": {"quant_method": quant}},
-                                   "test/hy4f-fitq", HY4F_KEYS, extra_args=("--wip", "hy4f-test"), encoder_plan=plan)
-    assert result.returncode != 0 and hint in result.stderr, result.stderr
-    assert (HY4F_BUILD_HINT in result.stderr) == shown, result.stderr
-
-
-@pytest.mark.parametrize("wip", [False, True])
-@pytest.mark.parametrize("message, status, shown", [
-    ("Error: /snap takes no separate Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION", 1, True),
-    ("error: unexpected argument '--engram-snapshot' found", 2, True),
-    ("docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock.", 125, False),
-    ("Error: fitq_manifest.json: duplicate tensor record lm_head.weight", 1, False),
-])
-def test_hy4_flash_fitq_failed_plan_keeps_its_error_and_names_a_slot_only_for_an_old_image(
-        tmp_path: Path, message: str, status: int, shown: bool, wip: bool) -> None:
-    """#1184: only an image from before the package format gets the build hint."""
-    _snapshot(tmp_path / "hf", HY4F_ENGRAM[0], {"model_type": "hy_v4_flash"}, HY4F_ENGRAM[1])
-    planner = tmp_path / "failing_planner.py"
-    planner.write_text("import sys\nif '--resolve-settings-only' in sys.argv: print('{}')\n"
-                       f"else: print({message!r}, file=sys.stderr); sys.exit({status})\n")
-    result = _family_launch_result(tmp_path, HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS,
-                                   extra_args=("--wip", "hy4f-test") if wip else (),
-                                   extra_env={"STUB_DEPLOYMENT": str(planner)})
-    assert result.returncode == status and result.stderr.count(message) == 1, (result.returncode, result.stderr)
-    assert (HY4F_BUILD_HINT in result.stderr) == shown, result.stderr
-    assert "docker run -d" not in result.stderr
-    assert not list(tmp_path.rglob("plan-errors.*"))
 
 
 def test_hy4_flash_keeps_the_requested_vision_when_the_plan_finds_no_tower(tmp_path: Path) -> None:
@@ -7283,6 +7284,7 @@ def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, 
     assert "--speculator dflash2" in plan and f"--spark-ranks {sparks}" in plan and f"--rtx {gpus}" in plan
     assert _kv_flag(plan, "--mla-kv-cache") == "fp8" and "--mla-kv-cache" not in serve, "FP8 is the server's own default"
     assert _kv_flag(serve, "--draft-kv-cache") == _kv_flag(plan, "--draft-kv-cache") == "fp8"
+    assert "--l2-prefetch" not in serve and "--l2-prefetch" not in plan
     assert "GLM-5.4-DFlash2" in _kv_flag(serve, "--draft")
     assert "CUTEAFD_EXL3_DECODE=int8" in serve.replace("\\", ""), "the server gets what the plan made of auto"
     assert _kv_flag(serve, "--prefix-point-boundaries") == "2"
@@ -7290,7 +7292,8 @@ def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, 
     assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
     assert "--decode-rows" not in serve, "64 rows are the default of both"
     assert _kv_flag(serve, "--peers").count(",") == sparks - 1
-    assert "--decode-graphs true" not in serve and "--expert-usage" not in plan
+    assert "--decode-graphs true" not in serve
+    assert all("--expert-usage" in line.split() for line in (plan, serve)), "both count the routes by default"
     assert sum("cuteafd expertd-native" in line for line in result.stderr.splitlines()) == sparks
 
 
@@ -7298,14 +7301,33 @@ def test_glm54_settings_reach_the_plan_and_the_server_unchanged(tmp_path):
     result, serve, plan = _glm54_launch(tmp_path, (
         "RTX_GPUS=1\nSPARK_COUNT=4\nMLA_KV_CACHE=i4:i8\nDRAFT_KV_CACHE=i8\nPREFILL_ROWS=1024\nPREFILL_WAVES=2\n"
         "PREFIX_CACHE_MARK_MIB=256\nPREFIX_POINT_BOUNDARIES=1\nRTX_EXPERT_LAYERS=6\nDECODE_ROWS=32\nCONCURRENCY=8\n"
-        "EXL3_PREFILL=int8\nMAX_CONTEXT_TOKENS=131072\nVISION=off\nHOST_CACHE_BYTES=32GiB\n"))
+        "EXL3_PREFILL=int8\nMAX_CONTEXT_TOKENS=131072\nVISION=off\nHOST_CACHE_BYTES=32GiB\nEXPERT_USAGE=off\n"))
     assert result.returncode == 0, result.stderr
     for flag, value in {"--host-cache-bytes": "32GiB", "--mla-kv-cache": "i4:i8", "--draft-kv-cache": "i8", "--prefill-rows": "1024",
                         "--prefill-waves": "2", "--prefix-cache-mark-mib": "256"}.items():
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
+    assert all("--expert-usage=false" in line.split() for line in (plan, serve))
     assert _kv_flag(serve, "--prefix-point-boundaries") == "1" and _kv_flag(serve, "--rtx-expert-layers") == "6"
     assert _kv_flag(serve, "--decode-rows") == "32" and _kv_flag(serve, "--max-sequences") == "8"
     assert _kv_flag(plan, "--exl3-prefill") == "int8" and "CUTEAFD_EXL3_PREFILL=int8" in serve.replace("\\", "")
+
+
+@pytest.mark.parametrize("name", ["k3-min", "k4-max", "k4-1rtx-4spark"])
+def test_glm54_example_configs_start_their_layout_with_the_defaults(tmp_path, name):
+    example = (ROOT / f"examples/configs/glm54-fitq2-{name}.config").read_text().splitlines()
+    pairs = dict(line.split("=", 1) for line in example if line and not line.startswith("#"))
+    # The package, the hosts and the images are the test's own.
+    keys = {key: value for key, value in pairs.items()
+            if key != "MODEL_ID" and not key.endswith(("_HOST", "_LANE_A", "_INFERENCE"))}
+    planned = {"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+               "encoder": {"kind": {"kind": "rtx", "gpu": 0}}}
+    result, serve, plan = _glm54_launch(tmp_path, "".join(f"{key}={value}\n" for key, value in keys.items()),
+                                        encoder_plan=planned)
+    assert result.returncode == 0, result.stderr
+    assert _kv_flag(plan, "--rtx") == pairs["RTX_GPUS"] and _kv_flag(plan, "--spark-ranks") == pairs["SPARK_COUNT"]
+    assert _kv_flag(serve, "--peers").count(",") == int(pairs["SPARK_COUNT"]) - 1
+    assert _kv_flag(plan, "--mla-kv-cache") == "fp8" and "GLM-5.4-DFlash2" in _kv_flag(serve, "--draft")
+    assert _kv_flag(plan, "--vision") == "auto" and _kv_flag(serve, "--vision") == "rtx:0"
 
 
 def test_glm54_serves_images_where_the_plan_says(tmp_path):
@@ -7316,11 +7338,32 @@ def test_glm54_serves_images_where_the_plan_says(tmp_path):
     assert _kv_flag(plan, "--vision") == "auto" and _kv_flag(serve, "--vision") == "rtx:1"
 
 
+@pytest.mark.parametrize("record", ["i4m", "i4m:i8"])
+def test_glm54_block_records_leave_graphs_and_waves_to_their_defaults(tmp_path, record):
+    keys = f"RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\nMLA_KV_CACHE={record}\n"
+    result, serve, plan = _glm54_launch(tmp_path / "served", keys, extra_env={"STUB_K2_KERNELS": "1"})
+    assert result.returncode == 0, result.stderr
+    assert _kv_flag(serve, "--mla-kv-cache") == _kv_flag(plan, "--mla-kv-cache") == record
+    assert "--prefill-waves" not in plan, "the plan chooses one unit at a time itself"
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(plan, "--decode-graphs")) == ("false", "off")
+    # The launcher asks the planner first, and a planner that refuses the record ends the launch.
+    result, serve, _ = _glm54_launch(tmp_path / "refused", keys)
+    assert result.returncode != 0 and f"MLA_KV_CACHE={record}: refused by the plan above; nothing was stopped" in result.stderr
+    assert not serve
+
+
 @pytest.mark.parametrize("keys,message", [
-    ("MLA_KV_CACHE=i4m\n", "MLA_KV_CACHE"),
+    ("MLA_KV_CACHE=i4mr\n", "MLA_KV_CACHE=i4mr is not a glm54 KV cache format"),
     ("SPECULATOR=mtp\n", "SPECULATOR=mtp"),
     ("SPECULATOR=dspark\n", "SPECULATOR=dspark"),
 ])
 def test_glm54_refuses_what_it_cannot_serve_by_name(tmp_path, keys, message):
     result, serve, _ = _glm54_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=2\n" + keys)
     assert result.returncode != 0 and message in result.stderr and not serve, result.stderr
+
+
+@pytest.mark.parametrize("value", ["off", "auto", "64"])
+def test_glm54_rejects_explicit_l2_prefetch_before_deployment(tmp_path, value):
+    result, serve, plan = _glm54_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=2\nL2_PREFETCH={value}\n")
+    assert result.returncode != 0 and "unused configuration key: L2_PREFETCH" in result.stderr, result.stderr
+    assert not plan and not serve and "cuteafd expertd-native" not in result.stderr

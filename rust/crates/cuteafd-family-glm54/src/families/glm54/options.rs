@@ -8,7 +8,7 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, WindowedPlaneKvLayout};
-use cuteafd_loader_glm54::{families::glm54::routed, plan::{GLM54, ID}};
+use cuteafd_loader_glm54::{families::glm54::{launch, routed}, plan::{GLM54, ID}};
 use cuteafd_loader_placement::{
     placement::{attention, executor_modes, Onboard, OnboardSetting},
     plan::{fitq_decode, fitq_prefill},
@@ -74,6 +74,12 @@ pub struct EngineArgs {
     /// Runs decode steps as CUDA graphs. Off until a run with real weights has shown what they gain.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Counts which experts the rows are routed to; `--expert-usage=false` turns that off.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub expert_usage: bool,
+    /// What the console and `/v1/stats` read the counters from.
+    #[arg(skip)]
+    pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
     /// Snapshot of the DFlash2 drafter.
     #[arg(long)]
     pub draft: Option<PathBuf>,
@@ -111,7 +117,7 @@ impl EngineArgs {
         ensure!(gpus == 1 || placed == executor_modes::GLM54.attention, "GLM-5.4 on two cards splits the context \
             (ATTENTION_PLACEMENT=context); it has no programs for {placed}");
         routed::check_sparks(self.peers.len())?;
-        ensure!(!self.mla_kv_cache.is_bms(), "GLM-5.4 does not run {} KV yet; set MLA_KV_CACHE=fp8", self.mla_kv_cache);
+        launch::check_decode_graphs(self.mla_kv_cache, self.decode_graphs)?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "GLM-5.4 keeps its embedding on the first card; use --embedding-placement gpu");
         prefix::check_partial(&self.prefix)?;
@@ -136,8 +142,8 @@ impl EngineArgs {
     }
 
     pub fn prefill(&self, sparks: usize) -> Result<PrefillPlan> {
-        Ok(prefill_shape(sparks, Family::prefill_limits(&GLM54), PrefillOverrides { unit_rows: self.prefill_rows,
-            waves: self.prefill_waves.map(u64::from), span_rows: self.prefill_span_rows, reserve_rows: None })?)
+        let waves = self.prefill_waves.map(u64::from);
+        Ok(prefill_shape(sparks, launch::prefill_limits(self.mla_kv_cache, waves)?, PrefillOverrides { unit_rows: self.prefill_rows, waves, span_rows: self.prefill_span_rows, reserve_rows: None })?)
     }
 
     pub fn host_cache_bytes(&self) -> Option<u64> {

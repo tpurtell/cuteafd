@@ -5,13 +5,13 @@ use crate::families::glm54::{
     draft::{self, DraftHome, DraftRequest},
     launch::{self, Launch, LaunchRequest},
     placement::{spark_location, Glm54Inputs},
-    routed, Catalog,
+    routed, Catalog, Purpose,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
 use cuteafd_loader_placement::{placement::{executor_modes::GLM54, Onboard, ResidentWeights}, plan::fitq_decode::Decision};
 use cuteafd_loader_plan::plan::layout::{
-    planner_host_memory, resolve_prefill, unsupported_prefill, HostMemorySample, LayoutOptions,
+    planner_host_memory, requested_prefill_waves, resolve_prefill, unsupported_prefill, HostMemorySample, LayoutOptions,
 };
 use cuteafd_loader_plan::plan::{ExpertPlacement, PlanInput, PlanReport, SolvedPhaseLedger};
 use std::path::PathBuf;
@@ -55,7 +55,8 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
     ensure!(matches!(gpus, 1 | 2), "GLM-5.4 runs on 1 or 2 cards, not on {gpus}");
     ensure!(!options.host_embedding, "GLM-5.4 keeps its embedding on the first card; use --embedding-placement gpu");
     ensure!(!options.tp2_dflash, "GLM-5.4's drafter runs on one card; set TP2_DFLASH=off");
-    let limits = cuteafd_loader_plan::plan::Family::prefill_limits(&super::GLM54);
+    launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;
+    let limits = launch::prefill_limits(options.mla_kv, requested_prefill_waves(options))?;
     let prefill = match resolve_prefill(input, report, options, sparks, limits) {
         Ok(prefill) => prefill,
         Err(error) => return Ok(unsupported_prefill(report, error)),
@@ -73,7 +74,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
     let sequences = usize::try_from(options.resolved_concurrency(ID))?;
     let sms = (0..gpus).map(|rank| options.coordinator_sms(rank)).collect::<Vec<_>>();
     let catalog = Arc::new(Catalog { cfg: catalog.cfg.clone().with_kv_cache(options.mla_kv), tensors: catalog.tensors.clone() });
-    let launch = Launch::open(view, catalog, &LaunchRequest { programs: &programs, sms: &sms, sparks,
+    let launch = Launch::open(view, catalog, &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &sms, sparks,
         decode_rows: report.decode_rows as usize, prefill_rows: prefill.unit_rows as usize, waves: prefill.waves as usize, context,
         sequences, prefill: options.fitq_prefill, decode: options.fitq_decode })?;
     let snapshot = drafter(options)?;
@@ -104,8 +105,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         prefix_slots: options.prefix_slots,
         replies: options.spark_reply_formats,
         decode_graphs: options.decode_graphs,
-        // The engine counts none.
-        expert_usage: false,
+        expert_usage: options.expert_usage,
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
     })?;
     fill(&launch, &inputs, report, options, onboard)

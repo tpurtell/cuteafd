@@ -2542,13 +2542,11 @@ impl VerbsHostProtocolV2PersistentClientSession {
         } else { None };
         // Both descriptors have passed capacity checks, the QP is connected
         // and initial receive posting has succeeded. Emit one joined record.
-        if let Some(index) = model_endpoint.filter(|_| config.timing) {
-            if let Some(admission) = crate::worker_selection::peer_ring_admission(addr) {
-                eprintln!("spark_ring_connected {}", serde_json::json!({
-                    "peer": addr, "endpoint": index, "admission": admission,
-                    "request": request_ring, "response": response_ring,
-                }));
-            }
+        if let Some((index, admission)) = start.ring_admission(addr, config.timing) {
+            eprintln!("spark_ring_connected {}", serde_json::json!({
+                "peer": addr, "endpoint": index, "admission": admission,
+                "request": request_ring, "response": response_ring,
+            }));
         }
         static NEXT_AUDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let pinned_frame_audit_owner = format!("transport.endpoint.{}.pinned_frames",
@@ -3645,6 +3643,15 @@ struct VerbsHostProtocolV2PersistentStart {
     /// Index in the coordinator's sealed endpoint set; not an execution lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_endpoint: Option<u32>,
+}
+
+impl VerbsHostProtocolV2PersistentStart {
+    // Automatic selection leaves the caller's endpoint hint empty. The
+    // handshake carries the actual lease for both automatic and bound clients.
+    fn ring_admission(&self, peer: SocketAddr, timing: bool) -> Option<(u32, serde_json::Value)> {
+        let index = self.model_endpoint.filter(|_| timing)?;
+        Some((index, crate::worker_selection::peer_ring_admission(peer)?))
+    }
 }
 
 fn is_zero_label(label: &u32) -> bool {
@@ -5847,6 +5854,12 @@ mod persistent_tests {
             let mut reader = BufReader::new(server.try_clone()?);
             let start = read_control_value(&mut reader)?;
             assert_eq!(start["message"], "protocol_v2_persistent_start");
+            let start: VerbsHostProtocolV2PersistentStart = decode_persistent_control(start)?;
+            assert!(start.ring_admission(delayed_addr, false).is_none());
+            let (index, admission) = start.ring_admission(delayed_addr, true)
+                .context("automatic reservation missing from timed handshake")?;
+            assert_eq!(index, 0);
+            assert_eq!(admission["rank"], 0);
             thread::sleep(Duration::from_millis(300));
             write_control(
                 &mut server,
@@ -5867,7 +5880,7 @@ mod persistent_tests {
             None,
             0,
             Some(64),
-            Some(0),
+            None, // automatically reserve the sealed endpoint
         ) {
             Ok(_) => bail!("connect_local unexpectedly succeeded after bootstrap error frame"),
             Err(err) => err,

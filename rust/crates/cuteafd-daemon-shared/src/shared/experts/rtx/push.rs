@@ -127,6 +127,7 @@ pub enum PushedExperts<'a> {
     Exlr8(Vec<crate::shared::experts::exlr8::Exlr8Weights<'a>>),
     Native(Vec<crate::shared::experts::layer::ExpertWeights<'a>>),
     Fp8(Vec<crate::shared::experts::fp8::Fp8Layer<'a>>),
+    Fitq2(crate::shared::memory::weight_arena::ReadyArena<'a>),
     /// One Qwen4 MoE rank set's delivered arena; its lookups are generated on adoption.
     Qwen4Moe(crate::shared::memory::weight_arena::DeliveredArena<'a>),
 }
@@ -137,7 +138,7 @@ impl<'a> Default for PushedExperts<'a> {
 
 impl<'a> PushedExperts<'a> {
     pub fn len(&self) -> usize { match self { Self::Exl3(w) => w.len(), Self::Native(w) => w.len(), Self::Exlr8(w) => w.len(),
-        Self::Pmul1x(w) => w.len(), Self::Fp8(w) => w.len(), Self::Qwen4Moe(_) => 1 } }
+        Self::Pmul1x(w) => w.len(), Self::Fp8(w) => w.len(), Self::Qwen4Moe(_) | Self::Fitq2(_) => 1 } }
     pub fn exl3(self) -> Result<Vec<crate::shared::experts::exl3::Exl3Weights<'a>>> {
         match self { Self::Exl3(w) => Ok(w), _ => anyhow::bail!("non-EXL3 TP2 halves where EXL3 expected") }
     }
@@ -285,9 +286,16 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
                 let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank)?)?;
                 let layout = match &plan.fp8 {
                     Some(fp8) => fp8.arena_layout(device.id)?,
-                    None => plan.layout.clone(),
+                    None => match &plan.fitq2 {
+                        Some(set) => set.named_layout(device.id)?,
+                        None => plan.layout.clone(),
+                    },
                 };
-                plan.scales.destination(device, layout, expected)
+                if plan.fitq2.is_some() {
+                    plan.scales.destination_tagged(device, layout, expected, super::exl3::fitq2::target_tag())
+                } else {
+                    plan.scales.destination(device, layout, expected)
+                }
             })
         }).collect::<Result<Vec<_>>>()?;
         let arena = if arena.is_empty() { None } else { Some(Sets::new(arena)?) };
@@ -320,6 +328,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
         let delivered = delivered.unwrap_or_default();
         ensure!(tp2.len() == delivered.len(), "expert-set delivery count differs from plans");
         tp2.into_iter().zip(delivered).map(|((catalog, plan, _), delivered)| {
+        if let Some(set) = plan.fitq2 { return set.initialize(delivered).map(PushedExperts::Fitq2); }
         if plan.qwen4moe.is_some() { return Ok(PushedExperts::Qwen4Moe(delivered)); }
         if let Some(fp8) = &plan.fp8 {
             let initialize = fp8.layers.iter().map(|layer| match &layer.initialize {
@@ -444,6 +453,8 @@ pub enum CoordinatorExperts {
     Exlr8 { manifest: String, layers: Vec<usize>, budgets: Vec<usize> },
     Whole { owners: Vec<WholeOwner> },
     Native { owners: Vec<WholeOwner> },
+    /// One independently retired routed FITQ TP2 set across both RTX ranks.
+    Fitq2(Box<[crate::shared::memory::push_fitq2::RtxSet; 2]>),
     /// Independently retired expert sets, in publication order on every GPU.
     Sets(Vec<CoordinatorExperts>),
     /// Qwen4 MoE rank sets of every active coordinator push GPU: admitted per-rank
@@ -453,11 +464,21 @@ pub enum CoordinatorExperts {
 }
 
 impl CoordinatorExperts {
+    /// All-Spark routing still joins both dense ranks, without expert owners.
+    pub(crate) fn fitq2_sets(sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; 2]>) -> Option<Self> {
+        (!sets.is_empty()).then(|| Self::Sets(sets.into_iter()
+            .map(|pair| Self::Fitq2(Box::new(pair))).collect()))
+    }
+
     fn validate_ranks(&self, gpus: usize) -> Result<()> {
         match self {
             Self::Sets(sets) => {
                 ensure!(!sets.is_empty(), "coordinator expert sets are empty");
                 for set in sets { set.validate_ranks(gpus)?; }
+            }
+            Self::Fitq2(ranks) => {
+                ensure!(gpus == 2, "FITQ TP2 requires two RTX ranks");
+                ranks[0].check_pair(&ranks[1])?;
             }
             Self::Tp2 { budgets, .. } => ensure!(gpus == 2 && budgets.len() == gpus,
                 "coordinator TP2 budgets require two ranks"),
@@ -486,7 +507,7 @@ impl CoordinatorExperts {
     fn needs_catalog(&self) -> bool {
         match self {
             Self::Sets(sets) => sets.iter().any(Self::needs_catalog),
-            Self::Qwen4Moe { .. } => false,
+            Self::Qwen4Moe { .. } | Self::Fitq2(_) => false,
             _ => true,
         }
     }
@@ -497,6 +518,10 @@ impl CoordinatorExperts {
                 plans.extend(set.plans(catalog, gpu)?);
                 Ok(plans)
             }),
+            Self::Fitq2(ranks) => {
+                let set = ranks.get(gpu).context("FITQ TP2 rank out of range")?;
+                Ok(vec![CoordinatorExpertPlan::fitq2(set.clone(), gpu)?])
+            }
             Self::Qwen4Moe { sources, ranks } => {
                 use crate::shared::memory::push_coordinator::Qwen4MoeSet;
                 ranks.get(gpu).context("Qwen4 MoE push rank out of range")?
@@ -513,7 +538,7 @@ impl CoordinatorExperts {
     /// identity never depends on its position in the coordinator group.
     fn plan(&self, catalog: &OfficialV41Catalog, gpu: usize) -> Result<Option<CoordinatorExpertPlan>> {
         let plan = match self {
-            Self::Sets(_) | Self::Qwen4Moe { .. } => anyhow::bail!("expert sets require the multi-set planner"),
+            Self::Sets(_) | Self::Fitq2(_) | Self::Qwen4Moe { .. } => anyhow::bail!("expert sets require the multi-set planner"),
             Self::Pmul1x { layers, programs, budgets } => CoordinatorExpertPlan::pmul1x(catalog,programs,layers,
                 budgets.len(),gpu,*budgets.get(gpu).context("PMUL RTX push missing admitted rank budget")?)?,
             Self::Exlr8 { manifest, layers, budgets } => CoordinatorExpertPlan::exlr8(catalog, manifest, layers, budgets.len(), gpu,
@@ -643,6 +668,11 @@ impl CoordinatorPush {
             }
             None => (0..gpus).map(|_| Vec::new()).collect(),
         };
+        for (gpu, sets) in plans.iter().enumerate() {
+            for plan in sets {
+                if let Some(set) = &plan.fitq2 { set.check(snapshot, gpu)?; }
+            }
+        }
         let (mut driver, mut ranks) = (Vec::new(), Vec::new());
         for _ in 0..gpus {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;

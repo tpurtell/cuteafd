@@ -112,7 +112,6 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             draft_length: args.draft_length.draft_length.map(|n| n as u32),
         },
     )?;
-    args.prefill_packing.require_unrestricted("Inkling 2 Mini")?;
     ensure!(
         args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu
             && args.token_io.token_select == crate::shared::token_io::SelectPlacement::Device,
@@ -216,8 +215,9 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 media.preparer.is_some(),
                 cfg.text.unpadded_vocab_size as u32,
             )?;
-            let backend =
-                super::backend::MiniBackend::new(execution, context, host, &admitted.solved)?.with_vision(binding);
+            let backend = super::backend::MiniBackend::new(
+                execution, context, worker_args.prefill_packing, host, &admitted.solved)?
+                .with_vision(binding);
             let mut media_admission = cuteafd_engine::media::MediaAdmission::new(
                 cuteafd_engine::media::EmbeddingCache::new(media.cache_bytes),
                 media.encoder,
@@ -330,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn inkling2_mini_serve_startup_seam_resolves_settings_and_rejects_exact_packing() -> Result<()> {
+    fn inkling2_mini_serve_startup_seam_resolves_settings_and_accepts_exact_packing() -> Result<()> {
         let argv = [
             "cuteafd",
             "serve-inkling2-mini",
@@ -383,7 +383,8 @@ mod tests {
         let crate::cli::Commands::ServeInkling2Mini(exact) = crate::cli::Cli::try_parse_from(exact)?.command else {
             anyhow::bail!("Inkling 2 Mini command not parsed")
         };
-        assert!(exact.prefill_packing.require_unrestricted("Inkling 2 Mini").is_err());
+        assert_eq!(exact.prefill_packing.unattested_route_cap(), Some(0));
+        assert_eq!(exact.prefill()?, args.prefill()?);
         crate::commands::bench::assert_resolved_family_seam("serve-inkling2-mini", &[], || {
             args.prefix.resolve_entries(args.max_sequences);
             let prefill = args.prefill()?;

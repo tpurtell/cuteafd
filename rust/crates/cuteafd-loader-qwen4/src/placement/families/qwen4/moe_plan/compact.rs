@@ -46,10 +46,12 @@ impl CompactCore {
     /// The split core of `model`'s view (`None` at the original view), priced from the dense
     /// trellis or native FP8 programs of `manifest` (PROGRAMS.json).
     pub fn read(model: &super::Model, manifest: &std::path::Path, prefill: CorePrecision, sms: Vec<usize>,
-        draft_rows: Option<usize>) -> Result<Option<Self>> {
+        draft_rows: Option<usize>, mtp: bool) -> Result<Option<Self>> {
         let core = match model.split_core() {
             None => return Ok(None),
-            Some(SplitCore::Trellis(core)) => Keep::Trellis(core.clone()),
+            Some(SplitCore::Trellis(core)) => Keep::Trellis(core.iter()
+                .filter(|(stem, _)| mtp || !stem.starts_with("mtp."))
+                .map(|(stem, projection)| (stem.clone(), projection.clone())).collect()),
             Some(SplitCore::Fp8(core)) => Keep::Fp8(core.clone()),
         };
         let manifest = serde_json::from_slice(&std::fs::read(manifest)

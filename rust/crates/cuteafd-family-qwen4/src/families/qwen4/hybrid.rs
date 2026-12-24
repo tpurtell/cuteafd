@@ -14,6 +14,13 @@ use cuteafd_loader_placement::{placement::AttentionPlacement, OfficialV41Catalog
 use cuteafd_loader_qwen4::placement::families::qwen4::{expert_half, ExpertCandidate};
 use std::{cell::RefCell, path::Path};
 
+/// A committed group already admitted its Spark workers. Only mounted
+/// startup may start workers or open routed weights here.
+pub(super) enum Fitq2Source<'d> {
+    Mount(Option<super::fitq2_startup::Fitq2SparkAdmissionPlan>),
+    Committed(Option<[rtx::exl3::Exl3Tp2Weights<'d>; 2]>),
+}
+
 /// One rank's first_unit lookup (i16 per expert), generated beside each delivered arena.
 const LOOKUP_BYTES: usize = 256 * std::mem::size_of::<i16>();
 
@@ -781,7 +788,7 @@ impl Opened {
         devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void],
         rtx_preflight: &[crate::shared::experts::rtx::exl3::fitq2::RtxRoutedPreflight],
-        spark_admission: Option<super::fitq2_startup::Fitq2SparkAdmissionPlan>,
+        source: Fitq2Source<'a>,
         mut preloaded_rtx: Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>,
     ) -> Result<engine::HybridExperts<'a>> {
         fitq2
@@ -804,6 +811,19 @@ impl Opened {
             plan.verify_mount(rank, rows, rtx_policy, &local_layers)?;
         }
 
+        let (spark_admission, mut committed) = match source {
+            Fitq2Source::Mount(admission) => {
+                ensure!(admission.is_some() == fitq2.topology.has_spark_layers(),
+                    "Qwen4 FITQ Spark admission differs from placement");
+                (admission, None)
+            }
+            Fitq2Source::Committed(weights) => {
+                ensure!(gpus == 2 && fitq2.topology.has_spark_layers()
+                    && weights.is_some() == !local_layers.is_empty(),
+                    "Qwen4 FITQ committed owners differ from placement");
+                (None, weights.map(IntoIterator::into_iter))
+            }
+        };
         let local = if local_layers.is_empty() {
             None
         } else {
@@ -863,19 +883,18 @@ impl Opened {
                             resolved = ?rtx_policy,
                             package = %package.display(),
                             layers = local_layers.len(),
-                            "Qwen4 MoE native FITQ 2.0 RTX routed mount (TP2)"
+                            "Qwen4 MoE native FITQ 2.0 RTX routed execution (TP2)"
                         );
                     }
-                    let weights = rtx::exl3::Exl3Tp2Weights::load_fitq2(
-                        devices[rank],
-                        geometry,
-                        &fitq2.view,
-                        package,
-                        rtx::RtxShard::Tp2 { rank: rank as u8 },
-                        rank_plans(rank),
-                        rtx_preflight[rank].workspace,
-                        rtx_preflight[rank].required_budget_bytes,
-                    )?;
+                    let weights = match &mut committed {
+                        Some(pair) => pair.next().context("missing committed RTX owner")?,
+                        None => rtx::exl3::Exl3Tp2Weights::load_fitq2(
+                            devices[rank], geometry, &fitq2.view, package,
+                            rtx::RtxShard::Tp2 { rank: rank as u8 },
+                            rank_plans(rank), rtx_preflight[rank].workspace,
+                            rtx_preflight[rank].required_budget_bytes,
+                        )?,
+                    };
                     let preloaded_rank = preloaded_rtx.get_mut(rank).and_then(Option::take);
                     owners.push(Box::new(weights.execution_with_modules(preloaded_rank)?));
                 }
@@ -912,9 +931,9 @@ impl Opened {
                 peers.len(),
                 fitq2.topology.spark_ranks
             );
-            let admission = spark_admission
-                .context("Qwen4 FITQ 2.0 Spark topology requires planned Fitq2SparkAdmissionPlan")?;
-            admission.start_and_wait(&peers)?;
+            if let Some(admission) = spark_admission {
+                admission.start_and_wait(&peers)?;
+            }
             transport.push(RefCell::new(devices[0].run(|| self.spark_link(args, &peers))?));
         } else {
             ensure!(
@@ -949,7 +968,7 @@ impl Opened {
     }
 }
 
-fn parse_peers(args: &EngineArgs) -> Result<Vec<std::net::SocketAddr>> {
+pub(super) fn parse_peers(args: &EngineArgs) -> Result<Vec<std::net::SocketAddr>> {
     Ok(args.peers.as_deref().context("Qwen remote layer without Spark peers")?.split(',')
         .map(str::parse).collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?)
 }

@@ -575,7 +575,9 @@ FITQ_DENSE_FAMILIES = ("glmf", "glm54", "qwen4moe", "nemochonk", "glimmer")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 # Codes a build adds by name (`--fitq-dense-codes`) for the families whose engine binds them, because a package may
 # store any core matrix in any of them: package name -> (SparkInfer codebook, width key).
-FITQ_EXTRA_CODES = {"fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
+FITQ_EXTRA_CODES = {"fq2": ("fitq_fq2", 2020), "fq2p5": ("fitq_q3k2p5", 10325),
+                    "fq3": ("fitq_fq3", 2030), "fq3p5": ("fitq_q2k3p5", 10235),
+                    "fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
                     "fq5p5": ("fitq_q3k5p5", 10355)}
 FITQ_EXTRA_FAMILIES = ("hy4f", "glmf")
 
@@ -767,15 +769,15 @@ def mul1_decode_programs(families=(), *, arch=None):
 FITQ_A8_MAX_ROWS = 4096
 
 
-def _a8_prefills(name):
-    """Whether `name` prefills in INT8: never the LM head, nor Hy4-flash's kv_b, which only runs at load (Hy4 owns
-    the geometry they share)."""
+def _runs_a8(name):
+    """Whether `name` runs in INT8, at prefill or decode: never the LM head, nor Hy4-flash's kv_b, which only runs at
+    load (Hy4 owns the geometry they share)."""
     return not (name.endswith(LM_HEADS) or name.startswith(("hy4f_kv_b_", "hy4_kv_b_")))
 
 
 def _a8_books(name, bits, shared=None):
     """FITQ codebooks of `name` at `bits` with A8 prefill programs."""
-    if not _a8_prefills(name):
+    if not _runs_a8(name):
         return ()
     books = tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
     if not books or not _fitq_a8():
@@ -1098,7 +1100,7 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
     for code in dict.fromkeys(codes):
         book, bits = FITQ_EXTRA_CODES[code]
         for name, k, n, side in shapes:
-            stem, a8 = f"trellis_{name}_{book}", _a8_prefills(name)
+            stem, a8 = f"trellis_{name}_{book}", _runs_a8(name)
             params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
                           rotation_count=1, max_rows=4096, input_dtype="bf16")
             work.append(("dense_trellis_k6", stem, "trellis_linear", params,
@@ -1118,8 +1120,12 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
 FITQ_A8_DECODE_MAX_ROWS = 64
 # The dense families whose engine binds them; every family with dense INT8 decode programs ships by default (#1221).
-FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "glm54")
+FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f", "glm54")
 FITQ_A8_DECODE_DEFAULT_FAMILIES = FITQ_A8_DECODE_FAMILIES
+# An input step resets the arrival counters of one matrix, the widest with its input, and only that matrix's program takes
+# the routes that use them. Families are served in this order, those of one group together: a wider matrix of a later one
+# leaves the programs of the earlier ones as they are. A new family gets a group of its own at the end (#1258).
+A8_DECODE_COUNTER_ORDER = (("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f"), ("glm54",))
 # Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
 # add "qwen4moe" once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views, and
 # "nemochonk" once NemoChonk bucketed decode graphs wire live-row step headers (part 2 of #1148).
@@ -1144,6 +1150,13 @@ A8_DECODE_STACKS = {
         ("shared_gate_up_stack", 4096, (2048, 2048), False),
         ("shared_gate_up_stack_tp2", 4096, (1024, 1024), False),
     ),
+    "hy4f": (
+        # The latent down projection reads the shared expert's rows too, but no program stacks three matrices.
+        ("dense_gate_up_stack", 3072, (13824, 13824), True),
+        ("dense_gate_up_stack_tp2", 3072, (6912, 6912), True),
+        ("shared_gate_up_stack", 3072, (1536, 1536), False),
+        ("shared_gate_up_stack_tp2", 3072, (768, 768), False),
+    ),
     "glm54": (
         # q_a and kv_a read the same rows too, but kv_a is BF16.
         ("dense_gate_up_stack", 6144, (12288, 12288), True),
@@ -1159,6 +1172,8 @@ A8_DECODE_STACKS = {
     ),
 }
 QWEN4MOE_JOINED_ACT = "qwen4moe_shared_act_joined"
+# Programs that the engine runs beside a stack's own three (`a8_stack.rs`, `declared_programs`): stack -> their names.
+A8_DECODE_STACK_COMPANIONS = {"shared_gate_up": (QWEN4MOE_JOINED_ACT,)}
 
 
 def _a8_decode_input(k, book):
@@ -1170,14 +1185,31 @@ def _a8_decode_stack_core(family, stem, book, bits):
 
 
 def _a8_decode_keys(families, extra):
-    """The geometries and codebooks that INT8 decode of `families` runs: every FITQ matrix but the LM head, and each
-    fq6 one also in the `extra` (codebook, bits)."""
-    keys = {(_key(item), book) for item in shapes_for(families) if not item[0].endswith(LM_HEADS)
+    """The geometries and codebooks that INT8 decode of `families` runs: every FITQ matrix that runs in INT8, and
+    each fq6 one also in the `extra` (codebook, bits). Family by family: `shapes_for` of several keeps only the first
+    one of an equal geometry, which may have no FITQ code (Hy4-flash's draft and NemoChonk's attention)."""
+    keys = {(_key(item), book) for family in families for item in shapes_for((family,)) if _runs_a8(item[0])
             for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
     for item in shapes_for(tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)):
         if (_key(item), "fitq_q4k6") in keys:
             keys.update(((*item[1:4], bits), book) for book, bits in extra)
     return keys
+
+
+def fitq_a8_decode_needs(families=FITQ_A8_DECODE_DEFAULT_FAMILIES):
+    """What INT8 decode of each family needs of a build, whatever other families it has: family -> its matrices
+    [K, N, side, bits, codebook], its stacks [K, output widths, bits, codebook] and the companions of those stacks by
+    name. The release check reads it."""
+    result = {}
+    for family in families:
+        keys = {(*key[:3], key[3] if len(key) > 3 else 6, book) for key, book in _a8_decode_keys((family,), ())}
+        books = sorted({(bits, book) for *_, bits, book in keys})
+        stacks = [(stem, [k, list(widths), bits, book]) for stem, k, widths, _ in A8_DECODE_STACKS.get(family, ())
+                  for bits, book in books if all((k, n, 1, bits, book) in keys for n in widths)]
+        result[family] = dict(
+            matrices=[list(key) for key in sorted(keys)], stacks=[stack for _, stack in stacks],
+            companions=sorted({name for stem, _ in stacks for name in A8_DECODE_STACK_COMPANIONS.get(stem, ())}))
+    return result
 
 
 def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
@@ -1272,7 +1304,7 @@ def _add_fitq_a8_decode_stacks_live(work, cores, families, existing):
 def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, live_families=()):
     """Append the INT8 decode programs of the FITQ core projections of `a8_families`
     (default `FITQ_A8_DECODE_DEFAULT_FAMILIES`, subset of `FITQ_A8_DECODE_FAMILIES`),
-    except the LM head, and name them in their row policies.
+    that run in INT8 (`_runs_a8`), and name them in their row policies.
 
     One input step per input width and codebook rotates and quantizes the rows; every core of that width reads its
     scratch and writes the exact core's F32 rows, so the policy's output program serves it unchanged. The input step
@@ -1309,8 +1341,13 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
               for item in [(name, row["input_features"], row["output_features"], row["sharded_side"], bits)]
               if (_key(item), book) in needed]
     owners = {}
-    for (_, k, n, *_), book in cores:
-        owners[(k, book)] = max(n, owners.get((k, book), 0))
+    for group in A8_DECODE_COUNTER_ORDER:
+        reserved = _a8_decode_keys(tuple(f for f in active if f in group), extra)
+        widest = {}
+        for item, book in cores:
+            if (_key(item), book) in reserved:
+                widest[(item[1], book)] = max(item[2], widest.get((item[1], book), 0))
+        owners = {**widest, **owners}
     for (k, book), n in sorted(owners.items()):
         params = dict(input_features=k, output_features=n, codebook=book, max_rows=FITQ_A8_DECODE_MAX_ROWS)
         work.append(("dense_trellis_k6", _a8_decode_input(k, book), "trellis_input_fitq_a8_decode", params,

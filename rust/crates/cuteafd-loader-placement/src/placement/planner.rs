@@ -174,7 +174,7 @@ impl<'a> CoordinatorDevices<'a> {
                 return Err(Refusal::InvalidFact(format!("duplicate expert arena {}", allocation.id)));
             }
         }
-        let draft_prefixes = ["qwen3_5/dspark/gpu", "glm/draft/", "glm5_flash/draft/", "kimi/draft/"];
+        let draft_prefixes = ["qwen3_5/dspark/gpu", "glm/draft/", "glm54/draft/", "glm5_flash/draft/", "kimi/draft/"];
         for allocation in allocations.iter().filter(|a| a.view.is_none()
             && a.group == "weight arena" && MemoryKind::ALL.into_iter().any(|kind|
                 kind.behaviour() == Behaviour::Immutable && kind.category() == a.category)) {

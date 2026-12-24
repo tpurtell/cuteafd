@@ -54,8 +54,21 @@ caps; otherwise the managed container cap is the measured launch-time
 `MemAvailable`, with no extra swap. A malformed cap or an explicit cap larger
 than measured headroom refuses managed launch. This is one container's hard
 limit, not a host reservation or aggregate OOM guarantee. Existing jobs without
-a generation, nested SSH export legs and persistent WIP/serving are unchanged.
+a generation do not enroll in generation labels or measured `MemAvailable`
+admission; nested SSH export legs and persistent WIP/serving are unchanged.
 Best-effort bounded owned-container cleanup does not assert lease release.
+
+Outside a managed durable job (`PEERSWARM_JOB_GEN` unset),
+`scripts/build/cuteafd-dev.sh` and `scripts/dev/sparkinfer-suite` apply a
+default `min(24g, floor(MemTotal / 2))` (clamped to at least `6m`, falling back
+to `24g` if `/proc/meminfo` is unreadable; exact `24g` on hosts with at least
+48 GiB RAM) hard memory and no-extra-swap cap
+(`CUTEAFD_CONTAINER_MEMORY_DEFAULT` in `scripts/lib/peerswarm-ephemeral.sh`);
+setting `CUTEAFD_DEV_MEMORY` to a positive Docker size at least `6m` (for
+example `16g` or `48g`) overrides that default without changing
+`sparkinfer-suite` resume provenance, while zero or malformed values refuse
+launch. `scripts/dev/cpu-gate`'s MCQ container always applies that same default
+cap.
 
 Placement-input compilation (not metadata-only reattestation) requires a
 CPU dev wrapper with `CUTEAFD_PLACEMENT_EXPORT=1`, under a durable generated
@@ -116,12 +129,17 @@ Glimmer runs one prefill wave of up to 4,096 rows. Sliding attention appends
 at most `DECODE_ROWS` rows at a time. `PREFILL_PACKING=unrestricted` (default)
 combines short prompts in a unit. Use `PREFILL_PACKING=exact` to prefill each
 prompt separately. On FITQ2-K6 checkpoints, `EXL3_PREFILL` defaults to `auto`,
-which runs fused H128+INT8 dense prefill (`trellis_glimmer_*_fitq_q4k6_a8`)
-while keeping decode and verify exact A16, charging the A8 scratch while
-shrinking the split-K partial (and refusing packages lacking the Glimmer A8
-exports). Set `EXL3_PREFILL=exact` (or `core:exact`) to opt back into exact A16
-prefill across the full 4,096-row unit. BF16 checkpoints stay exact under `auto`
-and `exact` and refuse `int8` / `core:int8`.
+which runs fused H128+INT8 dense prefill (`trellis_glimmer_*_fitq_q4k6_a8`),
+charging the A8 scratch while shrinking the split-K partial (and refusing
+packages lacking the Glimmer A8 prefill exports), and `EXL3_DECODE` defaults to
+`auto`, which runs dense-core INT8 decode (`trellis_glimmer_*_fitq_q4k6_a8_decode[_live]`,
+exported by default on SM120 builds, `#1221`) when INT8 decode programs are
+installed, cleanly falls back to 16-bit (`exact`) with an explicit log line
+when none are installed, and refuses partial builds naming the missing
+program(s). Set `EXL3_PREFILL=exact` (or `core:exact`) to opt back into exact
+A16 prefill across the full 4,096-row unit, and `EXL3_DECODE=exact` to force
+16-bit decode. BF16 checkpoints stay exact under `auto` and `exact` and refuse
+`int8` / `core:int8`.
 For qualification, `muse-glimmer-golden` checks headers on CPU (`--check-headers`)
 and compares `N=1` vs `N` logits and committed KV bytes (`--batch-widths`,
 `--route`, `--prefill-rows`, `--check-decode-graphs`, `--check-multi-seq`,
@@ -752,9 +770,9 @@ measurement remains pending (#2320); no speed figure is claimed here. Inkling ac
 plus `RTX_EXPERT_LAYERS=auto|all|N`, `PREFILL_ROWS` (a multiple of 64 up to
 4096), `PREFILL_WAVES` (1-3), `GPU_GRAPH_RESERVE`, its extra/cap keys and
 `GRAPH_TRACE`, `GQA_KV_CACHE=i8|bf16|fp8|i8:i4|i4` (global layers) and
-`SWA_KV_CACHE=i8|bf16` (local rings). `PREFILL_PACKING=unrestricted` is the
-packing Inkling always runs; `exact` refuses at startup (no attested
-coordinator packed-route cap). Global KV and local rings default to `i8`,
+`SWA_KV_CACHE=i8|bf16` (local rings). `PREFILL_PACKING=unrestricted` (default)
+lets queued prompts share a unit. With `PREFILL_PACKING=exact`, each request
+prefills alone with the planned wave count. Global KV and local rings default to `i8`,
 convolution/residual state stays F32, and prefix restores
 preserve captured state exactly. Report the admitted KV
 pool rather than assuming the default target fits these owners.
@@ -774,7 +792,9 @@ native MXFP8 W8A8 layers `20..24`), executed across 48 visits with 48 distinct K
 Both accept `DRAFT_KV_CACHE=fp8|bf16|i8` (default `fp8`). `VISION=auto|rtx|off`
 admits the bundled 23-layer PE-Lang tower in its own arena, `AUDIO=off`, `DECODE_ROWS=auto|N` (`auto` = 64,
 up to 128 on 1 GPU), `DECODE_GRAPHS=on|off`
-controls `#2697` soft-cap per-visit exact-row CUDA graphs, and `PREFILL_PACKING=unrestricted`.
+controls `#2697` soft-cap per-visit exact-row CUDA graphs.
+`PREFILL_PACKING=unrestricted` (default) lets queued prompts share a unit.
+`PREFILL_PACKING=exact` prefills each request alone and keeps the planned waves.
 
 Mini also accepts opt-in global `GQA_KV_CACHE=i4m|i8:i4m` through the ordinary
 planner and shared serving scheduler, on a matching native role (both BMS
@@ -798,9 +818,10 @@ Spark expert peers (#2478). `DECODE_ROWS=auto` resolves to 64; plan and serve
 refuse larger budgets because the Hy4-flash split-K decode exports cover at
 most 64 rows on either topology. Scratch is charged for the resolved budget.
 Routed LatentMoE layers use MUL1 EXL3 (`hy4f:exl3-k45-mul1`), or the native FITQ 2.0 slot programs for the
-codes of a FITQ 2.0 package (`hy4f:exl3-k<codes>-fitq`). Default and release builds do not have the FITQ 2.0
-programs for packages with a 5.5-bit expert code (`q3k5p5`): `./wip.sh --config CONFIG` picks them from the package,
-and `CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES` / `CUTEAFD_WIP_EXPERT_FAMILIES` name them by hand
+codes of a FITQ 2.0 package (`hy4f:exl3-k<codes>-fitq`). Release builds newer than v9.0.0 have the
+programs of slot class X, which holds every expert code. A package runs on the smallest class of the build that holds
+its codes, and the plan names it. In a slot, `./wip.sh --config CONFIG` picks the programs from
+the package, and `CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES` / `CUTEAFD_WIP_EXPERT_FAMILIES` name them by hand
 ([how to start one](models/hy4_flash.md#fitq-20-package)). FITQ 2.0 experts run on 1 or 2 RTX with 0, 1, 2 or 4
 Sparks and always decode in 16 bits.
 `EXPERT_USAGE=on` (default) counts the canonical rank-0 routes, including Spark
@@ -809,7 +830,7 @@ routes but excluding graph startup and TP2 replicas; `off` omits its owners.
 `L2_PREFETCH=auto|off|MiB` defaults to `auto` (3/4 of the runtime device L2) and warms the next layer's weights (or head) during single-unit Spark decode/verify exchanges.
 `DECODE_GRAPH_BUCKETS=on` keys the decode/verify sections on the zero-waste ladder (local EXL3 experts stay in exact-row sections); unset/`auto` and `off` keep exact-row graphs because those expert sections cost about 7% of C16 decode on 2 RTX (#648).
 Engram tables are FP8-only (`engram-fp8-layer-*-part-*.safetensors`, 100-byte strided
-E4M3 + F32 scale rows declared in `cuteafd-mc.json`, with no BF16 fallback): checkpoints
+E4M3 + F32 scale rows declared in `cuteafd-mc.json` or a FITQ 2.0 package's `cuteafd.json`, with no BF16 fallback): checkpoints
 lacking FP8 Engram shards are refused by name in plan, serve and golden. All four Engram
 layers (`[1, 11, 21, 31]`) read ahead from request admission (prefill) and immediately
 when candidate tokens exist (decode/verify) onto the shared `mapped_table::lookahead`
@@ -870,8 +891,10 @@ bundled drafter enabled, its measured pool is 538,368 tokens (754,944 with the
 drafter off, same 512 MiB graph reserve and KV cap). Both clear the 262,144-token
 context floor. This layout intentionally falls short of the 2,097,152-token soft
 placement target even without the drafter; it does not add a Spark to reach it.
-`RTX_EXPERT_LAYERS=auto|all|N`,
-`PREFILL_ROWS`, `PREFILL_WAVES` (1–3), `PREFILL_PACKING=unrestricted`,
+`PREFILL_PACKING=unrestricted` (default) allows queued prompts to share a unit.
+With `PREFILL_PACKING=exact`, Hy4-flash prefills each request alone and keeps
+the configured wave count. BMS pages always prefill one request at a time.
+`RTX_EXPERT_LAYERS=auto|all|N`, `PREFILL_ROWS`, `PREFILL_WAVES` (1–3),
 `POOL_TOKENS`, `MAX_CONTEXT_TOKENS`, `CONCURRENCY`, `PREFIX_CACHE_ENTRIES`,
 `HOST_CACHE_BYTES`, `GPU_GRAPH_RESERVE` and `GRAPH_TRACE` follow the shared
 contracts. All Hy4-flash graph sites (`hy4_flash.section`) are rank-local: under
@@ -893,8 +916,8 @@ initial donor pressure and the charged hard cap are 942/946 MiB on 1 RTX
 the SWA keys). The 1 RTX and 2 RTX rows measured 0 captures, 0 evictions and 0
 eager runs over two C1..C16 passes.
 `GPU_GRAPH_RESERVE` overrides the hard cap; extra/cap overrides are not
-supported for working-set layouts. Donors are used only under pressure by default. `PREFILL_PACKING=exact` refuses at startup: Hy4
-attests no coordinator packed-route cap yet. Exact prefix restores preserve SWA ring banks, DSA
+supported for working-set layouts. Donors are used only under pressure by default.
+Exact prefix restores preserve SWA ring banks, DSA
 KV/indexer pages and the Engram rolling token tail byte-identically.
 
 ### Hy4 Serving
@@ -941,9 +964,11 @@ which converts to the target's absorbed-BF16 layout at load. `SPECULATION_TRACE`
 uses the shared speculation trace.
 
 `RTX_EXPERT_LAYERS=auto|all|N`, `PREFILL_ROWS`, `PREFILL_WAVES` (1–3),
-`PREFILL_PACKING=unrestricted` (`exact` refuses at startup), `POOL_TOKENS`,
+`PREFILL_PACKING=unrestricted|exact`, `POOL_TOKENS`,
 `MAX_CONTEXT_TOKENS`, `CONCURRENCY`, `PREFIX_CACHE_ENTRIES`,
-`HOST_CACHE_BYTES` and `GRAPH_TRACE` follow the shared contracts. Exact prefix
+`HOST_CACHE_BYTES` and `GRAPH_TRACE` follow the shared contracts. The default
+`unrestricted` lets eligible prompts share a unit. `exact` prefills each request
+alone and keeps the planned waves. Requests using BMS pages always prefill alone. Exact prefix
 restores are pages-only (`MarkStore::None`, no `PREFIX_CACHE_MARK_MIB`) with
 host-tier paging.
 
@@ -986,19 +1011,22 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 | `ATTENTION_PLACEMENT` | `auto`: whole layers on one RTX, `context` on two | `heads` and `layers` are refused on two RTX |
 | `EXL3_PREFILL` | `auto`: INT8 in the core and the experts | `int8`; `core:exact` runs the core in 16 bits |
 | `EXL3_DECODE` | `auto`: INT8 in the core and the experts | `int8`; `core:exact,rtx:int8` runs the core in 16 bits |
-| `MLA_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` |
+| `MLA_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m`, `i4m:i8` on one RTX with `DECODE_GRAPHS=off` and `PREFILL_WAVES=1` (their default) |
 | `DRAFT_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8` |
 | `SPECULATOR` | `auto`: `Inferact/GLM-5.4-DFlash2` | `auto`, `dflash2`, `off` |
 | `DECODE_ROWS` | 64 | up to 64 |
 | `DECODE_GRAPHS` | `off` | `off`, `on` |
+| `EXPERT_USAGE` | `on` | `on`, `off`; layers that run twice count in one row, see [its page](models/glm54.md#use-of-the-experts) |
 | `EMBEDDING` | `gpu` | `gpu` |
 | `PREFIX_POINT_BOUNDARIES` | 2 | see [Attention and KV](#attention-and-kv) |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
 | `SPARK_DECODE_REPLY_FORMAT` | BF16 | `bf16`, `fp8`, `nvfp4`; the last two with release builds only, not measured |
 
-The experts have no 16-bit programs, so a setting that asks for them in 16 bits is refused. `EXPERT_USAGE` and
-`L2_PREFETCH` aren't supported. `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV
-tokens; images take 16 to 8,000 tokens, and video is refused.
+The experts have no 16-bit programs, so a setting that asks for them in 16 bits is refused.
+Omit `L2_PREFETCH` for GLM-5.4. The launcher rejects any nonempty value, including `off`, before deployment.
+
+`VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
+tokens, and video is refused.
 
 ### ERNIE 5.5 Flash
 
@@ -1028,8 +1056,13 @@ the 256-token pages of all six layers to alternating GPUs. Each MLA projection
 stays on its layer owner. In both modes HCA splits heads and replicates its
 compressed pool, SWA-128 rings and pending compressor planes.
 
-Prefill shapes are described under ERNIE graph admission. `SPECULATOR=auto` selects
-the checkpoint's bundled dSpark; `off` disables it, no external drafter.
+Prefill shapes are described under ERNIE graph admission.
+`PREFILL_PACKING=unrestricted` (default) lets eligible prompts share a unit.
+`PREFILL_PACKING=exact` prefills each request alone and keeps the planned waves
+on both single-RTX and paired layouts. Requests using BMS pages always prefill alone.
+
+`SPECULATOR=auto` selects the checkpoint's bundled dSpark. Use `off` to disable
+it. ERNIE does not support external drafters.
 On a pair, `TP2_DFLASH=on` (default) shards the bundled drafter. Explicit
 `off` keeps one independent whole draft on rank 0, including full BF16
 embedding and vocabulary head owners; both target ranks retain their
@@ -1601,7 +1634,7 @@ these are not `KEY=VALUE` launch-config keys.
 | `MAPPED_SCALE_PRELOAD_GIB` | `0` | GiB | Host-RAM cap for preloading mapped tables (V4.1 Engram); `0` keeps all mapped. Follows the local setting when Engram stays in local RAM on non-strided checkpoints; scale-only preload is off on StridedPLE checkpoints (full-table preload `≥ 189 GiB` remains available for local runs) and suppressed to `0` whenever `ENGRAM_PLACEMENT=auto` offloads Engram to Sparks. Explicit `ENGRAM_PLACEMENT=spark` refuses nonzero values. |
 | `ENGRAM_WARM` | `off` | `on`, `off` | DeepSeek V4.1, Qwen4 Flash Next (`qwen4`), Qwen4 35B MoE (`qwen4_moe`), and Hy4-flash (`hy4_flash`): read mapped Engram / PLE n-gram tables into page cache after readiness (keeps `ENGRAM_PLACEMENT=auto` local in both `cuteafd plan` and serving; refused with `ENGRAM_PLACEMENT=spark`). The kernel can drop these pages again when other programs need memory. Qwen4 Flash Next and Qwen4 35B MoE therefore also lock a coordinator-served PLE table in memory after readiness, without an option: the whole table or nothing, and only while the host and every container limit keep the larger of 16 GiB and a quarter of their memory available on top of it and of what the prefix and media embedding caches may still take. The table is unlocked at once, for the rest of the run, as soon as that margin is touched. It needs a memlock limit (`ulimit -l`) of at least the table. The log says `mapped table locked in memory`, `not locked` or `unlocked` with the reason, and the table stats show `locked_bytes`. For these two families `on` adds nothing once the table is locked; it still fills the page cache when locking is refused. |
 | `ENGRAM_PLACEMENT` | `auto` | `auto`, `local`, `spark` | DeepSeek V4.1, Qwen4 Flash Next (`qwen4`: `160 B/row` FP8 or `320 B/row` BF16 PLE), Qwen4 35B MoE (`qwen4_moe`: `128 B/row` FP8 PLE), and Hy4-flash (`hy4_flash`: 4 layers × 16 heads = 64 columns, `100 B/row` row-interleaved FP8 Engram): Engram / PLE n-gram table placement. `auto` is fit-driven across all Spark topologies (`SPARK_COUNT > 0`) — including table-only Spark topologies where RTX GPUs hold 100% of routed experts and Sparks host only the RemoteArena table: it promotes to Spark RemoteArena (`remote-arena/engram`, populated via single-pass contiguous SparkNest bulk push on SparkNest checkpoints or Spark-local parallel mount read on local/NFS checkpoints; LPT-sharded across the table's head columns and sized from `EngramColumnMap::per_rank_arena_bytes()`) whenever local preload leaves table bytes un-preloaded, `ENGRAM_WARM=off`, Spark leftovers fit after any higher-priority `remote-arena/kv` (V4.1) and routed experts, all Spark peers share one coordinator RDMA endpoint, and every Spark commits — falling back cleanly to mapped-only `local` (`preloaded_bytes=0`, reverting coordinator host `RowCache`(s) to non-THP and `0` registered scratch) after confirmed all-rank cleanup if a Spark declines. Topologies whose Spark leftovers cannot fit or whose Spark peers split across multiple coordinator RDMA endpoints stay `local` naturally with an explicit reason. Hardware-verified V4.1 cells (`1× RTX + 4× Spark` FP8 / StridedPLE on 96 GB RTX PRO 6000) promote silently; any other feasible V4.1, Qwen4 (`qwen4`, `qwen4_moe`), or Hy4-flash (`hy4_flash`) topology, card class, or encoding promoted under `auto` emits a structured `[UNQUALIFIED_WORK]` warning (`target="cuteafd::unqualified_work"`, `area="engram_placement"`, emitted on live Spark attach or final admitted `cuteafd plan`). Hard blocks remain only for genuine ABI incompatibilities (V4.1 `144 B/row` NVFP4 Engram tables and EXL3 V4.1 checkpoints). Explicit `spark` refuses `ENGRAM_WARM=on`, `SPARK_COUNT=0`, nonzero `MAPPED_SCALE_PRELOAD_GIB` (V4.1), insufficient Spark headroom, and multi-endpoint coordinator RDMA fabrics. |
-| `ENGRAM_MODEL_ID` | V4.1 EXL3: `deepseek-ai/DeepSeek-V4.1-Flash-1214`; Hy4-flash FITQ 2.0: `wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC` | HF repo id | The checkpoint the Engram tables come from when the served one has none the engine runs: V4.1 EXL3 quants carry none, Hy4-flash FITQ 2.0 packages carry BF16 tables, which are neither read nor charged. For Hy4-flash it needs FP8 tables of the same geometry and also supplies the vision tower when the package stores its own encoded, unless `VISION=off`; without a tower there, `VISION=auto` serves text only and images are refused by name. The tables stay with the coordinator (`ENGRAM_PLACEMENT=spark` is refused), and so does a tower taken from it. The plan and the log name the source, and the plan lists the tensors taken from it. Refused for a checkpoint with its own tables. |
+| `ENGRAM_MODEL_ID` | V4.1 EXL3: `deepseek-ai/DeepSeek-V4.1-Flash-1214`; Hy4-flash FITQ 2.0: `wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC` | HF repo id | The checkpoint the Engram tables come from when the served one has none the engine runs: V4.1 EXL3 quants carry none, Hy4-flash FITQ 2.0 packages without FP8 tables of their own have BF16 ones, which are neither read nor charged. For Hy4-flash it needs FP8 tables made from the same original checkpoint and revision as the package (else the start is refused) and also supplies the vision tower when the package stores its own encoded, unless `VISION=off`; without a tower there, `VISION=auto` serves text only and images are refused by name. The tables stay with the coordinator (`ENGRAM_PLACEMENT=spark` is refused), and so does a tower taken from it. The plan and the log name the source, and the plan lists the tensors taken from it. Refused for a checkpoint with its own tables. |
 | `ENGRAM_MODEL_REVISION` | pinned for the default source, else its `refs/main` | 40–64 lowercase hex | Revision of `ENGRAM_MODEL_ID`. Both revisions are part of the prefix-cache identity. |
 | `CUDA_MODULE_LOADING` | CUDA default (`LAZY`) | `LAZY`, `EAGER` | V4.1 and GLM Flash; `EAGER` costs startup time and memory, avoids first-shape hangs. |
 | `SPARK_INTAKE` | `auto` | `auto`, `gpu`, `pinned`, `host` | How routed partials reach the coordinator GPU. |
@@ -1725,7 +1758,7 @@ Each key is also a global `cuteafd` flag (`--gpu-memory-cap`, `--kv-max-tokens`,
 | `FAMILY_RESERVE` | per-family constant (0 in every family) | size | A named per-GPU reserve added to the measured components; `GPU_RESERVE` overrides it. One key for coordinator GPUs only: no family keeps a per-family Spark margin (Sparks use `SPARK_RESERVE`). |
 | `KV_POOL_SIZE` | unset | `B/MB/GB/MiB/GiB` | V4.1 only: fixed KV pool size. |
 | `POOL_TOKENS` | `auto` where offered | `auto` or count | Automatic pool uses memory left after target-sized placement and onboarding; a number pins it. |
-| `HOST_CACHE_BYTES` | `auto` (`0` on NemoChonk) | `auto`, `0`, byte size | Prefix-cache host tier; `0` disables it. The daemon's `--host-cache-min-tokens` (512) is the shortest snapshot it keeps, except in families with positional marks (recurrent or sliding-window state): with the host tier on, explicit `local`/`spark` and `auto -> local` keep two device staging marks (on DeepSeek V4.1 `auto -> spark`, admission reserves the full host-off mark count, at least two, so a live Spark KV attach fallback to `off` retains full GPU prefix snapshots), so while the host tier is active a retained mark lives on the host or nowhere, and their host minimum is clamped to `--prefix-cache-min-tokens` (64). Pages-only families keep 512; their short snapshots stay on the device. Host eviction is byte-accounted least-recent (leaves before reusable ancestors), so short snapshots cost only their own pages and mark ([#2582](https://github.com/tpurtell/cuteafd/issues/2582)). NemoChonk defaults to `0` in the launcher, planner and direct daemon. Set `HOST_CACHE_BYTES=auto` or a byte size (for example `768MiB`) to retain prefixes in coordinator RAM with two device staging marks. `PREFIX_CACHE_ENTRIES=0` disables retention even with a byte budget. NemoChonk accepts `auto` and `local` placement only. |
+| `HOST_CACHE_BYTES` | `auto` (`0` on NemoChonk) | `auto`, `0`, byte size | Prefix-cache host tier; `0` disables it. Every non-zero quota must be large enough to store at least one conversation in whole chunks across all active slab classes (for example, at least `512 MiB` for target pages and positional marks, or `768 MiB` when drafter slabs or large marks need another chunk); explicit non-zero values below that minimum are refused in both `cuteafd plan` and server startup with the smallest usable size reported in the error, while `auto` cleanly disables the host tier (`0`, retaining prefixes on device) in both `cuteafd plan` and server startup whenever the automatic host RAM cap falls below that minimum. The daemon's `--host-cache-min-tokens` (512) is the shortest snapshot it keeps, except in families with positional marks (recurrent or sliding-window state): with the host tier on, explicit `local`/`spark` and `auto -> local` keep two device staging marks (on DeepSeek V4.1 `auto -> spark`, admission reserves the full host-off mark count, at least two, so a live Spark KV attach fallback to `off` retains full GPU prefix snapshots), so while the host tier is active a retained mark lives on the host or nowhere, and their host minimum is clamped to `--prefix-cache-min-tokens` (64). Pages-only families keep 512; their short snapshots stay on the device. Host eviction is byte-accounted least-recent (leaves before reusable ancestors), so short snapshots cost only their own pages and mark ([#2582](https://github.com/tpurtell/cuteafd/issues/2582)). NemoChonk defaults to `0` in the launcher, planner and direct daemon. Set `HOST_CACHE_BYTES=auto` or a byte size (for example `768MiB`) to retain prefixes in coordinator RAM with two device staging marks. `PREFIX_CACHE_ENTRIES=0` disables retention even with a byte budget. NemoChonk accepts `auto` and `local` placement only. |
 | `HOST_CACHE_PLACEMENT` | `auto` | `auto`, `local`, `spark` | Prefix-cache host tier backing (`--host-cache-placement`). `auto` and `local` are accepted across all families (`local` pins coordinator host RAM; non-V4.1 families always resolve `auto` to `local`). On DeepSeek V4.1, `auto` prefers `local` whenever coordinator host admission fits the `HOST_CACHE_BYTES` quota (using the exact same host budget as the admission solver): local pinned RAM needs no network/RDMA traffic while matching Spark restore bandwidth, and Spark KV restores are not yet proven stall-free (earlier `1×6` runs restored 5 MiB at `21–23 GB/s`, while `#17665` observed a 124 ms stall on a 25 MiB `2×6` transfer, tracked separately). When coordinator host admission cannot fit the quota locally, `auto` promotes to 2 MiB-striped Spark `remote-arena/kv` if Spark attic has headroom for the full stripe-aligned quota after protecting an otherwise-fitting `ENGRAM_PLACEMENT=auto` (or explicit `spark`), all Spark peers share one coordinator RDMA endpoint, and every participating coordinator GPU passes `GpuLandingProbe::usable()`, emitting a structured `[UNQUALIFIED_WORK]` warning (`target="cuteafd::unqualified_work"`, `area="host_cache_placement"`) on every `auto -> spark` promotion and staying `local` with an explicit reason whenever Spark attic is short, Engram would be starved, or RDMA/GPUDirect prechecks fail. If live Spark `remote-arena/kv` setup or attachment fails under `auto` before any Spark commit or after confirmed all-rank Spark cleanup, startup falls back cleanly to `off` (no host tier, retaining full host-off GPU prefix snapshots via the full host-off device mark slot count — at least 2 — reserved when `auto` promotes to `spark`, emitting a warning and republishing `host-cache-placement=off`). Explicit `spark` is supported for DeepSeek V4.1 only (rejected fail-closed for all other families), keeps 2 device staging marks, preserves KV-first `SPARK_ADMISSION_ORDER` (`remote-arena/kv` reserved before `remote-arena/engram`), and fails closed unless Sparks are present, every participating coordinator GPU passes `GpuLandingProbe::usable()`, snapshot allocations are 4 KiB dma-buf exportable, and every Spark rank commits its `remote-arena/kv` grant. |
 
 ## Attention and KV
@@ -1745,7 +1778,7 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 | `ATTENTION_PRECISION` | `bf16` | `bf16`, `fp8` | Shared MLA quality tier for prefill, decode and verification. The default `bf16` uses the fastest qualified kernel that meets BF16-tier accuracy, regardless of operand format. The opt-in `fp8` selects a faster, lower-quality route where available. Neither GLM 5.3 nor GLM Flash has a separate lower tier for native prefill: GLM 5.3 uses native BF16 and GLM Flash uses two-term E4M3 Q2P2 under both settings. The key still selects the qualified split-decode tier. Neither tier changes projection or weight precision or KV storage. Kimi K3 compact-record native prefill already widens to BF16 and uses BF16 MMAs: both settings keep it, and K3 prefill has no lower tier. K3.1 sparse MLA keeps its qualified attention under either setting. V4.1 accepts `fp8` but resolves it to `bf16`; it has no FP8 attention tier. Non-MLA families without an FP8-tier program keep their native attention under either setting, except LFM3, which refuses `fp8`. Plan, serve and golden use `--attention-precision`. |
 | `MAX_CONTEXT_TOKENS` | `auto` | `auto`, 1–1048576 | `auto`: serve min(model maximum context, admitted pool). A number pins context and requires the pool to cover it. Plan and every serve command use `--max-context-tokens` with `auto` or a number; explicit CLI overrides the config. Compiled workspace/table extent is internal, not a user context setting. |
 | `MAX_OUTPUT_TOKENS` | `131072` | integer | Generation cap. |
-| `MLA_KV_CACHE` | family default | `content[:rope]`: content `bf16`, `fp8`, `i8`, `i4`; RoPE `bf16`, `i8` (integer content only) | Main-model MLA layers (GLM 5.3 / ML4, GLM Flash DSA layers, Kimi K3, Hy4, Hy4-flash, ERNIE 5.5 Flash MLA-DSA layers). A bare value keeps the BF16 RoPE key (`fp8` is `fp8:bf16`, `i8` is `i8:bf16`). The integer records are the K1 v1 per-64 asymmetric records (FP16 scale + `u8`/`u4` zero point per 64 latent dims; an `i8` RoPE key adds one FP32 scale and offset): per token and layer `i8` 672 B, `i8:i8` 608 B, `i4` 416 B, `i4:i8` 352 B, and on NoPE layers (GLM Flash, ML4 NoPE owners) `i8` 544 B, `i4` 288 B, against FP8's 656/528 B and BF16's 1152/1024 B. GLM Flash defaults to `fp8` and also serves `bf16`, `i8` and `i4` (`GLM_FLASH_K2_MLA_KV_SERVING`); its records are NoPE, so a non-`bf16` RoPE component is refused. Fidelity results never decide whether one of its records is allowed. Its serve takes only the record its plan sized, every program must be that record's own, and an EXLR8 checkpoint or an image without the record's programs is refused before the launcher stops anything. Kimi K3 / K3.1 defaults to `fp8`, serves `bf16`, and also serves opt-in `i8`, `i8:i8`, `i4` and `i4:i8` (`cuteafd_core::KIMI_K2_MLA_KV_SERVING`) on qualified setups; untested integer-KV setups (`DECODE_ROWS > 64`, 2-RTX `ATTENTION_PLACEMENT=heads`/`layers`, 1-RTX K3 dense, and K3 `original` BF16 core) and images without the record's programs are refused before the launcher stops anything, and serve checks that the deployment plan sized the exact target and draft records requested (BF16 and FP8 routes are unchanged). Hy4-flash defaults to `i8` (with `SWA_KV_CACHE=i8`), serves opt-in integer pairs (`i8:i8`, `i4`, `i4:i8` with `SWA_KV_CACHE=i8`, under `HY4_FLASH_K2_MLA_KV_SERVING`; the SWA-512 ring stores `i8` for `i8`/`i4` and `i8:i8` for `i8:i8`/`i4:i8`), and serves matched `fp8` (`MLA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`) and `bf16` (`MLA_KV_CACHE=bf16` with `SWA_KV_CACHE=bf16`); untested mixed float (`fp8`/`bf16`), mixed integer/non-integer pairs, missing integer programs, 2-GPU `ATTENTION_PLACEMENT=heads`, and 2-GPU DFly2 with `TP2_DFLASH=off` for integer KV are refused before the launcher stops anything, and serve checks that the deployment plan sized the exact MLA and SWA records requested. Hy4 defaults to `fp8` and serves `bf16` plus opt-in `i8`, `i8:i8`, `i4`, and `i4:i8` (`HY4_K2_MLA_KV_SERVING`); target and bundled DFly2 resolve the same record, installed `PROGRAMS.json` coverage is checked early before stopping any running service or allocating GPU memory, serve checks that the deployment plan sized the exact MLA record requested, and integer records fail closed on three untested 2× RTX regimes (`ATTENTION_PLACEMENT=heads`, `ATTENTION_PLACEMENT=layers`, and DFly2 with `TP2_DFLASH=off`) while `fp8` and `bf16` remain unchanged. GLM 5.3 / ML4 default to `fp8` and also serve `bf16`, `i8`, `i8:i8`, `i4` and `i4:i8` (`K2_MLA_KV_SERVING`); ML4's NoPE layers have no RoPE key, so `i8:i8` stores `i8` records there and `i4:i8` stores `i4`. Fidelity results never decide whether one of their records is allowed. Serve takes only the record its plan sized. The launcher refuses an EXLR8 checkpoint or an image without the record's programs before it stops anything. It also refuses a GLM 5.3 checkpoint whose attention weights are plain FP8 (such as `zai-org/GLM-5.3`), which takes only `fp8`; trellis cores, `CORE_VIEW=fp8-compact` and BF16 attention weights take every record. `cuteafd plan`, `serve-glm` and `glm-golden` refuse that checkpoint too. ERNIE defaults to `i8` for its six MLA-DSA layers and also accepts explicit `fp8`, `bf16`, `i8:i8`, `i4` and `i4:i8`, and the opt-in BMS pages `i4m` and `i4m:i8`; its 37 HCA layers and FP8 drafter rings are fixed. Values per family: [KV cache keys](#family-support-option-values). |
+| `MLA_KV_CACHE` | family default | `content[:rope]`: content `bf16`, `fp8`, `i8`, `i4`; RoPE `bf16`, `i8` (integer content only) | Main-model MLA layers (GLM 5.3 / ML4, GLM Flash DSA layers, Kimi K3, Hy4, Hy4-flash, ERNIE 5.5 Flash MLA-DSA layers). A bare value keeps the BF16 RoPE key (`fp8` is `fp8:bf16`, `i8` is `i8:bf16`). The integer records are the K1 v1 per-64 asymmetric records (FP16 scale + `u8`/`u4` zero point per 64 latent dims; an `i8` RoPE key adds one FP32 scale and offset): per token and layer `i8` 672 B, `i8:i8` 608 B, `i4` 416 B, `i4:i8` 352 B, and on NoPE layers (GLM Flash, ML4 NoPE owners) `i8` 544 B, `i4` 288 B, against FP8's 656/528 B and BF16's 1152/1024 B. GLM Flash defaults to `fp8` and also serves `bf16`, `i8` and `i4` (`GLM_FLASH_K2_MLA_KV_SERVING`); its records are NoPE, so a non-`bf16` RoPE component is refused. Fidelity results never decide whether one of its records is allowed. Its serve takes only the record its plan sized, every program must be that record's own, and an EXLR8 checkpoint or an image without the record's programs is refused before the launcher stops anything. Kimi K3 / K3.1 defaults to `fp8`, serves `bf16`, and also serves opt-in `i8`, `i8:i8`, `i4` and `i4:i8` (`cuteafd_core::KIMI_K2_MLA_KV_SERVING`) on qualified setups; untested integer-KV setups (`DECODE_ROWS > 64`, 2-RTX `ATTENTION_PLACEMENT=heads`/`layers`, 1-RTX K3 dense, and K3 `original` BF16 core) and images without the record's programs are refused before the launcher stops anything, and serve checks that the deployment plan sized the exact target and draft records requested (BF16 and FP8 routes are unchanged). Hy4-flash defaults to `i8` (with `SWA_KV_CACHE=i8`), serves opt-in integer pairs (`i8:i8`, `i4`, `i4:i8` with `SWA_KV_CACHE=i8`, under `HY4_FLASH_K2_MLA_KV_SERVING`; the SWA-512 ring stores `i8` for `i8`/`i4` and `i8:i8` for `i8:i8`/`i4:i8`), and serves matched `fp8` (`MLA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`) and `bf16` (`MLA_KV_CACHE=bf16` with `SWA_KV_CACHE=bf16`); untested mixed float (`fp8`/`bf16`), mixed integer/non-integer pairs, missing integer programs, 2-GPU `ATTENTION_PLACEMENT=heads`, and 2-GPU DFly2 with `TP2_DFLASH=off` for integer KV are refused before the launcher stops anything, and serve checks that the deployment plan sized the exact MLA and SWA records requested. Hy4 defaults to `fp8` and serves `bf16` plus opt-in `i8`, `i8:i8`, `i4`, and `i4:i8` (`HY4_K2_MLA_KV_SERVING`); target and bundled DFly2 resolve the same record, installed `PROGRAMS.json` coverage is checked early before stopping any running service or allocating GPU memory, serve checks that the deployment plan sized the exact MLA record requested, and integer records fail closed on three untested 2× RTX regimes (`ATTENTION_PLACEMENT=heads`, `ATTENTION_PLACEMENT=layers`, and DFly2 with `TP2_DFLASH=off`) while `fp8` and `bf16` remain unchanged. GLM 5.3 / ML4 default to `fp8` and also serve `bf16`, `i8`, `i8:i8`, `i4` and `i4:i8` (`K2_MLA_KV_SERVING`); ML4's NoPE layers have no RoPE key, so `i8:i8` stores `i8` records there and `i4:i8` stores `i4`. Fidelity results never decide whether one of their records is allowed. Serve takes only the record its plan sized. The launcher refuses an EXLR8 checkpoint or an image without the record's programs before it stops anything. It also refuses a GLM 5.3 checkpoint whose attention weights are plain FP8 (such as `zai-org/GLM-5.3`), which takes only `fp8`; trellis cores, `CORE_VIEW=fp8-compact` and BF16 attention weights take every record. `cuteafd plan`, `serve-glm` and `glm-golden` refuse that checkpoint too. ERNIE defaults to `i8` for its six MLA-DSA layers and also accepts explicit `fp8`, `bf16`, `i8:i8`, `i4` and `i4:i8`, and the opt-in BMS pages `i4m` and `i4m:i8`; its 37 HCA layers and FP8 drafter rings are fixed. GLM-5.4 has [its own table](#glm-54-serving). Values per family: [KV cache keys](#family-support-option-values). |
 | `GQA_KV_CACHE` | family default | `k[:v]`: `bf16`, `fp8`, `i8`, `i8:i4`, `i4` (family-dependent; opt-in BMS `i4m`, `i8:i4m` on MiMo, Muse, MiniMax, Qwen4, dense Qwen, Inkling Mini, and Step-5; opt-in rotated BMS `i4mr` on 1× RTX Qwen3.8-27B, 1× RTX Qwen3.5-9B, Qwen4-MoE, and MiniMax, and V-only `i8:i4mr` on MiMo) | Main-model full-attention GQA layers (Qwen4, dense Qwen, Step-5, Muse, Inkling, MiMo, MiniMax). A bare value names both halves (`i8` is `i8:i8`). MiMo (`i8` signed per-32 default, `bf16`, `fp8`, `i8:i4`, `i4`, opt-in BMS pages `i4m`, `i8:i4m`, and V-only rotated BMS `i8:i4mr` on full layers; `i4mr` stays refused for 192-dim keys), Step-5 (`fp8` default, `bf16`, `i8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m`, `i8:i4m` on CSA layers) and Muse (`i8` default, `bf16`, `fp8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m`, `i8:i4m` on full layers) support integer and split full/SWA records. Dense Qwen (`qwen3_5`/`qwen3_8`) and Inkling (Small and Mini) default to `i8` (`bf16`, `fp8`, `i8:i4`, `i4`); dense Qwen also takes the opt-in BMS pages `i4m`, `i8:i4m`, and rotated `i4mr` (1× RTX Qwen3.8-27B and Qwen3.5-9B only, `DECODE_ROWS <= 64`, `SPECULATOR=off|dspark`; 2× RTX, other dense widths, and `i8:i4mr` stay refused; `DRAFT_KV_CACHE` stays independent). Qwen4 (`qwen4`/`qwen4_moe`) defaults to `fp8` and also supports `bf16`, `i8`, `i8:i4`, `i4`, and the opt-in BMS pages `i4m` and `i8:i4m`; Qwen4 MoE (`qwen4_moe`) additionally takes opt-in rotated BMS `i4mr` (1–2× RTX, 0–8 Sparks, `DECODE_ROWS <= 64`, `SPECULATOR=auto` resolving `dflash2` on 0-Spark layouts and `off` with Sparks, or explicit `dflash2`/`off`, `DECODE_GRAPH_BUCKETS != on`; `qwen4` FlashNext `i4mr`, `i8:i4mr`, and native MTP on BMS stay refused). MiniMax defaults to `fp8` and also supports `bf16`, `i8`, `i8:i4`, `i4`, opt-in BMS pages `i4m`, `i8:i4m`, and rotated BMS `i4mr` (`DECODE_ROWS <= 64`; `i8:i4mr` stays refused). |
 | `SWA_KV_CACHE` | family default | one value | Main-model sliding-window layers only (Step-5, Muse, Inkling, Hy4-flash, MiMo); drafter windows follow `DRAFT_KV_CACHE`. MiMo (`i8` default, `bf16`, `fp8`), Step-5 (`fp8` default, `bf16`, `i8`), and Muse (`i8` default, `bf16`, `fp8`) select sliding-window storage independently of full-attention GQA; all windowed SWA rings refuse `i4`. Inkling (Small and Mini) local rings accept `i8` (default), `bf16` and `fp8`. Hy4-flash's SWA-512 ring is an MLA record of its own: `SWA_KV_CACHE` names its latent (`i8` default, `bf16`, `fp8`; no `i4`, and `fp8` only together with `MLA_KV_CACHE=fp8`) and the RoPE key follows `MLA_KV_CACHE`'s RoPE component (`MLA_KV_CACHE=i8`/`i4` with `SWA_KV_CACHE=i8` stores `i8` ring records; `MLA_KV_CACHE=i8:i8`/`i4:i8` with `SWA_KV_CACHE=i8` stores `i8:i8` ring records). Each layer kind has its own record, writer and readers. With `HY4_FLASH_K2_MLA_KV_SERVING` on, integer KV requires integer records on both MLA and SWA layers (only `i8`/`i8:i8`/`i4`/`i4:i8` paired with `SWA_KV_CACHE=i8`); non-integer launches require matched `fp8`/`fp8` or `bf16`/`bf16`, while untested mixed float (`fp8`/`bf16`), mixed integer/non-integer pairs, 2-GPU `ATTENTION_PLACEMENT=heads`, and 2-GPU DFly2 with `TP2_DFLASH=off` for integer KV are refused before stopping any running service. |
 | `DRAFT_CONTEXT_WINDOW` | `0` | Nonnegative token count | Kimi K3.1 DSpark context override (other launcher families reject this key). Unset/0 preserves native attention (full context for Lithos K3.1 DSpark, trained window for Inferact); a positive value selects a window, e.g. 2048. It never changes target KV or target taps. |
@@ -1840,6 +1873,10 @@ when the server has no drafter or its effective draft policy is `off`.
 | `GLM5_FLASH_REPLAY_RECORDS` | `auto` | `shared`, `own` | GLM Flash replay records (`auto` selects `shared` on one GPU with an automatic pool and admitted Spark experts, else `own`). |
 
 ### FITQ INT8 prefill
+
+FITQ 2.0 INT8 programs use one activation scale per row and 128 columns. In `fitq_manifest.json`,
+`meta.a8_block_size` must be 128 or omitted for these programs. With another size or `null` (whole rows),
+`EXL3_PREFILL=auto` and `EXL3_DECODE=auto` use 16 bits. Explicit INT8 requests for the core or experts are refused.
 
 `EXL3_PREFILL` sets whether an EXL3 checkpoint prefills with INT8 or 16-bit (A16) activations:
 
@@ -1936,9 +1973,9 @@ independent of `EXL3_PREFILL` and takes the same form:
 
 | Value | What runs |
 | --- | --- |
-| `auto` (default) | On GLM-5.4, INT8 in the dense core and the routed experts, or the launch is refused. On Qwen4 MoE, INT8 in the dense core and in the routed experts wherever `int8` would start and fit, and 16 bits elsewhere. On every other family (including Muse-Glimmer), 16 bits. Except on GLM-5.4, it never refuses a launch that 16-bit decode can serve. |
+| `auto` (default) | GLM-5.4 uses INT8 for the dense core and the experts and has no fallback: a build that lacks any required program is refused, even if it has none of them. The joined programs of `gate_proj` and `up_proj` are required too. Qwen4 MoE uses INT8 for the dense core and routed experts when the launch supports it and the scratch fits. Muse-Glimmer FITQ 2.0 and Hy4-flash use INT8 for the dense core. Hy4-flash experts use it too where the launch supports it. For the INT8 paths of these other families, a build with none of the required programs runs at 16 bits and logs the reason. If only some programs are present, startup fails and names the missing ones. Required programs include Qwen4 stacks and active expert capacities, and Muse-Glimmer `*_a8_decode_live` twins when bucketed graphs are active. Hy4-flash charges INT8 scratch without a memory fallback. Other families use 16 bits. |
 | `int8` | INT8 in the dense core (and in the routed experts on MoE models), or the launch is refused. It never falls back to 16 bits. |
-| `exact` | 16 bits. The launch is the same with or without INT8 decode programs in the package. |
+| `exact` | 16 bits. The launch is the same with or without INT8 decode programs in the package. GLM-5.4 refuses it, because its experts run in INT8 only; `core:exact,rtx:int8` decodes its dense core in 16 bits. |
 
 The plan resolves `auto` once: `resolved_settings.exl3_decode` holds the result and, for 16 bits, the reason. The
 launcher prints both and passes the result to the server. A server started without the launcher resolves `auto` with the
@@ -1947,17 +1984,23 @@ names `EXL3_DECODE=exact`. A package that can't be read is an error, not a reaso
 
 `part:mode` items set the parts apart, such as `core:int8,rtx:exact` or `rtx:int8`; a part not named is `exact`. On
 Qwen4 MoE, NemoChonk and GLM 5.3 Flash, `core:int8` selects only the dense core and `rtx:int8` selects only
-the routed experts. GLM Flash FITQ 2.0 serving is still pending (`#1133`). On dense-only Muse-Glimmer,
+the routed experts, as on Hy4-flash. GLM Flash FITQ 2.0 serving is still pending (`#1133`). On dense-only Muse-Glimmer,
 `int8` or `core:int8` selects dense-core INT8 decode and `rtx:int8` / `sparks:int8` are refused.
 
 - **Where it exists:**
   - **Qwen4 MoE:** FITQ 2.0 checkpoints on 1 or 2 RTX cards (dense core and routed experts, paired and slot packages,
     via `EXL3_DECODE=int8` or `part:mode`, up to `DECODE_ROWS=64`).
-  - **Muse-Glimmer:** dense-only FITQ2-K6 checkpoints (`#1085`, opt-in via `EXL3_DECODE=int8` or `core:int8`, striped
-    in exact 64-row chunks up to `DECODE_ROWS=128`; `auto` stays at 16 bits; runs on zero-waste bucketed
-    `DECODE_GRAPH_BUCKETS=auto|on` decode graphs via `#1147` `*_a8_decode_live` twins exported by default in SM120
-    coordinator builds, or fails closed on `DECODE_GRAPH_BUCKETS=on` / drops `auto` to fixed-width on packages built
-    without `*_live` twins; bucketed INT8 decode with these kernels has not run on hardware yet).
+  - **Muse-Glimmer:** dense-only FITQ2-K6 checkpoints (`#1085`, `#1148`). `EXL3_DECODE=auto` defaults to dense-core
+    INT8 decode when INT8 decode programs are installed (striped in exact 64-row chunks up to `DECODE_ROWS=128`,
+    running on zero-waste bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs via `#1147` `*_a8_decode_live` twins
+    exported by default in SM120 coordinator builds, `#1221`). When **none** of the required INT8 decode programs are
+    installed (e.g., older pre-`#1221` builds or non-INT8 placement inputs), `auto` cleanly falls back to 16-bit
+    (`exact`) with an explicit log line explaining why; when only **some** required INT8 decode programs (or live-row
+    twins under bucketed graphs) are present, `auto` refuses fail-closed naming the missing program(s) rather than
+    silently falling back to 16 bits (and packages carrying exact INT8 decode without `*_a8_decode_live` twins fail
+    closed on `DECODE_GRAPH_BUCKETS=on` and drop `DECODE_GRAPH_BUCKETS=auto` to fixed-width). `EXL3_DECODE=exact`
+    forces 16-bit decode cleanly; explicit `int8` / `core:int8` requires all INT8 decode programs and refuses if any or
+    all are missing.
   - **NemoChonk:** native FITQ 2.0 checkpoints (opt-in; `auto` stays at 16 bits):
     - **Dense core (`EXL3_DECODE=core:int8`, `#1148`):** runs stacked 4-matrix GDP `(wq, wk, wv, wo_gate)` INT8 decode
       plus single-matrix INT8 decode (with DSA `wq -> wk -> wv` shared input-rotation reuse) on 1 or 2 RTX cards, with
@@ -1973,28 +2016,40 @@ the routed experts. GLM Flash FITQ 2.0 serving is still pending (`#1133`). On de
     - **Both (`EXL3_DECODE=int8`):** runs stacked dense-core INT8 + paired routed INT8 under all routed INT8
       preconditions (0 Sparks, paired trunk + active MTP, `DECODE_ROWS <= 64`, no `fq5`/`fq5p5` tiers).
   - **GLM 5.3 Flash** still awaits FITQ 2.0 placement and serving (`#1133`) and hardware qualification. Regular SM120
-    coordinator builds export its exact-row stacked dense INT8 decode (`core:int8`, `#1148`) and paired routed INT8
-    decode (`rtx:int8`, `#1115`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`) for 1 or 2 RTX cards,
+    coordinator builds export its exact-row stacked dense INT8 decode (`core:int8`, `#1148`) and routed INT8 decode
+    (`rtx:int8`, `#1115`, `#1193`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`) for 1 or 2 RTX cards,
     including the bundled NextN body. Up to 128 rows run in stripes of at most 64. Bucketed INT8 graphs are unavailable.
-    Routed INT8 (`rtx:int8`) and combined INT8 (`int8`) require paired expert packages, 0 Sparks, `DECODE_ROWS <= 64`
-    and no `fq5` or `fq5p5` routed tiers. `auto` keeps 16-bit decode until hardware qualification.
+    Routed INT8 (`rtx:int8`) and combined INT8 (`int8`) take paired and slot expert packages and require 0 Sparks
+    and `DECODE_ROWS <= 64`. Slot packages decode every code in INT8, `fq5` and `fq5p5` included; the bundled NextN
+    drafter's experts stay at 16 bits. `auto` keeps 16-bit decode until hardware qualification.
+  - **Hy4-flash:** FITQ 2.0 checkpoints on 1 or 2 RTX cards, with or without Sparks. `auto` decides on the dense core and
+    on the experts separately. A part runs in 16 bits where the launch or the whole build has no INT8 decode for it, and
+    the plan and the server log name the part and the reason. A build with only some of a part's programs is refused.
+    - Dense core: with or without Sparks, `DECODE_ROWS` up to 128 (launches of at most 64 rows).
+    - Experts: slot packages, `fq5` and `fq5p5` included (`#1193`), without Sparks and up to `DECODE_ROWS=64`. Two-code
+      packages have no INT8 decode of their experts. If Sparks are configured and INT8 is asked for by name,
+      `RTX_EXPERT_LAYERS=auto` puts every expert layer on the RTX cards; the launch is refused if they don't fit.
+      With expert layers on Sparks, `auto` decodes all experts in 16 bits for now, those on the RTX cards included, and
+      only the core in INT8; `#1246` changes that.
+    - Decode graphs run exact rows; with `DECODE_GRAPH_BUCKETS=on`, `auto` keeps 16 bits and INT8 by name is refused.
   - **GLM-5.4:** FITQ 2.0 packages with 2 or 4 Sparks, `DECODE_ROWS` up to 64, without `fq5`/`fq5p5` codes. The routed
     experts, on the cards and on the Sparks, run INT8 only; `core:exact,rtx:int8` runs the core in 16 bits.
-  - On those before GLM-5.4, routed INT8 with Sparks (including a vision-only Spark on NemoChonk); other families and codebooks, experts with
-    `fq5` / `fq5p5` codes (under routed INT8), and unsupported `DECODE_ROWS` are refused with a message that names the
-    reason.
+  - Asked for by name, routed INT8 is refused on all but GLM-5.4 with Sparks (including a vision-only Spark on NemoChonk), on other families
+    and codebooks and with unsupported `DECODE_ROWS`, with a message that names the reason; nothing falls back to 16 bits.
+    Experts with `fq5` or `fq5p5` codes decode in INT8 only on GLM 5.3 Flash and Hy4-flash slot packages whose installed
+    programs have them (slot class X); any other build, and Qwen4 MoE and NemoChonk, refuse them by name.
 - **Checkpoints with three or more expert codes,** or two codes that no pair program decodes, run general programs that
   read each layer's codes at launch, up to four codes in a layer. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0
-  checkpoints. Qwen4 MoE, NemoChonk and Hy4-flash (16-bit decode only) have these programs; GLM 5.3 Flash has its
-  3–4 code slot programs prepared, but GLM Flash FITQ 2.0 cannot be launched yet (`#1133`) and keeps slot experts at 16 bits; other families refuse
-  such a checkpoint by name. On Qwen4 MoE they have the same choices for `EXL3_DECODE`. On
+  checkpoints. Qwen4 MoE, NemoChonk and Hy4-flash have these programs; GLM 5.3 Flash has its
+  3–4 code slot programs prepared, but GLM Flash FITQ 2.0 cannot be launched yet (`#1133`); other families refuse
+  such a checkpoint by name. On Qwen4 MoE, Hy4-flash and GLM 5.3 Flash they have the same choices for `EXL3_DECODE`. On
   NemoChonk slot packages accept `EXL3_DECODE=core:int8` for the dense core while routed experts stay at 16 bits until
   paired 2× RTX whole-step measurements complete. A bundled MTP drafter picks its
   programs by its own experts' codes (staying at 16 bits on Qwen4 MoE, on GLM 5.3 Flash slot drafters, and on NemoChonk
   slot drafters; a paired NemoChonk FITQ 2.0 drafter beside a paired trunk follows `EXL3_DECODE=rtx:int8` or `int8`).
 - **Programs:** the package must carry them, and regular and WIP SM120 coordinator builds export them by default for
   every supported FITQ 2.0 family (`#1221`). `CUTEAFD_FITQ_A8_DECODE`, or `CUTEAFD_WIP_FITQ_A8_DECODE` for a WIP slot,
-  names the families that get them (default `qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;glm54`), and an
+  names the families that get them (default `qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54`), and an
   empty value leaves them out (`nemochonk` exports NemoChonk's dense-core INT8 decode + 4-matrix GDP stacks alone;
   `nemochonk_nano` / `nemochonk_flash` export both NemoChonk's dense-core INT8 decode and the variant's paired routed
   INT8 decode). They are one dense core program per projection shape and one input step per input width
@@ -2017,7 +2072,9 @@ the routed experts. GLM Flash FITQ 2.0 serving is still pending (`#1133`). On de
   `wq`'s rotated+quantized INT8 scratch across `wk` and `wv`. GLM 5.3 Flash stacks the KDA `q`/`k` pair
   and each dense or shared gate/up pair. KDA `v` runs separately. For up to 64 rows it reuses the pair's INT8
   input when the signs and input program match. MLA `kv_a` can reuse `q_a`'s input under the same conditions.
-  On Qwen4 MoE and GLM Flash, a group with mixed codes runs one matrix at a time.
+  On Qwen4 MoE and GLM Flash, a group with mixed codes runs one matrix at a time. On Hy4-flash, gate and up of the dense
+  layer and of each shared expert run together where they have one code and one `sign_in` record, and one after the other
+  elsewhere; the shared expert reuses the INT8 input of the latent down projection, in any code, for up to 64 rows.
   NemoChonk's FITQ 2.0 core uses a single uniform code (`fq6` or `plain8`) across all core matrices, so mixed-code cores are refused at load. Matrices
   that run as one launch must name the same `sign_in` record in the checkpoint, as they do in every FITQ 2.0 checkpoint
   so far; if they don't, `auto` decodes at 16 bits and `int8` / `core:int8` is refused. On Qwen4 MoE, the start-up line
@@ -2038,16 +2095,21 @@ against 16-bit decode on 13,663 generated tokens per checkpoint, INT8 moved KL f
 to 0.0230 at 3.5 and 0.0175 to 0.0182 at 4, and top-1 agreement by at most 0.13 points (#1057, Standard-v2, 1 RTX). At 3,
 3.5 and 4 bpw, with 1 and with 16 requests, it took 12 to 14% less time per step on 1 RTX and 11 to 16% less on 2 RTX
 (#1128, Qwen4 35B at 425 W, DFlash2). At 3.5 bpw with 1 request on 2 RTX the gain was larger, but the two 16-bit starts
-were 14% apart. On Muse-Glimmer FITQ2-K6 (`#1085`, 1× RTX PRO 6000, 53-window M5 F32 golden with `EXL3_PREFILL=exact`,
-plus post-Wave-117 `#1111` D64/D128 goldens passed), `int8` passed strict fidelity (`98.309%` Top-1, KL `0.003371`),
-while `exact` stays the default (`98.265%` Top-1, lower KL `0.003223`, preserving bucketed `*_live` decode graphs).
+were 14% apart. On Muse-Glimmer FITQ2-K6 (`#1085`, `#1148`, 1× RTX PRO 6000, Wave 124 `#1221` default SM120 build with live-row
+bucketed graphs and DFlash-2), `int8` passed strict 53-window M5 F32 generated-row `verdict()` (`98.31%` Top-1,
+`0.003371` KL across 22,882 generated positions, `spec_lossless_set` PASS, `other_bytes=0`) and locked 425 W matched
+A/B (`+9.21%` C1 code, `+6.94%` prose, `+10.80%` json, `+8.50%` C8, `+4.75%` pure decode, `-6..-10 MiB` graph VRAM),
+so `EXL3_DECODE=auto` now defaults to INT8 decode when INT8 programs are installed while `EXL3_DECODE=exact` (`98.265%`
+Top-1, `0.003223` KL) remains the 16-bit oracle/fallback.
 
 ### FITQ dense core codes
 
 A FITQ 2.0 package may store every dense core matrix in a code of its own. Every coordinator build has the dense
 programs of `fq6` and `plain8`. Those of `fq4`, `fq4p5`, `fq5` and `fq5p5` are a build option for Hy4-flash and GLM 5.3
 Flash: `CUTEAFD_FITQ_DENSE_CODES`, or `CUTEAFD_WIP_FITQ_DENSE_CODES` for a WIP slot, lists the codes to add, such as
-`"fq5;fq5p5"`. The default is empty. Other names are refused, and so is a build without either family. On GLM 5.3 Flash
+`"fq5;fq5p5"`. The default is empty. Builds with matching SparkInfer kernels can also export dense programs for
+`fq2`, `fq2p5`, `fq3` and `fq3p5`. These four codes remain unsupported by the host BF16 head decoder.
+Other names are refused, and so is a build without either family. On GLM 5.3 Flash
 the codes cover the core, the vocabulary head and the bundled MTP drafter, whose FITQ 2.0 serving is still pending
 (`#1133`).
 
@@ -2176,8 +2238,8 @@ Keys here that are optional and off by default are also listed under
 | --- | --- | --- | --- |
 | `EXLR8_MANIFEST` | published `bit325` | manifest name (`up1`, `bit325`, `k1p5`, …) | Native EXLR8 experts (GLM v2 and Kimi K3.1 native EXLR8 v4); needs 1–2 RTX and 0–8 Sparks (1–8 on GLM 5.3 / ML4 and Kimi K3.1). |
 | `EXLR8_PREFILL_ACTIVATIONS` | `a16` | `a16`, `a8` | Native EXLR8 trellis prefill activations; decode stays A16. |
-| `EXL3_DECODE` | `auto` | `auto`, `int8`, `exact`, or `part:mode` items (`core:int8,rtx:exact`, `rtx:int8`) | Int8 decode of FITQ 2.0 checkpoints ([what the values do](#fitq-int8-decode)). Regular and WIP SM120 coordinator builds export INT8 decode programs by default for every supported FITQ 2.0 family (`CUTEAFD_FITQ_A8_DECODE` default `qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;glm54`, `#1221`). At runtime, `auto` runs INT8 for GLM-5.4, whose experts run INT8 on the Sparks too and have no 16-bit programs, and for Qwen4 MoE with every expert on RTX cards and a package that has the programs, and decodes at 16 bits elsewhere (including Muse-Glimmer, NemoChonk, and GLM 5.3 Flash until each qualifies). Muse-Glimmer FITQ2-K6 supports opt-in dense-core INT8 decode via `int8` or `core:int8` (striped in exact 64-row chunks up to 128 `DECODE_ROWS`, running on zero-waste bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs via `#1147` `*_a8_decode_live` twins exported by default, or failing closed on `DECODE_GRAPH_BUCKETS=on` / dropping `auto` to fixed-width on packages built without `*_live` twins; bucketed INT8 decode with these kernels has not run on hardware yet). NemoChonk FITQ 2.0 supports opt-in stacked dense-core INT8 decode via `core:int8` (`#1148`, 1–2 RTX with or without Sparks, paired or slot routed packages, striped in exact 64-row chunks up to 128 `DECODE_ROWS`), routed INT8 via `rtx:int8` (0 Sparks, paired packages, `DECODE_ROWS <= 64`), or both via `int8` (0 Sparks, paired packages, `DECODE_ROWS <= 64`). GLM 5.3 Flash exports stacked `core:int8`, paired `rtx:int8` and combined `int8` by default in `glmf` builds; FITQ 2.0 serving awaits `#1133`. INT8 by name is refused where it can't run: on other families, routed INT8 with experts on Sparks (except GLM-5.4) or with `fq5`/`fq5p5` expert codes, above supported `DECODE_ROWS`, or without the programs. |
-| `EXL3_PREFILL` | `auto` | `auto`, `int8`, `exact`, or `part:mode` items (`core:int8,rtx:exact`) | Int8 prefill of EXL3 checkpoints ([what the values do](#fitq-int8-prefill)). V4.1 (MUL1) checkpoints: the routed experts' prefill units above 128 rows, when the package has `m<capacity>-a8` programs; `auto` takes those on launches without Sparks and keeps A16 with them (#898). GLM Flash MC-FITQ checkpoints: dense core prefill (attention, dense and shared FFN; never the LM head) quantizes activations per (row, K128) to INT8 on INT8 IMMA tensor cores, with FITQ weights decoded with no weight error (#491). `exact` keeps A16 prefill. Routed experts on every lane also run their prefill capacities (above 128 rows) on the #490 FITQ WS A8 fused direct-reduce exports (`m<capacity>-a8`): the 2-RTX TP2 ranks (`rtx-tp2`), the 1-RTX whole layer and onboarded layers (`rtx-tp1`), and the Spark expert workers (`tp<world>-rank<r>`, SM121, BF16 replies; the coordinator's plan seals the mode it priced into the workers' selection, so both sides run the same one). These use INT8 activations, a fixed-point FC2 shift certified per layer at load from the resident FC2 scales, and one zeroed private accumulator per prefill capacity (RTX: 4 MiB at m256 to 64 MiB at m4096 per rank; Spark: 0.5 to 8 MiB). They replace the A16 FC2 and rotation scratch, so the TP2 expert workspace shrinks from 943 to 642 MiB per rank. Spark FITQ prefill units reply BF16 token sums: `SPARK_PREFILL_REPLY_FORMAT=fp8` or `nvfp4` is refused with either setting, because with `exact` the SM121 FITQ WS A16 programs finalize the top-k sum inside FC2 wherever it fits (#647; the GLM Flash TP2 m256 and m1024 programs) and also keep no FC2 rows for a compressed reply. Qwen4 MoE MC-FITQ checkpoints: prefill units above 128 rows on the 1-RTX whole layer (`rtx-tp1`), the 2-RTX TP2 ranks (`rtx-tp2`) and the Spark expert workers (`tp<world>-rank<r>` at 1, 2 or 4 Sparks, BF16 replies, with the #622 shared FC1 rotation and dynamic tile claims) run the routed `m<capacity>-a8` exports (`serve-qwen4 --exl3-prefill` reads the same setting); on compact trellis views (`CORE_VIEW=k8-compact` and `k6-compact`), FITQ dense core projections (GDN `qkv`/`z`/`out`, full-attention `q`/`k`/`v`/`index_qk`/`o`, and shared-expert `gate`/`up`/`down`; never the LM head) also switch to `FitqPrefillA8` (`prefill_128_a8` + `h128_quantize_a8_k128`), while `CORE_VIEW=original` (BF16 core) and `fp8-compact` (block-FP8 core) have no FITQ dense prefill and take only the routed part. The K4 FITQp package (`exl3-qwen4moe-k4q4k6-fitq`) uses the same row-scale precision as the checkpoint. Shared-rotation INT8 prefill requires the same gate and up input signs across experts in a layer. Use `EXL3_PREFILL=exact` for per-expert signs. Spark workers run the mode the coordinator planned: A8 only when its Spark census row (`spark_slot_census.json`, `a8_manifests`) or the Spark package beside its `PROGRAMS.json` lists the A8 programs, otherwise A16. Set `EXL3_PREFILL=exact` on the same build for the A16 control. Use `CORE_VIEW=original` to isolate routed prefill with a BF16 dense core. On the RTX, the GLM Flash and Qwen4 MoE K4/K6 exports at 1024 rows and up read one SUH for every expert and decode each weight tile once for two route blocks of an expert (#750; GLM Flash 8K prefill 1.04x on 2 RTX at 425 W). A checkpoint whose experts' gate and up SUH differ is refused at load, as on the Sparks. Decode and verify run exact A16 unless `EXL3_DECODE` asks for INT8. MCG experts, MUL1 experts outside V4.1 and other cores have no INT8 programs: they stay A16, and `int8` is refused. Charges one prefill-only dense A8 scratch per rank (76 MiB at 1 RTX, 43 MiB per rank at TP2). On the RTX, a routed FITQ package with no A8 prefill programs uses A16 under `auto`. If only some required A8 programs are present, startup names the missing file. Qwen4 MoE FITQ 2.0 checks RTX and eligible Spark programs separately across all active ranks and prefill capacities. Use `EXL3_PREFILL=exact` to run in 16 bits. A Spark worker never decides from its own package, and it has no setting of its own (`CUTEAFD_EXL3_PREFILL` and `--exl3-prefill` exist on the coordinator only, #830): when the plan chose INT8 and the worker's package lacks the A8 programs, the worker refuses to start and names `EXL3_PREFILL=exact`; it does not fall back to A16. Measured vs `exact` on 1 RTX + 2 Sparks at K8 (#587, Standard-v2 generated rows, paired by the engine): with every routed expert on the Sparks, prefill-path top-1 loss 0.0036 and KL +0.0002 (KL upper95 0.0021), decode-path 0.0005 and -0.0010; with default onboarding, 0.0042 and +0.0009 (upper95 0.0027). 8K prefill is 1.04x the exact rate with all experts on the Sparks and 1.10x with default onboarding; on 2 RTX it is about 1.26x (#491). NemoChonk EXL3/FITQ checkpoints (including mixed `2.5+3.5` FITQp pairs) select Spark A16 (`exact`) under `auto` and refuse forced `int8` fail-closed until ungated SM121 A8 exports exist. Muse-Glimmer FITQ2-K6 checkpoints select dense FITQ A8 prefill (`trellis_glimmer_*_fitq_q4k6_a8`) under `auto`, `int8`, and `core:int8` across the full prefill unit while decode and verify default to exact A16 (with opt-in `EXL3_DECODE=int8` / `core:int8`), refusing packages lacking Glimmer A8 programs with no 16-bit fallback; pass `exact` or `core:exact` to run exact A16 prefill, while BF16 checkpoints stay exact under `auto`/`exact` and refuse `int8` / `core:int8`. Hy4-flash FITQ 2.0 packages prefill the dense core and the experts on the RTX in INT8 under `auto` and the experts on the Sparks at 16 bits; its other checkpoints prefill at 16 bits and refuse `int8`. |
+| `EXL3_DECODE` | `auto` | `auto`, `int8`, `exact`, or `part:mode` items (`core:int8,rtx:exact`, `rtx:int8`) | Int8 decode of FITQ 2.0 checkpoints ([what the values do](#fitq-int8-decode)). Regular and WIP SM120 coordinator builds export INT8 decode programs by default for all six supported FITQ 2.0 families (`CUTEAFD_FITQ_A8_DECODE` default `qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54`, `#1221`). At runtime, `auto` runs INT8 for GLM-5.4, whose experts run INT8 on the Sparks too and have no 16-bit programs, and for Qwen4 MoE (with every expert on RTX cards and a package that has the programs), for Muse-Glimmer FITQ2-K6 (when INT8 decode programs are installed, cleanly falling back to 16 bits with an explicit log line when none are installed and refusing partial/broken builds naming the missing program(s); striped in exact 64-row chunks up to 128 `DECODE_ROWS`, running on zero-waste bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs via `#1147` `*_a8_decode_live` twins exported by default, or failing closed on `DECODE_GRAPH_BUCKETS=on` / dropping `auto` to fixed-width on packages built without `*_live` twins; `EXL3_DECODE=exact` forces 16-bit decode; explicit `int8`/`core:int8` refuses if any or all INT8 programs are missing), and for Hy4-flash's dense core and experts, each where the launch can and the build has the programs, and decodes at 16 bits elsewhere (NemoChonk and GLM 5.3 Flash until each qualifies). NemoChonk FITQ 2.0 supports opt-in stacked dense-core INT8 decode via `core:int8` (`#1148`, 1–2 RTX with or without Sparks, paired or slot routed packages, striped in exact 64-row chunks up to 128 `DECODE_ROWS`), routed INT8 via `rtx:int8` (0 Sparks, paired packages, `DECODE_ROWS <= 64`), or both via `int8` (0 Sparks, paired packages, `DECODE_ROWS <= 64`). GLM 5.3 Flash exports stacked `core:int8`, paired `rtx:int8` and combined `int8` by default in `glmf` builds; FITQ 2.0 serving awaits `#1133`. Hy4-flash FITQ 2.0 packages take `core:int8`; their experts decode at 16 bits. INT8 by name is refused where it can't run: on other families, routed INT8 with experts on Sparks (except GLM-5.4) or with `fq5`/`fq5p5` expert codes, above supported `DECODE_ROWS`, or without the programs. |
+| `EXL3_PREFILL` | `auto` | `auto`, `int8`, `exact`, or `part:mode` items (`core:int8,rtx:exact`) | Int8 prefill of EXL3 checkpoints ([what the values do](#fitq-int8-prefill)). V4.1 (MUL1) checkpoints: the routed experts' prefill units above 128 rows, when the package has `m<capacity>-a8` programs; `auto` takes those on launches without Sparks and keeps A16 with them (#898). GLM Flash MC-FITQ checkpoints: dense core prefill (attention, dense and shared FFN; never the LM head) quantizes activations per (row, K128) to INT8 on INT8 IMMA tensor cores, with FITQ weights decoded with no weight error (#491). `exact` keeps A16 prefill. Routed experts on every lane also run their prefill capacities (above 128 rows) on the #490 FITQ WS A8 fused direct-reduce exports (`m<capacity>-a8`): the 2-RTX TP2 ranks (`rtx-tp2`), the 1-RTX whole layer and onboarded layers (`rtx-tp1`), and the Spark expert workers (`tp<world>-rank<r>`, SM121, BF16 replies; the coordinator's plan seals the mode it priced into the workers' selection, so both sides run the same one). These use INT8 activations, a fixed-point FC2 shift certified per layer at load from the resident FC2 scales, and one zeroed private accumulator per prefill capacity (RTX: 4 MiB at m256 to 64 MiB at m4096 per rank; Spark: 0.5 to 8 MiB). They replace the A16 FC2 and rotation scratch, so the TP2 expert workspace shrinks from 943 to 642 MiB per rank. Spark FITQ prefill units reply BF16 token sums: `SPARK_PREFILL_REPLY_FORMAT=fp8` or `nvfp4` is refused with either setting, because with `exact` the SM121 FITQ WS A16 programs finalize the top-k sum inside FC2 wherever it fits (#647; the GLM Flash TP2 m256 and m1024 programs) and also keep no FC2 rows for a compressed reply. Qwen4 MoE MC-FITQ checkpoints: prefill units above 128 rows on the 1-RTX whole layer (`rtx-tp1`), the 2-RTX TP2 ranks (`rtx-tp2`) and the Spark expert workers (`tp<world>-rank<r>` at 1, 2 or 4 Sparks, BF16 replies, with the #622 shared FC1 rotation and dynamic tile claims) run the routed `m<capacity>-a8` exports (`serve-qwen4 --exl3-prefill` reads the same setting); on compact trellis views (`CORE_VIEW=k8-compact` and `k6-compact`), FITQ dense core projections (GDN `qkv`/`z`/`out`, full-attention `q`/`k`/`v`/`index_qk`/`o`, and shared-expert `gate`/`up`/`down`; never the LM head) also switch to `FitqPrefillA8` (`prefill_128_a8` + `h128_quantize_a8_k128`), while `CORE_VIEW=original` (BF16 core) and `fp8-compact` (block-FP8 core) have no FITQ dense prefill and take only the routed part. The K4 FITQp package (`exl3-qwen4moe-k4q4k6-fitq`) uses the same row-scale precision as the checkpoint. Shared-rotation INT8 prefill requires the same gate and up input signs across experts in a layer. Use `EXL3_PREFILL=exact` for per-expert signs. Spark workers run the mode the coordinator planned: A8 only when its Spark census row (`spark_slot_census.json`, `a8_manifests`) or the Spark package beside its `PROGRAMS.json` lists the A8 programs, otherwise A16. Set `EXL3_PREFILL=exact` on the same build for the A16 control. Use `CORE_VIEW=original` to isolate routed prefill with a BF16 dense core. On the RTX, the GLM Flash and Qwen4 MoE K4/K6 exports at 1024 rows and up read one SUH for every expert and decode each weight tile once for two route blocks of an expert (#750; GLM Flash 8K prefill 1.04x on 2 RTX at 425 W). A checkpoint whose experts' gate and up SUH differ is refused at load, as on the Sparks. Decode and verify run exact A16 unless `EXL3_DECODE` asks for INT8. MCG experts, MUL1 experts outside V4.1 and other cores have no INT8 programs: they stay A16, and `int8` is refused. Charges one prefill-only dense A8 scratch per rank (76 MiB at 1 RTX, 43 MiB per rank at TP2). On the RTX, a routed FITQ package with no A8 prefill programs uses A16 under `auto`. If only some required A8 programs are present, startup names the missing file. Qwen4 MoE FITQ 2.0 checks RTX and eligible Spark programs separately across all active ranks and prefill capacities, running INT8 on Sparks under `auto` for FITQ 2.0 slot packages and all 12 native paired packages whenever SM121 A8 programs are present (falling back to 16 bits under `auto` only when an installed Spark layout has no A8 programs). Use `EXL3_PREFILL=exact` to run in 16 bits. A Spark worker never decides from its own package, and it has no setting of its own (`CUTEAFD_EXL3_PREFILL` and `--exl3-prefill` exist on the coordinator only, #830): when the plan chose INT8 and the worker's package lacks the A8 programs, the worker refuses to start and names `EXL3_PREFILL=exact`; it does not fall back to A16. Measured vs `exact` on 1 RTX + 2 Sparks at K8 (#587, Standard-v2 generated rows, paired by the engine): with every routed expert on the Sparks, prefill-path top-1 loss 0.0036 and KL +0.0002 (KL upper95 0.0021), decode-path 0.0005 and -0.0010; with default onboarding, 0.0042 and +0.0009 (upper95 0.0027). 8K prefill is 1.04x the exact rate with all experts on the Sparks and 1.10x with default onboarding; on 2 RTX it is about 1.26x (#491). NemoChonk EXL3/FITQ checkpoints (including mixed `2.5+3.5` FITQp pairs) select Spark A16 (`exact`) under `auto` and refuse forced `int8` fail-closed until ungated SM121 A8 exports exist. Muse-Glimmer FITQ2-K6 checkpoints select dense FITQ A8 prefill (`trellis_glimmer_*_fitq_q4k6_a8`) under `auto`, `int8`, and `core:int8` across the full prefill unit while `EXL3_DECODE=auto` defaults to dense-core INT8 decode when INT8 programs are installed (`EXL3_DECODE=exact` forces 16-bit decode), refusing packages lacking Glimmer A8 prefill programs with no 16-bit fallback; pass `exact` or `core:exact` to run exact A16 prefill, while BF16 checkpoints stay exact under `auto`/`exact` and refuse `int8` / `core:int8`. Hy4-flash FITQ 2.0 packages prefill the dense core and the experts on the RTX and Sparks in INT8 under `auto` for both FITQ 2.0 slot packages and native two-code Q-pair packages (whose SM121 exports ship A8 prefill; falling back to 16 bits under `auto` only when an installed Spark layout has no A8 programs); its other checkpoints prefill at 16 bits and refuse `int8`. |
 | `ERGO_EXPERT_ACTIVATIONS` | `a8` | `a8`, `a4` | Ergo native MXFP4 experts (RTX-onboarded and Spark TP4/TP6 ranks): `a8` keeps the expert input and the ReLU² intermediate as MXFP8 (the input exactly as the MXFP8 wire carries it, BF16 onboarded input quantized with the wire's rule) on E4M3 × E2M1 MMAs over the same MXFP4 weights; `a4` (opt-in) re-quantizes both to MXFP4 (W4A4, E2M1 × E2M1 MMAs) and halves the per-rank expert input and intermediate scratch. Coordinator and Spark workers read the same key (#556). |
 | `ERGO_EXPERT_INPUT` | `fp8` | `fp8`, `bf16` | Ergo EXL3 rows sent to the Sparks: `fp8` is FP8 K32 (8,448 bytes a row), `bf16` sends the normed rows unquantized (16,384 bytes, about twice the request traffic). Refused on MXFP4, whose Spark programs read FP8 only. Measured on Ergo-EXL3-K4-MC (1 RTX, 6 Sparks, `grouped`, Standard-v2): no clear quality gain. KL changed by -0.0025 in decode (95% -0.0059 to +0.0010) and +0.0010 in prefill (95% -0.0030 to +0.0053). Cold 8K prefill, confounded (host load was not recorded and the GPU touched its power cap in every arm): 871 to 770 tok/s (-12%) with `grouped`, 821 to 757 (-8%) with `rank` (median of 3 prompts, one launch per arm, commit 8963168227, before #820: both formats were sent from host memory). Since #820, `fp8` prefill requests go to the Sparks straight from GPU memory and `bf16` requests are still staged in host memory, so a slower `bf16` is no longer the cost of the format alone. With `fp8`, 8K prefill on this card rose in three sessions of one launch per arm, identical output in each pair: 1,454 to 1,815, 674 to 1,197 and 1,124 to 1,730 tok/s with i8 replies; the second session shared raptor with a job on the other GPU and the third had CPU pressure and page-cache reclaim, so read these as a range (#819, #820). |
 | `ERGO_SPARK_EXL3` | `grouped` (EXL3 TP6; `rank` elsewhere) | `grouped`, `rank` | Ergo EXL3 Spark backend: `grouped` (default on TP6 EXL3 K4 MUL1; explicit `grouped` refuses MXFP4 and non-TP6 worlds) selects the shared grouped MUL1 K45 worker (`exl3-ergo-k45-mul1`) with checked rotated BF16 partial epilogues (`ergo_exl3_rot_partial_*`); `rank` opts out to legacy unit-major K4 `ergo_exl3_rank_*`. Coordinator and Spark workers read the same key (#574, #597). Measured vs `rank` on `ergo-mc-k8-compact-min` (1 RTX + 6 Sparks, `k8-compact`, dSpark on, 2026-12-13, one matched pair): 8K prefill 829.2 -> 856.6 tok/s (1.03x; sweep 8192: 813.5 -> 860.7 tok/s, 1.06x; 8K w/tail: 774.2 -> 834.2 tok/s, 1.08x), baseline C1/C8 20.4/32.0 -> 48.3/76.8 tok/s (2.36x/2.40x), sweep C1/C8/C16 19.5/46.3/75.2 -> 43.8/109.7/146.0 tok/s (2.25x/2.37x/1.94x; output text differs across modes), verify median 111.1 -> 50.5 ms (2.20x), readiness 142.6 -> 61.1 s (2.33x), spec-lossless 10/10, quick-fidelity KL 0.0583 vs 0.0596, identical 1,324,736-token KV pool and `other_bytes=0`. |
@@ -2210,7 +2272,7 @@ Benchmark cards report the resolved drafter placement, process CUDA owner and le
 | `ENABLE_BENCH` | `on` | `on`, `off` | In-server bench endpoints and the `/bench` page; `off` removes them. This is the launcher default; a direct daemon/CLI run keeps bench off unless it passes `--enable-bench`. |
 | `GATEWAY` | binary default `on` | `on`, `off` | Messages/Responses/Realtime routes. Messages and Responses use the same native structured-output constraints and completion validation as Chat Completions, including strict function tools and JSON schema where supported by the served encoding; Realtime does not expose those schema features. `/v1/models` reports `capabilities.json_schema` and `capabilities.strict_tools`; unsupported family/schema combinations remain refused by native validation. |
 | `USAGE` | `on` | `on`, `off` | Usage history tier. |
-| `EXPERT_USAGE` | `on` | `on`, `off` | Device-side executed expert routes, separate prefill/decode tallies and 5 s / 60 s / total windows at `/v1/stats`. Active for V4.1, V4, MiMo, Kimi K3, GLM 5.3 / ML4, Hy4-flash, Hy4 and MiniMax by default; `off` disables counting and telemetry owners. Families without an adapter remain effectively off and show the `/experts` placeholder. V4/GLM 5.3/ML4 `--skip-routed-experts` and MiMo `--skip-experts` disable telemetry before admission, even with `on`. Direct engine/plan CLI uses `--expert-usage=false` to opt out. Shared adapters extend coverage. Each canonical producer GPU owns counters; one worker merges their aggregate snapshots into one bounded engine history. `/experts` uses the console's admin cookie. Rejected speculative verification rows count; GLM 5.3/ML4 startup warm-up and graph-capture replays are excluded; graph padding and TP2 replicas do not. Window and benchmark phase boundaries are approximate asynchronous samples; short phases can share a sample. A 5 s snapshot-completion timeout logs an error and leaves history stale without stopping serving. Totals saturate at u64 limits; merged-counter overflow stops sampling with an error. No disk persistence. |
+| `EXPERT_USAGE` | `on` | `on`, `off` | Device-side executed expert routes, separate prefill/decode tallies and 5 s / 60 s / total windows at `/v1/stats`. Active for V4.1, V4, MiMo, Kimi K3, GLM 5.3 / ML4, GLM-5.4, Hy4-flash, Hy4 and MiniMax by default; `off` disables counting and telemetry owners. Families without an adapter remain effectively off and show the `/experts` placeholder. V4/GLM 5.3/ML4 `--skip-routed-experts` and MiMo `--skip-experts` disable telemetry before admission, even with `on`. Direct engine/plan CLI uses `--expert-usage=false` to opt out. Shared adapters extend coverage. Each canonical producer GPU owns counters; one worker merges their aggregate snapshots into one bounded engine history. `/experts` uses the console's admin cookie. Rejected speculative verification rows count; GLM 5.3/ML4 startup warm-up and graph-capture replays are excluded; graph padding and TP2 replicas do not. Window and benchmark phase boundaries are approximate asynchronous samples; short phases can share a sample. A 5 s snapshot-completion timeout logs an error and leaves history stale without stopping serving. Totals saturate at u64 limits; merged-counter overflow stops sampling with an error. No disk persistence. |
 | `CONSOLE_ASSETS` | `off` | `on`, `off` | Serve console pages from a checkout; `on` needs `--wip`. The `/memory` dashboard uses the same admin console cookie as `/experts`; its read-only `/console/memory` snapshot combines all accepted Growth owner forms (including deferred owners), reconciled worker workspace and future-ring owners, background allocation inventory and published KV/prefix/graph counters. Named-owner bars use exact capacity scales; the domain selector expands non-weight/non-KV owners on a subtotal scale. It polls each second and retains five minutes only while open. Allocation inventory refreshes every 10 s; reconciliation remains stage-sampled, with Spark launch-relative figures diagnostic only. Missing fields are unavailable, never zero. |
 | `CONSOLE_TEXT` | `on` | `on`, `off` | Live console token text for unlocked viewers. |
 | `HOST_WAIT` | `block` | `spin`, `block` | Serving host-thread wait mode. |
@@ -2284,7 +2346,7 @@ capture, so run them on eager arms only. Unset: no readback, no extra launch,
 no stream drain.
 
 `CUTEAFD_DIAG_SELECTION_DUMP=DIR` is a private coordinator-only diagnostic for the
-sparse-selecting families (GLM 5.3, GLM Flash, V4.1, MiniMax M3.1, Kimi K3.1), not a
+sparse-selecting families (GLM 5.3, GLM Flash, GLM-5.4, V4.1, MiniMax M3.1, Kimi K3.1), not a
 launch configuration key; pass it through `wip-cards --arm-env`. Eager decode drains
 the selecting stream after each selector and appends every decode row's selection to
 `DIR/layer-NNN.bin` (`SSEL0001`, one record per row and step, repeated positions kept)
@@ -2297,6 +2359,29 @@ whole). GLM 5.3 and GLM Flash skip startup graph prewarm and Kimi serves without
 startup graphs while it is set; V4.1 needs `GPU_GRAPH_RESERVE=0` to keep its index
 selection eager (GLM Flash refuses that key, #2586). `scripts/bench/sparse_selection_study.py` reads the files (#2576).
 Unset: no drain, no copy, no behavior change.
+
+GLM-5.4 differs in these points:
+
+- It also records prefill, so a prompt's own rows are there. `CUTEAFD_DIAG_SELECTION_DUMP_FROM=2048` leaves out the
+  rows that have nothing to choose. A row takes about 8 KB in each of 49 files, so a prompt of 3,177 tokens takes
+  about 470 MB from there on, and 1.3 GB without it.
+- `layer-NNN.bin` goes by logical layer: 0 to 25, then 26 to 53 for the first pass over these layers, 54 to 81 for the
+  second pass over the same ones, and 82 to 105 for the physical layers 54 to 77. Recorded are the 21 layers with an
+  indexer and all 28 layers of the second pass; `source` in the header is the logical layer that has selected the list.
+- A list of the second pass has up to 2,176 entries and `heads` 2: `2 * token` for a token of the first pass's list,
+  `2 * token + 1` for one of the last 128 rows with the second pass's own keys and values. A token can be there twice.
+- It works on one and on two cards, with `context` attention, the only placement there. In decode each card reads its own
+  pages, and the list of a row is what both read together. In prefill both read all of it, and if their lists differ, the
+  step fails with the position.
+- `DECODE_GRAPHS=on` is refused before anything is loaded: a graph can't be read in the middle.
+- Drafts stay on. Rows of rejected drafts are recorded as well and once more when they are run again, so the last record
+  of a position is the one that counts. The one-row step at the start of a server is recorded at position 0.
+- A packed prefill unit is recorded with every prompt's own pages. As for decode steps of several requests, the
+  records don't say whose row it is: to compare lists, send one request at a time, and make a mark before each.
+- `DIR` has to be empty and writable for the server: it never writes over a file, and an error while writing stops it.
+
+`scripts/bench/glm54_selection_compare.py` compares the files with the reference's selection
+([how](models/glm54.md#which-tokens-the-index-selects)).
 
 `CUTEAFD_DIAG_PEER_WAIT=1` is a private coordinator-only diagnostic for every
 family with a two-GPU head split, not a launch configuration key. Pass it through
@@ -2383,7 +2468,7 @@ and serve refuse it rather than silently planning a GPU table. Step-5 likewise
 requires its embedding on the GPU entry owner. The launch-key table records
 whether a key is accepted at all, not whether all its values are supported.
 
-`EXPERT_USAGE` has a live adapter only for V4.1, V4, GLM 5.3 / ML4, MiMo,
+`EXPERT_USAGE` has a live adapter only for V4.1, V4, GLM 5.3 / ML4, GLM-5.4, MiMo,
 Kimi, Hy4-flash, Hy4 and MiniMax. Other families reject an explicit key instead of accepting a no-op;
 the `/experts` placeholder remains available without telemetry.
 
@@ -2505,7 +2590,7 @@ the rotated domain): the bytes per token are unchanged, the prefix identity is t
 (`gqa_rows-i4mr-v1`), and rotated and plain halves never mix. MLA has no rotated value. They
 parse, and the defaults are unchanged. Every family refuses them until its BMS rollout, except
 Muse, Inkling Mini, Step-5 and LFM3 (`GQA_KV_CACHE=i4m`, `i8:i4m`; see family constraints), MiMo (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus V-only rotated `i8:i4mr`; `i4mr` stays refused for 192-dim keys), MiniMax (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr`; `i8:i4mr` stays refused), Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1–2× RTX, 0–8 Sparks Qwen4-MoE; below) and dense Qwen
-(`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below), GLM 5.3 / ML4 (`MLA_KV_CACHE=i4m`, `i4m:i8`) and GLM Flash (`i4m`; its NoPE records have no
+(`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below), GLM 5.3 / ML4 (`MLA_KV_CACHE=i4m`, `i4m:i8`), GLM-5.4 (the same two, on one RTX; see [GLM-5.4 Serving](#glm-54-serving)) and GLM Flash (`i4m`; its NoPE records have no
 RoPE key), whose launches resolve them and which the key table above lists once the BMS kernels
 are exported: until the image's
 `PROGRAMS.json` has the record's `_kvi4m`/`_kvi4m_i8` writers, readers and gathers and, per
@@ -2832,7 +2917,7 @@ graphs: it accepts `auto` and `off`, and the launcher and serve both refuse `on`
 | **Precision** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  | |
 | `EXLR8_MANIFEST` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `EXLR8_PREFILL_ACTIVATIONS` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| `EXL3_DECODE` | ✓ (16 bits only) | ✗ | ✗ | ✓ (16 bits only) | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `EXL3_DECODE` | ✓ (16 bits only) | ✗ | ✗ | ✓ (16 bits only) | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `EXL3_PREFILL` | ✓ (EXL3 experts) | ✗ | ✗ | ✓ | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `ERGO_EXPERT_ACTIVATIONS` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ |
 | `ERGO_EXPERT_INPUT` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ |

@@ -10,7 +10,7 @@ use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::t
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
-use super::{Hy4DflyConfig, Hy4FlashConfig};
+use super::{DflyCorrection, Hy4DflyConfig, Hy4FlashConfig};
 
 pub const PREFIX: &str = "model.dfly_layers.";
 pub const ARENA_ID: &str = "hy4_flash/dfly2/gpu0";
@@ -18,9 +18,13 @@ pub const ARENA_ID: &str = "hy4_flash/dfly2/gpu0";
 /// The installed BF16 and MUL1 programs cover this FFN width. The real header
 /// is still checked below (including the EXL3 logical geometry).
 pub const MLP_WIDTH: usize = 9216;
-// The draft attention export allows at most 16 resident partials per one of
-// six rows across 32 heads. The eager path uses one, but reserves the manifest's bound.
-pub const ATTENTION_SCRATCH: usize = 6 * 32 * 16 * (512 * 2 + 4);
+/// The logit correction's installed programs: its rank and the block rows that have a scale.
+pub const LOGIT_RANK: usize = 128;
+pub const LOGIT_SLOTS: usize = 7;
+/// Rows of the shared LM head's logits buffer; a logit correction needs all of a request's rows at once.
+pub const HEAD_ROWS: usize = super::execution::HEAD_TILE_ROWS;
+/// The longest supported draft block.
+pub const MAX_BLOCK: usize = 7;
 /// All admitted Hy4 request slots may have a proposal in the same round.
 pub const MAX_BATCH: usize = 64;
 
@@ -44,8 +48,10 @@ pub fn trellis_id(rank: usize, tp: usize) -> String {
     }
 }
 
-pub fn attention_scratch_bytes(slots: usize, tp: usize) -> usize {
-    (ATTENTION_SCRATCH / tp) * slots
+/// The draft attention program lays out at most 16 resident partials per launched row across 32 heads. Its manifest
+/// lists the six rows per request it was exported with; the program itself takes any number.
+pub fn attention_scratch_bytes(block_rows: usize, slots: usize, tp: usize) -> usize {
+    (block_rows * 32 * 16 * (512 * 2 + 4) / tp) * slots
 }
 
 pub fn verify_key_bytes(cfg: &Hy4FlashConfig, rows: usize) -> usize {
@@ -102,20 +108,41 @@ fn layer_norms(cfg: &Hy4FlashConfig) -> [(&'static str, usize); 5] {
 
 /// The drafter's tensors outside its layers. The pinned vendor proposal path explicitly skips
 /// [`CONFIDENCE_HEAD`]: shared history calibrates from verifier outcomes, as for unscored MTP.
-fn shared_shapes(h: usize) -> [(&'static str, Vec<usize>); 10] {
-    [
+fn shared_shapes(text: &Hy4FlashConfig, cfg: &Hy4DflyConfig) -> Vec<(&'static str, Vec<usize>)> {
+    let h = text.hidden;
+    let mut out = vec![
         ("mtp_fusion.enorm.weight", vec![h]),
         ("mtp_fusion.hnorm.weight", vec![h]),
-        ("mtp_fusion.gate", vec![h]),
         ("mtp_fusion.eh_proj.weight", vec![h, 2 * h]),
-        ("hidden_correction.hidden_norm.weight", vec![h]),
-        ("hidden_correction.embed_norm.weight", vec![h]),
-        ("hidden_correction.gate_proj.weight", vec![h, 2 * h]),
-        ("hidden_correction.up_proj.weight", vec![h, 2 * h]),
-        ("hidden_correction.down_proj.weight", vec![h, h]),
         ("final_norm.weight", vec![h]),
-    ]
+    ];
+    out.extend(FUSION_GATES[..cfg.fused_rows].iter().map(|&gate| (gate, vec![h])));
+    out.extend(match cfg.correction {
+        DflyCorrection::Hidden => vec![
+            ("hidden_correction.hidden_norm.weight", vec![h]),
+            ("hidden_correction.embed_norm.weight", vec![h]),
+            ("hidden_correction.gate_proj.weight", vec![h, 2 * h]),
+            ("hidden_correction.up_proj.weight", vec![h, 2 * h]),
+            ("hidden_correction.down_proj.weight", vec![h, h]),
+        ],
+        DflyCorrection::Logit => vec![
+            ("logit_correction.hidden_norm.weight", vec![h]),
+            ("logit_correction.embed_norm.weight", vec![h]),
+            ("logit_correction.gate_proj.weight", vec![h, 2 * h]),
+            ("logit_correction.up_proj.weight", vec![h, 2 * h]),
+            ("logit_correction.down_proj.weight", vec![LOGIT_RANK, h]),
+            ("logit_correction.out_proj.weight", vec![text.vocab_size, LOGIT_RANK]),
+            (SLOT_SCALE, vec![LOGIT_SLOTS]),
+        ],
+    });
+    out
 }
+
+/// The gate of each leading block row that receives the target's hidden state.
+pub const FUSION_GATES: [&str; 3] = ["mtp_fusion.gate", "mtp_fusion.gate1", "mtp_fusion.gate2"];
+
+/// One factor per block row. The gate program scales by channel, so each factor is repeated `LOGIT_RANK` times on the GPU.
+pub const SLOT_SCALE: &str = "logit_correction.slot_scale";
 
 /// Drafter tensors a checkpoint may hold and no program reads.
 pub const CONFIDENCE_HEAD: &str = "model.dfly_layers.confidence_head.";
@@ -132,7 +159,7 @@ pub fn tensor_shapes(text: &Hy4FlashConfig, cfg: &Hy4DflyConfig) -> BTreeMap<Str
         }
         out.insert(format!("{PREFIX}{stage}.self_attn.learnable_sink_param"), vec![text.attention(layer).heads]);
     }
-    out.extend(shared_shapes(text.hidden).into_iter().map(|(suffix, shape)| (format!("{PREFIX}{suffix}"), shape)));
+    out.extend(shared_shapes(text, cfg).into_iter().map(|(suffix, shape)| (format!("{PREFIX}{suffix}"), shape)));
     out
 }
 
@@ -161,7 +188,7 @@ impl DraftWeights {
     /// Plan one rank's DFly2 weight arena for TP1 (`tp = 1`) or TP2 (`tp = 2`).
     /// Shards attention heads (`q_b`, `kv_b`, `linear_gate`, `o_proj`, sinks) and
     /// MLP neurons (`gate`, `up`, `down`); replicates norms, `q_a`, and `kv_a`;
-    /// keeps `mtp_fusion`, `hidden_correction`, and `final_norm` on lead rank 0.
+    /// keeps `mtp_fusion`, the correction, and `final_norm` on lead rank 0.
     pub fn plan_rank(
         checkpoint: &Checkpoint,
         text: &Hy4FlashConfig,
@@ -174,7 +201,7 @@ impl DraftWeights {
             matches!(tp, 1 | 2) && rank < tp,
             "DFly2 supports TP1 or TP2 rank geometry, got rank {rank}/{tp}"
         );
-        cfg.validate_serving(&checkpoint.config, text)?;
+        cfg.validate_serving(text)?;
         let mut views = BTreeMap::new();
         let mut native = BTreeMap::new();
         let mut absorbed = BTreeMap::new();
@@ -247,8 +274,11 @@ impl DraftWeights {
             views.insert(name, (heads / tp) * 4);
         }
         if rank == 0 {
-            for (suffix, shape) in shared_shapes(text.hidden) {
+            for (suffix, shape) in shared_shapes(text, cfg) {
                 add_bf16(checkpoint, &mut views, format!("{PREFIX}{suffix}"), &shape)?;
+                if suffix == SLOT_SCALE {
+                    views.insert(format!("{PREFIX}{suffix}"), LOGIT_SLOTS * LOGIT_RANK * 2);
+                }
             }
         }
         Ok(Self {
@@ -393,6 +423,15 @@ pub fn workspace_rank(
             ("tap_hidden", slots * h * 2),
             ("verify_hidden", verify_rows * h * 2),
         ]);
+        if cfg.correction == DflyCorrection::Logit {
+            planes.extend([
+                ("logit_low", slots * LOGIT_RANK * 2),
+                ("logit_zero", slots * LOGIT_RANK * 2),
+                ("logit_scaled", slots * LOGIT_RANK * 2),
+                ("logit_delta", slots.min(HEAD_ROWS / cfg.num_speculative_tokens) * text.vocab_size * 4),
+                ("logit_sum", slots.min(HEAD_ROWS / cfg.num_speculative_tokens) * text.vocab_size * 4),
+            ]);
+        }
     }
     WeightArenaLayout::new(
         workspace_id(rank, tp),
@@ -492,7 +531,7 @@ impl Admission {
         ensure!(matches!(tp, 1 | 2), "DFly2 supports TP1 or TP2, got {tp}");
         let block_rows = cfg.block_rows();
         let extent = block_rows * slots;
-        let attn_scratch = attention_scratch_bytes(slots, tp);
+        let attn_scratch = attention_scratch_bytes(block_rows, slots, tp);
         let mut ranks = Vec::with_capacity(tp);
         for rank in 0..tp {
             let weights = DraftWeights::plan_rank(checkpoint, text, cfg, core, rank, tp)?;
@@ -560,5 +599,157 @@ impl Admission {
         payload
             .checked_add(allocation_granularity_forecast(&owners)?)
             .context("Hy4 DFly2 physical extent overflow")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::engram_remote::test_fixture::{hy4_config_with_primes, LAYER_PRIMES};
+    use super::*;
+    use cuteafd_core::MlaKvLayout;
+    use serde_json::{json, Value};
+
+    /// The drafter settings of tencent/Hy4-flash@d88c9dfd.
+    fn dfly2() -> Value {
+        json!({"dfly_context_local_window": null, "dfly_enable_hidden_correction": true, "dfly_mask_token_id": 120009,
+            "dfly_mtp_fusion": "slot0", "dfly_num_hidden_layers": 5, "dfly_target_index_layer": [25, 29, 33, 37, 41],
+            "dfly_target_index_topk": 2048, "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+            "speculative_config": {"method": "dfly", "num_speculative_tokens": 5}})
+    }
+
+    /// The drafter settings of tencent/Hy4.1-flash@0db36964.
+    fn dfly21() -> Value {
+        json!({"dfly_attn_causal": true, "dfly_attn_post_proj_norm": true, "dfly_block_size": 8,
+            "dfly_confidence_head_with_lc": true, "dfly_context_local_window": null, "dfly_enable_confidence_head": true,
+            "dfly_enable_hidden_correction": false, "dfly_enable_ihc": false, "dfly_enable_lm_head_fp32": false,
+            "dfly_enable_logit_correction": true, "dfly_has_own_lm_head": false,
+            "dfly_hidden_correction_intermediate_size": null, "dfly_intermediate_size": 9216,
+            "dfly_logit_correction_intermediate_size": 3072, "dfly_logit_correction_num_slots": 7,
+            "dfly_logit_correction_rank": 128, "dfly_mask_token_id": 120009, "dfly_mlp_type": "dense",
+            "dfly_mtp_fusion": "fuse012", "dfly_num_hidden_layers": 5, "dfly_rms_norm_eps": 1e-5,
+            "dfly_sample_from_anchor": true, "dfly_target_index_layer": [25, 29, 33, 37, 41],
+            "dfly_target_index_topk": 2048, "dfly_target_kv_layers": [25, 29, 33, 37, 41], "dfly_use_mtp_fuse012": true})
+    }
+
+    fn root(drafter: Value) -> Value {
+        let mut root = hy4_config_with_primes(&LAYER_PRIMES);
+        for layer in [25, 29, 33, 37, 41] { root["text_config"]["layer_types"][layer] = json!("deepseek_sparse_attention"); }
+        for (key, value) in drafter.as_object().unwrap() { root[key] = value.clone(); }
+        root
+    }
+
+    fn parse(root: &Value) -> Result<(Hy4FlashConfig, Hy4DflyConfig)> {
+        let text = Hy4FlashConfig::from_hf(root)?;
+        let config = Hy4DflyConfig::from_hf(root, &text)?.context("no drafter")?;
+        config.validate_serving(&text)?;
+        Ok((text, config))
+    }
+
+    #[test]
+    fn both_releases_are_read_from_their_settings() {
+        let (text, old) = parse(&root(dfly2())).unwrap();
+        assert_eq!((old.correction, old.fused_rows, old.num_speculative_tokens, old.block_rows()), (DflyCorrection::Hidden, 1, 5, 6));
+        let (_, new) = parse(&root(dfly21())).unwrap();
+        assert_eq!((new.correction, new.fused_rows, new.num_speculative_tokens, new.block_rows()), (DflyCorrection::Logit, 3, 7, 7));
+
+        let (old_shapes, new_shapes) = (tensor_shapes(&text, &old), tensor_shapes(&text, &new));
+        let only = |a: &BTreeMap<String, Vec<usize>>, b: &BTreeMap<String, Vec<usize>>| a.iter()
+            .filter(|(name, _)| !b.contains_key(*name)).map(|(name, shape)| (name[PREFIX.len()..].to_owned(), shape.clone()))
+            .collect::<Vec<_>>();
+        let named = |entries: &[(&str, &[usize])]| entries.iter().map(|(name, shape)| (name.to_string(), shape.to_vec())).collect::<Vec<_>>();
+        assert_eq!(only(&old_shapes, &new_shapes), named(&[
+            ("hidden_correction.down_proj.weight", &[3072, 3072]), ("hidden_correction.embed_norm.weight", &[3072]),
+            ("hidden_correction.gate_proj.weight", &[3072, 6144]), ("hidden_correction.hidden_norm.weight", &[3072]),
+            ("hidden_correction.up_proj.weight", &[3072, 6144])]));
+        assert_eq!(only(&new_shapes, &old_shapes), named(&[
+            ("logit_correction.down_proj.weight", &[128, 3072]), ("logit_correction.embed_norm.weight", &[3072]),
+            ("logit_correction.gate_proj.weight", &[3072, 6144]), ("logit_correction.hidden_norm.weight", &[3072]),
+            ("logit_correction.out_proj.weight", &[120_832, 128]), ("logit_correction.slot_scale", &[7]),
+            ("logit_correction.up_proj.weight", &[3072, 6144]), ("mtp_fusion.gate1", &[3072]), ("mtp_fusion.gate2", &[3072])]));
+        assert_eq!((old_shapes.len(), new_shapes.len()), (85, 89));
+    }
+
+    #[test]
+    fn only_a_config_without_drafter_settings_has_no_drafter() {
+        let read = |root: &Value| Hy4DflyConfig::from_hf(root, &Hy4FlashConfig::from_hf(root).unwrap()).map(|config| config.is_some());
+        assert!(!read(&root(json!({}))).unwrap());
+        assert!(!read(&root(json!({"dfly_num_hidden_layers": null, "dfly_mlp_type": null}))).unwrap());
+        for count in [json!(-5), json!("5"), json!(0), json!(17), json!(5.5), json!([5])] {
+            let mut root = root(dfly21());
+            root["dfly_num_hidden_layers"] = count.clone();
+            let error = format!("{:#}", read(&root).unwrap_err());
+            assert!(error.contains(&format!("invalid Hy4-flash dfly_num_hidden_layers {count}")), "{error}");
+        }
+        // An unknown key is named even without a layer count.
+        for (settings, expected) in [(json!({"dfly_new_switch": 1}), "unknown Hy4-flash drafter setting dfly_new_switch"),
+            (json!({"dfly_block_size": 8}), "Hy4-flash has dfly_block_size but no dfly_num_hidden_layers")] {
+            let error = format!("{:#}", read(&root(settings)).unwrap_err());
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs both vendor checkpoints under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+    fn both_real_checkpoints_have_the_drafter_we_read() {
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        let hub = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").unwrap()).join("hub");
+        for (snapshot, correction) in [
+            ("models--tencent--Hy4-flash/snapshots/d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959", DflyCorrection::Hidden),
+            ("models--tencent--Hy4.1-flash/snapshots/0db369642c550cab91645d0c4a6bc1739da2ac0c", DflyCorrection::Logit),
+        ] {
+            let checkpoint = Checkpoint::open_view(&CheckpointView::select(&hub.join(snapshot), CoreView::Original).unwrap()).unwrap();
+            let (text, config) = parse(&checkpoint.config).unwrap();
+            assert_eq!(config.correction, correction);
+            let mut stored: BTreeMap<_, _> = checkpoint.tensors.iter().filter(|tensor| tensor.meta.name.starts_with(PREFIX))
+                .map(|tensor| (tensor.meta.name.clone(), tensor.meta.shape.clone())).collect();
+            for (name, shape) in tensor_shapes(&text, &config) { assert_eq!(stored.remove(&name), Some(shape), "{name}"); }
+            // Nothing reads the confidence head: we always draft the full length.
+            stored.retain(|name, _| !name.contains(".confidence_head."));
+            assert!(stored.is_empty(), "{snapshot}: {stored:?}");
+        }
+    }
+
+    #[test]
+    fn unsupported_settings_are_refused_by_name() {
+        for (drafter, key, value) in [
+            (dfly21(), "dfly_new_switch", json!(1)), (dfly21(), "dfly_context_local_window", json!(4096)),
+            (dfly21(), "dfly_attn_causal", json!(false)), (dfly21(), "dfly_attn_post_proj_norm", json!(false)),
+            (dfly21(), "dfly_mlp_type", json!("moe")), (dfly21(), "dfly_intermediate_size", json!(13824)),
+            (dfly21(), "dfly_rms_norm_eps", json!(1e-6)), (dfly21(), "dfly_enable_ihc", json!(true)),
+            (dfly21(), "dfly_has_own_lm_head", json!(true)), (dfly21(), "dfly_mtp_fusion", json!("slot1")),
+            (dfly21(), "dfly_use_mtp_fuse012", json!(false)), (dfly21(), "dfly_enable_hidden_correction", json!(true)),
+            (dfly21(), "dfly_logit_correction_rank", json!(64)), (dfly21(), "dfly_logit_correction_num_slots", json!(6)),
+            (dfly21(), "dfly_logit_correction_intermediate_size", json!(1536)), (dfly21(), "dfly_block_size", json!(9)),
+            // Without a length the drafter does not fall back to its layer count.
+            (dfly21(), "dfly_block_size", json!(null)), (dfly2(), "speculative_config", json!(null)),
+            (dfly2(), "dfly_enable_hidden_correction", json!(false)), (dfly2(), "dfly_sample_from_anchor", json!("yes")),
+        ] {
+            let mut root = root(drafter);
+            root[key] = value.clone();
+            let error = format!("{:#}", parse(&root).unwrap_err());
+            let named = match key { "dfly_block_size" if value == json!(9) => "dfly_logit_correction_num_slots",
+                "dfly_block_size" => "speculative_config.num_speculative_tokens", key => key };
+            assert!(error.contains(named), "{key}={value}: {error}");
+        }
+    }
+
+    #[test]
+    fn hy4_flash_keeps_its_workspace() {
+        let (text, old) = parse(&root(dfly2())).unwrap();
+        let (_, new) = parse(&root(dfly21())).unwrap();
+        for tp in [1, 2] {
+            assert_eq!(attention_scratch_bytes(old.block_rows(), 16, tp), 16 * 6 * 32 / tp * 16 * 1028);
+            assert_eq!(attention_scratch_bytes(new.block_rows(), 16, tp), 16 * 7 * 32 / tp * 16 * 1028);
+        }
+        let plan = |config: &Hy4DflyConfig, slots| workspace(config, &text, MlaKvLayout::I8, slots, 64, 256).unwrap();
+        let old_plan = plan(&old, 16);
+        assert!(!old_plan.views().keys().any(|name| name.starts_with("logit_")));
+        assert_eq!(old_plan.view("state").unwrap().bytes(), 16 * 6 * 3072 * 2);
+        // Nine requests share one LM head pass of 63 rows; more take another.
+        for (slots, held) in [(1, 1), (9, 9), (64, 9)] {
+            let new_plan = plan(&new, slots);
+            assert_eq!(new_plan.view("logit_delta").unwrap().bytes(), held * 120_832 * 4);
+            assert_eq!(new_plan.view("logit_scaled").unwrap().bytes(), slots * 128 * 2);
+        }
     }
 }

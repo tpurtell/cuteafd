@@ -651,3 +651,56 @@ fn mini_physical_driver_allowances_persist_under_gpu_reserve_override() -> anyho
     }
     Ok(())
 }
+
+#[test]
+fn inkling2_mini_plan_and_gather_refuse_undersized_host_cache_and_accept_zero_and_minimum() -> anyhow::Result<()> {
+    let (_cfg, dir, _checkpoint) = mini_test_checkpoint()?;
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let run = |host_cache_bytes| {
+        let mut opts = PlanOptions::default();
+        opts.placement = ExpertPlacement::Local;
+        opts.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+        let mut layout = cuteafd_loader_plan::plan::layout::LayoutOptions::default();
+        layout.host_memory = Some((256 << 30, 200 << 30));
+        layout.mimo_prefix_entries = 8;
+        layout.host_cache_bytes = host_cache_bytes;
+        opts.layout = Some(layout);
+        input.plan(&opts)
+    };
+    let off = run(Some(0))?;
+    assert!(off.fits && off.placement_supported, "{:?}", off.hints);
+    for (bad, size_text) in [(1u64, "1 B"), (511 << 20, "511 MiB")] {
+        let msg = match run(Some(bad)) {
+            Err(err) => format!("{err:#}"),
+            Ok(report) => {
+                assert!(!report.fits || !report.placement_supported, "inkling2_mini must refuse {bad}");
+                report.hints.iter().map(|h| format!("{}: {}", h.what, h.how)).collect::<Vec<_>>().join(" | ")
+            }
+        };
+        assert!(
+            msg.contains(size_text)
+                && msg.contains("HOST_CACHE_BYTES to at least 512 MiB")
+                && msg.contains("or to 0 to turn it off"),
+            "inkling2_mini bad={bad}: {msg}"
+        );
+    }
+    let at_min = run(Some(512 << 20))?;
+    assert!(at_min.fits && at_min.placement_supported, "{:?}", at_min.hints);
+    // Auto on a 1 GiB host cleanly disables the host tier instead of failing as undersized.
+    let mut small_opts = PlanOptions::default();
+    small_opts.placement = ExpertPlacement::Local;
+    small_opts.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+    let mut small_layout = cuteafd_loader_plan::plan::layout::LayoutOptions::default();
+    small_layout.host_memory = Some((1 << 30, 900 << 20));
+    small_layout.mimo_prefix_entries = 8;
+    small_layout.host_cache_bytes = None;
+    small_opts.layout = Some(small_layout);
+    let small_auto = input.plan(&small_opts)?;
+    assert_eq!(small_auto.host_budget_bytes, 0);
+    assert!(
+        small_auto.hints.iter().all(|h| !h.what.contains("can store nothing") && !h.what.contains("resolves to zero")),
+        "{:?}",
+        small_auto.hints
+    );
+    Ok(())
+}

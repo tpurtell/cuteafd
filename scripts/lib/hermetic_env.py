@@ -35,7 +35,7 @@ INHERITED = frozenset((
     # Limits the job set: hidden GPUs stay hidden, offline stays offline, and a child computes
     # with the same thread count (a different one can change floating-point bits).
     'CUDA_VISIBLE_DEVICES', 'NVIDIA_VISIBLE_DEVICES', 'HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE',
-    'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
+    'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'MKL_DOMAIN_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
     # The simulated machine a Rust test hands its Python helper (SimulatedHost::launcher_command):
     # sizes and device counts only. Without it a planner child measures the real host.
     'CUTEAFD_TEST_HOST',

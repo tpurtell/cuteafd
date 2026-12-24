@@ -222,6 +222,8 @@ impl<'w,'a> PairExecutor<'w,'a> {
         ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE verify already pending");
         let pass = SpecVerify::new(sequences, self.ranks[0].batch_limits(), pool)?;
         let mut guard = super::PairSubmission { owner: self, complete: false };
+        // Ends before `guard`, whose failure path drains the prefix copies (#1231).
+        let _step = crate::shared::prefix::copy_stream::engine_step();
         let pair = &mut *guard.owner;
         for rank in &pair.ranks { rank.draft_begin(0, pass.rows(), true)?; }
         let waves = pass.waves()?;

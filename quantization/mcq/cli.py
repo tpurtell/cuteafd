@@ -1,4 +1,7 @@
 """``python -m quantization.mcq {audit,corpus,probe,run,verify} --recipe RECIPE --root RUN_ROOT``
+and ``python -m quantization.mcq narrow --recipe NEW_RECIPE --root RUN_ROOT [--dry-run]``
+(convert a saved multi-package run into a strict subset-package resumable run without losing sealed layers or activations;
+dropped package outputs are renamed to ``<package>.dropped-<key>`` and still occupy disk space until removed manually with ``rm -rf``)
 and ``python -m quantization.mcq publish OUTPUT --repo ORG/NAME --baseline FILE --root RUN_ROOT/packages/NAME [--dry-run]``
 and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT/packages/NAME`` (the packet and the token-free Hub audit
 that ``mc_postpublish stage`` takes; see ``postpublish_inputs.py``)
@@ -511,6 +514,9 @@ def _pilot(adapter_class, source, recipe, layers):
     if type(layers) is not int or not 0 < layers < adapter.layers:
         raise ValueError(f"--layers must be between 1 and {adapter.layers - 1}: a pilot is shorter than "
                          f"the {adapter.layers}-layer decoder")
+    hook = getattr(adapter, "pilot_units", None)
+    if hook is not None:
+        return hook(layers)
     return adapter.units()[:1 + layers]
 
 
@@ -815,13 +821,18 @@ def _embed_width_map_owners(adapter, resolved, read_plan, *, plans=None):
 
 def _admit_memory(adapter, read_plan, profile, workers, device, budgets, *, plans=None, resolved=None):
     """Fail closed before anything is allocated: named memory owners, from geometry. Budgets are injectable."""
+    import torch
     from . import source as sourcing
     budgets = _budgets(profile, device) if budgets is None else budgets
     working = adapter.working_set(workers)
-    # Host owners: the prefetch RAM window, adapter host buffers, and any deferred exact tensors held until seal.
+    # Host owners: the prefetch RAM window, adapter host buffers, PyTorch's pinned staging cache retention,
+    # and any deferred exact tensors held until seal.
     host = dict(working.get("host") or {}, **(dict(prefetch=sourcing.default_ram_window(read_plan)) if read_plan else {}))
-    deferred = max((plan.deferred_exact_bytes() for plan in (plans or ()) if hasattr(plan, "deferred_exact_bytes")),
-                   default=0)
+    if host.get("record_staging", 0) > 0 and torch.device(device).type == "cuda":
+        # RecordStore staging buffers grow by powers of two (64 MiB..1 GiB) with pin_memory=True on CUDA;
+        # PyTorch's CachingHostAllocator retains freed smaller buckets across the process (~2x live total).
+        host["pinned_staging_cache"] = host["record_staging"]
+    deferred = sum(plan.deferred_exact_bytes() for plan in (plans or ()) if hasattr(plan, "deferred_exact_bytes"))
     if deferred:
         host["deferred_exact"] = deferred
     if resolved is not None and (resolved.embedding == "int8row" or resolved.quantized_vision):
@@ -836,6 +847,12 @@ def _admit_memory(adapter, read_plan, profile, workers, device, budgets, *, plan
                           device_free=budgets.get("device_free"), device_cap=budgets.get("device_cap"))
 
 
+def _dir_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(entry.stat().st_size for entry in path.rglob("*") if entry.is_file())
+
+
 def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, *, resolved=None):
     """Fail closed before the probe and layer 0: the memory and the disk peak. Returns the device bytes that
     Hessians may wait in, whether a layer's attention outputs fit in host memory, and whether the device can write a
@@ -845,8 +862,24 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
     free_bytes = (budgets or {}).get("disk_free") or {str(path): shutil.disk_usage(path).free
                                                       for path in (root, recipe.output)}
     committed, working = journal.committed(), adapter.working_set(workers)
+    root_disk = dict(working["disk"], prefetch=sourcing.default_disk_window(read_plan))
+    # On resume, durable cross-unit stores and the sealed activation edge already occupy space on ``root``;
+    # deduct their existing bytes so resume does not double-count them against ``disk_free``.
+    existing_stores = _dir_bytes(journal.root / "stores")
+    if existing_stores:
+        for key in sorted(root_disk):
+            if key in ("edge", "scratch", "prefetch"):
+                continue
+            deduct = min(root_disk[key], existing_stores)
+            root_disk[key] -= deduct
+            existing_stores -= deduct
+            if not existing_stores:
+                break
+    existing_edge = _dir_bytes(journal.root / "edge")
+    if existing_edge and "edge" in root_disk:
+        root_disk["edge"] = max(0, root_disk["edge"] - min(root_disk["edge"], existing_edge))
     disk = {str(recipe.output): dict(output=sum(plan.total_bytes for plan in plans) - sum(committed.values())),
-            str(root): dict(working["disk"], prefetch=sourcing.default_disk_window(read_plan))}
+            str(root): root_disk}
     if os.stat(root).st_dev == os.stat(recipe.output).st_dev:
         disk = {str(root): {**disk[str(recipe.output)], **disk[str(root)]}}
     for path, owners in disk.items():
@@ -854,12 +887,29 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
         if sum(owners.values()) > free:
             raise sourcing.InsufficientDisk(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
     spare = {row["pool"]: row["available"] - row["required"] for row in memory["pools"]}
-    in_memory = 0 < working.get("attention", 0) <= spare.pop("host RAM", 0)
+    in_memory = _attention_in_memory(memory, working)
+    spare.pop("host RAM", None)
     room, boundary = max(0, min(spare.values()) - UNPLANNED_BYTES), BOUNDARY_RECORDS * _record_bytes(adapter, working)
     beside = room >= boundary
     journal.event("admission", memory=memory, disk=disk, attention_in_memory=in_memory, boundary=boundary,
                   beside_encode=beside)
     return room - boundary * beside, in_memory, beside
+
+
+# Host RAM headroom reserved above base owners + attention store before enabling optional in-memory attention
+# memfd, covering Python/PyTorch/CUDA host runtime overhead and allocator fragmentation.
+ATTENTION_RAM_HEADROOM = 4 << 30
+
+
+def _attention_in_memory(memory, working) -> bool:
+    """Whether ``working['attention']`` fits cleanly in host RAM above base owners and runtime headroom."""
+    attention = working.get("attention", 0)
+    if attention <= 0:
+        return False
+    host_pool = next((row for row in memory["pools"] if row["pool"] == "host RAM"), None)
+    if host_pool is None:
+        return False
+    return host_pool["required"] + attention + ATTENTION_RAM_HEADROOM <= host_pool["available"]
 
 
 FITQ2_RECEIPT = "verify-fitq2.json"      # under a package's receipts: the run's verify-fitq2 report
@@ -1008,8 +1058,20 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     probes = [torch.as_tensor(ids) for ids in adapter.probes(_records(root, recipe, "heldout")[0])]
     carried = heldout.Carried(adapter_class(source, probes, units=scope, **_options(recipe)), journal, root / "heldout",
                               device)
+    if journal.sealed:
+        # Re-run idempotent post-seal cleanup before disk admission so a kill between seal and on_sealed
+        # never strands persistent loop/topk stores on disk.
+        on_sealed = getattr(adapter, "on_sealed", None)
+        if on_sealed is not None:
+            for sealed_unit in journal.sealed:
+                on_sealed(sealed_unit, calibrate.UnitContext(
+                    sealed_unit, torch.device(device), None, None,
+                    persistent=lambda name: journal.root / "stores" / name))
+        carried.cleanup_sealed(journal.sealed, journal.edge_unit)
 
     def seal(unit):
+        if getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit):
+            return
         for sink in sinks.values():
             sink.seal(unit)
         if unit in carried.first:
@@ -1128,11 +1190,497 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
     return report
 
 
+_MIX_NUMERIC_FILES = frozenset({"allocate.py", "predict.py", "distortion.py", "fitq2_distortion.json"})
+_FIXED_RECIPE_KEYS = ("adapter", "core_widths", "panel_revision", "activations", "long_context",
+                      "refit_scales", "core_code", "width_map_canonical_sha256", "pins", "units")
+_PACKAGE_RECIPE_KEYS = frozenset({"codebooks", "expert_bits", "expert_widths", "expert_target"})
+
+
+def _recipe_package_specs(recipe_id):
+    """Canonical per-package specification tuples from ``identity['recipe']``."""
+    if recipe_id.get("width_map_canonical_sha256") is not None:
+        return [("width_map", recipe_id["width_map_canonical_sha256"])]
+    if recipe_id.get("core_code") is not None:
+        if "expert_widths" in recipe_id:
+            widths = recipe_id["expert_widths"]
+            targets = recipe_id["expert_target"]
+            if not isinstance(targets, list):
+                targets = [targets] * len(widths)
+            if len(widths) != len(targets):
+                raise ValueError("saved recipe expert_widths and expert_target lengths disagree")
+            return [("fitq2", tuple(w), t) for w, t in zip(widths, targets)]
+        bits = recipe_id["expert_bits"]
+        return [("fitq2", (bits,), bits)]
+    specs = []
+    for entry in recipe_id["codebooks"]:
+        cb, eb = (entry, recipe_id["expert_bits"]) if isinstance(entry, str) else (entry["codebook"], entry["expert_bits"])
+        if "expert_widths" in recipe_id:
+            for pair in recipe_id["expert_widths"]:
+                specs.append((cb, tuple(pair), recipe_id["expert_target"]))
+        else:
+            specs.append((cb, (eb,), eb))
+    return specs
+
+
+def _group_package_files(planned, *, corrupt_error):
+    """Map package directory name -> ordered planned relative file paths, refusing unsafe paths."""
+    grouped = {}
+    for rel in planned:
+        if not isinstance(rel, str) or "/" not in rel:
+            raise corrupt_error(f"invalid planned file path in journal: {rel!r}")
+        pkg = rel.split("/", 1)[0]
+        if not pkg or pkg in (".", "..") or ".." in Path(rel).parts or Path(rel).is_absolute():
+            raise corrupt_error(f"unsafe planned file path in journal: {rel!r}")
+        grouped.setdefault(pkg, []).append(rel)
+    return grouped
+
+
+def _verify_segment(output_dir, name, segment, *, corrupt_error):
+    """Verify one committed output segment's XXH3 digest (matching ``Journal._check_segment``)."""
+    import xxhash
+    if (not isinstance(segment, dict) or type(segment.get("start")) is not int
+            or type(segment.get("committed")) is not int or not isinstance(segment.get("xxh3_128"), str)
+            or segment["start"] < 0 or segment["committed"] < segment["start"]):
+        raise corrupt_error(f"malformed segment record for {name}")
+    path = output_dir / name
+    if not path.is_file():
+        raise corrupt_error(f"committed output file is missing: {name}")
+    state, offset = xxhash.xxh3_128(), segment["start"]
+    with path.open("rb") as file:
+        file.seek(offset)
+        while offset < segment["committed"]:
+            block = file.read(min(8 << 20, segment["committed"] - offset))
+            if not block:
+                break
+            state.update(block)
+            offset += len(block)
+    if offset != segment["committed"] or state.hexdigest() != segment["xxh3_128"]:
+        raise corrupt_error(f"committed bytes of {name} differ from the journal")
+
+
+def _load_json_dict(path, label, *, corrupt_error):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise corrupt_error(f"{label} is missing or unreadable: {path}") from error
+    if not isinstance(data, dict):
+        raise corrupt_error(f"{label} is not a JSON object: {path}")
+    return data
+
+
+def _verify_backup_dir(backup_dir, *, corrupt_error):
+    """Load and validate ``narrow.json`` inside a ``narrow-backup-*`` directory."""
+    meta = _load_json_dict(backup_dir / "narrow.json", f"{backup_dir.name}/narrow.json", corrupt_error=corrupt_error)
+    if (meta.get("schema") != "mcq-narrow-v1" or not isinstance(meta.get("old_key"), str)
+            or not isinstance(meta.get("new_key"), str) or not isinstance(meta.get("completed"), bool)):
+        raise corrupt_error(f"malformed narrow backup metadata: {backup_dir / 'narrow.json'}")
+    return meta
+
+
+def _write_backup_dir(journal_root, backup_dir, *, saved, frontier, loaded_layers, old_key, new_key,
+                      kept_packages, dropped_packages):
+    """Atomically create ``backup_dir`` holding original journal metadata only (never ``stores/`` or ``edge/``)."""
+    from . import journal as journaling
+    tmp_dir = journal_root / f".{backup_dir.name}.partial"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    try:
+        (tmp_dir / "layers").mkdir(parents=True)
+        journaling.atomic_json(tmp_dir / "identity.json", saved)
+        journaling.atomic_json(tmp_dir / "frontier.json", frontier)
+        for layer_path, layer in loaded_layers:
+            journaling.atomic_json(tmp_dir / "layers" / layer_path.name, layer)
+        journaling.atomic_json(tmp_dir / "narrow.json", dict(
+            schema="mcq-narrow-v1",
+            old_key=old_key,
+            new_key=new_key,
+            kept_packages=list(kept_packages),
+            dropped_packages=list(dropped_packages),
+            completed=False,
+        ))
+        journaling.fsync_directory(tmp_dir)
+        os.rename(tmp_dir, backup_dir)
+        journaling.fsync_directory(journal_root)
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _rename_path(src, dst):
+    """Atomically rename ``src`` to ``dst`` (same filesystem) and fsync affected parent directories."""
+    from . import journal as journaling
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(src, dst)
+    journaling.fsync_directory(dst.parent)
+    if src.parent != dst.parent:
+        journaling.fsync_directory(src.parent)
+
+
+def narrow(recipe, root, *, layers=None, dry_run=False):
+    """Convert an interrupted multi-package run root into a strict subset-package resumable run.
+
+    Acquires an exclusive non-blocking lock on the output and journal directories (refusing any active encode),
+    verifies that ``recipe`` matches the saved run's numeric identity in every field except dropping one or
+    more packages, validates every sealed layer manifest and surviving committed output segment, saves an
+    untouched backup of the original journal metadata (never copying ``stores/`` or ``edge/``), atomically
+    rewrites ``journal/{layers/*,frontier,identity}.json`` in a crash-resumable order, and only afterward
+    non-destructively renames dropped package outputs (to ``<package>.dropped-<key>``, which still occupies
+    disk space until removed manually with ``rm -rf``), metrics, and stale ``probe.json``.
+    """
+    from . import adapters, journal as journaling
+    root = Path(root).resolve()
+    journal_root = root / "journal"
+    if not journal_root.is_dir():
+        raise journaling.JournalCorrupt(f"no journal directory under {root}")
+    if (root / "run.json").exists():
+        raise ValueError(f"refusing to narrow a finished run: {root / 'run.json'} already exists")
+    if not (root / "corpus/manifest.json").is_file():
+        raise journaling.JournalCorrupt(f"prepared corpus manifest is missing: {root / 'corpus/manifest.json'}")
+    if not (journal_root / "identity.json").is_file():
+        raise journaling.JournalCorrupt(f"saved journal identity is missing: {journal_root / 'identity.json'}")
+    if not (journal_root / "frontier.json").is_file():
+        raise journaling.JournalCorrupt(f"cannot narrow an unsealed journal: {journal_root / 'frontier.json'} is missing")
+
+    adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
+    scope = _pilot(adapter_class, source, recipe, layers)
+    resolved = _resolve_width_map(recipe, adapter_class, source)
+    adapter = adapter_class(source, [], units=scope, **_options(recipe))
+    adapter.audit()
+    rows = packages(recipe, source, root, resolved=resolved, adapter=adapter)
+    codecs = {row.codebook: row.codec(recipe.refit_scales) for row in rows}
+    plans, splits = _package_plans(recipe, adapter_class, source, adapter, scope, rows, codecs, resolved=resolved)
+    new_identity = _identity(recipe, root, source, adapter, units=adapter.units())
+    new_key = journaling.digest(new_identity)
+    new_files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.name].files]
+    new_file_set = set(new_files)
+
+    output_dir = recipe.output.resolve()
+    with ExitStack() as locks:
+        # Exclusive non-blocking locks: refuse if any active encode/verify/publish holds LOCK_SH on output
+        # or if another narrow holds LOCK_EX on journal_root.
+        locks.enter_context(package_fence(journal_root, cleanup=True))
+        if output_dir.exists():
+            locks.enter_context(package_fence(output_dir, cleanup=True))
+        elif output_dir.parent.exists():
+            locks.enter_context(package_fence(output_dir.parent, cleanup=True))
+
+        # Re-check finished state inside the exclusive lock to close the TOCTOU window where an encode
+        # finishes and writes run.json while narrow is computing identity and file plans.
+        if (root / "run.json").exists():
+            raise ValueError(f"refusing to narrow a finished run: {root / 'run.json'} already exists")
+
+        # Check for an interrupted narrow transition via its saved journal-metadata backup.
+        pending_backups = []
+        for cand in sorted(journal_root.glob("narrow-backup-*")):
+            if not cand.is_dir():
+                continue
+            meta = _verify_backup_dir(cand, corrupt_error=journaling.JournalCorrupt)
+            if not meta["completed"]:
+                pending_backups.append((cand, meta))
+        if len(pending_backups) > 1:
+            raise journaling.JournalCorrupt(
+                f"multiple interrupted narrow backups exist under {journal_root}: {[p.name for p, _ in pending_backups]}")
+
+        resuming = bool(pending_backups)
+        if resuming:
+            backup_dir, pending_meta = pending_backups[0]
+            if pending_meta["new_key"] != new_key:
+                raise journaling.IdentityMismatch(
+                    f"an interrupted narrow toward {pending_meta['new_key']} is in progress in {backup_dir}; "
+                    "re-run narrow with that recipe only if no encode has run since the interruption; "
+                    "if an encode has already continued, inspect the live journal and move or remove the stale "
+                    f"backup directory ({backup_dir}) once verified rather than restoring it")
+            source_journal = backup_dir
+        else:
+            backup_dir = None
+            source_journal = journal_root
+
+        saved = _load_json_dict(source_journal / "identity.json", "identity.json",
+                                corrupt_error=journaling.JournalCorrupt)
+        old_identity = saved.get("identity")
+        old_key = saved.get("key")
+        old_files = saved.get("files")
+        if (saved.get("schema") != journaling.SCHEMA or not isinstance(old_identity, dict)
+                or not isinstance(old_key, str) or old_key != journaling.digest(old_identity)
+                or not isinstance(old_files, list) or not old_files):
+            raise journaling.JournalCorrupt("saved identity.json is malformed or inconsistent")
+        if resuming and old_key != pending_meta["old_key"]:
+            raise journaling.JournalCorrupt("narrow backup metadata disagrees with backup identity.json")
+        if not resuming:
+            backup_dir = journal_root / f"narrow-backup-{old_key[:12]}"
+            if backup_dir.exists():
+                raise ValueError(f"refusing to clobber existing narrow backup: {backup_dir}")
+
+        for field_name in ("schema", "source", "corpus", "fork", "contract"):
+            if old_identity.get(field_name) != new_identity.get(field_name):
+                raise journaling.IdentityMismatch(
+                    f"new recipe differs from saved run in {field_name!r}")
+
+        old_nf, new_nf = old_identity.get("numeric_files"), new_identity.get("numeric_files")
+        if not isinstance(old_nf, dict) or not isinstance(new_nf, dict):
+            raise journaling.JournalCorrupt("saved identity.json has invalid numeric_files")
+        added_nf = set(new_nf) - set(old_nf)
+        dropped_nf = set(old_nf) - set(new_nf)
+        if added_nf or not (dropped_nf <= _MIX_NUMERIC_FILES):
+            raise journaling.IdentityMismatch(
+                f"numeric_files differ beyond dropping mix files: added={sorted(added_nf)} "
+                f"dropped={sorted(dropped_nf)}")
+        changed_nf = [name for name in new_nf if old_nf[name] != new_nf[name]]
+        if changed_nf:
+            raise journaling.IdentityMismatch(
+                f"numeric_files changed since the saved run: {sorted(changed_nf)}")
+
+        old_rec, new_rec = old_identity.get("recipe"), new_identity.get("recipe")
+        if not isinstance(old_rec, dict) or not isinstance(new_rec, dict):
+            raise journaling.JournalCorrupt("saved identity.json has invalid recipe")
+        for key in _FIXED_RECIPE_KEYS:
+            if old_rec.get(key) != new_rec.get(key):
+                raise journaling.IdentityMismatch(
+                    f"new recipe differs from saved run in recipe.{key}: {new_rec.get(key)!r} != {old_rec.get(key)!r}")
+        for key in sorted((set(old_rec) | set(new_rec)) - set(_FIXED_RECIPE_KEYS) - _PACKAGE_RECIPE_KEYS):
+            if old_rec.get(key) != new_rec.get(key):
+                raise journaling.IdentityMismatch(
+                    f"new recipe differs from saved run in recipe.{key}: {new_rec.get(key)!r} != {old_rec.get(key)!r}")
+
+        old_specs = _recipe_package_specs(old_rec)
+        new_specs = _recipe_package_specs(new_rec)
+        if not new_specs or not (set(new_specs) < set(old_specs)):
+            raise journaling.IdentityMismatch(
+                f"new recipe packages {new_specs} must be a non-empty strict subset of saved packages {old_specs}")
+
+        old_by_pkg = _group_package_files(old_files, corrupt_error=journaling.JournalCorrupt)
+        new_by_pkg = _group_package_files(new_files, corrupt_error=journaling.JournalCorrupt)
+        if not new_by_pkg or not (set(new_by_pkg) < set(old_by_pkg)):
+            raise journaling.IdentityMismatch(
+                f"new recipe package directories {sorted(new_by_pkg)} must be a non-empty strict subset of "
+                f"saved packages {sorted(old_by_pkg)}")
+        for pkg, pkg_files in new_by_pkg.items():
+            if pkg_files != old_by_pkg[pkg]:
+                raise journaling.IdentityMismatch(
+                    f"surviving package {pkg!r} file plan differs from the saved journal")
+        dropped_pkgs = [pkg for pkg in old_by_pkg if pkg not in new_by_pkg]
+
+        frontier = _load_json_dict(source_journal / "frontier.json", "frontier.json",
+                                   corrupt_error=journaling.JournalCorrupt)
+        if frontier.get("key") != old_key:
+            raise journaling.IdentityMismatch("frontier.json belongs to a different numeric identity")
+        sealed_units = frontier.get("units")
+        if (not isinstance(sealed_units, list) or not sealed_units
+                or not all(isinstance(u, str) for u in sealed_units)
+                or adapter.units()[:len(sealed_units)] != sealed_units):
+            raise journaling.JournalCorrupt("frontier.json has empty or invalid sealed units")
+        frontier_files = frontier.get("files")
+        if (not isinstance(frontier_files, dict) or set(frontier_files) != set(old_files)
+                or not all(type(v) is int and v >= 0 for v in frontier_files.values())):
+            raise journaling.JournalCorrupt("frontier.json files do not match the saved file plan")
+
+        layers_dir = journal_root / "layers"
+        source_layers_dir = source_journal / "layers"
+        if not layers_dir.is_dir() or not source_layers_dir.is_dir():
+            raise journaling.JournalCorrupt("journal layers directory is missing")
+        loaded_layers = []
+        for ordinal, unit in enumerate(sealed_units):
+            src_layer_path = source_layers_dir / f"{ordinal:05d}.json"
+            layer = _load_json_dict(src_layer_path, f"layers/{ordinal:05d}.json",
+                                    corrupt_error=journaling.JournalCorrupt)
+            if (layer.get("key") != old_key or layer.get("unit") != unit or layer.get("ordinal") != ordinal
+                    or not isinstance(layer.get("files"), dict) or not (set(layer["files"]) <= set(old_files))):
+                raise journaling.JournalCorrupt(
+                    f"layer manifest {src_layer_path.name} disagrees with saved identity or frontier")
+            loaded_layers.append((layers_dir / f"{ordinal:05d}.json", layer))
+        last_layer = loaded_layers[-1][1]
+        if last_layer.get("chain") != frontier.get("chain"):
+            raise journaling.JournalCorrupt("last layer manifest chain disagrees with frontier.json")
+
+        # Compute exact target journal documents; when resuming an interrupted narrow, verify every live
+        # journal file matches either its original backup state or its expected narrowed state.
+        target_layers = [
+            (layer_path, dict(layer, key=new_key, files={n: s for n, s in layer["files"].items() if n in new_file_set}))
+            for layer_path, layer in loaded_layers
+        ]
+        target_frontier = dict(frontier, key=new_key, files={name: frontier_files[name] for name in new_files})
+        target_identity = dict(schema=journaling.SCHEMA, key=new_key, identity=new_identity, files=new_files)
+
+        live_identity = _load_json_dict(journal_root / "identity.json", "live identity.json",
+                                        corrupt_error=journaling.JournalCorrupt)
+        live_frontier = _load_json_dict(journal_root / "frontier.json", "live frontier.json",
+                                        corrupt_error=journaling.JournalCorrupt)
+        live_layers = []
+        if resuming:
+            stale_hint = (
+                f" (an encode may have continued past the interrupted narrow in {backup_dir}; "
+                "inspect the live journal and move or remove the stale backup directory once verified "
+                "rather than restoring it)"
+            )
+            if live_identity not in (saved, target_identity):
+                raise journaling.JournalCorrupt(
+                    f"live identity.json matches neither original backup nor target narrow{stale_hint}")
+            if live_frontier not in (frontier, target_frontier):
+                raise journaling.JournalCorrupt(
+                    f"live frontier.json matches neither original backup nor target narrow{stale_hint}")
+            for (layer_path, orig_layer), (_, tgt_layer) in zip(loaded_layers, target_layers):
+                live_layer = _load_json_dict(layer_path, f"live layers/{layer_path.name}",
+                                             corrupt_error=journaling.JournalCorrupt)
+                if live_layer not in (orig_layer, tgt_layer):
+                    raise journaling.JournalCorrupt(
+                        f"live {layer_path.name} matches neither original backup nor target narrow{stale_hint}")
+                live_layers.append(live_layer)
+        else:
+            live_layers = [layer for _, layer in loaded_layers]
+
+        edge_unit = frontier.get("edge")
+        if edge_unit is not None:
+            if not isinstance(edge_unit, str):
+                raise journaling.JournalCorrupt("frontier.json edge is not a string")
+            edge_index = journal_root / "edge" / journaling.Journal._edge_name(edge_unit) / "index.json"
+            if not edge_index.is_file():
+                raise journaling.JournalCorrupt(f"committed activation edge index is missing: {edge_index}")
+
+        # Verify surviving output files exist, meet committed length, and pass last-layer XXH3 checks.
+        for name in new_files:
+            committed = frontier_files[name]
+            path = output_dir / name
+            if not path.exists():
+                if committed:
+                    raise journaling.JournalCorrupt(f"committed surviving output file is missing: {name}")
+                continue
+            size = path.stat().st_size
+            if size < committed:
+                raise journaling.JournalCorrupt(
+                    f"surviving output file {name} is shorter ({size}) than committed length ({committed})")
+        for name, segment in last_layer["files"].items():
+            if name in new_file_set:
+                _verify_segment(output_dir, name, segment, corrupt_error=journaling.JournalCorrupt)
+
+        # Verify surviving packages' per-unit metrics are intact.
+        is_forward_only = getattr(adapter, "is_forward_only", lambda u: False)
+        for pkg in new_by_pkg:
+            pkg_metrics = journal_root / "metrics" / pkg
+            for unit in sealed_units:
+                if is_forward_only(unit):
+                    continue
+                if recipe.is_fitq2:
+                    _load_json_dict(pkg_metrics / f"{unit}.fitq2.json", f"metrics/{pkg}/{unit}.fitq2.json",
+                                    corrupt_error=journaling.JournalCorrupt)
+                elif splits.get(pkg) is not None:
+                    if not (pkg_metrics / f"{unit}.json").is_file():
+                        raise journaling.JournalCorrupt(f"surviving mix metrics missing: metrics/{pkg}/{unit}.json")
+
+        # Plan non-destructive renames for dropped packages, their metrics/receipts, and stale probe.json.
+        tag = f"dropped-{old_key[:12]}"
+        candidate_renames = []
+        for pkg in dropped_pkgs:
+            candidate_renames.append((output_dir / pkg, output_dir / f"{pkg}.{tag}"))
+            candidate_renames.append((journal_root / "metrics" / pkg, backup_dir / "metrics" / pkg))
+            candidate_renames.append((root / "packages" / pkg, backup_dir / "packages" / pkg))
+        candidate_renames.append((root / "probe.json", backup_dir / "probe.json"))
+
+        planned_renames = []
+        for src, dst in candidate_renames:
+            if src.exists() and dst.exists():
+                raise ValueError(f"refusing to clobber existing dropped backup path: {dst}")
+            if not resuming and dst.exists():
+                raise ValueError(f"refusing to clobber existing dropped backup path: {dst}")
+            if src.exists() or (resuming and dst.exists()):
+                planned_renames.append((src, dst))
+
+        dropped_output_dirs = [
+            dst for src, dst in planned_renames if src.parent == output_dir and dst.parent == output_dir
+        ]
+        disk_space_note = None
+        if dropped_output_dirs:
+            rm_cmd = " ".join(shlex.quote(str(path)) for path in dropped_output_dirs)
+            verb = "will still occupy" if dry_run else "still occupy"
+            disk_space_note = (
+                f"renamed dropped package directories {verb} disk space; once verified, "
+                f"reclaim space manually with: rm -rf {rm_cmd}"
+            )
+
+        report = dict(
+            status="dry-run" if dry_run else "narrowed",
+            root=str(root),
+            output=str(output_dir),
+            old_key=old_key,
+            new_key=new_key,
+            sealed_units=len(sealed_units),
+            last_unit=sealed_units[-1],
+            kept_packages=list(new_by_pkg),
+            dropped_packages=dropped_pkgs,
+            backup_dir=str(backup_dir),
+            renamed_paths=[dict(src=str(src), dst=str(dst)) for src, dst in planned_renames],
+            resumed=resuming,
+        )
+        if disk_space_note is not None:
+            report["disk_space_note"] = disk_space_note
+        if dry_run:
+            return report
+
+        # 1. Save untouched backup of original journal metadata before modifying any live file.
+        if not resuming:
+            _write_backup_dir(
+                journal_root, backup_dir,
+                saved=saved, frontier=frontier, loaded_layers=loaded_layers,
+                old_key=old_key, new_key=new_key, kept_packages=list(new_by_pkg), dropped_packages=dropped_pkgs,
+            )
+
+        # 2. Rewrite all live journal manifests atomically BEFORE renaming any dropped package or metrics.
+        keep_layer_names = set()
+        for (layer_path, tgt_layer), cur_layer in zip(target_layers, live_layers):
+            keep_layer_names.add(layer_path.name)
+            if cur_layer != tgt_layer:
+                journaling.atomic_json(layer_path, tgt_layer)
+        removed_stray = False
+        for stray in layers_dir.iterdir():
+            if stray.name not in keep_layer_names:
+                stray.unlink()
+                removed_stray = True
+        if removed_stray:
+            journaling.fsync_directory(layers_dir)
+        if live_frontier != target_frontier:
+            journaling.atomic_json(journal_root / "frontier.json", target_frontier)
+        if live_identity != target_identity:
+            journaling.atomic_json(journal_root / "identity.json", target_identity)
+
+        # 3. Non-destructively rename dropped package outputs, metrics, receipts, and stale probe.json.
+        for src, dst in planned_renames:
+            if src.exists():
+                _rename_path(src, dst)
+
+        with (journal_root / "events.jsonl").open("a") as events:
+            events.write(journaling.canonical(dict(
+                event="narrow",
+                time=time.time(),
+                old_key=old_key,
+                new_key=new_key,
+                sealed_units=len(sealed_units),
+                kept_packages=list(new_by_pkg),
+                dropped_packages=dropped_pkgs,
+                backup_dir=str(backup_dir),
+                renamed_paths=report["renamed_paths"],
+                resumed=resuming,
+            )) + "\n")
+            events.flush()
+            os.fsync(events.fileno())
+
+        # 4. Mark backup transition complete last (any earlier crash remains resumable via mcq narrow).
+        journaling.atomic_json(backup_dir / "narrow.json", dict(
+            schema="mcq-narrow-v1",
+            old_key=old_key,
+            new_key=new_key,
+            kept_packages=list(new_by_pkg),
+            dropped_packages=dropped_pkgs,
+            renamed_paths=report["renamed_paths"],
+            completed=True,
+        ))
+        if disk_space_note is not None:
+            print(f"mcq narrow: {disk_space_note}", file=sys.stderr, flush=True)
+        return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m quantization.mcq", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("audit", "corpus", "fitq2-card", "postpublish-inputs", "probe", "publish",
-                                            "release", "run", "verify", "verify-fitq2"))
+    parser.add_argument("command", choices=("audit", "corpus", "fitq2-card", "narrow", "postpublish-inputs", "probe",
+                                            "publish", "release", "run", "verify", "verify-fitq2"))
     parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
     parser.add_argument("--width-map", type=Path,
                         help="audit, probe, run: FITQ 2.0 qf-widthmap/1 JSON width map")
@@ -1148,7 +1696,7 @@ def main(argv=None):
     parser.add_argument("--gpu-share", type=float, default=profiles.GPU_SHARE,
                         help="probe, run, verify: this process's share of the card's memory (default %(default)s); "
                              "on a GB10 of the unified memory")
-    parser.add_argument("--layers", type=int, help="audit, run, verify: a pilot of the embedding and the first N layers")
+    parser.add_argument("--layers", type=int, help="audit, narrow, run, verify: a pilot of the embedding and the first N layers")
     parser.add_argument("--panel", type=Path, help="corpus: the pinned panel dataset snapshot")
     parser.add_argument("--workers", type=int, help="probe, run: expert slot workers (default: the memory profile's)")
     parser.add_argument("--codebook", help="verify: the package to check, by codebook (needed when the recipe "
@@ -1169,7 +1717,8 @@ def main(argv=None):
                              help="publish: original Panel v5 receipts directory (complete.json or run.json, and packages/)")
     publication.add_argument("--baseline", type=Path, help="publish: the package's sha256sum baseline file; verify: record the package inventory from it")
     publication.add_argument("--dry-run", action="store_true",
-                             help="publish: print files, sizes and batches only; release: print the plan only")
+                             help="narrow: validate and report without modifying disk state; "
+                                  "publish: print files, sizes and batches only; release: print the plan only")
     hub_lfs.add_arguments(publication)
     publication.add_argument("--package", help="release: the package to release, by name (run.json)")
     publication.add_argument("--card", type=Path, help="release: the approved model card, installed as README.md; "
@@ -1229,6 +1778,10 @@ def main(argv=None):
     if args.recipe is None:
         parser.error(f"{args.command} needs --recipe")
     recipe = Recipe.load(args.recipe) if args.width_map is None else Recipe.load(args.recipe, width_map=args.width_map)
+    if args.command == "narrow":
+        result = narrow(recipe, args.root, layers=args.layers, dry_run=args.dry_run)
+        print(json.dumps(result, sort_keys=True), flush=True)
+        return
     args.root.mkdir(parents=True, exist_ok=True)
     if args.command == "corpus":
         if args.panel is None:

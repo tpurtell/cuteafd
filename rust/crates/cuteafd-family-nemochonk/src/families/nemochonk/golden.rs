@@ -2823,7 +2823,7 @@ mod tests {
     #[ignore = "requires installed Nano MTP snapshot, K1 manifest and prompts, no CUDA"]
     fn nano_i8_draft_preflight() -> Result<()> {
         for hosted in [false, true] {
-            with_kv_request(KvMode::I8Draft { hosted }, |_, _| Ok(()))?;
+            with_kv_request(KvMode::I8Draft { hosted, flash: false }, |_, _| Ok(()))?;
         }
         Ok(())
     }
@@ -2831,17 +2831,38 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA, Nano MTP snapshot, K1 package and golden prompts"]
     fn device_i8_draft_cache_exact() -> Result<()> {
-        i8_draft_cache_exact(false)
+        i8_draft_cache_exact(false, false)
     }
 
     #[test]
     #[ignore = "requires CUDA, Nano MTP snapshot, K1 package, host cache and golden prompts"]
     fn host_i8_draft_cache_exact() -> Result<()> {
-        i8_draft_cache_exact(true)
+        i8_draft_cache_exact(true, false)
     }
 
-    fn i8_draft_cache_exact(hosted: bool) -> Result<()> {
-        with_kv_runtime(KvMode::I8Draft { hosted }, |harness, prompts| {
+    #[test]
+    #[ignore = "requires installed Flash MTP snapshot, K1 manifest and prompts, no CUDA"]
+    fn flash_i8_draft_preflight() -> Result<()> {
+        for hosted in [false, true] {
+            with_kv_request(KvMode::I8Draft { hosted, flash: true }, |_, _| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, Flash TP1 MTP package and two live Spark workers"]
+    fn flash_device_i8_draft_cache_exact() -> Result<()> {
+        i8_draft_cache_exact(false, true)
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, Flash TP1 MTP package, host cache and two live Spark workers"]
+    fn flash_host_i8_draft_cache_exact() -> Result<()> {
+        i8_draft_cache_exact(true, true)
+    }
+
+    fn i8_draft_cache_exact(hosted: bool, flash: bool) -> Result<()> {
+        with_kv_runtime(KvMode::I8Draft { hosted, flash }, |harness, prompts| {
             let shape = harness.adapter.shape();
             ensure!(shape.kv.dsa == target_layout()?, "unexpected MTP target layout");
             ensure!(shape.kv.draft == cuteafd_core::GqaPlaneKvLayout::I8);
@@ -2939,7 +2960,7 @@ mod tests {
     enum KvMode {
         Flash { hosted: bool },
         Target { hosted: bool },
-        I8Draft { hosted: bool },
+        I8Draft { hosted: bool, flash: bool },
     }
 
     fn with_kv_runtime(
@@ -3007,27 +3028,31 @@ mod tests {
             "expected text-only model with two cache slots and a 2200-token window"
         );
         // Only these ignored tests override public resolution for integer KV.
-        if matches!(mode, KvMode::Flash { .. }) {
+        if matches!(mode, KvMode::Flash { .. } | KvMode::I8Draft { flash: true, .. }) {
             ensure!(cfg.n_heads == 32 && args.peers.len() == 2 && resolved.ranks() == 1,
                 "Flash requires TP1 and two Spark workers");
-            ensure!(resolved.mtp == 0 && !matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8),
-                "Flash cache test requires K1 or BMS with MTP off");
         } else {
             ensure!(cfg.n_heads == 16 && args.peers.is_empty(), "expected local Nano");
         }
         let hosted = match mode {
-            KvMode::Flash { hosted } => hosted,
+            KvMode::Flash { hosted } => {
+                ensure!(resolved.mtp == 0 && !matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8),
+                    "Flash cache test requires K1 or BMS with MTP off");
+                hosted
+            }
             KvMode::Target { hosted } => {
                 ensure!(resolved.mtp == 0, "target-only tests require MTP off");
                 ensure!(!hosted || layout.bms_layout().is_some(), "target-only host promotion requires BMS");
                 hosted
             }
-            KvMode::I8Draft { hosted } => {
-                ensure!(
-                    super::super::programs::NANO_I8_DRAFT_TARGETS.contains(&layout)
-                        && resolved.mtp == SPEC_QUALIFICATION_MTP_DEPTH,
-                    "expected FP8 or K1 target with depth-three native MTP"
-                );
+            KvMode::I8Draft { hosted, flash } => {
+                ensure!(resolved.mtp == SPEC_QUALIFICATION_MTP_DEPTH, "expected depth-three native MTP");
+                if flash {
+                    ensure!(layout == GqaRowServingLayout::I8, "expected i8 Flash target");
+                } else {
+                    ensure!(super::super::programs::NANO_I8_DRAFT_TARGETS.contains(&layout),
+                        "expected FP8 or K1 Nano target");
+                }
                 resolved.kv.draft = cuteafd_core::GqaPlaneKvLayout::I8;
                 hosted
             }

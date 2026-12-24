@@ -11,7 +11,8 @@ use cuteafd_loader_placement::{
     formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms},
     plan::{
         fitq_decode::{self, RoutedPrograms},
-        fitq_prefill::{self, Policy, Request, ROUTED_DECODE_ROWS},
+        fitq_prefill::{Policy, Request, ROUTED_DECODE_ROWS},
+        fitq_programs::Int8Programs,
     },
     serving_capacity::{exl3_workspace_bytes, Exl3Epilogue},
 };
@@ -97,27 +98,34 @@ pub fn pkg_root_has_spark_layouts(pkg_root: &Path, spark_world: usize) -> Result
 /// broken: it is refused, so that it does not prefill in 16 bits unnoticed.
 pub fn bank_ships_a8(prefill: Request, dirs: impl Iterator<Item = PathBuf>, capacities: &[u32]) -> Result<bool> {
     if prefill.routed() == Request::Exact { return Ok(false); }
-    let mut programs = Vec::new();
-    for dir in dirs { programs.extend(a8_programs(&dir, capacities)?); }
-    if programs.iter().all(|(_, installed)| !installed) { return Ok(false); }
-    if let Some((missing, _)) = programs.iter().find(|(_, installed)| !installed) {
-        anyhow::bail!("this build has only some of the INT8 prefill programs it needs: {} is missing; {}=exact prefills \
-            in 16 bits", missing.display(), fitq_prefill::KEY);
+    let mut programs = Int8Programs::default();
+    for dir in dirs {
+        for c in capacities.iter().filter(|&&c| c > ROUTED_DECODE_ROWS) {
+            let path = dir.join(format!("m{c}-a8/v41_exl3.json"));
+            if path.try_exists().with_context(|| path.display().to_string())? {
+                programs.found();
+            } else {
+                programs.missing(path.display().to_string());
+            }
+        }
     }
-    Ok(true)
+    programs.prefill()
 }
 
-/// The INT8 program of every prefill capacity in a rank layout, and whether it is installed.
-fn a8_programs(layout_root: &Path, capacities: &[u32]) -> Result<Vec<(PathBuf, bool)>> {
-    capacities
-        .iter()
-        .filter(|&&c| c > ROUTED_DECODE_ROWS)
-        .map(|c| {
-            let path = layout_root.join(format!("m{c}-a8/v41_exl3.json"));
-            let installed = path.try_exists().with_context(|| path.display().to_string())?;
-            Ok((path, installed))
-        })
-        .collect()
+/// The INT8 decode programs of these capacities ([`fitq_decode::ROUTED_CAPACITIES`]) in the cards' layout.
+pub fn bank_a8_decode(layout_root: &Path, capacities: &[u32]) -> Result<Int8Programs> {
+    let mut programs = Int8Programs::default();
+    let mut missing = Vec::new();
+    for capacity in capacities {
+        let path = layout_root.join(format!("m{capacity}-a8-decode/v41_exl3.json"));
+        if path.try_exists().with_context(|| path.display().to_string())? {
+            programs.found();
+        } else {
+            missing.push(path.display().to_string());
+        }
+    }
+    if !missing.is_empty() { programs.missing(format!("no INT8 decode program for the experts: {}", missing.join(", "))); }
+    Ok(programs)
 }
 
 /// The manifests an executor of `capacities` binds from one installed rank layout.
@@ -397,7 +405,7 @@ fn ensure_no_segments_program(dir: &Path) -> Result<()> {
 pub enum OfflineRecipe {
     /// An SM120 pair program; `k4` is `[4, q4k6]`.
     RtxPair { k4: bool },
-    /// An SM121 pair program in 16 bits. Its buffers do not depend on the pair; `[4, q4k6]` has none in this layout.
+    /// An SM121 pair program (A16 or INT8 prefill, #1194). Its buffers do not depend on the pair; `[4, q4k6]` has none in this layout.
     SparkPair,
     /// Any program of a FITQ 2.0 slot package (#1053). Its buffers do not depend on the class.
     Slots { spark: bool },

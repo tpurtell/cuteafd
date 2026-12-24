@@ -1424,6 +1424,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             owner: self,
             complete: false,
         };
+        // Ends before `submission`, whose failure path drains the prefix copies (#1231).
+        let _step = crate::shared::prefix::copy_stream::engine_step();
         submission.owner.require_live()?;
         // SAFETY: method's initialized cache and expert ownership contract.
         let logits = if !input.batch.prefill && submission.owner.remote.is_none() && submission.owner.ranks[0].graphs.active()

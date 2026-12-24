@@ -567,7 +567,7 @@ mod tests {
                     ("hy4", cuteafd_loader_hy4::families::hy4::records::record_programs(layout, scope), 7 * 64,
                         cuteafd_loader_hy4::families::hy4::draft::attention_scratch_bytes(64, 1)),
                     ("hy4f", flash_programs(KvFormats { dsa: layout, swa: ring }, scope), 6 * 64,
-                        cuteafd_loader_hy4::families::hy4_flash::draft::attention_scratch_bytes(64, 1))] {
+                        cuteafd_loader_hy4::families::hy4_flash::draft::attention_scratch_bytes(6, 64, 1))] {
                     let bms: std::collections::BTreeMap<_, _> = programs.into_iter().filter(|(_, record)| *record == layout).collect();
                     let stem = |name: &str| name.split_once('_').unwrap().1.trim_end_matches(&format!("_{}", layout.program_tag()))
                         .to_string();
@@ -650,7 +650,7 @@ mod tests {
                     ("hy4f2", "hy4f", flash_programs(KvFormats { dsa: layout, swa: ring }, scope), 16,
                         cuteafd_loader_hy4::families::hy4_flash::execution::mla_split_scratch_bytes(1, 2),
                         cuteafd_loader_hy4::families::hy4_flash::execution::hy4_dsa_partial_scratch_bytes(64), 6 * 64,
-                        cuteafd_loader_hy4::families::hy4_flash::draft::attention_scratch_bytes(64, 2))] {
+                        cuteafd_loader_hy4::families::hy4_flash::draft::attention_scratch_bytes(6, 64, 2))] {
                     let bms: std::collections::BTreeMap<_, _> = programs.into_iter().filter(|(_, record)| *record == layout).collect();
                     for name in bms.keys() {
                         let spec = bms_wave_e::spec(name);
