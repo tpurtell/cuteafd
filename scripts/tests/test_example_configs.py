@@ -48,6 +48,7 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
                  *(f"hy4-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
                  *(f"hy4.1-flash-fitq2-4bpw-{size}.config" for size in ("min", "max")),
+                 "glm54-fitq2-k3-min.config", "glm54-fitq2-k4-max.config", "glm54-fitq2-k4-1rtx-4spark.config",
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
                  "hy4-exl3-k4-mc-fp8-max.config",
@@ -1750,6 +1751,32 @@ def test_hy41_flash_fitq2_configs_are_unpinned_until_the_package_is_published(si
     assert f"({name})" in (EXAMPLES / "README.md").read_text()
     assert f"examples/configs/{name}" in (ROOT / "docs/models/hy4_flash.md").read_text()
     assert not [token for token in PRIVATE if token in text]
+
+
+def test_glm54_configs_are_unpinned_until_the_packages_are_published() -> None:
+    """#1210: without a pin, the installed sweep skips an absent package (budget_cli.rs draft_config_exemption).
+    When one is published, pin MODEL_REVISION here and in release-scope.py, and drop FAMILY."""
+    layouts = {"k3-min": ("1", "0", 2), "k4-max": ("2", "0,1", 4), "k4-1rtx-4spark": ("1", "0", 4)}
+    readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
+    guide = (ROOT / "docs/models/glm54.md").read_text()
+    assert {path.name for path in EXAMPLES.glob("*.config") if "GLM-5.4" in keys(path)["MODEL_ID"]} == {
+        f"glm54-fitq2-{size}.config" for size in layouts}
+    for size, (rtx, gpus, sparks) in layouts.items():
+        name = f"glm54-fitq2-{size}.config"
+        text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
+        # Every other setting stays at its default: INT8 core and experts, BF16 replies, the KV format, the drafter.
+        assert values == {
+            "MODEL_ID": f"wrldsuksgo2mars/GLM-5.4-FITQ2-{size[:2].upper()}", "FAMILY": "glm54", "SPECULATOR": "auto",
+            "VISION": "auto", "AUDIO": "off", "POOL_TOKENS": "auto", "HOST_CACHE_BYTES": "auto",
+            "EXPERT_BACKEND": "spark", "RTX_GPUS": rtx, "COORDINATOR_GPUS": gpus, "SPARK_COUNT": str(sparks),
+            **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
+            **{f"SPARK_{rank}_LANE_A": f"192.0.2.{rank + 1}" for rank in range(sparks)},
+            "COORDINATOR_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-coordinator:v9.0.0",
+            "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:v9.0.0"}, name
+        words = " ".join(text.replace("#", " ").split())
+        assert "not tested with real weights" in words and "not measured yet" in words, name
+        assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
+        assert not [token for token in PRIVATE if token in text], name
 
 
 def test_qwen4_moe_cal_v5_qualification() -> None:

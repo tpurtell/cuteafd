@@ -178,17 +178,19 @@ QWEN4_MOE_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5', '20df8664d80b3b835c69abedce838dc501358ecf'):
         'qwen4moe:exl3-kfq2fq3-fitq',
 }
-# Likewise the Hy4-flash FITQ 2.0 package, whose experts take slot class X (python/tools/lib/_fitq_aot.py).
-HY4F_OFFLINE_PACKAGES = {
+# Likewise the FITQ 2.0 packages of Hy4-flash and GLM-5.4: their family and the slot package of their experts
+# (python/tools/lib/_fitq_aot.py). Revision None: not published yet, the class is the one the encode plans.
+FITQ2_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw', '86dbf10a130d7004b45ba6b7ab56125b7e42da5a'):
-        'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq',
-    # Not published yet: the class that Hy4-flash's codes need, until its own are known.
+        ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw', None):
-        'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq',
+        ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
+    ('wrldsuksgo2mars/GLM-5.4-FITQ2-K3', None): ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
+    ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', None): ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq'),
 }
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
-# (Hy4-flash: SPARK_WORLDS in hy4_flash/fitq2/routed.rs).
-FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4)}
+# (SPARK_WORLDS in routed.rs of Hy4-flash and GLM-5.4).
+FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4)}
 
 
 def entry_scopes(repo, entry, environ=None):
@@ -218,19 +220,22 @@ def entry_scopes(repo, entry, environ=None):
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return 'qwen4_moe', values, scopes
-        package = HY4F_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
+        family, package = FITQ2_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')), (None, None))
         if package and wip.checkpoint_snapshot(values) is None:
-            require(values.get('FAMILY', 'hy4_flash') == 'hy4_flash', 'conflicting pinned Hy4-flash family')
+            require(values.get('FAMILY', family) == family, f'{values["MODEL_ID"]} is a {family} package')
             scopes = wip.family_scopes([], wip.read_config)
-            scopes['CUTEAFD_WIP_HY4F_AOT'] = 'ON'
+            scopes[f'CUTEAFD_WIP_{wip.PROGRAM_SWITCHES[family]}_AOT'] = 'ON'
+            if family == 'glm54':  # As config_scopes.
+                scopes['CUTEAFD_WIP_CONTEXT_SPLIT_AOT'] = 'ON'
             scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
-                worlds = FITQ_ENGINE_WORLDS['hy4f']
-                require(count in worlds, f'Hy4-flash FITQ 2.0 packages require Spark TP in {worlds}')
-                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'hy4f:fitq={count}'
+                geometry = package.split(':')[0]
+                worlds = FITQ_ENGINE_WORLDS[geometry]
+                require(count in worlds, f'{family} FITQ 2.0 packages require Spark TP in {worlds}')
+                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'{geometry}:fitq={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
-            return 'hy4_flash', values, scopes
+            return family, values, scopes
         # The pinned local Nano qualification profiles also feed offline placement
         # inventories. Only this exact checkpoint can supply a missing config.
         if ((values.get('MODEL_ID'), values.get('MODEL_REVISION')) ==

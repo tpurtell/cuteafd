@@ -2,10 +2,10 @@
 
 `zai-org/GLM-5.4` (`model_type` `glm_loop`, family `glm54`, `cuteafd serve-glm54`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-24: started and answered on hardware, but only with a package whose weights are all zero.** That shows
-loading, memory and connections, not right answers. The engine has been compared with the reference on one RTX PRO 6000
-with a small model of random weights. No package with the real weights exists yet, so there are no speed or quality
-numbers. [What has run on hardware](#what-has-run-on-hardware) says exactly how far each part is.
+**Status, 2026-12-25: not tested with real weights.** No package with the real weights exists yet, so nothing is known
+about the quality of its answers or its speed. The server has started and answered on hardware, but only with a package
+whose weights are all zero. That shows loading, memory and connections, not right answers. The engine has been compared
+with the reference on one RTX PRO 6000 with a small model of random weights. [What has run on hardware](#what-has-run-on-hardware) says exactly how far each part is.
 
 ## The model
 
@@ -40,6 +40,26 @@ refused by name. The packages hold the vision tower; the drafter is a checkpoint
 - The pool comes first, up to 2M tokens; expert layers take what is left on the cards. The looped layers go first,
   because each of them saves two round trips to the Sparks per step. `RTX_EXPERT_LAYERS` sets their number.
 - Two cards split the context (`ATTENTION_PLACEMENT=context`); `heads` and `layers` are refused.
+
+## Start it
+
+The example configs leave every setting at its default. The packages are not published yet, and their names can still
+change:
+
+| Package | Layout | Config |
+| --- | --- | --- |
+| `GLM-5.4-FITQ2-K3`, experts at 3 bits | 1 RTX + 2 Sparks | [min](../../examples/configs/glm54-fitq2-k3-min.config) |
+| `GLM-5.4-FITQ2-K4`, experts at 4 bits | 2 RTX + 4 Sparks | [max](../../examples/configs/glm54-fitq2-k4-max.config) |
+| `GLM-5.4-FITQ2-K4`, experts at 4 bits | 1 RTX + 4 Sparks | [1 RTX + 4 Sparks](../../examples/configs/glm54-fitq2-k4-1rtx-4spark.config) |
+
+GLM-5.4 starts from a build slot only; `./run.sh` without `--wip` refuses it. `wip.sh` reads the package to choose the
+expert programs, so the package has to be downloaded first:
+
+```bash
+./wip.sh --slot SLOT --role both --config examples/configs/glm54-fitq2-k3-min.config
+./run.sh --config examples/configs/glm54-fitq2-k3-min.config --wip SLOT --dry-run
+./run.sh --config examples/configs/glm54-fitq2-k3-min.config --wip SLOT
+```
 
 ## Precision
 

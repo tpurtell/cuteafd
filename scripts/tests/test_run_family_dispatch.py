@@ -7311,6 +7311,24 @@ def test_glm54_settings_reach_the_plan_and_the_server_unchanged(tmp_path):
     assert _kv_flag(plan, "--exl3-prefill") == "int8" and "CUTEAFD_EXL3_PREFILL=int8" in serve.replace("\\", "")
 
 
+@pytest.mark.parametrize("name", ["k3-min", "k4-max", "k4-1rtx-4spark"])
+def test_glm54_example_configs_start_their_layout_with_the_defaults(tmp_path, name):
+    example = (ROOT / f"examples/configs/glm54-fitq2-{name}.config").read_text().splitlines()
+    pairs = dict(line.split("=", 1) for line in example if line and not line.startswith("#"))
+    # The package, the hosts and the images are the test's own.
+    keys = {key: value for key, value in pairs.items()
+            if key != "MODEL_ID" and not key.endswith(("_HOST", "_LANE_A", "_INFERENCE"))}
+    planned = {"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+               "encoder": {"kind": {"kind": "rtx", "gpu": 0}}}
+    result, serve, plan = _glm54_launch(tmp_path, "".join(f"{key}={value}\n" for key, value in keys.items()),
+                                        encoder_plan=planned)
+    assert result.returncode == 0, result.stderr
+    assert _kv_flag(plan, "--rtx") == pairs["RTX_GPUS"] and _kv_flag(plan, "--spark-ranks") == pairs["SPARK_COUNT"]
+    assert _kv_flag(serve, "--peers").count(",") == int(pairs["SPARK_COUNT"]) - 1
+    assert _kv_flag(plan, "--mla-kv-cache") == "fp8" and "GLM-5.4-DFlash2" in _kv_flag(serve, "--draft")
+    assert _kv_flag(plan, "--vision") == "auto" and _kv_flag(serve, "--vision") == "rtx:0"
+
+
 def test_glm54_serves_images_where_the_plan_says(tmp_path):
     planned = {"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
                "encoder": {"kind": {"kind": "rtx", "gpu": 1}}}
