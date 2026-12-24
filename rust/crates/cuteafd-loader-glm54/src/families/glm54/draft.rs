@@ -83,13 +83,18 @@ pub struct LoopDrafter {
 impl LoopDrafter {
     pub fn open(target: &GlmLoopConfig, plan: &LayerPlan, request: &DraftRequest<'_>) -> Result<Self> {
         let raw = read_json(&request.snapshot.join("config.json"))?;
-        Self::check_pair(&raw)?;
+        Self::check_target(&raw, plan)?;
         let config = GlmDflashConfig::from_value(&raw)?;
         ensure!(config.hidden == target.hidden && config.vocab == target.vocab_size
             && (config.mask_token as usize) < target.vocab_size,
             "the drafter has hidden size {}, {} tokens and mask token {}, and GLM-5.4 has {} and {}",
             config.hidden, config.vocab, config.mask_token, target.hidden, target.vocab_size);
         let taps = DraftTaps::new(plan, &config)?;
+        // Holds even if a config names the wrong target: no GLM model without the loop has a layer this deep.
+        let stored = plan.layers.iter().map(|layer| layer.physical + 1).max().unwrap_or(0);
+        ensure!(taps.boundaries.last().is_some_and(|&last| last > stored),
+            "the drafter reads the states before layers {:?}, which a target of {stored} layers without a loop has too; \
+             GLM-5.4 drafts with {MODEL}", taps.boundaries);
         let representation = GlmDraftRepresentation::resolve_from_config(&raw, request.fp8)?;
         let capacity = GlmDraftCapacity::new(request.context_slots, request.sequences, config.block)?;
         let layout = GlmDflashPhysicalLayout::read_tp_with_config(request.snapshot, &config, representation, capacity,
@@ -104,8 +109,12 @@ impl LoopDrafter {
             kv_cache: request.kv_cache, layout, weights, bridge })
     }
 
-    /// GLM-5.3's drafter has the same width and vocabulary, so only the target it names tells them apart.
-    fn check_pair(drafter: &serde_json::Value) -> Result<()> {
+    /// GLM-5.3's drafter has the same width, vocabulary and mask token. It counts 78 target layers and names no target.
+    fn check_target(drafter: &serde_json::Value, plan: &LayerPlan) -> Result<()> {
+        let layers = &drafter["num_target_layers"];
+        ensure!(layers.is_null() || *layers == plan.layers.len(),
+            "the drafter was trained for a target of {layers} layers, and GLM-5.4 runs {}; GLM-5.4 drafts with {MODEL}",
+            plan.layers.len());
         let named = drafter["speculators_config"]["verifier"]["architectures"].as_array()
             .with_context(|| format!("the drafter does not name its target; GLM-5.4 drafts with {MODEL}"))?;
         ensure!(named.iter().any(|name| name == config::ARCHITECTURE),

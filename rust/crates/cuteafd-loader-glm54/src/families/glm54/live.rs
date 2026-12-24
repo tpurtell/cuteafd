@@ -89,6 +89,10 @@ pub enum Mistake {
     FirstHalfTwice,
 }
 
+impl Mistake {
+    pub const ALL: [Self; 5] = [Self::OtherLayer, Self::GateForUp, Self::ShiftedWeights, Self::HalfTheColumns, Self::FirstHalfTwice];
+}
+
 /// The routed sums `[rows, 6144]` of `layer` in FP32, from the matrices the package's codes stand for and no program
 /// of a card. `dir` is an empty folder.
 pub fn reference(dir: &Path, layer: usize, rows: &Rows, mistake: Option<Mistake>) -> Result<Vec<f32>> {

@@ -138,7 +138,6 @@ impl DenseCore {
     pub fn resolve(catalog: &Catalog, view: &CheckpointView, programs: &Value, shape: &StepShape, precision: DensePrecision)
         -> Result<Self> {
         let gpus = shape.gpus;
-        catalog.check_cards(gpus)?;
         validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         let mut out = Self { cards: Vec::new(), programs: BTreeSet::new(), blas_head: false };
         let mut found = BTreeMap::<Key, Result<ProjectionScratchLayout, String>>::new();

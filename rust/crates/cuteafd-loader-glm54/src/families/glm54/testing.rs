@@ -279,6 +279,36 @@ pub fn dense_programs() -> Value {
         "programs":programs.into_values().collect::<Vec<_>>()})
 }
 
+/// `PROGRAMS.json` for launches of `cfg` on one and two cards and the experts' programs beside it, for a decode size of
+/// 64 rows. The Sparks' programs are not in this build, so the exporter's recipe sizes them. `scratch` is what each
+/// attention, indexer and loop program takes.
+pub fn install(dir: &Path, cfg: &GlmLoopConfig, routed: Fitq2RoutedPrograms, scratch: impl Fn(&str) -> usize) -> PathBuf {
+    let path = write_programs(dir, routed, &[1, 2], &[]);
+    let mut all = dense_programs();
+    let list = all["programs"].as_array_mut().unwrap();
+    let mut names = BTreeSet::new();
+    for gpus in [1, 2] {
+        for program in super::programs::manifest(cfg, gpus, 64, &scratch)["programs"].as_array().unwrap() {
+            if names.insert(program["name"].to_string()) { list.push(program.clone()); }
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+    path
+}
+
+/// The published drafter with its own config and tensor header, and no data behind it.
+pub fn write_drafter(dir: &Path) {
+    use std::io::Write;
+    let header: Value = serde_json::from_str(include_str!("../../../tests/428b7939-dflash2-header.json")).unwrap();
+    std::fs::write(dir.join("config.json"), drafter_config().to_string()).unwrap();
+    let end = header.as_object().unwrap().values().map(|t| t["data_offsets"][1].as_u64().unwrap()).max().unwrap();
+    let header = header.to_string();
+    let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(8 + header.len() as u64 + end).unwrap();
+}
+
 /// The matrices of a layer that a package may encode, but for the experts.
 pub const CORE: [Operand; 6] = [Operand::QA, Operand::QB, Operand::O, Operand::Gate, Operand::Up, Operand::Down];
 

@@ -46,6 +46,15 @@ pub const GLM5: ExecutorModes = ExecutorModes {
     attention: AttentionPlacement::Context,
 };
 
+/// GLM-5.4: two GPUs hold every other page of the context, one GPU holds everything.
+pub const GLM54: ExecutorModes = ExecutorModes {
+    family: "glm54",
+    modes: &[LayerMode::ContextSplit, WHOLE0],
+    draft_experts: &[],
+    hops: true,
+    attention: AttentionPlacement::Context,
+};
+
 /// GLM 5.3 Flash: every layer split over two GPUs, by heads or context, or whole-owned with split FFN.
 pub const GLM5_FLASH: ExecutorModes = ExecutorModes {
     family: "glm5_flash",
@@ -192,12 +201,13 @@ pub const NEMOCHONK: ExecutorModes = ExecutorModes {
 };
 
 /// Every serving family's executor set, for lookups by family name.
-pub const EXECUTORS: [ExecutorModes; 22] = [
+pub const EXECUTORS: [ExecutorModes; 23] = [
     DEEPSEEK_V4,
     DEEPSEEK_V41,
     ERGO,
     GLM5,
     GLM5_FLASH,
+    GLM54,
     MIMO_V2,
     QWEN4,
     QWEN4_MOE,

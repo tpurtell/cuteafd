@@ -3,7 +3,7 @@ use super::*;
 use crate::shared::{experts::rtx::{ExpertInput, Routes, RtxExpertLayer},
     memory::{device::{Allocation, Stream}, TEST}};
 use cuteafd_ffi::{expert_usage::UsagePhase, NativeLibrary};
-use cuteafd_loader_glm54::families::glm54::{live::{self, check, Rows}, routed::RoutedRequest, testing, Catalog};
+use cuteafd_loader_glm54::families::glm54::{live::{self, error, Mistake, Rows, LIMIT}, routed::RoutedRequest, testing, Catalog};
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill::Request};
 
 const HIDDEN: usize = GEOMETRY.hidden as usize;
@@ -62,7 +62,8 @@ fn the_built_programs_pass_the_checks_before_a_mount() -> Result<()> {
 /// Real programs, real codes, and a reference no card had a part in:
 /// - both calls of a looped layer, with another layer in between, give the same bits;
 /// - a decoded row has the same bits at every row count;
-/// - decode and prefill come as close to the reference as INT8 allows, on one card or as the sum of two.
+/// - decode and prefill come as close to the reference as INT8 allows, on one card or as the sum of two, and are far
+///   from a reference with a mistake in it.
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAMS of a build with GLM-5.4's expert programs, and CUTEAFD_CARDS (1 or 2) RTX cards"]
 fn cards_run_the_experts_of_a_looped_layer() -> Result<()> {
@@ -97,26 +98,43 @@ fn cards_run_the_experts_of_a_looped_layer() -> Result<()> {
         (0..halves[0].len()).map(|at| halves.iter().map(|half| half[at]).sum()).collect()
     };
 
+    let started = std::time::Instant::now();
     let first = Rows::new(16, 0);
     let work = tempfile::tempdir()?;
+    // Everything is measured and printed before the limit judges it, so that one run is enough to set the limit.
+    let (mut largest, mut smallest, mut full) = (0f64, f64::INFINITY, std::collections::BTreeMap::new());
+    let mut prefill = Vec::new();
     for layer in layers {
         let want = live::reference(work.path(), layer, &first, None)?;
-        let full = call(UsagePhase::Decode, layer, &first.repeated(64))?;
-        let decode = check(&format!("layer {layer}, 64 decode rows"), &sum(&full), &want)?;
+        let halves = call(UsagePhase::Decode, layer, &first.repeated(64))?;
+        let mut errors = vec![(64usize, error(&sum(&halves), &want))];
+        for rows in [65usize, 256, 1000, 4096] {
+            let got = sum(&call(UsagePhase::Prefill, layer, &first.repeated(rows))?);
+            errors.push((rows, error(&got, &want)));
+            if layer == 26 && rows == 65 { prefill = got; }
+        }
+        largest = errors.iter().fold(largest, |most, &(_, error)| most.max(error));
+        println!("{:4.0?} layer {layer} on {cards} cards, errors at 64 decode rows, then prefill rows: {errors:.5?}", started.elapsed());
+        full.insert(layer, halves);
+    }
+    let decode = sum(&full[&26]);
+    for mistake in Mistake::ALL {
+        let wrong = live::reference(work.path(), 26, &first, Some(mistake))?;
+        let errors = [error(&decode, &wrong), error(&prefill, &wrong)];
+        smallest = errors.into_iter().fold(smallest, f64::min);
+        println!("{:4.0?} {mistake:?} in the reference of layer 26, errors in decode and prefill: {errors:.5?}", started.elapsed());
+    }
+    println!("largest error {largest:.5}, smallest error with a mistake {smallest:.5}, limit {LIMIT}");
+    for layer in layers {
         for rows in [1usize, 2, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63] {
-            for (rank, (few, full)) in call(UsagePhase::Decode, layer, &first.repeated(rows))?.iter().zip(&full).enumerate() {
+            for (rank, (few, full)) in call(UsagePhase::Decode, layer, &first.repeated(rows))?.iter().zip(&full[&layer]).enumerate() {
                 ensure!(few.iter().zip(full).all(|(a, b)| a.to_bits() == b.to_bits()),
                     "layer {layer}, card {rank}: {rows} decode rows differ from the same rows among 64");
             }
         }
-        let mut prefill = 0f64;
-        for rows in [65usize, 256, 1000, 4096] {
-            prefill = prefill.max(check(&format!("layer {layer}, {rows} prefill rows"),
-                &sum(&call(UsagePhase::Prefill, layer, &first.repeated(rows))?), &want)?);
-        }
-        println!("layer {layer} on {cards} cards: largest error {decode:.4} in decode, {prefill:.4} in prefill");
     }
-    // The order of a step: 26, 53, 26 again with other rows, 53, 54. Then the first call once more.
+    println!("{:4.0?} the same bits at every number of decode rows", started.elapsed());
+    // The order of a step: 26, 53, 26 again with other rows, 53, 54. Then the whole step once more.
     let second = Rows::new(16, 1);
     let mut kept = std::collections::BTreeMap::new();
     for pass in 0..2 {
@@ -129,7 +147,9 @@ fn cards_run_the_experts_of_a_looped_layer() -> Result<()> {
         }
     }
     let want = live::reference(work.path(), 26, &second, None)?;
-    check("layer 26, second cycle", &sum(&kept[&(1, 26)]), &want)?;
-    ensure!(check("", &sum(&kept[&(0, 26)]), &want).is_err(), "the two cycles' rows can't be told apart");
+    let errors = [error(&sum(&kept[&(1, 26)]), &want), error(&sum(&kept[&(0, 26)]), &want)];
+    println!("{:4.0?} second cycle of layer 26, errors with its own rows and with the first cycle's: {errors:.5?}", started.elapsed());
+    ensure!(largest.max(errors[0]) <= LIMIT, "a row is {:.5} of its length away from the reference, more than {LIMIT}", largest.max(errors[0]));
+    ensure!(smallest.min(errors[1]) > LIMIT, "a mistake gives an error of only {:.5}, within {LIMIT}", smallest.min(errors[1]));
     Ok(())
 }
