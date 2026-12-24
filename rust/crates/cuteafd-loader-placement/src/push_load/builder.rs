@@ -2,6 +2,7 @@
 //! slicing descriptors; transforms and device-address relocation happen later.
 
 mod engram;
+mod fitq2;
 mod pmul1x;
 pub use engram::{
     ENGRAM_LOCAL_READ_CHUNK_ROWS, ENGRAM_MAX_LOAD_THREADS, ENGRAM_PAIRED_BLOCK_ROWS,
