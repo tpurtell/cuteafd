@@ -186,7 +186,7 @@ impl DenseCore {
             for (name, tensor) in dense(catalog) {
                 let dtype = match &tensor.stored {
                     Stored::Fitq { .. } => continue,
-                    Stored::Exact(dtype) => *dtype,
+                    Stored::Exact(dtype) => dtype.clone(),
                     // The host turns its rows into BF16.
                     Stored::Int8Row => cuteafd_core::DType::Bf16,
                 };

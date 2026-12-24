@@ -1,6 +1,6 @@
 use super::*;
 use crate::families::glm54::testing;
-use cuteafd_loader_placement::placement::CoreView;
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
 use serde_json::json;
 
 const INT8: DensePrecision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
@@ -29,9 +29,9 @@ impl Package {
     }
 }
 
-/// Bytes of a matrix in 6 bits: the tiles, a BF16 scale per output, and a sign bit per output and per input.
+/// Bytes of the regions whose names `select` picks.
 fn sum(arena: &WeightArenaLayout, select: impl Fn(&str) -> bool) -> usize {
-    arena.items().iter().filter(|item| select(&item.name)).map(|item| item.bytes).sum()
+    arena.views().filter(|(name, _)| select(name)).map(|(_, view)| view.bytes()).sum()
 }
 
 #[test]
