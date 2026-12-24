@@ -1,5 +1,5 @@
 use super::*;
-use crate::families::glm54::testing;
+use crate::families::glm54::testing::{self, drafter_config};
 use cuteafd_loader_placement::placement::planner::Location;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -9,10 +9,6 @@ fn target() -> (GlmLoopConfig, LayerPlan) {
     let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
     let plan = LayerPlan::new(&cfg);
     (cfg, plan)
-}
-
-fn drafter_config() -> Value {
-    serde_json::from_str(include_str!("../../../../tests/428b7939-dflash2-config.json")).unwrap()
 }
 
 /// The published drafter with its own config and tensor header, and no data behind it.

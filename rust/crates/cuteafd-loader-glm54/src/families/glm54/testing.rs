@@ -20,6 +20,11 @@ pub fn config() -> Value {
     config
 }
 
+/// `config.json` of Inferact/GLM-5.4-DFlash2.
+pub fn drafter_config() -> Value {
+    serde_json::from_str(include_str!("../../../tests/428b7939-dflash2-config.json")).unwrap()
+}
+
 /// The code of a routed expert's matrices: about 4 bits, in two codes per layer.
 pub fn expert_code(expert: usize) -> &'static str {
     if expert % 2 == 0 { "fq4" } else { "fq3p5" }
