@@ -78,6 +78,7 @@ mod tests {
     const END: u32 = 154831;
     const VOCABULARY: u32 = 154880;
 
+    #[derive(Debug)]
     struct Bound { tokens: Vec<u32>, keys: MediaKeys, media: RequestMedia, jobs: Vec<EncodeJob>, rope: RopePositions }
     impl Glm54Images {
         fn bind(&self, job: NativeRequest, tokens: Vec<u32>, max_context: usize) -> Result<Bound> {
