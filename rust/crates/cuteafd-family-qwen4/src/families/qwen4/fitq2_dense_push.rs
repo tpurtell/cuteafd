@@ -8,14 +8,33 @@ use cuteafd_loader_qwen4::{
     families::qwen4::core, placement::families::qwen4::moe_plan::MountMode,
 };
 
-pub struct DenseAdmission {
+use crate::shared::memory::{push_fitq2_exact::CoordinatorWeights, weight_arena::ReadyArena};
+
+pub struct DeliveredCore<'d> {
+    pub core: MountedFitq2Core<'d>,
+    pub routed: [Vec<ReadyArena<'d>>; 2],
+}
+
+struct Binding<'v> {
+    view: &'v CheckpointView,
+    cfg: &'v Qwen4Config,
+    owners: Vec<usize>,
+    dense: Vec<Vec<DenseProjectionStaging>>,
+    embedding: EmbedSource,
+    embedding_bytes: usize,
+    spec: &'v Qwen4Fitq2ExactCoordinatorSpec,
+    exact_bytes: [usize; 2],
+}
+
+pub struct DenseAdmission<'v> {
+    binding: Binding<'v>,
     expected: BTreeMap<String, Vec<usize>>,
     pub layouts: [WeightArenaLayout; 2],
-    pub exact: [PackedPlan; 2],
+    exact: [PackedPlan; 2],
     pub host: [DenseHostDemand; 2],
 }
 
-impl DenseAdmission {
+impl<'v> DenseAdmission<'v> {
     pub fn contract(&self) -> DenseContract<'_> {
         Self::contract_for(&self.expected)
     }
@@ -29,8 +48,8 @@ impl DenseAdmission {
     }
 
     pub fn plan(
-        view: &CheckpointView,
-        catalog: &Qwen4Fitq2Catalog,
+        view: &'v CheckpointView,
+        catalog: &'v Qwen4Fitq2Catalog,
         topology: &Qwen4Fitq2Topology,
         split_cut: Option<usize>,
     ) -> Result<Self> {
@@ -52,30 +71,71 @@ impl DenseAdmission {
         let host =
             push_fitq2_dense::host_demand(view, &layouts, Some(&Self::contract_for(&expected)))?;
         let owners = topology.layer_owners(split_cut)?;
+        ensure!(
+            catalog.view_fingerprint == view.fingerprint(),
+            "FITQ catalog snapshot mismatch"
+        );
         let spec = catalog.exact_coordinator_spec();
-        let (layouts_exact, _) = spec.arenas(&owners, 2, true)?;
+        let (layouts_exact, embedding_bytes) = spec.arenas(&owners, 2, true)?;
+        // Check all view names, offsets and sizes before delivery. The private
+        // packed plans move these exact layouts through ReadyArena::into_weights,
+        // so binding never needs a duplicate map or another planning pass.
+        {
+            let (mounted, bytes) =
+                plan_fitq2_exact_coordinator_arenas(view, &catalog.geometry, &owners, 2, true)?;
+            ensure!(
+                mounted == layouts_exact && bytes == embedding_bytes,
+                "Qwen4 FITQ exact admission differs from mounted layout"
+            );
+        }
         let [left, right] = layouts_exact
             .try_into()
             .map_err(|_| anyhow::anyhow!("missing TP2 exact layout"))?;
         let packed = |layout| {
             PackedPlan::new(view, layout, resident::native_operand_bytes(0), |name| {
-                ExactOperand {
-                    records: if name == "embedding.table" {
-                        vec![format!("{PREFIX}embed_tokens.weight")]
-                    } else if let Some(layer) = name.strip_suffix(".ple.scale") {
-                        // Only deliver a physical scalar. A missing scale requires
-                        // the mounted unit initializer and must fail closed here.
-                        vec![format!(
-                            "{layer}.ple.ple_embedding.ngram_embedding.weight_scale"
-                        )]
-                    } else {
-                        name.split('+').map(str::to_owned).collect()
-                    },
+                let records = if name == "embedding.table" {
+                    vec![format!("{PREFIX}embed_tokens.weight")]
+                } else if let Some(layer) = name.strip_suffix(".ple.scale") {
+                    let Some(key) = spec.ple_scale_record(layer) else {
+                        return ExactOperand::UnitF32;
+                    };
+                    vec![key]
+                } else {
+                    name.split('+').map(str::to_owned).collect()
+                };
+                ExactOperand::Records {
+                    records,
                     f32: spec.f32_operands.contains(name) || name.ends_with(".ple.scale"),
                 }
             })
         };
+        let cfg = &catalog.geometry;
+        let name = format!("{PREFIX}embed_tokens.weight");
+        let index = Fitq2ExactIndex::from_view(view, cfg.layers)?;
+        let (part, bytes) = index.bf16_exact(&name, &[cfg.vocab_size, cfg.hidden])?;
+        ensure!(
+            bytes == embedding_bytes,
+            "FITQ embedding admission mismatch"
+        );
+        let embedding = EmbedSource {
+            path: view.snapshot().join(&part.shard),
+            offset: part.byte_offset,
+            vocab: cfg.vocab_size,
+            hidden: cfg.hidden,
+            snapshot: Some(view.snapshot().to_owned()),
+            tensor_name: name,
+        };
         Ok(Self {
+            binding: Binding {
+                view,
+                cfg,
+                owners,
+                dense,
+                embedding,
+                embedding_bytes,
+                spec,
+                exact_bytes: [left.bytes(), right.bytes()],
+            },
             exact: [packed(left)?, packed(right)?],
             expected,
             layouts,
@@ -98,8 +158,9 @@ impl DenseAdmission {
         admitted_host: [usize; 2],
         sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; 2]>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
-    ) -> Result<Vec<crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
-        admission.load_fitq2_core_routed(
+    ) -> Result<DeliveredCore<'d>> {
+        let count = sets.len();
+        let ranks = admission.load_fitq2_core_routed(
             peers,
             devices,
             self.layouts,
@@ -108,13 +169,72 @@ impl DenseAdmission {
             admitted_host,
             sets,
             tile_order,
-        )
+        )?;
+        self.binding.bind(devices, ranks, count)
     }
 
     pub fn concurrent_host_bytes(&self) -> Result<usize> {
         let [left, right] = self.host_bytes()?;
         left.checked_add(right)
             .context("Qwen4 FITQ dense host overflow")
+    }
+}
+
+impl Binding<'_> {
+    fn bind<'d>(
+        self,
+        devices: [Device<'d>; 2],
+        ranks: Vec<CoordinatorWeights<'d>>,
+        count: usize,
+    ) -> Result<DeliveredCore<'d>> {
+        ensure!(ranks.len() == 2, "expected two committed FITQ ranks");
+        let mut arenas = Qwen4Fitq2CoreArenas {
+            dense: Vec::new(),
+            exact: Vec::new(),
+            embedding_bytes: self.embedding_bytes,
+        };
+        let mut routed = [Vec::new(), Vec::new()];
+        for (rank, weights) in ranks.into_iter().enumerate() {
+            let device = devices[rank];
+            let exact = weights
+                .exact
+                .context("missing committed FITQ exact arena")?;
+            let layout = dense_staging_arena_layout(
+                format!("qwen4moe:fitq2.core.rtx{rank}.weights"),
+                &self.dense[rank],
+            )?;
+            verify_device_arena_matches_layout("dense", device, &weights.core, &layout)?;
+            self.spec
+                .verify_gpu_layout(&self.owners, rank, exact.layout())?;
+            let owner = exact.allocation();
+            ensure!(
+                owner.device.id == device.id
+                    && std::ptr::eq(owner.device.library, device.library)
+                    && owner.raw_buffer().bytes == self.exact_bytes[rank]
+                    && owner.buffer.bytes == self.exact_bytes[rank],
+                "wrong committed FITQ exact owner for rank {rank}"
+            );
+            ensure!(
+                weights.routed.len() == count
+                    && weights.routed.iter().all(|set| set.device().id == device.id
+                        && std::ptr::eq(set.device().library, device.library)),
+                "wrong FITQ routed owners for rank {rank}"
+            );
+            arenas.dense.push(weights.core);
+            arenas.exact.push(exact);
+            routed[rank] = weights.routed;
+        }
+        let core = assemble_core(
+            devices[0].library,
+            &devices,
+            &arenas,
+            self.view,
+            self.cfg,
+            &self.dense,
+            &self.owners,
+            CoreSource::Committed(self.embedding, self.spec),
+        )?;
+        Ok(DeliveredCore { core, routed })
     }
 }
 
@@ -125,6 +245,53 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
         std::path::PathBuf::from(std::env::var_os("FITQ_QWEN4_SNAPSHOT").context("snapshot")?);
     let view = CheckpointView::select(&snapshot, CoreView::Original)?;
     let catalog = Qwen4Fitq2Catalog::open(&view)?;
+    // Mutate descriptors from the real package only. The unit fallback
+    // must never mask malformed physical scales or a missing E4M3 scale.
+    {
+        use cuteafd_loader_placement::formats::fitq2::plan_exact_staging;
+        let mut staged = [plan_exact_staging(&view)?];
+        let layer = catalog.geometry.ple_layers.first().context("PLE layer")?;
+        let prefix = format!("{PREFIX}layers.{layer}");
+        let key = catalog
+            .exact_coordinator_spec()
+            .ple_scale_record(&prefix)
+            .context("PLE scale")?;
+        let at = staged[0]
+            .iter()
+            .position(|r| r.record_name == key)
+            .context("scale descriptor")?;
+        staged[0][at].part.byte_length += 1;
+        assert!(
+            Fitq2ExactIndex::from_staging(&staged)?
+                .ple_scale_exact(&prefix)
+                .is_err()
+        );
+        staged[0][at].part.byte_length -= 1;
+        staged[0][at].dtype = DType::F8E4M3;
+        assert!(
+            Fitq2ExactIndex::from_staging(&staged)?
+                .ple_scale_exact(&prefix)
+                .is_err()
+        );
+        staged[0].swap_remove(at);
+        let shard = format!("{prefix}.ple.ple_embedding.ngram_embedding.shard_0.weight");
+        let shard = staged[0]
+            .iter()
+            .position(|r| r.record_name == shard)
+            .context("PLE shard")?;
+        staged[0][shard].dtype = DType::F8E4M3;
+        assert!(
+            Fitq2ExactIndex::from_staging(&staged)?
+                .ple_scale_exact(&prefix)
+                .is_err()
+        );
+        staged[0][shard].dtype = DType::Bf16;
+        assert!(
+            Fitq2ExactIndex::from_staging(&staged)?
+                .ple_scale_exact(&prefix)?
+                .is_none()
+        );
+    }
     let topology = Qwen4Fitq2Topology::new(
         2,
         2,
@@ -135,6 +302,18 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
         64,
         MountMode::PushGroup,
     )?;
+    // Use only virtual extents for the real package. This checks binding
+    // and owner lifetime, not payload delivery or numerical parity.
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.extent_only(&library)?;
+    let devices = [0, 1].map(|id| Device {
+        library: &library,
+        id,
+    });
+    for device in devices {
+        fixture.configure_memory(&library, device.id, 64 << 30)?;
+    }
     for cut in [None, Some(catalog.geometry.layers / 3)] {
         let plan = DenseAdmission::plan(&view, &catalog, &topology, cut)?;
         let total = plan.concurrent_host_bytes()?;
@@ -179,6 +358,22 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
         for (rank, host) in plan.host.iter().enumerate() {
             let exact = plan.exact[rank].staging();
             let layout = plan.exact[rank].layout();
+            let mut views = layout.views().iter().collect::<Vec<_>>();
+            views.sort_unstable_by_key(|(_, region)| region.offset());
+            let mut regions = views
+                .into_iter()
+                .map(|(name, region)| (name.clone(), region.bytes()))
+                .collect::<Vec<_>>();
+            let (first, rest) = regions.split_first_mut().context("exact views")?;
+            std::mem::swap(&mut first.0, &mut rest[0].0);
+            let swapped = WeightArenaLayout::new(layout.id(), regions)?;
+            assert_eq!(swapped.bytes(), layout.bytes());
+            assert!(
+                plan.binding
+                    .spec
+                    .verify_gpu_layout(&owners, rank, &swapped)
+                    .is_err()
+            );
             assert_eq!(layout, &mounted[rank]);
             assert_eq!(layout.view("embedding.table").is_some(), rank == 0);
             assert!(
@@ -211,6 +406,33 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
             assert_eq!(host.staging.staging_bytes, scratch[rank]);
             assert!(host.staging.table_bytes > host.tail);
         }
+        let mut ranks = Vec::new();
+        let tag = ArenaTag::weights("fitq2/coordinator");
+        for (rank, device) in devices.into_iter().enumerate() {
+            ranks.push(CoordinatorWeights {
+                core: DeviceWeightArena::new(device, plan.layouts[rank].clone(), tag)?,
+                exact: Some(DeviceWeightArena::new(device, mounted[rank].clone(), tag)?),
+                routed: Vec::new(),
+            });
+        }
+        let admitted = fixture.mapped_bytes(&library)?;
+        assert!(admitted > 0);
+        let delivered = plan.binding.bind(devices, ranks, 0)?;
+        assert_eq!(delivered.core.dense_peak_transient_bytes, 0);
+        assert_eq!(delivered.core.exact_peak_transient_bytes, 0);
+        assert_eq!(
+            delivered.core.model_weights.layers.len(),
+            catalog.geometry.layers
+        );
+        super::super::weights::arena::probe(
+            &library,
+            &[0, 1],
+            &delivered.core.model_weights,
+            &delivered.core.embedding,
+        )?;
+        assert_eq!(fixture.mapped_bytes(&library)?, admitted);
+        drop(delivered);
+        assert_eq!(fixture.mapped_bytes(&library)?, 0);
     }
     let mut mounted = topology;
     mounted.mount_mode = MountMode::DirectMount;

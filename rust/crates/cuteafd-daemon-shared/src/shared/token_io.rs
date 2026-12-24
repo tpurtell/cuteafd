@@ -306,6 +306,19 @@ impl<'a> TokenEmbedding<'a> {
             row_fp8: None, host_landing }, result))
     }
 
+    /// Bind a committed BF16 device table. Keep the shard handle for explicit
+    /// host row lookups, without reading or uploading the table at startup.
+    pub fn committed_bf16(source: EmbedSource, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
+        let bytes = source.vocab.checked_mul(source.hidden).and_then(|n| n.checked_mul(2))
+            .context("embedding extent overflow")?;
+        ensure!(bytes > 0 && owner.buffer.bytes == bytes && !owner.buffer.ptr.is_null()
+            && owner.buffer.device_id == owner.device.id, "invalid committed embedding");
+        let file = std::fs::File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
+        Ok(Self { library: owner.device.library, vocab: source.vocab, hidden: source.hidden,
+            rows: TableRows::Shard { source, file }, table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)),
+            row_fp8: None, host_landing: None })
+    }
+
     /// Decode a FITQ 2.0 `int8row` table to BF16 into `owner`, on the owner's device.
     pub fn decoded(rows: Bf16Rows, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("embedding");
