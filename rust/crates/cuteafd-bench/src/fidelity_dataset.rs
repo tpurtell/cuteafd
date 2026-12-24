@@ -3745,6 +3745,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the locally staged GLM-5.4 reference"]
+    fn prepared_glm54_reference() {
+        let root = PathBuf::from(std::env::var_os("CUTEAFD_GLM54_REFERENCE_CONFIG").unwrap());
+        let manifest: Value = serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        let reference = load(&root, &manifest).unwrap();
+        assert_eq!(reference.windows.len(), 72);
+        assert_eq!(quick_windows(&reference).unwrap().len(), 8);
+        for (shape, expected) in [("decode", 12169), ("prefill", 10287)] {
+            let windows = standard_windows(&reference, shape, true).unwrap();
+            assert_eq!(windows.len(), 36);
+            let generated = windows.iter().flat_map(|w| w.positions.iter().map(|p| &w.roles[p.pos]))
+                .filter(|role| *role == "gen").count();
+            assert_eq!(generated, expected);
+        }
+        for field in ["source_pin/modeling_glm_loop_sha256", "source_pin/shape_invariant_sha256", "snapshot_identity/checkpoint"] {
+            let mut broken = qualification.clone();
+            *broken.pointer_mut(&format!("/reference_provenance/{field}")).unwrap() = Value::Null;
+            assert!(qualification_label(&broken, &manifest).is_err(), "{field}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires locally staged sealed Ling-3.2-flash F32 reference"]
     fn prepared_ling3_reference() {
         let root = PathBuf::from(std::env::var_os("CUTEAFD_LING3_REFERENCE_CONFIG").unwrap());
