@@ -28,6 +28,8 @@ def hy4_names(kind="hy4f"):
 
 
 def names(kind):
+    if kind == "glm54":
+        return ["vision_dynamic_attention_h16_d64"]
     if kind in ("hy4f", "hy4"):
         return hy4_names(kind)
     g=geometry(kind);h,a,i,o=g["hidden"],g["attention"],g["intermediate"],g["output"]
@@ -69,6 +71,9 @@ def builders(kind):
     from b12x.integration.cuteafd.vision_gelu import compile_tanh_gelu_aot
     from b12x.integration.cuteafd.vision_rms import VectorizedRms
     from b12x.integration.cuteafd.vision_layer_norm import compile_vectorized_vision_layer_norm_aot
+
+    if kind == "glm54":
+        return {"dynamic_attention_h16_d64":lambda:compile_dynamic_vision_attention_aot(heads=16,dim=64)}
 
     class RmsFourPointer:
         def __init__(self,width):self.launch=VectorizedRms(width)
