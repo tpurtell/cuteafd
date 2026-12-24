@@ -1191,7 +1191,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             // GLM Flash records are NoPE: a RoPE component names a part they do not store.
             "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve_with_bms))
                 .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm_flash()?,
-            "glm54" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
+            // Also BMS pages (`i4m`, `i4m:i8`, #1206): one RTX without graphs, which the plan itself checks.
+            "glm54" => kv.mla = set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?,
             // The six ERNIE MLA-DSA layers share this record. HCA has no format key.
             "ernie55_flash" => kv.ernie_mla = cuteafd_loader_ernie55_flash::families::ernie55_flash::KvFormats::resolve(&set)?.mla,
             // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default) and their opt-in K1
@@ -4120,6 +4121,13 @@ mod tests {
         for family in ["glm5", "mistral_large4", "glm5_flash"] {
             for value in ["fp8", "fp8:bf16"] { assert_eq!(resolved_kv(family, &[("MLA_KV_CACHE", value)]).unwrap().mla, Mla::Fp8); }
         }
+        // Whatever the launcher offers for GLM-5.4, the plan sizes under the same name.
+        let launcher = include_str!("../../../../../scripts/lib/family-keys.sh");
+        let offered = launcher.lines().find(|line| line.trim_start().starts_with("glm54) printf")).unwrap().split('\'')
+            .find_map(|part| part.strip_prefix("MLA_KV_CACHE ")).unwrap().split(' ').collect::<Vec<_>>();
+        assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
+        for value in offered { assert_eq!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
+        for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
         // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
         // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).

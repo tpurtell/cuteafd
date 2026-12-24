@@ -673,6 +673,28 @@ fn assert_glm54_plans(programs: &std::path::Path) {
                 assert!(report.decode_rows == 64 && pool >= 262_144, "{layout}, {pool} tokens");
             }
         }
+        // BMS pages: one card, one unit at a time and no graphs. Everything else is refused, and says what to change.
+        use cuteafd_core::MlaKvLayout::{I4m, I4mRopeI8};
+        for (kv, gpus, waves, graphs, refusal) in [(I4m, 1, 0, false, None), (I4mRopeI8, 1, 1, false, None),
+            (I4m, 2, 0, false, Some("#1239")), (I4m, 1, 3, false, Some("PREFILL_WAVES=1")), (I4m, 1, 0, true, Some("DECODE_GRAPHS=off"))] {
+            let planned = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(4),
+                layout: Some(LayoutOptions {
+                    rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus],
+                    host_memory: Some(SimulatedHost::raptor().host_ram), workspace_manifest: Some(programs.to_owned()),
+                    glm5_drafter_snapshot: Some(drafter.clone()), expert_usage: true,
+                    mla_kv: kv, prefill_lanes: waves, decode_graphs: graphs, ..Default::default() }),
+                ..Default::default() });
+            let said = match &planned { Ok(report) => format!("{:?}", report.hints), Err(error) => format!("{error:#}") };
+            let layout = format!("{label} {kv} GPUs={gpus} waves={waves} graphs={graphs}: {said}");
+            match refusal {
+                None => {
+                    let report = planned.unwrap_or_else(|_| panic!("{layout}"));
+                    assert!(report.fits && report.prefill_waves == Some(1), "{layout}");
+                    eprintln!("{label} {kv}: {} tokens", report.solver_placement.as_ref().unwrap().pool_tokens);
+                }
+                Some(what) => assert!(!planned.is_ok_and(|report| report.fits) && said.contains(what), "{layout}"),
+            }
+        }
     }
 }
 

@@ -338,7 +338,8 @@ def _kv_quality_pair(tmp_path, candidate_kv='i4m', *, control_kv='i8', family='m
 
 def test_glm54_kv_formats_beside_its_default_are_opt_in():
     assert not cards.opt_in_kv_format('glm54', 'MLA_KV_CACHE', 'fp8', None)
-    assert cards.opt_in_kv_format('glm54', 'MLA_KV_CACHE', 'i8', None)
+    for value in ('i8', 'i4m', 'i4m:i8'):
+        assert cards.opt_in_kv_format('glm54', 'MLA_KV_CACHE', value, None), value
 
 
 @pytest.mark.parametrize('format', ['i4', 'i4m', 'i8:i4m', 'fp8'])
