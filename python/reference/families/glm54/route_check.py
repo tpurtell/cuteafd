@@ -80,7 +80,10 @@ def take_apart(family, module, index, inputs, results, entries, first_pass):
 
 
 def verdict(first, layers, forced):
-    """A tipped choice counts as proven only if all of this holds; anything else is a fault until explained."""
+    """The first difference counts as a proven tie only if all of this holds; anything else is a fault until explained.
+
+    It says nothing about later exchanges; the proof itself judges every one (forced_routes.py).
+    """
     if first is None:
         return {"proven": False, "reason": "ours and official never chose differently"}
     rules = {
@@ -88,7 +91,9 @@ def verdict(first, layers, forced):
         "same state read": all(found["agrees"] for found in first["state_read"].values()),
         "each choice follows its scores": all(e["ours_follows"] and e["theirs_follows"] and e["lost_as_gained"]
                                               for e in first["entries"]),
-        "gap within what the input moved": all(e["gap"] <= e["moved_by_input"] for e in first["entries"]),
+        "gap within what the input moved": all(
+            None not in (pair["gap"], pair["moved_by_input"]) and pair["gap"] <= pair["moved_by_input"]
+            for e in first["entries"] for pair in e["each_pair"]),
         "forced agrees to the logits": (forced["top1"] >= LIMITS["top1"] and forced["kl"] <= LIMITS["kl"]
                                         and forced["relative_logit_l2"] <= LIMITS["relative_logit_l2"]),
         "forced reads our selection": all(layer["forced"].get("selection", {"tokens": 0})["tokens"] == 0 for layer in layers)}
@@ -201,7 +206,9 @@ def main():
     result["arithmetic_after"] = precision("the end")
     layer_major.atomic_json(args.out / "result.json", result)
     print("RESULT", json.dumps(result), flush=True)
-    print("TIE PROVEN" if result["verdict"]["proven"] else "NOT PROVEN: a fault until explained", flush=True)
+    # Later exchanges, and whether this run repeated the proof's bits, are reported above and judged by no rule here.
+    print("FIRST DIFFERENCE: " + ("TIE PROVEN" if result["verdict"]["proven"] else "NOT PROVEN, a fault until explained"),
+          flush=True)
 
 
 if __name__ == "__main__":

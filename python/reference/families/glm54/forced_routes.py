@@ -25,6 +25,7 @@ from families.glm54 import model
 from families.glm54.check_layers import PAIRS, SCORES, TIPPED, Choices, a_topk, allowed, bits, shorter, stable_topk, tipped
 
 INPUT = 1e-5  # relative difference of a layer's inputs, over all rows and of the token itself, at a tie
+EXCHANGED = 10  # exchanged choices in the whole short text; more are no proof, however well each is explained
 COMPARISON = ("official untiled eager attention, linears, indexer and head with the expert ids of the fixed geometry, "
               "their weights from its own scores, versus fixed-M128 linears and 128-row causal tiles; same checkpoint "
               "weights and family arithmetic. Every expert choice it would have made otherwise is a proven rounding "
@@ -123,36 +124,56 @@ def changed(mine, theirs):
 
 
 def gaps_apart(entry, crossed, errors):
-    """Adds what moved the gap: ``crossed[code, input]`` are the choices of both codes on both inputs."""
+    """Adds, for every pair of a lost and a gained candidate, its gap and what moved it.
+
+    ``crossed[code, input]`` are the choices of both codes on both inputs. A value that is not finite
+    becomes None, which no rule accepts.
+    """
+    import math
     row, what = entry["row"], entry["what"]
-    lost, gained = [k for k, *_ in entry["lost"]], [k for k, *_ in entry["gained"]]
+    scores = {key: choices.made[what][0][row].double() for key, choices in crossed.items()}
 
-    def gap(choices):
-        scores = choices.made[what][0][row].double()
-        return [(scores[a] - scores[b]).item() for a in lost for b in gained]
-    gaps = {key: gap(choices) for key, choices in crossed.items()}
+    def finite(value):
+        return value if math.isfinite(value) else None
 
-    def moved(pairs):
-        return max(abs(x - y) for a, b in pairs for x, y in zip(gaps[a], gaps[b], strict=True))
-    entry["gaps"] = {f"{code} code, {data} input": value for (code, data), value in gaps.items()}
+    def apart(lost, gained):
+        gap = {key: (values[lost] - values[gained]).item() for key, values in scores.items()}
+
+        def moved(*pairs):
+            found = [abs(gap[a] - gap[b]) for a, b in pairs]
+            return finite(max(found)) if all(map(math.isfinite, found)) else None
+        return {"ours": lost, "official": gained,
+                "gaps": {f"{code} code, {data} input": finite(value) for (code, data), value in gap.items()},
+                "gap": finite(max(abs(gap["ours", "ours"]), abs(gap["official", "official"]))),
+                "moved_by_input": moved(*(((code, "ours"), (code, "official")) for code in ("ours", "official"))),
+                "moved_by_code": moved(*((("ours", data), ("official", data)) for data in ("ours", "official")))}
     entry["input_error"] = errors[row].item()
-    entry["gap"] = max(map(abs, gaps["ours", "ours"] + gaps["official", "official"]))
-    entry["moved_by_input"] = moved([((code, "ours"), (code, "official")) for code in ("ours", "official")])
-    entry["moved_by_code"] = moved([(("ours", data), ("official", data)) for data in ("ours", "official")])
+    entry["each_pair"] = [apart(lost, gained) for lost, *_ in entry["lost"] for gained, *_ in entry["gained"]]
     return entry
 
 
+def explained(pair):
+    """Rounding of the size measured on this very pair explains its exchange.
+
+    The other input and the other code each moved it by less than SCORES, on its own and not only in
+    sum, where the two could cancel out. And the gap is no wider than one of them alone moved it. Both
+    together would be no condition: they always add up to the gap once each choice follows its scores.
+    The two codes multiply in other shapes, so they may round the same input differently.
+    """
+    moved = pair["moved_by_input"], pair["moved_by_code"]
+    return None not in (pair["gap"], *moved) and max(moved) < SCORES and pair["gap"] <= max(moved)
+
+
 def proven(entry, inputs, state):
-    """A tie, and nothing else: rounding of the size seen on this very pair explains the exchange.
+    """A tie, and nothing else.
 
     ``allowed`` is the rule for single layers: each choice follows from its own scores, at most PAIRS
-    experts changed, and the pair's gap moved by less than SCORES. On top of it the inputs agree to
-    INPUT, the state read from earlier layers does too, and the gap is no wider than what the other
-    input alone, or the other code alone, was measured to move it.
+    experts changed, and the gaps moved by less than SCORES. On top of it the inputs agree to INPUT,
+    the state read from earlier layers does too, and every single pair is ``explained``.
     """
     return (entry["what"] == "experts" and allowed(entry) and inputs <= INPUT and entry["input_error"] <= INPUT
             and all(found["agrees"] for found in state.values())
-            and entry["gap"] <= max(entry["moved_by_input"], entry["moved_by_code"]))
+            and bool(entry["each_pair"]) and all(explained(pair) for pair in entry["each_pair"]))
 
 
 class ForcedRoutes:
@@ -271,17 +292,22 @@ class ForcedRoutes:
         free["layers"] = [{**layer, **found} for layer, found in zip(free["layers"], self.free, strict=True)]
         layer_major.atomic_json(out / "official-forward-free.json", free)
         result = self.check(out, {**logits, "official_short": self.logits}, self.layers, COMPARISON)
-        passed = all(layer["natural_routing"]["passed"] for layer in self.layers)
+        exchanges = [{"layer": layer["layer"], "token": flip["row"], "what": flip["what"], "proven": flip["proven"], **pair}
+                     for layer in self.layers for flip in layer["natural_routing"]["flips"] for pair in flip["each_pair"]]
+        ties, few = all(layer["natural_routing"]["passed"] for layer in self.layers), len(exchanges) <= EXCHANGED
         result.update(
-            passed=result["passed"] and passed, free_run=free,
-            forced_routes={"schema": "cuteafd.reference.forced-routes/1", "forced_ids_only": True, "exchanged": self.exchanged,
-                           "published_scoring": "unforced fixed-M128",
-                           "limits": {"score_moved_max": SCORES, "input_relative_max": INPUT, "experts_exchanged_max": PAIRS,
+            passed=result["passed"] and ties and few, free_run=free,
+            forced_routes={"schema": "cuteafd.reference.forced-routes/1", "forced_ids_only": True, "exchanged": len(exchanges),
+                           "exchanges": exchanges, "published_scoring": "unforced fixed-M128",
+                           "limits": {"exchanged_max": EXCHANGED, "score_moved_max": SCORES, "input_relative_max": INPUT, "experts_exchanged_max": PAIRS,
                                       "share_of_tokens_max": TIPPED},
                            "source_sha256": {name: model.sha256(Path(__file__).with_name(name))
                                              for name in ("forced_routes.py", "check_layers.py", "replies.py")}})
         layer_major.atomic_json(path, result)
-        print(f"forced routes: {self.exchanged} exchanged choices, all proven ties: {passed}", flush=True)
-        if not result["passed"]:
+        print(f"forced routes: {self.exchanged} exchanged choices, all proven ties: {ties}", *(json.dumps(e) for e in exchanges),
+              sep="\n", flush=True)
+        if not ties:
             raise ValueError("an exchanged expert choice is not a proven tie")
+        if not few:
+            raise ValueError(f"{len(exchanges)} exchanged choices in the short text, more than {EXCHANGED}")
         return result

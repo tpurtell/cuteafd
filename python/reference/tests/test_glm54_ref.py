@@ -1144,7 +1144,8 @@ def test_why_a_proof_failed(official, snapshot, tmp_path, monkeypatch, one_threa
     assert last["verdict"] == {"proven": True, "rules": dict.fromkeys(last["verdict"]["rules"], True)}, last["verdict"]
     assert (first["layer"], first["cycle"], [e["row"] for e in first["entries"]]) == (layer, 1, [row])
     (entry,) = first["entries"]
-    assert 0 < entry["gap"] <= entry["moved_by_input"] < 1e-4 and entry["input_error"] < 1e-5
+    (pair,) = entry["each_pair"]
+    assert 0 < pair["gap"] <= pair["moved_by_input"] < 1e-4 and entry["input_error"] < 1e-5
     assert entry["first_pass"]["layer"] == 3 and first["state_read"].keys() == {f"topk{family.steps[layer].selector}", "kv3"}
     assert layers[layer]["official"]["experts"]["tokens"] == layers[layer]["forced"]["experts"]["tokens"] == 1
     assert layers[layer]["forced_wishes"]["all"] == 1 and layers[layer]["forced_wishes"]["no_close_call"] == 0
@@ -1268,8 +1269,18 @@ def test_a_tie_in_the_prefix_proof(official, snapshot, tmp_path, monkeypatch, on
     routes = {item["layer"]: item["natural_routing"] for item in found["layers"]}
     assert len(routes) == 13 and [i for i, r in routes.items() if r["selection_flip_tokens"]] == [layer]
     (flip,) = routes[layer]["flips"]
-    assert flip["row"] == row and flip["proven"] and 0 < flip["gap"] <= flip["moved_by_input"] < 1e-4
+    (pair,) = flip["each_pair"]
+    assert flip["row"] == row and flip["proven"] and 0 < pair["gap"] <= pair["moved_by_input"] < 1e-5
     assert found["forced_routes"]["exchanged"] == 1 and found["forced_routes"]["published_scoring"] == "unforced fixed-M128"
+    (listed,) = found["forced_routes"]["exchanges"]
+    assert listed == {"layer": layer, "token": row, "what": "experts", "proven": True, **pair}
+    assert (pair["ours"], pair["official"]) == (flip["lost"][0][0], flip["gained"][0][0])
+    # Proven or not, only so many.
+    with monkeypatch.context() as patch:
+        patch.setattr(forced_routes, "EXCHANGED", 0)
+        many, error, _ = proof()
+        assert error == "1 exchanged choices in the short text, more than 0" and not many["passed"]
+        assert many["forced_routes"]["exchanges"] == [listed]
     # The free run stands beside it, with its numbers, its verdict and its changed choices.
     kept = found["free_run"]
     assert not kept["passed"] and all(kept[k] == free[k] for k in ("kl", "top1", "relative_logit_l2"))
@@ -1293,20 +1304,45 @@ def test_a_tie_in_the_prefix_proof(official, snapshot, tmp_path, monkeypatch, on
 
 
 def test_what_counts_as_a_tie():
-    """Every condition of the rule is needed."""
+    """Every condition of the rule is needed, for every pair by itself."""
+    import torch
     from families.glm54 import forced_routes
-    entry = {"what": "experts", "pairs": 1, "ours_follows": True, "theirs_follows": True, "lost_as_gained": True,
-             "score_difference": 5e-7, "largest_score": 7.5, "input_error": 2e-6, "gap": 5e-7, "moved_by_input": 5e-7,
-             "moved_by_code": 0.0}
     state = {"kv32": {"agrees": True}, "topk30": {"agrees": True}}
-    assert forced_routes.proven(entry, 5e-7, state)
-    assert forced_routes.proven({**entry, "moved_by_input": 0.0, "moved_by_code": 5e-7}, 5e-7, state)
+    codes = [(code, data) for code in ("ours", "official") for data in ("ours", "official")]
+
+    def judge(gaps, *, state=state, inputs=5e-7, error=2e-6, base=0.25, **changes):
+        """``gaps``: per pair (lost k, gained k + 4) the gap in our code, ours with the other input, and the official ones."""
+        choices = {}
+        for at, key in enumerate(codes):
+            scores = torch.zeros(1, 8, dtype=torch.float64)
+            for k, gap in enumerate(gaps):
+                scores[0, k], scores[0, k + 4] = base + gap[at], base
+            choices[key] = SimpleNamespace(made={changes.get("what", "experts"): (scores, None, None)})
+        mine, theirs = (choices[key, key].made[changes.get("what", "experts")][0][0] for key in ("ours", "official"))
+        entry = {"row": 0, "what": "experts", "pairs": len(gaps), "ours_follows": True, "theirs_follows": True,
+                 "lost_as_gained": True, "largest_score": 7.5,
+                 "score_difference": max(abs(gap[0] - gap[3]) for gap in gaps),
+                 "lost": [[k, mine[k].item(), theirs[k].item()] for k in range(len(gaps))],
+                 "gained": [[k + 4, mine[k + 4].item(), theirs[k + 4].item()] for k in range(len(gaps))], **changes}
+        return forced_routes.proven(forced_routes.gaps_apart(entry, choices, torch.tensor([error])), inputs, state)
+    step = 4.76837158203125e-07
+    # Token 452 in logical layer 60 (#35421): the input moved it by one F32 step; then the same by the other code.
+    assert judge([(0.0, -step, 0.0, -step)]) and judge([(0.0, 0.0, -step, -step)])
+    assert judge([(step, 0.0, 0.0, -step)])  # one step from each
+    good = [(0.0, -step, 0.0, -step)]
     for change in ({"what": "selection"}, {"pairs": 3}, {"ours_follows": False}, {"theirs_follows": False},
-                   {"lost_as_gained": False}, {"score_difference": 2e-5}, {"input_error": 2e-5}, {"gap": 6e-7},
-                   {"moved_by_input": 4e-7}):
-        assert not forced_routes.proven({**entry, **change}, 5e-7, state), change
-    assert not forced_routes.proven(entry, 2e-5, state)
-    assert not forced_routes.proven(entry, 5e-7, {**state, "kv32": {"agrees": False}})
+                   {"lost_as_gained": False}, {"score_difference": 2e-5}, {"error": 2e-5}, {"inputs": 2e-5},
+                   {"state": {**state, "kv32": {"agrees": False}}}):
+        assert not judge(good, **change), change
+    # Review #4582: large movements that cancel out between the two versions.
+    assert not judge([(5e-7, .1, -.1, -5e-7)]) and not judge([(5e-7, -.1, -.1, -5e-7)])
+    assert not judge([(0.0, 2e-5, 2e-5, -step)]) and not judge([(0.0, math.nan, 0.0, -step)])
+    # A gap wider than what either moved it.
+    assert not judge([(8e-7, 1e-7, 1e-7, -6e-7)])
+    # Two exchanges in one token: one that moved a lot does not explain the other, which has a gap of its own.
+    assert judge([good[0], good[0]])
+    alone = (3e-6, 5e-7, 5e-7, -2e-6)
+    assert not judge([(0.0, -5e-6, 0.0, -5e-6), alone]) and not judge([alone]) and judge([(0.0, -5e-6, 0.0, -5e-6)])
 
 
 def test_route_check_repeats_the_proof(official, snapshot, tmp_path, monkeypatch, one_thread, capsys):
