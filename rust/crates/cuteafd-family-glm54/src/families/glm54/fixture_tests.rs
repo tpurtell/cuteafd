@@ -27,7 +27,7 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_loader_plan::plan::MediaMode;
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::BTreeSet, ffi::c_void, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::BTreeSet, ffi::c_void, rc::Rc};
 
 const GIB: u64 = 1 << 30;
 const SPLITS: usize = 12;
