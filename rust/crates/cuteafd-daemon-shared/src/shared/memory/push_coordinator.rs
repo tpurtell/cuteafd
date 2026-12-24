@@ -38,6 +38,7 @@ pub struct Qwen4MoeSet {
 
 impl CoordinatorExpertPlan {
     pub(crate) fn fitq2(set: super::push_fitq2::RtxSet, gpu: usize) -> Result<Self> {
+        set.check_rank(gpu)?;
         let layout = set.layout();
         let validation = ValidationLayout::exl3(&[], layout.bytes() as u64, usize::MAX)?;
         Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: Vec::new(), native: Vec::new(),

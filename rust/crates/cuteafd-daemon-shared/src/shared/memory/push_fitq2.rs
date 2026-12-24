@@ -37,13 +37,13 @@ impl RtxSet {
         tail_bytes: usize,
         pinned_bytes: usize,
     ) -> Result<Self> {
-        let refs = layers.iter().collect::<Vec<_>>();
-        let plan = RoutedPush::new(&refs, 0)?;
-        let first = &layers[0];
+        let first = layers.first().context("empty RTX FITQ TP2 set")?;
         ensure!(
             !first.spark && first.world == 2 && first.rank < 2,
             "expected an RTX FITQ TP2 set"
         );
+        let refs = layers.iter().collect::<Vec<_>>();
+        let plan = RoutedPush::new(&refs, 0)?;
         plan.check_pinned(pinned_bytes)?;
         let layout = super::weight_arena::ArenaLayout::new([plan.device_bytes()], device_bytes)?
             .with_validation(plan.tail_bytes(), tail_bytes)?;
@@ -57,7 +57,7 @@ impl RtxSet {
     }
 
     pub(crate) fn check_pair(&self, right: &Self) -> Result<()> {
-        self.check(&self.snapshot, 0)?;
+        self.check_rank(0)?;
         right.check(&self.snapshot, 1)?;
         ensure!(
             self.layers.len() == right.layers.len()
@@ -80,10 +80,22 @@ impl RtxSet {
         Ok(())
     }
 
-    pub(crate) fn check(&self, snapshot: &Path, gpu: usize) -> Result<()> {
+    pub(super) fn check_rank(&self, gpu: usize) -> Result<()> {
+        ensure!(gpu < 2, "FITQ TP2 GPU {gpu} outside coordinator ranks");
+        let first = self.layers.first().context("empty RTX FITQ TP2 set")?;
         ensure!(
-            snapshot == self.snapshot && self.layers[0].rank == gpu,
-            "FITQ set differs from coordinator snapshot or rank"
+            first.rank == gpu,
+            "FITQ set rank {} differs from coordinator GPU {gpu}",
+            first.rank
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check(&self, snapshot: &Path, gpu: usize) -> Result<()> {
+        self.check_rank(gpu)?;
+        ensure!(
+            snapshot == self.snapshot,
+            "FITQ set differs from coordinator snapshot"
         );
         Ok(())
     }
@@ -590,7 +602,14 @@ mod tests {
         let build = |d, t, p| RtxSet::new(snapshot, vec![layer.clone()].into(), d, t, p);
         let set = build(d, t, p)?;
         let left = RtxSet::new(snapshot, vec![writer_rank(false, 0)?].into(), d, t, p)?;
+        use super::super::push_coordinator::CoordinatorExpertPlan;
+        assert!(RtxSet::new(snapshot, Vec::new().into(), d, t, p).is_err());
         left.check_pair(&set)?;
+        for (gpu, half) in [(0, &left), (1, &set)] {
+            assert_eq!(CoordinatorExpertPlan::fitq2(half.clone(), gpu)?.gpu, gpu);
+            assert!(CoordinatorExpertPlan::fitq2(half.clone(), 1 - gpu).is_err());
+            assert!(CoordinatorExpertPlan::fitq2(half.clone(), 2).is_err());
+        }
         assert!(set.check_pair(&left).is_err());
         let mut other = set.clone();
         std::sync::Arc::make_mut(&mut other.layers)[0]
@@ -604,7 +623,7 @@ mod tests {
             assert!(build(device, tail, pinned).is_err());
         }
         assert!(RtxSet::new(snapshot, vec![writer_layer()?].into(), d, t, p).is_err());
-        let coordinator = super::super::push_coordinator::CoordinatorExpertPlan::fitq2(set, 1)?;
+        let coordinator = CoordinatorExpertPlan::fitq2(set, 1)?;
         assert_eq!(coordinator.transient_host_bytes()?, t + p);
         assert_eq!(coordinator.logical_bytes(), (d + t) as u64);
         assert_eq!(coordinator.retained_host_bytes()?, 0);
