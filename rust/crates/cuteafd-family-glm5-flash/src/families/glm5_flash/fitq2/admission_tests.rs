@@ -11,7 +11,7 @@ use cuteafd_loader_placement::{
 use serde_json::json;
 use std::path::Path;
 
-fn checkpoint(dir: &Path) -> Result<()> {
+pub(super) fn checkpoint(dir: &Path) -> Result<()> {
     checkpoint_with_routed(dir, [43, 44])
 }
 
@@ -1357,8 +1357,8 @@ fn glmf_fitq2_slot_experts_decode_in_int8_with_the_installed_programs() -> Resul
     Ok(())
 }
 
-/// Full CPU `admit_local` + `load_routed` allocation-receipt reconciliation for GLM Flash
-/// FITQ 2.0 slot packages (both C6 Class L and generic Class M), verifying every physical
+/// Full CPU `load_target` allocation-receipt reconciliation for GLM Flash
+/// FITQ 2.0 slot packages (C6 Class L and generic Classes M and H), verifying every physical
 /// owner (including `slot_sentinel` 64 B/cap and the shared rank arena), zero device-free
 /// leaks, and mount-time fail-closed rejection when a package is swapped to another slot
 /// class or paired ABI.
@@ -1404,6 +1404,12 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
             SlotClass::M,
             false,
         ),
+        (
+            "Class H generic A16",
+            &[(42, &["fq2", "fq2p5", "fq4"]), (44, &["fq2", "fq3"])],
+            SlotClass::H,
+            false,
+        ),
     ];
 
     for &(label, layers, class, c6_decode) in cases {
@@ -1411,7 +1417,13 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
         checkpoint_with_routed_codes(dir.path(), layers)?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        // The sparse admission checkpoint omits the terminal norm. It is
+        // sufficient for receipts, but must never pass engine preflight.
+        assert!(runtime::validate_exact(&view, &cfg, &[]).unwrap_err().to_string()
+            .contains("model.language_model.norm.weight"));
         let package = tempfile::tempdir_in(fixture.directory())?;
+        let rows = if class == SlotClass::H { 256 } else { 128 };
+        let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(rows)?;
         write_rtx_slot_package(
             package.path(),
             geometry,
@@ -1420,31 +1432,40 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
             order,
             [12, 0],
             "fp32",
-            &[1, 80, 128],
+            &capacities,
             c6_decode,
             false,
         )?;
-        let _modules = cpu_slot_modules(package.path(), &[1, 80, 128], class, c6_decode, 2, 4)?;
+        let _modules = cpu_slot_modules(package.path(), &capacities, class, c6_decode, 2, 4)?;
         let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
         input.spark_ranks = 0;
         input.prefill_lanes = 1;
-        input.prefill_rows = 128;
+        input.prefill_rows = rows as u64;
         input.drafter_bytes = 0;
         input.drafter_weights.0 = 0;
         input.expert_workspace = 0;
         input.tp2_workspace = [0; 2];
         let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-        let (admitted, _) = admit_local(
+        let TargetMount { admitted, routed: lanes, target, workers } = load_target(
             &view,
-            input,
+            input.clone(),
             188,
-            &[1, 0],
-            package.path(),
+            &devices,
+            Some(package.path()),
+            &[],
             Policy::Exact,
             process,
         )?;
         assert_eq!(admitted.working.rtx_layers, [42, 44], "{label}");
-        let lanes = load_routed(&view, &admitted, &devices, package.path())?;
+        assert!(workers.is_none());
+        assert_eq!(target.len(), devices.len());
+        assert!(target[0].head.is_some());
+        let mut ranks: [DenseWeights<'_>; 2] = target.try_into().ok().unwrap();
+        let embedding = runtime::take_embedding(&view, &cfg, &admitted.placement, &mut ranks)?;
+        assert_eq!(embedding.device_bytes(), cfg.vocab_size * cfg.hidden * 2);
+        assert_eq!(embedding.host_rows(&[0, 1])?.len(), 4 * cfg.hidden);
+        drop(embedding);
+        drop(ranks);
         assert_eq!(lanes.len(), 2, "{label}");
         for (device, lane) in devices.iter().zip(&lanes) {
             assert_eq!(lane.device(), device.id, "{label}");
@@ -1452,7 +1473,50 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
         }
         drop(lanes);
 
-        // Defense-in-depth at mount time (`load_routed`): swapping a Class M admission onto a
+        if class == SlotClass::H {
+            use cuteafd_loader_placement::placement::Onboard;
+            let spark = tempfile::tempdir_in(fixture.directory())?;
+            crate::shared::placement::fitq2_fixture::write_spark_fitq2_slot_package(
+                spark.path(), geometry, 2, 1, class, order, &capacities, "bf16", false,
+            )?;
+            input.spark_ranks = 2;
+            input.prefill_lanes = 2;
+            for (onboard, local) in [(Onboard::Auto, 1), (Onboard::Layers(0), 0)] {
+                input.onboard = onboard;
+                let mounted = load_target(
+                    &view,
+                    input.clone(),
+                    188,
+                    &devices,
+                    (local > 0).then_some(package.path()),
+                    &[spark.path(); 2],
+                    Policy::Exact,
+                    ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
+                        .with_spark_capacities(vec![96 << 30; 2]),
+                )?;
+                assert_eq!(mounted.target.len(), 2);
+                assert_eq!(mounted.routed.len(), 2 * local);
+                for lane in &mounted.routed {
+                    assert_eq!(lane.layers(), [42]);
+                }
+                let installed = mounted.workers.unwrap();
+                assert_eq!(installed.admitted().0, [42, 44][local..]);
+                assert!(!installed.execution_owners_are_upper_bounds());
+                let programs = routed_programs(&view)?.unwrap();
+                let (_, _, remote) = solve_split(
+                    &view, input.clone(), 188, &[devices[0].id, devices[1].id],
+                    (local > 0).then_some(package.path()), SparkBank::Remote(programs),
+                    programs.rtx(Policy::Exact, Policy::Exact),
+                    ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
+                        .with_spark_capacities(vec![96 << 30; 2]), local > 0,
+                )?;
+                let remote = remote.unwrap();
+                assert!(remote.execution_owners_are_upper_bounds());
+                assert_eq!(remote.admitted().0, installed.admitted().0);
+            }
+        }
+
+        // Defense-in-depth at mount time (`load_routed`): swapping a generic admission onto a
         // Class L package (same workspace bytes, different slot class) or a paired package MUST
         // fail closed at `validate_planned_residency`.
         if !c6_decode {
@@ -1465,12 +1529,12 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
                 order,
                 [12, 0],
                 "fp32",
-                &[1, 80, 128],
+                &capacities,
                 false,
                 false,
             )?;
             let _wrong_mods =
-                cpu_slot_modules(wrong_slot.path(), &[1, 80, 128], SlotClass::L, false, 2, 4)?;
+                cpu_slot_modules(wrong_slot.path(), &capacities, SlotClass::L, false, 2, 4)?;
             assert!(
                 load_routed(&view, &admitted, &devices, wrong_slot.path()).is_err(),
                 "{label} must fail closed at load_routed when swapped to Class L"

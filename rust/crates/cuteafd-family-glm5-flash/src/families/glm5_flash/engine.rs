@@ -106,7 +106,7 @@ mod local_graph;
 mod units;
 pub use cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfAttention;
 
-const HC: usize = 4;
+pub(super) const HC: usize = 4;
 
 fn decode_peer_bytes(rows: usize, hidden: usize) -> usize { rows * HC * hidden * 2 }
 
