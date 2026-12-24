@@ -29,6 +29,88 @@ pub struct DecodedClip<'a> {
     pub timestamps: &'a [f64],
 }
 
+/// Default sequence sampling for file inputs in e3042e5f
+/// bailingmm_utils_video.py (v1). FPS is the reader's effective source
+/// rate, after any backend-specific metadata correction.
+pub struct VideoSampling {
+    indices: Vec<usize>,
+    timestamps: Vec<f64>,
+}
+
+impl VideoSampling {
+    pub fn new(source_frames: usize, fps: f64) -> Result<Self> {
+        ensure!(
+            source_frames > 0 && fps.is_finite() && fps > 0.0,
+            "invalid Ling source frame count or rate"
+        );
+        // v1_smart_nframes rounds the ceiling down to a pair, but truncates
+        // the requested 2 fps count independently. Odd samples are legal.
+        let ceiling = (source_frames.min(32) / 2 * 2).max(1);
+        let count = (source_frames as f64 / fps * 2.0).clamp(1.0, ceiling as f64) as usize;
+        let sampled_fps = count as f64 / source_frames as f64 * fps;
+        ensure!(sampled_fps > 0.0, "Ling sample rate underflow");
+        // np.linspace(..., dtype=int) floors and fixes the final endpoint.
+        let last = source_frames - 1;
+        let step = last as f64 / (count - 1).max(1) as f64;
+        let indices = (0..count)
+            .map(|i| {
+                if i > 0 && i == count - 1 {
+                    last
+                } else {
+                    (i as f64 * step) as usize
+                }
+            })
+            .collect();
+        // The vendor timestamps use sample order, not rounded source indices.
+        let timestamps: Vec<_> = (0..count).map(|i| i as f64 / sampled_fps).collect();
+        ensure!(
+            timestamps[count - 1].is_finite(),
+            "Ling sample time overflow"
+        );
+        Ok(Self {
+            indices,
+            timestamps,
+        })
+    }
+
+    /// Decode these frames in order. Leave the last singleton unpadded for
+    /// encode_video, which repeats its RGB and timestamp together.
+    pub fn indices(&self) -> &[usize] {
+        &self.indices
+    }
+
+    /// Bind the reader's resized THWC output to its sampling clock.
+    pub fn clip<'a>(
+        &'a self,
+        rgb: &'a [u8],
+        [height, width]: [usize; 2],
+    ) -> Result<DecodedClip<'a>> {
+        let clip = DecodedClip {
+            rgb,
+            frames_hw: [self.indices.len(), height, width],
+            timestamps: &self.timestamps,
+        };
+        clip.validate_rgb()?;
+        Ok(clip)
+    }
+}
+
+impl DecodedClip<'_> {
+    fn validate_rgb(&self) -> Result<()> {
+        let [frames, height, width] = self.frames_hw;
+        ensure!(
+            !self.rgb.is_empty()
+                && height
+                    .checked_mul(width)
+                    .and_then(|n| n.checked_mul(3))
+                    .and_then(|n| n.checked_mul(frames))
+                    == Some(self.rgb.len()),
+            "Ling clip requires complete tightly packed RGB8 frames"
+        );
+        Ok(())
+    }
+}
+
 /// Complete private qualification result. No still cache identities.
 pub struct EncodedClip {
     tokens: Vec<u32>,
@@ -174,15 +256,10 @@ impl StillProcessor {
     ) -> Result<EncodedClip> {
         let [frames, height, width] = clip.frames_hw;
         let patch = self.preparer.config().patch as usize;
+        clip.validate_rgb()?;
         ensure!(
-            height % patch == 0
-                && width % patch == 0
-                && height
-                    .checked_mul(width)
-                    .and_then(|n| n.checked_mul(3))
-                    .and_then(|n| n.checked_mul(frames))
-                    == Some(clip.rgb.len()),
-            "Ling clip requires complete tightly packed RGB8 frames"
+            height % patch == 0 && width % patch == 0,
+            "Ling video canvas must be patch aligned"
         );
         let shape = [frames, height / patch, width / patch];
         let (tokens, positions) = self.expand_video(template, clip.timestamps, shape, context)?;
@@ -649,6 +726,27 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ling_sequence_sampling_uses_the_v1_clock() -> Result<()> {
+        assert_eq!(VideoSampling::new(1, 30.)?.indices(), [0]);
+        assert_eq!(VideoSampling::new(3, 1.)?.indices(), [0, 2]);
+        let capped = VideoSampling::new(600, 30.)?;
+        assert_eq!(capped.indices().len(), 32);
+        assert_eq!(capped.indices()[1], 19);
+        assert_eq!(capped.indices()[31], 599);
+        assert_eq!(capped.timestamps[31], 19.375);
+        for (count, fps) in [
+            (0, 2.),
+            (1, 0.),
+            (1, -1.),
+            (2, f64::NAN),
+            (2, f64::INFINITY),
+        ] {
+            assert!(VideoSampling::new(count, fps).is_err());
+        }
+        Ok(())
+    }
+
     const VIDEO_ORACLE: [u32; 30] = [
         157160, 27, 15, 13, 20, 10118, 29, 157158, 156909, 156909, 156909, 156909, 156909, 156909,
         157159, 27, 17, 13, 15, 10118, 29, 157158, 156909, 156909, 156909, 156909, 156909, 156909,
@@ -666,6 +764,22 @@ mod tests {
         let template = tokenizer.encode_ids(clip)?;
         let image = fixture_image(&processor)?;
         let rgb = image.rgb8.repeat(4);
+        let sampling = VideoSampling::new(45, 30.)?;
+        assert_eq!(sampling.indices(), [0, 22, 44]);
+        assert!(sampling.clip(&rgb, [64, 96]).is_err()); // already padded
+        let sampled = sampling.clip(&rgb[..3 * image.rgb8.len()], [64, 96])?;
+        assert_eq!(sampled.timestamps, [0., 0.5, 1.]);
+        let encoded = processor.encode_video_with(&template, sampled, 30, |shape, _| {
+            assert_eq!(shape, [3, 4, 6]);
+            Ok(())
+        })?;
+        // Python formats the first pair's midpoint 0.25 to one decimal
+        // with ties to even. The final singleton repeats at 1.0 seconds.
+        let mut expected = VIDEO_ORACLE;
+        expected[4] = tokenizer.encode_ids("2")?[0];
+        expected[16] = tokenizer.encode_ids("1")?[0];
+        assert_eq!(encoded.tokens, expected);
+        assert_eq!(encoded.positions.rows(30, 1)?, [24; 3]);
         let clip_input = DecodedClip {
             rgb: &rgb,
             frames_hw: [4, 64, 96],
