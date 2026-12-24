@@ -714,8 +714,10 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
             let run = model.whole(&prompt)?;
             // Two runs are more than the stand-in's list of exchanges takes.
+            model.engine.drain()?;
             if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
             model.whole_as_graphs(&run, &prompt)?;
+            model.engine.drain()?;
             if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
             Ok(run)
         }).collect::<Result<Vec<_>>>()?.into_iter();
