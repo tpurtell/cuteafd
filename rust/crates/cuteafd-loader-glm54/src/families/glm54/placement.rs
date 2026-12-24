@@ -190,6 +190,11 @@ fn when(components: impl IntoIterator<Item = Component>, activation: &Activation
     components.into_iter().map(move |component| Component { activation: activation.clone(), ..component })
 }
 
+/// The routes that `gpu` keeps for the check of one call of a layer's experts.
+pub fn route_check(gpu: usize, slot: usize, layer: usize, call: usize) -> String {
+    format!("glm54.routes.{gpu}.check.{slot}.{layer}.{call}")
+}
+
 pub fn spark_location(rank: usize) -> Location { Location { device: Device::Spark(rank as u8), domain: Domain::Managed } }
 
 /// What the Sparks and card 0 exchange.
@@ -443,14 +448,25 @@ impl Glm54Inputs {
                     out.extend(buffer(format!("glm54.routes.{gpu}.{name}.{held}"), Location::coordinator(gpu), bytes as u64,
                         Lifetime::TARGET, Category::Transport, "routes sent to the second card", maximum));
                 }
-                // The check keeps what each card routed, for every call: a looped layer has two.
-                let calls: usize = self.routed[..held].iter().map(|&layer| super::routed::calls(&self.plan, layer)).sum();
-                out.extend(buffer(format!("glm54.routes.{gpu}.check.{held}"), Location::PINNED,
-                    (calls * waves * rows * self.cfg.topk) as u64 * ROUTE_BYTES, Lifetime::TARGET, Category::Staging,
-                    "routes kept for the check of the two cards", maximum));
             }
         }
         Ok(out)
+    }
+
+    /// What two cards keep of their routes for the check that both chose the same: an allocation for every unit in flight,
+    /// layer and call, of which a looped layer has two. `onboard` is the variable that says how many layers they hold.
+    fn route_checks(&self, onboard: usize, maximum: u64) -> Vec<Component> {
+        let bytes = (self.shape.most_rows() * self.cfg.topk) as u64 * ROUTE_BYTES;
+        let mut out = Vec::new();
+        for (n, &layer) in self.routed.iter().enumerate() {
+            let activation = Activation { clauses: (n + 1..=self.routed.len()).map(|option| vec![Choice { variable: onboard, option }]).collect() };
+            for (slot, call, gpu) in (0..self.shape.waves).flat_map(|slot| (0..super::routed::calls(&self.plan, layer))
+                .flat_map(move |call| (0..2).map(move |gpu| (slot, call, gpu)))) {
+                out.extend(when(buffer(route_check(gpu, slot, layer, call), Location::PINNED, bytes, Lifetime::TARGET, Category::Staging,
+                    "routes kept for the check of the two cards", maximum), &activation));
+            }
+        }
+        out
     }
 
     fn held_on_sparks(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
@@ -540,6 +556,7 @@ impl Recipe for Glm54Inputs {
             if held > 0 { components.extend(when(self.held_on_cards(held, maximum)?, &activation)); }
             if self.sparks > 0 { components.extend(when(self.held_on_sparks(held, maximum)?, &activation)); }
         }
+        if self.gpus() == 2 { components.extend(self.route_checks(onboard, maximum)); }
         if let Some(vision) = &self.vision {
             vision.extend(&mut variables, &mut components, maximum)?;
             vision.require_spark_worker(&variables, &mut requires);

@@ -323,6 +323,14 @@ impl<'a> TokenEmbedding<'a> {
             table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
     }
 
+    /// The BF16 table `source` names, which `owner` already holds.
+    pub fn resident_shard(source: EmbedSource, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
+        ensure!(owner.buffer.bytes == source.bytes(), "an embedding of {} bytes for [{}, {}]", owner.buffer.bytes, source.vocab, source.hidden);
+        let file = std::fs::File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
+        Ok(Self { library: owner.device.library, vocab: source.vocab, hidden: source.hidden, rows: TableRows::Shard { source, file },
+            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
+    }
+
     /// The row-FP8 table of an EXLR8 checkpoint's vocabulary owner (`source`
     /// names the payload `embed_tokens.fp8`; its scales follow the owner).
     pub fn row_fp8(library: &'a NativeLibrary, source: EmbedSource,

@@ -124,7 +124,7 @@ impl StepTables {
         out.topk_lengths.resize(bucket, 0);
         out.sequences = vec![Shape { first: 0, rows: bucket, history: Table { offset: 0, width: stride, stride },
             window: Table { offset: 0, width: columns, stride: columns } }];
-        Ok(out)
+        out.checked()
     }
 
     /// A prefill unit on one GPU: rows of one sequence, or of several short prompts one after the other.
@@ -144,7 +144,16 @@ impl StepTables {
             window.fill_table(span.slot, 0, &mut out.window_table[table.offset..])?;
             out.sequences.push(Shape { first, rows: span.rows, history, window: table });
         }
-        Ok(out)
+        out.checked()
+    }
+
+    /// Refuses tables that a kernel would misread, before any launch of the step.
+    fn checked(self) -> Result<Self> {
+        for shape in &self.sequences {
+            shape.history.check("page", shape.rows, self.page_table.len())?;
+            shape.window.check("window", shape.rows, self.window_table.len())?;
+        }
+        Ok(self)
     }
 
     /// The part of the rows that belongs to sequence `n` of the step.
@@ -251,6 +260,7 @@ impl Gathered {
         tables.window_table = vec![-1; columns];
         tables.sequences = vec![Shape { first: 0, rows: span.rows, history: Table { offset: 0, width: count, stride: 0 },
             window: Table { offset: 0, width: columns, stride: 0 } }];
+        let tables = tables.checked()?;
 
         let mut out = Self { tables, history: Default::default(), before: [0; 2], within: [0; 2], window: Default::default(),
             window_places: [0, 1].map(|owner| staging_pages + (owner + first_page) % 2), store_history: Default::default(),

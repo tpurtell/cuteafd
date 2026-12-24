@@ -2039,6 +2039,9 @@ int cuteafd_router_select_softmax(const void *logits, void *ids, void *routing, 
     }
     return 0;
 }
+int cuteafd_vocab_head_rows(const void *x, const void *weight, float *logits, int32_t rows, int32_t width, int32_t vocab, void *stream) {
+    return peer_model && x && weight && logits && rows > 0 && width > 0 && vocab > 0 && stream ? 0 : 1;
+}
 int cuteafd_router_select(void *logits, const void *bias, const void *tid2eid, const void *tokens, void *ids, void *routing,
     int32_t rows, int32_t experts, int32_t topk, float route_scale, int32_t sigmoid, void *stream) {
     (void)tid2eid; (void)tokens; (void)sigmoid;

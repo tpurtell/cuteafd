@@ -6,7 +6,7 @@ use crate::shared::{
     fitq2_staging::{stage_bf16_rows, stage_dense_projections, take_dense_weights, DeviceWeightArenaSink, Fitq2ArenaSink,
         Fitq2SourceReader},
     memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena},
-    token_io::TokenEmbedding,
+    token_io::{EmbedSource, TokenEmbedding},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
@@ -241,8 +241,15 @@ impl<'a> Weights<'a> {
         // A matrix that one GPU holds whole runs the plain program, whichever side two GPUs would split.
         if gpus == 1 { for weights in encoded.values_mut() { weights.side = TrellisSide::Output; } }
         let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
-        let embedding = exact.remove(catalog::EMBEDDING).map(|table|
-            TokenEmbedding::resident(Bf16Rows::open(view.snapshot(), manifest, catalog::EMBEDDING)?, table)).transpose()?;
+        let embedding = exact.remove(catalog::EMBEDDING).map(|table| {
+            if matches!(catalog.get(catalog::EMBEDDING)?.stored, Stored::Int8Row) {
+                return TokenEmbedding::resident(Bf16Rows::open(view.snapshot(), manifest, catalog::EMBEDDING)?, table);
+            }
+            let record = manifest.records.get(catalog::EMBEDDING).context("the package has no embedding")?;
+            let part = PhysicalPart::from_record(record, "data")?;
+            TokenEmbedding::resident_shard(EmbedSource { path: view.snapshot().join(part.shard), offset: part.byte_offset,
+                vocab: catalog.cfg.vocab_size, hidden: catalog.cfg.hidden, snapshot: Some(view.snapshot().to_owned()), tensor_name: part.tensor_name }, table)
+        }).transpose()?;
         ensure!(embedding.is_some() == (gpu == 0), "GLM-5.4's embedding belongs on GPU 0");
         Ok(Self { cfg: catalog.cfg.clone(), exact, encoded, embedding })
     }

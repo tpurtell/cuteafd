@@ -5,6 +5,7 @@ use crate::shared::memory::receipts::Inventory;
 use anyhow::{bail, Context, Result};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_loader_glm54::families::glm54::placement::route_check;
 use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Device, Domain, Lifetime, Location, Receipt, ResolvedPlan};
 use std::collections::BTreeMap;
 
@@ -32,18 +33,21 @@ pub fn experts(devices: &[i32], layers: usize, list: impl FnOnce(&mut Inventory<
     let mut inventory = Inventory::new(CoordinatorDevices::new(devices)?, "experts", Lifetime::RESIDENT, Category::Workspace, "experts");
     list(&mut inventory)?;
     let mut out = Vec::new();
-    // The plan counts all routes that the check keeps of a card as one.
-    let mut checks = BTreeMap::<String, Owner>::new();
     for Receipt { allocation, address } in inventory.receipts {
         if allocation.view.is_some() || allocation.location == Location::HOST { continue; }
         let id = &allocation.id;
         let gpu = match allocation.location { Location { device: Device::Coordinator(gpu), domain: Domain::Device } => Some(usize::from(gpu)), _ => None };
         let owner = |id: String| Owner { id, gpu, address, bytes: allocation.bytes };
         if allocation.group == "weight arena" { out.push(owner(id.clone())); continue; }
-        if id.contains(".checks.") {
-            let rank = id.rsplit('.').next().context("a check of no GPU")?;
-            let id = format!("glm54.routes.{rank}.check.{layers}");
-            checks.entry(id.clone()).and_modify(|all| all.bytes += allocation.bytes).or_insert_with(|| owner(id));
+        if let Some((_, check)) = id.split_once(".checks.") {
+            // The slot, the layer, from the second call on its number, and the GPU.
+            let numbers = check.split('.').filter(|part| *part != "call").map(str::parse).collect::<Result<Vec<usize>, _>>()
+                .with_context(|| format!("{id} is no route check"))?;
+            out.push(owner(match numbers[..] {
+                [slot, layer, gpu] => route_check(gpu, slot, layer, 0),
+                [slot, layer, call, gpu] => route_check(gpu, slot, layer, call),
+                _ => bail!("{id} is no route check"),
+            }));
             continue;
         }
         let Some(gpu) = gpu else { bail!("{id} is on no card") };
@@ -53,7 +57,6 @@ pub fn experts(devices: &[i32], layers: usize, list: impl FnOnce(&mut Inventory<
             None => format!("glm54.experts.{gpu}.scratch.{layers}"),
         }));
     }
-    out.extend(checks.into_values());
     Ok(out)
 }
 

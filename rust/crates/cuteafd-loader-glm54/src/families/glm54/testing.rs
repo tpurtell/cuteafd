@@ -2,7 +2,7 @@
 use super::{catalog::{self, Forms, Operand, Role}, live, routed, GlmLoopConfig};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::Exl3RowPolicy;
-use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, linear_record, signs_record, write_package, PartSpec}, MANIFEST};
+use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, linear_matrix, linear_record, signs_record, write_package, PartSpec}, MANIFEST};
 use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
 use cuteafd_loader_placement::plan::checkpoint::{read_json, CheckpointView};
 use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
@@ -137,6 +137,44 @@ pub fn write_core(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool) 
     write_package_with(cfg, dir, keep, expert_code, &[], true, |_| {});
 }
 
+/// The seed of a core matrix of [`write_core`], another one for every name (FNV-1a).
+fn core_seed(name: &str) -> u32 { name.bytes().fold(0x811c_9dc5, |hash: u32, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)) >> 4 }
+
+/// What the row scales of a core matrix with `k` inputs are multiplied by, so that its values are about as large as those of
+/// the small checkpoint: 1.5 / sqrt(k).
+fn core_scale(k: usize) -> f32 { 1.5 / (k as f32).sqrt() / CORE_RMS }
+
+/// About how large the values of a matrix of random codes are.
+const CORE_RMS: f32 = 0.67;
+
+/// Puts the values of the core matrices that [`write_core`] encodes with the same `keep` into `dir`, a package with all of
+/// them in BF16. Returns the smallest and largest root mean square of a matrix, each times the root of its inputs.
+pub fn decode_core(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool) -> Result<[f32; 2]> {
+    let target = File::options().read(true).write(true).open(dir.join("model.safetensors"))?;
+    let (places, base) = header(&target)?;
+    let mut sizes = [f32::INFINITY, 0.0];
+    for (name, tensor) in catalog::expected(cfg).into_iter().filter(|(name, tensor)| tensor.forms == Forms::Core && !keep(name)) {
+        let Role::Layer { layer, .. } = tensor.role else { anyhow::bail!("{name} is in no layer") };
+        let [n, k] = tensor.shape[..] else { anyhow::bail!("{name} is no matrix") };
+        let folder = dir.join("one-matrix");
+        std::fs::create_dir(&folder)?;
+        let matrix = linear_matrix(&folder, "fq6", [n, k], [live::sign_seed(layer, k), core_seed(&name)])?;
+        std::fs::remove_dir_all(&folder)?;
+        let size = core_scale(k) * (matrix.iter().map(|&value| f64::from(value).powi(2)).sum::<f64>() / n as f64).sqrt() as f32;
+        sizes = [sizes[0].min(size), sizes[1].max(size)];
+        let place = &places[&name];
+        ensure!(place["dtype"] == "BF16" && place["shape"] == json!([n, k]), "{name}: {place}");
+        // Nearest, ties to even.
+        let mut bytes = vec![0; matrix.len() * 2];
+        for (out, value) in bytes.chunks_exact_mut(2).zip(&matrix) {
+            let bits = (value * core_scale(k)).to_bits();
+            out.copy_from_slice(&((bits + 0x7fff + (bits >> 16 & 1)) >> 16).to_le_bytes()[..2]);
+        }
+        target.write_all_at(&bytes, base + place["data_offsets"][0].as_u64().context("offset")?)?;
+    }
+    Ok(sizes)
+}
+
 fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool, code: fn(usize) -> &'static str,
     live: &[usize], core: bool, edit: impl Fn(&mut Value)) {
     let config = config();
@@ -153,8 +191,6 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
         };
         let filled = |expert: Option<usize>| layer >= 0 && live.contains(&(layer as usize)) && group == "experts"
             && expert.is_none_or(|expert| live::EXPERTS.contains(&expert));
-        // Another number for every tensor.
-        let seed = 16 * records.len() as u32 + 3;
         let mut linear = |code| {
             let [n, k] = shape[..] else { unreachable!("{name}") };
             let sign = if layer < 0 { format!("head.in.{group}.k{k}") } else { format!("L{layer}.in.{group}.k{k}") };
@@ -166,7 +202,12 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
             match tensor.role {
                 Role::Expert { layer, expert, operand } if filled(Some(expert)) =>
                     linear_record(code, [n, k], [128, 128], &sign, live::seed(layer, expert, operand)),
-                Role::Layer { .. } | Role::Head if core => linear_record(code, [n, k], [128, 128], &sign, seed),
+                Role::Layer { .. } if core => {
+                    let (record, mut parts) = linear_record(code, [n, k], [128, 128], &sign, core_seed(&name));
+                    let scales = parts.iter_mut().find(|part| part.0 == "s_row").unwrap();
+                    scales.3 = scales.3.chunks_exact(4).flat_map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * core_scale(k)).to_le_bytes()).collect();
+                    (record, parts)
+                }
                 _ => linear_extents(code, [n, k], [128, 128], &sign),
             }
         };

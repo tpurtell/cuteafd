@@ -6,6 +6,7 @@
 //! other page. Then decode and prefill have lists of their own ([`Phase`]). Residual, routes and selections of rows are
 //! the same on both, so only halves are exchanged. A wait comes after every push that the other GPU needs to get that
 //! far, and a receive buffer is written again only after an exchange that follows its last use.
+use anyhow::{ensure, Context, Result};
 use cuteafd_loader_glm54::families::glm54::{GlmLoopConfig, KvBank, LayerPlan, LogicalLayer, TopK};
 use std::ops::Range;
 
@@ -295,6 +296,20 @@ pub struct Table {
     pub offset: usize,
     pub width: usize,
     pub stride: usize,
+}
+
+impl Table {
+    /// The kernels look a page up without checking the table: they divide by its width, and read behind a list that is too
+    /// short. `entries` are there for `rows` rows.
+    pub fn check(&self, name: &str, rows: usize, entries: usize) -> Result<()> {
+        let Self { offset, width, stride } = *self;
+        ensure!(width > 0, "GLM-5.4's {name} table has no columns");
+        ensure!(stride == 0 || stride >= width, "GLM-5.4's {name} table has {width} columns, and its rows are only {stride} apart");
+        let end = rows.saturating_sub(1).checked_mul(stride).and_then(|last| last.checked_add(offset)?.checked_add(width))
+            .with_context(|| format!("GLM-5.4's {name} table: overflow"))?;
+        ensure!(end <= entries, "GLM-5.4's {name} table ends at entry {end} for {rows} rows, and has {entries}");
+        Ok(())
+    }
 }
 
 /// What one launch works on: rows `first..first + rows` of every row plane, and its tables.

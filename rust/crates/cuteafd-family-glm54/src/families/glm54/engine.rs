@@ -681,6 +681,8 @@ mod tests {
                 let decode = phase == Phase::Decode;
                 for (n, (_, wave)) in layout.waves.iter().enumerate().filter(|&(n, _)| gpus == 1 || decode == (n == 0)) {
                     let rows = if n == 0 { 128 } else { 2752 };
+                    // Two operands may share a buffer: one ends it.
+                    let mut ends = std::collections::BTreeMap::<String, (usize, usize)>::new();
                     for &buf in &bufs {
                         let Some((arena, name)) = field(buf) else { continue };
                         let (found, rows) = match arena {
@@ -692,8 +694,10 @@ mod tests {
                         let found = found.unwrap_or_else(|| panic!("the plan has no {name} on GPU {gpu} of {gpus}")).bytes();
                         let Some(row) = row_bytes(&cfg, buf, gpus) else { continue };
                         let needed = inner(&cfg, buf, 128) + rows * row;
-                        assert_eq!(found, needed, "{name} on GPU {gpu} of {gpus}");
+                        let end = ends.entry(name).or_default();
+                        *end = (found, end.1.max(needed));
                     }
+                    for (name, (found, needed)) in ends { assert_eq!(found, needed, "{name} on GPU {gpu} of {gpus}"); }
                     // One table per row in decode; per sequence in prefill, at most 16 of them.
                     let columns = WindowPages::new(&cfg, gpus).table_width(128);
                     let pages = 16384 / if decode { gpus } else { 1 };

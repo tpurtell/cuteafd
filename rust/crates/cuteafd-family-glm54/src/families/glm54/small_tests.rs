@@ -11,7 +11,7 @@ use super::{
 use crate::shared::{memory::{device::Device, weight_arena::DeviceWeightArena}, prefix::view};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
-use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
@@ -343,11 +343,7 @@ fn a_small_model_matches_the_reference() -> Result<()> {
     let check = Check::open(&folder)?;
     check.complete()?;
     println!("package, plan and {} planted mistakes are ready", check.mistakes.len());
-    if var("CUTEAFD_GLM54_REHEARSE").is_ok() { return Ok(()); }
-
-    // SAFETY: a library of our own build.
-    let library = unsafe { NativeLibrary::load(var("CUTEAFD_NATIVE_LIB")?)? };
-    library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
+    let (_fixture, library) = cards(1, &manifest)?;
     let programs = library.programs()?.with_manifest(&manifest_path)?;
     // First everything the engine binds, for all formats and for two cards as well; the rest is reported at the end.
     let mut needed = core.programs.clone();
@@ -369,50 +365,104 @@ fn a_small_model_matches_the_reference() -> Result<()> {
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
         faults.extend(compare(engine, &folder)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
     }
-    assert!(faults.is_empty(), "{faults:#?}");
-    Ok(())
+    conclude(faults)
 }
 
 fn var(key: &str) -> Result<String> { std::env::var(key).with_context(|| format!("{key} is not set")) }
 
-/// Two cards share only encoded matrices, for which the reference has no values. So the package has codes of its own, and one
-/// card, whose engine is checked against the reference, says what is right.
+/// Everything runs, but on a stand-in for the cards whose kernels compute nothing.
+fn rehearsal() -> bool { std::env::var_os("CUTEAFD_GLM54_REHEARSE").is_some() }
+
+/// The library with its cards, or the stand-in for a rehearsal.
+fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrary)> {
+    if !rehearsal() {
+        // SAFETY: a library of our own build.
+        let library = unsafe { NativeLibrary::load(var("CUTEAFD_NATIVE_LIB")?)? };
+        library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
+        return Ok((None, library));
+    }
+    let fixture = Fixture::build_in(&std::env::current_dir()?.join("native-fixtures"))?;
+    let library = fixture.load()?;
+    for id in 0..gpus { fixture.configure_memory(&library, id as i32, 95 << 30)?; }
+    fixture.configure_device_identity(&library, 188, 12, 0, "")?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.peer_ordering_model(&library)?;
+    fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
+    fixture.accept_program_launches(&library)?;
+    Ok((Some(fixture), library))
+}
+
+/// Fails for `faults`, which in a rehearsal are only numbers that nobody calculated.
+fn conclude(faults: Vec<String>) -> Result<()> {
+    if rehearsal() { println!("rehearsed to the end; {} numbers would be wrong", faults.len()); return Ok(()); }
+    ensure!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+/// A package under `CUTEAFD_GLM54_WORK`, made once: a card does not have to wait for it.
+fn prepared(name: &str, make: impl FnOnce(&Path) -> Result<()>) -> Result<std::path::PathBuf> {
+    let dir = Path::new(&var("CUTEAFD_GLM54_WORK")?).join(name);
+    if dir.join("done").exists() { return Ok(dir); }
+    std::fs::create_dir(&dir).with_context(|| format!("{} is there without being complete, or cannot be made", dir.display()))?;
+    make(&dir)?;
+    std::fs::write(dir.join("done"), [])?;
+    Ok(dir)
+}
+
+/// The 6-bit core against the same matrices in BF16, whose path is checked against the reference.
+#[test]
+#[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
+fn an_encoded_core_matches_its_values() -> Result<()> { encoded_core(1) }
+
+/// Two cards share only encoded matrices. One card says what is right.
 #[test]
 #[ignore = "requires what the test on one card does, and two CUDA GPUs"]
-fn two_cards_match_one() -> Result<()> {
+fn two_cards_match_one() -> Result<()> { encoded_core(2) }
+
+fn encoded_core(gpus: usize) -> Result<()> {
     let folder = std::path::PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
-    let package = tempfile::tempdir_in(".")?;
-    testing::write_core(&cfg, package.path(), |name| name == catalog::HEAD || name == catalog::EMBEDDING);
-    testing::fill(&cfg, package.path(), &folder.join("checkpoint"))?;
-    let checkpoint = CheckpointView::select(package.path(), CoreView::Original)?;
+    let keep = |name: &str| name == catalog::HEAD || name == catalog::EMBEDDING;
+    let encoded = prepared("encoded", |dir| {
+        testing::write_core(&cfg, dir, keep);
+        testing::fill(&cfg, dir, &folder.join("checkpoint"))
+    })?;
+    let decoded = prepared("decoded", |dir| {
+        testing::write_as(&cfg, dir, |name| !name.contains(".experts.") && !name.ends_with("_bias"), |_| {});
+        testing::fill(&cfg, dir, &folder.join("checkpoint"))?;
+        let sizes = testing::decode_core(&cfg, dir, keep)?;
+        println!("the matrices are {sizes:?} times the root of their inputs");
+        // Those of the checkpoint are 1.5.
+        ensure!(sizes[0] > 1.0 && sizes[1] < 2.25, "the matrices have other sizes than those of the checkpoint: {sizes:?}");
+        Ok(())
+    })?;
     let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
     let manifest_path = std::path::PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
     let shape = |gpus| StepShape { gpus, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 4096, sequences: 4 };
-    let catalog = |kv_cache| testing::open(GlmLoopConfig { kv_cache, ..cfg.clone() }, &checkpoint);
-    let cores = [1, 2].map(|gpus| DenseCore::resolve(&catalog(Kv::Fp8)?, &checkpoint, &manifest, &shape(gpus), precision));
-    let [one, two] = cores;
-    let cores = [one?, two?];
+    // What is right, then what is checked: the package and the number of cards.
+    let sides = [if gpus == 1 { (decoded, 1) } else { (encoded.clone(), 1) }, (encoded, gpus)];
+    let mut plans = Vec::new();
+    for (package, gpus) in sides {
+        let view = CheckpointView::select(&package, CoreView::Original)?;
+        let core = DenseCore::resolve(&testing::open(cfg.clone(), &view)?, &view, &manifest, &shape(gpus), precision)?;
+        plans.push((view, core, gpus));
+    }
     let tokens = Reference::open(&folder.join("reference.safetensors"))?.tokens()?;
     println!("package, plans and {} tokens are ready", tokens.len());
-    if var("CUTEAFD_GLM54_REHEARSE").is_ok() { return Ok(()); }
-
-    // SAFETY: a library of our own build.
-    let library = unsafe { NativeLibrary::load(var("CUTEAFD_NATIVE_LIB")?)? };
-    library.cuda_set_device(0).context("this test needs two CUDA GPUs")?;
+    let (_fixture, library) = cards(gpus, &manifest)?;
     let programs = library.programs()?.with_manifest(&manifest_path)?;
-    let devices = [0, 1].map(|id| Device { library: &library, id });
+    let devices = (0..gpus as i32).map(|id| Device { library: &library, id }).collect::<Vec<_>>();
     let mut faults = Vec::new();
     for kv in [Kv::Bf16, Kv::Fp8] {
         println!("== {kv} KV");
-        let catalog = catalog(kv)?;
-        let run = |gpus: usize| -> Result<Run> {
-            let engine = engine(&devices[..gpus], &programs, &manifest, &catalog, &checkpoint, &cores[gpus - 1], &shape(gpus), precision)?;
+        let mut runs = plans.iter().map(|(view, core, gpus)| {
+            let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, view)?;
+            let engine = engine(&devices[..*gpus], &programs, &manifest, &catalog, view, core, &shape(*gpus), precision)?;
             let window = engine.window_pool(4)?;
             Model { layers: engine.lists.decode.layers.len(), engine, window }.whole(&tokens)
-        };
-        let (one, two) = (run(1)?, run(2)?);
+        }).collect::<Result<Vec<_>>>()?.into_iter();
+        let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
         let mut errors = one.states.iter().map(|(boundary, state)| {
             let mut error = Error::default();
             error.add(&from_bf16(&two.states[boundary]), &from_bf16(state), cfg.hidden);
@@ -421,12 +471,11 @@ fn two_cards_match_one() -> Result<()> {
         let mut scores = Error::default();
         scores.add(&f32s(&two.logits), &f32s(&one.logits), cfg.vocab_size);
         errors.push(("logits".into(), scores));
-        println!("two cards against one (all rows, worst row):");
+        println!("{} (all rows, worst row):", if gpus == 1 { "6-bit core against its values" } else { "two cards against one" });
         for (name, error) in &errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
         faults.extend(errors.into_iter().filter(|(_, error)| !(error.all() < LIMIT)).map(|(name, error)| format!("{kv} KV, {name}: error {}", error.all())));
     }
-    assert!(faults.is_empty(), "{faults:#?}");
-    Ok(())
+    conclude(faults)
 }
 
 /// The programs of `names` that this card does not load, and why.

@@ -182,6 +182,19 @@ mod tests {
     }
 
     #[test]
+    fn a_table_that_the_kernels_would_misread_is_refused() {
+        let check = |offset, width, stride, rows, entries| Table { offset, width, stride }.check("window", rows, entries).map_err(|error| error.to_string());
+        for (table, rows, entries) in [((0, 4, 4), 64, 256), ((7, 5, 0), 2752, 12), ((0, 4, 6), 2, 10), ((0, 1, 0), 1, 1), ((0, 5, 5), 3, 15)] {
+            check(table.0, table.1, table.2, rows, entries).unwrap();
+            assert!(check(table.0, table.1, table.2, rows, entries - 1).unwrap_err().contains("ends at entry"), "{table:?}");
+        }
+        assert!(check(0, 0, 0, 1, 9).unwrap_err().contains("no columns"));
+        assert!(check(0, 5, 4, 3, 12).is_err());
+        assert!(check(1, 4, 0, 1, 4).is_err() && check(0, 4, usize::MAX, 3, 12).unwrap_err().contains("overflow"));
+        for stride in 1..4 { assert!(check(0, 4, stride, 2, 99).unwrap_err().contains("apart"), "{stride}"); }
+    }
+
+    #[test]
     fn both_routes_name_every_program_once() {
         let cfg = cfg();
         let schedule = Schedule::new(&cfg, &LayerPlan::new(&cfg), &[]);

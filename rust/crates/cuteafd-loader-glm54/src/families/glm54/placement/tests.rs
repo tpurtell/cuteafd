@@ -259,7 +259,8 @@ fn the_exchange_and_the_joined_selections_by_hand() {
         let held = placement.onboard_layers;
         assert!((1..=28).contains(&held));
         assert!(placement.summary().contains(&format!("({}..{})", 26, 26 + held)), "{}", placement.summary());
-        assert_eq!(owners[format!("glm54.routes.{gpu}.check.{held}").as_str()], 2 * held as u64 * 3 * rows * 8 * 8);
+        let checks = owners.iter().filter(|(name, _)| name.starts_with(&format!("glm54.routes.{gpu}.check."))).map(|(_, bytes)| *bytes).collect::<Vec<_>>();
+        assert_eq!(checks, vec![rows * 8 * 8; 2 * held * 3]);
         // Seven lists of 2048 + 128 positions with their lengths, per unit in flight and for decode.
         for (wave, layout) in &inputs.steps[gpu].waves {
             let rows = if wave.to_string() == "decode" { 64 } else { rows };
