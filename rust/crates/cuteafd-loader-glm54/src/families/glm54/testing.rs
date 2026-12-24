@@ -41,6 +41,11 @@ pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Va
     write_package_with(dir, keep, expert_code, &[], edit);
 }
 
+/// [`write`], with `code` for each expert's matrices.
+pub fn write_experts(dir: &Path, code: fn(usize) -> &'static str) {
+    write_package_with(dir, |_| false, code, &[], |_| {});
+}
+
 /// [`write`] with codes of class H, and with real ones in [`live::EXPERTS`] of `layers`. Everything else is a hole in
 /// the file and reads as zeros.
 pub fn write_live(dir: &Path, layers: &[usize]) {

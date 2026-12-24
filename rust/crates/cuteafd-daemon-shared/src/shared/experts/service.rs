@@ -3831,13 +3831,19 @@ mod fitq2_service_tests {
     /// planned. The looped layers may be on the cards, so the selection can have a hole.
     #[test]
     fn a_glm54_spark_stages_what_the_coordinator_planned() -> Result<()> {
+        // Two codes per layer, and the 3-bit package with one code everywhere.
+        for code in [cuteafd_loader_glm54::families::glm54::testing::expert_code, |_| "fq3"] { glm54_spark_stages(code)?; }
+        Ok(())
+    }
+
+    fn glm54_spark_stages(code: fn(usize) -> &'static str) -> Result<()> {
         use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
         use cuteafd_loader_glm54::families::glm54::{routed::{self, RoutedBank, RoutedRequest}, testing, Catalog};
         use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
         use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::Request};
 
         let dir = tempfile::tempdir()?;
-        testing::write(dir.path(), |_| {});
+        testing::write_experts(dir.path(), code);
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Catalog::open(&view)?;
         let routed_programs = catalog.routed_programs(&view)?;
