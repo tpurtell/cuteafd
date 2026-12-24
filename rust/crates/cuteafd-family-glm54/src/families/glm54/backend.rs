@@ -400,9 +400,9 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
         self.media.prepare(job, tokens, self.sizes.context)
     }
-    fn probe_features(&self, prompt: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> {
-        ensure!(prompt.job.probe.as_ref().is_none_or(|probe| !probe.spec.feature_scoring()), "GLM-5.4 has no scorer for image features");
-        Ok(())
+    fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia, cache: &mut EmbeddingCache, snapshot: &Path) -> Result<()> {
+        let root = std::env::var_os("CUTEAFD_MEDIA_FEATURES_DIR");
+        super::media::probe_features(prompt, media, cache, snapshot, root.as_deref().map(Path::new))
     }
     fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<RopePositions> {
         ensure!(media.prompt_len() == tokens.len(), "images for {} tokens in a prompt of {}", media.prompt_len(), tokens.len());
