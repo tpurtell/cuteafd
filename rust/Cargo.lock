@@ -1138,6 +1138,9 @@ name = "cuteafd-family-glm54"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
+ "cuteafd-api",
+ "cuteafd-bench",
  "cuteafd-core",
  "cuteafd-daemon-shared",
  "cuteafd-engine",
@@ -1148,6 +1151,7 @@ dependencies = [
  "cuteafd-loader-placement",
  "cuteafd-loader-plan",
  "cuteafd-transport",
+ "serde_json",
  "tempfile",
  "tracing",
 ]
