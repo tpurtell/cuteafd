@@ -1095,6 +1095,26 @@ fn nemochonk_reference_sources(provenance: &Value, manifest: &Value) -> bool {
         && forward["relative_logit_l2"].as_f64().is_some_and(|x| (0.0..=0.01).contains(&x))
 }
 
+pub(crate) const GLM54_ROOT: &str = "zai-org/GLM-5.4-BF16";
+const GLM54_ROOT_REVISION: &str = "a546af7b525aac32187222e5fcff6a67ed960a08";
+/// The official modeling the reference runs: huggingface/transformers#52355 at one commit.
+const GLM54_SOURCES: [(&str, &str); 3] = [
+    ("transformers_revision", "253bd4a79290501c0b8872347e2ce5a15a237566"),
+    ("modeling_glm_loop_sha256", "2d5160fcabc47d26b7e97d932111cf12a40b8d9313cbbb87d2f096cf7063b413"),
+    ("configuration_glm_loop_sha256", "fd5b9aae0e58d90fd347cfbc15c729f95091c8c93171c1cafdc3942b5aecc5b2"),
+];
+
+fn glm54_reference_sources(provenance: &Value, manifest: &Value) -> bool {
+    let source = &provenance["source_pin"];
+    manifest["root_checkpoint"]["id"] == GLM54_ROOT
+        && manifest["root_checkpoint"]["revision"] == GLM54_ROOT_REVISION
+        && source["checkpoint"] == GLM54_ROOT && source["revision"] == GLM54_ROOT_REVISION
+        && GLM54_SOURCES.iter().all(|(key, pin)| source[*key] == *pin)
+        && ["index_sha256", "cast_ledger_sha256", "reference_adapter_sha256", "golden_sha256", "layer_major_sha256",
+            "shape_invariant_sha256", "checkpoint_reader_sha256", "fixed_geometry_sha256"]
+            .iter().all(|key| source[*key].as_str().is_some_and(cuteafd_api::openai::probe::sha256_hex))
+}
+
 pub(crate) const LING3_ROOT: &str = "inclusionAI/Ling-3.2-flash";
 const LING3_ROOT_REVISION: &str = "e3042e5f03c61d012b1574a0956bb03b16f464fc";
 const LING3_VLLM_FILES: [(&str, &str); 5] = [
@@ -2132,6 +2152,8 @@ fn qualification_label_with_equivalence(qualification: &Value, manifest: &Value,
             ernie55_flash_reference_sources(provenance, manifest)
         } else if manifest["family"] == "nemochonk" {
             nemochonk_reference_sources(provenance, manifest)
+        } else if manifest["family"] == "glm54" {
+            glm54_reference_sources(provenance, manifest)
         } else if manifest["family"] == "ling3" {
             ling3_reference_sources(provenance, manifest)
         } else if manifest["family"] == "inkling2" {
@@ -3599,6 +3621,34 @@ mod tests {
             changed["reference_provenance"]["source_pin"][key] = Value::Null;
             assert!(qualification_label(&changed, &manifest).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn glm54_reference_requires_its_own_checkpoint_and_official_modeling() {
+        let (mut qualification, mut manifest) = kimi_reference_qualification();
+        manifest["family"] = json!("glm54");
+        manifest["root_checkpoint"] = json!({"id": GLM54_ROOT, "revision": GLM54_ROOT_REVISION});
+        for path in ["reference_provenance", "prefix_qualification"] {
+            qualification[path]["snapshot_identity"]["checkpoint"] = json!(GLM54_ROOT);
+            qualification[path]["snapshot_identity"]["snapshot_revision"] = json!(GLM54_ROOT_REVISION);
+        }
+        // What families/glm54/golden.py records.
+        let mut source = json!({"checkpoint": GLM54_ROOT, "revision": GLM54_ROOT_REVISION});
+        for (key, pin) in GLM54_SOURCES { source[key] = json!(pin); }
+        for key in ["index", "cast_ledger", "reference_adapter", "golden", "layer_major", "shape_invariant",
+            "checkpoint_reader", "fixed_geometry"] {
+            source[format!("{key}_sha256")] = json!("d".repeat(64));
+        }
+        qualification["reference_provenance"]["source_pin"] = source.clone();
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        for key in source.as_object().unwrap().keys() {
+            let mut changed = qualification.clone();
+            changed["reference_provenance"]["source_pin"][key] = json!("0".repeat(63));
+            assert!(qualification_label(&changed, &manifest).is_err(), "{key}");
+        }
+        let mut other = manifest.clone();
+        other["root_checkpoint"]["id"] = json!("zai-org/GLM-5.3-BF16");
+        assert!(qualification_label(&qualification, &other).is_err());
     }
 
     #[test]

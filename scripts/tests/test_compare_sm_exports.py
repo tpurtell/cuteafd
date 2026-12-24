@@ -2878,6 +2878,19 @@ def test_private_mul1_a8_exports_match_the_packager(monkeypatch, tmp_path):
                 for suffix in ("", "-qualify-int8")}
 
 
+def test_glm54_jobs_are_opt_in_and_name_the_programs_its_placement_exports():
+    opt_in = {name: args for name, _, args in compare_sm.opt_in_jobs("all")}
+    jobs = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())["all"]
+    value = lambda args, flag: args[args.index(flag) + 1]
+    slots = {value(args, "--bits") for name, _, args in jobs if name.startswith("exl3/exl3-glm-kfq")}
+    assert {value(opt_in[f"exl3-glm54-{name}"], "--bits") for name in ("M", "H")} == slots and len(slots) == 2
+    programs = next(args for name, _, args in jobs if name == "programs")
+    assert set(value(opt_in["glm54"], "--geometry").split(",")) <= set(value(programs, "--geometry").split(","))
+    dense = opt_in["glm54-dense-trellis"]
+    assert value(dense, "--fitq-a8-decode-families") == value(programs, "--fitq-a8-decode-families") == "glm54"
+    assert not any("glm54" in name for name, _, _ in compare_sm.jobs("all"))
+
+
 def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_path):
     """#887 Mia DS4.1 opt-in compare jobs match package_exl3_aot.build() on RTX and Sparks, warp-specialized and
     int8 prefill (#898) included."""

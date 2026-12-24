@@ -3329,7 +3329,7 @@ KV_DEFAULTS = {
         'fp8': {'qwen4', 'qwen4_moe', 'step5', 'minimax_m3', 'ergo', 'lfm3', 'nemochonk'},
     },
     'MLA_KV_CACHE': {
-        'fp8': {'glm5', 'glm5_flash', 'mistral_large4', 'kimi_k3', 'hy4'},
+        'fp8': {'glm5', 'glm5_flash', 'glm54', 'mistral_large4', 'kimi_k3', 'hy4'},
         'i8': {'hy4_flash', 'ernie55_flash'},
     },
     'SWA_KV_CACHE': {

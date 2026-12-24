@@ -60,7 +60,9 @@ the dense layers' down projection and, on one card, `q_b`. The kernel is built t
 What it costs is not measured yet (#1258), so say which build a speed was measured with.
 
 **Replies of the Sparks** are BF16. `SPARK_DECODE_REPLY_FORMAT=fp8` or `nvfp4` compresses those of decode, with release
-builds only; neither has been measured. NVFP4 cuts off values above 2,688, FP8 does not. Replies of prefill can't be
+builds only. Tests of the expert programs on 2 and 4 Sparks, with made-up rows, compared the summed replies with BF16
+ones: a row differs by at most 2.7% of its length with FP8, and by at most 14.6% with NVFP4, which cuts off values above
+2,688. Their effect on the speed and the answers of a server hasn't been measured. Replies of prefill can't be
 compressed, because INT8 prefill adds the experts up inside its own program: `SPARK_PREFILL_REPLY_FORMAT=fp8` or `nvfp4`
 is refused.
 
@@ -73,9 +75,10 @@ is refused.
   the last two messages (`PREFIX_POINT_BOUNDARIES=2`, the default of `run.sh`). The first of those two is the end of a
   shared system prompt, so another question behind it doesn't compute it again.
 - A snapshot takes 3.5 MB on one card with FP8 KV. `PREFIX_CACHE_MARK_MIB` limits those on the cards.
-- The host cache is on: `HOST_CACHE_BYTES=auto` takes a quarter of the host's memory, or of the container's limit, and at
-  most 32 GiB. The smallest size is 512 MiB, and `0` turns it off; then snapshots stay on the cards only. With it, every
-  stored conversation gets the window of the second pass from there, also if all its pages are still on the card.
+- The host cache is on: `HOST_CACHE_BYTES=auto` takes what the served contexts can fill, in whole chunks of 256 MiB,
+  but at most a quarter of the host's memory, or of the container's limit, and at most 32 GiB. The smallest size is
+  512 MiB, and `0` turns it off; then snapshots stay on the cards only. With it, every stored conversation gets the
+  window of the second pass from there, also if all its pages are still on the card.
 - With one card, four Sparks, 4 bits and images, the coordinator needs this much host memory by its plan, beside the 8 GiB
   that stay free: 13.6 GiB in a container of 40 GiB, where `auto` is 10 GiB and holds three conversations of 50,000
   tokens; 36.8 GiB with `HOST_CACHE_BYTES=32GiB`, which fits a container of 64 GiB. No server has started with 64 yet.
