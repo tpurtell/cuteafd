@@ -560,3 +560,23 @@ fn a_unit_waits_for_a_restore_on_the_other_gpu() {
         }
     }
 }
+
+/// Both GPUs have the whole residual stream, with the same bits, up to the last norm. Only GPU 0 runs that, and it adds what the
+/// last layer gives. So after a whole step the two streams differ by just that.
+#[test]
+fn only_the_last_norm_makes_the_residual_streams_differ() {
+    let same = |pair: &Pair, unit: usize| {
+        let of = |gpu: usize, buf| pair.machine.gpus[gpu].planes[&unit].rows[&buf].clone();
+        let (delta, streams) = (of(0, Buf::Delta), [of(0, Buf::Hidden), of(1, Buf::Hidden)]);
+        assert_eq!(delta, of(1, Buf::Delta));
+        assert_ne!(streams[0], streams[1]);
+        assert_eq!(streams[0], streams[1].iter().zip(&delta).map(|(row, delta)| row.wrapping_add(*delta)).collect::<Vec<_>>());
+    };
+    for ahead in 0..2 {
+        let mut pair = Pair::new(1, ahead, false);
+        pair.prefill(&list(Phase::Prefill), 0, &(0..100).collect::<Vec<_>>()).unwrap();
+        same(&pair, 1);
+        pair.step(&list(Phase::Decode).ops, &[(0, vec![7, 8, 9])], 128).unwrap();
+        same(&pair, 0);
+    }
+}

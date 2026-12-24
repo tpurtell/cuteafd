@@ -1,7 +1,7 @@
 //! A small GLM-5.4 with random weights on one card, compared with the reference of #1211 after every logical layer.
 //! The kernels run at their real widths; the experts are a stand-in that both sides compute.
 use super::{
-    engine::{poison, Engine, ExpertCall, Part, Plan, StepHost},
+    engine::{poison, Engine, Frame, ExpertCall, Part, Plan, StepHost},
     memory::row_bytes,
     prefix::{Placement, Prefix},
     schedule::{Buf, Op},
@@ -12,14 +12,14 @@ use super::{
 use crate::shared::{bms_seal::commit_seals, memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena, TEST}, prefix::view, vision::still};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, test_support::CudaStreamGate, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, routed, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
 use cuteafd_loader_placement::placement::graph_reserve;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
-use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc, sync::atomic::Ordering, time::{Duration, Instant}};
 
 const UNIT: usize = 1024;
 const DECODE: usize = 64;
@@ -95,6 +95,7 @@ impl Prompt {
 
 struct Host<'e, 'a> {
     engine: &'e Engine<'a>,
+    wave: usize,
     tokens: Vec<u32>,
     media: MediaChunk,
     /// By boundary.
@@ -102,6 +103,47 @@ struct Host<'e, 'a> {
     /// By logical layer.
     routes: BTreeMap<usize, Vec<i32>>,
     logits: Vec<u8>,
+    /// Two cards: the first boundary at which they have another residual stream.
+    differs: Option<String>,
+}
+
+/// Both cards have the same bits in the first `rows` rows of `buf`; or how many values differ, by how much, and where.
+fn same_on_both(engine: &Engine<'_>, wave: usize, buf: Buf, rows: usize) -> Result<()> {
+    let row = super::memory::row_bytes(&engine.cfg, buf, 2).context("a buffer without rows")?;
+    let [first, second] = [0, 1].map(|gpu| -> Result<Vec<u8>> {
+        let mut out = vec![0; rows * row];
+        engine.gpus[gpu].stream.copy_d2h(&mut out, view(engine.buffer(gpu, wave, buf)?, 0, rows * row)?)?;
+        Ok(out)
+    });
+    let (first, second) = (first?, second?);
+    if first == second { return Ok(()); }
+    let at = first.chunks_exact(2).zip(second.chunks_exact(2)).enumerate().filter(|(_, (a, b))| a != b).map(|(at, _)| at).collect::<Vec<_>>();
+    let most = from_bf16(&first).iter().zip(from_bf16(&second)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    let (rows_of, columns_of) = (at.iter().map(|at| at / (row / 2)).collect::<BTreeSet<_>>(), at.iter().map(|at| at % (row / 2)).collect::<BTreeSet<_>>());
+    let range = |of: &BTreeSet<usize>| format!("{} between {:?} and {:?}", of.len(), of.first(), of.last());
+    anyhow::bail!("{buf:?}: {} of {} values differ, by at most {most} if they are BF16; rows {}, columns {}; first [{}, {}]", at.len(), first.len() / 2,
+        range(&rows_of), range(&columns_of), at[0] / (row / 2), at[0] % (row / 2))
+}
+
+/// Runs the launches of `frame` one by one, up to the first after which the cards have other bits.
+fn first_difference(engine: &Engine<'_>, frame: &Frame, wave: usize, host: &mut Host<'_, '_>) -> Result<String> {
+    let rows = host.tokens.len();
+    for (at, op) in engine.list(frame).ops.iter().enumerate() {
+        engine.run(frame, at..at + 1, host)?;
+        if op.lead_only() { continue; }
+        // What a launch gives that both cards have as a whole.
+        let given = match op {
+            Op::Program { pointers, .. } => pointers.iter().filter(|(name, _)| ["residual", "out", "q_resid", "output_indices"].contains(name)).map(|&(_, buf)| buf).collect(),
+            Op::Project { output, .. } | Op::Join { output, .. } => vec![*output],
+            Op::SelectRoutes { .. } => vec![Buf::RouteIds, Buf::RouteWeights],
+            Op::Share => vec![Buf::Hidden],
+            _ => Vec::new(),
+        };
+        for buf in given.into_iter().filter(|buf| matches!(buf, Buf::Hidden | Buf::Input | Buf::Delta | Buf::QueryResidual | Buf::Topk | Buf::RouteIds | Buf::RouteWeights)) {
+            if let Err(error) = same_on_both(engine, wave, buf, rows) { return Ok(format!("one by one: first after launch {at}, {op:?}: {error}")); }
+        }
+    }
+    Ok("one by one: no difference".into())
 }
 
 impl Host<'_, '_> {
@@ -136,6 +178,10 @@ impl StepHost for Host<'_, '_> {
         unsafe { self.engine.gpus[call.gpu].stream.device.library.copy_h2d_ordered(call.out, &to_bf16(&out), stream) }
     }
     fn tap(&mut self, boundary: usize, hidden: Buffer, rows: usize, _: *mut c_void) -> Result<()> {
+        // Behind the last layer only card 0 goes on.
+        if self.engine.gpus.len() == 2 && self.differs.is_none() && boundary < self.engine.lists.decode.layers.len() {
+            self.differs = same_on_both(self.engine, self.wave, Buf::Hidden, rows).err().map(|error| format!("before layer {boundary}: {error}"));
+        }
         let state = self.read(0, hidden, rows * self.engine.cfg.hidden * 2)?;
         self.states.insert(boundary, state);
         Ok(())
@@ -327,9 +373,28 @@ impl Run {
     }
 }
 
-struct Model<'a> { engine: Engine<'a>, window: WindowPool, layers: usize }
+struct Model<'a> {
+    engine: Engine<'a>,
+    window: WindowPool,
+    layers: usize,
+    /// In a rehearsal with two cards: the stand-in has a list of their exchanges, which a long test would fill.
+    exchanges: Option<(&'a Fixture, &'a NativeLibrary)>,
+}
 
 impl Model<'_> {
+    /// The comparison of two cards after every step notices one changed value on card 1.
+    fn sees_another_value(&self) -> Result<()> {
+        let gpu = &self.engine.gpus[1];
+        let one = view(self.engine.buffer(1, 0, Buf::Delta)?, 2 * self.engine.cfg.hidden + 6, 2)?;
+        let mut value = [0; 2];
+        gpu.stream.copy_d2h(&mut value, one)?;
+        gpu.stream.device.run(|| gpu.stream.device.library.copy_h2d(one, &[value[0] ^ 1, value[1]]))?;
+        let error = same_on_both(&self.engine, 0, Buf::Delta, 2).err().context("another value on one card is not noticed")?.to_string();
+        ensure!(error.contains(": 1 of ") && error.ends_with("first [1, 3]"), "{error}");
+        println!("another value on one card: noticed");
+        Ok(())
+    }
+
     /// The pages of a quarter of the pool. On two GPUs their numbers alternate between them, as those of the pool do.
     fn pages(&self, slot: usize) -> Vec<u32> {
         let each = self.engine.layout.history_pages * self.engine.gpus.len() / 4;
@@ -343,13 +408,18 @@ impl Model<'_> {
         let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
         let frame = if prefill { engine.begin_prefill(0, &self.window, &spans, &[start + tokens.len()])? } else { engine.begin_decode(&self.window, &spans)? };
-        let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(start..start + keep), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
+        let wave = if prefill { frame_wave() } else { 0 };
+        let new = || Ok::<_, anyhow::Error>(Host { engine, wave, tokens: tokens.to_vec(), media: prompt.features(start..start + keep), states: BTreeMap::new(),
+            routes: BTreeMap::new(), logits: Vec::new(), differs: None });
+        let mut host = new()?;
         engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut host)?;
         if engine.gpus.len() == 2 {
-            // Each card has the whole residual stream, with the same bits.
-            for buf in [Buf::Hidden, Buf::Delta] {
-                let read = |gpu| host.read(gpu, engine.buffer(gpu, if prefill { frame_wave() } else { 0 }, buf)?, tokens.len() * engine.cfg.hidden * 2);
-                ensure!(read(0)? == read(1)?, "the two cards have another {buf:?} after {} rows from {start}", tokens.len());
+            // Only card 0 adds what the last layer gives to the residual stream: that is part of the last norm.
+            let last = || same_on_both(engine, wave, Buf::Delta, tokens.len()).err().map(|error| format!("after the last layer: {error}"));
+            if let Some(differs) = host.differs.take().or_else(last) {
+                // Twice, to see whether it is always the same.
+                for _ in 0..2 { println!("{}", first_difference(engine, &frame, wave, &mut new()?)?); }
+                anyhow::bail!("the cards differ in {} rows from {start} on, {differs}", tokens.len());
             }
         }
         self.window.commit(slot, start + keep)?;
@@ -403,12 +473,17 @@ impl Model<'_> {
         Ok(plain)
     }
 
-    /// The same with decode steps as graphs, which must give the bits of `plain`.
-    fn whole_as_graphs(&mut self, plain: &Run, prompt: &Prompt) -> Result<()> {
+    /// Decode steps run as graphs from now on.
+    fn record_graphs(&mut self) -> Result<()> {
         let reserves = (0..self.engine.gpus.len()).map(|gpu| graph_reserve::current_envelope_bytes(gpu, 1 << 30)).collect::<Result<Vec<_>, _>>()?;
         // The stand-in reads how many rows count while it records; a card does not.
         self.engine.poison(poisoned())?;
-        self.engine.record_graphs(&reserves)?;
+        self.engine.record_graphs(&reserves)
+    }
+
+    /// The same with decode steps as graphs, which must give the bits of `plain`.
+    fn whole_as_graphs(&mut self, plain: &Run, prompt: &Prompt) -> Result<()> {
+        self.record_graphs()?;
         let run = self.whole(prompt)?;
         let graphs = self.engine.graphs.as_ref().context("no graphs")?;
         let ([old, new, without], held) = (graphs.ran.take(), graphs.held());
@@ -421,8 +496,15 @@ impl Model<'_> {
         Ok(())
     }
 
+    /// Everything queued has run, and the stand-in forgets it.
+    fn finish(&self) -> Result<()> {
+        self.engine.drain()?;
+        self.exchanges.map_or(Ok(()), |(fixture, library)| fixture.forget_peer_operations(library))
+    }
+
     /// The first `split` rows in units, in a slot and work buffers without anything of an earlier run.
     fn prefilled(&mut self, slot: usize, split: usize, prompt: &Prompt) -> Result<Run> {
+        self.finish()?;
         self.engine.poison(poisoned())?;
         self.window.release(slot)?;
         let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
@@ -465,11 +547,11 @@ impl Model<'_> {
     }
 
     /// The rows from `at` on: some as decode steps, which reject a part, then the prompt in units, and its last 64 rows in one step.
-    /// The steps of 17 and of 20 rows share the bucket of 32, and so its graphs.
-    fn rest(&mut self, slot: usize, mut at: usize, prompt: &Prompt) -> Result<Run> {
+    /// The steps of 17 and of 20 rows share the bucket of 32, and so its graphs. `units_first`: without the first decode steps.
+    fn rest(&mut self, slot: usize, mut at: usize, prompt: &Prompt, units_first: bool) -> Result<Run> {
         let split = prompt.tokens.len() - DECODE;
         let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
-        for (rows, keep) in [(1, 1), (17, 5), (64, 30), (20, 3), (1, 1)] {
+        for (rows, keep) in [(1, 1), (17, 5), (64, 30), (20, 3), (1, 1)].into_iter().filter(|_| !units_first) {
             let draft = (0..rows).map(|n| if n < keep { prompt.tokens[at + n] } else { 16 + (prompt.tokens[at + n] + 1) % 4000 }).collect::<Vec<_>>();
             run.append(self.decode(slot, at, &draft, keep, prompt)?);
             at += keep;
@@ -487,146 +569,215 @@ impl Model<'_> {
     }
 
     /// Everything that a request of `len` rows in `slot` has stored for later ones, by place: of each history page the records, index
-    /// keys and scales of its rows, and of the looped layers the window rows.
+    /// keys and scales of its rows, and of the looped layers the window rows. Each is read from the card that has it.
     fn stored(&self, prefix: &Prefix<'_>, slot: usize, len: usize) -> Result<Vec<(String, Vec<u8>)>> {
-        let cache = &self.engine.gpus[0].cache;
-        let (layout, mut out) = (&cache.layout, Vec::new());
-        let mut read = |what: String, buffer: Buffer| -> Result<()> {
+        let (gpus, mut out) = (&self.engine.gpus, Vec::new());
+        let layout = &gpus[0].cache.layout;
+        let mut read = |gpu: usize, what: String, buffer: Buffer| -> Result<()> {
             let mut bytes = vec![0; buffer.bytes];
-            self.engine.lead().stream.copy_d2h(&mut bytes, buffer)?;
-            out.push((what, bytes));
+            gpus[gpu].stream.copy_d2h(&mut bytes, buffer)?;
+            out.push((format!("card {gpu}: {what}"), bytes));
             Ok(())
         };
         let bms = self.engine.cfg.kv_cache.is_bms();
+        // Behind the 64 records of a page are its headers.
+        let record = self.engine.cfg.kv_cache.bms_page(self.engine.cfg.qk_rope_head_dim, PAGE).map_or(0, |page| page.record);
+        let open_page = |bytes: usize, rows: usize| vec![("records", 0, rows * record), ("headers", PAGE * record, bytes - PAGE * record)];
         for (n, page) in self.pages(slot).into_iter().take(len.div_ceil(PAGE)).enumerate() {
-            let (rows, places) = (PAGE.min(len - n * PAGE), prefix.page_segments(page));
+            let (rows, gpu) = (PAGE.min(len - n * PAGE), page as usize % gpus.len());
+            let places = self.places(prefix, page);
             ensure!(places.len() == layout.banks + layout.index_banks && layout.index_banks > 0, "a page of {} places", places.len());
             for (bank, place) in places.into_iter().enumerate() {
                 // Each key has 128 bytes, and behind the 64 keys of a page are their scales.
-                let parts = if bank < layout.banks && bms { if rows == PAGE { vec![("records", 0, place.bytes)] } else { Vec::new() } }
+                let parts = if bank < layout.banks && bms { open_page(place.bytes, rows) }
                     else if bank < layout.banks { vec![("records", 0, rows * place.bytes / PAGE)] }
                     else { vec![("keys", 0, rows * 128), ("scales", PAGE * 128, rows * 4)] };
-                for (what, at, bytes) in parts {
-                    read(format!("{what} of page {n}, bank {bank}"), Buffer { ptr: (place.addr as usize + at) as *mut c_void, bytes, ..cache.records() })?;
-                }
+                for (what, at, bytes) in parts { read(gpu, format!("{what} of page {n}, bank {bank}"), view(place, at, bytes)?)?; }
             }
         }
-        if let Some(open) = &cache.open {
-            // Pages of BMS records are complete or open. The open one has its rows elsewhere, bank by bank.
-            for (bank, page) in layout.looped.clone().flat_map(|bank| (len.saturating_sub(127) / PAGE..len / PAGE).map(move |page| (bank, page))) {
+        if let Some(open) = &gpus[0].cache.open {
+            // The rows of the open page also lie elsewhere, bank by bank.
+            for (bank, page) in layout.looped.clone().flat_map(|bank| (len.saturating_sub(127) / PAGE..len.div_ceil(PAGE)).map(move |page| (bank, page))) {
                 let at = self.window.slot(slot, 0, page * PAGE)?.context("a window page on another card")? as usize / PAGE * layout.page_bytes;
-                read(format!("window page {page}, bank {bank}"), view(cache.bank(bank)?, at, layout.page_bytes)?)?;
+                for (what, from, bytes) in open_page(layout.page_bytes, PAGE.min(len - page * PAGE)) {
+                    read(0, format!("{what} of window page {page}, bank {bank}"), view(gpus[0].cache.bank(bank)?, at + from, bytes)?)?;
+                }
             }
             let (rows, each) = (open.slot(slot)?, open.segment().bytes() / (layout.banks + layout.looped.len()));
             for bank in 0..layout.banks + layout.looped.len() {
-                if len % PAGE > 0 { read(format!("open rows of bank {bank}"), view(rows, bank * each, len % PAGE * each / PAGE)?)?; }
+                if len % PAGE > 0 { read(0, format!("open rows of bank {bank}"), view(rows, bank * each, len % PAGE * each / PAGE)?)?; }
             }
             return Ok(out);
         }
         let record = layout.page_bytes / PAGE;
         for (bank, position) in layout.looped.clone().flat_map(|bank| (len.saturating_sub(127)..len).map(move |position| (bank, position))) {
-            let at = self.window.slot(slot, 0, position)?.context("a window row on another card")? as usize * record;
-            read(format!("window row {position}, bank {bank}"), view(cache.bank(bank)?, at, record)?)?;
+            let gpu = position / PAGE % gpus.len();
+            let at = self.window.slot(slot, gpu, position)?.with_context(|| format!("window row {position} is not on card {gpu}"))? as usize * record;
+            read(gpu, format!("window row {position}, bank {bank}"), view(gpus[gpu].cache.bank(bank)?, at, record)?)?;
         }
         Ok(out)
+    }
+
+    /// The places of a history page, on the card that has it.
+    fn places(&self, prefix: &Prefix<'_>, page: u32) -> Vec<Buffer> {
+        let records = self.engine.gpus[page as usize % self.engine.gpus.len()].cache.records();
+        prefix.page_segments(page).into_iter().map(|part| Buffer { ptr: part.addr as *mut c_void, bytes: part.bytes, ..records }).collect()
+    }
+
+    /// The window pages of all sequences on card `gpu`.
+    fn windows(&self, gpu: usize) -> Result<Vec<Buffer>> {
+        let cache = &self.engine.gpus[gpu].cache;
+        let (ids, page) = (cache.layout.window_ids(), cache.layout.page_bytes);
+        cache.layout.looped.clone().map(|bank| view(cache.records(), cache.layout.bank(bank).start + ids.start * page, ids.len() * page)).collect()
     }
 
     /// A request that goes on from a snapshot at row `at` of another one gets the bits of a request that computed all rows.
     /// Before it does, the other one runs on with other text, so that its window is overwritten. The request that computed all
     /// rows does so without graphs, and all others with those that there are, so a graph that kept anything of a request shows.
+    /// On two cards it also goes on while the copies of one card are held up: the unit after them reads that card's rows on both.
     fn resumed(&mut self, prompt: &Prompt, at: usize) -> Result<()> {
+        const HOLD: Duration = Duration::from_secs(2);
         let failed = |error| anyhow::anyhow!("{error}");
+        let gpus = self.engine.gpus.len();
         let shared = Rc::new(RefCell::new(self.engine.window_pool(4)?));
         let prefix = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(), shared.clone(), 1)?;
         let (source, cold, warm) = (1, 2, 3);
-        for slot in [source, cold] {
-            self.window.release(slot)?;
-            for start in (0..at).step_by(prompt.unit) {
-                let rows = start..at.min(start + prompt.unit);
-                self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
-            }
-        }
+        self.prefilled(source, at, prompt)?;
         // The prefix cache works on the pool that it shares with the backend.
         std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
         prefix.capture(MarkSlot(0), &Placement { slot: source, pages: self.pages(source), len: at, ..Default::default() }, at).map_err(failed)?;
         std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+        // As the cache does it: the source goes on in the page in which the snapshot ends, so its rows get a page of their own.
+        let mut kept = self.pages(source);
+        if at % PAGE > 0 {
+            let (n, to) = (at / PAGE, self.pages(0)[at / PAGE]);
+            prefix.copy_rows(TailCopy { from: std::mem::replace(&mut kept[n], to), to, rows: at % PAGE, owner: None }).map_err(failed)?;
+        }
         prefix.drain().map_err(failed)?;
-        self.engine.drain()?;
+        self.finish()?;
         let stored = self.stored(&prefix, source, at)?;
         let graphs = self.engine.graphs.take();
-        let plain = self.rest(cold, at, prompt)?;
-        self.engine.drain()?;
+        let mut plain = Vec::new();
+        for units_first in [false, true].into_iter().take(gpus) {
+            self.window.release(cold)?;
+            for start in (0..at).step_by(prompt.unit) {
+                let rows = start..at.min(start + prompt.unit);
+                self.step(cold, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            }
+            plain.push(self.rest(cold, at, prompt, units_first)?);
+            self.finish()?;
+        }
         self.engine.graphs = graphs;
         let other = Prompt::text(prompt.tokens.iter().map(|token| 16 + (token + 1) % 4000).collect());
-        self.rest(source, at, &Prompt { unit: prompt.unit, ..other })?;
+        self.rest(source, at, &Prompt { unit: prompt.unit, ..other }, false)?;
 
-        let (pages, cache) = (prompt.tokens.len().div_ceil(PAGE), self.engine.gpus[0].cache.clone());
-        let window = cache.layout.looped.clone().map(|bank| {
-            let (ids, page) = (cache.layout.window_ids(), cache.layout.page_bytes);
-            view(cache.records(), cache.layout.bank(bank).start + ids.start * page, ids.len() * page)
-        }).collect::<Result<Vec<_>>>()?;
-        let long = prompt.tokens.len() > self.engine.cfg.index_topk;
-        let mut go_on = |prompt: &Prompt, fault: Option<Fault>| -> Result<Run> {
-            self.window.release(warm)?;
-            // Slot `warm` has held these very rows before. Nothing of them may be left, and no window page is needed any more.
-            let history = self.pages(warm).into_iter().take(pages).flat_map(|page| prefix.page_segments(page))
-                .map(|part| Buffer { ptr: part.addr as *mut c_void, bytes: part.bytes, ..cache.records() }).chain(window.iter().copied()).collect::<Vec<_>>();
-            self.engine.drain()?;
+        let (pages, long) = (prompt.tokens.len().div_ceil(PAGE), prompt.tokens.len() > self.engine.cfg.index_topk);
+        let banks = self.engine.gpus[0].cache.layout.banks;
+        let (bms, pages_open) = (self.engine.cfg.kv_cache.is_bms(), self.engine.gpus[0].cache.open.clone());
+        let open = |slot| pages_open.iter().map(|open| open.slot(slot)).collect::<Result<Vec<_>>>();
+        let mut go_on = |prompt: &Prompt, fault: Option<Fault>, held: Option<usize>| -> Result<Run> {
+            self.finish()?;
             prefix.drain().map_err(failed)?;
-            for part in history.into_iter().chain(cache.open.as_ref().map(|open| open.slot(warm)).transpose()?) { poison(self.engine.lead().stream.device, part, poisoned())?; }
+            self.window.release(warm)?;
+            let fill = |gpu: usize, parts: Vec<Buffer>| parts.into_iter().try_for_each(|part| poison(self.engine.gpus[gpu].stream.device, part, poisoned()));
+            // Slot `warm` has held these very rows before. Nothing of them may be left, and no window page is needed any more.
+            for page in self.pages(warm).into_iter().take(pages) { fill(page as usize % gpus, self.places(&prefix, page))?; }
+            for gpu in 0..gpus { fill(gpu, self.windows(gpu)?)?; }
+            fill(0, open(warm)?)?;
+            // The stand-in has no copies that could wait.
+            let gate = held.filter(|_| !rehearsal()).map(|gpu| -> Result<_> {
+                // SAFETY: the stream outlives the gate, and the thread releases it whatever this one waits for.
+                let gate = unsafe { CudaStreamGate::new(self.engine.lead().stream.device.library, prefix.copy_streams()?[gpu])? };
+                let release = gate.release_handle();
+                Ok((gate, std::thread::spawn(move || { std::thread::sleep(HOLD); release.store(true, Ordering::Release); })))
+            }).transpose()?;
+            let started = Instant::now();
             let mut placement = Placement { slot: warm, pages: self.pages(warm), ..Default::default() };
             std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
             // The cache would share the full pages. Copying them all is the same for the reader.
-            for (n, (from, to)) in self.pages(source).into_iter().zip(self.pages(warm)).take(at.div_ceil(PAGE)).enumerate() {
-                if n == 0 && fault == Some(Fault::FirstPage) { continue; }
+            for (n, (from, to)) in kept.iter().copied().zip(self.pages(warm)).take(at.div_ceil(PAGE)).enumerate() {
+                if fault == Some(Fault::Page(n)) { continue; }
                 prefix.copy_rows(TailCopy { from, to, rows: PAGE.min(at - n * PAGE), owner: None }).map_err(failed)?;
             }
             prefix.restore(Some(MarkSlot(0)), &mut placement, at).map_err(failed)?;
             std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
             ensure!((placement.len, self.window.len(warm)?) == (at, at), "restored to row {} and a window at {}", placement.len, self.window.len(warm)?);
+            if held.is_some() {
+                let run = self.rest(warm, placement.len, prompt, true)?;
+                let took = started.elapsed();
+                if let Some((gate, thread)) = gate {
+                    drop(gate);
+                    thread.join().map_err(|_| anyhow::anyhow!("the thread of the gate has panicked"))?;
+                    ensure!(took >= HOLD, "nothing has waited for the copies ({took:?})");
+                }
+                return Ok(run);
+            }
             prefix.drain().map_err(failed)?;
             if fault.is_none() {
                 let copied = self.stored(&prefix, warm, at)?;
                 ensure!(copied.len() == stored.len(), "{} places instead of {}", copied.len(), stored.len());
                 if let Some(((what, _), _)) = copied.iter().zip(&stored).find(|(copied, stored)| copied != stored) { anyhow::bail!("other bytes after the restore: {what}"); }
             }
-            if fault == Some(Fault::Keys) {
-                for page in self.pages(warm).into_iter().take(at.div_ceil(PAGE)) {
-                    for part in prefix.page_segments(page).into_iter().skip(cache.layout.banks) {
-                        poison(self.engine.lead().stream.device, Buffer { ptr: part.addr as *mut c_void, bytes: part.bytes, ..cache.records() }, poisoned())?;
-                    }
-                }
-            }
-            if fault == Some(Fault::OpenPage) { poison(self.engine.lead().stream.device, cache.open.as_ref().context("no open pages")?.slot(warm)?, poisoned())?; }
-            if fault == Some(Fault::Window) {
-                for &part in &window { poison(self.engine.lead().stream.device, part, poisoned())?; }
+            match fault {
+                Some(Fault::Keys(gpu)) => for page in self.pages(warm).into_iter().take(at.div_ceil(PAGE)).filter(|&page| page as usize % gpus == gpu) {
+                    fill(gpu, self.places(&prefix, page).split_off(banks))?;
+                },
+                Some(Fault::Window(gpu)) => fill(gpu, self.windows(gpu)?)?,
+                Some(Fault::OpenPage) => fill(0, open(warm)?)?,
+                _ => {}
             }
             // The steps right after the snapshot have recorded the graph of a narrow table; the last step has a wide one.
-            if let Some(graphs) = &self.engine.graphs { graphs.narrow.set(fault == Some(Fault::NarrowGraph)); }
-            self.rest(warm, placement.len, prompt)
+            if let Some(graphs) = &self.engine.graphs { graphs.narrow.set((fault == Some(Fault::NarrowGraph)).then_some(32 / gpus)); }
+            let run = self.rest(warm, placement.len, prompt, false);
+            if let Some(graphs) = &self.engine.graphs { graphs.narrow.set(None); }
+            run
         };
-        let same = |run: &Run| -> Result<()> {
+        let same = |run: &Run, plain: &Run| -> Result<()> {
             for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
             ensure!(run.logits == plain.logits, "other logits");
             Ok(())
         };
         // Twice: a graph may be recorded in the first run and is there from the start in the second.
         for _ in 0..2 {
-            let run = go_on(prompt, None)?;
-            if prompt.gives_bits() { same(&run)?; }
+            let run = go_on(prompt, None, None)?;
+            if prompt.gives_bits() { same(&run, &plain[0])?; }
+        }
+        for gpu in (0..gpus).filter(|_| gpus > 1) {
+            let run = go_on(prompt, None, Some(gpu))?;
+            if prompt.gives_bits() { same(&run, &plain[1]).with_context(|| format!("while the copies on card {gpu} wait"))?; }
+            println!("  with the copies on card {gpu} held up: {}", if rehearsal() { "ran" } else { "the same bits" });
         }
         // Each of these must show, or the comparison above proves nothing.
         let flat = Prompt { rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(), features: prompt.media.features.clone(),
             ..Default::default() }, unit: prompt.unit, ..Prompt::text(prompt.tokens.clone()) };
-        // An indexer that may select every row there is reads no key that matters.
-        let keys = long.then_some(("no index keys", prompt, Some(Fault::Keys)));
-        let open = (cache.open.is_some() && at % PAGE > 0).then_some(("no open page", prompt, Some(Fault::OpenPage)));
-        let wide = (cache.open.is_none() && pages > 32 && at + 2 * DECODE <= 32 * PAGE).then_some(("a graph of a narrower page table", prompt, Some(Fault::NarrowGraph)));
-        let flat = (!prompt.media.indices.is_empty()).then_some(("the positions of text", &flat, None));
-        for (what, prompt, fault) in flat.into_iter().chain([("no copy of the first page", prompt, Some(Fault::FirstPage)), ("no window", prompt, Some(Fault::Window))]).chain(keys).chain(open).chain(wide) {
-            let run = go_on(prompt, fault).with_context(|| format!("with {what}"))?;
-            ensure!(rehearsal() || same(&run).is_err(), "with {what} everything is the same");
+        let mut wrong = Vec::new();
+        if !prompt.media.indices.is_empty() { wrong.push(("the positions of text".to_owned(), &flat, None)); }
+        for gpu in 0..gpus {
+            // Pages alternate between the cards. An indexer that may select every row there is reads no key that matters.
+            wrong.push((format!("no copy of the first page on card {gpu}"), prompt, Some(Fault::Page(gpu))));
+            wrong.push((format!("no window on card {gpu}"), prompt, Some(Fault::Window(gpu))));
+            if long { wrong.push((format!("no index keys on card {gpu}"), prompt, Some(Fault::Keys(gpu)))); }
+        }
+        if bms && at % PAGE > 0 { wrong.push(("no open page".into(), prompt, Some(Fault::OpenPage))); }
+        if !bms && pages > 32 && at + 2 * DECODE <= 32 * PAGE { wrong.push(("a graph of a narrower page table".into(), prompt, Some(Fault::NarrowGraph))); }
+        for (what, prompt, fault) in wrong {
+            let run = go_on(prompt, fault, None).with_context(|| format!("with {what}"))?;
+            ensure!(rehearsal() || same(&run, &plain[0]).is_err(), "with {what} everything is the same");
             println!("  with {what}: {}", if rehearsal() { "ran" } else { "noticed" });
+        }
+        Ok(())
+    }
+
+    /// Goes on from every snapshot of `prompt`, with graphs from before it.
+    fn goes_on(&mut self, prompt: &Prompt) -> Result<()> {
+        for &at in &prompt.snapshots {
+            let ran = |model: &Self| model.engine.graphs.as_ref().map(|graphs| graphs.ran.take());
+            ran(self);
+            self.resumed(prompt, at).with_context(|| format!("from a snapshot at row {at}"))?;
+            println!("from a snapshot at row {at}: {}", if prompt.gives_bits() { "the same bits" } else { "ran, nothing compared" });
+            let Some([old, new, without]) = ran(self) else { ensure!(self.engine.cfg.kv_cache.is_bms(), "no graphs"); continue };
+            println!("  sections as graphs from before {old}, recorded {new}, without a graph {without}");
+            ensure!(rehearsal() || old > 0, "no graph from before the snapshot has run after it");
         }
         Ok(())
     }
@@ -646,7 +797,8 @@ impl Model<'_> {
             engine.lead().write(frame_wave(), Buf::Positions, &positions)?;
         }
         let list = engine.list(&frame);
-        let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(rows.clone()), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
+        let mut host = Host { engine, wave: frame_wave(), tokens: tokens.to_vec(), media: prompt.features(rows.clone()), states: BTreeMap::new(), routes: BTreeMap::new(),
+            logits: Vec::new(), differs: None };
         engine.run(&frame, list.entry.clone(), &mut host)?;
         let hidden = engine.cfg.hidden;
         // A blend comes at the start of the layer after it, so such a layer takes the state before the blend.
@@ -669,7 +821,16 @@ impl Model<'_> {
 
 /// What a request finds that goes on from a snapshot nobody has copied completely.
 #[derive(Clone, Copy, PartialEq)]
-enum Fault { FirstPage, Window, Keys, OpenPage, NarrowGraph }
+enum Fault {
+    /// This page of the request.
+    Page(usize),
+    /// On this card.
+    Window(usize),
+    Keys(usize),
+    /// The rows of the page in which the snapshot ends, with BMS records.
+    OpenPage,
+    NarrowGraph,
+}
 
 /// The arena of the first prefill slot.
 fn frame_wave() -> usize { 1 }
@@ -840,14 +1001,11 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, view)?;
             let engine = engine(&devices[..*gpus], &programs, &manifest, &catalog, view, core, &shape(*gpus), precision)?;
             let window = engine.window_pool(4)?;
-            let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
+            let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)) };
             let run = model.whole(&prompt)?;
-            // Two runs are more than the stand-in's list of exchanges takes.
-            model.engine.drain()?;
-            if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
+            if *gpus == 2 { model.sees_another_value()?; }
             model.whole_as_graphs(&run, &prompt)?;
-            model.engine.drain()?;
-            if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
+            model.finish()?;
             Ok(run)
         }).collect::<Result<Vec<_>>>()?.into_iter();
         let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
@@ -867,6 +1025,38 @@ fn encoded_core(gpus: usize) -> Result<()> {
         faults.extend(errors.into_iter().filter(|(_, error)| !error.finite() || !(error.all() < LIMIT)).map(|(name, error)| format!("{kv} KV, {name}: error {}", error.all())));
     }
     conclude(faults)
+}
+
+/// A request on two cards that goes on from a snapshot: every page and window row comes back on the card that has it, the
+/// results are those of a request that computed all rows on two cards, and what is missing on either card is noticed.
+#[test]
+#[ignore = "requires what the first test does, CUTEAFD_GLM54_WORK and two CUDA GPUs"]
+fn two_cards_go_on_from_a_snapshot() -> Result<()> {
+    let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
+    let cfg = testing::small();
+    let [encoded, _] = packages(&cfg, &folder)?;
+    let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
+    let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    let shape = StepShape { gpus: 2, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 4096, sequences: 4 };
+    let view = CheckpointView::select(&encoded, CoreView::Original)?;
+    let core = DenseCore::resolve(&testing::open(cfg.clone(), &view)?, &view, &manifest, &shape, precision)?;
+    // The page in which a snapshot ends is on card 1, then on card 0.
+    let prompt = Prompt { snapshots: vec![1000, 2100], ..Prompt::text(Reference::open(&folder.join("reference.safetensors"))?.tokens()?) };
+    let (fixture, library) = cards(2, &manifest)?;
+    let programs = library.programs()?.with_manifest(&manifest_path)?;
+    let devices = [0, 1].map(|id| Device { library: &library, id });
+    for kv in [Kv::Bf16, Kv::Fp8] {
+        println!("== {kv} KV");
+        let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, &view)?;
+        let engine = engine(&devices, &programs, &manifest, &catalog, &view, &core, &shape, precision)?;
+        let window = engine.window_pool(4)?;
+        let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)) };
+        model.record_graphs()?;
+        model.goes_on(&prompt)?;
+        model.finish()?;
+    }
+    Ok(())
 }
 
 /// Every encoded matrix alone: its launch in 6 bits, INT8 or 16 bits, against the host's product with its values.
@@ -901,7 +1091,7 @@ fn every_encoded_matrix_matches_its_values() -> Result<()> {
             Op::Project { layer, matrix, .. } => vec![(layer, matrix)],
             Op::ProjectPair { layer, matrices, .. } => matrices.map(|matrix| (layer, matrix)).to_vec(),
             _ => Vec::new(),
-        }).collect::<std::collections::BTreeSet<_>>();
+        }).collect::<BTreeSet<_>>();
         for (layer, matrix) in used.into_iter().filter(|&(layer, _)| layer < 2) {
             let name = super::weights::matrix(&cfg, layer, matrix);
             // The two parts of the joined matrix are no tensor of the package.
@@ -978,7 +1168,7 @@ const SHIFTED: &str = "window-shifted-by-one-without-the-row-itself";
 fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
     let window = engine.window_pool(4)?;
-    let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
+    let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: None };
     assert_eq!(model.layers, 13);
 
     let mut check = Check::open(folder, saved)?;
@@ -1034,15 +1224,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
     scores.add(&f32s(&run.logits), &reference.states("logits", 0..DECODE)?, cfg.vocab_size);
     println!("  logits: {:.5} {:.5}", scores.all(), scores.worst);
     if !scores.finite() { faults.push("logits: values that are no numbers".into()); }
-    for &at in &prompt.snapshots {
-        let graphs = |model: &Model<'_>| model.engine.graphs.as_ref().map(|graphs| graphs.ran.take());
-        graphs(&model);
-        model.resumed(prompt, at).with_context(|| format!("from a snapshot at row {at}"))?;
-        println!("from a snapshot at row {at}: {}", if prompt.gives_bits() { "the same bits" } else { "ran, nothing compared" });
-        let Some([old, new, without]) = graphs(&model) else { continue };
-        println!("  sections as graphs from before {old}, recorded {new}, without a graph {without}");
-        ensure!(rehearsal() || old > 0, "no graph from before the snapshot has run after it");
-    }
+    model.goes_on(prompt)?;
     Ok(faults)
 }
 

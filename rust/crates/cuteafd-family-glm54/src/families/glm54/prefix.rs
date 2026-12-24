@@ -124,6 +124,10 @@ impl<'a> Prefix<'a> {
             identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(split), readers })
     }
 
+    /// The stream of each GPU's copies, which a test can hold up.
+    #[cfg(test)]
+    pub(super) fn copy_streams(&self) -> Result<Vec<*mut std::ffi::c_void>> { (0..self.caches.len()).map(|gpu| self.copies.ordered(gpu, Ok)).collect() }
+
     /// What the host tier copies from and to.
     pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.caches.iter().flat_map(|cache| cache.owners()).chain(self.marks.iter().cloned()).collect()
