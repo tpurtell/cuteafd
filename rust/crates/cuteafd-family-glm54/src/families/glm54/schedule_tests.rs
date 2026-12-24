@@ -28,7 +28,13 @@ fn mix(value: impl Hash) -> u64 {
 }
 
 fn norm(weight: Weight, x: u64) -> u64 { mix(("norm", weight, x)) }
-fn project(layer: usize, matrix: Matrix, x: u64) -> u64 { mix(("project", layer, matrix, x)) }
+/// On two GPUs, `gpu` has a half of its own of the matrices that belong to heads and MLPs.
+fn project(gpu: Option<usize>, layer: usize, matrix: Matrix, x: u64) -> u64 {
+    let gpu = gpu.filter(|_| matches!(matrix, Matrix::QB | Matrix::O | Matrix::Gate | Matrix::Up | Matrix::Down));
+    mix(("project", gpu, layer, matrix, x))
+}
+/// The output transform after the sum of two halves.
+fn egress(layer: usize, matrix: Matrix, x: u64) -> u64 { mix(("egress", layer, matrix, x)) }
 fn rope(position: [i32; 3]) -> u64 { mix(("rope", position)) }
 fn score(q: u64, weights: u64, key: u64) -> u64 { mix(("score", q, weights, key)) }
 
@@ -38,6 +44,8 @@ type Out = (u64, BTreeMap<usize, u64>);
 /// The model row by row, by position and with every key and value kept, as the reference computes it.
 #[derive(Default, Clone)]
 struct Reference {
+    /// The model computed in two halves.
+    pair: bool,
     /// By logical layer, then position.
     records: Vec<Vec<u64>>,
     keys: Vec<Vec<u64>>,
@@ -46,6 +54,8 @@ struct Reference {
 
 impl Reference {
     fn row(&mut self, token: u64, rope_position: [i32; 3]) {
+        let gpus = if self.pair { vec![Some(0), Some(1)] } else { vec![None] };
+        let whole = |f, matrix, sum| if self.pair { egress(f, matrix, sum) } else { sum };
         let p = self.out.len();
         self.records.resize(106, Vec::new());
         self.keys.resize(106, Vec::new());
@@ -63,36 +73,39 @@ impl Reference {
             }
             if TAPS.contains(&logical) { taps.insert(logical, h); }
             let x = norm(Weight::InputNorm(f), h);
-            let (qa, kva) = (project(f, Matrix::QA, x), project(f, Matrix::KvA, x));
+            let (qa, kva) = (project(None, f, Matrix::QA, x), project(None, f, Matrix::KvA, x));
             let residual = mix(("q_resid", qa, Weight::QNorm(f)));
             self.records[logical].push(mix(("record", kva, Weight::KvNorm(f), angle)));
-            let q = project(f, Matrix::QB, residual);
-            let query = mix(("query", mix(("absorb", q, Weight::KeyUp(f))), q, angle));
             let second = (54..82).contains(&logical);
             if !second && (f < 3 || f % 4 == 2) {
-                let kw = project(f, Matrix::IndexKw, x);
+                let kw = project(None, f, Matrix::IndexKw, x);
                 self.keys[logical].push(mix(("key", kw, Weight::IndexNorm(f), Weight::IndexNormBias(f), angle)));
-                let (iq, weights) = (mix(("iq", project(f, Matrix::IndexQ, residual), angle)), mix(("weights", kw)));
+                let (iq, weights) = (mix(("iq", project(None, f, Matrix::IndexQ, residual), angle)), mix(("weights", kw)));
                 let mut all = (0..=p).map(|at| (score(iq, weights, self.keys[logical][at]), at)).collect::<Vec<_>>();
                 all.sort_unstable();
                 lists.insert(logical, all.into_iter().take(TOPK).map(|(_, at)| at).collect());
             }
-            let read = |record: u64| mix(("read", query, record));
-            let attended = if second {
-                // The first cycle's choice for this layer from the first cycle's keys, and the window from its own.
-                let list = lists.range(..=logical - 28).next_back().unwrap().1;
-                let first = list.iter().map(|&at| read(self.records[logical - 28][at]));
-                let own = ((p + 1).saturating_sub(128)..=p).map(|at| read(self.records[logical][at]));
-                first.chain(own).fold(0, u64::wrapping_add)
-            } else {
-                lists.range(..=logical).next_back().unwrap().1.iter()
-                    .fold(0, |sum: u64, &at| sum.wrapping_add(read(self.records[logical][at])))
+            let attend = |gpu| {
+                let q = project(gpu, f, Matrix::QB, residual);
+                let query = mix(("query", mix(("absorb", q, Weight::KeyUp(f))), q, angle));
+                let read = |record: u64| mix(("read", query, record));
+                let attended = if second {
+                    // The first cycle's choice for this layer from the first cycle's keys, and the window from its own.
+                    let list = lists.range(..=logical - 28).next_back().unwrap().1;
+                    let first = list.iter().map(|&at| read(self.records[logical - 28][at]));
+                    let own = ((p + 1).saturating_sub(128)..=p).map(|at| read(self.records[logical][at]));
+                    first.chain(own).fold(0, u64::wrapping_add)
+                } else {
+                    lists.range(..=logical).next_back().unwrap().1.iter()
+                        .fold(0, |sum: u64, &at| sum.wrapping_add(read(self.records[logical][at])))
+                };
+                project(gpu, f, Matrix::O, mix(("values", attended, Weight::ValueUp(f))))
             };
-            h = h.wrapping_add(project(f, Matrix::O, mix(("values", attended, Weight::ValueUp(f)))));
+            h = h.wrapping_add(whole(f, Matrix::O, gpus.iter().map(|&gpu| attend(gpu)).fold(0, u64::wrapping_add)));
             let x = norm(Weight::PostNorm(f), h);
-            let mlp = |shared: bool| project(f, Matrix::Down,
-                mix(("swiglu", shared, project(f, Matrix::Gate, x), project(f, Matrix::Up, x))));
-            h = h.wrapping_add(if f < 3 { mlp(false) } else {
+            let mlp = |shared: bool| gpus.iter().map(|&gpu| project(gpu, f, Matrix::Down,
+                mix(("swiglu", shared, project(gpu, f, Matrix::Gate, x), project(gpu, f, Matrix::Up, x))))).fold(0, u64::wrapping_add);
+            h = h.wrapping_add(if f < 3 { whole(f, Matrix::Down, mlp(false)) } else {
                 let routes = mix(("routes", mix(("router", x, Weight::Router(f)))));
                 mix(("experts", f, mix(("fp8", x)), routes)).wrapping_add(mlp(true))
             });
@@ -105,6 +118,8 @@ impl Reference {
 /// The row planes of the decode workspace or of one prefill slot.
 #[derive(Default)]
 struct Planes {
+    /// Of two.
+    gpu: Option<usize>,
     rows: HashMap<Buf, Vec<u64>>,
     /// The halves of `RankRows`.
     ranks: [Vec<u64>; 2],
@@ -115,6 +130,12 @@ struct Planes {
     taps: BTreeMap<usize, Vec<u64>>,
     logits: Vec<u64>,
 }
+
+/// The staging buffer of a GPU, among its banks.
+const STAGED: usize = usize::MAX;
+
+fn records(buf: Buf) -> usize { match buf { Buf::Records(bank) => bank, Buf::StagedRecords => STAGED, _ => panic!("{buf:?} has no records") } }
+fn keys(buf: Buf) -> usize { match buf { Buf::IndexKeys(bank) => bank, Buf::StagedKeys => STAGED, _ => panic!("{buf:?} has no keys") } }
 
 /// Keys and values, by bank and row slot.
 #[derive(Default)]
@@ -140,9 +161,13 @@ impl Planes {
                 self.rows.insert(Buf::Hidden, (0..tables.rows).map(|r| mix(("embed", tokens.get(r).copied().unwrap_or(0)))).collect());
                 return Ok(());
             }
-            &Op::Project { layer, matrix, input, output } => return self.map(output, &[input], |x| project(layer, matrix, x[0])),
+            &Op::Project { layer, matrix, input, output } => {
+                let gpu = self.gpu;
+                return self.map(output, &[input], |x| project(gpu, layer, matrix, x[0]));
+            }
             &Op::ProjectPair { layer, matrices, input, outputs } => {
-                for n in 0..2 { self.map(outputs[n], &[input], |x| project(layer, matrices[n], x[0]))?; }
+                let gpu = self.gpu;
+                for n in 0..2 { self.map(outputs[n], &[input], |x| project(gpu, layer, matrices[n], x[0]))?; }
                 return Ok(());
             }
             Op::PackRows { columns } => {
@@ -167,6 +192,7 @@ impl Planes {
             }
             &Op::Tap { boundary } => { self.taps.insert(boundary, self.get(Buf::Hidden)?.clone()); return Ok(()); }
             Op::Head => { self.logits = self.get(Buf::Input)?.iter().map(|&x| mix(("head", x))).collect(); return Ok(()); }
+            other => anyhow::bail!("{other:?} takes two GPUs"),
         };
         let at = |name: &str| pointers.iter().find(|(n, _)| *n == name).map(|&(_, buf)| buf)
             .with_context(|| format!("{kernel:?} has no operand {name}"));
@@ -200,7 +226,7 @@ impl Planes {
             }
             Kernel::RankPack => {
                 let angle = self.angles(&at)?;
-                let Buf::Records(bank) = at("cache")? else { panic!("rank_pack writes records") };
+                let bank = records(at("cache")?);
                 let (q, kv) = (weight("q_norm")?, weight("kv_norm")?);
                 ensure!(self.ranks.iter().all(|half| half.len() == tables.rows), "half of RankRows was never written");
                 for (row, &slot) in slots("slots")?.iter().enumerate() {
@@ -218,7 +244,7 @@ impl Planes {
             }
             Kernel::IndexPost => {
                 let angle = self.angles(&at)?;
-                let Buf::IndexKeys(bank) = at("cache")? else { panic!("index_post writes keys") };
+                let bank = keys(at("cache")?);
                 let (kw, iq) = (self.get(at("kw")?)?.clone(), self.get(at("iq")?)?.clone());
                 for (row, &slot) in slots("slots")?.iter().enumerate() {
                     banks.keys.insert((bank, slot), mix(("key", kw[row], weight("k_weight")?, weight("k_bias")?, angle[row])));
@@ -228,7 +254,7 @@ impl Planes {
             }
             Kernel::IndexTopk => {
                 ensure!(at("page_table")? == Buf::PageTable && at("cache_lengths")? == Buf::CacheLengths);
-                let Buf::IndexKeys(bank) = at("index_k_cache")? else { panic!("top-k reads keys") };
+                let bank = keys(at("index_k_cache")?);
                 let mut lists = vec![Vec::new(); tables.rows];
                 for shape in &tables.sequences {
                     for row in shape.first..shape.first + shape.rows {
@@ -250,12 +276,13 @@ impl Planes {
             Kernel::LoopIndices => {
                 ensure!(at("positions")? == Buf::Positions && at("window_pages")? == Buf::WindowTable && at("topk_lengths")? == Buf::TopkLengths);
                 let topk = self.lists.get(&at("topk")?).context("no selection")?;
+                let topk_lengths = self.lengths.get(&Buf::TopkLengths).unwrap_or(&tables.topk_lengths);
                 let (mut lists, mut lengths) = (Vec::new(), Vec::new());
                 for shape in &tables.sequences {
                     for row in shape.first..shape.first + shape.rows {
                         let table = &tables.window_table[shape.window.offset + (row - shape.first) * shape.window.stride..];
                         let p = tables.positions[row] as usize;
-                        let mut list = topk[row][..tables.topk_lengths[row] as usize].to_vec();
+                        let mut list = topk[row][..topk_lengths[row] as usize].to_vec();
                         for position in (p + 1).saturating_sub(128)..=p {
                             let page = i64::from(table[position / PAGE_ROWS % shape.window.width]);
                             list.push(if page < 0 { -1 } else { page * 64 + (position % PAGE_ROWS) as i64 });
@@ -268,7 +295,7 @@ impl Planes {
                 self.lengths.insert(at("lengths")?, lengths);
             }
             Kernel::Attention | Kernel::LoopAttention => {
-                let Buf::Records(bank) = at("kv_cache")? else { panic!("attention reads records") };
+                let bank = records(at("kv_cache")?);
                 let (lists, lengths) = (self.lists.get(&at("indices")?).context("no index rows")?, at("lengths")?);
                 let lengths = if lengths == Buf::TopkLengths { &tables.topk_lengths }
                     else { self.lengths.get(&lengths).context("no lengths")? };
@@ -296,6 +323,8 @@ impl Planes {
                 self.map(at("values_ptr")?, &[at("source_ptr")?], |x| mix(("fp8", x[0])))?;
             }
             Kernel::RouterScores => { let w = weight("w")?; self.map(at("logits")?, &[at("x")?], |x| mix(("router", x[0], w)))?; }
+            Kernel::ScoredTopk | Kernel::Merge | Kernel::Partial(_) | Kernel::LoopPartial(_) | Kernel::Combine =>
+                anyhow::bail!("{kernel:?} takes two GPUs"),
         }
         Ok(())
     }
@@ -359,7 +388,7 @@ impl Host {
     fn step(&mut self, ops: &[Op], parts: &[(usize, Vec<u64>)], bucket: usize) -> Result<Planes> {
         for (slot, tokens) in parts { self.pool.reserve(*slot, self.texts[*slot].len(), tokens.len())?; }
         let sizes = parts.iter().map(|(slot, tokens)| (*slot, tokens.len())).collect::<Vec<_>>();
-        let tables = self.spans(&sizes, |spans| StepTables::decode(&self.layout, &self.pool, spans, bucket))?;
+        let tables = self.spans(&sizes, |spans| StepTables::decode(&self.layout, &self.pool, spans, bucket, 0))?;
         let tokens = parts.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect::<Vec<_>>();
         let mut planes = Planes::default();
         for op in ops { planes.launch(&mut self.banks, op, &tables, &tokens)?; }
@@ -389,6 +418,9 @@ impl Random {
         ((self.0 >> 33) as usize) % n
     }
 }
+
+#[path = "pair_tests.rs"]
+mod pair;
 
 #[test]
 fn plain_decode_is_the_model() {
@@ -432,6 +464,7 @@ fn speculation_keeps_exactly_the_plain_rows() {
 /// The units of a prefill call on the machine.
 struct Units<'h> {
     ops: &'h [Op],
+    layout: Layout,
     banks: &'h mut Banks,
     /// The call's tokens.
     tokens: Vec<u64>,
@@ -447,10 +480,10 @@ struct Units<'h> {
 impl Runner for Units<'_> {
     type Frame = (StepTables, Planes);
     fn route(&self, _: usize) -> FfnRoute { if self.sparks { FfnRoute::Spark } else { FfnRoute::Local } }
-    fn begin(&mut self, _: &Unit, tables: StepTables) -> Result<Self::Frame> {
+    fn begin(&mut self, _: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self::Frame> {
         self.flying += 1;
         self.most = self.most.max(self.flying);
-        Ok((tables, Planes::default()))
+        Ok((StepTables::prefill(&self.layout, window, spans)?, Planes::default()))
     }
     fn run(&mut self, unit: &Unit, (tables, planes): &mut Self::Frame, ops: std::ops::Range<usize>) -> Result<()> {
         for op in &self.ops[ops] {
@@ -475,9 +508,9 @@ impl Host {
         let pages = parts.iter().map(|&(slot, _)| self.pages(slot)).collect::<Vec<_>>();
         let spans = parts.iter().zip(&pages).map(|((slot, tokens), pages)| Span { slot: *slot, pages, start: self.texts[*slot].len(),
             rows: tokens.len(), rope: &self.rope[*slot] }).collect::<Vec<_>>();
-        let mut units = Units { ops: &schedule.ops, banks: &mut self.banks, sparks, left: launches, out: Vec::new(), most: 0, flying: 0,
+        let mut units = Units { ops: &schedule.ops, layout: self.layout, banks: &mut self.banks, sparks, left: launches, out: Vec::new(), most: 0, flying: 0,
             tokens: parts.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect() };
-        prefill::run(&mut units, schedule, &self.layout, &mut self.pool, &spans, &Limits { rows: 128, waves: 2, logit_rows: 128 }, 1)?;
+        prefill::run(&mut units, schedule, &mut self.pool, &spans, &Limits { rows: 128, waves: 2, logit_rows: 128 }, 1)?;
         let out = (units.out, units.most);
         for (slot, tokens) in parts { self.commit(*slot, tokens)?; }
         Ok(out)

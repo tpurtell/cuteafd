@@ -1,5 +1,5 @@
 use super::*;
-use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, testing, Catalog, Launch};
+use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, step::pinned_tables, testing, Catalog, Launch};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}, fitq_decode, fitq_prefill};
 use cuteafd_loader_plan::plan::MediaMode;
@@ -306,17 +306,16 @@ fn the_cache_by_hand_in_every_format() {
 fn the_exchange_and_the_joined_selections_by_hand() {
     let (inputs, Admitted { placement, solved }) = admitted(Case { gpus: 2, ..CASE });
     let owners = owners(&solved);
-    let (rows, half) = (2752, 2752 * 6144 * 4);
+    let rows = 2752;
     for gpu in 0..2 {
-        assert_eq!(owners[format!("glm54.peer.{gpu}.recv.attention").as_str()], half);
-        // The shared expert's half and the routed experts' half.
-        assert_eq!(owners[format!("glm54.peer.{gpu}.recv.ffn").as_str()], 2 * half);
+        for slot in 0..2 { assert_eq!(owners[format!("glm54.peer.{gpu}.recv.{slot}").as_str()], rows * 6144 * 2); }
         assert_eq!(owners[format!("glm54.scratch.{gpu}").as_str()], INDEX_PREFILL_SCRATCH as u64);
         // The check keeps 8 routes of 8 bytes per row, unit and call. All of these layers are called twice.
         let held = placement.onboard_layers;
         assert!((1..=28).contains(&held));
         assert!(placement.summary().contains(&format!("({}..{})", 26, 26 + held)), "{}", placement.summary());
-        assert_eq!(owners[format!("glm54.routes.{gpu}.check.{held}").as_str()], 2 * held as u64 * 3 * rows * 8 * 8);
+        let checks = owners.iter().filter(|(name, _)| name.starts_with(&format!("glm54.routes.{gpu}.check."))).map(|(_, bytes)| *bytes).collect::<Vec<_>>();
+        assert_eq!(checks, vec![rows * 8 * 8; 2 * held * 3]);
         // Seven lists of 2048 + 128 positions with their lengths, per unit in flight and for decode.
         for (wave, layout) in &inputs.steps[gpu].waves {
             let rows = if wave.to_string() == "decode" { 64 } else { rows };
@@ -337,9 +336,10 @@ fn reported(inputs: &Glm54Inputs, cache: impl Fn(usize) -> CacheLayout, marks: u
         out.insert(format!("glm54.cache.{gpu}.index"), rounded(cache.index_bytes().unwrap()));
         out.insert(format!("glm54.cache.{gpu}.marks"), (marks * MarkLayout::new(&inputs.cfg, inputs.gpus()).bytes().unwrap()) as u64);
         let steps = StepShape { gpu, ..inputs.shape }.layout(&inputs.cfg).unwrap();
-        for arena in std::iter::once(&steps.step).chain(steps.waves.iter().chain(&steps.uploads).map(|(_, arena)| arena)) {
+        for arena in std::iter::once(&steps.step).chain(steps.waves.iter().map(|(_, arena)| arena)) {
             out.insert(arena.id().to_owned(), arena.bytes() as u64);
         }
+        for (_, uploads) in &steps.uploads { out.extend(pinned_tables(uploads).into_iter().map(|(id, _, part)| (id, part.len() as u64))); }
         out.insert(inputs.dense.cards[gpu].arena.id().to_owned(), inputs.dense.cards[gpu].arena.bytes() as u64);
     }
     out

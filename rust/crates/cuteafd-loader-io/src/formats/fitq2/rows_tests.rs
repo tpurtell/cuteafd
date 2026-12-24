@@ -1,4 +1,4 @@
-use super::super::fixture::{generate_every_form, int8row_record, linear_outputs, linear_record, payload_scale, payload_word, open_package, signs_record, write_package, PartSpec, EVERY_FORM};
+use super::super::fixture::{generate_every_form, int8row_record, linear_matrix, linear_outputs, linear_record, payload_scale, payload_word, open_package, signs_record, write_package, PartSpec, EVERY_FORM};
 use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -267,6 +267,25 @@ fn linear_outputs_match_the_definition_of_a_matrix() {
         }
     }
     assert!((error / norm).sqrt() < 0.003, "relative error {}", (error / norm).sqrt());
+}
+
+#[test]
+fn a_matrix_gives_its_outputs() {
+    let (n, k, rows) = (256, 384, 2);
+    let x: Vec<f32> = (0..rows * k).map(|i| (payload_word(5, i as u32) % 255) as f32 - 127.0).collect();
+    for code in ["fq6", "plain8"] {
+        let dir = || tempfile::tempdir().unwrap();
+        let wanted = linear_outputs(dir().path(), code, [n, k], [21, 22], &x).unwrap();
+        let matrix = linear_matrix(dir().path(), code, [n, k], [21, 22]).unwrap();
+        let (mut error, mut norm) = (0.0, 0.0);
+        for (row, x) in x.chunks_exact(k).enumerate() {
+            for (o, w) in matrix.chunks_exact(k).enumerate() {
+                let (found, wanted) = (w.iter().zip(x).map(|(&w, &x)| f64::from(w) * f64::from(x)).sum::<f64>(), f64::from(wanted[row * n + o]));
+                (error, norm) = (error + (found - wanted).powi(2), norm + wanted * wanted);
+            }
+        }
+        assert!((error / norm).sqrt() < 1e-5, "{code}: {}", (error / norm).sqrt());
+    }
 }
 
 #[test]

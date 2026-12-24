@@ -621,6 +621,40 @@ pub fn linear_outputs(dir: &Path, code: &str, shape: [usize; 2], [sign_seed, see
     Ok(out)
 }
 
+/// The matrix `[N, K]` behind [`linear_outputs`], row by row.
+pub fn linear_matrix(dir: &Path, code: &str, shape: [usize; 2], [sign_seed, seed]: [u32; 2]) -> Result<Vec<f32>> {
+    const NAME: &str = "lm_head.weight";
+    let [n, k] = shape;
+    ensure!(n > 0 && k > 0 && n % 128 == 0 && k % 128 == 0, "a [{n}, {k}] matrix has no whole blocks");
+    write_package(dir, json!({}), vec![
+        ("HEAD.in", -1, signs_record(k, 128, sign_seed)),
+        (NAME, -1, linear_record(code, shape, [128, 1], "HEAD.in", seed)),
+    ], |_| {});
+    let matrix = Bf16Rows::open(dir, &open_package(dir, EVERY_FORM)?, NAME)?;
+    let flips = unpack_signs(&signs_record(n, 128, seed + 1).1[0].3, n)?;
+    let mut out = vec![0f32; n * k];
+    out.par_chunks_exact_mut(128 * k).enumerate().try_for_each(|(block, rows)| -> Result<()> {
+        let mut bytes = vec![0; rows.len() * 2];
+        matrix.read_into(block * 128..(block + 1) * 128, &mut bytes)?;
+        for (value, b) in rows.iter_mut().zip(bytes.chunks_exact(2)) {
+            *value = f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
+        }
+        // The output rotation, over all inputs at once.
+        for half in [64, 32, 16, 8, 4, 2, 1] {
+            for pair in rows.chunks_exact_mut(2 * half * k) {
+                let (a, b) = pair.split_at_mut(half * k);
+                for (a, b) in a.iter_mut().zip(b) { (*a, *b) = (*a + *b, *a - *b); }
+            }
+        }
+        for (row, values) in rows.chunks_exact_mut(k).enumerate() {
+            let factor = flips[block * 128 + row] as f32 / 128f32.sqrt();
+            for value in values { *value *= factor; }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// Write a one-shard package: part names, 256-byte alignment and padding as a FITQ 2.0 writer lays them out.
 /// A part without bytes gets its extent only, as a hole in the file, so a package can have full-size matrices.
 /// `edit` changes the manifest, `config` is `config.json` without the FITQ 2.0 block.

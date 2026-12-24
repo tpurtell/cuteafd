@@ -54,6 +54,7 @@ pub struct Launch {
     pub catalog: Arc<Catalog>,
     pub plan: LayerPlan,
     pub shape: StepShape,
+    pub precision: DensePrecision,
     pub dense: DenseCore,
     pub steps: StepPrograms,
     pub bank: RoutedBank,
@@ -88,8 +89,9 @@ impl Launch {
             decode: request.decode })?;
         let plan = LayerPlan::new(&catalog.cfg);
         let steps = StepPrograms::resolve(&catalog.cfg, &programs, request.sms, shape.decode_rows)?;
-        let dense = DenseCore::resolve(&catalog, view, &programs, &shape, request.precision())?;
-        Ok(Self { view: view.clone(), catalog, plan, shape, dense, steps, bank })
+        let precision = request.precision();
+        let dense = DenseCore::resolve(&catalog, view, &programs, &shape, precision)?;
+        Ok(Self { view: view.clone(), catalog, plan, shape, precision, dense, steps, bank })
     }
 
     pub fn on_card(&self, gpu: usize) -> StepShape { StepShape { gpu, ..self.shape } }

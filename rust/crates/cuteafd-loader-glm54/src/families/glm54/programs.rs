@@ -81,8 +81,7 @@ fn required(cfg: &GlmLoopConfig, gpus: usize, decode_rows: usize) -> Vec<Name> {
         for name in owner.names("glm54", cuteafd_core::MlaBmsNames::Kv { mixed: false }) { add(name); }
     }
     if gpus == 2 {
-        for name in ["norm_head_split", "loop_boundary_head_split", "dsa_candidate_merge", "lse_combine2",
-            "paged_staging_gather_index"] { add(format!("glm54_{name}")); }
+        for name in ["dsa_candidate_merge", "lse_combine2", "paged_staging_gather_index"] { add(format!("glm54_{name}")); }
         add(format!("glm54_paged_staging_gather_kv{kv}"));
         for bank in ["", "_loop"] {
             for head in [0, cfg.heads / 2] {

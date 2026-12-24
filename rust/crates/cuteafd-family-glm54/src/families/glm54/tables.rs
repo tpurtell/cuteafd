@@ -1,7 +1,8 @@
 //! The host tables of one decode step or prefill unit.
 use super::{schedule::{Shape, Table}, window::WindowPool};
+use crate::shared::peer_split::context::shard_rows;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
+use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
 use std::ops::Range;
@@ -9,7 +10,8 @@ use std::ops::Range;
 /// What the tables need to know of a deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
-    /// History pages of the pool. The page after them takes the rows that fill a step up to its bucket.
+    /// History pages on each GPU. The page after them takes the rows that fill a step up to its bucket, and on two GPUs
+    /// those that the other one stores.
     pub history_pages: usize,
     /// Tokens a sequence may have.
     pub context: usize,
@@ -62,19 +64,24 @@ impl StepTables {
         Shape { first: 0, rows: self.rows, ..self.sequences[0] }
     }
 
-    fn push_rows(&mut self, layout: &Layout, window: &WindowPool, span: &Span<'_>) -> Result<()> {
+    /// The rows as GPU `rank` sees them. On two GPUs each stores the rows of every other page, under half the page's id.
+    fn push_rows(&mut self, layout: &Layout, window: &WindowPool, span: &Span<'_>, rank: usize) -> Result<()> {
+        let ranks = window.geometry().ranks;
         let end = span.start + span.rows;
         ensure!(span.rows > 0 && end <= layout.context, "GLM-5.4 rows {}..{end} are past the context of {}", span.start, layout.context);
         for position in span.start..end {
             let page = *span.pages.get(position / PAGE_ROWS)
                 .with_context(|| format!("GLM-5.4 row {position} has no history page"))? as usize;
-            ensure!(page < layout.history_pages, "GLM-5.4 history page {page} of {}", layout.history_pages);
+            ensure!(page < layout.history_pages * ranks, "GLM-5.4 history page {page} of {}", layout.history_pages * ranks);
+            let owner = position / PAGE_ROWS % ranks;
+            ensure!(page % ranks == owner, "GLM-5.4 row {position} belongs on GPU {owner}, and its page {page} does not");
             let row = i32::try_from(position)?;
             self.positions.push(position as i64);
             self.rope_positions.extend(span.rope.at(position)?);
-            self.history_slots.push((page * PAGE_ROWS + position % PAGE_ROWS) as i64);
-            self.window_slots.push(window.slot(span.slot, 0, position)?.context("GLM-5.4 window row on the other GPU")?);
-            self.cache_lengths.push(row + 1);
+            self.history_slots.push(if owner == rank { (page / ranks * PAGE_ROWS + position % PAGE_ROWS) as i64 } else { layout.padding_slot() });
+            self.window_slots.push(window.slot(span.slot, rank, position)?.unwrap_or(layout.padding_slot()));
+            self.cache_lengths.push(if ranks == 1 { row + 1 } else { shard_rows(position + 1, PAGE_ROWS, rank) as i32 });
+            // On two GPUs the merge of both selections writes them.
             self.topk_lengths.push((row + 1).min(layout.topk as i32));
         }
         self.rows += span.rows;
@@ -82,25 +89,28 @@ impl StepTables {
         Ok(())
     }
 
-    /// A decode or verify step, filled up to `bucket` rows. The caller has reserved the window rows.
-    pub fn decode(layout: &Layout, window: &WindowPool, spans: &[Span<'_>], bucket: usize) -> Result<Self> {
+    /// A decode or verify step on GPU `rank`, filled up to `bucket` rows. The caller has reserved the window rows.
+    pub fn decode(layout: &Layout, window: &WindowPool, spans: &[Span<'_>], bucket: usize, rank: usize) -> Result<Self> {
+        let ranks = window.geometry().ranks;
+        ensure!(rank < ranks, "GLM-5.4 runs on {ranks} GPUs, not on GPU {rank}");
         let mut out = Self::default();
-        for span in spans { out.push_rows(layout, window, span)?; }
+        for span in spans { out.push_rows(layout, window, span, rank)?; }
         ensure!((1..=bucket).contains(&out.live) && bucket <= layout.decode_rows,
             "GLM-5.4 decode step of {} rows in a bucket of {bucket}", out.live);
         let needed = spans.iter().map(|span| (span.start + span.rows).div_ceil(PAGE_ROWS)).max().unwrap_or(1);
-        let stride = decode_page_stride(needed, layout.history_pages, layout.context.div_ceil(PAGE_ROWS));
+        // A GPU's own pages stand side by side.
+        let stride = decode_page_stride(needed, layout.history_pages * ranks, layout.context.div_ceil(PAGE_ROWS)).div_ceil(ranks);
         // The same for every step of a deployment, so it is no part of a graph's key.
         let columns = window.geometry().table_width(layout.decode_rows);
         out.page_table = vec![layout.padding_page(); bucket * stride];
         out.window_table = vec![-1; bucket * columns];
         let mut row = 0;
         for span in spans {
-            let pages = &span.pages[..(span.start + span.rows).div_ceil(PAGE_ROWS)];
+            let pages = span.pages[..(span.start + span.rows).div_ceil(PAGE_ROWS)].iter().skip(rank).step_by(ranks);
             let mut columns_of = vec![-1; columns];
-            window.fill_table(span.slot, 0, &mut columns_of)?;
+            window.fill_table(span.slot, rank, &mut columns_of)?;
             for _ in 0..span.rows {
-                for (to, &page) in out.page_table[row * stride..].iter_mut().zip(pages) { *to = i32::try_from(page)?; }
+                for (to, &page) in out.page_table[row * stride..].iter_mut().zip(pages.clone()) { *to = i32::try_from(page as usize / ranks)?; }
                 out.window_table[row * columns..][..columns].copy_from_slice(&columns_of);
                 row += 1;
             }
@@ -114,16 +124,17 @@ impl StepTables {
         out.topk_lengths.resize(bucket, 0);
         out.sequences = vec![Shape { first: 0, rows: bucket, history: Table { offset: 0, width: stride, stride },
             window: Table { offset: 0, width: columns, stride: columns } }];
-        Ok(out)
+        out.checked()
     }
 
-    /// A prefill unit: rows of one sequence, or of several short prompts one after the other.
+    /// A prefill unit on one GPU: rows of one sequence, or of several short prompts one after the other.
     pub fn prefill(layout: &Layout, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self> {
         let mut out = Self::default();
+        ensure!(window.geometry().ranks == 1, "GLM-5.4 on two GPUs gathers its prefill units");
         ensure!(!spans.is_empty(), "GLM-5.4 prefill unit without rows");
         for span in spans {
             let first = out.rows;
-            out.push_rows(layout, window, span)?;
+            out.push_rows(layout, window, span, 0)?;
             let pages = &span.pages[..(span.start + span.rows).div_ceil(PAGE_ROWS)];
             let history = Table { offset: out.page_table.len(), width: pages.len(), stride: 0 };
             for &page in pages { out.page_table.push(i32::try_from(page)?); }
@@ -133,7 +144,16 @@ impl StepTables {
             window.fill_table(span.slot, 0, &mut out.window_table[table.offset..])?;
             out.sequences.push(Shape { first, rows: span.rows, history, window: table });
         }
-        Ok(out)
+        out.checked()
+    }
+
+    /// Refuses tables that a kernel would misread, before any launch of the step.
+    fn checked(self) -> Result<Self> {
+        for shape in &self.sequences {
+            shape.history.check("page", shape.rows, self.page_table.len())?;
+            shape.window.check("window", shape.rows, self.window_table.len())?;
+        }
+        Ok(self)
     }
 
     /// The part of the rows that belongs to sequence `n` of the step.
@@ -141,3 +161,162 @@ impl StepTables {
         self.sequences[n].first..self.sequences[n].first + self.sequences[n].rows
     }
 }
+
+/// A copy between the staging buffer and a GPU's own pages, in bytes from the start of either bank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Block {
+    pub from: usize,
+    pub to: usize,
+    pub bytes: usize,
+}
+
+/// A prefill unit on two GPUs. At every layer each GPU first copies all pages the unit reads, its own and the other's,
+/// into a staging buffer, at their logical places. There the programs of one GPU run, with the same tables on both.
+/// Then each stores the unit's rows that lie on its own pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gathered {
+    pub tables: StepTables,
+    /// By owner: all history pages of the sequence, so that every unit of a call has the same list. Page `n` of GPU `g`'s
+    /// list goes to place `2 * n + g`.
+    pub history: [Vec<i32>; 2],
+    /// How many of them lie in front of the unit as a whole, and how many have rows in front of its end.
+    before: [usize; 2],
+    within: [usize; 2],
+    /// By owner: the window pages in front of the unit that it still reads. They go to every other place, too.
+    pub window: [Vec<i32>; 2],
+    window_places: [usize; 2],
+    /// If the unit begins inside of a page: that page's owner, and its rows in front of the unit, in the history and in the
+    /// window. The owner stores the unit's own rows behind them while the other GPU may still be gathering, so nobody
+    /// gathers more of it.
+    tail: Option<(usize, [Store; 2])>,
+    /// By GPU: rows of the unit on its history pages.
+    pub store_history: [Vec<Store>; 2],
+    /// The same for its window pages, but only of those that a later row can read.
+    pub store_window: [Vec<Store>; 2],
+}
+
+/// Rows `first..first + rows` of page `from` belong on page `to`; one of the two is a place in the staging buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Store {
+    pub from: usize,
+    pub to: usize,
+    pub first: usize,
+    pub rows: usize,
+}
+
+impl Store {
+    /// The copy for rows of `row` bytes that lie behind the first `base` bytes of a page of `page` bytes.
+    pub fn block(&self, page: usize, base: usize, row: usize) -> Block {
+        let at = |id: usize| id * page + base + self.first * row;
+        Block { from: at(self.from), to: at(self.to), bytes: self.rows * row }
+    }
+}
+
+/// What is copied of a page: its records, or its index keys and their scales. The last are the window's records.
+/// Of each the size of a page, where the rows begin in it, and the size of a row.
+fn planes(cache: &CacheLayout) -> [(usize, usize, usize); 4] {
+    let (record, scale) = (cache.page_bytes / PAGE_ROWS, 4);
+    let scales = cache.index_page_bytes - PAGE_ROWS * scale;
+    [(cache.page_bytes, 0, record), (cache.index_page_bytes, 0, scales / PAGE_ROWS), (cache.index_page_bytes, scales, scale),
+        (cache.page_bytes, 0, record)]
+}
+
+impl Gathered {
+    /// The history pages of `owner` that a layer gathers as a whole. The second cycle (`second`) also reads what the first one
+    /// has written for the unit itself, and stores nothing there.
+    pub fn pages(&self, owner: usize, second: bool) -> usize { if second { self.within[owner] } else { self.before[owner] } }
+
+    /// The copies of [`Op::Store`](super::schedule::Op::Store) on GPU `gpu`, as the program takes them: for the records, the
+    /// index keys, their scales and the window's records each `limit` sources, targets and sizes. With it their numbers.
+    pub fn store_table(&self, gpu: usize, cache: &CacheLayout, limit: usize) -> Result<(Vec<u64>, [usize; 4])> {
+        let (mut table, mut counts) = (vec![0; 3 * limit * 4], [0; 4]);
+        for (n, (page, base, row)) in planes(cache).into_iter().enumerate() {
+            let stores = if n == 3 { &self.store_window[gpu] } else { &self.store_history[gpu] };
+            ensure!(stores.len() <= limit, "GLM-5.4 stores {} pages of a unit, with room for {limit}", stores.len());
+            counts[n] = stores.len();
+            for (at, block) in stores.iter().map(|store| store.block(page, base, row)).enumerate() {
+                for (list, value) in [block.from, block.to, block.bytes].into_iter().enumerate() { table[(3 * n + list) * limit + at] = value as u64; }
+            }
+        }
+        Ok((table, counts))
+    }
+
+    /// The part of plane `plane` (as in [`Self::store_table`]) that is gathered of the page in which the unit begins, and
+    /// whose page it is. None if the unit begins with a page.
+    pub fn tail(&self, plane: usize, cache: &CacheLayout) -> Option<(usize, Block)> {
+        let (page, base, row) = planes(cache)[plane];
+        self.tail.map(|(owner, stores)| (owner, stores[usize::from(plane == 3)].block(page, base, row)))
+    }
+
+    /// The place of the first of `owner`'s window pages.
+    pub fn window_place(&self, owner: usize) -> usize { self.window_places[owner] }
+
+    /// `staging_pages` is the staging buffer's room for history; the window's pages follow in order. The caller has
+    /// reserved the window rows.
+    pub fn new(layout: &Layout, window: &WindowPool, span: &Span<'_>, staging_pages: usize) -> Result<Self> {
+        let geometry = window.geometry();
+        let (start, end) = (span.start, span.start + span.rows);
+        let count = end.div_ceil(PAGE_ROWS);
+        ensure!(geometry.ranks == 2 && span.rows > 0 && end <= layout.context && count <= staging_pages && count <= span.pages.len(),
+            "GLM-5.4 cannot gather rows {start}..{end}: {} pages, room for {staging_pages}", span.pages.len());
+        let columns = geometry.table_width(span.rows);
+        let first_page = geometry.live_pages(start, span.rows).start;
+        let place = |logical: usize| staging_pages + logical - first_page;
+        let mut tables = StepTables { rows: span.rows, live: span.rows, ..Default::default() };
+        for position in start..end {
+            let row = i32::try_from(position)?;
+            tables.positions.push(position as i64);
+            tables.rope_positions.extend(span.rope.at(position)?);
+            tables.history_slots.push(position as i64);
+            tables.window_slots.push((place(position / PAGE_ROWS) * PAGE_ROWS + position % PAGE_ROWS) as i64);
+            tables.cache_lengths.push(row + 1);
+            tables.topk_lengths.push((row + 1).min(layout.topk as i32));
+        }
+        tables.page_table = (0..count as i32).collect();
+        tables.window_table = vec![-1; columns];
+        tables.sequences = vec![Shape { first: 0, rows: span.rows, history: Table { offset: 0, width: count, stride: 0 },
+            window: Table { offset: 0, width: columns, stride: 0 } }];
+        let tables = tables.checked()?;
+
+        let mut out = Self { tables, history: Default::default(), before: [0; 2], within: [0; 2], window: Default::default(),
+            window_places: [0, 1].map(|owner| staging_pages + (owner + first_page) % 2), tail: None, store_history: Default::default(),
+            store_window: Default::default() };
+        let rows_on = |logical: usize| {
+            let first = start.max(logical * PAGE_ROWS) - logical * PAGE_ROWS;
+            (first, end.min((logical + 1) * PAGE_ROWS) - logical * PAGE_ROWS - first)
+        };
+        for (logical, &page) in span.pages.iter().take(layout.context.div_ceil(PAGE_ROWS)).enumerate() {
+            let owner = logical % 2;
+            let page = page as usize;
+            ensure!(page % 2 == owner && page < 2 * layout.history_pages, "GLM-5.4 page {logical} of a sequence cannot be {page}");
+            out.history[owner].push(i32::try_from(page / 2)?);
+            if logical >= count { continue; }
+            out.within[owner] += 1;
+            // The unit may go on in the middle of a page.
+            if (logical + 1) * PAGE_ROWS <= start { out.before[owner] += 1; }
+            if (logical + 1) * PAGE_ROWS > start {
+                let (first, rows) = rows_on(logical);
+                out.store_history[owner].push(Store { from: logical, to: page / 2, first, rows });
+            }
+        }
+        let later = geometry.live_pages(end, 0);
+        for page in window.pages(span.slot)? {
+            out.tables.window_table[page.logical % columns] = place(page.logical) as i32;
+            if (page.logical + 1) * PAGE_ROWS <= start { out.window[page.rank].push(i32::try_from(page.id)?); }
+            if start % PAGE_ROWS > 0 && page.logical == start / PAGE_ROWS {
+                let part = |from: usize, to: usize| Store { from, to, first: 0, rows: start % PAGE_ROWS };
+                out.tail = Some((page.rank, [part(span.pages[page.logical] as usize / 2, page.logical), part(page.id as usize, place(page.logical))]));
+            }
+            if (page.logical + 1) * PAGE_ROWS > start && later.contains(&page.logical) {
+                let (first, rows) = rows_on(page.logical);
+                out.store_window[page.rank].push(Store { from: place(page.logical), to: page.id as usize, first, rows });
+            }
+        }
+        ensure!(out.tail.is_some() == (start % PAGE_ROWS > 0), "GLM-5.4 unit from row {start}: its first page is not in the window");
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+#[path = "tables_tests.rs"]
+mod tests;

@@ -1,8 +1,8 @@
 //! The launch list against a built kernel library. Needs no GPU: nothing is loaded onto a card or launched.
 use super::{
     memory::row_bytes,
-    programs::{name, scalars, Route},
-    schedule::{Buf, Matrix, Op, Schedule, Shape, Table, Weight},
+    programs::{name, scalars, Rank, Route},
+    schedule::{Buf, Matrix, Op, Phase, Schedule, Shape, Table, Weight},
     weights::{matrix_shape, region},
 };
 use anyhow::{ensure, Context, Result};
@@ -26,6 +26,8 @@ fn extent(pointer: &Value) -> Result<(bool, Option<usize>)> {
     };
     let shape = text("shape")?;
     let Some(dims) = shape.strip_prefix('[').and_then(|rest| rest.split(']').next()) else { return Ok((false, None)) };
+    // Two GPUs write their heads into one row: only the distance of its rows, in values, says how long it is.
+    if let Some(apart) = shape.split_once("(rows ").and_then(|(_, rest)| rest.strip_suffix(" apart)")) { return Ok((true, Some(apart.parse::<usize>()? * width))); }
     let dims = dims.split(',').collect::<Vec<_>>();
     let counted = dims[0].parse::<usize>().is_err();
     let sizes = dims[usize::from(counted)..].iter().map(|dim| dim.trim().parse::<usize>().ok()).collect::<Option<Vec<_>>>();
@@ -33,39 +35,41 @@ fn extent(pointer: &Value) -> Result<(bool, Option<usize>)> {
 }
 
 /// What the engine has for an operand, and whether it may be larger because several launches share the place.
-fn provided(cfg: &GlmLoopConfig, shapes: &BTreeMap<String, usize>, layout: &CacheLayout, buf: Buf) -> Option<(usize, bool)> {
+fn provided(cfg: &GlmLoopConfig, shapes: &BTreeMap<String, usize>, layout: &CacheLayout, buf: Buf, gpus: usize) -> Option<(usize, bool)> {
     let shared = matches!(buf, Buf::Stage | Buf::Gate | Buf::Up | Buf::Activated);
     Some((match buf {
-        Buf::Records(_) => layout.page_bytes,
-        Buf::IndexKeys(_) => layout.index_page_bytes,
+        Buf::Records(_) | Buf::StagedRecords => layout.page_bytes,
+        Buf::IndexKeys(_) | Buf::StagedKeys => layout.index_page_bytes,
         Buf::CosSin => cfg.qk_rope_head_dim * 4,
         Buf::Axes => cfg.qk_rope_head_dim / 2 * 4,
-        Buf::Weight(Weight::KeyUp(_)) => cfg.heads * cfg.qk_nope_head_dim * cfg.kv_lora_rank * 2,
-        Buf::Weight(Weight::ValueUp(_)) => cfg.heads * cfg.v_head_dim * cfg.kv_lora_rank * 2,
+        Buf::Weight(Weight::KeyUp(_)) => cfg.heads / gpus * cfg.qk_nope_head_dim * cfg.kv_lora_rank * 2,
+        Buf::Weight(Weight::ValueUp(_)) => cfg.heads / gpus * cfg.v_head_dim * cfg.kv_lora_rank * 2,
         Buf::Weight(weight) => shapes[&region(cfg, weight)] * 2,
         Buf::PageTable | Buf::WindowTable | Buf::Scratch | Buf::TopkScratch | Buf::WireScales => return None,
-        _ => row_bytes(cfg, buf).expect("a row plane"),
+        _ => row_bytes(cfg, buf, gpus).expect("a row plane"),
     }, shared))
 }
 
-/// Every way in which `manifest` differs from the launches of one route.
-fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rows: usize) -> Result<Vec<String>> {
+/// Every way in which `manifest` differs from the launches of one route on one GPU.
+fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rank: Rank, rows: usize) -> Result<Vec<String>> {
     let programs = manifest["programs"].as_array().context("no programs")?.iter()
         .map(|entry| (entry["name"].as_str().unwrap_or_default(), entry)).collect::<BTreeMap<_, _>>();
     let shapes = testing::shapes(cfg).into_iter().map(|(name, shape)| (name, shape.iter().product())).collect::<BTreeMap<_, usize>>();
-    let layout = CacheLayout::new(cfg, 1, 64, 1, rows)?;
-    let schedule = Schedule::new(cfg, &LayerPlan::new(cfg), &[]);
+    let layout = CacheLayout::new(cfg, rank.gpus, 64, 1, rows)?;
+    let plan = LayerPlan::new(cfg);
+    let phase = if route == Route::Prefill { Phase::Prefill } else { Phase::Decode };
+    let schedule = if rank.gpus == 1 { Schedule::new(cfg, &plan, &[]) } else { Schedule::pair(cfg, &plan, &[], phase) };
     let table = Table { offset: 0, width: 1, stride: 1 };
     let shape = Shape { first: 0, rows, history: table, window: table };
     let (mut out, mut matrices) = (BTreeSet::new(), BTreeSet::<(usize, Matrix)>::new());
     for op in &schedule.ops {
         let (kernel, pointers, values) = match op {
             Op::Program { kernel, pointers, scalars } => (*kernel, pointers, scalars),
-            &Op::Project { layer, matrix, .. } => { matrices.insert((layer, matrix)); continue }
+            &(Op::Project { layer, matrix, .. } | Op::ProjectHalf { layer, matrix, .. }) => { matrices.insert((layer, matrix)); continue }
             &Op::ProjectPair { layer, matrices: pair, .. } => { matrices.extend(pair.map(|matrix| (layer, matrix))); continue }
             _ => continue,
         };
-        let name = name(cfg, kernel, route);
+        let name = name(cfg, kernel, route, rank);
         let Some(entry) = programs.get(name.as_str()) else { out.insert(format!("{name} is missing")); continue };
         if entry["capacity_rows"].as_u64().is_none_or(|capacity| capacity < rows as u64) {
             out.insert(format!("{name} takes {} rows, not {rows}", entry["capacity_rows"]));
@@ -74,20 +78,25 @@ fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rows: usize)
         let operands = entry["pointers"].as_array().context("pointers")?;
         let found = operands.iter().map(|pointer| pointer["name"].as_str().unwrap_or_default()).collect::<Vec<_>>();
         if wanted != found { out.insert(format!("{name} takes {found:?}, the engine gives {wanted:?}")); continue }
-        let given = scalars(values, &shape, route, 1)?;
+        let given = scalars(values, &shape, route, rank, 1)?;
         let kinds = entry["scalars"].as_array().context("scalars")?;
         if given.len() != kinds.len() || !given.iter().zip(kinds).all(|(scalar, kind)| matches!(scalar, Scalar::I32(_)) && kind["type"] == "int32") {
             out.insert(format!("{name} takes {kinds:?}, the engine gives {given:?}"));
         }
         for (pointer, &(operand, buf)) in operands.iter().zip(pointers) {
             let (counted, bytes) = extent(pointer)?;
-            let Some((has, shared)) = provided(cfg, &shapes, &layout, buf) else { continue };
+            // A second bank that the kernel takes no row of: its list is empty.
+            if operand.starts_with("extra_") {
+                if operand == "extra_indices" && bytes != Some(0) { out.insert(format!("{name}: {operand} has {}", pointer["shape"])); }
+                continue;
+            }
+            let Some((has, shared)) = provided(cfg, &shapes, &layout, buf, rank.gpus) else { continue };
             let bytes = bytes.with_context(|| format!("{name}: no size for {operand}"))?;
             ensure!(counted != matches!(buf, Buf::Axes | Buf::Weight(_)), "{name}: {operand} has {}", pointer["shape"]);
             if has != bytes && !(shared && has > bytes) { out.insert(format!("{name}: {operand} has {bytes} bytes, the engine {has}")); }
         }
     }
-    for [k, n] in matrices.into_iter().map(|(layer, matrix)| matrix_shape(cfg, layer, matrix, 1)).collect::<BTreeSet<_>>() {
+    for [k, n] in matrices.into_iter().map(|(layer, matrix)| matrix_shape(cfg, layer, matrix, rank.gpus)).collect::<BTreeSet<_>>() {
         if let Err(error) = validate_package_geometry(manifest, k, n, rows) { out.insert(format!("matrix {k} to {n}: {error}")); }
     }
     Ok(out.into_iter().collect())
@@ -118,10 +127,13 @@ fn every_launch_fits_the_built_library() -> Result<()> {
     // A package with BF16 matrices of 2048 rows is refused above that; here the limit is only reported.
     for kv in plain {
         for (route, rows) in [(Route::decode(64)?, 64), (Route::decode(128)?, 128), (Route::Prefill, 2048)] {
-            found.extend(differences(&of(kv)?, &manifest, route, rows)?);
+            let splits = StepPrograms::resolve(&of(kv)?, &manifest, &[188; 2], rows.min(128))?.splits.context("no split plan")?;
+            for rank in [Rank::ONE, Rank { gpus: 2, gpu: 0, splits, admitted_pages: 512 }, Rank { gpus: 2, gpu: 1, splits, admitted_pages: 512 }] {
+                found.extend(differences(&of(kv)?, &manifest, route, rank, rows)?.into_iter().map(|found| format!("{} GPUs: {found}", rank.gpus)));
+            }
         }
     }
-    println!("prefill units of 4096 rows: {:#?}", differences(&cfg, &manifest, Route::Prefill, 4096)?);
+    println!("prefill units of 4096 rows: {:#?}", differences(&cfg, &manifest, Route::Prefill, Rank::ONE, 4096)?);
     assert!(found.is_empty(), "{found:#?}");
 
     // The encoded matrices, which are found by shape, codebook and width.
@@ -148,7 +160,7 @@ fn every_launch_fits_the_built_library() -> Result<()> {
         let entry = broken["programs"].as_array_mut().unwrap().iter_mut()
             .find(|entry| entry["name"] == "glm54_loop_sparse_mla_decode_m64").context("no loop attention")?;
         edit(entry);
-        assert_eq!(differences(&cfg, &broken, Route::decode(64)?, 64)?.len(), 1);
+        assert_eq!(differences(&cfg, &broken, Route::decode(64)?, Rank::ONE, 64)?.len(), 1);
     }
     Ok(())
 }

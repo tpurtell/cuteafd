@@ -1,5 +1,5 @@
 //! Prefill: cuts a call into units, and runs them through the shared executor with the parts of the launch list.
-use super::{schedule::{Op, Schedule}, tables::{Layout, Span, StepTables}, window::WindowPool};
+use super::{schedule::Schedule, tables::Span, window::WindowPool};
 use crate::shared::prefill_pipeline::{retained_logits_units, run_prefill_units, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use anyhow::{ensure, Context, Result};
 use std::ops::Range;
@@ -13,8 +13,8 @@ pub trait Runner {
     type Frame;
     /// Whether the experts of a logical layer answer later, so that other units run meanwhile.
     fn route(&self, logical: usize) -> FfnRoute;
-    /// Uploads the tables of a unit into its slot, which no unit in flight uses.
-    fn begin(&mut self, unit: &Unit, tables: StepTables) -> Result<Self::Frame>;
+    /// Uploads the tables of a unit over `spans` into its slot, which no unit in flight uses.
+    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self::Frame>;
     fn run(&mut self, unit: &Unit, frame: &mut Self::Frame, ops: Range<usize>) -> Result<()>;
     /// All launches of the unit are queued. Units end in order.
     fn finish(&mut self, unit: &Unit, frame: Self::Frame) -> Result<()>;
@@ -54,7 +54,6 @@ pub fn units(spans: &[Span<'_>], limits: &Limits, logit_rows: usize, layers: usi
 struct Hooks<'r, 'p, R: Runner> {
     runner: &'r mut R,
     schedule: &'r Schedule,
-    layout: &'r Layout,
     window: &'r mut WindowPool,
     spans: &'r [Span<'p>],
     /// By flight slot.
@@ -84,9 +83,8 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
             self.window.reserve(span.slot, span.start + rows.start, rows.len())?;
             spans.push(Span { start: span.start + rows.start, rows: rows.len(), ..*span });
         }
-        let tables = StepTables::prefill(self.layout, self.window, &spans)?;
         ensure!(self.frames[unit.slot].is_none(), "GLM-5.4 prefill slot {} is still in flight", unit.slot);
-        self.frames[unit.slot] = Some(self.runner.begin(unit, tables)?);
+        self.frames[unit.slot] = Some(self.runner.begin(unit, self.window, &spans)?);
         self.run(unit, self.schedule.entry.clone())
     }
 
@@ -95,7 +93,7 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
 
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         let layer = &self.schedule.layers[layer];
-        if layer.routed { self.run(unit, layer.front.end..layer.shared.end + 1)?; }
+        if layer.routed { self.run(unit, layer.front.end..layer.land.end)?; }
         Ok(())
     }
 
@@ -106,9 +104,7 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
     }
 
     fn land_experts(&mut self, layer: usize, unit: &Unit, (): ()) -> Result<()> {
-        let land = self.schedule.layers[layer].shared.end;
-        debug_assert!(matches!(self.schedule.ops[land], Op::LandExperts { .. }));
-        self.run(unit, land..land + 1)
+        self.run(unit, self.schedule.layers[layer].land.clone())
     }
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> { self.run(unit, self.schedule.exit.clone()) }
@@ -124,14 +120,13 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
 ///
 /// After an error the sequences cannot go on: later units may have taken pages that their next row reads. Their
 /// slots are released once the stream has drained; no other sequence is touched.
-pub fn run<R: Runner>(runner: &mut R, schedule: &Schedule, layout: &Layout, window: &mut WindowPool, spans: &[Span<'_>],
-    limits: &Limits, logit_rows: usize) -> Result<()> {
+pub fn run<R: Runner>(runner: &mut R, schedule: &Schedule, window: &mut WindowPool, spans: &[Span<'_>], limits: &Limits, logit_rows: usize) -> Result<()> {
     let units = units(spans, limits, logit_rows, schedule.layers.len())?;
     for (n, span) in spans.iter().enumerate() {
         ensure!(spans[..n].iter().all(|other| other.slot != span.slot), "GLM-5.4 slot {} is twice in a prefill call", span.slot);
     }
     let frames = (0..limits.waves).map(|_| None).collect();
-    run_prefill_units(&mut Hooks { runner, schedule, layout, window, spans, frames }, &units, limits.waves)?;
+    run_prefill_units(&mut Hooks { runner, schedule, window, spans, frames }, &units, limits.waves)?;
     for span in spans { window.commit(span.slot, span.start + span.rows)?; }
     Ok(())
 }
