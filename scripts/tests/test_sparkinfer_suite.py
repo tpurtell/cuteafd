@@ -153,6 +153,7 @@ def test_inputs_are_mounted_and_forwarded(env, tmp_path):
     args = (env[1] / "state/docker-args.txt").read_text().splitlines()
     assert "PYTHONPATH=/work:/workspace/cuteafd/third_party/transformers/src" in args
     assert "MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1" in args  # #1249
+    assert args[args.index("--pids-limit") + 1] == "8192"  # #1250
     assert f"{env[3]}:/workspace/cuteafd:ro" in args
     for name, path in (("FIR_BASELINE_SOURCE", baseline), ("CUTEAFD_PE_VENDOR_DIR", vendor),
                        ("STEP5_REFERENCE_SNAPSHOT", other)):
