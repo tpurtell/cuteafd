@@ -102,8 +102,15 @@ impl<T> LayerRoutes<T> {
 
     pub fn calls(&self) -> &[[T; 2]] { &self.calls }
 
-    /// A new unit starts at the first call again.
-    pub fn restart(&mut self) { self.queued = [0; 2]; }
+    /// Ends a unit, so the next one starts at the first call again. Refuses a unit in which a rank called the layer less
+    /// often than there are copies: the rest would still hold an earlier unit's routes.
+    pub fn finish(&mut self, layer: usize) -> anyhow::Result<()> {
+        let calls = self.calls.len();
+        anyhow::ensure!(self.queued == [calls; 2], "the route check expects {calls} calls of expert layer {layer} from \
+            each rank, but rank 0 queued {} and rank 1 queued {}", self.queued[0], self.queued[1]);
+        self.queued = [0; 2];
+        Ok(())
+    }
 
     /// The copy that `rank`'s next call of the layer fills.
     pub fn next(&mut self, rank: usize) -> anyhow::Result<&T> {
@@ -305,8 +312,8 @@ mod tests {
         let compare = |wrong: Option<usize>| {
             let mut layer = LayerRoutes::new((0..2).map(|_| [0, 1].map(|_| std::cell::RefCell::new(vec![0u8; 16]))).collect());
             // An earlier unit used the slot.
-            for rank in [0, 1] { layer.next(rank).unwrap(); }
-            layer.restart();
+            for rank in [0, 1, 0, 1] { layer.next(rank).unwrap(); }
+            layer.finish(30).unwrap();
             for call in 0..2 {
                 for rank in [0, 1] {
                     let mut routes = vec![call as u8 + 1; 16];
@@ -321,6 +328,18 @@ mod tests {
         };
         assert_eq!(compare(None), RouteIdentity { layers_checked: 2, rows_checked: 2, first_mismatch: None });
         for call in 0..2 { assert_eq!(compare(Some(call)).first_mismatch, Some((30, 0)), "call {call}"); }
+    }
+
+    /// Too few calls, on both ranks or on one, would leave an earlier unit's routes to compare.
+    #[test]
+    fn a_unit_with_too_few_calls_of_a_layer_is_refused() {
+        for (queued, says) in [([0, 0], "rank 0 queued 0 and rank 1 queued 0"), ([1, 1], "rank 0 queued 1 and rank 1 queued 1"),
+            ([2, 1], "rank 0 queued 2 and rank 1 queued 1"), ([1, 2], "rank 0 queued 1 and rank 1 queued 2")] {
+            let mut layer = LayerRoutes::new(vec![[(), ()]; 2]);
+            for (rank, calls) in queued.into_iter().enumerate() { for _ in 0..calls { layer.next(rank).unwrap(); } }
+            let error = layer.finish(30).unwrap_err().to_string();
+            assert!(error.contains("expects 2 calls of expert layer 30") && error.contains(says), "{error}");
+        }
     }
 
     #[test]
