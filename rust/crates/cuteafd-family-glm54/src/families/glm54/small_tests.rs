@@ -3,6 +3,7 @@
 use super::{
     engine::{poison, Engine, ExpertCall, Part, Plan, StepHost},
     memory::row_bytes,
+    prefix::{Placement, Prefix},
     schedule::{Buf, Op},
     tables::Span,
     weights::{Loaded, Weights},
@@ -14,10 +15,10 @@ use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_engine::media::MediaChunk;
+use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
-use std::{collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}};
+use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc};
 
 const UNIT: usize = 1024;
 const DECODE: usize = 64;
@@ -64,10 +65,18 @@ pub(super) struct Prompt {
     pub(super) rope: RopePositions,
     /// The indices are rows of the request.
     pub(super) media: MediaChunk,
+    /// Rows of a prefill unit.
+    pub(super) unit: usize,
+    /// Where another request goes on from a snapshot of this one.
+    pub(super) snapshots: Vec<usize>,
 }
 
 impl Prompt {
-    fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default() } }
+    fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default(), unit: UNIT, snapshots: Vec::new() } }
+
+    /// Whether the same rows always have the same bits. In a rehearsal the token embedding writes nothing and the image's rows are
+    /// written, so what earlier steps have left stays between them.
+    fn gives_bits(&self) -> bool { !rehearsal() || self.media.indices.is_empty() }
 
     /// The features for the rows `rows`, counted from the first of them.
     fn features(&self, rows: Range<usize>) -> MediaChunk {
@@ -252,6 +261,8 @@ impl Check {
             let path = entry?.path();
             Ok((path.file_stem().context("name")?.to_string_lossy().into_owned(), Reference::open(&path)?))
         }).collect::<Result<Vec<_>>>()?;
+        // Far smaller than rounding in a text this short, so its share is chance. The test of `mrope_axes` checks the axes.
+        mistakes.retain(|(name, _)| name != "axes-strictly-by-turns");
         mistakes.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(Self { saved, reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
     }
@@ -343,6 +354,7 @@ impl Model<'_> {
             }
             assert_eq!(at, total, "the steps of slot {slot}");
             let Some(plain) = &first else { first = Some(run); continue };
+            if !prompt.gives_bits() { continue; }
             for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "slot {slot} differs from single rows before layer {boundary}"); }
             ensure!(run.logits == plain.logits, "slot {slot} has other logits");
         }
@@ -356,8 +368,8 @@ impl Model<'_> {
         self.engine.poison(poisoned())?;
         self.window.release(slot)?;
         let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
-        for start in (0..split).step_by(UNIT) {
-            let rows = start..split.min(start + UNIT);
+        for start in (0..split).step_by(prompt.unit) {
+            let rows = start..split.min(start + prompt.unit);
             let (states, _) = self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
             for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
         }
@@ -388,6 +400,89 @@ impl Model<'_> {
             let missed = logits != plain.logits;
             println!("without the {what} of one layer: {}", if missed { "noticed" } else { "NOT noticed" });
             ensure!(missed || rehearsal(), "nobody misses the {what}");
+        }
+        Ok(())
+    }
+
+    /// The rows from `at` on: the prompt in units, and its last 64 rows in one step.
+    fn rest(&mut self, slot: usize, at: usize, prompt: &Prompt) -> Result<Run> {
+        let split = prompt.tokens.len() - DECODE;
+        let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
+        for start in (at..split).step_by(prompt.unit) {
+            let rows = start..split.min(start + prompt.unit);
+            let (states, _) = self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
+        }
+        let (states, logits) = self.step(slot, split, &prompt.tokens[split..], DECODE, false, prompt)?;
+        for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
+        run.logits = logits;
+        Ok(run)
+    }
+
+    /// A request that goes on from a snapshot at row `at` of another one gets the bits of a request that computed all rows.
+    /// Before it does, the other one runs on with other text, so that its window is overwritten.
+    fn resumed(&mut self, prompt: &Prompt, at: usize) -> Result<()> {
+        let failed = |error| anyhow::anyhow!("{error}");
+        let shared = Rc::new(RefCell::new(self.engine.window_pool(4)?));
+        let prefix = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(), shared.clone(), 1)?;
+        let (source, cold, warm) = (1, 2, 3);
+        for slot in [source, cold] {
+            self.window.release(slot)?;
+            for start in (0..at).step_by(prompt.unit) {
+                let rows = start..at.min(start + prompt.unit);
+                self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            }
+        }
+        // The prefix cache works on the pool that it shares with the backend.
+        std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+        prefix.capture(MarkSlot(0), &Placement { slot: source, pages: self.pages(source), len: at, ..Default::default() }, at).map_err(failed)?;
+        std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+        let plain = self.rest(cold, at, prompt)?;
+        let other = Prompt::text(prompt.tokens.iter().map(|token| 16 + (token + 1) % 4000).collect());
+        self.rest(source, at, &Prompt { unit: prompt.unit, ..other })?;
+
+        let (pages, cache) = (prompt.tokens.len().div_ceil(PAGE), self.engine.gpus[0].cache.clone());
+        let window = cache.layout.looped.clone().map(|bank| {
+            let (ids, page) = (cache.layout.window_ids(), cache.layout.page_bytes);
+            view(cache.records(), cache.layout.bank(bank).start + ids.start * page, ids.len() * page)
+        }).collect::<Result<Vec<_>>>()?;
+        let mut go_on = |prompt: &Prompt, fault: Option<Fault>| -> Result<Run> {
+            self.window.release(warm)?;
+            // Slot `warm` has held these very rows before. Nothing of them may be left, and no window page is needed any more.
+            let history = self.pages(warm).into_iter().take(pages).flat_map(|page| prefix.page_segments(page))
+                .map(|part| Buffer { ptr: part.addr as *mut c_void, bytes: part.bytes, ..cache.records() }).chain(window.iter().copied()).collect::<Vec<_>>();
+            self.engine.drain()?;
+            prefix.drain().map_err(failed)?;
+            for part in history { poison(self.engine.lead().stream.device, part, poisoned())?; }
+            let mut placement = Placement { slot: warm, pages: self.pages(warm), ..Default::default() };
+            std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+            // The cache would share the full pages. Copying them all is the same for the reader.
+            for (n, (from, to)) in self.pages(source).into_iter().zip(self.pages(warm)).take(at.div_ceil(PAGE)).enumerate() {
+                if n == 0 && fault == Some(Fault::FirstPage) { continue; }
+                prefix.copy_rows(TailCopy { from, to, rows: PAGE.min(at - n * PAGE), owner: None }).map_err(failed)?;
+            }
+            prefix.restore(Some(MarkSlot(0)), &mut placement, at).map_err(failed)?;
+            std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+            ensure!((placement.len, self.window.len(warm)?) == (at, at), "restored to row {} and a window at {}", placement.len, self.window.len(warm)?);
+            if fault == Some(Fault::Window) {
+                prefix.drain().map_err(failed)?;
+                for &part in &window { poison(self.engine.lead().stream.device, part, poisoned())?; }
+            }
+            self.rest(warm, placement.len, prompt)
+        };
+        let same = |run: &Run| -> Result<()> {
+            for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
+            ensure!(run.logits == plain.logits, "other logits");
+            Ok(())
+        };
+        let run = go_on(prompt, None)?;
+        if prompt.gives_bits() { same(&run)?; }
+        // Each of these must show, or the comparison above proves nothing.
+        let flat = Prompt { rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(), features: prompt.media.features.clone(),
+            ..Default::default() }, unit: prompt.unit, ..Prompt::text(prompt.tokens.clone()) };
+        for (what, prompt, fault) in [("the positions of text", &flat, None), ("no copy of the first page", prompt, Some(Fault::FirstPage)), ("no window", prompt, Some(Fault::Window))] {
+            let run = go_on(prompt, fault).with_context(|| format!("with {what}"))?;
+            ensure!(!prompt.gives_bits() || same(&run).is_err(), "with {what} everything is the same");
         }
         Ok(())
     }
@@ -427,6 +522,10 @@ impl Model<'_> {
         self.window.commit(slot, rows.end)
     }
 }
+
+/// What a request finds that goes on from a snapshot nobody has copied completely.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault { FirstPage, Window }
 
 /// The arena of the first prefill slot.
 fn frame_wave() -> usize { 1 }
@@ -720,8 +819,8 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
 
     // Each layer from the reference's state.
     model.engine.poison(poisoned())?;
-    for start in (0..total).step_by(UNIT) {
-        model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut check, false)?;
+    for start in (0..total).step_by(prompt.unit) {
+        model.layers_alone(0, start..total.min(start + prompt.unit), prompt, &mut check, false)?;
     }
     println!("each layer alone (all rows, worst row):");
     for (name, error) in &check.errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
@@ -739,8 +838,9 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
         planted.mistakes.retain(|(name, _)| name == SHIFTED);
         model.engine.poison(poisoned())?;
         model.window.release(0)?;
-        for start in (0..total).step_by(UNIT) {
-            model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut planted, true)?;
+        let unit = prompt.unit.next_multiple_of(PAGE);
+        for start in (0..total).step_by(unit) {
+            model.layers_alone(0, start..total.min(start + unit), prompt, &mut planted, true)?;
         }
         println!("share of the shifted window, without and with it:");
         for (key, share) in &planted.shares {
@@ -763,6 +863,10 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
     let mut scores = Error::default();
     scores.add(&f32s(&run.logits), &reference.states("logits", 0..DECODE)?, cfg.vocab_size);
     println!("  logits: {:.5} {:.5}", scores.all(), scores.worst);
+    for &at in &prompt.snapshots {
+        model.resumed(prompt, at).with_context(|| format!("from a snapshot at row {at}"))?;
+        println!("from a snapshot at row {at}: {}", if prompt.gives_bits() { "the same bits" } else { "ran, nothing compared" });
+    }
     Ok(faults)
 }
 
