@@ -112,6 +112,18 @@ impl DraftOwnership {
         }
     }
 
+    /// The checkpoint-native draft ownership supported by `family`, derived from
+    /// [`Self::selected`] so file inventories and planners never drift on bundled draft modes.
+    pub fn checkpoint_native(family: &str) -> Self {
+        for mode in ["mtp", "dspark", "dfly2"] {
+            let ownership = Self::selected(family, mode);
+            if ownership.uses_checkpoint() {
+                return ownership;
+            }
+        }
+        Self::None
+    }
+
     pub fn uses_checkpoint(self) -> bool { self != Self::None }
 
     pub fn includes(self, component: super::Component) -> bool {

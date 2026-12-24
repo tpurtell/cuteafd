@@ -418,9 +418,11 @@ impl Family for Ling3 {
         if name.starts_with("model.visual.") || name.starts_with("linear_proj.") {
             return Some(TensorRole::new(Component::Vision));
         }
+        if name.starts_with("lm_head.") {
+            return Some(TensorRole::new(Component::LmHead));
+        }
         match name {
             weights::EMBEDDING => return Some(TensorRole::new(Component::Embedding)),
-            weights::HEAD => return Some(TensorRole::new(Component::LmHead)),
             weights::FINAL_NORM => return Some(TensorRole::new(Component::Norm)),
             _ => {}
         }

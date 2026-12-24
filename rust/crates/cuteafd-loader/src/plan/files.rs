@@ -1,10 +1,11 @@
 //! Multi-family role-inventory and coordinator-checkpoint opening (Layer 3).
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
 pub use cuteafd_loader_plan::plan::files::{
-    collect_directory, include_directory, manifest_from_files, manifest_from_files_view,
-    manifest_standalone, open_coordinator_view_with_family, open_coordinator_with_family,
-    open_role_view_with_family, required_tensors_for_family, FileManifest, ReadRole, RequiredFile,
+    collect_directory, include_directory, include_files, manifest_from_files,
+    manifest_from_files_view, manifest_standalone, open_coordinator_view_with_family,
+    open_coordinator_with_family, open_role_view_with_family, required_tensors_for_family,
+    FileManifest, ReadRole, RequiredFile,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -42,17 +43,16 @@ pub fn manifest_roles(snapshot: &Path, roles: &[ReadRole]) -> Result<FileManifes
 }
 
 pub fn manifest_roles_view(view: &CheckpointView, roles: &[ReadRole]) -> Result<FileManifest> {
-    let snapshot = view.snapshot();
-    ensure!(!roles.is_empty(), "a file inventory needs at least one role");
-    let inventory = Checkpoint::inventory_view(view)?;
-    let mut tensors = BTreeSet::new();
-    for role in roles { tensors.extend(required_tensors(&inventory, *role)?); }
-    let mut files: BTreeSet<String> = tensors.iter().filter_map(|name| inventory.weight_map.get(name).cloned()).collect();
-    if roles.contains(&ReadRole::Audio) && snapshot.join("audio_tokenizer").is_dir() {
-        collect_directory(snapshot, &snapshot.join("audio_tokenizer"), &mut files)?;
-    }
-    manifest_from_files_view(snapshot, roles.iter().map(|r| r.label()).collect::<Vec<_>>().join(", "), files, Some(view))
+    cuteafd_loader_plan::plan::files::manifest_roles_view_with_families(
+        super::family_registry::registry(),
+        view,
+        roles,
+    )
 }
+
+#[cfg(test)]
+#[path = "files_tests.rs"]
+mod files_tests;
 
 #[cfg(test)]
 mod tests {
