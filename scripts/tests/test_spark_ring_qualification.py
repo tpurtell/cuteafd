@@ -135,7 +135,7 @@ def test_staged_logs_are_not_measurements(tmp_path):
 
 def test_build_once_preflight_each_geometry(tmp_path):
     def stage(mode, case):
-        return rings.stage(tmp_path / mode / case, "qwen4_moe", case, "codex-rings", "codex-slot", mode=mode)
+        return rings.stage(tmp_path / mode / case, rings.FP8, case, "codex-rings", "codex-slot", mode=mode)
     build = stage("build", "default")
     cmd = build["command"]
     assert "--build-only" in cmd and "--arm-repo" not in cmd and not build["env"]
@@ -244,13 +244,13 @@ def test_fp8_wide_override_and_identity(tmp_path):
     plan = rings.stage(tmp_path / "wide", fp8, "wide", "rings859", "codex-rings859-fp8")
     assert plan["env"] == {"CUTEAFD_VERBS_HOST_RING_DEPTH": "3", "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES": "33554432"}
     with pytest.raises(ValueError, match="wrong case"):
-        rings.stage(tmp_path / "wrong", "qwen4_moe", "wide", "rings859", "codex-rings859-fp8")
+        rings.stage(tmp_path / "wrong", "step5", "wide", "rings859", "codex-rings859-fp8")
     with pytest.raises(ValueError, match="ring settings"):
         parse(records, fp8, "large")
-    for profile, other in ((fp8, "qwen4_moe"), ("qwen4_moe", fp8)):
-        default, = [c for c in CONTROLS if c["name"] == profile and c["rings"]["depth"] == 8]
-        with pytest.raises(ValueError, match="checkpoint"):
-            parse(envelopes(default), other, "default")
+    # Reject the retired MUL1 identity even with identical Qwen4 wire geometry.
+    records[0]["admission"]["checkpoint"] = "d54123bed2e510fe2ae73f636acd6306166e82eda1f27dac1bb3c8b6e60b86d3"
+    with pytest.raises(ValueError, match="checkpoint"):
+        parse(records, fp8, "wide")
 
 
 @pytest.mark.parametrize("key,value,error", [

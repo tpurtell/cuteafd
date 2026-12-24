@@ -6673,7 +6673,6 @@ mod installed_ring_receipts {
             ("glm5_flash", G::GLM5_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/glm53-flash-exl3-k4-mc-min.config")),
             ("mimo_v2", G::MIMO_V2_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/mimo-v26-flash-mxfp4-min.config")),
             ("step5", G::STEP5, 3, CoreView::Original, include_str!("../../../../examples/configs/step5-exl3-k4-mc-min.config")),
-            ("qwen4_moe", G::QWEN4_MOE, 1, CoreView::K6Compact, include_str!("../../../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config")),
             ("qwen4_moe_fp8", G::QWEN4_MOE, 1, CoreView::Original, include_str!("../../../../examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config")),
         ] {
             let setting = |prefix: &str| config.lines().find_map(|s| s.strip_prefix(prefix)).unwrap();
@@ -6682,7 +6681,7 @@ mod installed_ring_receipts {
             let selected = CheckpointView::select_with_manifest(&snapshot, view, None)?;
             let checkpoint = CheckpointIdentity::from_view(&selected, None)?.fingerprint;
             let split = matches!(name, "glm5" | "mimo_v2");
-            let ingress = if matches!(name, "qwen4_moe" | "qwen4_moe_fp8") { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
+            let ingress = if name == "qwen4_moe_fp8" { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
             let mut endpoints = Vec::new();
             if split {
                 endpoints.push(SparkEndpoint { capacity: 64, ingress,
