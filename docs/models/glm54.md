@@ -117,8 +117,8 @@ As of 2026-12-24:
 | Core in 16 bits | 36 of its programs never |
 | Small model going on from a snapshot on the cards, decode steps as CUDA graphs, FP8 and BF16 KV | one and two RTX PRO 6000: the same bits as without |
 | Small model going on from the host cache | one and two RTX PRO 6000: the same bits, and missing parts are noticed. One card in every KV format, two cards in `fp8` and `i4:i8` |
-| Compressed replies of the Sparks | not yet |
+| Compressed replies of the Sparks | expert programs on 2 and 4 Sparks with made-up rows; never in a server |
 | The server on one RTX PRO 6000 and two Sparks, 3-bit package of the full size, all weights zero, images off | loads, answers prompts of up to 12,013 tokens and four requests at once; every device within 0.7 GiB of its plan |
 | The server on one RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, 40 GiB container with 10 GiB of host cache | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from the host cache; the card within 0.1 GiB of its plan, the Sparks within 0.6 GiB by their free memory |
-| The server on two cards | not yet |
+| The server on two RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, host cache off | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from a snapshot on the cards; both cards within 0.1 GiB of their plan. Several requests at once: not yet |
 | The server with the real weights | not yet |
