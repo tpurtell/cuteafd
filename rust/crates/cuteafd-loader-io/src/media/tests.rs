@@ -85,7 +85,7 @@ fn ling_still_matches_bailingmm2_pil_patch_bytes() {
 
 #[test]
 fn official_budgets_caps_and_patch_layout() {
-    for family in [ImageFamily::Mimo, ImageFamily::Qwen, ImageFamily::LingStill, ImageFamily::GlmFlash] {
+    for family in [ImageFamily::Mimo, ImageFamily::Qwen, ImageFamily::LingStill, ImageFamily::GlmFlash, ImageFamily::Glm54] {
         let config = ProcessorConfig::for_family(family);
         let image = config
             .prepare_rgb(rgb(6000, 4000), EncoderId([0; 32]))
@@ -168,6 +168,26 @@ fn glm_reads_standard_nested_image_processor_without_video_parameters() {
         std::fs::write(dir.path().join("processor_config.json"), invalid).unwrap();
         assert!(ProcessorConfig::from_snapshot(dir.path(), ImageFamily::GlmFlash).is_err());
     }
+}
+/// GLM-5.4 ships GLM Flash's processor_config.json byte for byte. Only the budget we admit differs.
+#[test]
+fn glm54_prepares_like_flash_and_admits_the_whole_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("processor_config.json"), r#"{"image_processor":{
+        "patch_size":14,"temporal_patch_size":2,"merge_size":2,"min_image_tokens":16,"max_image_tokens":8000}}"#).unwrap();
+    let load = |family| ProcessorConfig::from_snapshot(dir.path(), family).unwrap();
+    let (flash, glm54) = (load(ImageFamily::GlmFlash), load(ImageFamily::Glm54));
+    assert_eq!((flash.max_image_tokens, glm54.max_image_tokens), (4096, 8000));
+    let id = EncoderId([0; 32]);
+    for (width, height) in [(640, 480), (31, 900), (1, 1), (1500, 2000)] {
+        let (a, b) = (flash.prepare_rgb(rgb(width, height), id).unwrap(), glm54.prepare_rgb(rgb(width, height), id).unwrap());
+        assert_eq!((a.grid, a.pixels, a.tokens), (b.grid, b.pixels, b.tokens), "{width}x{height}");
+        assert_eq!(a.rgb8, b.rgb8, "{width}x{height}");
+        assert_eq!(a.patches(&flash).unwrap(), b.patches(&glm54).unwrap(), "{width}x{height}");
+    }
+    // 6000x4000 needs shrinking under both budgets.
+    let (a, b) = (flash.prepare_rgb(rgb(6000, 4000), id).unwrap(), glm54.prepare_rgb(rgb(6000, 4000), id).unwrap());
+    assert!(a.tokens <= 4096 && b.tokens > 7600 && b.tokens <= 8000, "{} {}", a.tokens, b.tokens);
 }
 #[test]
 fn muse_processor_reads_native_config_and_temporal_raster_patches() {
@@ -492,7 +512,7 @@ fn every_family_resolves_default_and_explicit_span_without_raising_ceiling() {
     for (family,default,ceiling) in [
         (ImageFamily::Mimo,4096,None),(ImageFamily::Qwen,1024,Some(1024)),
         (ImageFamily::LingStill,4096,Some(4096)),
-        (ImageFamily::GlmFlash,4096,None),(ImageFamily::Muse,4096,None),
+        (ImageFamily::GlmFlash,4096,None),(ImageFamily::Glm54,8000,Some(8000)),(ImageFamily::Muse,4096,None),
         (ImageFamily::Mistral,3080,Some(3080)),(ImageFamily::Inkling2,4096,None),
         (ImageFamily::Step5,4096,None),(ImageFamily::MiniMax,576,Some(576)),
         (ImageFamily::Kimi,16698,Some(16698))] {
@@ -544,7 +564,7 @@ fn pe_normalization_identity_keys_both_inkling_round_boundaries() {
 #[test]
 fn every_family_has_one_span_geometry_for_serving_and_probes() {
     use ImageFamily::*;
-    for family in [Mimo, Qwen, LingStill, GlmFlash, Muse, Mistral, Inkling2, Step5, Kimi, MiniMax, Hy4Flash] {
+    for family in [Mimo, Qwen, LingStill, GlmFlash, Glm54, Muse, Mistral, Inkling2, Step5, Kimi, MiniMax, Hy4Flash] {
         let geometry = family.token_geometry();
         assert_eq!(ProcessorConfig::for_family(family).token_geometry(), geometry, "{family:?}");
         assert_eq!(geometry.row_markers == 1, matches!(family, Mistral | Hy4Flash), "{family:?}");

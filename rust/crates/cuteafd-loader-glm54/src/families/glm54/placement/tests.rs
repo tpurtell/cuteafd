@@ -52,10 +52,11 @@ struct Case {
     sequences: usize,
     /// The drafter in BF16, which converts nothing on the card.
     plain_draft: bool,
+    vision: MediaMode,
 }
 
 const CASE: Case = Case { code: "fq4", kv: MlaKvLayout::Fp8, gpus: 1, sparks: 4, context: 1 << 20, sequences: 16,
-    plain_draft: false };
+    plain_draft: false, vision: MediaMode::Off };
 
 impl Case {
     fn launch(self) -> anyhow::Result<Launch> {
@@ -87,20 +88,22 @@ impl Case {
         cell.get_or_init(|| Arc::new(self.gather())).clone()
     }
 
-    fn gather(self) -> Glm54Inputs {
+    fn gather(self) -> Glm54Inputs { self.gather_on(Cards::Planned(vec![CARD; self.gpus]), None) }
+
+    fn gather_on(self, cards: Cards, pool_tokens: Option<u64>) -> Glm54Inputs {
         let package = package(self.code);
         let launch = self.launch().unwrap();
         gather(&FactsRequest {
             checkpoint: &package.checkpoint,
             launch: &launch,
-            cards: Cards::Planned(vec![CARD; self.gpus]),
+            cards,
             sparks: vec![SPARK; self.sparks],
             explicit_context: false,
-            pool_tokens: None,
+            pool_tokens,
             target_pool_tokens: None,
             draft: Some(DraftRequest { snapshot: &package.drafter, home: if self.gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 },
                 context_slots: 20, sequences: 8, fp8: self.plain_draft.then_some(false), kv_cache: cuteafd_core::WindowedPlaneKvLayout::Fp8, sms: 188 }),
-            vision: MediaMode::Off,
+            vision: self.vision,
             vision_replicas: 1,
             media_cache_bytes: None,
             host: (256 * GIB, 240 * GIB),
@@ -208,6 +211,58 @@ fn a_launch_that_does_not_fit_says_what_each_device_lacks() {
     let fits = Case { code: "fq3", sparks: 2, ..CASE }.inputs();
     assert_eq!(fits.shortfall(fits.request(Onboard::Auto, SparkReplyFormats::default())).unwrap(), None);
     assert!(admit(&fits).unwrap().placement.pool_tokens > 262_144);
+}
+
+/// The most that a launch holds on card 0 at any time, without what other programs had in use before.
+fn most_on_card(inputs: &Glm54Inputs, held: usize) -> u64 {
+    let solved = inputs.admit(inputs.request(Onboard::Layers(held), SparkReplyFormats::default())).unwrap().solved;
+    solved.phases.iter().filter(|phase| phase.budget == "rtx0").map(|phase| phase.owned + phase.opaque).max().unwrap()
+}
+
+/// A real launch measures its cards. What it lacks is what it would hold, less what is free, and nothing else.
+#[test]
+fn a_measured_card_lacks_what_it_needs_beyond_its_free_bytes() {
+    const FLOOR: u64 = 262_144;
+    let planned = CASE.gather_on(Cards::Planned(vec![CARD]), Some(FLOOR));
+    let arena = |held: usize| rounded(planned.card_experts.arenas[0][held - 1].bytes());
+    // Program code comes later than the sample, so it is not among the bytes in use.
+    let needed = |held| most_on_card(&planned, 1) + arena(held) - arena(1);
+    let headroom = planned.budgets[0].headroom;
+    for (used, limit) in [(0, CARD), (7 * GIB, CARD), (7 * GIB, CARD - 9 * GIB)] {
+        let card = MeasuredCard { physical: CARD, limit, free: CARD - used, pending_code: planned.code[0] };
+        let measured = CASE.gather_on(Cards::Measured(vec![card]), Some(FLOOR));
+        for held in [30, 45] {
+            let request = measured.request(Onboard::Layers(held), SparkReplyFormats::default());
+            assert!(matches!(measured.admit(request.clone()), Err(Refusal::Capacity { .. })));
+            let short = measured.shortfall(request).unwrap().unwrap();
+            assert_eq!(short.missing, [("rtx0".to_string(), needed(held) - (limit - used - headroom))], "{used} in use, {held} layers");
+        }
+    }
+}
+
+/// A pool that not even an empty card could hold is refused before any layout is solved. The card still lacks a number of bytes.
+#[test]
+fn a_pool_above_the_ceiling_lacks_its_own_bytes() {
+    const FLOOR: u64 = 262_144;
+    let small = CASE.gather_on(Cards::Planned(vec![CARD]), Some(FLOOR));
+    let tokens = 2 * CASE.inputs().pool.ceiling();
+    let large = CASE.gather_on(Cards::Planned(vec![CARD]), Some(tokens));
+    let request = large.request(Onboard::Layers(0), SparkReplyFormats::default());
+    assert!(matches!(large.admit(request.clone()), Err(Refusal::PoolExceedsMemoryBound { .. })));
+    let short = large.shortfall(request).unwrap().unwrap();
+    assert_eq!(short.pool_tokens, tokens);
+    let cache = |tokens: u64| {
+        let cache = large.cache((tokens / 64) as usize).unwrap();
+        rounded(cache.bytes().unwrap()) + rounded(cache.index_bytes().unwrap())
+    };
+    let needed = most_on_card(&small, 0) + cache(tokens) - cache(FLOOR);
+    // A planned card has room for the CUDA context, which no phase counts.
+    assert_eq!(short.missing, [("rtx0".to_string(), needed - small.budgets[0].available().unwrap())]);
+
+    // The encoding of a pool ends somewhere too, and more memory does not move that.
+    let mut encoded = large.clone();
+    encoded.pool_facts.encoding_limit = Some(tokens / 2);
+    assert!(encoded.shortfall(encoded.request(Onboard::Layers(0), SparkReplyFormats::default())).is_err());
 }
 
 #[test]
@@ -349,6 +404,34 @@ fn the_dense_core_holds_nothing_of_the_tower_the_drafter_or_the_experts() {
             assert!(!["visual.", ".mlp.experts.", "layers.78."].iter().any(|other| name.contains(other)), "{name}");
         }
     }
+}
+
+/// The tower's weights and its scratch lie on the one device that has it, whichever that is.
+#[test]
+fn the_tower_is_charged_once_where_it_runs() {
+    const WEIGHTS: u64 = 1_312_600_128;
+    /// For 8,000 image tokens.
+    const SCRATCH: u64 = 955_753_216;
+    let towers = |vision| {
+        let inputs = Case { code: "fq3", sparks: 2, vision, ..CASE }.inputs();
+        let Admitted { placement, solved } = admit(&inputs).unwrap();
+        let mut charged: Vec<_> = solved.facts.allocations.iter().filter(|owner| owner.view.is_none() && owner.id.starts_with("glm54/vision.")
+            && owner.location != Location::HOST).map(|owner| (owner.location, owner.bytes)).collect();
+        charged.sort_by_key(|&(_, bytes)| bytes);
+        (charged, placement.pool_tokens, inputs.vision.as_ref().map(|tower| tower.inventory.max_output_rows))
+    };
+    let (none, alone, _) = towers(MediaMode::Off);
+    assert_eq!(none, []);
+    let on = |location| vec![(location, SCRATCH), (location, WEIGHTS)];
+    let (card, on_card, most) = towers(MediaMode::Rtx(None));
+    assert_eq!((card, most), (on(Location::coordinator(0)), Some(8000)));
+    // On the card the tower takes its room from the pool: 53,940 bytes per token.
+    assert!((WEIGHTS + SCRATCH).abs_diff((alone - on_card) * (78 * 656 + 21 * 132)) < 16 << 20);
+    let (spark, on_spark, _) = towers(MediaMode::Spark(None));
+    assert_eq!(spark, on(spark_location(0)));
+    // The Sparks hold equal halves of the experts, so a layer has to go to the card for it, which takes more.
+    assert!(on_spark < on_card);
+    assert_eq!(towers(MediaMode::Auto).0, on(Location::coordinator(0)));
 }
 
 #[test]

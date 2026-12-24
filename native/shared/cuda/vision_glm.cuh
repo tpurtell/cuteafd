@@ -1,8 +1,14 @@
-// GLM 5.3 Flash's official BF16 tower. Included after the shared Owner/toolkit.
+// The official BF16 towers of GLM 5.3 Flash and GLM-5.4: the same 24 blocks, with a
+// merger as wide as the LM (4096 / 6144) and SwiGLU clamped / not clamped.
+// Included after the shared Owner/toolkit.
 // Coordinates are merge-block order; downsample gathers channel,kh,kw order.
 constexpr int GLM_HIDDEN=1024, GLM_HEADS=16, GLM_INTER=4096;
-constexpr int GLM_PATCH=1176, GLM_MERGED=4096, GLM_MERGER_INTER=10240;
+constexpr int GLM_PATCH=1176, GLM_CONV=4*GLM_HIDDEN, GLM_MERGER_INTER=10240;
 constexpr int GLM_MERGER_CHUNK=1024;
+constexpr uint32_t GLM_UNCLAMPED_SWIGLU=1;  // geometry_reserved bit
+// GLM-5.4 admits 8000 tokens. Its attention takes the row count at launch; Flash
+// keeps the program compiled for 16384 patches.
+bool glm54(const cuteafd_vision_spec& s) { return s.merger_width==6144; }
 
 size_t scratch_glm(Owner* o, size_t max_tokens, int output_width) {
   size_t cursor=0,n=max_tokens*4;
@@ -11,31 +17,40 @@ size_t scratch_glm(Owner* o, size_t max_tokens, int output_width) {
     ptr=o->arena ? reinterpret_cast<P>(o->arena+cursor) : nullptr;
     cursor+=aligned(bytes);
   };
-  take(o->x,n*GLM_HIDDEN*4);take(o->xt,n*GLM_HIDDEN*4);take(o->norm,n*GLM_HIDDEN*2);
+  const bool large=glm54(o->spec);
+  take(o->x,n*GLM_HIDDEN*4);
+  if(large)o->xt=o->x;  // observer only, after the last read of x
+  else take(o->xt,n*GLM_HIDDEN*4);
+  take(o->norm,n*GLM_HIDDEN*2);
   take(o->patches,n*GLM_PATCH*2);
   take(o->q,n*GLM_HIDDEN*2);take(o->k,n*GLM_HIDDEN*2);take(o->v,n*GLM_HIDDEN*2);
   take(o->attn,n*GLM_HIDDEN*2);take(o->output,max_tokens*output_width*2);
   take(o->qkv,CHUNK*GLM_HIDDEN*3*4);take(o->proj,CHUNK*GLM_HIDDEN*4);
   take(o->gu,std::max(CHUNK*2*GLM_INTER,GLM_MERGER_CHUNK*2*GLM_MERGER_INTER)*4);
   take(o->mlp,std::max(CHUNK*GLM_INTER,GLM_MERGER_CHUNK*GLM_MERGER_INTER)*2);
-  take(o->fc1,CHUNK*GLM_MERGED*4);take(o->gelu,CHUNK*GLM_MERGED*2);
-  take(o->fc2,CHUNK*output_width*4);
+  // The merger runs in GLM_MERGER_CHUNK rows; Flash's admitted planes hold CHUNK.
+  const size_t merger_rows=large?GLM_MERGER_CHUNK:CHUNK,merged=o->spec.merger_width;
+  take(o->fc1,merger_rows*merged*4);take(o->gelu,merger_rows*merged*2);
+  take(o->fc2,merger_rows*output_width*4);
   take(o->rgb,n*14*14*3);take(o->lut,3*256*4);
   take(o->hw_row,n*2*4);take(o->hw_col,n*2*4);take(o->col,max_tokens*4);take(o->inverse,max_tokens*4);
-  // AOT attention's LSE strides are fixed at its 16K patch capacity.
-  take(o->lse,size_t(16384)*GLM_HEADS*4);take(o->cu_seqlens,2*4);
+  // LSE strides: live rows for GLM-5.4, else fixed at the program's 16K patch capacity.
+  take(o->lse,(large?n:size_t(16384))*GLM_HEADS*4);take(o->cu_seqlens,2*4);
   take(o->workspace,BLAS_BYTES);return cursor;
 }
 
 bool valid_glm(const cuteafd_vision_spec& s) {
-  if(s.abi_version!=2 || s.reserved!=3 || s.geometry_reserved || !s.max_tokens || s.max_tokens>4096 ||
+  if(s.abi_version!=2 || s.reserved!=3 || !s.max_tokens ||
      s.hidden!=1024 || s.depth!=24 || s.heads!=16 || s.kv_heads!=16 || s.head_dim!=64 ||
-     s.intermediate!=4096 || s.patch_size!=14 || s.merger_width!=4096 || s.output_width!=4096 ||
+     s.intermediate!=4096 || s.patch_size!=14 || s.output_width!=s.merger_width ||
      s.norm_eps!=1e-5f || !s.weight_bytes || s.weight_bytes>(2ULL<<30))return false;
+  if(glm54(s) ? s.geometry_reserved!=GLM_UNCLAMPED_SWIGLU || s.max_tokens>8000
+              : s.merger_width!=4096 || s.geometry_reserved || s.max_tokens>4096)return false;
+  const size_t width=s.merger_width;
   if(!extent(s,s.patch,1024*1176*2) || !extent(s,s.patch_bias,1024*4) ||
      !extent(s,s.inv_freq,16*4) || !extent(s,s.merger_norm,1024*4) ||
-     !extent(s,s.merger_norm_bias,4096*4))return false;
-  const size_t mb[]={4096*4096*2,4096*4,4096*4096*2,4096*4,2*10240*4096*2,0,4096*10240*2,0};
+     !extent(s,s.merger_norm_bias,width*4))return false;
+  const size_t mb[]={width*GLM_CONV*2,width*4,width*width*2,width*4,2*10240*width*2,0,width*10240*2,0};
   for(int i=0;i<8;++i)if(mb[i] && !extent(s,s.merger_extra[i],mb[i]))return false;
   for(int i=0;i<24;++i) {
     const auto& b=s.blocks[i];
@@ -93,10 +108,12 @@ __global__ void glm_conv_gather(const uint16_t* norm,uint16_t* output,int units)
 
 int encode_glm(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,int gh,int gw,
   uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx) {
-  const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
+  const auto& s=o->spec;const int width=s.merger_width;
+  const float clamp=s.geometry_reserved&GLM_UNCLAMPED_SWIGLU ? 0.f : 10.f;
+  int64_t count=int64_t(gh)*gw;
   if(!o->uploaded || !rgb || !lut || !output || gh<2 || gw<2 || gh%2 || gw%2 ||
      count>int64_t(s.max_tokens)*4 || rgb_bytes!=uint64_t(count)*14*14*3 ||
-     output_bytes!=uint64_t(count/4)*4096*2)return cudaErrorInvalidValue;
+     output_bytes!=uint64_t(count/4)*width*2)return cudaErrorInvalidValue;
   int e=device_ok(o);if(e)return e;
   int n=int(count),units=n/4;auto stream=o->stream;
 #define GLM_RUN(expr) do { int rc=int(expr);if(rc)return drain(o,rc); } while(0)
@@ -118,7 +135,7 @@ int encode_glm(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,i
       GLM_LAUNCH((glm_rope_qkv<<<rows,256,0,stream>>>(o->qkv,w(b.qkv_bias),w(s.q_norm[i]),w(s.k_norm[i]),
         o->hw_row,w(s.inv_freq),r0,o->q,o->k,o->v)));
     }
-    GLM_RUN(mha_attention(o,n));
+    GLM_RUN(glm54(s) ? mha_dynamic_attention(o,n) : mha_attention(o,n));
     for(int r0=0;r0<n;r0+=CHUNK) {
       int rows=std::min(CHUNK,n-r0);
       GLM_RUN(gemm(o,o->attn+size_t(r0)*1024,b.proj,rows,1024,1024,o->proj));
@@ -128,7 +145,7 @@ int encode_glm(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,i
     for(int r0=0;r0<n;r0+=CHUNK) {
       int rows=std::min(CHUNK,n-r0);
       GLM_RUN(gemm(o,o->norm+size_t(r0)*1024,b.gate_up,rows,8192,1024,o->gu));
-      GLM_LAUNCH((swiglu_bias_bf16_kernel<<<grid_for(long(rows)*4096),256,0,stream>>>(o->gu,w(b.gate_up_bias),o->mlp,rows,4096,10.f)));
+      GLM_LAUNCH((swiglu_bias_bf16_kernel<<<grid_for(long(rows)*4096),256,0,stream>>>(o->gu,w(b.gate_up_bias),o->mlp,rows,4096,clamp)));
       GLM_RUN(gemm(o,o->mlp,b.down,rows,1024,4096,o->proj));
       GLM_LAUNCH((add_bias_residual_kernel<<<grid_for(long(rows)*1024),256,0,stream>>>(o->x+size_t(r0)*1024,o->proj,w(b.down_bias),long(rows)*1024,1024)));
     }
@@ -140,22 +157,22 @@ int encode_glm(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,i
     GLM_RUN(observe(o,cb,ctx,25,o->xt,n,1024,false));
   }
   // Patches are no longer used: reuse their larger admitted extent for Conv2d gathering.
-  GLM_LAUNCH((glm_conv_gather<<<(size_t(units)*4096+255)/256,256,0,stream>>>(o->norm,o->patches,units)));
+  GLM_LAUNCH((glm_conv_gather<<<(size_t(units)*GLM_CONV+255)/256,256,0,stream>>>(o->norm,o->patches,units)));
   for(int u0=0;u0<units;u0+=GLM_MERGER_CHUNK) {
     int rows=std::min(GLM_MERGER_CHUNK,units-u0);
-    GLM_RUN(gemm(o,o->patches+size_t(u0)*4096,s.merger_extra[0],rows,4096,4096,o->fc1));
-    GLM_LAUNCH((glm_bias<<<(size_t(rows)*4096+255)/256,256,0,stream>>>(o->fc1,w(s.merger_extra[1]),size_t(rows)*4096,4096)));
-    GLM_LAUNCH((cast_bf16<<<(size_t(rows)*4096+255)/256,256,0,stream>>>(o->fc1,o->gelu,size_t(rows)*4096)));
-    GLM_RUN(gemm(o,o->gelu,s.merger_extra[2],rows,4096,4096,o->fc1));
-    GLM_LAUNCH((layernorm_bf16_kernel<<<rows,256,0,stream>>>(o->fc1,w(s.merger_extra[3]),w(s.merger_norm_bias),o->gelu,4096,1e-5f)));
-    GLM_LAUNCH((cast_float<<<(size_t(rows)*4096+255)/256,256,0,stream>>>(o->gelu,o->fc1,size_t(rows)*4096)));
-    GLM_LAUNCH((gelu_bf16_kernel<<<grid_for(long(rows)*4096),256,0,stream>>>(o->fc1,o->gelu,long(rows)*4096,0)));
-    GLM_RUN(gemm(o,o->gelu,s.merger_extra[4],rows,20480,4096,o->gu));
-    GLM_LAUNCH((swiglu_bias_bf16_kernel<<<grid_for(long(rows)*10240),256,0,stream>>>(o->gu,nullptr,o->mlp,rows,10240,10.f)));
-    GLM_RUN(gemm(o,o->mlp,s.merger_extra[6],rows,4096,10240,o->fc2));
-    GLM_LAUNCH((cast_bf16<<<(size_t(rows)*4096+255)/256,256,0,stream>>>(o->fc2,o->output+size_t(u0)*4096,size_t(rows)*4096)));
+    GLM_RUN(gemm(o,o->patches+size_t(u0)*GLM_CONV,s.merger_extra[0],rows,width,GLM_CONV,o->fc1));
+    GLM_LAUNCH((glm_bias<<<(size_t(rows)*width+255)/256,256,0,stream>>>(o->fc1,w(s.merger_extra[1]),size_t(rows)*width,width)));
+    GLM_LAUNCH((cast_bf16<<<(size_t(rows)*width+255)/256,256,0,stream>>>(o->fc1,o->gelu,size_t(rows)*width)));
+    GLM_RUN(gemm(o,o->gelu,s.merger_extra[2],rows,width,width,o->fc1));
+    GLM_LAUNCH((layernorm_bf16_kernel<<<rows,256,0,stream>>>(o->fc1,w(s.merger_extra[3]),w(s.merger_norm_bias),o->gelu,width,1e-5f)));
+    GLM_LAUNCH((cast_float<<<(size_t(rows)*width+255)/256,256,0,stream>>>(o->gelu,o->fc1,size_t(rows)*width)));
+    GLM_LAUNCH((gelu_bf16_kernel<<<grid_for(long(rows)*width),256,0,stream>>>(o->fc1,o->gelu,long(rows)*width,0)));
+    GLM_RUN(gemm(o,o->gelu,s.merger_extra[4],rows,20480,width,o->gu));
+    GLM_LAUNCH((swiglu_bias_bf16_kernel<<<grid_for(long(rows)*10240),256,0,stream>>>(o->gu,nullptr,o->mlp,rows,10240,clamp)));
+    GLM_RUN(gemm(o,o->mlp,s.merger_extra[6],rows,width,10240,o->fc2));
+    GLM_LAUNCH((cast_bf16<<<(size_t(rows)*width+255)/256,256,0,stream>>>(o->fc2,o->output+size_t(u0)*width,size_t(rows)*width)));
   }
-  GLM_RUN(observe(o,cb,ctx,26,o->output,units,4096,false));
+  GLM_RUN(observe(o,cb,ctx,26,o->output,units,width,false));
   GLM_RUN(cudaMemcpyAsync(output,o->output,output_bytes,cudaMemcpyDeviceToHost,stream));
   GLM_RUN(cudaStreamSynchronize(stream));++o->ledger.encodes;
 #undef GLM_LAUNCH
