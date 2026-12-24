@@ -2957,7 +2957,7 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
         ensure!(!native, "EXLR8 GLM Flash does not support {}={}", cuteafd_loader_placement::plan::fitq_decode::KEY, args.fitq_decode);
         check_decode(args.fitq_decode, args.resolved_decode_rows(), false)?;
         if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()) {
-            args.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
+            args.fitq_decode.opt_in().check_tiers(&exl3.program_codes())?;
         }
     }
     // SAFETY: the library is the cuteafd native shim built for this engine.

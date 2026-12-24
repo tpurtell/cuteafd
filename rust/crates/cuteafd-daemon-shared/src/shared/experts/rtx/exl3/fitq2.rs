@@ -849,6 +849,26 @@ pub mod fixture {
         }
         Ok(())
     }
+
+    /// Add the INT8 decode programs (`m<c>-a8-decode`) to the RTX slot package of `class`.
+    pub fn write_rtx_slot_a8_decode(
+        root: &Path,
+        geometry: ExpertGeometry,
+        tp: usize,
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        tile_order: ExpertTileOrder,
+    ) -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+        for cap in cuteafd_loader_placement::plan::fitq_decode::ROUTED_CAPACITIES {
+            let doc = slot_export_manifest(
+                geometry, tp, 1, class, SlotKernel::A8Decode, tile_order, [12, 0], "fp32", cap,
+            );
+            let dir = root.join(format!("m{cap}-a8-decode"));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

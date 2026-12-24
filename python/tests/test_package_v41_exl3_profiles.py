@@ -2874,15 +2874,16 @@ class PackageProfileTests(unittest.TestCase):
         self.assertEqual(len(names), len(menus), 'every class has its own package name')
         self.assertIn('exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq', names)
         # Class X has no INT8 decode, also for a geometry that has it for its other classes.
-        self.assertTrue(package.fitq_slot_a8_decode('qwen4moe', 'H'))
-        self.assertFalse(package.fitq_slot_a8_decode('qwen4moe', 'X'))
+        for geometry in ('qwen4moe', 'glmf'):
+            self.assertTrue(package.fitq_slot_a8_decode(geometry, 'H'))
+            self.assertFalse(package.fitq_slot_a8_decode(geometry, 'X'))
         self.assertFalse(any(schedule == package.A8_DECODE_SCHEDULE for _, schedule, _ in package.slot_exports(
             'hy4f', 'coordinator', 1536, 'X', (16,), a8_decode=True)))
         with self.assertRaises(ValueError):
             package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
         for change, message in ((dict(fitq_q_a8=True), '--fitq-q-a8 requires'), (dict(loopback=True), 'slot packages take no'),
                                 (dict(role='spark', fitq_a8_decode=True), '--fitq-a8-decode requires'),
-                                (dict(geometry='glmf', fitq_a8_decode=True), '--fitq-a8-decode requires'),
+                                (dict(geometry='hy4f', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='nemochonk_nano', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='nemochonk_flash', fitq_a8_decode=True), '--fitq-a8-decode requires')):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
@@ -2890,6 +2891,24 @@ class PackageProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.build_fixture(Path(root), role, menus['L'], capacities=(1,), codebook='fitq',
                                        **{'geometry': 'qwen4moe', **change})
+
+    def test_glm_flash_slot_packages_hold_the_int8_decode_of_their_class(self):
+        for name in 'LMH':
+            menu = package.FITQ_SLOT_CLASSES[name]
+            with self.subTest(slot_class=name), tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', menu, geometry='glmf',
+                                                         capacities=(1, 80, 256), codebook='fitq', fitq_a8_decode=True)
+                int8 = {v['directory']: json.loads((out / v['directory'] / 'v41_exl3.json').read_text())
+                        for v in manifest['variants'] if v.get('schedule') == package.A8_DECODE_SCHEDULE}
+                self.assertEqual(set(int8), {f'rtx-tp{w}/m{c}-a8-decode' for w in (1, 2) for c in (1, 16, 64)})
+                for meta in int8.values():
+                    self.assertEqual(meta['bits'], list(menu))
+                    self.assertEqual((meta['fitq2_slots']['slot_class'], meta['fitq2_slots']['path']), (name, 'a8_decode'))
+                with patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps}):
+                    package.verify(out)
+        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
+            self.build_fixture(Path(root), 'coordinator', package.FITQ_SLOT_CLASSES['X'], geometry='glmf',
+                               capacities=(1,), codebook='fitq', fitq_a8_decode=True)
 
     def test_fitq_q_ws_a8_refuses_mismatched_siblings_and_wrong_rotation(self):
         with tempfile.TemporaryDirectory() as root:
