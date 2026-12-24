@@ -13,11 +13,22 @@ is its own step from the reference's raw.NN, so keys are hidden.NN, and raw.NN f
 before a blend) and
 bf16.json (the official layers in BF16, the size of a normal error).
 
+done.json is written last after each pass: the pass's files with their SHA-256, the reference's,
+and VERSION. Run again on the same --out, it computes only the passes without a valid mark. Its
+"complete" lists every file; without it the folder is unfinished.
+
+--image writes the same files into --out/image for a text with one image that is not square, on
+the same checkpoint: official T, H, W positions, and random rows in place of the tower's.
+
 Small mistakes are no larger than that normal error, so a limit on the size cannot find them.
 Their direction can: with e = engine - reference and d = mistake - reference for one layer fed
-from the reference, share = <e, d> / <d, d> is near 1 if the engine makes the mistake and near 0
-if not. single/<mistake>.safetensors holds the mistake's changed hidden.NN and raw.NN; shares.json has the shares
-of the BF16 run, which makes none of them.
+from the reference, a row's share <e, d> / <d, d> is near 1 if the engine makes the mistake and
+near 0 if not. Take the median over the rows d changes: in the sum over all rows, the few whose
+expert choice tips over through rounding alone reach 0.4. Of an even number of rows it is the
+upper of the two middle ones, sorted[n // 2], so a mistake in exactly half the rows counts; the
+engine's test does the same. single/ holds nothing but one <mistake>.safetensors each, with the
+mistake's changed hidden.NN and raw.NN; bf16_single.safetensors has the same states of the BF16
+run, which makes none of them, and shares.json its shares.
 """
 from __future__ import annotations
 
@@ -25,8 +36,10 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -49,6 +62,8 @@ TEXT = dict(
 SPECIAL = dict(image_token_id=7, image_start_token_id=5, image_end_token_id=6, video_token_id=8,
                video_start_token_id=3, video_end_token_id=4)
 LAST_ROWS = 64
+# Raise it when a pass or a value in the JSON files is calculated differently: all are computed anew.
+VERSION = 2
 
 
 @contextmanager
@@ -126,19 +141,23 @@ class Run:
     ``source`` is the run it starts from; with ``single`` every layer and every damp blend does.
     """
 
-    def __init__(self, family, tokens, *, first=0, stop=None, source=None, single=False, reads=None, bf16=False,
-                 fp8=False, tiled=True):
+    def __init__(self, family, tokens, *, picture=None, first=0, stop=None, source=None, single=False, reads=None,
+                 bf16=False, fp8=False, tiled=True):
         import torch
         self.single = single
         self.family, self.steps, self.bf16, self.fp8 = family, family.steps, bf16, fp8
-        self.logits = None
+        self.logits, self.picture = None, picture
         self.step = None
         self.hidden, self.raw, self.beta, self.routes, self.selection, self.inputs = {}, {}, {}, {}, {}, []
         carry = {}
         geometry = family.geometry if tiled and not bf16 else family.official_geometry
         with torch.inference_mode():
             if source is None:
-                hidden = self.cast(family.embed(tokens))
+                hidden = family.embed(tokens)
+                if picture:
+                    hidden[0, picture["start"]:picture["start"] + len(picture["rows"])] = picture["rows"].float()
+                    carry = {"positions": picture["positions"]}
+                hidden = self.cast(hidden)
                 family.release_outer()
                 self.hidden[0] = hidden[0].float()
             for index in range(first, stop or family.layers):
@@ -194,6 +213,10 @@ class Run:
         import torch
         result = {"tokens": torch.tensor(tokens), "logits": self.logits}
         result |= self.states()
+        if self.picture:
+            start, rows = self.picture["start"], self.picture["rows"]
+            result |= {"positions": self.picture["positions"][:, 0], "image_embeddings": rows,
+                       "image_rows": torch.tensor([start, start + len(rows)])}
         result |= {f"beta.{i}": v for i, v in self.beta.items()}
         for i, (ids, weights) in self.routes.items():
             result |= {f"routes.{i:02d}": ids, f"route_weights.{i:02d}": weights}
@@ -331,53 +354,132 @@ def flips(result, wanted):
     return {"logical layer": counts, "row error of hidden.NN: median, 99%, worst": rows}
 
 
-def compare(out, family, tokens, wanted):
-    """Errors of every mistake and of the BF16 model, whole and layer by layer; each is written at once."""
+def image_text(family, count, grid, seed=0):
+    """Random text around one image of ``grid`` merged rows and columns, with its official positions."""
+    import numpy as np
     import torch
-    from safetensors.torch import save_file
-    normal, reference = {}, wanted.states()
-    results = {"mistakes": {}, "mistakes_single": {}, "bf16": {}, "shares": {}}
-    (out / "single").mkdir()
-    start, layers = family.config.loop_prelude_layers, family.config.loop_layers
+    generator = np.random.default_rng(seed)
+    height, width = grid
+    size, start = height * width, count // 4
+    tokens = generator.integers(16, family.config.vocab_size, count)
+    tokens[start - 1], tokens[start + size] = SPECIAL["image_start_token_id"], SPECIAL["image_end_token_id"]
+    tokens[start:start + size] = SPECIAL["image_token_id"]
+    merge = family.full_config.vision_config.spatial_merge_size
+    window = {"tokens": tokens.tolist(), "media": [{"start": start, "len": size, "grid": [1, height * merge, width * merge]}]}
+    rows = torch.randn(size, family.config.hidden_size, generator=torch.Generator().manual_seed(seed)).to(torch.bfloat16)
+    return window["tokens"], {"start": start, "rows": rows, "positions": family.initial_carry(window)["positions"]}
 
-    def both(name, context=nullcontext, whole=None, single=None, **options):
-        for target, layerwise in (("mistakes", False), ("mistakes_single", True)):
-            with context():
-                result = run(family, tokens, single=layerwise, source=wanted,
-                             **((single if layerwise else whole) or {}), **options)
-            results[target][name] = result.errors(wanted)
-            if name == "bf16":
-                results["bf16"]["layer by layer" if layerwise else "whole"] = flips(result, wanted)
-                if layerwise:
-                    normal.update(result.states())
-            elif layerwise and "first" in (single or {}):
-                changed = {k: v for k, v in result.states().items() if not torch.equal(v, reference[k])}
-                save_file({k: v.contiguous().clone() for k, v in changed.items()},
-                          out / "single" / (re.sub("[^a-z0-9]+", "-", name) + ".safetensors"))
-                results["shares"][name] = {k: share(normal[k], v, reference[k]) for k, v in changed.items()}
-            for file, value in results.items():
-                (out / f"{file}.json").write_text(json.dumps(value, indent=1) + "\n")
-            print(f"{target}: {name}", {k: "%.1e/%.1e" % tuple(v) for k, v in results[target][name].items()}, flush=True)
-    rounded = run(family, tokens, fp8=True)
-    save_file(rounded.tensors(tokens), out / "reference_fp8_experts.safetensors")
-    results["mistakes"]["experts' input in FP8"] = rounded.errors(wanted)
-    results["mistakes_single"]["experts' input in FP8"] = run(family, tokens, fp8=True, source=wanted, single=True).errors(wanted)
-    last = start + 2 * layers
+
+def image_mistakes(family, picture):
+    """name -> (context manager, change of the state a layer reads), as in ``mistakes``."""
+    import torch
+    right = picture["positions"]
+    row = torch.arange(right.shape[-1])[None]
+    after = right.clone()
+    end = picture["start"] + len(picture["rows"])
+    after[..., end:] = row[..., end:]
+    pairs = len(family.rotary.mrope_axes)
+
+    def positions(wrong):
+        return nullcontext, lambda _step, carry: {**carry, "positions": wrong}
+    return {
+        "row numbers instead of positions": positions(row.expand(3, 1, -1).clone()),
+        "height and width swapped": positions(right[[0, 2, 1]]),
+        "text after the image counts on by rows": positions(after),
+        "axes strictly by turns": (lambda: replaced(family.rotary, "mrope_axes", torch.arange(pairs) % 3), None),
+    }
+
+
+def write(path, save):
+    """``save(temporary path)``, then the name: a file is there whole or not at all, and single/ holds no others."""
+    partial = path.parents[path.parent.name == "single"] / "partial"
+    save(partial)
+    os.replace(partial, path)
+
+
+def same(a, b):
+    """Equal to the bit: torch.equal takes 0.0 for -0.0, and one dtype for another."""
+    import torch
+    return a.dtype == b.dtype and a.shape == b.shape and torch.equal(
+        *(v.contiguous().reshape(-1).view(torch.uint8) for v in (a, b)))
+
+
+def compare(out, family, tokens, wanted, planted, whole, single, picture=None):
+    """Errors of every mistake and of the BF16 model, whole and layer by layer."""
+    import torch
+    from safetensors.torch import load_file, save_file
+    reference, computed = wanted.states(), layer_major.digest(out / "reference.safetensors")
+    kinds = ("mistakes", "mistakes_single", "bf16")
+    done = json.loads((out / "done.json").read_bytes()) if (out / "done.json").exists() else {}
+    if (done.get("version"), done.get("reference")) != (VERSION, computed):
+        done = {"version": VERSION, "reference": computed, "passes": {}}
+        shutil.rmtree(out / "single", ignore_errors=True)
+    done.pop("complete", None)
+    layer_major.atomic_json(out / "done.json", done)
+    results = {kind: json.loads((out / f"{kind}.json").read_bytes()) if done["passes"] and (out / f"{kind}.json").exists()
+               else {} for kind in kinds}
+    (out / "single").mkdir(exist_ok=True)
+
+    def attempt(target, name, file=None, keep=None, context=nullcontext, **options):
+        """One pass, unless its mark, its values and its file are there. ``keep``: what of the run goes into ``file``."""
+        mark, label = f"{target}: {name}", "layer by layer" if options.get("single") else "whole"
+        files = done["passes"].get(mark)
+        if (files is not None and name in results[target] and (name != "bf16" or label in results["bf16"])
+                and all((out / k).exists() and layer_major.digest(out / k) == v for k, v in files.items())):
+            return
+        with context():
+            result = run(family, tokens, picture=picture, **options)
+        if file:
+            write(out / file, lambda partial: save_file(
+                {k: v.contiguous().clone() for k, v in keep(result).items()}, partial))
+        results[target][name] = result.errors(wanted)
+        if name == "bf16":
+            results["bf16"][label] = flips(result, wanted)
+        for kind in kinds:
+            layer_major.atomic_json(out / f"{kind}.json", results[kind])
+        done["passes"][mark] = {file: layer_major.digest(out / file)} if file else {}
+        layer_major.atomic_json(out / "done.json", done)
+        print(mark, {k: "%.1e/%.1e" % tuple(v) for k, v in results[target][name].items()}, flush=True)
+
+    def changed(result):
+        return {k: v for k, v in result.states().items() if not torch.equal(v, reference[k])}
+    fp8 = "experts' input in FP8"
+    attempt("mistakes", fp8, "reference_fp8_experts.safetensors", lambda result: result.tensors(tokens), fp8=True)
+    attempt("mistakes_single", fp8, fp8=True, source=wanted, single=True)
+    last = max(wanted.raw)
     for target in ("mistakes", "mistakes_single"):
         results[target]["second blend's input taken for its output"] = {
             ("hidden." if target.endswith("single") else "") + f"{last:02d}": relative(wanted.raw[last], wanted.hidden[last])}
-    both("bf16", bf16=True)
-    both("untiled F32", tiled=False)
-    # No mistake reaches further back than the first blend; layer by layer none reaches the coda.
-    first = start + layers - 1
-    for name, (context, reads) in mistakes(family).items():
-        both(name, context, whole={"first": first}, single={"first": first, "stop": last}, reads=reads)
+    attempt("mistakes", "untiled F32", tiled=False, source=wanted)
+    attempt("mistakes_single", "untiled F32", tiled=False, source=wanted, single=True)
+    files = {name: "single/" + re.sub("[^a-z0-9]+", "-", name) + ".safetensors" for name in planted}
+    for name, (context, reads) in planted.items():
+        attempt("mistakes", name, context=context, reads=reads, source=wanted, **whole)
+        attempt("mistakes_single", name, files[name], changed, context, reads=reads, source=wanted, single=True,
+                **single)
+    # Last, because BF16 products are slow on a CPU: more than 20 minutes a pass at the release's widths.
+    attempt("mistakes", "bf16", bf16=True, source=wanted)
+    attempt("mistakes_single", "bf16", "bf16_single.safetensors", Run.states, bf16=True, source=wanted, single=True)
+    # From the files, and every time: nothing of an older rule or of an interrupted run can stay.
+    states = load_file(out / "bf16_single.safetensors")
+    layer_major.atomic_json(out / "shares.json", {
+        name: {k: share(states[k], v, reference[k]) for k, v in load_file(out / file).items()}
+        for name, file in files.items()})
+    done["complete"] = {
+        str(path.relative_to(out)): layer_major.digest(path) for path in sorted(out.rglob("*"))
+        if path.is_file() and path.relative_to(out).parts[0] not in ("image", "partial", "done.json")}
+    layer_major.atomic_json(out / "done.json", done)
 
 
 def share(value, mistake, wanted):
-    """How much of a mistake is in ``value``: 1 if it makes it, near 0 if it only rounds differently."""
+    """How much of a mistake is in ``value``: 1 if it makes it, near 0 if it only rounds differently.
+
+    The upper median over the rows the mistake changes, NaN if there are none; see the module's docstring.
+    """
     e, d = value.double() - wanted, mistake.double() - wanted
-    return ((e * d).sum() / (d * d).sum()).item()
+    size = (d * d).sum(-1)
+    rows = ((e * d).sum(-1)[size != 0] / size[size != 0]).sort().values
+    return rows[len(rows) // 2].item() if len(rows) else math.nan
 
 
 def positions(ids):
@@ -387,18 +489,39 @@ def positions(ids):
     return torch.zeros(count, count, dtype=torch.bool).scatter_(1, ids.long(), True).tril()
 
 
-def build(out, text, tokens):
-    from safetensors.torch import save_file
+def build(out, text, tokens, image=None):
+    import torch
+    from safetensors.torch import load_file, save_file
     from transformers.models.glm_loop import modeling_glm_loop
     layer_major.DEVICE = "cpu"
     with stand_in(modeling_glm_loop):
-        write_checkpoint(out / "checkpoint", text)
+        if not (out / "checkpoint").exists():
+            shutil.rmtree(out / "checkpoint.partial", ignore_errors=True)
+            write_checkpoint(out / "checkpoint.partial", text)
+            os.replace(out / "checkpoint.partial", out / "checkpoint")
         family = Family(out / "checkpoint", "cpu")
         family.configure()
-        wanted = run(family, tokens)
-        save_file(wanted.tensors(tokens), out / "reference.safetensors")
-        print("reference.safetensors written", flush=True)
-        compare(out, family, tokens, wanted)
+        if image:
+            out = out / "image"
+            out.mkdir(exist_ok=True)
+            tokens, picture = image_text(family, len(tokens), image)
+            planted, whole, single = image_mistakes(family, picture), {}, {}
+        else:
+            picture, planted = None, mistakes(family)
+            # None reaches further back than the first blend; layer by layer none reaches the coda.
+            first, last = (i for i, step in enumerate(family.steps) if step.last)
+            whole, single = {"first": first}, {"first": first, "stop": last + 1}
+        wanted = run(family, tokens, picture=picture)
+        path, tensors = out / "reference.safetensors", wanted.tensors(tokens)
+        if path.exists():
+            # Never replaced: others compare against it. Another CPU type rounds differently.
+            stored = load_file(path)
+            if set(stored) != set(tensors) or not all(same(stored[k], v) for k, v in tensors.items()):
+                raise ValueError(f"{path} was not computed by this code on this type of machine")
+        else:
+            write(path, lambda partial: save_file(tensors, partial))
+            print("reference.safetensors written", flush=True)
+        compare(out, family, tokens, wanted, planted, whole, single, picture)
     return family
 
 
@@ -407,8 +530,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--tokens", type=int, default=2300)
+    parser.add_argument("--image", type=int, nargs=2, metavar=("ROWS", "COLUMNS"), help="merged image tokens, not square")
     args = parser.parse_args()
-    build(args.out, TEXT, np.random.default_rng(0).integers(16, TEXT["vocab_size"], args.tokens).tolist())
+    build(args.out, TEXT, np.random.default_rng(0).integers(16, TEXT["vocab_size"], args.tokens).tolist(), args.image)
 
 
 if __name__ == "__main__":

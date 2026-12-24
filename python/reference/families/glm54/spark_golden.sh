@@ -7,7 +7,7 @@
 #
 #   rehearse  the adapter's tests in the same container, CPU only
 #   gpu-tests the tests that need a card: selection and all layers for texts of unequal length
-#   verify    SHA256 of every shard against its blob name, CPU only
+#   verify    SHA256 of every shard against the name its snapshot link carries, CPU only
 #   check     pins and all tensor headers, CPU only
 #   pilot     times the first 8 logical layers (3 dense, 5 MoE); golden with the same OUT continues after them
 #   loop-probe the first looped layer in both passes, into OUT-loop-probe; after a pilot, the full run's estimate
@@ -68,7 +68,7 @@ case "$MODE" in
   rehearse) ARGS+=("${CPU[@]}"); CMD=("${TESTS[@]}") ;;
   gpu-tests) ARGS+=("${GPU[@]}"); CMD=("${TESTS[@]}" -s -k cuda) ;;
   verify) ARGS+=("${CPU[@]}"); CMD=(bash -c 'set -euo pipefail; cd "$1"; ls model-*.safetensors | wc -l | grep -qx 282
-    for f in model-*.safetensors; do printf "%s  %s\n" "$(basename "$(readlink -f "$f")")" "$f"; done > /tmp/sums
+    for f in model-*.safetensors; do printf "%s  %s\n" "$(basename "$(readlink "$f")")" "$f"; done > /tmp/sums
     grep -vqE "^[0-9a-f]{64}  " /tmp/sums && { echo "blob names are not SHA256" >&2; exit 1; }
     xargs -P 4 -d "\n" -I{} sh -c "printf \"%s\n\" \"\$1\" | sha256sum -c -" _ {} < /tmp/sums' _ "$SNAP") ;;
   check) ARGS+=("${CPU[@]}"); CMD=("${GOLDEN[@]}" --check-only --media) ;;
