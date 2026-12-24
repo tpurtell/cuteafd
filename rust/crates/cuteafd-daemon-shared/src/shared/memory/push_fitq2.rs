@@ -19,6 +19,128 @@ use std::path::Path;
 // Whole tiles only. The extra tile preserves the source during each permutation.
 const BLOCK: usize = 64 << 10;
 
+/// A separately retired RTX TP2 set. The coordinator and driver share the
+/// selected checkpoint metadata, never a device allocation.
+#[derive(Clone, Debug)]
+pub struct RtxSet {
+    snapshot: std::path::PathBuf,
+    layers: std::sync::Arc<[RoutedLayerStaging]>,
+    layout: super::weight_arena::ArenaLayout,
+    pinned: usize,
+}
+
+impl RtxSet {
+    pub fn new(
+        snapshot: &Path,
+        layers: std::sync::Arc<[RoutedLayerStaging]>,
+        device_bytes: usize,
+        tail_bytes: usize,
+        pinned_bytes: usize,
+    ) -> Result<Self> {
+        let first = layers.first().context("empty RTX FITQ TP2 set")?;
+        ensure!(
+            !first.spark && first.world == 2 && first.rank < 2,
+            "expected an RTX FITQ TP2 set"
+        );
+        let refs = layers.iter().collect::<Vec<_>>();
+        let plan = RoutedPush::new(&refs, 0)?;
+        plan.check_pinned(pinned_bytes)?;
+        let layout = super::weight_arena::ArenaLayout::new([plan.device_bytes()], device_bytes)?
+            .with_validation(plan.tail_bytes(), tail_bytes)?;
+        let pinned = plan.pinned_bytes();
+        Ok(Self {
+            snapshot: snapshot.to_owned(),
+            layers,
+            layout,
+            pinned,
+        })
+    }
+
+    pub(crate) fn check_pair(&self, right: &Self) -> Result<()> {
+        self.check_rank(0)?;
+        right.check(&self.snapshot, 1)?;
+        ensure!(
+            self.layers.len() == right.layers.len()
+                && self
+                    .layers
+                    .iter()
+                    .zip(right.layers.iter())
+                    .all(|(a, b)| a.layer_prefix == b.layer_prefix
+                        && a.abi == b.abi
+                        && a.tile_order == b.tile_order
+                        && a.experts == b.experts
+                        && a.hidden == b.hidden
+                        && a.global_intermediate == b.global_intermediate
+                        && a.intermediate_start == 0
+                        && b.intermediate_start == a.local_intermediate
+                        && b.intermediate_start.checked_add(b.local_intermediate)
+                            == Some(a.global_intermediate)),
+            "FITQ TP2 sets must cover matching layers in order"
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_rank(&self, gpu: usize) -> Result<()> {
+        ensure!(gpu < 2, "FITQ TP2 GPU {gpu} outside coordinator ranks");
+        let first = self.layers.first().context("empty RTX FITQ TP2 set")?;
+        ensure!(
+            first.rank == gpu,
+            "FITQ set rank {} differs from coordinator GPU {gpu}",
+            first.rank
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check(&self, snapshot: &Path, gpu: usize) -> Result<()> {
+        self.check_rank(gpu)?;
+        ensure!(
+            snapshot == self.snapshot,
+            "FITQ set differs from coordinator snapshot"
+        );
+        Ok(())
+    }
+
+    pub(super) fn layout(&self) -> super::weight_arena::ArenaLayout {
+        self.layout.clone()
+    }
+
+    pub(super) fn host_bytes(&self) -> Result<usize> {
+        (self.layout.logical_bytes() - self.layout.bytes())
+            .checked_add(self.pinned)
+            .context("FITQ host staging overflow")
+    }
+
+    pub(super) fn append(
+        &self,
+        builder: &mut Builder,
+        rank: u32,
+        base: u64,
+        host: u64,
+    ) -> Result<()> {
+        let refs = self.layers.iter().collect::<Vec<_>>();
+        let destination = Destination {
+            rank,
+            offset: base,
+            bytes: self.layout.bytes() as u64,
+        };
+        let signs = Fitq2RoutedSigns::plan(&refs, destination)?;
+        builder.fitq2_routed_matrices(&self.snapshot, &refs, destination)?;
+        builder.fitq2_routed_signs(&self.snapshot, &signs, host)
+    }
+
+    pub(crate) fn named_layout(&self, device: i32) -> Result<super::weight_arena::ArenaLayout> {
+        let refs = self.layers.iter().collect::<Vec<_>>();
+        self.layout
+            .clone()
+            .with_weights(rank_arena_layout(device, "fitq2", &refs)?)
+    }
+
+    pub(crate) fn initialize<'d>(&self, owner: DeliveredArena<'d>) -> Result<ReadyArena<'d>> {
+        let refs = self.layers.iter().collect::<Vec<_>>();
+        RoutedPush::new(&refs, 0)?.initialize(owner, self.pinned)
+    }
+}
+
 pub struct RoutedPush<'a> {
     layers: &'a [&'a RoutedLayerStaging],
     layout: WeightArenaLayout,
@@ -310,6 +432,60 @@ fn real_fitq2_push_initialize() -> Result<()> {
         let mut builder = Builder::new(&mount, vec![(bytes + plan.tail_bytes()) as u64]);
         plan.append(&mut builder, &snapshot)?;
         let checked = builder.finish()?;
+        if !spark {
+            use super::push_consumer::PushDestination;
+            use super::push_coordinator::CoordinatorExpertPlan;
+            let set = RtxSet::new(
+                &snapshot,
+                vec![layer.clone()].into(),
+                bytes,
+                plan.tail_bytes(),
+                plan.pinned_bytes(),
+            )?;
+            let coordinator = CoordinatorExpertPlan::fitq2(set.clone(), rank)?;
+            let local = coordinator.checked(None, &mount, 3, 2)?;
+            let base = 512;
+            let host = base + bytes as u64 + 1024;
+            let mut shifted = Builder::new(&mount, vec![0, 0, host + plan.tail_bytes() as u64]);
+            coordinator.append_split(&mut shifted, None, 2, base, host)?;
+            let group = shifted.finish()?;
+            let mut image = land(&group, &mount).pop().unwrap();
+            let mut loading = coordinator.scales.destination(
+                device,
+                set.named_layout(device.id)?,
+                ExpectedCoverage::from_plan(&local, 2)?,
+            )?;
+            for entry in group.plan.entries.iter().rev() {
+                let pattern = &group.plan.patterns[entry.pattern as usize];
+                for (_, dst) in pattern.runs() {
+                    let at = entry.dst_base + dst;
+                    let data = &image[at as usize..at as usize + pattern.run as usize];
+                    if at >= host {
+                        loading.copy_validation(at - host + bytes as u64, data)?;
+                    } else {
+                        let offset = at
+                            .checked_sub(base)
+                            .context("FITQ overwrote dense prefix")?;
+                        let dst = loading.destination(offset as usize, data.len())?;
+                        device.run(|| library.copy_h2d(dst, data))?;
+                        loading.copied(offset, data.len() as u64)?;
+                    }
+                }
+            }
+            let ready = set.initialize(loading.done()?)?;
+            library.copy_d2h_quiescent(&mut image[..bytes], ready.region(0)?.buffer())?;
+            let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
+            stage_routed_layer(&snapshot, &layer, &mut oracle)?;
+            oracle.verify_complete()?;
+            for (name, _) in &layer.arena_regions {
+                let expected = oracle.view_bytes(name)?;
+                let offset = plan.offset(&layer, name, 0, expected.len())?;
+                ensure!(
+                    &image[offset..offset + expected.len()] == expected,
+                    "coordinator {name} differs from mount"
+                );
+            }
+        }
         let mut image = land(&checked, &mount).pop().unwrap();
         let deliver = |checked: &CheckedPlan| -> Result<DeliveredArena<'_>> {
             let layout = ArenaLayout::new([bytes], bytes)?
@@ -395,6 +571,10 @@ mod tests {
     };
 
     fn writer_layer() -> Result<RoutedLayerStaging> {
+        writer_rank(true, 1)
+    }
+
+    fn writer_rank(spark: bool, rank: usize) -> Result<RoutedLayerStaging> {
         let dir = tempfile::tempdir()?;
         materialize_fitq2_writer_3code(dir.path())?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
@@ -402,14 +582,52 @@ mod tests {
             &view,
             "model.layers.0.mlp",
             2,
-            1,
+            rank,
             1,
             0,
-            true,
+            spark,
             false,
             ExpertTileOrder::InputMajor,
             Fitq2RoutedAbi::Slots,
         )
+    }
+
+    #[test]
+    fn coordinator_requires_matching_rank_snapshot_and_each_admission() -> Result<()> {
+        let layer = writer_rank(false, 1)?;
+        let layers = [&layer];
+        let plan = RoutedPush::new(&layers, 3)?;
+        let (d, t, p) = (plan.device_bytes(), plan.tail_bytes(), plan.pinned_bytes());
+        let snapshot = Path::new("writer");
+        let build = |d, t, p| RtxSet::new(snapshot, vec![layer.clone()].into(), d, t, p);
+        let set = build(d, t, p)?;
+        let left = RtxSet::new(snapshot, vec![writer_rank(false, 0)?].into(), d, t, p)?;
+        use super::super::push_coordinator::CoordinatorExpertPlan;
+        assert!(RtxSet::new(snapshot, Vec::new().into(), d, t, p).is_err());
+        left.check_pair(&set)?;
+        for (gpu, half) in [(0, &left), (1, &set)] {
+            assert_eq!(CoordinatorExpertPlan::fitq2(half.clone(), gpu)?.gpu, gpu);
+            assert!(CoordinatorExpertPlan::fitq2(half.clone(), 1 - gpu).is_err());
+            assert!(CoordinatorExpertPlan::fitq2(half.clone(), 2).is_err());
+        }
+        assert!(set.check_pair(&left).is_err());
+        let mut other = set.clone();
+        std::sync::Arc::make_mut(&mut other.layers)[0]
+            .layer_prefix
+            .push_str(".other");
+        assert!(left.check_pair(&other).is_err());
+        set.check(snapshot, 1)?;
+        assert!(set.check(snapshot, 0).is_err());
+        assert!(set.check(Path::new("other"), 1).is_err());
+        for (device, tail, pinned) in [(d - 1, t, p), (d, t - 1, p), (d, t, p - 1)] {
+            assert!(build(device, tail, pinned).is_err());
+        }
+        assert!(RtxSet::new(snapshot, vec![writer_layer()?].into(), d, t, p).is_err());
+        let coordinator = CoordinatorExpertPlan::fitq2(set, 1)?;
+        assert_eq!(coordinator.transient_host_bytes()?, t + p);
+        assert_eq!(coordinator.logical_bytes(), (d + t) as u64);
+        assert_eq!(coordinator.retained_host_bytes()?, 0);
+        Ok(())
     }
 
     #[test]
