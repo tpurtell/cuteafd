@@ -516,10 +516,20 @@ pub struct CoreContract {
 impl CoreContract {
     pub fn validate_width(&self, stem: &str, bits: usize) -> Result<()> {
         ensure!(self.widths.contains(&bits),
-            "{} {stem}: unsupported dense core width K{bits}; shipping widths {:?}; add a native trellis_linear exporter program and family dispatch before loading this width",
-            self.family, self.widths);
+            "{} {stem}: unsupported dense core width K{bits}; shipping widths {}; add a native trellis_linear exporter program and family dispatch before loading this width",
+            self.family, shipping_widths(self.widths));
         validate_core_width(stem, bits)
     }
+}
+
+/// `widths` for a message, a FITQ code with a width of its own by name: `[4, 6, 8, fq5p5]`.
+pub fn shipping_widths(widths: &[usize]) -> String {
+    use cuteafd_loader_io::formats::fitq2::slots::code_kind;
+    let names = widths.iter().map(|&width| match code_kind(width).filter(|_| width > 8) {
+        Some(code) => code.to_owned(),
+        None => width.to_string(),
+    }).collect::<Vec<_>>();
+    format!("[{}]", names.join(", "))
 }
 
 /// Dense core rates are independent of the routed-expert kernel inventory.

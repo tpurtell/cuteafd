@@ -2230,6 +2230,49 @@ def test_glmf_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch, familie
     assert all(added[s["core_program"]]["fitq_abi"] == 1 for s in stacks)
 
 
+@pytest.mark.parametrize("families", [("glmf",), ("hy4f", "glmf", "qwen4moe", "nemochonk")])
+def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, families):
+    """The programs of each code a build adds mirror those of fq6, one by one. The others stay as they are."""
+    module = _stack_exporter(monkeypatch)
+    books = {"fitq_t4": 4, "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
+
+    def build(codes, a8_families=("glmf",), live=()):
+        work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
+        manifest = {"row_policies": module["row_policies"](families)}
+        if codes:
+            module["add_fitq_extra_codes"](work, manifest, families, codes)
+        before = len(work)
+        module["add_fitq_a8_decode"](work, manifest, families, a8_families=a8_families, live_families=live)
+        assert len({entry[1] for entry in work}) == len(work)
+        return {name: (op, params) for _, name, op, params, _ in work[before:]}, manifest
+
+    def of(items, book):
+        """What names or uses `book`, with the name and width of fq6 in its place."""
+        text = json.dumps(items, sort_keys=True)
+        return json.loads(text.replace(book, "fitq_q4k6").replace(f'"bits": {books[book]}', '"bits": 6'))
+
+    for live in ((), ("glmf",)):
+        plain, before = build((), live=live)
+        programs, manifest = build(("fq5p5", "fq5", "fq4p5", "fq4"), live=live)
+        assert {name: programs[name] for name in plain} == plain
+        added = {name: entry for name, entry in programs.items() if name not in plain}
+        fq6 = {name: entry for name, entry in plain.items() if "fitq_q4k6" in name}
+        assert len(added) == len(books) * len(fq6) and len(fq6) == (1 + bool(live)) * (8 + 18 + 6 + 2)
+        named = lambda manifest, book: {(p["input_features"], p["output_features"], p["sharded_side"]): [
+            p["a8_decode_input"], p["a8_decode_program"]] for p in manifest["row_policies"]
+            if p["codebook"] == book and "a8_decode_program" in p}
+        stacks = lambda manifest, book: [s for s in manifest["a8_decode_stacks"] if s["codebook"] == book]
+        assert len(manifest["a8_decode_stacks"]) == 36 and len(named(before, "fitq_q4k6")) == 18
+        for book in books:
+            assert of({name: entry for name, entry in added.items() if re.search(rf"{book}(?!p)", name)}, book) == json.loads(json.dumps(fq6))
+            strings = lambda rows: {str(key): value for key, value in rows.items()}
+            assert of(strings(named(manifest, book)), book) == strings(named(before, "fitq_q4k6"))
+            assert of(stacks(manifest, book), book) == stacks(before, "fitq_q4k6")
+    # Only GLM Flash decodes them in INT8.
+    if "nemochonk" in families:
+        assert build(("fq5",), ("nemochonk",))[0] == build((), ("nemochonk",))[0]
+
+
 def test_nemochonk_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch):
     """#1148 NemoChonk dense FITQ INT8 decode (Part 1): exact-row single & 4-matrix GDP stacks
     across fq6 and plain8 (zero unconnected *_live twins), DSA non-counter-owner Reuse eligibility,

@@ -98,6 +98,8 @@ GLM Flash FITQ 2.0 placement and serving are still pending (`#1133`). Builds wit
 `CUTEAFD_FITQ_A8_DECODE` prepare opt-in stacked dense INT8 decode (`EXL3_DECODE=core:int8`), paired routed
 INT8 (`rtx:int8`) and both together (`int8`). `auto` stays at 16 bits. These paths await hardware qualification.
 See [FITQ INT8 decode](../options.md#fitq-int8-decode) for row and topology limits.
+Core, head and drafter matrices may also be `fq4`, `fq4p5`, `fq5` or `fq5p5`, each in its own code, on a build with
+[`CUTEAFD_FITQ_DENSE_CODES`](../options.md#fitq-dense-core-codes).
 
 ## FITQp K4 fidelity
 

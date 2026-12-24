@@ -570,7 +570,7 @@ def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path
         assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"qwen4moe:exl3-k{tag}-fitq"
 
 
-def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path) -> None:
+def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monkeypatch) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_hy4f", SCRIPT)
     fitq_aot = _load_module("fitq_aot_registry_hy4f", ROOT / "python/tools/lib/_fitq_aot.py")
     classes = {name: fitq_aot.FITQ_SLOT_TAGS[menu] for name, menu in fitq_aot.FITQ_SLOT_CLASSES.items()}
@@ -603,11 +603,20 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path) -> N
             with pytest.raises(ValueError, match="Hy4-flash FITQ 2.0 Spark experts need 1, 2 or 4 Sparks"):
                 wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(sparks)})
 
-    # Core codes without a dense program are refused by name, and only this family may leave the head unrotated.
-    for code in ("fq4", "fq4p5", "fq5", "fq5p5"):
-        snap = _write_fitq2_snapshot(tmp_path / f"core-{code}", family="hy4_flash", routed_codes=("fq2",), core_code=code)
-        with pytest.raises(ValueError, match=f"Hy4-flash core linear .* has code '{code}'"):
-            wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    # A core code whose dense programs the build was not asked for is refused by name.
+    key = "CUTEAFD_WIP_FITQ_DENSE_CODES"
+    for family, title in (("hy4_flash", "Hy4-flash"), ("glm5_flash", "GLM 5.3 Flash")):
+        for code in ("fq4", "fq4p5", "fq5", "fq5p5"):
+            snap = _write_fitq2_snapshot(tmp_path / f"core-{family}-{code}", family=family, routed_codes=("fq2",), core_code=code)
+            card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
+            for asked in (None, "fq6" if code == "fq4" else "fq4"):
+                monkeypatch.delenv(key, raising=False) if asked is None else monkeypatch.setenv(key, asked)
+                with pytest.raises(ValueError, match=f"{title} core linear .* has code '{code}', which needs {key}"):
+                    wip.config_scopes(card)
+            monkeypatch.setenv(key, f"fq4;{code}")
+            assert wip.config_scopes(card)[0] == family
+    monkeypatch.delenv(key)
+    # Only this family may leave the head unrotated.
     for label, family, name in (
         ("core", "hy4_flash", "model.layers.0.self_attn.linear_gate.weight"),
         ("expert", "hy4_flash", "model.layers.1.mlp.experts.0.down_proj.weight"),

@@ -60,7 +60,7 @@ fn dense_slices(
     ranks: usize,
     attention: AttentionPlacement,
 ) -> Result<Vec<DenseProjectionStaging>> {
-    plan_dense_staging(view, &core::expected(cfg), rank, ranks, |stem| {
+    plan_dense_staging(view, &core::expected(cfg), core::NATIVE_CORE_WIDTHS, rank, ranks, |stem| {
         // An unsplit input projection has no cross-rank reduction before egress.
         if ranks == 1 {
             core::split(cfg, stem).map(|_| CoreSplit::Whole)
@@ -887,6 +887,23 @@ pub fn generate_fixture_with_codes(
     layer_codes: &[&[&str]],
     mtp_codes: &[&str],
 ) -> Result<()> {
+    generate_fixture_with_dense_codes(dir, latent, vocab, dense, eh_code, layer_codes, mtp_codes, |_| None)
+}
+
+/// [`generate_fixture_with_codes`], with the code `dense_code` gives, if any, for a dense matrix by tensor name.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn generate_fixture_with_dense_codes(
+    dir: &std::path::Path,
+    latent: usize,
+    vocab: usize,
+    dense: usize,
+    eh_code: Option<&str>,
+    layer_codes: &[&[&str]],
+    mtp_codes: &[&str],
+    dense_code: impl Fn(&str) -> Option<&'static str>,
+) -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_custom_checkpoint,
     };
@@ -975,6 +992,11 @@ pub fn generate_fixture_with_codes(
             .find(|p| p.record_name.ends_with(".kv_a_proj_with_mqa.weight"))
             .unwrap();
         kv.shape = [latent, 256];
+    }
+    for linear in linears.iter_mut().filter(|p| !p.record_name.contains(".experts.")) {
+        if let Some(code) = dense_code(&linear.record_name) {
+            linear.code = code.into();
+        }
     }
     linears[3].shape = [vocab, 256];
     linears[0].shape = [2048, 256];
@@ -1305,7 +1327,7 @@ mod tests {
         let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
         let cfg = GlmNextConfig::from_hf(&input.checkpoint().view.as_ref().unwrap().config()?)?;
         let view = input.checkpoint().view.as_ref().unwrap();
-        let original = plan_dense_staging(view, &core::expected(&cfg), 0, 1, |stem| {
+        let original = plan_dense_staging(view, &core::expected(&cfg), core::NATIVE_CORE_WIDTHS, 0, 1, |stem| {
             core::split(&cfg, stem)
         })?;
         let whole = dense_slices(&cfg, view, 0, 1, AttentionPlacement::Heads)?;

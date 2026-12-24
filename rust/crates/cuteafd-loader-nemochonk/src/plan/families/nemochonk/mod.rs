@@ -1041,7 +1041,7 @@ impl Family for NemoChonk {
         ranks: usize,
         _attention: cuteafd_loader_placement::placement::AttentionPlacement,
     ) -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
-        use crate::families::nemochonk::core::{compact_core_shape_and_split, expected};
+        use crate::families::nemochonk::core::{compact_core_shape_and_split, expected, COMPACT_CORE_WIDTHS};
         use cuteafd_loader_placement::formats::fitq2::dense_slices;
         let config = view.config()?;
         let cfg = NemoChonkConfig::from_params(&config)?;
@@ -1051,7 +1051,7 @@ impl Family for NemoChonk {
         }
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
         let _ = fitq2::core_code_marker(&cfg, manifest)?;
-        dense_slices(view, ranks, &expected(&cfg, None), |stem| {
+        dense_slices(view, ranks, &expected(&cfg, None), COMPACT_CORE_WIDTHS, |stem| {
             compact_core_shape_and_split(&cfg, stem, ranks).map(|(_, split)| split)
         })
         .map(Some)
@@ -1076,7 +1076,7 @@ impl Family for NemoChonk {
 
         let exact = plan_exact_staging(ctx.view)?;
         let expected_trunk = core::expected(&cfg, None);
-        let dense = plan_dense_staging(ctx.view, &expected_trunk, 0, ctx.rtx_gpus, |stem| {
+        let dense = plan_dense_staging(ctx.view, &expected_trunk, core::COMPACT_CORE_WIDTHS, 0, ctx.rtx_gpus, |stem| {
             core::compact_core_shape_and_split(&cfg, stem, ctx.rtx_gpus).map(|(_, split)| split)
         })?;
         let sparks = ctx.options.placement.spark_ranks();

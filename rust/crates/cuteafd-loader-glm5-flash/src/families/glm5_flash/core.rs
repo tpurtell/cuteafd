@@ -3,6 +3,7 @@
 use super::{GlmNextAttention, GlmNextConfig};
 use cuteafd_loader_placement::{formats::trellis_core::read_projections, formats::trellis_core::CoreContract, formats::trellis_core::CoreWeightLayout};
 use cuteafd_loader_placement::plan::Checkpoint;
+use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5};
 pub use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -29,7 +30,9 @@ pub fn kda_name(prefix: &str, role: KdaRole) -> String {
 
 const PREFIX: &str = "model.language_model.layers.";
 
-pub const NATIVE_CORE_WIDTHS: &[usize] = &[4, 6, 8];
+/// The dense program widths (`core_width`) of the core and the head: 4, 6 and 8, and the FITQ codes with a width of
+/// their own. Admission refuses a code whose programs the build lacks.
+pub const NATIVE_CORE_WIDTHS: &[usize] = &[4, 6, 8, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5];
 
 /// MCQ stores the MTP expert projections as per-expert BF16 weights in original
 /// (also the backing for derived FP8), and EXL3 in both compact indices. Older

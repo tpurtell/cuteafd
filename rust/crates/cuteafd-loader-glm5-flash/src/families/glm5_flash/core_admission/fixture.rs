@@ -1,15 +1,26 @@
 //! CPU package fixture for the native GLM Flash layout and engine recorders.
 use super::*;
 use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes};
+use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q4K6, core_width};
 use serde_json::{Value, json};
 
+/// `shapes` and their stacks `groups` in each FITQ code of `markers`, and `head` in 16 bits.
 pub fn package(
     cfg: &GlmNextConfig,
+    markers: &[usize],
     shapes: &[(usize, usize, usize)],
     head: Option<(usize, usize)>,
     groups: &[(usize, Vec<usize>)],
 ) -> Result<Value> {
-    let book = "fitq_q4k6";
+    // fq6 has the short names.
+    let codes = markers
+        .iter()
+        .map(|&marker| {
+            let book = Exl3Codebook::FitqF32.native_name(marker);
+            let end = if marker == FITQ_Q4K6 { String::new() } else { format!("_{book}") };
+            (book, core_width(marker), end)
+        })
+        .collect::<Vec<_>>();
     let mut entries = BTreeMap::new();
     let mut add = |name: String,
                    pointers: Vec<&str>,
@@ -24,17 +35,18 @@ pub fn package(
     };
     let mut policies = BTreeMap::new();
     let mut stacks = vec![];
-    for (k, n, side, is_head) in shapes
+    for ((k, n, side, is_head), (book, bits, end)) in shapes
         .iter()
         .map(|&(k, n, s)| (k, n, s, false))
         .chain(head.map(|(k, n)| (k, n, 1, true)))
+        .flat_map(|shape| codes.iter().map(move |code| (shape, code)))
     {
-        let id = format!("k{k}_n{n}_s{side}");
+        let id = format!("k{k}_n{n}_s{side}{end}");
         let input = format!("input_{k}");
         let native = format!("core_{id}");
         let output = format!("output_{id}");
         let mut policy = json!({"shape":id,"input_features":k,"output_features":n,"sharded_side":side,
-            "bits":6,"codebook":book,"native_input":input,"native_program":native,"output_program":output});
+            "bits":bits,"codebook":book,"native_input":input,"native_program":native,"output_program":output});
         add(
             input,
             vec!["input", "suh", "rotated", "input_block_scales"],
@@ -54,7 +66,7 @@ pub fn package(
             ],
             3,
             4096,
-            json!({"abi_version":1,"fitq_abi":1,"input_features":k,"output_features":n,"bits":6,
+            json!({"abi_version":1,"fitq_abi":1,"input_features":k,"output_features":n,"bits":bits,
             "codebook":book,"sharded_side":side,"rotation_count":1,"max_rows":4096,"split_k_blocks":8,
             "splits":k.div_ceil(1024),"ctas_per_sm":4}),
             json!({"partial":4096*k.div_ceil(1024)*n*4}),
@@ -68,16 +80,19 @@ pub fn package(
             json!({}),
         );
         if !is_head {
-            policy["a8_decode_input"] = json!(format!("a8_input_{k}"));
+            policy["a8_decode_input"] = json!(format!("a8_input_{k}{end}"));
             policy["a8_decode_program"] = json!(format!("a8_{id}"));
         }
         policies.insert(id, policy);
     }
-    for (k, n, side, group) in shapes.iter().map(|&(k, n, s)| (k, n, s, None)).chain(
+    let launches = shapes.iter().map(|&(k, n, s)| (k, n, s, None)).chain(
         groups
             .iter()
             .map(|(k, widths)| (*k, widths.iter().sum(), 1, Some(widths))),
-    ) {
+    );
+    for ((k, n, side, group), (book, bits, end)) in
+        launches.flat_map(|launch| codes.iter().map(move |code| (launch, code)))
+    {
         // Only the dense gate/up pair gets a dedicated input program.
         // KDA QK and the shared expert use the same input as single projections.
         let dedicated = group.is_some() && k == 4096 && matches!(n, 24576 | 12288);
@@ -92,14 +107,14 @@ pub fn package(
                 .unwrap()
         };
         let stem = if let Some(widths) = group {
-            format!("stack_k{k}_n{n}_g{}", widths.len())
+            format!("stack_k{k}_n{n}_g{}{end}", widths.len())
         } else {
-            format!("k{k}_n{n}_s{side}")
+            format!("k{k}_n{n}_s{side}{end}")
         };
         let input = if dedicated {
             format!("input_{stem}")
         } else {
-            format!("a8_input_{k}")
+            format!("a8_input_{k}{end}")
         };
         let core = format!("a8_{stem}");
         add(
@@ -113,7 +128,7 @@ pub fn package(
         );
         let counters = dedicated || (group.is_none() && owner == n);
         let mut geometry = json!({"abi_version":1,"fitq_abi":1,"input_features":k,"output_features":n,
-            "bits":6,"codebook":book,"sharded_side":side,"rotation_count":1,"max_rows":64,
+            "bits":bits,"codebook":book,"sharded_side":side,"rotation_count":1,"max_rows":64,
             "exact_row_cap":64,"input_dtype":"bf16","activation_precision":"int8_k128",
             "prequant_input":true,"counter_owner":counters});
         let pointers = if let Some(widths) = group {
@@ -129,7 +144,7 @@ pub fn package(
                 "features":n,"output_dtype":"bf16","widths":widths}),
                 json!({}),
             );
-            stacks.push(json!({"stack":stem,"input_features":k,"output_widths":widths,"bits":6,"codebook":book,
+            stacks.push(json!({"stack":stem,"input_features":k,"output_widths":widths,"bits":bits,"codebook":book,
                 "input_program":input,"input_owner":owner,"core_program":core,"output_program":output}));
             vec!["payload_0", "payload_1", "scratch", "output"]
         } else {
@@ -158,84 +173,85 @@ pub fn package(
     )
 }
 
+/// The core of a package in the FITQ codes `code` gives for a tensor name, read for 16-bit and for INT8 decode. The
+/// sparse generator writes real FITQ headers without materializing large weights, and the sign identities are read
+/// through the same manifest and inventory as placement reads them.
 #[cfg(test)]
-#[test]
-fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result<()> {
+fn coded_inventory(
+    hf: &Value,
+    cfg: &GlmNextConfig,
+    sign: impl Fn(&str) -> &'static str,
+    code: impl Fn(&str) -> &'static str,
+) -> Result<(CoreInventory, CoreInventory)> {
     use super::super::core::expected;
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_sparse_checkpoint,
     };
     use cuteafd_loader_placement::plan::Checkpoint;
-    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
-    hf["text_config"]["vocab_size"] = json!(154880);
-    let cfg = GlmNextConfig::from_hf(&hf)?;
-    // Read the sign identities through the same manifest and inventory as placement.
-    // The sparse generator writes real FITQ headers without materializing large weights.
-    let inventory = |different: Option<&str>| -> Result<(CoreInventory, CoreInventory)> {
-        let dir = tempfile::tempdir()?;
-        let mut signs = BTreeMap::new();
-        let mut linears = Vec::new();
-        for (name, shape) in expected(&cfg) {
-            let layer = crate::plan::families::glm5_flash::fitq2::layer_leaf(&name)
-                .map_or(-1, |(layer, _)| layer as i64);
-            let mut sign_in = format!("input_{layer}_{}", shape[1]);
-            if different.is_some_and(|suffix| name.ends_with(suffix)) {
-                sign_in.push_str("_other");
-            }
-            signs.insert(sign_in.clone(), (shape[1], layer));
-            linears.push(FixtureLinearSpec {
-                record_name: name,
-                layer,
-                role: "proj".into(),
-                shape: [shape[0], shape[1]],
-                code: "fq6".into(),
-                sign_in,
-                shard: 0,
-            });
-        }
-        let signs = signs
-            .iter()
-            .map(|(name, &(width, layer))| (name.as_str(), width, layer, 0))
-            .collect::<Vec<_>>();
-        generate_sparse_checkpoint(
-            dir.path(),
-            1,
-            cfg.layers,
-            Some(Some(128)),
-            &signs,
-            &linears,
-            &[(
-                "model.language_model.norm.weight",
-                "BF16",
-                vec![cfg.hidden],
-                -1,
-                "norm",
-                0,
-            )],
-        );
-        let config = dir.path().join("config.json");
-        let generated: Value = serde_json::from_slice(&std::fs::read(&config)?)?;
-        let mut config_glm = hf.clone();
-        config_glm["quantization_config"] = generated["quantization_config"].clone();
-        std::fs::write(&config, serde_json::to_vec(&config_glm)?)?;
-        let checkpoint = Checkpoint::open(dir.path())?;
-        let plain = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
-        let exact = CoreInventory::for_decode(&cfg, &checkpoint, Policy::Exact)?;
-        let dense = CoreInventory::for_decode(&cfg, &checkpoint, Policy::Int8)?;
-        assert!(plain.sign_in.is_empty() && exact.sign_in.is_empty());
-        assert_eq!(
-            plain.projections.keys().collect::<Vec<_>>(),
-            dense.projections.keys().collect::<Vec<_>>()
-        );
-        assert!(!dense.sign_in.contains_key("model.language_model.norm"));
-        Ok((exact, dense))
-    };
-    let (exact_core, core) = inventory(None)?;
+    let dir = tempfile::tempdir()?;
+    let mut signs = BTreeMap::new();
+    let mut linears = Vec::new();
+    for (name, shape) in expected(cfg) {
+        let layer = crate::plan::families::glm5_flash::fitq2::layer_leaf(&name)
+            .map_or(-1, |(layer, _)| layer as i64);
+        let sign_in = format!("input_{layer}_{}{}", shape[1], sign(&name));
+        signs.insert(sign_in.clone(), (shape[1], layer));
+        linears.push(FixtureLinearSpec {
+            code: code(&name).into(),
+            record_name: name,
+            layer,
+            role: "proj".into(),
+            shape: [shape[0], shape[1]],
+            sign_in,
+            shard: 0,
+        });
+    }
+    let signs = signs
+        .iter()
+        .map(|(name, &(width, layer))| (name.as_str(), width, layer, 0))
+        .collect::<Vec<_>>();
+    generate_sparse_checkpoint(
+        dir.path(),
+        1,
+        cfg.layers,
+        Some(Some(128)),
+        &signs,
+        &linears,
+        &[(
+            "model.language_model.norm.weight",
+            "BF16",
+            vec![cfg.hidden],
+            -1,
+            "norm",
+            0,
+        )],
+    );
+    let config = dir.path().join("config.json");
+    let generated: Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    let mut config_glm = hf.clone();
+    config_glm["quantization_config"] = generated["quantization_config"].clone();
+    std::fs::write(&config, serde_json::to_vec(&config_glm)?)?;
+    let checkpoint = Checkpoint::open(dir.path())?;
+    let plain = CoreInventory::from_checkpoint(cfg, &checkpoint)?;
+    let exact = CoreInventory::for_decode(cfg, &checkpoint, Policy::Exact)?;
+    let dense = CoreInventory::for_decode(cfg, &checkpoint, Policy::Int8)?;
+    assert!(plain.sign_in.is_empty() && exact.sign_in.is_empty());
+    assert_eq!(
+        plain.projections.keys().collect::<Vec<_>>(),
+        dense.projections.keys().collect::<Vec<_>>()
+    );
+    assert!(!dense.sign_in.contains_key("model.language_model.norm"));
+    Ok((exact, dense))
+}
+
+/// Every local shape of `core` on one and two cards, and the stacks of its gate/up and Q/K pairs.
+#[cfg(test)]
+fn launches(cfg: &GlmNextConfig, core: &CoreInventory) -> Result<(Vec<(usize, usize, usize)>, Vec<(usize, Vec<usize>)>)> {
     let mut shapes = vec![];
     let mut groups = vec![];
     for ranks in [1, 2] {
-        for layer in 0..2 {
-            for w in core.layer_weights(&cfg, layer, ranks, None)?[0].values() {
+        for layer in 0..cfg.layers {
+            for w in core.layer_weights(cfg, layer, ranks, None)?[0].values() {
                 shapes.push((
                     w.shape[1],
                     w.shape[0],
@@ -247,7 +263,22 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
             groups.push((4096, vec![n / ranks; 2]));
         }
     }
-    let manifest = package(&cfg, &shapes, Some((4096, 154880)), &groups)?;
+    Ok((shapes, groups))
+}
+
+#[cfg(test)]
+#[test]
+fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result<()> {
+    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
+    hf["text_config"]["vocab_size"] = json!(154880);
+    let cfg = GlmNextConfig::from_hf(&hf)?;
+    let inventory = |different: Option<&str>| {
+        let sign = |name: &str| if different.is_some_and(|suffix| name.ends_with(suffix)) { "_other" } else { "" };
+        coded_inventory(&hf, &cfg, sign, |_| "fq6")
+    };
+    let (exact_core, core) = inventory(None)?;
+    let (shapes, groups) = launches(&cfg, &core)?;
+    let manifest = package(&cfg, &[FITQ_Q4K6], &shapes, Some((4096, 154880)), &groups)?;
     // Isolate the KDA ingress so the wider dense gate/up allocation cannot
     // mask a stale QKV or missing QK reservation. V writes its own output.
     let mut kda = core.clone();
@@ -438,5 +469,181 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
             assert_eq!(plan(Request::EXACT, &broken)?, exact);
         }
     }
+    Ok(())
+}
+
+/// The codes a build adds with `CUTEAFD_FITQ_DENSE_CODES`: code, marker, bytes of 16 x 16 values.
+#[cfg(test)]
+const EXTRA_CODES: [(&str, usize, usize); 4] = {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5};
+    [
+        ("fq5p5", FITQ_Q3K5P5, 176),
+        ("fq5", FITQ_Q3K5, 160),
+        ("fq4p5", FITQ_Q3K4P5, 144),
+        ("fq4", 4, 128),
+    ]
+};
+
+/// Core and head in one code need the scratch they need in fq6, in 16 bits and in INT8, and their own programs.
+/// Matrices in several codes run beside each other, and only those of one code share an INT8 launch.
+#[cfg(test)]
+#[test]
+fn the_core_and_the_head_may_have_any_dense_code() -> Result<()> {
+    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
+    hf["text_config"]["vocab_size"] = json!(154880);
+    let cfg = GlmNextConfig::from_hf(&hf)?;
+    let charge = |core: &(CoreInventory, CoreInventory), manifest: &Value, ranks, rows, decode: Policy| {
+        CoreCharges::from_package(
+            &cfg,
+            if decode.dense() { &core.1 } else { &core.0 },
+            cfg.layers,
+            ranks,
+            None,
+            4096,
+            1,
+            rows,
+            Some(32),
+            false,
+            CorePrecision {
+                fitq_decode: decode,
+                ..CorePrecision::EXACT
+            },
+            &[188, 188],
+            manifest,
+        )
+    };
+    let fq6 = coded_inventory(&hf, &cfg, |_| "", |_| "fq6")?;
+    let (shapes, groups) = launches(&cfg, &fq6.1)?;
+    let build = |markers: &[usize]| package(&cfg, markers, &shapes, Some((4096, 154880)), &groups);
+    let default = build(&[FITQ_Q4K6, 8])?;
+    for (code, marker, tile) in EXTRA_CODES {
+        let book = Exl3Codebook::FitqF32.native_name(marker);
+        let core = coded_inventory(&hf, &cfg, |_| "", |_| code)?;
+        let manifest = build(&[marker])?;
+        for (ranks, rows, decode) in [1, 2].into_iter().flat_map(|ranks| {
+            [64, 128].into_iter().flat_map(move |rows| {
+                [Policy::Exact, Policy::Int8].map(|decode| (ranks, rows, decode))
+            })
+        }) {
+            let base = charge(&fq6, &default, ranks, rows, decode)?;
+            let charges = charge(&core, &manifest, ranks, rows, decode)?;
+            for (rank, base) in charges.ranks.iter().zip(&base.ranks) {
+                assert_eq!(rank.allocations, base.allocations, "{code} on {ranks}");
+                assert_eq!(rank.decode, base.decode, "{code} on {ranks}");
+                assert_eq!(rank.target_head, base.target_head, "{code} on {ranks}");
+                assert_eq!(rank.draft_head, base.draft_head, "{code} on {ranks}");
+                for weight in &rank.body {
+                    let [n, k] = weight.shape;
+                    assert_eq!(weight.bytes, n * k / 256 * tile + 4 * n + 2 * (n + k), "{code}: {}", weight.stem);
+                }
+            }
+            let named = charges.programs.iter().map(|name| name.replace(&format!("_{book}"), ""));
+            assert_eq!(named.collect::<Vec<_>>(), base.programs, "{code} on {ranks}");
+        }
+        // The build option, with the matrix that needs it; no other code is in the package.
+        let error = format!("{:#}", charge(&core, &default, 1, 64, Policy::Exact).unwrap_err());
+        assert!(
+            error.starts_with("model.language_model.layers.0.")
+                && error.contains(&format!("no installed dense trellis program ({book} K"))
+                && error.contains(&format!("A build with CUTEAFD_FITQ_DENSE_CODES=\"{code}\" has the programs")),
+            "{error}"
+        );
+    }
+
+    // K in another code than Q leaves no stack for either; the FFN pairs keep theirs.
+    let mixed = coded_inventory(&hf, &cfg, |_| "", |name| match name {
+        "lm_head.weight" => "fq4",
+        name if name.ends_with(".k_proj.weight") => "fq5p5",
+        name if name.contains(".mlp.") => "fq4p5",
+        _ => "fq5",
+    })?;
+    let markers = EXTRA_CODES.map(|(_, marker, _)| marker);
+    let manifest = build(&markers)?;
+    for ranks in [1, 2] {
+        let int8 = charge(&mixed, &manifest, ranks, 64, Policy::Int8)?;
+        let stacks = int8.programs.iter().filter(|name| name.contains("_a8_stack_")).collect::<Vec<_>>();
+        assert_eq!(stacks.len(), 2, "{stacks:?}");
+        assert!(stacks.iter().all(|name| name.ends_with("_fitq_q3k4p5")), "{stacks:?}");
+        for book in ["fitq_q3k5", "fitq_q3k5p5", "fitq_q3k4p5"] {
+            assert!(int8.programs.contains(&format!("dense_trellis_k6_a8_input_4096_{book}")), "{book}");
+        }
+        let exact = charge(&mixed, &manifest, ranks, 64, Policy::Exact)?;
+        assert!(exact.programs.iter().all(|name| !name.contains("_a8_")));
+        assert!(exact.programs.contains(&"dense_trellis_k6_core_k4096_n154880_s1_fitq_t4".to_owned()));
+    }
+    // A build with a part of the codes: the option names them all, so one more build is enough.
+    let error = format!("{:#}", charge(&mixed, &build(&markers[1..])?, 1, 64, Policy::Exact).unwrap_err());
+    assert!(
+        error.contains(".self_attn.k_proj: no installed")
+            && error.contains("CUTEAFD_FITQ_DENSE_CODES=\"fq4;fq4p5;fq5;fq5p5\""),
+        "{error}"
+    );
+    // Without INT8 decode programs for one code, 16 bits still run.
+    let mut manifest = manifest;
+    for policy in manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+        if policy["codebook"] == "fitq_q3k5p5" {
+            policy.as_object_mut().unwrap().retain(|key, _| !key.starts_with("a8_decode"));
+        }
+    }
+    let error = format!("{:#}", charge(&mixed, &manifest, 1, 64, Policy::Int8).unwrap_err());
+    assert!(
+        error.contains(".self_attn.k_proj: ")
+            && error.contains("CUTEAFD_FITQ_A8_DECODE=glmf")
+            && error.contains("EXL3_DECODE=exact"),
+        "{error}"
+    );
+    charge(&mixed, &manifest, 1, 64, Policy::Exact)?;
+    Ok(())
+}
+
+/// The dense programs of a real export run the core and the head in each code it has, in 16 bits and in INT8.
+#[cfg(test)]
+#[test]
+#[ignore = "requires CUTEAFD_DEPLOYMENT_TEST_PROGRAMS of an export with the GLM Flash FITQ and INT8 decode programs"]
+fn exported_programs_run_every_dense_code() -> Result<()> {
+    let path = std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
+    hf["text_config"]["vocab_size"] = json!(154880);
+    let cfg = GlmNextConfig::from_hf(&hf)?;
+    // The export has the dense programs alone: take the others' records from the fixture.
+    let others = package(&cfg, &[], &[], None, &[])?["programs"].take();
+    let programs = manifest["programs"].as_array_mut().unwrap();
+    let have = programs.iter().map(|p| p["name"].clone()).collect::<Vec<_>>();
+    programs.extend(others.as_array().unwrap().iter().filter(|p| !have.contains(&p["name"])).cloned());
+    let mut checked = 0;
+    for (code, marker) in [("fq6", FITQ_Q4K6), ("plain8", 8)]
+        .into_iter()
+        .chain(EXTRA_CODES.map(|(code, marker, _)| (code, marker)))
+    {
+        let book = Exl3Codebook::FitqF32.native_name(marker);
+        let policies = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array().unwrap();
+        if !policies.iter().any(|policy| policy["codebook"] == book) {
+            println!("{code}: not in this export");
+            continue;
+        }
+        let (exact, dense) = coded_inventory(&hf, &cfg, |_| "", |_| code)?;
+        for ranks in [1, 2] {
+            for rows in [64, 128] {
+                for (core, fitq_decode) in [(&exact, Policy::Exact), (&dense, Policy::Int8)] {
+                    let precision = CorePrecision {
+                        fitq: Policy::Int8,
+                        fitq_decode,
+                        ..CorePrecision::EXACT
+                    };
+                    let charges = CoreCharges::from_package(
+                        &cfg, core, cfg.layers, ranks, None, 4096, 1, rows, Some(32), false, precision, &[188, 188], &manifest,
+                    )
+                    .with_context(|| format!("{code} on {ranks} cards, {rows} rows, {fitq_decode:?}"))?;
+                    let stacks = charges.programs.iter().filter(|name| name.contains("_stack_") && name.contains(book)).count();
+                    // KDA QK, dense and shared gate/up; the dense pair has an input step of its own.
+                    assert_eq!(stacks, if fitq_decode.dense() { 4 } else { 0 }, "{code} on {ranks}: {:?}", charges.programs);
+                }
+            }
+        }
+        checked += 1;
+        println!("{code}: checked");
+    }
+    ensure!(checked > 0, "the export has no FITQ code");
     Ok(())
 }

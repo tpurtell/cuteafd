@@ -51,9 +51,9 @@ impl Family for GlmFlash {
         ranks: usize, attention: cuteafd_loader_placement::placement::AttentionPlacement)
         -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
         use cuteafd_loader_placement::formats::fitq2::dense_slices;
-        use crate::families::glm5_flash::core::expected;
+        use crate::families::glm5_flash::core::{expected, NATIVE_CORE_WIDTHS};
         let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-        dense_slices(view, ranks, &expected(&cfg), |stem| fitq2::split(&cfg, stem, attention)).map(Some)
+        dense_slices(view, ranks, &expected(&cfg), NATIVE_CORE_WIDTHS, |stem| fitq2::split(&cfg, stem, attention)).map(Some)
     }
 
     fn fitq2_executable_plan(&self, ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>)
@@ -609,7 +609,8 @@ impl FamilyModel for GlmFlashModel {
                 let widths = crate::families::glm5_flash::core::NATIVE_CORE_WIDTHS;
                 let bits = cuteafd_loader_io::formats::exl3_storage::core_width(bits);
                 require(widths.contains(&bits), || format!(
-                    "glm5_flash {stem}: unsupported dense core width K{bits}; shipping widths {widths:?}; add a native trellis_linear exporter program and family dispatch before loading this width"))?;
+                    "glm5_flash {stem}: unsupported dense core width K{bits}; shipping widths {}; add a native trellis_linear exporter program and family dispatch before loading this width",
+                    cuteafd_loader_placement::formats::trellis_core::shipping_widths(widths)))?;
                 let shape = self.core_shapes.get(&format!("{stem}.weight"))
                     .ok_or_else(|| format!("{stem}: outside GLM's native trellis core keep-list"))?;
                 require(operand.logical == *shape, || format!(

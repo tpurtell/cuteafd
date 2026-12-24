@@ -1454,7 +1454,7 @@ impl Qwen4Fitq2StagingPlan {
         //    partitioned by owning RTX rank.
         let expected_dense = keep_list_expected(&catalog.geometry);
         let all_dense =
-            plan_dense_staging(view, &expected_dense, 0, 1, |_| Some(CoreSplit::Whole))?;
+            plan_dense_staging(view, &expected_dense, &[6, 8], 0, 1, |_| Some(CoreSplit::Whole))?;
         ensure!(
             all_dense.len() == catalog.core_projections.len(),
             "FITQ 2.0 dense staging projection count ({}) differs from catalog ({})",
