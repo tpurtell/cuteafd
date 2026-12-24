@@ -27,8 +27,11 @@ pub struct Stacks<'a> {
 }
 
 impl Stack<'_> {
-    /// [`A8Stack::reuses_input`].
-    pub fn reuses_input(&self) -> bool { self.programs.reuses_input() }
+    /// Whether the pair can read the INT8 rows that a program for up to `capacity` rows left in the scratch
+    /// ([`A8Stack::reuses_input`]). They lie where the pair looks for them only if both have one capacity.
+    pub fn reuses_rows_of(&self, capacity: Option<usize>) -> bool {
+        self.programs.reuses_input() && capacity == Some(self.programs.max_rows())
+    }
 }
 
 impl<'a> Stacks<'a> {
@@ -96,7 +99,8 @@ pub fn launch(
 }
 
 /// The pair's rows go to the BF16 rotation plane, which is idle during INT8 decode, and from there to the two outputs.
-/// [`InputStep::Reuse`] is that of [`A8Stack::launch_from`]; only a launch of one stripe leaves its INT8 rows behind.
+/// [`InputStep::Reuse`] is that of [`A8Stack::launch_from`], for a pair that [`Stack::reuses_rows_of`] the launch before;
+/// only a launch of one stripe leaves its INT8 rows behind.
 pub fn launch_from(
     stack: &Stack<'_>,
     matrices: &[(&CoreWeights<'_>, Buffer); 2],

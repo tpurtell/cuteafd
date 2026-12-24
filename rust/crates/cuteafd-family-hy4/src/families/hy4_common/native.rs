@@ -456,8 +456,10 @@ impl<'a> Hy4NativeCore<'a> {
         };
         let [(gate, gate_out), (up, up_out)] = matrices;
         if let Some(pair) = int8.pairs.get([first.0, second.0]) {
+            // The matrix before has the row capacity of `gate`'s own program ([`Int8Decode::shares`]); the pair may differ.
+            let reuses = pair.reuses_rows_of(first.1.program.a8_decode_max_rows());
             a8_pairs::launch_from(pair, &[(first.0, gate_out), (second.0, up_out)], rows, input,
-                step(gate, held, pair.reuses_input()), scratch, stream)?;
+                step(gate, held, reuses), scratch, stream)?;
             return Ok(true);
         }
         for ((weights, projection), stem, output, before) in [(first, gate, gate_out, held), (second, up, up_out, true)] {

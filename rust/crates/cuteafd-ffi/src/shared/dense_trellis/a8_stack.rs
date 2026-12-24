@@ -259,6 +259,8 @@ impl<'a> A8Stack<'a> {
                 .ok_or(DenseTrellisError::Invalid("runtime SM count"))? })
     }
     pub fn key(&self) -> &A8StackKey { &self.key }
+    /// The rows its programs were compiled for. The places of the INT8 rows and their scales in the scratch follow it.
+    pub fn max_rows(&self) -> usize { self.max_rows }
     /// The INT8 scratch every launch needs, whatever its rows.
     pub fn scratch_bytes(&self) -> usize { self.scratch }
     /// Whether all three `*_live` twins of this stack are bound (`#1147`).
@@ -373,7 +375,8 @@ impl<'a> A8Stack<'a> {
 
     /// [`Self::launch`] with its input step chosen by the caller. For [`InputStep::Reuse`], the launch before it on
     /// `b.scratch` converted the same `rows` of `b.input` with the same signs, and nothing has written the scratch since.
-    /// The converted rows depend on nothing else: a matrix in another code leaves the same ones.
+    /// The converted rows depend on nothing else: a matrix in another code leaves the same ones. Their places depend on the
+    /// compiled row capacity, which must be [`Self::max_rows`] for that launch too.
     pub fn launch_from(&self, rows: usize, b: A8StackBuffers<'_>, step: InputStep, stream: *mut c_void) -> Result<()> {
         if matches!(step, InputStep::Reuse) && !self.reuses_input() {
             return Err(DenseTrellisError::Invalid("this stacked INT8 decode core needs an input step of its own"));
@@ -539,6 +542,7 @@ mod tests {
         let stack = A8Stack::load(&programs, key.clone(), 64).unwrap();
         assert!(A8Stack::load(&programs, key.clone(), 65).is_err());
         assert_eq!(stack.scratch_bytes(), fitq_a8_decode_scratch_bytes(64, 2048, 8192).unwrap());
+        assert_eq!((stack.max_rows(), A8Stack::load(&programs, key.clone(), 16).unwrap().max_rows()), (64, 64), "the compiled rows, not the plan's");
         let mut base = 0x1000_0000usize;
         let mut buf = |bytes: usize| {
             let b = Buffer { ptr: std::ptr::without_provenance_mut(base), bytes, device_id: 0, flags: 0 };
