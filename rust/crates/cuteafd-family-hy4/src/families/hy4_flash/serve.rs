@@ -101,7 +101,7 @@ pub struct ServeArgs {
     pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub prefill_waves: Option<u8>,
-    /// `exact` needs an attested coordinator route cap, which Hy4 does not report yet.
+    /// `exact` prefills each request alone, keeping the configured prefill waves.
     #[arg(long, value_enum, default_value = "unrestricted")]
     pub prefill_packing: crate::shared::prefill_packing::PackingMode,
     /// Optional explicit path to `exl3-hy4f-k45-mul1/rtx-tp{1,2}` package directory.
@@ -559,7 +559,6 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     ensure!(cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?.is_none(),
         "Hy4 MUL1 prefill qualification is restricted to the golden runners");
     cuteafd_core::concurrency::validate("hy4_flash", args.max_sequences as u64)?;
-    args.prefill_packing.require_unrestricted("Hy4-flash")?;
     ensure!(
         args.token_io.embed_placement == EmbedPlacement::Gpu && args.token_io.token_select == SelectPlacement::Device,
         "Hy4-flash serving requires GPU embedding and device token selection"
@@ -1201,8 +1200,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .value("speculator", if worker_args.dfly2 == Some(true) { "dfly2" } else { "off" })
                 .publish();
 
-            let backend = Hy4Backend::new(engine, served_context, unit_rows, host, &worker_args.snapshot,
-                media.preparer.is_some())?;
+            let backend = Hy4Backend::new(engine, served_context, unit_rows,
+                worker_args.prefill_packing, host, &worker_args.snapshot, media.preparer.is_some())?;
             let mut image = media.preparer.clone();
             let mut health = media.encoder.health_handle();
             backend.enable_expert_usage();
@@ -1389,7 +1388,9 @@ mod tests {
         }
         let base = ["cuteafd", "serve-hy4f", "--snapshot", "/not-opened", "--native-lib", "/not-opened.so",
             "--decode-rows", "256", "--dfly2=true", "--max-sequences", "64"];
-        for extra in [&["--attention-placement", "heads"][..], &["--split-device", "1", "--attention-placement", "context"][..]] {
+        // Both packing modes must reach decode validation before opening the checkpoint.
+        for extra in [&["--attention-placement", "heads"][..],
+            &["--split-device", "1", "--attention-placement", "context", "--prefill-packing", "exact"][..]] {
             let crate::cli::Commands::ServeHy4f(args) = crate::cli::Cli::try_parse_from(base.iter().chain(extra))?.command
                 else { anyhow::bail!("not serve-hy4f") };
             let error = super::run(args).await.unwrap_err();
@@ -1399,8 +1400,8 @@ mod tests {
     }
 
     #[test]
-    fn serve_hy4f_accepts_unrestricted_packing_and_refuses_exact_by_name() -> anyhow::Result<()> {
-        use crate::shared::prefill_packing::PackingMode;
+    fn serve_hy4f_exact_prefills_queued_requests_alone() -> anyhow::Result<()> {
+        use crate::shared::{prefill_packing::PackingMode, prefill_share::{Chunk, PrefillQueue}};
         let base = ["cuteafd", "serve-hy4f", "--snapshot", "/model", "--native-lib", "/lib.so"];
         for (extra, mode) in [(&[][..], PackingMode::Unrestricted),
             (&["--prefill-packing", "unrestricted"][..], PackingMode::Unrestricted),
@@ -1408,9 +1409,22 @@ mod tests {
             let crate::cli::Commands::ServeHy4f(args) =
                 crate::cli::Cli::try_parse_from(base.iter().chain(extra))?.command else { anyhow::bail!("not serve-hy4f") };
             assert_eq!(args.prefill_packing, mode);
-            let checked = args.prefill_packing.require_unrestricted("Hy4-flash");
-            assert_eq!(checked.is_ok(), mode == PackingMode::Unrestricted);
-            if let Err(error) = checked { assert!(error.to_string().contains("PREFILL_PACKING=exact")); }
+            let unit = usize::try_from(args.prefill()?.unit_rows)?;
+            let cap = args.prefill_packing.unattested_route_cap().unwrap_or(unit);
+            let mut queue = PrefillQueue::new(0.0);
+            queue.push(16);
+            queue.push(32);
+            let mut groups = Vec::new();
+            let finished = queue.round_packed_excluding(cap, 2, &Default::default(), |&rows| Some(rows),
+                |_, _| true, |group| {
+                    groups.push(group.len());
+                    group.iter().map(|_| Ok(Chunk::Done)).collect()
+                });
+            assert_eq!(finished.len(), 2);
+            match mode {
+                PackingMode::Unrestricted => assert_eq!(groups, [2]),
+                PackingMode::Exact => assert_eq!(groups, [1, 1]),
+            }
         }
         Ok(())
     }
@@ -1463,6 +1477,7 @@ mod tests {
     fn shared_scheduler_owns_lanes_and_typed_readiness() {
         let source = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
         assert!(source.contains("scheduler::schedule("));
+        assert!(source.contains("worker_args.prefill_packing"));
         assert!(source.contains("Checkpoint::open_view(&view)?"));
         assert!(source.contains("context::set_family(\"hy4_flash\")"));
         assert!(source.contains("shared::serve::forward_initialization("));

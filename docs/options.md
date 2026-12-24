@@ -870,8 +870,10 @@ bundled drafter enabled, its measured pool is 538,368 tokens (754,944 with the
 drafter off, same 512 MiB graph reserve and KV cap). Both clear the 262,144-token
 context floor. This layout intentionally falls short of the 2,097,152-token soft
 placement target even without the drafter; it does not add a Spark to reach it.
-`RTX_EXPERT_LAYERS=auto|all|N`,
-`PREFILL_ROWS`, `PREFILL_WAVES` (1–3), `PREFILL_PACKING=unrestricted`,
+`PREFILL_PACKING=unrestricted` (default) allows queued prompts to share a unit.
+With `PREFILL_PACKING=exact`, Hy4-flash prefills each request alone and keeps
+the configured wave count. BMS pages always prefill one request at a time.
+`RTX_EXPERT_LAYERS=auto|all|N`, `PREFILL_ROWS`, `PREFILL_WAVES` (1–3),
 `POOL_TOKENS`, `MAX_CONTEXT_TOKENS`, `CONCURRENCY`, `PREFIX_CACHE_ENTRIES`,
 `HOST_CACHE_BYTES`, `GPU_GRAPH_RESERVE` and `GRAPH_TRACE` follow the shared
 contracts. All Hy4-flash graph sites (`hy4_flash.section`) are rank-local: under
@@ -893,8 +895,8 @@ initial donor pressure and the charged hard cap are 942/946 MiB on 1 RTX
 the SWA keys). The 1 RTX and 2 RTX rows measured 0 captures, 0 evictions and 0
 eager runs over two C1..C16 passes.
 `GPU_GRAPH_RESERVE` overrides the hard cap; extra/cap overrides are not
-supported for working-set layouts. Donors are used only under pressure by default. `PREFILL_PACKING=exact` refuses at startup: Hy4
-attests no coordinator packed-route cap yet. Exact prefix restores preserve SWA ring banks, DSA
+supported for working-set layouts. Donors are used only under pressure by default.
+Exact prefix restores preserve SWA ring banks, DSA
 KV/indexer pages and the Engram rolling token tail byte-identically.
 
 ### Hy4 Serving
