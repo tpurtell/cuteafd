@@ -2047,6 +2047,9 @@ pub(super) fn preload(
         BackboneLane::placed_workspace_bytes(lib, rows)?;
     }
     IndexLane::workspace_bytes(lib, rows)?;
+    // Include the private CuTe modules in each device's pre-weight inventory.
+    #[cfg(feature = "private-top512")]
+    lib.v41_selector()?.preload()?;
     for &(k, n) in &[(5120, 1152), (1152, 5120)] {
         if ranks == 2 {
             lib.v41_fp8_matrix_plan(rows, k, n)?;

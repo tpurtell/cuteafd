@@ -26,6 +26,8 @@ pub use families::deepseek_v41::v41_candidate_blocks::V41CandidateBlocks;
 pub use families::deepseek_v41::v41_index_topk::V41IndexTopK;
 pub use families::deepseek_v41::v41_sparse_attention::{V41GroupedPrefill, V41SparseAttention, V41SparseBatch, V41SparseBatchRecipe, V41SparseSource, V41SparseWindow};
 pub use families::deepseek_v41::v41_index_scores::V41IndexScores;
+#[cfg(feature = "private-top512")]
+pub use families::deepseek_v41::v41_selection;
 pub use families::deepseek_v41::v41_kv::{V41Kv, V41KvStoreLayer, V41KvStoreLayers};
 pub use families::deepseek_v41::v41_live_rows::V41_LIVE_DECODE_SYMBOLS;
 pub use families::deepseek_v41::v41_vision::V41VisionOps;
@@ -2077,6 +2079,8 @@ impl PhysicalMemoryQuery {
 pub struct NativeLibrary {
     artifact_root: std::path::PathBuf,
     loaded_path: std::path::PathBuf,
+    #[cfg(feature = "private-top512")]
+    selector: ManuallyDrop<std::sync::OnceLock<std::result::Result<v41_selection::Module, String>>>,
     lib: ManuallyDrop<Arc<Library>>,
     /// Standalone `libcuteafd_kernels.so` path resolved once at load time
     /// (capturing `CUTEAFD_KERNELS_LIB` or sibling/base layout; never re-read mid-process).
@@ -2630,6 +2634,8 @@ impl Drop for NativeLibrary {
         // loaded; quarantine deliberately bypasses both releases so no queued
         // kernel or CUDA graph can ever outlive a dlclose.
         unsafe {
+            #[cfg(feature = "private-top512")]
+            ManuallyDrop::drop(&mut self.selector);
             ManuallyDrop::drop(&mut self.kernels_libs);
             ManuallyDrop::drop(&mut self.lib);
         }
@@ -2707,6 +2713,8 @@ impl NativeLibrary {
         Ok(Self {
             artifact_root,
             loaded_path: path,
+            #[cfg(feature = "private-top512")]
+            selector: ManuallyDrop::new(std::sync::OnceLock::new()),
             lib: ManuallyDrop::new(lib),
             kernels_resolution,
             kernels_libs: ManuallyDrop::new(Mutex::new(Vec::new())),
