@@ -310,6 +310,7 @@ elif args[0] != "run":
         assert len(calls) == 2 and calls[0][:2] == ["image", "inspect"]
         argv = calls[1]
         docker_env = dict(arg.split("=", 1) for opt, arg in zip(argv, argv[1:]) if opt == "-e")
+        assert docker_env["MKL_DOMAIN_NUM_THREADS"] == "MKL_DOMAIN_VML=1"  # #1249
         source = docker_env["CUTEAFD_SPARKINFER_SOURCE_DIR"]
         assert source == str(repo / "third_party/sparkinfer")
         assert docker_env["PYTHONPATH"].split(os.pathsep) == [
