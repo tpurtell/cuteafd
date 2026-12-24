@@ -29,6 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "python/reference"))
+from reference_precision import configure_reference_precision  # noqa: E402
 from families.mistral_large4 import model  # noqa: E402
 
 
@@ -66,8 +67,7 @@ def main():
     args = p.parse_args()
     import torch
     dtype = getattr(torch, args.dtype)
-    if dtype is torch.float32:
-        model.configure_f32()
+    precision = model.configure_f32() if dtype is torch.float32 else configure_reference_precision()
     reference, config = model.load_official(args.snapshot)
     checkpoint = model.Checkpoint(args.snapshot)
     tokens = read_tokens(args)
@@ -98,6 +98,7 @@ def main():
             logits = model.logits(outer["norm"](hidden), outer["head"], config)
             (args.out / "logits.bin").write_bytes(logits[0].float().contiguous().cpu().numpy().tobytes())
     (args.out / "meta.json").write_text(json.dumps({
+        "precision": precision,
         "family": "mistral_large4", "tokens": len(tokens), "layers": layers, "dtype": args.dtype,
         "reference": "official transformers MistralLarge4TextDecoderLayer via families/mistral_large4/model.py; "
                      "untiled, stable lower-key-id index top-k ties", **model.source_identity()}, indent=1))
