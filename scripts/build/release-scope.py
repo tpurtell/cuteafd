@@ -285,7 +285,7 @@ EXL3_CAPACITIES = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
 
 
 def fitq_slot_packages(repo, experts):
-    """The codes and the programs of each FITQ 2.0 slot package among `experts`, as the packager of the build revision
+    """The geometry, codes and programs of each FITQ 2.0 slot package among `experts`, as the packager of the build revision
     lists them. The engine never replaces a missing one with a program of another package."""
     registry = scopes_module(repo)._load_fitq_aot_registry()
     result, packager = {}, None
@@ -300,7 +300,7 @@ def fitq_slot_packages(repo, experts):
             continue
         packager = packager or expert_packager(repo)
         # Every rank width of a role has the same programs; only their options differ.
-        result[item] = dict(bits=list(menu), programs={role: [
+        result[item] = dict(geometry=geometry, bits=list(menu), programs={role: [
             f'm{capacity}' + (f'-{schedule}' if schedule else '') for capacity, schedule, _ in packager['slot_exports'](
                 geometry, 'spark' if role == 'expert' else role, 128, name, EXL3_CAPACITIES,
                 a8_decode=role == 'coordinator' and registry.fitq_slot_a8_decode(geometry, name))]
@@ -926,15 +926,26 @@ def check_fitq_package(package, metadata, contract, layouts, role):
         require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
 
 
+# What package_exl3_aot.py ships for one slot program; the engine reads all of it.
+FITQ_SLOT_PROGRAM_FILES = ('v41_exl3.json', 'trellis_lut.bin', 'libcuteafd_exl3.so',
+                           'routes/v41_exl3_routes.json', 'routes/libv41_exl3_routes.so')
+
+
 def check_fitq_slot_package(package, metadata, contract, layouts, role):
-    """Every rank of the entry has every program of the slot package."""
-    variants, files = metadata['variants'], metadata['files']
-    require(metadata.get('codebook') == 'fitq' and all(v.get('bits') == contract['bits'] for v in variants),
-            f'{package}: wrong FITQ 2.0 slot codes')
-    shipped = {v['directory'] for v in variants if all(
-        f"{v['directory']}/{library}" in files for library in ('libcuteafd_exl3.so', 'routes/libv41_exl3_routes.so'))}
-    wanted = {f'{layout}/{program}' for layout in layouts for program in contract['programs'][role]}
-    require(wanted <= shipped, f'{package}: missing FITQ 2.0 slot programs {sorted(wanted - shipped)}')
+    """Every rank of the entry has every program of the slot package, whole and for this model: another geometry of the
+    same class has the same codes and program names."""
+    require((metadata.get('geometry'), metadata.get('codebook')) == (contract['geometry'], 'fitq'),
+            f'{package}: wrong FITQ 2.0 slot geometry or codebook')
+    variants = {v['directory']: v for v in metadata['variants']}
+    wanted = [f'{layout}/{program}' for layout in layouts for program in contract['programs'][role]]
+    missing = [name for name in wanted if name not in variants]
+    require(not missing, f'{package}: missing FITQ 2.0 slot programs {missing}')
+    wrong = [name for name in wanted if (variants[name].get('fitq_abi'), variants[name].get('codebook'),
+                                         variants[name].get('bits')) != (1, 'fitq', contract['bits'])]
+    require(not wrong, f'{package}: wrong FITQ 2.0 slot ABI or codes {wrong}')
+    missing = [f'{name}/{file}' for name in wanted for file in FITQ_SLOT_PROGRAM_FILES
+               if f'{name}/{file}' not in metadata['files']]
+    require(not missing, f'{package}: missing FITQ 2.0 slot files {missing}')
 
 
 def check_default_fitq_routed_a8_decode(package, metadata, layouts):

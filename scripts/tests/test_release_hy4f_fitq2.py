@@ -1,4 +1,5 @@
 """Regular builds carry the expert programs of the Hy4-flash FITQ 2.0 package, slot class X (#1187)."""
+import ast
 import hashlib
 import importlib.util
 import json
@@ -34,6 +35,9 @@ def _entry(release, folder, config, **settings):
     return json.loads(json.dumps(entry))  # it travels to a Spark as JSON
 
 
+FILES = ("v41_exl3.json", "trellis_lut.bin", "libcuteafd_exl3.so", "routes/v41_exl3_routes.json", "routes/libv41_exl3_routes.so")
+
+
 def _package(root, item, contract, role, layouts, without=None):
     """The package as the packager leaves it, except for one program."""
     path = root / "lib/exl3" / ("exl3-" + item.replace(":exl3-", "-"))
@@ -43,8 +47,8 @@ def _package(root, item, contract, role, layouts, without=None):
             directory = f"{layout}/{program}"
             if directory == without:
                 continue
-            variants.append({"directory": directory, "bits": contract["bits"], "fitq_abi": 1})
-            for name in ("libcuteafd_exl3.so", "routes/libv41_exl3_routes.so"):
+            variants.append({"directory": directory, "bits": contract["bits"], "codebook": "fitq", "fitq_abi": 1})
+            for name in FILES:
                 file = path / directory / name
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_bytes(b"x")
@@ -89,13 +93,27 @@ def test_every_named_config_wants_every_program_of_its_experts(release, offline,
                     with pytest.raises(ValueError, match=rf"entry {config} .*{layout}/{program}\b"):
                         release.check_inventory(root, role, [alone], symbols=set())
             path, manifest = _package(root, item, contract, role, layouts)
-            for broken in (dict(variants=[{**v, "bits": v["bits"][:-1]} for v in manifest["variants"]]), dict(codebook="mul1"),
-                           dict(files={k: v for k, v in manifest["files"].items() if k != f"{layouts[-1]}/m4096-a8/libcuteafd_exl3.so"}),
-                           dict(files={k: v for k, v in manifest["files"].items() if k != f"{layouts[-1]}/m1/routes/libv41_exl3_routes.so"}),
-                           dict(fitq_abi=0)):
+
+            def refused(match, **broken):
                 path.write_text(json.dumps({**manifest, **broken}))
-                with pytest.raises(ValueError, match=f"entry {config} "):
+                with pytest.raises(ValueError, match=rf"entry {config} .*{match}"):
                     release.check_inventory(root, role, [alone], symbols=set())
+
+            # GLM Flash has the same class: the same codes and program names.
+            refused("wrong FITQ 2.0 slot geometry", geometry="glmf")
+            refused("wrong FITQ 2.0 slot geometry or codebook", codebook="mul1")
+            refused("FITQ ABI mismatch", fitq_abi=0)
+            for program in contract["programs"][role]:
+                name = f"{layouts[-1]}/{program}"
+                for file in FILES:  # each file of each program, by itself
+                    refused("missing .*" + re.escape(f"{name}/{file}"),
+                            files={k: v for k, v in manifest["files"].items() if k != f"{name}/{file}"})
+                for edit in ({"fitq_abi": 0}, {"fitq_abi": None}, {"bits": contract["bits"][:-1]}, {"codebook": "mul1"}):
+                    refused(rf"wrong FITQ 2.0 slot ABI or codes \['{name}'\]", variants=[
+                        {**v, **edit} if v["directory"] == name else v for v in manifest["variants"]])
+            refused("wrong FITQ 2.0 slot ABI", variants=[{**v, "fitq_abi": 0} for v in manifest["variants"]])
+            path.write_text(json.dumps(manifest))
+            release.check_inventory(root, role, [alone], symbols=set())
     # 16-bit decode, 16-bit and INT8 prefill; the engine decodes these experts in 16 bits (#1193).
     programs = {f"m{rows}" for rows in release.EXL3_CAPACITIES} | {f"m{rows}-a8" for rows in release.EXL3_CAPACITIES if rows > 128}
     assert seen == {(role, program) for role in ("coordinator", "expert") for program in programs}
@@ -116,6 +134,15 @@ def test_the_full_release_builds_the_package_for_every_layout_of_the_engine(rele
     engine = (ROOT / "rust/crates/cuteafd-loader-hy4/src/families/hy4_flash/fitq2/routed.rs").read_text()
     worlds = json.loads(re.search(r"SPARK_WORLDS: \[usize; \d+\] = (\[[^\]]+\])", engine)[1])
     assert counts == {f"hy4f:fitq={world}" for world in worlds} and tuple(worlds) == release.FITQ_ENGINE_WORLDS["hy4f"]
+
+
+def test_the_wanted_files_are_those_the_packager_ships(release):
+    source = ast.parse((ROOT / "python/tools/aot/package_exl3_aot.py").read_text())
+    build, = (node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "_compile_exl3_variant")
+    shipped = [name for node in ast.walk(build) if isinstance(node, (ast.Assign, ast.AugAssign))
+               and ast.unparse(node.targets[0] if isinstance(node, ast.Assign) else node.target) == "runtime_files"
+               for name in ast.literal_eval(node.value)]
+    assert sorted(shipped) == sorted(release.FITQ_SLOT_PROGRAM_FILES) == sorted(FILES)
 
 
 def test_the_wanted_capacities_are_those_of_a_regular_build(release):
