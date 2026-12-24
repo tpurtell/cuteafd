@@ -31,7 +31,7 @@ use cuteafd_loader_glm54::families::glm54::{testing, window::PAGE_ROWS, GlmLoopC
 use cuteafd_loader_io::media::{rope::{ImageSpan, RopePositions}, EncoderId, ImageFamily, ImageGrid, PreparedImage, PreprocessId, ProcessorConfig};
 use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
 use cuteafd_loader_plan::plan::MediaMode;
-use std::{collections::{BTreeMap, HashMap}, ops::Range, sync::Arc};
+use std::{collections::{BTreeMap, HashMap}, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
 
 const BEGIN: u32 = 154830;
 const IMAGE: u32 = 154854;
@@ -40,6 +40,9 @@ const END: u32 = 154831;
 const HIDDEN: usize = 16;
 const LIMITS: Limits = Limits { rows: 128, waves: 2, logit_rows: 64 };
 const PAGES: usize = 64;
+
+/// Bytes of an image token's embedding.
+const ROW: usize = 2 * 6144;
 
 /// An image of `h` x `w` tokens. The tower is a stand-in, so its pixels are empty and `id` tells it apart.
 fn picture(id: u8, h: u32, w: u32) -> Arc<PreparedImage> {
@@ -366,49 +369,95 @@ fn mistakes_in_positions_and_rows_are_noticed() {
     }
 }
 
-/// Random values of size 1/32 to 1/16 in the tower of the package in `dir`, which holds zeros.
-fn fill_tower(dir: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::FileExt;
-    let file = std::fs::File::options().read(true).write(true).open(dir.join("model.safetensors"))?;
-    let (tensors, base) = testing::header(&file)?;
-    // A prime number of values, so that no two rows of a matrix are equal.
-    let values = (0..1_048_573u64).flat_map(|n| {
-        let x = (n + 1).wrapping_mul(0x9e3779b97f4a7c15);
-        let x = (x ^ x >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
-        ((x >> 48) as u16 & 0x807f | 0x3d00).to_le_bytes()
-    }).collect::<Vec<_>>();
-    let mut filled = 0;
-    for (name, tensor) in tensors.as_object().context("no tensors")?.iter().filter(|(name, _)| name.starts_with("model.visual.")) {
-        ensure!(tensor["dtype"] == "BF16", "{name}: {tensor}");
+/// Copies the tower that the comparison with the official code used (random weights) into the package in `dir`.
+fn fill_tower(dir: &Path, tower: &Path) -> Result<()> {
+    let (source, target) = (File::open(tower)?, File::options().read(true).write(true).open(dir.join("model.safetensors"))?);
+    let ((from, first), (to, base)) = (testing::header(&source)?, testing::header(&target)?);
+    let place = |tensor: &serde_json::Value| -> Result<Range<u64>> {
+        ensure!(tensor["dtype"] == "BF16", "{tensor}");
         let at = |n: usize| tensor["data_offsets"][n].as_u64().context("offset");
-        let (mut start, end) = (base + at(0)?, base + at(1)?);
-        while start < end {
-            let part = values.len().min((end - start) as usize);
-            file.write_all_at(&values[..part], start)?;
-            start += part as u64;
-        }
+        Ok(at(0)?..at(1)?)
+    };
+    let mut filled = 0;
+    for (name, tensor) in to.as_object().context("no tensors")?.iter().filter(|(name, _)| name.starts_with("model.visual.")) {
+        ensure!(tensor["shape"] == from[name]["shape"], "{name}: {tensor} and {}", from[name]);
+        let (from, to) = (place(&from[name])?, place(tensor)?);
+        let mut bytes = vec![0; (from.end - from.start) as usize];
+        source.read_exact_at(&mut bytes, first + from.start)?;
+        target.write_all_at(&bytes, base + to.start)?;
         filled += 1;
     }
-    ensure!(filled == 347, "the tower has {filled} tensors");
+    ensure!(filled == 347 && filled == from.as_object().context("no tower")?.len(), "the tower has {filled} tensors");
     Ok(())
 }
 
-/// The tower starts from a package where the memory plan puts it, in exactly the memory planned for it, and encodes the
-/// largest image. What it calculates is checked by the comparison with the official code.
-#[test]
-#[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB and one CUDA GPU"]
-fn the_tower_starts_as_planned() -> Result<()> {
-    let deployment = Deployment::new(1, MediaMode::Rtx(None))?;
-    fill_tower(&deployment.model())?;
-    // The file of the official checkpoint. The package's writer has only the tensors.
-    std::fs::write(deployment.model().join("processor_config.json"), include_str!("../../../../cuteafd-loader-glm54/tests/a546af7b-processor_config.json"))?;
-    let view = CheckpointView::select(&deployment.model(), CoreView::Original)?;
-    // What the start reads from the package, before a card is needed.
+/// The largest distance of a row from the reference's, relative to the reference's row. Both are BF16.
+fn worst_row(rows: &[u8], reference: &[u8]) -> f64 {
+    let value = |b: &[u8]| f64::from(f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16));
+    rows.chunks_exact(ROW).zip(reference.chunks_exact(ROW)).map(|(row, wanted)| {
+        let (mut error, mut size) = (0.0, 0.0);
+        for (a, b) in row.chunks_exact(2).zip(wanted.chunks_exact(2)) {
+            error += (value(a) - value(b)).powi(2);
+            size += value(b).powi(2);
+        }
+        (error / size).sqrt()
+    }).fold(0.0, |worst, row| if row <= worst { worst } else { row })
+}
+
+/// Completes the package in `dir` with the processor's file of zai-org/GLM-5.4-BF16 at a546af7b, whose `config.json` it already
+/// has, and reads everything that the tower's start and a request with an image need from it without a card.
+fn package_for_images(dir: &Path) -> Result<(CheckpointView, GlmLoopConfig)> {
+    std::fs::write(dir.join("processor_config.json"), include_str!("../../../../cuteafd-loader-glm54/tests/a546af7b-processor_config.json"))?;
+    let view = CheckpointView::select(dir, CoreView::Original)?;
+    let cfg = GlmLoopConfig::from_hf(&view.config()?)?;
     let processor = ProcessorConfig::from_snapshot(view.snapshot(), ImageFamily::Glm54)?;
-    ensure!(processor.max_image_tokens == 8000);
-    crate::shared::vision::TowerSpec::from_snapshot(view.snapshot(), processor.max_image_tokens)?;
-    Glm54Images::from_config(&view.config()?, 154880)?;
-    let path = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
+    ensure!(processor.max_image_tokens == 8000 && cfg.vocab_size == 154880);
+    let tower = crate::shared::vision::TowerSpec::from_snapshot(view.snapshot(), processor.max_image_tokens)?;
+    ensure!(tower.native.output_width as usize == cfg.hidden && tower.native.max_tokens == 8000);
+    let images = super::media::images(&view, cfg.vocab_size)?;
+    let (prompt, media, _) = images.prepare(request(&[picture(1, 5, 9)]), vec![9, BEGIN, IMAGE, END, 9], 4096)?;
+    ensure!((media.spans()[0].start, media.spans()[0].len, prompt.tokens.len()) == (2, 45, 49));
+    Ok((view, cfg))
+}
+
+/// With the configuration of the real checkpoint. `BEGIN`, `IMAGE` and `END` are the ids of `<|begin_of_image|>`, `<|image|>` and
+/// `<|end_of_image|>` in its tokenizer.json.
+#[test]
+fn a_package_has_what_images_need() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    testing::write(dir.path(), |_| {});
+    let (view, cfg) = package_for_images(dir.path())?;
+    let ids = [cfg.media.image_start, cfg.media.image, cfg.media.image_end];
+    ensure!(ids == [BEGIN, IMAGE, END], "the image tokens are {ids:?}");
+    // A vocabulary without them, and a package without the processor's file.
+    ensure!(super::media::images(&view, 4096).is_err());
+    std::fs::remove_file(dir.path().join("processor_config.json"))?;
+    ensure!(ProcessorConfig::from_snapshot(view.snapshot(), ImageFamily::Glm54).is_err());
+    Ok(())
+}
+
+/// The tower starts from a package where the memory plan puts it, in exactly the memory planned for it, and encodes four images
+/// of one request, among them the largest. Two of them give the rows that passed against the official code.
+#[test]
+#[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB, CUTEAFD_GLM54_SMALL (glm54-mini) and one CUDA GPU"]
+fn the_tower_starts_as_planned() -> Result<()> {
+    let mut deployment = Deployment::new(1, MediaMode::Rtx(None))?;
+    let folder = PathBuf::from(std::env::var("CUTEAFD_GLM54_SMALL")?).join("tower");
+    fill_tower(&deployment.model(), &folder.join("tower.safetensors"))?;
+    let (view, cfg) = package_for_images(&deployment.model())?;
+    // The small model's vocabulary does not have the image tokens of the package's configuration.
+    deployment.inputs.cfg = cfg;
+    let compared = |id: u8, h: u32, w: u32| -> Result<(Arc<PreparedImage>, Vec<u8>)> {
+        let (tokens, mut image) = (h * w, Arc::unwrap_or_clone(picture(id, h, w)));
+        let (rgb, rows) = (std::fs::read(folder.join(format!("{tokens}.rgb8")))?, std::fs::read(folder.join(format!("{tokens}.bf16")))?);
+        ensure!((rgb.len(), rows.len()) == (image.rgb8.len(), tokens as usize * ROW), "files of the image with {tokens} tokens");
+        image.rgb8 = rgb.into();
+        Ok((Arc::new(image), rows))
+    };
+    let ((large, large_rows), (small, small_rows)) = (compared(1, 80, 100)?, compared(4, 11, 17)?);
+    // The two in the middle differ only in their shape.
+    let pictures = [large, picture(2, 5, 9), picture(3, 9, 5), small];
+    let path = PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
     // SAFETY: a library of our own build.
     let library = unsafe { NativeLibrary::load(&path)? };
     library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
@@ -416,27 +465,43 @@ fn the_tower_starts_as_planned() -> Result<()> {
     ensure!(vision.preparer.as_ref().is_some_and(|preparer| preparer.config().max_image_tokens == 8000));
     vision.push.commit()?;
     ensure!(vision.admission.encoder().available());
-    // The last two differ only in their shape.
-    let pictures = [picture(1, 80, 100), picture(2, 5, 9), picture(3, 9, 5)];
-    let (prompt, media, jobs) = vision.images.prepare(request(&pictures), [BEGIN, IMAGE, END].repeat(3), 1 << 20)?;
+    let (prompt, media, jobs) = vision.images.prepare(request(&pictures), [BEGIN, IMAGE, END].repeat(4), 1 << 20)?;
     let len = prompt.tokens.len();
     vision.admission.enqueue(MediaWaiter::new(prompt, media, jobs, 0)?).map_err(|(_, error)| error)?;
+    let started = Instant::now();
     let ready = loop {
         match vision.admission.poll(|_| false) {
             MediaPoll::Ready(ready) => break ready,
-            MediaPoll::Pending => std::thread::sleep(std::time::Duration::from_millis(5)),
+            MediaPoll::Pending => {
+                ensure!(started.elapsed() < Duration::from_secs(60), "the encoder has not finished four images within 60 s");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             MediaPoll::Failed(_, error) => return Err(error.into()),
             MediaPoll::Empty => anyhow::bail!("the request is gone"),
         }
     };
     let mut chunk = MediaChunk::default();
     ready.media().write_chunk(0, len, &mut chunk)?;
-    ensure!(chunk.indices.len() == 8090 && chunk.features.len() == 8090 * 2 * 6144);
-    let finite = |bytes: &[u8]| bytes.chunks_exact(2).all(|value| u16::from_le_bytes([value[0], value[1]]) & 0x7f80 != 0x7f80);
-    ensure!(finite(&chunk.features) && chunk.features.iter().any(|&byte| byte != 0));
-    let rows = chunk.features.chunks_exact(2 * 6144).collect::<Vec<_>>();
-    ensure!(rows[8000..8045] != rows[8045..]);
-    println!("RESULT the tower started as planned and encoded 8000, 45 and 45 rows");
+    ensure!(chunk.indices.len() == 8277 && chunk.features.len() == 8277 * ROW);
+    let mut rest = &chunk.features[..];
+    let rows = [8000, 45, 45, 187].map(|count| rest.split_off(..count * ROW).expect("counted above"));
+    for (n, rows) in rows.iter().enumerate() {
+        let values = || rows.chunks_exact(2).map(|value| u16::from_le_bytes([value[0], value[1]]) & 0x7fff);
+        ensure!(values().all(|value| value < 0x7f80), "image {n} has values that are not finite");
+        ensure!(values().any(|value| value != 0), "image {n} is all zeros");
+    }
+    ensure!(rows[1] != rows[2]);
+    for (rows, wanted) in [(rows[0], &large_rows), (rows[3], &small_rows)] {
+        let (count, worst) = (rows.len() / ROW, worst_row(rows, wanted));
+        println!("{count} rows: the worst is {worst:.6} off, the same bits: {}", rows == &wanted[..]);
+        ensure!(worst < 0.01, "a row of the image with {count} tokens is {worst} off");
+        // One row late, and one row missing.
+        ensure!(worst_row(&rows[ROW..], wanted) > 0.1, "the rows of the image with {count} tokens hardly differ");
+        let mut missing = rows.to_vec();
+        missing[(count - 1) * ROW..].fill(0);
+        ensure!(worst_row(&missing, wanted) > 0.1);
+    }
+    println!("RESULT the tower started as planned and encoded 8000, 45, 45 and 187 rows");
     Ok(())
 }
 

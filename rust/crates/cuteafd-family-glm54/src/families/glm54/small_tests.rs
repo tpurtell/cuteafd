@@ -1,7 +1,7 @@
 //! A small GLM-5.4 with random weights on one card, compared with the reference of #1211 after every logical layer.
 //! The kernels run at their real widths; the experts are a stand-in that both sides compute.
 use super::{
-    engine::{Engine, ExpertCall, Part, Plan, StepHost},
+    engine::{Engine, ExpertCall, Gpu, Part, Plan, StepHost},
     memory::row_bytes,
     prefix::{Placement, Prefix},
     schedule::Buf,
@@ -372,26 +372,49 @@ impl Model<'_> {
         let other = Prompt::text(prompt.tokens.iter().map(|token| 16 + (token + 1) % 4000).collect());
         self.rest(source, at, &Prompt { unit: prompt.unit, ..other })?;
 
-        let mut go_on = |prompt: &Prompt| -> Result<Run> {
+        let (pages, cache) = (prompt.tokens.len().div_ceil(PAGE), self.engine.gpus[0].cache.clone());
+        let window = cache.layout.looped.clone().map(|bank| {
+            let (ids, page) = (cache.layout.window_ids(), cache.layout.page_bytes);
+            view(cache.records(), cache.layout.bank(bank).start + ids.start * page, ids.len() * page)
+        }).collect::<Result<Vec<_>>>()?;
+        let mut go_on = |prompt: &Prompt, fault: Option<Fault>| -> Result<Run> {
             self.window.release(warm)?;
+            // Slot `warm` has held these very rows before. Nothing of them may be left, and no window page is needed any more.
+            let history = self.pages(warm).into_iter().take(pages).flat_map(|page| prefix.page_segments(page))
+                .map(|part| Buffer { ptr: part.addr as *mut c_void, bytes: part.bytes, ..cache.records() }).chain(window.iter().copied()).collect::<Vec<_>>();
+            self.engine.drain()?;
+            prefix.drain().map_err(failed)?;
+            poison(self.engine.lead(), &history)?;
             let mut placement = Placement { slot: warm, pages: self.pages(warm), ..Default::default() };
             std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
             // The cache would share the full pages. Copying them all is the same for the reader.
             for (n, (from, to)) in self.pages(source).into_iter().zip(self.pages(warm)).take(at.div_ceil(PAGE)).enumerate() {
+                if n == 0 && fault == Some(Fault::FirstPage) { continue; }
                 prefix.copy_rows(TailCopy { from, to, rows: PAGE.min(at - n * PAGE), owner: None }).map_err(failed)?;
             }
             prefix.restore(Some(MarkSlot(0)), &mut placement, at).map_err(failed)?;
             std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
-            self.rest(warm, at, prompt)
+            ensure!((placement.len, self.window.len(warm)?) == (at, at), "restored to row {} and a window at {}", placement.len, self.window.len(warm)?);
+            if fault == Some(Fault::Window) {
+                prefix.drain().map_err(failed)?;
+                poison(self.engine.lead(), &window)?;
+            }
+            self.rest(warm, placement.len, prompt)
         };
-        let run = go_on(prompt)?;
-        if !prompt.gives_bits() { return Ok(()); }
-        for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
-        ensure!(run.logits == plain.logits, "other logits");
-        // The same with the positions of text, to know that a mistake would show.
-        let mistaken = go_on(&Prompt { tokens: prompt.tokens.clone(), rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(),
-            features: prompt.media.features.clone(), ..Default::default() }, unit: prompt.unit, snapshots: Vec::new() })?;
-        ensure!(mistaken.logits != plain.logits, "the positions change nothing");
+        let same = |run: &Run| -> Result<()> {
+            for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
+            ensure!(run.logits == plain.logits, "other logits");
+            Ok(())
+        };
+        let run = go_on(prompt, None)?;
+        if prompt.gives_bits() { same(&run)?; }
+        // Each of these must show, or the comparison above proves nothing.
+        let flat = Prompt { rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(), features: prompt.media.features.clone(),
+            ..Default::default() }, unit: prompt.unit, ..Prompt::text(prompt.tokens.clone()) };
+        for (what, prompt, fault) in [("the positions of text", &flat, None), ("no copy of the first page", prompt, Some(Fault::FirstPage)), ("no window", prompt, Some(Fault::Window))] {
+            let run = go_on(prompt, fault).with_context(|| format!("with {what}"))?;
+            ensure!(!prompt.gives_bits() || same(&run).is_err(), "with {what} everything is the same");
+        }
         Ok(())
     }
 
@@ -422,6 +445,16 @@ impl Model<'_> {
         }
         self.window.commit(slot, rows.end)
     }
+}
+
+/// What a request finds that goes on from a snapshot nobody has copied completely.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault { FirstPage, Window }
+
+/// Large finite numbers in every format. Nothing that reads or writes the parts may be queued any more.
+fn poison(gpu: &Gpu<'_>, parts: &[Buffer]) -> Result<()> {
+    let device = gpu.stream.device;
+    device.run(|| parts.iter().try_for_each(|&part| device.library.copy_h2d(part, &vec![0x5a; part.bytes])))
 }
 
 /// The arena of the first prefill slot.
