@@ -7,6 +7,7 @@ use super::{
     programs::{Bound, Rank, Route},
     projections::{Live, Projections},
     schedule::{Buf, Heads, Join, Op, Phase, Schedule, Shape, Swap, Turns},
+    selection::{self, Selections},
     tables::{Gathered, Layout, Span, StepTables},
     weights::{matrix_shape, router_bias, Weights},
     window::WindowPool,
@@ -16,6 +17,7 @@ use crate::shared::{
     memory::{device::{Allocation, Device, Stream}, weight_arena::{DeviceArena, DeviceWeightArena}, Tag},
     peer_split::{context::ContextExchange, terminal_sequence, PeerExchange, RankDevice, TerminalOwner, DIRECT},
     prefix::view,
+    selection_dump::{self, SelectionDump},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{coordinator_programs::scored_decode, memory_layout::{arena_class, ArenaTag}};
@@ -26,7 +28,7 @@ use cuteafd_loader_glm54::families::glm54::{
 use cuteafd_loader_io::media::rope::mrope_axes;
 use cuteafd_loader_placement::{placement::{graph_reserve::Resolved, planner::SM120_ALLOCATION_GRANULARITY_BYTES},
     serving_capacity::decode_graph_buckets::{effective_zero_waste_row_buckets, zero_waste_row_bucket}};
-use std::{cell::RefCell, ffi::c_void, ops::Range, rc::Rc};
+use std::{cell::RefCell, ffi::c_void, ops::Range, rc::Rc, sync::Arc};
 
 /// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8. A looped layer's experts are
 /// called once per cycle: weights go by `physical`, everything that belongs to the call by `logical`.
@@ -155,6 +157,8 @@ pub struct Exchange<'a> {
 pub struct Engine<'a> {
     /// First: it holds addresses of everything below.
     pub graphs: Option<Graphs<'a>>,
+    /// Writes the lists of selected tokens to files. None: nothing is read back.
+    pub(super) selections: Option<Selections>,
     pub cfg: GlmLoopConfig,
     pub lists: Lists,
     pub layout: Layout,
@@ -248,7 +252,7 @@ impl<'a> Engine<'a> {
             let words = match (halves.abort_word(0)?, halves.abort_word(1)?) { (Some(a), Some(b)) => [a, b], _ => bail!("no abort words") };
             Ok(Exchange { attention: ContextExchange::new(library, ranks, &buffers, Some(words))?, halves })
         }).transpose()?;
-        Ok(Self { graphs: None, cfg, lists, layout, prefill_rows: plan.prefill_rows, decode_route, exchange, gpus })
+        Ok(Self { graphs: None, selections: None, cfg, lists, layout, prefill_rows: plan.prefill_rows, decode_route, exchange, gpus })
     }
 
     /// Everything allocated for it.
@@ -316,11 +320,44 @@ impl<'a> Engine<'a> {
     pub fn record_graphs(&mut self, reserves: &[Resolved]) -> Result<()> {
         ensure!(!self.cfg.kv_cache.is_bms(), "GLM-5.4 decodes without graphs with {} KV: DECODE_GRAPHS=off", self.cfg.kv_cache);
         ensure!(self.graphs.is_none() && reserves.len() == self.gpus.len(), "graphs for {} GPUs, or twice", reserves.len());
+        if self.selections.is_some() { return Err(selection::no_graphs()); }
         self.graphs = Some(Graphs::new(self.gpus.iter().map(|gpu| &*gpu.stream), reserves, &self.lists.decode)?);
         if crate::shared::decode_graph::prewarm_enabled() {
             for bucket in effective_zero_waste_row_buckets(self.layout.decode_rows) { self.warm(bucket)?; }
         }
         Ok(())
+    }
+
+    /// Records from now on which tokens the attention of every step and unit reads.
+    pub fn attach_selection_dump(&mut self, dump: Arc<SelectionDump>) -> Result<()> {
+        if self.graphs.is_some() { return Err(selection::no_graphs()); }
+        self.selections = Some(Selections::new(dump, &LayerPlan::new(&self.cfg), &self.lists)?);
+        Ok(())
+    }
+
+    /// Reads back the list that launch `at` has just used, if it is one to record. Both GPUs have queued that launch, and with it
+    /// everything that either waits for.
+    fn record_selection(&self, selections: &Selections, frame: &Frame, at: usize) -> Result<()> {
+        let prefill = frame.route == Route::Prefill;
+        let Some(point) = (if prefill { &selections.prefill } else { &selections.decode }).get(&at) else { return Ok(()) };
+        let width = super::memory::row_bytes(&self.cfg, point.indices, self.gpus.len()).context("lists without a row")? / 4;
+        // A prefill unit on two GPUs reads its pages from the staging buffer, at the same places on both.
+        let first_window = match &self.lead().half { Some(half) if prefill => half.staging_pages, _ => self.layout.first_window_page() };
+        let slots = selection::Slots { width, first_window, shared: self.gpus.len() == 2 && !prefill };
+        let live = frame.tables[0].live;
+        let positions = frame.tables[0].positions[..live].iter().map(|&position| position as u64).collect::<Vec<_>>();
+        selection_dump::record(Some(&selections.dump), point.logical, point.layout(width), &positions, || {
+            self.drain()?;
+            let read = self.gpus.iter().map(|gpu| {
+                let read = |buf, values: usize| {
+                    let mut out = vec![0; values * 4];
+                    gpu.stream.copy_d2h(&mut out, view(self.buffer(gpu.rank.gpu, frame.wave, buf)?, 0, values * 4)?)?;
+                    Ok::<_, anyhow::Error>(selection_dump::i32s(&out))
+                };
+                Ok(selection::Read { indices: read(point.indices, live * width)?, lengths: read(point.lengths, live)? })
+            }).collect::<Result<Vec<_>>>()?;
+            selection::rows(&frame.tables, &read, slots, point.second, |position| selections.dump.wants([position]))
+        }).with_context(|| format!("the selection of GLM-5.4's logical layer {}", point.logical))
     }
 
     /// Makes the graphs of `rows` rows of sequences whose page table has its smallest width, without running anything.
@@ -395,6 +432,11 @@ impl<'a> Engine<'a> {
         Ok(frame)
     }
 
+    #[cfg(test)]
+    pub(super) fn tables<'f>(&self, frame: &'f Frame, gpu: usize) -> &'f StepTables { &frame.tables[gpu] }
+    #[cfg(test)]
+    pub(super) fn wave(&self, frame: &Frame) -> usize { frame.wave }
+
     /// The list of a frame.
     pub fn list(&self, frame: &Frame) -> &Schedule { if frame.route == Route::Prefill { &self.lists.prefill } else { &self.lists.decode } }
 
@@ -430,6 +472,7 @@ impl<'a> Engine<'a> {
                 gpu.stream.device.run(|| self.launch(gpu, frame, op, host))
                     .with_context(|| format!("GLM-5.4 launch {at} on GPU {}: {op:?}", gpu.rank.gpu))?;
             }
+            if let Some(selections) = &self.selections { self.record_selection(selections, frame, at)?; }
         }
         Ok(())
     }

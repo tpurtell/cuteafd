@@ -9,7 +9,8 @@
 //! pooled key groups, compressed rows or 128-token blocks), ascending and
 //! `-1` padded. Rows whose engine position is below
 //! `CUTEAFD_DIAG_SELECTION_DUMP_FROM` (default `0`) are dropped before the
-//! readback decision, so a run can skip a warm prefix.
+//! readback decision, so a run can skip a warm prefix. GLM-5.4 records its
+//! prefill units too, and names layers by logical layer.
 //!
 //! Unlike `CUTEAFD_KIMI_DSA_DUMP` (golden windows, one record per position),
 //! this writer is append-only: agentic sessions re-run positions after a
@@ -45,7 +46,8 @@ pub struct Layout {
     pub unit_tokens: u32,
     pub source: usize,
     /// Independently selecting KV heads folded into each id as
-    /// `unit * heads + head` (1: one selection shared by every head).
+    /// `unit * heads + head` (1: one selection shared by every head). GLM-5.4's
+    /// second pass folds its two key banks in the same way.
     pub heads: u32,
 }
 

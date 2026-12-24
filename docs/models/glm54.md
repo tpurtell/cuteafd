@@ -120,6 +120,46 @@ second. It needs no reference; how good the answers are is the fidelity bench's 
 A prompt that is cut into other prefill units can differ in the last bits, because INT8 prefill rounds differently in
 units of another size. The check reports that and doesn't fail.
 
+## Which tokens the index selects
+
+Only prompts of more than 2,048 tokens choose. A wrong choice in the second pass hardly moves the answers: with a test
+prompt of 3,177 tokens it changes the log probabilities by at most 0.13, which is what rounding does as well. So the
+server can write its lists to files, and a script compares them with the reference's:
+
+```bash
+CUTEAFD_DIAG_SELECTION_DUMP=/abs/empty/dir CUTEAFD_DIAG_SELECTION_DUMP_FROM=2048 ./run.sh --wip SLOT   # mount the folder
+scripts/bench/glm54_selection_compare.py compare /abs/empty/dir REFERENCE.npz LIMITS.json
+```
+
+[options.md](../options.md) says what the files hold. The variable is off by default, and then nothing is read back and
+nothing allocated. It needs `DECODE_GRAPHS=off`, the default, and works on one card and on two, in prefill and in decode,
+with drafts on. Send one request at a time, because the files don't say whose row it is.
+
+The script checks three things for every row that has to choose:
+
+- A list of the first pass, and of the layers in front of the loop and behind it, is the reference's, up to rounding. The
+  reference's scores come from `python/reference/families/glm54/selection.py`, on the CPU.
+- A list of the second pass is exactly the one that the first pass has selected for this layer, and the last 128 rows.
+  This needs no reference.
+- All 49 files are there, each with the right source, and every row is in each of them.
+
+**What rounding explains.** The server keeps the index's keys and queries in FP8, so its scores differ a little, and
+tokens next to the cut change places. The limits come from the reference alone, before any server has written a list: it
+ran with FP8 keys and queries as the server has them, and with 0.5 to 1% noise on the inputs of the INT8 matrices and 3 to 4%
+on the FP8 keys and values. Misses are counted against those of a list drawn by chance, because just past 2,048 tokens
+all lists are nearly the same. For the test prompt (1,132 rows, three layers with weights):
+
+| List | Matching tokens, all rows | Worst row | Misses against chance, all rows | Worst row |
+| --- | --- | --- | --- | --- |
+| The reference with the server's rounding | 98.5 to 99.3% | 94.9% | 0.03 to 0.07 | 0.20 |
+| Allowed (twice that) | | | 0.15 | 0.39 |
+| List of the row before, of another layer, or one token off | 79.6 to 80.4% | 58.6% | 0.98 to 1.00 | |
+
+One wrong row is noticed from about position 2,115 on; between 2,048 and there only many of them are.
+
+**Status, 2026-12-25:** tested on the CPU only, with the real engine on stand-in kernels: one card with `fp8` and `i4m` KV, two
+cards with `fp8`. No server has written its lists yet.
+
 ## What has run on hardware
 
 As of 2026-12-24:
