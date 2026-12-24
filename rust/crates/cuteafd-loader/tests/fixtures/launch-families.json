@@ -7014,7 +7014,7 @@
     "quant_method": "fitq",
     "version": "2.0",
     "tile_order": "input_major",
-    "manifest": "fitq2.json"
+    "manifest": "fitq_manifest.json"
    }
   },
   "line": "glm54 glm_loop 3 77"
