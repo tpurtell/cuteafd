@@ -13,6 +13,7 @@ members = [
   "crates/cuteafd-family-ernie55-flash",
   "crates/cuteafd-family-glm5",
   "crates/cuteafd-family-glm5-flash",
+  "crates/cuteafd-family-glm54",
   "crates/cuteafd-family-hy4",
   "crates/cuteafd-family-inkling2",
   "crates/cuteafd-family-kimi-k3",
@@ -40,6 +41,7 @@ members = [
   "crates/cuteafd-loader-step5",
   "crates/cuteafd-loader-mimo-v2",
   "crates/cuteafd-loader-glm5-flash",
+  "crates/cuteafd-loader-glm54",
   "crates/cuteafd-loader-minimax-m3",
   "crates/cuteafd-loader-ernie55-flash",
   "crates/cuteafd-loader-muse-glimmer",
@@ -136,6 +138,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.test.package.cuteafd-loader-glm5-flash]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-glm54]
 opt-level = 2
 
 [profile.test.package.cuteafd-loader-minimax-m3]

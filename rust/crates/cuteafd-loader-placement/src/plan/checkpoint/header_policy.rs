@@ -15,6 +15,7 @@ use crate::plan::names::indexed;
 pub enum HeaderFamily {
     Glm5,
     Glm5Flash,
+    Glm54,
     Qwen4Moe,
     Step5,
     Kimi,
@@ -93,6 +94,9 @@ pub fn detect_header_family(config: &Value) -> Option<HeaderFamily> {
     }
     if has_arch(config, "Glm5NextForConditionalGeneration") {
         return Some(HeaderFamily::Glm5Flash);
+    }
+    if model_type(config) == Some("glm_loop") {
+        return Some(HeaderFamily::Glm54);
     }
     if has_arch(config, "Qwen4MoeForConditionalGeneration") {
         return Some(HeaderFamily::Qwen4Moe);
@@ -323,6 +327,7 @@ pub fn lm_head_stems(config: &Value) -> Option<&'static [&'static str]> {
         || model_type(config) == Some("qwen3_5")
         || has_arch(config, "Lfm3ForCausalLM")
         || model_type(config) == Some("lfm3")
+        || model_type(config) == Some("glm_loop")
         || model_type(config) == Some("muse_glimmer")
         || has_arch(config, "Step5ForConditionalGeneration")
         || has_arch(config, "Step5ForCausalLM")
@@ -383,6 +388,7 @@ pub fn detect_family_id(config: &Value) -> Option<&'static str> {
     if has_arch(config, "DeepseekV4ForCausalLM") { return Some("deepseek_v4"); }
     if has_arch(config, "GlmMoeDsaForCausalLM") { return Some("glm5"); }
     if has_arch(config, "Glm5NextForConditionalGeneration") { return Some("glm5_flash"); }
+    if model_type(config) == Some("glm_loop") { return Some("glm54"); }
     if has_arch(config, "MiMoV2FlashForCausalLM")
         || has_arch(config, "MiMoV2ForCausalLM")
         || has_arch(config, "MiMoV2ProForCausalLM")
@@ -619,6 +625,7 @@ pub fn fitq2_forms(config: &Value) -> Forms {
         Some(HeaderFamily::Hy4Flash) => {
             Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit.") }
         }
+        Some(HeaderFamily::Glm54) => Forms { int8row_embedding: true, ..Forms::default() },
         _ => Forms::default(),
     }
 }

@@ -42,6 +42,7 @@ cuteafd-family-ergo = { path = "../cuteafd-family-ergo" }
 cuteafd-family-ernie55-flash = { path = "../cuteafd-family-ernie55-flash" }
 cuteafd-family-glm5 = { path = "../cuteafd-family-glm5" }
 cuteafd-family-glm5-flash = { path = "../cuteafd-family-glm5-flash" }
+cuteafd-family-glm54 = { path = "../cuteafd-family-glm54" }
 cuteafd-family-hy4 = { path = "../cuteafd-family-hy4" }
 cuteafd-family-inkling2 = { path = "../cuteafd-family-inkling2" }
 cuteafd-family-kimi-k3 = { path = "../cuteafd-family-kimi-k3" }

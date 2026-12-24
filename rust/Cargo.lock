@@ -782,6 +782,7 @@ dependencies = [
  "cuteafd-family-ernie55-flash",
  "cuteafd-family-glm5",
  "cuteafd-family-glm5-flash",
+ "cuteafd-family-glm54",
  "cuteafd-family-hy4",
  "cuteafd-family-inkling2",
  "cuteafd-family-kimi-k3",
@@ -1129,6 +1130,34 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "cuteafd-family-glm54"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "cuteafd-api",
+ "cuteafd-bench",
+ "cuteafd-core",
+ "cuteafd-daemon-shared",
+ "cuteafd-engine",
+ "cuteafd-ffi",
+ "cuteafd-hostcache",
+ "cuteafd-loader-glm54",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -1666,6 +1695,7 @@ dependencies = [
  "cuteafd-loader-ernie55-flash",
  "cuteafd-loader-glm5",
  "cuteafd-loader-glm5-flash",
+ "cuteafd-loader-glm54",
  "cuteafd-loader-hy4",
  "cuteafd-loader-inkling2",
  "cuteafd-loader-io",
@@ -1792,6 +1822,21 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-glm54"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

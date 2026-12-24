@@ -14,6 +14,7 @@ test-support = [
     "cuteafd-loader-ergo/test-support",
     "cuteafd-loader-glm5/test-support",
     "cuteafd-loader-glm5-flash/test-support",
+    "cuteafd-loader-glm54/test-support",
     "cuteafd-loader-inkling2/test-support",
     "cuteafd-loader-kimi-k3/test-support",
     "cuteafd-loader-lfm3/test-support",
@@ -44,6 +45,7 @@ cuteafd-loader-ergo = { path = "../cuteafd-loader-ergo" }
 cuteafd-loader-step5 = { path = "../cuteafd-loader-step5" }
 cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
 cuteafd-loader-glm5-flash = { path = "../cuteafd-loader-glm5-flash" }
+cuteafd-loader-glm54 = { path = "../cuteafd-loader-glm54" }
 cuteafd-loader-minimax-m3 = { path = "../cuteafd-loader-minimax-m3" }
 cuteafd-loader-ernie55-flash = { path = "../cuteafd-loader-ernie55-flash" }
 cuteafd-loader-muse-glimmer = { path = "../cuteafd-loader-muse-glimmer" }
@@ -71,6 +73,7 @@ cuteafd-loader-deepseek = { path = "../cuteafd-loader-deepseek", features = ["te
 cuteafd-loader-ergo = { path = "../cuteafd-loader-ergo", features = ["test-support"] }
 cuteafd-loader-glm5 = { path = "../cuteafd-loader-glm5", features = ["test-support"] }
 cuteafd-loader-glm5-flash = { path = "../cuteafd-loader-glm5-flash", features = ["test-support"] }
+cuteafd-loader-glm54 = { path = "../cuteafd-loader-glm54", features = ["test-support"] }
 cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2", features = ["test-support"] }
 cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3", features = ["test-support"] }
 cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3", features = ["test-support"] }

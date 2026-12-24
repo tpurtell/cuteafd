@@ -18,6 +18,7 @@ FAMILY_CRATES: dict[str, str] = {
     "glm5": "cuteafd-loader-glm5",
     "mistral_large4": "cuteafd-loader-glm5",
     "glm5_flash": "cuteafd-loader-glm5-flash",
+    "glm54": "cuteafd-loader-glm54",
     "hy4": "cuteafd-loader-hy4",
     "hy4_common": "cuteafd-loader-hy4",
     "hy4_flash": "cuteafd-loader-hy4",

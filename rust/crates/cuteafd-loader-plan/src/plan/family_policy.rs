@@ -17,7 +17,7 @@ pub struct FamilyPolicy {
 
 const ONE_DRAFTER: LaneSupport = LaneSupport::One { reason: DRAFTER };
 
-pub const FAMILY_POLICIES: &[FamilyPolicy; 25] = &[
+pub const FAMILY_POLICIES: &[FamilyPolicy; 26] = &[
     FamilyPolicy {
         id: "deepseek_v41",
         decode_lanes: LaneSupport::OneOrTwo { single_rtx: 1, dual_rtx: 2 },
@@ -61,6 +61,19 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 25] = &[
             128,
             7,
             "GLM Flash coordinator decode programs cover up to 128 rows (glmf*_m128 / glmf2_*_m128; missing glmf*_m256 export)",
+        ),
+        spark_decode: Some(SparkDecode { rows: 64 }),
+    },
+    FamilyPolicy {
+        id: "glm54",
+        decode_lanes: LaneSupport::One {
+            reason: "GLM-5.4 starts on one decode lane like GLM 5.3: a second lane needs its own graph set and step \
+                workspaces, and waits for a measured A/B (#1198, #744)",
+        },
+        decode_rows: DecodeRowSupport::fixed(
+            128,
+            7,
+            "GLM-5.4 decode programs cover up to 128 rows (missing glm54_*_m256 export)",
         ),
         spark_decode: Some(SparkDecode { rows: 64 }),
     },

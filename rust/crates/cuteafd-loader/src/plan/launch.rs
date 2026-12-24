@@ -85,6 +85,7 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             ("minimax_m3", first, Some(cfg.layers - 1))
         }
         // Every Muse decoder layer is a MoE (`mlp_layer_types` all sparse).
+        "glm_loop" => return cuteafd_loader_plan::plan::Family::launch_description(&cuteafd_loader_glm54::plan::GLM54, config),
         "muse_glimmer" => return cuteafd_loader_plan::plan::Family::launch_description(&cuteafd_loader_muse_glimmer::plan::MUSE_GLIMMER, config),
         "muse_spark" => {
             let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(config)?;

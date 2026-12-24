@@ -12,6 +12,7 @@ pub const FAMILY_CRATES: &[(&str, &str)] = &[
     ("ernie55_flash", "cuteafd-family-ernie55-flash"),
     ("glm5", "cuteafd-family-glm5"),
     ("glm5_flash", "cuteafd-family-glm5-flash"),
+    ("glm54", "cuteafd-family-glm54"),
     ("hy4", "cuteafd-family-hy4"),
     ("hy4_common", "cuteafd-family-hy4"),
     ("hy4_flash", "cuteafd-family-hy4"),
