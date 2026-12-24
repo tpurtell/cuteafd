@@ -1,0 +1,279 @@
+//! `glm54-golden`: what a served GLM-5.4 launch must prove beside answering requests.
+//!
+//! It takes the engine options of `serve-glm54` and mounts the same runtime ([`with_runtime`]), so what it finds holds for
+//! the served launch. [`golden_identity`](crate::shared::golden_identity) compares the bits of the logits and of the cache
+//! between one request and a batch of them, between different prefill units and decode steps, and between a request and its
+//! continuation from a snapshot. The cache is compared by cycle: the records and index keys of the first one, and the window
+//! of the second. How good the model's answers are is not its business; the server's scoring says that.
+use super::{backend::{Backend, DraftState, Sizes}, options::EngineArgs, prefix::{Placement, Prefix}, startup::{with_runtime, Runtime}};
+use crate::shared::{
+    golden_identity::{hex, restores, shapes, Cases, Part, Report, Route, Rows, Runner, Tier},
+    golden_scores::read_u32_bin,
+    prefix::{budget::HostBudget, HostCopyEngine, PrefixArgs},
+    qwen::scheduler::{Backend as _, Verified},
+    vision::glm54::Glm54Images,
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_engine::prefix::{After, PrefixCache, PrefixFamily, SnapshotKind};
+use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+
+/// Requests of the batch that is compared with each of them alone.
+const BATCH: usize = 4;
+/// Prompts that end before the second cycle's window of 128 rows is full, and decode past it.
+const BEFORE_WINDOW: usize = 96;
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct GoldenArgs {
+    #[command(flatten)]
+    pub engine: EngineArgs,
+    /// Token ids as little-endian 32-bit integers. The default is a fixed sequence of ordinary tokens.
+    #[arg(long)]
+    pub tokens: Option<PathBuf>,
+    /// Rows of the long prompt. The default fills every prefill unit that can be in flight.
+    #[arg(long)]
+    pub prompt_rows: Option<usize>,
+    /// Continue from snapshots at these lengths: inside the window, at its end, and behind it.
+    #[arg(long, value_delimiter = ',', default_values_t = [100, 128, 1000])]
+    pub resume_at: Vec<usize>,
+    /// Writes the checks and the digests of the reference run as JSON.
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+    /// The `--report` of an earlier run, whose digests must be the same.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+}
+
+/// The runs of the check: a long prompt, and a short one that decodes past the window's end.
+fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, host: bool) -> Result<[Cases; 2]> {
+    let (waves, decode_rows, context) = (sizes.prefill.waves, sizes.decode_rows, sizes.context);
+    // Not on a page boundary.
+    let prompt_rows = args.prompt_rows.unwrap_or(sizes.prefill.rows * waves - 24);
+    let shortest = args.engine.prefix.prefix_cache_min_tokens.max(1);
+    ensure!(args.resume_at.iter().all(|&at| at >= shortest), "--resume-at: the prefix cache keeps no snapshot of fewer than {shortest} rows (--prefix-cache-min-tokens)");
+    ensure!(args.engine.max_sequences >= BATCH, "glm54-golden runs {BATCH} requests at once: --max-sequences {} is too few", args.engine.max_sequences);
+    ensure!(args.engine.prefix.prefix_cache_entries > 0 || args.resume_at.is_empty(), "--resume-at needs the prefix cache");
+    ensure!(prompt_rows > BEFORE_WINDOW + 64, "--prompt-rows {prompt_rows} is no long prompt");
+    let decode = decode_rows.max(64);
+    let most = args.resume_at.iter().max().map_or(0, |at| at + 256).max(prompt_rows + decode);
+    ensure!(most <= context, "the checks run {most} rows, and this launch serves {context}");
+    let run = |title: &str, prefill: usize, resume_at: &[usize]| -> Result<Cases> {
+        // Every request has a text of its own.
+        let prompts = (0..BATCH).map(|n| tokens.get(n * 7..n * 7 + most).map(<[u32]>::to_vec)).collect::<Option<Vec<_>>>()
+            .with_context(|| format!("the checks need {} tokens, not {}", most + (BATCH - 1) * 7, tokens.len()))?;
+        let cases = Cases { title: title.into(), graphs: args.engine.decode_graphs, page_rows: PAGE_ROWS, prompts, prefill, decode, waves, decode_rows,
+            resume_at: resume_at.to_vec(), tiers: if host { vec![Tier::Device, Tier::Host] } else { vec![Tier::Device] } };
+        cases.validate(true)?;
+        Ok(cases)
+    };
+    Ok([run("", prompt_rows, &args.resume_at)?, run("across the window's end: ", BEFORE_WINDOW, &[])?])
+}
+
+/// Ordinary tokens, no two neighbours alike.
+fn some_tokens(rows: usize) -> Vec<u32> { (0..rows as u32).map(|n| 1000 + n * 7919 % 100_000).collect() }
+
+type Cache<'a> = PrefixCache<HostCopyEngine<'a>, ()>;
+
+/// The served backend with a prefix cache of its own.
+struct Mounted<'r, 'a> {
+    backend: &'r Backend<'a, Glm54Images>,
+    prefix: PrefixArgs,
+    /// The cache first: its copies end before what they read is released.
+    cache: Option<(Cache<'a>, Prefix<'a>)>,
+    tier: Tier,
+}
+
+impl<'a> Mounted<'_, 'a> {
+    fn cache(&mut self) -> Result<(&mut Cache<'a>, &Prefix<'a>)> {
+        let (cache, family) = self.cache.as_mut().context("no prefix cache")?;
+        Ok((cache, family))
+    }
+
+    fn rows(&self, logits: crate::shared::token_io::DeviceLogits) -> Result<Rows> {
+        Ok(logits.to_host(self.backend.library())?.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
+    }
+}
+
+impl Runner for Mounted<'_, '_> {
+    type Sequence = Placement;
+
+    fn open(&mut self, slot: usize, capacity: usize) -> Result<Placement> {
+        let backend = self.backend;
+        let (cache, family) = self.cache()?;
+        Ok(cache.admit_cold(family, capacity, capacity, |pages| backend.placement(pages, slot as i32))?.placement)
+    }
+
+    fn prefill(&mut self, s: &mut Placement, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows> {
+        let backend = self.backend;
+        let limits = backend.sizes().prefill;
+        // Several rows of logits come from calls of their own, of as many rows.
+        let (before, scored) = tokens.split_at(if rows > 1 { tokens.len() - rows } else { tokens.len() });
+        let mut out = Vec::with_capacity(rows);
+        // A call has no more than `waves` units in flight.
+        let mut calls = before.chunks(limits.rows * waves).peekable();
+        while let Some(part) = calls.next() {
+            let last = usize::from(rows == 1 && calls.peek().is_none());
+            if let Some(logits) = backend.prefill_device(s, part, last, self.cache()?.0.pool())? { out.extend(self.rows(logits)?); }
+        }
+        for part in scored.chunks(limits.logit_rows) {
+            let logits = backend.prefill_device(s, part, part.len(), self.cache()?.0.pool())?.context("a prefill without logits")?;
+            out.extend(self.rows(logits)?);
+        }
+        ensure!(out.len() == rows, "a prefill with {} of {rows} logits rows", out.len());
+        Ok(out)
+    }
+
+    fn step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
+        let backend = self.backend;
+        let pool = self.cache()?.0.pool();
+        let logits = match route {
+            Route::Eager => backend.score_device(s, pool)?,
+            Route::Served => {
+                let logits = backend.verify_device(s, false, pool)?;
+                // The rows become part of the sequences the way the scheduler does it.
+                let (mut first, mut drafts) = (0, s.iter().map(|_| DraftState::default()).collect::<Vec<_>>());
+                let mut verified = s.iter_mut().zip(&mut drafts).map(|((placement, rows), seq)| {
+                    let first_row = first;
+                    first += rows.len();
+                    Verified { start: placement.len, placement: &mut **placement, seq, history: (), rows, first_row, kept: Some((rows.len(), 0)),
+                        finished: false, neural: false }
+                }).collect::<Vec<_>>();
+                backend.accept(&mut verified, false)?;
+                logits
+            }
+        }.context("a decode step without logits")?;
+        self.rows(logits)
+    }
+
+    fn replayed(&self) -> u64 { 0 }
+
+    fn state(&mut self, s: &Placement) -> Result<Vec<Part>> {
+        let backend = self.backend;
+        let family = self.cache()?.1;
+        family.drain().map_err(anyhow::Error::from_boxed)?;
+        let mut bytes = Vec::new();
+        family.rows(s)?.into_iter().map(|(name, buffers)| {
+            let mut hash = Sha256::new();
+            for (gpu, buffer) in buffers {
+                bytes.resize(buffer.bytes, 0);
+                backend.read(gpu, buffer, &mut bytes)?;
+                hash.update(&bytes);
+            }
+            Ok(Part { name, sha256: hex(hash) })
+        }).collect()
+    }
+
+    fn retain_on(&mut self, tier: Tier) -> Result<()> {
+        // One cache at a time owns the pages and the snapshots.
+        if let Some((mut cache, family)) = self.cache.take() { cache.clear(&family)?; }
+        let mut args = self.prefix.clone();
+        if tier == Tier::Device { args.host_cache_bytes = HostBudget::Bytes(0); }
+        let (family, cache) = self.backend.prefix_cache(&args, 1)?;
+        (self.tier, self.cache) = (tier, Some((cache, family)));
+        Ok(())
+    }
+
+    fn retain(&mut self, s: &Placement, tokens: &[u32], last: &[f32]) -> Result<()> {
+        let (cache, family) = self.cache()?;
+        ensure!(cache.capture(family, SnapshotKind::Prompt, tokens, s, After::from_logits(last, true))?, "no snapshot of {} rows was kept", tokens.len());
+        Ok(())
+    }
+
+    fn restore(&mut self, slot: usize, tokens: &[u32], capacity: usize) -> Result<(Placement, usize, Option<Vec<f32>>)> {
+        let (tier, backend) = (self.tier, self.backend);
+        let (cache, family) = self.cache()?;
+        // This gives up the snapshots on the card, once their copies on the host are complete.
+        if tier == Tier::Host { cache.clear(family)?; }
+        let retained = cache.admit(family, tokens, capacity, true, |pages| backend.placement(pages, slot as i32))?;
+        let source = retained.source.context("the prefix cache has no match")?;
+        ensure!(source.host == (tier == Tier::Host), "the {tier:?} check got a snapshot from elsewhere: {source:?}");
+        ensure!(!source.partial && source.approximate_from.is_none(), "not an exact snapshot: {source:?}");
+        Ok((retained.placement, retained.resume, retained.after.and_then(|after| after.logits).map(|row| row.to_vec())))
+    }
+
+    fn close(&mut self, s: Placement) -> Result<()> {
+        let (cache, family) = self.cache()?;
+        Ok(cache.release(family, &s.pages)?)
+    }
+}
+
+pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blocking(move || run(&args)).await? }
+
+fn run(args: &GoldenArgs) -> Result<()> {
+    args.engine.check()?;
+    let baseline = args.baseline.as_ref().map(|path| -> Result<Report> {
+        Ok(serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?)?)
+    }).transpose()?;
+    let tokens = args.tokens.as_deref().map(read_u32_bin).transpose()?;
+    let mut report = Report::new("glm54-golden");
+    let finished = with_runtime(&args.engine, |Runtime { planned, backend, check_usage, .. }| {
+        check_usage()?;
+        let (sizes, prefix) = (planned.sizes()?, planned.prefix(&args.engine.prefix));
+        let host = prefix.host_cache_bytes != HostBudget::Bytes(0);
+        let tokens = tokens.unwrap_or_else(|| some_tokens(sizes.context.min(1 << 16)));
+        ensure!(tokens.iter().all(|&token| (token as usize) < backend.geometry().vocab_size), "--tokens has ids past the vocabulary");
+        let runs = plan_runs(args, &tokens, &sizes, host)?;
+        let mut mounted = Mounted { backend: &backend, prefix, cache: None, tier: Tier::Device };
+        mounted.retain_on(Tier::Device)?;
+        for cases in &runs { shapes(&mut mounted, cases, &mut report)?; }
+        if let Some(baseline) = &baseline { report.compare(baseline); }
+        restores(&mut mounted, &runs[0], planned.launch.catalog.cfg.kv_cache, &mut report)
+    });
+    // A run that an error has stopped still leaves the checks it finished.
+    if let Some(path) = &args.report {
+        std::fs::write(path, serde_json::to_vec_pretty(&report)?).with_context(|| format!("writing {}", path.display()))?;
+    }
+    finished?;
+    let failed = report.failed();
+    ensure!(failed.is_empty(), "glm54-golden: {} of {} checks failed: {}", failed.len(), report.checks.len(), failed.join("; "));
+    println!("glm54-golden PASS: {} checks", report.checks.len());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::glm54::prefill::Limits;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        args: GoldenArgs,
+    }
+
+    const SIZES: Sizes = Sizes { slots: 16, decode_rows: 64, context: 1 << 20, prefill: Limits { rows: 2752, waves: 3, logit_rows: 64 }, marks: 20 };
+
+    fn planned(flags: &[&str], tokens: usize, sizes: Sizes) -> Result<[Cases; 2]> {
+        let line = ["glm54-golden", "--snapshot", "/s", "--native-lib", "/n.so", "--peers", "192.0.2.1:19441,192.0.2.2:19441"];
+        plan_runs(&Line::try_parse_from(line.iter().chain(flags))?.args, &some_tokens(tokens), &sizes, true)
+    }
+
+    /// The long prompt fills all three units in flight. The short ones end before row 128, and one of them passes it.
+    #[test]
+    fn the_runs_reach_every_unit_and_the_end_of_the_window() -> Result<()> {
+        let [long, short] = planned(&[], 1 << 16, SIZES)?;
+        assert!(long.prefill.div_ceil(SIZES.prefill.rows) == SIZES.prefill.waves && long.prefill % PAGE_ROWS != 0);
+        assert!((0..BATCH).all(|n| short.prefilled(n) < 128) && short.prefill + short.decode > 128);
+        assert!([long.decode, short.decode].iter().all(|&rows| rows >= SIZES.decode_rows));
+        assert_eq!((long.resume_at.as_slice(), short.resume_at.len(), long.tiers.len()), (&[100, 128, 1000][..], 0, 2));
+        assert!(!long.graphs && long.prompts.windows(2).all(|pair| pair[0] != pair[1]));
+        Ok(())
+    }
+
+    #[test]
+    fn runs_that_would_prove_nothing_are_refused_by_name() {
+        for (flags, tokens, context, message) in [
+            (&["--max-sequences", "3"][..], 1 << 16, 1 << 20, "--max-sequences 3"),
+            (&["--prompt-rows", "100"], 1 << 16, 1 << 20, "--prompt-rows 100"),
+            (&["--resume-at", "10"], 1 << 16, 1 << 20, "--resume-at"),
+            (&["--prefix-cache-entries", "0"], 1 << 16, 1 << 20, "--resume-at"),
+            (&[], 500, 1 << 20, "tokens, not 500"),
+            (&[], 1 << 16, 4096, "this launch serves 4096"),
+        ] {
+            let error = planned(flags, tokens, Sizes { context, ..SIZES }).expect_err(message);
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+    }
+}

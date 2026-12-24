@@ -175,6 +175,13 @@ impl<'a, M> Backend<'a, M> {
             profile: RefCell::default(), failed: Cell::new(false) }
     }
 
+    pub(super) fn sizes(&self) -> Sizes { self.sizes }
+
+    /// A buffer of GPU `gpu`, once every step that is queued there has run.
+    pub(super) fn read(&self, gpu: usize, buffer: cuteafd_ffi::CuteafdDeviceBuffer, out: &mut [u8]) -> Result<()> {
+        Ok(self.engine.gpus[gpu].stream.copy_d2h(out, buffer)?)
+    }
+
     /// Stops the Sparks, waits for the GPUs and gives the link back. Nothing runs afterwards.
     fn terminate(&self) {
         if self.failed.replace(true) { return; }

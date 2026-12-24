@@ -285,6 +285,9 @@ pub(crate) enum Commands {
     /// Serve GLM-5.4 (glm_loop) through the OpenAI API.
     #[command(hide = true)]
     ServeGlm54(crate::families::glm54::serve::ServeArgs),
+    /// Compare a GLM-5.4 launch with itself: one request and a batch, prefill units, decode steps, snapshots.
+    #[command(name = "glm54-golden", hide = true)]
+    Glm54Golden(crate::families::glm54::golden::GoldenArgs),
     /// Serve a GLM 5.x checkpoint (OpenAI-compatible API) over the glm_* programs and Spark experts.
     #[command(hide = true)]
     ServeGlm(crate::families::glm5::serve::ServeArgs),
