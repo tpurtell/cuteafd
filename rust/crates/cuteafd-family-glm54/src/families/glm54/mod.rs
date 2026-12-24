@@ -1,2 +1,9 @@
 //! GLM-5.4 (`glm_loop`): 78 physical layers run as 106 logical ones. The configuration, the layer plan and the
 //! tensor catalog come from `cuteafd-loader-glm54`.
+pub mod programs;
+pub mod schedule;
+pub mod tables;
+pub mod window;
+
+#[cfg(test)]
+mod prefix_points_tests;
