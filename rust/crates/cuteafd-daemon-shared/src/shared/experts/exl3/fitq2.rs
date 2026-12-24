@@ -582,9 +582,18 @@ pub fn mount_fitq2_layers_with_tag<'a>(
     // independently of the short-lived staging borrow.
     drop(sink.into_allocations()?);
 
+    bind_fitq2_layers(arena, plans)
+}
+
+/// Bind a complete rank only after mounted upload or push initialization has succeeded.
+pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
+    arena: DeviceWeightArena<'a>,
+    plans: Vec<(P, V41Exl3Residency)>,
+) -> Result<Vec<Exl3Weights<'a>>> {
     let mut end = 0usize;
     let mut weights = Vec::with_capacity(plans.len());
     for (p, layout) in plans {
+        let p = p.borrow();
         let start = end;
         let mut views = Vec::with_capacity(layout.buffers.len());
         let mut buffers = Vec::with_capacity(layout.buffers.len());
