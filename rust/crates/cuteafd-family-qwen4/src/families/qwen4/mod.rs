@@ -3197,7 +3197,7 @@ impl Opened {
             bank.tile_order,
         )?;
         staging.verify_binding(&fitq2.view, &catalog, &topology, &bank)?;
-        let table = Qwen4Fitq2MemoryTable::build(
+        let mut table = Qwen4Fitq2MemoryTable::build(
             &catalog,
             &topology,
             None,
@@ -3205,6 +3205,20 @@ impl Opened {
             Some(&args.manifest),
             fitq2.spark_reply,
         )?;
+        if QUALIFY_TP2_PUSH {
+            // Replace the offline push estimate with the selected suffix's packed
+            // signs and peak pinned allocation before solving live memory.
+            use crate::shared::memory::push_fitq2::RoutedPush;
+            ensure!(table.spark_ranks.len() == staging.spark_routed.len(), "FITQ push rank count changed");
+            for (rank, (memory, plans)) in table.spark_ranks.iter_mut().zip(&staging.spark_routed).enumerate() {
+                let layers = plans.iter().map(|(_, layer)| layer).collect::<Vec<_>>();
+                let routed = RoutedPush::new(&layers, u32::try_from(rank)?)?;
+                // The table rounds each layer to 2 MiB. The worker packs one rank arena.
+                ensure!(routed.device_bytes() <= memory.weight_arena.bytes(), "FITQ Spark push exceeds admitted arena");
+                memory.load_staging_bytes = u64::try_from(routed.spark_pinned_peak()?
+                    .checked_add(routed.tail_bytes()).context("FITQ Spark push staging overflow")?)?;
+            }
+        }
         staging.verify_memory_table_parity(&catalog, &table)?;
         let live_fitq2 = fitq2_startup::OpenedFitq2 {
             view: fitq2.view.clone(),

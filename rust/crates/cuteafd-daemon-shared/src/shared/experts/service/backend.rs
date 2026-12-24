@@ -1034,10 +1034,9 @@ pub(super) fn load_fitq2<'a>(
     prepared: super::modules::Fitq2PreparedRank,
     push: Option<&mut std::net::TcpStream>,
 ) -> Result<(Weights<'a>, usize)> {
-    ensure!(
-        push.is_none(),
-        "native FITQ 2.0 Spark worker mounts directly from fitq_manifest.json; push_weights is unsupported"
-    );
+    if let Some(stream) = push {
+        return super::push_fitq2::load(library, source, config, prepared, stream);
+    }
     let workspace = fitq2_workspace(source, config, &prepared)?;
     let super::modules::Fitq2PreparedRank {
         directory,

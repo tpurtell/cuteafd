@@ -1,5 +1,4 @@
-//! Spark side of a single shared FITQ startup group. Keep detached from
-//! startup until coordinator selection and end-to-end qualification land.
+//! Spark side of a single shared FITQ startup group.
 use super::{
     Fitq2SparkSource, NativeExpertServiceConfig, backend, modules::Fitq2PreparedRank, push,
 };
@@ -137,7 +136,6 @@ fn initialize<'d>(
     )
 }
 
-#[allow(dead_code)] // #1224: backend::load_fitq2 still refuses push.
 pub(super) fn load<'d>(
     library: &'d NativeLibrary,
     source: &Fitq2SparkSource,
@@ -152,6 +150,12 @@ pub(super) fn load<'d>(
         .collect::<Vec<_>>();
     let rank = &prepared.rank_plan;
     let (delivery, credentials) = push::plan_offer(&config.snapshot, stream, |root, host| {
+        // This selection seals only prefill. Qwen4 rejects routed INT8 decode
+        // with Spark layers, so prefill fully determines its weight layout.
+        ensure!(
+            source.qwen4_catalog.is_some(),
+            "FITQ Spark push requires Qwen4 MoE with exact routed decode"
+        );
         let workspace = backend::fitq2_workspace(source, config, &prepared)?;
         let delivery = plan(
             config,
@@ -176,7 +180,7 @@ pub(super) fn load<'d>(
             source.geometry,
             resident,
             0,
-            ring.max(pinned),
+            delivery.routed.spark_pinned_peak()?,
             tail,
             workspace,
         )?;

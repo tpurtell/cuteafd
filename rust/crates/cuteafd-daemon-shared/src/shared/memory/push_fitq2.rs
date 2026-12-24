@@ -205,6 +205,13 @@ impl<'a> RoutedPush<'a> {
         self.pinned
     }
 
+    /// Spark releases its receive ring before allocating initialization scratch.
+    pub fn spark_pinned_peak(&self) -> Result<usize> {
+        use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+        let ring = DEFAULT_SLOTS.checked_mul(DEFAULT_SLOT_BYTES).context("Spark ring overflow")?;
+        Ok(ring.max(self.pinned_bytes()))
+    }
+
     pub fn append(&self, builder: &mut Builder, snapshot: &Path) -> Result<()> {
         builder.fitq2_routed_matrices(snapshot, self.layers, self.destination)?;
         builder.fitq2_routed_signs(snapshot, &self.signs, self.destination.bytes)
