@@ -68,6 +68,7 @@ impl Launch {
         ensure!(matches!(gpus, 1 | 2), "Hy4-flash runs on 1 or 2 cards, not on {gpus}");
         let view = checkpoint.view.as_ref().context("not a FITQ 2.0 package")?;
         let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
+        let prefill = prefill.for_a8_block(manifest.a8)?;
         prefill.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
         let decode = decode_modes(checkpoint, decode, rows.decode, buckets)?;
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;

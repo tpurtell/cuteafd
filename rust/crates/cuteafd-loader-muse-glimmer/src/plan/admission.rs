@@ -607,7 +607,7 @@ fn dense_geometries(
 }
 
 /// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL` without a manifest
-/// (offline planning / `--check-headers`). On FITQ2-K6, `auto` resolves to `Policy::Int8`
+/// (offline planning / `--check-headers`). On FITQ2-K6 with compatible activation blocks, `auto` uses INT8
 /// (refusing packages lacking Glimmer A8 prefill programs with no 16-bit fallback); explicit
 /// `exact` / `core:exact` stays A16.
 pub fn fitq_prefill_policy(
@@ -620,9 +620,9 @@ pub fn fitq_prefill_policy(
 
 /// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL` against an optional
 /// loaded manifest:
-/// - On FITQ2-K6: `auto` selects `Policy::Int8` when the package carries all Glimmer `a8_program`
-///   entries (or when `manifest` is `None`), else `Policy::Exact`; explicit `int8`/`core:int8`
-///   fails closed if absent; `exact` stays A16. Malformed entries always fail closed.
+/// - On FITQ2-K6, `auto` uses A16 for incompatible activation blocks and INT8 otherwise.
+///   INT8 requires all Glimmer `a8_program` entries when a program manifest is supplied.
+///   Explicit `int8` fails on incompatible blocks and `exact` always stays A16.
 /// - On BF16 checkpoints: `auto` and `exact` select `Policy::Exact`; `int8`/`core:int8` fails closed.
 pub fn fitq_prefill_policy_with_manifest(
     source: &Checkpoint,
@@ -635,16 +635,15 @@ pub fn fitq_prefill_policy_with_manifest(
     let codebook = fitq_prefill::declared_codebook(&source.config);
     request.check_checkpoint(&source.snapshot, ID, codebook)?;
     let request = request.for_decode_rows(decode_rows)?;
-    let is_fitq = source.view.as_ref().is_some_and(|v| v.fitq2().is_some());
-    if !is_fitq {
+    let Some(package) = source.view.as_ref().and_then(|v| v.fitq2()) else {
         ensure!(
             request.core() != fitq_prefill::Request::Int8,
             "EXL3_PREFILL={request} requires a Muse-Glimmer FITQ2-K6 checkpoint; \
              leave EXL3_PREFILL at auto or set it to exact"
         );
         return Ok(fitq_prefill::Policy::Exact);
-    }
-    if request.core() == fitq_prefill::Request::Exact {
+    };
+    if request.for_a8_block(package.a8)?.core() == fitq_prefill::Request::Exact {
         return Ok(fitq_prefill::Policy::Exact);
     }
     let ships_a8 = match (manifest, dense) {
@@ -1032,6 +1031,7 @@ pub fn fitq_decode_policy(
 /// - On BF16 checkpoints: `auto` and `exact` resolve to `Policy::Exact` with `decision = None`;
 ///   explicit `int8` / `core:int8` / `rtx:int8` fails closed.
 /// - On FITQ2-K6 checkpoints:
+///   - Incompatible activation blocks force `auto` to A16 and rule out explicit INT8.
 ///   - `exact` / `core:exact` forces `Policy::Exact` cleanly (oracle/fallback).
 ///   - `auto` / `core:auto` selects `Policy::Int8` when all required Glimmer INT8 decode programs
 ///     are present in `manifest` and `DECODE_ROWS` is in `1..=128`; cleanly falls back to
@@ -1056,15 +1056,14 @@ pub fn fitq_decode_decision_with_manifest(
 
     let codebook = fitq_prefill::declared_codebook(&source.config);
     request.check_checkpoint(&source.snapshot, ID, codebook)?;
-    let is_fitq = source.view.as_ref().is_some_and(|v| v.fitq2().is_some());
-    if !is_fitq {
+    let Some(package) = source.view.as_ref().and_then(|v| v.fitq2()) else {
         ensure!(
             !request.int8(),
             "EXL3_DECODE={request} requires a Muse-Glimmer FITQ2-K6 checkpoint; \
              set EXL3_DECODE to exact to decode at 16 bits"
         );
         return Ok((fitq_decode::Policy::Exact, None));
-    }
+    };
     if request.core == Mode::Exact {
         let why_exact = (request.routed == Mode::Auto)
             .then(|| "EXL3_DECODE fixes the dense core at 16 bits".to_owned());
@@ -1077,6 +1076,17 @@ pub fn fitq_decode_decision_with_manifest(
         ));
     }
     let is_auto = request.core == Mode::Auto;
+    if let Err(error) = package.a8.require_a8() {
+        let why = format!("{error} (checkpoint declares {:?})", package.a8);
+        ensure!(is_auto, "{}={request} refused: {why}", fitq_decode::KEY);
+        return Ok((
+            fitq_decode::Policy::Exact,
+            Some(fitq_decode::Decision {
+                decode: fitq_decode::Decode::EXACT,
+                why_exact: Some(why),
+            }),
+        ));
+    }
     if !(1..=fitq_decode::STRIPED_MAX_ROWS).contains(&(decode_rows as usize)) {
         if is_auto {
             return Ok((

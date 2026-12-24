@@ -1831,6 +1831,10 @@ when the server has no drafter or its effective draft policy is `off`.
 
 ### FITQ INT8 prefill
 
+FITQ 2.0 INT8 programs use one activation scale per row and 128 columns. In `fitq_manifest.json`,
+`meta.a8_block_size` must be 128 or omitted for these programs. With another size or `null` (whole rows),
+`EXL3_PREFILL=auto` uses 16 bits and an explicit INT8 request for the core or experts is refused.
+
 `EXL3_PREFILL` sets whether an EXL3 checkpoint prefills with INT8 or 16-bit (A16) activations:
 
 | Value | What runs |

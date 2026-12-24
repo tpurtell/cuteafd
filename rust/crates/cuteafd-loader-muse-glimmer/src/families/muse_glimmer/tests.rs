@@ -83,6 +83,49 @@ fn validates_rotary_schedule_and_cache_records() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn dense_activation_blocks_limit_prefill_and_decode() -> Result<()> {
+    use crate::plan::admission::{fitq_decode_decision, fitq_prefill_policy};
+    use cuteafd_loader_placement::plan::{fitq_decode::Decode, fitq_prefill::Policy};
+
+    for (block, allowed) in [
+        (None, true),
+        (Some(Some(128)), true),
+        (Some(Some(64)), false),
+        (Some(None), false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        super::testing::fixture_with_block(dir.path(), block)?;
+        let ck = Checkpoint::open(dir.path())?;
+        let prefill = |mode: &str| fitq_prefill_policy(&ck.source, mode.parse().unwrap(), 64);
+        let decode = |mode: &str| fitq_decode_decision(&ck.source, mode.parse().unwrap(), 64);
+        let expected = if allowed { Policy::Int8 } else { Policy::Exact };
+        assert_eq!(prefill("auto")?, expected);
+        let (policy, decision) = decode("auto")?;
+        assert_eq!(policy, expected);
+        if !allowed {
+            let decision = decision.unwrap();
+            assert_eq!(decision.decode, Decode::EXACT);
+            assert!(decision.why_exact.unwrap().contains("a8_block_size=128"));
+        }
+        assert_eq!(prefill("exact")?, Policy::Exact);
+        assert_eq!(decode("exact")?.0, Policy::Exact);
+        for mode in ["int8", "core:int8"] {
+            for result in [prefill(mode), decode(mode).map(|d| d.0)] {
+                match result {
+                    Ok(policy) => assert!(allowed && policy == Policy::Int8),
+                    Err(error) => assert!(
+                        !allowed && error.to_string().contains("a8_block_size=128"),
+                        "{error:#}"
+                    ),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn dense_fitq2_k6() -> Result<()> {
     let dir = tempfile::tempdir()?;

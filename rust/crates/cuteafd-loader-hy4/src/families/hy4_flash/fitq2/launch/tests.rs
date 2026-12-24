@@ -194,6 +194,39 @@ fn a_launch_that_cannot_run_is_refused_by_name() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn activation_blocks_limit_prefill_of_the_core_and_experts() -> Result<()> {
+    use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_prefill::Policy};
+    for (block, allowed) in [(128.into(), true), (64.into(), false), (serde_json::Value::Null, false)] {
+        let dir = tempfile::tempdir()?;
+        super::super::fixture::write_with(dir.path(), codes, |m| m["meta"]["a8_block_size"] = block.clone());
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let checkpoint = Checkpoint::open_view(&view)?;
+        let catalog = Arc::new(Catalog::open(&view)?);
+        let open = |prefill: &str| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest {
+            programs: &installed().programs, gpus: 1, attention: AttentionPlacement::Heads, sparks: 0,
+            rows: DenseRows { prefill: 4096, decode: 64 }, prefill: prefill.parse().unwrap(),
+            decode: fitq_decode::Request::EXACT, buckets: Default::default(), prefill_reply: SparkReplyFormat::Bf16 });
+        let auto = open("auto")?;
+        let expected = if allowed { Policy::Int8 } else { Policy::Exact };
+        assert_eq!(auto.dense.modes.prefill, expected, "{block}");
+        assert_eq!(auto.bank.programs.prefill, expected, "{block}");
+        let exact = open("exact")?;
+        assert_eq!(exact.dense.modes.prefill, Policy::Exact);
+        if !allowed {
+            assert_eq!(auto.dense.cards[0].scratch, exact.dense.cards[0].scratch);
+            assert_eq!(auto.dense.programs, exact.dense.programs);
+        }
+        for request in ["int8", "core:int8", "core:int8,rtx:exact", "rtx:int8"] {
+            match open(request) {
+                Ok(_) => assert!(allowed, "{block} {request}"),
+                Err(error) => assert!(!allowed && error.to_string().contains("a8_block_size=128"), "{block} {request}: {error:#}"),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Missing programs are found before anything is loaded: the experts', the dense part's, and the list itself.
 #[test]
 fn missing_programs_are_named() -> Result<()> {
