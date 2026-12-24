@@ -383,6 +383,11 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         !args.tp2_dflash || (args.resume_dfly2 && devices.len() == 2),
         "hy4f-golden --tp2-dflash requires --resume-dfly2 and --split-device"
     );
+    // Both resumed requests may draft in one round.
+    let draft_peer_rows = if draft_tp == 2 {
+        2 * cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?
+            .context("no bundled DFly2")?.block_rows()
+    } else { 0 };
     formats.check_tp2_dflash(devices.len(), args.resume_dfly2, args.tp2_dflash)?;
     let mut engine = if !args.resume_at.is_empty() || args.verify_waves {
         let marks = if !args.resume_at.is_empty() {
@@ -408,7 +413,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             marks,
             args.skip_routed_experts,
             onboarded,
-            if draft_tp == 2 { 2 * 6 } else { 0 },
+            draft_peer_rows,
             Default::default(),
             fitq2.as_ref(),
         )?

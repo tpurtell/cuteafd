@@ -112,6 +112,21 @@ pub fn package(dir: &Path, vit: Vit) {
         std::io::Seek::seek(&mut shard, std::io::SeekFrom::Start(part.byte_offset)).unwrap();
         shard.write_all(&ids).unwrap();
     }
+    for (index, name) in tables.iter().enumerate() { write_own_rows(dir, name, ROWS[index], |row| row); }
+}
+
+/// Fill the BF16 table `name` so that row `r` encodes to the scale that `source` writes for row `like(r)`.
+pub fn write_own_rows(dir: &Path, name: &str, rows: usize, like: impl Fn(usize) -> usize) {
+    let view = select(dir);
+    let record = &view.fitq2().unwrap().records[name];
+    let mut bytes = vec![0u8; rows * 192];
+    for (row, out) in bytes.chunks_exact_mut(192).enumerate() {
+        let peak = 448.0 * (0.5 + (like(row) % 17) as f32 * 0.125);
+        let at = row % 96 * 2;
+        out[at..at + 2].copy_from_slice(&((-peak).to_bits() >> 16).to_le_bytes()[..2]);
+    }
+    let shard = File::options().write(true).open(dir.join(&record.shard)).unwrap();
+    shard.write_all_at(&bytes, record.parts.values().next().unwrap().byte_offset).unwrap();
 }
 
 pub fn source(dir: &Path, tower: &[(String, Vec<usize>)]) -> Vec<Vec<u8>> {

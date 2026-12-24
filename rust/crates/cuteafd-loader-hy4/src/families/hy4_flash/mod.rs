@@ -12,7 +12,7 @@ pub mod records;
 pub mod second_source;
 pub mod weight_layout;
 
-pub use config::{Hy4DflyConfig, Hy4FlashConfig, Hy4VisionConfig};
+pub use config::{DflyCorrection, Hy4DflyConfig, Hy4FlashConfig, Hy4VisionConfig};
 pub use engram::{
     advance_tail, decode_fp8_row, decode_fp8_rows_to_bf16_bytes, Hy4EngramHasher,
     Hy4EngramHistory, Hy4EngramLookahead, Hy4EngramShape, Hy4EngramTable,

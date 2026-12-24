@@ -440,7 +440,7 @@ fn check_hy4_flash_record(
             &text,
         )?
         .context("Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 config")?;
-        dfly.validate_serving(checkpoint_config, &text)?;
+        dfly.validate_serving(&text)?;
     }
     cuteafd_loader_plan::plan::resolve_decode_rows(
         "hy4_flash",

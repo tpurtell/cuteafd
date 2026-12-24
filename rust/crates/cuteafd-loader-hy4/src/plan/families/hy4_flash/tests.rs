@@ -128,8 +128,9 @@ fn hy4_flash_activation_clamps_routed_experts_only() {
         cuteafd_loader_placement::formats::trellis_core::CoreSplit::Whole
     );
 
+    // Hy4.1-flash's tables were trained without FP8 rounding; the engine reads FP8 rows of either model.
     cfg["text_config"]["engram_fp8_embedding"] = serde_json::json!(false);
-    assert!(Hy4FlashConfig::from_hf(&cfg).is_err(), "engram_fp8_embedding=false must be rejected");
+    assert!(!Hy4FlashConfig::from_hf(&cfg).unwrap().engram_fp8_embedding);
 }
 
 /// Synthetic header-only 42-layer Hy4-flash EXL3 K4 MUL1 snapshot + sibling
