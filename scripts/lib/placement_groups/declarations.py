@@ -19,6 +19,13 @@ def _option(args, name):
     return args[args.index(name) + 1]
 
 
+def a8_decode_families(args):
+    """The families whose core has INT8 decode programs in this catalog."""
+    if "--fitq-a8-decode" not in args:
+        return ()
+    return tuple(_option(args, "--fitq-a8-decode-families").split(","))
+
+
 def _generic(trees, scope, manifest, dense):
     command = recipes.invocation(trees, scope)
     args = command["args"]
@@ -28,7 +35,9 @@ def _generic(trees, scope, manifest, dense):
         raise ValueError(f"catalog capacities differ from {scope} invocation")
     if "dense_trellis_k6" in manifest["families"]:
         if (not isinstance(dense, dict) or not {"architectures", "row_policies"} <= set(dense)
-                or set(dense) - {"architectures", "row_policies", "static_row_policies", "v41_programs", "mul1_programs"}
+                or set(dense) - {"architectures", "row_policies", "static_row_policies", "v41_programs", "mul1_programs",
+                                "a8_decode_stacks"}
+                or ("a8_decode_stacks" in dense) != bool(a8_decode_families(args))
                 or dense["architectures"] != _option(args, "--dense-trellis-families").split(",")):
             raise ValueError("missing or inconsistent shared dense recipe")
     elif dense is not None:
