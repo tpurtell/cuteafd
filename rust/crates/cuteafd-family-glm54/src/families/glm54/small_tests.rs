@@ -75,6 +75,9 @@ pub(super) struct Prompt {
 impl Prompt {
     fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default(), unit: UNIT, snapshots: Vec::new() } }
 
+    /// The text again and again, up to `rows` rows.
+    fn repeated(&self, rows: usize) -> Self { Self { unit: self.unit, ..Self::text(self.tokens.iter().copied().cycle().take(rows).collect()) } }
+
     /// Whether the same rows always have the same bits. In a rehearsal the token embedding writes nothing and the image's rows are
     /// written, so what earlier steps have left stays between them.
     fn gives_bits(&self) -> bool { !rehearsal() || self.media.indices.is_empty() }
@@ -365,6 +368,14 @@ impl Check {
 /// What the whole model gives for all tokens: the states before the layers, and the logits of the decoded rows.
 struct Run { states: BTreeMap<usize, Vec<u8>>, logits: Vec<u8> }
 
+impl Run {
+    /// The rows of `next` come after these.
+    fn append(&mut self, next: Run) {
+        for (boundary, state) in next.states { self.states.entry(boundary).or_default().extend(state); }
+        self.logits.extend(next.logits);
+    }
+}
+
 struct Model<'a> {
     engine: Engine<'a>,
     window: WindowPool,
@@ -395,13 +406,20 @@ impl Model<'_> {
 
     /// One step over `tokens` from row `start` of `prompt` on; the first `keep` rows are the prompt's and accepted.
     fn step(&mut self, slot: usize, start: usize, tokens: &[u32], keep: usize, prefill: bool, prompt: &Prompt) -> Result<(BTreeMap<usize, Vec<u8>>, Vec<u8>)> {
-        let pages = self.pages(slot);
-        self.window.reserve(slot, start, tokens.len())?;
-        let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
+        self.steps(&[(slot, start, tokens, keep)], prefill, prompt)
+    }
+
+    /// The same for several sequences of text at once, each with its slot, first row, tokens and accepted rows.
+    fn steps(&mut self, parts: &[(usize, usize, &[u32], usize)], prefill: bool, prompt: &Prompt) -> Result<(BTreeMap<usize, Vec<u8>>, Vec<u8>)> {
+        let pages = parts.iter().map(|&(slot, ..)| self.pages(slot)).collect::<Vec<_>>();
+        for &(slot, start, tokens, _) in parts { self.window.reserve(slot, start, tokens.len())?; }
+        let spans = parts.iter().zip(&pages).map(|(&(slot, start, tokens, _), pages)| Span { slot, pages, start, rows: tokens.len(), rope: &prompt.rope }).collect::<Vec<_>>();
+        let tokens = parts.iter().flat_map(|(_, _, tokens, _)| tokens.iter().copied()).collect::<Vec<_>>();
+        let (start, keep) = (parts[0].1, parts[0].3);
         let engine = &self.engine;
         let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans)? };
         let wave = if prefill { frame_wave() } else { 0 };
-        let new = || Ok::<_, anyhow::Error>(Host { engine, wave, tokens: tokens.to_vec(), media: prompt.features(start..start + keep), states: BTreeMap::new(),
+        let new = || Ok::<_, anyhow::Error>(Host { engine, wave, tokens: tokens.clone(), media: prompt.features(start..start + keep), states: BTreeMap::new(),
             routes: BTreeMap::new(), logits: Vec::new(), differs: None });
         let mut host = new()?;
         engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut host)?;
@@ -414,7 +432,7 @@ impl Model<'_> {
                 anyhow::bail!("the cards differ in {} rows from {start} on, {differs}", tokens.len());
             }
         }
-        self.window.commit(slot, start + keep)?;
+        for &(slot, start, _, keep) in parts { self.window.commit(slot, start + keep)?; }
         Ok((host.states, host.logits))
     }
 
@@ -674,11 +692,7 @@ impl Model<'_> {
                 Some(Fault::Window(gpu)) => fill(gpu, self.windows(gpu)?)?,
                 _ => {}
             }
-            // The steps right after the snapshot have recorded the graph of a narrow table; the last step has a wide one.
-            if let Some(graphs) = &self.engine.graphs { graphs.narrow.set((fault == Some(Fault::NarrowGraph)).then_some(32 / gpus)); }
-            let run = self.rest(warm, placement.len, prompt, false);
-            if let Some(graphs) = &self.engine.graphs { graphs.narrow.set(None); }
-            run
+            self.rest(warm, placement.len, prompt, false)
         };
         let same = |run: &Run, plain: &Run| -> Result<()> {
             for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
@@ -706,12 +720,93 @@ impl Model<'_> {
             wrong.push((format!("no window on card {gpu}"), prompt, Some(Fault::Window(gpu))));
             if long { wrong.push((format!("no index keys on card {gpu}"), prompt, Some(Fault::Keys(gpu)))); }
         }
-        if pages > 32 && at + 2 * DECODE <= 32 * PAGE { wrong.push(("a graph of a narrower page table".into(), prompt, Some(Fault::NarrowGraph))); }
         for (what, prompt, fault) in wrong {
             let run = go_on(prompt, fault, None).with_context(|| format!("with {what}"))?;
             ensure!(rehearsal() || same(&run, &plain[0]).is_err(), "with {what} everything is the same");
             println!("  with {what}: {}", if rehearsal() { "ran" } else { "noticed" });
         }
+        Ok(())
+    }
+
+    /// A long request that passes the most rows of the narrowest page table, 64 pages, and a short one. By step, the results of the
+    /// accepted rows, and whether the table is a wider one. `together`: the two share a step.
+    fn past_the_narrowest_table(&mut self, long: &Prompt, short: &Prompt, together: bool) -> Result<Vec<(Run, bool)>> {
+        const END: usize = 64 * PAGE;
+        self.finish()?;
+        self.engine.poison(poisoned())?;
+        let mut out = Vec::new();
+        for (slot, prompt, end) in [(1, long, END - 96), (2, short, 300)] {
+            self.window.release(slot)?;
+            for start in (0..end).step_by(UNIT) {
+                let rows = start..end.min(start + UNIT);
+                self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            }
+        }
+        let mut at = [0, END - 96, 300];
+        // By step: the slot, the rows and how many of them are accepted. No slot: both, first the long one.
+        let steps = [(2, 40, 40), (1, 64, 30), (1, 64, 60),
+            // From four rows before the end of the narrow table to behind it. The draft is rejected before that end, and the step after it
+            // is again one of the narrow table. Then the request leaves it for good.
+            (1, 33, 3), (1, 1, 1), (1, 64, 64), (1, 64, 64),
+            // The longest sequence of a step has the say.
+            (0, 20, 20), (2, 64, 64)];
+        for (slot, rows, keep) in steps {
+            let text = |prompt: &Prompt, at: usize, rows: usize, keep: usize| (at..at + rows).map(|n| if n < at + keep { prompt.tokens[n] } else { 16 + (prompt.tokens[n] + 1) % 4000 }).collect::<Vec<_>>();
+            let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
+            let (hidden, vocab) = (self.engine.cfg.hidden * 2, self.engine.cfg.vocab_size * 4);
+            let mut add = |(states, logits): (BTreeMap<usize, Vec<u8>>, Vec<u8>), keep: usize| {
+                run.append(Run { states: states.into_iter().map(|(boundary, state)| (boundary, state[..keep * hidden].to_vec())).collect(), logits: logits[..keep * vocab].to_vec() });
+            };
+            let end = if slot == 2 { at[2] } else { at[1] } + rows;
+            if slot > 0 {
+                let prompt = if slot == 1 { long } else { short };
+                add(self.step(slot, at[slot], &text(prompt, at[slot], rows, keep), keep, false, prompt)?, keep);
+                at[slot] += keep;
+            } else {
+                let rows = [rows, DECODE - rows];
+                let texts = [text(long, at[1], rows[0], rows[0]), text(short, at[2], rows[1], rows[1])];
+                if together {
+                    add(self.steps(&[(1, at[1], &texts[0], rows[0]), (2, at[2], &texts[1], rows[1])], false, long)?, DECODE);
+                } else {
+                    for n in 0..2 { add(self.step(n + 1, at[n + 1], &texts[n], rows[n], false, long)?, rows[n]); }
+                }
+                for n in 0..2 { at[n + 1] += rows[n]; }
+            }
+            out.push((run, end > END));
+        }
+        ensure!(out.iter().map(|&(_, wide)| wide).eq([false, false, false, true, false, true, true, true, false]), "other steps than planned");
+        self.finish()?;
+        Ok(out)
+    }
+
+    /// Decode steps as graphs give the bits of plain ones when a request passes 4,096 rows, back and forth, and with a short request
+    /// beside it. A graph that is taken for another width of the page table is noticed in the first step that has one.
+    fn graphs_follow_the_page_table(&mut self, long: &Prompt) -> Result<()> {
+        let short = Prompt { unit: long.unit, ..Prompt::text(long.tokens.iter().rev().copied().collect()) };
+        let differs = |found: &[(Run, bool)], wanted: &[(Run, bool)]| found.iter().zip(wanted).position(|((found, _), (wanted, _))| found.states != wanted.states || found.logits != wanted.logits);
+        let graphs = self.engine.graphs.take();
+        let plain = self.past_the_narrowest_table(long, &short, false)?;
+        let together = self.past_the_narrowest_table(long, &short, true)?;
+        ensure!(differs(&together, &plain).is_none(), "a long and a short request give other bits in the same step");
+        self.engine.graphs = graphs;
+        if self.engine.graphs.is_none() { self.record_graphs()?; }
+        // Twice: first the graphs of the wide table are recorded, then they are there from the start.
+        for again in [false, true] {
+            self.engine.graphs.as_ref().context("no graphs")?.ran.take();
+            let run = self.past_the_narrowest_table(long, &short, true)?;
+            let [old, new, without] = self.engine.graphs.as_ref().context("no graphs")?.ran.take();
+            let step = differs(&run, &plain);
+            ensure!(step.is_none(), "graphs give other bits in step {step:?} around the end of the narrowest table");
+            ensure!(rehearsal() || (old > 0 && without == 0 && (new > 0) != again), "graphs from before {old}, recorded {new}, none {without}");
+            println!("around row 4096: the same bits, graphs from before {old}, recorded {new}, without a graph {without}");
+        }
+        let narrow = |model: &Self, columns| model.engine.graphs.as_ref().context("no graphs").map(|graphs| graphs.narrow.set(columns));
+        narrow(self, Some(64 / self.engine.gpus.len()))?;
+        let wrong = self.past_the_narrowest_table(long, &short, true);
+        narrow(self, None)?;
+        let (step, first) = (differs(&wrong?, &plain), plain.iter().position(|&(_, wide)| wide));
+        ensure!(rehearsal() || step == first, "with graphs of a narrower page table the first other bits are in step {step:?} instead of {first:?}");
+        println!("with graphs of a narrower page table: {}", if rehearsal() { "ran" } else { "noticed" });
         Ok(())
     }
 
@@ -774,7 +869,6 @@ enum Fault {
     /// On this card.
     Window(usize),
     Keys(usize),
-    NarrowGraph,
 }
 
 /// The arena of the first prefill slot.
@@ -968,29 +1062,46 @@ fn encoded_core(gpus: usize) -> Result<()> {
 #[test]
 #[ignore = "requires what the first test does, CUTEAFD_GLM54_WORK and two CUDA GPUs"]
 fn two_cards_go_on_from_a_snapshot() -> Result<()> {
+    on_cards(2, &[Kv::Bf16, Kv::Fp8], |model, prompt| {
+        model.record_graphs()?;
+        model.goes_on(prompt)?;
+        model.graphs_follow_the_page_table(&prompt.repeated(4400))
+    })
+}
+
+/// Graphs hold the width of the page table, which grows with the longest sequence of a step from row 4,096 on.
+#[test]
+#[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
+fn graphs_follow_the_page_table() -> Result<()> {
+    on_cards(1, &[Kv::Fp8, Kv::Bf16], |model, prompt| model.graphs_follow_the_page_table(&prompt.repeated(4400)))
+}
+
+/// The small model with the 6-bit core, once with each of `formats`, and a request with snapshots at rows 1,000 and 2,100.
+fn on_cards(gpus: usize, formats: &[Kv], run: impl Fn(&mut Model<'_>, &Prompt) -> Result<()>) -> Result<()> {
     let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     let [encoded, _] = packages(&cfg, &folder)?;
     let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
     let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
-    let shape = StepShape { gpus: 2, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 4096, sequences: 4 };
+    let shape = StepShape { gpus, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 8192, sequences: 4 };
     let view = CheckpointView::select(&encoded, CoreView::Original)?;
     let core = DenseCore::resolve(&testing::open(cfg.clone(), &view)?, &view, &manifest, &shape, precision)?;
-    // The page in which a snapshot ends is on card 1, then on card 0.
+    // On two cards the page in which a snapshot ends is on card 1, then on card 0.
     let prompt = Prompt { snapshots: vec![1000, 2100], ..Prompt::text(Reference::open(&folder.join("reference.safetensors"))?.tokens()?) };
-    let (fixture, library) = cards(2, &manifest)?;
+    let (fixture, library) = cards(gpus, &manifest)?;
     let programs = library.programs()?.with_manifest(&manifest_path)?;
-    let devices = [0, 1].map(|id| Device { library: &library, id });
-    for kv in [Kv::Bf16, Kv::Fp8] {
+    let devices = (0..gpus as i32).map(|id| Device { library: &library, id }).collect::<Vec<_>>();
+    for &kv in formats {
+        let started = Instant::now();
         println!("== {kv} KV");
         let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, &view)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &view, &core, &shape, precision)?;
         let window = engine.window_pool(4)?;
         let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)) };
-        model.record_graphs()?;
-        model.goes_on(&prompt)?;
+        run(&mut model, &prompt).with_context(|| format!("{kv} KV"))?;
         model.finish()?;
+        println!("  {:.0?}", started.elapsed());
     }
     Ok(())
 }
