@@ -2,7 +2,7 @@
 use crate::shared::experts::exl3::execution::Exl3Modules;
 use super::{
     ExchangeDtype, ExpertInput, FusedCombine, PartialDtype, RouteCheck, RouteIdentity, RouteSource,
-    Routes, RtxExpertLayer, RtxShard, SharedHalf, routes::SlotRouteChecks,
+    Routes, RtxExpertLayer, RtxShard, SharedHalf, routes::{LayerRoutes, SlotRouteChecks},
 };
 use crate::shared::{
     memory::HostAllocation,
@@ -506,6 +506,8 @@ impl Primed {
 
 pub struct Pair<'a> {
     pub layers: Vec<usize>,
+    /// How often a step calls each of `layers`.
+    calls: Vec<usize>,
     primed: Primed,
     /// Input bytes per row a source broadcast carries (the backends' input
     /// dtype: FP8 K32 wire or BF16 rows); 0 when routes only.
@@ -515,9 +517,9 @@ pub struct Pair<'a> {
     add: F32Add<'a>,
     pub routes: PeerExchange<'a>,
     source: Cell<RouteSource>,
-    /// Per-slot max-row pinned route copies per layer, allocated before a
+    /// Per-slot max-row pinned route copies per layer and call, allocated before a
     /// call's first peer wait and retained (never replaced) across units.
-    checks: RefCell<Option<SlotRouteChecks<BTreeMap<usize, [HostAllocation<'a>; 2]>>>>,
+    checks: RefCell<Option<SlotRouteChecks<BTreeMap<usize, LayerRoutes<HostAllocation<'a>>>>>>,
     /// The unit each slot's live diagnostics belong to (`enqueue` knows only the slot).
     active: RefCell<Vec<Option<usize>>>,
     checking: Cell<bool>,
@@ -550,9 +552,12 @@ impl<'a> Pair<'a> {
         inventory.host(&format!("{name}.active"), &*self.active.try_borrow()?)?;
         if let Some(checks) = self.checks.try_borrow()?.as_ref() {
             for (slot, layers) in checks.allocation_storage().enumerate() {
-                for (layer, ranks) in layers {
-                    for (rank, host) in ranks.iter().enumerate() {
-                        inventory.pinned(&format!("{name}.checks.{slot}.{layer}.{rank}"), host.buffer)?;
+                for (layer, routes) in layers {
+                    for (call, ranks) in routes.calls().iter().enumerate() {
+                        let again = if call == 0 { String::new() } else { format!(".call.{call}") };
+                        for (rank, host) in ranks.iter().enumerate() {
+                            inventory.pinned(&format!("{name}.checks.{slot}.{layer}{again}.{rank}"), host.buffer)?;
+                        }
                     }
                 }
             }
@@ -636,6 +641,7 @@ impl<'a> Pair<'a> {
             .context("CUTEAFD_ROUTE_CHECK must be a nonnegative step interval")?
             .unwrap_or(0);
         Ok(Self {
+            calls: vec![1; layers.len()],
             layers,
             primed: Primed::default(),
             wire_row_bytes,
@@ -658,6 +664,15 @@ impl<'a> Pair<'a> {
             #[cfg(test)]
             peer_add_bf16: None,
         })
+    }
+
+    /// For a model that calls some layers more than once per step: how often it calls each of [`Self::layers`]. The
+    /// route diagnostics then keep the routes of every call.
+    pub fn set_calls(&mut self, calls: impl Fn(usize) -> usize) -> Result<()> {
+        let calls: Vec<usize> = self.layers.iter().map(|&layer| calls(layer)).collect();
+        ensure!(calls.iter().all(|&calls| calls > 0), "a step calls every TP2 layer at least once, not {calls:?} times");
+        self.calls = calls;
+        Ok(())
     }
 
     /// Check every `steps`-th call's routes, as `CUTEAFD_ROUTE_CHECK` does for a whole process.
@@ -709,10 +724,10 @@ impl<'a> Pair<'a> {
         // submission teardown drained it), so its storage is released here,
         // before this call queues anything.
         ensure!(self.active.borrow().iter().all(Option::is_none), "undrained TP2 route diagnostics");
-        let storage = (0..self.lanes).map(|_| self.layers.iter().map(|&layer| {
-            let hosts = (0..2).map(|rank| self.routes.on(rank, ||
-                HostAllocation::new(self.library, cuteafd_loader_glm5::placement::families::glm5::local_physical::route_check_bytes(self.max_rows, self.topk)?, Tag::staging("experts/route-checks")))).collect::<Result<Vec<_>>>()?;
-            Ok((layer, hosts.try_into().map_err(|_| anyhow::anyhow!("two ranks"))?))
+        let bytes = cuteafd_loader_glm5::placement::families::glm5::local_physical::route_check_bytes(self.max_rows, self.topk)?;
+        let host = |rank| self.routes.on(rank, || HostAllocation::new(self.library, bytes, Tag::staging("experts/route-checks")));
+        let storage = (0..self.lanes).map(|_| self.layers.iter().zip(&self.calls).map(|(&layer, &calls)| {
+            Ok((layer, LayerRoutes::new((0..calls).map(|_| Ok([host(0)?, host(1)?])).collect::<Result<_>>()?)))
         }).collect::<Result<BTreeMap<_, _>>>()).collect::<Result<Vec<_>>>()?;
         *checks = Some(SlotRouteChecks::new(storage, force)?);
         Ok(true)
@@ -744,11 +759,15 @@ impl<'a> Pair<'a> {
             }
             let section = rows * topk * 4;
             let full = self.max_rows * topk * 4;
-            Ok(storage.iter().map(|(&layer, hosts)| RouteCheck { layer, rows, topk,
-                ranks: hosts.each_ref().map(|h| {
-                    let bytes = h.bytes();
-                    [&bytes[..section], &bytes[full..full + section]].concat()
-                }) }).collect())
+            Ok(storage.iter_mut().flat_map(|(&layer, routes)| {
+                routes.restart();
+                let routes: &LayerRoutes<_> = routes;
+                routes.calls().iter().map(move |hosts| RouteCheck { layer, rows, topk,
+                    ranks: hosts.each_ref().map(|h| {
+                        let bytes = h.bytes();
+                        [&bytes[..section], &bytes[full..full + section]].concat()
+                    }) })
+            }).collect())
         })?;
         *self.active.borrow_mut().get_mut(slot).context("route diagnostic slot")? = None;
         if let Some(identity) = identity { self.check_identity(&identity)?; }
@@ -1148,7 +1167,7 @@ impl<'a> Pair<'a> {
                 let mut checks = self.checks.borrow_mut();
                 let storage = checks.as_mut().context("route diagnostics not started")?
                     .storage(lane, unit)?.context("route diagnostics disabled for a live unit")?;
-                let host = storage.get(&layer).context("route diagnostics omit a TP2 layer")?[rank].buffer;
+                let host = storage.get_mut(&layer).context("route diagnostics omit a TP2 layer")?.next(rank)?.buffer;
                 ensure!(rows <= self.max_rows, "route diagnostic row count exceeds its storage");
                 let full = self.max_rows * self.topk * 4;
                 // SAFETY: the slot's pinned storage is retained (never replaced)
