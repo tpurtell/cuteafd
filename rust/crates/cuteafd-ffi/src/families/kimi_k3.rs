@@ -157,6 +157,30 @@ impl<'a> StockMlaProducer<'a> {
         }
     }
 
+    // Run the cache-independent halves of the stock producer around the
+    // paired writer. The ordinary rank kernel must never see a BMS page.
+    fn bms_projection(&self, w: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void,
+        query: bool, heads: usize, rows: usize, scratch: usize) -> Result<()> {
+        if heads != 48 || rows != 4096 || b.rows == 0 || b.rows > rows {
+            return Err(KimiMlaError::Invalid("BMS projected H48 prefill geometry"));
+        }
+        let args = [Scalar::I32(b.rows as i32)];
+        if query {
+            validate_phase(&[(b.q_resid,b.rows*1536*2),(w.q_b,heads*192*1536*2),
+                (w.uk,heads*512*128*2),(b.query,b.rows*heads*576*2),(b.producer_scratch,scratch)],
+                3..5,b.x.device_id)?;
+            // SAFETY: exact stock query output and aligned scratch were checked above.
+            unsafe { self.query.launch(&[b.q_resid.ptr,w.q_b.ptr,w.uk.ptr,b.query.ptr,
+                b.producer_scratch.ptr], &args, stream)?; }
+        } else {
+            validate_phase(&[(b.x,b.rows*7168*2),(w.qkv_a,2112*7168*2),(b.producer_scratch,scratch)],
+                2..3,b.x.device_id)?;
+            // SAFETY: packed QKV occupies the start of this checked producer arena.
+            unsafe { self.qkv.launch(&[b.x.ptr,w.qkv_a.ptr,b.producer_scratch.ptr], &args, stream)?; }
+        }
+        Ok(())
+    }
+
     /// SAFETY: caller validated all extents, device, aliases and the original
     /// producer scratch owner; all three stages remain on the retained stream.
     unsafe fn launch(&self, w: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
@@ -346,6 +370,12 @@ impl<'a> KimiMla<'a> {
 
     /// Rank-local projection and owner-only cache writes. Slots are local to
     /// this rank's compact cache; -1 suppresses writes owned by the peer.
+    /// Cache-independent H48 projection before (QKV) or after (query) the paired BMS writer.
+    pub fn bms_projection(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void,
+        query: bool) -> Result<()> {
+        self.producer.bms_projection(weights, b, stream, query, self.heads, self.rows, self.scratch[0])
+    }
+
     pub fn produce(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
         validate_producer(weights, b, self.heads, self.rows, self.scratch[0], self.cache_format.record_bytes())?;
         // SAFETY: phase-local extents, devices and writer aliases are checked;
@@ -546,6 +576,12 @@ impl<'a> KimiMlaProjection<'a> {
         let align = |n: usize| n.next_multiple_of(1024);
         Ok([align(rows * 2112 * 2) + align(rows * heads * 192 * 2),
             2 * align(rows * heads * 128 * 2)])
+    }
+
+    /// Cache-independent H48 projection before (QKV) or after (query) the paired BMS writer.
+    pub fn bms_projection(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void,
+        query: bool) -> Result<()> {
+        self.producer.bms_projection(weights, b, stream, query, self.heads, self.rows, self.scratch[0])
     }
 
     pub fn produce(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void) -> Result<()> {

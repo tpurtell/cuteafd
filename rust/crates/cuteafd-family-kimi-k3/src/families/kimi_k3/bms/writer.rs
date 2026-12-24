@@ -76,6 +76,10 @@ pub struct ContextWriter<'a> {
 }
 
 impl<'a> ContextWriter<'a> {
+    pub(in crate::families::kimi_k3) fn reader(&self) -> &cuteafd_ffi::programs::BoundProgram<'a> {
+        &self.programs.reader
+    }
+
     pub fn gather(&self) -> &cuteafd_ffi::programs::BoundProgram<'a> { &self.programs.gather }
 }
 

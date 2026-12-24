@@ -51,6 +51,7 @@ pub struct ParityPrograms<'a> {
     format: MlaKvLayout,
     sparse: bool,
     pub gather: cuteafd_ffi::programs::BoundProgram<'a>,
+    reader: cuteafd_ffi::programs::BoundProgram<'a>,
     commit: cuteafd_ffi::programs::BoundProgram<'a>,
     writer: cuteafd_ffi::programs::BoundProgram<'a>,
     split: [cuteafd_ffi::programs::BoundProgram<'a>; 2],
@@ -74,11 +75,15 @@ impl<'a> ParityPrograms<'a> {
         let names = owner.names(family, cuteafd_core::MlaBmsNames::Kv { mixed: false });
         let seals = crate::shared::bms_kernels::bind_mla(device, programs, &names, owner, 4096)?;
         let writer = format!("{family}_mla_packed_rank_norm{}_m4096", format.program_suffix());
+        let reader = if sparse { "kimik31_sparse_mla" } else { "kimik3_dense_mla_extend" };
+        let reader = format!("{reader}{}_m4096", format.program_suffix());
         let split = |stride| programs.bound(
             &cuteafd_ffi::KimiMlaSplit::rank_program_name(sparse, stride, format),
             &crate::shared::bms_kernels::writer_pointers(&["q_a", "kv_a", "q_a_norm", "kv_a_norm",
                 "kv_slots", "q_resid", "kv_cache", "scratch"]));
         let programs = device.run(|| Ok(Self {
+            reader: programs.bound(&reader, &["query", "kv_cache", "page_table", "cache_seqlens",
+                "cu_seqlens_q", "attn", "lse", "scratch"])?,
             split: [split(576)?, split(640)?],
             device, format, sparse,
             writer: programs.bound(&writer, &crate::shared::bms_kernels::writer_pointers(
@@ -273,6 +278,8 @@ impl ContextUnit {
         Ok(Self { format, pool_pages_per_rank: pool_pages / 2, rows: unit, staging: owners[0].staging,
             before, after, ranks })
     }
+
+    pub(super) fn rows(&self) -> Range<usize> { self.rows.clone() }
 
     pub fn rank(&self, rank: usize) -> Result<&RankUnit> {
         self.ranks.get(rank).context("Kimi BMS parity rank")
@@ -473,6 +480,28 @@ mod tests {
             assert!(units[0].1.after.is_empty());
             assert!(units[1].1.ranks.iter().all(|r| r.before.launched == 1));
             assert_eq!(units[2].1.ranks[1].staging_slots, [1]);
+            // The third unit reuses wave slot zero but keeps a distinct metadata bank.
+            for (rank, owner) in owners.iter().enumerate() {
+                let mut arena = vec![0; owner.metadata.bytes()];
+                let upload = super::super::device::bms_prefill::metadata;
+                for (unit, plan) in &units {
+                    upload(owner, unit.index, plan.rank(rank)?, &mut arena)?;
+                }
+                let first = |name| {
+                    let offset = owner.metadata.view(name).unwrap().offset();
+                    i32::from_le_bytes(arena[offset..offset+4].try_into().unwrap())
+                };
+                if rank == 0 {
+                    assert_eq!(first("commit.before.physical.0"), 3);
+                    assert_eq!(first("commit.before.logical.1"), 2);
+                    assert_eq!(first("staging_slots.2"), -1);
+                } else {
+                    assert_eq!(first("commit.before.physical.1"), 2);
+                    assert_eq!(first("commit.after.logical.2"), 3);
+                    assert_eq!(first("staging_slots.2"), 1);
+                }
+                assert!(upload(owner, 3, units[0].1.rank(rank)?, &mut arena).is_err());
+            }
             let short = owner(1, 2)?;
             assert!(plan(&short, &seq, &pool).is_err());
             let last = SequenceRows { rows: 1, ..seq };
