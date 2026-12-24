@@ -209,8 +209,10 @@ impl<'a> DeploymentSpec<'a> {
                             format!("native FITQ 2.0 Spark deployment requires an exl3-* package, got {package:?}")
                         })?;
                         let root = format!("exl3/exl3-{pkg_family}-{tiers}");
+                        // GLM-5.4's experts run in INT8 only: their packages have no 16-bit program, so no plain m1.
+                        let smallest = if pkg_family == "glm" { "m1-a8-decode" } else { "m1" };
                         let layouts = (0..ranks)
-                            .map(|rank| format!("tp{ranks}-rank{rank}/m1"))
+                            .map(|rank| format!("tp{ranks}-rank{rank}/{smallest}"))
                             .collect();
                         spark_packages.insert(root, layouts);
                         continue;

@@ -1219,6 +1219,12 @@ fn boot_concurrency_full_plan_matrix_glm54() {
             for gpus in [1, 2] {
                 scope.spawn(move || {
                     let input = crate::plan::open(dir.path()).unwrap();
+                    // The experts' programs as a build for the Sparks installs them.
+                    let installed = tempfile::tempdir().unwrap();
+                    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(dir.path(),
+                        cuteafd_loader_placement::plan::checkpoint::CoreView::Original).unwrap();
+                    let routed = cuteafd_loader_glm54::families::glm54::catalog::Catalog::open(&view).unwrap().routed_programs(&view).unwrap();
+                    cuteafd_loader_glm54::families::glm54::testing::write_programs(installed.path(), routed, &[], &[2, 4]);
                     for ranks in [2, 4] {
                         let mut options = PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks), ..base.clone() };
                         options.layout.as_mut().unwrap().rtx_bytes =
@@ -1235,6 +1241,15 @@ fn boot_concurrency_full_plan_matrix_glm54() {
                             assert_eq!(report.decode_rows, 64);
                             let pool = report.solver_placement.as_ref().unwrap().pool_tokens;
                             assert!(pool >= 262_144, "{label} C{c} GPUs={gpus} Sparks={ranks}: {pool}");
+                            // What the launcher looks for on every Spark before a start is there.
+                            let options = deployment::DeploymentOptions { rtx_gpus: gpus, ..Default::default() };
+                            let deployment = deployment::DeploymentSpec::from_report(&report, &options).unwrap();
+                            let packages = &deployment.artifact_requirements.spark_packages;
+                            let wanted = packages.iter().flat_map(|(package, layouts)| {
+                                let package = installed.path().join(package);
+                                layouts.iter().map(move |layout| package.join(layout).join("v41_exl3.json"))
+                            }).collect::<Vec<_>>();
+                            assert!(wanted.len() == ranks && wanted.iter().all(|path| path.is_file()), "{packages:?}");
                         }
                     }
                 });
