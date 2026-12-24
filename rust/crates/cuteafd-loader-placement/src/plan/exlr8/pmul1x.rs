@@ -53,6 +53,28 @@ fn v4_relpath(layer: usize, role: &str) -> String {
     format!("experts/{}", v4_filename(layer, role))
 }
 
+/// Every snapshot-relative shard file opened by [`Pmul1xCatalog::open`] for `layout`.
+pub fn required_files(layout: Pmul1xSourceLayout) -> Vec<String> {
+    let mut files = Vec::with_capacity(LAYERS * match layout {
+        Pmul1xSourceLayout::McHybrid => 2,
+        Pmul1xSourceLayout::NativeExlr8V4 => 3,
+    });
+    for layer in 1..=LAYERS {
+        match layout {
+            Pmul1xSourceLayout::McHybrid => {
+                files.push(filename(layer, "index"));
+                files.push(filename(layer, "trellis"));
+            }
+            Pmul1xSourceLayout::NativeExlr8V4 => {
+                files.push(v4_relpath(layer, "index"));
+                files.push(v4_relpath(layer, "k1p5"));
+                files.push(v4_relpath(layer, "k2"));
+            }
+        }
+    }
+    files
+}
+
 #[derive(Deserialize)]
 struct Tensor {
     dtype: String,
