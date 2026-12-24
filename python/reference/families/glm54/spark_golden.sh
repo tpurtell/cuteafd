@@ -10,6 +10,8 @@
 #   verify    SHA256 of every shard against the name its snapshot link carries, CPU only
 #   check     pins and all tensor headers, CPU only
 #   pilot     times the first 8 logical layers (3 dense, 5 MoE); golden with the same OUT continues after them
+#   cross-check the pilot's layers through transformers' own untiled code, --taps texts only, into OUT-official,
+#             and their difference from the pilot's values
 #   loop-probe the first looped layer in both passes, into OUT-loop-probe; after a pilot, the full run's estimate
 #   golden    prefix qualification, then the panel
 #
@@ -73,6 +75,14 @@ case "$MODE" in
     xargs -P 4 -d "\n" -I{} sh -c "printf \"%s\n\" \"\$1\" | sha256sum -c -" _ {} < /tmp/sums' _ "$SNAP") ;;
   check) ARGS+=("${CPU[@]}"); CMD=("${GOLDEN[@]}" --check-only --media) ;;
   pilot) panel --pilot-layers 8 ;;
+  cross-check)
+    [[ -n "$TAPS" ]] || { echo "cross-check needs the pilot's --taps" >&2; exit 2; }
+    panel --pilot-layers 8 --geometry official-full
+    P=python/reference/families/glm54/pilot.py O="/out/$(basename "$OUT")"
+    CMD=(bash -c 'set -euo pipefail; p=$1 o=$2 snap=$3 taps=$4; shift 4
+      python3 "$p" subset /windows.json /tmp/subset.json ${taps//,/ }
+      "$@" --windows /tmp/subset.json --out "$o-official"
+      python3 "$p" compare "$snap" "$o" "$o-official"' _ "$P" "$O" "$SNAP" "$TAPS" "${CMD[@]}") ;;
   loop-probe) TAPS=""; panel --loop-probe ;;
   golden) panel ;;
   *) echo "unknown mode: $MODE" >&2; exit 2 ;;

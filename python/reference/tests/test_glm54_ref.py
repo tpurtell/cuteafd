@@ -674,6 +674,36 @@ def test_pilot_and_loop_probe(official, snapshot, tmp_path, monkeypatch, capsys)
     # 13 layers: 1 dense, 4 with their own selection (1, 3, 5, 11), 4 in the second pass, 4 others.
     assert result["panel_hours"] * 3600 == pytest.approx(
         mean["dense"] + 4 * mean["experts, own selection"] + 4 * mean["second pass"] + 4 * mean["experts"])
+    # The same layers through the official code, for the tapped text only; a changed value shows.
+    command = [str(ROOT / "python/reference/families/glm54/pilot.py")]
+    small, official_out = tmp_path / "subset.json", tmp_path / "golden-official"
+    monkeypatch.setattr(sys, "argv", [*command, "subset", str(tmp_path / "windows.json"), str(small), "w1"])
+    pilot.main()
+    monkeypatch.setattr(sys, "argv", [*common, "--taps", "w1", "--pilot-layers", "4", "--geometry", "official-full",
+                                      "--windows", str(small), "--out", str(official_out)])
+    golden.main()
+    monkeypatch.setattr(sys, "argv", [*command, "compare", str(snapshot), str(out), str(official_out)])
+    pilot.main()
+    compared = json.loads((official_out / "comparison.json").read_bytes())
+    assert set(compared) == {f"w1/layer{i:03d}.hidden" for i in range(4)} | {f"w1/layer{i:03d}.selection" for i in (0, 1, 3)}
+    length = len(next(w["tokens"] for w in manifest["windows"] if w["id"] == "w1"))
+    for name, row in compared.items():
+        assert row["rows"] == length and row.get("rows_with_another_selection", 0) == 0 and row.get("worst_row", 0) < 2e-5
+    assert any(not row["identical"] for row in compared.values() if "identical" in row)  # two ways of computing
+    config = golden.Family(snapshot, "cpu").config
+    for name, change in (("layer002.hidden", 1e-2), ("layer003.selection", None)):
+        path = out / f"taps/w1/{name}.bin"
+        kept = path.read_bytes()
+        values = np.frombuffer(kept, "<f4" if change else "<i4").copy()
+        if change:
+            values[-1] += change
+        else:  # the last row loses its first position
+            last = values.reshape(length, -1)[-1]
+            last[last == last.min()] = length - 1
+        path.write_bytes(values.tobytes())
+        row = pilot.compare(out / "taps", official_out / "taps", config)[f"w1/{name}"]
+        assert row.get("rows_with_another_selection", 0) == 1 or row.get("worst_row", 0) > 1e-4, row
+        path.write_bytes(kept)
     # The probe leaves the pilot's state alone, and the full run accepts it.
     assert (tmp_path / "golden-layer-state/latest.json").read_bytes() == before
     family = golden.Family(snapshot, "cpu")
