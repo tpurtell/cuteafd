@@ -713,10 +713,12 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let window = engine.window_pool(4)?;
             let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
             let run = model.whole(&prompt)?;
+            // Two runs are more than the stand-in's list of exchanges takes.
+            if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
             model.whole_as_graphs(&run, &prompt)?;
+            if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
             Ok(run)
         }).collect::<Result<Vec<_>>>()?.into_iter();
-        if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
         let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
         let folder = saved(if gpus == 1 { "encoded" } else { "pair" }, kv)?;
         save(&folder, "right", &one)?;
