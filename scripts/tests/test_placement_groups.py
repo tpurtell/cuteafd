@@ -1749,6 +1749,34 @@ def test_immutable_tree_reads_linked_payload_once_per_walk(tmp_path, pair, monke
     assert len(opened) == 4
 
 
+@pytest.mark.parametrize("args", [
+    ["--role", "coordinator", "--fitq-a8-decode", "--fitq-a8-decode"],
+    ["--role", "coordinator", "--unknown"],
+    ["--role", "spark", "--fitq-a8-decode"],
+])
+def test_grouped_package_options_reject_invalid_arguments(args):
+    from scripts.lib.placement_groups.native_packages import package_options
+
+    with pytest.raises(ValueError, match="coordinator package"):
+        package_options({"exporter": "package_exl3_aot.py", "args": args})
+
+
+@pytest.mark.parametrize("geometry,bits", [("qwen4moe", "10345,1035"), ("hy4f", "2020,2030")])
+def test_fitq_int8_decode_rejects_unsupported_pairs_before_export(tmp_path, monkeypatch, geometry, bits):
+    from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
+    from scripts.tests.test_compare_sm_exports import _recorded_exl3
+
+    package = _module("grouped_invalid_decode", "python/tools/aot/package_exl3_aot.py")
+    extra = ["--role", "coordinator", "--geometry", geometry, "--capacities", "128",
+             "--bits", bits, "--codebook", "fitq", "--fitq-a8-decode"]
+    options = package_options({"exporter": "package_exl3_aot.py", "args": extra})
+    monkeypatch.setattr(package, "profiles_for_role", lambda *_: pytest.fail("selected a profile before validation"))
+    with pytest.raises(ValueError, match="--fitq-a8-decode requires"):
+        next(exl3_variants(package, geometry, options))
+    with pytest.raises(ValueError, match="--fitq-a8-decode requires"):
+        _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+
+
 def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch):
     from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
     from scripts.tests.test_compare_sm_exports import _recorded_exl3
