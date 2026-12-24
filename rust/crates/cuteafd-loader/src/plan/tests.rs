@@ -8527,16 +8527,18 @@ fn mixed_fitq_spark_recipes_have_exact_owner_censuses() -> anyhow::Result<()> {
 #[test]
 fn glm_flash_fitq_spark_census_prices_the_exported_prefill_modes() -> anyhow::Result<()> {
     use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
+    use cuteafd_loader_io::formats::exl3_storage::{
+        FITQ_FQ_TIERS, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K5, FITQ_SPLIT_TIERS,
+    };
     use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
     use layout::spark_slots::{exl3_census, recorded_exl3_owner};
     let extent = OwnerExtent {
         owner: ExecutionOwner::Prefill, capacity: 4096, compiled: 4096,
         staging_rows: 4096, buffered_units: 1,
     };
-    // #31480 SM121/48, shared buffer maxima + private allocations and LUTs
+    // #31480 / #1194 SM121/48, shared buffer maxima + private allocations and LUTs
     // for the eight retained capacities (GLM Flash skips m16), including K32 decode.
-    for (world, split_a16, split_a8, fq_a16) in [
+    for (world, split_a16, a8, fq_a16) in [
         (1, 772_015_940, 199_391_020, 772_000_068),
         (2, 570_754_372, 159_545_132, 570_673_476),
         (4, 470_091_076, 139_622_188, 470_010_180),
@@ -8549,11 +8551,13 @@ fn glm_flash_fitq_spark_census_prices_the_exported_prefill_modes() -> anyhow::Re
             anyhow::Ok((bytes.scratch, policy))
         };
         assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Exact)?, (split_a16, Policy::Exact));
-        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Auto)?, (split_a8, Policy::Int8));
-        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Int8)?, (split_a8, Policy::Int8));
-        assert_eq!(owner(FITQ_FQ_TIERS, Request::Exact)?, (fq_a16, Policy::Exact));
-        assert_eq!(owner(FITQ_FQ_TIERS, Request::Auto)?, (fq_a16, Policy::Exact));
-        assert!(owner(FITQ_FQ_TIERS, Request::Int8).is_err());
+        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Auto)?, (a8, Policy::Int8));
+        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Int8)?, (a8, Policy::Int8));
+        for pair in [FITQ_FQ_TIERS, [FITQ_Q3K2P5, FITQ_Q2K3P5], [4, FITQ_Q3K5]] {
+            assert_eq!(owner(pair, Request::Exact)?, (fq_a16, Policy::Exact));
+            assert_eq!(owner(pair, Request::Auto)?, (a8, Policy::Int8));
+            assert_eq!(owner(pair, Request::Int8)?, (a8, Policy::Int8));
+        }
     }
     Ok(())
 }

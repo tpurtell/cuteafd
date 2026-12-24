@@ -99,6 +99,40 @@ fn every_layout_has_a_plan_that_starts() -> Result<()> {
     Ok(())
 }
 
+/// Two-code Q-pair packages also default to Spark INT8 prefill and shrink Spark workspace accordingly (#1194).
+#[test]
+fn a_paired_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pair = install(dir.path(), |name| {
+        let (_, tail) = name.split_once(".mlp.experts.")?;
+        Some(if tail.split('.').next()?.parse::<usize>().ok()? % 2 == 0 { "fq3" } else { "fq3p5" })
+    });
+    assert!(matches!(Catalog::open(&pair.view)?.routed_programs()?,
+        cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Paired(_)));
+    for layout in [[1, 1], [1, 2], [1, 4]] {
+        let mut spark_ws = Vec::new();
+        for prefill in [Request::Auto, Request::Int8, Request::Exact] {
+            let report = PlanInput::open_view_with_families(&pair.view, crate::FAMILIES)?.plan(&options(
+                layout,
+                |_, opts| {
+                    opts.workspace_manifest = Some(pair.programs.clone());
+                    opts.fitq_prefill = prefill;
+                },
+            ))?;
+            assert!(report.fits && report.executable(), "{layout:?} {prefill}: {:?}", report.hints);
+            let layout_report = report.memory_layout.as_ref().unwrap();
+            let ws: u64 = layout_report.devices[layout[0]].items.iter()
+                .filter(|item| item.category == cuteafd_core::memory_layout::Category::Workspace)
+                .map(|item| item.bytes)
+                .sum();
+            spark_ws.push(ws);
+        }
+        assert_eq!(spark_ws[0], spark_ws[1], "{layout:?}: paired auto matches int8: {spark_ws:?}");
+        assert!(spark_ws[0] < spark_ws[2], "{layout:?}: paired Spark workspace shrinks under auto INT8: {spark_ws:?}");
+    }
+    Ok(())
+}
+
 /// Without SPARK_COUNT the launcher offers every configured Spark, and the plan takes the most the package runs on.
 #[test]
 fn the_plan_takes_a_number_of_sparks_that_runs() -> Result<()> {

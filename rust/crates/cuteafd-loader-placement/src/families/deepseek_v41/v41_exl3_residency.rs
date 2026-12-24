@@ -1430,12 +1430,20 @@ pub(super) mod tests {
     #[test]
     fn glm_flash_fitq_spark_prefill_tracks_the_clamped_packages() -> Result<()> {
         use crate::plan::fitq_prefill::{Policy, Request};
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
+        use cuteafd_loader_io::formats::exl3_storage::{
+            FITQ_FQ_TIERS, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K5, FITQ_SPLIT_TIERS,
+        };
         use cuteafd_core::ExpertGeometry;
         for (geom, pair, a8) in [
-            (ExpertGeometry::GLM5_FLASH, FITQ_FQ_TIERS, false),
+            (ExpertGeometry::GLM5_FLASH, FITQ_FQ_TIERS, true),
+            (ExpertGeometry::GLM5_FLASH, [FITQ_Q3K2P5, FITQ_Q2K3P5], true),
+            (ExpertGeometry::GLM5_FLASH, [4, FITQ_Q3K5], true),
             (ExpertGeometry::GLM5_FLASH, FITQ_SPLIT_TIERS, true),
             (ExpertGeometry::QWEN4_MOE, FITQ_FQ_TIERS, true),
+            (ExpertGeometry::QWEN4_MOE, [FITQ_Q3K2P5, FITQ_Q2K3P5], true),
+            (ExpertGeometry::HY4_FLASH, FITQ_FQ_TIERS, true),
+            (ExpertGeometry::NEMOCHONK_FLASH, FITQ_FQ_TIERS, false),
+            (ExpertGeometry::NEMOCHONK_NANO, [FITQ_Q3K2P5, FITQ_Q2K3P5], false),
         ] {
             let mut manifest = fitq_fixture(&pair, geom.hidden as usize, geom.intermediate as usize, geom.experts as usize);
             manifest.experts.activation = geom.activation;

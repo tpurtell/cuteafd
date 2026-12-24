@@ -92,13 +92,12 @@ impl RoutedBank {
         let card_a8 = bank_ships_a8(prefill, std::iter::once(card_dir.clone()), &capacities)?;
         let card_prefill = prefill.routed_for(Some(Exl3Codebook::FitqF32), card_a8)?;
         let spark_prefill = if sparks == 0 { Policy::Exact } else {
+            // A Spark without local layouts here checks its own INT8 programs when it loads.
+            let spark_ships_a8 = !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?;
             match routed {
-                // A Spark without local layouts here checks its own INT8 programs when it loads.
-                Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true,
-                    !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?)?,
-                // The two-code packages have no INT8 programs for Sparks.
+                Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true, spark_ships_a8)?,
                 Fitq2RoutedPrograms::Paired(pair) =>
-                    prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, false)?,
+                    prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, spark_ships_a8)?,
             }
         };
 

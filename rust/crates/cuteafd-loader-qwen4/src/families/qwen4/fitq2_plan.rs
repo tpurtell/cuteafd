@@ -8920,11 +8920,11 @@ mod tests {
         Ok(())
     }
 
-    /// #1053 (g) & #1194: EXL3_PREFILL=auto resolves a FITQ 2.0 slot package to INT8 on both RTX
-    /// and Sparks (from both the manifest-free estimate and an installed SM121 slot bank), while
-    /// general two-code pairs stay A16 on Sparks until SM121 pair A8 exports exist. Explicit
-    /// `exact` / `sparks:exact` / `core:int8,sparks:exact` keep 16 bits, a partial A8 bank fails
-    /// closed, and an installed Spark bank with zero A8 programs falls back to A16 under `auto`.
+    /// #1053 (g) & #1194: EXL3_PREFILL=auto resolves both FITQ 2.0 slot packages and gated
+    /// two-code Q-pair packages to INT8 on RTX and Sparks (from both the manifest-free estimate
+    /// and an installed SM121 bank). Explicit `exact` / `sparks:exact` / `core:int8,sparks:exact`
+    /// keep 16 bits, a partial A8 bank fails closed, and an installed Spark bank with zero A8
+    /// programs falls back to A16 under `auto`.
     #[test]
     fn slot_packages_resolve_auto_prefill_like_pairs() -> Result<()> {
         use crate::families::qwen4::fitq2::{resolve_bank_prefill_policy, test_fixture::install_fitq2_slot_program_bank};
@@ -8973,8 +8973,8 @@ mod tests {
                 SparkReplyFormat::Bf16)?;
             assert_eq!(
                 (paired.rtx_routed, paired.spark_routed),
-                (Policy::Int8, (sparks > 0).then_some(Policy::Exact)),
-                "{sparks} Sparks: general two-code pair keeps RTX A8 and Spark A16"
+                (Policy::Int8, (sparks > 0).then_some(Policy::Int8)),
+                "{sparks} Sparks: gated two-code Q pair resolves RTX and Spark INT8 under auto"
             );
         }
         // Partial Spark A8 in a slot bank fails closed under auto/int8 and passes under exact/sparks:exact.

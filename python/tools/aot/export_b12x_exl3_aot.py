@@ -675,8 +675,11 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                 raise ValueError("FITQ Q tiers have no row-address (merged-wave) form")
             if activations == "a8" and shared_fc1_rotation:
                 caps.require_routed_fitq_q_spark_a8()
-                if (capacity <= 128 or output_dtype != "bf16" or route_block != 64
-                        or activation != "silu" or swiglu_limit is not None):
+                if fitq_q_geometry in FITQ_CLAMPED_PAIR_A8_GEOMETRIES:
+                    valid_act = activation == "silu" and swiglu_limit == 10.0
+                else:
+                    valid_act = activation == "silu" and swiglu_limit is None
+                if capacity <= 128 or output_dtype != "bf16" or route_block != 64 or not valid_act:
                     raise ValueError("FITQ Q WS A8 with one shared FC1 row requires BF16 SiLU Spark prefill "
                                      "with route block 64")
             elif activations == "a8" and not a8_decode:
@@ -1249,7 +1252,7 @@ def main() -> None:
                         help="A8: the routed FITQ INT8 decode (capacities 1, 16 and 64, packed routes)")
     parser.add_argument("--shared-fc1-rotation", action="store_true",
                         help="A8: one INT8 row per token for both FC1 projections (needs one SUH for every expert)")
-    parser.add_argument("--fitq-q-geometry", help="FITQ Q coordinator A8 geometry (glmf and hy4f require the SiLU clamp at 10)")
+    parser.add_argument("--fitq-q-geometry", help="FITQ Q A8 geometry (glmf and hy4f require the SiLU clamp at 10)")
     parser.add_argument("--broadcast-suh", action="store_true",
                         help="A8: one INT8 row per token and FC1 projection (needs one SUH for every expert)")
     decode = parser.add_mutually_exclusive_group()

@@ -1529,49 +1529,57 @@ pub(super) mod tests {
 
     #[test]
     fn qwen4_fitq2_startup_1_2_4_8_sparks_and_1_2_rtx_across_all_target_pairs() -> Result<()> {
-        // Test all required Ask #333 mixes, flat half-steps, and legacy Q pair.
+        // Test all required Ask #333 mixes, flat half-steps, and legacy Q pair (with Spark A8
+        // shipped -> INT8 under auto, plus a no-Spark-A8 fallback check -> Exact under auto).
         let cases: &[(&str, Qwen4Fitq2FixtureSpec, [usize; 2], bool, Policy)] = &[
             (
                 "3bpw fq2p5+fq3p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
                 QWEN4_FITQ2_3BPW_PAIR,
+                true,
+                Policy::Int8, // #1194: native gated Q-pair auto -> Spark INT8 when shipped
+            ),
+            (
+                "3bpw fq2p5+fq3p5 (no Spark A8 fallback)",
+                Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+                QWEN4_FITQ2_3BPW_PAIR,
                 false,
-                Policy::Exact, // #31367: general FITQ pair auto -> Spark A16
+                Policy::Exact,
             ),
             (
                 "4bpw fq3p5+fq4p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
                 QWEN4_FITQ2_4BPW_PAIR,
-                false,
-                Policy::Exact,
+                true,
+                Policy::Int8,
             ),
             (
                 "flat 3.5 fq3p5",
                 Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5),
                 QWEN4_FITQ2_FLAT_3P5_PAIR,
-                false,
-                Policy::Exact,
+                true,
+                Policy::Int8,
             ),
             (
                 "3.25bpw fq3+fq3p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3P25_PAIR),
                 QWEN4_FITQ2_3P25_PAIR,
-                false,
-                Policy::Exact,
+                true,
+                Policy::Int8,
             ),
             (
                 "3.75bpw fq3p5+fq4",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3P75_PAIR),
                 QWEN4_FITQ2_3P75_PAIR,
-                false,
-                Policy::Exact,
+                true,
+                Policy::Int8,
             ),
             (
                 "legacy fq2+fq3",
                 Qwen4Fitq2FixtureSpec::for_pair([FITQ_FQ2, FITQ_FQ3]),
                 [FITQ_FQ2, FITQ_FQ3],
                 true,
-                Policy::Int8, // #31367: legacy Q pair preserves Spark A8 when shipped
+                Policy::Int8,
             ),
         ];
 

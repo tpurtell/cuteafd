@@ -360,6 +360,18 @@ def test_c6_option_c_layout_stamped_for_all_glmf_qwen4_and_nemochonk_fitq2_expor
             topk=8, output_dtype="bf16", hidden=4096, swiglu_limit=10.0,
             codebook="fitq", warp_specialized=True, route_block=64,
         )),
+        ("glmf-sm121-spark-a8", (12, 1), dict(
+            intermediate=1024, experts=288, capacity=256, bits=(10325, 10235), routing="packed",
+            topk=8, output_dtype="bf16", hidden=4096, swiglu_limit=10.0,
+            codebook="fitq", activations="a8", warp_specialized=True, route_block=64,
+            shared_fc1_rotation=True, fitq_q_geometry="glmf",
+        )),
+        ("hy4f-sm121-spark-a8", (12, 1), dict(
+            intermediate=768, experts=512, capacity=256, bits=(2030, 10235), routing="packed",
+            topk=16, output_dtype="bf16", hidden=1536, swiglu_limit=10.0,
+            codebook="fitq", activations="a8", warp_specialized=True, route_block=64,
+            shared_fc1_rotation=True, fitq_q_geometry="hy4f",
+        )),
         # Qwen4 MoE: fq4+fq6 (also flat fq6 with empty tier 0), fq2p5+fq3p5, fq2+fq3, SM120/SM121 A16 & A8
         ("qwen4-fq4fq6-sm120-a16", (12, 0), dict(
             intermediate=512, experts=256, capacity=16, bits=(4, 1046), routing="packed",

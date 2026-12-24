@@ -52,7 +52,7 @@ pub struct ServeArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with (`auto`: INT8 on the cards and on Sparks for slot packages; two-code packages keep Sparks at 16 bits). Decode runs at 16 bits.
+    /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with (`auto`: INT8 on the cards and on Sparks when the package ships INT8 programs). Decode runs at 16 bits.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     #[arg(long, default_value_t = 0)]

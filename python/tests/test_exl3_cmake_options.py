@@ -103,7 +103,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             families = ('glmf:exl3-kfq2fq3-fitq;glmf:exl3-k4q4k6-fitq;glmf:exl3-k34;'
                         'hy4f:exl3-kfq2fq3-fitq;hy4f:exl3-k4q4k6-fitq;hy4f:exl3-k45-mul1')
             for arch, native, enabled in (
-                ('120', False, False), ('120', True, True), ('121', True, False),
+                ('120', False, False), ('120', True, True),
+                ('121', False, False), ('121', True, True),
             ):
                 with self.subTest(arch=arch, native=native):
                     inputs = f'{root}/{decoder}' if native else ''
@@ -538,11 +539,30 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 else:
                     self.assertNotIn('--fitq-q-a8', command)
                 self.assertIn(f'exl3-qwen4moe-k{tag}{suffix}/manifest.json', rules)
-        # Spark, pre-C6 GLM Flash and NemoChonk keep their exact-only Q profiles.
+        # Spark Qwen4 MoE Q pairs also pass --fitq-q-a8 (#1194); 4q4k6 uses the default WS A8 path.
+        with tempfile.TemporaryDirectory() as temporary:
+            root, build = Path(temporary), Path(temporary) / 'build'
+            (root / 'CMakeLists.txt').write_text(harness('121'))
+            result = self.cmake(root, build, [
+                '-DCUTEAFD_EXPERT_FAMILIES=qwen4moe:exl3-kq3k2p5q2k3p5-fitq;qwen4moe:exl3-k4q4k6-fitq',
+            ])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rules = (build / 'build.ninja').read_text()
+            commands = [line for line in rules.splitlines() if 'package_exl3_aot.py build' in line]
+            q_cmd = next(line for line in commands if 'exl3_exports/qwen4moe-kq3k2p5q2k3p5-fitq ' in line)
+            k4_cmd = next(line for line in commands if 'exl3_exports/qwen4moe-k4q4k6-fitq ' in line)
+            self.assertIn('--fitq-q-a8', q_cmd)
+            self.assertNotIn('--fitq-q-a8', k4_cmd)
+            stamp = (build / 'exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp').read_text()
+            self.assertTrue(stamp.endswith('|codebook=fitq|fitq_abi=1|fitq-q-a8\n'), stamp)
+        # Pre-C6 GLM Flash/Hy4-flash and ungated NemoChonk keep their exact-only Q profiles.
         for arch, family, extra in (
-            ('121', 'qwen4moe:exl3-kq3k2p5q2k3p5-fitq', []),
             ('120', 'glmf:exl3-kq3k2p5q2k3p5-fitq', []),
+            ('121', 'glmf:exl3-kq3k2p5q2k3p5-fitq', []),
+            ('121', 'hy4f:exl3-kq3k2p5q2k3p5-fitq', []),
             ('120', 'nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq', ['-DCUTEAFD_ENABLE_NEMOCHONK_AOT=ON']),
+            ('121', 'nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq', []),
+            ('121', 'nemochonk_nano:exl3-kq3k2p5q2k3p5-fitq', []),
         ):
             with self.subTest(no_q_a8=(arch, family)), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'

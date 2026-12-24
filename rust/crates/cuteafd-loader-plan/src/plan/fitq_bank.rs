@@ -376,7 +376,7 @@ fn ensure_no_segments_program(dir: &Path) -> Result<()> {
 pub enum OfflineRecipe {
     /// An SM120 pair program; `k4` is `[4, q4k6]`.
     RtxPair { k4: bool },
-    /// An SM121 pair program in 16 bits. Its buffers do not depend on the pair; `[4, q4k6]` has none in this layout.
+    /// An SM121 pair program (A16 or INT8 prefill, #1194). Its buffers do not depend on the pair; `[4, q4k6]` has none in this layout.
     SparkPair,
     /// Any program of a FITQ 2.0 slot package (#1053). Its buffers do not depend on the class.
     Slots { spark: bool },
