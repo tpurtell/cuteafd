@@ -1805,6 +1805,16 @@ mod prefill_plan_tests {
         args.draft = Some(dir.path().to_owned());
         assert!(refusal(&args).contains("TP2 target"));
         args.draft = None;
+        args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(128);
+        for block in [64.into(), serde_json::Value::Null] {
+            cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::set_activation_block(dir.path(), Some(block))?;
+            for (prefill, decode) in [("auto", "int8"), ("core:int8", "exact")] {
+                args.fitq_prefill = prefill.parse().unwrap();
+                args.fitq_decode = decode.parse().unwrap();
+                let error = refusal(&args);
+                assert!(error.contains("a8_block_size=128"), "{error}");
+            }
+        }
         args.split_device = None;
         assert!(refusal(&args).contains("TP2 target"));
         Ok(())
@@ -2948,12 +2958,14 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
 fn open_selected(args: &EngineArgs, qualification: bool) -> Result<Opened> {
     let view = args.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+    let mut resolved = args.clone();
     let fitq2 = view.fitq2().is_some();
-    if fitq2 {
+    if let Some(manifest) = view.fitq2() {
         ensure!(qualification, "GLM Flash FITQ serving is not enabled");
         ensure!(args.split_device.is_some() && args.draft.is_none() && !args.skip_experts
             && args.kda_nvfp4_gate.is_none() && args.decode_graphs,
             "GLM Flash FITQ requires a TP2 target with decode graphs");
+        fitq2::runtime::resolve_activations(&mut resolved, manifest.a8)?;
         use crate::shared::experts::rtx::push::PushPolicy;
         ensure!(PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
             "GLM Flash FITQ qualification needs a mounted checkpoint; this namespace requires push delivery");
@@ -2962,7 +2974,6 @@ fn open_selected(args: &EngineArgs, qualification: bool) -> Result<Opened> {
     let native = format == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8;
     let record = args.mla_kv_cache.glm_flash()?;
     if native { check_native_record(record)?; }
-    let mut resolved = args.clone();
     if native {
         if args.head_format != head::GlmfHeadFormat::Bf16 {
             tracing::warn!(requested = args.head_format.setting(), "--fp8-head does not apply to a native checkpoint's own head");

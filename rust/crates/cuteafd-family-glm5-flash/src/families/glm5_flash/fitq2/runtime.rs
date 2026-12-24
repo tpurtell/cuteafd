@@ -38,7 +38,9 @@ pub(in crate::families::glm5_flash) fn resolve_activations(
     block: cuteafd_loader_io::formats::fitq2::A8Block,
 ) -> Result<()> {
     args.fitq_decode = args.fitq_decode.for_a8_block(block)?;
-    args.fitq_prefill = args.fitq_prefill.for_a8_block(block)?;
+    args.fitq_prefill = args.fitq_prefill
+        .for_a8_block(block)?
+        .for_decode_rows(u32::try_from(args.program_decode_rows())?)?;
     Ok(())
 }
 
@@ -51,7 +53,7 @@ struct Routing {
 
 impl Routing {
     // The GLM split planner uses one routed staging format for both homes.
-    // Auto honors Spark's A16 default for slots even when RTX also ships A8.
+    // Auto uses INT8 for slots only when every participating home ships it.
     fn policy(&self, request: cuteafd_loader_placement::plan::fitq_prefill::Request) -> Result<Policy> {
         use cuteafd_loader_io::Exl3Codebook;
         let codebook = Some(Exl3Codebook::FitqF32);
@@ -72,7 +74,7 @@ impl Routing {
     }
 
     fn selection(&self, args: &super::super::EngineArgs) -> Result<RoutedPrograms> {
-        let request = args.fitq_prefill.for_decode_rows(u32::try_from(args.program_decode_rows())?)?;
+        let request = args.fitq_prefill;
         Ok(self.programs.rtx(self.policy(request)?, args.fitq_decode.opt_in().routed))
     }
 
@@ -84,7 +86,8 @@ impl Routing {
             } else {
                 cuteafd_loader_placement::plan::fitq_prefill::Request::Exact
             };
-            let routed = self.policy(request.for_decode_rows(u32::try_from(args.program_decode_rows())?)?)?;
+            let request = request.for_decode_rows(u32::try_from(args.program_decode_rows())?)?;
+            let routed = self.policy(request)?;
             let mut parts = vec![("core", request.fitq_core())];
             if rtx {
                 parts.push(("rtx", routed));
@@ -127,6 +130,10 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     use cuteafd_loader_io::Exl3Codebook;
     use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
 
+    let block = view.fitq2().context("missing FITQ manifest")?.a8;
+    let mut resolved = args.clone();
+    resolve_activations(&mut resolved, block)?;
+    let args = &resolved;
     super::super::check_options(args)?;
     let peer = args
         .split_device
@@ -175,7 +182,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
         .collect();
     let spark_packages = spark_dirs.iter().map(|p| p.as_path()).collect::<Vec<_>>();
     let routing = Routing {
-        block: view.fitq2().context("missing FITQ manifest")?.a8,
+        block,
         programs,
         rtx_a8: needs_rtx
             .then(|| package_ships_a8(&package))
@@ -321,7 +328,7 @@ pub(super) fn validate_exact(view: &CheckpointView, cfg: &GlmNextConfig, plans: 
 
 // One list for header validation and runtime binding. A widened operand
 // retains the source name and shape in the rank's packed target arena.
-fn raw_operands(
+pub(super) fn raw_operands(
     cfg: &GlmNextConfig,
     layer: usize,
     mut visit: impl FnMut(&'static str, &str, &[usize], bool) -> Result<()>,
@@ -612,6 +619,13 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
             ("core:exact,rtx:int8", "exact"), ("exact", "core:int8"), ("exact", "rtx:int8"), ("exact", "int8"),
         ] {
             let mut args = parse(&["--exl3-prefill", prefill, "--exl3-decode", decode]);
+            if !allowed && (prefill.contains("int8") || decode.contains("int8")) {
+                // Direct admission must reject before it even looks for a second GPU or installed programs.
+                let input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+                let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+                let err = prepare_tp2(&args, &view, input, 188, process).err().context("accepted incompatible TP2")?;
+                assert!(err.to_string().contains("a8_block_size=128"), "{err:#}");
+            }
             let result = resolve_activations(&mut args, routing.block);
             if !allowed && (prefill.contains("int8") || decode.contains("int8")) {
                 let err = result.expect_err("accepted incompatible activation block");
@@ -648,6 +662,33 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
                 assert_eq!(workspace.policy.export(16), "m16-a8-decode");
                 assert_eq!(workspace.policy.export(256), "m256");
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn glmf_fitq2_slot_prefill_obeys_both_homes_and_decode_rows() -> Result<()> {
+    use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q4K6, fitq2::{A8Block, slots::SlotPrograms}};
+    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+    use super::super::draft_cli_tests::parse;
+    for ships in [true, false] {
+        let routing = Routing {
+            block: A8Block::Block(128),
+            programs: Fitq2RoutedPrograms::Slots(SlotPrograms::for_codes([FITQ_Q4K6], true)?),
+            rtx_a8: Some(true),
+            spark_a8: Some(ships),
+        };
+        for rows in ["64", "128"] {
+            let mut args = parse(&["--decode-rows", rows]);
+            resolve_activations(&mut args, routing.block)?;
+            assert!(args.core_precision().fitq.dense());
+            assert_eq!(routing.selection(&args)?.prefill.dense(), ships);
+            let expected = if ships { "int8" } else { "core:int8,rtx:exact,sparks:exact" };
+            assert_eq!(routing.reported_prefill(&args, true, true)?, (expected.into(), expected.into()));
+            args.fitq_prefill = "core:int8,rtx:exact".parse().unwrap();
+            resolve_activations(&mut args, routing.block)?;
+            assert_eq!(routing.selection(&args)?.prefill, Policy::Exact);
         }
     }
     Ok(())
