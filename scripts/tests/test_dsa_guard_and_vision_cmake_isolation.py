@@ -1048,6 +1048,7 @@ class _Geom:
     kv_lora_rank: int = 512
     latent_dim: int = 512
     qk_nope_dim: int = 128
+    qk_head_dim: int = 256
     qk_rope_dim: int = 64
     v_head_dim: int = 128
     full_kv_heads: int = 8
@@ -1086,7 +1087,7 @@ class _StubModule(types.ModuleType):
         if attr == "SWA_INT_FORMATS": return ("i8",)
         if attr == "GEOMETRIES": return _GEOM_MAP
         if attr in ("NORMS", "EXLR8_SHAPES", "SHAPES"): return ()
-        if attr in ("FLASH", "PRO", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO",
+        if attr in ("FLASH", "PRO", "GLM53", "GLM54", "GLM54_LOOP", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO",
                     "QWEN35_9B", "QWEN38_27B", "QWEN38_FLASH_NEXT", "ML4", "ML4_TP2", "INKLING2_SMALL", "INKLING2_MINI"):
             return _Geom(name=attr.lower())
         if attr in ("rope_attention", "nope_attention", "mhc_geometry"):
