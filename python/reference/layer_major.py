@@ -12,7 +12,8 @@ A family supplies a ``Family`` object:
   layer_tensors(index) -> checkpoint tensor names the layer reads,
   load_layer(index) -> module, release_layer(module),
   embed(tokens) -> [1, T, H] F32, forward(module, index, hidden, carry) -> (hidden, carry),
-  carry_spec(index) -> names of tensors forwarded to later layers (persisted),
+  carry_reads(index) -> optional: the only carried tensors this layer loads (default all);
+  forward still returns every live name, with the unread ones listed in ``reuse``,
   final(hidden), official_final(hidden) -> F32 logits rows,
   geometry() context, official_geometry() context,
   provenance() -> dict, observe(module, index) -> context yielding per-window extras.
@@ -77,6 +78,14 @@ class LayerState:
             for entry in self.latest["windows"].values():
                 for blob in entry.values():
                     self.verify(blob)
+            # A crash between the last commit and its cleanup must not cost begin() its headroom.
+            self.prune()
+        else:
+            # Without a committed state, a run can only have died while writing the first one:
+            # its windows' files in layer000. Anything else here is not known to be ours.
+            for path in (self.root / "layer000").glob("*.bin"):
+                if any(path.name.startswith(f"{wid}.") for wid in binding.get("windows", ())):
+                    path.unlink()
 
     def contained(self, name):
         path = self.root / name
@@ -90,11 +99,13 @@ class LayerState:
             raise ValueError("reference state blob differs")
         return path
 
-    def load(self, wid, device=None):
+    def load(self, wid, device=None, names=None):
         import numpy as np
         import torch
         values = {}
         for name, blob in self.latest["windows"][wid].items():
+            if names is not None and name not in names:
+                continue
             raw = np.fromfile(self.contained(blob["path"]), dtype=np.dtype(blob["dtype"]))
             values[name] = torch.from_numpy(raw.reshape(blob["shape"])).to(device or DEVICE)
         return values
@@ -134,15 +145,23 @@ class LayerState:
     def commit(self, pending):
         sync_directory(self.root / pending["folder"])
         atomic_json(self.root / "latest.json", pending)
-        previous, self.latest = self.latest, pending
-        if previous:
-            referenced = {Path(b["path"]).parts[0] for w in pending["windows"].values() for b in w.values()}
-            if previous["folder"] not in referenced:
-                shutil.rmtree(self.root / previous["folder"])
-            # Older folders that nothing references any more (carry blobs moved on).
-            for folder in self.root.glob("layer*"):
-                if folder.is_dir() and folder.name not in referenced and folder.name != pending["folder"]:
-                    shutil.rmtree(folder)
+        self.latest = pending
+        self.prune()
+
+    def prune(self):
+        """Delete what the committed state does not reference; a folder kept alive by a
+        carried tensor still gives up its other files (the residual stream of that layer)."""
+        live = {b["path"] for w in self.latest["windows"].values() for b in w.values()}
+        folders = {Path(path).parts[0] for path in live}
+        for folder in self.root.glob("layer*"):
+            if not folder.is_dir():
+                continue
+            if folder.name not in folders:
+                shutil.rmtree(folder)
+                continue
+            for path in folder.iterdir():
+                if str(path.relative_to(self.root)) not in live:
+                    path.unlink()
 
 
 def window_tokens(window):
@@ -346,8 +365,9 @@ def run(a, family, *, extras_root=None, media_adapter=None):
 
     checking = getattr(a, "_prefix_probe", False)
     pilot_layers = getattr(a, "pilot_layers", None)
-    exits = set(getattr(a, "exits", None) or ())
-    if exits and (checking or not all(0 <= layer < family.layers for layer in exits)):
+    # The prefix probe inherits the panel's arguments; exits belong to the panel only.
+    exits = set() if checking else set(getattr(a, "exits", None) or ())
+    if not all(0 <= layer < family.layers for layer in exits):
         raise ValueError(f"exit layers {sorted(exits)} must lie inside 0..{family.layers - 1}")
     started = time.monotonic()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -421,6 +441,7 @@ def run(a, family, *, extras_root=None, media_adapter=None):
                "arithmetic": arithmetic, "state_dtype": "float32",
                **({"geometry": geometry} if official_full or independent else {}),
                **(independent.bindings if independent else {}),
+               **({"taps": family.taps} if getattr(family, "taps", None) else {}),
                "state_bytes_per_layer": sum(family.state_bytes(window_tokens(w)) for w in windows),
                "windows": {w["id"]: hashlib.sha256(canonical(w["tokens"])).hexdigest() for w in windows}}
     state = LayerState(state_root, binding)
@@ -467,7 +488,8 @@ def run(a, family, *, extras_root=None, media_adapter=None):
             extras = {}
             for window in windows:
                 wid = window["id"]
-                values = state.load(wid)
+                reads = {"hidden", *family.carry_reads(index)} if hasattr(family, "carry_reads") else None
+                values = state.load(wid, names=reads)
                 hidden = values.pop("hidden")
                 official = official_full or wid == "official_short"
                 context = family.official_geometry() if official else family.geometry()
@@ -478,6 +500,8 @@ def run(a, family, *, extras_root=None, media_adapter=None):
                 state.save(pending, wid, {"hidden": hidden, **carry}, reuse=reuse)
                 if index in exits:
                     write_exit(a.out / "exits", window, index, hidden)
+                if getattr(family, "taps", None) and not checking:
+                    family.tap(a.out / "taps", window, index, hidden)
                 if observed is not None and extras_root is not None and not checking:
                     extras[wid] = observed
                 if checking and wid in ("official_short", "adapted_short"):
@@ -522,7 +546,7 @@ def run(a, family, *, extras_root=None, media_adapter=None):
         total_nll, total_rows = 0.0, 0
         for window in windows:
             wid = window["id"]
-            hidden = state.load(wid)["hidden"]
+            hidden = state.load(wid, names={"hidden"})["hidden"]
             if independent and wid == independent.anchor_id:
                 native_anchor = independent.compare_anchor(family, hidden, state, a.out / "native-anchor")
                 del hidden
