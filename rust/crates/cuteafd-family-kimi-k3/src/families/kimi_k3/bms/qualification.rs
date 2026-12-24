@@ -529,7 +529,7 @@ fn private_unit_writer_checks_live_operands_before_dispatch() -> Result<()> {
         let slots = Allocation::bms(device, BmsOwner::StagingSlots, 129*4, BMS_EXTENTS[3].2)?;
         let inputs = writer_inputs(|name| if name == "stage_slots" { slots.buffer } else { buffers[name].buffer });
         validate(inputs)?;
-        let scratch = Allocation::new(device, 4096*2112*2, Tag::workspace("kimi-bms-qual/split"))?;
+        let scratch = Allocation::new(device, 4096*2112*2, Tag::workspace("kimi-qual/split-projection-scratch"))?;
         for kv_stride in [576, 640] {
             let split = |stride, kv_a, scratch| WriterInputs {
                 projection: WriterProjection::Split { q_a: buffers["qkv"].buffer, kv_a,
