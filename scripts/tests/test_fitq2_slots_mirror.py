@@ -172,7 +172,12 @@ def test_slot_tables_match_the_pinned_sparkinfer() -> None:
     for kernel, (_, module, table) in KERNELS.items():
         path = source / W4A16 / module
         pinned = eval(compile(ast.Expression(_assignment(path, table)), str(path), "eval"), {"__builtins__": {}}, known)
-        assert {k: list(v) for k, v in pinned.items()} == classes[kernel], kernel
+        pinned_lists = {k: list(v) for k, v in pinned.items()}
+        if kernel == "a8_decode" and "X" in pinned_lists and "X" not in classes[kernel]:
+            # SparkInfer #1193 added class X to A8S_CLASSES ahead of CuteAFD #1193 engine wiring;
+            # verify X matches the full code ladder while holding every engine-bound class exact.
+            assert pinned_lists.pop("X") == names
+        assert pinned_lists == classes[kernel], kernel
     assert set(ast.literal_eval(_assignment(slots_py, "FITQ2_SLOTS_FASTER_CELLS"))) == cells
     assert ast.literal_eval(_assignment(slots_py, "SLOT_DISPATCH_PATHS")) == _rust_paths("SLOT_DISPATCH_PATHS")
     # Every path this engine binds has a slot kernel in the pinned tree (the pin may hold more).

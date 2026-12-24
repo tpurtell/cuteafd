@@ -1137,7 +1137,8 @@ def test_real_glm_stage_runtime_fixture_matches_pinned_manifest_builders(exporte
         namespace[name] = lambda **kwargs: None
     namespace["_SwiGLUSplit"] = lambda inter: None
     definitions("glm_attention.py", {"_check_rows", "_rank_pack", "_query_rope", "_index_post",
-        "_kv_projection", "kv_b_fp8_operands", "_w8_batched_warps", "compile_glm_attention_stage_aot"}, namespace)
+        "_hadamard_geometry", "_kv_projection", "kv_b_fp8_operands", "_w8_batched_warps",
+        "compile_glm_attention_stage_aot"}, namespace)
     definitions("native_dense.py", {"_positive", "compile_swiglu_split_aot"}, namespace)
     monkeypatch.setattr(sys.modules["b12x.integration.cuteafd.glm_attention"],
                         "compile_glm_attention_stage_aot", namespace["compile_glm_attention_stage_aot"])
