@@ -3895,10 +3895,22 @@ mod fitq2_service_tests {
     /// Layer, rows, decode.
     type Glm54Call = (usize, usize, bool);
 
-    /// The sums over the ranks of a GLM-5.4 world, one rank after the other on one Spark, through the worker's own loading
-    /// and execution. A decoded row of layer 26 has to have the same bits at every row count, and in a second call.
+    /// The sums over the ranks of a GLM-5.4 world that replies in BF16.
     fn glm54_spark_sums(library: &NativeLibrary, native: &std::path::Path, world: usize, dir: &std::path::Path, layers: &[usize],
         base: &cuteafd_loader_glm54::families::glm54::live::Rows, calls: &[Glm54Call]) -> Result<Vec<Vec<f32>>> {
+        use cuteafd_core::SparkReplyFormat::Bf16;
+        let calls = calls.iter().map(|&call| (call, Bf16)).collect::<Vec<_>>();
+        let hidden = cuteafd_loader_glm54::families::glm54::routed::GEOMETRY.hidden as usize;
+        Ok(glm54_spark_replies(library, native, world, dir, layers, base, &calls)?.iter()
+            .map(|ranks| crate::shared::experts::reply::host::sum(Bf16, ranks, hidden)).collect())
+    }
+
+    /// The replies `[call][rank]` of a GLM-5.4 world, one rank after the other on one Spark, through the worker's own
+    /// loading and execution. A decoded row has to have the same bits at every row count, at every place among the rows,
+    /// and in a second call.
+    fn glm54_spark_replies(library: &NativeLibrary, native: &std::path::Path, world: usize, dir: &std::path::Path, layers: &[usize],
+        base: &cuteafd_loader_glm54::families::glm54::live::Rows, calls: &[(Glm54Call, cuteafd_core::SparkReplyFormat)])
+        -> Result<Vec<Vec<Vec<u8>>>> {
         use crate::shared::{experts::{execution::HostExpertExchange, exl3::execution::Exl3Epilogue}, memory::{HostAllocation, TEST}};
         use cuteafd_core::ExecutionOwner;
         use cuteafd_loader_glm54::families::glm54::routed;
@@ -3912,7 +3924,7 @@ mod fitq2_service_tests {
             SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
             cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, routed::spark_executions(4096, 64, 1)?)?;
 
-        let mut sums: Vec<Vec<f32>> = calls.iter().map(|&(_, rows, _)| vec![0.0; rows * HIDDEN]).collect();
+        let mut out: Vec<Vec<Vec<u8>>> = vec![Vec::new(); calls.len()];
         for rank in 0..world {
             let mut config = test_service_config(dir.to_path_buf(), native.to_path_buf(), None, world, rank)?;
             config.capacity = 4096;
@@ -3939,7 +3951,7 @@ mod fitq2_service_tests {
                 execution.prepare_waves(extent)?;
                 let super::backend::Execution::Exl3(worker) = &mut execution else { anyhow::bail!("not the EXL3 worker") };
                 let mut exchange = HostExpertExchange::new(extent.capacity)?;
-                for (index, &(layer, count, _)) in calls.iter().enumerate().filter(|(_, call)| call.2 == decode) {
+                for (index, &((layer, count, _), format)) in calls.iter().enumerate().filter(|(_, call)| call.0.2 == decode) {
                     let rows = base.repeated(count);
                     let kind = if decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
                     let mut request = ExpertProtocolV2Request::new(900 + index as u64, 17, layer as u32, HIDDEN as u32,
@@ -3950,10 +3962,15 @@ mod fitq2_service_tests {
                             ExpertProtocolV2RouteEntry { row_index: (at / 8) as u32, expert_id, gate_weight }).collect(),
                         rows.wire)?;
                     request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+                    if format != cuteafd_core::SparkReplyFormat::Bf16 {
+                        let formats = cuteafd_core::spark_reply::SparkReplyFormats { prefill: None, decode: Some(format) };
+                        ensure!(request.select_combined_reply(formats)?.format == format, "call {index} replies in another format");
+                    }
+                    let row = format.row_bytes(HIDDEN).context("the width of a reply")?;
                     let encoded = request.encode()?;
                     let mut frame = HostAllocation::new(library, encoded.len(), TEST)?;
                     frame.bytes_mut().copy_from_slice(&encoded);
-                    let (start, bytes) = (EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN, count * HIDDEN * 2);
+                    let (start, bytes) = (EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN, count * row);
                     let mut reply = HostAllocation::new(library, start + bytes + 64, TEST)?;
                     reply.bytes_mut().fill(0xa5);
                     let payload = ExpertProtocolV2RequestView::parse(frame.bytes())?;
@@ -3975,19 +3992,23 @@ mod fitq2_service_tests {
                 }
             }
             replies.sort_unstable_by_key(|&(index, _)| index);
-            // The bits of a decoded row, at every row count and in the second cycle.
-            for &(index, ref reply) in &replies {
-                if calls[index].0 == 26 && calls[index].2 {
-                    ensure!(replies[0].1.starts_with(reply), "rank {rank}: {} decode rows, call {index}, give other bits", calls[index].1);
+            for (index, reply) in replies {
+                let ((layer, count, decode), format) = calls[index];
+                if decode {
+                    let first = calls.iter().position(|call| (call.0.0, call.0.2, call.1) == (layer, true, format)).unwrap();
+                    let full: &[u8] = if first == index { &reply } else { &out[first][rank] };
+                    ensure!(full.starts_with(&reply), "rank {rank}: {count} decode rows in {format}, call {index}, give other bits");
+                    // The rows repeat, so each one comes back at other places.
+                    let turn = base.count() * format.row_bytes(HIDDEN).unwrap();
+                    ensure!(reply.chunks(turn).all(|again| reply.starts_with(again)),
+                        "rank {rank}: a row in {format}, call {index}, has other bits at another place");
                 }
-                for (sum, half) in sums[index].iter_mut().zip(reply.chunks_exact(2)) {
-                    *sum += f32::from_bits(u32::from(u16::from_le_bytes([half[0], half[1]])) << 16);
-                }
+                out[index].push(reply);
             }
             drop(weights);
-            println!("rank {rank} of {world} served {} calls", replies.len());
+            println!("rank {rank} of {world} served {} calls", calls.len());
         }
-        Ok(sums)
+        Ok(out)
     }
 
     /// The number of Sparks and the native library that the environment names.
@@ -4058,6 +4079,71 @@ mod fitq2_service_tests {
         println!("{world} Sparks, class M against class H at {calls:?}: {errors:.5?}, equal bits {:?}; against the other layer \
             {other:.5}", got.iter().zip(&want).map(|(a, b)| a == b).collect::<Vec<_>>());
         ensure!(errors.iter().all(|&error| error <= LIMIT) && other > LIMIT, "class M differs from class H, or two layers don't");
+        Ok(())
+    }
+
+    /// Compressed decode replies against the BF16 ones of the same load, against the reference, and against what the
+    /// format itself loses when the host encodes the BF16 replies. With `CUTEAFD_REPLY_DIR` the replies are kept for
+    /// `gpu_adds_the_replies_of_glm54_sparks`. Everything is printed before the limits judge it.
+    #[test]
+    #[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB of a release build with GLM-5.4's Spark programs beside it, and CUTEAFD_SPARK_WORLD (2 or 4)"]
+    fn glm54_spark_compressed_replies_lose_what_their_format_loses() -> Result<()> {
+        use crate::shared::experts::reply::host;
+        use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, Nvfp4};
+        use cuteafd_loader_glm54::families::glm54::{live::{self, error, Rows}, routed::GEOMETRY, testing};
+        let hidden = GEOMETRY.hidden as usize;
+        let (world, native, library) = glm54_spark_setup()?;
+        let (dir, layers, base) = (tempfile::tempdir()?, [26, 53], Rows::new(16, 0));
+        testing::write_live(dir.path(), &layers, live::code);
+        let counts = [64usize, 1, 2, 7, 15, 16, 17, 31, 33, 48, 63, 64];
+        let calls = [Bf16, Fp8, Nvfp4].into_iter().flat_map(|format| counts.iter().map(move |&rows| ((26, rows, true), format))
+            .chain([((53, 64, true), format)])).collect::<Vec<_>>();
+        let replies = glm54_spark_replies(&library, &native, world, dir.path(), &layers, &base, &calls)?;
+        let of = |layer, format| &replies[calls.iter().position(|call| *call == ((layer, 64, true), format)).unwrap()];
+        let (work, keep) = (tempfile::tempdir()?, std::env::var_os("CUTEAFD_REPLY_DIR").map(PathBuf::from));
+        let mut wrong = Vec::new();
+        for layer in layers {
+            let want = live::reference(work.path(), layer, &base, None)?;
+            if let Some(keep) = &keep {
+                std::fs::write(keep.join(format!("{layer}-reference")), want.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+                for format in [Bf16, Fp8, Nvfp4] {
+                    for (rank, reply) in of(layer, format).iter().enumerate() {
+                        std::fs::write(keep.join(format!("{world}-{layer}-{format}-{rank}")), reply)?;
+                    }
+                }
+            }
+            let plain = host::sum(Bf16, of(layer, Bf16), hidden);
+            let largest = of(layer, Bf16).iter().flat_map(|reply| host::decode(Bf16, reply, hidden)).fold(0f32, |most, v| most.max(v.abs()));
+            println!("{world} Sparks, layer {layer}, bf16: error {:.5}, largest value of a reply {largest}", error(&plain, &want));
+            for (format, added_limit) in [(Fp8, live::FP8_REPLY_LIMIT), (Nvfp4, live::NVFP4_REPLY_LIMIT)] {
+                let sum = host::sum(format, of(layer, format), hidden);
+                let ideal = of(layer, Bf16).iter().map(|reply| host::encode(format, &host::decode(Bf16, reply, hidden), hidden)).collect::<Vec<_>>();
+                let same = ideal.iter().flatten().zip(of(layer, format).iter().flatten()).filter(|(a, b)| a == b).count();
+                let (added, least) = (error(&sum, &plain), error(&host::sum(format, &ideal, hidden), &plain));
+                println!("{world} Sparks, layer {layer}, {format}: error {:.5}, added to bf16 {added:.5}, by the format alone {least:.5}, \
+                    limit {added_limit}; {same} of {} bytes as the host encodes them", error(&sum, &want), ideal.iter().map(Vec::len).sum::<usize>());
+                if !(added <= added_limit && added <= 1.05 * least) { wrong.push(format!("layer {layer}, {format}: {added:.5} against {least:.5}")); }
+                // What a reader can get wrong without an error.
+                let shifted = of(layer, format).iter().map(|reply| reply.chunks_exact(format.row_bytes(hidden).unwrap()).flat_map(|row| {
+                    let (values, scales) = row.split_at(if format == Fp8 { hidden } else { hidden / 2 });
+                    [values, &scales[1..], &scales[..1]].concat()
+                }).collect::<Vec<u8>>()).collect::<Vec<_>>();
+                let turned = of(layer, format).iter().map(|reply| reply.chunks_exact(format.row_bytes(hidden).unwrap()).flat_map(|row| {
+                    let (values, scales) = row.split_at(if format == Fp8 { hidden } else { hidden / 2 });
+                    let values = if format == Fp8 { values.chunks_exact(2).flat_map(|pair| [pair[1], pair[0]]).collect::<Vec<_>>() }
+                        else { values.iter().map(|pair| pair.rotate_left(4)).collect() };
+                    [&values[..], scales].concat()
+                }).collect::<Vec<u8>>()).collect::<Vec<_>>();
+                let mistakes = [("the next block's scale", shifted), ("two neighbours swapped", turned),
+                    ("one rank missing", of(layer, format)[1..].to_vec())];
+                for (mistake, replies) in mistakes {
+                    let error = error(&host::sum(format, &replies, hidden), &plain);
+                    println!("{world} Sparks, layer {layer}, {format}, {mistake}: {error:.5}");
+                    if error <= added_limit { wrong.push(format!("layer {layer}, {format}, {mistake}: only {error:.5}")); }
+                }
+            }
+        }
+        ensure!(wrong.is_empty(), "{}", wrong.join("; "));
         Ok(())
     }
 

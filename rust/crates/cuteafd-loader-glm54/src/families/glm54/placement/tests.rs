@@ -91,6 +91,10 @@ impl Case {
     fn gather(self) -> Glm54Inputs { self.gather_on(Cards::Planned(vec![CARD; self.gpus]), None) }
 
     fn gather_on(self, cards: Cards, pool_tokens: Option<u64>) -> Glm54Inputs {
+        self.gather_with(cards, pool_tokens, SparkReplyFormats::default()).unwrap()
+    }
+
+    fn gather_with(self, cards: Cards, pool_tokens: Option<u64>, replies: SparkReplyFormats) -> anyhow::Result<Glm54Inputs> {
         let package = package(self.code);
         let launch = self.launch().unwrap();
         gather(&FactsRequest {
@@ -111,11 +115,27 @@ impl Case {
             prefix_entries: 32,
             prefix_mark_budget: GIB,
             prefix_slots: Some(24),
-            replies: SparkReplyFormats::default(),
+            replies,
             decode_graphs: true,
             expert_usage: true,
             resident_weight_limit: None,
-        }).unwrap()
+        })
+    }
+}
+
+/// The worker refuses such a prefill request, so the plan must not accept it. Compressed decode replies are fine, and so is
+/// either where the cards hold every expert.
+#[test]
+fn a_compressed_prefill_reply_is_refused_before_the_start() {
+    use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, Nvfp4};
+    let gather = |sparks, prefill, decode| Case { sparks, ..CASE }.gather_with(Cards::Planned(vec![CARD]), None,
+        SparkReplyFormats { prefill, decode }).map(drop);
+    for format in [Fp8, Nvfp4] {
+        let error = format!("{:#}", gather(4, Some(format), None).unwrap_err());
+        assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains("EXL3_PREFILL=int8"), "{error}");
+        gather(4, None, Some(format)).unwrap();
+        gather(4, Some(Bf16), Some(format)).unwrap();
+        gather(0, Some(format), Some(format)).unwrap();
     }
 }
 

@@ -222,6 +222,98 @@ fn admit_producers(requested: cuteafd_core::spark_reply::SparkReplyFormats, kind
     Ok(())
 }
 
+/// Combined replies on the host, for the tests of the programs that write them (a Spark) and add them (the card).
+#[cfg(test)]
+pub(crate) mod host {
+    use crate::shared::fp8_quant::{e4m3, e4m3_value, pow2_scale};
+    use cuteafd_core::SparkReplyFormat::{self, Bf16, Fp8, Nvfp4};
+
+    const GRID: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+    /// The nearest BF16, ties to even.
+    pub fn bf16(value: f32) -> u16 {
+        let bits = value.to_bits();
+        ((bits + 0x7fff + (bits >> 16 & 1)) >> 16) as u16
+    }
+
+    fn widen(bits: u16) -> f32 { f32::from_bits(u32::from(bits) << 16) }
+
+    /// `rows` of `hidden` values, each rounded to BF16 as `expert_reply_reduce` does.
+    pub fn decode(format: SparkReplyFormat, wire: &[u8], hidden: usize) -> Vec<f32> {
+        wire.chunks_exact(format.row_bytes(hidden).unwrap()).flat_map(|row| (0..hidden).map(move |at| match format {
+            Bf16 => widen(u16::from_le_bytes([row[2 * at], row[2 * at + 1]])),
+            Fp8 => {
+                let code = row[hidden + at / 32];
+                let scale = if code == 0 { 2f32.powi(-127) } else { f32::from_bits(u32::from(code) << 23) };
+                widen(bf16(e4m3_value(row[at]) * scale))
+            }
+            Nvfp4 => {
+                let code = row[at / 2] >> (at % 2 * 4) & 15;
+                let value = GRID[usize::from(code & 7)] * e4m3_value(row[hidden / 2 + at / 16]);
+                widen(bf16(if code & 8 == 0 { value } else { -value }))
+            }
+            _ => panic!("a combined reply has no format {format}"),
+        })).collect()
+    }
+
+    /// What `format` keeps of `values`, with the scales `expert_reply_quantize` takes.
+    pub fn encode(format: SparkReplyFormat, values: &[f32], hidden: usize) -> Vec<u8> {
+        let amax = |block: &[f32]| block.iter().fold(0f32, |most, v| most.max(v.abs()));
+        values.chunks_exact(hidden).flat_map(|row| match format {
+            Bf16 => row.iter().flat_map(|&v| bf16(v).to_le_bytes()).collect::<Vec<u8>>(),
+            Fp8 => {
+                let scales: Vec<f32> = row.chunks_exact(32).map(|block| pow2_scale(amax(block))).collect();
+                row.iter().enumerate().map(|(at, &v)| e4m3(v / scales[at / 32]))
+                    .chain(scales.iter().map(|scale| (scale.to_bits() >> 23) as u8)).collect()
+            }
+            Nvfp4 => {
+                let scales: Vec<u8> = row.chunks_exact(16).map(|block| match amax(block) {
+                    0.0 => 0,
+                    most => e4m3(most / 6.0).max(1),
+                }).collect();
+                let code = |at: usize| {
+                    if scales[at / 16] == 0 { return 0; }
+                    let value = row[at] / e4m3_value(scales[at / 16]);
+                    let distance = |code: usize| (GRID[code] - value.abs().min(6.0)).abs();
+                    // Ties go to the even code.
+                    let best = (0..8).min_by(|&a, &b| distance(a).total_cmp(&distance(b)).then((a % 2).cmp(&(b % 2)))).unwrap();
+                    best as u8 | u8::from(value.is_sign_negative()) << 3
+                };
+                (0..hidden / 2).map(|pair| code(2 * pair) | code(2 * pair + 1) << 4).chain(scales.iter().copied()).collect()
+            }
+            _ => panic!("a combined reply has no format {format}"),
+        }).collect()
+    }
+
+    /// The ranks' replies added in order, as `expert_reply_reduce` adds them before it rounds to BF16.
+    pub fn sum(format: SparkReplyFormat, ranks: &[Vec<u8>], hidden: usize) -> Vec<f32> {
+        let mut ranks = ranks.iter().map(|wire| decode(format, wire, hidden));
+        let mut sum = ranks.next().unwrap();
+        for rank in ranks { for (sum, v) in sum.iter_mut().zip(rank) { *sum += v; } }
+        sum
+    }
+
+    #[test]
+    fn the_host_codec_keeps_what_its_formats_can_hold() {
+        // Exact values survive; a block's largest value sets its scale, and no other row's.
+        let mut row = vec![0f32; 64];
+        for (at, v) in row.iter_mut().enumerate().take(32) { *v = GRID[at % 8] * if at % 3 == 0 { -1.0 } else { 1.0 }; }
+        for format in [Bf16, Fp8, Nvfp4] {
+            let large: Vec<f32> = row.iter().map(|v| v * 64.0).collect();
+            let both = [row.clone(), large.clone()].concat();
+            let wire = encode(format, &both, 64);
+            assert_eq!(wire.len(), 2 * format.row_bytes(64).unwrap());
+            assert_eq!(decode(format, &wire, 64), both, "{format}");
+            assert_eq!(wire[..wire.len() / 2], encode(format, &row, 64)[..]);
+            assert_eq!(sum(format, &[wire.clone(), wire], 64), both.iter().map(|v| 2.0 * v).collect::<Vec<_>>());
+        }
+        // NVFP4's scale ends at 448: larger values stop at 2688. FP8 has a scale for every size.
+        assert_eq!(decode(Nvfp4, &encode(Nvfp4, &[6144.0; 64], 64), 64), [2688.0; 64]);
+        assert_eq!(decode(Fp8, &encode(Fp8, &[6144.0; 64], 64), 64), [6144.0; 64]);
+        assert_eq!([1.0f32, 1.00390625, 1.01171875, -2.5].map(bf16), [0x3f80, 0x3f80, 0x3f82, 0xc020]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
