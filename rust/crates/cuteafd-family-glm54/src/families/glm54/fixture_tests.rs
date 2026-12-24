@@ -447,7 +447,7 @@ fn bms_records_run_on_the_real_buffers() -> Result<()> {
         let error = with(gpus, options).and_then(|deployment| on_fixture(&deployment, true, |_, _, _, _| Ok(()))).err().with_context(|| format!("{options:?} on {gpus} GPUs is accepted"))?;
         ensure!(format!("{error:#}").contains(what), "{error:#}");
     }
-    on_fixture(&deployment, true, |_, _, mut engine, _| {
+    on_fixture(&with(1, &[])?, true, |_, _, mut engine, _| {
         let error = engine.record_graphs(&[graph_reserve::current_envelope_bytes(0, GIB)?]).err().context("graphs are accepted")?;
         ensure!(format!("{error:#}").contains("DECODE_GRAPHS=off"), "{error:#}");
         Ok(())
