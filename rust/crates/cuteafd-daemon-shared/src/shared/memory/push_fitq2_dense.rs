@@ -16,7 +16,10 @@ use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
-    fitq2::{retile_plain8_tile_from_rows, stage_tile_words_into, unpack_signs_f16_range_into},
+    fitq2::{
+        fitq2_marker_tile_bytes, retile_plain8_tile_from_rows, stage_tile_words_into,
+        unpack_signs_f16_range_into,
+    },
 };
 use cuteafd_loader_placement::{
     formats::{
@@ -72,12 +75,34 @@ fn block_columns(p: &Projection) -> usize {
     }
 }
 
-fn block(p: &Projection) -> usize {
-    match p.tile_transform {
-        Transform::Plain8LaneOrder => 128 * block_columns(p),
-        Transform::Planar => 0,
-        _ => p.tiles_bytes.min((64 << 10) / p.tile_bytes * p.tile_bytes),
-    }
+const BLOCK: usize = 64 << 10;
+
+/// Only planar tiles land in final word order with no readback.
+fn block(p: &Projection) -> Result<Option<usize>> {
+    let [n, k] = p.local_shape;
+    ensure!(
+        (1..=BLOCK).contains(&p.tile_bytes)
+            && p.tiles_bytes > 0
+            && p.tiles_bytes % p.tile_bytes == 0
+            && fitq2_marker_tile_bytes(p.marker) == Some(p.tile_bytes)
+            && Transform::from_marker(p.marker).ok() == Some(p.tile_transform)
+            && n % 128 == 0
+            && k % 128 == 0
+            && (n / 16).checked_mul(k / 16) == Some(p.tiles_bytes / p.tile_bytes),
+        "invalid FITQ dense tile geometry for {}",
+        p.record_name
+    );
+    let width = match p.tile_transform {
+        Transform::Planar => return Ok(None),
+        Transform::Plain8LaneOrder => 128usize
+            .checked_mul(block_columns(p))
+            .context("FITQ plain8 block overflow")?,
+        Transform::Fq4StagedOrder | Transform::Fq6StagedOrder => {
+            p.tiles_bytes.min(BLOCK / p.tile_bytes * p.tile_bytes)
+        }
+    };
+    ensure!(width > 0, "empty FITQ dense transform block");
+    Ok(Some(width))
 }
 
 impl Recipe {
@@ -96,6 +121,9 @@ impl Recipe {
         let mut tail = 0usize;
         let mut pinned = 0;
         for p in &projections {
+            if let Some(width) = block(p)? {
+                pinned = pinned.max(width.checked_mul(2).context("FITQ scratch overflow")?);
+            }
             for (name, bytes) in p.arena_regions() {
                 ensure!(
                     layout.view(&name).is_some_and(|v| v.bytes() == bytes)
@@ -145,7 +173,6 @@ impl Recipe {
                     "incomplete FITQ signs"
                 );
             }
-            pinned = pinned.max(block(p).checked_mul(2).context("FITQ scratch overflow")?);
         }
         let exact = exact_views(view, &layout, |name| encoded.contains(name))?;
         Ok(Self {
@@ -379,10 +406,9 @@ impl PushDestination for Receiver<'_, '_> {
                 }
             }
             for p in &recipe.projections {
-                let width = block(p);
-                if width == 0 {
+                let Some(width) = block(p)? else {
                     continue;
-                }
+                };
                 let start = recipe
                     .layout
                     .view(&format!("{}.trellis", p.stem))
@@ -485,6 +511,45 @@ fn real_spark_fitq2_dense() -> Result<()> {
         .min_by_key(|r| r.part.byte_length)
         .context("missing exact tensor")?;
     let whole = plan_dense_staging(&view, &expected, &[6, 8], 0, 1, |_| Some(CoreSplit::Whole))?;
+    let sample = whole
+        .iter()
+        .find(|p| p.tile_transform == Transform::Fq6StagedOrder)
+        .context("missing FQ6 sample")?;
+    let layout = cuteafd_loader_placement::formats::fitq2::dense_staging_arena_layout(
+        "geometry",
+        std::slice::from_ref(sample),
+    )?;
+    for mutate in [
+        (|p: &mut Projection| p.tile_bytes = 0) as fn(&mut Projection),
+        |p| p.tile_bytes = BLOCK + 1,
+        |p| p.tiles_bytes = 0,
+        |p| p.tiles_bytes -= 1,
+        |p| p.tiles_bytes -= p.tile_bytes,
+        |p| p.marker = 8,
+        |p| p.tile_transform = Transform::Planar,
+    ] {
+        let mut bad = sample.clone();
+        mutate(&mut bad);
+        let err = Recipe::new(&view, layout.clone(), vec![bad])
+            .err()
+            .context("accepted invalid dense geometry")?;
+        ensure!(
+            err.to_string()
+                == format!(
+                    "invalid FITQ dense tile geometry for {}",
+                    sample.record_name
+                )
+        );
+    }
+    // Exercise geometry only; the real payload below remains FQ6.
+    for marker in [8, cuteafd_loader_io::formats::exl3_storage::FITQ_FQ2 as u32] {
+        let mut p = sample.clone();
+        p.marker = marker;
+        p.tile_transform = Transform::from_marker(marker)?;
+        p.tile_bytes = fitq2_marker_tile_bytes(marker).unwrap();
+        p.tiles_bytes = sample.tiles_bytes / sample.tile_bytes * p.tile_bytes;
+        assert_eq!(block(&p)?, (marker == 8).then_some(128 * p.local_shape[1]));
+    }
     for split in [CoreSplit::Input, CoreSplit::Output] {
         // The indexer has N=640, so a TP2 output split would break H128.
         let sample = whole
