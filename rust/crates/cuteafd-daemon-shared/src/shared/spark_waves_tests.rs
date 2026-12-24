@@ -3080,17 +3080,19 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
 /// `glm54_spark_compressed_replies_lose_what_their_format_loses` kept, against the host, bit by bit. BF16 replies also go
 /// through the native reducer that runs when no format is set.
 #[test]
-#[ignore = "requires a GPU, CUTEAFD_PLANE_UPLOAD_LIBRARY with the kernel library beside it, and CUTEAFD_REPLY_DIR with the Sparks' replies"]
+#[ignore = "requires a GPU, CUTEAFD_PLANE_UPLOAD_LIBRARY with the kernel library beside it, and CUTEAFD_REPLY_DIR with the Sparks' replies; run alone"]
 fn gpu_adds_the_replies_of_glm54_sparks() -> Result<()> {
     use crate::shared::{experts::reply::host, memory::{DeviceAllocation, TEST}};
     use cuteafd_core::SparkReplyFormat::{self, Bf16, Fp8, Nvfp4};
     use cuteafd_loader_glm54::families::glm54::live::{error, FP8_REPLY_LIMIT, LIMIT, NVFP4_REPLY_LIMIT};
-    const HIDDEN: usize = 6144;
+    use cuteafd_loader_glm54::families::glm54::routed::GEOMETRY;
+    const HIDDEN: usize = GEOMETRY.hidden as usize;
     const ROWS: usize = 64;
     let folder = std::path::PathBuf::from(std::env::var_os("CUTEAFD_REPLY_DIR").context("set CUTEAFD_REPLY_DIR")?);
     let path = library_path()?;
+    // The native reducer takes its width from the geometry the library is loaded for.
     // SAFETY: the opt-in path names the matching built native library.
-    let library = unsafe { NativeLibrary::load(&path)? };
+    let library = unsafe { NativeLibrary::load_for_experts(&path, GEOMETRY)? };
     let fused = std::rc::Rc::new(library.programs()?.bound("expert_reply_reduce",
         &["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "shared", "out", "mode"])?);
     let stream = crate::shared::spark_intake::WarmStream::new(&library)?;

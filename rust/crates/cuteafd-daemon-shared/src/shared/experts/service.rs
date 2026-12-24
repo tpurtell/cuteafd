@@ -4122,7 +4122,8 @@ mod fitq2_service_tests {
                 let (added, least) = (error(&sum, &plain), error(&host::sum(format, &ideal, hidden), &plain));
                 println!("{world} Sparks, layer {layer}, {format}: error {:.5}, added to bf16 {added:.5}, by the format alone {least:.5}, \
                     limit {added_limit}; {same} of {} bytes as the host encodes them", error(&sum, &want), ideal.iter().map(Vec::len).sum::<usize>());
-                if !(added <= added_limit && added <= 1.05 * least) { wrong.push(format!("layer {layer}, {format}: {added:.5} against {least:.5}")); }
+                // The Spark compresses the BF16 sum it would have sent, so nothing but the format may be lost.
+                if &ideal != of(layer, format) || !(added <= added_limit) { wrong.push(format!("layer {layer}, {format}: {added:.5} against {least:.5}")); }
                 // What a reader can get wrong without an error.
                 let shifted = of(layer, format).iter().map(|reply| reply.chunks_exact(format.row_bytes(hidden).unwrap()).flat_map(|row| {
                     let (values, scales) = row.split_at(if format == Fp8 { hidden } else { hidden / 2 });

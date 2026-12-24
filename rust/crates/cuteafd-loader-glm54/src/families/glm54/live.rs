@@ -32,8 +32,10 @@ pub fn three_bits_in_class_h(expert: usize) -> &'static str {
 /// 12dfcc9d on one RTX card and on 2 and 4 Sparks: at most 0.0123, and at least 0.72 with any [`Mistake`].
 pub const LIMIT: f64 = 0.05;
 
-/// What a compressed decode reply of the Sparks may add to the sum of the BF16 replies, as [`error`] measures it.
-/// Estimates until the first run.
+/// What a compressed decode reply of the Sparks may add to the sum of the BF16 replies, as [`error`] measures it. Measured
+/// with SparkInfer f2bd84d1 on 2 and 4 Sparks: `fp8` adds at most 0.0274, and a reader's mistake at least 0.45; `nvfp4`
+/// adds at most 0.146, and a mistake at least 0.28. A third of the 0.146 comes from values above 2688, where the scale of
+/// `nvfp4` ends.
 pub const FP8_REPLY_LIMIT: f64 = 0.05;
 pub const NVFP4_REPLY_LIMIT: f64 = 0.2;
 
