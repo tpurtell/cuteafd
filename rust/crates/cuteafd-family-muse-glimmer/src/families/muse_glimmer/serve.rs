@@ -57,7 +57,11 @@ pub struct ServeArgs {
     /// `DRAFT_KV_CACHE`: DFlash-2 windowed ring storage (`fp8` default, `bf16`, `i8`).
     #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
     pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
-    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
+    /// `EXL3_DECODE`: dense FITQ2-K6 decode/verify activation precision (`auto`: INT8 decode
+    /// when INT8 decode programs are installed, 16-bit fallback with a warning when none are
+    /// installed, refusing partial builds; `exact` forces 16-bit decode; `int8` / `core:int8`
+    /// requires INT8 decode).
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     #[command(flatten)] pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)] pub prefix: PrefixArgs,
