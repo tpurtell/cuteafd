@@ -309,7 +309,8 @@ impl<'a> Engine<'a> {
         let target_view = checkpoint.view.as_ref()
             .context("Kimi engine requires the immutable selected checkpoint view")?.clone();
         let mut engine = Self::bind(exchange_streams.into(), plan, peer, hops,
-            local, routed, io, experts, prefill, coordinator_packing_cap, target_view)?;
+            local, routed, io, experts, prefill, coordinator_packing_cap, target_view, admission.bms_prefill.take())?;
+        if engine.execution.has_bms_prefill() { memory.sample("kimi-bms-prefill-reconciled")?; }
         engine.execution.expert_usage = expert_usage;
         engine.execution.skip_routed_experts = skip_routed_experts;
         engine.max_pool_tokens_no_onboard = admission.placement.max_pool_tokens_no_onboard;
@@ -320,13 +321,14 @@ impl<'a> Engine<'a> {
 
     /// Bind only exact owners already allocated through Admission. No device
     /// allocations or program loading occur after this constructor returns.
-    pub fn bind(exchange_streams: Vec<Rc<Stream<'a>>>,
+    fn bind(exchange_streams: Vec<Rc<Stream<'a>>>,
         plan: LayerExecutionPlan, peer: Option<Rc<PeerExchange<'a>>>, hops: Option<HopLink<'a>>,
         local: Vec<Vec<LocalLane<'a>>>, routed: Vec<RoutedLane<'a>>,
         io: Vec<Vec<TokenIo<'a>>>,
         experts: Vec<Vec<Option<LocalExpert<'a>>>>,
         prefill: PrefillUnits, coordinator_packing_cap: usize,
-        target_view: cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<Self> {
+        target_view: cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        bms: Option<super::admission::BmsPrefill<'a>>) -> Result<Self> {
         ensure!(matches!(exchange_streams.len(), 1 | 2) && !local.is_empty()
             && local.len() == routed.len() && local.len() == io.len() && local.len() == experts.len(),
             "Kimi engine physical ranks or local/Spark/IO lane counts differ");
@@ -343,6 +345,9 @@ impl<'a> Engine<'a> {
             }
         }
         let mut execution = Execution::new(plan, peer.as_deref(), hops.as_ref(), exchange_streams.clone(), &local)?;
+        if let Some(pair) = bms {
+            execution.bind_bms_prefill(&local[0], pair.bindings, pair.owners)?;
+        }
         execution.pmul1x = target_view.hybrid_codec() == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5);
         let depth = crate::shared::prefill_depth::PrefillDepth::new(prefill.waves, prefill.unit_rows)?;
         let served_context = local[0][0].max_context();
@@ -374,12 +379,9 @@ impl<'a> Engine<'a> {
     }
 
     /// Units of one call at the engine's prefill shape.
-    fn prefill_units(&self, rows: usize) -> Result<Vec<crate::shared::prefill_pipeline::Unit>> {
-        let (layers, depth) = (self.execution.plan.modes().len(), self.depth);
-        let units = crate::shared::prefill_pipeline::prefill_units(rows, depth.unit_rows, depth.waves, 256)?;
-        // Every unit's rows lie in the lane; a slot is the unit's row range.
-        Ok(units.into_iter().enumerate().map(|(index, rows)| crate::shared::prefill_pipeline::Unit {
-            index, sequence: 0, segments: Vec::new(), rows, layers: 0..layers, slot: index % depth.waves, barrier: false }).collect())
+    fn prefill_units(&self, start: usize, rows: usize) -> Result<Vec<crate::shared::prefill_pipeline::Unit>> {
+        crate::shared::bms_seal::call_units(self.execution.has_bms_prefill(), start, rows,
+            self.depth.unit_rows, self.depth.waves, self.execution.plan.modes().len())
     }
 
     pub fn geometry(&self) -> Result<crate::shared::qwen::scheduler::Geometry> {
@@ -461,8 +463,15 @@ impl<'a> Engine<'a> {
                 offset += ids.len();
             }
             let Lanes { local, routed, io, experts } = &mut *lanes;
-            let normalized = self.execution.run_packed(scope, self.peer.as_deref(), self.hops.as_ref(),
-                &mut local[0], &mut routed[0], &mut experts[0], &metadata, pool, self.draft.as_deref())?;
+            let normalized = if self.execution.has_bms_prefill() {
+                ensure!(metadata.len() == 1, "Kimi private BMS requires one prefill member");
+                let units = self.prefill_units(metadata[0].start, metadata[0].rows)?;
+                self.execution.run_units(scope, self.peer.as_deref(), self.hops.as_ref(), &mut local[0],
+                    &mut routed[0], &mut experts[0], &units, self.depth.waves, &metadata[0], pool, self.draft.as_deref())?
+            } else {
+                self.execution.run_packed(scope, self.peer.as_deref(), self.hops.as_ref(),
+                    &mut local[0], &mut routed[0], &mut experts[0], &metadata, pool, self.draft.as_deref())?
+            };
             drop(metadata);
             for (placement, tokens) in sequences.iter_mut() {
                 family.commit(placement, placement.len, tokens.len())?;
@@ -811,7 +820,9 @@ impl<'a> Engine<'a> {
             }).collect::<Vec<_>>();
             // Unit calls stage all metadata banks before the pipeline; a single
             // pass stages its whole step (at most one unit) here.
-            let unit_call = !speculative && sequences.len() == 1 && rows > geometry.decode_rows;
+            let unit_call = !speculative && sequences.len() == 1 && (rows > geometry.decode_rows
+                || (self.execution.has_bms_prefill()
+                    && self.execution.usage_phase.get() == cuteafd_ffi::expert_usage::UsagePhase::Prefill));
             if !unit_call { for local in &mut lanes.local[0] { local.stage_attention_mode(&metadata, pool, speculative)?; } }
             let tokens = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect::<Vec<_>>();
             lanes.io[0][0].embed(&tokens, lanes.local[0][0].buffer("delta")?)?;
@@ -826,7 +837,7 @@ impl<'a> Engine<'a> {
             let Lanes { local, routed, io, experts } = &mut *lanes;
             for binding in &mut local[0] { binding.enable_replay(graphed); }
             let result = if unit_call {
-                let units = self.prefill_units(rows)?;
+                let units = self.prefill_units(metadata[0].start, rows)?;
                 self.execution.run_units(scope, self.peer.as_deref(), self.hops.as_ref(), &mut local[0],
                     &mut routed[0], &mut experts[0], &units, self.depth.waves, &metadata[0], pool,
                     self.draft.as_deref()).map(|output| vec![output])
@@ -1055,7 +1066,8 @@ impl<'a> Engine<'a> {
                 "Kimi forward token/sequence lane count");
             let rows = tokens.iter().map(Vec::len).collect::<Vec<_>>();
             let decode_rows = lanes.local[0][0].decode_rows();
-            let unit_call = tokens.len() == 1 && sequences[0].len() == 1 && rows[0] > decode_rows;
+            let unit_call = tokens.len() == 1 && sequences[0].len() == 1
+                && (rows[0] > decode_rows || self.execution.has_bms_prefill());
             for (lane, ids) in tokens.iter().enumerate() {
                 ensure!(!ids.is_empty(), "Kimi forward has an empty lane");
                 for local in &mut lanes.local[lane] {
@@ -1069,7 +1081,7 @@ impl<'a> Engine<'a> {
             }
             let Lanes { local, routed, io, experts } = &mut *lanes;
             let normalized = if unit_call {
-                let units = self.prefill_units(rows[0])?;
+                let units = self.prefill_units(sequences[0][0].start, rows[0])?;
                 vec![self.execution.run_units(scope, self.peer.as_deref(), self.hops.as_ref(), &mut local[0],
                     &mut routed[0], &mut experts[0], &units, self.depth.waves, &sequences[0][0], pool, None)?]
             } else {

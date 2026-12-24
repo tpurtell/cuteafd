@@ -1,6 +1,7 @@
 //! Device-bound native programs and residual scheduling for the coordinator.
 //! The unbound operation backend still refuses with its owning work item
 //! (#273), never substitute arithmetic.
+pub(super) mod bms_prefill;
 use super::block::{MixSite, Ops, Routes};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::{programs::Programs, Bf16Add, KimiExpertInput, KimiFfn, KimiFfnBatch,
@@ -753,6 +754,11 @@ impl std::ops::DerefMut for LaneLayout {
 }
 
 impl LaneLayout {
+    pub(super) fn with_bms_lead_unit(mut self) -> Result<Self> {
+        self.base = self.base.with_bms_lead_unit()?;
+        Ok(self)
+    }
+
     pub fn new(cfg: &KimiK3Config, rows: usize, unit: usize, max_context: usize,
         scratch: NativeScratch) -> Result<Self> {
         Self::for_ranks(cfg, rows, unit, max_context, scratch, 2)
@@ -1182,6 +1188,11 @@ impl<'a> LocalLane<'a> {
     }
 
     fn upload_attention(&mut self, metadata: &AttentionRows) -> Result<()> {
+        self.upload_unit(metadata, false)
+    }
+
+    fn upload_unit(&mut self, metadata: &AttentionRows, paired: bool) -> Result<()> {
+        ensure!(paired == self.mla.format().is_bms(), "Kimi BMS requires the private paired prefill scheduler");
         self.lane.upload_attention(metadata)?;
         let bank = self.lane.metadata_bank;
         self.context_units[bank] = None;
@@ -1223,9 +1234,11 @@ impl<'a> LocalLane<'a> {
                         tables[offset..offset + 4].copy_from_slice(&page.to_le_bytes());
                     }
                 }
-                let commits = metadata.commit_bytes(self.rank, self.mla.format())?;
                 owner.upload("gather tables", bank, &tables, self.stream())?;
-                owner.upload("commit blocks", bank, &commits, self.stream())?;
+                if !paired {
+                    let commits = metadata.commit_bytes(self.rank, self.mla.format())?;
+                    owner.upload("commit blocks", bank, &commits, self.stream())?;
+                }
                 self.context_units[bank] = Some(ContextUnit { shards: unit.tables.each_ref().map(Vec::len),
                     commits: unit.commit.counts[0], commit_limit: metadata.commit_limit });
             }
@@ -1281,7 +1294,7 @@ impl<'a> LocalLane<'a> {
 
     /// Stage immutable metadata in a disjoint admitted bank for every unit.
     /// Repeated layers only select views; they never upload or fence the host.
-    pub fn stage_attention_units(&mut self, units: &[crate::shared::prefill_pipeline::Unit],
+    pub(super) fn stage_attention_units(&mut self, paired: bool, units: &[crate::shared::prefill_pipeline::Unit],
         sequence: &SequenceRows<'_>, pool: &cuteafd_engine::prefix::RefPagePool) -> Result<()> {
         ensure!(!units.is_empty() && units.len() <= self.lane.layout.metadata_banks(),
             "Kimi attention units exceed admitted metadata banks");
@@ -1297,7 +1310,7 @@ impl<'a> LocalLane<'a> {
                     local.lane.layout.unit, local.kda.slots(), local.lane.layout.max_context, limit, pool, pool.is_parity())?;
                 if local.cfg.dsa.is_some() { metadata.add_dsa_with_limit(&member, local.kda.slots(), local.max_context(), limit, pool)?; }
                 local.lane.metadata_bank = bank;
-                local.upload_attention(&metadata)?;
+                local.upload_unit(&metadata, paired)?;
             }
             Ok(())
         }, |local| { local.lane.metadata_bank = 0; local.attention = None; Ok(()) })
@@ -2074,16 +2087,13 @@ impl<'a> LocalLane<'a> {
         self.context_gathered_stage(layer, rows, None)
     }
 
-    pub fn context_gathered_stage(&self, layer: usize, rows: usize, prepare: Option<bool>) -> Result<()> {
-        use crate::shared::peer_split::context::{gathered_prefill_with, GatheredKernels};
-        let unit = self.context_units[self.lane.metadata_bank].context("Kimi gathered metadata not staged")?;
-        let (context, programs) = self.context.as_ref().context("Kimi context not bound")?;
-        let owner = &context.ranks[self.rank];
+    fn gathered_batch(&self, layer: usize, rows: usize) -> Result<cuteafd_ffi::KimiMlaBatch> {
+        let owner = &self.context.as_ref().context("Kimi context not bound")?.0.ranks[self.rank];
         let ordinal = self.cfg.attention[..layer].iter().filter(|&&kind|
             kind == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla).count();
         let staging = owner.staging(ordinal % 2)?;
         let attention = &self.programs.mla[0].extend;
-        let batch = cuteafd_ffi::KimiMlaBatch { rows, requests: 1,
+        Ok(cuteafd_ffi::KimiMlaBatch { rows, requests: 1,
             page_table_width: self.max_context().div_ceil(64), cache_pages: self.max_context().div_ceil(64),
             active_splits: attention.splits(), x: self.plane("normalized", rows, 7168)?,
             slots: self.lane.buffer("MLA slots")?, cache: staging, page_table: self.lane.buffer("MLA page table")?,
@@ -2091,7 +2101,15 @@ impl<'a> LocalLane<'a> {
             query: self.lane.buffer("MLA query")?, q_resid: self.lane.buffer("MLA q residual")?,
             attention: self.lane.buffer("MLA attention")?, lse: self.lane.buffer("MLA LSE")?,
             output: self.attention_result(layer, rows)?, producer_scratch: self.lane.buffer("MLA producer scratch")?,
-            attention_scratch: self.lane.buffer("MLA attention scratch")?, output_scratch: self.lane.buffer("MLA output scratch")? };
+            attention_scratch: self.lane.buffer("MLA attention scratch")?, output_scratch: self.lane.buffer("MLA output scratch")? })
+    }
+
+    pub fn context_gathered_stage(&self, layer: usize, rows: usize, prepare: Option<bool>) -> Result<()> {
+        use crate::shared::peer_split::context::{gathered_prefill_with, GatheredKernels};
+        let unit = self.context_units[self.lane.metadata_bank].context("Kimi gathered metadata not staged")?;
+        let (context, programs) = self.context.as_ref().context("Kimi context not bound")?;
+        ensure!(!self.mla.format().is_bms(), "Kimi BMS needs paired gathered attention");
+        let batch = self.gathered_batch(layer, rows)?;
         struct Bindings<'b, 'a> {
             local: &'b LocalLane<'a>, context: &'b super::context::ContextOwner<'a>,
             programs: &'b super::context::Programs<'a>, unit: ContextUnit, layer: usize,
@@ -5180,7 +5198,7 @@ mod tests {
             operands: BTreeMap::from([("delta", Allocation::new(device, 16, crate::shared::memory::TEST)?)]),
             arena: Some(Allocation::new(device, 32, crate::shared::memory::TEST)?),
             layout: LaneLayout { base: cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout {
-                rows: 1, unit: 1, decode_rows: 64, max_context: 64, operands: BTreeMap::from([("delta", 16)]),
+                rows: 1, unit: 1, decode_rows: 64, banks: 1, max_context: 64, operands: BTreeMap::from([("delta", 16)]),
                 arena_offsets: BTreeMap::new(), arena_bytes: 32 }, core: None }, window: None, metadata_bank: 0, core: None };
         assert!(!fixture.events()?.contains('d'));
         drop(lane);

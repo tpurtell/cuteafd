@@ -121,6 +121,11 @@ class _Memory:
         return row
 
 
+def _is_forward_only(adapter, unit) -> bool:
+    hook = getattr(adapter, "is_forward_only", None)
+    return bool(hook is not None and hook(unit))
+
+
 class _Probe:
     def __init__(self, adapter_class, source, records, work, *, outputs, contract, profile, device, workers, options):
         self.source, self.work, self.device = source, Path(work), torch.device(device)
@@ -138,9 +143,11 @@ class _Probe:
         self.causal = calibrate.CausalPass(self.long, None, journal, outputs, contract=contract, profile=profile,
                                            device=self.device, workers=workers)
         self.units = first_units(self.long)
-        self.decoder = self.long.units()[1:1 + self.long.layers]
+        self.non_forward = [unit for unit in self.long.units() if not _is_forward_only(self.long, unit)]
+        self.decoder = self.non_forward[1:1 + self.long.layers]
         routed = [unit for unit in self.units if self.long.expert_groups(unit) is not None]
-        self.widest = max(routed, key=lambda unit: sum(read.nbytes for read in self._reads(unit)[1]), default=None)
+        self.widest = max(routed, key=lambda unit: (self.long.tokens(unit),
+                                                    sum(read.nbytes for read in self._reads(unit)[1])), default=None)
         self.step = "the embedding"
         self.increment = 0.0         # RMS of what the last decoder kind added
         self.differences = []
@@ -169,7 +176,7 @@ class _Probe:
         return store
 
     def _edge(self, store):
-        return lambda *keys, start=0: store.records(*keys, start=start, device=self.device)
+        return lambda *keys, start=0, stop=None: store.records(*keys, start=start, stop=stop, device=self.device)
 
     def _scratch(self, name):
         return journaling.RecordStore(self.work / "scratch" / str(time.monotonic_ns()) / name, durable=False)
@@ -209,7 +216,7 @@ class _Probe:
                 zip(self.short.reference(unit, theirs.module, theirs.context), theirs.context.edge("hidden")))
         short, long = self.records
         if layer or unit == "head":
-            before = self.long.units().index(unit) - 1
+            before = self.non_forward.index(unit) - 1
             row["input_scale"] = math.sqrt(1 + before * (self.increment / self.embedded) ** 2)
             short, long = (self._store(f"{unit}-{name}", (record for _, record in store.records()), row["input_scale"])
                            for name, store in (("short", short), ("long", long)))
@@ -273,8 +280,10 @@ class _Probe:
                     forward.expert(expert, weights, math=arithmetic, buffers=buffers, workspace=workspace)
         return [self._host(record) for record in forward.finish()]
 
-    def _bank_geometry(self, spec):
-        return dict(tokens=self.tokens, width=spec.width, top_k=spec.top_k, input_dtype=spec.input_dtype)
+    def _bank_geometry(self, spec, unit):
+        base = max(1, self.long.tokens(self.long.units()[0]))
+        scale = max(1, round(self.long.tokens(unit) / base))
+        return dict(tokens=self.tokens * scale, width=spec.width, top_k=spec.top_k, input_dtype=spec.input_dtype)
 
     def _encodes(self, captures, beside_bank):
         """The two largest core matrices, encoded as the pass encodes a unit's: every codebook and width, two at once."""
@@ -289,7 +298,7 @@ class _Probe:
             return None
         if beside_bank:
             spec = self.long.expert_groups(self.widest)
-            reserve = calibrate.ExpertBank.device_bytes(**self._bank_geometry(spec))
+            reserve = calibrate.ExpertBank.device_bytes(**self._bank_geometry(spec, self.widest))
         else:
             reserve = 0
         return encode.CoreEncodes(jobs, self.device, codecs=self.causal.codecs, reserve=reserve)
@@ -298,6 +307,7 @@ class _Probe:
         """The bank at the corpus's full size, made of the long records' rows and routes again and again, beside the
         core encodes as in the pass, then ``EXPERT_ROUNDS`` rounds of expert groups on every worker."""
         memory, spec = _Memory(self.device), forward.spec
+        geometry = self._bank_geometry(spec, forward.unit)
         if core is not None and not core.parallel:
             for _ in core.results():
                 pass
@@ -305,7 +315,7 @@ class _Probe:
         batches = [tuple(value.cpu() for value in batch) for batch in self.long.routes(forward.module, context)]
 
         def corpus():
-            left = self.tokens
+            left = geometry["tokens"]
             for batch in cycle(batches):
                 yield tuple(value[:left].to(self.device) for value in batch)
                 left -= len(batch[0])
@@ -315,18 +325,22 @@ class _Probe:
 
         with core if core is not None else nullcontext():
             bank = calibrate.ExpertBank(corpus(), experts=spec.count, device=self.device,
-                                        prior_weight=prior_weight, **self._bank_geometry(spec))
+                                        prior_weight=prior_weight, **geometry)
         for _ in core.results() if core is not None else ():
             pass
         del core
         count = min(EXPERT_ROUNDS * self.workers, len(groups))
         spec = replace(spec, count=min(spec.count, count * spec.group_size))
+        row_slice = ((0, min(geometry["tokens"], spec.output_sum_max_rows))
+                     if spec.output_sum_max_rows and spec.output_sum_max_rows < geometry["tokens"] else None)
         with self.source.open(groups[:count], self.work / "prefetch/experts") as prefetcher:
             encode.fit_groups(bank, spec, self.long.expert_math(forward.module, context), groups[:count], prefetcher,
                               codecs=self.causal.targets, contract=self.contract, workers=self.workers,
-                              commit=lambda group, results: None, reducer=bank.reducer(), device=self.device,
-                              progress=lambda done: memory.sample())
-        return dict(tokens=self.tokens, groups=count, workers=self.workers,
+                              commit=lambda group, results: None,
+                              reducer=bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None,
+                                                   row_slice=row_slice),
+                              device=self.device, progress=lambda done: memory.sample())
+        return dict(tokens=geometry["tokens"], groups=count, workers=self.workers,
                     memory=memory.close(self.step, per_round=self.workers))
 
 

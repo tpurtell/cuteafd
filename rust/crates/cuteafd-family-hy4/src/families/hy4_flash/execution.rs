@@ -1509,27 +1509,26 @@ impl<'a> RankRuntime<'a> {
         }
     }
 
+    /// The gate and up projections of `block` on `input`. `held`: the launch before converted `input` for INT8 decode.
+    fn gate_up(&self, block: &str, bf16_prog: &Program<'_>, rows: usize, phase: StepPhase, input: CuteafdDeviceBuffer, held: bool)
+        -> Result<()> {
+        let [gate, up] = ["gate_proj", "up_proj"].map(|name| format!("{block}.{name}"));
+        let (gate_out, up_out) = (self.shared.ffn_gate.buffer, self.shared.ffn_up.buffer);
+        if phase == StepPhase::Decode && self.live.step_header().is_none() {
+            if let Some(scratch) = self.shared.native.as_ref().and_then(|native| native.scratch.as_ref()) {
+                if self.weights.native.launch_int8_pair([(&gate, gate_out), (&up, up_out)], rows, input, held, scratch, self.stream.raw)? {
+                    return Ok(());
+                }
+            }
+        }
+        launch_proj_out(self, &gate, bf16_prog, rows, phase, input, gate_out)?;
+        launch_proj_out(self, &up, bf16_prog, rows, phase, input, up_out)
+    }
+
     fn dense_ffn(&self, p: &str, gpus: usize, wave_slot: usize, rows: usize, phase: StepPhase) -> Result<()> {
         let w = &self.waves[wave_slot];
         let s_rows = [Scalar::I32(rows as i32)];
-        launch_proj_out(
-            self,
-            &format!("{p}.mlp.gate_proj"),
-            &self.programs.proj_dense_gate_up,
-            rows,
-            phase,
-            w.y.buffer,
-            self.shared.ffn_gate.buffer,
-        )?;
-        launch_proj_out(
-            self,
-            &format!("{p}.mlp.up_proj"),
-            &self.programs.proj_dense_gate_up,
-            rows,
-            phase,
-            w.y.buffer,
-            self.shared.ffn_up.buffer,
-        )?;
+        self.gate_up(&format!("{p}.mlp"), &self.programs.proj_dense_gate_up, rows, phase, w.y.buffer, false)?;
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
             self.live.launch(
@@ -1561,7 +1560,8 @@ impl<'a> RankRuntime<'a> {
         phase: StepPhase,
     ) -> Result<()> {
         self.moe_router(p, wave_slot, rows, routed_scaling_factor, phase)?;
-        self.shared_ffn(p, gpus, wave_slot, rows, phase)
+        // The router ends with the latent down projection, which reads the rows of the shared expert.
+        self.shared_ffn(p, gpus, wave_slot, rows, phase, true)
     }
 
     fn moe_router(
@@ -1661,29 +1661,12 @@ impl<'a> RankRuntime<'a> {
         Ok(())
     }
 
-    fn shared_ffn(&self, p: &str, gpus: usize, wave_slot: usize, rows: usize, phase: StepPhase) -> Result<()> {
+    fn shared_ffn(&self, p: &str, gpus: usize, wave_slot: usize, rows: usize, phase: StepPhase, held: bool) -> Result<()> {
         let w = &self.waves[wave_slot];
         let s_rows = [Scalar::I32(rows as i32)];
         // SAFETY: all buffers live through stream drain.
         unsafe {
-            launch_proj_out(
-                self,
-                &format!("{p}.mlp.shared_experts.gate_proj"),
-                &self.programs.proj_shared_gate_up,
-                rows,
-                phase,
-                w.y.buffer,
-                self.shared.ffn_gate.buffer,
-            )?;
-            launch_proj_out(
-                self,
-                &format!("{p}.mlp.shared_experts.up_proj"),
-                &self.programs.proj_shared_gate_up,
-                rows,
-                phase,
-                w.y.buffer,
-                self.shared.ffn_up.buffer,
-            )?;
+            self.gate_up(&format!("{p}.mlp.shared_experts"), &self.programs.proj_shared_gate_up, rows, phase, w.y.buffer, held)?;
             self.live.launch(
                 &self.programs.post_silu_split_shared,
                 &[self.shared.ffn_gate.buffer.ptr, self.shared.ffn_up.buffer.ptr, self.shared.ffn_act.buffer.ptr],
@@ -3010,6 +2993,9 @@ impl<'a> Hy4Engine<'a> {
         }
         if self.skip_routed_experts {
             ineligible.push("--skip-routed-experts decodes eagerly".to_owned());
+        }
+        if self.ranks.iter().any(|r| r.weights.native.int8_decode.is_some()) {
+            ineligible.push(crate::families::hy4_common::native::EXACT_ROWS.to_owned());
         }
         let ranks = RefCell::new(&mut self.ranks);
         let native_edges: Cell<Vec<usize>> = Cell::new(Vec::new());
@@ -6098,7 +6084,7 @@ impl<'a> Hy4Engine<'a> {
                                 // TP2 Spark-routed rank 1 does not run the router or Spark send;
                                 // fuse its shared FFN into `SparkRouter` (matching GLM 5.3) so it
                                 // overlaps rank 0's router + Spark RTT in one graph executable.
-                                r.shared_ffn(&p, gpus, wave_slot, grows, phase)?;
+                                r.shared_ffn(&p, gpus, wave_slot, grows, phase, false)?;
                             }
                             if rank == 0 {
                                 r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, grows)?;
@@ -6157,7 +6143,7 @@ impl<'a> Hy4Engine<'a> {
             if batch.graphed && rank == 1 {
                 continue;
             }
-            r.device.run(|| r.shared_ffn(&p, gpus, batch.wave_slot, rows, phase))?;
+            r.device.run(|| r.shared_ffn(&p, gpus, batch.wave_slot, rows, phase, false))?;
         }
         Ok(())
     }
@@ -7773,7 +7759,7 @@ mod tests {
             .split("fn run_spark_shared_ffn(").next().unwrap();
         let graphed_frontend = frontend.split("if batch.graphed {").nth(1).unwrap()
             .split("return Ok(());").next().unwrap();
-        assert!(graphed_frontend.contains("r.shared_ffn(&p, gpus, wave_slot, grows, phase)?;"),
+        assert!(graphed_frontend.contains("r.shared_ffn(&p, gpus, wave_slot, grows, phase, false)?;"),
             "TP2 graphed SparkRouter must fuse rank-1 shared_ffn");
 
         let shared = prod.split("fn run_spark_shared_ffn(").nth(1).unwrap()

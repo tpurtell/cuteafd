@@ -4394,6 +4394,13 @@ def build_worklist(args, props):
             work += [(hy4_name, *item) for item in hy4_wide_decode_programs(
                 "hy4f", tp, args.decode_rows, HY4_WIDE_DECODE_ROWS, extent, records)]
     if "hy4f" in geometries or "hy4f2" in geometries:
+        # Hy4.1-flash's logit correction on GPU 0: one factor per draft step, then rank -> vocabulary in F32 like the
+        # logits it is added to. Its other steps run Hy4-flash's programs.
+        from b12x.integration.cuteafd.pointwise import compile_gated_residual_bf16_aot
+        work += [("hy4f", "draft_slot_scale", "draft_slot_scale", {"max_rows": 64},
+                  functools.partial(compile_gated_residual_bf16_aot, width=128)),
+                 ("draft_bf16", "k128_n120832_f32", "bf16_projection", {"max_rows": 64},
+                  functools.partial(compile_draft_bf16_projection, 128, 120832, "f32"))]
         from export_b12x_dense_trellis_k6_aot import HY4F_SHAPES
         existing_fp8 = {suffix for family, suffix, *_ in work if family == "native_attention"}
         for name, k, n, side in HY4F_SHAPES:
@@ -4874,7 +4881,7 @@ def parse_args(argv=None):
                         help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe,glimmer,nemochonk,glmf,glm54)")
     parser.add_argument("--fitq-dense-codes",
                         help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f and glmf get: "
-                             "fq4,fq4p5,fq5,fq5p5 (default: none)")
+                             "fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5 (default: none)")
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")

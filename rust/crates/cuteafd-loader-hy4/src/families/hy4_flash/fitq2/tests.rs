@@ -58,8 +58,9 @@ fn every_record_of_a_full_package_has_one_role() -> Result<()> {
     assert_eq!(counts["drafter"], 5 * 15 + 10);
     assert_eq!(counts["table"], 4);
     assert_eq!(counts["vision"], 441);
-    // Signs: one per dense matrix, vision's 162 count as unused; per routed layer one gate/up and 512 down.
-    assert_eq!(counts["signs"], (3 * 42 + 3 + 5 * 41) + 62 + 1 + 41 * 513);
+    // Signs: one per dense input (gate and up share theirs, with the latent down projection where there is one, and so do
+    // the five projections of an Engram layer), vision's 162 count as unused; per routed layer one gate/up and 512 down.
+    assert_eq!(counts["signs"], (3 * 42 + 2 + 3 * 41) + 42 + 4 + 1 + 41 * 513);
     assert_eq!(counts["unused"], 1 + 162);
     Ok(())
 }
@@ -331,8 +332,8 @@ fn a_package_that_is_not_hy4_flash_is_an_error() {
 fn what_has_no_program_is_refused_by_tensor() -> Result<()> {
     type Edit = fn(&mut BTreeMap<String, Record>);
     let cases: &[(&str, &str, Edit)] = &[
-        (O_PROJ, "no program runs a dense matrix in fq3 (only fq4 to fq6 and plain8)", |r| recode(r.get_mut(O_PROJ).unwrap(), 2030)),
-        (KV_B, "no program runs a dense matrix in fq2 ", |r| recode(r.get_mut(KV_B).unwrap(), 2020)),
+        (O_PROJ, "no program runs a dense matrix in fq1p75 (only fq2 to fq6 and plain8)", |r| recode(r.get_mut(O_PROJ).unwrap(), 20175)),
+        (KV_B, "no program runs a dense matrix in fq1p5 ", |r| recode(r.get_mut(KV_B).unwrap(), 20150)),
         ("model.layers.1.self_attn.compressed_indexer.token_key_projection.weight", "no FITQ program runs this matrix",
             |r| encode(r, "model.layers.1.self_attn.compressed_indexer.token_key_projection.weight", 8)),
         ("model.layers.1.mlp.gate.weight", "no FITQ program runs this matrix", |r| encode(r, "model.layers.1.mlp.gate.weight", 8)),
@@ -364,7 +365,7 @@ fn what_has_no_program_is_refused_by_tensor() -> Result<()> {
     }
     // A long list is cut, and says so.
     let catalog = changed(|records| {
-        for layer in 2..14 { recode(records.get_mut(&format!("model.layers.{layer}.self_attn.o_proj.weight")).unwrap(), 2030); }
+        for layer in 2..14 { recode(records.get_mut(&format!("model.layers.{layer}.self_attn.o_proj.weight")).unwrap(), 20175); }
     })?;
     let error = format!("{:#}", catalog.require_programs().unwrap_err());
     assert!(catalog.refusals.len() == 12 && error.ends_with("; and 4 more"), "{error}");

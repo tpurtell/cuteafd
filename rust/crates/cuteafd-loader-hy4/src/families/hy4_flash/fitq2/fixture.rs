@@ -1,6 +1,7 @@
 //! A Hy4-flash FITQ 2.0 package in full size: real shapes and headers, no data. The code mix is invented.
 use std::path::Path;
 
+use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes};
 use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
 use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
 use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, FITQ2_CODE_LADDER};
@@ -78,6 +79,20 @@ fn signs(n: usize, block: usize) -> (Value, Vec<PartSpec>) {
     (record, parts)
 }
 
+/// The record of input signs of a dense matrix: matrices that read the same rows share one.
+pub fn sign_record(stem: &str) -> String {
+    const GROUPS: [(&str, &[&str]); 4] = [
+        ("self_attn.linear_gate", &["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"]),
+        ("mlp.gate_proj", &["mlp.up_proj"]),
+        ("mlp.shared_experts.gate_proj", &["mlp.shared_experts.up_proj", "mlp.routed_expert_down_proj"]),
+        ("engram_layer.value_proj", &["engram_layer.key_projs.0", "engram_layer.key_projs.1", "engram_layer.key_projs.2",
+            "engram_layer.key_projs.3"]),
+    ];
+    let first = GROUPS.iter().find_map(|(first, others)| others.iter()
+        .find_map(|other| Some(format!("{}{first}", stem.strip_suffix(other)?))));
+    format!("in.{}", first.as_deref().unwrap_or(stem))
+}
+
 /// Write the package. `edit` changes the manifest before it is written.
 pub fn write(dir: &Path, edit: impl Fn(&mut Value)) {
     write_with(dir, |_| None, edit);
@@ -104,8 +119,8 @@ pub fn write_with(dir: &Path, code: impl Fn(&str) -> Option<&'static str>, edit:
                     || decoded_view(&cfg, &tensor.stem).is_some()) =>
             {
                 let [n, k] = tensor.shape[..] else { unreachable!() };
-                let sign = format!("in.{}", tensor.stem);
-                records.push((sign.clone(), layer, signs(k, 128)));
+                let sign = sign_record(&tensor.stem);
+                if !records.iter().any(|(name, ..)| *name == sign) { records.push((sign.clone(), layer, signs(k, 128))); }
                 let (default, rot_out) = if name == HEAD_WEIGHT { ("fq6", 1) } else { (dense_code(&tensor.stem), 128) };
                 linear_extents(code(&name).unwrap_or(default), [n, k], [128, rot_out], &sign)
             }
@@ -193,6 +208,21 @@ pub fn programs(edit: impl Fn(&mut Value)) -> Value {
 
 /// [`programs`] of a build with some of the [`EXTRA_CODES`].
 pub fn programs_with(extra: &[&str], edit: impl Fn(&mut Value)) -> Value {
+    build(extra, false, edit)
+}
+
+/// The outputs that the INT8 decode input step of `k` inputs is compiled for: those of the widest matrix, whose core
+/// counts arrivals.
+pub fn int8_input_owner(k: usize) -> usize {
+    PROGRAM_SHAPES.iter().filter(|shape| shape.1 == k && !shape.0.starts_with("kv_b")).map(|shape| shape.2).max().unwrap()
+}
+
+/// The pairs that INT8 decode runs in one launch: name, outputs of each matrix, and whether it has its own input step.
+const STACKS: [(&str, usize, bool); 4] = [("dense_gate_up_stack", 13824, true), ("dense_gate_up_stack_tp2", 6912, true),
+    ("shared_gate_up_stack", 1536, false), ("shared_gate_up_stack_tp2", 768, false)];
+
+/// [`programs_with`] of a build with `hy4f` in `CUTEAFD_FITQ_A8_DECODE` if `int8_decode` is set.
+pub fn build(extra: &[&str], int8_decode: bool, edit: impl Fn(&mut Value)) -> Value {
     let extra = extra.iter().map(|code| {
         let bits = FITQ2_CODE_LADDER.iter().find(|(name, _)| name == code).unwrap().1;
         (Exl3Codebook::FitqF32.native_name(bits), bits, "")
@@ -206,7 +236,36 @@ pub fn programs_with(extra: &[&str], edit: impl Fn(&mut Value)) -> Value {
         programs.insert(name.clone(), json!({"name":name,"capacity_rows":rows,"geometry":geometry,
             "pointers":pointers(points),"scalars":vec![json!({"type":"int32"}); scalars],"scratch_bytes_at_capacity":scratch}));
     };
-    let mut policies = Vec::new();
+    let (mut policies, mut stacks) = (Vec::new(), Vec::new());
+    let decoded = |shape: &str| shape.starts_with("kv_b");
+    let owner = int8_input_owner;
+    let int8 = |k: usize, n: usize, book: &str| json!({"input_features":k,"output_features":n,"codebook":book,
+        "activation_precision":"int8_k128","exact_row_cap":64});
+    let int8_core = |k: usize, n: usize, (book, bits): (&str, usize), side: usize, counters: bool| {
+        let mut geometry = int8(k, n, book);
+        geometry.as_object_mut().unwrap().extend(json!({"abi_version":1,"fitq_abi":1,"bits":bits,"sharded_side":side,
+            "rotation_count":1,"input_dtype":"bf16","prequant_input":true,"counter_owner":counters}).as_object().unwrap().clone());
+        geometry
+    };
+    let input_step = |k: usize, book: &str| format!("trellis_input_k{k}_{book}_a8_decode");
+    for &(book, bits, suffix) in codes.iter().filter(|_| int8_decode) {
+        for (name, n, counters) in STACKS {
+            let (k, both) = (3072, 2 * n);
+            let (input, wide) = if counters { (format!("trellis_input_hy4f_{name}_{book}_a8_decode"), both) }
+                else { (input_step(k, book), owner(k)) };
+            add(&input, 64, &["x", "suh", "scratch"], 2, json!({"scratch":fitq_a8_decode_scratch_bytes(64, k, wide).unwrap()}),
+                int8(k, wide, book));
+            let (core, output) = (format!("trellis_hy4f_{name}_{book}{suffix}_a8_decode"), format!("trellis_output_hy4f_{name}"));
+            let mut geometry = int8_core(k, both, (book, bits), 1, counters);
+            geometry["output_widths"] = json!([n, n]);
+            add(&core, 64, &["payload_0", "payload_1", "scratch", "output"], 2,
+                json!({"scratch":fitq_a8_decode_core_scratch_bytes(64, k, both, counters).unwrap()}), geometry);
+            add(&output, 64, &["input", "svh_0", "svh_1", "output"], 2, json!({}),
+                json!({"features":both,"output_dtype":"bf16","widths":[n, n],"exact_row_cap":64}));
+            stacks.push(json!({"stack":name,"input_features":k,"output_widths":[n, n],"bits":bits,"codebook":book,
+                "input_program":input,"input_owner":wide,"core_program":core,"output_program":output}));
+        }
+    }
     for (shape, k, n, side) in PROGRAM_SHAPES {
         for &(book, bits, suffix) in &codes {
             let native = format!("trellis_hy4f_{shape}_{book}{suffix}");
@@ -235,7 +294,7 @@ pub fn programs_with(extra: &[&str], edit: impl Fn(&mut Value)) -> Value {
                     with(json!({"fused_transform":true,"output_dtype":dtype,"exact_row_cap":129})));
                 policy["fused_program"] = json!(name);
             }
-            if !shape.starts_with("kv_b") {
+            if !decoded(shape) {
                 let name = format!("{native}_a8");
                 // INT8 rows, a scale per 128 inputs, a bias per row, and the partial sums of up to 160 tiles.
                 let splits = if k >= 1024 { 4 } else { 2 };
@@ -244,11 +303,22 @@ pub fn programs_with(extra: &[&str], edit: impl Fn(&mut Value)) -> Value {
                     with(json!({"rotation_count":1,"activation_precision":"int8_k128","fused_h128_ingress":true,"exact_row_cap":4096})));
                 policy["a8_program"] = json!(name);
             }
+            if int8_decode && !decoded(shape) {
+                let (input, core, wide) = (input_step(k, book), format!("{native}_a8_decode"), owner(k));
+                add(&input, 64, &["x", "suh", "scratch"], 2,
+                    json!({"scratch":fitq_a8_decode_scratch_bytes(64, k, wide).unwrap()}), int8(k, wide, book));
+                add(&core, 64, &["payload", "scratch", "output"], 2,
+                    json!({"scratch":fitq_a8_decode_core_scratch_bytes(64, k, n, n == wide).unwrap()}),
+                    int8_core(k, n, (book, bits), side, n == wide));
+                policy["a8_decode_input"] = json!(input);
+                policy["a8_decode_program"] = json!(core);
+            }
             policies.push(policy);
         }
     }
     let mut out = json!({"families":{"dense_trellis_k6":{"abi_version":1,"fitq_abi":1,"row_policies":policies}},
         "programs":programs.into_values().collect::<Vec<_>>()});
+    if int8_decode { out["families"]["dense_trellis_k6"]["a8_decode_stacks"] = stacks.into(); }
     edit(&mut out);
     out
 }
@@ -343,7 +413,8 @@ pub struct Installed {
     pub programs: std::path::PathBuf,
 }
 
-/// [`write_with`] and a build that has the programs of the package for one and two cards and for 1, 2 and 4 Sparks.
+/// [`write_with`] and a build that has the programs of the package for one and two cards and for 1, 2 and 4 Sparks,
+/// INT8 decode of the core included.
 pub fn install(dir: &Path, code: impl Fn(&str) -> Option<&'static str>) -> Installed {
     use crate::families::hy4_flash::records::{record_programs_for_rows, DEFAULT_KV};
     use crate::families::hy4_records::{exported_manifest, wide_hy4_flash_manifest, RecordScope};
@@ -351,7 +422,7 @@ pub fn install(dir: &Path, code: impl Fn(&str) -> Option<&'static str>) -> Insta
     let routed = Catalog::open(&view).unwrap().routed_programs().unwrap();
     let programs = write_programs(dir, routed, &[1, 2], &[1, 2, 4]);
     let mut all = BTreeMap::new();
-    let mut manifest = self::programs(|_| {});
+    let mut manifest = build(&[], true, |_| {});
     for (gpus, context_split, draft_tp) in [(1, false, None), (1, false, Some(1)), (2, true, None), (2, true, Some(2)), (2, false, None)] {
         let scope = RecordScope { gpus, context_split, draft_tp };
         let records = record_programs_for_rows(DEFAULT_KV, scope, 64);

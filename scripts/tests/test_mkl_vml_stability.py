@@ -150,6 +150,13 @@ class TestMklVml(TestCase):
                     with self.assertRaisesRegex(ValueError, f"expected {package}==2021.4.0"):
                         require_fixed_stack()
 
+    @skipUnless(installed_distribution_version("mkl") == "2021.1.1", "only the image with the affected MKL")
+    def test_the_affected_image_starts_python_with_the_setting(self):
+        """#1249: in the environment this process started with, so before any import of torch.
+        A container started without scripts/build/cuteafd-dev.sh or sparkinfer-suite needs it too."""
+        with open("/proc/self/environ", "rb") as start:
+            self.assertIn(b"MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1", start.read().split(b"\0"))
+
     @skipUnless(os.environ.get("CUTEAFD_REQUIRE_MKL_VML_FIX") == "1", "opt-in image qualification")
     def test_mkl_vml_fresh_process_multithread_stability(self):
         require_fixed_stack()

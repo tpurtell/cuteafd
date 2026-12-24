@@ -2481,6 +2481,26 @@ impl ResidentAccounting {
         Ok(())
     }
 
+    /// Keep both sets of weights resident, loading the second only after the
+    /// first has released its staging buffers. Each arena has its own padding.
+    pub fn with_sequential_load(mut self, next: &Self) -> Result<Self> {
+        self.validate()?;
+        next.validate()?;
+        add(&mut self.exact_bytes, next.exact_bytes)?;
+        self.dense_matrix_bytes.accumulate(&next.dense_matrix_bytes)?;
+        add(&mut self.dense_arena_alignment_bytes, next.dense_arena_alignment_bytes)?;
+        self.routed_matrix_bytes.accumulate(&next.routed_matrix_bytes)?;
+        add(&mut self.routed_replicated_rotation_bytes, next.routed_replicated_rotation_bytes)?;
+        add(&mut self.routed_srow_header_bytes, next.routed_srow_header_bytes)?;
+        add(&mut self.routed_empty_tier_guard_bytes, next.routed_empty_tier_guard_bytes)?;
+        add(&mut self.routed_descriptor_bytes, next.routed_descriptor_bytes)?;
+        add(&mut self.routed_arena_alignment_bytes, next.routed_arena_alignment_bytes)?;
+        add(&mut self.total_resident_bytes, next.total_resident_bytes)?;
+        self.peak_transient_staging_bytes = self.peak_transient_staging_bytes.max(next.peak_transient_staging_bytes);
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Replace `exact_bytes` with the exact preplanned GPU-resident exact arena byte extent
     /// (for families whose exact GPU coordinator arena differs from raw manifest disk bytes due to
     /// F32 widening, 256-byte arena alignment, or off-GPU host-mapped records) and recompute
@@ -2784,6 +2804,30 @@ mod tests {
     };
     use serde_json::Value;
     use std::fs;
+
+    #[test]
+    fn fitq2_mtp_sequential_load_sums_residency_and_reuses_staging() -> Result<()> {
+        let first = ResidentAccounting {
+            exact_bytes: 12, total_resident_bytes: 12, peak_transient_staging_bytes: 32, ..Default::default()
+        };
+        let next = ResidentAccounting {
+            routed_descriptor_bytes: 24, total_resident_bytes: 24, peak_transient_staging_bytes: 16, ..Default::default()
+        };
+        let combined = first.clone().with_sequential_load(&next)?;
+        assert_eq!(combined, next.clone().with_sequential_load(&first)?);
+        assert_eq!((combined.total_resident_bytes, combined.other_bytes), (36, 0));
+        assert_eq!(combined.peak_transient_staging_bytes, 32);
+        let full = ResidentAccounting {
+            exact_bytes: u64::MAX, total_resident_bytes: u64::MAX, ..Default::default()
+        };
+        assert!(full.clone().with_sequential_load(&first).is_err()); // named component overflow
+        assert!(full.with_sequential_load(&next).is_err()); // total overflow
+        let invalid = ResidentAccounting { other_bytes: 1, ..next.clone() };
+        assert!(first.clone().with_sequential_load(&invalid).is_err());
+        let stale = ResidentAccounting { total_resident_bytes: 0, ..first };
+        assert!(stale.with_sequential_load(&next).is_err());
+        Ok(())
+    }
 
     #[test]
     fn view_and_dense_planner_match_allocations() -> Result<()> {

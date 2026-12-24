@@ -1,7 +1,7 @@
 //! Inkling adapter for the shared request scheduler; no family scheduling loop.
 use super::{cache::{InklingPrefix, Placement}, engine::Execution, prefill::HeadRows};
 use crate::shared::{prefix::{HostCopyEngine, PrefixArgs}, probe,
-    prefill_packing::{Limits, MemberOutcome}, prefill_pipeline::{Unit, UnitSegment},
+    prefill_packing::{Limits, MemberOutcome, PackingMode}, prefill_pipeline::{Unit, UnitSegment},
     qwen::scheduler::{self, Backend}, token_io::{DeviceLogits, TokenSelector}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
@@ -96,6 +96,7 @@ pub struct InklingBackend<'a> {
     context: usize,
     concurrency: usize,
     unit_rows: usize,
+    packing: PackingMode,
     waves: usize,
     vocab: usize,
     host: Option<cuteafd_hostcache::config::Config>,
@@ -106,7 +107,7 @@ pub struct InklingBackend<'a> {
     vision: Option<crate::shared::vision::perception::Binding>,
 }
 impl<'a> InklingBackend<'a> {
-    pub fn new(execution: Execution<'a>, context: usize,
+    pub fn new(execution: Execution<'a>, context: usize, packing: PackingMode,
         host: Option<cuteafd_hostcache::config::Config>, plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan) -> Result<Self> {
         let library = execution.requests.decode.stream.device.library;
         let cache = execution.requests.cache.clone();
@@ -120,7 +121,7 @@ impl<'a> InklingBackend<'a> {
         ensure!(!selector.is_empty(), "Inkling selector was not admitted before startup");
         let family=InklingPrefix::for_execution(&execution);
         Ok(Self { execution: RefCell::new(execution), family, library,
-            context, concurrency, unit_rows, waves, vocab, host, profile: RefCell::new([0.; 2]),
+            context, concurrency, unit_rows, packing, waves, vocab, host, profile: RefCell::new([0.; 2]),
             pending: RefCell::new(None), selector, vision: None, selector_ready: std::cell::Cell::new(false) })
     }
     pub fn with_vision(mut self, binding: crate::shared::vision::perception::Binding) -> Self {
@@ -315,11 +316,15 @@ impl<'a> Backend<'a> for InklingBackend<'a> {
         })?;
         Ok((rows > 0).then_some(probe::ScoreLogits::Recorded))
     }
+    fn coordinator_packed_cap(&self) -> Result<Option<usize>> {
+        Ok(self.packing.unattested_route_cap())
+    }
+
     fn packed_limits(&self) -> Option<Limits> { Some(Limits { rows: self.unit_rows, chunk_rows: self.unit_rows, max_context: self.context, taps: None }) }
     fn prefill_packed(&self, sequences: &mut [scheduler::PrefillSeq<'_, Placement, Draft>], pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
         ensure!(!sequences.is_empty(), "Inkling packed submission is empty");
-        let limits = self.packed_limits().unwrap();
+        let limits = self.checked_packed_limits()?.context("Inkling packing disabled")?;
         ensure!(sequences.iter().map(|sequence| sequence.placement.slot).collect::<BTreeSet<_>>().len() == sequences.len(),
             "Inkling packed members alias a request state slot");
         let chunks = sequences.iter().map(|sequence| {

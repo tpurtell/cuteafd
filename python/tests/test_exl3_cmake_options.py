@@ -103,7 +103,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             families = ('glmf:exl3-kfq2fq3-fitq;glmf:exl3-k4q4k6-fitq;glmf:exl3-k34;'
                         'hy4f:exl3-kfq2fq3-fitq;hy4f:exl3-k4q4k6-fitq;hy4f:exl3-k45-mul1')
             for arch, native, enabled in (
-                ('120', False, False), ('120', True, True), ('121', True, False),
+                ('120', False, False), ('120', True, True),
+                ('121', False, False), ('121', True, True),
             ):
                 with self.subTest(arch=arch, native=native):
                     inputs = f'{root}/{decoder}' if native else ''
@@ -122,8 +123,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                         stamp = (build / f'exl3_{family}_kfq2fq3_fitq_config.stamp').read_text()
                         self.assertEqual('|fitq-q-a8' in stamp, enabled)
 
-    def test_fitq_int8_decode_export_selection_by_role_and_geometry(self):
-        slot_l = package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']]
+    def test_fitq_int8_decode_is_an_option_of_paired_and_slot_coordinator_packages(self):
+        slot_l, slot_h, slot_x = (package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES[name]] for name in 'LHX')
         families = ';'.join([
             'qwen4moe:exl3-kq3k2p5q2k3p5-fitq',
             'qwen4moe:exl3-k4q3k5-fitq',
@@ -134,6 +135,10 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             f'nemochonk_nano:exl3-k{slot_l}-fitq',
             f'nemochonk_flash:exl3-k{slot_l}-fitq',
             'qwen4moe:exl3-k34',
+            f'qwen4moe:exl3-k{slot_h}-fitq',
+            f'glmf:exl3-k{slot_h}-fitq',
+            f'glmf:exl3-k{slot_x}-fitq',
+            'hy4f:exl3-kfq2fq3-fitq',
         ])
         def commands(arch, *options):
             with tempfile.TemporaryDirectory() as temporary:
@@ -153,17 +158,19 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 off = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=')
                 self.assertFalse(any('a8-decode' in line for line in off[0] + list(off[1].values())))
+                # Hy4-flash names its dense core only.
+                self.assertEqual(commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=hy4f'), off)
                 every = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
+                # Slot packages: classes with an INT8 decode program, and none of NemoChonk's.
+                slots = {'qwen4moe': [slot_h], 'glmf': [slot_h]}
                 for named in (every[:1], every):
                     on, stamps = commands(arch, f'-DCUTEAFD_FITQ_A8_DECODE={";".join(named)}')
                     asked = [line for line in on if '--fitq-a8-decode' in line]
-                    expected = {f'exl3_{family}_kq3k2p5q2k3p5_fitq_config.stamp' for family in named}
-                    if arch == '121':
-                        expected.update(f'exl3_{family}_k{slot_l}_fitq_config.stamp'
-                                        for family in named if family.startswith('nemochonk_'))
-                    self.assertEqual(len(asked), len(expected))
-                    self.assertEqual(sum('--bits 10325 10235' in line for line in asked), len(named))
-                    self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text}, expected)
+                    tags = [(family, tag) for family in named for tag in ('q3k2p5q2k3p5', *slots.get(family, ()))
+                            if arch == '120']
+                    self.assertEqual(len(asked), len(tags))
+                    self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text},
+                                     {f'exl3_{family}_k{tag}_fitq_config.stamp' for family, tag in tags})
 
     def test_default_keeps_disjoint_export(self):
         for architecture in ('120', '121'):
@@ -500,8 +507,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertIn(f'--require-layout {layouts}', command)
                             self.assertNotIn('--fitq-q-a8', command)
                             self.assertEqual('--fitq-a8-decode' in command,
-                                             geometry == 'glm' or a8_decode and (geometry == 'qwen4moe' or (
-                                                 architecture == '121' and geometry != 'hy4f' and slot_class != 'X')))
+                                             geometry == 'glm' or a8_decode and architecture == '120'
+                                             and geometry in ('qwen4moe', 'glmf') and slot_class != 'X')
                             self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (
@@ -546,11 +553,30 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 else:
                     self.assertNotIn('--fitq-q-a8', command)
                 self.assertIn(f'exl3-qwen4moe-k{tag}{suffix}/manifest.json', rules)
-        # Spark, pre-C6 GLM Flash and NemoChonk keep their exact-only Q profiles.
+        # Spark Qwen4 MoE Q pairs also pass --fitq-q-a8 (#1194); 4q4k6 uses the default WS A8 path.
+        with tempfile.TemporaryDirectory() as temporary:
+            root, build = Path(temporary), Path(temporary) / 'build'
+            (root / 'CMakeLists.txt').write_text(harness('121'))
+            result = self.cmake(root, build, [
+                '-DCUTEAFD_EXPERT_FAMILIES=qwen4moe:exl3-kq3k2p5q2k3p5-fitq;qwen4moe:exl3-k4q4k6-fitq',
+            ])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rules = (build / 'build.ninja').read_text()
+            commands = [line for line in rules.splitlines() if 'package_exl3_aot.py build' in line]
+            q_cmd = next(line for line in commands if 'exl3_exports/qwen4moe-kq3k2p5q2k3p5-fitq ' in line)
+            k4_cmd = next(line for line in commands if 'exl3_exports/qwen4moe-k4q4k6-fitq ' in line)
+            self.assertIn('--fitq-q-a8', q_cmd)
+            self.assertNotIn('--fitq-q-a8', k4_cmd)
+            stamp = (build / 'exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp').read_text()
+            self.assertTrue(stamp.endswith('|codebook=fitq|fitq_abi=1|fitq-q-a8\n'), stamp)
+        # Pre-C6 GLM Flash/Hy4-flash and ungated NemoChonk keep their exact-only Q profiles.
         for arch, family, extra in (
-            ('121', 'qwen4moe:exl3-kq3k2p5q2k3p5-fitq', []),
             ('120', 'glmf:exl3-kq3k2p5q2k3p5-fitq', []),
+            ('121', 'glmf:exl3-kq3k2p5q2k3p5-fitq', []),
+            ('121', 'hy4f:exl3-kq3k2p5q2k3p5-fitq', []),
             ('120', 'nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq', ['-DCUTEAFD_ENABLE_NEMOCHONK_AOT=ON']),
+            ('121', 'nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq', []),
+            ('121', 'nemochonk_nano:exl3-kq3k2p5q2k3p5-fitq', []),
         ):
             with self.subTest(no_q_a8=(arch, family)), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
@@ -717,7 +743,7 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
     def test_the_int8_decode_exports_are_on_by_default_for_every_fitq_family(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;glm54'
+        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54'
         for option, value in (([], default_all), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glmf'], 'qwen4moe;glmf'),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glm'], None)):
@@ -760,11 +786,11 @@ include("{dsv4_rules}")
             self.assertEqual(code, 0, stderr)
             self.assertNotIn('--fitq-dense-codes', default)
             self.assertEqual(configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES='])[2], default)
-            code, stderr, stamp = configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES=fq5p5;fq4'])
+            code, stderr, stamp = configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES=fq5p5;fq4;fq2;fq2p5;fq3;fq3p5'])
             self.assertEqual(code, 0, stderr)
-            self.assertEqual(stamp.replace(';--fitq-dense-codes;fq5p5,fq4', ''), default)
+            self.assertEqual(stamp.replace(';--fitq-dense-codes;fq5p5,fq4,fq2,fq2p5,fq3,fq3p5', ''), default)
             self.assertNotEqual(stamp, default)
-        for family, option, message in (('HY4F', 'fq5p5;fq3', 'names fq3; it takes fq4;fq4p5;fq5;fq5p5'),
+        for family, option, message in (('HY4F', 'fq5p5;fq1', 'names fq1; it takes fq2;fq2p5;fq3;fq3p5'),
                                         ('HY4F', 'fq6', 'names fq6'),
                                         ('QWEN4_MOE', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT or CUTEAFD_ENABLE_GLMF_AOT'),
                                         # No dense family at all.
@@ -945,7 +971,7 @@ include("{dsv4_rules}")
         # CMakeLists.txt accepts nemochonk alongside nemochonk_nano/nemochonk_flash while keeping default qwen4moe.
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        for token in ('nemochonk', 'nemochonk_nano', 'nemochonk_flash', 'qwen4moe;nemochonk'):
+        for token in ('nemochonk', 'nemochonk_nano', 'nemochonk_flash', 'qwen4moe;nemochonk', 'hy4f'):
             with self.subTest(token=token), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 (root / 'CMakeLists.txt').write_text(
@@ -967,6 +993,7 @@ set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES 120 CACHE STRING "test architecture")
 set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON CACHE BOOL "")
 set(CUTEAFD_ENABLE_GLMF_AOT ON CACHE BOOL "")
+set(CUTEAFD_ENABLE_HY4F_AOT ON CACHE BOOL "")
 set(CUTEAFD_ENABLE_QWEN4_MOE_AOT ON CACHE BOOL "")
 set(CUTEAFD_CONTEXT_SPLIT_AOT OFF CACHE STRING "")
 set(CUTEAFD_FITQ_A8_DECODE "qwen4moe" CACHE STRING "")
@@ -981,6 +1008,7 @@ include("{dsv4_rules}")
             ('', '', False, None),
             ('qwen4moe', '', True, 'qwen4moe'),
             ('glmf', '', True, 'glmf'),
+            ('hy4f', 'hy4f', True, 'hy4f'),
             ('qwen4moe;glmf;nemochonk', '', True, 'qwen4moe,glmf,nemochonk'),
             ('nemochonk', '', True, 'nemochonk'),
             ('nemochonk_nano', '', True, 'nemochonk'),

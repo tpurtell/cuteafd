@@ -478,14 +478,17 @@ fn layout_for_experts(
                 .and_then(|programs| Launch::open(input.checkpoint(), catalog.clone(), &LaunchRequest {
                     programs, gpus, attention, sparks: ranks,
                     rows: DenseRows { prefill: shape.rows as usize, decode: report.decode_rows as usize },
-                    prefill: opts.fitq_prefill, prefill_reply: opts.spark_reply_formats.prefill(false),
+                    prefill: opts.fitq_prefill, decode: opts.fitq_decode, buckets: opts.decode_graph_buckets, prefill_reply: opts.spark_reply_formats.prefill(false),
                 }));
             match opened {
-                Ok(launch) => Some(launch),
+                Ok(launch) => {
+                    report.exl3_decode = Some(launch.decode.clone());
+                    Some(launch)
+                }
                 Err(error) => {
                     report.refuse_placement(
                         format!("Hy4-flash FITQ 2.0 package refused: {error:#}"),
-                        "Use a build with these programs (--manifest), another layout, or EXL3_PREFILL=exact if only INT8 prefill is missing.",
+                        "Use a build with these programs (--manifest), another layout, or EXL3_PREFILL=exact or EXL3_DECODE=exact if only the INT8 programs of that phase are missing.",
                     );
                     return empty(notes);
                 }

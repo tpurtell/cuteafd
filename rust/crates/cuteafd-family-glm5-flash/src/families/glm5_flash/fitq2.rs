@@ -27,13 +27,12 @@ use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{
     GlmfInputs,
     admission::{
         AdmittedGlmf, ProcessOwners,
-        fitq2::{Rtx, admit_rtx},
+        fitq2::{Rtx, admit_rtx, check_decode_codes},
     },
 };
 use cuteafd_loader_placement::plan::{
     checkpoint::CheckpointView,
     fitq_decode::RoutedPrograms,
-    fitq_prefill::Policy,
 };
 
 /// Resolve the same local package, TP width and row capacities as the RTX mount.
@@ -83,17 +82,8 @@ fn rtx_requests(
         input.decode_rows,
     );
     let programs = routed_programs(view)?;
-    if policy.decode == Policy::Int8 && programs.is_some_and(|p| !p.abi().is_paired()) {
-        anyhow::bail!(
-            "GLM Flash FITQ 2.0 {}={} refused: slot-package INT8 decode is not supported; set {}=exact",
-            cuteafd_loader_placement::plan::fitq_decode::KEY,
-            cuteafd_loader_placement::plan::fitq_decode::Decode {
-                core: Policy::Exact,
-                routed: Policy::Int8,
-            },
-            cuteafd_loader_placement::plan::fitq_decode::KEY,
-        );
-    }
+    // Admission refuses these codes too. Asked before the package is read, the refusal names them and not a missing file.
+    check_decode_codes(view, policy.decode)?;
     let routed_policy = programs.map_or(policy, |p| p.rtx(policy.prefill, policy.decode));
     let rows_usize = usize::try_from(rows)?;
     let owners = routed::requests(package, input.gpus.len(), rows_usize, routed_policy)?.owners;
@@ -581,7 +571,7 @@ mod tests {
         let baseline = CheckpointView::select(dir.path(), CoreView::Original)?;
         let target = DenseRank::prepared(&baseline, 0, 1, None, 0)?.unwrap();
         assert!(DenseRank::mtp(&baseline, order).is_err());
-        for code in ["fq3", "fq4", "fq4p5", "fq5", "fq5p5", "plain8", "fq6", "bf16"] {
+        for code in ["fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "plain8", "fq6", "bf16"] {
             generate_mtp_checkpoint(dir.path(), code)?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let backbone = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
@@ -592,7 +582,7 @@ mod tests {
                 2
             );
             let plan = DenseRank::mtp(&view, order);
-            if code == "fq3" {
+            if code == "fq1p75" {
                 assert!(plan.err().unwrap().to_string().contains("eh_proj"));
                 continue;
             }

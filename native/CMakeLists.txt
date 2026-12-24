@@ -84,17 +84,17 @@ set(CUTEAFD_GENERIC_SPARK_COUNTS "" CACHE STRING
   "Opt-in generic EXL3/FP8/NVFP4 Spark TP counts (1..6, semicolon list); empty preserves packaged defaults")
 option(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT "Use experimental single-row FP32 vocabulary projection" OFF)
 option(CUTEAFD_HY4F_LIVE_CORE "Add live-row Hy4-Flash m80 route, core and sum programs" OFF)
-set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;glm54" CACHE STRING
-  "Families exporting FITQ INT8 decode programs (semicolon list, default: every supported FITQ 2.0 family). SM120 exports dense cores and supported routed experts. SM121 exports routed experts for qwen4moe, glmf, nemochonk_nano and nemochonk_flash. An empty list exports none")
-set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer glm54)
+set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54" CACHE STRING
+  "Families whose FITQ INT8 decode programs SM120 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's and glmf's dense core and routed experts, the dense core of glimmer, nemochonk and hy4f, and the dense core + paired routed experts of nemochonk_nano and nemochonk_flash; empty exports none")
+set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer hy4f glm54)
 foreach(family IN LISTS CUTEAFD_FITQ_A8_DECODE)
   if(NOT family IN_LIST fitq_a8_decode_families)
     message(FATAL_ERROR "CUTEAFD_FITQ_A8_DECODE names ${family}, which has no FITQ INT8 decode programs; it takes ${fitq_a8_decode_families}")
   endif()
 endforeach()
 set(CUTEAFD_FITQ_DENSE_CODES "" CACHE STRING
-  "Extra FITQ codes (semicolon list of fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash and GLM Flash export besides fq6 and plain8; empty adds none")
-set(fitq_dense_codes fq4 fq4p5 fq5 fq5p5)
+  "Extra FITQ codes (semicolon list of fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash and GLM Flash export besides fq6 and plain8; empty adds none")
+set(fitq_dense_codes fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5)
 foreach(code IN LISTS CUTEAFD_FITQ_DENSE_CODES)
   if(NOT code IN_LIST fitq_dense_codes)
     message(FATAL_ERROR "CUTEAFD_FITQ_DENSE_CODES names ${code}; it takes ${fitq_dense_codes} (fq6 and plain8 are always built)")

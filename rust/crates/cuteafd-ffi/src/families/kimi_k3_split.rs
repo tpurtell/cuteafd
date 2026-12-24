@@ -124,9 +124,7 @@ impl<'a> KimiMlaSplit<'a> {
         }
         let cache = b.cache_pages.checked_mul(MLA_PAGE_ROWS*self.cache_format.record_bytes())
             .ok_or(KimiSplitError::Invalid("MLA cache overflow"))?;
-        checked(&[(b.q_a,b.rows*1536*2),(b.kv_a,b.rows*self.kv_stride*2),
-            (b.q_norm,1536*2),(b.kv_norm,512*2),(b.slots,b.rows*8),
-            (b.q_resid,b.rows*1536*2),(b.cache,cache),(b.scratch,self.scratch)], &[5,6,7])
+        b.validate_buffers(self.kv_stride, cache, self.scratch)
     }
 
     /// The rank-norm stage packs only the logical kv_a prefix (576 channels),
@@ -236,6 +234,28 @@ pub struct KimiMlaRankBatch {
     pub rows: usize, pub cache_pages: usize,
     pub q_a: Buffer, pub kv_a: Buffer, pub q_norm: Buffer, pub kv_norm: Buffer,
     pub slots: Buffer, pub q_resid: Buffer, pub cache: Buffer, pub scratch: Buffer,
+}
+
+impl KimiMlaRankBatch {
+    /// Private ContextSplit uses full gathered pages including BMS headers.
+    /// Validate the rank-norm inputs before either parity owner can write.
+    pub fn validate_bms(&self, kv_stride: usize, format: MlaKvLayout) -> Result<()> {
+        if !format.is_bms() || !matches!(kv_stride, 576 | 640)
+            || !(1..=RANK_CAPACITY).contains(&self.rows)
+            || !(self.rows.div_ceil(MLA_PAGE_ROWS)..=i32::MAX as usize).contains(&self.cache_pages) {
+            return Err(KimiSplitError::Invalid("BMS rank norm geometry"));
+        }
+        let cache = self.cache_pages.checked_mul(format.page_bytes(64, MLA_PAGE_ROWS))
+            .ok_or(KimiSplitError::Invalid("BMS cache overflow"))?;
+        self.validate_buffers(kv_stride, cache, (RANK_CAPACITY * 2112 * 2).next_multiple_of(1024))
+    }
+
+    fn validate_buffers(&self, kv_stride: usize, cache: usize, scratch: usize) -> Result<()> {
+        let b = self;
+        checked(&[(b.q_a,b.rows*1536*2),(b.kv_a,b.rows*kv_stride*2),
+            (b.q_norm,1536*2),(b.kv_norm,512*2),(b.slots,b.rows*8),
+            (b.q_resid,b.rows*1536*2),(b.cache,cache),(b.scratch,scratch)], &[5,6,7])
+    }
 }
 
 /// The small f_a/b projections, f_b and recurrence parameters remain BF16/F32;

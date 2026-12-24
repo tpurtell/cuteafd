@@ -21,9 +21,10 @@ FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
 FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash")
 # Native compute capability and top-k reply type of both paired and slot decode programs.
 FITQ_A8_DECODE_TARGETS = {"coordinator": ((12, 0), "fp32"), "spark": ((12, 1), "bf16")}
-# SM120 slot decode is Qwen4 MoE and GLM-5.4 (glm) only, pending paired RTX measurements of the others. SM121
-# supports slots for these and for all paired geometries. Neither has an INT8 form of fq5p5.
-FITQ_SLOT_A8_DECODE_GEOMETRIES = {"coordinator": ("qwen4moe", "glm"), "spark": (*FITQ_A8_DECODE_GEOMETRIES, "glm")}
+# Slot-package routed INT8 decode: on SM120 Qwen4 MoE, GLM Flash and GLM-5.4 (glm); NemoChonk's waits on paired 2x RTX
+# measurements. SM121 can have it for these and for all paired geometries, but builds ship it for glm only (#1105). The
+# classes are those whose kernel exists: fq5p5 has no INT8 form, and class H's program none of fq5.
+FITQ_SLOT_A8_DECODE_GEOMETRIES = {"coordinator": ("qwen4moe", "glmf", "glm"), "spark": (*FITQ_A8_DECODE_GEOMETRIES, "glm")}
 FITQ_SLOT_A8_DECODE_CLASSES = ("L", "M", "H")
 FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
 # Mirror exl3_storage::tier_tag.
@@ -47,7 +48,8 @@ _SLOT_GEOMETRIES = ("glmf", "qwen4moe", "nemochonk_nano", "nemochonk_flash", "hy
 FITQ_SLOT_CLASS_GEOMETRIES = {"L": _SLOT_GEOMETRIES, "M": _SLOT_GEOMETRIES, "H": _SLOT_GEOMETRIES,
                               "X": ("glmf", "hy4f")}
 FITQ_SLOT_ONLY_GEOMETRIES = ("glm",)
-# Gated geometries with a SwiGLU clamp: SparkInfer compiles the INT8 prefill of their pairs for SM120 only.
+# Gated geometries with a SwiGLU clamp (swiglu_limit=10.0): SparkInfer compiles INT8 prefill for
+# their native FITQ Q pairs on both SM120 coordinator and SM121 Spark.
 FITQ_CLAMPED_PAIR_A8_GEOMETRIES = ("glmf", "hy4f")
 # The codes that no pair program decodes.
 _SLOT_ONLY_TAGS = {20050: "fq0p5", 20075: "fq0p75", 20100: "fq1", 20125: "fq1p25", 20150: "fq1p5", 20175: "fq1p75",

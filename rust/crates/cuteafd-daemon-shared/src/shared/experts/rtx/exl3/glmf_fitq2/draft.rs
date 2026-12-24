@@ -67,29 +67,23 @@ impl<'a> DraftBank<'a> {
     }
 
     fn routed_programs(&self, decode: Policy) -> Result<RoutedPrograms> {
-        match self.abi() {
-            Fitq2RoutedAbi::Paired => {
-                if decode == Policy::Int8 {
-                    fitq_decode::Decode {
-                        core: Policy::Exact,
-                        routed: Policy::Int8,
-                    }
-                    .check_tiers(self.tiers())?;
-                }
-                Ok(RoutedPrograms {
-                    prefill: Policy::Exact,
-                    decode,
-                    c6_decode: false,
-                })
+        if decode == Policy::Int8 {
+            fitq_decode::Decode {
+                core: Policy::Exact,
+                routed: Policy::Int8,
             }
+            .check_tiers(self.tiers())?;
+        }
+        match self.abi() {
+            Fitq2RoutedAbi::Paired => Ok(RoutedPrograms {
+                prefill: Policy::Exact,
+                decode,
+                c6_decode: false,
+            }),
             Fitq2RoutedAbi::Slots => {
-                ensure!(
-                    decode != Policy::Int8,
-                    "GLM Flash NextN slot-package INT8 decode is not supported"
-                );
                 let slots = SlotPrograms::for_codes(self.tiers().iter().copied(), true)
                     .context("GLM Flash NextN slot draft codes")?;
-                Ok(Fitq2RoutedPrograms::Slots(slots).rtx(Policy::Exact, Policy::Exact))
+                Ok(Fitq2RoutedPrograms::Slots(slots).rtx(Policy::Exact, decode))
             }
         }
     }

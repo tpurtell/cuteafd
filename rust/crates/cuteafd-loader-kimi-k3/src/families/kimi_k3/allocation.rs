@@ -45,6 +45,8 @@ pub struct NativeLaneLayout {
     pub unit: usize,
     /// Resolved per-lane decode/verify row budget (64 by default; up to 128).
     pub decode_rows: usize,
+    /// Immutable attention metadata banks, including the BMS lead unit when admitted.
+    pub banks: usize,
     pub max_context: usize,
     pub operands: BTreeMap<&'static str, usize>,
     pub arena_offsets: BTreeMap<&'static str, usize>,
@@ -179,7 +181,23 @@ impl NativeLaneLayout {
         rows.div_ceil(unit)
     }
 
-    pub fn metadata_banks(&self) -> usize { Self::metadata_banks_for(self.rows, self.unit, self.decode_rows) }
+    pub fn metadata_banks(&self) -> usize { self.banks }
+
+    /// A resumed BMS call can consume a short first unit before its aligned
+    /// units. Its metadata stays live across layers even after wave-slot reuse.
+    pub fn with_bms_lead_unit(mut self) -> Result<Self> {
+        ensure!(self.decode_rows <= 64 && self.unit >= 64 && self.banks == self.rows.div_ceil(self.unit),
+            "Kimi BMS lead unit requires the original prefill layout");
+        let banks = self.banks + 1;
+        for name in ATTENTION_METADATA.into_iter().chain(DSA_METADATA) {
+            if !self.operands.contains_key(name) { continue; }
+            let (_, stride) = self.metadata_extent(name, 0)?;
+            self.operands.insert(name, stride.checked_mul(banks).context("Kimi BMS metadata extent overflow")?);
+        }
+        self.banks = banks;
+        self.bytes()?;
+        Ok(self)
+    }
 
     /// Each bank has the decode-capable extent; unit tails can be <=decode_rows rows.
     pub fn metadata_extent(&self, name: &str, bank: usize) -> Result<(usize, usize)> {
@@ -271,7 +289,7 @@ impl NativeLaneLayout {
             }
             arena_bytes = arena_bytes.max(end);
         }
-        let layout = Self { rows, unit, decode_rows, max_context, operands, arena_offsets, arena_bytes };
+        let layout = Self { rows, unit, decode_rows, banks, max_context, operands, arena_offsets, arena_bytes };
         layout.bytes()?;
         Ok(layout)
     }

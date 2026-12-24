@@ -861,35 +861,73 @@ mod tests {
     #[test]
     #[ignore = "requires K3.1 checkpoint, two RTX GPUs, and matching WIP native programs"]
     fn k31_context_prefill_host_restore_matches_scratch_index_and_mla_on_both_ranks() -> Result<()> {
+        context_prefill_host_restore(cuteafd_core::MlaKvLayout::Fp8)
+    }
+
+    #[test]
+    #[ignore = "private cache bytes only, requires sealed checkpoint inputs, candidate native programs and two RTX GPUs"]
+    fn bms_i4m_context_prefill_restore() -> Result<()> {
+        context_prefill_host_restore(cuteafd_core::MlaKvLayout::I4m)
+    }
+
+    #[test]
+    #[ignore = "private cache bytes only, requires sealed checkpoint inputs, candidate native programs and two RTX GPUs"]
+    fn bms_i4m_rope_i8_context_prefill_restore() -> Result<()> {
+        context_prefill_host_restore(cuteafd_core::MlaKvLayout::I4mRopeI8)
+    }
+
+    fn context_prefill_host_restore(cache_format: cuteafd_core::MlaKvLayout) -> Result<()> {
         use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
         use cuteafd_hostcache::{config::Config, copy::Stream as CopyStream};
         use std::{path::PathBuf, sync::Arc};
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::KIMI_K3)
             .map_err(|_| anyhow::anyhow!("Kimi cache oracle requires an isolated process"))?;
-        let snapshot = PathBuf::from(std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?);
-        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_kimi_k3::FAMILIES, &snapshot, false, false)?;
+        let bms = cache_format.is_bms();
+        let (checkpoint, tokens) = if bms {
+            // Reuse only the pinned checkpoint view and fidelity window of the FP8 capture.
+            let path = PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CAPTURE_PACKET")?);
+            let (packet, tokens, _) = super::super::bms::capture::packet(&path, 129)?;
+            let view = super::super::bms::capture::check_view(&packet)?;
+            let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(
+                cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
+            (checkpoint, tokens)
+        } else {
+            let snapshot = PathBuf::from(std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?);
+            let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(
+                cuteafd_loader_kimi_k3::FAMILIES, &snapshot, false, false)?;
+            (checkpoint, (0..131).map(|token| 1000 + token).collect::<Vec<u32>>())
+        };
         let full = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
-        ensure!(full.dsa.is_some(), "K3.1 checkpoint required");
+        ensure!(bms || full.dsa.is_some(), "K3.1 checkpoint required");
         let cfg = super::super::admission::prefix(&full, 8)?;
         assert_eq!(cfg.mla_layers(), 2);
         let manifest = PathBuf::from(std::env::var("CUTEAFD_PROGRAM_MANIFEST")?);
         let native = PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
-        // SAFETY: all native owners retain this sealed library through teardown.
-        let library = Arc::new(unsafe { NativeLibrary::load(&native)? });
+        let library = if bms {
+            super::super::startup::preflight(&checkpoint, &manifest, &native)?;
+            Arc::new(cuteafd_ffi::test_support::load_sealed_library(&native)?)
+        } else {
+            // SAFETY: all native owners retain this sealed library through teardown.
+            Arc::new(unsafe { NativeLibrary::load(&native)? })
+        };
         let programs = library.programs()?.with_manifest(&manifest)?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
-            let loaded = super::super::startup::load(&library, &programs, &checkpoint, &full, &cfg,
-                super::super::startup::Options { token_select: crate::shared::token_io::SelectPlacement::Device, media: None,
+            let options = super::super::startup::Options { token_select: crate::shared::token_io::SelectPlacement::Device, media: None,
                     role: super::super::startup::Role::Golden { skip_routed_experts: true },
-                    expert_usage: false, expert_usage_reader: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Fp8,
+                    expert_usage: false, expert_usage_reader: Default::default(), cache_format,
                     devices: [0, 1], attention: Some(cuteafd_loader_placement::placement::AttentionPlacement::Context),
                     native_lib: &native, manifest: &manifest, peers: vec![], rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting::Auto,
                     rows: 256, waves: 1, prefill_rows: Some(256), slots: 2, marks: 2, max_context: 8192,
                     context: cuteafd_loader_placement::placement::planner::Context::pinned(8192), pool_tokens: Some(8192),
-                    graphs: true, decode_graphs: true, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto, ffn_mode: Default::default(), hosted_layers: None, draft: None, verify_rows: 0, decode_rows: 64, prefix: None,
+                    graphs: !bms, decode_graphs: !bms, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto, ffn_mode: Default::default(), hosted_layers: None, draft: None, verify_rows: 0, decode_rows: 64, prefix: None,
                     prove_serve_admission: false,
-                })?;
+            };
+            let loaded = if bms {
+                super::super::startup::load_bms_prefill(&library, &programs, &checkpoint, &full, &cfg, options)?
+            } else {
+                super::super::startup::load(&library, &programs, &checkpoint, &full, &cfg, options)?
+            };
             let engine = loaded.engine;
             let family = engine.prefix_family()?;
             let layout = family.layout();
@@ -899,17 +937,28 @@ mod tests {
                 keep_logits: true, min_tokens: 1 }, Some((Config { bytes: chunk * 6, chunk_bytes: chunk,
                     min_tokens: 1, ..Default::default() }, copy)))?;
             let build = |units| super::super::prefix::Placement { media_spans: Vec::new(), units, slot: 0, len: 0, state_len: 0 };
-            let tokens = (0..131).map(|token| 1000 + token).collect::<Vec<u32>>();
             let mut placement = cache.admit(&family, &tokens, 132, false, build)?.placement;
             engine.prefill_packed(&mut [(&mut placement, &tokens)], cache.pool(), &mut |_, _| Ok(Ok(())))?;
             let scratch = family.page_images(&placement)?;
             let digest = family.live_digest(&placement)?;
-            // Three parity pages have two layers with one MLA, key and scale segment each.
-            assert_eq!(scratch.iter().map(Vec::len).collect::<Vec<_>>(), [12, 6]);
+            // Three parity pages, with a separate BMS header on the final partial page.
+            let segments = 1 + 2 * usize::from(full.dsa.is_some());
+            assert_eq!(scratch.iter().map(Vec::len).collect::<Vec<_>>(),
+                [(2 * segments + usize::from(bms)) * cfg.mla_layers(), segments * cfg.mla_layers()]);
             assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &placement, After::from_logits(&[1., 2.], true))?);
             cache.host_engine_mut().context("host prefix copy engine")?.synchronize(CopyStream::Store)?;
             cache.tick();
             cache.release(&family, &placement.units)?;
+            if bms {
+                engine.reset_cold_state()?;
+                family.poison_open_slot(placement.slot)?;
+                let hit = cache.admit(&family, &tokens, 132, false, build)?;
+                assert_eq!(hit.resume, tokens.len());
+                assert!(hit.source.as_ref().is_some_and(|source| !source.host));
+                assert_eq!(family.live_digest(&hit.placement)?, digest, "device mark restore");
+                cache.release(&family, &hit.placement.units)?;
+                family.poison_open_slot(placement.slot)?;
+            }
             cache.clear(&family)?;
             engine.reset_cold_state()?;
             family.poison_mla_and_index_pages()?;
@@ -933,6 +982,7 @@ mod tests {
             let mut fresh = fresh.placement;
             engine.prefill_packed(&mut [(&mut fresh, &tokens)], cache.pool(), &mut |_, _| Ok(Ok(())))?;
             assert_eq!(family.page_images(&fresh)?, scratch, "scratch prefill index/MLA determinism on each owner");
+            if bms { assert_eq!(family.live_digest(&fresh)?, digest, "BMS scratch prefill determinism"); }
             cache.release(&family, &fresh.units)?;
             cache.clear(&family)?;
             Ok(())

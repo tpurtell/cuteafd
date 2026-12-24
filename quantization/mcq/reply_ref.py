@@ -184,6 +184,12 @@ class ReplyRefPass:
 
     def run(self):
         self.sums.check(self.journal)
+        on_sealed = getattr(self.adapter, "on_sealed", None)
+        if on_sealed is not None:
+            for unit in self.journal.sealed:
+                on_sealed(unit, calibrate.UnitContext(
+                    unit, self.device, None, None,
+                    persistent=lambda name: self.journal.root / "stores" / name))
         for unit in self.adapter.units():
             if unit not in self.journal.sealed:
                 self.unit(unit)
@@ -191,10 +197,13 @@ class ReplyRefPass:
     @torch.inference_mode()
     def unit(self, unit):
         adapter, journal, device = self.adapter, self.journal, self.device
+        forward_only = bool(getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit))
         plan = adapter.read_plan(unit)
         context = calibrate.UnitContext(
-            unit, device, (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=device)),
-            lambda name: journal.scratch(unit, name))
+            unit, device, (lambda *keys, start=0, stop=None: journal.edge().records(
+                *keys, start=start, stop=stop, device=device)),
+            lambda name: journal.scratch(unit, name),
+            persistent=lambda name: journal.root / "stores" / name)
         journal.progress(phase="core", unit=unit, groups_done=0, groups=max(0, len(plan) - 1))
         module = None
         if plan:
@@ -210,45 +219,97 @@ class ReplyRefPass:
             pass    # source forward to the routed input: nothing is captured or encoded
         spec = adapter.expert_groups(unit)
         combined, evidence = None, {}
+        boundary_written = False
         if spec is not None:
             math = adapter.expert_math(module, context)
             weights = self._resident(plan[1:], spec, math, unit)
-            accumulator = calibrate.DownInputMean(spec.count, math.intermediate, device)
-            combined = torch.empty((adapter.tokens(unit), spec.width), device=device,
-                                   dtype=getattr(adapter, "combined_dtype", torch.float32))
+            accumulator = None if forward_only else calibrate.DownInputMean(spec.count, math.intermediate, device)
+            combined_device = torch.device("cpu") if spec.reduce_on_cpu else device
+            combined_dtype = getattr(adapter, "combined_dtype", torch.float32)
             buffers, workspace = encode.GatherBuffers.allocate(spec, device), math.workspace(device)
-            offset = 0
             journal.progress(phase="experts")
-            for window, count in _windows(adapter.routes(module, context), self.window_tokens):
-                bank = calibrate.ExpertBank(window, tokens=count, width=spec.width, experts=spec.count,
-                                            top_k=spec.top_k, device=device, input_dtype=spec.input_dtype,
-                                            prior_weight=0)
-                del window
-                reducer = bank.reducer()
-                for expert in range(spec.count):
-                    reducer.add(expert, self._outputs(bank, expert, weights[expert], math, accumulator,
-                                                      buffers, workspace))
-                combined[offset:offset + count].copy_(reducer.finish())
-                offset += count
-                del bank, reducer
-                self._hook("window", unit=unit, tokens=offset)
-            if offset != len(combined):
-                raise ValueError(f"{unit} routed {offset} tokens, expected {len(combined)}")
+            slices = spec.replay_slices if len(spec.replay_slices) > 1 else ()
+            if slices:
+                edge = journal.next_edge(unit)
+                routes_iter = iter(adapter.routes(module, context))
+                total_offset = 0
+                for rec_start, rec_stop, row_start, row_stop in slices:
+                    slice_rows = row_stop - row_start
+                    slice_batches, gathered = [], 0
+                    while gathered < slice_rows:
+                        batch = next(routes_iter)
+                        slice_batches.append(batch)
+                        gathered += len(batch[0])
+                    if gathered != slice_rows:
+                        raise ValueError(f"{unit}: route slice {gathered} != expected {slice_rows}")
+                    part_combined = torch.empty((slice_rows, spec.width), device=combined_device, dtype=combined_dtype)
+                    part_offset = 0
+                    for window, count in _windows(slice_batches, self.window_tokens):
+                        bank = calibrate.ExpertBank(window, tokens=count, width=spec.width, experts=spec.count,
+                                                    top_k=spec.top_k, device=device, input_dtype=spec.input_dtype,
+                                                    prior_weight=0)
+                        del window
+                        reducer = bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None)
+                        for expert in range(spec.count):
+                            reducer.add(expert, self._outputs(bank, expert, weights[expert], math, accumulator,
+                                                              buffers, workspace))
+                        part_combined[part_offset:part_offset + count].copy_(reducer.finish())
+                        part_offset += count
+                        total_offset += count
+                        del bank, reducer
+                        self._hook("window", unit=unit, tokens=total_offset)
+                    del slice_batches
+                    context.record_slice = (rec_start, rec_stop)
+                    try:
+                        for record in adapter.finish(module, context, part_combined, None):
+                            for value in record.values():
+                                if value.is_floating_point() and not bool(torch.isfinite(value).all()):
+                                    raise ValueError(f"{unit} produced nonfinite activations")
+                            edge.append(record)
+                    finally:
+                        context.record_slice = None
+                    del part_combined
+                if next(routes_iter, None) is not None or total_offset != adapter.tokens(unit):
+                    raise ValueError(f"{unit} routed {total_offset} tokens, expected {adapter.tokens(unit)}")
+                boundary_written = True
+            else:
+                combined = torch.empty((adapter.tokens(unit), spec.width), device=combined_device, dtype=combined_dtype)
+                offset = 0
+                for window, count in _windows(adapter.routes(module, context), self.window_tokens):
+                    bank = calibrate.ExpertBank(window, tokens=count, width=spec.width, experts=spec.count,
+                                                top_k=spec.top_k, device=device, input_dtype=spec.input_dtype,
+                                                prior_weight=0)
+                    del window
+                    reducer = bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None)
+                    for expert in range(spec.count):
+                        reducer.add(expert, self._outputs(bank, expert, weights[expert], math, accumulator,
+                                                          buffers, workspace))
+                    combined[offset:offset + count].copy_(reducer.finish())
+                    offset += count
+                    del bank, reducer
+                    self._hook("window", unit=unit, tokens=offset)
+                if offset != len(combined):
+                    raise ValueError(f"{unit} routed {offset} tokens, expected {len(combined)}")
             del weights, buffers, workspace
-            evidence = dict(reply_ref=self.sums.save(unit, accumulator))
-            del accumulator
-        edge = journal.next_edge(unit)
-        for record in adapter.finish(module, context, combined, None):
-            for value in record.values():
-                if value.is_floating_point() and not bool(torch.isfinite(value).all()):
-                    raise ValueError(f"{unit} produced nonfinite activations")
-            edge.append(record)
+            if accumulator is not None:
+                evidence = dict(reply_ref=self.sums.save(unit, accumulator))
+                del accumulator
+        if not boundary_written:
+            edge = journal.next_edge(unit)
+            for record in adapter.finish(module, context, combined, None):
+                for value in record.values():
+                    if value.is_floating_point() and not bool(torch.isfinite(value).all()):
+                        raise ValueError(f"{unit} produced nonfinite activations")
+                edge.append(record)
         del combined, module
         if device.type == "cuda":
             torch.cuda.empty_cache()
         journal.progress(phase="seal")
         self._hook("seal", unit=unit)
         journal.seal(unit, evidence)
+        on_sealed = getattr(adapter, "on_sealed", None)
+        if on_sealed is not None:
+            on_sealed(unit, context)
         journal.event("unit", unit=unit, prefetch=self.prefetcher.stats())
 
     def _hook(self, name, **fields):
@@ -275,7 +336,8 @@ class ReplyRefPass:
         rows, _ = bank.natural(expert)
         for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
             activation = math.down_input(chunk, weights, workspace)
-            accumulator.add(expert, activation)
+            if accumulator is not None:
+                accumulator.add(expert, activation)
             yield math.down(activation, weights, workspace)
 
 
@@ -367,6 +429,17 @@ def decoder_units(adapter, layers=None):
                        if unit.startswith("layer-") and layer_index(unit) < count]]
 
 
+def decoder_pass_units(adapter, layers=None):
+    """Causal units required to traverse the first ``layers`` decoder layers (including forward-only pre-passes)."""
+    count = adapter.layers if layers is None else layers
+    if type(count) is not int or not 0 < count <= adapter.layers:
+        raise ValueError(f"--layers must be between 1 and {adapter.layers}")
+    hook = getattr(adapter, "pilot_units", None)
+    if hook is not None:
+        return hook(count)
+    return decoder_units(adapter, count)
+
+
 def _corpus_records(corpus):
     from . import panel_corpus
     manifest = json.loads((Path(corpus) / "manifest.json").read_text())
@@ -413,7 +486,7 @@ def source_pass(adapter_class, source, prompts, root, *, corpus_digest, dataset,
     commit = producer_commit(commit)
     root = Path(root).resolve()
     probe = adapter_class(source, [])
-    adapter = adapter_class(source, prompts, units=decoder_units(probe, layers))
+    adapter = adapter_class(source, prompts, units=decoder_pass_units(probe, layers))
     numeric = [__file__, calibrate.__file__, encode.__file__, *adapter.numeric_files]
     key = identity(source, adapter, corpus_digest, window_tokens=window_tokens, numeric_files=numeric)
     journal = journaling.Journal(root / "journal", root / "journal-output", key, [])
@@ -462,7 +535,7 @@ def refinalize(family, source_path, root, *, commit):
     decoder unit for this source and this corpus; only its code identity may differ.
     """
     adapter_class, source, prompts, manifest, corpus_dir = _prepared(family, source_path, root)
-    adapter = adapter_class(source, prompts, units=decoder_units(adapter_class(source, [])))
+    adapter = adapter_class(source, prompts, units=decoder_pass_units(adapter_class(source, [])))
     root = Path(root).resolve()
     saved = json.loads((root / "journal/identity.json").read_text())["identity"]
     frontier = json.loads((root / "journal/frontier.json").read_text())

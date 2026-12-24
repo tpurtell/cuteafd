@@ -74,7 +74,20 @@ pub fn compact_mtp_projections(cfg: &Qwen4Config, checkpoint: &Checkpoint, targe
             padded_outputs: false, view_varying: true,
         }))?;
     if !projections.is_empty() {
-        ensure!(projections.len() == expected.len(), "incomplete Qwen4 MoE MTP trellis core");
+        // MCQ keeps the feedback pair exact (#349). Also accept packages with
+        // both projections in trellis, but never a partial pair or block.
+        let feedback = ["mtp.fc_embedding", "mtp.fc_hidden"];
+        let exact = feedback.iter().all(|stem| !projections.contains_key(*stem));
+        if exact {
+            for stem in feedback {
+                let name = format!("{stem}.weight");
+                ensure!(checkpoint.header(&name).is_some_and(|header|
+                    header.dtype == cuteafd_core::DType::Bf16 && header.shape == expected[&name]),
+                    "{name}: expected exact BF16 MTP feedback matrix");
+            }
+        }
+        let required = if exact { expected.len() - feedback.len() } else { expected.len() };
+        ensure!(projections.len() == required, "incomplete Qwen4 MoE MTP trellis core");
         for (stem, projection) in &projections {
             ensure!(projection.codebook == head.codebook,
                 "{stem}: MTP core codebook differs from the target core");

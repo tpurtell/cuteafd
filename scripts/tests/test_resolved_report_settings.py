@@ -123,7 +123,7 @@ def test_registry_names_have_runtime_publication_and_family_seam_coverage():
     # Publication records may be emitted centrally (KV, placement, prefix and prefill).
     published = set()
     for source in sources:
-        published.update(re.findall(r'(?:set_resolved|\.value)\(\s*"([^"]+)"', source))
+        published.update(re.findall(r'(?:set_resolved(?:_with_default)?|\.value)\(\s*"([^"]+)"', source))
         # Compact loops publish one (name, value) record per element.
         for loop in re.finditer(r'for \(name, value(?:, default)?\) in \[([\s\S]*?)\]\s*\{', source):
             published.update(re.findall(r'\(\s*"([^"]+)"\s*,', loop[1]))

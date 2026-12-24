@@ -54,6 +54,8 @@ pub struct RoutedBank {
     pub rows: usize,
     /// What the cards run, by row count.
     pub programs: RoutedPrograms,
+    /// First absent program when the build alone made automatic RTX prefill fall back to A16.
+    pub missing_card_a8: Option<PathBuf>,
     pub spark_prefill: Policy,
     pub tile_order: ExpertTileOrder,
     /// This build holds the Sparks' layouts. Without them each Spark checks its own, and
@@ -79,11 +81,7 @@ impl RoutedBank {
         let sparks_installed = pkg_root_has_spark_layouts(&package, sparks)?;
         let spark_dirs = || (0..sparks).map(|rank| package.join(spark_layout(sparks, rank)));
 
-        let mut prefill = launch.prefill.for_decode_rows(decode_rows.try_into()?)?;
-        if let Err(why) = view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8() {
-            ensure!(prefill.routed() != Request::Int8, "{}={} refused: {why:#}", fitq_prefill::KEY, launch.prefill);
-            prefill = Request::Exact;
-        }
+        let prefill = eligible_prefill(view, decode_rows, launch.prefill)?;
         let card_dir = package.join(card_layout(cards));
         ensure!(card_dir.is_dir(), "this build has no expert programs for {cards} cards: {} is missing", card_dir.display());
         for dir in spark_dirs().filter(|_| sparks_installed) {
@@ -91,14 +89,18 @@ impl RoutedBank {
         }
         let card_a8 = bank_ships_a8(prefill, std::iter::once(card_dir.clone()), &capacities)?;
         let card_prefill = prefill.routed_for(Some(Exl3Codebook::FitqF32), card_a8)?;
+        // Partial banks were refused above. A narrow launch may need no A8 programs at all.
+        let missing_card_a8 = if prefill.routed() == Request::Auto && !card_a8 {
+            capacities.iter().copied().find(|&c| Policy::Int8.routed_a8(c))
+                .map(|c| card_dir.join(Policy::Int8.routed_export(c)).join("v41_exl3.json"))
+        } else { None };
         let spark_prefill = if sparks == 0 { Policy::Exact } else {
+            // A Spark without local layouts here checks its own INT8 programs when it loads.
+            let spark_ships_a8 = !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?;
             match routed {
-                // A Spark without local layouts here checks its own INT8 programs when it loads.
-                Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true,
-                    !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?)?,
-                // The two-code packages have no INT8 programs for Sparks.
+                Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true, spark_ships_a8)?,
                 Fitq2RoutedPrograms::Paired(pair) =>
-                    prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, false)?,
+                    prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, spark_ships_a8)?,
             }
         };
 
@@ -116,7 +118,29 @@ impl RoutedBank {
             }
         }
         let tile_order = order.get().context("no expert program was checked")?;
-        Ok(Self { package, routed, cards, sparks, rows, programs, spark_prefill, tile_order, sparks_installed })
+        Ok(Self { package, routed, cards, sparks, rows, programs, missing_card_a8, spark_prefill, tile_order, sparks_installed })
+    }
+
+    /// The setting default for a launch that explicitly requested A16. Only the report asks for this.
+    pub fn auto_card_prefill(&self, view: &CheckpointView, decode_rows: usize) -> Result<Policy> {
+        let prefill = eligible_prefill(view, decode_rows, Request::Auto)?;
+        let capacities = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(self.rows)?;
+        let ships = bank_ships_a8(prefill, std::iter::once(self.card_dir()), &capacities)?;
+        prefill.routed_for(Some(Exl3Codebook::FitqF32), ships)
+    }
+
+    /// The Spark setting default for a launch that explicitly requested A16. Only the report asks for this.
+    pub fn auto_spark_prefill(&self, view: &CheckpointView, decode_rows: usize) -> Result<Policy> {
+        if self.sparks == 0 { return Ok(Policy::Exact); }
+        let prefill = eligible_prefill(view, decode_rows, Request::Auto)?;
+        let capacities = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(self.rows)?;
+        let spark_dirs = (0..self.sparks).map(|rank| self.spark_dir(rank));
+        let ships = !self.sparks_installed || bank_ships_a8(prefill, spark_dirs, &capacities)?;
+        match self.routed {
+            Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true, ships),
+            Fitq2RoutedPrograms::Paired(pair) =>
+                prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, ships),
+        }
     }
 
     /// The programs of every card.
@@ -177,6 +201,15 @@ impl RoutedBank {
             Ok((layer, catalog.routed_layer(view, layer, at, prefill.routed(), self.tile_order)?))
         }).collect()
     }
+}
+
+fn eligible_prefill(view: &CheckpointView, decode_rows: usize, requested: Request) -> Result<Request> {
+    let prefill = requested.for_decode_rows(decode_rows.try_into()?)?;
+    if let Err(why) = view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8() {
+        ensure!(prefill.routed() != Request::Int8, "{}={requested} refused: {why:#}", fitq_prefill::KEY);
+        return Ok(Request::Exact);
+    }
+    Ok(prefill)
 }
 
 /// Refuses the package that has no programs for Sparks. The coordinator and every Spark check it.

@@ -90,7 +90,7 @@ done
 hy4f_live_core="${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}"
 case "$hy4f_live_core" in ON|OFF) ;; *) echo "CUTEAFD_WIP_HY4F_LIVE_CORE must be ON or OFF" >&2; exit 2 ;; esac
 # Families with FITQ INT8 decode programs in this build (default: every supported FITQ 2.0 family); empty for none.
-fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;glm54}"
+fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54}"
 fitq_a8_decode="${fitq_a8_decode//,/;}"
 # FITQ codes besides fq6 and plain8 with dense core programs in this build; empty for none.
 fitq_dense_codes="${CUTEAFD_WIP_FITQ_DENSE_CODES:-}"
@@ -359,7 +359,7 @@ wip_native_key() {
       fi
     fi
   fi
-  local default_fitq_a8_decode="qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;glm54"
+  local default_fitq_a8_decode="qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54"
   local effective_fitq_a8_decode="${fitq_a8_decode-$default_fitq_a8_decode}"
   effective_fitq_a8_decode="${effective_fitq_a8_decode//,/;}"
   {

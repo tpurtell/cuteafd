@@ -2217,7 +2217,7 @@ impl Opened {
             moe_plan::draft_head_rows(config.config().block, plan.shape.sequences)).transpose()?;
         let rank_sms = devices.iter().map(|device| device.run(|| self.library.sm_count())).collect::<Result<Vec<_>>>()?;
         let compact = moe_plan::CompactCore::read(&model, &kit.manifest()?,
-            args.fitq_prefill.core_prefill(), rank_sms, draft_rows)?;
+            args.fitq_prefill.core_prefill(), rank_sms, draft_rows, plan.shape.mtp)?;
         let mut compact_programs = compact.as_ref().map(|core| core.programs(&self.cfg, &plan.shape)).transpose()?
             .unwrap_or_default();
         if let (Some(core), Some(local_plan)) = (compact.as_ref(), local_plan_fallback.as_ref()) {

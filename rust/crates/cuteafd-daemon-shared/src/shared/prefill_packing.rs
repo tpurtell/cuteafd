@@ -15,14 +15,6 @@ impl PackingMode {
         explicit.unwrap_or(if packed_check { Self::Exact } else { Self::Unrestricted })
     }
 
-    /// A family that attests no coordinator packed-route cap serves only
-    /// `unrestricted`; `exact` refuses by name instead of packing unchecked.
-    pub fn require_unrestricted(self, family: &str) -> Result<()> {
-        ensure!(self == Self::Unrestricted,
-            "{family} PREFILL_PACKING=exact is unsupported: no coordinator packed-route cap is attested; use unrestricted");
-        Ok(())
-    }
-
     /// The packed-row cap of a family that attests no coordinator packed-route
     /// cap but honours `exact`: it packs nothing, so the scheduler sends each
     /// request alone through `prefill_device`, its C1 path. `unrestricted`
@@ -265,12 +257,6 @@ pub fn row_shares(rows: &[usize]) -> Vec<f64> {
 #[cfg(test)]
 mod mode_tests {
     use super::PackingMode;
-    #[test]
-    fn uncapped_families_accept_only_unrestricted() {
-        assert!(PackingMode::Unrestricted.require_unrestricted("X").is_ok());
-        let error = PackingMode::Exact.require_unrestricted("X").unwrap_err().to_string();
-        assert!(error.contains("X PREFILL_PACKING=exact is unsupported"), "{error}");
-    }
 
     /// `exact` without an attested route cap packs nothing: every chunk,
     /// even a lone one, fails `plan`, so each request prefills alone.

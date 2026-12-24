@@ -1426,3 +1426,84 @@ def test_fitq2_has_experts_fails_closed_on_missing_or_corrupt_manifest(tmp_path)
             release.fitq2_has_experts(output)
         with pytest.raises(release.Refused, match=match):
             release.check_card(card, output, "Model-FITQ2-K4")
+
+
+def test_verify_catches_single_bit_flip_across_all_record_kinds(tmp_path, monkeypatch):
+    """Streaming ``tensor_sha256`` verification catches a 1-bit flip in any record kind (dense core
+    packed streams/s_row/out_signs, routed expert packed streams/out_signs, exact native tensor,
+    input signs record, plain8 q, and int8row q) even across bounded multi-chunk reads."""
+    monkeypatch.setattr(fitq2_verify, "HASH_CHUNK", 128)  # exercise multi-chunk streaming reads
+    output, _, _ = write(tmp_path / "std", small_plan())
+    manifest = json.loads((output / fitq2.MANIFEST).read_text())
+    shards = manifest["meta"]["shards"]
+    tensors = manifest["tensors"]
+
+    targets = [
+        ("model.layers.0.self_attn.q_proj.weight", "streams", 17),       # dense core packed streams
+        ("model.layers.0.self_attn.q_proj.weight", "s_row", 0),          # dense core s_row mantissa LSB (stays positive normal)
+        ("model.layers.0.self_attn.q_proj.weight", "out_signs", 3),      # dense core out_signs
+        ("model.layers.1.mlp.experts.2.down_proj.weight", "streams", 99),  # routed expert packed streams
+        ("model.layers.1.mlp.experts.2.down_proj.weight", "out_signs", 1),  # routed expert out_signs
+        ("model.layers.0.input_layernorm.weight", "data", 5),            # exact native tensor
+        ("L0.in.core.k256", "bits", 2),                                  # input signs record
+    ]
+    for rname, part_field, rel_offset in targets:
+        rec = tensors[rname]
+        shard = shards[rec["shard"]]
+        path, start, end = fitq2_verify._part_extent(output, shard, rec["parts"][part_field])
+        assert start + rel_offset < end
+        orig = path.read_bytes()
+        damaged = bytearray(orig)
+        damaged[start + rel_offset] ^= 1
+        path.write_bytes(damaged)
+        try:
+            with pytest.raises(fitq2_verify.Problems, match=rf"{re.escape(rname)}.*tensor_sha256 mismatch"):
+                fitq2_verify.verify(output)
+        finally:
+            path.write_bytes(orig)
+
+    # Also cover plain8 and int8row records.
+    plan_p8 = fitq2.Plan(
+        [
+            fitq2.Int8Row("model.embed_tokens.weight", (VOCAB, HIDDEN), "embed", -1, "native", "embedding"),
+            Linear("lm_head.weight", "plain8", (VOCAB, HIDDEN), "head", -1, "core", "head"),
+        ],
+        names=NAMES,
+        model_type="qwen4_moe",
+        min_bytes=1,
+        max_bytes=200_000,
+    )
+    recs = Records(seed=19)
+    j2 = journaling.Journal(tmp_path / "p8/journal", tmp_path / "p8/out", dict(test="p8"),
+                            [f"pkg/{f}" for f in plan_p8.files])
+    try:
+        w2 = fitq2.Writer(j2, plan_p8, adapter(tmp_path / "p8"), directory="pkg", provenance=dict(schema="test"))
+        scales = np.full((VOCAB,), 0.125, dtype="<f2")
+        u8 = np.full((VOCAB, HIDDEN), 130, dtype=np.uint8)
+        w2.int8row("embed", "model.embed_tokens.weight", scales, u8)
+        w2.seal("embed")
+        j2.seal("embed")
+        w2.linear("head", "lm_head.weight", recs("plain8", (VOCAB, HIDDEN)))
+        w2.seal("head")
+        j2.seal("head")
+        w2.finalize(None)
+    finally:
+        j2.close()
+    p8_out = tmp_path / "p8/out/pkg"
+    steps = []
+    assert fitq2_verify.verify(p8_out, progress=steps.append)["status"] == "passed"
+    assert "tensor_sha256" in steps
+    m2 = json.loads((p8_out / fitq2.MANIFEST).read_text())
+    for rname, part_field in (("model.embed_tokens.weight", "u8"), ("lm_head.weight", "u8")):
+        rec = m2["tensors"][rname]
+        shard = m2["meta"]["shards"][rec["shard"]]
+        path, start, _ = fitq2_verify._part_extent(p8_out, shard, rec["parts"][part_field])
+        orig = path.read_bytes()
+        damaged = bytearray(orig)
+        damaged[start + 200] ^= 1
+        path.write_bytes(damaged)
+        try:
+            with pytest.raises(fitq2_verify.Problems, match=rf"{re.escape(rname)}.*tensor_sha256 mismatch"):
+                fitq2_verify.verify(p8_out)
+        finally:
+            path.write_bytes(orig)

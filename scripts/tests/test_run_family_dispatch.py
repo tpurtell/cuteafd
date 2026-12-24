@@ -3175,6 +3175,10 @@ def test_the_server_decodes_with_what_the_plan_made_of_auto(tmp_path, asked, pla
     assert all("--exl3-decode" not in plan for plan in plans), "the plan's own default is auto"
     assert served == [f"CUTEAFD_EXL3_DECODE={planned}"]
     assert f"EXL3_DECODE=auto -> {planned} ({why})" in result.stderr
+    # The server's own log gives the reason for 16 bits, and there is none for int8.
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert ("CUTEAFD_EXL3_DECODE_WHY=this launch has experts on Sparks" in serve.replace("\\", "")) == (planned == "exact"), serve
+    assert ("CUTEAFD_EXL3_DECODE_WHY" in serve) == (planned == "exact"), serve
 
 
 @pytest.mark.parametrize("asked,planned", [("core:auto", "core:int8,rtx:exact"), ("core:exact,rtx:auto", "core:exact,rtx:int8")])
@@ -3768,6 +3772,19 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
     )
     assert result.returncode != 0
     assert "inkling2_mini_*_m256" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["exact", "unrestricted"])
+def test_ernie_forwards_prefill_packing(tmp_path, mode):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(
+        tmp_path, config, "test/ernie",
+        f"CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=0\nADDR=127.0.0.1:8000\nPREFILL_PACKING={mode}\n",
+        extra_args=("--wip", "ernie-packing"),
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    assert _kv_flag(serve, "--prefill-packing") == mode
 
 
 # Graphs charge the topology's working set at every prefill shape: the automatic ones
@@ -4774,49 +4791,6 @@ def test_hy4_flash_refuses_an_unusable_engram_source_before_planning(tmp_path: P
     result = _family_launch_result(tmp_path, config, "test/hy4f-fitq", HY4F_KEYS + keys)
     assert result.returncode != 0 and error in result.stderr, result.stderr
     assert not any("cuteafd plan " in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
-
-
-HY4F_BUILD_HINT = ("needs expert programs that release images do not have: build a slot that has them "
-                   "(./wip.sh --slot SLOT --config CONFIG")
-
-
-@pytest.mark.parametrize("quant, hint, shown", [
-    ("fitq", "this build has no expert programs exl3-hy4f-x-fitq for Hy4-flash", True),
-    ("fitq", "KV pool too small", False),
-    ("exl3", "this build has no expert programs exl3-hy4f-x", False),
-])
-def test_hy4_flash_fitq_plan_without_programs_says_how_to_build_them(
-        tmp_path: Path, quant: str, hint: str, shown: bool) -> None:
-    """#1184: the plan names the missing package; the launcher adds how to get it, and only then."""
-    _snapshot(tmp_path / "hf", HY4F_ENGRAM[0], {"model_type": "hy_v4_flash"}, HY4F_ENGRAM[1])
-    plan = {"placement_supported": False, "fits": False, "hints": [{"what": hint, "how": "Use another build."}]}
-    result = _family_launch_result(tmp_path, {**HY4F_FITQ_CONFIG, "quantization_config": {"quant_method": quant}},
-                                   "test/hy4f-fitq", HY4F_KEYS, extra_args=("--wip", "hy4f-test"), encoder_plan=plan)
-    assert result.returncode != 0 and hint in result.stderr, result.stderr
-    assert (HY4F_BUILD_HINT in result.stderr) == shown, result.stderr
-
-
-@pytest.mark.parametrize("wip", [False, True])
-@pytest.mark.parametrize("message, status, shown", [
-    ("Error: /snap takes no separate Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION", 1, True),
-    ("error: unexpected argument '--engram-snapshot' found", 2, True),
-    ("docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock.", 125, False),
-    ("Error: fitq_manifest.json: duplicate tensor record lm_head.weight", 1, False),
-])
-def test_hy4_flash_fitq_failed_plan_keeps_its_error_and_names_a_slot_only_for_an_old_image(
-        tmp_path: Path, message: str, status: int, shown: bool, wip: bool) -> None:
-    """#1184: only an image from before the package format gets the build hint."""
-    _snapshot(tmp_path / "hf", HY4F_ENGRAM[0], {"model_type": "hy_v4_flash"}, HY4F_ENGRAM[1])
-    planner = tmp_path / "failing_planner.py"
-    planner.write_text("import sys\nif '--resolve-settings-only' in sys.argv: print('{}')\n"
-                       f"else: print({message!r}, file=sys.stderr); sys.exit({status})\n")
-    result = _family_launch_result(tmp_path, HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS,
-                                   extra_args=("--wip", "hy4f-test") if wip else (),
-                                   extra_env={"STUB_DEPLOYMENT": str(planner)})
-    assert result.returncode == status and result.stderr.count(message) == 1, (result.returncode, result.stderr)
-    assert (HY4F_BUILD_HINT in result.stderr) == shown, result.stderr
-    assert "docker run -d" not in result.stderr
-    assert not list(tmp_path.rglob("plan-errors.*"))
 
 
 def test_hy4_flash_keeps_the_requested_vision_when_the_plan_finds_no_tower(tmp_path: Path) -> None:

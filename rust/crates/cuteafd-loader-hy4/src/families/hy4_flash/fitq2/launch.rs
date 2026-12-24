@@ -5,14 +5,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{SparkExecutions, SparkReplyFormat};
 use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
-use cuteafd_loader_placement::plan::fitq_prefill::Request;
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{Mode, Policy, Request}};
+use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
 
-use super::dense::{DensePrograms, DenseRows};
+use super::dense::{DenseModes, DensePrograms, DenseRows};
 use super::routed::{RoutedBank, RoutedRequest};
 use super::{Catalog, Exl3Codebook};
 use crate::families::hy4_flash::weight_layout::CoordinatorWeights;
@@ -29,6 +30,10 @@ pub struct LaunchRequest<'a> {
     pub rows: DenseRows,
     /// `EXL3_PREFILL`.
     pub prefill: Request,
+    /// `EXL3_DECODE`.
+    pub decode: fitq_decode::Request,
+    /// `DECODE_GRAPH_BUCKETS`.
+    pub buckets: BucketsMode,
     pub prefill_reply: SparkReplyFormat,
 }
 
@@ -38,11 +43,32 @@ pub struct Launch {
     pub catalog: Arc<Catalog>,
     pub dense: DensePrograms,
     pub bank: RoutedBank,
+    /// What decode and verify steps run in.
+    pub decode: fitq_decode::Decision,
+}
+
+/// The dense part under `EXL3_DECODE`, and what that comes to: `auto` decodes the core in INT8 unless this launch has no
+/// programs for it. The experts have none yet: `auto` keeps them at 16 bits, and
+/// [`fitq_decode::Request::check_checkpoint`] refuses to be asked for them.
+///
+/// INT8 decode runs graphs of exactly the live rows, as Hy4-flash does by default: no build has its programs for the
+/// padded rows of a bucketed graph.
+pub fn dense_programs(checkpoint: &Checkpoint, request: fitq_decode::Request, buckets: BucketsMode, rows: DenseRows,
+    resolve: impl Fn(Policy) -> Result<DensePrograms>) -> Result<(DensePrograms, fitq_decode::Decision)> {
+    request.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
+    let routed = if request.routed == Mode::Auto { Mode::Exact } else { request.routed };
+    let ((dense, decode), why_exact) = fitq_decode::Request { routed, ..request }.resolve(|decode| {
+        if let Err(error) = decode.check_dense_rows(rows.decode) { bail!(fitq_decode::NoInt8(format!("{error:#}"))); }
+        ensure!(!decode.int8() || buckets != BucketsMode::On, fitq_decode::NoInt8(
+            "DECODE_GRAPH_BUCKETS=on needs live-row decode programs, which Hy4-flash has at 16 bits only".into()));
+        Ok((resolve(decode.core)?, decode))
+    })?;
+    Ok((dense, fitq_decode::Decision { decode, why_exact }))
 }
 
 impl Launch {
     pub fn open(checkpoint: &Checkpoint, catalog: Arc<Catalog>, request: &LaunchRequest<'_>) -> Result<Self> {
-        let LaunchRequest { programs: path, gpus, attention, sparks, rows, prefill, prefill_reply } = *request;
+        let LaunchRequest { programs: path, gpus, attention, sparks, rows, prefill, decode, buckets, prefill_reply } = *request;
         ensure!(matches!(gpus, 1 | 2), "Hy4-flash runs on 1 or 2 cards, not on {gpus}");
         let view = checkpoint.view.as_ref().context("not a FITQ 2.0 package")?;
         let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
@@ -50,10 +76,11 @@ impl Launch {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let programs = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
         let modes = layer_modes(&catalog.cfg, gpus, attention);
-        let dense = DensePrograms::resolve(&catalog, manifest, &programs, &modes, gpus, rows, prefill.fitq_core())?;
+        let (dense, decode) = dense_programs(checkpoint, decode, buckets, rows, |decode| DensePrograms::resolve(&catalog, manifest,
+            &programs, &modes, gpus, rows, DenseModes { prefill: prefill.fitq_core(), decode }))?;
         let bank = RoutedBank::open(view, &catalog, &RoutedRequest { programs: path, cards: gpus, sparks,
             rows: rows.most(), decode_rows: rows.decode, prefill, prefill_reply })?;
-        Ok(Self { view: view.clone(), catalog, dense, bank })
+        Ok(Self { view: view.clone(), catalog, dense, bank, decode })
     }
 
     /// What the cards allocate for the experts of the first 0, 1, 2, ... routed layers.

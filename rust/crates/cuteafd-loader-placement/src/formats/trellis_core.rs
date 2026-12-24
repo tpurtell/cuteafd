@@ -403,6 +403,16 @@ impl ProjectionScratchLayout {
         self.bytes()?;
         Ok(())
     }
+    /// [`Self::cover_a8_decode_stack`] for decode steps of up to `rows` rows whose joined output of `n` columns is
+    /// copied on to the matrices' own buffers. It waits in the BF16 rotation plane, which is idle during INT8 decode.
+    pub fn cover_joined_a8_decode_stack(&mut self, rows: usize, n: usize, bytes: usize) -> Result<()> {
+        self.cover_a8_decode_stack(rows.min(cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS), n, bytes)?;
+        let joined = rows.checked_mul(n).and_then(|v| v.checked_mul(2)).context("stacked INT8 decode output overflow")?;
+        let rotated = self.extents.get_mut("rotated").context("stacked INT8 decode without a rotation plane")?;
+        *rotated = (*rotated).max(joined);
+        self.bytes()?;
+        Ok(())
+    }
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         ensure!(self.rows == other.rows, "dense trellis scratch row capacities differ");
         ensure!(
@@ -823,7 +833,8 @@ mod tests {
     #[test]
     fn fitq_dense_layout_charges_the_exact_tile_and_native_row_extent() -> Result<()> {
         use cuteafd_loader_io::Exl3Codebook::FitqF32;
-        for (bits, words, selector) in [(4, 64, 4), (10345, 72, 10345), (1035, 80, 1035),
+        for (bits, words, selector) in [(2020, 32, 2020), (10325, 40, 10325), (2030, 48, 2030),
+                                        (10235, 56, 10235), (4, 64, 4), (10345, 72, 10345), (1035, 80, 1035),
                                         (10355, 88, 10355), (1046, 96, 6), (8, 128, 8)] {
             {
                 let (codebook, row_bytes) = (FitqF32, 4);

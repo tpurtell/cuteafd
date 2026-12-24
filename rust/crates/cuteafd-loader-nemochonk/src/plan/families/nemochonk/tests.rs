@@ -1028,6 +1028,11 @@ fn budgeted_plan_input_nano_1x_and_2x_rtx_c16_c64_rows64_128_bf16_and_fp8() {
                 assert!(pool >= TARGET_2M, "{label}: pool {pool} < 2M");
                 assert_eq!(report.onboard_layers, Some(28), "{label}: 0-Spark Nano holds all 28 MoE blocks");
                 assert!(!report.unqualified_work_warnings.is_empty(), "{label}: must warn unmeasured cell");
+                let warning = report.unqualified_work_warnings.iter()
+                    .find(|w| w.area == "prefix_cache").unwrap();
+                for key in ["checkpoint=mxfp4", "decode-graphs=on", "prefill-replies=off", "decode-replies=off"] {
+                    assert!(warning.cell.split('/').any(|field| field == key), "{}", warning.cell);
+                }
                 assert_named_owners_zero_other(&report, &label);
 
                 let mem = report.memory_layout.as_ref().unwrap();
@@ -3352,6 +3357,17 @@ mod mc_mul1_tests {
                     "{label} must fit 1xRTX+2Sparks: hints={:?}",
                     report.hints
                 );
+                let warnings = &report.unqualified_work_warnings;
+                assert_eq!(warnings.iter().any(|w| w.area == "lossless_speculation"), mtp_on);
+                let cell = &warnings.iter().find(|w| w.area == "prefix_cache").unwrap().cell;
+                for key in [
+                    "checkpoint=mul1-k2", "host-prefix=off", "vision=off", "decode-graphs=off",
+                    "prefill-replies=bf16", "decode-replies=bf16", "exl3-decode=exact",
+                    if mtp_on { "mtp-depth=3" } else { "mtp-depth=0" },
+                    if mtp_on { "draft-kv=bf16" } else { "draft-kv=off" },
+                ] {
+                    assert!(cell.split('/').any(|field| field == key), "{label}: missing {key} in {cell}");
+                }
                 // Ungated MUL1 routed package is not yet exported in PROGRAMS.json (SparkInfer #923),
                 // so native_serving_admitted stays fail-closed false until exported.
                 assert!(
@@ -6075,8 +6091,12 @@ mod fitq2_native_tests {
                 assert_eq!(report.host_budget_bytes, 768 << 20);
                 assert_eq!(ledger.host_budget_bytes, report.host_budget_bytes);
                 assert!(ledger.items.iter().all(|item| item.category != Category::Prefix));
-                assert!(report.unqualified_work_warnings.iter().any(|warning|
-                    warning.area == "prefix_cache" && warning.cell.contains("host-prefix=local")));
+                let cell = &report.unqualified_work_warnings.iter()
+                    .find(|w| w.area == "prefix_cache").unwrap().cell;
+                for key in ["checkpoint=fitq", "host-prefix=local", "mtp-depth=3", "decode-graphs=off"] {
+                    assert!(cell.split('/').any(|field| field == key), "missing {key} in {cell}");
+                }
+                assert!(cell.contains(&format!("view-fingerprint={}", view.fingerprint())));
             }
 
             for (rtx, sparks) in [(1, 0), (2, 0), (1, 1), (1, 2), (1, 4), (1, 8)] {

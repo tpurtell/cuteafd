@@ -72,6 +72,15 @@ impl<'a> Mla<'a> {
         }
     }
 
+    pub(super) fn bms_projection(&self, weights: KimiMlaWeights, batch: KimiMlaBatch,
+        stream: *mut c_void, query: bool) -> Result<()> {
+        match &self.native {
+            MlaNative::Dense(native) => native.bms_projection(weights, batch, stream, query)?,
+            MlaNative::Sparse { projection, .. } => projection.bms_projection(weights, batch, stream, query)?,
+        }
+        Ok(())
+    }
+
     pub fn produce(&self, layer: usize, weights: KimiMlaWeights,
         batch: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
         ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
@@ -370,7 +379,7 @@ impl CacheLayout {
 }
 
 pub(super) struct OpenPages<'a> {
-    slots: Allocation<'a>,
+    pub(super) slots: Allocation<'a>,
     pub(super) marks: Option<Rc<Allocation<'a>>>,
     pub(super) layout: cuteafd_core::BmsStaging,
     pub(super) count: usize,

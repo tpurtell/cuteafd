@@ -1110,16 +1110,22 @@ fn scheduler_splits_for_metadata_capacity_before_submission() {
     assert!(queue.is_empty());
 }
 
-/// Over BMS pages a mid-page resume crossing its page end (60..70) never packs with another
-/// member: it runs alone (the unpacked call splits it at its page end), and the legal members
-/// behind it still pack. Without BMS pages the same members pack.
+/// Unrestricted packing isolates a BMS resume crossing its page end (60..70)
+/// but still packs the legal members behind it. Without a proven route cap,
+/// exact packing isolates every member regardless of page format.
 #[cfg(test)]
 #[test]
-fn bms_packing_keeps_each_member_a_legal_bms_unit() {
-    use crate::shared::prefill_packing::Limits;
+fn packing_respects_bms_page_boundaries_and_unattested_exact_routes() {
+    use crate::shared::prefill_packing::{Limits, PackingMode};
     let shapes = [(60, 10), (0, 20), (128, 64)];
-    let limits = Limits { rows: 256, chunk_rows: 256, max_context: 4096, taps: None };
-    for (bms, groups) in [(true, vec![vec![0], vec![1, 2]]), (false, vec![vec![0, 1, 2]])] {
+    for (mode, bms, groups) in [
+        (PackingMode::Unrestricted, true, vec![vec![0], vec![1, 2]]),
+        (PackingMode::Unrestricted, false, vec![vec![0, 1, 2]]),
+        (PackingMode::Exact, true, vec![vec![0], vec![1], vec![2]]),
+        (PackingMode::Exact, false, vec![vec![0], vec![1], vec![2]]),
+    ] {
+        let limits = Limits { rows: mode.unattested_route_cap().unwrap_or(256), chunk_rows: 256,
+            max_context: 4096, taps: None };
         let mut queue = PrefillQueue::new(0.2).one_wave_rounds();
         for id in 0..shapes.len() { queue.push(id); }
         let mut seen = Vec::new();
@@ -1133,7 +1139,7 @@ fn bms_packing_keeps_each_member_a_legal_bms_unit() {
                     group.iter().map(|_| Ok(Chunk::Done)).collect()
                 });
         }
-        assert_eq!(seen, groups, "bms {bms}");
+        assert_eq!(seen, groups, "{mode:?} bms {bms}");
     }
 }
 

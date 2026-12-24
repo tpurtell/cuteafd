@@ -310,6 +310,16 @@ impl V41Exl3Manifest {
         &self.decoder_tiers
     }
 
+    /// The codes the target's routed programs must decode: a pair program's two ([`Self::decoder_tiers`]), and for slot
+    /// layers, whose `decoder_tiers` are the menu of their class, the codes the experts use.
+    pub fn program_codes(&self) -> Vec<usize> {
+        if self.fitq2_abi.is_paired() { return self.decoder_tiers.clone(); }
+        let kinds = [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down];
+        (0..self.experts.layers).flat_map(|layer| (0..self.experts.experts).map(move |expert| (layer, expert)))
+            .flat_map(|(layer, expert)| kinds.map(|kind| self.naming.projection(false, layer, expert, kind)))
+            .filter_map(|name| Some(self.projections.get(&name?)?.bits)).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
     /// Draft/MTP routed-expert decoder tiers: independent when decoupled from the
     /// backbone (`draft_decoder_tiers`), otherwise sharing `decoder_tiers`.
     pub fn draft_decoder_tiers(&self) -> &[usize] {
