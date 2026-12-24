@@ -500,6 +500,7 @@ fn solved_allowances_are_the_only_estimates_in_the_ready_ledger() {
     let calibrated = plan.facts.allowances.iter().filter(|allowance| !allowance.assumed).collect::<Vec<_>>();
     assert!(!calibrated.is_empty());
     assert!(calibrated.iter().all(|allowance| allowance.source.starts_with("BLAS device initialization")
+        || allowance.source.starts_with(SUB_MIB_POOL_GROUP)
         || cuteafd_loader_placement::placement::graph_reserve::is_source(&allowance.source)));
     // Exact items are physical owners; BLAS residency and graph capacity are allowances.
     let exact: u64 = ready.iter().filter(|item| item.basis == cuteafd_core::memory_layout::Basis::Exact)
