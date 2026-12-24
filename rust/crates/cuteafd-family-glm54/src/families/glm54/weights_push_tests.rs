@@ -1,9 +1,9 @@
 use super::*;
 use crate::shared::fitq2_staging::HostArenaSink;
-use cuteafd_loader_glm54::families::glm54::{Purpose, launch::LaunchRequest, testing};
+use cuteafd_loader_glm54::families::glm54::{launch::LaunchRequest, testing, Purpose};
 use cuteafd_loader_io::formats::fitq2::fixture::patterned_bytes;
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill};
-use rustix::fs::{XattrFlags, setxattr};
+use rustix::fs::{setxattr, XattrFlags};
 use std::{os::unix::fs::FileExt, path::Path};
 
 #[test]
@@ -16,7 +16,7 @@ fn pushed_dense_matches_mounted() -> Result<()> {
         heads: 4,
         q_lora_rank: 256,
         kv_lora_rank: 256,
-        index_heads: 4,
+        index_heads: 16,
         dense_intermediate: 512,
         moe_intermediate: 512,
         experts: 16,
@@ -91,14 +91,10 @@ fn check<const N: usize>(view: &CheckpointView, catalog: &Catalog, programs: &Pa
     push_fitq2_dense::check_dense_landing(
         view,
         group.layouts(),
-        group.contract(&|view, rank, projections| group.selection(view, rank, projections)),
+        group.contract(&|view, rank, staging| group.selection(view, rank, staging)),
         budgets,
-        |rank, projections| {
+        |rank| {
             let card = &launch.dense.cards[rank];
-            ensure!(
-                projections == card.staging,
-                "dense projections differ on rank {rank}/{N}"
-            );
             let mut sink = HostArenaSink::new(card.arena.clone());
             let plan = fills(catalog, view, card, rank, N)?;
             stage(view, &catalog.cfg, &plan, context, &mut sink)?;

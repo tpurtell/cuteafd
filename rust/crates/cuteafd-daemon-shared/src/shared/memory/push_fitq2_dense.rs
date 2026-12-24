@@ -1014,7 +1014,7 @@ pub fn check_dense_landing<const N: usize>(
     layouts: [WeightArenaLayout; N],
     contract: DenseContract<'_>,
     budgets: [usize; N],
-    mut mounted: impl FnMut(usize, &[Projection]) -> Result<crate::shared::fitq2_staging::HostArenaSink>,
+    mut mounted: impl FnMut(usize) -> Result<crate::shared::fitq2_staging::HostArenaSink>,
 ) -> Result<()> {
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -1022,19 +1022,14 @@ pub fn check_dense_landing<const N: usize>(
     let mut outputs = std::array::from_fn(|_| None);
     let (plans, receivers) = prepare(view, layouts.clone(), [device; N], Some(contract), budgets, &mut outputs)?;
     let (root, _) = namespace(view.snapshot())?;
-    let mut oracles = Vec::new();
     for (rank, (plan, receiver)) in plans.iter().zip(receivers).enumerate() {
         let layout = &layouts[rank];
-        let projections = receiver.recipe.projections.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
-        let oracle = mounted(rank, &projections)?;
-        oracle.verify_complete()?;
         land_receiver(&root, device, layout, plan, receiver)?;
-        // Check below once all receivers have released their mutable borrows.
-        oracles.push(oracle);
     }
     for (rank, output) in outputs.into_iter().enumerate() {
         let arena = output.context("no dense delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
-        let oracle = &oracles[rank];
+        let oracle = mounted(rank)?;
+        oracle.verify_complete()?;
         for (name, target) in layouts[rank].views() {
             let mut data = vec![0; target.bytes()];
             library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
