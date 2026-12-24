@@ -933,7 +933,7 @@ def test_single_layers(official, snapshot, tmp_path, monkeypatch, one_thread):
         patch.setattr(golden.model, "tiled_indexer", one_other)
         patch.setattr(check_layers, "CUTS", ())  # so that in layer 5 nothing else can fail
         result = fails([0, 1, 5], "one selected position that no close call explains")
-        assert [e["close"] for e in result[1]["tipped"]["w0"]] == [False] and result[1]["tipped"]["w1"] == []
+        assert [e["ours_follows"] for e in result[1]["tipped"]["w0"]] == [False] and result[1]["tipped"]["w1"] == []
     with monkeypatch.context() as patch:
         patch.setattr(check_layers, "gate_left_out", lambda _: ("nothing", golden.model, "damp_blend", golden.model.damp_blend))
         fails([5, 9], "a planted mistake that does not show")
@@ -973,23 +973,23 @@ def test_tipped_choices():
     near = [[0.9, 0.500002, 0.500001, 0.1], base[1], base[2]]
     rows, (entry,) = check_layers.tipped(made(base), made(near))
     assert rows.tolist() == [True, False, False] and (entry["row"], entry["pairs"]) == (0, 1)
-    assert 0 < entry["gap"] <= 2 * entry["score_difference"] and entry["close"] and check_layers.allowed(entry)
+    assert entry["lost"][0][0] == 2 and entry["gained"][0][0] == 1
+    assert entry["score_difference"] == pytest.approx(2e-6, rel=.05) and check_layers.allowed(entry)
     # The scores moved by more than rounding does.
     _, (entry,) = check_layers.tipped(made(base), made([[0.9, 0.5001, 0.500001, 0.1], *base[1:]]))
-    assert entry["close"] and not check_layers.allowed(entry)
+    assert entry["ours_follows"] and entry["theirs_follows"] and not check_layers.allowed(entry)
     # Almost the same scores, yet another choice: an error, not a close call.
     wrong = made(base)
     wrong.made["experts"][1][2] = torch.tensor([True, False, False, True])
     _, (entry,) = check_layers.tipped(made(base), wrong)
-    assert entry["row"] == 2 and not entry["close"] and not check_layers.allowed(entry)
+    assert entry["row"] == 2 and not entry["theirs_follows"] and not check_layers.allowed(entry)
     # Also if a true close call hides it: another candidate far from the cutoff is exchanged too.
     wrong = made(near)
     wrong.made["experts"][1][0] = torch.tensor([False, True, False, True])
     _, (entry,) = check_layers.tipped(made(base), wrong)
-    assert entry["pairs"] == 2 and entry["gap"] <= 2 * entry["score_difference"] and not entry["close"]
+    assert entry["pairs"] == 2 and not entry["theirs_follows"] and not check_layers.allowed(entry)
     # Only the indexer's scores are judged relative to their size.
-    moved = {"close": True, "pairs": 1, "score_difference": 1e-3, "largest_score": 500.0, "same_scores": False,
-             "ours_follows": True, "theirs_follows": True, "lost_as_gained": True}
+    moved = {"pairs": 1, "score_difference": 1e-3, "largest_score": 500.0, "open_tie": False, "ours_follows": True, "theirs_follows": True, "lost_as_gained": True}
     assert check_layers.allowed({**moved, "what": "selection"}) and not check_layers.allowed({**moved, "what": "experts"})
     assert not check_layers.allowed({**moved, "what": "selection", "pairs": 3})
 
@@ -1007,15 +1007,22 @@ def test_ties_are_no_close_calls():
         return found
     tie, close = [0.9, 0.5, 0.5], [0.9, 0.5, 0.500001]
     for what in ("experts", "selection"):
-        # The same scores and another choice: never allowed, whoever left the stable order.
-        for mine, theirs in (((0, 2), (0, 1)), ((0, 1), (0, 2))):
-            found = entry(what, (tie, mine), (tie, theirs))
-            assert found["tie"] and found["same_scores"] and found["gap"] == found["score_difference"] == 0
-            assert found["ours_follows"] is (mine == (0, 1)) and not check_layers.allowed(found)
+        # Tied in both versions: open only for the router's own topk, and never for ours. Whether another
+        # score moved, here that of the candidate both keep, or both moved together, changes nothing (review #4474).
+        for others in (tie, [0.900001, 0.5, 0.5], [0.9, 0.500001, 0.500001]):
+            found = entry(what, (tie, (0, 1)), (others, (0, 2)))
+            assert found["open_tie"] and found["score_difference"] == 0 and found["ours_follows"]
+            assert check_layers.allowed(found) is (what == "experts")
+            found = entry(what, (tie, (0, 2)), (others, (0, 1)))
+            assert found["open_tie"] and not found["ours_follows"] and not check_layers.allowed(found)
         # A tie only in ours: the stable order decides, and then it is a close call like any other.
-        assert check_layers.allowed(entry(what, (tie, (0, 1)), (close, (0, 2))))
+        found = entry(what, (tie, (0, 1)), (close, (0, 2)))
+        assert not found["open_tie"] and found["score_difference"] > 0 and check_layers.allowed(found)
         found = entry(what, ([0.9, 0.5, 0.5, 0.5], (0, 3)), ([0.9, 0.500001, 0.5, 0.5], (0, 1)))
-        assert found["close"] and not found["ours_follows"] and not check_layers.allowed(found)
+        assert not found["open_tie"] and not found["ours_follows"] and not check_layers.allowed(found)
+        # Two exchanged, of which only one moved: the other pair is still tied.
+        found = entry(what, ([0.5, 0.5, 0.5, 0.5], (0, 1)), ([0.5, 0.5, 0.5, 0.500001], (2, 3)))
+        assert found["pairs"] == 2 and found["open_tie"] and check_layers.allowed(found) is (what == "experts")
         # Not the best two of its own scores, however close; and one more lost than gained.
         found = entry(what, (close, (0, 1)), (tie, (0, 2)))
         assert not found["ours_follows"] and not check_layers.allowed(found)
@@ -1024,7 +1031,7 @@ def test_ties_are_no_close_calls():
     # A tie only in theirs: open for the router's own topk, not for the selection, which runs in the stable order.
     for what, open_order in (("experts", True), ("selection", False)):
         found = entry(what, ([0.9, 0.500001, 0.5], (0, 1)), (tie, (0, 2)))
-        assert found["tie"] and found["theirs_follows"] is open_order and check_layers.allowed(found) is open_order
+        assert not found["open_tie"] and found["theirs_follows"] is open_order and check_layers.allowed(found) is open_order
 
 
 def test_a_tie_in_a_real_layer(official, snapshot, tmp_path, monkeypatch, one_thread):
@@ -1058,7 +1065,7 @@ def test_a_tie_in_a_real_layer(official, snapshot, tmp_path, monkeypatch, one_th
     result = fails([0, 1, 5], "another one of two equal positions")
     for row in (result[0], result[1], result[3]):
         (found,) = row["tipped"]["w0"]
-        assert found["tie"] and found["same_scores"] and found["gap"] == 0 and not found["ours_follows"]
+        assert found["open_tie"] and found["score_difference"] == 0 and not found["ours_follows"]
         assert row["stable_selection"] is False
     # Both take the last of the equal positions: no row differs, and still ours is not the stable choice.
     monkeypatch.setattr(golden.model, "tiled_indexer", indexer)

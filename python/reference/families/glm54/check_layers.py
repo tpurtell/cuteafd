@@ -28,8 +28,8 @@ from families.glm54 import model, replies
 from families.glm54.golden import Family
 
 ERROR = 1e-4  # relative, of the worst row; a planted mistake must reach ten times that over all rows
-SCORES = 1e-5  # what rounding may change in a row's scores: the router's as they are (they lie between 0 and
-#                1), the indexer's, a sum over heads without a fixed scale, relative to the row's largest
+SCORES = 1e-5  # what rounding may change between two exchanged candidates' scores: the router's as they are, the
+#                indexer's, a sum over heads without a fixed scale, relative to the row's largest
 TIPPED, PAIRS = 0.005, 2  # share of rows, and exchanged candidates in one row
 CUTS = ((576, 640), (2100, None))  # within the top-k limit, and past it
 
@@ -132,10 +132,13 @@ def tipped(mine, theirs):
     """(mask of the rows that chose differently, one entry for each and what it chose).
 
     The two may differ only because rounding moved scores across the cutoff, so each choice must
-    follow from its own scores. Ours must be the stable top-k: equal scores leave nothing open.
-    So must transformers' selection of tokens: it calls ``topk``, which leaves the order of equal
-    scores open (modeling_glm_loop.py:260), but both arms run it with the stable order. The
-    router's ``topk(sorted=False)`` (:528) runs as it is, so theirs may be any valid top-k.
+    follow from its own scores, ours in the stable order, and between every candidate lost and every
+    one gained the difference of the scores must itself have moved. Other candidates' scores, also
+    of one that stays chosen, explain nothing. If that difference is the same bit for bit, the two
+    are exactly tied in both versions, and only the order of equal scores can explain the exchange.
+    transformers' ``topk`` leaves that order open. Its selection of tokens (modeling_glm_loop.py:260)
+    runs in the stable order in both arms here, so there ``theirs_follows`` refuses it. The router's
+    ``topk(sorted=False)`` (:528) runs as it is: its ties are allowed, and listed as ``open_tie``.
     """
     import torch
     rows, entries = None, []
@@ -145,33 +148,27 @@ def tipped(mine, theirs):
         rows = different if rows is None else rows | different
         for row in different.nonzero()[:, 0].tolist():
             a, b, picked, taken = scores[row], others[row], chosen[row], other[row]
-            seen = a.isfinite()
-            ours, tie = a_topk(a, picked, slots)
-            valid, their_tie = a_topk(b, taken, slots)
-            lost, gained = picked & ~taken, taken & ~picked
-            exact, exchanged = a.double(), a.double()[lost | gained]
-            rejected = exact[seen & ~picked]
-            last = exact[picked].min()
-            first = rejected.max() if len(rejected) else last  # chosen too many; ours_follows is false then
-            difference = (exact - b.double())[seen].abs().max()
+            lost, gained = (picked & ~taken).nonzero()[:, 0], (taken & ~picked).nonzero()[:, 0]
+            exact = a.double(), b.double()
+            ahead = [(x[lost][:, None] - x[gained]).flatten() for x in exact]  # ours: 0 or more; theirs: 0 or less
+            moved = torch.nan_to_num((ahead[0] - ahead[1]).abs(), nan=torch.inf)
             entries.append({
-                "row": row, "what": what, "pairs": int(max(lost.sum(), gained.sum())), "gap": (last - first).item(),
-                "score_difference": difference.item(), "largest_score": exact[seen].abs().max().item(),
-                "tie": bool(tie | their_tie), "same_scores": torch.equal(a[seen], b[seen]),
-                "lost_as_gained": bool(lost.sum() == gained.sum()),
-                "ours_follows": bool(ours) and torch.equal(picked, stable_topk(a, slots)),
-                "theirs_follows": bool(valid) and (what == "experts" or torch.equal(taken, stable_topk(b, slots))),
-                # Both sides of the cutoff, and every exchanged candidate, lie within what rounding moved.
-                "close": bool(difference > 0 and 0 <= last - first <= 2 * difference
-                              and (exchanged <= last + 2 * difference).all()
-                              and (exchanged >= first - 2 * difference).all())})
+                "row": row, "what": what, "pairs": max(len(lost), len(gained)),
+                "lost_as_gained": len(lost) == len(gained),
+                "lost": [[k, *(x[k].item() for x in exact)] for k in lost.tolist()],
+                "gained": [[k, *(x[k].item() for x in exact)] for k in gained.tolist()],
+                "score_difference": moved.max().item() if len(moved) else None,
+                "open_tie": bool((moved == 0).any()), "largest_score": exact[0][a.isfinite()].abs().max().item(),
+                "ours_follows": torch.equal(picked, stable_topk(a, slots)),
+                "theirs_follows": bool(a_topk(b, taken, slots)[0]) if what == "experts"
+                else torch.equal(taken, stable_topk(b, slots))})
     return rows, entries
 
 
 def allowed(entry):
     scale = entry["largest_score"] if entry["what"] == "selection" else 1.0
-    return (entry["ours_follows"] and entry["theirs_follows"] and entry["lost_as_gained"] and not entry["same_scores"]
-            and entry["close"] and entry["score_difference"] < SCORES * scale and entry["pairs"] <= PAIRS)
+    return (entry["ours_follows"] and entry["theirs_follows"] and entry["lost_as_gained"] and entry["pairs"] <= PAIRS
+            and entry["score_difference"] < SCORES * scale)
 
 
 def shorter(carry, rows, family):
