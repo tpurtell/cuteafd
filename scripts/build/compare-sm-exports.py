@@ -1016,6 +1016,15 @@ def _export_exl3(extra, output, compute=None):
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto",
                                       topk, dtype, **package.mul1_a8_options(
                                           default_options, geometry=geometry, role=role, width=width, capacity=rows))
+        if "--fitq-a8-decode" in extra:
+            if (role != "coordinator" or compact or codebook != "fitq"
+                    or geometry not in package.FITQ_A8_DECODE_GEOMETRIES or bits not in package.FITQ_A8_DECODE_PAIRS):
+                raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair")
+            options = package.a8_decode_options(geometry, width, bits)
+            routing = options.pop("routing")
+            for rows in package.FITQ_A8_DECODE_CAPACITIES:
+                recorded_construction(export, output / profile / f"m{rows}-a8-decode", width, experts, rows,
+                                      bits, routing, topk, dtype, compile_only=True, **options)
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(

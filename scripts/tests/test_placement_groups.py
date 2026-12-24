@@ -1750,7 +1750,7 @@ def test_immutable_tree_reads_linked_payload_once_per_walk(tmp_path, pair, monke
 
 
 def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch):
-    from scripts.lib.placement_groups.native_packages import exl3_variants
+    from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
     from scripts.tests.test_compare_sm_exports import _recorded_exl3
 
     package = _module("grouped_exl3", "python/tools/aot/package_exl3_aot.py")
@@ -1758,7 +1758,7 @@ def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch)
         if exporter != "package_exl3_aot.py":
             continue
         baseline = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
-        args = dict(zip(extra[::2], extra[1::2], strict=True))
+        args = package_options({"exporter": exporter, "args": extra})
         actual = []
         for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(
                 package, args["--geometry"], args):
