@@ -1267,13 +1267,62 @@ def _load_json_dict(path, label, *, corrupt_error):
     return data
 
 
+def _verify_backup_dir(backup_dir, *, corrupt_error):
+    """Load and validate ``narrow.json`` inside a ``narrow-backup-*`` directory."""
+    meta = _load_json_dict(backup_dir / "narrow.json", f"{backup_dir.name}/narrow.json", corrupt_error=corrupt_error)
+    if (meta.get("schema") != "mcq-narrow-v1" or not isinstance(meta.get("old_key"), str)
+            or not isinstance(meta.get("new_key"), str) or not isinstance(meta.get("completed"), bool)):
+        raise corrupt_error(f"malformed narrow backup metadata: {backup_dir / 'narrow.json'}")
+    return meta
+
+
+def _write_backup_dir(journal_root, backup_dir, *, saved, frontier, loaded_layers, old_key, new_key,
+                      kept_packages, dropped_packages):
+    """Atomically create ``backup_dir`` holding original journal metadata only (never ``stores/`` or ``edge/``)."""
+    from . import journal as journaling
+    tmp_dir = journal_root / f".{backup_dir.name}.partial"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    try:
+        (tmp_dir / "layers").mkdir(parents=True)
+        journaling.atomic_json(tmp_dir / "identity.json", saved)
+        journaling.atomic_json(tmp_dir / "frontier.json", frontier)
+        for layer_path, layer in loaded_layers:
+            journaling.atomic_json(tmp_dir / "layers" / layer_path.name, layer)
+        journaling.atomic_json(tmp_dir / "narrow.json", dict(
+            schema="mcq-narrow-v1",
+            old_key=old_key,
+            new_key=new_key,
+            kept_packages=list(kept_packages),
+            dropped_packages=list(dropped_packages),
+            completed=False,
+        ))
+        journaling.fsync_directory(tmp_dir)
+        os.rename(tmp_dir, backup_dir)
+        journaling.fsync_directory(journal_root)
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _rename_path(src, dst):
+    """Atomically rename ``src`` to ``dst`` (same filesystem) and fsync affected parent directories."""
+    from . import journal as journaling
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(src, dst)
+    journaling.fsync_directory(dst.parent)
+    if src.parent != dst.parent:
+        journaling.fsync_directory(src.parent)
+
+
 def narrow(recipe, root, *, layers=None, dry_run=False):
     """Convert an interrupted multi-package run root into a strict subset-package resumable run.
 
-    Verifies that ``recipe`` matches the saved run's numeric identity in every field except dropping one or
-    more packages, validates every sealed layer manifest and surviving committed output segment before
-    mutating any file, then atomically rewrites ``journal/{identity,frontier,layers/*}.json`` via MCQ's
-    own identity and file-plan builders and removes dropped package outputs, metrics, and stale ``probe.json``.
+    Acquires an exclusive non-blocking lock on the output and journal directories (refusing any active encode),
+    verifies that ``recipe`` matches the saved run's numeric identity in every field except dropping one or
+    more packages, validates every sealed layer manifest and surviving committed output segment, saves an
+    untouched backup of the original journal metadata (never copying ``stores/`` or ``edge/``), atomically
+    rewrites ``journal/{layers/*,frontier,identity}.json`` in a crash-resumable order, and only afterward
+    non-destructively renames dropped package outputs, metrics, and stale ``probe.json``.
     """
     from . import adapters, journal as journaling
     root = Path(root).resolve()
@@ -1302,9 +1351,41 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
     new_files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.name].files]
     new_file_set = set(new_files)
 
-    with _output_fence(recipe.output) as acquire:
-        acquire(existing_only=True)
-        saved = _load_json_dict(journal_root / "identity.json", "identity.json",
+    output_dir = recipe.output.resolve()
+    with ExitStack() as locks:
+        # Exclusive non-blocking locks: refuse if any active encode/verify/publish holds LOCK_SH on output
+        # or if another narrow holds LOCK_EX on journal_root.
+        locks.enter_context(package_fence(journal_root, cleanup=True))
+        if output_dir.exists():
+            locks.enter_context(package_fence(output_dir, cleanup=True))
+        elif output_dir.parent.exists():
+            locks.enter_context(package_fence(output_dir.parent, cleanup=True))
+
+        # Check for an interrupted narrow transition via its saved journal-metadata backup.
+        pending_backups = []
+        for cand in sorted(journal_root.glob("narrow-backup-*")):
+            if not cand.is_dir():
+                continue
+            meta = _verify_backup_dir(cand, corrupt_error=journaling.JournalCorrupt)
+            if not meta["completed"]:
+                pending_backups.append((cand, meta))
+        if len(pending_backups) > 1:
+            raise journaling.JournalCorrupt(
+                f"multiple interrupted narrow backups exist under {journal_root}: {[p.name for p, _ in pending_backups]}")
+
+        resuming = bool(pending_backups)
+        if resuming:
+            backup_dir, pending_meta = pending_backups[0]
+            if pending_meta["new_key"] != new_key:
+                raise journaling.IdentityMismatch(
+                    f"an interrupted narrow toward {pending_meta['new_key']} is in progress in {backup_dir}; "
+                    "re-run narrow with that recipe or restore from backup")
+            source_journal = backup_dir
+        else:
+            backup_dir = None
+            source_journal = journal_root
+
+        saved = _load_json_dict(source_journal / "identity.json", "identity.json",
                                 corrupt_error=journaling.JournalCorrupt)
         old_identity = saved.get("identity")
         old_key = saved.get("key")
@@ -1313,6 +1394,12 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
                 or not isinstance(old_key, str) or old_key != journaling.digest(old_identity)
                 or not isinstance(old_files, list) or not old_files):
             raise journaling.JournalCorrupt("saved identity.json is malformed or inconsistent")
+        if resuming and old_key != pending_meta["old_key"]:
+            raise journaling.JournalCorrupt("narrow backup metadata disagrees with backup identity.json")
+        if not resuming:
+            backup_dir = journal_root / f"narrow-backup-{old_key[:12]}"
+            if backup_dir.exists():
+                raise ValueError(f"refusing to clobber existing narrow backup: {backup_dir}")
 
         for field_name in ("schema", "source", "corpus", "fork", "contract"):
             if old_identity.get(field_name) != new_identity.get(field_name):
@@ -1363,7 +1450,7 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
                     f"surviving package {pkg!r} file plan differs from the saved journal")
         dropped_pkgs = [pkg for pkg in old_by_pkg if pkg not in new_by_pkg]
 
-        frontier = _load_json_dict(journal_root / "frontier.json", "frontier.json",
+        frontier = _load_json_dict(source_journal / "frontier.json", "frontier.json",
                                    corrupt_error=journaling.JournalCorrupt)
         if frontier.get("key") != old_key:
             raise journaling.IdentityMismatch("frontier.json belongs to a different numeric identity")
@@ -1378,21 +1465,51 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
             raise journaling.JournalCorrupt("frontier.json files do not match the saved file plan")
 
         layers_dir = journal_root / "layers"
-        if not layers_dir.is_dir():
+        source_layers_dir = source_journal / "layers"
+        if not layers_dir.is_dir() or not source_layers_dir.is_dir():
             raise journaling.JournalCorrupt("journal layers directory is missing")
         loaded_layers = []
         for ordinal, unit in enumerate(sealed_units):
-            layer_path = layers_dir / f"{ordinal:05d}.json"
-            layer = _load_json_dict(layer_path, f"layers/{ordinal:05d}.json",
+            src_layer_path = source_layers_dir / f"{ordinal:05d}.json"
+            layer = _load_json_dict(src_layer_path, f"layers/{ordinal:05d}.json",
                                     corrupt_error=journaling.JournalCorrupt)
             if (layer.get("key") != old_key or layer.get("unit") != unit or layer.get("ordinal") != ordinal
                     or not isinstance(layer.get("files"), dict) or not (set(layer["files"]) <= set(old_files))):
                 raise journaling.JournalCorrupt(
-                    f"layer manifest {layer_path.name} disagrees with saved identity or frontier")
-            loaded_layers.append((layer_path, layer))
+                    f"layer manifest {src_layer_path.name} disagrees with saved identity or frontier")
+            loaded_layers.append((layers_dir / f"{ordinal:05d}.json", layer))
         last_layer = loaded_layers[-1][1]
         if last_layer.get("chain") != frontier.get("chain"):
             raise journaling.JournalCorrupt("last layer manifest chain disagrees with frontier.json")
+
+        # Compute exact target journal documents; when resuming an interrupted narrow, verify every live
+        # journal file matches either its original backup state or its expected narrowed state.
+        target_layers = [
+            (layer_path, dict(layer, key=new_key, files={n: s for n, s in layer["files"].items() if n in new_file_set}))
+            for layer_path, layer in loaded_layers
+        ]
+        target_frontier = dict(frontier, key=new_key, files={name: frontier_files[name] for name in new_files})
+        target_identity = dict(schema=journaling.SCHEMA, key=new_key, identity=new_identity, files=new_files)
+
+        live_identity = _load_json_dict(journal_root / "identity.json", "live identity.json",
+                                        corrupt_error=journaling.JournalCorrupt)
+        live_frontier = _load_json_dict(journal_root / "frontier.json", "live frontier.json",
+                                        corrupt_error=journaling.JournalCorrupt)
+        live_layers = []
+        if resuming:
+            if live_identity not in (saved, target_identity):
+                raise journaling.JournalCorrupt("live identity.json matches neither original backup nor target narrow")
+            if live_frontier not in (frontier, target_frontier):
+                raise journaling.JournalCorrupt("live frontier.json matches neither original backup nor target narrow")
+            for (layer_path, orig_layer), (_, tgt_layer) in zip(loaded_layers, target_layers):
+                live_layer = _load_json_dict(layer_path, f"live layers/{layer_path.name}",
+                                             corrupt_error=journaling.JournalCorrupt)
+                if live_layer not in (orig_layer, tgt_layer):
+                    raise journaling.JournalCorrupt(
+                        f"live {layer_path.name} matches neither original backup nor target narrow")
+                live_layers.append(live_layer)
+        else:
+            live_layers = [layer for _, layer in loaded_layers]
 
         edge_unit = frontier.get("edge")
         if edge_unit is not None:
@@ -1405,7 +1522,7 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
         # Verify surviving output files exist, meet committed length, and pass last-layer XXH3 checks.
         for name in new_files:
             committed = frontier_files[name]
-            path = recipe.output / name
+            path = output_dir / name
             if not path.exists():
                 if committed:
                     raise journaling.JournalCorrupt(f"committed surviving output file is missing: {name}")
@@ -1416,7 +1533,7 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
                     f"surviving output file {name} is shorter ({size}) than committed length ({committed})")
         for name, segment in last_layer["files"].items():
             if name in new_file_set:
-                _verify_segment(recipe.output, name, segment, corrupt_error=journaling.JournalCorrupt)
+                _verify_segment(output_dir, name, segment, corrupt_error=journaling.JournalCorrupt)
 
         # Verify surviving packages' per-unit metrics are intact.
         is_forward_only = getattr(adapter, "is_forward_only", lambda u: False)
@@ -1432,57 +1549,71 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
                     if not (pkg_metrics / f"{unit}.json").is_file():
                         raise journaling.JournalCorrupt(f"surviving mix metrics missing: metrics/{pkg}/{unit}.json")
 
-        removed = []
+        # Plan non-destructive renames for dropped packages, their metrics/receipts, and stale probe.json.
+        tag = f"dropped-{old_key[:12]}"
+        candidate_renames = []
         for pkg in dropped_pkgs:
-            for candidate in (recipe.output / pkg, journal_root / "metrics" / pkg, root / "packages" / pkg):
-                if candidate.exists():
-                    removed.append(candidate)
-        probe_path = root / "probe.json"
-        if probe_path.exists():
-            removed.append(probe_path)
+            candidate_renames.append((output_dir / pkg, output_dir / f"{pkg}.{tag}"))
+            candidate_renames.append((journal_root / "metrics" / pkg, backup_dir / "metrics" / pkg))
+            candidate_renames.append((root / "packages" / pkg, backup_dir / "packages" / pkg))
+        candidate_renames.append((root / "probe.json", backup_dir / "probe.json"))
+
+        planned_renames = []
+        for src, dst in candidate_renames:
+            if src.exists() and dst.exists():
+                raise ValueError(f"refusing to clobber existing dropped backup path: {dst}")
+            if not resuming and dst.exists():
+                raise ValueError(f"refusing to clobber existing dropped backup path: {dst}")
+            if src.exists() or (resuming and dst.exists()):
+                planned_renames.append((src, dst))
 
         report = dict(
             status="dry-run" if dry_run else "narrowed",
             root=str(root),
-            output=str(recipe.output),
+            output=str(output_dir),
             old_key=old_key,
             new_key=new_key,
             sealed_units=len(sealed_units),
             last_unit=sealed_units[-1],
             kept_packages=list(new_by_pkg),
             dropped_packages=dropped_pkgs,
-            removed_paths=[str(path) for path in removed],
+            backup_dir=str(backup_dir),
+            renamed_paths=[dict(src=str(src), dst=str(dst)) for src, dst in planned_renames],
+            resumed=resuming,
         )
         if dry_run:
             return report
 
-        # Rewrite journal manifests atomically: layers -> orphan cleanup -> frontier -> identity, then prune dropped artifacts.
-        keep_layer_names = set()
-        for layer_path, layer in loaded_layers:
-            keep_layer_names.add(layer_path.name)
-            updated_layer = dict(
-                layer,
-                key=new_key,
-                files={name: seg for name, seg in layer["files"].items() if name in new_file_set},
+        # 1. Save untouched backup of original journal metadata before modifying any live file.
+        if not resuming:
+            _write_backup_dir(
+                journal_root, backup_dir,
+                saved=saved, frontier=frontier, loaded_layers=loaded_layers,
+                old_key=old_key, new_key=new_key, kept_packages=list(new_by_pkg), dropped_packages=dropped_pkgs,
             )
-            journaling.atomic_json(layer_path, updated_layer)
+
+        # 2. Rewrite all live journal manifests atomically BEFORE renaming any dropped package or metrics.
+        keep_layer_names = set()
+        for (layer_path, tgt_layer), cur_layer in zip(target_layers, live_layers):
+            keep_layer_names.add(layer_path.name)
+            if cur_layer != tgt_layer:
+                journaling.atomic_json(layer_path, tgt_layer)
+        removed_stray = False
         for stray in layers_dir.iterdir():
             if stray.name not in keep_layer_names:
                 stray.unlink()
-        updated_frontier = dict(
-            frontier,
-            key=new_key,
-            files={name: frontier_files[name] for name in new_files},
-        )
-        journaling.atomic_json(journal_root / "frontier.json", updated_frontier)
-        updated_identity = dict(schema=journaling.SCHEMA, key=new_key, identity=new_identity, files=new_files)
-        journaling.atomic_json(journal_root / "identity.json", updated_identity)
+                removed_stray = True
+        if removed_stray:
+            journaling.fsync_directory(layers_dir)
+        if live_frontier != target_frontier:
+            journaling.atomic_json(journal_root / "frontier.json", target_frontier)
+        if live_identity != target_identity:
+            journaling.atomic_json(journal_root / "identity.json", target_identity)
 
-        for path in removed:
-            if path.is_dir():
-                shutil.rmtree(path)
-            elif path.exists():
-                path.unlink()
+        # 3. Non-destructively rename dropped package outputs, metrics, receipts, and stale probe.json.
+        for src, dst in planned_renames:
+            if src.exists():
+                _rename_path(src, dst)
 
         with (journal_root / "events.jsonl").open("a") as events:
             events.write(journaling.canonical(dict(
@@ -1493,9 +1624,23 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
                 sealed_units=len(sealed_units),
                 kept_packages=list(new_by_pkg),
                 dropped_packages=dropped_pkgs,
+                backup_dir=str(backup_dir),
+                renamed_paths=report["renamed_paths"],
+                resumed=resuming,
             )) + "\n")
             events.flush()
             os.fsync(events.fileno())
+
+        # 4. Mark backup transition complete last (any earlier crash remains resumable via mcq narrow).
+        journaling.atomic_json(backup_dir / "narrow.json", dict(
+            schema="mcq-narrow-v1",
+            old_key=old_key,
+            new_key=new_key,
+            kept_packages=list(new_by_pkg),
+            dropped_packages=dropped_pkgs,
+            renamed_paths=report["renamed_paths"],
+            completed=True,
+        ))
         return report
 
 

@@ -1604,6 +1604,31 @@ def test_real_753b_geometry_working_set_and_plan(tmp_path):
     )
     assert cli._attention_in_memory(adm_128g, ws_v5_2) is True
 
+    # Exact ATTENTION_RAM_HEADROOM (4 GiB) boundary: a host whose available RAM sits inside
+    # (base + attention, base + attention + 4 GiB) — e.g. a freshly booted 96 GiB host (available=86 GiB) —
+    # MUST keep attention_in_memory=False, flipping to True only at exact base + attention + headroom!
+    base_req = pools["host RAM"]["required"]
+    attn_bytes = ws_v5_2["attention"]
+    exact_avail = base_req + attn_bytes + cli.ATTENTION_RAM_HEADROOM
+    assert base_req + attn_bytes < (86 << 30) < exact_avail
+    adm_96g = cli._admit_memory(
+        ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0",
+        dict(maxq_budgets, mem_available=96 << 30, container_remaining=None), plans=[plan],
+    )
+    assert cli._attention_in_memory(adm_96g, ws_v5_2) is False
+    adm_headroom_minus1 = cli._admit_memory(
+        ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0",
+        dict(maxq_budgets, mem_available=profiles.OS_RESERVE_BYTES + exact_avail - 1, container_remaining=None),
+        plans=[plan],
+    )
+    assert cli._attention_in_memory(adm_headroom_minus1, ws_v5_2) is False
+    adm_headroom_exact = cli._admit_memory(
+        ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0",
+        dict(maxq_budgets, mem_available=profiles.OS_RESERVE_BYTES + exact_avail, container_remaining=None),
+        plans=[plan],
+    )
+    assert cli._attention_in_memory(adm_headroom_exact, ws_v5_2) is True
+
     # C. Multi-package real-maxq admission: two simultaneous expert widths in ONE single pass!
     #    Case 1: [[4], [3]] (K4 + K3 plain packages)
     #    Case 2: [[4], [3, 3.5]] @ target [4, 3.25] (K4 + 3.25bpw Ladder mix)
@@ -1757,7 +1782,17 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
     k3_name = next(p.name for p in (fail_dir / "output").iterdir() if "K3" in p.name)
     assert (fail_dir / "root/probe.json").is_file()
 
-    # 3. Positive path A: --dry-run leaves disk untouched, then CLI `narrow` to [[4]] + resume -> byte-identical!
+    old_key = json.loads((fail_dir / "root/journal/identity.json").read_text())["key"]
+    k3_orig_snapshot = _dir_snapshot(fail_dir / "output" / k3_name)
+    k3_metrics_orig_snapshot = _dir_snapshot(fail_dir / "root/journal/metrics" / k3_name)
+    orig_id_bytes = (fail_dir / "root/journal/identity.json").read_bytes()
+    orig_fr_bytes = (fail_dir / "root/journal/frontier.json").read_bytes()
+    orig_layer0_bytes = (fail_dir / "root/journal/layers/00000.json").read_bytes()
+    dropped_k3_name = f"{k3_name}.dropped-{old_key[:12]}"
+    backup_name = f"narrow-backup-{old_key[:12]}"
+
+    # 3. Positive path A: --dry-run leaves disk untouched, then CLI `narrow` to [[4]] + resume -> byte-identical,
+    #    with non-destructive backup of original journal metadata and intact renamed dropped K3 package!
     conv_a = tmp_path / "conv-listed-4"
     shutil.copytree(fail_dir, conv_a)
     new_recipe_a = tiny.write_fitq2_recipe(
@@ -1771,17 +1806,34 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
     assert dry_report["kept_packages"] == [k4_name]
     assert dry_report["dropped_packages"] == [k3_name]
     assert dry_report["sealed_units"] == 10 and dry_report["last_unit"] == "head"
+    assert Path(dry_report["backup_dir"]).name == backup_name
+    assert any(Path(r["dst"]).name == dropped_k3_name for r in dry_report["renamed_paths"])
     assert _dir_snapshot(conv_a) == before_dry
 
     cli.main(["narrow", "--recipe", str(new_recipe_a), "--root", str(conv_a / "root")])
     narrow_report = json.loads(capsys.readouterr().out)
-    assert narrow_report["status"] == "narrowed"
+    assert narrow_report["status"] == "narrowed" and narrow_report["resumed"] is False
     assert not (conv_a / "output" / k3_name).exists()
     assert not (conv_a / "root/journal/metrics" / k3_name).exists()
     assert not (conv_a / "root/probe.json").exists()
+    # Non-destructive preservation: dropped K3 dir & metrics + original journal metadata backup are intact!
+    assert _dir_snapshot(conv_a / "output" / dropped_k3_name) == k3_orig_snapshot
+    backup_dir_a = conv_a / "root/journal" / backup_name
+    assert backup_dir_a.is_dir()
+    assert json.loads((backup_dir_a / "identity.json").read_text()) == json.loads(orig_id_bytes)
+    assert json.loads((backup_dir_a / "frontier.json").read_text()) == json.loads(orig_fr_bytes)
+    assert json.loads((backup_dir_a / "layers/00000.json").read_text()) == json.loads(orig_layer0_bytes)
+    assert _dir_snapshot(backup_dir_a / "metrics" / k3_name) == k3_metrics_orig_snapshot
+    assert (backup_dir_a / "probe.json").is_file()
+    assert json.loads((backup_dir_a / "narrow.json").read_text())["completed"] is True
+    assert not (backup_dir_a / "stores").exists() and not (backup_dir_a / "edge").exists()
     assert (conv_a / "output" / k4_name).is_dir()
     assert (conv_a / "root/journal/edge").is_dir()
     assert (conv_a / "root/heldout").is_dir()
+
+    # Running narrow a second time after completion fails closed.
+    with pytest.raises(journaling.IdentityMismatch):
+        cli.narrow(cli.Recipe.load(new_recipe_a), conv_a / "root")
 
     with monkeypatch.context() as patch:
         tiny.prepare_fitq2_patch(conv_a / "root", patch)
@@ -1791,8 +1843,127 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
     assert res_a["packages"][k4_name]["verify_fitq2"] == "passed"
     pkg_a = Path(res_a["packages"][k4_name]["output"])
     assert _dir_snapshot(pkg_a) == _dir_snapshot(clean_pkg)
+    assert _dir_snapshot(conv_a / "output" / dropped_k3_name) == k3_orig_snapshot
     receipt_a = json.loads((conv_a / "root/packages" / k4_name / cli.FITQ2_RECEIPT).read_text())
     assert dict(receipt_a, output="X") == dict(clean_receipt, output="X")
+
+    # 3b. Active-encode lock check: while an active encode holds the shared output fence (LOCK_SH,
+    #     same lock cli.run() holds), narrow MUST refuse fail-closed with zero files modified or renamed!
+    busy_case = tmp_path / "neg-active-encode"
+    shutil.copytree(fail_dir, busy_case)
+    busy_recipe = cli.Recipe.load(tiny.write_fitq2_recipe(
+        busy_case / "recipe-4.toml", snapshot, busy_case / "output",
+        core_code="fq6", expert_bits=4, expert_widths=[[4]], expert_target=[4],
+    ))
+    before_busy = _dir_snapshot(busy_case)
+    # Verify both in-process shared fence (same inode LOCK_SH) AND cross-process shared fence!
+    with cli._output_fence(busy_case / "output"):
+        for dry in (False, True):
+            with pytest.raises(ValueError, match="busy"):
+                cli.narrow(busy_recipe, busy_case / "root", dry_run=dry)
+    assert _dir_snapshot(busy_case) == before_busy
+
+    ready_flag = tmp_path / "lock-ready"
+    release_flag = tmp_path / "lock-release"
+    holder = subprocess.Popen([
+        sys.executable, "-c",
+        (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
+            "from mcq import cli\n"
+            f"with cli._output_fence(Path({str(busy_case / 'output')!r})):\n"
+            f"    Path({str(ready_flag)!r}).touch()\n"
+            f"    while not Path({str(release_flag)!r}).exists():\n"
+            "        time.sleep(0.02)\n"
+        ),
+    ])
+    try:
+        import time
+        deadline = time.monotonic() + 30.0
+        while not ready_flag.exists() and holder.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready_flag.exists(), "lock holder did not reach fence"
+        with pytest.raises(ValueError, match="busy"):
+            cli.narrow(busy_recipe, busy_case / "root")
+        assert _dir_snapshot(busy_case) == before_busy
+    finally:
+        release_flag.touch()
+        holder.wait(timeout=30)
+
+    # 3c. Crash-resumable narrow across EVERY write & rename step (including proving dropped output dir is
+    #     NOT renamed until AFTER identity.json is written!):
+    class _Crash(BaseException):
+        pass
+
+    crash_targets = (
+        ("before-layer-0", "atomic_json", lambda p: p.name == "00000.json" and p.parent.name == "layers" and p.parent.parent.name == "journal"),
+        ("before-layer-1", "atomic_json", lambda p: p.name == "00001.json" and p.parent.name == "layers" and p.parent.parent.name == "journal"),
+        ("before-layer-last", "atomic_json", lambda p: p.name == "00009.json" and p.parent.name == "layers" and p.parent.parent.name == "journal"),
+        ("before-frontier", "atomic_json", lambda p: p.name == "frontier.json" and p.parent.name == "journal"),
+        ("before-identity", "atomic_json", lambda p: p.name == "identity.json" and p.parent.name == "journal"),
+        ("before-rename-output", "rename", lambda src: src.name == k3_name and src.parent.name == "output"),
+        ("before-rename-metrics", "rename", lambda src: src.name == k3_name and src.parent.name == "metrics"),
+        ("before-complete-flag", "atomic_json", lambda p: p.name == "narrow.json" and p.parent.name == backup_name),
+    )
+    orig_atomic = journaling.atomic_json
+    orig_rename = cli._rename_path
+    for idx_c, (label, kind, predicate) in enumerate(crash_targets):
+        cdir = tmp_path / f"crash-narrow-{idx_c}-{label}"
+        shutil.copytree(fail_dir, cdir)
+        rec4 = cli.Recipe.load(tiny.write_fitq2_recipe(
+            cdir / "recipe-4.toml", snapshot, cdir / "output",
+            core_code="fq6", expert_bits=4, expert_widths=[[4]], expert_target=[4],
+        ))
+        rec3 = cli.Recipe.load(tiny.write_fitq2_recipe(
+            cdir / "recipe-3.toml", snapshot, cdir / "output",
+            core_code="fq6", expert_bits=3, expert_widths=[[3]], expert_target=[3],
+        ))
+        with monkeypatch.context() as patch:
+            if kind == "atomic_json":
+                def crash_atomic(path, value, *, timing=None, _pred=predicate):
+                    if _pred(Path(path)):
+                        raise _Crash(label)
+                    return orig_atomic(path, value, timing=timing)
+                patch.setattr(journaling, "atomic_json", crash_atomic)
+            else:
+                def crash_rename(src, dst, _pred=predicate):
+                    if _pred(Path(src)):
+                        raise _Crash(label)
+                    return orig_rename(src, dst)
+                patch.setattr(cli, "_rename_path", crash_rename)
+            with pytest.raises(_Crash):
+                cli.narrow(rec4, cdir / "root")
+
+        # Backup exists with completed=False; before identity.json, dropped output/metrics/probe are UNTOUCHED!
+        cbak = cdir / "root/journal" / backup_name
+        assert cbak.is_dir() and json.loads((cbak / "narrow.json").read_text())["completed"] is False
+        assert not (cbak / "stores").exists() and not (cbak / "edge").exists()
+        if label in ("before-layer-0", "before-layer-1", "before-layer-last", "before-frontier", "before-identity",
+                     "before-rename-output"):
+            assert (cdir / "output" / k3_name).is_dir(), f"{label} moved dropped output before journal finished!"
+            assert not (cdir / "output" / dropped_k3_name).exists()
+            assert (cdir / "root/journal/metrics" / k3_name).is_dir()
+            assert (cdir / "root/probe.json").is_file()
+
+        # Interrupted narrow toward [[4]] refuses narrowing toward a different subset [[3]].
+        with pytest.raises(journaling.IdentityMismatch, match="interrupted narrow"):
+            cli.narrow(rec3, cdir / "root")
+
+        # Re-running narrow with [[4]] completes cleanly (resumed=True)!
+        rep = cli.narrow(rec4, cdir / "root")
+        assert rep["status"] == "narrowed" and rep["resumed"] is True
+        assert json.loads((cbak / "narrow.json").read_text())["completed"] is True
+        assert not (cdir / "output" / k3_name).exists()
+        assert _dir_snapshot(cdir / "output" / dropped_k3_name) == k3_orig_snapshot
+        assert _dir_snapshot(cbak / "metrics" / k3_name) == k3_metrics_orig_snapshot
+
+        # And resuming cli.run produces a byte-for-byte identical K4 package!
+        with monkeypatch.context() as patch:
+            tiny.prepare_fitq2_patch(cdir / "root", patch)
+            cres = cli.run(rec4, cdir / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+        assert cres["status"] == "complete" and cres["packages"][k4_name]["verify_fitq2"] == "passed"
+        assert _dir_snapshot(Path(cres["packages"][k4_name]["output"])) == _dir_snapshot(clean_pkg)
 
     # 4. Positive path B: narrow [[4], [3]] -> plain `expert_bits = 4` (no expert_widths):
     #    every weight shard, manifest, index, config, errors CSV, reply-ref, and verify-fitq2 content
@@ -1946,6 +2117,41 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
         )),
         exc_type=ValueError,
     )
+    # (j) Changed numeric_files code digest in saved identity (key consistently updated across journal)
+    def mutate_numeric_file_hash(c: Path):
+        jr = c / "root/journal"
+        id_doc = json.loads((jr / "identity.json").read_text())
+        id_doc["identity"]["numeric_files"]["calibrate.py"] = "0" * 32
+        new_saved_key = journaling.digest(id_doc["identity"])
+        id_doc["key"] = new_saved_key
+        (jr / "identity.json").write_text(json.dumps(id_doc))
+        fr_doc = json.loads((jr / "frontier.json").read_text())
+        fr_doc["key"] = new_saved_key
+        (jr / "frontier.json").write_text(json.dumps(fr_doc))
+        for lp in sorted((jr / "layers").glob("*.json")):
+            ld = json.loads(lp.read_text())
+            ld["key"] = new_saved_key
+            lp.write_text(json.dumps(ld))
+
+    assert_refused_untouched(
+        "changed-numeric-files",
+        setup=mutate_numeric_file_hash,
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", snapshot, c / "output", core_code="fq6", expert_bits=4,
+            expert_widths=[[4]], expert_target=[4],
+        )),
+        exc_type=journaling.IdentityMismatch,
+    )
+    # (k) Refuses to clobber an existing dropped backup directory on fresh narrow
+    assert_refused_untouched(
+        "clobber-dropped-dir",
+        setup=lambda c: (c / "output" / dropped_k3_name).mkdir(),
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", snapshot, c / "output", core_code="fq6", expert_bits=4,
+            expert_widths=[[4]], expert_target=[4],
+        )),
+        exc_type=ValueError,
+    )
 
 
 def test_admit_resume_disk_deduction_multipkg_deferred_record_staging_and_heldout_cleanup(snapshot, tmp_path):
@@ -2012,21 +2218,27 @@ def test_admit_resume_disk_deduction_multipkg_deferred_record_staging_and_heldou
     j_resumed = journaling.Journal(resumed_root / "journal", out_dir, dict(test="disk-r"), [])
     j_fresh = journaling.Journal(fresh_root / "journal", out_dir, dict(test="disk-f"), [])
     try:
-        # Populate realistic existing durable stores + edge bytes ONLY in resumed_root.
+        # Populate existing durable stores exceeding the planned loop store budget (+8192 bytes) plus edge bytes
+        # ONLY in resumed_root: deduction MUST cap at planned loop_kv+loop_entry+loop_topk and NEVER over-deduct
+        # into scratch, prefetch, or output bytes!
         (resumed_root / "journal/stores/loop-kv-02").mkdir(parents=True)
-        store_bytes = min(16_384, ws["disk"]["loop_kv"])
+        max_store_budget = sum(v for k, v in ws["disk"].items() if k not in ("edge", "scratch"))
+        over_store_bytes = max_store_budget + 8192
         edge_bytes = min(16_384, ws["disk"]["edge"])
-        assert store_bytes > 0 and edge_bytes > 0
-        (resumed_root / "journal/stores/loop-kv-02/segment-00000.bin").write_bytes(b"\x00" * store_bytes)
+        assert max_store_budget > 0 and ws["disk"]["scratch"] > 8192 and edge_bytes > 0
+        (resumed_root / "journal/stores/loop-kv-02/segment-00000.bin").write_bytes(b"\x00" * over_store_bytes)
         (resumed_root / "journal/edge/prev").mkdir(parents=True)
         (resumed_root / "journal/edge/prev/segment-00000.bin").write_bytes(b"\x00" * edge_bytes)
 
         fresh_disk_need = plan4.total_bytes + sum(ws["disk"].values()) + sourcing.default_disk_window(rp)
-        resumed_disk_need = fresh_disk_need - store_bytes - edge_bytes
+        resumed_disk_need = fresh_disk_need - max_store_budget - edge_bytes
         tight_free = resumed_disk_need + 1024
         assert resumed_disk_need < tight_free < fresh_disk_need
 
-        # Resumed passes at tight_free (and fails 1 byte below resumed_disk_need).
+        # Resumed passes at exact resumed_disk_need and tight_free, and fails 1 byte below resumed_disk_need
+        # (proving the extra 8192 bytes in journal/stores do NOT over-deduct scratch or prefetch!).
+        cli._admit(j_resumed, ad4, [plan4], rp, rtx, 1, rec_disk, resumed_root, "cuda:0",
+                   dict(generous, disk_free=resumed_disk_need))
         cli._admit(j_resumed, ad4, [plan4], rp, rtx, 1, rec_disk, resumed_root, "cuda:0",
                    dict(generous, disk_free=tight_free))
         with pytest.raises(sourcing.InsufficientDisk):
