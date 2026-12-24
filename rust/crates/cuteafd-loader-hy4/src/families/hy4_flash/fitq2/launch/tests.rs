@@ -117,9 +117,12 @@ fn a_paired_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
                 |_, opts| {
                     opts.workspace_manifest = Some(pair.programs.clone());
                     opts.fitq_prefill = prefill;
+                    // Keep routed layers on Sparks so the 3.25-bit pair does not onboard all 41 layers onto 1x RTX.
+                    opts.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
                 },
             ))?;
             assert!(report.fits && report.executable(), "{layout:?} {prefill}: {:?}", report.hints);
+            assert_eq!(report.spark_ranks, layout[1], "{layout:?} {prefill}");
             let layout_report = report.memory_layout.as_ref().unwrap();
             let ws: u64 = layout_report.devices[layout[0]].items.iter()
                 .filter(|item| item.category == cuteafd_core::memory_layout::Category::Workspace)
