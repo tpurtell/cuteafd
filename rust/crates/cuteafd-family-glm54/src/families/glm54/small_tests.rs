@@ -21,6 +21,7 @@ use cuteafd_hostcache::{copy::{CopyEngine, Stream}, pool::{HostRange, PinnedMemo
 use cuteafd_loader_placement::placement::graph_reserve;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc, sync::atomic::Ordering, time::{Duration, Instant}};
 
 const UNIT: usize = 1024;
@@ -314,6 +315,9 @@ struct Check {
     /// Where the rows go that are checked, as `alone.{state}.f32`.
     saved: PathBuf,
     reference: Reference,
+    /// The same layers with keys and values from BMS records. 4 bits a value change the first layer's output by 0.11, whether
+    /// the engine is right or not, so the size of its error is taken from these.
+    records: Option<Reference>,
     mistakes: Vec<(String, Reference)>,
     errors: BTreeMap<String, Error>,
     /// By mistake and state.
@@ -333,7 +337,7 @@ impl Check {
         // Far smaller than rounding in a text this short, so its share is chance. The test of `mrope_axes` checks the axes.
         mistakes.retain(|(name, _)| name != "axes-strictly-by-turns");
         mistakes.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Self { saved, reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
+        Ok(Self { saved, reference: Reference::open(&folder.join("reference.safetensors"))?, records: None, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
     }
 
     /// Every state that the comparison asks for is there, and every mistake shows in one of them.
@@ -354,7 +358,8 @@ impl Check {
         ensure!(file.metadata()?.len() == (rows.start * hidden * 4) as u64, "{state}: the rows before {} are not saved", rows.start);
         file.write_all_at(&bytes, (rows.start * hidden * 4) as u64)?;
         let wanted = self.reference.states(state, rows.clone())?;
-        self.errors.entry(state.to_owned()).or_default().add(found, &wanted, hidden);
+        let read = self.records.as_ref().map(|records| records.states(state, rows.clone())).transpose()?;
+        self.errors.entry(state.to_owned()).or_default().add(found, read.as_ref().unwrap_or(&wanted), hidden);
         for (mistake, states) in self.mistakes.iter().filter(|(_, states)| states.has(state)) {
             self.shares.entry((mistake.clone(), state.to_owned())).or_default().add(found, &wanted, &states.states(state, rows.clone())?, hidden);
         }
@@ -1151,6 +1156,7 @@ pub(super) fn matches_reference(part: &str, formats: &[Kv], prompt: impl Fn(&Ref
     let compared = folder.join(part);
     let check = Check::open(&compared, saved(part, Kv::Bf16)?)?;
     check.complete()?;
+    if formats.iter().any(|kv| kv.is_bms()) { bms_records(&compared, true)?; }
     let prompt = prompt(&check.reference)?;
     println!("package, plan and {} planted mistakes are ready", check.mistakes.len());
     let (_fixture, library) = cards(1, &manifest)?;
@@ -1490,6 +1496,35 @@ fn engine<'a>(devices: &[Device<'a>], programs: &'a Programs<'a>, manifest: &Val
     Engine::new(programs, cfg.clone(), parts, plan, &(0..=13).collect::<Vec<_>>())
 }
 
+/// Of the file that `mini_bms.py` has made for these tests.
+const BMS_RECORDS: &str = "4a5940877c7b57ef29cefc74b427517e363c8815e72871f86d7ce8f80c4b568e";
+
+/// Every layer of the reference with i4m records. i4m:i8 differs from it by less than the engine does. `check`: whether to
+/// read the whole file and compare it with [`BMS_RECORDS`].
+fn bms_records(folder: &Path, check: bool) -> Result<Reference> {
+    let path = folder.join("i4m.safetensors");
+    ensure!(path.exists(), "{} is missing: the reference with i4m records, which BMS formats are compared with. \
+        python/reference/families/glm54/mini_bms.py --mini {} makes it", path.display(), folder.display());
+    if check {
+        let mut hash = Sha256::new();
+        std::io::copy(&mut File::open(&path)?, &mut hash)?;
+        let found = format!("{:x}", hash.finalize());
+        ensure!(found == BMS_RECORDS, "{} is not the reference with i4m records that belongs to this test: its SHA-256 is {found}, not {BMS_RECORDS}", path.display());
+    }
+    Reference::open(&path)
+}
+
+#[test]
+fn a_missing_or_other_reference_with_bms_records_is_named() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let error = || format!("{:#}", bms_records(folder.path(), true).err().expect("a reference that is not there"));
+    for part in ["i4m.safetensors is missing", "mini_bms.py --mini"] { assert!(error().contains(part), "{}", error()); }
+    std::fs::write(folder.path().join("i4m.safetensors"), b"other")?;
+    // Of "other".
+    for part in ["d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa", BMS_RECORDS] { assert!(error().contains(part), "{}", error()); }
+    Ok(())
+}
+
 /// The planted mistake that [`Model::layers_alone`] can make.
 const SHIFTED: &str = "window-shifted-by-one-without-the-row-itself";
 
@@ -1502,6 +1537,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
     assert_eq!(model.layers, 13);
 
     let mut check = Check::open(folder, saved)?;
+    if cfg.kv_cache.is_bms() { check.records = Some(bms_records(folder, false)?); }
     let reference = Reference::open(&folder.join("reference.safetensors"))?;
     let total = prompt.tokens.len();
 
