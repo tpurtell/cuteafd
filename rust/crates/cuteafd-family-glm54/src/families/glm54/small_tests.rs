@@ -17,7 +17,7 @@ use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_engine::media::MediaChunk;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
-use std::{collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::Path};
+use std::{collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}};
 
 const UNIT: usize = 1024;
 const DECODE: usize = 64;
@@ -216,8 +216,24 @@ impl Share {
     }
 }
 
+/// The folder `CUTEAFD_GLM54_OUT/{part}/{kv}` for the rows that an engine calculates, all of them without gaps from row 0 on:
+/// whoever wants to judge them differently later does not need a card for that.
+fn saved(part: &str, kv: Kv) -> Result<PathBuf> {
+    let folder = Path::new(&var("CUTEAFD_GLM54_OUT")?).join(part).join(kv.to_string());
+    std::fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
+/// A run's states before the layers in BF16, and the logits of its last rows in FP32.
+fn save(folder: &Path, name: &str, run: &Run) -> Result<()> {
+    for (boundary, state) in &run.states { std::fs::write(folder.join(format!("{name}.hidden.{boundary:02}.bf16")), state)?; }
+    Ok(std::fs::write(folder.join(format!("{name}.logits.f32")), &run.logits)?)
+}
+
 /// Every layer alone against the reference, and against the reference with one planted mistake at a time.
 struct Check {
+    /// Where the rows go that are checked, as `alone.{state}.f32`.
+    saved: PathBuf,
     reference: Reference,
     mistakes: Vec<(String, Reference)>,
     errors: BTreeMap<String, Error>,
@@ -226,7 +242,7 @@ struct Check {
 }
 
 impl Check {
-    fn open(folder: &Path) -> Result<Self> {
+    fn open(folder: &Path, saved: PathBuf) -> Result<Self> {
         // They are calculated after the reference. Until they are there, only the size of the errors is checked.
         let planted = folder.join("single");
         let entries = if planted.exists() { std::fs::read_dir(&planted)?.collect::<Vec<_>>() } else { Vec::new() };
@@ -236,7 +252,7 @@ impl Check {
             Ok((path.file_stem().context("name")?.to_string_lossy().into_owned(), Reference::open(&path)?))
         }).collect::<Result<Vec<_>>>()?;
         mistakes.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Self { reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
+        Ok(Self { saved, reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
     }
 
     /// Every state that the comparison asks for is there, and every mistake shows in one of them.
@@ -252,6 +268,10 @@ impl Check {
     }
 
     fn add(&mut self, state: &str, rows: Range<usize>, found: &[f32], hidden: usize) -> Result<()> {
+        let file = File::options().create(true).truncate(rows.start == 0).write(true).open(self.saved.join(format!("alone.{state}.f32")))?;
+        let bytes = found.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+        ensure!(file.metadata()?.len() == (rows.start * hidden * 4) as u64, "{state}: the rows before {} are not saved", rows.start);
+        file.write_all_at(&bytes, (rows.start * hidden * 4) as u64)?;
         let wanted = self.reference.states(state, rows.clone())?;
         self.errors.entry(state.to_owned()).or_default().add(found, &wanted, hidden);
         for (mistake, states) in self.mistakes.iter().filter(|(_, states)| states.has(state)) {
@@ -366,12 +386,12 @@ impl Model<'_> {
 fn frame_wave() -> usize { 1 }
 
 #[test]
-#[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB, CUTEAFD_GLM54_PROGRAMS (PROGRAMS.json), CUTEAFD_GLM54_SMALL (glm54-mini) and one CUDA GPU"]
+#[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB, CUTEAFD_GLM54_PROGRAMS (PROGRAMS.json), CUTEAFD_GLM54_SMALL (glm54-mini), CUTEAFD_GLM54_OUT (a folder with 3 GB free) and one CUDA GPU"]
 fn a_small_model_matches_the_reference() -> Result<()> { matches_reference("", |reference| Ok(Prompt::text(reference.tokens()?))) }
 
 /// The small model on one card against the reference in the subfolder `part`, for the request that `prompt` reads from it.
 pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Result<Prompt>) -> Result<()> {
-    let folder = std::path::PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
+    let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     // Not into /tmp: it is as large as the checkpoint.
     let package = tempfile::tempdir_in(".")?;
@@ -382,10 +402,10 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
     let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
     let catalog = |kv_cache| testing::open(GlmLoopConfig { kv_cache, ..cfg.clone() }, &checkpoint);
     let core = DenseCore::resolve(&catalog(Kv::Fp8)?, &checkpoint, &testing::dense_programs(), &shape, precision)?;
-    let manifest_path = std::path::PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
+    let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
     let compared = folder.join(part);
-    let check = Check::open(&compared)?;
+    let check = Check::open(&compared, saved(part, Kv::Bf16)?)?;
     check.complete()?;
     let prompt = prompt(&check.reference)?;
     println!("package, plan and {} planted mistakes are ready", check.mistakes.len());
@@ -409,7 +429,7 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
         println!("== {kv} KV");
         let catalog = catalog(kv)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
-        faults.extend(compare(engine, &compared, &prompt)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
+        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
     }
     conclude(faults)
 }
@@ -446,7 +466,7 @@ fn conclude(faults: Vec<String>) -> Result<()> {
 }
 
 /// A package under `CUTEAFD_GLM54_WORK`, made once: a card does not have to wait for it.
-fn prepared(name: &str, make: impl FnOnce(&Path) -> Result<()>) -> Result<std::path::PathBuf> {
+fn prepared(name: &str, make: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
     let dir = Path::new(&var("CUTEAFD_GLM54_WORK")?).join(name);
     if dir.join("done").exists() { return Ok(dir); }
     std::fs::create_dir(&dir).with_context(|| format!("{} is there without being complete, or cannot be made", dir.display()))?;
@@ -466,7 +486,7 @@ fn an_encoded_core_matches_its_values() -> Result<()> { encoded_core(1) }
 fn two_cards_match_one() -> Result<()> { encoded_core(2) }
 
 fn encoded_core(gpus: usize) -> Result<()> {
-    let folder = std::path::PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
+    let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     let keep = |name: &str| name == catalog::HEAD || name == catalog::EMBEDDING;
     let encoded = prepared("encoded", |dir| {
@@ -483,7 +503,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
         Ok(())
     })?;
     let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
-    let manifest_path = std::path::PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
+    let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
     let shape = |gpus| StepShape { gpus, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 4096, sequences: 4 };
     // What is right, then what is checked: the package and the number of cards.
@@ -510,6 +530,9 @@ fn encoded_core(gpus: usize) -> Result<()> {
         }).collect::<Result<Vec<_>>>()?.into_iter();
         if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
         let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
+        let folder = saved(if gpus == 1 { "encoded" } else { "pair" }, kv)?;
+        save(&folder, "right", &one)?;
+        save(&folder, "checked", &two)?;
         let mut errors = one.states.iter().map(|(boundary, state)| {
             let mut error = Error::default();
             error.add(&from_bf16(&two.states[boundary]), &from_bf16(state), cfg.hidden);
@@ -558,13 +581,13 @@ fn engine<'a>(devices: &[Device<'a>], programs: &'a Programs<'a>, manifest: &Val
 }
 
 /// Runs every layer alone and the whole model, and returns what the engine gets wrong.
-fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt) -> Result<Vec<String>> {
+fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
     let window = engine.window_pool(4)?;
     let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
     assert_eq!(model.layers, 13);
 
-    let mut check = Check::open(folder)?;
+    let mut check = Check::open(folder, saved)?;
     let reference = Reference::open(&folder.join("reference.safetensors"))?;
     let total = prompt.tokens.len();
 
@@ -578,6 +601,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt) -> Result<Vec<Str
     for ((mistake, state), share) in &check.shares { println!("  {mistake} {state}: {:.4}", share.value()); }
 
     let run = model.whole(prompt)?;
+    save(&check.saved, "whole", &run)?;
     println!("the whole model (all rows, worst row):");
     let mut faults = check.faults();
     for (boundary, state) in &run.states {
@@ -632,7 +656,7 @@ fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
     let mut outlier = sum(&wanted, &rounding);
     for (n, value) in outlier[..2048].iter_mut().enumerate() { *value += 10.0 * (mistaken[n] - wanted[n]); }
     for (found, faults) in [(sum(&wanted, &rounding), 0), (outlier, 0), (sum(&mistaken, &rounding), 1), (values(4, 1.0), 1)] {
-        let mut check = Check::open(dir.path())?;
+        let mut check = Check::open(dir.path(), tempfile::tempdir_in(dir.path())?.keep())?;
         // In two parts, as units come.
         for rows in [0..1, 1..4] { check.add("hidden.03", rows.clone(), &found[rows.start * 2048..rows.end * 2048], 2048)?; }
         ensure!(check.faults().len() >= faults && (faults > 0 || check.faults().is_empty()), "{:?} instead of {faults}", check.faults());
