@@ -43,8 +43,8 @@ pub struct GoldenArgs {
     /// `EXL3_PREFILL`: what the dense core of a FITQ 2.0 package prefills with (`auto`: INT8).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    /// `EXL3_DECODE`: what decode and verify steps of a FITQ 2.0 package run in (`auto`: 16 bits; `core:int8`: INT8 in the
-    /// dense core).
+    /// `EXL3_DECODE`: what decode and verify steps of a FITQ 2.0 package run in (`auto`: INT8 in the
+    /// dense core where the build has its programs, else 16 bits).
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub exl3_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Directory containing `tokens.bin` (and optional `logits.bin` reference export).

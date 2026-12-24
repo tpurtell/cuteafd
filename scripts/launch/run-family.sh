@@ -226,11 +226,11 @@ exl3_prefill_part='(core|rtx|sparks):(auto|int8|exact)'
 exl3_plan_args=()
 [[ "$fitq_prefill" == auto ]] || exl3_plan_args=(--exl3-prefill "$fitq_prefill")
 # EXL3_DECODE: auto (default) runs decode and verify steps on INT8 activations where the launch can, which is Qwen4
-# MoE's FITQ 2.0 checkpoints with every expert on RTX cards and a package with the INT8 decode programs, and at 16
-# bits elsewhere. int8 asks for it, and the plan refuses it where it can't run; NemoChonk's FITQ 2.0 checkpoints
+# MoE's FITQ 2.0 checkpoints with every expert on RTX cards and the dense core of Hy4-flash's, each with a build that has
+# the INT8 decode programs, and at 16 bits elsewhere. int8 asks for it, and the plan refuses it where it can't run; NemoChonk's FITQ 2.0 checkpoints
 # support opt-in core:int8 (dense core, 1–2 RTX with or without Sparks), rtx:int8 (paired routed experts, 0 Sparks),
 # and int8 (both, paired, 0 Sparks). Muse-Glimmer supports opt-in core:int8/int8. GLM 5.3 Flash prepares core:int8,
-# rtx:int8 and int8 pending FITQ 2.0 serving. Hy4-flash supports opt-in core:int8. exact decodes at 16 bits. The plan resolves auto, and the server
+# rtx:int8 and int8 pending FITQ 2.0 serving. Hy4-flash takes core:int8. exact decodes at 16 bits. The plan resolves auto, and the server
 # gets its answer.
 fitq_decode="$(get EXL3_DECODE auto)"
 exl3_decode_part='(core|rtx|sparks):(auto|int8|exact)'
@@ -411,6 +411,7 @@ shared_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_SPARK_INTAKE=$intak
 # Called after the plan, whose answer has replaced `auto` in fitq_decode; without an answer the server keeps its own default.
 if [[ $fitq_decode != *auto* ]]; then
   shared_env_args+=(-e "CUTEAFD_EXL3_DECODE=$fitq_decode")
+  [[ -z "${fitq_decode_why:-}" ]] || shared_env_args+=(-e "CUTEAFD_EXL3_DECODE_WHY=$fitq_decode_why")
 fi
 if [[ -n $spark_prefill_reply_format ]]; then
   shared_env_args+=(-e "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT=$spark_prefill_reply_format")
@@ -3929,6 +3930,8 @@ audio_encoder_hash=""
   if [[ "$fitq_decode" == *auto* && -n "$planned_decode" ]]; then
     echo "EXL3_DECODE=$fitq_decode -> $planned_decode ($(jq -r '.resolved_settings.exl3_decode.provenance' <<<"$deployment_json"))" >&2
     fitq_decode="$planned_decode"
+    # The server gets the answer, not `auto`: with the reason it can log why it decodes at 16 bits.
+    fitq_decode_why="$(jq -r '.resolved_settings.exl3_decode.provenance | capture("^auto: 16 bits, because (?<why>.*)$"; "s").why // empty' <<<"$deployment_json")"
   fi
   weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then
