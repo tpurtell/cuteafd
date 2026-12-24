@@ -488,8 +488,10 @@ def public_panel(panel):
         if isinstance(generation, dict):
             if 'engine_server' in generation:
                 generation['engine_server'] = _public_server(generation['engine_server'])
-            # The provider's own request identifiers: no reader needs them. Its name and model stay.
+            # The provider's request identifiers and our bill: no reader needs them. Its name, model and token counts stay.
             generation.pop('response_id', None)
+            for key in ('cost', 'cost_details', 'is_byok'):
+                (generation.get('usage') or {}).pop(key, None)
             for call in generation.get('tool_calls') or []:
                 call.pop('id', None)
         win_server = provenance.get('server')

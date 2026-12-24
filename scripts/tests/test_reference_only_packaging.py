@@ -168,11 +168,12 @@ def test_public_panel_preserves_tokens_and_generation_identity_not_deployment():
         packager.public_panel(source)
 
 
-def test_public_panel_drops_provider_request_ids_and_keeps_provider_and_model():
+def test_public_panel_drops_provider_request_ids_and_costs_and_keeps_provider_and_model():
     call = dict(function=dict(name='read', arguments='{}'), type='function')
-    generation = dict(text_source='api', provider='Some Host', response_model='z-ai/glm-5.4', raw_response_sha256='c' * 64)
+    generation = dict(text_source='api', provider='Some Host', response_model='z-ai/glm-5.4', raw_response_sha256='c' * 64, usage=dict(completion_tokens=7))
     source = dict(set_sha256='sealed', windows=[dict(tokens=[1, 2], roles=['ctx', 'gen'], score_from=1, provenance=dict(
-        generation=dict(generation, response_id='gen-123', tool_calls=[dict(call, id='chatcmpl-tool-1')])))])
+        generation=dict(generation, response_id='gen-123', usage=dict(
+            completion_tokens=7, cost=.01, cost_details=dict(upstream_inference_cost=.01), is_byok=False), tool_calls=[dict(call, id='chatcmpl-tool-1')])))])
     public = packager.public_panel(source)
     assert public['windows'][0]['provenance']['generation'] == dict(generation, tool_calls=[call])
     assert source['windows'][0]['provenance']['generation']['response_id'] == 'gen-123'
