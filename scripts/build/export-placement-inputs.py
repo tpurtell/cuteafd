@@ -189,6 +189,9 @@ def export_jobs(ernie55f_target=False):
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
         "--dense-trellis-families", "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk",
+        # Every dense family above whose core decodes in INT8 in a regular build. They share matrix shapes, so leaving
+        # one out gives it only a part of its programs.
+        "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glmf,hy4f,nemochonk",
         "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")
@@ -201,8 +204,18 @@ def export_jobs(ernie55f_target=False):
             codebook_args = ["--codebook", codebook] if codebook else []
             if codebook == "fitq":
                 registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
-                pair = {tag: pair for pair, tag in registry.FITQ_NATIVE_TAGS.items()}[bits]
+                # A slot package (#1053) names every code of its class; its exporter always adds the INT8 prefill.
+                pair = {tag: codes for codes, tag in (*registry.FITQ_NATIVE_TAGS.items(),
+                        *((menu, registry.FITQ_SLOT_TAGS[menu]) for menu in registry.fitq_slot_classes(family).values()))}[bits]
                 tiers = list(map(str, pair))
+                slot_class = registry.fitq_slot_class(codebook, pair)
+                if slot_class and registry.fitq_slot_a8_decode(family, slot_class):
+                    codebook_args.append("--fitq-a8-decode")
+                # Match the native Qwen4 MoE FITQ 2.0 coordinator's routed programs.
+                if family == "qwen4moe" and pair in registry.FITQ_Q_BITS:
+                    codebook_args.append("--fitq-q-a8")
+                    if pair in registry.FITQ_A8_DECODE_PAIRS:
+                        codebook_args.append("--fitq-a8-decode")
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [
                 "--geometry", family, "--bits", ",".join(tiers), "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,

@@ -4368,6 +4368,13 @@ def build_worklist(args, props):
             work += [(hy4_name, *item) for item in hy4_wide_decode_programs(
                 "hy4f", tp, args.decode_rows, HY4_WIDE_DECODE_ROWS, extent, records)]
     if "hy4f" in geometries or "hy4f2" in geometries:
+        # Hy4.1-flash's logit correction on GPU 0: one factor per draft step, then rank -> vocabulary in F32 like the
+        # logits it is added to. Its other steps run Hy4-flash's programs.
+        from b12x.integration.cuteafd.pointwise import compile_gated_residual_bf16_aot
+        work += [("hy4f", "draft_slot_scale", "draft_slot_scale", {"max_rows": 64},
+                  functools.partial(compile_gated_residual_bf16_aot, width=128)),
+                 ("draft_bf16", "k128_n120832_f32", "bf16_projection", {"max_rows": 64},
+                  functools.partial(compile_draft_bf16_projection, 128, 120832, "f32"))]
         from export_b12x_dense_trellis_k6_aot import HY4F_SHAPES
         existing_fp8 = {suffix for family, suffix, *_ in work if family == "native_attention"}
         for name, k, n, side in HY4F_SHAPES:

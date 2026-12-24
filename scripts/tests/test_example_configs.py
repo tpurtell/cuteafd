@@ -1701,11 +1701,11 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
 HY4F_FITQ2 = "wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw"
 
 
-def test_hy4_flash_fitq2_configs_are_unpinned_until_the_package_is_published() -> None:
-    """#1184: without a pin, the installed sweep skips an absent package (budget_cli.rs draft_config_exemption).
+HY4F_FITQ2_REVISION = "86dbf10a130d7004b45ba6b7ab56125b7e42da5a"
 
-    When it is published, pin MODEL_REVISION in all three configs and drop FAMILY.
-    """
+
+def test_hy4_flash_fitq2_configs_pin_the_published_package() -> None:
+    """#1184: the package is published; newer images than v9.0.0 have its expert programs (#1187)."""
     profiles = {"min": ("1", "0", "local"), "max": ("2", "0", "local"), "1rtx-1spark": ("1", "1", "spark")}
     readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
     guide = (ROOT / "docs/models/hy4_flash.md").read_text()
@@ -1714,17 +1714,21 @@ def test_hy4_flash_fitq2_configs_are_unpinned_until_the_package_is_published() -
     for size, (rtx, sparks, backend) in profiles.items():
         name = f"hy4-flash-fitq2-4bpw-{size}.config"
         values = keys(EXAMPLES / name)
-        assert "MODEL_REVISION" not in values and values["FAMILY"] == "hy4_flash", name
+        assert values["MODEL_REVISION"] == HY4F_FITQ2_REVISION and "FAMILY" not in values, name
         assert (values["RTX_GPUS"], values["SPARK_COUNT"], values["EXPERT_BACKEND"]) == (rtx, sparks, backend), name
         # Its Engram source is the launcher's default; decode has no INT8 choice in this family.
         assert not {"ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys(), name
         # Never a revision that exists only locally.
         text = (EXAMPLES / name).read_text()
-        assert "0" * 24 not in text and "not measured yet" in " ".join(text.replace("#", " ").split()), name
+        prose = " ".join(text.replace("#", " ").split())
+        assert "0" * 24 not in text and "speed is not measured yet" in prose, name
+        tested = {"min": "Tested with this layout", "max": "This layout is not tested yet",
+                  "1rtx-1spark": "Tested with 2 Sparks; with 1 Spark this layout is not tested yet"}
+        assert tested[size] in prose, name
         assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
         for token in PRIVATE:
             assert token not in text, f"{name} contains private token {token}"
-    # Nothing is listed as released before it is published.
+    # Not a release card before its speed has been measured.
     assert HY4F_FITQ2 not in (ROOT / "benchmarks/current-matrix.json").read_text()
 
 

@@ -98,7 +98,7 @@ def _generic_dependencies(request):
         for kernel in ("_fitq_linear", "_native", "_glmf_k8", "_sm120_decode", "_prefill_wide"):
             yield "b12x.gemm.trellis_linear." + kernel
     if owner == "dense_trellis_k6":
-        for kernel in ("_fused_k8", "_fitq_prefill", "_fitq_a8", "_sm120_a8"):
+        for kernel in ("_fused_k8", "_fitq_prefill", "_fitq_a8", "_fitq_a8_decode", "_sm120_a8"):
             yield "b12x.gemm.trellis_linear." + kernel
     if owner == "exlr8_dense":
         yield "b12x.gemm.native_tile_linear"
@@ -145,13 +145,21 @@ def _setup(request, sms, output):
         import b12x.moe.fused_moe._impl
         from b12x.moe._shared.kernels.w4a16 import (
             host, route_pack, fitq_sm120_a8_m128, fitq_ws_a8, mixed_trellis_k4, mixed_trellis_k4_decode_sm120,
-            mixed_trellis_ws,
+            mixed_trellis_ws, v41_mul1_decode, v41_mul1_n128_k64,
         )
         from b12x.moe._shared.kernels.w4a16 import mixed_trellis, mixed_trellis4
         if "--codebook" in args and args[args.index("--codebook") + 1] == "fitq":
+            import _sparkinfer_capabilities
             from b12x.moe._shared.kernels.w4a16 import (
-                fitq_sm120_a8_coop, fitq_ws_a8_sm120, mixed_trellis_fitq_decode_sm120,
+                fitq2_lowbit_sm120, fitq_sm120_a8_coop, fitq_ws_a8_sm120, mixed_trellis_fitq_decode_sm120,
             )
+            if "--fitq-a8-decode" in args:
+                from b12x.moe._shared.kernels.w4a16 import fitq2_routed_a8_decode
+            if args[args.index("--bits") + 1].count(",") > 1:  # a slot package (#1053)
+                from b12x.moe._shared.kernels.w4a16 import (
+                    fitq2_routed, fitq2_routed_a8_decode, fitq2_slots, fitq2_slots_a16_decode, fitq2_slots_c6_decode,
+                    fitq2_slots_ws_a16_host, fitq2_slots_ws_a8_host,
+                )
         for kernel in (mixed_trellis, mixed_trellis4):
             Path(kernel.__file__).resolve(strict=True)
     if exporter == "package_fp8_moe_aot.py":

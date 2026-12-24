@@ -689,8 +689,6 @@ const OPT_IN_PROGRAMS: &[(&str, &[&str])] = &[("qwen4_moe", &["qwen4moe"])];
 
 /// Why the installed sweeps cannot exercise an example config yet, if they cannot:
 /// - it pins no `MODEL_REVISION` (an unpublished draft) and no snapshot is installed;
-/// - it is an installed Hy4-flash FITQ 2.0 package: its expert programs are only built on request, so the
-///   placement inputs have none (`BUILT_ON_REQUEST` in release-scope.py);
 /// - `programs` (when the sweep plans against one) lacks an opt-in program family its
 ///   installed checkpoint needs. The planner refuses such a launch; the reason names
 ///   what is missing.
@@ -703,18 +701,11 @@ fn draft_config_exemption(config: &std::collections::BTreeMap<&str, &str>, hf_ho
     let Some(snapshot) = installed_example_snapshot(model, revision, hf_home) else {
         return revision.is_none().then(|| format!("{model}: unpinned draft checkpoint is not installed"));
     };
-    opt_in_exemption(model, revision, installed_checkpoint_family(&snapshot), &snapshot, programs)
+    opt_in_exemption(model, revision, installed_checkpoint_family(&snapshot), programs)
 }
 
 fn opt_in_exemption(model: &str, revision: Option<&str>, family: &str,
-    snapshot: &std::path::Path, programs: Option<&std::path::Path>) -> Option<String> {
-    if family == "hy4_flash" {
-        let config: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(snapshot.join("config.json")).unwrap()).unwrap();
-        if config["quantization_config"]["quant_method"] == "fitq" {
-            return Some(format!("{model}: its FITQ 2.0 expert programs are only built on request"));
-        }
-    }
+    programs: Option<&std::path::Path>) -> Option<String> {
     let (_, required) = OPT_IN_PROGRAMS.iter().find(|(id, _)| *id == family)?;
     let programs = programs?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(programs).unwrap()).unwrap();
@@ -734,33 +725,6 @@ fn draft_config_exemption_covers_an_absent_checkpoint_only_when_unpinned() {
     // A pinned checkpoint that is missing stays a failure, never an exemption.
     assert!(draft_config_exemption(&config(&[("MODEL_ID", "test/live"), ("MODEL_REVISION", "abc")]),
         home.path(), None).is_none());
-}
-
-#[test]
-fn hy4_flash_fitq_package_is_exempt_while_its_programs_are_built_on_request() {
-    let home = tempfile::tempdir().unwrap();
-    let (model, revision) = ("test/Hy4-flash-draft", "0123456789abcdef0123456789abcdef01234567");
-    let cache = cuteafd_loader_io::model_cache_dir(home.path(), model);
-    let snapshot = cache.join("snapshots").join(revision);
-    std::fs::create_dir_all(&snapshot).unwrap();
-    std::fs::create_dir_all(cache.join("refs")).unwrap();
-    std::fs::write(cache.join("refs/main"), revision).unwrap();
-    let write = |method: &str| std::fs::write(snapshot.join("config.json"), serde_json::json!({
-        "model_type": "hy_v4_flash", "architectures": ["HYV4FlashForConditionalGeneration"],
-        "quantization_config": {"quant_method": method}}).to_string()).unwrap();
-    let draft = [("MODEL_ID", model)].into_iter().collect::<std::collections::BTreeMap<_, _>>();
-    let pinned = [("MODEL_ID", model), ("MODEL_REVISION", revision)].into_iter()
-        .collect::<std::collections::BTreeMap<_, _>>();
-    for (method, exempt) in [("fitq", true), ("exl3", false)] {
-        write(method);
-        for config in [&draft, &pinned] {
-            let reason = draft_config_exemption(config, home.path(), None);
-            assert_eq!(reason.is_some_and(|reason| reason.contains("only built on request")), exempt, "{method}");
-        }
-    }
-    // A pinned package that is missing stays a failure.
-    std::fs::remove_dir_all(&snapshot).unwrap();
-    assert!(draft_config_exemption(&pinned, home.path(), None).is_none());
 }
 
 #[test]
@@ -1250,7 +1214,7 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         let family = installed_checkpoint_family(&snapshot);
         let qwen = companion.as_ref().filter(|_| family == "qwen4_moe");
         let manifest = qwen.unwrap_or(&programs);
-        if let Some(reason) = opt_in_exemption(model, revision, family, &snapshot, Some(manifest)) {
+        if let Some(reason) = opt_in_exemption(model, revision, family, Some(manifest)) {
             assert!(qwen.is_none(), "{name}: verified companion cannot be exempt: {reason}");
             eprintln!("{name}: exempt: {reason}");
             exempt.lock().unwrap().push(name.to_owned());

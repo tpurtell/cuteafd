@@ -897,6 +897,13 @@ def _export_exl3(extra, output, compute=None):
     q_a8 = "--fitq-q-a8" in extra
     if q_a8 and not fitq_q:
         raise ValueError("--fitq-q-a8 requires a FITQ Q pair")
+    a8_decode = "--fitq-a8-decode" in extra
+    # A baseline package that predates the FITQ 2.0 slot packages (#1053) has no selector.
+    slot_class = package.fitq_slot_class(codebook, bits) if hasattr(package, "fitq_slot_class") else None
+    if a8_decode and (role != "coordinator" or compact or not (
+            package.fitq_slot_a8_decode(geometry, slot_class) if slot_class else
+            codebook == "fitq" and geometry in package.FITQ_A8_DECODE_GEOMETRIES and bits in package.FITQ_A8_DECODE_PAIRS)):
+        raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair or slot class")
     if compact:
         if len(bits) != 2:
             raise ValueError("compact companions require two-tier Spark exports")
@@ -910,6 +917,14 @@ def _export_exl3(extra, output, compute=None):
         package.check_mul1_a8_qualification(geometry, role, codebook, bits, capacities)
         if compute != (12, 0) or compact:
             raise ValueError("MUL1 A8 qualification requires canonical SM120 profiles")
+    if slot_class:
+        from export_b12x_exl3_aot import export_slots
+        for profile, width, experts, topk, dtype, _ in profiles:
+            for rows, schedule, options in package.slot_exports(
+                    geometry, role, width, slot_class, capacities, a8_decode=a8_decode):
+                recorded_construction(export_slots, output / profile / (f"m{rows}" + (f"-{schedule}" if schedule else "")),
+                                      width, experts, rows, topk=topk, output_dtype=dtype, **options)
+        return
     schedule_params = inspect.signature(package.default_decode_schedule).parameters
     schedule_kwargs = {k: v for k, v in dict(codebook=codebook, compute=compute).items() if k in schedule_params}
     for profile, width, experts, topk, dtype, _ in profiles:
@@ -994,10 +1009,13 @@ def _export_exl3(extra, output, compute=None):
             # package_exl3_aot.py exports them; a baseline package that predates them has no selector.
             a8 = getattr(package, "fitq_ws_a8_export", None)
             if q_a8 and role == "coordinator" and rows > 128:
-                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
+                activation = options.get("activation")
+                routing = "packed" if activation in getattr(package, "UNGATED_ACTIVATIONS", ()) else "auto"
+                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, routing, topk,
                        dtype, compile_only=True, hidden=options["hidden"], codebook=codebook,
                        swiglu_limit=package.swiglu_limit(geometry), warp_specialized=True, route_block=64,
-                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True, fitq_q_geometry=geometry)
+                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True, fitq_q_geometry=geometry,
+                       **({"activation": activation} if activation else {}))
             elif (not fitq_q or q_a8) and a8 is not None and a8(role, profile, codebook, compact, default_options):
                 a8_options = getattr(package, "fitq_ws_a8_options",
                                      lambda _role, options: {**options, "activations": "a8"})
@@ -1016,6 +1034,12 @@ def _export_exl3(extra, output, compute=None):
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto",
                                       topk, dtype, **package.mul1_a8_options(
                                           default_options, geometry=geometry, role=role, width=width, capacity=rows))
+        if a8_decode:
+            options = package.a8_decode_options(geometry, width, bits)
+            routing = options.pop("routing")
+            for rows in package.FITQ_A8_DECODE_CAPACITIES:
+                recorded_construction(export, output / profile / f"m{rows}-a8-decode", width, experts, rows,
+                                      bits, routing, topk, dtype, compile_only=True, **options)
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(

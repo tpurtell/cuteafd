@@ -135,9 +135,15 @@ def split(scope, manifest, revision, tree, dense=None):
             raise ValueError("Ergo static policies differ from the shared recipe")
         for row in [*dense["row_policies"], *static]:
             for field in ("native_program", "native_input", "output_program", "input_mix_program", "a8_program",
-                          "a8_input_program", "fused_program", "fused_f32_program"):
+                          "a8_input_program", "fused_program", "fused_f32_program", "a8_decode_input", "a8_decode_program"):
                 if field in row and prefix + row[field] not in names:
                     raise ValueError(f"missing dense program {row[field]}")
+        for stack in dense.get("a8_decode_stacks", []):
+            # The engine runs one more program behind this stack (`a8_stack.rs`, `declared_programs`).
+            joined = ["qwen4moe_shared_act_joined"] if stack["stack"] == "shared_gate_up" else []
+            for program in [stack["input_program"], stack["core_program"], stack["output_program"], *joined]:
+                if prefix + program not in names:
+                    raise ValueError(f"missing dense program {program}")
     layout = dict(capacities=manifest["capacities"], runs=[[k, len(list(g))] for k, g in groupby(sequence)])
     for field in ("families", "family_capacities"):
         layout[field] = list(manifest[field])

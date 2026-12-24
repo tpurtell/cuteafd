@@ -2533,12 +2533,21 @@ def _recorded_exl3(monkeypatch, package, extra, output, compute):
     """`(target below output, construction)` of every export the placement worker runs for `extra`."""
     recorded = []
     monkeypatch.setitem(sys.modules, "package_exl3_aot", package)
-    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
-    monkeypatch.setattr(compare_sm, "recorded_construction",
-                        lambda fn, target, width, experts, rows, bits, mode, topk, dtype, **options: recorded.append(
-                            (str(target.relative_to(output)), json.dumps(
-                                [width, experts, rows, topk, dtype, list(bits),
-                                 {k: v for k, v in options.items() if k != "compile_only"}], sort_keys=True))))
+    export, export_slots = lambda *args, **kwargs: None, lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=export, export_slots=export_slots))
+
+    def record(fn, target, width, experts, rows, *form, **options):
+        if fn is export_slots:  # a FITQ 2.0 slot package: its class stands for the codes
+            assert not form
+            topk, dtype, routing = options.pop("topk"), options.pop("output_dtype"), "auto"
+            bits = package.FITQ_SLOT_CLASSES[options["slot_class"]]
+        else:
+            bits, routing, topk, dtype = form
+        recorded.append((str(target.relative_to(output)), json.dumps(
+            [width, experts, rows, topk, dtype, list(bits), {k: v for k, v in options.items() if k != "compile_only"}
+             | ({"routing": routing} if routing != "auto" else {})], sort_keys=True)))
+
+    monkeypatch.setattr(compare_sm, "recorded_construction", record)
     compare_sm._export_exl3(extra, output, compute)
     return recorded
 
@@ -2575,6 +2584,7 @@ def _shipped_exl3(monkeypatch, package, extra, output):
         package.build(SimpleNamespace(
             geometry=value("--geometry"), role=value("--role"), codebook=value("--codebook"), bits=bits,
             capacities=value("--capacities"), fitq_q_a8="--fitq-q-a8" in extra,
+            fitq_a8_decode="--fitq-a8-decode" in extra,
             qualify_mul1_a8="--qualify-mul1-a8" in extra,
             output=output / "package", build_dir=output / "build"))
     return [json.dumps([width, experts, rows, topk, dtype, bits, options], sort_keys=True)
@@ -2591,7 +2601,7 @@ def _placement_extra(job):
     return extra
 
 
-@pytest.mark.parametrize("pair", ["k4q4k6-fitq"])
+@pytest.mark.parametrize("pair", ["k4q4k6-fitq", "kfq2fq3-fitq"])
 def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, tmp_path, pair):
     # The placement worker compiles what package_exl3_aot.py ships, each variant once and at its own
     # target: 9 A16 capacities and the INT8 prefill siblings above 128 rows, on 1 and 2 RTX (#830, #875).
@@ -2600,16 +2610,49 @@ def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, t
     capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
     targets = [f"{profile}/m{rows}{suffix}" for profile in ("rtx-tp1", "rtx-tp2") for rows in capacities
                for suffix in ("", "-a8") if not suffix or rows > 128]
-    assert len(targets) == 28 and sorted(target for target, _ in recorded) == sorted(targets)
+    if pair == "kfq2fq3-fitq":
+        targets.extend(f"{profile}/m{rows}-a8-decode" for profile in ("rtx-tp1", "rtx-tp2") for rows in (1, 16, 64))
+    assert sorted(target for target, _ in recorded) == sorted(targets)
     for target, construction in recorded:
         profile, name = target.split("/")
         width, _, rows, *_, options = json.loads(construction)
         assert width == {"rtx-tp1": 512, "rtx-tp2": 256}[profile]
+        if options.get("a8_decode"):
+            assert name == f"m{rows}-a8-decode" and options["activations"] == "a8"
+            continue
         assert name == f"m{rows}" + ("-a8" if options.get("activations") == "a8" else "")
         if rows == 16:
-            assert "tile" not in options, (target, options)
+            assert ("tile" in options) == (pair == "kfq2fq3-fitq"), (target, options)
     shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
+
+
+HY4F_SLOT_X = "exl3/exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq"
+
+
+@pytest.mark.parametrize("role, arch", [("coordinator", (12, 0)), ("spark", (12, 1))])
+def test_hy4_flash_slot_placement_exports_match_the_package_build(monkeypatch, tmp_path, role, arch):
+    """#1187: 16-bit decode, and 16-bit and INT8 prefill, at every rank width; no INT8 decode of the experts (#1193)."""
+    extra, package = list(_placement_extra(HY4F_SLOT_X)), _fitq_package()
+    extra[extra.index("--role") + 1] = role
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, arch)
+    programs = {f"m{rows}{suffix}" for rows in (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
+                for suffix in ("", "-a8") if not suffix or rows > 128}
+    profiles = {}
+    for target, construction in recorded:
+        width, _, rows, *_, options = json.loads(construction)
+        profile, name = target.split("/")
+        profiles.setdefault((profile, width), []).append(name)
+        assert options["slot_class"] == "X" and options["path"] == (
+            "a16_decode" if rows <= 128 else "a8_prefill" if name.endswith("-a8") else "a16_prefill")
+    assert all(len(names) == len(programs) and set(names) == programs for names in profiles.values())
+    if role == "coordinator":
+        assert set(profiles) == {("rtx-tp1", 1536), ("rtx-tp2", 768)}
+        assert sorted(spec for _, spec in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
+    else:
+        assert {1536, 768, 384} <= {width for _, width in profiles}
+    with pytest.raises(ValueError, match="--fitq-a8-decode requires"):
+        _recorded_exl3(monkeypatch, package, [*extra, "--fitq-a8-decode"], tmp_path, arch)
 
 
 @pytest.mark.parametrize("q_a8", [False, True])
