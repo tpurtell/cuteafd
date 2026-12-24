@@ -47,6 +47,7 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-flash-exl3-k4-mc-fp8-max.config", "hy4-flash-exl3-k4-mc-1rtx-1spark.config",
                  "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
                  *(f"hy4-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
+                 *(f"glm54-fitq2-{bits}bpw-{size}.config" for bits in (3, 4) for size in ("min", "max")),
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
                  "hy4-exl3-k4-mc-fp8-max.config",
@@ -1726,6 +1727,31 @@ def test_hy4_flash_fitq2_configs_are_unpinned_until_the_package_is_published() -
             assert token not in text, f"{name} contains private token {token}"
     # Nothing is listed as released before it is published.
     assert HY4F_FITQ2 not in (ROOT / "benchmarks/current-matrix.json").read_text()
+
+
+def test_glm54_configs_are_unpinned_until_the_packages_are_published() -> None:
+    """When a package is published: put its name and MODEL_REVISION into its two configs, drop FAMILY, and take it out of
+    BUILT_ON_REQUEST in release-scope.py."""
+    layouts = {(3, "min"): ("1", "2"), (3, "max"): ("2", "4"), (4, "min"): ("1", "4"), (4, "max"): ("2", "4")}
+    readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
+    guide = (ROOT / "docs/models/glm54.md").read_text()
+    scope = (ROOT / "scripts/build/release-scope.py").read_text()
+    assert {path.name for path in EXAMPLES.glob("glm54-*.config")} == {
+        f"glm54-fitq2-{bits}bpw-{size}.config" for bits, size in layouts}
+    for (bits, size), layout in layouts.items():
+        name = f"glm54-fitq2-{bits}bpw-{size}.config"
+        text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
+        assert values["MODEL_ID"] == f"wrldsuksgo2mars/GLM-5.4-FITQ2-{bits}bpw", name
+        assert "MODEL_REVISION" not in values and values["FAMILY"] == "glm54", name
+        assert f"'{values['MODEL_ID']}': 'glm54'" in scope, name
+        assert (values["RTX_GPUS"], values["SPARK_COUNT"], values["EXPERT_BACKEND"]) == (*layout, "spark"), name
+        # The defaults are INT8 everywhere and BF16 replies.
+        assert not {"EXL3_PREFILL", "EXL3_DECODE", "SPARK_PREFILL_REPLY_FORMAT", "SPARK_DECODE_REPLY_FORMAT"} & values.keys(), name
+        assert "nothing is measured yet" in " ".join(text.replace("#", " ").split()), name
+        assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
+        for token in PRIVATE:
+            assert token not in text, f"{name} contains private token {token}"
+        assert values["MODEL_ID"] not in (ROOT / "benchmarks/current-matrix.json").read_text()
 
 
 def test_qwen4_moe_cal_v5_qualification() -> None:

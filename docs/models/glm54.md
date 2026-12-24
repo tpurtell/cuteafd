@@ -41,6 +41,23 @@ refused by name. The packages hold the vision tower; the drafter is a checkpoint
   because each of them saves two round trips to the Sparks per step. `RTX_EXPERT_LAYERS` sets their number.
 - Two cards split the context (`ATTENTION_PLACEMENT=context`); `heads` and `layers` are refused.
 
+## Start it
+
+Example configs, all with a 6-bit core. The package names are placeholders until the packages are published:
+
+| Experts | Min | Max |
+| --- | --- | --- |
+| 3 bits | [1 RTX + 2 Sparks](../../examples/configs/glm54-fitq2-3bpw-min.config) | [2 RTX + 4 Sparks](../../examples/configs/glm54-fitq2-3bpw-max.config) |
+| 4 bits | [1 RTX + 4 Sparks](../../examples/configs/glm54-fitq2-4bpw-min.config) | [2 RTX + 4 Sparks](../../examples/configs/glm54-fitq2-4bpw-max.config) |
+
+GLM-5.4 isn't qualified yet, so it starts from a build slot only, and `./run.sh` without `--wip` refuses it:
+
+```bash
+./wip.sh --slot SLOT --config examples/configs/glm54-fitq2-3bpw-min.config
+./run.sh --config examples/configs/glm54-fitq2-3bpw-min.config --wip SLOT --dry-run
+./run.sh --config examples/configs/glm54-fitq2-3bpw-min.config --wip SLOT
+```
+
 ## Precision
 
 The core and the experts run in INT8, in prefill and in decode. `EXL3_PREFILL=core:exact` and

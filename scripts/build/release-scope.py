@@ -169,9 +169,11 @@ def _scoped_hf_environ(environ):
                 os.environ[key] = previous
 
 
-# Packages (and their family) whose expert programs only a WIP slot has. Their example configs select no
-# programs for the shared placement inputs, installed or not. budget_cli.rs exempts them for the same reason.
-BUILT_ON_REQUEST = {'wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw': 'hy4_flash'}
+# Packages (and their family) whose expert programs only a WIP slot has, or that are not published yet. Their example
+# configs select no programs for the shared placement inputs, installed or not (export_jobs lists GLM-5.4's itself).
+# budget_cli.rs exempts them for the same reason.
+BUILT_ON_REQUEST = {'wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw': 'hy4_flash',
+                    'wrldsuksgo2mars/GLM-5.4-FITQ2-3bpw': 'glm54', 'wrldsuksgo2mars/GLM-5.4-FITQ2-4bpw': 'glm54'}
 
 
 # Offline release and placement inventories may lack the retired v9 snapshot

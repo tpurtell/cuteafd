@@ -40,6 +40,8 @@ fn model_family(model: &str) -> ExampleGraphFamily {
     if name.starts_with("qwen4-35b-a3b") {
         return ExampleGraphFamily::ReceiptGated("qwen4_moe");
     }
+    // It has no decode graphs yet.
+    if name.starts_with("glm-5.4-") { return ExampleGraphFamily::ReceiptGated("glm54"); }
     let family = [("muse-spark", "muse_spark"), ("kimi-k3", "kimi_k3"), ("mimo-v2", "mimo_v2"),
         ("step-5", "step5"), ("deepseek-v4.1", "deepseek_v41"), ("deepseek-v4-", "deepseek_v4"),
         ("minimax-m3", "minimax_m3"), ("glm-5.3-flash", "glm5_flash"), ("glm-5.3", "glm5"),
