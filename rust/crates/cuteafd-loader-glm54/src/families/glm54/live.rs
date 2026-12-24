@@ -20,6 +20,14 @@ pub fn code(expert: usize) -> &'static str {
     if expert % 2 == 0 { "fq4" } else { "fq4p5" }
 }
 
+/// The one code of the package for one card and two Sparks, which class M serves. The host has no reader for it.
+pub fn three_bits(_: usize) -> &'static str { "fq3" }
+
+/// The same matrices as [`three_bits`] in every expert with weights. The others make it a package of class H.
+pub fn three_bits_in_class_h(expert: usize) -> &'static str {
+    if EXPERTS.contains(&expert) { "fq3" } else { "fq4" }
+}
+
 /// The largest error of a row, relative to its length, that INT8 activations may cause. Every mistake in
 /// [`Mistake`] is at least ten times as large; the CPU tests check that.
 pub const LIMIT: f64 = 0.05;

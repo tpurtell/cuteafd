@@ -46,10 +46,10 @@ pub fn write_experts(dir: &Path, code: fn(usize) -> &'static str) {
     write_package_with(dir, |_| false, code, &[], |_| {});
 }
 
-/// [`write`] with codes of class H, and with real ones in [`live::EXPERTS`] of `layers`. Everything else is a hole in
-/// the file and reads as zeros.
-pub fn write_live(dir: &Path, layers: &[usize]) {
-    write_package_with(dir, |_| false, live::code, layers, |_| {});
+/// [`write_experts`] with real codes in [`live::EXPERTS`] of `layers`. Everything else is a hole in the file and reads
+/// as zeros. [`live::reference`] belongs to [`live::code`].
+pub fn write_live(dir: &Path, layers: &[usize], code: fn(usize) -> &'static str) {
+    write_package_with(dir, |_| false, code, layers, |_| {});
 }
 
 fn write_package_with(dir: &Path, keep: impl Fn(&str) -> bool, code: fn(usize) -> &'static str, live: &[usize],
