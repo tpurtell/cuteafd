@@ -105,7 +105,8 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         prefix_slots: options.prefix_slots,
         replies: options.spark_reply_formats,
         decode_graphs: options.decode_graphs,
-        expert_usage: options.expert_usage,
+        // The engine counts none.
+        expert_usage: false,
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
     })?;
     fill(&launch, &inputs, report, options, onboard)

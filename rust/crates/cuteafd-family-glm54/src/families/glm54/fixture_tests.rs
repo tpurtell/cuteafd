@@ -35,13 +35,13 @@ const SPLITS: usize = 12;
 const ELSEWHERE: [&str; 4] = ["glm54.draft.", "glm54.spark", "glm54.mount", "glm54.graphs"];
 
 #[derive(clap::Parser)]
-struct Options { #[command(flatten)] engine: EngineArgs }
+struct Line { #[command(flatten)] engine: EngineArgs }
 
 /// The options of a command line, checked as at the start of the server. A repeated option replaces the first one.
 pub(super) fn options(line: impl IntoIterator<Item = String>) -> Result<EngineArgs> {
-    let command = <Options as clap::CommandFactory>::command().args_override_self(true);
+    let command = <Line as clap::CommandFactory>::command().args_override_self(true);
     let matches = command.try_get_matches_from(std::iter::once("glm54".into()).chain(line))?;
-    let mut args = <Options as clap::FromArgMatches>::from_arg_matches(&matches)?.engine;
+    let mut args = <Line as clap::FromArgMatches>::from_arg_matches(&matches)?.engine;
     args.check()?;
     Ok(args)
 }
