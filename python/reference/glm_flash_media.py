@@ -135,6 +135,11 @@ def validate_spans(manifest, config):
     """Use checkpoint markers; a repeated arbitrary id is not an image span."""
     if config.get("model_type") != "glm5_next":
         raise ValueError("GLM media requires a glm5_next checkpoint")
+    validate_image_markers(manifest, config, max_tokens=4096)
+
+
+def validate_image_markers(manifest, config, *, max_tokens):
+    """Every image placeholder lies in one pinned span between the checkpoint's own markers."""
     ids = [config.get(name) for name in ("image_token_id", "image_start_token_id", "image_end_token_id")]
     if any(type(n) is not int or not 0 <= n < config["text_config"]["vocab_size"] for n in ids) or len(set(ids)) != 3:
         raise ValueError("checkpoint image token ids are absent or invalid")
@@ -146,7 +151,7 @@ def validate_spans(manifest, config):
             if (start < 1 or stop >= len(tokens) or tokens[start - 1] != begin
                     or tokens[stop] != end or any(n != placeholder for n in tokens[start:stop])):
                 raise ValueError("GLM media span differs from checkpoint image markers")
-            if span["len"] > 4096:
+            if span["len"] > max_tokens:
                 raise ValueError("GLM image exceeds qualified tower capacity")
             covered.update(range(start, stop))
             starts.append(start - 1)
@@ -174,7 +179,6 @@ def official_tower_arithmetic():
 
 def load_tower(snapshot, dtype="bf16"):
     import torch
-    from safetensors import safe_open
     from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
     from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel
 
@@ -192,6 +196,14 @@ def load_tower(snapshot, dtype="bf16"):
         model = Glm5NextVisionModel(vision)
     finally:
         torch.set_default_dtype(default)
+    return fill_tower(model, snapshot, dtype), config
+
+
+def fill_tower(model, snapshot, dtype):
+    """Fill an official GLM tower from the snapshot's BF16 ``model.visual.*`` tensors."""
+    import torch
+    from safetensors import safe_open
+
     # HF loading casts checkpoint parameters, not canonical FP32 nonpersistent RoPE buffers.
     expected = dict(model.named_parameters())
     for parameter in expected.values():
@@ -214,7 +226,7 @@ def load_tower(snapshot, dtype="bf16"):
         raise ValueError(f"missing GLM tower tensors: {sorted(missing)}")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    return model.cuda().eval(), config
+    return model.cuda().eval()
 
 
 def processor(snapshot):
@@ -254,17 +266,23 @@ def inject_embeddings(embeddings, spans, features):
 
 
 def window_features(args, manifest):
-    import torch
-    from fidelity_windows import canonical
     config = json.loads((args.snapshot / "config.json").read_text())
     validate_spans(manifest, config)
+    identity = snapshot_identity(args.snapshot)
+    return encode_windows(args, manifest, lambda dtype: load_tower(args.snapshot, dtype)[0],
+                          lambda: processor(args.snapshot), identity), identity
+
+
+def encode_windows(args, manifest, load_model, load_processor, identity):
+    """Encode each distinct image once, publish the feature rows if asked, and retire the tower."""
+    import torch
+    from fidelity_windows import canonical
     root = args.media_root or args.windows.parent
     dtype = getattr(args, "tower_dtype", "bf16")
-    identity = snapshot_identity(args.snapshot)
-    model, _ = load_tower(args.snapshot, dtype)
+    model = load_model(dtype)
     features, bindings, entries = {}, {}, []
     try:
-        image_processor = processor(args.snapshot)
+        image_processor = load_processor()
         for window in manifest["windows"]:
             for span in window.get("media", []):
                 binding = (span["grid"], span["fixture"])
@@ -288,4 +306,4 @@ def window_features(args, manifest):
         path = args.media_features_out / "features.json"
         encoded = canonical(index) + b"\n"
         publish_immutable(path, encoded)
-    return features, identity
+    return features

@@ -1,0 +1,434 @@
+{
+ "schema": "cuteafd.glm54.f32-cast-ledger/1",
+ "modeling_sha256": "2d5160fcabc47d26b7e97d932111cf12a40b8d9313cbbb87d2f096cf7063b413",
+ "scope": "text: lines 1-886 (config-independent text path). vision: the tower and the multimodal forward. Training-only loss code after line 1609 is out of scope.",
+ "notes": [
+  "The release runs in BF16. Everything not listed here (projections, residual adds, rotation of attention queries and keys, attention products, experts) is a BF16 operation there and an F32 operation in the reference, with BF16 weights upcast exactly.",
+  "Lines 741 and 760 hold no cast; they are listed because the damp gate and its blend round in BF16 in the release.",
+  "The GLM-5.3 and GLM-5.3-Flash references run in BF16; this one follows the later F32 layer-major references (Mistral Large 4, Ling, Muse-Glimmer)."
+ ],
+ "casts": [
+  {
+   "line": 98,
+   "symbol": "GlmLoopRotaryEmbedding.compute_default_rope_parameters",
+   "expression": "torch.arange(0, dim, 2, dtype=torch.float)",
+   "original": "inv_freq computed in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 107,
+   "symbol": "GlmLoopRotaryEmbedding.forward",
+   "expression": "position_ids[..., None].float()",
+   "original": "angles in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 107,
+   "symbol": "GlmLoopRotaryEmbedding.forward",
+   "expression": "self.inv_freq.to(device=x.device, dtype=torch.float)",
+   "original": "angles in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 113,
+   "symbol": "GlmLoopRotaryEmbedding.forward",
+   "expression": "cos.to(dtype=x.dtype)",
+   "original": "cos and sin rounded to BF16",
+   "reference": "F32: no rounding, x is F32"
+  },
+  {
+   "line": 113,
+   "symbol": "GlmLoopRotaryEmbedding.forward",
+   "expression": "sin.to(dtype=x.dtype)",
+   "original": "cos and sin rounded to BF16",
+   "reference": "F32: no rounding, x is F32"
+  },
+  {
+   "line": 138,
+   "symbol": "GlmLoopIndexerWeightsProjection.forward",
+   "expression": "hidden_states.float()",
+   "original": "head weights projected in F32, result F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 138,
+   "symbol": "GlmLoopIndexerWeightsProjection.forward",
+   "expression": "self.weight.float()",
+   "original": "head weights projected in F32, result F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 145,
+   "symbol": "GlmLoopIndexerLayerNorm.forward",
+   "expression": "hidden_states.float()",
+   "original": "LayerNorm in F32 with F32 weight and bias, eps 1e-6",
+   "reference": "unchanged"
+  },
+  {
+   "line": 145,
+   "symbol": "GlmLoopIndexerLayerNorm.forward",
+   "expression": "self.bias.float()",
+   "original": "LayerNorm in F32 with F32 weight and bias, eps 1e-6",
+   "reference": "unchanged"
+  },
+  {
+   "line": 145,
+   "symbol": "GlmLoopIndexerLayerNorm.forward",
+   "expression": "self.weight.float()",
+   "original": "LayerNorm in F32 with F32 weight and bias, eps 1e-6",
+   "reference": "unchanged"
+  },
+  {
+   "line": 147,
+   "symbol": "GlmLoopIndexerLayerNorm.forward",
+   "expression": "hidden_states_fp32.to(hidden_states.dtype)",
+   "original": "keys rounded to BF16",
+   "reference": "was rounded to BF16 here; F32 in the reference because the input is F32"
+  },
+  {
+   "line": 192,
+   "symbol": "normalized_hadamard",
+   "expression": "hidden_states.float()",
+   "original": "Hadamard butterflies in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 199,
+   "symbol": "normalized_hadamard",
+   "expression": "(values * width**-0.5).to(hidden_states.dtype)",
+   "original": "rounded to BF16 after scaling",
+   "reference": "was rounded to BF16 here; F32 in the reference because the input is F32"
+  },
+  {
+   "line": 229,
+   "symbol": "GlmLoopIndexer.__init__",
+   "expression": "GlmLoopIndexerLayerNorm(self.head_dim, eps=1e-6, dtype=torch.float32)",
+   "original": "k_norm parameters kept in F32 (checkpoint stores BF16)",
+   "reference": "exact upcast"
+  },
+  {
+   "line": 256,
+   "symbol": "GlmLoopIndexer.forward",
+   "expression": "k.transpose(-1, -2).float()",
+   "original": "index scores in F32 from BF16 vectors",
+   "reference": "F32 scores from F32 vectors"
+  },
+  {
+   "line": 256,
+   "symbol": "GlmLoopIndexer.forward",
+   "expression": "q.float()",
+   "original": "index scores in F32 from BF16 vectors",
+   "reference": "F32 scores from F32 vectors"
+  },
+  {
+   "line": 260,
+   "symbol": "GlmLoopIndexer.forward",
+   "expression": "index_scores.topk(min(self.index_topk, index_scores.shape[-1]), dim=-1).indices.to(torch.int32)",
+   "original": "selection cast to int32",
+   "reference": "unchanged; exact ties go to the lower position"
+  },
+  {
+   "line": 292,
+   "symbol": "eager_attention_forward",
+   "expression": "nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32)",
+   "original": "softmax in F32, probabilities rounded to BF16",
+   "reference": "softmax in F32, probabilities stay F32"
+  },
+  {
+   "line": 292,
+   "symbol": "eager_attention_forward",
+   "expression": "nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)",
+   "original": "softmax in F32, probabilities rounded to BF16",
+   "reference": "softmax in F32, probabilities stay F32"
+  },
+  {
+   "line": 421,
+   "symbol": "GlmLoopAttention.forward",
+   "expression": "torch.ones( batch_size, 1, seq_length, key_states.shape[-2], dtype=torch.bool, device=hidden_states.device )",
+   "original": "boolean selection mask",
+   "reference": "unchanged"
+  },
+  {
+   "line": 424,
+   "symbol": "GlmLoopAttention.forward",
+   "expression": "torch.finfo(hidden_states.dtype)",
+   "original": "mask floor finfo(BF16).min",
+   "reference": "finfo(F32).min; both give exactly zero probability"
+  },
+  {
+   "line": 500,
+   "symbol": "GlmLoopExperts.forward",
+   "expression": "current_hidden_states.to(final_hidden_states.dtype)",
+   "original": "expert output (F32 after the F32 route weight) rounded to BF16, then summed in BF16",
+   "reference": "summed in F32"
+  },
+  {
+   "line": 518,
+   "symbol": "GlmLoopTopkRouter.__init__",
+   "expression": "torch.zeros((self.num_experts), dtype=torch.float32)",
+   "original": "routing bias kept in F32 (F32 in the checkpoint)",
+   "reference": "unchanged"
+  },
+  {
+   "line": 524,
+   "symbol": "GlmLoopTopkRouter.forward",
+   "expression": "hidden_states.float()",
+   "original": "router logits in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 524,
+   "symbol": "GlmLoopTopkRouter.forward",
+   "expression": "self.weight.float()",
+   "original": "router logits in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 527,
+   "symbol": "GlmLoopTopkRouter.forward",
+   "expression": "router_logits.float()",
+   "original": "sigmoid in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 531,
+   "symbol": "GlmLoopTopkRouter.forward",
+   "expression": "(topk_weights * self.routed_scaling_factor).float()",
+   "original": "route weights in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 711,
+   "symbol": "GlmLoopTextModel.forward",
+   "expression": "torch.finfo(inputs_embeds.dtype)",
+   "original": "mask floor finfo(BF16).min",
+   "reference": "finfo(F32).min"
+  },
+  {
+   "line": 713,
+   "symbol": "GlmLoopTextModel.forward",
+   "expression": "torch.zeros_like(mask, dtype=inputs_embeds.dtype)",
+   "original": "additive masks in the stream dtype",
+   "reference": "F32"
+  },
+  {
+   "line": 740,
+   "symbol": "GlmLoopTextModel.forward",
+   "expression": "F.rms_norm(cycle_input, (cycle_input.shape[-1],))",
+   "original": "F.rms_norm without eps: computed in F32 with the FP32 epsilon 2^-23, rounded to BF16",
+   "reference": "F32 with the same epsilon, no rounding; checked per device by check_gate_epsilon"
+  },
+  {
+   "line": 741,
+   "symbol": "GlmLoopTextModel.forward",
+   "expression": "torch.sigmoid(self.loop_damp_gates[cycle](gate_input))",
+   "original": "beta = sigmoid(gate): BF16",
+   "reference": "F32"
+  },
+  {
+   "line": 759,
+   "symbol": "GlmLoopTextModel.forward",
+   "expression": "cycle_input.to(hidden_states.device)",
+   "original": "device move only",
+   "reference": "not needed, one device"
+  },
+  {
+   "line": 760,
+   "symbol": "GlmLoopTextModel.forward",
+   "expression": "beta.to(hidden_states.device)",
+   "original": "three BF16 operations, each rounded",
+   "reference": "three F32 operations"
+  },
+  {
+   "line": 760,
+   "symbol": "GlmLoopTextModel.forward",
+   "expression": "cycle_input + beta.to(hidden_states.device) * (hidden_states - cycle_input)",
+   "original": "three BF16 operations, each rounded",
+   "reference": "three F32 operations"
+  },
+  {
+   "line": 882,
+   "symbol": "GlmLoopRMSNorm.forward",
+   "expression": "hidden_states.to(torch.float32)",
+   "original": "RMSNorm statistics in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 885,
+   "symbol": "GlmLoopRMSNorm.forward",
+   "expression": "hidden_states.to(input_dtype)",
+   "original": "normalised values rounded to BF16, then multiplied by the BF16 weight",
+   "reference": "was rounded to BF16 here; F32 in the reference because the input is F32; weight upcast exactly"
+  }
+ ],
+ "vision_casts": [
+  {
+   "line": 923,
+   "symbol": "apply_rotary_pos_emb_vision",
+   "expression": "k.float()",
+   "original": "tower rotation in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 923,
+   "symbol": "apply_rotary_pos_emb_vision",
+   "expression": "q.float()",
+   "original": "tower rotation in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 924,
+   "symbol": "apply_rotary_pos_emb_vision",
+   "expression": "cos.unsqueeze(-2).float()",
+   "original": "tower rotation in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 924,
+   "symbol": "apply_rotary_pos_emb_vision",
+   "expression": "sin.unsqueeze(-2).float()",
+   "original": "tower rotation in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 927,
+   "symbol": "apply_rotary_pos_emb_vision",
+   "expression": "q_embed.to(orig_q_dtype)",
+   "original": "rotated queries and keys rounded to BF16",
+   "reference": "BF16 like the release (--tower-dtype fp32: F32)"
+  },
+  {
+   "line": 928,
+   "symbol": "apply_rotary_pos_emb_vision",
+   "expression": "k_embed.to(orig_k_dtype)",
+   "original": "rotated queries and keys rounded to BF16",
+   "reference": "BF16 like the release (--tower-dtype fp32: F32)"
+  },
+  {
+   "line": 1106,
+   "symbol": "GlmLoopVisionPatchEmbed.forward",
+   "expression": "hidden_states.to(dtype=target_dtype)",
+   "original": "pixels cast to the tower's dtype",
+   "reference": "BF16 like the release (--tower-dtype fp32: F32)"
+  },
+  {
+   "line": 1146,
+   "symbol": "GlmLoopVisionRotaryEmbedding.compute_axial_rope_parameters",
+   "expression": "torch.arange(0, spatial_dim, 2, dtype=torch.float)",
+   "original": "tower angles in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1151,
+   "symbol": "GlmLoopVisionRotaryEmbedding.forward",
+   "expression": "position_ids[..., None].float()",
+   "original": "tower angles in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1151,
+   "symbol": "GlmLoopVisionRotaryEmbedding.forward",
+   "expression": "self.inv_freq.to(device=x.device, dtype=torch.float)",
+   "original": "tower angles in F32",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1367,
+   "symbol": "GlmLoopModel.get_rope_index",
+   "expression": "torch.zeros( 3, input_ids.shape[0], input_ids.shape[1], dtype=input_ids.dtype, device=input_ids.device, )",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1412,
+   "symbol": "GlmLoopModel.get_rope_index",
+   "expression": "llm_positions.to(position_ids.device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1414,
+   "symbol": "GlmLoopModel.get_rope_index",
+   "expression": "llm_positions.to(position_ids.device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1428,
+   "symbol": "GlmLoopModel.get_video_features",
+   "expression": "pixel_values_videos.type(self.visual.dtype)",
+   "original": "video only",
+   "reference": "not used, video is refused"
+  },
+  {
+   "line": 1452,
+   "symbol": "GlmLoopModel.get_image_features",
+   "expression": "pixel_values.type(self.visual.dtype)",
+   "original": "pixels cast to the tower's dtype",
+   "reference": "BF16 like the release (--tower-dtype fp32: F32)"
+  },
+  {
+   "line": 1473,
+   "symbol": "GlmLoopModel.get_placeholder_mask",
+   "expression": "torch.full((), self.config.image_token_id, dtype=torch.long, device=device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1477,
+   "symbol": "GlmLoopModel.get_placeholder_mask",
+   "expression": "torch.full((), self.config.video_start_token_id, dtype=torch.long, device=device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1481,
+   "symbol": "GlmLoopModel.get_placeholder_mask",
+   "expression": "torch.full((), self.config.video_end_token_id, dtype=torch.long, device=device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1496,
+   "symbol": "GlmLoopModel.get_placeholder_mask",
+   "expression": "special_image_mask.unsqueeze(-1).to(device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1504,
+   "symbol": "GlmLoopModel.get_placeholder_mask",
+   "expression": "special_video_mask.unsqueeze(-1).to(device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1551,
+   "symbol": "GlmLoopModel.compute_3d_position_ids",
+   "expression": "position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1554,
+   "symbol": "GlmLoopModel.compute_3d_position_ids",
+   "expression": "position_ids.view(1, 1, -1).expand(3, batch_size, -1).to(inputs_embeds.device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1556,
+   "symbol": "GlmLoopModel.compute_3d_position_ids",
+   "expression": "delta.to(device=inputs_embeds.device)",
+   "original": "integer positions, masks or device moves",
+   "reference": "unchanged"
+  },
+  {
+   "line": 1604,
+   "symbol": "GlmLoopModel.forward",
+   "expression": "torch.cat(image_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)",
+   "original": "image rows cast to the stream's dtype",
+   "reference": "upcast exactly into the F32 stream"
+  }
+ ]
+}
