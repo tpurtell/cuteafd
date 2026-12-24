@@ -2550,6 +2550,33 @@ mod tests {
         assert!(!mimo.contains("pub enum StepFailure"));
     }
 
+    /// GLM-5.4 runs under the shared scheduler: its backend has one guard, and every use of the engine goes through it.
+    #[test]
+    fn glm54_steps_and_their_teardown_use_the_shared_boundary() {
+        let source = crate::shared::source_paths::read_family_source("glm54", "backend.rs");
+        let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let body = |name: &str| {
+            let start = source.find(&format!("fn {name}")).unwrap_or_else(|| panic!("no {name}"));
+            &source[start..start + source[start..].find("\n    }").unwrap()]
+        };
+        let guard = body("guarded<T>(");
+        assert!(shared_submission_entrypoint(guard) && guard.contains("|| self.check_live(), || { self.terminate(); Ok(()) }"));
+        assert!(!shared_submission_entrypoint(&guard.replace("crate::shared::experts::rtx::pair::submit(", "backend.run(")));
+        assert_eq!(source.matches("pair::submit").count(), 1, "a second boundary");
+        // What queues work on the engine, and the function that it is in.
+        for (call, within) in [("prefill::run(", "prefill_within("), ("self.engine.run(&frame", "step("), ("self.engine.drain()", "first_step(")] {
+            assert_eq!(source.matches(call).count(), 1, "{call}");
+            let body = body(within);
+            assert!(body.find("self.guarded(|").unwrap() < body.find(call).unwrap(), "{within} bypasses the shared boundary");
+        }
+        for owner in ["self.failed.get()", "exchange.halves.require_live()?", "pair.routes.require_live()?", "drafter.common.require_live()?"] {
+            assert!(body("check_live(").contains(owner), "{owner}");
+        }
+        for owner in ["&pair.routes as &dyn TerminalOwner", "&drafter.common as &dyn TerminalOwner", "self.engine.stop("] {
+            assert!(body("terminate(").contains(owner), "{owner}");
+        }
+    }
+
     #[test]
     fn packed_routes_fit_aligned_exchange_for_every_short_shape() {
         for topk in [6, 8, 10] {

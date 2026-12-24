@@ -168,6 +168,13 @@ impl<'a> GlmDrafter<'a> {
     }
 }
 
+/// An engine's terminal path owns the waits of a GPU1 drafter's bridge like its own.
+impl crate::shared::peer_split::TerminalOwner for GlmDrafter<'_> {
+    fn publish_abort(&self) -> Result<()> { GlmDrafter::publish_abort(self) }
+    fn drain_terminal(&self) -> Result<()> { self.synchronize() }
+    fn finish_terminal(&self, drained: bool) { GlmDrafter::finish_terminal(self, drained) }
+}
+
 impl crate::shared::speculation::dflash::ReplayDrafter for GlmDrafter<'_> {
     fn block(&self) -> usize { self.cfg.block }
     fn sequences(&self) -> usize { self.max_batch_sequences() }
