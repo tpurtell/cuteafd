@@ -386,7 +386,9 @@
     "--role",
     "coordinator",
     "--codebook",
-    "fitq"
+    "fitq",
+    "--fitq-q-a8",
+    "--fitq-a8-decode"
    ]
   ],
   [

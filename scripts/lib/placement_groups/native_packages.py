@@ -51,8 +51,8 @@ def _exl3(package, geometry, args, output):
             stack.enter_context(patch.object(module, "_trellis256_execution_lut",
                 lambda device, codebook, fn=original: fn(torch.device("cpu"), codebook)))
         for profile, rows, suffix, width, experts, topk, dtype, bits, kwargs in exl3_variants(package, geometry, args):
-            export(output / profile / f"m{rows}{suffix}", width, experts, rows, bits, "auto", topk, dtype,
-                   **kwargs)
+            export(output / profile / f"m{rows}{suffix}", width, experts, rows, bits,
+                   kwargs.pop("routing", "auto"), topk, dtype, **kwargs)
     return {path.relative_to(output).as_posix(): path.read_bytes()
             for path in output.rglob("v41_exl3*.json")}
 
@@ -64,6 +64,13 @@ def exl3_variants(package, geometry, args):
     codebook = args.get("--codebook", "mcg")
     package.check_codebook(geometry, codebook, bits=bits, role=role)
     capacities = package.package_capacities(geometry, args["--capacities"])
+    q_a8 = "--fitq-q-a8" in args
+    decode = "--fitq-a8-decode" in args
+    if q_a8 and not package.fitq_q(codebook, bits):
+        raise ValueError("--fitq-q-a8 requires a FITQ Q pair")
+    if decode and (codebook != "fitq" or geometry not in package.FITQ_A8_DECODE_GEOMETRIES
+                   or bits not in package.FITQ_A8_DECODE_PAIRS):
+        raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair")
     compute = (12, 0)
     for profile, width, experts, topk, dtype, _ in package.profiles_for_role(role, geometry):
         for rows in capacities:
@@ -108,7 +115,17 @@ def exl3_variants(package, geometry, args):
             if codebook != "fitq":
                 variants.extend(("-" + name, options | extra) for name, extra in
                                 package.decode_schedule_variants(geometry, role, profile, rows))
-            if (not package.fitq_q(codebook, bits)
+            if q_a8 and rows > 128:
+                a8 = dict(
+                    compile_only=True, hidden=options["hidden"], codebook=codebook, swiglu_limit=limit,
+                    warp_specialized=True, route_block=64, ws_dynamic_tiles=True, activations="a8",
+                    broadcast_suh=True, fitq_q_geometry=geometry)
+                if "activation" in options:
+                    a8["activation"] = options["activation"]
+                if options.get("activation") in package.UNGATED_ACTIVATIONS:
+                    a8["routing"] = "packed"
+                variants.append(("-a8", a8))
+            elif ((not package.fitq_q(codebook, bits) or q_a8)
                     and package.fitq_ws_a8_export(role, profile, codebook, False, default)):
                 variants.append(("-a8", package.fitq_ws_a8_options(
                     role, default, geometry=geometry, width=width, capacity=rows, bits=bits)))
@@ -117,14 +134,31 @@ def exl3_variants(package, geometry, args):
                     default, geometry=geometry, role=role, width=width, capacity=rows)))
             for suffix, kwargs in variants:
                 yield profile, rows, suffix, width, experts, topk, dtype, bits, kwargs
+        if decode:
+            for rows in package.FITQ_A8_DECODE_CAPACITIES:
+                options = dict(compile_only=True, **package.a8_decode_options(geometry, width, bits))
+                yield profile, rows, "-a8-decode", width, experts, topk, dtype, bits, options
+
+
+def package_options(context):
+    fp8 = context["exporter"] == "package_fp8_moe_aot.py"
+    flags = () if fp8 else ("--fitq-q-a8", "--fitq-a8-decode")
+    values = {"--role", "--geometry", "--capacities", *(("--layouts",) if fp8 else ("--bits", "--codebook"))}
+    args = iter(context["args"])
+    options = {}
+    for key in args:
+        if key in options or key not in values and key not in flags:
+            raise ValueError(f"unsupported or duplicate coordinator package option: {key}")
+        value = True if key in flags else next(args, None)
+        if value is None or (key in values and value.startswith("--")):
+            raise ValueError(f"missing coordinator package value: {key}")
+        options[key] = value
+    if options.get("--role") != "coordinator":
+        raise ValueError("expected coordinator package arguments")
+    return options
 
 
 def export(module, context, output):
-    args = context["args"]
-    options = dict(zip(args[::2], args[1::2], strict=True))
-    if options["--role"] != "coordinator" or 2 * len(options) != len(args):
-        raise ValueError("expected coordinator package arguments")
+    options = package_options(context)
     fp8 = context["exporter"] == "package_fp8_moe_aot.py"
-    if options.keys() - {"--role", "--geometry", "--capacities", *(("--layouts",) if fp8 else ("--bits", "--codebook"))}:
-        raise ValueError("unsupported coordinator package option")
     return (_fp8 if fp8 else _exl3)(module, options["--geometry"], options, output)
