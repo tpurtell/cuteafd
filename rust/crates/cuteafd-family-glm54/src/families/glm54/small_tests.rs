@@ -5,6 +5,7 @@ use super::{
     host_cache_tests::{came_from, leave, on_card, Cache as HostCache, Forgetful, From, Lost},
     memory::row_bytes,
     prefix::{Placement, Prefix},
+    record_tests::{self, KEY},
     schedule::{Buf, Op},
     tables::Span,
     weights::{Loaded, Weights},
@@ -26,13 +27,13 @@ use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, ffi::c_void,
 
 const UNIT: usize = 1024;
 const DECODE: usize = 64;
-const PAGE: usize = 64;
+pub(super) const PAGE: usize = 64;
 /// Error of a layer that starts from the reference's state. Rough: the shares find the known mistakes, this the others.
 const LIMIT: f64 = 0.1;
 
 fn f32s(bytes: &[u8]) -> Vec<f32> { bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() }
 fn i32s(bytes: &[u8]) -> Vec<i32> { bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect() }
-fn from_bf16(bytes: &[u8]) -> Vec<f32> { bytes.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect() }
+pub(super) fn from_bf16(bytes: &[u8]) -> Vec<f32> { bytes.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect() }
 
 /// Nearest BF16, ties to even.
 fn to_bf16(values: &[f32]) -> Vec<u8> {
@@ -43,7 +44,7 @@ fn to_bf16(values: &[f32]) -> Vec<u8> {
     }).collect()
 }
 
-fn e4m3(byte: u8) -> f32 {
+pub(super) fn e4m3(byte: u8) -> f32 {
     let (exponent, fraction) = (i32::from(byte >> 3 & 15), f32::from(byte & 7));
     let size = if exponent == 0 { fraction / 8.0 * 2f32.powi(-6) } else { (1.0 + fraction / 8.0) * 2f32.powi(exponent - 7) };
     if byte & 0x80 == 0 { size } else { -size }
@@ -312,8 +313,8 @@ fn save(folder: &Path, name: &str, run: &Run) -> Result<()> {
 
 /// Every layer alone against the reference, and against the reference with one planted mistake at a time.
 struct Check {
-    /// Where the rows go that are checked, as `alone.{state}.f32`.
-    saved: PathBuf,
+    /// Where the rows go that are checked, as `alone.{state}.f32`; without it they are not kept.
+    saved: Option<PathBuf>,
     reference: Reference,
     /// The same layers with keys and values from BMS records. 4 bits a value change the first layer's output by 0.11, whether
     /// the engine is right or not, so the size of its error is taken from these.
@@ -325,7 +326,7 @@ struct Check {
 }
 
 impl Check {
-    fn open(folder: &Path, saved: PathBuf) -> Result<Self> {
+    fn open(folder: &Path, saved: Option<PathBuf>) -> Result<Self> {
         // They are calculated after the reference. Until they are there, only the size of the errors is checked.
         let planted = folder.join("single");
         let entries = if planted.exists() { std::fs::read_dir(&planted)?.collect::<Vec<_>>() } else { Vec::new() };
@@ -353,10 +354,12 @@ impl Check {
     }
 
     fn add(&mut self, state: &str, rows: Range<usize>, found: &[f32], hidden: usize) -> Result<()> {
-        let file = File::options().create(true).truncate(rows.start == 0).write(true).open(self.saved.join(format!("alone.{state}.f32")))?;
-        let bytes = found.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
-        ensure!(file.metadata()?.len() == (rows.start * hidden * 4) as u64, "{state}: the rows before {} are not saved", rows.start);
-        file.write_all_at(&bytes, (rows.start * hidden * 4) as u64)?;
+        if let Some(saved) = &self.saved {
+            let file = File::options().create(true).truncate(rows.start == 0).write(true).open(saved.join(format!("alone.{state}.f32")))?;
+            let bytes = found.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+            ensure!(file.metadata()?.len() == (rows.start * hidden * 4) as u64, "{state}: the rows before {} are not saved", rows.start);
+            file.write_all_at(&bytes, (rows.start * hidden * 4) as u64)?;
+        }
         let wanted = self.reference.states(state, rows.clone())?;
         let read = self.records.as_ref().map(|records| records.states(state, rows.clone())).transpose()?;
         self.errors.entry(state.to_owned()).or_default().add(found, read.as_ref().unwrap_or(&wanted), hidden);
@@ -418,6 +421,14 @@ struct Model<'a> {
     exchanges: Option<(&'a Fixture, &'a NativeLibrary)>,
     /// By slot, the pages that a prefix cache has given it.
     placed: BTreeMap<usize, Vec<u32>>,
+}
+
+impl<'a> Model<'a> {
+    /// On one card.
+    fn new(engine: Engine<'a>) -> Result<Self> {
+        let window = engine.window_pool(4)?;
+        Ok(Self { layers: engine.lists.decode.layers.len(), engine, window, exchanges: None, placed: BTreeMap::new() })
+    }
 }
 
 impl Model<'_> {
@@ -666,6 +677,60 @@ impl Model<'_> {
             read(gpu, format!("window row {position}, bank {bank}"), view(gpus[gpu].cache.bank(bank)?, at, record)?)?;
         }
         Ok(out)
+    }
+
+    /// Each layer from the reference's state, for all rows in slot 0.
+    fn all_alone(&mut self, prompt: &Prompt, check: &mut Check) -> Result<()> {
+        let total = prompt.tokens.len();
+        self.engine.poison(poisoned())?;
+        (0..total).step_by(prompt.unit).try_for_each(|start| self.layers_alone(0, start..total.min(start + prompt.unit), prompt, check, false))
+    }
+
+    /// The pages with the keys of a sequence of `len` rows, and the place of each in its bank. `first`: only of the first layer, whose
+    /// input is the same in every run. Otherwise of all layers, and the window's as well; all of them depend on the KV format unless
+    /// every layer starts from the reference. The pages are those of one card.
+    fn key_pages(&self, slot: usize, len: usize, first: bool) -> Result<BTreeMap<KeyPage, usize>> {
+        let (layout, history) = (&self.engine.gpus[0].cache.layout, self.pages(slot));
+        let mut found = BTreeMap::new();
+        for bank in 0..if first { 1 } else { layout.banks } {
+            for page in 0..len.div_ceil(PAGE) { found.insert(KeyPage { bank, second: false, page }, history[page] as usize); }
+        }
+        if first { return Ok(found); }
+        for bank in layout.looped.clone() {
+            for page in len.saturating_sub(127) / PAGE..len.div_ceil(PAGE) {
+                let place = self.window.slot(slot, 0, page * PAGE)?.context("a window page on another card")? as usize / PAGE;
+                found.insert(KeyPage { bank, second: true, page }, place);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Page `place` of a bank in which every page has the size of `kv`.
+    fn key_page(&self, kv: Kv, bank: usize, place: usize) -> Result<Vec<u8>> {
+        let (gpu, size) = (&self.engine.gpus[0], kv.page_bytes(self.engine.cfg.qk_rope_head_dim, PAGE));
+        let mut bytes = vec![0; size];
+        gpu.stream.copy_d2h(&mut bytes, view(gpu.cache.bank(bank)?, place * size, size)?)?;
+        Ok(bytes)
+    }
+
+    /// The keys of a sequence of `len` rows, from an engine that keeps them in BF16: what every other format has to encode.
+    fn keys(&self, slot: usize, len: usize, first: bool) -> Result<Keys> {
+        ensure!(self.engine.cfg.kv_cache == Kv::Bf16, "keys from {} records", self.engine.cfg.kv_cache);
+        self.key_pages(slot, len, first)?.into_iter()
+            .map(|(at, place)| Ok((at, from_bf16(&self.key_page(Kv::Bf16, at.bank, place)?[..PAGE.min(len - at.page * PAGE) * KEY * 2])))).collect()
+    }
+
+    /// The bytes on the card are records of `asked`, the format that the test wants from the engine, with these keys. No other format
+    /// would pass. What the engine itself says about its format is not used.
+    fn stores(&self, asked: Kv, slot: usize, len: usize, first: bool, keys: &Keys) -> Result<()> {
+        let places = self.key_pages(slot, len, first)?;
+        ensure!(places.keys().eq(keys.keys()), "keys of other pages");
+        let found = record_tests::only(asked, |kv| places.iter().map(|(at, &place)| Ok((format!("{at:?}"), self.key_page(kv, at.bank, place)?, keys[at].as_slice()))).collect());
+        // The stand-in writes no records.
+        if rehearsal() { ensure!(found.is_err(), "records without a card"); return Ok(()); }
+        found?;
+        println!("{} pages hold {asked} records, and pass as no other format", places.len());
+        Ok(())
     }
 
     /// The places of a history page, on the card that has it.
@@ -1084,6 +1149,13 @@ impl Model<'_> {
     }
 }
 
+/// A page of records: of a physical layer, from the first or the `second` pass, and which one of the sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct KeyPage { bank: usize, second: bool, page: usize }
+
+/// The keys in each page as BF16 records keep them, [`KEY`] values a row.
+type Keys = BTreeMap<KeyPage, Vec<f32>>;
+
 /// What a request finds that goes on from a snapshot nobody has copied completely.
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -1154,7 +1226,7 @@ pub(super) fn matches_reference(part: &str, formats: &[Kv], prompt: impl Fn(&Ref
     let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
     let compared = folder.join(part);
-    let check = Check::open(&compared, saved(part, Kv::Bf16)?)?;
+    let mut check = Check::open(&compared, None)?;
     check.complete()?;
     if formats.iter().any(|kv| kv.is_bms()) { bms_records(&compared, true)?; }
     let prompt = prompt(&check.reference)?;
@@ -1174,11 +1246,17 @@ pub(super) fn matches_reference(part: &str, formats: &[Kv], prompt: impl Fn(&Ref
     ensure!(failed.is_empty(), "{} programs do not load on this card: {failed:#?}", failed.len());
     let devices = [Device { library: &library, id: 0 }];
     let mut faults = unloadable(&programs, rest);
+    let keys = {
+        let catalog = catalog(Kv::Bf16)?;
+        let mut model = Model::new(engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?)?;
+        model.all_alone(&prompt, &mut check)?;
+        model.keys(0, prompt.tokens.len(), false)?
+    };
     for &kv in formats {
         println!("== {kv} KV");
         let catalog = catalog(kv)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
-        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
+        faults.extend(compare(engine, kv, &keys, &compared, &prompt, saved(part, kv)?)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
     }
     conclude(faults)
 }
@@ -1322,7 +1400,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
 #[test]
 #[ignore = "requires what the first test does, CUTEAFD_GLM54_WORK and two CUDA GPUs"]
 fn two_cards_go_on_from_a_snapshot() -> Result<()> {
-    on_cards(2, 8192, &[Kv::Fp8, Kv::Bf16], |model, prompt| {
+    on_cards(2, 8192, &[Kv::Fp8, Kv::Bf16], |_, model, prompt| {
         model.record_graphs()?;
         // One format is enough for the graphs of another page table. Both cards wait for this test.
         if model.engine.cfg.kv_cache == Kv::Fp8 { model.graphs_follow_the_page_table(&prompt.repeated(4400))?; }
@@ -1334,7 +1412,7 @@ fn two_cards_go_on_from_a_snapshot() -> Result<()> {
 #[test]
 #[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
 fn graphs_follow_the_page_table() -> Result<()> {
-    on_cards(1, 8192, &[Kv::Fp8, Kv::Bf16], |model, prompt| model.graphs_follow_the_page_table(&prompt.repeated(4400)))
+    on_cards(1, 8192, &[Kv::Fp8, Kv::Bf16], |_, model, prompt| model.graphs_follow_the_page_table(&prompt.repeated(4400)))
 }
 
 /// A request that goes on from a snapshot in main memory, through the prefix cache of the server, in every KV format that it takes:
@@ -1343,6 +1421,31 @@ fn graphs_follow_the_page_table() -> Result<()> {
 #[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
 fn a_snapshot_comes_back_from_main_memory() -> Result<()> {
     on_cards(1, 4096, &[Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8, Kv::I4m, Kv::I4mRopeI8], comes_back)
+}
+
+/// The first layer's records are those of the format that was asked for, and no other format's: from prefill units and from decode
+/// steps, in full pages and in an open one.
+#[test]
+#[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
+fn every_format_stores_its_own_records() -> Result<()> {
+    let mut keys = None;
+    ensure!(record_tests::FORMATS[0] == Kv::Bf16, "the other formats are compared with BF16");
+    on_cards(1, 4096, &record_tests::FORMATS, |kv, model, prompt| {
+        let (slot, len) = (1, prompt.tokens.len());
+        model.prefilled(slot, len - DECODE, prompt)?;
+        model.decode(slot, len - DECODE, &prompt.tokens[len - DECODE..], DECODE, prompt)?;
+        if kv == Kv::Bf16 { keys = Some(model.keys(slot, len, true)?); }
+        let keys = keys.as_ref().context("no keys")?;
+        model.stores(kv, slot, len, true, keys)?;
+        if rehearsal() { return Ok(()); }
+        // An engine that was asked for another format and has this one is refused by the same check.
+        for asked in record_tests::FORMATS.into_iter().filter(|&asked| asked != kv) {
+            let error = format!("{:#}", model.stores(asked, slot, len, true, keys).err().with_context(|| format!("{kv} records instead of {asked} are not noticed"))?);
+            ensure!(error.contains(&format!("these are no {asked} records")), "{error}");
+            println!("  asked for {asked}: {error}");
+        }
+        Ok(())
+    })
 }
 
 /// The same on two cards, where every part lies on one of them. A format has the same places there as on one card, so two are enough.
@@ -1354,8 +1457,7 @@ fn two_cards_get_a_snapshot_back_from_main_memory() -> Result<()> {
 
 /// Every format has the same copies to wait for, and all but those with open pages have the same parts, so not each of them makes all
 /// mistakes.
-fn comes_back(model: &mut Model<'_>, prompt: &Prompt) -> Result<()> {
-    let kv = model.engine.cfg.kv_cache;
+fn comes_back(kv: Kv, model: &mut Model<'_>, prompt: &Prompt) -> Result<()> {
     for (at, waits, faults) in [(1000, kv == Kv::Fp8, false), (2100, false, matches!(kv, Kv::Fp8 | Kv::I4m))] {
         println!("from a snapshot at row {at}");
         let prompt = Prompt { unit: prompt.unit, ..Prompt::text(prompt.tokens[..at + 200].to_vec()) };
@@ -1366,7 +1468,7 @@ fn comes_back(model: &mut Model<'_>, prompt: &Prompt) -> Result<()> {
 
 /// The small model with the 6-bit core for `context` rows, once with each of `formats`, and a request with snapshots at rows 1,000
 /// and 2,100.
-fn on_cards(gpus: usize, context: usize, formats: &[Kv], run: impl Fn(&mut Model<'_>, &Prompt) -> Result<()>) -> Result<()> {
+fn on_cards(gpus: usize, context: usize, formats: &[Kv], mut run: impl FnMut(Kv, &mut Model<'_>, &Prompt) -> Result<()>) -> Result<()> {
     let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     let [encoded, _] = packages(&cfg, &folder)?;
@@ -1386,9 +1488,8 @@ fn on_cards(gpus: usize, context: usize, formats: &[Kv], run: impl Fn(&mut Model
         println!("== {kv} KV");
         let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, &view)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &view, &core, &shape, precision)?;
-        let window = engine.window_pool(4)?;
-        let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)), placed: BTreeMap::new() };
-        run(&mut model, &prompt).with_context(|| format!("{kv} KV"))?;
+        let mut model = Model { exchanges: fixture.as_ref().map(|fixture| (fixture, &library)), ..Model::new(engine)? };
+        run(kv, &mut model, &prompt).with_context(|| format!("{kv} KV"))?;
         model.finish()?;
         println!("  {:.0?}", started.elapsed());
     }
@@ -1496,15 +1597,17 @@ fn engine<'a>(devices: &[Device<'a>], programs: &'a Programs<'a>, manifest: &Val
     Engine::new(programs, cfg.clone(), parts, plan, &(0..=13).collect::<Vec<_>>())
 }
 
-/// Of the file that `mini_bms.py` has made for these tests.
+/// Of the file that `mini_bms.py` has made for these tests. Its description says in which environment it makes exactly this one.
 const BMS_RECORDS: &str = "4a5940877c7b57ef29cefc74b427517e363c8815e72871f86d7ce8f80c4b568e";
 
-/// Every layer of the reference with i4m records. i4m:i8 differs from it by less than the engine does. `check`: whether to
+/// Every layer of the reference with i4m records. i4m:i8 differs from it by less than the engine does, so it serves both, and
+/// [`Model::stores`] tells which of them the engine has. `check`: whether to
 /// read the whole file and compare it with [`BMS_RECORDS`].
 fn bms_records(folder: &Path, check: bool) -> Result<Reference> {
     let path = folder.join("i4m.safetensors");
     ensure!(path.exists(), "{} is missing: the reference with i4m records, which BMS formats are compared with. \
-        python/reference/families/glm54/mini_bms.py --mini {} makes it", path.display(), folder.display());
+        python/reference/families/glm54/mini_bms.py --mini {} makes it, and says where it is kept and in which environment it gets the right bytes",
+        path.display(), folder.display());
     if check {
         let mut hash = Sha256::new();
         std::io::copy(&mut File::open(&path)?, &mut hash)?;
@@ -1528,24 +1631,21 @@ fn a_missing_or_other_reference_with_bms_records_is_named() -> Result<()> {
 /// The planted mistake that [`Model::layers_alone`] can make.
 const SHIFTED: &str = "window-shifted-by-one-without-the-row-itself";
 
-/// Runs every layer alone and the whole model, and returns what the engine gets wrong. `shares`: whether those of the planted
+/// Runs every layer alone and the whole model, and returns what the engine gets wrong. `keys`: what the records of the KV format
+/// that was `asked` for must hold after every layer has run alone. `shares`: whether those of the planted
 /// mistakes judge, or are only printed.
-fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
+fn compare(engine: Engine<'_>, asked: Kv, keys: &Keys, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
-    let window = engine.window_pool(4)?;
-    let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: None, placed: BTreeMap::new() };
+    let mut model = Model::new(engine)?;
     assert_eq!(model.layers, 13);
 
-    let mut check = Check::open(folder, saved)?;
-    if cfg.kv_cache.is_bms() { check.records = Some(bms_records(folder, false)?); }
+    let mut check = Check::open(folder, Some(saved.clone()))?;
+    if asked.is_bms() { check.records = Some(bms_records(folder, false)?); }
     let reference = Reference::open(&folder.join("reference.safetensors"))?;
     let total = prompt.tokens.len();
 
-    // Each layer from the reference's state.
-    model.engine.poison(poisoned())?;
-    for start in (0..total).step_by(prompt.unit) {
-        model.layers_alone(0, start..total.min(start + prompt.unit), prompt, &mut check, false)?;
-    }
+    model.all_alone(prompt, &mut check)?;
+    let stored = model.stores(asked, 0, total, false, keys);
     println!("each layer alone (all rows, worst row):");
     for (name, error) in &check.errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
     println!("share of each planted mistake:");
@@ -1553,13 +1653,14 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
 
     let run = model.whole(prompt)?;
     if !cfg.kv_cache.is_bms() { model.whole_as_graphs(&run, prompt)?; }
-    save(&check.saved, "whole", &run)?;
+    save(&saved, "whole", &run)?;
     let mut faults = check.faults();
+    faults.extend(stored.err().map(|error| format!("{error:#}")));
     if check.mistakes.iter().any(|(name, _)| name == SHIFTED) {
         // The same once more, but the engine makes this mistake.
-        let folder_of_it = check.saved.join("shifted");
+        let folder_of_it = saved.join("shifted");
         std::fs::create_dir_all(&folder_of_it)?;
-        let mut planted = Check::open(folder, folder_of_it)?;
+        let mut planted = Check::open(folder, Some(folder_of_it))?;
         planted.mistakes.retain(|(name, _)| name == SHIFTED);
         model.engine.poison(poisoned())?;
         model.window.release(0)?;
@@ -1631,7 +1732,7 @@ fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
     // Exactly half of the rows with the mistake.
     let half = [&sum(&mistaken, &rounding)[..4096], &sum(&wanted, &rounding)[4096..]].concat();
     for (found, faults) in [(sum(&wanted, &rounding), 0), (outlier, 0), (half, 1), (sum(&mistaken, &rounding), 1), (values(4, 1.0), 1)] {
-        let mut check = Check::open(dir.path(), tempfile::tempdir_in(dir.path())?.keep())?;
+        let mut check = Check::open(dir.path(), None)?;
         // In two parts, as units come.
         for rows in [0..1, 1..4] { check.add("hidden.03", rows.clone(), &found[rows.start * 2048..rows.end * 2048], 2048)?; }
         let found = check.faults();

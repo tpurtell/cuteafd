@@ -34,4 +34,6 @@ mod media_tests;
 #[cfg(test)]
 mod prefix_points_tests;
 #[cfg(test)]
+mod record_tests;
+#[cfg(test)]
 mod small_tests;

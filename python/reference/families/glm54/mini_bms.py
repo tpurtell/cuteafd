@@ -9,6 +9,13 @@ the records moves some values to the next step: FP32 and BF16 differ by 0.043 in
 
 Reads --mini, writes i4m.safetensors into it: hidden.NN and raw.NN as in reference.safetensors. With --engine, a folder
 with the rows of a card run (alone.<state>.f32), it also prints how far the engine is from them.
+
+The engine's test takes one file only, by its SHA-256 (BMS_RECORDS in cuteafd-family-glm54's small_tests.rs). It is kept
+next to the reference that it belongs to, in the folder of #1211's small model (CUTEAFD_GLM54_SMALL of the card tests):
+work/data/2026/12/24/glm54-mini/i4m.safetensors under the PeerSwarm state on raptor. Made anew, it is the same file bit for
+bit on raptor (x86-64 with AVX-512, Ryzen Threadripper 9970X) in the image cuteafd-coordinator-dev (PyTorch
+2.12.0a0+5aff3928d8.nv26.05) with OMP_NUM_THREADS=8, no GPU, transformers 253bd4a7 and USE_HUB_KERNELS=0. Another CPU,
+PyTorch or thread count may round differently: its file is as good a reference, but the test needs its SHA-256 then.
 """
 from __future__ import annotations
 
@@ -75,7 +82,7 @@ def main():
         family = Family(args.mini / "checkpoint", "cpu")
         family.configure()
         source = mini.run(family, tokens)
-        # Another type of CPU rounds a little differently.
+        # Whether this is the same model. Another type of CPU rounds a little differently, and then the file has another SHA-256.
         off = max(mini.relative(value, plain[name])[0] for name, value in source.states().items())
         if off > 0.001:
             raise ValueError(f"this is not the model of reference.safetensors: {off}")
