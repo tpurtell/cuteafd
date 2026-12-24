@@ -662,7 +662,7 @@ fn assert_glm54_plans(programs: &std::path::Path) {
                 layout: Some(LayoutOptions {
                     rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus],
                     host_memory: Some(SimulatedHost::raptor().host_ram), workspace_manifest: Some(programs.to_owned()),
-                    glm5_drafter_snapshot: Some(drafter.clone()), ..Default::default() }),
+                    glm5_drafter_snapshot: Some(drafter.clone()), expert_usage: true, ..Default::default() }),
                 ..Default::default() }).unwrap_or_else(|error| panic!("{label} GPUs={gpus} Sparks={ranks}: {error:#}"));
             let layout = format!("{label} GPUs={gpus} Sparks={ranks}: {:?}", report.hints);
             // The 4-bit package needs more than one card and two Sparks.

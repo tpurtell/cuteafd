@@ -23,7 +23,7 @@ use crate::shared::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_engine::media::MediaChunk;
-use cuteafd_ffi::{expert_usage::UsagePhase, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_ffi::{expert_usage::{ExpertUsage, UsagePhase, UsageStorage}, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{DenseCard, GlmLoopConfig, LayerPlan};
 use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind};
@@ -41,6 +41,8 @@ pub struct Rows {
 #[derive(Default)]
 pub struct Job {
     pub decode: bool,
+    /// Not a request's, so its routes are not counted.
+    pub warm_up: bool,
     pub tokens: Vec<u32>,
     /// Image rows, which replace the rows of their placeholder tokens.
     pub media: MediaChunk,
@@ -52,6 +54,10 @@ pub struct Job {
     pub origins: Option<Arc<ReplyOrigins>>,
     /// The expert call the Sparks work on.
     pub sent: Option<WaveTicket>,
+}
+
+impl Job {
+    fn phase(&self) -> UsagePhase { if self.decode { UsagePhase::Decode } else { UsagePhase::Prefill } }
 }
 
 /// The experts on the cards.
@@ -78,6 +84,8 @@ pub struct Host<'a> {
     /// The programs of an encoded LM head, and the rows of one launch. One in BF16 needs none.
     head: Option<(CoreHead<'a>, usize)>,
     pub drafter: Option<Drafter<'a>>,
+    /// Counts by physical layer which experts the rows are routed to, wherever those are.
+    pub usage: Option<ExpertUsage<'a>>,
     requests: u64,
 }
 
@@ -115,7 +123,7 @@ impl<'a> Host<'a> {
             Loaded::Encoded(weights) => Some((CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
                 card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?, logit_rows)),
         };
-        Ok(Self { experts, onboard, spark, head, drafter: None, requests: 0 })
+        Ok(Self { experts, onboard, spark, head, drafter: None, usage: None, requests: 0 })
     }
 
     /// With stand-ins for the halves of two GPUs, which add up on the host, or with no experts at all. `calls` is off for a
@@ -139,7 +147,8 @@ impl<'a> Host<'a> {
         Self::with(programs, engine, card, engine.layout.decode_rows, cards, onboard, None)
     }
 
-    /// Everything allocated for the LM head and the experts on the cards. The Sparks' link and the drafter report their own.
+    /// Everything allocated for the LM head, the experts on the cards and the counters of the routes. The Sparks' link and the
+    /// drafter report their own.
     pub fn owners(&self, devices: &[i32]) -> Result<Vec<Owner>> {
         let head = self.head.as_ref().and_then(|(head, _)| head.allocation_scratch()).into_iter().flat_map(|scratch| &scratch._owners)
             .map(|(name, owner)| Owner::device(format!("glm54.head.0.scratch.{}", name.replace(' ', "_")), owner.raw_buffer()));
@@ -150,6 +159,10 @@ impl<'a> Host<'a> {
                 Cards::Two(pair) => pair.allocation_receipts(inventory, "pair"),
             })?);
         }
+        out.extend(self.usage.iter().flat_map(ExpertUsage::allocation_receipts).map(|counters| match counters.storage {
+            UsageStorage::Device(buffer) => Owner::device(counters.owner, buffer),
+            UsageStorage::Pinned(buffer) => Owner { id: counters.owner, card: None, address: buffer.ptr as u64, bytes: buffer.bytes as u64 },
+        }));
         Ok(out)
     }
 
@@ -211,6 +224,13 @@ fn prime(engine: &Engine<'_>, pair: &Pair<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Counts the routes of a call that GPU 0 sends, at its physical layer. No graph holds a send, so `rows` has no padding.
+pub(super) fn count_routes(usage: &ExpertUsage<'_>, call: &ExpertCall, phase: UsagePhase, stream: *mut c_void) -> Result<()> {
+    let routes = usage.routes(call.route_ids.device_id, call.physical, phase)?;
+    // SAFETY: the routes of the call's rows were written on this stream, and it is drained before the counters go.
+    unsafe { routes.record(call.route_ids.ptr, call.rows, None, u32::MAX, true, stream) }
+}
+
 /// The request to the Sparks for `rows` rows, whose routes and FP8 rows the transport has copied.
 fn request(cfg: &GlmLoopConfig, id: u64, layer: usize, rows: usize, kind: ExpertV2SourceKind,
     routes: Vec<cuteafd_transport::ExpertProtocolV2RouteEntry>, wire: impl Into<bytes::Bytes>) -> Result<ExpertProtocolV2Request> {
@@ -243,8 +263,10 @@ impl StepHost for Call<'_, '_> {
     }
 
     fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
-        // The Sparks work for GPU 0; GPU 1 has the same rows.
-        if self.host.on_card(call.physical) || call.gpu > 0 { return Ok(()); }
+        // The Sparks work for GPU 0; GPU 1 has the same rows and routes.
+        if call.gpu > 0 { return Ok(()); }
+        if let Some(usage) = self.host.usage.as_ref().filter(|_| !self.job.warm_up) { count_routes(usage, &call, self.job.phase(), stream)?; }
+        if self.host.on_card(call.physical) { return Ok(()); }
         let (cfg, job) = (self.engine.cfg.clone(), &mut *self.job);
         ensure!(job.sent.is_none(), "GLM-5.4's step already waits for experts");
         let kind = if job.decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
@@ -276,8 +298,7 @@ impl StepHost for Call<'_, '_> {
             return unsafe {
                 match self.host.experts.as_mut().context("GLM-5.4 has no experts on the cards")? {
                     Cards::One { experts, combine } => {
-                        let phase = if self.job.decode { UsagePhase::Decode } else { UsagePhase::Prefill };
-                        experts.enqueue_phase(phase, call.physical, rows, input, routes, stream, &mut || ())?;
+                        experts.enqueue_phase(self.job.phase(), call.physical, rows, input, routes, stream, &mut || ())?;
                         combine.partial(experts.output().cast(), call.shared.ptr.cast(), call.out.ptr, rows, hidden, stream)
                     }
                     Cards::Two(pair) => {

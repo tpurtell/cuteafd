@@ -89,6 +89,15 @@ is refused.
 default. With two cards it runs on the second one. `SPECULATOR=off` turns it off. The package's own draft layer isn't
 used, and `TP2_DFLASH=on` is refused.
 
+## Use of the experts
+
+`EXPERT_USAGE=on` (default) counts which experts the rows of each layer go to, on the cards and on the Sparks, for the
+console's `/experts` page and `/v1/stats`. The layers are the 78 physical ones, because an expert's weights exist once per
+physical layer: the looped layers 26 to 53 count both passes in one row, so they have twice as many rows as the others.
+The shared counters have no place to keep the passes apart. Rows of rejected drafts count, the server's first step
+doesn't. The counters take 0.6 MiB on the first card and about 20 MiB on the host; `off` leaves them out of the plan and
+the server.
+
 ## Limits
 
 | Setting | Limit |
@@ -96,7 +105,7 @@ used, and `TP2_DFLASH=on` is refused.
 | `DECODE_ROWS` | 64, the default |
 | `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. What they gain is not measured yet |
 | `EMBEDDING` | `gpu` |
-| `EXPERT_USAGE`, `L2_PREFETCH` | not supported |
+| `L2_PREFETCH` | not supported |
 | `PREFILL_PACKING` | one card only; two cards run each prompt on its own |
 
 ## Check of a launch

@@ -7,7 +7,7 @@ use super::{
     host::{Call, Host, Job, Rows},
     options::EngineArgs,
     owners::{self, Owner},
-    prefix::Prefix,
+    prefix::{Placement, Prefix},
     programs::{name, scalars, Rank, Route},
     schedule::{Op, Phase, Schedule, Shape, Table},
     startup::{open_catalog, Machine, Planned},
@@ -22,9 +22,10 @@ use crate::shared::{
     speculation::dflash::{ContextRow, DraftSeq},
     token_io::TokenSelector,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{memory_layout::MemoryKind, spark_reply::SparkReplyFormats, MlaKvLayout, SparkReplyFormat};
-use cuteafd_ffi::{native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_engine::prefix::RefPagePool;
+use cuteafd_ffi::{expert_usage::UsageStorage, native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{admission::Cards, placement::Glm54Inputs, testing, GlmLoopConfig, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_placement::{placement::{graph_reserve, planner::{Allocation as Allocated, CoordinatorDevices, Location}}, plan::checkpoint::{CheckpointView, CoreView}};
@@ -180,11 +181,12 @@ impl RtxExpertLayer for Stub<'_> {
 
 /// Builds the engine and the host side of `deployment` on the fixture and hands them to `run`.
 fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
-    with_programs(deployment, calls, |fixture, library, _, engine, host| run(fixture, library, engine, host))
+    // The drafter of a plan doesn't run here, so nothing reads its taps.
+    with_programs(deployment, calls, &[], |fixture, library, _, engine, host| run(fixture, library, engine, host))
 }
 
-/// As [`on_fixture`], with the programs for what else is loaded.
-fn with_programs(deployment: &Deployment, calls: bool,
+/// As [`on_fixture`], with the programs for what else is loaded, and with the `taps` of a drafter.
+fn with_programs(deployment: &Deployment, calls: bool, taps: &[usize],
     run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, &'a Programs<'a>, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
     let (launch, inputs) = (&deployment.planned.launch, &deployment.planned.inputs);
     let gpus = launch.shape.gpus;
@@ -194,15 +196,16 @@ fn with_programs(deployment: &Deployment, calls: bool,
     for &id in &ids { fixture.configure_memory(&library, id, 96 << 30)?; }
     fixture.configure_device_flags(&library, 0)?;
     fixture.peer_ordering_model(&library)?;
+    fixture.immediate_copies(&library)?;
     fixture.register_programs(&library, deployment.manifest["programs"].as_array().context("programs")?)?;
     fixture.accept_program_launches(&library)?;
     let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_value(deployment.manifest.clone()))?;
-    // The drafter of a plan doesn't run here, so nothing reads its taps.
-    let engine = Engine::open(&programs, &devices, launch, deployment.planned.pages()?, &[])?;
+    let engine = Engine::open(&programs, &devices, launch, deployment.planned.pages()?, taps)?;
     let onboard = inputs.routed.iter().copied().collect::<BTreeSet<_>>();
     let halves = if gpus == 2 { Some([Box::new(Stub::new(devices[0], 0, inputs)?) as Box<dyn RtxExpertLayer>, Box::new(Stub::new(devices[1], 1, inputs)?)]) } else { None };
-    let host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], onboard, halves, calls)?;
+    let mut host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], onboard, halves, calls)?;
+    host.usage = deployment.planned.usage(&deployment.args, &library)?;
     run(&fixture, &library, &programs, engine, host)
 }
 
@@ -232,6 +235,120 @@ fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::wi
     engine.drain()?;
     if let Some(pair) = host.pair() { pair.finish_checks()?; }
     window.borrow_mut().commit(0, start + rows)
+}
+
+/// The counters of prefill, then those of decode, by physical layer and expert.
+fn counters(library: &NativeLibrary, buffer: Buffer) -> Result<Vec<u64>> {
+    let mut bytes = vec![0; buffer.bytes];
+    // The fixture copies and counts at once, so nothing is queued.
+    library.cuda_set_device(buffer.device_id)?;
+    library.copy_d2h_quiescent(&mut bytes, buffer)?;
+    Ok(bytes.chunks_exact(8).map(|word| u64::from_ne_bytes(word.try_into().unwrap())).collect())
+}
+
+fn counter_buffer(host: &Host<'_>) -> Result<Buffer> {
+    let usage = host.usage.as_ref().context("nothing counts")?;
+    match usage.allocation_receipts()[0].storage { UsageStorage::Device(buffer) => Ok(buffer), UsageStorage::Pinned(_) => bail!("the counters are on the host") }
+}
+
+/// An expert for place `n` of a row's routes. Every call of a layer has others, also the two of a looped one.
+fn routed_to(logical: usize, row: usize, n: usize, experts: usize) -> usize { (logical * 17 + row * 5 + n) % (experts - 1) }
+
+/// The real host side behind a router with known choices. The Sparks' experts end at the link, which is not there.
+struct Routed<'c, 'a> { call: Call<'c, 'a>, taps: usize }
+
+impl StepHost for Routed<'_, '_> {
+    fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()> { self.call.embed(hidden, rows, wave, stream) }
+    fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
+        let cfg = &self.call.engine.cfg;
+        // Rows behind those that count go to the last expert, to which no other row goes.
+        let ids = (0..call.route_ids.bytes / 4).map(|at| {
+            let row = at / cfg.topk;
+            (if row < call.rows { routed_to(call.logical, row, at % cfg.topk, cfg.experts) } else { cfg.experts - 1 }) as u32
+        }).flat_map(u32::to_ne_bytes).collect::<Vec<_>>();
+        self.call.engine.lead().stream.device.library.copy_h2d(call.route_ids, &ids)?;
+        let on_card = self.call.host.on_card(call.physical);
+        match self.call.send(call, stream) {
+            Err(error) if !on_card => { ensure!(format!("{error:#}").contains("has no Sparks"), "{error:#}"); Ok(()) }
+            done => done,
+        }
+    }
+    fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> { if self.call.engine.gpus.len() == 2 { self.call.land(call, stream) } else { Ok(()) } }
+    fn tap(&mut self, _: usize, _: Buffer, _: usize, _: *mut c_void) -> Result<()> { self.taps += 1; Ok(()) }
+    fn head(&mut self, input: Buffer, rows: usize, stream: *mut c_void) -> Result<()> { self.call.head(input, rows, stream) }
+}
+
+/// Every row that a layer routes is counted once at its physical layer in both passes, on one card and on two, wherever the
+/// experts are, with the taps of a drafter and without. A decode step's padding isn't counted.
+#[test]
+fn routes_are_counted_by_physical_layer_in_both_passes() -> Result<()> {
+    for (gpus, on_sparks, options) in [(1, true, &[][..]), (1, false, &DRAFT), (2, false, &[]), (2, false, &DRAFT)] {
+        let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, options)?;
+        let taps = deployment.planned.taps();
+        ensure!(taps.is_empty() == options.is_empty());
+        with_programs(&deployment, true, taps, |_, library, _, engine, mut host| {
+            // The first four layers stay on the card.
+            if on_sparks { host.onboard = host.onboard.iter().copied().take(4).collect(); }
+            let (cfg, plan) = (engine.cfg.clone(), LayerPlan::new(&engine.cfg));
+            let looped = (0..cfg.layers).filter(|&layer| plan.layers.iter().filter(|call| call.physical == layer).count() == 2).count();
+            ensure!(looped == 4 && plan.layers.len() == 13, "{looped} looped layers of {}", plan.layers.len());
+            let buffer = counter_buffer(&host)?;
+            let mut wanted = vec![0u64; 2 * cfg.layers * cfg.experts];
+            ensure!(counters(library, buffer)? == wanted, "counted before the first step");
+            let window = RefCell::new(engine.window_pool(4)?);
+            let (pages, rope) = ((0..128).collect::<Vec<u32>>(), RopePositions::default());
+            let mut at = 0;
+            // The buckets of 5 and 60 rows are longer than that.
+            for (rows, decode) in [(256, false), (65, false), (1, true), (5, true), (60, true)] {
+                window.borrow_mut().reserve(0, at, rows)?;
+                let spans = [Span { slot: 0, pages: &pages, start: at, rows, rope: &rope }];
+                let frame = if decode { engine.begin_decode(&window.borrow(), &spans)? } else { engine.begin_prefill(0, &window.borrow(), &spans)? };
+                let mut job = Job { decode, tokens: vec![9; rows], heads: vec![Rows { first: rows - 1, rows: 1, to: 0 }], ..Job::default() };
+                if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
+                let mut routed = Routed { call: Call { engine: &engine, host: &mut host, job: &mut job }, taps: 0 };
+                engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut routed)?;
+                ensure!(routed.taps == taps.len(), "{} taps", routed.taps);
+                engine.drain()?;
+                if let Some(pair) = host.pair() { pair.finish_checks()?; }
+                window.borrow_mut().commit(0, at + rows)?;
+                at += rows;
+                for call in plan.layers.iter().filter(|call| cfg.is_moe(call.physical)) {
+                    for (row, n) in (0..rows).flat_map(|row| (0..cfg.topk).map(move |n| (row, n))) {
+                        wanted[(usize::from(decode) * cfg.layers + call.physical) * cfg.experts + routed_to(call.logical, row, n, cfg.experts)] += 1;
+                    }
+                }
+                let found = counters(library, buffer)?;
+                if let Some(cell) = (0..wanted.len()).find(|&cell| found[cell] != wanted[cell]) {
+                    bail!("{gpus} GPUs, on Sparks {on_sparks}, {options:?}, {rows} rows, decode {decode}: layer {} expert {} has {} instead of {}",
+                        cell / cfg.experts % cfg.layers, cell % cfg.experts, found[cell], wanted[cell]);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Without the counters nobody plans, allocates or reads anything for them, and all else is planned as with them.
+#[test]
+fn counting_routes_can_be_turned_off() -> Result<()> {
+    let ids = |deployment: &Deployment| deployment.planned.admitted.solved.facts.allocations.iter().map(|owner| (owner.id.clone(), owner.bytes)).collect::<BTreeSet<_>>();
+    for gpus in [1, 2] {
+        let [on, off] = [&[][..], &["--expert-usage=false"]].map(|options| Deployment::with(gpus, MediaMode::Off, |_| false, options));
+        let (on, off) = (on?, off?);
+        let (with, without) = (ids(&on), ids(&off));
+        ensure!(without.is_subset(&with), "{:?}", without.difference(&with).collect::<Vec<_>>());
+        let extra = with.difference(&without).map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+        ensure!(extra == ["expert-usage.gpu0.counters", "expert-usage.gpu0.pinned", "expert-usage.gpu0.snapshot", "expert-usage.history"], "{extra:?}");
+        for (deployment, counts) in [(&on, true), (&off, false)] {
+            on_fixture(deployment, true, |_, _, engine, mut host| {
+                ensure!(host.usage.is_some() == counts && deployment.args.expert_usage_reader.snapshot()["enabled"] == counts);
+                let window = RefCell::new(engine.window_pool(4)?);
+                step(&engine, &mut host, &window, 0, 5, true)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// The plan's comparison with reality succeeds on what the engine reports, and fails if any one allocation is missing, has
@@ -319,6 +436,7 @@ fn a_server_compares_its_memory_with_the_plan() -> Result<()> {
             if args.decode_graphs { engine.record_graphs(reserves)?; }
             let sizes = planned.sizes()?;
             let window = engine.window_pool(sizes.slots)?;
+            let counted = counter_buffer(&host)?;
             let memory = Memory { plan: planned.admitted.solved.clone(), devices: args.devices() };
             let backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
             let error = format!("{:#}", backend.check_memory().err().context("nobody misses the prefix cache")?);
@@ -329,6 +447,17 @@ fn a_server_compares_its_memory_with_the_plan() -> Result<()> {
             ensure!(backend.replayed() == before, "a graph ran in an eager step");
             backend.check_memory()?;
             ensure!((backend.replayed() > before) == graphs, "graphs {graphs}: {} ran", backend.replayed() - before);
+            // The first steps of a server are no request's.
+            ensure!(counters(library, counted)?.iter().all(|&count| count == 0), "a first step is counted");
+            let cfg = &planned.launch.catalog.cfg;
+            let mut pool = RefPagePool::new(planned.pages()? * 2, 64);
+            let mut placement = Placement { pages: pool.alloc(1).context("a page")?, ..Default::default() };
+            backend.score_device(&mut [(&mut placement, &[1, 2, 3])], &pool)?;
+            let calls = LayerPlan::new(cfg).layers.iter().filter(|layer| cfg.is_moe(layer.physical)).count();
+            let found = counters(library, counted)?;
+            let (prefill, decode) = found.split_at(found.len() / 2);
+            let sums = [prefill, decode].map(|counts| counts.iter().sum::<u64>() as usize);
+            ensure!(sums == [0, 3 * cfg.topk * calls], "graphs {graphs}: {sums:?} routes of 3 rows");
             let mut selector = TokenSelector::new(library, args.token_io.token_select, planned.launch.catalog.cfg.vocab_size, sizes.decode_rows)?;
             backend.selector_ready(&mut selector)?;
             let mut small = TokenSelector::new(library, args.token_io.token_select, planned.launch.catalog.cfg.vocab_size, sizes.decode_rows / 2)?;
@@ -555,7 +684,7 @@ fn the_first_draft_allocates_nothing() -> Result<()> {
         // Small batches, because the fixture computes most of the drafter.
         let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &[&DRAFT[..], &["--draft-sequences", "2"]].concat())?;
         let admitted = &deployment.planned.inputs.draft.as_ref().context("no drafter in the plan")?.drafter;
-        with_programs(&deployment, true, |fixture, library, programs, engine, host| {
+        with_programs(&deployment, true, &[], |fixture, library, programs, engine, host| {
             fixture.accept_fp8_linear(library)?;
             let (engine, host) = (&engine, &host);
             // Device and pinned buffers that a batch of `sequences` drafts allocates.

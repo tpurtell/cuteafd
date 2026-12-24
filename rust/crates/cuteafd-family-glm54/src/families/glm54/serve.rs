@@ -71,6 +71,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     let eos = encoding.eos_token_ids();
     let model = args.model_id.clone().or_else(|| model_id(&snapshot)).context("a GLM-5.4 snapshot without a Hugging Face id needs --model-id")?;
     let mut profile = ModelProfile::new(model, encoding);
+    profile.expert_usage = args.engine.expert_usage_reader.clone();
     let (queue, mut receive) = mpsc::channel(cuteafd_core::concurrency::queue_depth(args.engine.max_sequences as u64) as usize);
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
     let (tx, rx) = oneshot::channel();

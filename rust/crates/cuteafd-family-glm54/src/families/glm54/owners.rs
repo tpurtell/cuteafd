@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 /// example the vision tower and the token selector.
 const ELSEWHERE: [&str; 4] = ["glm54.draft.", "glm54.spark", "glm54.mount", "glm54.graphs"];
 
+/// The counters of the routes, which are listed here. Their history on the host is no single allocation.
+const USAGE: &str = "expert-usage.gpu";
+
 /// One allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
@@ -94,6 +97,7 @@ fn others(plan: &ResolvedPlan) -> Vec<Receipt> {
     let live = plan.facts.allocations.iter().filter(|allocation| allocation.lifetime.contains(Phase::Ready, plan.facts.phase_order));
     let (views, backings) = live.filter(|allocation| !allocation.id.starts_with("glm54.") || ELSEWHERE.iter().any(|name| allocation.id.starts_with(name)))
         .filter(|allocation| allocation.category != Category::Experts || matches!(allocation.location.device, Device::Spark(_)))
+        .filter(|allocation| !allocation.id.starts_with(USAGE))
         .partition::<Vec<_>, _>(|allocation| allocation.view.is_some());
     // Far above every real address and apart from each other.
     let mut out = backings.into_iter().enumerate().map(|(n, allocation)| Receipt { allocation: allocation.clone(), address: (n as u64 + 1) << 48 })
