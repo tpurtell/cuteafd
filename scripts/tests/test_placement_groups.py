@@ -653,7 +653,7 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     expected_owners = set(catalog.FAMILIES)
     if "fp8/fp8-nemochonk_nano" not in {j[0] for j in JOBS["all"][1:]}:
         expected_owners.remove("nemochonk")
-    for owner in ("ling3", "ergo"):
+    for owner in ("ling3", "ergo", "glm54"):
         if set(catalog.FAMILIES[owner]).isdisjoint(PROGRAM_GEOMETRIES):
             expected_owners.remove(owner)
     assert {g.job.owner for g in groups} == expected_owners
