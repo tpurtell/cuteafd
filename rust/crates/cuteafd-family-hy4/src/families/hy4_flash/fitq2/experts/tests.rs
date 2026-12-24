@@ -204,6 +204,7 @@ fn a_pair_package_runs_on_cards_and_sparks() -> Result<()> {
             assert!(checked.iter().all(|card| card.layers.iter().all(|(_, plan)| plan.tiers.len() == 2)));
             let admission = admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(1024)?, &vec![110 << 30; sparks])?;
             assert_eq!(admission.selection_for_test().fitq_prefill(), Some(want_spark));
+            assert_eq!(admission.selection_for_test().fitq_slot_class(), None, "a two-code package has no class");
             // Batches between two compiled sizes.
             let bank = package.bank(programs, cards, sparks, 1000, Request::Auto);
             assert_eq!(bank.spark_prefill, want_spark);
@@ -239,6 +240,8 @@ fn sparks_are_admitted_with_hand_computed_bytes() -> Result<()> {
                 let budgets = vec![110 << 30; sparks];
                 let admission = admit(&working(sparks), 4096, &budgets)?;
                 assert_eq!(admission.selection_for_test().fitq_prefill(), Some(expected), "{sparks} Sparks, {prefill}");
+                let Fitq2RoutedPrograms::Slots(slots) = bank.routed else { unreachable!() };
+                assert_eq!(admission.selection_for_test().fitq_slot_class(), Some(slots.class));
                 assert_eq!(admission.execution_owners_are_upper_bounds(), !here);
                 assert_eq!(admission.assignments_for_test().len(), sparks);
                 for assignment in admission.assignments_for_test() {

@@ -24,7 +24,7 @@ use cuteafd_loader_placement::placement::planner::{Device, Domain, Location, Ope
 use cuteafd_loader_plan::plan::layout::LayoutOptions;
 use cuteafd_loader_plan::plan::{ExpertPlacement, PlanReport, PlannedEngramPlacement};
 
-use super::Model;
+use super::{fitq2_experts, Model};
 use crate::families::hy4_flash::admission::{self, Coordinator, Experts, FactsRequest};
 use crate::families::hy4_flash::fitq2::{dense::DenseRows, launch::{Launch, LaunchRequest}, routed::SPARK_WORLDS};
 use crate::families::hy4_flash::engram_remote::{
@@ -337,7 +337,7 @@ pub(super) fn layout(
     let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
     let remote_world = if all_onboarded { 0 } else { requested.spark_ranks() };
     // Also in a refused plan: the launcher names the numbers of Sparks from it.
-    if model.fitq2.is_some() { report.experts = model.fitq2_experts(); }
+    if let Some(catalog) = &model.fitq2 { report.experts = catalog.routed.map(fitq2_experts); }
     // Without this, the plan below would quietly leave the Sparks out.
     if model.fitq2.is_some() && remote_world > 0 && !SPARK_WORLDS.contains(&remote_world) {
         let what = format!("a FITQ 2.0 package of Hy4-flash runs its experts on 1, 2 or 4 Sparks, not on {remote_world}");
@@ -483,6 +483,12 @@ fn layout_for_experts(
             match opened {
                 Ok(launch) => {
                     report.exl3_decode = Some(launch.decode.clone());
+                    let experts = fitq2_experts(launch.bank.routed);
+                    if catalog.routed != Some(launch.bank.routed) {
+                        notes.push(format!("this build has no expert programs of the smallest slot class that decodes this \
+                            package; {} of a wider class run it", experts.package));
+                    }
+                    report.experts = Some(experts);
                     Some(launch)
                 }
                 Err(error) => {

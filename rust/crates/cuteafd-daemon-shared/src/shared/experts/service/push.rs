@@ -1022,6 +1022,7 @@ mod engram_dispatch_tests {
             native_spark_roles: super::super::NativeSparkRoles::None,
             bf16_ingress: false,
             ergo_replies: None,
+            fitq_slot_class: None,
             encoder: None,
             audio_encoder: None,
         }

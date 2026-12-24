@@ -819,7 +819,8 @@ refuse larger budgets because the Hy4-flash split-K decode exports cover at
 most 64 rows on either topology. Scratch is charged for the resolved budget.
 Routed LatentMoE layers use MUL1 EXL3 (`hy4f:exl3-k45-mul1`), or the native FITQ 2.0 slot programs for the
 codes of a FITQ 2.0 package (`hy4f:exl3-k<codes>-fitq`). Release builds newer than v9.0.0 have the
-programs of slot class X, which holds every expert code. In a slot, `./wip.sh --config CONFIG` picks the programs from
+programs of slot class X, which holds every expert code. A package runs on the smallest class of the build that holds
+its codes, and the plan names it. In a slot, `./wip.sh --config CONFIG` picks the programs from
 the package, and `CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES` / `CUTEAFD_WIP_EXPERT_FAMILIES` name them by hand
 ([how to start one](models/hy4_flash.md#fitq-20-package)). FITQ 2.0 experts run on 1 or 2 RTX with 0, 1, 2 or 4
 Sparks and always decode in 16 bits.
