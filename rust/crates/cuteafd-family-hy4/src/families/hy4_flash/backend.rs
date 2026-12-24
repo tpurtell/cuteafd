@@ -932,7 +932,7 @@ mod tests {
         // Source contract: Hy4-flash decode/verify uses HeadMode::Contiguous + ContiguousLogits,
         // and golden verify extends tiles instead of overwriting.
         let backend = include_str!("backend.rs").split("#[cfg(test)]").next().unwrap();
-        let golden = include_str!("golden.rs").split("#[cfg(test)]").next().unwrap();
+        let golden = include_str!("golden.rs").split("\n#[cfg(test)]\nmod tests {").next().unwrap();
         assert!(backend.contains("HeadMode::Contiguous"));
         assert!(backend.contains("ContiguousLogits::default()"));
         assert!(!backend.contains("logits = Some(tile)"));
