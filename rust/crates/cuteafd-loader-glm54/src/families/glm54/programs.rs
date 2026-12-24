@@ -13,6 +13,25 @@ use std::collections::{BTreeMap, BTreeSet};
 /// the card. They are the plain programs' twins.
 pub const LIVE: &str = "_live";
 
+/// What a launch is opened for. Only a plan may do without the [`LIVE`] programs: the lists that placement is planned from
+/// leave them out on purpose. A server binds them, so it always needs them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose { Plan, Serve }
+
+/// Where the [`LIVE`] programs of a launch come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Twins {
+    /// Each one is in the list, or the launch is refused.
+    Listed,
+    /// The list has none of them. Each takes the place in the plan that its plain twin has, with the same scratch.
+    Planned,
+}
+
+/// The names in `manifest` that `select` picks.
+pub(super) fn lists(manifest: &Value, select: impl Fn(&str) -> bool) -> bool {
+    manifest["programs"].as_array().is_some_and(|all| all.iter().any(|program| program["name"].as_str().is_some_and(&select)))
+}
+
 /// Row capacity of the prefill programs.
 pub const PREFILL_CAPACITY: usize = 4096;
 
@@ -105,6 +124,11 @@ fn required(cfg: &GlmLoopConfig, gpus: usize, decode_rows: usize) -> Vec<Name> {
 impl StepPrograms {
     /// `manifest` is `PROGRAMS.json`; `sms` the SM count of each card, whose variants of a program differ in scratch.
     pub fn resolve(cfg: &GlmLoopConfig, manifest: &Value, sms: &[u32], decode_rows: usize) -> Result<Self> {
+        Self::resolve_with(cfg, manifest, sms, decode_rows, Twins::Listed)
+    }
+
+    /// The names are those of a server's programs, whichever `twins` says.
+    pub fn resolve_with(cfg: &GlmLoopConfig, manifest: &Value, sms: &[u32], decode_rows: usize, twins: Twins) -> Result<Self> {
         ensure!(matches!(sms.len(), 1 | 2) && (1..=128).contains(&decode_rows), "GLM-5.4 runs on 1 or 2 cards and up to 128 decode rows");
         ensure!(!cfg.kv_cache.is_bms() || sms.len() == 1,
             "GLM-5.4 does not run {} KV on two RTX cards yet (#1239); use one card, or fp8, bf16 or i8 KV", cfg.kv_cache);
@@ -114,39 +138,45 @@ impl StepPrograms {
         for &sm in sms {
             let mut selected = manifest.clone();
             select_card_plans(&mut selected, sm)?;
-            let installed = scratch_by_name(&selected)?;
-            let mut missing = Vec::new();
+            let mut installed = scratch_by_name(&selected)?;
+            // What a message calls a program: the one that would have to be in the list.
+            let shown = |name: &str| match twins { Twins::Listed => name, Twins::Planned => name.strip_suffix(LIVE).unwrap_or(name) }.to_owned();
+            if twins == Twins::Planned {
+                let planned: Vec<_> = installed.iter().map(|(name, &bytes)| (format!("{name}{LIVE}"), bytes)).collect();
+                installed.extend(planned);
+            }
+            let mut missing = BTreeSet::new();
             for name in &required {
                 let found = match name {
                     Name::Exact(name) => installed.get_key_value(name.as_str()),
                     Name::Partial { .. } => {
                         let found: Vec<_> = installed.iter().filter_map(|(at, bytes)| Some((name.splits(at)?, at, bytes))).collect();
-                        ensure!(found.len() < 2, "this build has {name} with more than one split count: {}",
-                            found.iter().map(|(_, at, _)| **at).collect::<Vec<_>>().join(", "));
+                        ensure!(found.len() < 2, "this build has {} with more than one split count: {}", shown(&name.to_string()),
+                            found.iter().map(|(_, at, _)| shown(at)).collect::<Vec<_>>().join(", "));
                         if let Some(&(splits, at, _)) = found.first() {
                             let first = *out.splits.get_or_insert(splits);
-                            ensure!(first == splits, "{at} splits a row in {splits}, the other partials of this build in {first}");
+                            ensure!(first == splits, "{} splits a row in {splits}, the other partials of this build in {first}", shown(at));
                         }
                         found.first().map(|&(_, at, bytes)| (at, bytes))
                     }
                 };
                 match found {
                     Some((name, bytes)) => {
-                        out.names.insert((*name).to_owned());
+                        out.names.insert(name.clone());
                         out.scratch = out.scratch.max(*bytes);
                     }
-                    None => missing.push(name.to_string()),
+                    None => { missing.insert(shown(&name.to_string())); }
                 }
             }
             ensure!(missing.is_empty(), "this build has not all programs GLM-5.4 needs on {} card(s); missing: {}",
-                sms.len(), missing.join(", "));
+                sms.len(), missing.into_iter().collect::<Vec<_>>().join(", "));
         }
         Ok(out)
     }
 }
 
 /// Every program's scratch at its row capacity. A program without a scratch operand takes none.
-fn scratch_by_name(manifest: &Value) -> Result<BTreeMap<&str, usize>> {
+fn scratch_by_name(manifest: &Value) -> Result<BTreeMap<String, usize>> {
     manifest["programs"].as_array().context("PROGRAMS.json has no programs")?.iter().map(|program| {
         let name = program["name"].as_str().context("PROGRAMS.json has a program without a name")?;
         let bytes = match &program["scratch_bytes_at_capacity"]["scratch"] {
@@ -154,7 +184,7 @@ fn scratch_by_name(manifest: &Value) -> Result<BTreeMap<&str, usize>> {
             bytes => bytes.as_u64().and_then(|bytes| bytes.try_into().ok())
                 .with_context(|| format!("{name}: invalid scratch size {bytes}"))?,
         };
-        Ok((name, bytes))
+        Ok((name.to_owned(), bytes))
     }).collect()
 }
 

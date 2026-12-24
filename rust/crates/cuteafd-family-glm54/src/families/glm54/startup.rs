@@ -33,7 +33,7 @@ use cuteafd_engine::media::MediaAdmission;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::{families::glm54::{
     admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, draft::{DraftHome, DraftRequest}, launch::{self, LaunchRequest}, placement::{Admitted, Draft, Glm54Inputs},
-    routed, Catalog, Launch}, plan::ID};
+    programs::Purpose, routed, Catalog, Launch}, plan::ID};
 use cuteafd_loader_io::formats::mapped_preload;
 use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use cuteafd_loader_placement::{
@@ -78,7 +78,7 @@ pub(super) fn open_catalog(args: &EngineArgs, view: &CheckpointView, catalog: Ca
     let (_, sparks) = args.onboard((0..cfg.layers).filter(|&layer| cfg.is_moe(layer)).count());
     let prefill = args.prefill(sparks)?;
     let context = launch::context(cfg.max_position_embeddings, args.max_context)?;
-    let request = LaunchRequest { programs: &args.manifest, sms, sparks, decode_rows: args.resolved_decode_rows()?,
+    let request = LaunchRequest { purpose: Purpose::Serve, programs: &args.manifest, sms, sparks, decode_rows: args.resolved_decode_rows()?,
         prefill_rows: prefill.unit_rows.try_into()?, waves: prefill.waves.try_into()?,
         context, sequences: args.max_sequences,
         prefill: args.exl3_prefill, decode: args.exl3_decode };

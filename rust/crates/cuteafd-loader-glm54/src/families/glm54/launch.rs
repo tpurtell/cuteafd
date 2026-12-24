@@ -5,6 +5,7 @@
 use super::{
     dense::{DenseCore, DensePrecision},
     routed::{self, RoutedBank, RoutedRequest},
+    programs::{lists, Purpose, Twins, LIVE},
     step::StepShape,
     Catalog, ContextLayout, LayerPlan, StepLayout, StepPrograms,
 };
@@ -24,6 +25,7 @@ pub fn context(longest: usize, requested: usize) -> Result<usize> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct LaunchRequest<'a> {
+    pub purpose: Purpose,
     /// The installed `PROGRAMS.json`; the experts' programs lie beside it.
     pub programs: &'a Path,
     /// SMs of each card. Their number is the number of cards.
@@ -94,9 +96,17 @@ impl Launch {
             sparks: request.sparks, rows: shape.most_rows(), decode_rows: shape.decode_rows, prefill: request.prefill,
             decode: request.decode })?;
         let plan = LayerPlan::new(&catalog.cfg);
-        let steps = StepPrograms::resolve(&catalog.cfg, &programs, request.sms, shape.decode_rows)?;
         let precision = request.precision();
-        let dense = DenseCore::resolve(&catalog, view, &programs, &shape, precision)?;
+        let resolve = |twins| Ok::<_, anyhow::Error>((StepPrograms::resolve_with(&catalog.cfg, &programs, request.sms, shape.decode_rows, twins)?,
+            DenseCore::resolve_with(&catalog, view, &programs, &shape, precision, twins)?));
+        // A list with only some of the twins is a build that lacks the others: it is refused by their names.
+        let planned = if request.purpose == Purpose::Serve || lists(&programs, |name| name.starts_with("glm54_") && name.ends_with(LIVE)) { None }
+            else { Some(resolve(Twins::Planned)?) };
+        let (steps, dense) = match planned.filter(|(steps, dense): &(StepPrograms, DenseCore)| !lists(&programs, |name| name.ends_with(LIVE)
+            && (steps.names.contains(name) || dense.programs.contains(name)))) {
+            Some(planned) => planned,
+            None => resolve(Twins::Listed)?,
+        };
         Ok(Self { view: view.clone(), catalog, plan, shape, precision, dense, steps, bank })
     }
 
@@ -200,3 +210,6 @@ fn rising(staged: &[(usize, RoutedLayerStaging)]) -> Vec<&RoutedLayerStaging> {
     staged.sort_by_key(|(layer, _)| *layer);
     staged.into_iter().map(|(_, plan)| plan).collect()
 }
+
+#[cfg(test)]
+mod tests;

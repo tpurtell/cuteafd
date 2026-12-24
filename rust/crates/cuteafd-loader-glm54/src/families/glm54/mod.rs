@@ -20,7 +20,7 @@ pub use dense::{DenseCard, DenseCore, DensePrecision};
 pub use launch::{Launch, LaunchRequest};
 pub use layers::{Cycle, KvBank, LayerPlan, LogicalLayer, Region, TopK};
 pub use placement::Glm54Inputs;
-pub use programs::StepPrograms;
+pub use programs::{Purpose, StepPrograms};
 pub use step::{StepLayout, StepShape};
 pub use window::WindowPages;
 

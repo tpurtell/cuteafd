@@ -1,5 +1,5 @@
 use super::*;
-use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, step::pinned_tables,
+use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, programs::Purpose, step::pinned_tables,
     testing::{self, exported_scratch, INDEX_PREFILL_SCRATCH}, Catalog, Launch};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}, fitq_decode, fitq_prefill};
@@ -56,7 +56,7 @@ impl Case {
         let package = package(self.code);
         let mut catalog = package.catalog.clone();
         catalog.cfg = catalog.cfg.with_kv_cache(self.kv);
-        let request = LaunchRequest { programs: &package.programs, sms: &[188, 188][..self.gpus], sparks: self.sparks, decode_rows: 64,
+        let request = LaunchRequest { purpose: Purpose::Serve, programs: &package.programs, sms: &[188, 188][..self.gpus], sparks: self.sparks, decode_rows: 64,
             prefill_rows: 2752, waves: if self.sparks == 0 { 1 } else { 3 }, context: self.context, sequences: self.sequences,
             prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO };
         let view = package.checkpoint.view.as_ref().unwrap();

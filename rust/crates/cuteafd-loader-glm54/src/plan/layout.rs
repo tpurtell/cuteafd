@@ -5,7 +5,7 @@ use crate::families::glm54::{
     draft::{self, DraftHome, DraftRequest},
     launch::{self, Launch, LaunchRequest},
     placement::{spark_location, Glm54Inputs},
-    routed, Catalog,
+    routed, Catalog, Purpose,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
@@ -73,7 +73,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
     let sequences = usize::try_from(options.resolved_concurrency(ID))?;
     let sms = (0..gpus).map(|rank| options.coordinator_sms(rank)).collect::<Vec<_>>();
     let catalog = Arc::new(Catalog { cfg: catalog.cfg.clone().with_kv_cache(options.mla_kv), tensors: catalog.tensors.clone() });
-    let launch = Launch::open(view, catalog, &LaunchRequest { programs: &programs, sms: &sms, sparks,
+    let launch = Launch::open(view, catalog, &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &sms, sparks,
         decode_rows: report.decode_rows as usize, prefill_rows: prefill.unit_rows as usize, waves: prefill.waves as usize, context,
         sequences, prefill: options.fitq_prefill, decode: options.fitq_decode })?;
     let snapshot = drafter(options)?;
