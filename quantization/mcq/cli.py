@@ -1,6 +1,7 @@
 """``python -m quantization.mcq {audit,corpus,probe,run,verify} --recipe RECIPE --root RUN_ROOT``
 and ``python -m quantization.mcq narrow --recipe NEW_RECIPE --root RUN_ROOT [--dry-run]``
-(convert a saved multi-package run into a strict subset-package resumable run without losing sealed layers or activations)
+(convert a saved multi-package run into a strict subset-package resumable run without losing sealed layers or activations;
+dropped package outputs are renamed to ``<package>.dropped-<key>`` and still occupy disk space until removed manually with ``rm -rf``)
 and ``python -m quantization.mcq publish OUTPUT --repo ORG/NAME --baseline FILE --root RUN_ROOT/packages/NAME [--dry-run]``
 and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT/packages/NAME`` (the packet and the token-free Hub audit
 that ``mc_postpublish stage`` takes; see ``postpublish_inputs.py``)
@@ -1322,7 +1323,8 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
     more packages, validates every sealed layer manifest and surviving committed output segment, saves an
     untouched backup of the original journal metadata (never copying ``stores/`` or ``edge/``), atomically
     rewrites ``journal/{layers/*,frontier,identity}.json`` in a crash-resumable order, and only afterward
-    non-destructively renames dropped package outputs, metrics, and stale ``probe.json``.
+    non-destructively renames dropped package outputs (to ``<package>.dropped-<key>``, which still occupies
+    disk space until removed manually with ``rm -rf``), metrics, and stale ``probe.json``.
     """
     from . import adapters, journal as journaling
     root = Path(root).resolve()
@@ -1361,6 +1363,11 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
         elif output_dir.parent.exists():
             locks.enter_context(package_fence(output_dir.parent, cleanup=True))
 
+        # Re-check finished state inside the exclusive lock to close the TOCTOU window where an encode
+        # finishes and writes run.json while narrow is computing identity and file plans.
+        if (root / "run.json").exists():
+            raise ValueError(f"refusing to narrow a finished run: {root / 'run.json'} already exists")
+
         # Check for an interrupted narrow transition via its saved journal-metadata backup.
         pending_backups = []
         for cand in sorted(journal_root.glob("narrow-backup-*")):
@@ -1379,7 +1386,9 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
             if pending_meta["new_key"] != new_key:
                 raise journaling.IdentityMismatch(
                     f"an interrupted narrow toward {pending_meta['new_key']} is in progress in {backup_dir}; "
-                    "re-run narrow with that recipe or restore from backup")
+                    "re-run narrow with that recipe only if no encode has run since the interruption; "
+                    "if an encode has already continued, inspect the live journal and move or remove the stale "
+                    f"backup directory ({backup_dir}) once verified rather than restoring it")
             source_journal = backup_dir
         else:
             backup_dir = None
@@ -1497,16 +1506,23 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
                                         corrupt_error=journaling.JournalCorrupt)
         live_layers = []
         if resuming:
+            stale_hint = (
+                f" (an encode may have continued past the interrupted narrow in {backup_dir}; "
+                "inspect the live journal and move or remove the stale backup directory once verified "
+                "rather than restoring it)"
+            )
             if live_identity not in (saved, target_identity):
-                raise journaling.JournalCorrupt("live identity.json matches neither original backup nor target narrow")
+                raise journaling.JournalCorrupt(
+                    f"live identity.json matches neither original backup nor target narrow{stale_hint}")
             if live_frontier not in (frontier, target_frontier):
-                raise journaling.JournalCorrupt("live frontier.json matches neither original backup nor target narrow")
+                raise journaling.JournalCorrupt(
+                    f"live frontier.json matches neither original backup nor target narrow{stale_hint}")
             for (layer_path, orig_layer), (_, tgt_layer) in zip(loaded_layers, target_layers):
                 live_layer = _load_json_dict(layer_path, f"live layers/{layer_path.name}",
                                              corrupt_error=journaling.JournalCorrupt)
                 if live_layer not in (orig_layer, tgt_layer):
                     raise journaling.JournalCorrupt(
-                        f"live {layer_path.name} matches neither original backup nor target narrow")
+                        f"live {layer_path.name} matches neither original backup nor target narrow{stale_hint}")
                 live_layers.append(live_layer)
         else:
             live_layers = [layer for _, layer in loaded_layers]
@@ -1567,6 +1583,18 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
             if src.exists() or (resuming and dst.exists()):
                 planned_renames.append((src, dst))
 
+        dropped_output_dirs = [
+            dst for src, dst in planned_renames if src.parent == output_dir and dst.parent == output_dir
+        ]
+        disk_space_note = None
+        if dropped_output_dirs:
+            rm_cmd = " ".join(shlex.quote(str(path)) for path in dropped_output_dirs)
+            verb = "will still occupy" if dry_run else "still occupy"
+            disk_space_note = (
+                f"renamed dropped package directories {verb} disk space; once verified, "
+                f"reclaim space manually with: rm -rf {rm_cmd}"
+            )
+
         report = dict(
             status="dry-run" if dry_run else "narrowed",
             root=str(root),
@@ -1581,6 +1609,8 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
             renamed_paths=[dict(src=str(src), dst=str(dst)) for src, dst in planned_renames],
             resumed=resuming,
         )
+        if disk_space_note is not None:
+            report["disk_space_note"] = disk_space_note
         if dry_run:
             return report
 
@@ -1641,6 +1671,8 @@ def narrow(recipe, root, *, layers=None, dry_run=False):
             renamed_paths=report["renamed_paths"],
             completed=True,
         ))
+        if disk_space_note is not None:
+            print(f"mcq narrow: {disk_space_note}", file=sys.stderr, flush=True)
         return report
 
 
