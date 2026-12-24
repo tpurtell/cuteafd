@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 from pathlib import Path
 import sys
 
@@ -17,9 +18,12 @@ ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "python/reference"))
 import layer_major
 import shape_invariant
+from fidelity_windows import load_set, write_tokens_file
 from families import hy4_common
 from families.glm54 import model
 from families.mistral_large4 import model as fixed_geometry
+
+DRAFTER_TAPS = (82, 88, 94, 100, 106)
 
 
 class Family:
@@ -35,6 +39,8 @@ class Family:
         self.layers = len(self.steps)
         self.rotary = self.reference.GlmLoopRotaryEmbedding(self.config).to(self.device).eval()
         self.outer = None
+        self.taps = []  # ids of the windows whose F32 values are kept after every logical layer
+        self.produced = {}
 
     configure = staticmethod(hy4_common.configure_f32)
     observe = staticmethod(layer_major.no_observation)
@@ -120,8 +126,63 @@ class Family:
     def forward(self, module, index, hidden, carry):
         hidden, written = model.step_forward(self.reference, self.config, self.steps[index], module, self.rotary,
                                              hidden, carry)
+        if self.taps:
+            self.produced = {k: v for k, v in written.items() if k == "unblended" or k.startswith("topk")}
         names = model.live_after(self.steps, index) + (["positions"] if "positions" in carry else [])
         return hidden, {name: written.get(name) for name in names}, tuple(n for n in names if n not in written)
+
+    def tap_names(self, index):
+        step = self.steps[index]
+        return ["hidden", *(["unblended"] if step.last else []), *(["selection"] if step.selects else [])]
+
+    def tap(self, root, window, index, hidden):
+        """Written before the layer is committed, so every completed layer has its files."""
+        import torch
+        produced, self.produced = self.produced, {}
+        if window["id"] not in self.taps:
+            return
+        folder = root / window["id"]
+        folder.mkdir(parents=True, exist_ok=True)
+        values = {"hidden": hidden, "unblended": produced.get("unblended"),
+                  "selection": produced.get(f"topk{self.steps[index].selector}")}
+        for name in self.tap_names(index):
+            path = folder / f"layer{index:03d}.{name}.bin"
+            value = values[name][0]
+            if value.dtype != (torch.int32 if name == "selection" else torch.float32):
+                raise ValueError(f"tap {path.name} has dtype {value.dtype}")
+            with path.with_suffix(".pending").open("wb") as stream:
+                value.cpu().contiguous().numpy().tofile(stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            path.with_suffix(".pending").replace(path)
+
+    def finish_taps(self, root, manifest):
+        """Index of a complete set; a missing or short file fails here."""
+        windows = {w["id"]: w for w in manifest["windows"]}
+        files = {}
+        for wid in self.taps:
+            length = len(windows[wid]["tokens"])
+            write_tokens_file(root / wid / "tokens.bin", windows[wid]["tokens"])
+            for index in range(self.layers):
+                for name in self.tap_names(index):
+                    path = root / wid / f"layer{index:03d}.{name}.bin"
+                    width = min(length, self.config.index_topk) if name == "selection" else self.config.hidden_size
+                    if path.stat().st_size != 4 * length * width:
+                        raise ValueError(f"incomplete tap {path}")
+                    files[f"{wid}/{path.name}"] = {"shape": [length, width], "sha256": model.sha256(path),
+                                                   "dtype": "<i4" if name == "selection" else "<f4"}
+        first, second = (i for i, step in enumerate(self.steps) if step.last)
+        layer_major.atomic_json(root / "index.json", {
+            "schema": "cuteafd.glm54.taps/1", "set_sha256": manifest["set_sha256"], "source_pin": self.provenance(),
+            "layers": [{"logical": i, "physical": s.physical, "cycle": s.cycle} for i, s in enumerate(self.steps)],
+            "hidden": "F32 residual stream after logical layer NNN (0-based); after the damp blend at "
+                      f"{first} and {second}. The last one is the final norm's input.",
+            "unblended": "the same layer's output before the damp blend",
+            "selection": "token positions chosen by the layer's own indexer, one row per token; a row with fewer "
+                         "earlier tokens than columns repeats its own position",
+            # The drafter counts completed layers, so its tap N is the stream after logical layer N - 1.
+            "drafter_taps": {str(n): f"layer{n - 1:03d}.hidden.bin" for n in DRAFTER_TAPS if n <= self.layers},
+            "files": files})
 
     def load_final(self):
         import torch
@@ -171,6 +232,9 @@ def main():
     parser.add_argument("--wait-shards", type=float, default=0, help="seconds to wait for a layer's shards")
     parser.add_argument("--exits", type=int, nargs="*", default=(),
                         help="logical layers whose BF16 residual exits are kept (53 and 81: after the damp blend)")
+    parser.add_argument("--taps", nargs="*", default=(), metavar="WINDOW",
+                        help="windows whose F32 stream, damp-gate inputs and selections are kept for every layer; "
+                             "bound to the saved state, so a pilot and its full run need the same ones")
     parser.add_argument("--media", action="store_true", help="inject the official bundled tower's features")
     parser.add_argument("--media-root", type=Path)
     parser.add_argument("--media-features-out", type=Path)
@@ -193,6 +257,10 @@ def main():
     if args.windows is None or args.out is None:
         parser.error("--windows and --out are required")
     layer_major.DEVICE = args.device
+    family.taps = sorted(set(args.taps))
+    manifest = load_set(args.windows)
+    if unknown := set(family.taps) - {w["id"] for w in manifest["windows"]}:
+        parser.error(f"--taps names unknown windows: {sorted(unknown)}")
     model.check_gate_epsilon(args.device)
     if args.device == "cuda":
         import torch
@@ -204,6 +272,8 @@ def main():
     result = layer_major.run(args, family, media_adapter=media)
     if args.pilot_layers is not None:
         layer_major.atomic_json(args.out / "pilot.json", {"layers": result})
+    elif family.taps and not args.prefix_only:
+        family.finish_taps(args.out / "taps", manifest)
 
 
 if __name__ == "__main__":

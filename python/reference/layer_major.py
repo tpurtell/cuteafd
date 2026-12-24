@@ -435,6 +435,7 @@ def run(a, family, *, extras_root=None, media_adapter=None):
                "arithmetic": arithmetic, "state_dtype": "float32",
                **({"geometry": geometry} if official_full or independent else {}),
                **(independent.bindings if independent else {}),
+               **({"taps": family.taps} if getattr(family, "taps", None) else {}),
                "state_bytes_per_layer": sum(family.state_bytes(window_tokens(w)) for w in windows),
                "windows": {w["id"]: hashlib.sha256(canonical(w["tokens"])).hexdigest() for w in windows}}
     state = LayerState(state_root, binding)
@@ -493,6 +494,8 @@ def run(a, family, *, extras_root=None, media_adapter=None):
                 state.save(pending, wid, {"hidden": hidden, **carry}, reuse=reuse)
                 if index in exits:
                     write_exit(a.out / "exits", window, index, hidden)
+                if getattr(family, "taps", None) and not checking:
+                    family.tap(a.out / "taps", window, index, hidden)
                 if observed is not None and extras_root is not None and not checking:
                     extras[wid] = observed
                 if checking and wid in ("official_short", "adapted_short"):

@@ -286,7 +286,7 @@ def damp_blend(gate, anchor, hidden):
 
 
 def step_forward(reference, config, step, module, rotary, hidden, carry):
-    """Run logical layer ``step`` on one window [1, T, H]; returns hidden and what it wrote."""
+    """Run logical layer ``step`` on one window [1, T, H]; returns hidden and what it produced."""
     import torch
     layer, gate = module
     sequence = torch.arange(hidden.shape[1], device=hidden.device)[None]
@@ -306,6 +306,7 @@ def step_forward(reference, config, step, module, rotary, hidden, carry):
     if step.cycle == 0:
         written[f"kv{step.physical}"] = torch.cat(key_values, dim=-1)
     if step.last:
+        written["unblended"] = output
         output = damp_blend(gate, {**carry, **written}[f"anchor{step.cycle}"], output)
     return output, written
 

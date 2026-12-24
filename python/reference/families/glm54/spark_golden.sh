@@ -2,7 +2,8 @@
 # GLM-5.4 F32 golden on one Spark, one lease at a time. Every logical layer is a resume
 # point: the same command continues after a lease that ended early (exit 3).
 #
-#   spark_golden.sh MODE --source DIR [--snapshot DIR] [--windows JSON] --out DIR [--lease SECONDS] [--dry-run]
+#   spark_golden.sh MODE --source DIR [--snapshot DIR] [--windows JSON] --out DIR [--taps ID,ID]
+#                       [--lease SECONDS] [--dry-run]
 #
 #   rehearse  the adapter's tests in the same container, CPU only
 #   gpu-tests the tests that need a card: selection and all layers for texts of unequal length
@@ -15,7 +16,7 @@
 set -euo pipefail
 
 MODE="${1:?mode}"; shift
-SOURCE="" SNAPSHOT="" WINDOWS="" OUT="" LEASE=14400 DRY=0
+TAPS="" SOURCE="" SNAPSHOT="" WINDOWS="" OUT="" LEASE=14400 DRY=0
 IMAGE="${CUTEAFD_SPARK_DEV_IMAGE:-cuteafd-spark-expert-dev:latest}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,6 +24,7 @@ while [[ $# -gt 0 ]]; do
     --snapshot) SNAPSHOT="$2"; shift 2 ;;
     --windows) WINDOWS="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
+    --taps) TAPS="$2"; shift 2 ;;
     --lease) LEASE="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -58,7 +60,8 @@ panel() {  # OUT: the runner keeps its state beside it, so mount the parent
   [[ -n "$WINDOWS" && -n "$OUT" ]] || { echo "$MODE needs --windows and --out" >&2; exit 2; }
   mkdir -p "$(dirname "$OUT")"
   ARGS+=("${GPU[@]}" -v "$(realpath "$WINDOWS"):/windows.json:ro" -v "$(realpath "$(dirname "$OUT")"):/out")
-  CMD=("${GOLDEN[@]}" --windows /windows.json --out "/out/$(basename "$OUT")" --gpu-memory-gib 76 "$@")
+  CMD=("${GOLDEN[@]}" --windows /windows.json --out "/out/$(basename "$OUT")" --gpu-memory-gib 76
+    ${TAPS:+--taps ${TAPS//,/ }} "$@")
 }
 case "$MODE" in
   rehearse) ARGS+=("${CPU[@]}"); CMD=("${TESTS[@]}") ;;

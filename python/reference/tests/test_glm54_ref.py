@@ -593,6 +593,42 @@ def panel(lengths):
     return manifest
 
 
+def check_taps(family, whole, root, manifest):
+    """Every kept value of two texts, one past the top-k limit, against the official whole-model forward."""
+    import torch
+    family.finish_taps(root, manifest)
+    index = json.loads((root / "index.json").read_bytes())
+    assert sorted(p.name for p in root.iterdir()) == ["index.json", "w1", "w2"]
+
+    def read(wid, layer, name):
+        entry = index["files"][f"{wid}/layer{layer:03d}.{name}.bin"]
+        return torch.from_numpy(np.fromfile(root / wid / f"layer{layer:03d}.{name}.bin", entry["dtype"]).reshape(entry["shape"]))
+    for window in manifest["windows"][1:]:
+        wid, length = window["id"], len(window["tokens"])
+        assert np.fromfile(root / wid / "tokens.bin", "<u4").tolist() == window["tokens"]
+        picked, handles = [], []
+        for layer in whole.model.language_model.layers:
+            if layer.self_attn.indexer is not None:
+                handles.append(layer.self_attn.indexer.register_forward_hook(lambda _m, _a, out: picked.append(out[0])))
+        blended, raw, _ = run_whole(whole, window["tokens"])
+        for handle in handles:
+            handle.remove()
+        for layer in range(13):
+            assert error(read(wid, layer, "hidden"), blended[layer][0]) < 2e-5
+        for layer in (5, 9):
+            assert error(read(wid, layer, "unblended"), raw[layer][0]) < 2e-5
+            assert error(read(wid, layer, "unblended"), blended[layer][0]) > 1e-3
+        layers = [i for i, step in enumerate(family.steps) if step.selects]
+        assert layers == [0, 1, 3, 5, 11] and len(picked) == len(layers)
+        for layer, official_ids in zip(layers, picked):
+            own, theirs = (torch.zeros(length, length, dtype=torch.bool).scatter_(1, ids.long(), True).tril()
+                           for ids in (read(wid, layer, "selection"), official_ids))
+            assert torch.equal(own, theirs)
+    (root / "w1" / "layer005.unblended.bin").write_bytes(b"")
+    with pytest.raises(ValueError, match="incomplete tap"):
+        family.finish_taps(root, manifest)
+
+
 def test_runner_end_to_end_with_an_interruption_in_the_second_pass(family, whole, snapshot, tmp_path, monkeypatch):
     """Pilot, prefix gate, official arm, panel, a crash at logical layer 8 and a resume give the official logits."""
     import torch
@@ -605,6 +641,7 @@ def test_runner_end_to_end_with_an_interruption_in_the_second_pass(family, whole
     windows = tmp_path / "windows.json"
     windows.write_text(json.dumps(manifest))
     args = SimpleNamespace(snapshot=snapshot, windows=windows, out=tmp_path / "golden", exits=[5, 9])
+    family.taps = ["w1", "w2"]
     forward, seen = family.forward, []
 
     def count(module, index, hidden, carry):
@@ -637,6 +674,10 @@ def test_runner_end_to_end_with_an_interruption_in_the_second_pass(family, whole
     family.forward = resumed
     layer_major.run(args, family)
     assert sorted(set(seen)) == [8, 9, 10, 11, 12]  # nothing before the interrupted layer runs again
+    check_taps(family, whole, args.out / "taps", manifest)
+    family.taps = ["w1"]
+    with pytest.raises(ValueError, match="resume source"):
+        layer_major.run(args, family)
     meta = json.loads((args.out / "meta.json").read_bytes())
     assert meta["prefix_qualification"]["passed"] and meta["official_forward"]["passed"]
     for window, entry in zip(manifest["windows"], meta["windows"], strict=True):
