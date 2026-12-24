@@ -1022,9 +1022,11 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
 | `SPARK_DECODE_REPLY_FORMAT` | BF16 | `bf16`, `fp8`, `nvfp4`; the last two with release builds only, not measured |
 
-The experts have no 16-bit programs, so a setting that asks for them in 16 bits is refused. `L2_PREFETCH`
-isn't supported. `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV
-tokens; images take 16 to 8,000 tokens, and video is refused.
+The experts have no 16-bit programs, so a setting that asks for them in 16 bits is refused.
+Omit `L2_PREFETCH` for GLM-5.4. The launcher rejects any nonempty value, including `off`, before deployment.
+
+`VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
+tokens, and video is refused.
 
 ### ERNIE 5.5 Flash
 
