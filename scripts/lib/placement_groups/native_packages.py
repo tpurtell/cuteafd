@@ -42,7 +42,7 @@ def _exl3(package, geometry, args, output):
     # This image ships the toolkit assembler, with no second copy in Triton.
     knobs.nvidia.ptxas = "/usr/local/cuda/bin/ptxas"
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis, mixed_trellis4
-    from export_b12x_exl3_aot import export
+    from export_b12x_exl3_aot import export, export_slots
 
     with ExitStack() as stack:
         # These are runtime LUTs. Retain their values on CPU throughout export.
@@ -51,6 +51,10 @@ def _exl3(package, geometry, args, output):
             stack.enter_context(patch.object(module, "_trellis256_execution_lut",
                 lambda device, codebook, fn=original: fn(torch.device("cpu"), codebook)))
         for profile, rows, suffix, width, experts, topk, dtype, bits, kwargs in exl3_variants(package, geometry, args):
+            if "slot_class" in kwargs:
+                export_slots(output / profile / f"m{rows}{suffix}", width, experts, rows, topk=topk, output_dtype=dtype,
+                             **kwargs)
+                continue
             export(output / profile / f"m{rows}{suffix}", width, experts, rows, bits, "auto", topk, dtype,
                    **kwargs)
     return {path.relative_to(output).as_posix(): path.read_bytes()
@@ -65,6 +69,12 @@ def exl3_variants(package, geometry, args):
     package.check_codebook(geometry, codebook, bits=bits, role=role)
     capacities = package.package_capacities(geometry, args["--capacities"])
     compute = (12, 0)
+    slot_class = package.fitq_slot_class(codebook, bits)
+    if slot_class is not None:
+        for profile, width, experts, topk, dtype, _ in package.profiles_for_role(role, geometry):
+            for rows, schedule, options in package.slot_exports(geometry, role, width, slot_class, capacities):
+                yield profile, rows, f"-{schedule}" if schedule else "", width, experts, topk, dtype, bits, options
+        return
     for profile, width, experts, topk, dtype, _ in package.profiles_for_role(role, geometry):
         for rows in capacities:
             options = dict(compile_only=True, hidden=package.GEOMETRIES[geometry][0])

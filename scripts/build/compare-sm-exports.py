@@ -910,6 +910,15 @@ def _export_exl3(extra, output, compute=None):
         package.check_mul1_a8_qualification(geometry, role, codebook, bits, capacities)
         if compute != (12, 0) or compact:
             raise ValueError("MUL1 A8 qualification requires canonical SM120 profiles")
+    slot_class = package.fitq_slot_class(codebook, bits) if hasattr(package, "slot_exports") else None
+    if slot_class is not None:
+        from export_b12x_exl3_aot import export_slots
+        for profile, width, experts, topk, dtype, _ in profiles:
+            for rows, schedule, options in package.slot_exports(geometry, role, width, slot_class, capacities):
+                directory = f"m{rows}" + (f"-{schedule}" if schedule else "")
+                recorded_construction(export_slots, output / profile / directory, width, experts, rows, topk=topk,
+                                      output_dtype=dtype, **options)
+        return
     schedule_params = inspect.signature(package.default_decode_schedule).parameters
     schedule_kwargs = {k: v for k, v in dict(codebook=codebook, compute=compute).items() if k in schedule_params}
     for profile, width, experts, topk, dtype, _ in profiles:
