@@ -6,8 +6,11 @@ use super::{
     weights::{matrix_shape, region},
 };
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::MlaKvLayout as Kv;
 use cuteafd_ffi::{draft_projection::validate_package_geometry, programs::Scalar, NativeLibrary};
-use cuteafd_loader_glm54::families::glm54::{programs::StepPrograms, testing, CacheLayout, GlmLoopConfig, LayerPlan};
+use cuteafd_loader_glm54::families::glm54::{programs::StepPrograms, testing, CacheLayout, Catalog, DenseCore, DensePrecision, GlmLoopConfig,
+    LayerPlan, StepShape};
+use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,7 +96,9 @@ fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rows: usize)
 #[test]
 #[ignore = "needs CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB with GLM-5.4's programs, and CUTEAFD_GLM54_PROGRAMS, its PROGRAMS.json"]
 fn every_launch_fits_the_built_library() -> Result<()> {
-    let cfg = GlmLoopConfig::from_hf(&testing::config())?;
+    let of = |kv_cache| Ok::<_, anyhow::Error>(GlmLoopConfig { kv_cache, ..GlmLoopConfig::from_hf(&testing::config())? });
+    let (plain, bms) = ([Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8], [Kv::I4m, Kv::I4mRopeI8]);
+    let cfg = of(Kv::Fp8)?;
     let path = std::path::PathBuf::from(std::env::var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     // SAFETY: a library of our own build. Reading its program table touches no card.
@@ -101,18 +106,35 @@ fn every_launch_fits_the_built_library() -> Result<()> {
     let mut found = Vec::new();
     for sms in [170, 188] {
         let attached = library.programs()?.with_manifest_for_sms(&path, sms)?;
-        for decode_rows in [64, 128] {
-            let resolved = StepPrograms::resolve(&cfg, &manifest, &[sms as u32], decode_rows)?;
-            println!("{sms} SMs, {decode_rows} decode rows: {} programs, {} bytes of scratch", resolved.names.len(), resolved.scratch);
-            for name in &resolved.names { attached.spec_for_sms(name, sms)?; }
+        for (kv, decode_rows) in plain.iter().flat_map(|&kv| [(kv, 64), (kv, 128)]).chain(bms.map(|kv| (kv, 64))) {
+            for gpus in [1, 2] {
+                let resolved = StepPrograms::resolve(&of(kv)?, &manifest, &vec![sms as u32; gpus], decode_rows)?;
+                println!("{kv}, {gpus} x {sms} SMs, {decode_rows} decode rows: {} programs, {} bytes of scratch, splits {:?}",
+                    resolved.names.len(), resolved.scratch, resolved.splits);
+                for name in &resolved.names { attached.spec_for_sms(name, sms)?; }
+            }
         }
     }
     // A package with BF16 matrices of 2048 rows is refused above that; here the limit is only reported.
-    for (route, rows) in [(Route::decode(64)?, 64), (Route::decode(128)?, 128), (Route::Prefill, 2048)] {
-        found.extend(differences(&cfg, &manifest, route, rows)?);
+    for kv in plain {
+        for (route, rows) in [(Route::decode(64)?, 64), (Route::decode(128)?, 128), (Route::Prefill, 2048)] {
+            found.extend(differences(&of(kv)?, &manifest, route, rows)?);
+        }
     }
     println!("prefill units of 4096 rows: {:#?}", differences(&cfg, &manifest, Route::Prefill, 4096)?);
     assert!(found.is_empty(), "{found:#?}");
+
+    // The encoded matrices, which are found by shape, codebook and width.
+    let package = tempfile::tempdir()?;
+    testing::write(package.path(), |_| {});
+    let view = CheckpointView::select(package.path(), CoreView::Original)?;
+    let catalog = Catalog::open(&view)?;
+    for gpus in [1, 2] {
+        let shape = StepShape { gpus, gpu: 0, decode_rows: 64, prefill_rows: 2752, waves: 3, context: 1 << 16, sequences: 16 };
+        let core = DenseCore::resolve(&catalog, &view, &manifest, &shape, DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 })?;
+        println!("encoded core on {gpus} GPUs: {:#?}", core.programs);
+        for name in &core.programs { ensure!(manifest["programs"].as_array().unwrap().iter().any(|entry| entry["name"] == **name), "{name} is missing"); }
+    }
 
     // The check itself notices a wrong order, a wrong size, a missing scalar and a missing program.
     for edit in [
