@@ -84,13 +84,20 @@ impl Request {
             );
             return Ok(());
         }
+        if family == "hy4_flash" && codebook == Some(Exl3Codebook::FitqF32) {
+            ensure!(self.routed != Mode::Int8,
+                "{model}: {KEY}={self} asks for int8 decode of the routed experts, and hy4_flash has no programs for it; \
+                 set {KEY} to core:int8 for its dense core, or to exact to decode at 16 bits");
+            return Ok(());
+        }
         if matches!(family, "nemochonk" | "glm5_flash") && codebook == Some(Exl3Codebook::FitqF32) {
             return Ok(());
         }
         ensure!(family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
             "{model}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
              qwen4_moe (core and routed), nemochonk (core and/or routed via {KEY}=core:int8, rtx:int8, or int8), \
-             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash (core and/or routed), \
+             muse_glimmer (core-only via {KEY}=int8 or core:int8), glm5_flash (core and/or routed), and hy4_flash \
+             (core-only via {KEY}=core:int8), \
              not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
@@ -410,19 +417,26 @@ mod tests {
     fn int8_is_refused_wherever_it_has_no_programs() {
         use Exl3Codebook::{FitqF32, Mcg, Mul1};
         let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
-        for family in ["qwen4_moe", "muse_glimmer", "glm5_flash", "nemochonk", "deepseek_v41"] {
+        for family in ["qwen4_moe", "muse_glimmer", "glm5_flash", "nemochonk", "hy4_flash", "deepseek_v41"] {
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 for request in [Request::AUTO, EXACT] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
                 for request in [INT8, CORE, ROUTED] {
                     let asked = request.check_checkpoint(snapshot, family, codebook);
                     if codebook == Some(FitqF32)
                         && (matches!(family, "qwen4_moe" | "nemochonk" | "glm5_flash")
-                            || (family == "muse_glimmer" && matches!(request, INT8 | CORE)))
+                            || (family == "muse_glimmer" && matches!(request, INT8 | CORE))
+                            || (family == "hy4_flash" && request == CORE))
                     {
                         asked.unwrap();
                         continue;
                     }
                     let error = asked.unwrap_err().to_string();
+                    if family == "hy4_flash" && codebook == Some(FitqF32) {
+                        // Until its experts have INT8 decode programs.
+                        assert!(error.starts_with(&format!("org/Model: EXL3_DECODE={request} asks for int8 decode of the routed experts"))
+                            && error.contains("set EXL3_DECODE to core:int8"), "{error}");
+                        continue;
+                    }
                     if family == "muse_glimmer" && codebook == Some(FitqF32) {
                         assert!(error.contains("dense model with no routed experts"), "{error}");
                         continue;

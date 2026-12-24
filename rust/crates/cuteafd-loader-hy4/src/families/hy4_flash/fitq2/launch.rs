@@ -10,9 +10,10 @@ use cuteafd_core::{SparkExecutions, SparkReplyFormat};
 use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
-use cuteafd_loader_placement::plan::fitq_prefill::Request;
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::Request};
+use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
 
-use super::dense::{DensePrograms, DenseRows};
+use super::dense::{DenseModes, DensePrograms, DenseRows};
 use super::routed::{RoutedBank, RoutedRequest};
 use super::{Catalog, Exl3Codebook};
 use crate::families::hy4_flash::weight_layout::CoordinatorWeights;
@@ -29,6 +30,10 @@ pub struct LaunchRequest<'a> {
     pub rows: DenseRows,
     /// `EXL3_PREFILL`.
     pub prefill: Request,
+    /// `EXL3_DECODE`.
+    pub decode: fitq_decode::Request,
+    /// `DECODE_GRAPH_BUCKETS`.
+    pub buckets: BucketsMode,
     pub prefill_reply: SparkReplyFormat,
 }
 
@@ -38,22 +43,41 @@ pub struct Launch {
     pub catalog: Arc<Catalog>,
     pub dense: DensePrograms,
     pub bank: RoutedBank,
+    /// What decode and verify steps run in.
+    pub decode: fitq_decode::Decision,
+}
+
+/// What `EXL3_DECODE` gives a Hy4-flash package. The experts have no INT8 decode programs yet, and
+/// [`fitq_decode::Request::check_checkpoint`] refuses to be asked for them.
+///
+/// INT8 decode runs graphs of exactly the live rows, as Hy4-flash does by default: no build has its programs for the
+/// padded rows of a bucketed graph.
+pub fn decode_modes(checkpoint: &Checkpoint, request: fitq_decode::Request, decode_rows: usize, buckets: BucketsMode)
+    -> Result<fitq_decode::Decision> {
+    request.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
+    request.check_dense_rows(decode_rows)?;
+    let decode = request.opt_in();
+    ensure!(!decode.int8() || buckets != BucketsMode::On, "DECODE_GRAPH_BUCKETS=on needs live-row decode programs, and \
+        {}={request} has none for Hy4-flash; set DECODE_GRAPH_BUCKETS=auto or off", fitq_decode::KEY);
+    Ok(fitq_decode::Decision { decode, why_exact: None })
 }
 
 impl Launch {
     pub fn open(checkpoint: &Checkpoint, catalog: Arc<Catalog>, request: &LaunchRequest<'_>) -> Result<Self> {
-        let LaunchRequest { programs: path, gpus, attention, sparks, rows, prefill, prefill_reply } = *request;
+        let LaunchRequest { programs: path, gpus, attention, sparks, rows, prefill, decode, buckets, prefill_reply } = *request;
         ensure!(matches!(gpus, 1 | 2), "Hy4-flash runs on 1 or 2 cards, not on {gpus}");
         let view = checkpoint.view.as_ref().context("not a FITQ 2.0 package")?;
         let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
         prefill.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
+        let decode = decode_modes(checkpoint, decode, rows.decode, buckets)?;
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let programs = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
         let modes = layer_modes(&catalog.cfg, gpus, attention);
-        let dense = DensePrograms::resolve(&catalog, manifest, &programs, &modes, gpus, rows, prefill.fitq_core())?;
+        let dense = DensePrograms::resolve(&catalog, manifest, &programs, &modes, gpus, rows,
+            DenseModes { prefill: prefill.fitq_core(), decode: decode.decode.core })?;
         let bank = RoutedBank::open(view, &catalog, &RoutedRequest { programs: path, cards: gpus, sparks,
             rows: rows.most(), decode_rows: rows.decode, prefill, prefill_reply })?;
-        Ok(Self { view: view.clone(), catalog, dense, bank })
+        Ok(Self { view: view.clone(), catalog, dense, bank, decode })
     }
 
     /// What the cards allocate for the experts of the first 0, 1, 2, ... routed layers.
