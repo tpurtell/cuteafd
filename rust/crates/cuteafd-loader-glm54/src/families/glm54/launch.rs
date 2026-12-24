@@ -10,7 +10,7 @@ use super::{
 };
 use anyhow::{Context, Result};
 use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
-use cuteafd_loader_placement::placement::SparkWorkingSet;
+use cuteafd_loader_placement::placement::{inventory::ProgramSet, SparkWorkingSet};
 use cuteafd_loader_placement::plan::{checkpoint::CheckpointView, fitq_decode, fitq_prefill::{self, Policy}};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::path::Path;
@@ -92,6 +92,12 @@ impl Launch {
         let precision = request.precision();
         let dense = DenseCore::resolve(&catalog, view, &programs, &shape, precision)?;
         Ok(Self { view: view.clone(), catalog, plan, shape, precision, dense, steps, bank })
+    }
+
+    /// The programs of the steps and of the dense core, whose code is loaded before the memory is measured.
+    pub fn program_set(&self) -> ProgramSet {
+        ProgramSet { families: vec!["glm54".into()],
+            names: self.steps.names.iter().chain(&self.dense.programs).cloned().collect(), scratch: Vec::new() }
     }
 
     pub fn on_card(&self, gpu: usize) -> StepShape { StepShape { gpu, ..self.shape } }

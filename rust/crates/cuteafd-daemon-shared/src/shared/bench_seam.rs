@@ -13,6 +13,7 @@ pub const FAMILIES: &[(&str, &str, Option<&str>)] = &[
     ("deepseek_v4", "serve-dsv4", Some("dsv4-golden")),
     ("glm5", "serve-glm", Some("glm-golden")),
     ("glm5_flash", "serve-glmf", Some("glmf-golden")),
+    ("glm54", "serve-glm54", None),
     ("mimo_v2", "serve-mimo", Some("mimo-golden")),
     ("qwen4", "serve-qwen4", Some("qwen4-golden")),
     ("qwen4_moe", "serve-qwen4", Some("qwen4-golden")),

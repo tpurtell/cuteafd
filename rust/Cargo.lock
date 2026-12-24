@@ -1139,6 +1139,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "clap",
  "cuteafd-api",
  "cuteafd-bench",
  "cuteafd-core",

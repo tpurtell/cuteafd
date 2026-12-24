@@ -2,7 +2,7 @@
 //! belongs to one sequence and its old rows are overwritten, so a snapshot keeps a copy of it, and a hit ends only
 //! where a snapshot was taken.
 use super::{engine::Cache, owners::Owner, window::WindowPool};
-use crate::shared::{memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixCopies, Reader}};
+use crate::shared::{memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixArgs, PrefixCopies, Reader, Toggle}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
 use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixFamily, ReuseRule, TailCopy}};
@@ -10,6 +10,12 @@ use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout, GlmLoopConfig, MarkLayout};
 use cuteafd_loader_io::media::rope::RopePositions;
 use std::{cell::RefCell, rc::Rc};
+
+/// A window can't be cut back to an earlier end.
+pub fn check_partial(args: &PrefixArgs) -> Result<()> {
+    ensure!(args.prefix_partial == Toggle::Off, "--prefix-partial on: a GLM-5.4 request can only go on where a snapshot has its window; set it to off");
+    Ok(())
+}
 
 /// A request's place in the cache. Its window pages are in the [`WindowPool`], by slot.
 #[derive(Debug, Clone, Default)]

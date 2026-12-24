@@ -3,15 +3,16 @@ use super::{
     engine::{Engine, Frame},
     host::{Call, Host, Job, Rows},
     prefill::{self, Runner},
-    prefix::{Placement, Prefix},
+    prefix::{self, Placement, Prefix},
     tables::Span,
     window::WindowPool,
 };
 use crate::shared::{
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
-    prefix::{HostCopyEngine, PrefixArgs, Toggle},
+    prefix::{HostCopyEngine, PrefixArgs},
     probe::{ProbeRef, ScoreLogits, ScoringRows},
+    serve::GLM_MESSAGE_STARTS,
     qwen::{scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified}, Encoder},
     spark_waves,
     speculation::dflash::{ContextRow, DraftSeq as DflashSeq, TAP_ROWS},
@@ -275,11 +276,12 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
             prefill_rows: self.sizes.prefill.rows * self.sizes.prefill.waves, decode_rows: self.sizes.decode_rows }
     }
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> { selector.reserve_sampler() }
+    fn message_starts(&self) -> &[&str] { &GLM_MESSAGE_STARTS }
     fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
 
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Prefix<'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        ensure!(args.prefix_partial == Toggle::Off, "--prefix-partial on: a GLM-5.4 request can only go on where a snapshot has its window");
+        prefix::check_partial(args)?;
         let family = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
             self.window.clone(), self.sizes.marks)?;
         let layout = family.layout();

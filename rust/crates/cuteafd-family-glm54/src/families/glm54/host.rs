@@ -75,8 +75,8 @@ pub struct Host<'a> {
     /// Physical layers whose experts are on the cards.
     pub onboard: BTreeSet<usize>,
     pub spark: Option<SparkLink<'a>>,
-    /// The programs of an encoded LM head. One in BF16 needs none.
-    head: Option<CoreHead<'a>>,
+    /// The programs of an encoded LM head, and the rows of one launch. One in BF16 needs none.
+    head: Option<(CoreHead<'a>, usize)>,
     pub drafter: Option<Drafter<'a>>,
     requests: u64,
 }
@@ -112,8 +112,8 @@ impl<'a> Host<'a> {
         let stream = &lead.stream;
         let head = match lead.weights.head()? {
             Loaded::Bf16(_) => None,
-            Loaded::Encoded(weights) => Some(CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
-                card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?),
+            Loaded::Encoded(weights) => Some((CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
+                card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?, logit_rows)),
         };
         Ok(Self { experts, onboard, spark, head, drafter: None, requests: 0 })
     }
@@ -141,7 +141,7 @@ impl<'a> Host<'a> {
 
     /// Everything allocated for the LM head and the experts on the cards. The Sparks' link and the drafter report their own.
     pub fn owners(&self, devices: &[i32]) -> Result<Vec<Owner>> {
-        let head = self.head.as_ref().and_then(|head| head.allocation_scratch()).into_iter().flat_map(|scratch| &scratch._owners)
+        let head = self.head.as_ref().and_then(|(head, _)| head.allocation_scratch()).into_iter().flat_map(|scratch| &scratch._owners)
             .map(|(name, owner)| Owner::device(format!("glm54.head.0.scratch.{}", name.replace(' ', "_")), 0, owner.raw_buffer()));
         let mut out = head.collect::<Vec<_>>();
         if let Some(cards) = &self.experts {
@@ -161,7 +161,11 @@ impl<'a> Host<'a> {
     /// Logits of `rows` rows after the final norm, on the engine's stream.
     fn project(&self, engine: &Engine<'a>, input: Buffer, logits: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
         match (engine.lead().weights.head()?, &self.head) {
-            (Loaded::Encoded(weights), Some(head)) => head.launch(weights, input, logits, rows, stream),
+            // The drafts of many requests are more rows than the head's scratch holds.
+            (Loaded::Encoded(weights), Some((head, most))) => (0..rows).step_by(*most).try_for_each(|first| {
+                let (count, hidden, vocab) = ((rows - first).min(*most), engine.cfg.hidden * 2, engine.cfg.vocab_size * 4);
+                head.launch(weights, view(input, first * hidden, count * hidden)?, view(logits, first * vocab, count * vocab)?, count, stream)
+            }),
             // In FP32 and row by row, so a row's logits do not depend on how many others there are.
             // SAFETY: live buffers of this device with `rows` rows, checked by the callers' views.
             (Loaded::Bf16(weight), None) => unsafe {

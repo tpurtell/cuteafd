@@ -1,15 +1,15 @@
 //! `cuteafd plan --layout` for GLM-5.4. It opens the same launch and gathers the same facts as the server.
 use super::ID;
 use crate::families::glm54::{
-    admission::{gather, Cards, FactsRequest},
+    admission::{admit, gather, Cards, FactsRequest, TooSmall},
     draft::{self, DraftHome, DraftRequest},
     launch::{Launch, LaunchRequest},
-    placement::{spark_location, Glm54Inputs, Shortfall},
+    placement::{spark_location, Glm54Inputs},
     routed, Catalog,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
-use cuteafd_loader_placement::placement::{executor_modes::GLM54, planner::Refusal, Onboard, ResidentWeights};
+use cuteafd_loader_placement::placement::{executor_modes::GLM54, Onboard, ResidentWeights};
 use cuteafd_loader_plan::plan::layout::{
     planner_host_memory, resolve_prefill, unsupported_prefill, HostMemorySample, LayoutOptions,
 };
@@ -36,44 +36,6 @@ pub(super) fn layout(catalog: &Catalog, input: &PlanInput, report: &mut PlanRepo
             report.refuse_placement(what.clone(), how);
             empty(what)
         }
-    }
-}
-
-/// The experts of the smaller package.
-const SMALL_PACKAGE_BITS: f64 = 3.0;
-
-/// A refusal for lack of memory, with what each device lacks and what helps.
-#[derive(Debug)]
-struct TooSmall {
-    shortfall: Shortfall,
-    refusal: Refusal,
-    remedy: String,
-}
-
-impl std::fmt::Display for TooSmall {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} ({})", self.shortfall, self.refusal) }
-}
-
-impl std::error::Error for TooSmall {}
-
-/// Whether more memory could change the answer.
-fn lacks_memory(refusal: &Refusal) -> bool {
-    matches!(refusal, Refusal::Capacity { .. } | Refusal::PoolExceedsMemoryBound { .. } | Refusal::FullContextShortfall { .. }
-        | Refusal::ResidentWeightLimit { .. })
-}
-
-fn remedy(gpus: usize, sparks: usize, onboard: Onboard, expert_bits: f64) -> String {
-    let layout = match (gpus, sparks) {
-        (_, 0) => "The cards alone can't hold GLM-5.4's experts: add 4 Sparks, or 2 with a second RTX card or the package with 3-bit experts.",
-        (1, 2) if expert_bits > SMALL_PACKAGE_BITS => "Use the GLM-5.4 package with 3-bit experts, 4 Sparks or a second RTX card.",
-        (1, 2) => "Use 4 Sparks or a second RTX card, or lower MAX_CONTEXT, POOL_TOKENS or concurrency.",
-        _ => "Lower MAX_CONTEXT, POOL_TOKENS, PREFILL_ROWS or concurrency.",
-    };
-    match onboard {
-        Onboard::Auto => layout.into(),
-        // All of them on the cards means a launch without Sparks, whatever number the user gives.
-        Onboard::Layers(_) if sparks == 0 => format!("RTX_EXPERT_LAYERS keeps the experts on the cards and Sparks out of the launch: set it to auto. {layout}"),
-        Onboard::Layers(held) => format!("RTX_EXPERT_LAYERS keeps {held} expert layers on the cards: set it to auto. {layout}"),
     }
 }
 
@@ -151,19 +113,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
 
 /// Solves the launch and writes what it decided into the report.
 fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options: &LayoutOptions, onboard: Onboard) -> Result<MemoryLayout> {
-    let request = inputs.request(onboard, options.spark_reply_formats);
-    let admitted = match inputs.admit(request.clone()) {
-        Ok(admitted) => admitted,
-        Err(refusal) if lacks_memory(&refusal) => return Err(match inputs.shortfall(request) {
-            Ok(Some(shortfall)) => {
-                let remedy = remedy(inputs.shape.gpus, inputs.sparks, onboard, launch.expert_bits()?);
-                TooSmall { shortfall, refusal, remedy }.into()
-            }
-            // What each device lacks is only an explanation: without it the refusal stands as it is.
-            _ => refusal.into(),
-        }),
-        Err(refusal) => return Err(refusal.into()),
-    };
+    let admitted = admit(launch, inputs, onboard, options.spark_reply_formats)?;
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
