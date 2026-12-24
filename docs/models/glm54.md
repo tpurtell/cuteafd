@@ -2,9 +2,9 @@
 
 `zai-org/GLM-5.4` (`model_type` `glm_loop`, family `glm54`, `cuteafd serve-glm54`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-24: not served on hardware yet.** Launch planning, the start and the engine's bookkeeping are tested
-without a card. The kernels have card tests, and the engine has been compared with the reference on one RTX PRO 6000
-with a small model of random weights. No package of the full model exists yet, so there are no speed or quality
+**Status, 2026-12-24: started and answered on hardware, but only with a package whose weights are all zero.** That shows
+loading, memory and connections, not right answers. The engine has been compared with the reference on one RTX PRO 6000
+with a small model of random weights. No package with the real weights exists yet, so there are no speed or quality
 numbers. [What has run on hardware](#what-has-run-on-hardware) says exactly how far each part is.
 
 ## The model
@@ -67,6 +67,8 @@ is refused.
   the last two messages (`PREFIX_POINT_BOUNDARIES=2`, the default of `run.sh`). The first of those two is the end of a
   shared system prompt, so another question behind it doesn't compute it again.
 - A snapshot takes 3.5 MB on one card with FP8 KV. `PREFIX_CACHE_MARK_MIB` limits those on the cards.
+- `HOST_CACHE_BYTES=auto` takes a quarter of the host's memory, or of the container's limit, and at most 32 GiB. In a
+  container of 40 GiB that is 10 GiB, which hold three conversations of 50,000 tokens.
 
 ## Drafter
 
@@ -107,4 +109,6 @@ As of 2026-12-24:
 | Decode attention on an RTX 5090 (170 SMs, 24 programs of its own) | never |
 | Core in 16 bits | 36 of its programs never |
 | Two RTX cards, compressed replies of the Sparks | not yet |
-| The server with a package of the full model | not yet |
+| The server on one RTX PRO 6000 and two Sparks, 3-bit package of the full size, all weights zero, images off | loads, answers prompts of up to 12,013 tokens and four requests at once; every device within 0.7 GiB of its plan |
+| The server on other set-ups, with 4 bits or with images | not yet |
+| The server with the real weights | not yet |
