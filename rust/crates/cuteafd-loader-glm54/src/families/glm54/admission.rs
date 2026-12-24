@@ -105,10 +105,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     let cache = super::CacheLayout::new(cfg, gpus, 1, shape.sequences, shape.most_rows())?;
     let page = (cache.page_stride() + cache.index_page_stride()) as u64;
     let page_rows = (super::window::PAGE_ROWS * gpus) as u64;
-    let mut pool = PoolFacts::new(context, request.pool_tokens.filter(|&tokens| tokens > 0), page_rows);
-    pool.target = request.target_pool_tokens;
-    pool.memory = capacities.iter().map(|&available_bytes| PoolMemory { available_bytes, bytes_per_unit: page }).collect();
-    let pool_facts = pool;
+    let mut pool_facts = PoolFacts::new(context, request.pool_tokens.filter(|&tokens| tokens > 0), page_rows);
+    pool_facts.target = request.target_pool_tokens;
+    pool_facts.memory = capacities.iter().map(|&available_bytes| PoolMemory { available_bytes, bytes_per_unit: page }).collect();
     let pool = cuteafd_loader_placement::placement::prepare_pool(pool_facts.clone()).context("the KV pool of GLM-5.4")?;
 
     let mark = MarkLayout::new(cfg, gpus).bytes()? as u64;
