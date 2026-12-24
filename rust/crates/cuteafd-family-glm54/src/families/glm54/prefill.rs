@@ -57,6 +57,19 @@ pub fn units(spans: &[Span<'_>], limits: &Limits, logit_rows: usize, layers: usi
     Ok(vec![Unit { segments, ..Unit::single(0..rows, layers) }])
 }
 
+/// The calls that give the logits of all `rows` rows from `start` on: a call keeps those of its last unit, up to `logit_rows`.
+/// With BMS records (`seals`) one that begins inside a page ends with it at the latest, as its first unit does.
+pub fn scored_calls(start: usize, rows: usize, logit_rows: usize, seals: bool) -> impl Iterator<Item = Range<usize>> {
+    let mut at = 0;
+    std::iter::from_fn(move || (at < rows).then(|| {
+        let open = (start + at) % PAGE_ROWS;
+        let most = if seals && open > 0 { logit_rows.min(PAGE_ROWS - open) } else { logit_rows };
+        let call = at..rows.min(at + most);
+        at = call.end;
+        call
+    }))
+}
+
 struct Hooks<'r, 'p, R: Runner> {
     runner: &'r mut R,
     schedule: &'r Schedule,
@@ -158,6 +171,27 @@ mod tests {
         assert_eq!(spans(&rope, &[700, 30, 1]), [731]);
         // Two prompts that do not fit into one unit are no call.
         assert!(spans(&rope, &[2700, 53]).is_empty() && spans(&rope, &[]).is_empty());
+    }
+
+    /// All rows once and in order; with BMS records none of the calls leaves the page in which it began, unless it begins with one.
+    /// So each can keep the logits of all its rows.
+    #[test]
+    fn a_scored_call_ends_where_its_first_unit_does() {
+        assert_eq!(scored_calls(63, 2, 64, true).collect::<Vec<_>>(), [0..1, 1..2]);
+        assert_eq!(scored_calls(63, 2, 64, false).collect::<Vec<_>>(), [0..2]);
+        assert_eq!(scored_calls(100, 100, 40, true).collect::<Vec<_>>(), [0..28, 28..68, 68..92, 92..100]);
+        let (rope, limits) = (RopePositions::default(), Limits { rows: 256, waves: 1, logit_rows: 40 });
+        for (start, rows) in (0..130).flat_map(|start| [1, 2, 39, 40, 41, 64, 200].map(|rows| (start, rows))) {
+            let mut at = 0;
+            for call in scored_calls(start, rows, limits.logit_rows, true) {
+                assert_eq!(call.start, at);
+                let span = Span { slot: 0, pages: &[], start: start + at, rows: call.len(), rope: &rope };
+                let units = units(&[span], &limits, call.len(), 1, true).unwrap();
+                assert_eq!(units.iter().map(|unit| unit.rows.clone()).collect::<Vec<_>>(), [0..call.len()]);
+                at = call.end;
+            }
+            assert_eq!(at, rows);
+        }
     }
 
     #[test]

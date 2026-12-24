@@ -179,6 +179,10 @@ impl<'a, M> Backend<'a, M> {
 
     pub(super) fn sizes(&self) -> Sizes { self.sizes }
 
+    /// How many pages of BMS records commits have completed since the last time.
+    #[cfg(test)]
+    pub(super) fn sealed(&self) -> usize { self.engine.lead().bms.as_ref().map_or(0, |bms| bms.committed.take()) }
+
     /// A buffer of GPU `gpu`, once every step that is queued there has run.
     pub(super) fn read(&self, gpu: usize, buffer: cuteafd_ffi::CuteafdDeviceBuffer, out: &mut [u8]) -> Result<()> {
         Ok(self.engine.gpus[gpu].stream.copy_d2h(out, buffer)?)
@@ -296,6 +300,19 @@ impl<'a, M> Backend<'a, M> {
     }
 }
 
+impl<'a, M: Media> Backend<'a, M> {
+    /// Prefills `tokens` and hands over the logits of all of them, in parts, each with the number of its first row.
+    pub(super) fn prefill_scored(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool,
+        mut each: impl FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
+        use scheduler::Backend as _;
+        for rows in prefill::scored_calls(placement.len, tokens.len(), self.sizes.prefill.logit_rows, self.engine.lists.prefill.seals()) {
+            let first = rows.start;
+            each(first, self.prefill_device(placement, &tokens[rows.clone()], rows.len(), pool)?.context("no logits to score")?)?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     type Placement = Placement;
     type Draft = DraftState;
@@ -404,11 +421,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         if logit_rows <= 1 { return Ok(self.prefill_device(placement, tokens, logit_rows, pool)?.map(ScoreLogits::Device)); }
         let from = tokens.len().checked_sub(logit_rows).context("more scored rows than tokens")?;
         self.prefill_device(placement, &tokens[..from], 0, pool)?;
-        let width = self.sizes.prefill.logit_rows;
-        for (n, part) in tokens[from..].chunks(width).enumerate() {
-            let logits = self.prefill_device(placement, part, part.len(), pool)?.context("no logits to score")?;
-            ScoringRows { consumer: probe, position }.record(self.library(), n * width, &logits)?;
-        }
+        self.prefill_scored(placement, &tokens[from..], pool, |first, logits| ScoringRows { consumer: probe, position }.record(self.library(), first, &logits))?;
         Ok(Some(ScoreLogits::Recorded))
     }
 

@@ -986,7 +986,7 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 | `ATTENTION_PLACEMENT` | `auto`: whole layers on one RTX, `context` on two | `heads` and `layers` are refused on two RTX |
 | `EXL3_PREFILL` | `auto`: INT8 in the core and the experts | `int8`; `core:exact` runs the core in 16 bits |
 | `EXL3_DECODE` | `auto`: INT8 in the core and the experts | `int8`; `core:exact,rtx:int8` runs the core in 16 bits |
-| `MLA_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` |
+| `MLA_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m`, `i4m:i8` on one RTX with `DECODE_GRAPHS=off` and `PREFILL_WAVES=1` (their default) |
 | `DRAFT_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8` |
 | `SPECULATOR` | `auto`: `Inferact/GLM-5.4-DFlash2` | `auto`, `dflash2`, `off` |
 | `DECODE_ROWS` | 64 | up to 64 |

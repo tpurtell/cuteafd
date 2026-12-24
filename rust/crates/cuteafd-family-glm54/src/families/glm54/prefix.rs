@@ -4,7 +4,7 @@
 use super::{engine::Cache, owners::Owner, window::WindowPool};
 use crate::shared::{bms_kernels::copy_open_page, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixArgs, PrefixCopies, Reader, Toggle}};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
+use cuteafd_core::{BmsPageLayout, KvRecords, KvSplit, PrefixIdentity};
 use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixFamily, ReuseRule, TailCopy}};
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout, GlmLoopConfig, MarkLayout};
@@ -43,8 +43,9 @@ fn window_copies(layout: &CacheLayout, mark_pages: usize, ids: &[u32]) -> Vec<(u
         (layout.bank(bank).start + id as usize * layout.page_bytes, (n * mark_pages + at) * layout.page_bytes, layout.page_bytes))).collect()
 }
 
-/// The records of a window that a row at `len` reads, itself left out: GPU, offset in a bank, and bytes.
-fn window_rows(layout: &CacheLayout, window: &WindowPool, slot: usize, len: usize) -> Result<Vec<(usize, usize, usize)>> {
+/// The records of a window that a row at `len` reads, itself left out: GPU, offset in a bank, and bytes. Of a page of BMS
+/// records all rows in front of `len`, because its headers are made from them.
+fn window_rows(layout: &CacheLayout, window: &WindowPool, slot: usize, len: usize, bms: Option<BmsPageLayout>) -> Result<Vec<(usize, usize, usize)>> {
     let (live, record) = (window.geometry().live(len, 0), layout.page_bytes / PAGE_ROWS);
     let pages = window.pages(slot)?.filter_map(|page| {
         let first = page.logical * PAGE_ROWS;
@@ -52,7 +53,10 @@ fn window_rows(layout: &CacheLayout, window: &WindowPool, slot: usize, len: usiz
         (start < end).then(|| (page.rank, page.id as usize * layout.page_bytes + (start - first) * record, (end - start) * record))
     }).collect::<Vec<_>>();
     ensure!(pages.iter().map(|page| page.2).sum::<usize>() == live.len() * record, "GLM-5.4's window of slot {slot} lacks rows before {len}");
-    Ok(pages)
+    if bms.is_none() { return Ok(pages); }
+    Ok(window.pages(slot)?.filter(|page| page.logical * PAGE_ROWS < live.end && live.start < (page.logical + 1) * PAGE_ROWS).flat_map(|page|
+        row_parts(layout, Region::Records, (len - page.logical * PAGE_ROWS).min(PAGE_ROWS), bms).into_iter()
+            .map(move |(at, bytes)| (page.rank, page.id as usize * layout.page_bytes + at, bytes))).collect())
 }
 
 /// The two allocations of a [`Cache`].
@@ -68,12 +72,13 @@ fn page_places(layout: &CacheLayout, page: usize) -> impl Iterator<Item = (Regio
 }
 
 /// The parts of a page that its first `rows` rows take, as offsets in the page and bytes: all records, or all keys and
-/// behind the page's keys the scales. BMS records have headers behind them, for a quarter of the page each, so they go whole.
-fn row_parts(layout: &CacheLayout, region: Region, rows: usize, bms: bool) -> Vec<(usize, usize)> {
-    match region {
-        Region::Records if bms => vec![(0, layout.page_bytes)],
-        Region::Records => vec![(0, rows * layout.page_bytes / PAGE_ROWS)],
-        Region::Keys => {
+/// behind the page's keys the scales. Behind the page's BMS records are its headers, which its first row clears and its last
+/// one fills.
+fn row_parts(layout: &CacheLayout, region: Region, rows: usize, bms: Option<BmsPageLayout>) -> Vec<(usize, usize)> {
+    match (region, bms) {
+        (Region::Records, Some(page)) => vec![(0, rows * page.record), (page.header_offset(0), page.stride() - page.header_offset(0))],
+        (Region::Records, None) => vec![(0, rows * layout.page_bytes / PAGE_ROWS)],
+        (Region::Keys, _) => {
             let scales = PAGE_ROWS * 4;
             let keys = layout.index_page_bytes - scales;
             vec![(0, rows * keys / PAGE_ROWS), (keys, rows * 4)]
@@ -92,6 +97,7 @@ pub struct Prefix<'a> {
     mark_bytes: usize,
     /// BMS records: where a snapshot has the open page's rows.
     open_at: Option<usize>,
+    bms: Option<BmsPageLayout>,
     slots: usize,
     identity: PrefixIdentity,
     /// By GPU. The copies wait for these.
@@ -119,8 +125,10 @@ impl<'a> Prefix<'a> {
         // Behind the windows the rows of the open page, which only become records with the page's last row.
         let open = caches[0].open.as_ref().map(|open| open.segment().extend(windows).context("GLM-5.4 snapshot overflow")).transpose()?;
         ensure!(open.map_or(windows, |(_, bytes)| bytes) == mark_bytes, "GLM-5.4's snapshots differ from the plan");
+        let bms = cfg.kv_cache.bms_page(cfg.qk_rope_head_dim, PAGE_ROWS);
+        ensure!(bms.is_some() == open.is_some() && bms.is_none_or(|page| page.stride() == layout.page_bytes), "GLM-5.4's pages differ from their KV format");
         let split = if caches.len() == 1 { KvSplit::Whole } else { KvSplit::Tokens { ranks: caches.len() } };
-        Ok(Self { copies, caches, marks, window, mark_pages, mark_bytes, slots, open_at: open.map(|(at, _)| at),
+        Ok(Self { copies, caches, marks, window, mark_pages, mark_bytes, slots, open_at: open.map(|(at, _)| at), bms,
             identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(split), readers })
     }
 
@@ -181,7 +189,7 @@ impl<'a> Prefix<'a> {
                 let (gpu, page) = self.place(page);
                 let (_, at, _) = page_places(layout, page).nth(n).expect("every page has all places");
                 let base = match region { Region::Records => self.caches[gpu].records(), Region::Keys => self.caches[gpu].keys() };
-                for (from, bytes) in row_parts(layout, region, (placement.len - index * PAGE_ROWS).min(PAGE_ROWS), self.open_at.is_some()) {
+                for (from, bytes) in row_parts(layout, region, (placement.len - index * PAGE_ROWS).min(PAGE_ROWS), self.bms) {
                     buffers.push((gpu, view(base, at + from, bytes)?));
                 }
             }
@@ -192,9 +200,15 @@ impl<'a> Prefix<'a> {
         }
         let window = self.window.borrow();
         for bank in layout.looped.clone() {
-            let buffers = window_rows(layout, &window, placement.slot, placement.len)?.into_iter()
+            let buffers = window_rows(layout, &window, placement.slot, placement.len, self.bms)?.into_iter()
                 .map(|(gpu, at, bytes)| Ok((gpu, view(self.caches[gpu].records(), layout.bank(bank).start + at, bytes)?))).collect::<Result<_>>()?;
             parts.push((format!("cycle 2 layer {bank} window"), buffers));
+        }
+        // With BMS records also the BF16 rows of the open pages, from which the last row makes the page's records.
+        if let Some(open) = self.caches[0].open.as_ref().filter(|_| placement.len % PAGE_ROWS > 0) {
+            let (rows, banks) = (open.slot(placement.slot)?, layout.banks + layout.looped.len());
+            let bank = rows.bytes / banks;
+            for n in 0..banks { parts.push((format!("open page of bank {n}"), vec![(0, view(rows, n * bank, placement.len % PAGE_ROWS * bank / PAGE_ROWS)?)])); }
         }
         Ok(parts)
     }
@@ -265,7 +279,7 @@ impl PrefixFamily for Prefix<'_> {
         }
         let copies = page_places(layout, from).zip(page_places(layout, to)).flat_map(|((region, from, _), (_, to, _))| {
             let base = match region { Region::Records => cache.records(), Region::Keys => cache.keys() };
-            row_parts(layout, region, copy.rows, self.open_at.is_some()).into_iter().map(move |(at, bytes)| Ok((gpu, view(base, to + at, bytes)?, view(base, from + at, bytes)?)))
+            row_parts(layout, region, copy.rows, self.bms).into_iter().map(move |(at, bytes)| Ok((gpu, view(base, to + at, bytes)?, view(base, from + at, bytes)?)))
         }).collect::<Result<Vec<_>>>()?;
         // SAFETY: as in `move_window`; the cache holds a reference to both pages.
         Ok(unsafe { self.copies.copy_d2d(&copies) }?)
@@ -345,7 +359,7 @@ mod tests {
                 let mut pool = WindowPool::new(WindowPages::new(&cfg, gpus), 2, layout.window_ids().start, layout.window_pages).unwrap();
                 pool.reserve(1, 0, len).unwrap();
                 pool.commit(1, len).unwrap();
-                let found = window_rows(&layout, &pool, 1, len).unwrap().into_iter()
+                let found = window_rows(&layout, &pool, 1, len, None).unwrap().into_iter()
                     .flat_map(|(gpu, at, bytes)| (at..at + bytes).step_by(record).map(move |at| (gpu, at))).collect::<Vec<_>>();
                 let wanted = (len.saturating_sub(127)..len).map(|position| (0..gpus).find_map(|gpu|
                     pool.slot(1, gpu, position).unwrap().map(|row| (gpu, row as usize * record))).unwrap()).collect::<Vec<_>>();
@@ -375,8 +389,27 @@ mod tests {
     fn a_tail_takes_the_scales_of_its_keys_along() {
         let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
         let layout = layout(&cfg);
-        assert_eq!(row_parts(&layout, Region::Records, 5, false), [(0, 5 * 656)]);
-        assert_eq!(row_parts(&layout, Region::Keys, 5, false), [(0, 5 * 128), (64 * 128, 20)]);
-        assert_eq!(row_parts(&layout, Region::Keys, 64, true), [(0, 64 * 128), (64 * 128, 256)]);
+        assert_eq!(row_parts(&layout, Region::Records, 5, None), [(0, 5 * 656)]);
+        assert_eq!(row_parts(&layout, Region::Keys, 5, None), [(0, 5 * 128), (64 * 128, 20)]);
+        assert_eq!(row_parts(&layout, Region::Keys, 64, None), [(0, 64 * 128), (64 * 128, 256)]);
+    }
+
+    /// Of an open page the rows that are there and all headers, of a full one everything; in the window also the rows that the next
+    /// one no longer reads.
+    #[test]
+    fn a_page_of_bms_records_has_its_headers() {
+        use cuteafd_core::MlaKvLayout;
+        for (kv, record, page_bytes) in [(MlaKvLayout::I4m, 416, 27_712), (MlaKvLayout::I4mRopeI8, 352, 23_616)] {
+            let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap().with_kv_cache(kv);
+            let (layout, bms) = (layout(&cfg), kv.bms_page(cfg.qk_rope_head_dim, PAGE_ROWS));
+            assert_eq!(layout.page_bytes, page_bytes);
+            assert_eq!(row_parts(&layout, Region::Records, 5, bms), [(0, 5 * record), (64 * record, page_bytes - 64 * record)]);
+            assert_eq!(row_parts(&layout, Region::Records, 64, bms).iter().map(|part| part.1).sum::<usize>(), page_bytes);
+            let mut pool = WindowPool::new(WindowPages::new(&cfg, 1), 1, layout.window_ids().start, layout.window_pages).unwrap();
+            for start in (0..230).step_by(46) { pool.reserve(0, start, 46).unwrap(); pool.commit(0, start + 46).unwrap(); }
+            // Row 230 reads from row 103 on: pages 1 to 3, the last with 38 rows.
+            let found = window_rows(&layout, &pool, 0, 230, bms).unwrap();
+            assert_eq!(found.iter().map(|part| part.2).collect::<Vec<_>>(), [64, 64, 38].into_iter().flat_map(|rows| [rows * record, page_bytes - 64 * record]).collect::<Vec<_>>());
+        }
     }
 }

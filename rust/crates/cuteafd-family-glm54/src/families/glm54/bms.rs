@@ -117,6 +117,9 @@ pub struct Bms<'a> {
     /// For a decode step's rows, then for a unit's.
     slots: Allocation<'a>,
     decode_rows: usize,
+    /// The pages that commits have completed, each in all banks.
+    #[cfg(test)]
+    pub committed: std::cell::Cell<usize>,
 }
 
 impl<'a> Bms<'a> {
@@ -150,7 +153,7 @@ impl<'a> Bms<'a> {
         };
         let sealers = [sealer(&lists[0], (0..layout.banks).map(|bank| (bank, bank)).collect())?,
             sealer(&lists[1], layout.looped.clone().enumerate().map(|(n, bank)| (layout.banks + n, bank)).collect())?];
-        let out = Self { sealers, open, launch_rows, lists, slots, decode_rows };
+        let out = Self { sealers, open, launch_rows, lists, slots, decode_rows, #[cfg(test)] committed: Default::default() };
         for decode in [true, false] {
             let table = out.slots(decode)?;
             // SAFETY: a live buffer of this device, which only this stream uses.
@@ -173,6 +176,8 @@ impl<'a> Bms<'a> {
 
     /// The pages that accepted rows have completed, in all banks. The windows end where the sequences do.
     pub fn seal_committed(&self, seals: &[BmsSeal], window: &WindowPool) -> Result<()> {
+        #[cfg(test)]
+        self.committed.set(self.committed.get() + seals.len());
         let windows = window_commits(seals, window)?;
         seal_commits(&self.sealers[0], seals)?;
         seal_commits(&self.sealers[1], &windows)

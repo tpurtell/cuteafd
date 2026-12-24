@@ -8,14 +8,17 @@
 //! of the second. How good the model's answers are is not its business; the server's scoring says that.
 use super::{backend::{Backend, DraftState, Sizes}, options::EngineArgs, prefill::{Limits, MIN_ROWS}, prefix::{Placement, Prefix}, startup::{with_runtime, Runtime}};
 use crate::shared::{
+    bms_seal::append_pieces,
     golden_identity::{hex, restores, shapes, Cases, Part, Report, Route, Rows, Runner, Tier},
     golden_scores::read_u32_bin,
     prefill_pipeline::prefill_units,
     prefix::{budget::HostBudget, HostCopyEngine, PrefixArgs},
-    qwen::scheduler::{Backend as _, Verified},
+    qwen::scheduler::{seal_appends, Backend as _, Verified},
+    token_io::DeviceLogits,
     vision::glm54::Glm54Images,
 };
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::MlaKvLayout;
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixFamily, SnapshotKind};
 use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use sha2::{Digest, Sha256};
@@ -95,47 +98,17 @@ struct Mounted<'r, 'a> {
     tier: Tier,
 }
 
+fn rows_of(backend: &Backend<'_, Glm54Images>, logits: DeviceLogits) -> Result<Rows> {
+    Ok(logits.to_host(backend.library())?.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
+}
+
 impl<'a> Mounted<'_, 'a> {
     fn cache(&mut self) -> Result<(&mut Cache<'a>, &Prefix<'a>)> {
         let (cache, family) = self.cache.as_mut().context("no prefix cache")?;
         Ok((cache, family))
     }
 
-    fn rows(&self, logits: crate::shared::token_io::DeviceLogits) -> Result<Rows> {
-        Ok(logits.to_host(self.backend.library())?.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
-    }
-}
-
-impl Runner for Mounted<'_, '_> {
-    type Sequence = Placement;
-
-    fn open(&mut self, slot: usize, capacity: usize) -> Result<Placement> {
-        let backend = self.backend;
-        let (cache, family) = self.cache()?;
-        Ok(cache.admit_cold(family, capacity, capacity, |pages| backend.placement(pages, slot as i32))?.placement)
-    }
-
-    fn prefill(&mut self, s: &mut Placement, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows> {
-        let backend = self.backend;
-        let limits = backend.sizes().prefill;
-        // INT8 prefill may give a row other last bits in a unit of another size, so equal prompts always get equal
-        // units, however many of them are in flight: the last rows as a call of their own, and the others as served.
-        let (before, scored) = tokens.split_at(tokens.len().saturating_sub(SCORED));
-        ensure!(waves == 1 || waves == limits.waves, "{waves} units in flight are neither one nor the launch's");
-        for units in served_units(before.len(), &limits)? {
-            if waves == limits.waves {
-                backend.prefill_device(s, &before[units[0].start..units[units.len() - 1].end], 0, self.cache()?.0.pool())?;
-            } else {
-                for unit in units { backend.prefill_alone(s, &before[unit], self.cache()?.0.pool())?; }
-            }
-        }
-        let logits = backend.prefill_device(s, scored, scored.len(), self.cache()?.0.pool())?.context("a prefill without logits")?;
-        let mut out = self.rows(logits)?;
-        ensure!(rows <= out.len(), "{rows} rows of logits wanted, {} there", out.len());
-        Ok(out.split_off(out.len() - rows))
-    }
-
-    fn step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
+    fn one_step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
         let backend = self.backend;
         let pool = self.cache()?.0.pool();
         let logits = match route {
@@ -154,7 +127,50 @@ impl Runner for Mounted<'_, '_> {
                 logits
             }
         }.context("a decode step without logits")?;
-        self.rows(logits)
+        // What the scheduler does after a commit.
+        seal_appends(backend, PAGE_ROWS, s.iter().map(|(placement, tokens)| (&**placement, placement.len - tokens.len()..placement.len)))?;
+        rows_of(backend, logits)
+    }
+}
+
+impl Runner for Mounted<'_, '_> {
+    type Sequence = Placement;
+
+    fn open(&mut self, slot: usize, capacity: usize) -> Result<Placement> {
+        let backend = self.backend;
+        let (cache, family) = self.cache()?;
+        Ok(cache.admit_cold(family, capacity, capacity, |pages| backend.placement(pages, slot as i32))?.placement)
+    }
+
+    fn prefill(&mut self, s: &mut Placement, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows> {
+        let backend = self.backend;
+        let limits = backend.sizes().prefill;
+        // INT8 prefill may give a row other last bits in a unit of another size, so equal prompts always get equal
+        // units, however many of them are in flight: the last rows as a call of their own, and the others as served.
+        // The continuation of a snapshot with BMS records asks for more rows than those.
+        let (before, scored) = tokens.split_at(tokens.len().saturating_sub(SCORED.max(rows)));
+        ensure!(waves == 1 || waves == limits.waves, "{waves} units in flight are neither one nor the launch's");
+        for units in served_units(before.len(), &limits)? {
+            if waves == limits.waves {
+                backend.prefill_device(s, &before[units[0].start..units[units.len() - 1].end], 0, self.cache()?.0.pool())?;
+            } else {
+                for unit in units { backend.prefill_alone(s, &before[unit], self.cache()?.0.pool())?; }
+            }
+        }
+        let mut out = Rows::new();
+        backend.prefill_scored(s, scored, self.cache()?.0.pool(), |_, logits| { out.extend(rows_of(backend, logits)?); Ok(()) })?;
+        ensure!(rows <= out.len(), "{rows} rows of logits wanted, {} there", out.len());
+        Ok(out.split_off(out.len() - rows))
+    }
+
+    /// With BMS records no step crosses the end of a page. The scheduler ends it there, so one sequence takes several.
+    fn step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
+        let [(placement, tokens)] = s else { return self.one_step(s, route) };
+        let (start, mut out) = (placement.len, Rows::new());
+        for rows in append_pieces(start..start + tokens.len(), self.backend.bms_pages()) {
+            out.extend(self.one_step(&mut [(&mut **placement, &tokens[rows.start - start..rows.end - start])], route)?);
+        }
+        Ok(out)
     }
 
     fn replayed(&self) -> u64 { 0 }
@@ -209,6 +225,15 @@ impl Runner for Mounted<'_, '_> {
     }
 }
 
+/// Runs the checks. The restores continue the first of `runs`.
+pub(super) fn check(backend: &Backend<'_, Glm54Images>, prefix: PrefixArgs, runs: &[Cases], kv: MlaKvLayout, baseline: Option<&Report>, report: &mut Report) -> Result<()> {
+    let mut mounted = Mounted { backend, prefix, cache: None, tier: Tier::Device };
+    mounted.retain_on(Tier::Device)?;
+    for cases in runs { shapes(&mut mounted, cases, report)?; }
+    if let Some(baseline) = baseline { report.compare(baseline); }
+    restores(&mut mounted, &runs[0], kv, report)
+}
+
 pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blocking(move || run(args)).await? }
 
 fn run(mut args: GoldenArgs) -> Result<()> {
@@ -225,11 +250,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         let tokens = tokens.unwrap_or_else(|| some_tokens(sizes.context.min(1 << 16)));
         ensure!(tokens.iter().all(|&token| (token as usize) < backend.geometry().vocab_size), "--tokens has ids past the vocabulary");
         let runs = plan_runs(&args, &tokens, &sizes, host)?;
-        let mut mounted = Mounted { backend: &backend, prefix, cache: None, tier: Tier::Device };
-        mounted.retain_on(Tier::Device)?;
-        for cases in &runs { shapes(&mut mounted, cases, &mut report)?; }
-        if let Some(baseline) = &baseline { report.compare(baseline); }
-        restores(&mut mounted, &runs[0], planned.launch.catalog.cfg.kv_cache, &mut report)
+        check(&backend, prefix, &runs, planned.launch.catalog.cfg.kv_cache, baseline.as_ref(), &mut report)
     });
     // A run that an error has stopped still leaves the checks it finished.
     if let Some(path) = &args.report {

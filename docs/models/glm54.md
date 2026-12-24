@@ -60,8 +60,9 @@ is refused.
 
 ## KV and prefix cache
 
-- `MLA_KV_CACHE`: `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`. The block formats `i4m` and `i4m:i8` are
-  refused.
+- `MLA_KV_CACHE`: `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`, and the block formats `i4m` and `i4m:i8`.
+  The block formats need one RTX, `DECODE_GRAPHS=off` and `PREFILL_WAVES=1`, which is their default. Everything else is
+  refused at the start. They haven't run on a card yet.
 - A request goes on from a stored one only where a snapshot was taken, because the second pass keeps just its last
   rows. `PREFIX_PARTIAL=on` is refused. Snapshots are taken at the end of the prompt and of the answer, and in front of
   the last two messages (`PREFIX_POINT_BOUNDARIES=2`, the default of `run.sh`). The first of those two is the end of a

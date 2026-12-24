@@ -1,7 +1,9 @@
 //! The real engine, host side and prefix cache of a small GLM-5.4 on the CPU fixture, on one GPU and on two: every allocation,
 //! binding, launch and exchange is the real one, only the kernels compute nothing.
 use super::{
-    engine::{self, Engine, ExpertCall, StepHost},
+    backend::Backend,
+    engine::{self, Engine},
+    golden,
     host::{Call, Host, Job, Rows},
     options::EngineArgs,
     owners::{self, Owner},
@@ -13,15 +15,19 @@ use super::{
 };
 use crate::shared::{
     bms_seal::commit_seals,
+    golden_identity::{Cases, Report, Tier},
     experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
     memory::{device::{Allocation, Device}, TEST},
-    prefix::budget::HostBudget,
-    prefix::view,
+    prefix::{budget::HostBudget, view, PrefixArgs},
+    probe,
+    qwen::scheduler::{seal_appends, Backend as _},
+    vision::glm54::Glm54Images,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{spark_reply::SparkReplyFormats, MlaBmsNames, MlaBmsProgram, MlaKvLayout, MlaSealOwner, SparkReplyFormat};
 use cuteafd_ffi::{programs::Scalar, native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_engine::prefix::{MarkSlot, PrefixFamily};
+use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+use cuteafd_engine::prefix::{MarkSlot, PrefixFamily, RefPagePool};
 use cuteafd_loader_glm54::families::glm54::{admission::Cards, placement::Glm54Inputs, testing, GlmLoopConfig, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_placement::{
@@ -188,17 +194,6 @@ fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fi
     run(&fixture, &library, engine, host)
 }
 
-/// The host side without the experts of one GPU, which need programs of a build.
-struct WithoutExperts<'c, 'a>(Call<'c, 'a>);
-
-impl StepHost for WithoutExperts<'_, '_> {
-    fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()> { self.0.embed(hidden, rows, wave, stream) }
-    fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> { self.0.send(call, stream) }
-    fn land(&mut self, _: ExpertCall, _: *mut c_void) -> Result<()> { Ok(()) }
-    fn tap(&mut self, boundary: usize, hidden: Buffer, rows: usize, stream: *mut c_void) -> Result<()> { self.0.tap(boundary, hidden, rows, stream) }
-    fn head(&mut self, input: Buffer, rows: usize, stream: *mut c_void) -> Result<()> { self.0.head(input, rows, stream) }
-}
-
 /// One step over `rows` rows of slot 0 from `start` on, with its route check on two GPUs.
 fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::window::WindowPool>, start: usize, rows: usize, decode: bool) -> Result<()> {
     let pages = (0..128).collect::<Vec<u32>>();
@@ -209,8 +204,7 @@ fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::wi
     let mut job = Job { decode, tokens: vec![9; rows], heads: vec![Rows { first: rows - 1, rows: 1, to: 0 }], ..Job::default() };
     if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
     let all = 0..engine.list(&frame).ops.len();
-    let mut call = Call { engine, host, job: &mut job };
-    if engine.gpus.len() == 2 { engine.run(&frame, all, &mut call)?; } else { engine.run(&frame, all, &mut WithoutExperts(call))?; }
+    engine.run(&frame, all, &mut Call { engine, host, job: &mut job })?;
     engine.drain()?;
     if let Some(pair) = host.pair() { pair.finish_checks()?; }
     window.borrow_mut().commit(0, start + rows)
@@ -372,6 +366,56 @@ fn bms_records_run_on_the_real_buffers() -> Result<()> {
     on_fixture(&deployment, true, |_, _, mut engine, _| {
         let error = engine.record_graphs(&[graph_reserve::current_envelope_bytes(0, GIB)?]).err().context("graphs are accepted")?;
         ensure!(format!("{error:#}").contains("DECODE_GRAPHS=off"), "{error:#}");
+        Ok(())
+    })
+}
+
+/// Requests with BMS records through the server's backend: scoring in prefill calls and in decode steps from anywhere in a page, and
+/// the checks of `glm54-golden`. Every call ends with its page where it has to, and every page that a commit fills is sealed once.
+#[test]
+fn the_backend_scores_and_checks_bms_records() -> Result<()> {
+    let deployment = Deployment::with(1, MediaMode::Off, |_| false, &["--mla-kv-cache", "i4m"])?;
+    on_fixture(&deployment, true, |_, library, engine, host| {
+        let (planned, args) = (&deployment.planned, &deployment.args);
+        let (sizes, kv) = (planned.sizes()?, engine.cfg.kv_cache);
+        let images = Glm54Images::from_config(&testing::config(), GlmLoopConfig::from_hf(&testing::config())?.vocab_size as u32)?;
+        let window = engine.window_pool(sizes.slots)?;
+        let backend = Backend::new(engine, host, window, images, sizes, args.prefill_packing);
+        let prefix = PrefixArgs { host_cache_bytes: HostBudget::Bytes(0), prefix_cache_min_tokens: 1, ..planned.prefix(&args.prefix) };
+        let tokens = (0..400).map(|n| 100 + n * 7 % 1000).collect::<Vec<u32>>();
+        let mut pool = RefPagePool::new(128, 64);
+        let pages = pool.alloc(128).context("no pages")?;
+        for path in ["prefill", "decode"] {
+            // Codex's case first: two scored rows of which one ends a page.
+            for (from, len, width) in [(63, 66, 256), (1, 400, 256), (100, 300, 7), (64, 129, 64), (127, 129, 1), (90, 100, 256)] {
+                let probe = Some(Probe::new(ProbeSpec { score_from: Some(from), score_path: Some(path.into()), ..ProbeSpec::default() }));
+                let mut placement = backend.placement(pages.clone(), 0);
+                let scored = probe::score(library, &probe, &tokens[..len], from, width, 64, None, backend.streamed_prefill_scoring(), backend.bms_pages(), &mut placement,
+                    |placement, chunk, rows, position| backend.prefill_scoring(placement, chunk, rows, position, &probe, &pool),
+                    |placement, chunk| {
+                        let start = placement.len;
+                        let logits = backend.score_device(&mut [(&mut *placement, chunk)], &pool)?.context("no logits")?;
+                        seal_appends(&backend, 64, [(&*placement, start..placement.len)])?;
+                        Ok(logits)
+                    }).with_context(|| format!("{path}: rows {from}..{len} in calls of {width}"))?;
+                let rows = probe.as_ref().context("a probe")?.record().rows.iter().map(|row| row.position).collect::<Vec<_>>();
+                ensure!(scored == len - from && placement.len == len - 1 && rows == (from..len).collect::<Vec<_>>(), "{path}: {scored} of {from}..{len} scored: {rows:?}");
+                // A prefill call seals its own pages.
+                let (sealed, wanted) = (backend.sealed(), if path == "decode" { (len - 1) / 64 - from / 64 } else { 0 });
+                ensure!(sealed == wanted, "{path}: rows {from}..{len}: commits sealed {sealed} pages instead of {wanted}");
+            }
+        }
+
+        let cases = |prompts: usize, prefill: usize, resume_at: Vec<usize>| Cases { title: String::new(), graphs: false, page_rows: 64, scored: 40, cuts_must_match: false,
+            prompts: (0..prompts).map(|n| tokens[n * 7..n * 7 + 300].to_vec()).collect(), prefill, decode: 64, waves: 1, decode_rows: 64, resume_at, tiers: vec![Tier::Device] };
+        let mut report = Report::new("glm54-golden");
+        // Five decodes from row 60 to 124, each over the end of page 0.
+        golden::check(&backend, prefix.clone(), &[cases(1, 60, Vec::new())], kv, None, &mut report)?;
+        let sealed = backend.sealed();
+        ensure!(sealed == 5, "{sealed} pages sealed instead of 5");
+        // A continuation asks for the logits of 100 rows.
+        golden::check(&backend, prefix, &[cases(3, 130, vec![100, 128, 129])], kv, None, &mut report)?;
+        ensure!(report.failed().is_empty() && report.checks.len() > 15, "{:?} of {}", report.failed(), report.checks.len());
         Ok(())
     })
 }
