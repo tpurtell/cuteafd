@@ -57,7 +57,7 @@ pub struct ServeArgs {
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     /// `EXL3_DECODE`: what decode and verify steps of a FITQ 2.0 package run in (`auto`: INT8 in the
-    /// dense core where the build has its programs, else 16 bits).
+    /// dense core and in the experts, each where the launch and the build have it, else 16 bits).
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub exl3_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     #[arg(long, default_value_t = 0)]
@@ -560,6 +560,15 @@ fn reconcile_runtime_inventory(
     Ok(())
 }
 
+/// What `EXL3_DECODE=auto` comes to for this launch: the core in INT8, and the experts where the launch and the build can.
+/// A planned fallback reaches the server as `core:int8,rtx:exact` or `exact`, with the plan's reason. That is `auto`'s
+/// own answer; without a reason, 16 bits were asked for by name.
+fn decode_default(launch: &Launch) -> Result<fitq_decode::Decode> {
+    if launch.decode.fallback_reason().is_some() { return Ok(launch.decode.decode); }
+    let routed = launch.bank.auto_card_decode(&launch.view, launch.dense.rows.decode)?;
+    Ok(fitq_decode::Decode { core: Policy::Int8, routed })
+}
+
 /// Only the final placement tells us whether the cards' checked expert programs actually run.
 /// Older EXL3 checkpoints have no FITQ launch and run at 16 bits in both phases.
 fn publish_activations(launch: Option<&Launch>, requested: Request, rtx: bool, sparks: bool) -> Result<()> {
@@ -586,11 +595,7 @@ fn publish_activations(launch: Option<&Launch>, requested: Request, rtx: bool, s
     })?;
     cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &default);
     let decode = launch.map_or(fitq_decode::Decode::EXACT, |l| l.decode.decode);
-    // A planned fallback reaches the server as `exact` too. Keep it distinct from an explicit override.
-    let default = match launch {
-        Some(l) if l.decode.fallback_reason().is_none() => fitq_decode::Request::CORE_INT8.opt_in(),
-        _ => fitq_decode::Decode::EXACT,
-    };
+    let default = launch.map_or(Ok(fitq_decode::Decode::EXACT), decode_default)?;
     cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), &default.to_string());
 
     let core = if core.is_int8() { "INT8 (all rows)" } else { "A16" };
@@ -1456,6 +1461,48 @@ mod tests {
         assert!(line.contains("rtx-tp1/m256-a8/v41_exl3.json"), "{line}");
         report(Some(&launch), Request::Auto, false, true, "int8", decode, Level::INFO);
         report(Some(&open(Request::Exact, BucketsMode::Auto)?), Request::Exact, true, true, "exact", decode, Level::INFO);
+        Ok(())
+    }
+
+    /// A launch that sets nothing shows no changed decode option, and 16 bits asked for by name do (#1193).
+    #[test]
+    fn the_decode_default_is_what_auto_runs() -> anyhow::Result<()> {
+        use super::{decode_default, AttentionPlacement, Checkpoint, DenseRows, Launch, LaunchRequest, Request};
+        use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, Catalog};
+        use cuteafd_loader_placement::{plan::fitq_decode, serving_capacity::decode_graph_buckets::BucketsMode};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let installed = fixture::install(dir.path(), |_| None);
+        let checkpoint = Checkpoint::open_view(&installed.view)?;
+        let catalog = Arc::new(Catalog::open(&installed.view)?);
+        let open = |sparks, decode_rows, decode: &str| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest {
+            programs: &installed.programs, gpus: 1, attention: AttentionPlacement::Heads, sparks,
+            rows: DenseRows { prefill: 1024, decode: decode_rows }, prefill: Request::Auto,
+            decode: decode.parse::<fitq_decode::Request>().unwrap(),
+            buckets: BucketsMode::Auto, prefill_reply: cuteafd_core::SparkReplyFormat::Bf16,
+        });
+        let check = |sparks, rows, auto: &str, others: &[&str]| -> anyhow::Result<()> {
+            let launch = open(sparks, rows, "auto")?;
+            assert_eq!((launch.decode.decode.to_string(), decode_default(&launch)?.to_string()), (auto.into(), auto.into()));
+            for asked in others {
+                let launch = open(sparks, rows, asked)?;
+                assert_eq!(launch.decode.decode.to_string(), *asked);
+                assert_eq!(decode_default(&launch)?.to_string(), auto, "{sparks} Sparks, {rows} rows, {asked}");
+            }
+            Ok(())
+        };
+        check(0, 64, "int8", &["int8", "exact", "core:int8,rtx:exact", "core:exact,rtx:int8"])?;
+        check(2, 64, "core:int8,rtx:exact", &["exact", "core:int8,rtx:exact"])?;
+        check(0, 128, "core:int8,rtx:exact", &["exact"])?;
+
+        // A build with only some of the programs refuses auto; exact starts and shows as a changed option.
+        let card = open(0, 64, "exact")?.bank.card_dir();
+        std::fs::remove_dir_all(card.join("m16-a8-decode"))?;
+        assert!(open(0, 64, "auto").is_err());
+        assert_eq!(decode_default(&open(0, 64, "exact")?)?, fitq_decode::Decode::INT8);
+        for capacity in [1, 64] { std::fs::remove_dir_all(card.join(format!("m{capacity}-a8-decode")))?; }
+        check(0, 64, "core:int8,rtx:exact", &["exact"])?;
         Ok(())
     }
 

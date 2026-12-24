@@ -1,4 +1,4 @@
-use super::super::fixture::{install, package_with_source, with_own_tables, Installed};
+use super::super::fixture::{install, package_with_source, with_own_tables, write_with, Installed};
 use super::*;
 use crate::families::hy4_flash::admission::{self, Coordinator, Experts, FactsRequest};
 use crate::families::hy4_flash::fitq2::routed::package_name;
@@ -45,6 +45,7 @@ fn options([gpus, sparks]: [usize; 2], edit: impl Fn(&mut PlanOptions, &mut Layo
 }
 
 /// Why a launch is refused, from the error or from the hints of a plan that does not start.
+#[track_caller]
 fn why(plan: Result<PlanReport>) -> String {
     match plan {
         Ok(report) => {
@@ -136,11 +137,24 @@ fn a_paired_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
     Ok(())
 }
 
-/// `EXL3_DECODE`: `auto` decodes the core in INT8, planned with its own scratch, and takes 16 bits only where the launch or
-/// the whole build has no INT8 decode. What is asked by name and can't run is refused, and so is a build with a part of the
-/// programs.
+/// Copies the experts' programs without the INT8 decode of `capacities`, and counts what it leaves out.
+fn without_int8_experts(from: &std::path::Path, to: &std::path::Path, capacities: &[&str]) -> Result<usize> {
+    std::fs::create_dir_all(to)?;
+    let mut left_out = 0;
+    for entry in std::fs::read_dir(from)? {
+        let (path, name) = { let entry = entry?; (entry.path(), entry.file_name().into_string().unwrap()) };
+        if name.strip_suffix("-a8-decode").is_some_and(|capacity| capacities.contains(&capacity)) { left_out += 1; }
+        else if path.is_dir() { left_out += without_int8_experts(&path, &to.join(name), capacities)?; }
+        else { std::fs::copy(&path, to.join(name))?; }
+    }
+    Ok(left_out)
+}
+
+/// `EXL3_DECODE`: `auto` decodes the core and the experts in INT8, and takes 16 bits, for each of them alone, only where the
+/// launch or the whole build has no INT8 decode for it. What is asked by name and can't run is refused, and so is a build with
+/// a part of the programs.
 #[test]
-fn the_core_decodes_in_int8_where_it_has_the_programs() -> Result<()> {
+fn the_core_and_the_experts_decode_in_int8_where_each_has_the_programs() -> Result<()> {
     use cuteafd_loader_placement::plan::{fitq_decode::{Decision, Decode}, fitq_prefill::Policy};
     let view = &installed().view;
     let ask = |value: &'static str| move |_: &mut PlanOptions, options: &mut LayoutOptions| options.fitq_decode = value.parse().unwrap();
@@ -150,24 +164,46 @@ fn the_core_decodes_in_int8_where_it_has_the_programs() -> Result<()> {
             .filter(|item| item.group.contains("native compact-core scratch")).map(|item| item.bytes).sum::<u64>()).collect::<Vec<_>>();
         let [auto, exact, int8] = ["auto", "exact", "core:int8"].map(|value| plan(view, layout, ask(value)));
         let (auto, exact, int8) = (auto?, exact?, int8?);
-        for (report, decode) in [(&auto, core), (&exact, Decode::EXACT), (&int8, core)] {
+        // The experts on Sparks have no INT8 decode; the core beside them does.
+        let best = if layout[1] == 0 { Decision { decode: Decode::INT8, why_exact: None } } else {
+            Decision { decode: core, why_exact: Some("this launch has experts on Sparks, which have no int8 decode path".into()) } };
+        for (report, decision) in [(&auto, best.clone()), (&exact, Decision { decode: Decode::EXACT, why_exact: None }),
+            (&int8, Decision { decode: core, why_exact: None })] {
             assert!(report.fits && report.executable(), "{layout:?}: {:?}", report.hints);
-            assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{layout:?}");
+            assert_eq!(report.exl3_decode, Some(decision), "{layout:?}");
         }
         assert_eq!(scratch(&auto), scratch(&int8));
         let launch = Launch::open(&Checkpoint::open_view(view)?, Arc::new(Catalog::open(view)?), &LaunchRequest {
             programs: &installed().programs, gpus: layout[0], attention: AttentionPlacement::Heads, sparks: layout[1],
             rows: DenseRows { prefill: int8.prefill_unit_rows.context("no unit")? as usize, decode: 64 }, prefill: Request::Auto,
             decode: "auto".parse().unwrap(), buckets: Default::default(), prefill_reply: SparkReplyFormat::Bf16 })?;
-        assert_eq!(launch.decode.decode, core);
+        assert_eq!(launch.decode, best);
+        assert_eq!(launch.bank.programs.decode, best.decode.routed);
         let bound: Vec<_> = launch.dense.cards.iter().map(|card| card.scratch.as_ref().unwrap().packed_bytes().unwrap() as u64).collect();
         assert_eq!(scratch(&int8), bound, "{layout:?}");
         assert_ne!(scratch(&int8), scratch(&exact), "{layout:?}");
     }
-    for (value, says) in [("rtx:int8", "asks for int8 decode of the routed experts"), ("int8", "asks for int8 decode of the routed experts"),
-        ("core:int8,rtx:int8", "set EXL3_DECODE to core:int8")] {
-        let error = why(plan(view, [1, 0], ask(value)));
-        assert!(error.contains(says) && error.contains("hy4_flash"), "{value}: {error}");
+    // The experts too, or alone, on cards that hold every layer.
+    for (value, decode) in [("int8", Decode::INT8), ("rtx:int8", Decode { routed: Policy::Int8, ..Decode::EXACT })] {
+        for layout in [[1, 0], [2, 0]] {
+            let report = plan(view, layout, ask(value))?;
+            assert!(report.fits && report.executable(), "{value} {layout:?}: {:?}", report.hints);
+            assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{value} {layout:?}");
+        }
+        // Beside Sparks, the experts all go on the card; a launch that keeps some on the Sparks is refused by name.
+        let report = plan(view, [1, 2], ask(value))?;
+        assert!(report.executable() && report.spark_expert_world() == 0, "{value}: {:?}", report.hints);
+        assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{value}");
+        let error = why(plan(view, [1, 2], |options, layout| {
+            ask(value)(options, layout);
+            layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(1));
+        }));
+        assert!(error.contains("experts on Sparks, which have no int8 decode path"), "{value}: {error}");
+        let error = why(plan(view, [1, 0], |options, layout| {
+            ask(value)(options, layout);
+            (options.decode_rows, layout.decode_rows) = (Some(128), 128);
+        }));
+        assert!(error.contains("DECODE_ROWS is 128 and the int8 decode programs of the routed experts stop at 64 rows"), "{value}: {error}");
     }
     use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
     let buckets = |value: &'static str| plan(view, [1, 0], move |plan, options| {
@@ -178,12 +214,14 @@ fn the_core_decodes_in_int8_where_it_has_the_programs() -> Result<()> {
     assert!(error.contains("DECODE_GRAPH_BUCKETS=on needs live-row decode programs"), "{error}");
     assert!(buckets("exact")?.executable());
     // Where INT8 can't run, auto takes 16 bits and says why; what is asked by name is refused.
-    let exact = |report: PlanReport, says: &str| {
+    let runs = |report: PlanReport, decode: Decode, says: &str| {
         let decision = report.exl3_decode.clone().unwrap();
         let why = decision.why_exact.unwrap_or_default();
-        assert!(report.executable() && decision.decode == Decode::EXACT && why.contains(says), "{why}");
+        assert!(report.executable() && decision.decode == decode && why.matches(says).count() == 1, "{} {why}", decision.decode);
     };
-    exact(buckets("auto")?, "DECODE_GRAPH_BUCKETS=on needs live-row decode programs");
+    runs(buckets("auto")?, Decode::EXACT, "DECODE_GRAPH_BUCKETS=on needs live-row decode programs");
+    // The core takes 128 rows in two launches, the experts stop at 64.
+    runs(plan(view, [1, 0], |options, layout| (options.decode_rows, layout.decode_rows) = (Some(128), 128))?, core, "DECODE_ROWS is 128");
     let dir = tempfile::tempdir()?;
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&installed().programs)?)?;
     let dense = &mut manifest["families"]["dense_trellis_k6"];
@@ -201,7 +239,30 @@ fn the_core_decodes_in_int8_where_it_has_the_programs() -> Result<()> {
     let other = |value| with(value, "PROGRAMS.json");
     let error = why(other("core:int8"));
     assert!(error.contains("INT8 decode program for") && error.contains("CUTEAFD_FITQ_A8_DECODE"), "{error}");
-    exact(other("auto")?, "CUTEAFD_FITQ_A8_DECODE");
+    runs(other("auto")?, Decode { routed: Policy::Int8, ..Decode::EXACT }, "CUTEAFD_FITQ_A8_DECODE");
+    // A build with the core's programs and none of the experts', and one with only some of the experts'.
+    let bare = tempfile::tempdir()?;
+    let names = without_int8_experts(&installed().programs.with_file_name("exl3"), &bare.path().join("exl3"), &["m1", "m16", "m64"])?;
+    assert_eq!(names % 3, 0);
+    std::fs::copy(&installed().programs, bare.path().join("PROGRAMS.json"))?;
+    let part = tempfile::tempdir()?;
+    assert!(without_int8_experts(&installed().programs.with_file_name("exl3"), &part.path().join("exl3"), &["m16"])? > 0);
+    std::fs::copy(&installed().programs, part.path().join("PROGRAMS.json"))?;
+    let at = |dir: &std::path::Path, value: &'static str| {
+        let programs = dir.join("PROGRAMS.json");
+        plan(view, [1, 0], move |plan, options| {
+            ask(value)(plan, options);
+            options.workspace_manifest = Some(programs.clone());
+        })
+    };
+    runs(at(bare.path(), "auto")?, core, "no INT8 decode program for the experts");
+    let error = why(at(bare.path(), "rtx:int8"));
+    assert!(error.contains("m1-a8-decode") && error.contains("CUTEAFD_FITQ_A8_DECODE"), "{error}");
+    for value in ["auto", "int8"] {
+        let error = why(at(part.path(), value));
+        assert!(error.contains("only some of the INT8 decode programs") && error.contains("m16-a8-decode"), "{value}: {error}");
+    }
+    assert!(at(part.path(), "core:int8")?.executable());
     // One matrix without INT8 programs in a build that has the others.
     let mut part: serde_json::Value = serde_json::from_slice(&std::fs::read(&installed().programs)?)?;
     for policy in part["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
@@ -320,6 +381,35 @@ fn missing_programs_are_named() -> Result<()> {
     std::fs::write(build.join("PROGRAMS.json"), manifest.to_string())?;
     let error = with(Some(build.join("PROGRAMS.json")));
     assert!(error.contains("FITQ 2.0 package refused") && error.contains("--manifest"), "{error}");
+    Ok(())
+}
+
+/// A package made for other activation blocks decodes in 16 bits throughout, and INT8 that is asked for is refused.
+#[test]
+fn activation_blocks_that_rule_out_int8_decode_are_respected() -> Result<()> {
+    use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode::{Decision, Decode, NoInt8}};
+    for (block, allowed) in [(128.into(), true), (64.into(), false), (serde_json::Value::Null, false)] {
+        let dir = tempfile::tempdir()?;
+        write_with(dir.path(), codes, |manifest| manifest["meta"]["a8_block_size"] = block.clone());
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let (checkpoint, catalog) = (Checkpoint::open_view(&view)?, Arc::new(Catalog::open(&view)?));
+        let open = |decode: &str| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest { programs: &installed().programs,
+            gpus: 1, attention: AttentionPlacement::Heads, sparks: 0, rows: DenseRows { prefill: 4096, decode: 64 },
+            prefill: Request::Exact, decode: decode.parse().unwrap(), buckets: Default::default(),
+            prefill_reply: SparkReplyFormat::Bf16 });
+        let auto = open("auto")?;
+        let why = "the checkpoint's activation blocks rule it out (A8 requires a8_block_size=128)";
+        assert_eq!(auto.decode, if allowed { Decision { decode: Decode::INT8, why_exact: None } }
+            else { Decision { decode: Decode::EXACT, why_exact: Some(why.into()) } }, "{block}");
+        assert_eq!(auto.bank.programs.decode, auto.decode.decode.routed, "{block}");
+        for value in ["int8", "core:int8", "rtx:int8"] {
+            match open(value) {
+                Ok(launch) => assert!(allowed && launch.decode.decode.int8(), "{block} {value}"),
+                Err(error) => assert!(!allowed && error.is::<NoInt8>() && error.to_string().contains(why), "{block} {value}: {error:#}"),
+            }
+        }
+        assert_eq!(open("exact")?.decode.decode, Decode::EXACT, "{block}");
+    }
     Ok(())
 }
 

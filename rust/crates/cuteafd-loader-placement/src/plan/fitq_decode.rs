@@ -12,7 +12,7 @@ use super::fitq_prefill::{Mode, ROUTED_DECODE_ROWS};
 pub use super::fitq_prefill::Policy;
 use anyhow::{ensure, Context, Result};
 use crate::formats::fitq2::Fitq2SlotsRecord;
-use cuteafd_loader_io::{formats::{exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, fitq2::slots::{SlotKernel, C6_MAX_ROWS}}, Exl3Codebook};
+use cuteafd_loader_io::{formats::{exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, fitq2::slots::{code_kind, SlotKernel, C6_MAX_ROWS}}, Exl3Codebook};
 use std::{fmt, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_EXL3_DECODE";
@@ -84,20 +84,13 @@ impl Request {
             );
             return Ok(());
         }
-        if family == "hy4_flash" && codebook == Some(Exl3Codebook::FitqF32) {
-            ensure!(self.routed != Mode::Int8,
-                "{model}: {KEY}={self} asks for int8 decode of the routed experts, and hy4_flash has no programs for it; \
-                 set {KEY} to core:int8 for its dense core, or to exact to decode at 16 bits");
-            return Ok(());
-        }
-        if matches!(family, "nemochonk" | "glm5_flash") && codebook == Some(Exl3Codebook::FitqF32) {
+        if matches!(family, "nemochonk" | "glm5_flash" | "hy4_flash") && codebook == Some(Exl3Codebook::FitqF32) {
             return Ok(());
         }
         ensure!(family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
             "{model}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
              qwen4_moe (core and routed), nemochonk (core and/or routed via {KEY}=core:int8, rtx:int8, or int8), \
-             muse_glimmer (core-only via {KEY}=int8 or core:int8), glm5_flash (core and/or routed), and hy4_flash \
-             (core-only via {KEY}=core:int8), \
+             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash and hy4_flash (core and/or routed), \
              not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
@@ -118,6 +111,7 @@ pub struct Decode {
 
 impl Decode {
     pub const EXACT: Self = Self { core: Policy::Exact, routed: Policy::Exact };
+    pub const INT8: Self = Self { core: Policy::Int8, routed: Policy::Int8 };
 
     /// Whether any part runs int8.
     pub fn int8(self) -> bool { self != Self::EXACT }
@@ -145,8 +139,19 @@ impl Decode {
         Ok(())
     }
 
-    /// The check of a checkpoint's routed `tiers`: the kernel has no form of the codes whose centre is a half step
-    /// off its INT8 weights.
+    /// The check of the experts' rows in a launch whose dense core takes more ([`STRIPED_MAX_ROWS`]): the core runs a
+    /// wide step in two stripes, the experts' programs stop at [`MAX_ROWS`].
+    pub fn check_routed_rows(self, decode_rows: usize) -> Result<()> {
+        ensure!(self.routed == Policy::Exact || (1..=MAX_ROWS as usize).contains(&decode_rows), NoInt8(format!(
+            "DECODE_ROWS is {decode_rows} and the int8 decode programs of the routed experts stop at {MAX_ROWS} rows \
+             (lower DECODE_ROWS, or keep the experts at 16 bits with {KEY}={})",
+            Self { routed: Policy::Exact, ..self })));
+        Ok(())
+    }
+
+    /// The check of the routed `tiers` of a checkpoint whose INT8 decode programs have no form of the codes whose
+    /// centre is a half step off its INT8 weights: paired packages, and slot packages with the class's own program.
+    /// For the packages that may hold class X's INT8 decode, [`RoutedPrograms::check_codes`] asks the installed programs.
     pub fn check_tiers(self, tiers: &[usize]) -> Result<()> {
         ensure!(self.routed == Policy::Exact || !tiers.iter().any(|tier| [FITQ_Q3K5, FITQ_Q3K5P5].contains(tier)),
             NoInt8(format!("the routed int8 decode kernel has no fq5 or fq5p5 form (this checkpoint's experts use \
@@ -187,14 +192,29 @@ impl Decision {
     /// The server's start line: what decode runs in and, as a warning, why an `auto` part runs at 16 bits.
     pub fn log(&self, requested: Request) {
         match self.fallback_reason() {
-            Some(why) => tracing::warn!(%requested, decode = %self.decode, "EXL3 decode: {KEY}=auto runs at 16 bits, because {why}"),
+            Some(why) => tracing::warn!(%requested, decode = %self.decode, "EXL3 decode: {KEY}=auto takes {}, because {why}", self.exact_part()),
             None => tracing::info!(%requested, decode = %self.decode, "EXL3 decode"),
         }
     }
 
-    /// The server's own reason, or the one of the plan (`planned`) if the server was started with 16 bits.
+    /// What `auto` came to, for the plan's report. The launcher takes the reason from it (`scripts/launch/run-family.sh`).
+    pub fn rule(&self) -> String {
+        self.why_exact.as_ref().map_or("int8, which this launch and its programs can run".into(),
+            |why| format!("{}, because {why}", self.exact_part()))
+    }
+
+    /// Which part runs at 16 bits. A family may decide on the core and on the experts separately.
+    fn exact_part(&self) -> &'static str {
+        match (self.decode.core, self.decode.routed) {
+            (Policy::Int8, _) => "16 bits for the experts",
+            (_, Policy::Int8) => "16 bits for the dense core",
+            _ => "16 bits",
+        }
+    }
+
+    /// The server's own reason, or the one of the plan (`planned`) if the server was started with a part at 16 bits.
     fn why_16_bits(&self, planned: Option<String>) -> Option<String> {
-        self.why_exact.clone().or(planned.filter(|why| !self.decode.int8() && !why.is_empty()))
+        self.why_exact.clone().or(planned.filter(|why| self.decode != Decode::INT8 && !why.is_empty()))
     }
 }
 
@@ -323,6 +343,24 @@ impl RoutedPrograms {
     }
 }
 
+impl RoutedPrograms {
+    /// The check of a checkpoint's routed `codes` against the installed INT8 decode `manifest` of `capacity`: which
+    /// codes it decodes is the export's to say. A class H package decodes fq5 at INT8 only if its build put class X's
+    /// program there (#1193).
+    pub fn check_codes(self, capacity: u32, manifest: &serde_json::Value, codes: impl IntoIterator<Item = usize>)
+        -> Result<()> {
+        if !self.a8_decode(capacity) { return Ok(()); }
+        let Some(slots) = Fitq2SlotsRecord::export_of(manifest)? else { return Ok(()) };
+        let menu = slots.kernel.menu(slots.class);
+        let missing = codes.into_iter().filter(|code| !menu.contains(code)).collect::<std::collections::BTreeSet<_>>();
+        ensure!(missing.is_empty(), NoInt8(format!("this build's {} program is of slot class {}, which has no int8 \
+            decode of {}, and this checkpoint's experts use {}", self.export(capacity), slots.class.name(),
+            missing.iter().map(|&code| code_kind(code).unwrap_or("an unknown code")).collect::<Vec<_>>().join(" and "),
+            if missing.len() == 1 { "it" } else { "them" })));
+        Ok(())
+    }
+}
+
 /// An export under the name of a capacity is a program of that capacity: another's buffers would be priced, and its
 /// kernel skips rows above its own.
 pub fn check_capacity(capacity: u32, manifest: &serde_json::Value) -> Result<()> {
@@ -349,7 +387,7 @@ pub fn manifest_a8_decode(manifest: &serde_json::Value) -> Result<bool> {
     ensure!(manifest["activations"] == "a8" && manifest["codebook"] == "fitq" && manifest["decode_capacity"] == true
         && manifest["direct"] == false && manifest["fitq_abi"] == 1
         && manifest["capacity"].as_u64().is_some_and(|capacity| ROUTED_CAPACITIES.map(u64::from).contains(&capacity))
-        && manifest["bits"].as_array().is_some_and(|tiers| !tiers.iter()
+        && manifest["bits"].as_array().is_some_and(|tiers| slots.is_some() || !tiers.iter()
             .any(|tier| [FITQ_Q3K5, FITQ_Q3K5P5].iter().any(|&refused| tier.as_u64() == Some(refused as u64))))
         && ["fitq_ws_a8", "fitq_ws_a16_fused_sum", "a8_form", "warp_specialized", "row_addresses",
             "token_major_rotation", "decode_schedule", "route_block"].into_iter().all(absent),
@@ -372,7 +410,7 @@ mod tests {
     /// The launcher gives the server the plan's answer, so the plan's reason for 16 bits comes with it.
     #[test]
     fn a_server_at_16_bits_has_the_reason_of_the_plan() {
-        let int8 = Decode { core: Policy::Int8, routed: Policy::Exact };
+        let core = Decode { core: Policy::Int8, routed: Policy::Exact };
         let decision = |decode, why: Option<&str>| Decision { decode, why_exact: why.map(Into::into) };
         for (decision, planned, want) in [
             (decision(Decode::EXACT, None), Some("no program"), Some("no program")),
@@ -380,10 +418,18 @@ mod tests {
             (decision(Decode::EXACT, Some("its own")), None, Some("its own")),
             (decision(Decode::EXACT, None), None, None),
             (decision(Decode::EXACT, None), Some(""), None),
-            (decision(int8, None), Some("no program"), None),
+            (decision(core, None), Some("no program"), Some("no program")),
+            (decision(core, None), None, None),
+            (decision(Decode::INT8, None), Some("no program"), None),
         ] {
             assert_eq!(decision.why_16_bits(planned.map(Into::into)).as_deref(), want, "{decision:?} {planned:?}");
         }
+        let experts = Decode { core: Policy::Exact, routed: Policy::Int8 };
+        for (decode, rule) in [(Decode::EXACT, "16 bits, because no program"), (core, "16 bits for the experts, because no program"),
+            (experts, "16 bits for the dense core, because no program")] {
+            assert_eq!(decision(decode, Some("no program")).rule(), rule);
+        }
+        assert_eq!(decision(Decode::INT8, None).rule(), "int8, which this launch and its programs can run");
     }
 
     #[test]
@@ -463,20 +509,13 @@ mod tests {
                 for request in [INT8, CORE, ROUTED] {
                     let asked = request.check_checkpoint(snapshot, family, codebook);
                     if codebook == Some(FitqF32)
-                        && (matches!(family, "qwen4_moe" | "nemochonk" | "glm5_flash")
-                            || (family == "muse_glimmer" && matches!(request, INT8 | CORE))
-                            || (family == "hy4_flash" && request == CORE))
+                        && (matches!(family, "qwen4_moe" | "nemochonk" | "glm5_flash" | "hy4_flash")
+                            || (family == "muse_glimmer" && matches!(request, INT8 | CORE)))
                     {
                         asked.unwrap();
                         continue;
                     }
                     let error = asked.unwrap_err().to_string();
-                    if family == "hy4_flash" && codebook == Some(FitqF32) {
-                        // Until its experts have INT8 decode programs.
-                        assert!(error.starts_with(&format!("org/Model: EXL3_DECODE={request} asks for int8 decode of the routed experts"))
-                            && error.contains("set EXL3_DECODE to core:int8"), "{error}");
-                        continue;
-                    }
                     if family == "muse_glimmer" && codebook == Some(FitqF32) {
                         assert!(error.contains("dense model with no routed experts"), "{error}");
                         continue;
@@ -492,6 +531,15 @@ mod tests {
             assert!(decode.check_shape(128, false).unwrap_err().to_string().contains("DECODE_ROWS is 128 and the int8 decode \
                 kernels stop at 64"));
             assert_eq!(decode.check_shape(64, true).is_err(), decode.routed == Policy::Int8, "Spark experts");
+            decode.check_routed_rows(64).unwrap();
+            let wide = decode.check_routed_rows(128);
+            assert_eq!(wide.is_err(), decode.routed == Policy::Int8);
+            if let Err(error) = wide {
+                assert!(error.is::<NoInt8>() && error.to_string().contains("DECODE_ROWS is 128 and the int8 decode programs of \
+                    the routed experts stop at 64 rows"), "{error}");
+                let exact = Decode { routed: Policy::Exact, ..decode };
+                assert!(error.to_string().contains(&format!("EXL3_DECODE={exact})")), "{error}");
+            }
             for tier in [1035, 10355] {
                 assert_eq!(decode.check_tiers(&[10345, tier]).is_err(), decode.routed == Policy::Int8);
             }
@@ -559,6 +607,47 @@ mod tests {
             broken[key] = value;
             assert!(manifest_a8_decode(&broken).is_err(), "{key}");
         }
+    }
+
+    /// #1193: the refusal of fq5 and fq5p5 goes where the installed INT8 decode is class X's, and stays elsewhere.
+    #[test]
+    fn a_slot_export_says_which_codes_it_decodes_at_int8() {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass::{self, H, L, X};
+        let manifest = |package: SlotClass, class: SlotClass| {
+            let kernel = SlotKernel::A8Decode;
+            json!({"capacity": 16, "codebook": "fitq", "fitq_abi": 1, "direct": false, "decode_capacity": true,
+                "native_info_version": 4, "bits": package.menu(), "activations": "a8", "a8_decode": true,
+                "fitq2_routed_layout": "option_c_input_major",
+                "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": kernel.menu(class),
+                    "fitq_code_menu": kernel.menu_mask(class), "tile_order": "input_major", "path": kernel.path()}})
+        };
+        let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
+        let fq4 = 4;
+        for (package, class, missing) in [(H, H, vec![FITQ_Q3K5]), (H, X, vec![]), (X, X, vec![])] {
+            let manifest = manifest(package, class);
+            assert!(manifest_a8_decode(&manifest).unwrap());
+            int8.check_export(16, &manifest).unwrap();
+            let export = Fitq2SlotsRecord::export_of(&manifest).unwrap().unwrap();
+            assert_eq!((export.package, export.class), (package, class));
+            int8.check_codes(16, &manifest, [1046, fq4]).unwrap();
+            let fq5 = int8.check_codes(16, &manifest, [fq4, FITQ_Q3K5, FITQ_Q3K5]);
+            assert_eq!(fq5.is_err(), !missing.is_empty(), "{package:?} holds {class:?}");
+            if let Err(error) = fq5 {
+                assert!(error.is::<NoInt8>() && error.to_string().contains("m16-a8-decode program is of slot class H, which has \
+                    no int8 decode of fq5, and this checkpoint's experts use it"), "{error}");
+            }
+            // 16-bit decode asks nothing of an INT8 export.
+            RoutedPrograms::from(Policy::Int8).check_codes(16, &manifest, [FITQ_Q3K5P5]).unwrap();
+        }
+        let both = int8.check_codes(16, &manifest(H, H), [FITQ_Q3K5P5, FITQ_Q3K5]).unwrap_err().to_string();
+        assert!(both.contains("fq5 and fq5p5") && both.contains("use them"), "{both}");
+        // No other package holds another class's program.
+        for (package, class) in [(L, X), (X, H), (H, L), (L, H)] {
+            assert!(manifest_a8_decode(&manifest(package, class)).is_err(), "{package:?} holds {class:?}");
+        }
+        let mut other = manifest(H, X);
+        other["fitq2_slots"]["path"] = json!("a8_prefill");
+        assert!(manifest_a8_decode(&other).is_err());
     }
 
     #[test]

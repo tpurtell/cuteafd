@@ -114,9 +114,10 @@ def test_every_named_config_wants_every_program_of_its_experts(release, offline,
             refused("wrong FITQ 2.0 slot ABI", variants=[{**v, "fitq_abi": 0} for v in manifest["variants"]])
             path.write_text(json.dumps(manifest))
             release.check_inventory(root, role, [alone], symbols=set())
-    # 16-bit decode, 16-bit and INT8 prefill; the engine decodes these experts in 16 bits (#1193).
+    # Decode and prefill, each in 16 bits and INT8; the Sparks have no INT8 decode of these experts (#1193).
     programs = {f"m{rows}" for rows in release.EXL3_CAPACITIES} | {f"m{rows}-a8" for rows in release.EXL3_CAPACITIES if rows > 128}
-    assert seen == {(role, program) for role in ("coordinator", "expert") for program in programs}
+    int8_decode = {("coordinator", f"m{rows}-a8-decode") for rows in release.FITQ_ROUTED_A8_DECODE_CAPACITIES}
+    assert seen == {(role, program) for role in ("coordinator", "expert") for program in programs} | int8_decode
 
 
 def test_the_full_release_builds_the_package_for_every_layout_of_the_engine(release, monkeypatch):

@@ -16,6 +16,7 @@ use cuteafd_loader_placement::plan::fitq_decode::Request;
 /// requires a single stripe and all experts resident on RTX.
 pub fn check_decode(request: Request, rows: usize, sparks: bool) -> Result<()> {
     request.check_dense_rows(rows)?;
+    request.opt_in().check_routed_rows(rows)?;
     if request.opt_in().routed == Policy::Int8 {
         request.opt_in().check_shape(rows, sparks)?;
     }

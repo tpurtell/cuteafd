@@ -1,9 +1,10 @@
 use super::*;
 use crate::shared::{
-    experts::rtx::exl3::fitq2::fixture::{write_rtx_package, write_rtx_slot_package},
+    experts::rtx::exl3::fitq2::fixture::{write_rtx_package, write_rtx_slot_a8_decode, write_rtx_slot_package},
     placement::fitq2_fixture::{write_spark_fitq2_package, write_spark_fitq2_slot_package},
 };
 use cuteafd_core::{Exl3RowPolicy, SparkReplyFormat};
+use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{package_name, RoutedRequest}};
 use cuteafd_loader_placement::{
     formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms},
@@ -41,7 +42,7 @@ impl Package {
 
     fn bank(&self, programs: &Path, cards: usize, sparks: usize, rows: usize, prefill: Request) -> RoutedBank {
         RoutedBank::open(&self.view, &self.catalog, &RoutedRequest { programs, cards, sparks, rows, decode_rows: 64,
-            prefill, prefill_reply: SparkReplyFormat::Bf16 }).unwrap()
+            prefill, decode: Policy::Exact, prefill_reply: SparkReplyFormat::Bf16 }).unwrap()
     }
 }
 
@@ -52,8 +53,12 @@ pub(in crate::families::hy4_flash::fitq2) fn write_expert_programs(root: &Path, 
     for cards in [1, 2] {
         let layout = package.join(format!("rtx-tp{cards}"));
         match routed {
-            Fitq2RoutedPrograms::Slots(slots) => write_rtx_slot_package(&layout, GEOMETRY, cards, slots.class, ORDER,
-                [12, 0], "fp32", &caps, true, true).unwrap(),
+            Fitq2RoutedPrograms::Slots(slots) => {
+                write_rtx_slot_package(&layout, GEOMETRY, cards, slots.class, ORDER, [12, 0], "fp32", &caps, true, true).unwrap();
+                // The INT8 decode of a class H package is class X's.
+                let program = if slots.class == SlotClass::H { SlotClass::X } else { slots.class };
+                write_rtx_slot_a8_decode(&layout, GEOMETRY, cards, [slots.class, program], ORDER).unwrap();
+            }
             Fitq2RoutedPrograms::Paired(pair) =>
                 write_rtx_package(&layout, GEOMETRY, cards, pair, ORDER, [12, 0], "fp32", true).unwrap(),
         }
@@ -110,6 +115,32 @@ fn cards_bind_the_planned_programs_and_bytes() -> Result<()> {
         assert!(mount_cards(&[], &package.view, &bank, checked).is_err());
     }
     assert_eq!([shard(1, 0), shard(2, 0), shard(2, 1)], [RtxShard::Whole, RtxShard::Tp2 { rank: 0 }, RtxShard::Tp2 { rank: 1 }]);
+    Ok(())
+}
+
+/// The server checks the INT8 decode programs again before it loads, also when prefill runs in 16 bits.
+#[test]
+fn cards_bind_int8_decode_beside_16_bit_prefill() -> Result<()> {
+    let package = package(|_| None);
+    for (prefill, runs) in [(Request::Exact, Policy::Exact), (Request::Auto, Policy::Int8)] {
+        for cards in [1, 2] {
+            let programs = package.install(&format!("{runs:?}{cards}"), false, 4096);
+            let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { programs: &programs, cards, sparks: 0,
+                rows: 4096, decode_rows: 64, prefill, decode: Policy::Int8, prefill_reply: SparkReplyFormat::Bf16 })?;
+            assert_eq!((bank.programs.prefill, bank.programs.decode), (runs, Policy::Int8));
+            let devices: Vec<i32> = (0..cards as i32).collect();
+            let check = || check_cards(&package.view, &package.catalog, &bank, &LAYERS, &devices, &vec![96 << 30; cards]);
+            assert!(check()?.iter().all(|card| card.check.workspace.policy == bank.programs));
+            for capacity in [1, 16, 64] {
+                let (export, away) = (bank.card_dir().join(format!("m{capacity}-a8-decode")), bank.card_dir().join("away"));
+                std::fs::rename(&export, &away)?;
+                let error = format!("{:#}", check().unwrap_err());
+                assert!(error.contains(&format!("m{capacity}-a8-decode")), "{runs:?}, {cards} cards: {error}");
+                std::fs::rename(&away, &export)?;
+            }
+            check()?;
+        }
+    }
     Ok(())
 }
 

@@ -24,6 +24,9 @@ pub struct Rtx<'a> {
     pub policy: RoutedPrograms,
     /// Physical scratch owners and FP32 output, named by the RTX executor.
     pub requests: Vec<(String, usize)>,
+    /// The expert codes that the installed INT8 decode programs were asked about and decode
+    /// ([`RoutedPrograms::check_codes`]). Admission takes fq5 and fq5p5 at INT8 only from here.
+    pub int8_codes: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -441,12 +444,12 @@ pub fn admit_rtx_with_mtp<'a>(
     Ok((admitted, plans, draft))
 }
 
-/// The one place that refuses INT8 decode for expert codes its programs have no body for, by name. [`admit_target`]
-/// asks it for every admission. The mount also asks it before it reads the package: a package for such codes holds no
-/// INT8 programs, and the refusal would otherwise name a missing file instead of the codes. Slot class X has INT8
-/// programs with those bodies (#1193); once a build mounts them, the installed programs decide here. The drafter's
+/// Refuses INT8 decode for expert codes without a program body, by name. [`admit_target`] asks it for every admission.
+/// Only slot class X's program has bodies for fq5 and fq5p5 (#1193), so these need an answer from the installed
+/// programs: `installed` holds the codes those decode. The mount asks it for a paired package before reading that: such a
+/// package holds no INT8 programs for these codes, and the refusal would otherwise name a missing file. The drafter's
 /// experts are not asked about: its bank checks its own codes.
-pub fn check_decode_codes(view: &CheckpointView, decode: Policy) -> Result<()> {
+pub fn check_decode_codes(view: &CheckpointView, decode: Policy, installed: &[usize]) -> Result<()> {
     if decode == Policy::Exact {
         return Ok(());
     }
@@ -457,7 +460,7 @@ pub fn check_decode_codes(view: &CheckpointView, decode: Policy) -> Result<()> {
     };
     // A slot package's `bits` are its class menu, so ask about the checkpoint's own codes.
     for codes in fitq2_layer_codes(view)?.values() {
-        decode.check_tiers(&codes.iter().copied().collect::<Vec<_>>())?;
+        decode.check_tiers(&codes.iter().copied().filter(|code| !installed.contains(code)).collect::<Vec<_>>())?;
     }
     Ok(())
 }
@@ -511,7 +514,7 @@ fn admit_target<'a>(
             routed: Policy::Int8,
         }
         .check_shape(usize::try_from(input.decode_rows)?, false)?;
-        check_decode_codes(view, rtx.policy.decode)?;
+        check_decode_codes(view, rtx.policy.decode, &rtx.int8_codes)?;
     }
     let routed_policy = programs.map_or(rtx.policy, |p| p.rtx(rtx.policy.prefill, rtx.policy.decode));
     let workspace = cuteafd_loader_placement::formats::fitq2::RtxWorkspace {
@@ -616,6 +619,7 @@ mod tests {
                 devices: &[0],
                 policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 1), ("output".into(), 1)],
+                int8_codes: vec![],
             },
             process,
         )
@@ -647,6 +651,7 @@ mod tests {
                 devices: &[1, 1],
                 policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                int8_codes: vec![],
             },
         )
         .err()
@@ -671,6 +676,7 @@ mod tests {
                 devices: &[0, 1],
                 policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 256), ("output".into(), 256)],
+                int8_codes: vec![],
             },
         )
         .err()
@@ -743,6 +749,7 @@ mod tests {
                     devices: &[1, 0],
                     policy: Policy::Exact.into(),
                     requests: vec![],
+                    int8_codes: vec![],
                 },
                 process,
             )?;
@@ -808,6 +815,7 @@ mod tests {
                 devices: &[3, 1][..ranks],
                 policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                int8_codes: vec![],
             };
             assert!(admit_rtx_with_mtp(view, input.clone(), 188, rtx(), process.clone()).is_err());
             input.drafter_bytes = 0;
@@ -932,6 +940,7 @@ mod tests {
                         ("scratch".into(), requests[0]),
                         ("output".into(), requests[1]),
                     ],
+                    int8_codes: vec![],
                 },
                 process,
             )?;
@@ -1122,6 +1131,7 @@ mod tests {
                     devices: &[0, 1][..ranks],
                     policy: Policy::Exact.into(),
                     requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                    int8_codes: vec![],
                 };
                 let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
                 process.encoders = vec![EncoderPlacement {
@@ -1181,6 +1191,7 @@ mod tests {
                     devices: &[0, 1][..ranks],
                     policy: Policy::Exact.into(),
                     requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                    int8_codes: vec![],
                 };
                 let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
                 Ok(admit_rtx(view, input, 188, rtx, process)?.0)
@@ -1233,6 +1244,7 @@ mod tests {
                     devices: &[0, 1][..ranks],
                     policy: Policy::Exact.into(),
                     requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                    int8_codes: vec![],
                 };
                 let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
                 let (admitted, plans) = admit_rtx(view, input, 188, rtx, process)?;
@@ -1289,6 +1301,7 @@ mod tests {
                 devices: &[0, 1],
                 policy: int8,
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                int8_codes: vec![],
             },
             process.clone(),
         ).map(|(admitted, _)| admitted);
@@ -1316,6 +1329,7 @@ mod tests {
                 devices: &[0, 1],
                 policy: int8,
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                int8_codes: vec![],
             },
             process,
         )
@@ -1329,10 +1343,11 @@ mod tests {
     #[test]
     fn glmf_fitq2_admission_refuses_int8_decode_of_codes_without_a_body() -> Result<()> {
         use crate::plan::families::glm5_flash::fitq2::generate_fixture_with_codes;
-        for (codes, int8) in [
-            (&["fq4", "fq4p5", "fq6"][..], true),
-            (&["fq4", "fq4p5", "fq5"][..], false),
-            (&["fq5", "fq5p5", "fq6"][..], false),
+        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, fitq2::slots::{SlotClass, SlotKernel}};
+        for (codes, unasked) in [
+            (&["fq4", "fq4p5", "fq6"][..], &[][..]),
+            (&["fq4", "fq4p5", "fq5"][..], &[FITQ_Q3K5][..]),
+            (&["fq5", "fq5p5", "fq6"][..], &[FITQ_Q3K5, FITQ_Q3K5P5][..]),
         ] {
             let dir = tempfile::tempdir()?;
             // Only the second layer has the codes in question, so every layer has to be asked about.
@@ -1351,8 +1366,13 @@ mod tests {
                 input.expert_workspace = 0;
                 input.tp2_workspace = [0; 2];
                 let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-                for decode in [Policy::Exact, Policy::Int8] {
+                let class = |class| SlotKernel::A8Decode.menu(class).to_vec();
+                // What the installed INT8 programs decode: nothing is known, class H's program, class X's.
+                for (decode, int8_codes) in [(Policy::Exact, vec![]), (Policy::Int8, vec![]), (Policy::Int8, class(SlotClass::H)),
+                    (Policy::Int8, class(SlotClass::X))] {
+                    let int8 = unasked.iter().all(|code| int8_codes.contains(code));
                     let rtx = || Rtx {
+                        int8_codes: int8_codes.clone(),
                         devices: &[3, 1][..ranks],
                         policy: RoutedPrograms { prefill: Policy::Exact, decode, c6_decode: false },
                         requests: vec![("scratch".into(), 4 << 20), ("output".into(), 2 << 20)],
@@ -1361,7 +1381,7 @@ mod tests {
                         ("admit_rtx", admit_rtx(view, input.clone(), 188, rtx(), process.clone()).map(|_| ())),
                         ("admit_rtx_with_mtp", admit_rtx_with_mtp(view, input.clone(), 188, rtx(), process.clone()).map(|_| ())),
                     ] {
-                        let label = format!("{path} {codes:?} at {decode:?}, {ranks} RTX");
+                        let label = format!("{path} {codes:?} at {decode:?} with programs for {int8_codes:?}, {ranks} RTX");
                         if int8 || decode == Policy::Exact {
                             admitted.context(label)?;
                             continue;
@@ -1444,6 +1464,7 @@ mod tests {
                             ("scratch".into(), requests[0]),
                             ("output".into(), requests[1]),
                         ],
+                        int8_codes: vec![],
                     },
                     process,
                 )?;

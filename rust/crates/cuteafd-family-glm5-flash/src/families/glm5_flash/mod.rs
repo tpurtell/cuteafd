@@ -2956,8 +2956,9 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
     if args.fitq_decode.int8() {
         ensure!(!native, "EXLR8 GLM Flash does not support {}={}", cuteafd_loader_placement::plan::fitq_decode::KEY, args.fitq_decode);
         check_decode(args.fitq_decode, args.resolved_decode_rows(), false)?;
-        if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()) {
-            args.fitq_decode.opt_in().check_tiers(&exl3.program_codes())?;
+        // The installed programs answer for a slot package's codes (`fitq2::rtx_requests`).
+        if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()).filter(|exl3| exl3.fitq2_abi.is_paired()) {
+            args.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
         }
     }
     // SAFETY: the library is the cuteafd native shim built for this engine.
