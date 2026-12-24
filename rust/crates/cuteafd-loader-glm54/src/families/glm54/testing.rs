@@ -5,7 +5,7 @@ use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, signs_record, 
 use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
 use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// `config.json` of zai-org/GLM-5.4-BF16.
@@ -23,6 +23,11 @@ pub fn config() -> Value {
 /// `config.json` of Inferact/GLM-5.4-DFlash2.
 pub fn drafter_config() -> Value {
     serde_json::from_str(include_str!("../../../tests/428b7939-dflash2-config.json")).unwrap()
+}
+
+/// Shape of every tensor of the checkpoint.
+pub fn shapes(cfg: &GlmLoopConfig) -> BTreeMap<String, Vec<usize>> {
+    catalog::expected(cfg).into_iter().map(|(name, tensor)| (name, tensor.shape)).collect()
 }
 
 /// The code of a routed expert's matrices: about 4 bits, in two codes per layer.

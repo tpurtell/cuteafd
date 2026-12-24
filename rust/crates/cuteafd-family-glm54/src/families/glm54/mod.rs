@@ -14,4 +14,6 @@ pub mod weights;
 pub mod window;
 
 #[cfg(test)]
+mod library_tests;
+#[cfg(test)]
 mod prefix_points_tests;
