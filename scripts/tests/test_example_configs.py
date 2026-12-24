@@ -1723,7 +1723,7 @@ def test_hy4_flash_fitq2_configs_pin_the_published_package() -> None:
         text = (EXAMPLES / name).read_text()
         prose = " ".join(text.replace("#", " ").split())
         assert "0" * 24 not in text and "speed is not measured yet" in prose, name
-        tested = {"min": "Tested with this layout", "max": "This layout is not tested yet",
+        tested = {"min": "Tested with this layout", "max": "Tested with this layout",
                   "1rtx-1spark": "Tested with 2 Sparks; with 1 Spark this layout is not tested yet"}
         assert tested[size] in prose, name
         assert f"({name})" in readme and f"examples/configs/{name}" in guide, name

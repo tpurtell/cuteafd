@@ -43,7 +43,8 @@ configs, and archived reports stay in the
 
 [`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw`](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw) has
 native FITQ 2.0 experts and core (#1155). It needs CuteAFD newer than v9.0.0. Its speed is not measured yet.
-Tested layouts: 1 RTX PRO 6000 alone and with 2 Sparks. The others have not passed our tests yet. Starting configs:
+Tested layouts: 1 RTX PRO 6000 alone, 2 RTX PRO 6000 without Sparks, and 1 RTX PRO 6000 with 2 Sparks. With 1 or
+4 Sparks, or with 2 RTX and Sparks, it is not tested yet. Starting configs:
 
 | Layout | Starting config |
 |---|---|
