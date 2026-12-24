@@ -462,3 +462,13 @@ pub fn package_with_source(dir: &Path, code: impl Fn(&str) -> Option<&'static st
     write_hy4_fp8_engram_source(&source, &config, 2, &shapes).unwrap();
     second_source::with_source(view, Some(&source), cuteafd_loader_plan::plan::MediaMode::Auto).unwrap()
 }
+
+/// The package of [`package_with_source`] in `dir`, now with those FP8 tables as its own.
+pub fn with_own_tables(dir: &Path) -> CheckpointView {
+    use crate::families::hy4_flash::second_source::{test_fixture::{encoded_from, own_tables}, with_source};
+    let (package, source) = (dir.join("package"), dir.join("source"));
+    encoded_from(&package, "synthetic/hy4-flash", &"a".repeat(40));
+    own_tables(&package, &source);
+    let view = CheckpointView::select(&package, CoreView::Original).unwrap();
+    with_source(view, None, cuteafd_loader_plan::plan::MediaMode::Auto).unwrap()
+}

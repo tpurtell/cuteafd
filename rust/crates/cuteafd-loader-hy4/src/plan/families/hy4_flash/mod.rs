@@ -215,12 +215,11 @@ impl Model {
             core_contract,
         )?;
 
-        let second_tables = checkpoint.view.as_ref().and_then(|view| view.companion())
-            .is_some_and(|source| source.engram_fp8().is_some());
+        let fp8_tables = checkpoint.view.as_ref().is_some_and(|view| view.engram_fp8().is_some());
         // Structural presence check on every target contract member.
         for (stem, contract) in &contracts {
-            // `engram_placement` checks the tables of a second checkpoint; they are in no index.
-            if core.contains_key(stem) || contract.storage == Storage::MappedEngram && second_tables {
+            // `engram_placement` checks the FP8 tables; they are in no index.
+            if core.contains_key(stem) || contract.storage == Storage::MappedEngram && fp8_tables {
                 continue;
             }
             let name = if contract.bare { stem.clone() } else { format!("{stem}.weight") };
@@ -374,7 +373,7 @@ fn build_spec(
         ),
         format!(
             "Engram: 4 host-mapped FP8 tables at layers {:?} ({} heads x {} dims, {} total rows); \
-             storage: engram_fp8 strided shards declared in cuteafd-mc.json (61.5 GiB, bitwise-exact to BF16 roundtrip)",
+             storage: engram_fp8 strided shards (61.5 GiB, bitwise-exact to BF16 roundtrip)",
             cfg.engram_layers, cfg.engram_total_heads(), cfg.engram_head_width(),
             cfg.engram_layers.iter().filter_map(|&l| cfg.engram_rows(l)).sum::<u64>(),
         ),

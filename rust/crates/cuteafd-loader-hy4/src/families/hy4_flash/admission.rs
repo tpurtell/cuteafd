@@ -542,7 +542,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let engram_mapped = engram_placement(request.checkpoint, cfg).map_err(|error| {
         refused(
             format!("Hy4-flash Engram table inventory refused: {error:#}"),
-            "Provide FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json.",
+            "Provide FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json.",
         )
     })?;
     let engram_shape = Hy4EngramShape::new(

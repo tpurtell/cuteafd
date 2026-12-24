@@ -1,9 +1,9 @@
-use super::super::fixture::{install, package_with_source, Installed};
+use super::super::fixture::{install, package_with_source, with_own_tables, Installed};
 use super::*;
 use crate::families::hy4_flash::admission::{self, Coordinator, Experts, FactsRequest};
 use crate::families::hy4_flash::fitq2::routed::package_name;
 use crate::placement::families::hy4_flash as place;
-use cuteafd_core::MlaKvLayout;
+use cuteafd_core::{remote_arena::EngramPlacementMode, MlaKvLayout};
 use cuteafd_loader_placement::placement::{planner::{Operation, PrefillShape}, ArchContext, Onboard};
 use cuteafd_loader_plan::plan::deployment::{DeploymentOptions, DeploymentSpec};
 use cuteafd_loader_plan::plan::{layout::LayoutOptions, spec::DraftOwnership, testing::SimulatedHost, ExpertPlacement,
@@ -336,6 +336,30 @@ fn a_missing_vision_tower_leaves_text() -> Result<()> {
     assert!(vision(&plan(&installed().view, [1, 0], |_, _| {})?) > 0);
     let error = why(plan(&view, [1, 0], |options, _| options.vision = MediaMode::Rtx(None)));
     assert!(error.to_lowercase().contains("vision"), "{error}");
+    Ok(())
+}
+
+/// FP8 tables in the package itself cost what those of a second checkpoint do, and its BF16 ones nothing. The Sparks
+/// can read them too.
+#[test]
+fn own_tables_plan_like_a_second_checkpoints() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let theirs = package_with_source(dir.path(), codes, false);
+    let own = with_own_tables(dir.path());
+    assert!(theirs.companion().is_some() && own.companion().is_none());
+    let memory = |view, layout, placement| -> Result<_> {
+        let report = plan(view, layout, |_, options| options.engram_placement = placement)?;
+        assert!(report.fits && report.executable(), "{layout:?}: {:?}", report.hints);
+        let mut memory = report.memory_layout.context("no layout")?;
+        // They name where the tables come from.
+        memory.notes.clear();
+        Ok(serde_json::to_value(memory)?)
+    };
+    for layout in [[1, 0], [1, 2], [2, 0]] {
+        assert_eq!(memory(&theirs, layout, EngramPlacementMode::Local)?, memory(&own, layout, EngramPlacementMode::Local)?, "{layout:?}");
+    }
+    memory(&own, [1, 2], EngramPlacementMode::Spark)?;
+    assert!(why(plan(&theirs, [1, 2], |_, options| options.engram_placement = EngramPlacementMode::Spark)).contains("ENGRAM_PLACEMENT=spark"));
     Ok(())
 }
 

@@ -1775,15 +1775,25 @@ if [[ "$family" == qwen4_moe && ${#ring_profile_env[@]} -gt 0 ]]; then
     release_die "Spark ring overrides require a Qwen4 MoE FP8, EXL3 or FITQ checkpoint"
 fi
 if [[ "$family" == hy4_flash ]]; then
-  # A FITQ 2.0 package has BF16 Engram tables and maybe an encoded vision tower; the engine takes FP8
-  # tables and an unencoded tower from a second checkpoint (hy4_flash/second_source.rs).
+  # A FITQ 2.0 package without FP8 Engram tables (engram_fp8 in its cuteafd.json) takes them, and an
+  # unencoded vision tower, from a second checkpoint (hy4_flash/second_source.rs).
   hy4f_quant="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
     jq -r '.quantization_config.quant_method // ""' "$snapshot/$selected_config")" ||
     release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/$selected_config failed or did not answer in time"
   if [[ "$hy4f_quant" == fitq ]]; then
-    [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
-      release_die "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
-    engram_source_select "$model" "$HY4_FLASH_ENGRAM_MODEL" "$HY4_FLASH_ENGRAM_MODEL_REVISION"
+    hy4f_tables=false
+    [[ ! -f "$snapshot/cuteafd.json" ]] ||
+      hy4f_tables="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" jq -r '.engram_fp8 != null' "$snapshot/cuteafd.json")" ||
+        release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/cuteafd.json failed or did not answer in time"
+    if [[ "$hy4f_tables" == true ]]; then
+      [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
+        release_die "ENGRAM_PLACEMENT=spark is not supported yet for a Hy4-flash FITQ 2.0 checkpoint with its own FP8 Engram tables: it has not been tested; use ENGRAM_PLACEMENT=local"
+      engram_source_refuse "$model"
+    else
+      [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
+        release_die "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
+      engram_source_select "$model" "$HY4_FLASH_ENGRAM_MODEL" "$HY4_FLASH_ENGRAM_MODEL_REVISION"
+    fi
   else
     engram_source_refuse "$model"
   fi

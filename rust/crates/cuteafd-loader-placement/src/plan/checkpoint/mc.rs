@@ -149,6 +149,20 @@ impl EngramFp8 {
         Ok(total)
     }
 
+    /// The tables a FITQ 2.0 package stores beside its own BF16 ones, declared in its `cuteafd.json` with the
+    /// checkpoint they were made from.
+    pub(super) fn from_fitq(extra: &serde_json::Value, weights: &BTreeMap<String, String>) -> Result<Option<Self>> {
+        let entry = &extra["engram_fp8"];
+        if entry.is_null() { return Ok(None); }
+        let (origin, own) = (EngramFp8Origin::of_fitq(entry)?, EngramFp8Origin::of_fitq(extra)?);
+        ensure!(origin == own, "cuteafd.json engram_fp8 was made from {}@{}, but the package from {}@{}",
+            origin.repo, origin.revision, own.repo, own.revision);
+        let engram: Self = serde_json::from_value(entry.clone()).context("cuteafd.json engram_fp8")?;
+        engram.validate()?;
+        engram.check_unlisted(weights)?;
+        Ok(Some(engram))
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(self.layout == ENGRAM_FP8_LAYOUT
             && self.row_bytes == ENGRAM_FP8_ROW_BYTES
@@ -184,7 +198,6 @@ impl EngramFp8 {
     }
 
     fn check_index(&self, weights: &BTreeMap<String, String>, core: &BTreeSet<&str>) -> Result<()> {
-        let shards: BTreeSet<&str> = weights.values().map(String::as_str).collect();
         for layer in &self.layers {
             parse_engram_layer(&layer.tensor)?;
             // Found through the index under any shard name; the table owns its shard.
@@ -193,12 +206,36 @@ impl EngramFp8 {
                     .all(|(name, other)| name == &layer.tensor || other != shard))
                 && !core.contains(layer.tensor.as_str()),
                 "BF16 Engram table missing from shared index");
-            for part in &layer.parts {
-                ensure!(!weights.contains_key(&part.tensor) && !shards.contains(part.file.as_str()),
-                    "FP8 Engram part leaked into standard index");
-            }
         }
+        self.check_unlisted(weights)
+    }
+
+    fn check_unlisted(&self, weights: &BTreeMap<String, String>) -> Result<()> {
+        let shards: BTreeSet<&str> = weights.values().map(String::as_str).collect();
+        ensure!(self.layers.iter().flat_map(|layer| &layer.parts)
+            .all(|part| !weights.contains_key(&part.tensor) && !shards.contains(part.file.as_str())),
+            "FP8 Engram part leaked into standard index");
         Ok(())
+    }
+}
+
+/// The checkpoint FP8 Engram tables were made from.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct EngramFp8Origin {
+    pub repo: String,
+    pub revision: String,
+}
+
+impl EngramFp8Origin {
+    /// The original of the MC package `snapshot`, with the tables it declares.
+    pub fn of_mc(snapshot: &Path) -> Result<Option<(Self, EngramFp8)>> {
+        Ok(Manifest::read(snapshot)?.and_then(|(manifest, _)| manifest.engram_fp8.map(|engram|
+            (Self { repo: manifest.source.repo, revision: manifest.source.revision }, engram))))
+    }
+
+    /// The original of a FITQ 2.0 package, from its `cuteafd.json`.
+    pub fn of_fitq(extra: &serde_json::Value) -> Result<Self> {
+        serde_json::from_value(extra["source"].clone()).context("cuteafd.json source")
     }
 }
 

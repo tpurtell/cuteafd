@@ -190,7 +190,106 @@ fn tables_of_another_training_are_refused_by_name() {
     write_own_rows(dir.path(), &table(31), ROWS[3], |row| if row == 1023 { row + 1 } else { row });
     let error = format!("{:#}", start(dir.path()).unwrap_err());
     assert!(error.contains("1 of the first 1024 rows of Engram layer 31 differ from the package's own, so these tables belong to \
-        another model; name this model's FP8 tables in ENGRAM_MODEL_ID"), "{error}");
+        another model"), "{error}");
+}
+
+/// Hy4-flash's tables beside Hy4.1-flash, and the other way round.
+#[test]
+fn tables_made_from_another_checkpoint_are_refused_by_name() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    package(dir.path(), Vit::Encoded);
+    source(other.path(), &tower_shapes());
+    let start = || with_source(select(dir.path()), Some(other.path()), MediaMode::Auto).map_err(|error| format!("{error:#}"));
+    start().unwrap();
+    let (repo, revision) = ("synthetic/hy4-flash", "a".repeat(40));
+    for (repo, revision) in [("synthetic/hy4.1-flash", revision), (repo, "b".repeat(40))] {
+        encoded_from(dir.path(), repo, &revision);
+        let error = start().unwrap_err();
+        assert!(error.contains(&format!("its Engram tables were made from synthetic/hy4-flash@{}, but the package from \
+            {repo}@{revision}; name this model's FP8 tables in ENGRAM_MODEL_ID", "a".repeat(40))), "{error}");
+    }
+    // A package that names no original is decided by its rows.
+    std::fs::remove_file(dir.path().join("cuteafd.json")).unwrap();
+    start().unwrap();
+    write_own_rows(dir.path(), "model.layers.1.engram_layer.multi_head_embedding.embedding.weight", ROWS[0], |row| row + 1);
+    let error = start().unwrap_err();
+    assert!(error.contains("rows of Engram layer 1 differ from the package's own"), "{error}");
+}
+
+#[test]
+fn a_package_with_fp8_tables_of_its_own_needs_no_second_checkpoint() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    package(dir.path(), Vit::Plain);
+    let tables = source(other.path(), &tower_shapes());
+    own_tables(dir.path(), other.path());
+    let alone = select(dir.path());
+    assert!(!needs_source(&alone).unwrap());
+    let view = with_source(alone.clone(), None, MediaMode::Auto).unwrap();
+    // A Spark worker selects the package itself.
+    assert_eq!(super::super::engram_remote::prepare_hy4_flash_engram_from_snapshot(dir.path(), 2).unwrap().1.len(), 4);
+    // The BF16 tables only prove whose the FP8 tables are: nothing below opens them.
+    std::fs::remove_file(dir.path().join(TABLE_SHARD)).unwrap();
+    assert!(view.companion().is_none());
+    assert_eq!(view.replaced().len(), 4);
+    assert_eq!((view.fingerprint(), view.engram_fp8_snapshot()), (alone.fingerprint(), dir.path()));
+    let checkpoint = Checkpoint::open_view(&view).unwrap();
+    let cfg = Hy4FlashConfig::from_hf(&checkpoint.config).unwrap();
+    assert_eq!(engram_placement(&checkpoint, &cfg).unwrap().table_bytes, TABLE_BYTES);
+    for (index, layer) in [1, 11, 21, 31].into_iter().enumerate() {
+        // SAFETY: nothing writes the shards while the table is mapped.
+        let table = unsafe { Hy4EngramTable::open(&checkpoint, &cfg, layer, [1, 1]) }.unwrap();
+        let last = ROWS[index] - 1;
+        assert_eq!(table.mapped().row(last as u64).unwrap(), &tables[index][last * 100..]);
+        assert_eq!(read_lookup_table(&checkpoint, layer, 120_818).unwrap()[120_817], 120_817);
+    }
+    assert_eq!((tower(&view).unwrap(), tower_snapshot(&view).unwrap()), (Tower::Checkpoint, dir.path()));
+    // Workers open the same package, so its tables can go to the Sparks.
+    assert_eq!(prepare_hy4_flash_engram(&checkpoint, &cfg, 2).unwrap().sources.len(), 4);
+    // Selected again, the view stays as it is; a second checkpoint is refused.
+    assert_eq!(with_source(view.clone(), None, MediaMode::Auto).unwrap().fingerprint(), view.fingerprint());
+    let error = with_source(alone, Some(other.path()), MediaMode::Auto).unwrap_err().to_string();
+    assert!(error.ends_with("takes no separate Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION"), "{error}");
+}
+
+#[test]
+fn unfit_tables_of_the_package_itself_are_refused_by_name() {
+    let other = tempfile::tempdir().unwrap();
+    source(other.path(), &[]);
+    let part = "engram-fp8-layer-21-part-00001.safetensors";
+    type Change = fn(&Path);
+    let cases: [(Change, &str); 7] = [
+        (|dir| edit_addendum(dir, |v| v["engram_fp8"]["source"]["repo"] = json!("synthetic/hy4.1-flash")),
+            "cuteafd.json engram_fp8 was made from synthetic/hy4.1-flash@aaaa"),
+        (|dir| edit_addendum(dir, |v| v["engram_fp8"]["source"]["revision"] = json!("b".repeat(40))),
+            "but the package from synthetic/hy4-flash@aaaa"),
+        (|dir| edit_addendum(dir, |v| { v["engram_fp8"].as_object_mut().unwrap().remove("source"); }), "cuteafd.json source"),
+        (|dir| edit_addendum(dir, |v| v["engram_fp8"]["row_bytes"] = json!(192)), "invalid FP8 Engram layout"),
+        (|dir| edit_addendum(dir, |v| { v["engram_fp8"]["layers"].as_array_mut().unwrap().pop(); }), "declares 3 layers, config expects 4"),
+        (|dir| std::fs::remove_file(dir.join("engram-fp8-layer-21-part-00001.safetensors")).unwrap(), part),
+        (|dir| write_own_rows(dir, "model.layers.31.engram_layer.multi_head_embedding.embedding.weight", ROWS[3], |row| row + 1),
+            "rows of Engram layer 31 differ from the package's own"),
+    ];
+    for (change, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        package(dir.path(), Vit::Plain);
+        own_tables(dir.path(), other.path());
+        change(dir.path());
+        let started = CheckpointView::select(dir.path(), CoreView::Original).and_then(|view| with_source(view, None, MediaMode::Auto));
+        let error = format!("{:#}", started.unwrap_err());
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}
+
+/// An encoded tower is not run, and nothing supplies another.
+#[test]
+fn own_tables_beside_an_encoded_tower_serve_text() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    package(dir.path(), Vit::Encoded);
+    source(other.path(), &[]);
+    own_tables(dir.path(), other.path());
+    let view = with_source(select(dir.path()), None, MediaMode::Auto).unwrap();
+    assert!(!view.fitq2().unwrap().records.keys().any(|name| name.starts_with("vit.")));
+    assert_eq!(vision_mode(&view, MediaMode::Auto).unwrap(), (MediaMode::Off, Some(NO_TOWER)));
 }
 
 /// Five parts put layer 1's first 1,024 rows into three files.
@@ -218,7 +317,28 @@ fn real_tables_fit_their_own_model_only() {
     let hub = Path::new(&std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").unwrap()).join("hub");
     let snapshot = |model: &str| std::fs::read_dir(hub.join(model).join("snapshots")).unwrap().next().unwrap().unwrap().path();
     let tables = snapshot("models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC");
-    with_source(select(&snapshot("models--wrldsuksgo2mars--Hy4-flash-FITQ2-4bpw")), Some(&tables), MediaMode::Auto).unwrap();
+    let package = snapshot("models--wrldsuksgo2mars--Hy4-flash-FITQ2-4bpw");
+    with_source(select(&package), Some(&tables), MediaMode::Auto).unwrap();
+    // The same package with the same tables as its own.
+    let own = tempfile::tempdir().unwrap();
+    for (dir, prefix) in [(&package, ""), (&tables, "engram-fp8-")] {
+        for file in std::fs::read_dir(dir).unwrap().map(|file| file.unwrap()) {
+            let name = file.file_name().into_string().unwrap();
+            if name.starts_with(prefix) && name != "cuteafd.json" {
+                std::os::unix::fs::symlink(file.path().canonicalize().unwrap(), own.path().join(name)).unwrap();
+            }
+        }
+    }
+    let read = |path: std::path::PathBuf| serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap();
+    let mut addendum = read(package.join("cuteafd.json"));
+    addendum["engram_fp8"] = read(tables.join("cuteafd-mc.json"))["engram_fp8"].clone();
+    addendum["engram_fp8"]["source"] = addendum["source"].clone();
+    std::fs::write(own.path().join("cuteafd.json"), addendum.to_string()).unwrap();
+    let view = with_source(select(own.path()), None, MediaMode::Auto).unwrap();
+    assert!(view.companion().is_none());
+    let checkpoint = Checkpoint::open_view(&view).unwrap();
+    let placement = engram_placement(&checkpoint, &Hy4FlashConfig::from_hf(&checkpoint.config).unwrap()).unwrap();
+    assert_eq!(placement.table_bytes, 66_000_641_600);
 
     let source = select(&tables);
     let cfg = Hy4FlashConfig::from_hf(&source.config().unwrap()).unwrap();

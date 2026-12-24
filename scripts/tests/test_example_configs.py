@@ -47,6 +47,7 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-flash-exl3-k4-mc-fp8-max.config", "hy4-flash-exl3-k4-mc-1rtx-1spark.config",
                  "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
                  *(f"hy4-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
+                 *(f"hy4.1-flash-fitq2-4bpw-{size}.config" for size in ("min", "max")),
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
                  "hy4-exl3-k4-mc-fp8-max.config",
@@ -1730,6 +1731,22 @@ def test_hy4_flash_fitq2_configs_pin_the_published_package() -> None:
             assert token not in text, f"{name} contains private token {token}"
     # Not a release card before its speed has been measured.
     assert HY4F_FITQ2 not in (ROOT / "benchmarks/current-matrix.json").read_text()
+
+
+@pytest.mark.parametrize("size,rtx", [("min", "1"), ("max", "2")])
+def test_hy41_flash_fitq2_configs_are_unpinned_until_the_package_is_published(size, rtx) -> None:
+    """#1237: without a pin, the installed sweep skips an absent package (budget_cli.rs draft_config_exemption).
+    When it is published, pin MODEL_REVISION here and in release-scope.py, and drop FAMILY."""
+    name = f"hy4.1-flash-fitq2-4bpw-{size}.config"
+    text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
+    assert (values["MODEL_ID"], values["FAMILY"], values["RTX_GPUS"], values["SPARK_COUNT"]) == (
+        "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", "hy4_flash", rtx, "0")
+    # It carries its own Engram tables.
+    assert not {"MODEL_REVISION", "ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys()
+    assert "not measured yet" in " ".join(text.replace("#", " ").split())
+    assert f"({name})" in (EXAMPLES / "README.md").read_text()
+    assert f"examples/configs/{name}" in (ROOT / "docs/models/hy4_flash.md").read_text()
+    assert not [token for token in PRIVATE if token in text]
 
 
 def test_qwen4_moe_cal_v5_qualification() -> None:
