@@ -706,10 +706,11 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
                 self.assertEqual(families.split(';'), [family.lower().replace('_', '')])
                 self.assertEqual('--fitq-a8-decode' in args.split(';'), expected)
 
-    def test_the_int8_decode_exports_are_on_by_default_for_qwen4_moe_alone(self):
+    def test_the_int8_decode_exports_are_on_by_default_for_every_fitq_family(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        for option, value in (([], 'qwen4moe'), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
+        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer'
+        for option, value in (([], default_all), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glmf'], 'qwen4moe;glmf'),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glm'], None)):
             with self.subTest(option=option), tempfile.TemporaryDirectory() as temporary:
@@ -867,7 +868,7 @@ include("{dsv4_rules}")
 '''
         for raw, expect_flag, expect_fams in (
             ('', False, None),
-            ('qwen4moe', True, None),
+            ('qwen4moe', True, 'qwen4moe'),
             ('glimmer', True, 'glimmer'),
             ('qwen4moe;glimmer', True, 'qwen4moe,glimmer'),
         ):
@@ -929,7 +930,7 @@ include("{dsv4_rules}")
 '''
         for raw, live_raw, expect_flag, expect_fams in (
             ('', '', False, None),
-            ('qwen4moe', '', True, None),
+            ('qwen4moe', '', True, 'qwen4moe'),
             ('glmf', '', True, 'glmf'),
             ('qwen4moe;glmf;nemochonk', '', True, 'qwen4moe,glmf,nemochonk'),
             ('nemochonk', '', True, 'nemochonk'),
