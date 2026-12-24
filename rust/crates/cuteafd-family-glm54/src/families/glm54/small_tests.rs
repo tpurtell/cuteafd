@@ -74,6 +74,10 @@ pub(super) struct Prompt {
 impl Prompt {
     fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default(), unit: UNIT, snapshots: Vec::new() } }
 
+    /// Whether the same rows always have the same bits. In a rehearsal the token embedding writes nothing and the image's rows are
+    /// written, so what earlier steps have left stays between them.
+    fn gives_bits(&self) -> bool { !rehearsal() || self.media.indices.is_empty() }
+
     /// The features for the rows `rows`, counted from the first of them.
     fn features(&self, rows: Range<usize>) -> MediaChunk {
         let mut out = MediaChunk::default();
@@ -324,6 +328,7 @@ impl Model<'_> {
             }
             assert_eq!(at, total, "the steps of slot {slot}");
             let Some(plain) = &first else { first = Some(run); continue };
+            if !prompt.gives_bits() { continue; }
             for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "slot {slot} differs from single rows before layer {boundary}"); }
             ensure!(run.logits == plain.logits, "slot {slot} has other logits");
         }
@@ -380,12 +385,13 @@ impl Model<'_> {
             self.rest(warm, at, prompt)
         };
         let run = go_on(prompt)?;
+        if !prompt.gives_bits() { return Ok(()); }
         for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
         ensure!(run.logits == plain.logits, "other logits");
         // The same with the positions of text, to know that a mistake would show.
         let mistaken = go_on(&Prompt { tokens: prompt.tokens.clone(), rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(),
             features: prompt.media.features.clone(), ..Default::default() }, unit: prompt.unit, snapshots: Vec::new() })?;
-        ensure!(rehearsal() || mistaken.logits != plain.logits, "the positions change nothing");
+        ensure!(mistaken.logits != plain.logits, "the positions change nothing");
         Ok(())
     }
 
