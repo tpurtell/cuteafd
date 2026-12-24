@@ -251,7 +251,29 @@ fn extract_rtx_layer_ids(
     Ok(mapped_layers)
 }
 
+pub(crate) fn target_tag() -> cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> {
+    cuteafd_core::memory_layout::ArenaTag::experts("experts/rtx-onboard")
+}
+
 impl<'a> Exl3Tp2Weights<'a> {
+    /// Consume a committed TP2 target owner through the same checks as a mounted rank.
+    pub fn adopt_fitq2(
+        device: Device<'a>,
+        geometry: ExpertGeometry,
+        view: &CheckpointView,
+        preflight: &RtxRoutedPreflight,
+        layers: &[(usize, RoutedLayerStaging)],
+        owner: crate::shared::memory::weight_arena::ReadyArena<'a>,
+    ) -> Result<Self> {
+        ensure!(layers.iter().map(|(id, _)| *id).eq(preflight.layer_ids.iter().copied())
+            && owner.allocation_buffer().bytes == preflight.arena_bytes,
+            "FITQ committed layers or extent differ from preflight");
+        let plans = layers.iter().map(|(id, p)| (V41Exl3Layer::Backbone(*id), p.clone())).collect();
+        let shard = RtxShard::Tp2 { rank: u8::try_from(preflight.rank)? };
+        Self::load_fitq2_tagged(device, geometry, view, &preflight.package, shard, plans,
+            preflight.workspace, preflight.required_budget_bytes, target_tag(), Some(owner))
+    }
+
     /// Load a selected RTX rank (`Whole` or `Tp2 { rank }`) directly from preplanned
     /// `#1061` FITQ 2.0 [`RoutedLayerStaging`] descriptors into one admitted rank-wide
     /// `DeviceWeightArena` (zero legacy `Exl3Catalog`, zero repacking).
@@ -271,7 +293,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         budget: usize,
     ) -> Result<Self> {
         Self::load_fitq2_tagged(device, geometry, view, package, shard, plans, workspace, budget,
-            cuteafd_core::memory_layout::ArenaTag::experts("experts/rtx-onboard"))
+            target_tag(), None)
     }
 
     /// A separately retired, full-width draft stage. Keep the target loader's
@@ -289,7 +311,7 @@ impl<'a> Exl3Tp2Weights<'a> {
     ) -> Result<Self> {
         Self::load_fitq2_tagged(device, geometry, view, package, RtxShard::Whole,
             vec![(V41Exl3Layer::Dspark(stage), plan)], workspace, budget,
-            cuteafd_core::memory_layout::ArenaTag::drafter_weights("experts/rtx-draft"))
+            cuteafd_core::memory_layout::ArenaTag::drafter_weights("experts/rtx-draft"), None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -303,6 +325,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         workspace: RtxWorkspace,
         budget: usize,
         tag: cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
+        committed: Option<crate::shared::memory::weight_arena::ReadyArena<'a>>,
     ) -> Result<Self> {
         let RtxWorkspace { rows: max_rows, policy, requests } = workspace;
         check_activation_blocks(view, policy)?;
@@ -372,7 +395,7 @@ impl<'a> Exl3Tp2Weights<'a> {
             )?;
         }
         let weights = device.own(|| {
-            Ok(Rc::new(staging::mount_fitq2_layers_with_tag(
+            Ok(Rc::new(staging::load_fitq2_layers(
                 device,
                 view,
                 "fitq2",
@@ -380,6 +403,7 @@ impl<'a> Exl3Tp2Weights<'a> {
                 staged,
                 workspace_bytes,
                 budget,
+                committed,
             )?))
         })?;
         Ok(Self {

@@ -505,6 +505,20 @@ pub fn mount_fitq2_layers_with_tag<'a>(
     workspace: usize,
     budget: usize,
 ) -> Result<Vec<Exl3Weights<'a>>> {
+    load_fitq2_layers(device, view, format, tag, plans, workspace, budget, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_fitq2_layers<'a>(
+    device: Device<'a>,
+    view: &CheckpointView,
+    format: &str,
+    tag: ArenaTag<arena_class::Immutable>,
+    plans: Vec<(RoutedLayerStaging, V41Exl3Residency)>,
+    workspace: usize,
+    budget: usize,
+    committed: Option<crate::shared::memory::weight_arena::ReadyArena<'a>>,
+) -> Result<Vec<Exl3Weights<'a>>> {
     ensure!(
         !plans.is_empty(),
         "FITQ 2.0 routed mount requires at least one layer"
@@ -559,6 +573,15 @@ pub fn mount_fitq2_layers_with_tag<'a>(
     let plan_refs: Vec<&RoutedLayerStaging> = plans.iter().map(|(p, _)| p).collect();
     let layout = rank_arena_layout(device.id, format, &plan_refs)?;
     weight_layout::admit(&layout, 0, workspace, budget)?;
+    if let Some(owner) = committed {
+        ensure!(
+            owner.device().id == device.id && std::ptr::eq(owner.device().library, device.library),
+            "FITQ routed arena belongs to a different device"
+        );
+        let arena = owner.into_weights(tag)?;
+        ensure!(arena.layout() == &layout, "FITQ routed arena differs from admitted layout");
+        return bind_fitq2_layers(arena, plans);
+    }
     let arena = DeviceWeightArena::new(device, layout, tag)?;
     let mut sink = DeviceWeightArenaSink::new(device, &arena)?;
     for (p, _) in &plans {
