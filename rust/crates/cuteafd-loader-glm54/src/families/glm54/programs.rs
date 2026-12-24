@@ -108,6 +108,8 @@ impl StepPrograms {
     /// `manifest` is `PROGRAMS.json`; `sms` the SM count of each card, whose variants of a program differ in scratch.
     pub fn resolve(cfg: &GlmLoopConfig, manifest: &Value, sms: &[u32], decode_rows: usize) -> Result<Self> {
         ensure!(matches!(sms.len(), 1 | 2) && (1..=128).contains(&decode_rows), "GLM-5.4 runs on 1 or 2 cards and up to 128 decode rows");
+        ensure!(!cfg.kv_cache.is_bms() || sms.len() == 1,
+            "GLM-5.4 does not run {} KV on two RTX cards yet (#1239); use one card, or fp8, bf16 or i8 KV", cfg.kv_cache);
         ensure!(!cfg.kv_cache.is_bms() || decode_rows <= 64, "{} pages take at most 64 decode rows, not {decode_rows}", cfg.kv_cache);
         let required = required(cfg, sms.len(), decode_rows);
         let mut out = Self { names: BTreeSet::new(), scratch: 0, splits: None };
@@ -212,6 +214,8 @@ mod tests {
         let wide = cfg().with_kv_cache(I4m);
         let error = StepPrograms::resolve(&wide, &manifest(&wide, 1, 64, |_| 0), &[188], 128).unwrap_err().to_string();
         assert!(error.contains("at most 64 decode rows"), "{error}");
+        let error = StepPrograms::resolve(&wide, &manifest(&wide, 2, 64, |_| 0), &[188; 2], 64).unwrap_err().to_string();
+        assert!(error.contains("does not run i4m KV on two RTX cards"), "{error}");
     }
 
     #[test]
