@@ -486,7 +486,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
     }
     let prompt = Prompt::text(Reference::open(&folder.join("reference.safetensors"))?.tokens()?);
     println!("package, plans and {} tokens are ready", prompt.tokens.len());
-    let (_fixture, library) = cards(gpus, &manifest)?;
+    let (fixture, library) = cards(gpus, &manifest)?;
     let programs = library.programs()?.with_manifest(&manifest_path)?;
     let devices = (0..gpus as i32).map(|id| Device { library: &library, id }).collect::<Vec<_>>();
     let mut faults = Vec::new();
@@ -498,6 +498,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let window = engine.window_pool(4)?;
             Model { layers: engine.lists.decode.layers.len(), engine, window }.whole(&prompt)
         }).collect::<Result<Vec<_>>>()?.into_iter();
+        if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
         let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
         let mut errors = one.states.iter().map(|(boundary, state)| {
             let mut error = Error::default();

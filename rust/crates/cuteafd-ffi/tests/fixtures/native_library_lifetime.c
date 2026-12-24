@@ -159,6 +159,12 @@ static int peer_model_enqueue(struct peer_model_op op) {
     return 0;
 }
 static int peer_model_drain(void *stream);
+/* Makes room in the list for a long test. Fails if an operation has not run yet. */
+int fixture_peer_model_forget(void) {
+    for (size_t at = 0; at < peer_model_count; ++at) if (!peer_model_ops[at].done) return 1;
+    peer_model_count = 0;
+    return 0;
+}
 /* Opt-in schedule: this stream runs as far as it can before any other stream takes one step, so work that
  * lacks a wait really overtakes. Without it, operations run in queue order as soon as they can. */
 static void *peer_model_first;
