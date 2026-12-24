@@ -1,7 +1,7 @@
 //! A GLM-5.4 FITQ 2.0 package in full size: real names, shapes and headers, no data.
-use super::{catalog::{self, Forms, Operand, Role}, routed, GlmLoopConfig};
+use super::{catalog::{self, Forms, Operand, Role}, live, routed, GlmLoopConfig};
 use cuteafd_core::Exl3RowPolicy;
-use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, signs_record, write_package, PartSpec}, MANIFEST};
+use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, linear_record, signs_record, write_package, PartSpec}, MANIFEST};
 use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
 use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
 use serde_json::{json, Value};
@@ -38,6 +38,17 @@ pub fn write(dir: &Path, edit: impl Fn(&mut Value)) {
 
 /// [`write`], with the tensors that `keep` names left in BF16.
 pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Value)) {
+    write_package_with(dir, keep, expert_code, &[], edit);
+}
+
+/// [`write`] with codes of class H, and with real ones in [`live::EXPERTS`] of `layers`. Everything else is a hole in
+/// the file and reads as zeros.
+pub fn write_live(dir: &Path, layers: &[usize]) {
+    write_package_with(dir, |_| false, live::code, layers, |_| {});
+}
+
+fn write_package_with(dir: &Path, keep: impl Fn(&str) -> bool, code: fn(usize) -> &'static str, live: &[usize],
+    edit: impl Fn(&mut Value)) {
     let config = config();
     let cfg = GlmLoopConfig::from_hf(&config).unwrap();
     let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
@@ -51,15 +62,21 @@ pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Va
             Role::Expert { layer, .. } => (layer as i64, "experts"),
             _ => (-1, "core"),
         };
+        let filled = |expert: Option<usize>| layer >= 0 && live.contains(&(layer as usize)) && group == "experts"
+            && expert.is_none_or(|expert| live::EXPERTS.contains(&expert));
         let mut linear = |code| {
             let [n, k] = shape[..] else { unreachable!("{name}") };
             let sign = if layer < 0 { format!("head.in.{group}.k{k}") } else { format!("L{layer}.in.{group}.k{k}") };
             if signs.insert(sign.clone()) {
-                let (record, mut parts) = signs_record(k, 128, 1);
-                parts[0].3.clear();
+                let (record, mut parts) = signs_record(k, 128, live::sign_seed(layer.max(0) as usize, k));
+                if !filled(None) { parts[0].3.clear(); }
                 records.push((sign.clone(), layer, (record, parts)));
             }
-            linear_extents(code, [n, k], [128, 128], &sign)
+            match tensor.role {
+                Role::Expert { layer, expert, operand } if filled(Some(expert)) =>
+                    linear_record(code, [n, k], [128, 128], &sign, live::seed(layer, expert, operand)),
+                _ => linear_extents(code, [n, k], [128, 128], &sign),
+            }
         };
         let record = match (tensor.forms, tensor.role) {
             _ if keep(&name) => exact("BF16"),
@@ -67,7 +84,7 @@ pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Va
             (Forms::F32, _) => exact("F32"),
             (Forms::Embedding, _) => (json!({"kind":"int8row","role":"embedding","shape":shape}),
                 vec![PartSpec("scale", "F16", vec![shape[0]], Vec::new()), PartSpec("u8", "U8", shape.clone(), Vec::new())]),
-            (Forms::Expert, Role::Expert { expert, .. }) => linear(expert_code(expert)),
+            (Forms::Expert, Role::Expert { expert, .. }) => linear(code(expert)),
             (Forms::Expert | Forms::Core, _) => linear("fq6"),
         };
         records.push((name, layer, record));
