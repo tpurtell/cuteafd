@@ -4,3 +4,6 @@ pub mod programs;
 pub mod schedule;
 pub mod tables;
 pub mod window;
+
+#[cfg(test)]
+mod prefix_points_tests;
