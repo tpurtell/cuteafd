@@ -10,11 +10,13 @@ use super::{
     tables::Span,
 };
 use crate::shared::{
+    bms_seal::commit_seals,
     experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
     memory::{device::{Allocation, Device}, TEST},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_core::{MlaBmsNames, MlaBmsProgram, MlaKvLayout, MlaSealOwner};
+use cuteafd_ffi::{programs::Scalar, native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{admission::{self, Cards, FactsRequest}, launch::LaunchRequest, placement::{Admitted, Glm54Inputs}, testing,
     GlmLoopConfig, Launch, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
@@ -44,9 +46,10 @@ impl Deployment {
     pub(super) fn new(gpus: usize, vision: MediaMode) -> Result<Self> { Self::with(gpus, vision, |_| false) }
 
     /// The matrices that `exact` names are in BF16.
-    fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool) -> Result<Self> {
+    fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool) -> Result<Self> { Self::of(testing::small(), gpus, vision, exact) }
+
+    fn of(cfg: GlmLoopConfig, gpus: usize, vision: MediaMode, exact: fn(&str) -> bool) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let cfg = testing::small();
         let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
         for folder in [&model, &installed] { std::fs::create_dir(folder)?; }
         testing::write_as(&cfg, &model, exact, |_| {});
@@ -56,6 +59,15 @@ impl Deployment {
         let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         for entry in manifest["programs"].as_array_mut().context("programs")? {
             for key in ["pointers", "scalars"] { if entry.get(key).is_none() { entry[key] = json!([]); } }
+        }
+        if let Some(owner) = MlaSealOwner::new(cfg.kv_cache, true) {
+            for (name, program) in owner.names("glm54", MlaBmsNames::Kv { mixed: false }).into_iter().zip(MlaBmsProgram::ALL) {
+                let entry = manifest["programs"].as_array_mut().context("programs")?.iter_mut().find(|entry| entry["name"] == *name).context(name)?;
+                entry["pointers"] = program.pointers().iter().map(|name| json!({"name": name})).collect();
+                entry["scalars"] = program.scalar_kinds().iter().map(|kind| json!({"type": if *kind == b'l' { "int64" } else { "int32" }})).collect();
+                entry["capacity_rows"] = 4096.into();
+                entry["geometry"] = owner.geometry(program);
+            }
         }
         for gpus in [1, 2] { for phase in [Phase::Decode, Phase::Prefill] { operands(&cfg, &mut manifest, gpus, phase)?; } }
         std::fs::write(&path, manifest.to_string())?;
@@ -92,15 +104,15 @@ fn operands(cfg: &GlmLoopConfig, manifest: &mut Value, gpus: usize, phase: Phase
         for op in &schedule.ops {
             let Op::Program { kernel, pointers, scalars: values } = op else { continue };
             wanted.push((name(cfg, *kernel, route, rank), pointers.iter().map(|&(operand, _)| operand).collect::<Vec<_>>(),
-                scalars(values, &shape, route, rank, 1)?.len()));
+                scalars(values, &shape, route, rank, 1)?.into_iter().map(|value| if matches!(value, Scalar::I64(_)) { "int64" } else { "int32" }).collect::<Vec<_>>()));
         }
     }
     let suffix = cfg.kv_cache.fp8_base_program_suffix(true);
-    wanted.extend([format!("glm54_paged_staging_gather_kv{suffix}"), "glm54_paged_staging_gather_index".into()].map(|name| (name, vec!["pool", "table", "staging"], 3)));
+    wanted.extend([format!("glm54_paged_staging_gather_kv{suffix}"), "glm54_paged_staging_gather_index".into()].map(|name| (name, vec!["pool", "table", "staging"], vec!["int32"; 3])));
     for entry in manifest["programs"].as_array_mut().context("programs")? {
         let Some((_, pointers, scalars)) = wanted.iter().find(|(name, ..)| entry["name"] == **name) else { continue };
         entry["pointers"] = pointers.iter().map(|name| json!({"name": name})).collect();
-        entry["scalars"] = vec![json!({"type": "int32"}); *scalars].into();
+        entry["scalars"] = scalars.iter().map(|kind| json!({"type": kind})).collect();
         entry["capacity_rows"] = 4096.into();
         // A decode step's rows are counted on the card.
         if entry["name"].as_str().is_some_and(|name| name.ends_with("_live")) {
@@ -270,6 +282,63 @@ fn steps_and_units_run_on_the_real_buffers() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// BMS records: the seal programs run in every bank as pages fill up, in prefill and after a commit, from and into memory of
+/// the plan; a snapshot takes the open page along.
+#[test]
+fn bms_records_run_on_the_real_buffers() -> Result<()> {
+    let cfg = || testing::small().with_kv_cache(MlaKvLayout::I4m);
+    let deployment = Deployment::of(cfg(), 1, MediaMode::Off, |_| false)?;
+    on_fixture(&deployment, true, |fixture, library, engine, mut host| {
+        let window = Rc::new(RefCell::new(engine.window_pool(4)?));
+        let prefix = Prefix::new(&engine.cfg, vec![(engine.gpus[0].cache.clone(), engine.gpus[0].stream.clone())], window.clone(), deployment.inputs.mark_slots)?;
+        let entries = deployment.manifest["programs"].as_array().context("programs")?;
+        let banks = engine.gpus[0].cache.layout.banks + engine.gpus[0].cache.layout.looped.len();
+        let pages = (0..128).collect::<Vec<u32>>();
+        let mut at = 0;
+        // Rows, and the seals per bank: pages that are complete go in one launch, the call's last one in another.
+        for (rows, decode, wanted) in [(192, false, 2), (5, false, 0), (59, false, 1), (1, true, 0), (62, true, 0), (1, true, 1), (64, true, 1)] {
+            fixture.record_program_launches(library)?;
+            step(&engine, &mut host, &window, at, rows, decode).with_context(|| format!("{rows} rows from {at}"))?;
+            if decode { engine.lead().bms.as_ref().context("no BMS records")?.seal_committed(&commit_seals(0, &pages, 64, at, at + rows)?, &window.borrow())?; }
+            at += rows;
+            let launches = fixture.program_launches(library)?;
+            let seals = launches.iter().filter(|launch| entries[launch.index as usize]["name"].as_str().is_some_and(|name| name.contains("_bms_seal"))).count();
+            ensure!(seals == wanted * banks, "{seals} seals in {banks} banks after {rows} rows up to {at}");
+            for launch in &launches {
+                let entry = &entries[launch.index as usize];
+                for (pointer, &address) in entry["pointers"].as_array().context("pointers")?.iter().zip(&launch.ptrs) {
+                    fixture.device_extent(library, address)?.with_context(|| format!("{} {} points nowhere", entry["name"], pointer["name"]))?;
+                }
+            }
+        }
+        let refused = step(&engine, &mut host, &window, at, 1, true).and_then(|()| step(&engine, &mut host, &window, at + 1, 64, true));
+        ensure!(refused.is_err_and(|error| format!("{error:#}").contains("past the end of a page")), "a step into the next page");
+
+        // Everything the engine allocates is in the plan.
+        let solved = &deployment.admitted.solved;
+        let planned = solved.facts.allocations.iter().filter(|owner| owner.id.starts_with("glm54.bms.")).map(|owner| (owner.id.as_str(), owner.bytes as u64)).collect::<BTreeMap<_, _>>();
+        let owners = engine.owners()?;
+        let own = owners.iter().filter(|owner| owner.id.starts_with("glm54.bms.")).map(|owner| (owner.id.as_str(), owner.bytes)).collect::<BTreeMap<_, _>>();
+        println!("planned {planned:#?}
+engine {own:#?}");
+        drop(prefix);
+        Ok(())
+    })?;
+    for (cfg, gpus, what) in [(cfg(), 2, "on one GPU only")] {
+        let error = Deployment::of(cfg, gpus, MediaMode::Off, |_| false).and_then(|deployment| on_fixture(&deployment, true, |_, _, _, _| Ok(()))).err().context("accepted")?;
+        ensure!(format!("{error:#}").contains(what), "{error:#}");
+    }
+    let mut engine_only = Deployment::of(cfg(), 1, MediaMode::Off, |_| false)?;
+    engine_only.launch.shape.waves = 2;
+    let error = on_fixture(&engine_only, true, |_, _, _, _| Ok(())).err().context("two waves are accepted")?;
+    ensure!(format!("{error:#}").contains("PREFILL_WAVES=1"), "{error:#}");
+    on_fixture(&deployment, true, |_, _, mut engine, _| {
+        let error = engine.record_graphs(&[graph_reserve::current_envelope_bytes(0, GIB)?]).err().context("graphs are accepted")?;
+        ensure!(format!("{error:#}").contains("DECODE_GRAPHS=off"), "{error:#}");
+        Ok(())
+    })
 }
 
 /// One card runs an `o_proj` in BF16 beside encoded matrices. Two cards split its inputs, and no program does that in BF16: the

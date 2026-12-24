@@ -6,9 +6,9 @@ use super::{
     weights::{matrix_shape, region},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::MlaKvLayout as Kv;
-use cuteafd_ffi::{draft_projection::validate_package_geometry, programs::Scalar, NativeLibrary};
-use cuteafd_loader_glm54::families::glm54::{programs::StepPrograms, testing, CacheLayout, Catalog, DenseCore, DensePrecision, GlmLoopConfig,
+use cuteafd_core::{MlaKvLayout as Kv, KV_BMS_MLA_CHANNELS};
+use cuteafd_ffi::{LIVE_ROWS_POINTER, draft_projection::validate_package_geometry, programs::Scalar, NativeLibrary};
+use cuteafd_loader_glm54::families::glm54::{programs::{StepPrograms, LIVE}, window::PAGE_ROWS, testing, CacheLayout, Catalog, DenseCore, DensePrecision, GlmLoopConfig,
     LayerPlan, StepShape};
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
@@ -38,6 +38,10 @@ fn extent(pointer: &Value) -> Result<(bool, Option<usize>)> {
 fn provided(cfg: &GlmLoopConfig, shapes: &BTreeMap<String, usize>, layout: &CacheLayout, buf: Buf, gpus: usize) -> Option<(usize, bool)> {
     let shared = matches!(buf, Buf::Stage | Buf::Gate | Buf::Up | Buf::Activated);
     Some((match buf {
+        // One request's open page of a bank, one row, one number.
+        Buf::OpenRows(_) => PAGE_ROWS * KV_BMS_MLA_CHANNELS * 2,
+        Buf::LaunchRows => KV_BMS_MLA_CHANNELS * 2,
+        Buf::OpenSlots => 4,
         Buf::Records(_) | Buf::StagedRecords => layout.page_bytes,
         Buf::IndexKeys(_) | Buf::StagedKeys => layout.index_page_bytes,
         Buf::CosSin => cfg.qk_rope_head_dim * 4,
@@ -74,13 +78,14 @@ fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rank: Rank, 
         if entry["capacity_rows"].as_u64().is_none_or(|capacity| capacity < rows as u64) {
             out.insert(format!("{name} takes {} rows, not {rows}", entry["capacity_rows"]));
         }
-        let wanted = pointers.iter().map(|&(operand, _)| operand).collect::<Vec<_>>();
+        // Behind its own operands, a program that counts its rows on the card takes that number.
+        let wanted = pointers.iter().map(|&(operand, _)| operand).chain(name.ends_with(LIVE).then_some(LIVE_ROWS_POINTER)).collect::<Vec<_>>();
         let operands = entry["pointers"].as_array().context("pointers")?;
         let found = operands.iter().map(|pointer| pointer["name"].as_str().unwrap_or_default()).collect::<Vec<_>>();
         if wanted != found { out.insert(format!("{name} takes {found:?}, the engine gives {wanted:?}")); continue }
         let given = scalars(values, &shape, route, rank, 1)?;
         let kinds = entry["scalars"].as_array().context("scalars")?;
-        if given.len() != kinds.len() || !given.iter().zip(kinds).all(|(scalar, kind)| matches!(scalar, Scalar::I32(_)) && kind["type"] == "int32") {
+        if given.len() != kinds.len() || !given.iter().zip(kinds).all(|(scalar, kind)| kind["type"] == match scalar { Scalar::I32(_) => "int32", Scalar::I64(_) => "int64", _ => "none" }) {
             out.insert(format!("{name} takes {kinds:?}, the engine gives {given:?}"));
         }
         for (pointer, &(operand, buf)) in operands.iter().zip(pointers) {
@@ -116,7 +121,8 @@ fn every_launch_fits_the_built_library() -> Result<()> {
     for sms in [170, 188] {
         let attached = library.programs()?.with_manifest_for_sms(&path, sms)?;
         for (kv, decode_rows) in plain.iter().flat_map(|&kv| [(kv, 64), (kv, 128)]).chain(bms.map(|kv| (kv, 64))) {
-            for gpus in [1, 2] {
+            // On two cards BMS records are refused (#1239).
+            for gpus in 1..=if kv.is_bms() { 1 } else { 2 } {
                 let resolved = StepPrograms::resolve(&of(kv)?, &manifest, &vec![sms as u32; gpus], decode_rows)?;
                 println!("{kv}, {gpus} x {sms} SMs, {decode_rows} decode rows: {} programs, {} bytes of scratch, splits {:?}",
                     resolved.names.len(), resolved.scratch, resolved.splits);
@@ -132,6 +138,9 @@ fn every_launch_fits_the_built_library() -> Result<()> {
                 found.extend(differences(&of(kv)?, &manifest, route, rank, rows)?.into_iter().map(|found| format!("{} GPUs: {found}", rank.gpus)));
             }
         }
+    }
+    for kv in bms {
+        for (route, rows) in [(Route::decode(64)?, 64), (Route::Prefill, 2048)] { found.extend(differences(&of(kv)?, &manifest, route, Rank::ONE, rows)?); }
     }
     println!("prefill units of 4096 rows: {:#?}", differences(&cfg, &manifest, Route::Prefill, Rank::ONE, 4096)?);
     assert!(found.is_empty(), "{found:#?}");
@@ -154,11 +163,12 @@ fn every_launch_fits_the_built_library() -> Result<()> {
         |entry| entry["pointers"][0]["shape"] = "[rows,64,575]".into(),
         |entry| { entry["scalars"].as_array_mut().unwrap().pop(); },
         |entry| entry["name"] = "gone".into(),
+        |entry| { entry["pointers"].as_array_mut().unwrap().pop(); },
         |entry| entry["capacity_rows"] = 63.into(),
     ] {
         let mut broken = manifest.clone();
         let entry = broken["programs"].as_array_mut().unwrap().iter_mut()
-            .find(|entry| entry["name"] == "glm54_loop_sparse_mla_decode_m64").context("no loop attention")?;
+            .find(|entry| entry["name"] == "glm54_loop_sparse_mla_decode_m64_live").context("no loop attention")?;
         edit(entry);
         assert_eq!(differences(&cfg, &broken, Route::decode(64)?, Rank::ONE, 64)?.len(), 1);
     }

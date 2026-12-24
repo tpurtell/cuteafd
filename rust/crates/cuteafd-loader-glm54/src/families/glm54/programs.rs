@@ -201,7 +201,9 @@ mod tests {
         for (record, tag) in [(Fp8, ""), (Bf16, "_kvbf16"), (I8, "_kvi8"), (I4m, "_kvi4m")] {
             let cfg = cfg().with_kv_cache(record);
             let names: Vec<_> = required(&cfg, 2, 64).iter().map(Name::to_string).collect();
-            for name in ["glm54_tp2_stage_rank_pack@_m64_live", "glm54_tp2_loop_sparse_mla_prefill@_m4096",
+            // The partials of two cards are the same with BMS records; whoever plans them refuses that.
+            let live = if record == I4m { "" } else { LIVE };
+            for name in [&*format!("glm54_tp2_stage_rank_pack@_m64{live}"), "glm54_tp2_loop_sparse_mla_prefill@_m4096",
                 "glm54_loop_sparse_mla_partial_h32_s<splits>@_m64_live", "glm54_paged_staging_gather_kv@"] {
                 assert!(names.contains(&name.replace('@', tag)), "{record}: {name} not in {names:?}");
             }

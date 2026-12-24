@@ -22,7 +22,7 @@ use std::{ffi::c_void, rc::Rc};
 pub fn check(cfg: &GlmLoopConfig, gpus: usize, waves: usize, decode_rows: usize) -> Result<()> {
     if !cfg.kv_cache.is_bms() { return Ok(()); }
     let kv = cfg.kv_cache;
-    ensure!(gpus == 1, "GLM-5.4 runs {kv} KV on one GPU, not on {gpus}");
+    ensure!(gpus == 1, "GLM-5.4 runs {kv} KV on one GPU only (two: #1239)");
     ensure!(waves == 1, "GLM-5.4 prefills one unit at a time with {kv} KV: PREFILL_WAVES=1, not {waves}");
     ensure!(decode_rows <= PAGE_ROWS, "GLM-5.4 decodes up to {PAGE_ROWS} rows a step with {kv} KV, not {decode_rows}");
     Ok(())
