@@ -334,10 +334,11 @@ def flips(result, wanted):
 def compare(out, family, tokens, wanted):
     """Errors of every mistake and of the BF16 model, whole and layer by layer; each is written at once."""
     import torch
-    from safetensors.torch import save_file
-    normal, reference = {}, wanted.states()
+    from safetensors.torch import load_file, save_file
+    reference = wanted.states()
     results = {"mistakes": {}, "mistakes_single": {}, "bf16": {}, "shares": {}}
     (out / "single").mkdir()
+    saved = {}
     start, layers = family.config.loop_prelude_layers, family.config.loop_layers
 
     def both(name, context=nullcontext, whole=None, single=None, **options):
@@ -349,12 +350,13 @@ def compare(out, family, tokens, wanted):
             if name == "bf16":
                 results["bf16"]["layer by layer" if layerwise else "whole"] = flips(result, wanted)
                 if layerwise:
-                    normal.update(result.states())
+                    for mistake, file in saved.items():
+                        results["shares"][mistake] = {k: share(result.states()[k], v, reference[k])
+                                                      for k, v in load_file(file).items()}
             elif layerwise and "first" in (single or {}):
                 changed = {k: v for k, v in result.states().items() if not torch.equal(v, reference[k])}
-                save_file({k: v.contiguous().clone() for k, v in changed.items()},
-                          out / "single" / (re.sub("[^a-z0-9]+", "-", name) + ".safetensors"))
-                results["shares"][name] = {k: share(normal[k], v, reference[k]) for k, v in changed.items()}
+                saved[name] = out / "single" / (re.sub("[^a-z0-9]+", "-", name) + ".safetensors")
+                save_file({k: v.contiguous().clone() for k, v in changed.items()}, saved[name])
             for file, value in results.items():
                 (out / f"{file}.json").write_text(json.dumps(value, indent=1) + "\n")
             print(f"{target}: {name}", {k: "%.1e/%.1e" % tuple(v) for k, v in results[target][name].items()}, flush=True)
@@ -366,12 +368,13 @@ def compare(out, family, tokens, wanted):
     for target in ("mistakes", "mistakes_single"):
         results[target]["second blend's input taken for its output"] = {
             ("hidden." if target.endswith("single") else "") + f"{last:02d}": relative(wanted.raw[last], wanted.hidden[last])}
-    both("bf16", bf16=True)
     both("untiled F32", tiled=False)
     # No mistake reaches further back than the first blend; layer by layer none reaches the coda.
     first = start + layers - 1
     for name, (context, reads) in mistakes(family).items():
         both(name, context, whole={"first": first}, single={"first": first, "stop": last}, reads=reads)
+    # Last, because BF16 products are slow on a CPU: more than 20 minutes a pass at the release's widths.
+    both("bf16", bf16=True)
 
 
 def share(value, mistake, wanted):
