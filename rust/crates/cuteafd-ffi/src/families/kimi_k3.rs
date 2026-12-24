@@ -157,6 +157,38 @@ impl<'a> StockMlaProducer<'a> {
         }
     }
 
+    // Run the cache-independent halves of the stock producer around the
+    // paired writer. The ordinary rank kernel must never see a BMS page.
+    fn bms_projection(&self, w: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void,
+        query: bool, heads: usize, rows: usize, scratch: usize) -> Result<()> {
+        Self::validate_bms_projection(w, b, query, heads, rows, scratch)?;
+        let args = [Scalar::I32(b.rows as i32)];
+        if query {
+            // SAFETY: exact stock query output and aligned scratch were checked above.
+            unsafe { self.query.launch(&[b.q_resid.ptr,w.q_b.ptr,w.uk.ptr,b.query.ptr,
+                b.producer_scratch.ptr], &args, stream)?; }
+        } else {
+            // SAFETY: packed QKV occupies the start of this checked producer arena.
+            unsafe { self.qkv.launch(&[b.x.ptr,w.qkv_a.ptr,b.producer_scratch.ptr], &args, stream)?; }
+        }
+        Ok(())
+    }
+
+    fn validate_bms_projection(w: KimiMlaWeights, b: KimiMlaBatch, query: bool, heads: usize,
+        rows: usize, scratch: usize) -> Result<()> {
+        if heads != 48 || rows != 4096 || b.rows == 0 || b.rows > rows {
+            return Err(KimiMlaError::Invalid("BMS projected H48 prefill geometry"));
+        }
+        if query {
+            validate_phase(&[(b.q_resid,b.rows*1536*2),(w.q_b,heads*192*1536*2),
+                (w.uk,heads*512*128*2),(b.query,b.rows*heads*576*2),(b.producer_scratch,scratch)],
+                3..5,b.q_resid.device_id)
+        } else {
+            validate_phase(&[(b.x,b.rows*7168*2),(w.qkv_a,2112*7168*2),(b.producer_scratch,scratch)],
+                2..3,b.x.device_id)
+        }
+    }
+
     /// SAFETY: caller validated all extents, device, aliases and the original
     /// producer scratch owner; all three stages remain on the retained stream.
     unsafe fn launch(&self, w: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
@@ -346,6 +378,12 @@ impl<'a> KimiMla<'a> {
 
     /// Rank-local projection and owner-only cache writes. Slots are local to
     /// this rank's compact cache; -1 suppresses writes owned by the peer.
+    /// Cache-independent H48 projection before (QKV) or after (query) the paired BMS writer.
+    pub fn bms_projection(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void,
+        query: bool) -> Result<()> {
+        self.producer.bms_projection(weights, b, stream, query, self.heads, self.rows, self.scratch[0])
+    }
+
     pub fn produce(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
         validate_producer(weights, b, self.heads, self.rows, self.scratch[0], self.cache_format.record_bytes())?;
         // SAFETY: phase-local extents, devices and writer aliases are checked;
@@ -546,6 +584,13 @@ impl<'a> KimiMlaProjection<'a> {
         let align = |n: usize| n.next_multiple_of(1024);
         Ok([align(rows * 2112 * 2) + align(rows * heads * 192 * 2),
             2 * align(rows * heads * 128 * 2)])
+    }
+
+    /// Cache-independent H48 projection before (QKV) or after (query) the paired BMS writer.
+    pub fn bms_projection(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void,
+        query: bool) -> Result<()> {
+        self.producer.bms_projection(weights, b, stream, query, self.heads, self.rows,
+            Self::scratch_bytes_for(b.rows, self.heads)?[0])
     }
 
     pub fn produce(&self, weights: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
@@ -1484,6 +1529,12 @@ pub struct KimiBmsDenseContract {
 }
 
 impl KimiBmsDenseContract {
+    /// Dense and selected gathered readers share the same eight-pointer ABI.
+    /// Attention, LSE and scratch are the only writable ranges.
+    pub fn validate_gathered_reader(operands: &[(Buffer, usize); 8], device: i32) -> Result<()> {
+        validate_phase(operands, 5..8, device)
+    }
+
     pub fn validate(spec: &ProgramSpec, heads: usize, rows: usize, mode: KimiMlaMode,
         layout: MlaKvLayout) -> Result<Self> {
         validate_bms_page(spec, layout)?;
@@ -3417,6 +3468,25 @@ mod tests {
     }
 
     #[test]
+    fn bms_gathered_reader_rejects_pointer_wrap_and_output_aliases() {
+        let operands = std::array::from_fn(|i| (Buffer { ptr: ((i+1)*256) as *mut c_void,
+            bytes: 256, device_id: 1, flags: 0 }, 128));
+        let check = |buffers| KimiBmsDenseContract::validate_gathered_reader(&buffers, 1);
+        check(operands).unwrap();
+        for i in 0..8 {
+            let mut bad = operands;
+            bad[i].0.ptr = (usize::MAX - 15) as *mut c_void;
+            assert!(check(bad).is_err());
+            for writer in 5..8 {
+                if i == writer { continue; }
+                let mut alias = operands;
+                alias[writer].0.ptr = (alias[i].0.ptr as usize + 112) as *mut c_void;
+                assert!(check(alias).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn context_producer_and_output_validate_only_their_phase_operands() {
         let buffer = |index| Buffer { ptr: (index * 0x10000000usize) as *mut c_void,
             bytes: 0x10000000, device_id: 0, flags: 0 };
@@ -3427,6 +3497,23 @@ mod tests {
             output: buffer(7), producer_scratch: buffer(8), attention_scratch: absent, output_scratch: buffer(9) };
         let w = KimiMlaWeights { qkv_a: buffer(10), q_a_norm: buffer(11), kv_a_norm: buffer(12),
             q_b: buffer(13), uk: buffer(14), uv: buffer(15), gate: buffer(16), output: buffer(17) };
+        // K3.1 reserves only unit-sized scratch. A 129-row tail in a
+        // 256-row unit must pass both halves of the m4096 stock producer.
+        let scratch = |rows| KimiMlaProjection::scratch_bytes_for(rows, 48).unwrap()[0];
+        let live = KimiMlaBatch { rows: 129, producer_scratch: Buffer { bytes: scratch(256), ..b.producer_scratch }, ..b };
+        for query in [false, true] {
+            let check = |batch: KimiMlaBatch| StockMlaProducer::validate_bms_projection(
+                w, batch, query, 48, 4096, scratch(batch.rows));
+            check(live).unwrap();
+            assert!(check(KimiMlaBatch { producer_scratch: Buffer { bytes: scratch(129)-1, ..live.producer_scratch }, ..live }).is_err());
+            let inactive = Buffer { device_id: 1, ..absent };
+            if query {
+                check(KimiMlaBatch { x: inactive, ..live }).unwrap();
+                assert!(check(KimiMlaBatch { q_resid: Buffer { device_id: 1, ..live.q_resid }, ..live }).is_err());
+            } else {
+                check(KimiMlaBatch { q_resid: inactive, ..live }).unwrap();
+            }
+        }
         let producer = |b| validate_producer(w, b, 48, 64, 4096, MLA_RECORD_BYTES);
         let output = |b| validate_output(w, b, 48, 64, 4096);
         producer(b).unwrap();

@@ -204,7 +204,19 @@ impl<'a> KimiPrefix<'a> {
         let mut digest = Sha256::new();
         for rank in 0..self.0.kda.len() {
             let stream = &self.0.kda[rank].stream;
-            let mut buffers = self.live_buffers(rank, placement.slot)?;
+            let mut buffers = self.state_buffers(rank, placement.slot)?;
+            let bank = &self.0.mla[rank];
+            if let Some(open) = &bank.open {
+                // Mark capture clears stale rows. Only live BF16 staging participates in equality.
+                let rows = super::bms::rank_mark_live_len(placement.len, rank, bank.parity()) % MLA_PAGE_ROWS;
+                if rows > 0 {
+                    let slot = open.slot(placement.slot)?;
+                    let stride = open.layout.layer_bytes()?;
+                    for layer in 0..open.layout.layers {
+                        buffers.push(crate::shared::prefix::view(slot, layer * stride, rows * (stride / MLA_PAGE_ROWS))?);
+                    }
+                }
+            }
             for (index, &page) in placement.units.iter().enumerate() {
                 let rows = placement.len.saturating_sub(index * MLA_PAGE_ROWS).min(MLA_PAGE_ROWS);
                 if rows > 0 { buffers.extend(self.page_buffers(rank, page, rows)?); }
@@ -216,6 +228,17 @@ impl<'a> KimiPrefix<'a> {
             }
         }
         Ok(format!("{:x}", digest.finalize()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn poison_open_slot(&self, slot: usize) -> Result<()> {
+        self.drain().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        for bank in &self.0.mla {
+            let device = bank.stream.device;
+            let live = bank.open.as_ref().context("BMS open slot")?.slot(slot)?;
+            device.run(|| device.library.copy_h2d(live, &vec![0xa5; live.bytes]))?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]

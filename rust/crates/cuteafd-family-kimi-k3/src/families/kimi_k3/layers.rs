@@ -124,6 +124,7 @@ pub struct Execution<'a> {
     entry_lane: Cell<Option<usize>>,
     state_ready: Vec<RefCell<Vec<Event<'a>>>>,
     state_pending: Vec<Vec<Cell<bool>>>,
+    bms: Option<Box<super::device::bms_prefill::Pair<'a>>>,
 }
 
 impl Drop for Execution<'_> {
@@ -188,7 +189,7 @@ impl<'a> Execution<'a> {
             let narrow = streams[0].device.run(|| streams[0].device.library.f32_bf16_narrow())?;
             Ok(LaneJoins { owners, streams, produced, landed, reducer, narrow })
         }).collect::<Result<_>>()?;
-        Ok(Self { pmul1x: false, skip_routed_experts: false, expert_usage: None, usage_phase: Cell::new(cuteafd_ffi::expert_usage::UsagePhase::Prefill), plan, lanes, entry_lane: Cell::new(None), state_ready, state_pending })
+        Ok(Self { pmul1x: false, skip_routed_experts: false, expert_usage: None, usage_phase: Cell::new(cuteafd_ffi::expert_usage::UsagePhase::Prefill), plan, lanes, entry_lane: Cell::new(None), state_ready, state_pending, bms: None })
     }
 
     /// The family has no second scheduler: use the shared layer-major pipeline
@@ -235,6 +236,20 @@ impl<'a> Execution<'a> {
         })
     }
 
+    pub(super) fn has_bms_prefill(&self) -> bool { self.bms.is_some() }
+
+    /// Private, prefill-only binding. Neither public formats nor ordinary
+    /// cache admission can construct the required BMS banks.
+    pub fn bind_bms_prefill(&mut self, local: &[LocalLane<'a>],
+        bindings: [super::bms::ParityBinding<'a>; 2],
+        owners: [cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners; 2]) -> Result<()> {
+        ensure!(self.bms.is_none() && local.len() == 2 && self.lanes.len() == 1
+            && self.lanes[0].streams.len() == 2 && local.iter().enumerate().all(|(rank, lane)|
+                Rc::ptr_eq(lane.stream(), &self.lanes[0].streams[rank])), "Kimi BMS private lane identity");
+        self.bms = Some(Box::new(super::device::bms_prefill::Pair::bind(local, bindings, owners)?));
+        Ok(())
+    }
+
     /// One sequence's prefill as row units on the single admitted lane and
     /// Spark link (PLAN "Prefill contract"): up to `waves` units' expert waves
     /// in flight, each unit owning its rows of every lane operand.
@@ -245,7 +260,11 @@ impl<'a> Execution<'a> {
         draft: Option<&super::draft::NativeDraft<'a>>) -> Result<CuteafdDeviceBuffer> {
         let protocol = self.protocol(peer, hops)?;
         ensure!(!units.is_empty(), "Kimi prefill has no units");
-        for lane in local.iter_mut() { lane.stage_attention_units(units, sequence, pool)?; }
+        let plans = if let Some(pair) = &self.bms {
+            ensure!(draft.is_none(), "Kimi BMS private prefill cannot draft");
+            pair.stage(local, sequence, pool, units, waves, self.plan.modes().len())?
+        } else { Vec::new() };
+        for lane in local.iter_mut() { lane.stage_attention_units(self.bms.is_some(), units, sequence, pool)?; }
         tracing::info!(start = sequence.start, rows = sequence.rows, units = units.len(), waves,
             sizes = ?units.iter().map(|unit| unit.rows.len()).collect::<Vec<_>>(),
             "Kimi prefill units");
@@ -255,6 +274,7 @@ impl<'a> Execution<'a> {
             units[0].rows.len(), false)?;
         binding.draft = draft;
         binding.defer_publication = true;
+        binding.bms_units = plans;
         let mut hooks = UnitHooks { binding, protocol: &protocol,
             state: units.iter().map(|_| UnitState::default()).collect(), consumed:
                 vec![vec![0; self.plan.hops().len()]; units.len()] };
@@ -407,6 +427,7 @@ trait ContextRankKernels {
     fn wait_prior_commit(&mut self, reader: usize, owner: usize) -> Result<()>;
     fn attention_commit(&mut self, rank: usize) -> Result<()>;
     fn record_commit(&mut self, rank: usize) -> Result<()>;
+    fn paired_prefill(&mut self) -> Result<bool> { Ok(false) }
     fn gathered_dsa_rows(&self) -> Option<usize> { None }
     fn prepare_dsa(&mut self, _rank: usize) -> Result<()> { anyhow::bail!("Kimi gathered DSA producer absent") }
     fn select_dsa(&mut self, _rank: usize, _first: usize, _rows: usize, _merge: bool) -> Result<()> {
@@ -418,6 +439,10 @@ fn context_pair_with(kernels: &mut impl ContextRankKernels) -> Result<()> {
     // Snapshot both ranks' previous event generations before either event is
     // re-recorded. Either next-unit gather reads both persistent owner pools.
     for reader in 0..2 { for owner in 0..2 { kernels.wait_prior_commit(reader, owner)?; }}
+    if kernels.paired_prefill()? {
+        for rank in 0..2 { kernels.record_commit(rank)?; }
+        return Ok(());
+    }
     if let Some(rows) = kernels.gathered_dsa_rows() {
         for rank in 0..2 { kernels.prepare_dsa(rank)?; }
         for first in (0..rows).step_by(64) {
@@ -838,6 +863,7 @@ pub struct Bindings<'e, 'a, 's> {
     tap_first: usize,
     defer_publication: bool,
     packed: Option<Vec<super::device::AttentionRows>>,
+    bms_units: Vec<super::bms::ContextUnit>,
 }
 
 impl Drop for Bindings<'_, '_, '_> {
@@ -1132,7 +1158,7 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
             for rank in 0..local.len() { peer.recv(rank, lane)?; }
             ensure!(peer.slot_bytes() >= rows * 7168 * 2, "Kimi peer slot shorter than hidden rows");
         }
-        Ok(Self { execution, scope, local, routed, experts, protocol, lane, rows, speculative, owners: &joins.owners, completed: 0, pending: None, draft: None, tap_first: 0, defer_publication: false, packed: None })
+        Ok(Self { execution, scope, local, routed, experts, protocol, lane, rows, speculative, owners: &joins.owners, completed: 0, pending: None, draft: None, tap_first: 0, defer_publication: false, packed: None, bms_units: Vec::new() })
     }
 
     fn begin_local_ffn(&mut self, layer: usize, owner: Option<usize>) -> Result<FfnTicket> {
@@ -1369,6 +1395,13 @@ impl LayerKernels for Bindings<'_, '_, '_> {
                     })?;
                 }
                 Ok(())
+            }
+            fn paired_prefill(&mut self) -> Result<bool> {
+                let Some(pair) = &self.binding.execution.bms else { return Ok(false); };
+                ensure!(!self.binding.speculative && self.binding.packed.is_none() && self.binding.lane == 0,
+                    "Kimi BMS requires singleton prefill units");
+                pair.layer(self.binding.local, self.layer, self.binding.rows, &self.binding.bms_units)?;
+                Ok(true)
             }
             fn gathered_dsa_rows(&self) -> Option<usize> {
                 self.binding.local[0].context_gathered_dsa().then_some(self.binding.rows)

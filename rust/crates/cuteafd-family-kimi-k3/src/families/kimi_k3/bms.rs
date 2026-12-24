@@ -1,7 +1,7 @@
 //! Kimi ContextSplit BMS prefill. Only the checked private native role may
 //! bind this path. Public serving remains disabled.
 mod writer;
-pub use writer::{ContextWriter, WriterInputs};
+pub use writer::{ContextWriter, WriterInputs, WriterProjection};
 use super::device::SequenceRows;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS};
@@ -51,8 +51,10 @@ pub struct ParityPrograms<'a> {
     format: MlaKvLayout,
     sparse: bool,
     pub gather: cuteafd_ffi::programs::BoundProgram<'a>,
+    reader: cuteafd_ffi::programs::BoundProgram<'a>,
     commit: cuteafd_ffi::programs::BoundProgram<'a>,
     writer: cuteafd_ffi::programs::BoundProgram<'a>,
+    split: [cuteafd_ffi::programs::BoundProgram<'a>; 2],
 }
 
 impl ParityBinding<'_> {
@@ -73,7 +75,16 @@ impl<'a> ParityPrograms<'a> {
         let names = owner.names(family, cuteafd_core::MlaBmsNames::Kv { mixed: false });
         let seals = crate::shared::bms_kernels::bind_mla(device, programs, &names, owner, 4096)?;
         let writer = format!("{family}_mla_packed_rank_norm{}_m4096", format.program_suffix());
+        let reader = if sparse { "kimik31_sparse_mla" } else { "kimik3_dense_mla_extend" };
+        let reader = format!("{reader}{}_m4096", format.program_suffix());
+        let split = |stride| programs.bound(
+            &cuteafd_ffi::KimiMlaSplit::rank_program_name(sparse, stride, format),
+            &crate::shared::bms_kernels::writer_pointers(&["q_a", "kv_a", "q_a_norm", "kv_a_norm",
+                "kv_slots", "q_resid", "kv_cache", "scratch"]));
         let programs = device.run(|| Ok(Self {
+            reader: programs.bound(&reader, &["query", "kv_cache", "page_table", "cache_seqlens",
+                "cu_seqlens_q", "attn", "lse", "scratch"])?,
+            split: [split(576)?, split(640)?],
             device, format, sparse,
             writer: programs.bound(&writer, &crate::shared::bms_kernels::writer_pointers(
                 &["qkv", "q_norm", "kv_norm", "slots", "q_resid", "cache"]))?,
@@ -268,6 +279,8 @@ impl ContextUnit {
             before, after, ranks })
     }
 
+    pub(super) fn rows(&self) -> Range<usize> { self.rows.clone() }
+
     pub fn rank(&self, rank: usize) -> Result<&RankUnit> {
         self.ranks.get(rank).context("Kimi BMS parity rank")
     }
@@ -449,6 +462,42 @@ mod tests {
     }
 
     #[test]
+    fn resumed_prefill_sizes_all_metadata_banks_for_the_unaligned_lead() -> Result<()> {
+        use cuteafd_loader_kimi_k3::families::kimi_k3::{allocation::*, config::{KimiDsaConfig, KimiK3Config}};
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
+        let mut pool = RefPagePool::parity(128, PAGE, 0);
+        let pages = pool.alloc_for(0..128)?;
+        for (rows, unit, start, span, expected) in [(256, 256, 63, 2, 2), (4096, 2048, 1, 2112, 3)] {
+            let seq = SequenceRows { slot: 0, start, rows: span, pages: &pages };
+            for dsa in [None, Some(KimiDsaConfig { heads: 32, head_dim: 128, topk: 2048 })] {
+                cfg.dsa = dsa;
+                let scratch = NativeScratch { kda: 4096, mla: [512, 0, 1024] };
+                let mut lane = NativeLaneLayout::new(&cfg, rows, unit, 8192, scratch)?;
+                if dsa.is_some() { lane = lane.with_dsa(&cfg, DsaScratch { producer: 1024, selector: 1024 })?; }
+                assert_eq!(lane.metadata_banks(), expected - 1);
+                let extended = lane.clone().with_bms_lead_unit()?.with_served_context(4096)?;
+                assert_eq!(extended.metadata_banks(), expected);
+                assert_eq!(extended.arena_bytes, lane.arena_bytes);
+                for name in ATTENTION_METADATA.into_iter().chain(DSA_METADATA.into_iter().filter(|_| dsa.is_some())) {
+                    let (_, stride) = extended.metadata_extent(name, 0)?;
+                    assert_eq!(extended.metadata_extent(name, expected-1)?, ((expected-1)*stride, stride));
+                    assert_eq!(extended.operands[name], stride*expected);
+                }
+                for &format in MlaKvLayout::BMS {
+                    let owner = |rank| KimiBmsOwners::new(format, rank, vec![3], 2, 1, 64, unit,
+                        extended.metadata_banks(), true)?.context("BMS owner");
+                    let owners = [owner(0)?, owner(1)?];
+                    let plans = ContextUnit::plan_call(format, owners.each_ref(), &seq, &pool, rows/unit, 2)?;
+                    assert_eq!(plans.len(), expected);
+                    assert_eq!(plans[0].1.rows, start..PAGE);
+                    assert_eq!(plans.last().unwrap().1.rows.end, start + span);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn resumed_call_preflights_all_parity_units_before_dispatch() -> Result<()> {
         let mut pool = RefPagePool::parity(8, PAGE, 0);
         pool.alloc_for(0..8)?;
@@ -467,6 +516,28 @@ mod tests {
             assert!(units[0].1.after.is_empty());
             assert!(units[1].1.ranks.iter().all(|r| r.before.launched == 1));
             assert_eq!(units[2].1.ranks[1].staging_slots, [1]);
+            // The third unit reuses wave slot zero but keeps a distinct metadata bank.
+            for (rank, owner) in owners.iter().enumerate() {
+                let mut arena = vec![0; owner.metadata.bytes()];
+                let upload = super::super::device::bms_prefill::metadata;
+                for (unit, plan) in &units {
+                    upload(owner, unit.index, plan.rank(rank)?, &mut arena)?;
+                }
+                let first = |name| {
+                    let offset = owner.metadata.view(name).unwrap().offset();
+                    i32::from_le_bytes(arena[offset..offset+4].try_into().unwrap())
+                };
+                if rank == 0 {
+                    assert_eq!(first("commit.before.physical.0"), 3);
+                    assert_eq!(first("commit.before.logical.1"), 2);
+                    assert_eq!(first("staging_slots.2"), -1);
+                } else {
+                    assert_eq!(first("commit.before.physical.1"), 2);
+                    assert_eq!(first("commit.after.logical.2"), 3);
+                    assert_eq!(first("staging_slots.2"), 1);
+                }
+                assert!(upload(owner, 3, units[0].1.rank(rank)?, &mut arena).is_err());
+            }
             let short = owner(1, 2)?;
             assert!(plan(&short, &seq, &pool).is_err());
             let last = SequenceRows { rows: 1, ..seq };
