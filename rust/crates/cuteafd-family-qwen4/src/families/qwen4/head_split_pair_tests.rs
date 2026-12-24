@@ -256,7 +256,9 @@ fn the_moe_sum_is_exact_at_every_row_count_over_both_links() -> Result<()> {
             let expected = [expected(layer, 0), expected(layer, 1)];
             for rows in 1..=ROWS {
                 inputs[0].load(&ranks)?;
+                // A checked step calls every layer.
                 pair.begin_checks(&[rows], true)?;
+                run.step(LAYERS[0] + LAYERS[1] - layer, rows, run.halves(), None)?;
                 let eager = run.step(layer, rows, run.halves(), None);
                 pair.finish_checks()?;
                 expected[0].check(&eager?, rows, &format!("{link:?} layer {layer}, route check"))?;
@@ -278,6 +280,7 @@ fn the_moe_sum_is_exact_at_every_row_count_over_both_links() -> Result<()> {
         pair.begin_checks(&[ROWS], false)?;
         ensure!(pair.checking(), "the startup check didn't run");
         let differing = run.step(LAYERS[0], ROWS, run.halves(), None);
+        run.step(LAYERS[1], ROWS, run.halves(), None)?;
         pair.finish_checks()?;
         ensure!(differing?[1][0] != expected(LAYERS[0], 0).sent[1] && !pair.routes_replicated(), "the route check missed different routes");
         for layer in LAYERS { for rows in [1, 7, ROWS] {
@@ -285,7 +288,7 @@ fn the_moe_sum_is_exact_at_every_row_count_over_both_links() -> Result<()> {
         } }
         // A strict check compares the GPUs' own routes and ends the run.
         pair.begin_checks(&[ROWS], true)?;
-        run.step(LAYERS[0], ROWS, run.halves(), None)?;
+        for layer in LAYERS { run.step(layer, ROWS, run.halves(), None)?; }
         ensure!(pair.finish_checks().is_err_and(|e| e.to_string().contains("route mismatch")), "a strict check let different routes pass");
         eprintln!("PASS {link:?}: different routes are replaced by GPU 0's after a startup check and refused by a strict one");
     }
