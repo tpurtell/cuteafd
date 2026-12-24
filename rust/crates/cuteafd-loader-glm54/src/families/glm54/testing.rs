@@ -267,6 +267,13 @@ pub fn dense_programs_of(cfg: &GlmLoopConfig) -> Value {
         programs.insert(name.to_owned(), json!({"name":name,"capacity_rows":rows,"geometry":geometry,
             "pointers":pointers.iter().map(|name| json!({"name":name})).collect::<Vec<_>>(),
             "scalars":vec![json!({"type":"int32"}); scalars],"scratch_bytes_at_capacity":scratch}));
+        // The twins that count their rows on the card. The 16-bit core and prefill have none.
+        if ["_a8_decode", "_stack"].iter().any(|end| name.ends_with(end)) || name.starts_with("draft_bf16") || name.contains("trellis_output") {
+            let mut live = programs[name].clone();
+            live["name"] = json!(format!("{name}{}", super::programs::LIVE));
+            live["pointers"].as_array_mut().unwrap().push(json!({"name":"live_rows_ptr"}));
+            programs.insert(live["name"].as_str().unwrap().to_owned(), live);
+        }
     };
     let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
     for (k, n) in exact {

@@ -247,7 +247,7 @@ impl<'a, M> Backend<'a, M> {
             let list = &self.engine.lists.decode;
             let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
             if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
-            let frame = self.engine.begin_decode(&self.window.borrow(), &spans, rows)?;
+            let frame = self.engine.begin_decode(&self.window.borrow(), &spans)?;
             self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
             if let Some(pair) = host.pair() { pair.finish_checks()?; }
             self.logits(rows)
@@ -388,7 +388,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         }
         Ok(Some(logits))
     }
-    fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+    fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { self.engine.bucket(rows) }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         let contexts = contexts.to_vec();
         crate::shared::speculation_trace::Deferred::new(move ||

@@ -140,7 +140,7 @@ impl RtxExpertLayer for Stub<'_> {
 fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
     let (launch, inputs) = (&deployment.launch, &deployment.inputs);
     let gpus = launch.shape.gpus;
-    let fixture = Fixture::build_for_tests()?;
+    let fixture = Fixture::build_with_live_rows()?;
     let library = fixture.load()?;
     for id in 0..gpus { fixture.configure_memory(&library, id as i32, 96 << 30)?; }
     fixture.configure_device_flags(&library, 0)?;
@@ -173,7 +173,7 @@ fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::wi
     let rope = RopePositions::default();
     window.borrow_mut().reserve(0, start, rows)?;
     let spans = [Span { slot: 0, pages: &pages, start, rows, rope: &rope }];
-    let frame = if decode { engine.begin_decode(&window.borrow(), &spans, rows)? } else { engine.begin_prefill(0, &window.borrow(), &spans)? };
+    let frame = if decode { engine.begin_decode(&window.borrow(), &spans)? } else { engine.begin_prefill(0, &window.borrow(), &spans)? };
     let mut job = Job { decode, tokens: vec![9; rows], heads: vec![Rows { first: rows - 1, rows: 1, to: 0 }], ..Job::default() };
     if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
     let all = 0..engine.list(&frame).ops.len();

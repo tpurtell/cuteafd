@@ -5,8 +5,8 @@
 use super::{catalog::{self, core_split, Operand, Role}, step::StepShape, Catalog, Stored, Tensor};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cuteafd_ffi::draft_projection::validate_package_geometry as validate_bf16_geometry;
-use cuteafd_ffi::dense_trellis::{package_a8_stack, validate_fitq_abi, validate_package_a8, validate_package_a8_decode_striped,
-    validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS};
+use cuteafd_ffi::{live_program_name, dense_trellis::{package_a8_stack, package_a8_stack_live, validate_fitq_abi, validate_package_a8,
+    validate_package_a8_decode_live_striped, validate_package_a8_decode_striped, validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS}};
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}};
 use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProjectionStaging};
 use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
@@ -93,6 +93,13 @@ fn key(staging: &DenseProjectionStaging) -> Key {
     (k, n, side, core_width(marker), Exl3Codebook::FitqF32.native_name(marker))
 }
 
+/// The live twin of `name`. A decode step runs in a row bucket, and its programs read from the card how many rows count.
+fn live_twin(programs: &Value, name: &str) -> Result<String> {
+    let live = live_program_name(name);
+    ensure!(programs["programs"].as_array().is_some_and(|all| all.iter().any(|program| program["name"] == *live)), "no program {live}");
+    Ok(live)
+}
+
 /// The scratch of one matrix of the layers in a slot that both prefill units and decode steps use.
 fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: DensePrecision)
     -> Result<(ProjectionScratchLayout, Vec<String>)> {
@@ -115,6 +122,12 @@ fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: Dens
             match decode { Some(decode) => exact.with_a8_decode(decode.scratch)?, None => exact }
         }
     };
+    if decode.is_some() {
+        let live = validate_package_a8_decode_live_striped(programs, k, n, side, width, book, shape.decode_rows)?;
+        // The output step is the third of the plain chain.
+        names.push(live_twin(programs, &names[2])?);
+        names.extend(live.context("no INT8 decode program for a row bucket")?.programs);
+    }
     for bundle in prefill.into_iter().chain(decode) { names.extend(bundle.programs); }
     Ok((layout, names))
 }
@@ -181,10 +194,10 @@ impl DenseCore {
                 for stack in stacks.values().collect::<BTreeSet<_>>() {
                     let rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
                     // Without a stacked program the two matrices run one after the other.
-                    let Some(bundle) = package_a8_stack(programs, stack, rows)? else { continue };
+                    let (Some(bundle), Some(live)) = (package_a8_stack(programs, stack, rows)?, package_a8_stack_live(programs, stack, rows)?) else { continue };
                     scratch.cover_a8_decode_stack(rows, stack.output(), bundle.scratch)?;
                     joined_bytes = joined_bytes.max(shape.decode_rows * stack.output() * 2);
-                    out.programs.extend(bundle.programs);
+                    out.programs.extend(bundle.programs.into_iter().chain(live.programs));
                     stacked.extend(stacks.iter().filter(|(_, key)| *key == stack).map(|(stem, key)| (stem.clone(), key.clone())));
                 }
             }
@@ -199,9 +212,10 @@ impl DenseCore {
                 let Some(share) = exact_share(name, tensor, gpu, gpus)? else { continue };
                 let element = if dtype == cuteafd_core::DType::F32 { 4 } else { 2 };
                 let bytes = share.iter().product::<usize>() * element;
-                let mut bf16 = |[n, k]: [usize; 2]| match validate_bf16_geometry(programs, k, n, shape.most_rows()) {
-                    Ok(program) => { out.programs.insert(program); }
-                    Err(error) => { refused.insert(name.clone(), format!("(BF16 K{k} N{n}): {error}")); }
+                let mut bf16 = |[n, k]: [usize; 2]| match validate_bf16_geometry(programs, k, n, shape.most_rows()).map_err(anyhow::Error::from)
+                    .and_then(|program| Ok([live_twin(programs, &program)?, program])) {
+                    Ok(found) => out.programs.extend(found),
+                    Err(error) => { refused.insert(name.clone(), format!("(BF16 K{k} N{n}): {error:#}")); }
                 };
                 match tensor.role {
                     // The library multiplies it row by row, without a program of the manifest.

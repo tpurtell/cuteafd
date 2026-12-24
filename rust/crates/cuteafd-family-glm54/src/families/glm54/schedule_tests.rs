@@ -704,9 +704,9 @@ fn expert_calls_and_prefetches_go_by_logical_layer() {
 }
 
 #[test]
-fn sections_hold_every_launch_between_host_joins() {
+fn sections_hold_every_launch_between_joins() {
     let schedule = schedule();
     let sections = schedule.sections();
-    assert!(sections.iter().all(|range| schedule.ops[range.clone()].iter().all(|op| !op.joins_host())));
-    assert_eq!(sections.iter().map(|range| range.len()).sum::<usize>(), schedule.ops.iter().filter(|op| !op.joins_host()).count());
+    assert!(sections.iter().all(|range| schedule.ops[range.clone()].iter().all(|op| !op.joins())));
+    assert_eq!(sections.iter().map(|range| range.len()).sum::<usize>(), schedule.ops.iter().filter(|op| !op.joins()).count());
 }

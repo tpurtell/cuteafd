@@ -319,7 +319,7 @@ impl Model<'_> {
         self.window.reserve(slot, start, tokens.len())?;
         let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
-        let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans, tokens.len())? };
+        let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans)? };
         let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(start..start + keep), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
         engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut host)?;
         if engine.gpus.len() == 2 {
@@ -596,7 +596,7 @@ fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrar
         library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
         return Ok((None, library));
     }
-    let fixture = Fixture::build_in(&std::env::current_dir()?.join("native-fixtures"))?;
+    let fixture = Fixture::build_with_live_rows_in(&std::env::current_dir()?.join("native-fixtures"))?;
     let library = fixture.load()?;
     for id in 0..gpus { fixture.configure_memory(&library, id as i32, 95 << 30)?; }
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;

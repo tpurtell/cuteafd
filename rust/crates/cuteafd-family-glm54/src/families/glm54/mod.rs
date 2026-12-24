@@ -4,6 +4,7 @@ pub mod backend;
 pub mod draft;
 pub mod engine;
 pub mod experts;
+pub mod graphs;
 pub mod host;
 pub mod media;
 pub mod memory;
