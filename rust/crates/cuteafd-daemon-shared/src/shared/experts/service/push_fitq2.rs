@@ -22,8 +22,39 @@ use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging,
     push_load::{PushClient, builder::Builder, is_push_shard},
 };
-use cuteafd_transport::worker_selection::push::Offer;
+use cuteafd_transport::worker_selection::push::{Offer, Placement};
+use sha2::{Digest, Sha256};
 use std::{net::TcpStream, path::Path, rc::Rc};
+
+use crate::shared::memory::push_exl3::{CoordinatorRanks, validate_offer};
+use cuteafd_loader_placement::{
+    formats::fitq2::ExpertTileOrder,
+    placement::SparkAssignment,
+    plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
+    push_load::{PushGroup, builder::CheckedPlan, namespace, proto::RankSpec},
+};
+
+// The residency fingerprint seals the named device views. Push also needs
+// identical snapshot-relative physical ranges, sign records and transforms.
+fn push_placement(rank: &Fitq2RankPlan, layers: &[&RoutedLayerStaging]) -> Result<Vec<Placement>> {
+    ensure!(
+        rank.placement.len() == layers.len(),
+        "FITQ push placement layer count changed"
+    );
+    let mut placement = rank.placement.clone();
+    let mut encoded = Vec::new();
+    for (item, layer) in placement.iter_mut().zip(layers) {
+        let mut hash = Sha256::new();
+        hash.update(item.fingerprint.as_bytes());
+        for projection in &layer.projections {
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, projection)?;
+            hash.update(&encoded);
+        }
+        item.fingerprint = format!("{:x}", hash.finalize());
+    }
+    Ok(placement)
+}
 
 fn tag() -> ArenaTag<arena_class::Immutable> {
     ArenaTag::experts("experts/spark-fitq2")
@@ -84,15 +115,7 @@ fn plan<'a>(
     arenas[config.rank] = u64::try_from(layout.logical_bytes())?;
     let mut builder = Builder::new(root, arenas);
     routed.append(&mut builder, &config.snapshot)?;
-    let checked = builder.finish()?;
-    ensure!(
-        checked
-            .plan
-            .files
-            .iter()
-            .all(|file| is_push_shard(&root.join(file))),
-        "FITQ Spark source is not a SparkNest shard"
-    );
+    let checked = checked_shards(builder, root)?;
     let expected = ExpectedCoverage::from_plan(&checked, group_rank)?;
     Ok(Delivery {
         routed,
@@ -185,7 +208,7 @@ pub(super) fn load<'d>(
             rank: config.rank,
             host: host.into(),
             arena_bytes: delivery.layout.logical_bytes() as u64,
-            placement: rank.placement.clone(),
+            placement: push_placement(rank, &layers)?,
         };
         Ok((delivery, offer))
     })?
@@ -314,5 +337,211 @@ fn real_spark_fitq2_delivery() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Coordinator's independent inputs from admission and the selected Spark package.
+/// Worker offers cannot choose the layer set, prefill policy or tile order.
+pub struct Fitq2SparkGroup<'a> {
+    pub view: &'a CheckpointView,
+    pub family: &'a str,
+    pub layers: &'a [usize],
+    pub assignments: &'a [SparkAssignment],
+    pub prefill: Policy,
+    pub tile_order: ExpertTileOrder,
+}
+
+impl Fitq2SparkGroup<'_> {
+    fn checked(
+        &self,
+        offers: &[Offer],
+        coordinator: Option<&CoordinatorRanks>,
+    ) -> Result<CheckedPlan> {
+        let world = self.assignments.len();
+        ensure!(
+            world > 0
+                && offers.len().checked_sub(world) == Some(coordinator.map_or(0, |c| c.ranks)),
+            "FITQ Spark push world differs from admission"
+        );
+        ensure!(
+            offers
+                .iter()
+                .enumerate()
+                .all(|(i, o)| o.rank == i && !o.host.is_empty() && o.arena_bytes > 0),
+            "FITQ push requires ordered rank offers with hosts and arenas"
+        );
+        let source = Fitq2SparkSource::open(self.view, self.family)?;
+        let snapshot = self.view.snapshot();
+        let (root, _) = namespace(snapshot)?;
+        let mut builder = Builder::new(&root, offers.iter().map(|o| o.arena_bytes).collect());
+        // Keep only one rank's staging descriptors live while building the group.
+        for (rank, (assignment, offer)) in self.assignments.iter().zip(offers).enumerate() {
+            let (staged, plan) = source.stage_rank(
+                self.layers,
+                world,
+                rank,
+                usize::try_from(assignment.resident_bytes)?,
+                self.prefill,
+                self.tile_order,
+            )?;
+            let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+            let routed = RoutedPush::new(&layers, u32::try_from(rank)?)?;
+            ensure!(
+                assignment.resident_bytes == plan.resident_bytes
+                    && u64::try_from(routed.device_bytes())? == plan.resident_bytes,
+                "FITQ Spark rank {rank} resident bytes differ from admission"
+            );
+            let logical = plan
+                .resident_bytes
+                .checked_add(u64::try_from(routed.tail_bytes())?)
+                .context("FITQ Spark arena overflow")?;
+            validate_offer(
+                offer,
+                rank,
+                assignment,
+                &push_placement(&plan, &layers)?,
+                logical,
+            )?;
+            routed.append(&mut builder, snapshot)?;
+        }
+        if let Some(local) = coordinator {
+            (local.append)(&mut builder, None, &offers[world..])?;
+        }
+        checked_shards(builder, &root)
+    }
+
+    /// Open one group after checking all Spark and optional local GPU offers.
+    pub fn prepare(
+        &self,
+        offers: &[Offer],
+        coordinator: Option<&CoordinatorRanks>,
+        client: &PushClient,
+    ) -> Result<PushGroup> {
+        let checked = self.checked(offers, coordinator)?;
+        let ranks = offers
+            .iter()
+            .map(|o| {
+                Ok(RankSpec {
+                    rank: u32::try_from(o.rank)?,
+                    host: o.host.clone(),
+                    arena_bytes: o.arena_bytes,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(client.create_owned(ranks, checked.plan)?)
+    }
+}
+
+fn checked_shards(builder: Builder, root: &Path) -> Result<CheckedPlan> {
+    let checked = builder.finish()?;
+    ensure!(
+        checked
+            .plan
+            .files
+            .iter()
+            .all(|file| is_push_shard(&root.join(file))),
+        "FITQ Spark source is not a SparkNest shard"
+    );
+    Ok(checked)
+}
+
+#[test]
+#[ignore = "requires SparkNest Qwen4 FITQ checkpoint"]
+fn real_spark_fitq2_group() -> Result<()> {
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
+    let snapshot = std::path::PathBuf::from(
+        std::env::var_os("FITQ_QWEN4_SNAPSHOT").context("missing snapshot")?,
+    );
+    let (root, _) = namespace(&snapshot)?;
+    let view = CheckpointView::select(&snapshot, CoreView::Original)?;
+    let source = Fitq2SparkSource::open(&view, "qwen4_moe")?;
+    let mut offers = Vec::new();
+    let mut assignments = Vec::new();
+    let mut workers = Vec::new();
+    let selected = [0, 2];
+    let tile_order = ExpertTileOrder::N64Major;
+    for rank in 0..8 {
+        let mut cfg = super::fitq2_service_tests::test_service_config(
+            snapshot.clone(),
+            Default::default(),
+            None,
+            8,
+            rank,
+        )?;
+        cfg.selected_layers = Some(selected.to_vec());
+        cfg.fitq_prefill = Some(Policy::Exact);
+        let (staged, rp) = source.plan_rank_staging(&cfg, tile_order)?;
+        let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let delivery = plan(&cfg, &source, &layers, &rp, &root, 0)?;
+        let arena_bytes = delivery.layout.logical_bytes() as u64;
+        assignments.push(rp.spark_assignment(rank, Default::default())?);
+        offers.push(Offer {
+            rank,
+            host: format!("spark{rank}"),
+            arena_bytes,
+            placement: push_placement(&rp, &layers)?,
+        });
+        let mut arenas = vec![0; 8];
+        arenas[rank] = arena_bytes;
+        let mut builder = Builder::new(&root, arenas);
+        delivery.routed.append(&mut builder, &snapshot)?;
+        workers.push(builder.finish()?);
+    }
+    let group = Fitq2SparkGroup {
+        view: &view,
+        family: "qwen4_moe",
+        layers: &selected,
+        assignments: &assignments,
+        prefill: Policy::Exact,
+        tile_order,
+    };
+    let checked = group.checked(&offers, None)?;
+    for (rank, worker) in workers.iter().enumerate() {
+        assert_eq!(worker.arenas[rank], checked.arenas[rank]);
+        let mut entries = checked
+            .plan
+            .entries
+            .iter()
+            .filter(|e| e.rank as usize == rank);
+        assert!(!worker.plan.entries.is_empty());
+        for expected in &worker.plan.entries {
+            let actual = entries.next().context("missing rank entry")?;
+            assert_eq!(
+                checked.plan.files[actual.file as usize],
+                worker.plan.files[expected.file as usize]
+            );
+            assert_eq!(
+                (actual.src_base, actual.dst_base),
+                (expected.src_base, expected.dst_base)
+            );
+            let a = &checked.plan.patterns[actual.pattern as usize];
+            let b = &worker.plan.patterns[expected.pattern as usize];
+            assert_eq!(a.run, b.run);
+            assert_eq!(a.runs(), b.runs());
+        }
+        assert!(entries.next().is_none());
+    }
+    eprintln!(
+        "FITQ Spark entries={} arenas={:?}",
+        checked.plan.entries.len(),
+        checked.arenas
+    );
+    assert!(group.checked(&offers[..7], None).is_err());
+    let (mut staged, rp) =
+        source.stage_rank(&selected, 8, 7, usize::MAX, Policy::Exact, tile_order)?;
+    staged[0].1.projections[0].weights_part.byte_offset += 1;
+    let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+    let changed = push_placement(&rp, &layers)?;
+    assert_ne!(offers[7].placement[0], changed[0]);
+    assert_eq!(offers[7].placement[1], changed[1]);
+    offers[7].arena_bytes += 1;
+    assert!(group.checked(&offers, None).is_err());
+    offers[7].arena_bytes -= 1;
+    let original = offers[7].placement.clone();
+    offers[7].placement = offers[3].placement.clone();
+    assert!(group.checked(&offers, None).is_err());
+    offers[7].placement = original;
+    offers[7].rank = 0;
+    assert!(group.checked(&offers, None).is_err());
     Ok(())
 }
