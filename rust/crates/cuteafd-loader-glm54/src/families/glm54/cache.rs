@@ -126,7 +126,7 @@ pub fn bms_banks(cfg: &GlmLoopConfig) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::MlaKvLayout;
+    use cuteafd_core::{MlaKvLayout, PhysicalKvLayout as _};
 
     fn cfg() -> GlmLoopConfig { GlmLoopConfig::from_hf(&crate::families::glm54::testing::config()).unwrap() }
 
@@ -151,7 +151,7 @@ mod tests {
     /// A bank ends where the next one starts, for every record format, and the last ones end the allocations.
     #[test]
     fn banks_tile_their_allocations() {
-        for &format in MlaKvLayout::ALL.iter().chain(&[MlaKvLayout::I4mRopeI8]) {
+        for &format in MlaKvLayout::ALL.iter().chain(&[MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8]) {
             let cfg = cfg().with_kv_cache(format);
             for gpus in [1, 2] {
                 let cache = CacheLayout::new(&cfg, gpus, 77, 5, 2048).unwrap();
