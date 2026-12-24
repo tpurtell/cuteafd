@@ -24,9 +24,10 @@ use cuteafd_core::memory_layout::ArenaTag;
 
 pub use crate::shared::memory::EmbedPlacement;
 
-/// DFlash needs this startup constant while the target table is still only recorded.
+/// A target recorded with DFlash has no committed rows yet. A DeviceOnly target
+/// was already committed by a separate push before drafter recording began.
 pub fn draft_mask_row(embedding: &TokenEmbedding<'_>, token: u32) -> Result<Vec<u8>> {
-    if crate::shared::experts::rtx::dense::is_recording() {
+    if !matches!(embedding.rows, TableRows::DeviceOnly) && crate::shared::experts::rtx::dense::is_recording() {
         embedding.checkpoint_rows(&[token])
     } else {
         embedding.host_rows(&[token])
@@ -2060,6 +2061,9 @@ mod tests {
         drop(arena);
         assert_eq!(embedding.host_rows(&[4, 0, 4])?, [&payload[24..], &payload[..6], &payload[24..]].concat());
         assert_eq!(draft_mask_row(&embedding, 1)?, payload[6..12]);
+        let (mask, records) = crate::shared::experts::rtx::dense::recording(|| draft_mask_row(&embedding, 3))?;
+        assert_eq!(mask, payload[18..24]);
+        assert_eq!(records.summary(), (0, 0, 0, 0, 0, 0));
         assert!(embedding.host_rows(&[5]).is_err());
         assert!(embedding.checkpoint_rows(&[0]).is_err());
         assert!(embedding.verify_resident().is_err());

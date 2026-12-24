@@ -21,6 +21,10 @@ with the reference on one RTX PRO 6000 with a small model of random weights. [Wh
 FITQ 2.0 packages with a 6-bit (or plain 8-bit) core. The original BF16 checkpoint and the official MXFP8 one are
 refused by name. The packages hold the vision tower; the drafter is a checkpoint of its own.
 
+Ordinary snapshots load from the mount. In a SparkNest namespace the main checkpoint requires group push.
+The current push path needs two RTX cards and at least one routed layer assigned to the Sparks. Startup stops
+if the group cannot form or commit, without retrying through the mount. Live push remains unverified.
+
 ## Layouts
 
 1 or 2 RTX PRO 6000 with 2 or 4 Sparks. These are the planner's numbers with FP8 KV, a 6-bit core and default settings,

@@ -226,7 +226,9 @@ fn failed_planning_declines_peers_before_returning_a_typed_planning_error() -> R
     let peer = std::thread::spawn(move || -> Result<()> {
         let offer = cuteafd_transport::worker_selection::push::Offer { rank: 1, host: "spark".into(),
             arena_bytes: 1, placement: vec![] };
-        assert!(planned_offer(&mut second, Ok(()), Ok(offer))?.is_none());
+        let refusal = planned_offer(&mut second, Ok(()), Ok(offer)).unwrap_err();
+        assert!(matches!(refusal.downcast_ref::<PushStartupError>(),
+            Some(PushStartupError::Uncommitted(Some(cause))) if cause.contains("malformed dense records")), "{refusal:#}");
         Ok(())
     });
     let planned = Err::<(), _>(anyhow::anyhow!("malformed dense records"));

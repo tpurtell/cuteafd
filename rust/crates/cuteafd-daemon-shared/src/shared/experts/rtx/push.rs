@@ -855,8 +855,7 @@ impl CoordinatorPush {
             let offer = planned.as_ref().map(|_| cuteafd_transport::worker_selection::push::Offer {
                 rank, host: namespace_host.clone(), arena_bytes, placement: Vec::new() })
                 .map_err(|error| format!("{error:#}"));
-            let credentials = planned_offer(&mut stream, planned, offer)?;
-            let Some((checked, credentials)) = credentials else { return Ok(None) };
+            let (checked, credentials) = planned_offer(&mut stream, planned, offer)?;
             let tp2 = tp2.into_iter().zip(&checked).map(|(plan, checked)| (catalog, plan, checked)).collect();
             receive_sets_rank(devices[gpu], tp2, dense.map(|destination| DenseRank { destination, base }), rank,
                 &client, &mut stream, credentials, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES)
@@ -889,7 +888,11 @@ impl CoordinatorPush {
         });
         let pushed = match planning {
             Err(error) => Err(PushStartupError::Planning(error).into()),
-            Ok(()) => PushPolicy::Required.committed(pushed).map_err(Into::into),
+            Ok(()) => match pushed {
+                // Preserve the driver's refusal, including the rejecting rank's reason.
+                Err(error) if matches!(error.downcast_ref::<PushStartupError>(), Some(PushStartupError::Uncommitted(_))) => Err(error),
+                result => PushPolicy::Required.committed(result).map_err(Into::into),
+            },
         };
         let pushed = devices.first().context("peer load copies need a coordinator device")
             .and_then(|device| super::dense::committed_peer_copies(device.library, pushed, &peer_copies));
@@ -901,15 +904,12 @@ impl CoordinatorPush {
 /// Planning failures must participate in Begin/decline before being returned.
 fn planned_offer<T>(stream: &mut std::net::TcpStream, planned: Result<T>,
     offer: std::result::Result<cuteafd_transport::worker_selection::push::Offer, String>)
-    -> Result<Option<(T, cuteafd_loader_placement::push_load::Credentials)>> {
+    -> Result<(T, cuteafd_loader_placement::push_load::Credentials)> {
     use cuteafd_transport::worker_selection::push::Begin;
     let begin = cuteafd_transport::worker_selection::push::offer_with(stream, offer)?;
     let planned = planned.map_err(PushStartupError::Planning)?;
-    Ok(match begin {
-        Begin::Join(credentials) => Some((planned, credentials)),
-        Begin::Declined(cause) => {
-            tracing::warn!(%cause, "coordinator push group declined");
-            None
-        }
-    })
+    match begin {
+        Begin::Join(credentials) => Ok((planned, credentials)),
+        Begin::Declined(cause) => Err(PushStartupError::Uncommitted(Some(cause)).into()),
+    }
 }

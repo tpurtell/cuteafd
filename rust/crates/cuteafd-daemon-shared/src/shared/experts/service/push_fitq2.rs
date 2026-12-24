@@ -813,7 +813,7 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
     assert!(checked);
     assert!(matches!(
         received.err().unwrap().downcast_ref::<PushStartupError>(),
-        Some(PushStartupError::Uncommitted(_))
+        Some(PushStartupError::Uncommitted(Some(cause))) if cause.contains("mixed refusal")
     ));
     Ok(())
 }
