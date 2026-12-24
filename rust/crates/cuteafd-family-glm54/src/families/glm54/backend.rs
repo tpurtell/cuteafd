@@ -9,6 +9,7 @@ use super::{
     window::WindowPool,
 };
 use crate::shared::{
+    peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
     prefix::{HostCopyEngine, PrefixArgs},
@@ -206,15 +207,18 @@ impl<'a, M> Backend<'a, M> {
         Ok(self.engine.gpus[gpu].stream.copy_d2h(out, buffer)?)
     }
 
-    /// Stops the Sparks, waits for the GPUs and gives the link back. Nothing runs afterwards.
+    /// Stops the Sparks and the drafter, waits for the GPUs and gives the link back. Nothing runs afterwards.
     fn terminate(&self) {
         if self.failed.replace(true) { return; }
         let mut host = self.host.borrow_mut();
         let Host { spark, .. } = &mut *host;
         // A stream may wait for a reply that never comes; this releases it.
         let mut spark = spark.take();
-        let experts = host.pair().map(|pair| &pair.routes).into_iter().collect::<Vec<_>>();
-        let drained = self.engine.stop(&experts, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
+        let experts = host.pair().map(|pair| &pair.routes as &dyn TerminalOwner);
+        // A drafter on GPU 1 and the stream of GPU 0 wait for each other, too.
+        let drafter = host.drafter.as_ref().map(|drafter| &drafter.common as &dyn TerminalOwner);
+        let others = experts.into_iter().chain(drafter).collect::<Vec<_>>();
+        let drained = self.engine.stop(&others, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
         if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
         crate::shared::decode_graph::fatal_drain(drained, "GLM-5.4");
         if let Some(spark) = &mut spark {
@@ -223,12 +227,25 @@ impl<'a, M> Backend<'a, M> {
         }
     }
 
-    /// A step that broke off may have left the card waiting for the Sparks, and pages half written.
-    fn guarded<T>(&self, step: impl FnOnce(&mut Host<'a>) -> Result<T>) -> Result<T> {
+    /// An error if anything that a step waits for has stopped. The scheduler asks before every round, and every step before it
+    /// queues anything.
+    fn check_live(&self) -> Result<()> {
         ensure!(!self.failed.get(), "GLM-5.4 has stopped after an error");
-        let done = step(&mut self.host.borrow_mut()).and_then(|out| { spark_waves::healthy()?; Ok(out) });
-        if done.is_err() { self.terminate(); }
-        done
+        if let Some(exchange) = &self.engine.exchange { exchange.halves.require_live()?; }
+        let host = self.host.borrow();
+        if let Some(pair) = host.pair() { pair.routes.require_live()?; }
+        if let Some(drafter) = &host.drafter { drafter.common.require_live()?; }
+        spark_waves::healthy()
+    }
+
+    /// A step that broke off, by an error or a panic, may have left the card waiting for the Sparks, and pages half written.
+    /// Everything stops then.
+    fn guarded<T>(&self, step: impl FnOnce(&mut Host<'a>) -> Result<T>) -> Result<T> {
+        crate::shared::experts::rtx::pair::submit(|| self.check_live(), || { self.terminate(); Ok(()) }, || {
+            let out = step(&mut self.host.borrow_mut())?;
+            spark_waves::healthy()?;
+            Ok(out)
+        })
     }
 
     fn logits(&self, rows: usize) -> Result<DeviceLogits> {
@@ -390,11 +407,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         Ok(())
     }
     fn history(&self, _: &Placement) {}
-    fn require_live(&self) -> Result<()> {
-        ensure!(!self.failed.get(), "GLM-5.4 has stopped after an error");
-        if let Some(drafter) = &self.host.borrow().drafter { drafter.common.require_live()?; }
-        spark_waves::healthy()
-    }
+    fn require_live(&self) -> Result<()> { self.check_live() }
 
     fn prefill_device(&self, placement: &mut Placement, tokens: &[u32], logit_rows: usize, pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
         // Refused here, because an error inside a step stops the engine. Scoring comes in parts that fit.
@@ -529,6 +542,9 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod drafter_tests;
 
 #[cfg(test)]
 mod tests {
