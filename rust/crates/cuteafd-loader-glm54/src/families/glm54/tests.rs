@@ -1,9 +1,13 @@
 use super::{testing::*, *};
 use cuteafd_core::DType;
-use cuteafd_loader_io::catalog::SafetensorsTensorMetadata;
-use cuteafd_loader_io::formats::fitq2::{A8Block, Kind, Manifest, Record};
+use cuteafd_loader_io::formats::fitq2::{Kind, Manifest, Record};
+use cuteafd_loader_placement::formats::fitq2::{fitq2_layer_codes, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi};
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, testing::{t, write_snapshot}};
+use cuteafd_loader_plan::plan::PlanInput;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 fn cfg() -> GlmLoopConfig { GlmLoopConfig::from_hf(&config()).unwrap() }
 
@@ -154,47 +158,43 @@ fn expects_the_tensors_of_the_official_checkpoint() {
     assert_eq!(tensors.len() as u64, census["tensors"]);
 }
 
-/// A manifest as the encoder writes one: a 6-bit core, 4-bit experts and the embedding as `int8row`.
-fn manifest() -> Manifest {
-    let records = catalog::expected(&cfg()).into_iter().map(|(name, tensor)| {
-        let linear = |marker| Kind::Linear { marker, sign_in: "in".into() };
-        let (kind, dtype) = match tensor.forms {
-            catalog::Forms::Bf16 => (Kind::Exact, DType::Bf16),
-            catalog::Forms::F32 => (Kind::Exact, DType::F32),
-            catalog::Forms::Embedding => (Kind::Int8Row, DType::U8),
-            catalog::Forms::Core => (linear(1046), DType::U8),
-            catalog::Forms::Expert => (linear(1044), DType::U8),
-        };
-        let data = SafetensorsTensorMetadata { name: name.clone(), dtype, shape: tensor.shape.clone(), byte_offset: 0, byte_length: 0 };
-        (name, Record { kind, shape: tensor.shape, layer: -1, role: String::new(), shard: String::new(),
-            parts: BTreeMap::from([("data".to_owned(), data)]) })
-    }).collect();
-    Manifest { records, a8: A8Block::Default, weights_sha256: String::new(), addendum: None }
+/// The package of [`write`] and its manifest. Reading 60,000 tensors takes a moment, so all tests share it.
+fn package() -> &'static CheckpointView {
+    static PACKAGE: OnceLock<(tempfile::TempDir, CheckpointView)> = OnceLock::new();
+    &PACKAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        (dir, view)
+    }).1
 }
 
 #[test]
-fn the_catalog_reads_a_package_and_names_what_is_wrong() {
-    let mut package = manifest();
-    package.records.insert("L3.in.core.k6144".into(), Record { kind: Kind::Signs, ..package.records[catalog::HEAD].clone() });
-    let opened = Catalog::from_manifest(cfg(), &package).unwrap();
-    assert_eq!(opened.layer(5, Operand::Up).unwrap(), &Tensor { role: Role::Layer { layer: 5, operand: Operand::Up },
+fn the_catalog_reads_a_whole_package() {
+    let catalog = Catalog::open(package()).unwrap();
+    assert_eq!(catalog.tensors.len(), 59_936);
+    assert_eq!(catalog.layer(5, Operand::Up).unwrap(), &Tensor { role: Role::Layer { layer: 5, operand: Operand::Up },
         shape: vec![2048, 6144], stored: Stored::Fitq { code: 1046 } });
-    assert_eq!(opened.expert(77, 255, Operand::Down).unwrap().stored, Stored::Fitq { code: 1044 });
-    assert_eq!(opened.get(catalog::EMBEDDING).unwrap().stored, Stored::Int8Row);
-    assert_eq!(opened.layer(3, Operand::RouterBias).unwrap().stored, Stored::Exact(DType::F32));
-    assert_eq!(opened.vision().count(), 24 * 14 + 11);
+    assert!(matches!(catalog.expert(77, 255, Operand::Down).unwrap().stored, Stored::Fitq { code } if code != 1046));
+    assert_eq!(catalog.get(catalog::EMBEDDING).unwrap().stored, Stored::Int8Row);
+    assert_eq!(catalog.layer(3, Operand::RouterBias).unwrap().stored, Stored::Exact(DType::F32));
+    assert_eq!(catalog.layer(78, Operand::DraftInput).unwrap().shape, [6144, 12288]);
+    assert_eq!(catalog.vision().count(), 347);
+    assert_eq!(catalog.tensors.values().filter(|t| matches!(t.role, Role::LoopGate { .. } | Role::LoopGateBias { .. })).count(), 4);
+}
 
+#[test]
+fn what_a_package_holds_wrong_is_named() {
     let refusal = |edit: &dyn Fn(&mut Manifest)| {
-        let mut package = manifest();
+        let mut package = package().fitq2().unwrap().clone();
         edit(&mut package);
         Catalog::from_manifest(cfg(), &package).unwrap_err().to_string()
     };
     let gate = "loop_region_gate_1_1.weight";
     let expert = catalog::expert_tensor(9, 17, Operand::Gate);
-    let to = |name: &str, kind: Kind| { let name = name.to_owned();
-        refusal(&move |p| p.records.get_mut(&name).unwrap().kind = kind.clone()) };
-    let linear = Kind::Linear { marker: 1046, sign_in: "in".into() };
-    assert!(refusal(&|p| { p.records.remove(gate); }).contains(&format!("lacks {gate} (1 tensors missing)")));
+    let shared = catalog::layer_tensor(&cfg(), 9, Operand::Gate);
+    let error = refusal(&|p| { p.records.remove(gate); });
+    assert!(error.contains(&format!("lacks {gate} (1 tensors missing)")), "{error}");
     let error = refusal(&|p| { let extra = p.records[gate].clone(); p.records.insert("loop_region_gate_1_2.weight".into(), extra); });
     assert!(error.contains("loop_region_gate_1_2.weight is not a tensor"), "{error}");
     let error = refusal(&|p| p.records.get_mut(gate).unwrap().shape = vec![6144]);
@@ -202,22 +202,110 @@ fn the_catalog_reads_a_package_and_names_what_is_wrong() {
     let error = refusal(&|p| p.records.get_mut(gate).unwrap().parts.get_mut("data").unwrap().dtype = DType::F16);
     assert!(error.contains(gate) && error.contains("F16"), "{error}");
     // An encoded gate, an unencoded expert, an 8-bit table that isn't the embedding: no program.
-    for (name, kind) in [(gate, linear), (expert.as_str(), Kind::Exact), (catalog::HEAD, Kind::Int8Row)] {
-        let error = to(name, kind);
+    let linear = |marker| Kind::Linear { marker, sign_in: "in".into() };
+    for (name, kind) in [(gate, linear(1046)), (expert.as_str(), Kind::Exact), (catalog::HEAD, Kind::Int8Row)] {
+        let error = refusal(&|p| p.records.get_mut(name).unwrap().kind = kind.clone());
         assert!(error.contains(name) && error.contains("no program"), "{error}");
+    }
+    let error = refusal(&|p| p.records.get_mut(&shared).unwrap().kind = linear(4));
+    assert!(error.contains(&shared) && error.contains("in fq4"), "{error}");
+}
+
+/// Core matrices and the embedding may stay BF16, one by one.
+#[test]
+fn a_matrix_that_stays_bf16_is_no_dense_slice() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = [catalog::EMBEDDING.to_owned(), catalog::HEAD.to_owned(), catalog::layer_tensor(&cfg(), 30, Operand::QB)];
+    write_with(dir.path(), |name| names.iter().any(|n| n == name), |_| {});
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let catalog = Catalog::open(&view).unwrap();
+    for name in &names { assert_eq!(catalog.get(name).unwrap().stored, Stored::Exact(DType::Bf16), "{name}"); }
+    let slices = catalog.dense_slices(&view, 1, AttentionPlacement::Heads).unwrap();
+    assert_eq!(slices.len(), 78 * CORE.len() - 1);
+    assert!(!slices.contains_key("lm_head"));
+}
+
+#[test]
+fn two_cards_split_the_dense_matrices_like_glm_5_3() {
+    let (view, catalog) = (package(), Catalog::open(package()).unwrap());
+    let one = catalog.dense_slices(view, 1, AttentionPlacement::Heads).unwrap();
+    assert_eq!(one.len(), 78 * CORE.len() + 1); // and the head; not the drafter
+    let stem = |leaf: &str| format!("{}30.{leaf}", catalog::LAYERS);
+    for (attention, split) in [(AttentionPlacement::Heads, 2), (AttentionPlacement::Layers, 1)] {
+        let two = catalog.dense_slices(view, 2, attention).unwrap();
+        for (leaf, tp, shape) in [
+            ("self_attn.q_a_proj", 1, [2048, 6144]),
+            ("self_attn.q_b_proj", split, [16384 / split, 2048]),
+            ("self_attn.o_proj", split, [6144, 16384 / split]),
+            ("mlp.shared_experts.gate_proj", 2, [1024, 6144]),
+            ("mlp.shared_experts.up_proj", 2, [1024, 6144]),
+            ("mlp.shared_experts.down_proj", 2, [6144, 1024]),
+        ] {
+            let slice = &two[&stem(leaf)];
+            assert_eq!((slice.tp, slice.shape), (tp, shape), "{leaf} {attention:?}");
+            assert_eq!(slice.bytes.tiles * tp as u64, one[&stem(leaf)].bytes.tiles, "{leaf}");
+        }
+        assert_eq!(two["lm_head"].tp, 1);
+        for rank in 0..2 {
+            let staged = catalog.dense_staging(view, rank, 2, attention).unwrap();
+            assert_eq!(staged.len(), two.len());
+            for part in &staged { assert_eq!(part.matrix_bytes(), two[&part.stem].bytes, "{}", part.stem); }
+        }
     }
 }
 
-/// A layer's matrices may stay BF16 one by one.
 #[test]
-fn core_matrices_and_the_embedding_may_stay_bf16() {
-    let mut package = manifest();
-    let names = [catalog::EMBEDDING.to_owned(), catalog::HEAD.to_owned(), catalog::layer_tensor(&cfg(), 30, Operand::QB)];
-    for name in &names {
-        let record = package.records.get_mut(name).unwrap();
-        record.kind = Kind::Exact;
-        record.parts.get_mut("data").unwrap().dtype = DType::Bf16;
+fn slot_programs_serve_the_experts_of_every_layer() {
+    let (view, catalog) = (package(), Catalog::open(package()).unwrap());
+    let programs = catalog.routed_programs(view).unwrap();
+    assert_eq!(programs.abi(), Fitq2RoutedAbi::Slots);
+    let layer = |layer, world, rank| plan_routed_layer_staging_abi(view, &catalog::routed_prefix(layer), world, rank, 1, 0,
+        true, true, ExpertTileOrder::InputMajor, programs.abi()).unwrap();
+    for rank in 0..4 {
+        let plan = layer(3, 4, rank);
+        assert_eq!((plan.experts, plan.hidden, plan.global_intermediate, plan.local_intermediate), (256, 6144, 2048, 512));
+        assert_eq!((plan.intermediate_start, plan.gated), (rank * 512, true));
+        plan.verify_accounting().unwrap();
     }
-    let opened = Catalog::from_manifest(cfg(), &package).unwrap();
-    for name in &names { assert_eq!(opened.get(name).unwrap().stored, Stored::Exact(DType::Bf16), "{name}"); }
+    let codes: BTreeSet<_> = fitq2_layer_codes(view).unwrap().into_keys().collect();
+    assert_eq!(codes, (3..78).map(catalog::routed_prefix).collect());
+}
+
+/// Every part of the package appears once, the built-in drafter as not used.
+#[test]
+fn the_plan_lists_every_tensor_by_component() {
+    use cuteafd_loader_plan::plan::{family::Family, spec::Component as C, Status};
+    let view = package();
+    let manifest = view.fitq2().unwrap();
+    let parts = crate::plan::GLM54.fitq2_components(view).unwrap();
+    let bytes = |parts: &mut dyn Iterator<Item = &Record>| parts.flat_map(|r| r.parts.values()).map(|p| p.byte_length).sum::<u64>();
+    assert_eq!(parts.iter().map(|p| p.bytes).sum::<u64>(), bytes(&mut manifest.records.values()));
+    let part = |component| parts.iter().find(|part| part.component == component).unwrap();
+    assert_eq!(part(C::RoutedExpert).formats, BTreeMap::from([("FITQ fq3p5".into(), 75 * 384), ("FITQ fq4".into(), 75 * 384)]));
+    assert_eq!(part(C::SpeculatorExpert).formats.values().sum::<usize>(), 768);
+    assert_eq!(part(C::Vision).formats, BTreeMap::from([("BF16".into(), 347)]));
+    assert_eq!(part(C::Vision).bytes, 1_311_815_680);
+    assert_eq!(part(C::Embedding).formats, BTreeMap::from([("int8row".into(), 1)]));
+    for part in &parts {
+        let unused = matches!(part.component, C::Speculator | C::SpeculatorExpert);
+        assert_eq!(part.status == Status::Unused, unused, "{:?}", part.component);
+        assert_eq!(part.rejected, 0);
+    }
+}
+
+/// The registry finds the family for a package, and for the official checkpoint, which it refuses by its format.
+#[test]
+fn a_package_opens_as_glm54_and_the_official_checkpoint_does_not() {
+    let input = PlanInput::open_view_with_families(package(), crate::FAMILIES).unwrap();
+    let family = input.family().unwrap();
+    assert_eq!(family.id(), "glm54");
+    let model = family.open(input.checkpoint()).unwrap();
+    assert_eq!((model.spec().layers.len(), model.spec().vision), (78, true));
+    assert!(model.spec().notes[0].contains("78 physical layers make 106 logical ones"));
+
+    let dir = tempfile::tempdir().unwrap();
+    write_snapshot(dir.path(), &official_config(), &[t("lm_head.weight", "BF16", &[154_880, 6144])], None);
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let error = input.family().unwrap().open(input.checkpoint()).err().unwrap().to_string();
+    assert!(error.contains("BF16") && error.contains("FITQ 2.0 package only"), "{error}");
 }

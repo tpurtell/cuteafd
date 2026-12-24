@@ -2,12 +2,14 @@
 //! Physical part names are opaque and cannot be classified as HF module suffixes.
 //! Families stay fail-closed (inventory-only) until they explicitly opt into
 //! executable native FITQ 2.0 staging via [`super::family::Family::fitq2_executable_plan`].
-use super::{Family, Hint, PlanInput, PlanOptions, PlanReport, RuntimeStatus};
+use super::{
+    spec::Component, ComponentPlan, Family, Hint, Owner, PlanInput, PlanOptions, PlanReport, Rejection, RuntimeStatus, Status,
+};
 use anyhow::{ensure, Context};
 use cuteafd_core::memory_layout::MemoryLayout;
 use cuteafd_loader_io::formats::{
     exl3_contract::{mtp, routed},
-    fitq2::{check_slice, Kind, Manifest, Record},
+    fitq2::{check_slice, slots::code_kind, Kind, Manifest, Record},
 };
 pub use cuteafd_loader_placement::formats::fitq2::{
     DenseProjectionStaging, ExpertTileOrder, Fitq2RoutedAbi, ResidentAccounting, RoutedLayerStaging,
@@ -133,6 +135,74 @@ pub struct ExecutablePlan {
     pub fits: bool,
     pub hints: Vec<Hint>,
     pub deployment: ExecutableDeployment,
+}
+
+/// The name of a code by its program marker, as packages spell it.
+pub fn code_name(marker: u32) -> String {
+    match marker {
+        8 => "plain8".into(),
+        _ => code_kind(marker as usize).map_or_else(|| format!("code {marker}"), str::to_owned),
+    }
+}
+
+/// A tensor that has no program, and the part of the model it belongs to.
+pub struct Refused<'a> {
+    pub component: Component,
+    pub tensor: &'a str,
+    pub reason: &'a str,
+}
+
+/// A package by component, for [`Family::fitq2_components`]. `component` names the part a record belongs to; `unused`
+/// says which parts this build never reads.
+pub fn components<'a>(
+    manifest: &Manifest,
+    component: impl Fn(&str, &Record) -> anyhow::Result<Component>,
+    unused: impl Fn(Component) -> bool,
+    refused: impl IntoIterator<Item = Refused<'a>>,
+) -> anyhow::Result<Vec<ComponentPlan>> {
+    const SHOWN: usize = 3;
+    let mut out = BTreeMap::<Component, ComponentPlan>::new();
+    let mut signs = BTreeSet::new();
+    for (name, record) in manifest.records.iter().filter(|(_, record)| record.kind != Kind::Signs) {
+        let component = component(name, record)?;
+        let plan = out.entry(component).or_insert_with(|| ComponentPlan {
+            component,
+            owner: match component {
+                Component::MappedTable => Owner::HostMapped,
+                Component::RoutedExpert => Owner::SparkSliced,
+                _ => Owner::Rtx,
+            },
+            tensors: 0, bytes: 0, formats: BTreeMap::new(), rejected: 0, rejections: Vec::new(),
+            status: if unused(component) { Status::Unused } else { Status::Planned },
+        });
+        let mut add = |record: &Record| {
+            plan.tensors += record.parts.len();
+            plan.bytes += record.parts.values().map(|part| part.byte_length).sum::<u64>();
+        };
+        add(record);
+        let format = match &record.kind {
+            Kind::Linear { marker, sign_in } | Kind::InputRotated { marker, sign_in } => {
+                if signs.insert(sign_in) { add(&manifest.records[sign_in]); }
+                format!("FITQ {}", code_name(*marker))
+            }
+            Kind::Int8Row => "int8row".into(),
+            Kind::Unused => {
+                plan.status = Status::Unused;
+                "FITQ (not used)".into()
+            }
+            Kind::Exact | Kind::Signs => format!("{:?}", record.parts["data"].dtype).to_uppercase(),
+        };
+        *plan.formats.entry(format).or_default() += 1;
+    }
+    for Refused { component, tensor, reason } in refused {
+        let plan = out.get_mut(&component).context("a refused tensor without a component")?;
+        plan.status = Status::MissingKernel;
+        plan.rejected += 1;
+        if plan.rejections.len() < SHOWN {
+            plan.rejections.push(Rejection { tensor: tensor.to_owned(), reason: reason.to_owned() });
+        }
+    }
+    Ok(out.into_values().collect())
 }
 
 fn add_bytes(total: &mut u64, n: u64) -> anyhow::Result<()> {

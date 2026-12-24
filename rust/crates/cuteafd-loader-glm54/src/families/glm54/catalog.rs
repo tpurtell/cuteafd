@@ -6,8 +6,16 @@
 use super::GlmLoopConfig;
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
+use cuteafd_loader_io::formats::exl3_storage::{core_width, fitq_dense_code};
 use cuteafd_loader_io::formats::fitq2::{Kind, Manifest, Record};
+use cuteafd_loader_io::media::vision_contracts::glm;
+use cuteafd_loader_placement::formats::fitq2::{
+    dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice, Fitq2RoutedPrograms,
+};
+use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
+use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
+use cuteafd_loader_plan::plan::fitq2::code_name;
 use std::collections::BTreeMap;
 
 pub const LAYERS: &str = "model.language_model.layers.";
@@ -15,6 +23,9 @@ pub const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
 pub const FINAL_NORM: &str = "model.language_model.norm.weight";
 pub const HEAD: &str = "lm_head.weight";
 pub const VISION: &str = "model.visual.";
+
+/// Program widths of the dense matrices: `fq6` and `plain8`.
+pub const CORE_WIDTHS: &[usize] = &[6, 8];
 
 /// One tensor of a layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -186,40 +197,6 @@ pub fn role(name: &str) -> Option<Role> {
     Some(Role::Layer { layer, operand })
 }
 
-/// The vision tower, by name without [`VISION`].
-fn vision_tensors(cfg: &GlmLoopConfig) -> Vec<(String, Vec<usize>)> {
-    let v = &cfg.vision;
-    let (h, i, out, proj, head) = (v.hidden, v.intermediate, v.out_hidden, v.projection_intermediate, v.hidden / v.heads);
-    let mut tensors = vec![
-        ("patch_embed.proj.weight".to_owned(), vec![h, v.in_channels, v.temporal_patch, v.patch, v.patch]),
-        ("patch_embed.proj.bias".into(), vec![h]),
-    ];
-    for block in 0..v.depth {
-        for (name, shape) in [
-            ("attn.qkv.weight", vec![3 * h, h]), ("attn.qkv.bias", vec![3 * h]),
-            ("attn.proj.weight", vec![h, h]), ("attn.proj.bias", vec![h]),
-            ("attn.q_norm.weight", vec![head]), ("attn.k_norm.weight", vec![head]),
-            ("mlp.gate_proj.weight", vec![i, h]), ("mlp.gate_proj.bias", vec![i]),
-            ("mlp.up_proj.weight", vec![i, h]), ("mlp.up_proj.bias", vec![i]),
-            ("mlp.down_proj.weight", vec![h, i]), ("mlp.down_proj.bias", vec![h]),
-            ("norm1.weight", vec![h]), ("norm2.weight", vec![h]),
-        ] {
-            tensors.push((format!("blocks.{block}.{name}"), shape));
-        }
-    }
-    for (name, shape) in [
-        ("post_layernorm.weight", vec![h]),
-        ("downsample.weight", vec![out, h, v.spatial_merge, v.spatial_merge]), ("downsample.bias", vec![out]),
-        ("merger.proj.weight", vec![out, out]),
-        ("merger.post_projection_norm.weight", vec![out]), ("merger.post_projection_norm.bias", vec![out]),
-        ("merger.gate_proj.weight", vec![proj, out]), ("merger.up_proj.weight", vec![proj, out]),
-        ("merger.down_proj.weight", vec![out, proj]),
-    ] {
-        tensors.push((name.into(), shape));
-    }
-    tensors
-}
-
 /// Every tensor `config.json` calls for.
 pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
     let mut out = BTreeMap::new();
@@ -281,10 +258,26 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
             }
         }
     }
-    for (name, shape) in vision_tensors(cfg) {
+    for (name, shape) in glm::tensors(cfg.vision.out_hidden) {
         add(format!("{VISION}{name}"), Role::Vision, &shape, Forms::Bf16);
     }
     out
+}
+
+/// How two cards share the dense matrix `stem`, as in GLM-5.3. `None` for a tensor that no FITQ program runs.
+pub fn core_split(stem: &str, attention: AttentionPlacement) -> Option<CoreSplit> {
+    let whole = attention == AttentionPlacement::Layers;
+    match role(&format!("{stem}.weight"))? {
+        Role::Head => Some(CoreSplit::Whole),
+        Role::Layer { operand, .. } => match operand {
+            Operand::QA => Some(CoreSplit::Whole),
+            Operand::QB | Operand::O if whole => Some(CoreSplit::Whole),
+            Operand::QB | Operand::Gate | Operand::Up => Some(CoreSplit::Output),
+            Operand::O | Operand::Down => Some(CoreSplit::Input),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn stored(name: &str, record: &Record, forms: Forms) -> Result<Stored> {
@@ -295,7 +288,12 @@ fn stored(name: &str, record: &Record, forms: Forms) -> Result<Stored> {
             ensure!(*found == unencoded, "{name}: expected {unencoded:?}, found {found:?}");
             Stored::Exact(unencoded)
         }
-        (Kind::Linear { marker, .. }, Forms::Core | Forms::Expert) => Stored::Fitq { code: *marker as usize },
+        (Kind::Linear { marker, .. }, Forms::Core | Forms::Expert) => {
+            let code = *marker as usize;
+            ensure!(forms == Forms::Expert || fitq_dense_code(code) && CORE_WIDTHS.contains(&core_width(code)),
+                "{name}: no GLM-5.4 program runs a dense matrix in {}, only in fq6 and plain8", code_name(*marker));
+            Stored::Fitq { code }
+        }
         (Kind::Int8Row, Forms::Embedding) => Stored::Int8Row,
         (kind, _) => bail!("{name}: GLM-5.4 has no program for this tensor stored as {kind:?}"),
     })
@@ -338,4 +336,31 @@ impl Catalog {
     pub fn vision(&self) -> impl Iterator<Item = (&str, &Tensor)> {
         self.tensors.iter().filter(|(_, t)| t.role == Role::Vision).map(|(name, t)| (name.as_str(), t))
     }
+    fn dense_shapes(&self) -> BTreeMap<String, Vec<usize>> {
+        self.tensors.iter().map(|(name, tensor)| (name.clone(), tensor.shape.clone())).collect()
+    }
+
+    /// What one card holds of each encoded dense matrix, by stem, when `ranks` cards share the model. The drafter is
+    /// left out, and so are the experts.
+    pub fn dense_slices(&self, view: &CheckpointView, ranks: usize, attention: AttentionPlacement)
+        -> Result<BTreeMap<String, DenseSlice>> {
+        dense_slices(view, ranks, &self.dense_shapes(), CORE_WIDTHS, |stem| core_split(stem, attention))
+    }
+
+    /// Where card `rank` of `ranks` reads its part of each encoded dense matrix from.
+    pub fn dense_staging(&self, view: &CheckpointView, rank: usize, ranks: usize, attention: AttentionPlacement)
+        -> Result<Vec<DenseProjectionStaging>> {
+        plan_dense_staging(view, &self.dense_shapes(), CORE_WIDTHS, rank, ranks, |stem| core_split(stem, attention))
+    }
+
+    /// The slot programs that decode every expert. `Fitq2RoutedPrograms::for_family` says whether they are exported.
+    pub fn routed_programs(&self, view: &CheckpointView) -> Result<Fitq2RoutedPrograms> {
+        let codes = fitq2_layer_codes(view)?;
+        Fitq2RoutedPrograms::slots(codes.iter().map(|(layer, codes)| (layer.clone(), codes)), true)
+    }
+}
+
+/// The prefix of a layer's experts, as `plan_routed_layer_staging_abi` takes it.
+pub fn routed_prefix(layer: usize) -> String {
+    format!("{LAYERS}{layer}.mlp")
 }

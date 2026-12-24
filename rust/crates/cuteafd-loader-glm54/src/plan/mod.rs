@@ -1,7 +1,8 @@
 //! The GLM-5.4 family descriptor.
 use crate::families::glm54::{catalog, config, Catalog, GlmLoopConfig, Operand, Role, Tensor};
 use anyhow::{Context, Result};
-use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader_plan::plan::{self, family::*, family_policy::family_policy, spec::*, QuantOperand};
 
 pub struct Glm54;
@@ -91,6 +92,18 @@ impl Family for Glm54 {
             first_expert_layer: cfg.first_moe_layer,
             last_expert_layer: Some(cfg.layers - 1),
         })
+    }
+    fn fitq2_dense_slices(&self, view: &CheckpointView, ranks: usize, attention: AttentionPlacement)
+        -> Result<Option<plan::fitq2::DenseSlices>> {
+        Catalog::open(view)?.dense_slices(view, ranks, attention).map(Some)
+    }
+    fn fitq2_components(&self, view: &CheckpointView) -> Result<Vec<plan::ComponentPlan>> {
+        let catalog = Catalog::open(view)?;
+        let spec = spec(&catalog.cfg);
+        // The built-in drafter is stored and accounted for, but nothing runs it yet (#1216).
+        plan::fitq2::components(view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?,
+            |name, _| Ok(component(catalog.get(name)?.role, &spec).component),
+            |part| matches!(part, Component::Speculator | Component::SpeculatorExpert), [])
     }
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
         // The configuration comes first: it names the format of a checkpoint without a manifest.
