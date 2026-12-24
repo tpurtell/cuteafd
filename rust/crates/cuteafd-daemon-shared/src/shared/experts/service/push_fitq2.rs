@@ -65,6 +65,20 @@ struct Delivery<'a> {
     expected: ExpectedCoverage,
 }
 
+// Opening the source validates the family catalog. GLM-5.4 also fixes
+// both programs, including the staging of INT8 scales, in its routed bank.
+fn check_push(source: &Fitq2SparkSource, programs: RoutedPrograms) -> Result<()> {
+    match source.family {
+        "qwen4_moe" if source.qwen4_catalog.is_some() => {}
+        "glm54" if source.qwen4_catalog.is_none() => ensure!(
+            programs == cuteafd_loader_glm54::families::glm54::routed::PROGRAMS,
+            "GLM-5.4 Spark push requires INT8 prefill and decode"
+        ),
+        family => anyhow::bail!("unsupported FITQ Spark push catalog for {family}"),
+    }
+    Ok(())
+}
+
 fn plan<'a>(
     config: &NativeExpertServiceConfig,
     source: &Fitq2SparkSource,
@@ -73,6 +87,10 @@ fn plan<'a>(
     root: &Path,
     device: i32,
 ) -> Result<Delivery<'a>> {
+    check_push(
+        source,
+        config.fitq_programs.context("missing FITQ push programs")?,
+    )?;
     let selected = config.resident_layers(source.geometry.layers as usize)?;
     let (ep, tp) = source.ep_tp(config.world)?;
     ensure!(
@@ -87,6 +105,7 @@ fn plan<'a>(
     for ((layer, p), residency) in selected.into_iter().zip(layers).zip(&rank.residencies) {
         ensure!(
             p.spark
+                && p.abi == source.abi
                 && p.world == tp
                 && p.rank == config.rank % tp
                 && matches!(residency.layer, cuteafd_loader_placement::V41Exl3Layer::Backbone(id) if id == layer)
@@ -150,11 +169,6 @@ pub(super) fn load<'d>(
         .collect::<Vec<_>>();
     let rank = &prepared.rank_plan;
     let (delivery, credentials) = push::plan_offer(&config.snapshot, stream, |root, host| {
-        // Only Qwen4 currently connects this delivery path at startup.
-        ensure!(
-            source.qwen4_catalog.is_some(),
-            "FITQ Spark push requires Qwen4 MoE with exact routed decode"
-        );
         let workspace = backend::fitq2_workspace(source, config, &prepared)?;
         let delivery = plan(
             config,
@@ -374,6 +388,7 @@ impl Fitq2SparkGroup<'_> {
             "FITQ push requires ordered rank offers with hosts and arenas"
         );
         let source = Fitq2SparkSource::open(self.view, self.family)?;
+        check_push(&source, self.programs)?;
         let snapshot = self.view.snapshot();
         let (root, host) = namespace(snapshot)?;
         ensure!(
@@ -800,5 +815,80 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
         received.err().unwrap().downcast_ref::<PushStartupError>(),
         Some(PushStartupError::Uncommitted(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn glm54_spark_push_checks_physical_selection_and_extent() -> Result<()> {
+    use cuteafd_loader_glm54::families::glm54::{routed::PROGRAMS, testing};
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
+
+    let dir = tempfile::tempdir()?;
+    testing::write_experts(dir.path(), testing::expert_code);
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let source = Fitq2SparkSource::open(&view, "glm54")?;
+    let selected = [3, 25, 77];
+    let tile_order = ExpertTileOrder::N64Major;
+    let mut assignments = Vec::new();
+    let mut offers = Vec::new();
+    for rank in 0..2 {
+        let mut cfg = super::fitq2_service_tests::test_service_config(
+            dir.path().to_owned(),
+            Default::default(),
+            None,
+            2,
+            rank,
+        )?;
+        cfg.selected_layers = Some(selected.to_vec());
+        cfg.fitq_programs = Some(PROGRAMS);
+        let (staged, rp) = source.plan_rank_staging(&cfg, tile_order)?;
+        let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let prepare =
+            |cfg: &NativeExpertServiceConfig| plan(cfg, &source, &layers, &rp, dir.path(), 0);
+        if rank == 0 {
+            assert!(prepare(&cfg).is_err());
+            super::tests::sparknest_namespace(dir.path())?;
+        }
+        let delivery = prepare(&cfg)?;
+        let arena_bytes = delivery.layout.logical_bytes() as u64;
+        assert_eq!(
+            arena_bytes,
+            rp.resident_bytes + delivery.routed.tail_bytes() as u64
+        );
+        assert!(delivery.routed.tail_bytes() > 0);
+        assignments.push(rp.spark_assignment(rank, Default::default())?);
+        offers.push(Offer {
+            rank,
+            host: format!("spark{rank}"),
+            arena_bytes,
+            placement: push_placement(&rp, &layers)?,
+        });
+        cfg.fitq_programs = Some(Policy::Exact.into());
+        assert!(prepare(&cfg).is_err());
+        cfg.fitq_programs = Some(PROGRAMS);
+        cfg.selected_layers = Some(vec![3, 26, 77]);
+        assert!(prepare(&cfg).is_err());
+        cfg.selected_layers = Some(selected.to_vec());
+        cfg.device_budget = rp.resident_bytes as usize - 1;
+        assert!(prepare(&cfg).is_err());
+    }
+    let group = Fitq2SparkGroup {
+        view: &view,
+        family: "glm54",
+        layers: &selected,
+        assignments: &assignments,
+        programs: PROGRAMS,
+        tile_order,
+    };
+    let checked = group.checked(&offers, None)?;
+    for offer in &offers {
+        assert_eq!(checked.arenas[offer.rank], offer.arena_bytes);
+        ExpectedCoverage::from_plan(&checked, offer.rank as u32)?;
+    }
+    offers[1].arena_bytes -= 1;
+    assert!(group.checked(&offers, None).is_err());
+    offers[1].arena_bytes += 1;
+    offers[0].placement[0].fingerprint.push('x');
+    assert!(group.checked(&offers, None).is_err());
     Ok(())
 }
