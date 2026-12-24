@@ -147,9 +147,10 @@ def main():
     cases = []
     for name in names:
         image = transforms["convert_to_rgb"](ImageOps.exif_transpose(Image.open(args.output / name)))
-        for family in ("mimo", "qwen", "glm_flash"):
+        # Match ProcessorConfig::for_family, including QWEN_MAX_IMAGE_TOKENS.
+        for family, max_tokens in (("mimo", 4096), ("qwen", 1024), ("glm_flash", 4096)):
             for low in (False, True):
-                cap = 256 if low else 4096
+                cap = 256 if low else max_tokens
                 patch = 14 if family == "glm_flash" else 16
                 chw = np.asarray(image).transpose(2, 0, 1)
                 if family == "glm_flash":

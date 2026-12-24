@@ -750,17 +750,44 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
 
 
 @torch.inference_mode()
-def replay_expert(bank, expert, weights, *, math, buffers, workspace, means=None):
+def replay_expert(bank, expert, weights, *, math, buffers, workspace, means=None, row_slice=None):
     """The source expert's outputs on its natural rows, for the ordered routed sum. ``means`` (a
-    ``calibrate.DownInputMean``) takes the down_proj input of those rows."""
+    ``calibrate.DownInputMean``) takes the down_proj input of those rows.
+
+    When ``row_slice = (start, stop)`` is given (and ``means`` is None), chunks whose sorted natural row
+    indices fall completely outside ``[start, stop)`` are skipped as ``(None, count)`` markers without GEMMs;
+    every overlapping chunk runs at its exact full ``chunk_rows`` width so BF16 matmul rounding stays
+    bit-identical to unsplit replay."""
     rows, _ = bank.natural(expert)
     if not len(rows):
         return
-    for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
-        activation = math.down_input(chunk, weights, workspace)
-        if means is not None:
-            means.add(expert, activation)
-        yield math.down(activation, weights, workspace)
+    if row_slice is None or means is not None:
+        for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
+            activation = math.down_input(chunk, weights, workspace)
+            if means is not None:
+                means.add(expert, activation)
+            yield math.down(activation, weights, workspace)
+        return
+    row_start, row_stop = row_slice
+    lo_idx = int(torch.searchsorted(rows, row_start, side="left").item())
+    hi_idx = int(torch.searchsorted(rows, row_stop, side="left").item())
+    chunk_size = len(buffers.gather)
+    gather = buffers.native if bank.inputs.dtype == torch.bfloat16 else buffers.gather
+    offset = 0
+    for indices in rows.split(chunk_size):
+        count = len(indices)
+        end = offset + count
+        if end <= lo_idx or offset >= hi_idx:
+            yield (None, count)
+        else:
+            source = gather[:count]
+            torch.index_select(bank.inputs, 0, indices, out=source)
+            chunk = buffers.gather[:count]
+            if gather is not buffers.gather:
+                chunk.copy_(source)
+            activation = math.down_input(chunk, weights, workspace)
+            yield math.down(activation, weights, workspace)
+        offset = end
 
 
 def batch_bytes(width, intermediate, matrices):
@@ -989,7 +1016,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                         buffers, workspace = GatherBuffers.allocate(spec, device), math.workspace(device)
                     for expert, _, weights in results if reducer is not None else ():
                         reducer.add(expert, replay_expert(bank, expert, weights, math=math,
-                                                          buffers=buffers, workspace=workspace, means=means))
+                                                          buffers=buffers, workspace=workspace, means=means,
+                                                          row_slice=None if means is not None else reducer.row_slice))
                         if beside is not None:
                             beside.expert(expert, weights, math=math, buffers=buffers, workspace=workspace)
                     del results

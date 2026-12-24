@@ -161,6 +161,7 @@ class ReadUnit:
     native: bool = False
     keep_original: bool = False  # Copy this expert group into original before fitting it.
     predict: bool = False        # Another read of an expert group, for the choice of its widths only.
+    replay: int = 0              # Extra read pass (>= 1) of an expert group for partitioned routed replay.
 
     @property
     def nbytes(self):
