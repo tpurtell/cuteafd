@@ -89,7 +89,6 @@ impl ServeArgs {
             && self.peers.iter().copied().collect::<std::collections::BTreeSet<_>>().len() == self.peers.len(), "ERNIE duplicate or invalid physical rank");
         ensure!(self.listen.ip().is_loopback() || self.api.api_key_file.is_some(),
             "ERNIE non-loopback serving requires --api-key-file (or use --listen 127.0.0.1:8000)");
-        self.prefill_packing.require_unrestricted("ERNIE")?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu && self.token_io.token_select == SelectPlacement::Device,
             "ERNIE requires GPU embedding and device token selection");
         ensure!(self.prefix.prefix_partial == Toggle::Off,
@@ -237,7 +236,8 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             // scheduler borrows allocating fit/owners and drains before release.
             unsafe { startup::serve_target(&input, request, topology, &worker_args.native_lib,
                 &worker_args.manifest, &mut receive, &worker_stats, worker_args.max_sequences,
-                eos, worker_args.draft_length, worker_args.decode_graphs(), worker_args.decode_graph_buckets, worker_args.decode_share,
+                eos, worker_args.draft_length, worker_args.decode_graphs(), worker_args.decode_graph_buckets,
+                worker_args.prefill_packing, worker_args.decode_share,
                 worker_args.prefix.clone(), worker_args.loop_abort.config(), worker_args.token_io.token_select, |fit| {
                     let served = usize::try_from(context.served(fit.pool_tokens))?;
                     worker_args.prefix.reserve.config(served)?;
@@ -892,6 +892,22 @@ mod tests {
                 vec![], Default::default())?;
             assert_eq!(prefill.unit_rows, rows.parse::<u64>()?);
             assert!(request.drafter && request.graph_reserve.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_exact_packing_keeps_pair_and_spark_prefill_shapes() -> Result<()> {
+        let cfg = cfg()?;
+        for mut shape in [vec!["--split-device", "1"], vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"]] {
+            let plan = |a: &ServeArgs| a.request(&cfg, a.attention.core_view, vec![96 << 30; a.devices().len()],
+                vec![115 << 30; a.peers.len()], Default::default()).map(|(_, prefill)| prefill);
+            let default = args(&shape)?;
+            shape.extend(["--prefill-packing", "exact"]);
+            let exact = args(&shape)?;
+            assert_eq!(default.prefill_packing.unattested_route_cap(), None);
+            assert_eq!(exact.prefill_packing.unattested_route_cap(), Some(0));
+            assert_eq!(plan(&exact)?, plan(&default)?);
         }
         Ok(())
     }

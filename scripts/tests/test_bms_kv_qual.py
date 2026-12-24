@@ -339,9 +339,6 @@ def test_family_registry_matches_repo_family_keys_sh():
     assert mod.resolve_family_spec("glm5_flash").supported_bms == ("i4m",)
     assert mod.resolve_family_spec("ernie55_flash").kv_key == "MLA_KV_CACHE"
     assert mod.resolve_family_spec("ernie55_flash").default_baseline == "i8"
-    # Their serve paths call `prefill_packing.require_unrestricted`: an exact-packing arm never starts.
-    for unrestricted in ("ernie55_flash", "hy4", "hy4_flash", "inkling2_mini"):
-        assert not mod.resolve_family_spec(unrestricted).supports_exact_prefill_packing, unrestricted
     assert mod.resolve_family_spec("kimi_k31").kv_key == "MLA_KV_CACHE"
 
     # Cross-kind and rotated BMS formats must be rejected as candidate formats.
@@ -3649,6 +3646,19 @@ def test_g10_exact_golden_reference_is_an_opt_in_packing_sensitivity_probe(tmp_p
         assert present in ejoined
 
 
+def test_mini_g10_exact_probe_uses_exact_packing_only_for_the_reference(tmp_path: Path):
+    mod = load_module(launch_report=None)
+    cfg = write_sample_config(tmp_path, model_id="org/Inkling-2-Mini", spark_count=0, instance="mini-g10-exact")
+    args = mod.build_parser().parse_args([
+        "--family", "inkling2_mini", "--config", str(cfg), "--wip", "mini-g10",
+        "--stages", "g10-fidelity-memory", "--golden-reference", "exact",
+        "--nonce-seed", "g10-exact", "--output-dir", str(tmp_path / "out"),
+    ])
+    plan = mod.build_bms_qual_plan(args, session_id="g10-exact", env={}, repo_root=ROOT)
+    probes = [a for a in plan.g10_arms if "PREFILL_PACKING=exact" in a.launch_command]
+    assert probes and probes == [a for a in plan.g10_arms if a.arm_id.endswith("-n1-ref")]
+
+
 def test_g10_external_command_without_reference_stays_supported(tmp_path: Path):
     plan = _glmf_g10_dry_run(tmp_path, "--golden-command", "echo {prompt_len}")
     assert plan["golden_reference"] == "command"
@@ -4950,7 +4960,7 @@ def test_mini_g8_mock_flow_requires_four_ready_receipts_and_exact_widths(tmp_pat
     assert all(r["matched"] for r in (c["placement"] for c in result["spec_checks"]))
 
 
-@pytest.mark.parametrize("family", ["minimax_m3", "mimo_v2", "glm5"])
+@pytest.mark.parametrize("family", ["minimax_m3", "mimo_v2", "glm5", "hy4", "hy4_flash", "ernie55_flash"])
 def test_g9_chunk1_ref_preserves_hostcache_prefill_waves(tmp_path: Path, family: str):
     """#493: G9 chunk1-ref must NOT inject PREFILL_WAVES=1 on wave-capable families, so its
     prefill unit_rows and workspace match the hostcache arm (avoiding chunk-boundary and
@@ -4981,7 +4991,7 @@ def test_g9_chunk1_ref_preserves_hostcache_prefill_waves(tmp_path: Path, family:
         assert not any(s.startswith("PREFILL_WAVES=") for s in hc_sets), (
             f"{family} {hc_arm.arm_id} unexpectedly overrode PREFILL_WAVES: {hc_sets}"
         )
-        assert {"SPECULATOR=off", "PREFIX_CACHE_ENTRIES=0", "HOST_CACHE_BYTES=0"} <= set(ref_sets)
+        assert {"SPECULATOR=off", "PREFIX_CACHE_ENTRIES=0", "HOST_CACHE_BYTES=0", "PREFILL_PACKING=exact"} <= set(ref_sets)
 
 
 def test_every_family_default_g8_speculator_is_accepted_by_run_family_sh(tmp_path: Path):
