@@ -1029,6 +1029,7 @@ def test_ties_are_no_close_calls():
 
 def test_a_tie_in_a_real_layer(official, snapshot, tmp_path, monkeypatch, one_thread):
     """All indexer scores equal: passes in the stable order, and not if our tiles take the next equal position."""
+    import shape_invariant
     import torch
     from families.glm54 import check_layers, golden
     load = golden.Family.load_layer
@@ -1059,6 +1060,18 @@ def test_a_tie_in_a_real_layer(official, snapshot, tmp_path, monkeypatch, one_th
         (found,) = row["tipped"]["w0"]
         assert found["tie"] and found["same_scores"] and found["gap"] == 0 and not found["ours_follows"]
         assert row["stable_selection"] is False
+    # Both take the last of the equal positions: no row differs, and still ours is not the stable choice.
+    monkeypatch.setattr(golden.model, "tiled_indexer", indexer)
+    stable = shape_invariant.fixed_index_topk
+
+    def last_equal(scores, slots):
+        width = max(scores.shape[-1], slots)
+        padded = torch.nn.functional.pad(scores, (0, width - scores.shape[-1]), value=-torch.inf)
+        found = stable(padded.flip(-1), slots)
+        return found._replace(indices=(width - 1 - found.indices).sort(dim=-1).values)
+    monkeypatch.setattr(shape_invariant, "fixed_index_topk", last_equal)
+    result = fails([0, 1, 5], "both versions break ties in the same wrong order")
+    assert all(row["tipped"]["w0"] == [] and row["stable_selection"] is False for row in (result[0], result[1], result[3]))
 
 
 def check_taps(family, whole, root, manifest):
