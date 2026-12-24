@@ -68,12 +68,11 @@ pub struct Planned {
 
 /// Checks the package and every program of the launch from their files. `sms` are the SMs of each card.
 pub fn open(args: &EngineArgs, view: &CheckpointView, sms: &[u32]) -> Result<(Launch, PrefillPlan)> {
-    let catalog = Catalog::open(view)?;
-    let catalog = Catalog { cfg: catalog.cfg.clone().with_kv_cache(args.mla_kv_cache), tensors: catalog.tensors };
-    open_catalog(args, view, catalog, sms)
+    open_catalog(args, view, Catalog::open(view)?, sms)
 }
 
 pub(super) fn open_catalog(args: &EngineArgs, view: &CheckpointView, catalog: Catalog, sms: &[u32]) -> Result<(Launch, PrefillPlan)> {
+    let catalog = Catalog { cfg: catalog.cfg.with_kv_cache(args.mla_kv_cache), tensors: catalog.tensors };
     let codebook = fitq_prefill::declared_codebook(&view.config()?);
     args.exl3_prefill.check_checkpoint(&args.snapshot, ID, codebook)?;
     args.exl3_decode.check_checkpoint(&args.snapshot, ID, codebook)?;

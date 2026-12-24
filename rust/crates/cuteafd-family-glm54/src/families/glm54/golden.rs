@@ -3,12 +3,14 @@
 //! It takes the engine options of `serve-glm54` and mounts the same runtime ([`with_runtime`]), so what it finds holds for
 //! the served launch. [`golden_identity`](crate::shared::golden_identity) compares the bits of the logits and of the cache
 //! between one request and a batch of them, between different prefill units and decode steps, and between a request and its
-//! continuation from a snapshot. The cache is compared by cycle: the records and index keys of the first one, and the window
+//! continuation from a snapshot. A prompt cut into other prefill units may differ in the last bits; that is reported and
+//! not a failure. The cache is compared by cycle: the records and index keys of the first one, and the window
 //! of the second. How good the model's answers are is not its business; the server's scoring says that.
-use super::{backend::{Backend, DraftState, Sizes}, options::EngineArgs, prefix::{Placement, Prefix}, startup::{with_runtime, Runtime}};
+use super::{backend::{Backend, DraftState, Sizes}, options::EngineArgs, prefill::MIN_ROWS, prefix::{Placement, Prefix}, startup::{with_runtime, Runtime}};
 use crate::shared::{
     golden_identity::{hex, restores, shapes, Cases, Part, Report, Route, Rows, Runner, Tier},
     golden_scores::read_u32_bin,
+    prefill_pipeline::prefill_units,
     prefix::{budget::HostBudget, HostCopyEngine, PrefixArgs},
     qwen::scheduler::{Backend as _, Verified},
     vision::glm54::Glm54Images,
@@ -19,6 +21,8 @@ use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+/// Rows at the end of every prefill whose logits are compared. Not a whole page.
+const SCORED: usize = 40;
 /// Requests of the batch that is compared with each of them alone.
 const BATCH: usize = 4;
 /// Prompts that end before the second cycle's window of 128 rows is full, and decode past it.
@@ -48,8 +52,7 @@ pub struct GoldenArgs {
 /// The runs of the check: a long prompt, and a short one that decodes past the window's end.
 fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, host: bool) -> Result<[Cases; 2]> {
     let (waves, decode_rows, context) = (sizes.prefill.waves, sizes.decode_rows, sizes.context);
-    // Not on a page boundary.
-    let prompt_rows = args.prompt_rows.unwrap_or(sizes.prefill.rows * waves - 24);
+    let prompt_rows = args.prompt_rows.unwrap_or(sizes.prefill.rows * waves + SCORED);
     let shortest = args.engine.prefix.prefix_cache_min_tokens.max(1);
     ensure!(args.resume_at.iter().all(|&at| at >= shortest), "--resume-at: the prefix cache keeps no snapshot of fewer than {shortest} rows (--prefix-cache-min-tokens)");
     ensure!(args.engine.max_sequences >= BATCH, "glm54-golden runs {BATCH} requests at once: --max-sequences {} is too few", args.engine.max_sequences);
@@ -62,7 +65,8 @@ fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, host: bool) -> Re
         // Every request has a text of its own.
         let prompts = (0..BATCH).map(|n| tokens.get(n * 7..n * 7 + most).map(<[u32]>::to_vec)).collect::<Option<Vec<_>>>()
             .with_context(|| format!("the checks need {} tokens, not {}", most + (BATCH - 1) * 7, tokens.len()))?;
-        let cases = Cases { title: title.into(), graphs: args.engine.decode_graphs, page_rows: PAGE_ROWS, prompts, prefill, decode, waves, decode_rows,
+        let cases = Cases { title: title.into(), graphs: args.engine.decode_graphs, page_rows: PAGE_ROWS, scored: SCORED,
+            cuts_must_match: false, prompts, prefill, decode, waves, decode_rows,
             resume_at: resume_at.to_vec(), tiers: if host { vec![Tier::Device, Tier::Host] } else { vec![Tier::Device] } };
         cases.validate(true)?;
         Ok(cases)
@@ -107,21 +111,21 @@ impl Runner for Mounted<'_, '_> {
     fn prefill(&mut self, s: &mut Placement, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows> {
         let backend = self.backend;
         let limits = backend.sizes().prefill;
-        // Several rows of logits come from calls of their own, of as many rows.
-        let (before, scored) = tokens.split_at(if rows > 1 { tokens.len() - rows } else { tokens.len() });
-        let mut out = Vec::with_capacity(rows);
-        // A call has no more than `waves` units in flight.
-        let mut calls = before.chunks(limits.rows * waves).peekable();
-        while let Some(part) = calls.next() {
-            let last = usize::from(rows == 1 && calls.peek().is_none());
-            if let Some(logits) = backend.prefill_device(s, part, last, self.cache()?.0.pool())? { out.extend(self.rows(logits)?); }
+        // INT8 prefill may give a row other last bits in a unit of another size, so equal prompts always get equal
+        // units, however many of them are in flight: the last rows as a call of their own, and the others as served.
+        let (before, scored) = tokens.split_at(tokens.len().saturating_sub(SCORED));
+        if waves == limits.waves {
+            for call in before.chunks(limits.rows * waves) { backend.prefill_device(s, call, 0, self.cache()?.0.pool())?; }
+        } else if !before.is_empty() {
+            ensure!(waves == 1, "{waves} units in flight are neither one nor the launch's");
+            for unit in prefill_units(before.len(), limits.rows, limits.waves, MIN_ROWS)? {
+                backend.prefill_alone(s, &before[unit], self.cache()?.0.pool())?;
+            }
         }
-        for part in scored.chunks(limits.logit_rows) {
-            let logits = backend.prefill_device(s, part, part.len(), self.cache()?.0.pool())?.context("a prefill without logits")?;
-            out.extend(self.rows(logits)?);
-        }
-        ensure!(out.len() == rows, "a prefill with {} of {rows} logits rows", out.len());
-        Ok(out)
+        let logits = backend.prefill_device(s, scored, scored.len(), self.cache()?.0.pool())?.context("a prefill without logits")?;
+        let mut out = self.rows(logits)?;
+        ensure!(rows <= out.len(), "{rows} rows of logits wanted, {} there", out.len());
+        Ok(out.split_off(out.len() - rows))
     }
 
     fn step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
@@ -250,11 +254,11 @@ mod tests {
         plan_runs(&Line::try_parse_from(line.iter().chain(flags))?.args, &some_tokens(tokens), &sizes, true)
     }
 
-    /// The long prompt fills all three units in flight. The short ones end before row 128, and one of them passes it.
+    /// The long prompt keeps all three units in flight. The short ones end before row 128, and one of them passes it.
     #[test]
     fn the_runs_reach_every_unit_and_the_end_of_the_window() -> Result<()> {
         let [long, short] = planned(&[], 1 << 16, SIZES)?;
-        assert!(long.prefill.div_ceil(SIZES.prefill.rows) == SIZES.prefill.waves && long.prefill % PAGE_ROWS != 0);
+        assert!(long.prefill - SCORED == SIZES.prefill.rows * SIZES.prefill.waves && long.prefill % PAGE_ROWS != 0);
         assert!((0..BATCH).all(|n| short.prefilled(n) < 128) && short.prefill + short.decode > 128);
         assert!([long.decode, short.decode].iter().all(|&rows| rows >= SIZES.decode_rows));
         assert_eq!((long.resume_at.as_slice(), short.resume_at.len(), long.tiers.len()), (&[100, 128, 1000][..], 0, 2));

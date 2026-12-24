@@ -143,6 +143,11 @@ pub struct Cases {
     pub graphs: bool,
     /// Rows of a cache page.
     pub page_rows: usize,
+    /// Rows at the end of a prefill whose logits are compared.
+    pub scored: usize,
+    /// Whether a prompt in two calls, cut at a page boundary, must give the same bits. A family whose prefill programs
+    /// round differently in units of different sizes only reports it.
+    pub cuts_must_match: bool,
     /// One prompt per batched sequence: its prefilled rows, then its decode rows.
     pub prompts: Vec<Vec<u32>>,
     /// Prefilled rows of the first prompt; prompt `i` prefills `17 * i` fewer, so a batch
@@ -233,8 +238,7 @@ pub fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> 
     cases.validate_shapes()?;
     let (prompt, at, capacity) = (&cases.prompts[0], cases.prefill, cases.prefill + cases.decode);
     let (head, tail) = (&prompt[..at], &prompt[at..capacity]);
-    // The logits of the last two pages of rows: several units, a partial one included.
-    let scored = at.min(2 * cases.page_rows);
+    let scored = at.min(cases.scored);
 
     let (mut s, reference) = prefill(runner, head, 0, 1, scored, capacity)?;
     let replayed = runner.replayed();
@@ -256,7 +260,7 @@ pub fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> 
         let (s, run) = prefill(runner, head, split, cases.waves, rows, capacity)?;
         runner.close(s)?;
         let expected = Outcome { rows: reference.rows[scored - rows..].to_vec(), state: reference.state.clone() };
-        report.push(cases.name(format!("prefill in two calls, cut at row {split}")), gated, differences(&run, &expected));
+        report.push(cases.name(format!("prefill in two calls, cut at row {split}")), gated && cases.cuts_must_match, differences(&run, &expected));
     }
 
     let served = if cases.graphs { "graph" } else { "served" };

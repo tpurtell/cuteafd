@@ -7264,8 +7264,7 @@ def test_spark_hosts_without_numbered_spark_host_keys_updates_available_sparks(t
 
 def _glm54_config() -> dict:
     fixtures = json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/launch-families.json").read_text())
-    config = next(case["config"] for case in fixtures if case["config"].get("model_type") == "glm_loop")
-    return {**config, "quantization_config": {"quant_method": "exl3", "bits": 4, "codebook": "fitq"}}
+    return next(case["config"] for case in fixtures if case["config"].get("model_type") == "glm_loop")
 
 
 def _glm54_launch(tmp_path, keys, **kwargs):

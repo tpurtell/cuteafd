@@ -216,6 +216,16 @@ impl<'a, M> Backend<'a, M> {
 
     /// Prefills one sequence, or several in one unit, and advances them.
     fn prefill(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool) -> Result<()> {
+        self.prefill_within(sequences, logit_rows, taps, pool, &self.sizes.prefill)
+    }
+
+    /// Prefills the next rows of a sequence as one unit with nothing else in flight.
+    pub(super) fn prefill_alone(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool) -> Result<()> {
+        self.prefill_within(&mut [(placement, tokens)], 0, Vec::new(), pool, &prefill::Limits { waves: 1, ..self.sizes.prefill })
+    }
+
+    fn prefill_within(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool,
+        limits: &prefill::Limits) -> Result<()> {
         for (placement, tokens) in sequences.iter() { check_append(placement, tokens.len(), pool)?; }
         self.guarded(|host| {
             let mut first = 0;
@@ -229,7 +239,7 @@ impl<'a, M> Backend<'a, M> {
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
             if let Some(pair) = host.pair() { pair.start_checks(false)?; }
             prefill::run(&mut Units { engine: &self.engine, host, rows: &rows }, &self.engine.lists.prefill,
-                &mut self.window.borrow_mut(), &spans, &self.sizes.prefill, logit_rows)?;
+                &mut self.window.borrow_mut(), &spans, limits, logit_rows)?;
             host.pair().map_or(Ok(()), |pair| pair.finish_span())
         })?;
         for (placement, tokens) in sequences { placement.len += tokens.len(); }

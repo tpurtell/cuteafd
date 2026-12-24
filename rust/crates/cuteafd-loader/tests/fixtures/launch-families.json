@@ -6670,7 +6670,7 @@
   "line": null
  },
  {
-  "name": "GLM 5.4, the released config",
+  "name": "GLM 5.4, FITQ 2.0",
   "config": {
    "architectures": [
     "GlmLoopForConditionalGeneration"
@@ -7009,6 +7009,12 @@
     "rms_norm_eps": 1e-05,
     "spatial_merge_size": 2,
     "temporal_patch_size": 2
+   },
+   "quantization_config": {
+    "quant_method": "fitq",
+    "version": "2.0",
+    "tile_order": "input_major",
+    "manifest": "fitq2.json"
    }
   },
   "line": "glm54 glm_loop 3 77"

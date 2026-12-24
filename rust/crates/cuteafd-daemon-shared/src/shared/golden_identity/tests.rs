@@ -141,7 +141,7 @@ impl Runner for Host {
 
 fn cases() -> Cases {
     let prompt = |seed: u32| (0..1400u32).map(|i| (i * 2_654_435 + seed * 977) % 157_184).collect::<Vec<_>>();
-    Cases { title: String::new(), graphs: true, page_rows: PAGE_ROWS, prompts: (0..4).map(prompt).collect(), prefill: 1000, decode: 64, waves: 3, decode_rows: 64,
+    Cases { title: String::new(), graphs: true, page_rows: PAGE_ROWS, scored: 2 * PAGE_ROWS, cuts_must_match: true, prompts: (0..4).map(prompt).collect(), prefill: 1000, decode: 64, waves: 3, decode_rows: 64,
         resume_at: vec![1000, 1024], tiers: vec![Tier::Device, Tier::Host] }
 }
 
@@ -296,6 +296,9 @@ fn a_launch_without_graphs_runs_the_other_checks() -> Result<()> {
     assert!(report.failed().is_empty(), "{:?}", report.failed());
     assert_eq!(report.outputs.len(), 8);
     assert!(report.checks.iter().all(|check| !check.name.contains("graph")));
+    let mut unequal = Report::new("test");
+    shapes(&mut Host::new(Fault::Calls), &Cases { cuts_must_match: false, ..cases() }, &mut unequal)?;
+    assert!(unequal.failed().is_empty() && unequal.checks.iter().any(|check| !check.pass && check.name.contains("two calls")));
     assert_eq!(plain(Fault::Eager)?.failed(), ["1000 rows: eager decode equals served decode",
         "1000 rows: eager decode at 64 rows per step equals served decode", "96 rows: eager decode equals served decode",
         "96 rows: eager decode at 64 rows per step equals served decode"]);

@@ -132,7 +132,9 @@ fn cases(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &Prefix
         .map(|w| w.tokens[..rows].to_vec()).collect::<Vec<_>>();
     ensure!(prompts.len() == count, "the Ling reference has {} windows of {rows} tokens, the checks read {count}",
         prompts.len());
-    let cases = Cases { title: String::new(), graphs: resolved.decode_graphs, page_rows: PAGE_ROWS, prompts, prefill: args.prompt_rows, decode, waves: usize::try_from(resolved.prefill.waves)?,
+    let cases = Cases { title: String::new(), graphs: resolved.decode_graphs, page_rows: PAGE_ROWS,
+        // The last two pages of rows: several units, a partial one included.
+        scored: 2 * PAGE_ROWS, cuts_must_match: true, prompts, prefill: args.prompt_rows, decode, waves: usize::try_from(resolved.prefill.waves)?,
         decode_rows: decode, resume_at: args.resume_at.clone(),
         tiers: if prefix.host_cache_bytes.enabled() { vec![Tier::Device, Tier::Host] } else { vec![Tier::Device] } };
     ensure!(!args.identity || cases.prefilled(count - 1) > 2 * PAGE_ROWS, "--prompt-rows {} is under three pages for every prompt",

@@ -90,6 +90,20 @@ struct Cli {
                     options.head_split = true;
                     placement = ExpertPlacement::from_spark_ranks(6);
                 }
+                "glm54" => {
+                    use cuteafd_loader_glm54::families::glm54::{testing as package, Catalog};
+                    package::write_experts(dir.path(), |_| "fq3");
+                    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(dir.path(),
+                        cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+                    let catalog = Catalog::open(&view)?;
+                    let programs = dir.path().join("programs");
+                    std::fs::create_dir(&programs)?;
+                    options.workspace_manifest = Some(package::install(&programs, &catalog.cfg, catalog.routed_programs(&view)?, |_| 1 << 20));
+                    options.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES];
+                    options.context_tokens = 32768;
+                    options.glm5_drafter_disabled = true;
+                    placement = ExpertPlacement::from_spark_ranks(2);
+                }
                 "muse_glimmer" => {
                     testing::write_muse_glimmer_fixture(dir.path())?;
                     options.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES];
@@ -165,7 +179,7 @@ struct Cli {
             }
             covered.insert(adapter.id());
         }
-        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "mimo_v2", "muse_glimmer", "muse_spark", "qwen4", "qwen4_moe"]));
+        assert_eq!(covered, std::collections::BTreeSet::from(["glm54", "glm5_flash", "mimo_v2", "muse_glimmer", "muse_spark", "qwen4", "qwen4_moe"]));
         assert!(!cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41.media_cache_headroom());
         Ok(())
     }
