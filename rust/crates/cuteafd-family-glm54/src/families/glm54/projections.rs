@@ -85,6 +85,14 @@ impl<'a> Projections<'a> {
             .map(|(id, owner)| Owner::device(id, gpu, owner.raw_buffer())).collect()
     }
 
+    /// Fills what the launches keep between their steps. Nothing of it outlives a matrix.
+    #[cfg(test)]
+    pub(super) fn poison(&self, device: Device<'_>, value: u8) -> Result<()> {
+        let scratch = self.scratch.iter().flat_map(|scratch| scratch._owners.values());
+        scratch.map(|owner| owner.buffer).chain(self.joined.iter().map(|owner| owner.buffer))
+            .try_for_each(|buffer| super::engine::poison(device, buffer, value))
+    }
+
     /// `gate` and `up` of `layer`: two products of the same input, in one launch if the build has one for decode.
     ///
     /// # Safety

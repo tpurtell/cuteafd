@@ -1,7 +1,7 @@
 //! A small GLM-5.4 with random weights on one card, compared with the reference of #1211 after every logical layer.
 //! The kernels run at their real widths; the experts are a stand-in that both sides compute.
 use super::{
-    engine::{Engine, ExpertCall, Part, Plan, StepHost},
+    engine::{poison, Engine, ExpertCall, Part, Plan, StepHost},
     memory::row_bytes,
     schedule::{Buf, Op},
     tables::Span,
@@ -331,12 +331,7 @@ impl Model<'_> {
         let mut first: Option<Run> = None;
         for (slot, steps) in [(1usize, vec![(1usize, 1usize); DECODE]), (2, vec![(DECODE, DECODE)]),
             (3, vec![(17, 5), (64, 30), (2, 1), (1, 1), (33, 20), (7, 7)])] {
-            let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
-            for start in (0..split).step_by(UNIT) {
-                let rows = start..split.min(start + UNIT);
-                let (states, _) = self.step(slot, start, &tokens[rows.clone()], rows.len(), true, prompt)?;
-                for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
-            }
+            let mut run = self.prefilled(slot, split, prompt)?;
             let mut at = split;
             for (rows, keep) in steps {
                 // Rejected rows hold other tokens, as a wrong draft does.
@@ -351,7 +346,50 @@ impl Model<'_> {
             for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "slot {slot} differs from single rows before layer {boundary}"); }
             ensure!(run.logits == plain.logits, "slot {slot} has other logits");
         }
-        first.context("no run")
+        let plain = first.context("no run")?;
+        self.misses_what_is_not_stored(&plain, prompt)?;
+        Ok(plain)
+    }
+
+    /// The first `split` rows in units, in a slot and work buffers without anything of an earlier run.
+    fn prefilled(&mut self, slot: usize, split: usize, prompt: &Prompt) -> Result<Run> {
+        self.engine.poison(poisoned())?;
+        self.window.release(slot)?;
+        let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
+        for start in (0..split).step_by(UNIT) {
+            let rows = start..split.min(start + UNIT);
+            let (states, _) = self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
+        }
+        Ok(run)
+    }
+
+    /// The comparison with `plain` fails if rows of the prompt are not in a cache: records, window rows or index keys. What
+    /// nobody stores or copies there is what [`Engine::poison`] has left.
+    fn misses_what_is_not_stored(&mut self, plain: &Run, prompt: &Prompt) -> Result<()> {
+        let split = prompt.tokens.len() - DECODE;
+        for what in ["records", "window rows", "index keys"] {
+            self.prefilled(2, split, prompt)?;
+            self.engine.drain()?;
+            for gpu in &self.engine.gpus {
+                let (cache, looped) = (&gpu.cache, gpu.cache.layout.looped.start);
+                let rows = match what {
+                    "records" => cache.bank(1)?,
+                    "index keys" => cache.index_bank(1)?,
+                    _ => {
+                        let bank = cache.bank(looped)?;
+                        let window = cache.layout.window_ids().start as usize * cache.layout.page_bytes;
+                        view(bank, window, bank.bytes - window)?
+                    }
+                };
+                poison(gpu.stream.device, rows, poisoned())?;
+            }
+            let (_, logits) = self.step(2, split, &prompt.tokens[split..], DECODE, false, prompt)?;
+            let missed = logits != plain.logits;
+            println!("without the {what} of one layer: {}", if missed { "noticed" } else { "NOT noticed" });
+            ensure!(missed || rehearsal(), "nobody misses the {what}");
+        }
+        Ok(())
     }
 
     /// One card only: the same rows, with every logical layer started from the reference's state. Errors by boundary.
@@ -446,6 +484,10 @@ fn var(key: &str) -> Result<String> { std::env::var(key).with_context(|| format!
 
 /// Everything runs, but on a stand-in for the cards whose kernels compute nothing.
 fn rehearsal() -> bool { std::env::var_os("CUTEAFD_GLM54_REHEARSE").is_some() }
+
+/// What memory holds that nobody has written: large numbers in every format. The stand-in's kernels write nothing, and a zero
+/// is an expert that exists.
+fn poisoned() -> u8 { if rehearsal() { 0 } else { 0x5a } }
 
 /// The library with its cards, or the stand-in for a rehearsal.
 fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrary)> {
@@ -608,12 +650,18 @@ fn every_encoded_matrix_matches_its_values() -> Result<()> {
                 let x = from_bf16(&bytes[..CHECKED * k * 2]);
                 let wanted = x.chunks_exact(k).flat_map(|x| weight.chunks_exact(k).map(move |w| w.iter().zip(x).map(|(w, x)| f64::from(*w) * f64::from(*x)).sum::<f64>() as f32)).collect::<Vec<_>>();
                 for (step, prefill, rows) in [("prefill", true, ROWS), ("decode", false, DECODE)] {
-                    engine.project(layer, matrix, prefill, rows, input.buffer, output.buffer)?;
+                    // The step before and an earlier engine have had the same results in this memory.
+                    poison(device, output.buffer, poisoned())?;
+                    let result = || {
+                        let (mut found, mut error) = (vec![0; CHECKED * n * 2], Error::default());
+                        engine.lead().stream.copy_d2h(&mut found, view(output.buffer, 0, CHECKED * n * 2)?)?;
+                        error.add(&from_bf16(&found), &wanted, n);
+                        Ok::<_, anyhow::Error>(error)
+                    };
+                    ensure!(!(result()?.all() < LIMIT), "{matrix:?}: the result is there before the launch");
+                    engine.project(layer, matrix, prefill, rows, input.buffer, output.buffer, poisoned())?;
                     engine.drain()?;
-                    let mut found = vec![0; CHECKED * n * 2];
-                    engine.lead().stream.copy_d2h(&mut found, view(output.buffer, 0, CHECKED * n * 2)?)?;
-                    let mut error = Error::default();
-                    error.add(&from_bf16(&found), &wanted, n);
+                    let error = result()?;
                     println!("{form}, layer {layer} {matrix:?} [{n}, {k}], {what}, {step}: {:.5} {:.5}", error.all(), error.worst);
                     if !(error.all() < LIMIT) { faults.push(format!("{form}, layer {layer} {matrix:?}, {what}, {step}: error {}", error.all())); }
                 }
@@ -671,6 +719,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
     let total = prompt.tokens.len();
 
     // Each layer from the reference's state.
+    model.engine.poison(poisoned())?;
     for start in (0..total).step_by(UNIT) {
         model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut check, false)?;
     }
@@ -688,7 +737,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
         std::fs::create_dir_all(&folder_of_it)?;
         let mut planted = Check::open(folder, folder_of_it)?;
         planted.mistakes.retain(|(name, _)| name == SHIFTED);
-        model.engine.drain()?;
+        model.engine.poison(poisoned())?;
         model.window.release(0)?;
         for start in (0..total).step_by(UNIT) {
             model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut planted, true)?;
