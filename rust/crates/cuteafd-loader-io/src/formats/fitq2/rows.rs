@@ -158,6 +158,16 @@ fn write_row(row: usize, values: impl Iterator<Item = f32>, out: &mut [u8]) -> R
     Ok(())
 }
 
+fn int8_scale(name: &str, row: usize, bytes: &[u8]) -> Result<f32> {
+    let scale = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
+    ensure!(scale.is_finite() && scale != 0.0, "{name}: the scale of row {row} is {scale}");
+    Ok(scale)
+}
+
+fn write_int8(row: usize, scale: f32, bytes: &[u8], out: &mut [u8]) -> Result<()> {
+    write_row(row, bytes.iter().map(|u| scale * (f32::from(*u) - 128.0)), out)
+}
+
 #[derive(Debug)]
 enum Form {
     Int8Row { u8: u64, scales: Vec<f32> },
@@ -177,6 +187,20 @@ pub struct Bf16Rows {
 }
 
 impl Bf16Rows {
+    /// Decode a delivered block using the mounted reader's scale checks and BF16 rounding.
+    /// Both input slices cover exactly this row range. No decoded scale table is needed.
+    pub fn decode_int8_block(name: &str, rows: Range<usize>, cols: usize, scales: &[u8],
+        packed: &[u8], out: &mut [u8]) -> Result<()> {
+        ensure!((1..=DECODE_ROWS).contains(&rows.len()) && cols > 0
+            && scales.len() == 2 * rows.len() && rows.len().checked_mul(cols) == Some(packed.len())
+            && packed.len().checked_mul(2) == Some(out.len()), "{name}: invalid int8row block");
+        for (row, ((scale, bytes), dst)) in rows.zip(scales.chunks_exact(2)
+            .zip(packed.chunks_exact(cols)).zip(out.chunks_exact_mut(cols * 2))) {
+            write_int8(row, int8_scale(name, row, scale)?, bytes, dst)?;
+        }
+        Ok(())
+    }
+
     /// Open the record `name`, a [`Kind::Int8Row`] or [`Kind::InputRotated`] matrix.
     pub fn open(snapshot: &Path, manifest: &Manifest, name: &str) -> Result<Self> {
         let record = manifest.records.get(name).with_context(|| format!("missing FITQ tensor {name}"))?;
@@ -193,10 +217,10 @@ impl Bf16Rows {
         let file = open(record)?;
         let form = match &record.kind {
             Kind::Int8Row => {
-                let scales: Vec<f32> = read(&file, &part(record, "scale")?)?.chunks_exact(2)
-                    .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect();
-                if let Some(row) = scales.iter().position(|s| !s.is_finite() || *s == 0.0) {
-                    bail!("{name}: the scale of row {row} is {}", scales[row]);
+                let raw = read(&file, &part(record, "scale")?)?;
+                let mut scales = Vec::with_capacity(rows);
+                for (row, bytes) in raw.chunks_exact(2).enumerate() {
+                    scales.push(int8_scale(name, row, bytes)?);
                 }
                 Form::Int8Row { u8: part(record, "u8")?.byte_offset, scales }
             }
@@ -284,7 +308,7 @@ impl Bf16Rows {
                 let bytes = read_u8(*u8)?;
                 let scaled = rows.zip(&scales[range]).zip(bytes.chunks_exact(cols));
                 for (((row, scale), bytes), out) in scaled.zip(out.chunks_exact_mut(cols * 2)) {
-                    write_row(row, bytes.iter().map(|u| scale * (f32::from(*u) - 128.0)), out)?;
+                    write_int8(row, *scale, bytes, out)?;
                 }
             }
             Form::Plain8 { u8, s_row, flips } => {
