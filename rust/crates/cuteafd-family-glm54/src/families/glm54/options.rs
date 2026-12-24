@@ -18,8 +18,6 @@ use cuteafd_loader_plan::{draft_representation, plan::{decode_rows::{DecodeRowsR
 use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(Debug, Clone, clap::Args)]
-// Off until a test has shown that a conversation restored from there goes on with the same tokens. As the launcher and the planner.
-#[command(mut_arg("host_cache_bytes", |arg| arg.default_value("0")))]
 pub struct EngineArgs {
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,

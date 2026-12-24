@@ -1447,11 +1447,11 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     resolve_kv_config(args, family, cfg)?;
     // Other families default to on. GLM-5.4 does not before a run with real weights has shown the gain.
     if family == "glm54" && !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
-    if matches!(family, "nemochonk" | "glm54")
+    if family == "nemochonk"
         && !args.explicit_settings.contains("host_cache_bytes")
         && get("HOST_CACHE_BYTES").is_none()
     {
-        // Match run-family.sh and the servers. Explicit auto opts into local retention.
+        // Match run-family.sh and serve-nemochonk. Explicit auto opts into local retention.
         args.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(0);
     }
     if family == "inkling2" {
@@ -3207,9 +3207,9 @@ mod tests {
     }
 
     #[test]
-    fn host_cache_is_off_by_default_like_the_servers_and_respects_explicit_auto() {
+    fn nemochonk_host_cache_matches_serve_default_and_respects_explicit_auto() {
         use crate::shared::prefix::HostBudget;
-        for family in ["nemochonk", "glm54"] { for (setting, explicit, want) in [
+        for (setting, explicit, want) in [
             (None, false, HostBudget::Bytes(0)),
             (Some("auto"), false, HostBudget::Auto),
             (Some("768MiB"), false, HostBudget::Bytes(768 << 20)),
@@ -3222,9 +3222,9 @@ mod tests {
             }
             let cfg = setting.into_iter().map(|s| ("HOST_CACHE_BYTES".into(), s.into())).collect();
             resolve_config(&mut request, &cfg).unwrap();
-            resolve_family_config(&mut request, family, &cfg).unwrap();
-            assert_eq!(request.host_cache_bytes, want, "{family}");
-        } }
+            resolve_family_config(&mut request, "nemochonk", &cfg).unwrap();
+            assert_eq!(request.host_cache_bytes, want);
+        }
     }
 
     #[test]

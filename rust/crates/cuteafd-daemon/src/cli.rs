@@ -1361,7 +1361,7 @@ mod tests {
         };
         assert_eq!((plan.host_cache_bytes, default("plan")), (HostBudget::DEFAULT, HostBudget::DEFAULT));
         for (family, serve, _) in crate::commands::family::FAMILIES {
-            let expected = if matches!(*serve, "serve-nemochonk" | "serve-glm54") { HostBudget::Bytes(0) } else { plan.host_cache_bytes };
+            let expected = if *serve == "serve-nemochonk" { HostBudget::Bytes(0) } else { plan.host_cache_bytes };
             assert_eq!(default(serve), expected, "{family}: {serve} and plan resolve different host tiers");
         }
     }

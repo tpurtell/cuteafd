@@ -7286,7 +7286,7 @@ def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, 
     assert "GLM-5.4-DFlash2" in _kv_flag(serve, "--draft")
     assert "CUTEAFD_EXL3_DECODE=int8" in serve.replace("\\", ""), "the server gets what the plan made of auto"
     assert _kv_flag(serve, "--prefix-point-boundaries") == "2"
-    assert _kv_flag(serve, "--host-cache-bytes") == _kv_flag(plan, "--host-cache-bytes") == "0"
+    assert _kv_flag(serve, "--host-cache-bytes") == _kv_flag(plan, "--host-cache-bytes") == "auto"
     assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
     assert "--decode-rows" not in serve, "64 rows are the default of both"
     assert _kv_flag(serve, "--peers").count(",") == sparks - 1
