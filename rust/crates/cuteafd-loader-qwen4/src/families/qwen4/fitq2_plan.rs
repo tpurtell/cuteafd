@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     families::qwen4::{
-        core::expected as keep_list_expected,
+        core::{expected as keep_list_expected, COMPACT_CORE_WIDTHS},
         core_admission::stem_layer,
         decode_capacity,
         draft_prefix::ParsedDrafter,
@@ -1402,6 +1402,39 @@ fn build_routed_layer_staging_from_indexed(
 }
 
 impl Qwen4Fitq2StagingPlan {
+    /// Whole-layer keep-list placement shared by mounted staging and push admission.
+    pub fn dense_by_owner(
+        view: &CheckpointView,
+        catalog: &Qwen4Fitq2Catalog,
+        topology: &Qwen4Fitq2Topology,
+        split_cut: Option<usize>,
+    ) -> Result<(Vec<DenseProjectionStaging>, Vec<Vec<DenseProjectionStaging>>)> {
+        ensure!(FITQ2_RTX_WORLDS.contains(&topology.rtx_ranks)
+            && topology.total_layers == catalog.geometry.layers, "invalid FITQ dense topology");
+        let owners = topology.layer_owners(split_cut)?;
+        let expected_dense = keep_list_expected(&catalog.geometry);
+        let all_dense =
+            plan_dense_staging(view, &expected_dense, COMPACT_CORE_WIDTHS, 0, 1, |_| Some(CoreSplit::Whole))?;
+        ensure!(
+            all_dense.len() == catalog.core_projections.len(),
+            "FITQ 2.0 dense staging projection count ({}) differs from catalog ({})",
+            all_dense.len(),
+            catalog.core_projections.len()
+        );
+        let mut rtx_dense: Vec<Vec<DenseProjectionStaging>> = vec![Vec::new(); topology.rtx_ranks];
+        for proj in &all_dense {
+            let owner = match stem_layer(&proj.stem) {
+                Some(layer) => owners[layer],
+                None => {
+                    ensure!(proj.stem == "lm_head", "unexpected non-layer dense stem {}", proj.stem);
+                    0
+                }
+            };
+            rtx_dense[owner].push(proj.clone());
+        }
+        Ok((all_dense, rtx_dense))
+    }
+
     /// Build the complete `#1061` staging plan (exact, dense, routed, and `ResidentAccounting`)
     /// for `catalog` and `topology`.
     pub fn build(
@@ -1452,26 +1485,7 @@ impl Qwen4Fitq2StagingPlan {
 
         // 2. Dense keep-list projections via `#1061` `plan_dense_staging` (`CoreSplit::Whole`),
         //    partitioned by owning RTX rank.
-        let expected_dense = keep_list_expected(&catalog.geometry);
-        let all_dense =
-            plan_dense_staging(view, &expected_dense, &[6, 8], 0, 1, |_| Some(CoreSplit::Whole))?;
-        ensure!(
-            all_dense.len() == catalog.core_projections.len(),
-            "FITQ 2.0 dense staging projection count ({}) differs from catalog ({})",
-            all_dense.len(),
-            catalog.core_projections.len()
-        );
-        let mut rtx_dense: Vec<Vec<DenseProjectionStaging>> = vec![Vec::new(); topology.rtx_ranks];
-        for proj in &all_dense {
-            let owner = match stem_layer(&proj.stem) {
-                Some(layer) => owners[layer],
-                None => {
-                    ensure!(proj.stem == "lm_head", "unexpected non-layer dense stem {}", proj.stem);
-                    0
-                }
-            };
-            rtx_dense[owner].push(proj.clone());
-        }
+        let (all_dense, rtx_dense) = Self::dense_by_owner(view, catalog, topology, split_cut)?;
 
         // 3. Index routed records once and build per-rank `#1061` `RoutedLayerStaging` descriptors.
         let routed_index = index_routed_records(manifest, catalog.geometry.layers)?;

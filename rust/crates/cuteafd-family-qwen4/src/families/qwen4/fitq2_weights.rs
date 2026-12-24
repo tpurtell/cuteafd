@@ -8,6 +8,9 @@
 //! views using bounded transient scratch (`peak_transient_bytes <= planned`), zero
 //! whole-projection host `Vec`s, zero resident overhead, and zero double-staging.
 
+#[path = "fitq2_dense_push.rs"]
+pub mod dense_push;
+
 use super::weights::{
     Qwen4Head, Qwen4Layer, Qwen4Weights, SplitWeights, COMPACT_PROJECTIONS, PREFIX,
 };
