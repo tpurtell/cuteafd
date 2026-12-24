@@ -48,7 +48,7 @@ MUSE_GLIMMER_RELEASES = (
     'meta-models/Muse-Glimmer-1.5-30B',
     'wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6',
 )
-PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
+PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm54='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', muse_glimmer='MUSE_GLIMMER', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
@@ -57,7 +57,7 @@ PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
 # independent still towers). MiMo's ABI-1 tower and V4.1's own tower need none.
-VISION_ATTENTION_FAMILIES = {'qwen4', 'qwen4_moe', 'glm5_flash', 'muse_spark', 'muse_glimmer', 'mistral_large4',
+VISION_ATTENTION_FAMILIES = {'qwen4', 'qwen4_moe', 'glm5_flash', 'glm54', 'muse_spark', 'muse_glimmer', 'mistral_large4',
                              'minimax_m3', 'kimi_k3', 'inkling2', 'inkling2_mini', 'step5', 'hy4_flash', 'hy4',
                              'nemochonk'}
 NATIVE_FAMILY_TOKENS = {'deepseek', 'glm', 'glmf', 'mimo', 'mimof', 'mimop', 'qwen', 'qwen4', 'step', 'step5'}
@@ -623,11 +623,11 @@ def kimi_pmul_scope(values):
 _FITQ2_MANIFEST = 'fitq_manifest.json'
 _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
-_FITQ2_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk', 'hy4_flash'})
+_FITQ2_FAMILIES = frozenset({'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 # The families whose loader binds the FITQ 2.0 slot packages (#1053, #1106).
 # Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes have the same).
-_FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
+_FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'glm54': 'glm', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
                           'hy4_flash': 'hy4f'}
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
 _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'hy4_flash': 'Hy4-flash'}
@@ -872,7 +872,7 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
     """Return independent target and optional RTX draft package suffixes."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
-            f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE, NemoChonk and Hy4-flash only, not {family}'
+            f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk and Hy4-flash only, not {family}'
         )
     if 'EXPERT_CODEBOOK' in values:
         raise ValueError(
@@ -989,6 +989,9 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                 if family in _FITQ2_DENSE_CODE_FAMILIES and not routed and code not in dense_codes:
                     raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
                                      f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
+                if family == 'glm54' and not routed and code != 'fq6':
+                    raise ValueError(f'GLM-5.4 core linear {name} in {manifest_path} has code {code!r}, and GLM-5.4 '
+                                     'has core programs for fq6 and plain8 only')
         if not routed:
             continue
         if kind != 'packed':
@@ -1011,11 +1014,16 @@ def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
     unknown = sorted(code for code in routed_codes if code not in _FITQ2_ROUTED_MARKERS)
     if unknown:
         raise ValueError(f'unsupported FITQ 2.0 routed expert code(s) {unknown} in {manifest_path}')
+    if family == 'glm54' and routed_codes & {'fq5', 'fq5p5'}:
+        raise ValueError(f'FITQ 2.0 manifest {manifest_path} has routed experts in {sorted(routed_codes & {"fq5", "fq5p5"})}, '
+                         "and GLM-5.4's experts run in INT8 only, which has no decode for fq5 and fq5p5")
     markers = {_FITQ2_ROUTED_MARKERS[code] for code in routed_codes}
     # As fitq2_routed_abi in cuteafd-loader-placement: a pair package serves every layer, or the slot package of
     # the smallest class that holds every code does (#1053).
     pairs = [_FITQ2_UNIFORM_PAIRS[code] for code in markers if code in _FITQ2_UNIFORM_PAIRS] if len(markers) == 1 else [
         pair for pair in registry.FITQ_NATIVE_TAGS if set(pair) == markers]
+    if _FITQ2_SLOT_GEOMETRIES.get(family) in registry.FITQ_SLOT_ONLY_GEOMETRIES:
+        pairs = []
     if pairs:
         tag = registry.FITQ_NATIVE_TAGS[pairs[0]]
     else:
@@ -1122,7 +1130,7 @@ def family_scopes(cards, config_reader):
         )
         if is_fitq2_card and family not in (_FITQ2_FAMILIES | _FITQ2_DENSE_FAMILIES):
             raise ValueError(
-                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE, NemoChonk, Hy4-flash and Muse-Glimmer only, '
+                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Muse-Glimmer only, '
                 f'not {family}'
             )
         if family == 'qwen3_5':
@@ -1240,6 +1248,17 @@ def family_scopes(cards, config_reader):
                 scopes.add('hy4f:exl3-k45-mul1')
                 if count:
                     counts.add(f"hy4f={count}")
+        if family == 'glm54':
+            # GLM-5.3's coordinator programs, and slot packages of the FITQ 2.0 experts.
+            env['CUTEAFD_WIP_' + PROGRAM_SWITCHES[family] + '_AOT'] = 'ON'
+            if not is_fitq2_card:
+                raise ValueError('GLM-5.4 runs FITQ 2.0 checkpoints only')
+            native, _ = fitq2_native_scopes(family, values)
+            scopes.add('glm' + native)
+            if count:
+                if count not in (2, 4):
+                    raise ValueError(f'GLM-5.4 Spark experts need 2 or 4 Sparks, not {count}')
+                counts.add(f'glm:fitq={count}')
         if family == 'hy4':
             env['CUTEAFD_WIP_HY4_AOT'] = 'ON'
             suffix = exl3_codebook_suffix(family, values)
@@ -1510,7 +1529,7 @@ def config_scopes(values):
         resolved['SPARK_COUNT'] = str(sum(bool(values.get(f'SPARK_{i}_HOST')) for i in range(8)))
     card = dict(family=family, name='', config=None)
     scopes = family_scopes([card], lambda _: resolved)
-    if family in ('glm5', 'glm5_flash'):
+    if family in ('glm5', 'glm54', 'glm5_flash'):
         scopes['CUTEAFD_WIP_CONTEXT_SPLIT_AOT'] = 'ON'
     return family, scopes
 

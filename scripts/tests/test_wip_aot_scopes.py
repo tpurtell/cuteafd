@@ -633,6 +633,67 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
             wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
 
 
+def _glm54_snapshot(root: Path, routed_codes: tuple[str, ...], **changes) -> Path:
+    """GLM-5.4 package: the layout of the GLM 5.3 Flash one, 6144 wide, with ``kv_a`` left in BF16."""
+    snap = _write_fitq2_snapshot(root, family="glm5_flash", routed_codes=routed_codes, **changes)
+    config = json.loads((snap / "config.json").read_text(encoding="utf-8"))
+    config["model_type"] = "glm_loop"
+    config["text_config"].update(model_type="glm_loop_text", hidden_size=6144, num_nextn_predict_layers=1)
+    (snap / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    path = snap / "fitq_manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for record in manifest["tensors"].values():
+        record["shape"] = [6144 if d == 4096 else d for d in record["shape"]]
+    name = "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight"
+    manifest["tensors"][name] = {"kind": "exact", "layer": 0, "role": "core", "shape": [576, 6144], "shard": 0,
+                                 "parts": {"data": name}}
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return snap
+
+
+def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, monkeypatch) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_glm54", SCRIPT)
+    fitq_aot = _load_module("fitq_aot_registry_glm54", ROOT / "python/tools/lib/_fitq_aot.py")
+
+    def scopes(snap, sparks=0, **values):
+        resolved = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(sparks), **values}
+        return wip.family_scopes([{"family": "glm54", "resolved_values": resolved}], None)
+
+    # A pair or a single code, which other families run on pair programs, takes the smallest slot class too. The
+    # built-in drafter (layer 2 of this fixture) adds no package.
+    for i, (codes, slot_class) in enumerate(((("fq2", "fq3"), "M"), (("fq2",), "L"), (("fq4", "fq6"), "H"),
+                                             (("fq3", "fq4", "fq4p5", "fq6"), "H"))):
+        snap = _glm54_snapshot(tmp_path / str(i), codes, mtp_code="fq5p5")
+        package = f"glm:exl3-k{fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[slot_class]]}-fitq"
+        for sparks in (0, 2, 4):
+            env = scopes(snap, sparks)
+            assert env["CUTEAFD_WIP_GLM_AOT"] == env["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
+            assert env["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == package, codes
+            assert env["CUTEAFD_WIP_EXPERT_FAMILIES"] == (package if sparks else "")
+            assert env["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (f"glm:fitq={sparks}" if sparks else "")
+        assert wip.exl3_spark_layouts(package, 4) == [f"tp4-rank{r}/m1" for r in range(4)]
+        for sparks in (1, 3, 8):
+            with pytest.raises(ValueError, match=f"GLM-5.4 Spark experts need 2 or 4 Sparks, not {sparks}"):
+                scopes(snap, sparks)
+    assert "CUTEAFD_WIP_VISION_ATTENTION_AOT" not in scopes(snap, VISION="off")
+
+    for code in ("fq5", "fq5p5"):
+        snap = _glm54_snapshot(tmp_path / f"expert-{code}", ("fq4", code))
+        with pytest.raises(ValueError, match=f"routed experts in .*'{code}'.*INT8 only"):
+            scopes(snap)
+    # Naming a core code for the build adds no GLM-5.4 program.
+    monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq4;fq5")
+    for code in ("fq4", "fq5"):
+        snap = _glm54_snapshot(tmp_path / f"core-{code}", ("fq4",), core_code=code)
+        with pytest.raises(ValueError, match=f"GLM-5.4 core linear .* has code '{code}'.* fq6 and plain8 only"):
+            scopes(snap)
+    official = tmp_path / "official"
+    official.mkdir()
+    (official / "config.json").write_text(json.dumps({"model_type": "glm_loop", "text_config": {"hidden_size": 6144}}))
+    with pytest.raises(ValueError, match="GLM-5.4 runs FITQ 2.0 checkpoints only"):
+        scopes(official)
+
+
 def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) -> None:
     """slots.rs lists the codes with a routed kernel body. A code added there needs its scope entry here."""
     wip = _load_module("wip_aot_scopes_fitq2_slot_codes", SCRIPT)
@@ -1093,7 +1154,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
 
     # 7. Unsupported families fail closed for FITQ 2.0 (never silently degrade to fp8/mxfp8/exl3).
     for bad_family in ("glm5", "deepseek_v41", "deepseek_v4", "mimo_v2", "qwen4", "step5", "inkling2", "ergo", "ernie55_flash", "qwen3_5", "lfm3"):
-        with pytest.raises(ValueError, match="GLM 5.3 Flash, Qwen4 MoE, NemoChonk, Hy4-flash and Muse-Glimmer only"):
+        with pytest.raises(ValueError, match="GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Muse-Glimmer only"):
             wip.family_scopes(
                 [{"family": bad_family, "resolved_values": {"MODEL_ID": str(valid), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],
                 None,
