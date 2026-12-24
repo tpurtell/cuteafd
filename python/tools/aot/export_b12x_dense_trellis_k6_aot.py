@@ -1122,6 +1122,10 @@ FITQ_A8_DECODE_MAX_ROWS = 64
 # The dense families whose engine binds them; every family with dense INT8 decode programs ships by default (#1221).
 FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f", "glm54")
 FITQ_A8_DECODE_DEFAULT_FAMILIES = FITQ_A8_DECODE_FAMILIES
+# An input step resets the arrival counters of one matrix, the widest with its input, and only that matrix's program takes
+# the routes that use them. Families are served in this order, those of one group together: a wider matrix of a later one
+# leaves the programs of the earlier ones as they are. A new family gets a group of its own at the end (#1258).
+A8_DECODE_COUNTER_ORDER = (("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f"), ("glm54",))
 # Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
 # add "qwen4moe" once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views, and
 # "nemochonk" once NemoChonk bucketed decode graphs wire live-row step headers (part 2 of #1148).
@@ -1336,11 +1340,9 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
     cores += [(item, book) for (name, book, bits), row in policies.items() if (book, bits) in extra
               for item in [(name, row["input_features"], row["output_features"], row["sharded_side"], bits)]
               if (_key(item), book) in needed]
-    # An input step resets the arrival counters of one matrix, the widest with its input, and only that matrix's program
-    # may use them. Where another family reads the same input width, GLM-5.4 leaves them to that family's widest: its
-    # own wider ones would change that family's program and the size of its input step's scratch.
     owners = {}
-    for reserved in (_a8_decode_keys(tuple(f for f in active if f != "glm54"), extra), needed):
+    for group in A8_DECODE_COUNTER_ORDER:
+        reserved = _a8_decode_keys(tuple(f for f in active if f in group), extra)
         widest = {}
         for item, book in cores:
             if (_key(item), book) in reserved:

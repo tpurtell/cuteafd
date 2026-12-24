@@ -999,8 +999,9 @@ def test_a_build_of_all_families_has_the_int8_decode_programs_of_each(monkeypatc
         assert matrices == set().union(*(own for own, _ in alone.values()))
 
 
-def test_glm54_changes_no_int8_decode_program_of_another_family(monkeypatch):
-    """The widest matrix with an input owns its arrival counters, and GLM-5.4 has wider ones than other families."""
+def test_a_later_family_changes_no_int8_decode_program_of_the_earlier_ones(monkeypatch):
+    """The widest matrix with an input owns its arrival counters, so a new family with a wider one could move another
+    family's program to other routes, in every build that has both (#1258)."""
     module = _fitq_exporter(monkeypatch, True, a8=True)
     caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
     caps.require_fitq_a8_decode = lambda: None
@@ -1017,16 +1018,24 @@ def test_glm54_changes_no_int8_decode_program_of_another_family(monkeypatch):
         module["add_fitq_a8_decode"](work := [], {"row_policies": module["row_policies"](families)}, families)
         return {stem: params for _, stem, _, params, _ in work}
 
-    others = ("glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
-    for families in (others, *((family,) for family in others)):
-        without, both = decode(families), decode((*families, "glm54"))
-        assert without and without.items() <= both.items(), families
-        # One owner for every input step, of the size that the step was compiled for.
-        for stem, step in both.items():
-            if "input_features" in step and "output_features" in step and "counter_owner" not in step and "glm54" not in stem:
-                owners = {p["output_features"] for p in both.values() if p.get("counter_owner") and "output_features" in p
-                          and (p["input_features"], p["codebook"]) == (step["input_features"], step["codebook"])}
-                assert owners == {step["output_features"]}, stem
+    order = module["A8_DECODE_COUNTER_ORDER"]
+    assert order[0] == ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f"), "a new family has a group of its own at the end"
+    assert sorted(sum(order, ())) == sorted(module["FITQ_A8_DECODE_FAMILIES"])
+    for n in range(1, len(order)):
+        earlier, later = sum(order[:n], ()), sum(order[n:], ())
+        for families in (earlier, *((family,) for family in earlier)):
+            without, both = decode(families), decode((*families, *later))
+            assert without and without.items() <= both.items(), families
+            # In front of them in the build, a later family may give a shared matrix its name, and nothing else.
+            programs = lambda work: {json.dumps(params, sort_keys=True) for params in work.values()}
+            assert programs(without) <= programs(decode((*later, *families))), families
+            # Every input step has one owner, of the size that the step was compiled for.
+            steps = [p for p in both.values() if "codebook" in p and not {"bits", "output_widths"} & p.keys()]
+            owners = [p for p in both.values() if p.get("counter_owner")]
+            for step in steps:
+                widths = {p.get("output_features") or sum(p["output_widths"]) for p in owners
+                          if (p["input_features"], p["codebook"]) == (step["input_features"], step["codebook"])}
+                assert step["output_features"] in widths, step
     # Alone, GLM-5.4 has the counters of its own widest matrices.
     alone = decode(("glm54",))
     assert alone["trellis_input_k8192_fitq_q4k6_a8_decode"]["output_features"] == 6144
