@@ -30,9 +30,9 @@ def exporter():
     patch.undo()
 
 
-def worklist(exporter, geometry, *, live="", split="on", decode_rows=64):
+def worklist(exporter, geometry, *extra, live="", split="on", decode_rows=64):
     argv = ["export", "--output-dir", "/nonexistent", "--geometry", geometry, "--context-split", split,
-            "--decode-rows", str(decode_rows), "--prefill-rows", "4096", *(["--live-rows", live] if live else [])]
+            "--decode-rows", str(decode_rows), "--prefill-rows", "4096", *(["--live-rows", live] if live else []), *extra]
     patch = pytest.MonkeyPatch()
     patch.setattr(sys, "argv", argv)
     try:
@@ -119,6 +119,27 @@ def test_every_decode_program_has_a_live_twin(exporter):
         assert entries[name] == {**entries[name.removesuffix("_live")], "live_rows": True}
     for shape in ("k6144_n576", "k2048_n4096", "k6144_n160", "k6144_n2048", "k8192_n6144_f32"):
         assert f"draft_bf16_{shape}" in entries and f"draft_bf16_{shape}_live" in entries, shape
+
+
+def test_the_build_has_every_core_program_without_glm53(exporter):
+    """The arguments of a build with CUTEAFD_ENABLE_GLM54_AOT alone (native/cmake/shared/dsv4_programs.cmake)."""
+    _, work = worklist(exporter, "glm54,glm54_tp2,dense_trellis_k6,expert_reply", "--dense-trellis-families", "glm54",
+                       "--fitq-a8-decode", "--fitq-a8-decode-families", "glm54", live="glm54")
+    entries = [f"{family}_{suffix}" for family, suffix, *_ in work]
+    assert len(entries) == len(set(entries))
+    core = {name.removeprefix("dense_trellis_k6_trellis_") for name in entries if name.startswith("dense_trellis_k6_trellis_glm")}
+    assert core and all(name.startswith("glm54_") for name in core)
+    assert not [name for name in entries if re.match(r"glm_|glm2_|glmf", name)]
+    # Whole, a shared gate or up has the shape of q_a and runs its programs.
+    halves = {"q_b", "o", "dense_gate_up", "dense_down", "shared_down"}
+    for shape in {"q_a", "shared_gate_up_tp2"} | halves | {f"{shape}_tp2" for shape in halves}:
+        for code in ("fitq_q4k6", "fitq_plain8_k8"):
+            assert {f"glm54_{shape}_{code}{form}" for form in ("", "_a8", "_a8_decode", "_a8_decode_live")} <= core, shape
+    for code in ("fitq_q4k6", "fitq_plain8_k8"):
+        assert f"glm54_lm_head_{code}" in core
+        for stack in ("dense_gate_up_stack", "shared_gate_up_stack"):
+            for cards in ("", "_tp2"):
+                assert {f"glm54_{stack}{cards}_{code}_a8_decode{live}" for live in ("", "_live")} <= core
 
 
 def test_one_card_builds_leave_out_the_two_card_programs(exporter):

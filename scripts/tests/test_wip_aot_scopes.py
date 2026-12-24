@@ -667,7 +667,8 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
         package = f"glm:exl3-k{fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[slot_class]]}-fitq"
         for sparks in (0, 2, 4):
             env = scopes(snap, sparks)
-            assert {env[f"CUTEAFD_WIP_{key}_AOT"] for key in ("GLM", "GLM54", "VISION_ATTENTION")} == {"ON"}
+            assert {env[f"CUTEAFD_WIP_{key}_AOT"] for key in ("GLM54", "VISION_ATTENTION")} == {"ON"}
+            assert "CUTEAFD_WIP_GLM_AOT" not in env
             assert env["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == package, codes
             assert env["CUTEAFD_WIP_EXPERT_FAMILIES"] == (package if sparks else "")
             assert env["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (f"glm:fitq={sparks}" if sparks else "")

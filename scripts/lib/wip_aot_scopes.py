@@ -48,7 +48,7 @@ MUSE_GLIMMER_RELEASES = (
     'meta-models/Muse-Glimmer-1.5-30B',
     'wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6',
 )
-PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm54='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
+PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm54='GLM54', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', muse_glimmer='MUSE_GLIMMER', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
@@ -1249,8 +1249,8 @@ def family_scopes(cards, config_reader):
                 if count:
                     counts.add(f"hy4f={count}")
         if family == 'glm54':
-            # GLM-5.3's coordinator programs, GLM-5.4's own, and slot packages of the FITQ 2.0 experts.
-            env['CUTEAFD_WIP_GLM_AOT'] = env['CUTEAFD_WIP_GLM54_AOT'] = 'ON'
+            # Its coordinator programs, and slot packages of the FITQ 2.0 experts.
+            env['CUTEAFD_WIP_GLM54_AOT'] = 'ON'
             if not is_fitq2_card:
                 raise ValueError('GLM-5.4 runs FITQ 2.0 checkpoints only')
             native, _ = fitq2_native_scopes(family, values)

@@ -2275,7 +2275,7 @@ def test_glm54_has_int8_programs_for_every_matrix_and_leaves_glm_alone(monkeypat
 
 
 @pytest.mark.skipif(not (shutil.which("cmake") and shutil.which("ninja")), reason="requires CMake and Ninja")
-def test_the_glm54_switch_alone_adds_its_programs_to_a_glm_build(tmp_path):
+def test_the_glm54_switch_adds_its_core_programs_with_or_without_glm(tmp_path):
     """The INT8 decode default names glm54, and only the switch builds it."""
     block, = re.findall(r"^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n",
                         (ROOT / "native/CMakeLists.txt").read_text(), flags=re.S | re.M)
@@ -2305,7 +2305,7 @@ include("{ROOT / 'native/cmake/shared/dsv4_programs.cmake'}")
 
     assert arguments("glm", "CUTEAFD_ENABLE_GLM_AOT") == (["glm"], [])
     assert arguments("glm54", "CUTEAFD_ENABLE_GLM_AOT", "CUTEAFD_ENABLE_GLM54_AOT") == (["glm", "glm54"], ["glm54"])
-    assert "needs CUTEAFD_ENABLE_GLM_AOT" in arguments("alone", "CUTEAFD_ENABLE_GLM54_AOT")
+    assert arguments("alone", "CUTEAFD_ENABLE_GLM54_AOT") == (["glm54"], ["glm54"])
 
 
 @pytest.mark.parametrize("families", [("glmf",), ("hy4f", "glmf", "qwen4moe", "nemochonk")])
