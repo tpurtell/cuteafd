@@ -55,9 +55,9 @@ Two things have to be there before the first start:
 
 1. The second checkpoint with the FP8 Engram tables and the vision tower. The launcher names the exact
    revision and the download command if it is missing.
-2. A build with the package's expert programs. Release images have none for this package: the programs with
-   a 5.5-bit expert code (`q3k5p5`) are only built on request. `wip.sh` reads the package's codes and
-   chooses the programs itself; leave out `--role coordinator` for a layout with Sparks:
+2. A build newer than v9.0.0. Regular builds of `dev` have the package's expert programs. Until the next
+   release, build a slot; `wip.sh` reads the package's codes and chooses the programs itself. Leave out
+   `--role coordinator` for a layout with Sparks:
 
 ```bash
 ./wip.sh --slot SLOT --role coordinator --config examples/configs/hy4-flash-fitq2-4bpw-min.config

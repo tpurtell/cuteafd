@@ -42,7 +42,7 @@ def _exl3(package, geometry, args, output):
     # This image ships the toolkit assembler, with no second copy in Triton.
     knobs.nvidia.ptxas = "/usr/local/cuda/bin/ptxas"
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis, mixed_trellis4
-    from export_b12x_exl3_aot import export
+    from export_b12x_exl3_aot import export, export_slots
 
     with ExitStack() as stack:
         # These are runtime LUTs. Retain their values on CPU throughout export.
@@ -51,8 +51,11 @@ def _exl3(package, geometry, args, output):
             stack.enter_context(patch.object(module, "_trellis256_execution_lut",
                 lambda device, codebook, fn=original: fn(torch.device("cpu"), codebook)))
         for profile, rows, suffix, width, experts, topk, dtype, bits, kwargs in exl3_variants(package, geometry, args):
-            export(output / profile / f"m{rows}{suffix}", width, experts, rows, bits,
-                   kwargs.pop("routing", "auto"), topk, dtype, **kwargs)
+            target = output / profile / f"m{rows}{suffix}"
+            if "slot_class" in kwargs:
+                export_slots(target, width, experts, rows, topk=topk, output_dtype=dtype, **kwargs)
+            else:
+                export(target, width, experts, rows, bits, kwargs.pop("routing", "auto"), topk, dtype, **kwargs)
     return {path.relative_to(output).as_posix(): path.read_bytes()
             for path in output.rglob("v41_exl3*.json")}
 
@@ -68,11 +71,18 @@ def exl3_variants(package, geometry, args):
     decode = "--fitq-a8-decode" in args
     if q_a8 and not package.fitq_q(codebook, bits):
         raise ValueError("--fitq-q-a8 requires a FITQ Q pair")
-    if decode and (codebook != "fitq" or geometry not in package.FITQ_A8_DECODE_GEOMETRIES
-                   or bits not in package.FITQ_A8_DECODE_PAIRS):
-        raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair")
+    slot_class = package.fitq_slot_class(codebook, bits)
+    if decode and not (package.fitq_slot_a8_decode(geometry, slot_class) if slot_class else
+                       codebook == "fitq" and geometry in package.FITQ_A8_DECODE_GEOMETRIES
+                       and bits in package.FITQ_A8_DECODE_PAIRS):
+        raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair or slot class")
     compute = (12, 0)
     for profile, width, experts, topk, dtype, _ in package.profiles_for_role(role, geometry):
+        if slot_class:
+            for rows, schedule, options in package.slot_exports(
+                    geometry, role, width, slot_class, capacities, a8_decode=decode):
+                yield (profile, rows, f"-{schedule}" if schedule else "", width, experts, topk, dtype, bits, options)
+            continue
         for rows in capacities:
             options = dict(compile_only=True, hidden=package.GEOMETRIES[geometry][0])
             if codebook != "mcg":

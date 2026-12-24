@@ -898,9 +898,12 @@ def _export_exl3(extra, output, compute=None):
     if q_a8 and not fitq_q:
         raise ValueError("--fitq-q-a8 requires a FITQ Q pair")
     a8_decode = "--fitq-a8-decode" in extra
-    if a8_decode and (role != "coordinator" or compact or codebook != "fitq"
-                      or geometry not in package.FITQ_A8_DECODE_GEOMETRIES or bits not in package.FITQ_A8_DECODE_PAIRS):
-        raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair")
+    # A baseline package that predates the FITQ 2.0 slot packages (#1053) has no selector.
+    slot_class = package.fitq_slot_class(codebook, bits) if hasattr(package, "fitq_slot_class") else None
+    if a8_decode and (role != "coordinator" or compact or not (
+            package.fitq_slot_a8_decode(geometry, slot_class) if slot_class else
+            codebook == "fitq" and geometry in package.FITQ_A8_DECODE_GEOMETRIES and bits in package.FITQ_A8_DECODE_PAIRS)):
+        raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair or slot class")
     if compact:
         if len(bits) != 2:
             raise ValueError("compact companions require two-tier Spark exports")
@@ -914,6 +917,14 @@ def _export_exl3(extra, output, compute=None):
         package.check_mul1_a8_qualification(geometry, role, codebook, bits, capacities)
         if compute != (12, 0) or compact:
             raise ValueError("MUL1 A8 qualification requires canonical SM120 profiles")
+    if slot_class:
+        from export_b12x_exl3_aot import export_slots
+        for profile, width, experts, topk, dtype, _ in profiles:
+            for rows, schedule, options in package.slot_exports(
+                    geometry, role, width, slot_class, capacities, a8_decode=a8_decode):
+                recorded_construction(export_slots, output / profile / (f"m{rows}" + (f"-{schedule}" if schedule else "")),
+                                      width, experts, rows, topk=topk, output_dtype=dtype, **options)
+        return
     schedule_params = inspect.signature(package.default_decode_schedule).parameters
     schedule_kwargs = {k: v for k, v in dict(codebook=codebook, compute=compute).items() if k in schedule_params}
     for profile, width, experts, topk, dtype, _ in profiles:
