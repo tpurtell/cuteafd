@@ -91,7 +91,7 @@ fn check<const N: usize>(view: &CheckpointView, catalog: &Catalog, programs: &Pa
     push_fitq2_dense::check_dense_landing(
         view,
         group.layouts(),
-        group.contract(&|view, rank| group.selection(view, rank)),
+        group.contract(&|view, rank, projections| group.selection(view, rank, projections)),
         budgets,
         |rank, projections| {
             let card = &launch.dense.cards[rank];
