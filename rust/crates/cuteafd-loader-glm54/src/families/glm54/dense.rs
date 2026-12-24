@@ -34,7 +34,9 @@ pub struct DenseCard {
     pub scratch: Option<ProjectionScratchLayout>,
     /// Scratch of the encoded LM head. Card 0 only.
     pub head_scratch: Option<ProjectionScratchLayout>,
-    /// `gate` and `up` of one stacked INT8 decode launch, side by side.
+    /// The gates, by the names of their matrices, that INT8 decode runs in one launch with `up`.
+    pub stacks: BTreeMap<String, A8StackKey>,
+    /// `gate` and `up` of such a launch, side by side.
     pub joined_bytes: usize,
 }
 
@@ -43,8 +45,6 @@ pub struct DenseCore {
     pub cards: Vec<DenseCard>,
     /// Every program of the dense matrices.
     pub programs: BTreeSet<String>,
-    /// The LM head is a BF16 matrix, which runs through cuBLAS.
-    pub blas_head: bool,
 }
 
 /// The indexer's key projection and head weights lie one behind the other, as one matrix of 128 + 32 outputs. This is
@@ -121,14 +121,14 @@ fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: Dens
 }
 
 /// Pairs of `gate` and `up` in one code, which INT8 decode runs in one launch.
-fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeSet<A8StackKey>> {
+fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, A8StackKey>> {
     let by_stem: BTreeMap<&str, &DenseProjectionStaging> = staging.iter().map(|s| (s.stem.as_str(), s)).collect();
-    let mut out = BTreeSet::new();
+    let mut out = BTreeMap::new();
     for (stem, gate) in &by_stem {
         let Some(up) = stem.strip_suffix("gate_proj").and_then(|prefix| by_stem.get(format!("{prefix}up_proj").as_str())) else { continue };
         if gate.marker != up.marker || gate.sign_in_record != up.sign_in_record { continue; }
         let (k, n, _, width, book) = key(gate);
-        out.insert(A8StackKey::new(k, vec![n, up.local_shape[0]], width, book).with_context(|| format!("{stem}: invalid stack"))?);
+        out.insert(stem.to_string(), A8StackKey::new(k, vec![n, up.local_shape[0]], width, book).with_context(|| format!("{stem}: invalid stack"))?);
     }
     Ok(out)
 }
@@ -139,7 +139,7 @@ impl DenseCore {
         -> Result<Self> {
         let gpus = shape.gpus;
         validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
-        let mut out = Self { cards: Vec::new(), programs: BTreeSet::new(), blas_head: false };
+        let mut out = Self { cards: Vec::new(), programs: BTreeSet::new() };
         let mut found = BTreeMap::<Key, Result<ProjectionScratchLayout, String>>::new();
         // By tensor, however many cards share it.
         let mut refused = BTreeMap::<String, String>::new();
@@ -176,15 +176,17 @@ impl DenseCore {
                     (scratch @ None, Ok(layout)) => *scratch = Some(layout.clone()),
                 }
             }
-            let mut joined_bytes = 0;
+            let (mut stacked, mut joined_bytes) = (BTreeMap::new(), 0);
             if let Some(scratch) = scratch.as_mut().filter(|_| precision.decode.dense()) {
-                for stack in stacks(&staging)? {
+                let stacks = stacks(&staging)?;
+                for stack in stacks.values().collect::<BTreeSet<_>>() {
                     let rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
                     // Without a stacked program the two matrices run one after the other.
-                    let Some(bundle) = package_a8_stack(programs, &stack, rows)? else { continue };
+                    let Some(bundle) = package_a8_stack(programs, stack, rows)? else { continue };
                     scratch.cover_a8_decode_stack(rows, stack.output(), bundle.scratch)?;
                     joined_bytes = joined_bytes.max(shape.decode_rows * stack.output() * 2);
                     out.programs.extend(bundle.programs);
+                    stacked.extend(stacks.iter().filter(|(_, key)| *key == stack).map(|(stem, key)| (stem.clone(), key.clone())));
                 }
             }
             let mut regions: Vec<(String, usize)> = staging.iter().flat_map(DenseProjectionStaging::arena_regions).collect();
@@ -203,7 +205,8 @@ impl DenseCore {
                     Err(error) => { refused.insert(name.clone(), format!("(BF16 K{k} N{n}): {error}")); }
                 };
                 match tensor.role {
-                    Role::Head => out.blas_head = true,
+                    // The library multiplies it row by row, without a program of the manifest.
+                    Role::Head => {}
                     Role::Layer { operand: Operand::KvB, .. } => {
                         let cfg = &catalog.cfg;
                         let head = cfg.qk_nope_head_dim + cfg.v_head_dim;
@@ -235,7 +238,7 @@ impl DenseCore {
             regions.push(("cos_sin".into(), shape.context * catalog.cfg.qk_rope_head_dim * 4));
             out.cards.push(DenseCard {
                 arena: WeightArenaLayout::new(format!("glm54.weights.{gpu}"), regions)?,
-                staging, scratch, head_scratch, joined_bytes,
+                staging, scratch, head_scratch, stacks: stacked, joined_bytes,
             });
         }
         if let Some((tensor, reason)) = refused.first_key_value() {

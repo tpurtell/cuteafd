@@ -10,6 +10,7 @@ FAMILIES = {
     "v41": ("v41", "v41_dspark"),
     "glm": ("glm", "glm2", "glm_stage", "glm2_stage", "exlr8"),
     "glmf": ("glmf", "glmf2", "glmf_stage", "glmf2_stage", "exlr8_glmf"),
+    "glm54": ("glm54", "glm54_tp2"),
     "mimo": ("mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2"),
     "qwen": ("qwen4", "qwen42", "qwen35", "qwen38", "qwen4moe"),
     "step5": ("step5", "step52"),

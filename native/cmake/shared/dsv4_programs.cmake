@@ -1,7 +1,8 @@
 # Coordinator programs (SM120): b12x.integration.cuteafd exports launched
 # through the generic table in shared/src/dsv4_programs.cc. DeepSeek V4
 # (CUTEAFD_ENABLE_DSV4_AOT, CUTEAFD_DSV4_GEOMETRY), GLM 5.x
-# (CUTEAFD_ENABLE_GLM_AOT, geometry "glm") and MiMo V2 Flash
+# (CUTEAFD_ENABLE_GLM_AOT, geometry "glm"), GLM 5.4
+# (CUTEAFD_ENABLE_GLM54_AOT, geometries "glm54" and "glm54_tp2") and MiMo V2 Flash
 # (CUTEAFD_ENABLE_MIMO_AOT, geometries CUTEAFD_MIMO_GEOMETRIES: "mimo", V2.6 Pro "mimop") and GLM 5.3 Flash
 # (CUTEAFD_ENABLE_GLMF_AOT, geometry "glmf") and Qwen 3.8 Flash Next
 # (CUTEAFD_ENABLE_QWEN4_AOT, geometry "qwen4") share one table and manifest.
@@ -15,7 +16,7 @@ if(CUTEAFD_PMUL_AOT_DIR AND CUTEAFD_CUDA_ARCHITECTURES MATCHES "^120")
   set(CUTEAFD_ENABLE_KIMIK3_AOT ON)
 endif()
 set(CUTEAFD_FAMILY_PROGRAMS OFF)
-if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR
+if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR
    CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING3_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR
    CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR
    CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT OR CUTEAFD_ENABLE_NEMOCHONK_AOT OR CUTEAFD_ENABLE_MUSE_GLIMMER_AOT)
@@ -154,6 +155,17 @@ if(CUTEAFD_ENABLE_GLM_AOT)
     set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},dense_trellis_k6")
   endif()
   set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},glm_stage,glm2_stage")
+endif()
+if(CUTEAFD_ENABLE_GLM54_AOT)
+  list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES glm54)
+  # glm54_tp2 = one GPU of the two-GPU split.
+  foreach(_geom IN ITEMS glm54 glm54_tp2 dense_trellis_k6)
+    if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
+      set(CUTEAFD_PROGRAM_GEOMETRY "${_geom}")
+    elseif(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)${_geom}(,|$)")
+      string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",${_geom}")
+    endif()
+  endforeach()
 endif()
 if(CUTEAFD_ENABLE_ML4_AOT)
   list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES ml4)
@@ -363,6 +375,9 @@ if(context_split_aot STREQUAL "only")
   if(CUTEAFD_ENABLE_QWEN4_MOE_AOT)
     message(FATAL_ERROR "Qwen4 MoE programs cannot be exported with context-split ONLY")
   endif()
+  if(CUTEAFD_ENABLE_GLM54_AOT)
+    message(FATAL_ERROR "GLM 5.4 programs cannot be exported with context-split ONLY")
+  endif()
   if(CUTEAFD_ENABLE_NEMOCHONK_AOT)
     message(FATAL_ERROR "NemoChonk dense/FP8 core programs cannot be exported with context-split ONLY")
   endif()
@@ -488,7 +503,7 @@ if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
   string(REPLACE ";" "," dense_trellis_families "${CUTEAFD_DENSE_TRELLIS_FAMILIES}")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --dense-trellis-families "${dense_trellis_families}")
   set(_fitq_a8_dense_families "")
-  foreach(_f IN ITEMS qwen4moe glimmer glmf)
+  foreach(_f IN ITEMS qwen4moe glimmer glmf glm54)
     if("${_f}" IN_LIST CUTEAFD_FITQ_A8_DECODE AND "${_f}" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES)
       list(APPEND _fitq_a8_dense_families "${_f}")
     endif()
@@ -501,10 +516,8 @@ if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
   endif()
   if(_fitq_a8_dense_families)
     list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --fitq-a8-decode)
-    if(NOT _fitq_a8_dense_families STREQUAL "qwen4moe")
-      string(REPLACE ";" "," _fitq_a8_dense_csv "${_fitq_a8_dense_families}")
-      list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --fitq-a8-decode-families "${_fitq_a8_dense_csv}")
-    endif()
+    string(REPLACE ";" "," _fitq_a8_dense_csv "${_fitq_a8_dense_families}")
+    list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --fitq-a8-decode-families "${_fitq_a8_dense_csv}")
   endif()
   if(CUTEAFD_FITQ_DENSE_CODES)
     string(REPLACE ";" "," _fitq_dense_codes "${CUTEAFD_FITQ_DENSE_CODES}")
@@ -541,6 +554,10 @@ if(CUTEAFD_PMUL_AOT_DIR)
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/kernel-records.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/qualify/deepseek_v41/inspect-cute-object.py")
 endif()
+set(glm54_module)
+if(CUTEAFD_ENABLE_GLM54_AOT)
+  set(glm54_module "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/glm54_programs.py")
+endif()
 set(stamp "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs.stamp")
 file(GENERATE OUTPUT "${stamp}" CONTENT "${CUTEAFD_BUILD_KIND}|${CUTEAFD_DSV4_EXPORT_ARGS}${pmul_stamp}\n")
 # The program list lives in the exporter; objects are collected into one
@@ -571,7 +588,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_sparkinfer_capabilities.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_kimi_split_aot.py"
-    ${CUTEAFD_LIVE_PROGRAM_MODULES}
+    ${glm54_module} ${CUTEAFD_LIVE_PROGRAM_MODULES}
     ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}
   COMMENT "Exporting coordinator programs (${CUTEAFD_PROGRAM_GEOMETRY})"
   VERBATIM)

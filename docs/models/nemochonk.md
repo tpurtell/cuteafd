@@ -32,17 +32,18 @@ SM120 programs. Live qualification and release cards are pending.
 The recipes use the original BF16 core, FP8 trunk DSA cache, BF16 draft
 cache. Auto speculation selects three MTP steps when the
 checkpoint contains the weights. Keep `PREFIX_PARTIAL=off` for exact GDP
-frontiers. Native FITQ 2.0 checkpoints default to 16-bit decode (`EXL3_DECODE=auto`)
-and accept opt-in INT8 decode:
+frontiers. Regular SM120 coordinator builds export NemoChonk's dense-core and
+paired routed INT8 decode programs by default (`nemochonk`, `nemochonk_nano`,
+and `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At runtime, native
+FITQ 2.0 checkpoints default to 16-bit decode (`EXL3_DECODE=auto`) and accept
+explicit INT8 decode:
 - `EXL3_DECODE=core:int8` (`#1148`): stacked 4-matrix GDP `(wq, wk, wv, wo_gate)`
   + single-matrix dense-core INT8 decode (with DSA `wq -> wk -> wv` shared input-rotation
   reuse) on 1 or 2 RTX cards with or without Sparks, paired or slot routed packages,
-  and `DECODE_ROWS <= 128` (striped in 64-row chunks above 64) from a coordinator build
-  with `nemochonk`, `nemochonk_nano`, or `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`.
+  and `DECODE_ROWS <= 128` (striped in 64-row chunks above 64).
 - `EXL3_DECODE=rtx:int8` (`#1115`): paired routed experts on 1 or 2 RTX cards (0 Sparks,
-  `DECODE_ROWS <= 64`, no `fq5` tiers; trunk and paired native FITQ 2.0 MTP) from a
-  coordinator build with `nemochonk_nano` or `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`
-  (slot-package routed INT8 decode waits on paired 2× RTX whole-step measurements).
+  `DECODE_ROWS <= 64`, no `fq5` tiers; trunk and paired native FITQ 2.0 MTP;
+  slot-package routed INT8 decode waits on paired 2× RTX whole-step measurements).
 - `EXL3_DECODE=int8`: stacked dense-core INT8 + paired routed INT8 (0 Sparks, paired
   trunk + active MTP, `DECODE_ROWS <= 64`, no `fq5` tiers).
 See [launch options](../options.md#nemochonk-nano) and

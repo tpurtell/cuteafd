@@ -9,6 +9,7 @@ use super::{
     draft::{DraftHome, LoopDrafter},
     launch::{CardExperts, SparkCharge},
     routed::GEOMETRY,
+    step::pinned_tables,
     window::PAGE_ROWS,
     CacheLayout, ContextLayout, GlmLoopConfig, LayerPlan, MarkLayout, StepLayout, StepShape,
 };
@@ -169,6 +170,11 @@ fn arena(layout: &WeightArenaLayout, location: Location, category: Category, gro
     buffer(layout.id(), location, layout.bytes() as u64, Lifetime::TARGET, category, group, maximum)
 }
 
+fn pinned(uploads: &WeightArenaLayout, group: &'static str, maximum: u64) -> Vec<Component> {
+    pinned_tables(uploads).into_iter().filter_map(|(id, _, part)|
+        buffer(id, Location::PINNED, part.len() as u64, Lifetime::TARGET, Category::Staging, group, maximum)).collect()
+}
+
 fn allowance(location: Location, bytes: u64, lifetime: Lifetime, source: String, assumed: bool, maximum: u64) -> Option<Component> {
     (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
         kind: ComponentKind::Allowance(Allowance { location, bytes, lifetime, source, assumed }) })
@@ -182,6 +188,11 @@ fn physical_allowance(location: Location, bytes: u64, source: String, assumed: b
 fn when(components: impl IntoIterator<Item = Component>, activation: &Activation) -> impl Iterator<Item = Component> {
     let activation = activation.clone();
     components.into_iter().map(move |component| Component { activation: activation.clone(), ..component })
+}
+
+/// The routes that `gpu` keeps for the check of one call of a layer's experts.
+pub fn route_check(gpu: usize, slot: usize, layer: usize, call: usize) -> String {
+    format!("glm54.routes.{gpu}.check.{slot}.{layer}.{call}")
 }
 
 pub fn spark_location(rank: usize) -> Location { Location { device: Device::Spark(rank as u8), domain: Domain::Managed } }
@@ -341,17 +352,16 @@ impl Glm54Inputs {
 
         // Dense weights are resident and added below; here is what running them takes.
         let card = &self.dense.cards[gpu];
-        for (name, scratch) in [("dense", &card.scratch), ("head", &card.head_scratch)] {
-            if let Some(scratch) = scratch {
-                add(format!("glm54.{name}.{gpu}.scratch"), location, scratch.packed_bytes().map_err(refusal)?, Category::Workspace,
-                    "scratch of the encoded dense matrices");
+        if let Some(scratch) = &card.scratch {
+            add(format!("glm54.dense.{gpu}.scratch"), location, scratch.packed_bytes().map_err(refusal)?, Category::Workspace,
+                "scratch of the encoded dense matrices");
+        }
+        if let Some(scratch) = &card.head_scratch {
+            for (name, bytes) in scratch.storage().map_err(refusal)?.owners {
+                add(format!("glm54.head.{gpu}.scratch.{}", name.replace(' ', "_")), location, bytes, Category::Workspace, "scratch of the encoded LM head");
             }
         }
         add(format!("glm54.dense.{gpu}.joined"), location, card.joined_bytes, Category::Workspace, "gate and up of one INT8 launch");
-        if gpu == 0 && self.dense.blas_head {
-            add("glm54.head.0.workspace".into(), location, cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE, Category::Workspace,
-                "cuBLAS workspace of the BF16 head");
-        }
         add(format!("glm54.scratch.{gpu}"), location, self.program_scratch as usize, Category::Workspace,
             "scratch of the attention, indexer and loop programs");
 
@@ -375,11 +385,10 @@ impl Glm54Inputs {
             }
         }
         if self.gpus() == 2 {
-            // What a card receives of the other: its half of `o_proj`; its halves of the dense MLP or of the shared
-            // expert and the routed experts. All in FP32.
-            let half = rows * self.cfg.hidden * 4;
-            let peer = PeerStorageLayout::new(2, 2 * half, peer_wait_diagnostics()).map_err(refusal)?;
-            for (name, bytes) in [("recv.attention", half), ("recv.ffn", peer.receive_bytes), ("control", peer.control_bytes),
+            // What a card receives of the other, in BF16: its half of `o_proj`, or of a dense MLP, or its shared and routed
+            // experts together. The two buffers take turns.
+            let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * 2, peer_wait_diagnostics()).map_err(refusal)?;
+            for (name, bytes) in [("recv.0", peer.receive_bytes), ("recv.1", peer.receive_bytes), ("control", peer.control_bytes),
                 ("progress", peer.progress_bytes), ("abort", 256)] {
                 add(format!("glm54.peer.{gpu}.{name}"), location, bytes, Category::Transport, "exchange of the two cards' halves");
             }
@@ -388,13 +397,13 @@ impl Glm54Inputs {
                 "queries, candidates and partials of the two cards");
             out.extend(arena(&context.staging, location, Category::Workspace, "a unit's history gathered from two cards", maximum));
             out.extend(arena(&context.workspace, location, Category::Workspace, "partials and copy tables of the two cards", maximum));
-            out.extend(arena(&context.uploads, Location::PINNED, Category::Staging, "uploaded copy tables", maximum));
+            out.extend(pinned(&context.uploads, "uploaded copy tables", maximum));
         }
 
         let steps = &self.steps[gpu];
         out.extend(arena(&steps.step, location, Category::Workspace, "buffers of one layer", maximum));
         for (_, wave) in &steps.waves { out.extend(arena(wave, location, Category::Workspace, "buffers of a step or unit in flight", maximum)); }
-        for (_, wave) in &steps.uploads { out.extend(arena(wave, Location::PINNED, Category::Staging, "uploaded step tables", maximum)); }
+        for (_, wave) in &steps.uploads { out.extend(pinned(wave, "uploaded step tables", maximum)); }
         out.extend(weight_arena_components(&card.arena, location, Lifetime::RESIDENT, maximum, MemoryKind::Weights)?);
         out.extend(self.pool_owners(gpu, maximum)?);
 
@@ -443,14 +452,25 @@ impl Glm54Inputs {
                     out.extend(buffer(format!("glm54.routes.{gpu}.{name}.{held}"), Location::coordinator(gpu), bytes as u64,
                         Lifetime::TARGET, Category::Transport, "routes sent to the second card", maximum));
                 }
-                // The check keeps what each card routed, for every call: a looped layer has two.
-                let calls: usize = self.routed[..held].iter().map(|&layer| super::routed::calls(&self.plan, layer)).sum();
-                out.extend(buffer(format!("glm54.routes.{gpu}.check.{held}"), Location::PINNED,
-                    (calls * waves * rows * self.cfg.topk) as u64 * ROUTE_BYTES, Lifetime::TARGET, Category::Staging,
-                    "routes kept for the check of the two cards", maximum));
             }
         }
         Ok(out)
+    }
+
+    /// What two cards keep of their routes for the check that both chose the same: an allocation for every unit in flight,
+    /// layer and call, of which a looped layer has two. `onboard` is the variable that says how many layers they hold.
+    fn route_checks(&self, onboard: usize, maximum: u64) -> Vec<Component> {
+        let bytes = (self.shape.most_rows() * self.cfg.topk) as u64 * ROUTE_BYTES;
+        let mut out = Vec::new();
+        for (n, &layer) in self.routed.iter().enumerate() {
+            let activation = Activation { clauses: (n + 1..=self.routed.len()).map(|option| vec![Choice { variable: onboard, option }]).collect() };
+            for (slot, call, gpu) in (0..self.shape.waves).flat_map(|slot| (0..super::routed::calls(&self.plan, layer))
+                .flat_map(move |call| (0..2).map(move |gpu| (slot, call, gpu)))) {
+                out.extend(when(buffer(route_check(gpu, slot, layer, call), Location::PINNED, bytes, Lifetime::TARGET, Category::Staging,
+                    "routes kept for the check of the two cards", maximum), &activation));
+            }
+        }
+        out
     }
 
     fn held_on_sparks(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
@@ -540,6 +560,7 @@ impl Recipe for Glm54Inputs {
             if held > 0 { components.extend(when(self.held_on_cards(held, maximum)?, &activation)); }
             if self.sparks > 0 { components.extend(when(self.held_on_sparks(held, maximum)?, &activation)); }
         }
+        if self.gpus() == 2 { components.extend(self.route_checks(onboard, maximum)); }
         if let Some(vision) = &self.vision {
             vision.extend(&mut variables, &mut components, maximum)?;
             vision.require_spark_worker(&variables, &mut requires);

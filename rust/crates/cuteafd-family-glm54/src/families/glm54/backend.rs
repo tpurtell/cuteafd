@@ -4,7 +4,7 @@ use super::{
     host::{Call, Host, Job, Rows},
     prefill::{self, Runner},
     prefix::{Placement, Prefix},
-    tables::{Span, StepTables},
+    tables::Span,
     window::WindowPool,
 };
 use crate::shared::{
@@ -32,13 +32,13 @@ pub trait Media {
 }
 
 /// The rows of a prefill call.
-struct Rowset<'r> {
-    tokens: Vec<u32>,
+pub(super) struct Rowset<'r> {
+    pub(super) tokens: Vec<u32>,
     /// By sequence: its rows in the call, the position of the first one, and its images.
-    parts: Vec<(Range<usize>, usize, Option<&'r RequestMedia>)>,
+    pub(super) parts: Vec<(Range<usize>, usize, Option<&'r RequestMedia>)>,
     /// A single sequence wants the logits of its last rows; of several, each gets its last one.
-    logit_rows: usize,
-    taps: Vec<Rows>,
+    pub(super) logit_rows: usize,
+    pub(super) taps: Vec<Rows>,
 }
 
 /// The part of `wanted` that lies in `unit`, counted from the unit's first row.
@@ -48,7 +48,7 @@ fn within(wanted: Rows, unit: &Range<usize>) -> Option<Rows> {
 }
 
 impl Rowset<'_> {
-    fn job(&self, unit: &Unit, decode: bool) -> Result<Job> {
+    pub(super) fn job(&self, unit: &Unit, decode: bool) -> Result<Job> {
         let mut media = MediaChunk::default();
         for (rows, start, images) in &self.parts {
             let (first, end) = (rows.start.max(unit.rows.start), rows.end.min(unit.rows.end));
@@ -77,15 +77,19 @@ struct Units<'r, 'a> {
 impl Runner for Units<'_, '_> {
     type Frame = (Frame, Job);
     fn route(&self, logical: usize) -> FfnRoute {
-        if self.host.on_card(self.engine.schedule.layers[logical].physical) { FfnRoute::Local } else { FfnRoute::Spark }
+        if self.host.on_card(self.engine.lists.prefill.layers[logical].physical) { FfnRoute::Local } else { FfnRoute::Spark }
     }
-    fn begin(&mut self, unit: &Unit, tables: StepTables) -> Result<Self::Frame> {
-        Ok((self.engine.begin_prefill(unit.slot, tables)?, self.rows.job(unit, false)?))
+    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self::Frame> {
+        if let Some(pair) = self.host.pair() { pair.begin_unit(unit.slot, unit.index, unit.rows.len())?; }
+        Ok((self.engine.begin_prefill(unit.slot, window, spans)?, self.rows.job(unit, false)?))
     }
     fn run(&mut self, _: &Unit, (frame, job): &mut Self::Frame, ops: Range<usize>) -> Result<()> {
         self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })
     }
-    fn finish(&mut self, _: &Unit, _: Self::Frame) -> Result<()> { Ok(()) }
+    fn finish(&mut self, unit: &Unit, _: Self::Frame) -> Result<()> {
+        if let Some(pair) = self.host.pair() { pair.finish_unit(unit.slot, unit.index)?; }
+        Ok(())
+    }
 }
 
 /// What the drafter knows of a request.
@@ -170,16 +174,18 @@ impl<'a, M> Backend<'a, M> {
             profile: RefCell::default(), failed: Cell::new(false) }
     }
 
-    /// Stops the Sparks, waits for the card and gives the link back. Nothing runs afterwards.
+    /// Stops the Sparks, waits for the GPUs and gives the link back. Nothing runs afterwards.
     fn terminate(&self) {
         if self.failed.replace(true) { return; }
         let mut host = self.host.borrow_mut();
-        // The stream may wait for a reply that never comes; this releases it.
-        if let Some(spark) = &mut host.spark { let _ = spark.terminal_quiesce(); }
-        let drained = self.engine.drain();
-        if drained.is_err() { self.engine.stream.device.library.quarantine_module_after_failed_drain(); }
+        let Host { spark, .. } = &mut *host;
+        // A stream may wait for a reply that never comes; this releases it.
+        let mut spark = spark.take();
+        let experts = host.pair().map(|pair| &pair.routes).into_iter().collect::<Vec<_>>();
+        let drained = self.engine.stop(&experts, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
+        if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
         crate::shared::decode_graph::fatal_drain(drained, "GLM-5.4");
-        if let Some(spark) = &mut host.spark {
+        if let Some(spark) = &mut spark {
             let _ = spark.terminal_drain_copies();
             let _ = spark.terminal_release();
         }
@@ -195,7 +201,7 @@ impl<'a, M> Backend<'a, M> {
 
     fn logits(&self, rows: usize) -> Result<DeviceLogits> {
         let vocab = self.engine.cfg.vocab_size;
-        Ok(DeviceLogits { ptr: self.engine.logits()?.ptr, rows, vocab, stride: vocab, stream: self.engine.stream.raw, greedy: None })
+        Ok(DeviceLogits { ptr: self.engine.logits()?.ptr, rows, vocab, stride: vocab, stream: self.engine.lead().stream.raw, greedy: None })
     }
 
     fn drafts(&self) -> bool { self.host.borrow().drafter.is_some() }
@@ -213,8 +219,10 @@ impl<'a, M> Backend<'a, M> {
             let rows = Rowset { tokens: sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect(), parts, logit_rows, taps };
             let spans = sequences.iter().map(|(placement, tokens)| Span { slot: placement.slot, pages: &placement.pages,
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
-            prefill::run(&mut Units { engine: &self.engine, host, rows: &rows }, &self.engine.schedule, &self.engine.layout,
-                &mut self.window.borrow_mut(), &spans, &self.sizes.prefill, logit_rows)
+            if let Some(pair) = host.pair() { pair.start_checks(false)?; }
+            prefill::run(&mut Units { engine: &self.engine, host, rows: &rows }, &self.engine.lists.prefill,
+                &mut self.window.borrow_mut(), &spans, &self.sizes.prefill, logit_rows)?;
+            host.pair().map_or(Ok(()), |pair| pair.finish_span())
         })?;
         for (placement, tokens) in sequences { placement.len += tokens.len(); }
         Ok(())
@@ -236,10 +244,12 @@ impl<'a, M> Backend<'a, M> {
                 taps: vec![Rows { first: 0, rows, to: 0 }] };
             let spans = sequences.iter().map(|(placement, tokens)| Span { slot: placement.slot, pages: &placement.pages,
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
-            let tables = StepTables::decode(&self.engine.layout, &self.window.borrow(), &spans, rows)?;
-            let mut job = set.job(&Unit::single(0..rows, self.engine.schedule.layers.len()), true)?;
-            let frame = self.engine.begin_decode(tables)?;
-            self.engine.run(&frame, 0..self.engine.schedule.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
+            let list = &self.engine.lists.decode;
+            let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
+            if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
+            let frame = self.engine.begin_decode(&self.window.borrow(), &spans, rows)?;
+            self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
+            if let Some(pair) = host.pair() { pair.finish_checks()?; }
             self.logits(rows)
         })
     }
@@ -265,12 +275,13 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
             prefill_rows: self.sizes.prefill.rows * self.sizes.prefill.waves, decode_rows: self.sizes.decode_rows }
     }
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> { selector.reserve_sampler() }
-    fn library(&self) -> &'a NativeLibrary { self.engine.stream.device.library }
+    fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
 
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Prefix<'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
         ensure!(args.prefix_partial == Toggle::Off, "--prefix-partial on: a GLM-5.4 request can only go on where a snapshot has its window");
-        let family = Prefix::new(&self.engine.cfg, self.engine.cache.clone(), self.window.clone(), vec![self.engine.stream.clone()], self.sizes.marks)?;
+        let family = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
+            self.window.clone(), self.sizes.marks)?;
         let layout = family.layout();
         let host = args.resolve_host_config(layout, self.sizes.context, lanes)?
             .map(|config| HostCopyEngine::registered_owned(self.library(), family.owners()).map(|copy| (config, copy))).transpose()?;
@@ -325,14 +336,16 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         (logit_rows > 0).then(|| self.logits(logit_rows)).transpose()
     }
     fn coordinator_packed_cap(&self) -> Result<Option<usize>> { Ok(self.packing.unattested_route_cap()) }
+    /// On two GPUs a unit gathers the pages of one sequence.
     fn packed_limits(&self) -> Option<Limits> {
+        if self.engine.gpus.len() > 1 { return None; }
         let rows = self.sizes.prefill.rows;
         Some(Limits { rows, chunk_rows: rows, max_context: self.sizes.context, taps: self.drafts().then_some(TAP_ROWS) })
     }
     /// A unit has room for the page tables of [`Sizes::slots`] full sequences, and no more sequences than that exist.
     fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placement, DraftState>], pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
-        let limits = self.checked_packed_limits()?.context("GLM-5.4 always packs")?;
+        let limits = self.checked_packed_limits()?.context("GLM-5.4 packs no prompts on two GPUs")?;
         ensure!(sequences.iter().all(|seq| seq.start == seq.placement.len), "a packed GLM-5.4 prompt does not start at its end");
         let segments = prefill_packing::plan(&sequences.iter().map(|seq| (seq.start, seq.tokens.len())).collect::<Vec<_>>(), &limits)?;
         let taps = segments.iter().filter(|s| s.tap_rows > 0).map(|s| Rows { first: s.end_row() - s.tap_rows, rows: s.tap_rows, to: s.tap_offset }).collect();
@@ -404,7 +417,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         }
         let mut out = vec![Vec::new(); sequences.len()];
         for batch in wanted.chunks(drafter.max_batch_sequences()) {
-            let drafts = drafter.draft_device(&batch.iter().map(|&(_, seq)| seq).collect::<Vec<_>>(), self.engine.weights.embedding(),
+            let drafts = drafter.draft_device(&batch.iter().map(|&(_, seq)| seq).collect::<Vec<_>>(), self.engine.lead().weights.embedding()?,
                 host.target_head(&self.engine))?;
             ensure!(drafts.len() == batch.len(), "{} drafts for {} sequences", drafts.len(), batch.len());
             for (&(n, _), mut draft) in batch.iter().zip(drafts) {

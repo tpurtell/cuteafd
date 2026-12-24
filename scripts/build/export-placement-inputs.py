@@ -164,6 +164,8 @@ def export_jobs(ernie55f_target=False):
     # The current release cells also include Qwen Next, whose old example path
     # has retired cards. Its live checkpoint still needs native workspace inputs.
     experts.add("qwen4:exl3-k45")
+    # The v9 MUL1 examples retired, but release images still serve this package.
+    experts.add("qwen4moe:exl3-k45-mul1")
     experts.add("nemochonk_nano:mxfp4")
     # Inkling 2 has no live example config yet; its MXFP8 W8A8, native dynamic-amax
     # NVFP4 W4A4 and K4 MC EXL3 expert packages are registered here.

@@ -6,6 +6,7 @@
 use super::{window::PAGE_ROWS, GlmLoopConfig, LayerPlan, TopK, WindowPages};
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use std::ops::Range;
 
 /// Rows of a prefill unit that one launch of the LM head takes at most.
 pub const PREFILL_LOGIT_ROWS: usize = 64;
@@ -114,8 +115,7 @@ impl StepShape {
         add("hidden", hidden);
         add("input", hidden);
         add("delta", hidden);
-        // Two cards keep their halves of the shared expert in FP32 until the routed experts' halves are there.
-        add("shared", if self.gpus == 2 { cfg.hidden * 4 } else { hidden });
+        add("shared", hidden);
         // The state a cycle starts from and its gate, read again when the cycle ends.
         add("cycle_input", hidden);
         add("beta", 2);
@@ -128,7 +128,8 @@ impl StepShape {
         add("route_ids", cfg.topk * 4);
         add("route_weights", cfg.topk * 4);
         // The rows for the experts: FP8 values and one exponent per 32 of them.
-        if self.lead() { add("wire", cfg.hidden + cfg.hidden / 32); }
+        // Every card computes its part of the experts from its own rows.
+        add("wire", cfg.hidden + cfg.hidden / 32);
         out
     }
 
@@ -158,8 +159,10 @@ impl StepShape {
         add("activated", inter * 2);
         add("router_logits", cfg.experts * 4);
         if self.gpus == 2 {
-            // Each card runs half of the inputs of `o_proj` and `down_proj`, and they add the halves up in FP32.
-            for name in ["o_partial", "down_partial", "reduction"] { add(name, cfg.hidden * 4); }
+            // Each card runs half of the inputs of `o_proj` and `down_proj`, one of them at a time. The halves go over in
+            // BF16 and are added up in FP32.
+            add("half", cfg.hidden * 2);
+            add("reduction", cfg.hidden * 4);
         }
         if self.lead() { out.push(("logits".to_owned(), self.logit_rows() * cfg.vocab_size * 4)); }
         out
@@ -183,6 +186,21 @@ impl StepShape {
                 WeightArenaLayout::new(format!("glm54.upload.{gpu}.{wave}"), self.uploaded(cfg, wave))?))).collect::<Result<_>>()?,
         })
     }
+}
+
+/// The pinned copies of the tables in `uploads`, one allocation each: name, table, and which of its equal parts. The lists of
+/// pages to gather have a part for each owner of pages.
+pub fn pinned_tables(uploads: &WeightArenaLayout) -> Vec<(String, &str, Range<usize>)> {
+    let mut out = Vec::new();
+    for (name, table) in uploads.views() {
+        let (id, bytes) = (format!("{}.{name}", uploads.id()), table.bytes());
+        if name.starts_with("gather") {
+            out.extend([0..bytes / 2, bytes / 2..bytes].into_iter().enumerate().map(|(part, range)| (format!("{id}.{part}"), name.as_str(), range)));
+        } else {
+            out.push((id, name.as_str(), 0..bytes));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -225,7 +243,9 @@ mod tests {
         for name in ["stage", "query", "attention", "values", "gate", "up", "activated"] {
             assert_eq!(two.step.view(name).unwrap().bytes() * 2, one.step.view(name).unwrap().bytes(), "{name}");
         }
-        assert!(two.step.view("logits").is_none() && two.waves[0].1.view("wire").is_none());
+        assert!(two.step.view("logits").is_none());
+        // It computes its half of the experts from its own rows.
+        assert_eq!(two.waves[0].1.view("wire").unwrap().bytes(), one.waves[0].1.view("wire").unwrap().bytes());
         assert_eq!(two.step.view("reduction").unwrap().bytes(), 2752 * 6144 * 4);
         assert!(one.step.view("reduction").is_none());
         // Every uploaded table has its place on the card, under the same name and size.

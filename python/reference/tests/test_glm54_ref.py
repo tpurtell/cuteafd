@@ -16,6 +16,7 @@ import ast
 import copy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -836,7 +837,7 @@ def test_mini_model(official, tmp_path, monkeypatch):
     """The engine comparison's builder at the tiny widths: right against the whole official model, mistakes visible."""
     import torch
     import layer_major
-    from safetensors.torch import load_file
+    from safetensors.torch import load_file, save_file
     from families.glm54 import mini
     monkeypatch.setattr(layer_major, "DEVICE", "cpu")
     text = {**TEXT, "num_nextn_predict_layers": 0, "hidden_size": 64}  # the wire has blocks of 32
@@ -879,5 +880,138 @@ def test_mini_model(official, tmp_path, monkeypatch):
     # The BF16 run makes none of the mistakes, though its errors are as large as some of them.
     shares = json.loads((tmp_path / "mini/shares.json").read_bytes())
     print({k: {n: round(x, 3) for n, x in v.items()} for k, v in shares.items()})
-    assert set(shares) == set(mini.mistakes(family)) and all(abs(x) < 0.5 for v in shares.values() for x in v.values())
+    assert set(shares) == set(mini.mistakes(family)) and all(abs(x) < 0.2 for v in shares.values() for x in v.values())
     assert len(list((tmp_path / "mini/single").iterdir())) == len(shares)
+    # And a BF16 run that does make a mistake is recognised, one no larger than the rounding included.
+    with mini.stand_in(official):
+        family = mini.Family(tmp_path / "mini/checkpoint", "cpu")
+        family.configure()
+        tokens = random_tokens(300, 4)
+        right = mini.run(family, tokens)
+        for name in ("window one row too short", "window one row too long", "second pass selects anew"):
+            context, reads = mini.mistakes(family)[name]
+            with context():
+                made = mini.run(family, tokens, single=True, source=right, first=5, stop=10, reads=reads, bf16=True)
+            for key, value in load_file(tmp_path / "mini/single" / (name.replace(" ", "-") + ".safetensors")).items():
+                assert 0.8 < mini.share(made.states()[key], value, right.states()[key]) < 1.2, (name, key)
+    check_mini_restarts(mini, tmp_path / "mini", text, monkeypatch)
+    # An existing reference is never replaced, not even by one that differs in the last bit.
+    path = tmp_path / "mini/reference.safetensors"
+    right = load_file(path)
+    one = torch.tensor([[1.0, -0.0]])
+    assert mini.same(one, one.clone())
+    for other in (one.double(), one[0], one.abs(), torch.nextafter(one, one + 1)):
+        assert not mini.same(one, other), other
+    last = right["hidden.13"].clone()
+    last[0, 0] = torch.nextafter(last[0, 0], torch.tensor(torch.inf))
+    for wrong in ({"hidden.13": last}, {"routes.01": right["routes.01"].long()}):
+        save_file({**right, **wrong}, path)
+        before = path.read_bytes()
+        with pytest.raises(ValueError, match="this type of machine"):
+            mini.build(tmp_path / "mini", text, random_tokens(300, 4))
+        assert path.read_bytes() == before
+    check_mini_image(mini, official, whole, tmp_path / "mini", text)
+
+
+def check_mini_restarts(mini, out, text, monkeypatch):
+    """However a build was stopped or damaged, the next one ends with the same files and repeats only what is needed."""
+    def contents():
+        return {str(p.relative_to(out)): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    def rebuild():
+        started = []
+        with monkeypatch.context() as patch:
+            patch.setattr(mini, "run", lambda *a, **k: (started.append(k), original(*a, **k))[1])
+            mini.build(out, text, random_tokens(300, 4))
+        assert contents() == complete
+        return started[1:]  # without the reference itself, which is always computed and compared
+
+    def stopped(name, replacement):
+        with monkeypatch.context() as patch:
+            patch.setattr(mini, name, replacement)
+            with pytest.raises(InterruptedError):
+                mini.build(out, text, random_tokens(300, 4))
+
+    def stop(*_args, **_options):
+        raise InterruptedError
+    original, complete = mini.run, contents()
+    mark = json.loads(complete["done.json"])
+    assert set(mark["complete"]) == set(complete) - {"done.json"}
+    assert rebuild() == []
+    # Between the last pass and the shares.
+    (out / "shares.json").unlink()
+    stopped("share", stop)
+    assert not (out / "shares.json").exists() and "complete" not in json.loads((out / "done.json").read_bytes())
+    assert rebuild() == []
+    # Between a pass's values and its mark; or its file or its values are no longer what the mark says.
+    passes = {k: v for k, v in mark["passes"].items() if k != "mistakes_single: bf16"}
+    values = {k: v for k, v in json.loads(complete["mistakes_single.json"]).items() if k != "bf16"}
+    for name, content in (("done.json", json.dumps({**mark, "passes": passes}).encode()),
+                          ("bf16_single.safetensors", complete["bf16_single.safetensors"][:-1] + b"?"),
+                          ("mistakes_single.json", json.dumps(values).encode())):
+        (out / name).write_bytes(content)
+        started = rebuild()
+        assert len(started) == 1 and started[0]["bf16"] and started[0]["single"], name
+    # A pass that stops leaves nothing in single/ that could pass for a mistake.
+    name = "single/gates-swapped.safetensors"
+    (out / name).unlink()
+    stopped("write", lambda path, save: (save(path.parents[1] / "partial"), stop()))
+    assert not (out / name).exists() and len(list((out / "single").iterdir())) == len(json.loads(complete["shares.json"])) - 1
+    assert len(rebuild()) == 1
+    # Values of an older rule, and of a build from before there were marks: all anew.
+    for old in ({**mark, "version": mini.VERSION - 1}, None):
+        for kind in ("mistakes", "mistakes_single", "bf16", "shares"):
+            values = json.loads(complete[f"{kind}.json"])
+            (out / f"{kind}.json").write_text(json.dumps({k: {"hidden.07": 9.0} for k in values}))
+        (out / "single/no-longer-a-mistake.safetensors").write_bytes(b"")
+        (out / "done.json").write_text(json.dumps(old)) if old else (out / "done.json").unlink()
+        assert len(rebuild()) == len(mark["passes"])
+
+
+def test_mini_share():
+    torch = pytest.importorskip("torch")
+    from families.glm54 import mini
+    wanted = torch.zeros(5, 2)
+    mistake = torch.tensor([[1.0, 0], [1, 0], [2, 0], [0, 4], [0, 0]])  # the last row does not count
+
+    def share(*rows):
+        return mini.share(torch.tensor([*rows, 9.0])[:, None] * torch.tensor([[1.0, 0], [1, 0], [2, 0], [0, 4], [1, 1]]),
+                          mistake, wanted)
+    assert share(0, 0, 0, 1) == 0 and share(0, 1, 1, 1) == 1
+    assert share(0, 1, 0, 1) == share(1, 0, 1, 0) == 1  # exactly half the rows: made
+    assert math.isnan(mini.share(wanted, wanted, wanted))
+
+
+def check_mini_image(mini, official, whole, out, text):
+    """The image text against the official text model with the same rows and positions."""
+    import torch
+    from safetensors.torch import load_file
+    mini.build(out, text, [0] * 200, image=(5, 8))
+    result = load_file(out / "image/reference.safetensors")
+    start, end = result["image_rows"].tolist()
+    positions = result["positions"]
+    assert (start, end) == (50, 90) and positions.shape == (3, 200)
+    assert positions[:, start - 1].tolist() == [49] * 3 and positions[:, start].tolist() == [50] * 3
+    assert positions[:, start + 11].tolist() == [50, 51, 53]  # second row, fourth column
+    assert positions[:, end].tolist() == [58] * 3             # after the longer side
+    assert torch.equal(result["hidden.00"][start:end], result["image_embeddings"].float())
+    entries, handles = [], []
+    model = whole.model.language_model
+    for module in [*model.layers, model.norm]:
+        handles.append(module.register_forward_pre_hook(lambda _m, args: entries.append(args[0][0].clone())))
+    with torch.inference_mode():
+        model(inputs_embeds=result["hidden.00"][None], position_ids=positions[:, None], use_cache=False)
+    for handle in handles:
+        handle.remove()
+    assert len(entries) == 14
+    for index, want in enumerate(entries):
+        assert error(result[f"hidden.{index:02d}"], want) < 2e-5
+    single, shares = (json.loads((out / f"image/{n}.json").read_bytes()) for n in ("mistakes_single", "shares"))
+    assert len(shares) == 4
+    # Wrong axes for the last pairs only touch the slowest rotations: in a short text that is
+    # smaller than the rounding, and no comparison of states can find it.
+    hidden = shares.pop("axes strictly by turns")
+    assert 0 < single["axes strictly by turns"]["hidden.01"][0] < 1e-2 and hidden
+    for name, layers in shares.items():
+        assert single[name]["hidden.01"][0] > 1e-3 and single[name]["hidden.13"][0] > 1e-4, (name, single[name])
+        assert all(abs(x) < 0.5 for x in layers.values()), (name, layers)

@@ -40,12 +40,22 @@
     {
       "name": "qwen4-moe-k45-mul1-export-1rtx-1spark",
       "family": "qwen4_moe",
-      "config": "examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config"
+      "config": "scripts/lib/qwen4-moe-mul1-export.config",
+      "set": {
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "1",
+        "RTX_EXPERT_LAYERS": "0",
+        "CORE_VIEW": "k6-compact"
+      }
     },
     {
       "name": "qwen4-moe-k45-mul1-export-2rtx",
       "family": "qwen4_moe",
-      "config": "examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config"
+      "config": "scripts/lib/qwen4-moe-mul1-export.config",
+      "set": {
+        "RTX_GPUS": "2",
+        "SPARK_COUNT": "0"
+      }
     },
     {
       "name": "ergo-mxfp4-export-min",

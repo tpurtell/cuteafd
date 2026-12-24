@@ -2,7 +2,7 @@
 use super::{catalog::{self, Forms, Operand, Role}, live, routed, GlmLoopConfig};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::Exl3RowPolicy;
-use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, linear_record, signs_record, write_package, PartSpec}, MANIFEST};
+use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, linear_matrix, linear_record, signs_record, write_package, PartSpec}, MANIFEST};
 use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
 use cuteafd_loader_placement::plan::checkpoint::{read_json, CheckpointView};
 use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
@@ -61,20 +61,22 @@ pub fn header(file: &File) -> Result<(Value, u64)> {
     Ok((serde_json::from_slice(&text)?, 8 + text.len() as u64))
 }
 
-/// Copies the tensors of the BF16 checkpoint `source` into a package that [`write_as`] wrote with all of them kept.
-/// The experts and the tower stay empty.
+/// Copies the tensors of the BF16 checkpoint `source` into a package that [`write_as`] or [`write_core`] wrote. Encoded
+/// matrices keep the values they have, and the experts and the tower stay empty.
 pub fn fill(cfg: &GlmLoopConfig, dir: &Path, source: &Path) -> Result<()> {
     let target = File::options().read(true).write(true).open(dir.join("model.safetensors"))?;
     let (places, base) = header(&target)?;
-    let mut missing = catalog::expected(cfg).into_iter().filter(|(_, tensor)| !matches!(tensor.role, Role::Expert { .. } | Role::Vision))
-        .map(|(name, _)| name).collect::<BTreeSet<_>>();
+    let (encoded, missing) = catalog::expected(cfg).into_iter().filter(|(_, tensor)| !matches!(tensor.role, Role::Expert { .. } | Role::Vision))
+        .partition::<Vec<_>, _>(|(name, tensor)| tensor.forms == Forms::Core && places.get(name).is_none());
+    let encoded = encoded.into_iter().map(|(name, _)| name).collect::<BTreeSet<_>>();
+    let mut missing = missing.into_iter().map(|(name, _)| name).collect::<BTreeSet<_>>();
     let index = read_json(&source.join("model.safetensors.index.json"))?;
     let shards = index["weight_map"].as_object().context("no weight_map")?.values().filter_map(Value::as_str).collect::<BTreeSet<_>>();
     let mut window = vec![0; 16 << 20];
     for shard in shards {
         let from = File::open(source.join(shard))?;
         let (tensors, start) = header(&from)?;
-        for (name, tensor) in tensors.as_object().context("no tensors")?.iter().filter(|(name, _)| *name != "__metadata__") {
+        for (name, tensor) in tensors.as_object().context("no tensors")?.iter().filter(|(name, _)| *name != "__metadata__" && !encoded.contains(*name)) {
             ensure!(missing.remove(name), "{name} is not wanted, or there twice");
             let place = &places[name];
             ensure!(tensor["dtype"] == place["dtype"] && tensor["shape"] == place["shape"], "{name}: {tensor} for {place}");
@@ -116,22 +118,65 @@ pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Va
 /// [`write_with`], with the tensors of another configuration. `config.json` stays the official one, and only [`open`]
 /// accepts such a package.
 pub fn write_as(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Value)) {
-    write_package_with(cfg, dir, keep, expert_code, &[], edit);
+    write_package_with(cfg, dir, keep, expert_code, &[], false, edit);
 }
 
 /// [`write`], with `code` for each expert's matrices.
 pub fn write_experts(dir: &Path, code: fn(usize) -> &'static str) {
-    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, &[], |_| {});
+    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, &[], false, |_| {});
 }
 
 /// [`write_experts`] with real codes in [`live::EXPERTS`] of `layers`. Everything else is a hole in the file and reads
 /// as zeros. [`live::reference`] belongs to [`live::code`].
 pub fn write_live(dir: &Path, layers: &[usize], code: fn(usize) -> &'static str) {
-    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, layers, |_| {});
+    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, layers, false, |_| {});
+}
+
+/// [`write_as`] with real codes in the encoded matrices of the core. The experts stay holes.
+pub fn write_core(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool) {
+    write_package_with(cfg, dir, keep, expert_code, &[], true, |_| {});
+}
+
+/// The seed of a core matrix of [`write_core`], another one for every name (FNV-1a).
+fn core_seed(name: &str) -> u32 { name.bytes().fold(0x811c_9dc5, |hash: u32, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)) >> 4 }
+
+/// What the row scales of a core matrix with `k` inputs are multiplied by, so that its values are about as large as those of
+/// the small checkpoint: 1.5 / sqrt(k).
+fn core_scale(k: usize) -> f32 { 1.5 / (k as f32).sqrt() / CORE_RMS }
+
+/// About how large the values of a matrix of random codes are.
+const CORE_RMS: f32 = 0.8;
+
+/// Puts the values of the core matrices that [`write_core`] encodes with the same `keep` into `dir`, a package with all of
+/// them in BF16. Returns the smallest and largest root mean square of a matrix, each times the root of its inputs.
+pub fn decode_core(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool) -> Result<[f32; 2]> {
+    let target = File::options().read(true).write(true).open(dir.join("model.safetensors"))?;
+    let (places, base) = header(&target)?;
+    let mut sizes = [f32::INFINITY, 0.0];
+    for (name, tensor) in catalog::expected(cfg).into_iter().filter(|(name, tensor)| tensor.forms == Forms::Core && !keep(name)) {
+        let Role::Layer { layer, .. } = tensor.role else { anyhow::bail!("{name} is in no layer") };
+        let [n, k] = tensor.shape[..] else { anyhow::bail!("{name} is no matrix") };
+        let folder = dir.join("one-matrix");
+        std::fs::create_dir(&folder)?;
+        let matrix = linear_matrix(&folder, "fq6", [n, k], [live::sign_seed(layer, k), core_seed(&name)])?;
+        std::fs::remove_dir_all(&folder)?;
+        let size = core_scale(k) * (matrix.iter().map(|&value| f64::from(value).powi(2)).sum::<f64>() / n as f64).sqrt() as f32;
+        sizes = [sizes[0].min(size), sizes[1].max(size)];
+        let place = &places[&name];
+        ensure!(place["dtype"] == "BF16" && place["shape"] == json!([n, k]), "{name}: {place}");
+        // Nearest, ties to even.
+        let mut bytes = vec![0; matrix.len() * 2];
+        for (out, value) in bytes.chunks_exact_mut(2).zip(&matrix) {
+            let bits = (value * core_scale(k)).to_bits();
+            out.copy_from_slice(&((bits + 0x7fff + (bits >> 16 & 1)) >> 16).to_le_bytes()[..2]);
+        }
+        target.write_all_at(&bytes, base + place["data_offsets"][0].as_u64().context("offset")?)?;
+    }
+    Ok(sizes)
 }
 
 fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool, code: fn(usize) -> &'static str,
-    live: &[usize], edit: impl Fn(&mut Value)) {
+    live: &[usize], core: bool, edit: impl Fn(&mut Value)) {
     let config = config();
     let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
     let mut signs = BTreeSet::new();
@@ -151,12 +196,18 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
             let sign = if layer < 0 { format!("head.in.{group}.k{k}") } else { format!("L{layer}.in.{group}.k{k}") };
             if signs.insert(sign.clone()) {
                 let (record, mut parts) = signs_record(k, 128, live::sign_seed(layer.max(0) as usize, k));
-                if !filled(None) { parts[0].3.clear(); }
+                if !(filled(None) || core && group == "core") { parts[0].3.clear(); }
                 records.push((sign.clone(), layer, (record, parts)));
             }
             match tensor.role {
                 Role::Expert { layer, expert, operand } if filled(Some(expert)) =>
                     linear_record(code, [n, k], [128, 128], &sign, live::seed(layer, expert, operand)),
+                Role::Layer { .. } if core => {
+                    let (record, mut parts) = linear_record(code, [n, k], [128, 128], &sign, core_seed(&name));
+                    let scales = parts.iter_mut().find(|part| part.0 == "s_row").unwrap();
+                    scales.3 = scales.3.chunks_exact(4).flat_map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * core_scale(k)).to_le_bytes()).collect();
+                    (record, parts)
+                }
                 _ => linear_extents(code, [n, k], [128, 128], &sign),
             }
         };
@@ -165,7 +216,8 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
             (Forms::Bf16, _) => exact("BF16"),
             (Forms::F32, _) => exact("F32"),
             (Forms::Embedding, _) => (json!({"kind":"int8row","role":"embedding","shape":shape}),
-                vec![PartSpec("scale", "F16", vec![shape[0]], Vec::new()), PartSpec("u8", "U8", shape.clone(), Vec::new())]),
+                vec![// A scale of 0 is refused.
+                    PartSpec("scale", "F16", vec![shape[0]], 0x3c00u16.to_le_bytes().repeat(shape[0])), PartSpec("u8", "U8", shape.clone(), Vec::new())]),
             (Forms::Expert, Role::Expert { expert, .. }) => linear(code(expert)),
             (Forms::Expert | Forms::Core, _) => linear("fq6"),
         };
@@ -180,15 +232,17 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
 
 /// `PROGRAMS.json` with every dense program of GLM-5.4 on one and two cards, as the exporter writes them: FITQ `fq6` and
 /// `plain8`, each in 16 bits, as INT8 prefill and as INT8 decode, `gate` and `up` also stacked, and the BF16 programs.
-pub fn dense_programs() -> Value {
+pub fn dense_programs() -> Value { dense_programs_of(&GlmLoopConfig::from_hf(&config()).unwrap()) }
+
+/// [`dense_programs`] for the matrices of another configuration.
+pub fn dense_programs_of(cfg: &GlmLoopConfig) -> Value {
     use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes, fitq_a8_scratch_bytes,
         FITQ_A8_DECODE_MAX_ROWS};
     use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, placement::AttentionPlacement};
     const DECODE: usize = FITQ_A8_DECODE_MAX_ROWS;
-    let cfg = GlmLoopConfig::from_hf(&config()).unwrap();
     // Inputs, outputs, and 2 if the inputs are split.
     let (mut encoded, mut exact, mut stacks) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    for (name, tensor) in catalog::expected(&cfg) {
+    for (name, tensor) in catalog::expected(cfg) {
         let [n, k] = tensor.shape[..] else { continue };
         if name == catalog::HEAD { encoded.insert((k, n, 1)); continue; }
         let Role::Layer { layer, operand } = tensor.role else { continue };
@@ -284,7 +338,7 @@ pub fn dense_programs() -> Value {
 /// attention, indexer and loop program takes.
 pub fn install(dir: &Path, cfg: &GlmLoopConfig, routed: Fitq2RoutedPrograms, scratch: impl Fn(&str) -> usize) -> PathBuf {
     let path = write_programs(dir, routed, &[1, 2], &[]);
-    let mut all = dense_programs();
+    let mut all = dense_programs_of(cfg);
     let list = all["programs"].as_array_mut().unwrap();
     let mut names = BTreeSet::new();
     for gpus in [1, 2] {
