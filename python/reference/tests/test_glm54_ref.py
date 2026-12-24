@@ -737,3 +737,47 @@ def test_release_headers_match_the_adapter(official):
 def test_gate_epsilon():
     pytest.importorskip("torch")
     glm.check_gate_epsilon("cpu")
+
+
+def test_mini_model(official, tmp_path, monkeypatch):
+    """The engine comparison's builder at the tiny widths: right against the whole official model, mistakes visible."""
+    import torch
+    import layer_major
+    from safetensors.torch import load_file
+    from families.glm54 import mini
+    monkeypatch.setattr(layer_major, "DEVICE", "cpu")
+    text = {**TEXT, "num_nextn_predict_layers": 0, "hidden_size": 64}  # the wire has blocks of 32
+    family = mini.build(tmp_path / "mini", text, random_tokens(300, 4))
+    result = load_file(tmp_path / "mini/reference.safetensors")
+    initialize = official.GlmLoopPreTrainedModel._init_weights
+    monkeypatch.setattr(official.GlmLoopPreTrainedModel, "_init_weights",  # it wants the real experts' weights
+                        lambda self, module: hasattr(module, "fp8") or initialize(self, module))
+    with mini.stand_in(official):
+        whole = official.GlmLoopForConditionalGeneration.from_pretrained(
+            tmp_path / "mini/checkpoint", dtype=torch.float32, attn_implementation="eager",
+            experts_implementation="eager").eval()
+    for index, layer in enumerate(whole.model.language_model.layers):
+        if hasattr(layer.mlp, "experts"):
+            layer.mlp.experts.physical = index  # nine modules, four of them run twice
+    blended, raw, logits = run_whole(whole, result["tokens"].tolist())
+    for index in range(13):
+        assert error(result[f"hidden.{index + 1:02d}"], blended[index][0]) < 2e-5
+    assert error(result["raw.06"], raw[5][0]) < 2e-5 and error(result["raw.10"], raw[9][0]) < 2e-5
+    assert error(result["logits"], logits[-64:]) < 2e-5
+    assert result["topk.03"][5].tolist() == [0, 1, 2, 3, 4, 5] + [-1] * 122 and (result["topk.03"][200] >= 0).all()
+    assert (result["routes.01"].diff(dim=-1) > 0).all() and "routes.00" not in result
+    accumulated, single = (json.loads((tmp_path / f"mini/{n}.json").read_bytes()) for n in ("mistakes", "mistakes_single"))
+    assert max(v[0] for v in accumulated["untiled F32"].values()) < 2e-5
+    for normal in ("bf16", "experts' input in FP8"):
+        assert 1e-4 < single[normal]["13"][0] < 0.1
+    for name in mini.mistakes(family):
+        first = 10 if "second gate" in name else 6 if "gates" in name else 8 if "anew" in name else 7
+        for errors in (accumulated[name], single[name]):
+            assert min(errors) == "06"
+            assert all(errors[f"{i:02d}"][0] < 2e-5 for i in range(6, first)), (name, errors)
+            assert errors[f"{first:02d}"][0] > 1e-4, (name, errors)
+    # The BF16 run makes none of the mistakes, though its errors are as large as some of them.
+    shares = json.loads((tmp_path / "mini/shares.json").read_bytes())
+    print({k: {n: round(x, 3) for n, x in v.items()} for k, v in shares.items()})
+    assert set(shares) == set(mini.mistakes(family)) and all(abs(x) < 0.5 for v in shares.values() for x in v.values())
+    assert len(list((tmp_path / "mini/single").iterdir())) == len(shares)

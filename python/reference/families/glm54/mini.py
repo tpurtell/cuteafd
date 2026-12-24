@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""A small random GLM-5.4 at the release's widths, to compare the engine with this reference (#1206).
+
+9 physical and 13 logical layers, 4096 tokens, routed experts replaced by a formula:
+routed(x) = sum of w[e] * c(l, e) * x over the chosen experts, with
+c(l, e) = ((167 * e + 31 * l + 13) mod 256) / 128 for physical layer l.
+
+Writes into --out: checkpoint/, reference.safetensors, reference_fp8_experts.safetensors (the
+routed experts' input rounded as on the wire), mistakes.json (the relative error each planted
+mistake causes, name -> NN of hidden.NN -> [all rows, worst row]; layers it cannot reach are
+left out), mistakes_single.json (the same with every layer fed from the reference) and
+bf16.json (the official layers in BF16, the size of a normal error).
+
+Small mistakes are no larger than that normal error, so a limit on the size cannot find them.
+Their direction can: with e = engine - reference and d = mistake - reference for one layer fed
+from the reference, share = <e, d> / <d, d> is near 1 if the engine makes the mistake and near 0
+if not. single/<mistake>.safetensors holds the mistake's hidden.NN; shares.json has the shares
+of the BF16 run, which makes none of them.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager, nullcontext
+import json
+import math
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "python/reference"))
+import layer_major
+from exlr8 import fp8_k32_decode, fp8_k32_wire
+from families.glm54 import model
+from families.glm54.golden import Family
+
+# The release's config.json values, except layer counts, vocabulary and special tokens.
+TEXT = dict(
+    hidden_size=6144, intermediate_size=12288, moe_intermediate_size=2048, vocab_size=4096, pad_token_id=0,
+    eos_token_id=2, num_hidden_layers=9, num_attention_heads=64, num_key_value_heads=64, q_lora_rank=2048,
+    kv_lora_rank=512, qk_nope_head_dim=192, qk_rope_head_dim=64, v_head_dim=256, index_head_dim=128,
+    index_n_heads=32, index_topk=2048, n_routed_experts=256, num_experts_per_tok=8, routed_scaling_factor=2.5,
+    first_k_dense_replace=1, loop_prelude_layers=2, loop_layers=4, loop_coda_layers=3, loop_swa_window=128,
+    rms_norm_eps=1e-5, num_nextn_predict_layers=0,
+    indexer_types=["full", "full", "shared", "full", "shared", "full", "shared", "full", "shared"],
+    rope_parameters={"rope_type": "default", "rope_theta": 8000000, "mrope_section": [8, 12, 12]})
+SPECIAL = dict(image_token_id=7, image_start_token_id=5, image_end_token_id=6, video_token_id=8,
+               video_start_token_id=3, video_end_token_id=4)
+LAST_ROWS = 64
+
+
+@contextmanager
+def replaced(owner, name, value):
+    previous = getattr(owner, name)
+    setattr(owner, name, value)
+    try:
+        yield
+    finally:
+        setattr(owner, name, previous)
+
+
+def stand_in(reference):
+    """GlmLoopExperts without weights; ``physical`` is set when a layer is loaded."""
+    import torch
+
+    class StandIn(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.num_experts, self.fp8 = config.num_local_experts, False
+
+        def forward(self, hidden_states, top_k_index, top_k_weights):
+            if self.fp8:
+                rows = hidden_states.to(torch.bfloat16).float().numpy()
+                hidden_states = torch.from_numpy(fp8_k32_decode(fp8_k32_wire(rows)))
+            ids, order = top_k_index.sort(dim=-1)
+            weights = top_k_weights.gather(-1, order)
+            factors = ((167 * ids + 31 * self.physical + 13) % self.num_experts).float() / (self.num_experts // 2)
+            total = torch.zeros_like(hidden_states)
+            for slot in range(ids.shape[-1]):
+                total += (hidden_states * factors[:, slot, None] * weights[:, slot, None]).to(total.dtype)
+            return total
+    return replaced(reference, "GlmLoopExperts", StandIn)
+
+
+def write_checkpoint(folder, text, seed=0):
+    """Random weights with the release's names and dtypes; call inside ``stand_in``."""
+    import torch
+    from safetensors.torch import save_file
+    from transformers.models.glm_loop.configuration_glm_loop import GlmLoopConfig
+    raw = GlmLoopConfig(text_config=dict(text), **SPECIAL).to_dict()
+    raw["model_type"] = "glm_loop"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text(json.dumps(raw, indent=1, sort_keys=True) + "\n")
+    reference, config = model.load_official(folder)
+    config = config.text_config
+    contract = model.outer_contract(config)
+    for step in model.plan(config):
+        contract.update(model.layer_contract(reference, config, step))
+    generator = torch.Generator().manual_seed(seed)
+    shards, index = {}, {}
+    for name, (shape, dtype) in sorted(contract.items()):
+        value = torch.randn(shape, generator=generator)
+        if name.endswith(("norm.weight", "layernorm.weight")):
+            value = 1 + 0.2 * value
+        elif dtype == "F32":
+            value *= 0.1
+        elif name.startswith("loop_region_gate"):
+            # A gate input of about one, so neither gate is simply open or shut.
+            value *= 0.5 if name.endswith("bias") else 0.15 * math.sqrt(48 / config.hidden_size)
+        elif name != model.EMBED:
+            value *= 1.5 * shape[-1] ** -0.5
+        parts = name.removeprefix(model.PREFIX).split(".")
+        shard = f"layer-{int(parts[1]):02d}.safetensors" if parts[0] == "layers" else "outer.safetensors"
+        shards.setdefault(shard, {})[name] = value.to(torch.float32 if dtype == "F32" else torch.bfloat16)
+        index[name] = shard
+    for shard, tensors in shards.items():
+        save_file(tensors, folder / shard, metadata={"format": "pt"})
+    (folder / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": index}, indent=1) + "\n")
+
+
+class Run:
+    """One text through logical layers ``first`` to ``stop``.
+
+    ``source`` is the run it starts from; with ``single`` every layer starts from it.
+    """
+
+    def __init__(self, family, tokens, *, first=0, stop=None, source=None, single=False, reads=None, bf16=False,
+                 fp8=False, tiled=True):
+        import torch
+        self.family, self.steps, self.bf16, self.fp8 = family, family.steps, bf16, fp8
+        self.logits = None
+        self.step = None
+        self.hidden, self.raw, self.beta, self.routes, self.selection, self.inputs = {}, {}, {}, {}, {}, []
+        carry = {}
+        geometry = family.geometry if tiled and not bf16 else family.official_geometry
+        with torch.inference_mode():
+            if source is None:
+                hidden = self.cast(family.embed(tokens))
+                family.release_outer()
+                self.hidden[0] = hidden[0].float()
+            for index in range(first, stop or family.layers):
+                self.step = step = self.steps[index]
+                if source is not None and (single or index == first):
+                    hidden, carry = source.inputs[index]
+                    hidden, carry = self.cast(hidden), {k: self.cast(v) for k, v in carry.items()}
+                if source is None:
+                    self.inputs.append((hidden, dict(carry)))
+                layer, gate = module = family.load_layer(index)
+                self.prepare(layer, gate, step, index)
+                with geometry():
+                    hidden, written = model.step_forward(family.reference, family.config, step, module, family.rotary,
+                                                         hidden, reads(step, carry) if reads else carry)
+                if "unblended" in written:
+                    self.raw[index + 1] = written.pop("unblended")[0].float()
+                if step.selects:
+                    self.selection[index] = written[f"topk{step.selector}"][0]
+                carry = {**carry, **written}
+                self.hidden[index + 1] = hidden[0].float()
+            if index + 1 < family.layers:
+                return
+            family.load_final()
+            if bf16:
+                family.outer = {k: v.to(torch.bfloat16) for k, v in family.outer.items()}
+            self.logits = (family.final if tiled and not bf16 else family.official_final)(hidden[0, -LAST_ROWS:]).float()
+            family.release_final()
+
+    def cast(self, value):
+        import torch
+        return value.to(torch.bfloat16) if self.bf16 and value.is_floating_point() else value
+
+    def prepare(self, layer, gate, step, index):
+        import torch
+        if self.bf16:
+            for name, parameter in [*layer.named_parameters(), *(gate.named_parameters() if gate else ())]:
+                if "k_norm" not in name:  # F32 in the release, like the router bias (a buffer)
+                    parameter.data = parameter.data.to(torch.bfloat16)
+        if hasattr(layer.mlp, "experts"):
+            layer.mlp.experts.physical, layer.mlp.experts.fp8 = step.physical, self.fp8
+
+            def routes(_module, _args, output):
+                ids, order = output[2].sort(dim=-1)
+                self.routes[index] = ids.to(torch.int32), output[1].gather(-1, order)
+            layer.mlp.gate.register_forward_hook(routes)
+        if gate is not None:
+            gate.register_forward_hook(lambda _m, _a, out: self.beta.__setitem__(step.cycle, out[0, :, 0].float().sigmoid()))
+
+    def tensors(self, tokens):
+        import torch
+        result = {"tokens": torch.tensor(tokens), "logits": self.logits}
+        result |= {f"hidden.{i:02d}": v for i, v in self.hidden.items()}
+        result |= {f"raw.{i:02d}": v for i, v in self.raw.items()}
+        result |= {f"beta.{i}": v for i, v in self.beta.items()}
+        for i, (ids, weights) in self.routes.items():
+            result |= {f"routes.{i:02d}": ids, f"route_weights.{i:02d}": weights}
+        for i, ids in self.selection.items():
+            # A short row repeats its own position; each position once, then -1.
+            again = torch.zeros_like(ids, dtype=torch.bool)
+            again[:, 1:] = ids[:, 1:] == ids[:, :-1]
+            result[f"topk.{i:02d}"] = ids.masked_fill(again, -1)
+        return {k: v.contiguous().clone() for k, v in result.items()}
+
+    def errors(self, wanted):
+        """norm(a - b) / norm(b) per hidden.NN: over all rows, and the worst row."""
+        pairs = {f"{i:02d}": (self.hidden[i], wanted.hidden[i]) for i in self.hidden}
+        if self.logits is not None:
+            pairs["logits"] = self.logits, wanted.logits
+        return {k: relative(a, b) for k, (a, b) in pairs.items()}
+
+
+def relative(a, b):
+    a, b = a.double(), b.double()
+    return [((a - b).norm() / b.norm()).item(), ((a - b).norm(dim=-1) / b.norm(dim=-1)).max().item()]
+
+
+def mistakes(family):
+    """name -> (context manager, change of the state a layer reads). ``run`` is the Run in progress."""
+    import torch
+    reference = family.reference
+    window = reference.create_sliding_window_causal_mask
+    attention, forward = reference.eager_attention_forward, reference.GlmLoopAttention.forward
+    blend, names = model.damp_blend, model.gate_names
+    size = family.config.loop_swa_window
+    start, layers = family.config.loop_prelude_layers, family.config.loop_layers
+
+    def window_rows(change):
+        def mask(**kwargs):
+            value = window(**kwargs)
+            rows = torch.arange(value.shape[-1])
+            change(value, rows, torch.finfo(value.dtype).min)
+            return value
+        return lambda: replaced(reference, "create_sliding_window_causal_mask", mask)
+
+    def short(value, rows, floor):
+        value[..., rows[size - 1:], rows[size - 1:] - size + 1] = floor
+
+    def long(value, rows, _floor):
+        value[..., rows[size:], rows[size:] - size] = 0
+
+    def shifted(value, rows, floor):
+        long(value, rows, floor)
+        value[..., rows, rows] = floor
+
+    def banks(combine):
+        """Second pass only: ``combine`` sees the tile's two halves."""
+        def changed(module, query, key, value, attention_mask, scaling, **kwargs):
+            if family.running.step.cycle != 1:
+                return attention(module, query, key, value, attention_mask, scaling, **kwargs)
+            half = key.shape[-2] // 2
+            return combine(lambda s, m: attention(module, query, key[..., s, :], value[..., s, :], m, scaling, **kwargs),
+                           attention_mask, half)
+        return lambda: replaced(reference, "eager_attention_forward", changed)
+
+    def first_pass_records(module, query, key, value, attention_mask, scaling, **kwargs):
+        if family.running.step.cycle == 1:
+            half = key.shape[-2] // 2
+            key, value = (torch.cat([v[..., :half, :]] * 2, dim=-2) for v in (key, value))
+        return attention(module, query, key, value, attention_mask, scaling, **kwargs)
+
+    def two_softmaxes(call, mask, half):
+        a, b = (call(s, mask[..., s])[0] for s in (slice(0, half), slice(half, None)))
+        return (a + b) / 2, None
+
+    def once(drop):
+        def combine(call, mask, half):
+            floor = torch.finfo(mask.dtype).min
+            parts = [mask[..., :half], mask[..., half:]]
+            both = (parts[0] > floor) & (parts[1] > floor)
+            parts[drop] = parts[drop].masked_fill(both, floor)
+            return call(slice(None), torch.cat(parts, dim=-1))
+        return combine
+
+    def anew(self, hidden_states, position_embeddings, attention_mask, **kwargs):
+        if kwargs.get("loop_prefix_key_values") is not None and self.indexer is not None:
+            query = self.q_a_layernorm(self.q_a_proj(hidden_states))
+            kwargs["prev_topk_indices"] = self.indexer(hidden_states, query, position_embeddings, attention_mask[:, 0])
+        return forward(self, hidden_states, position_embeddings, attention_mask, **kwargs)
+
+    def neighbour(step, carry):
+        if step.cycle != 1:
+            return carry
+        return {**carry, f"kv{step.physical}": carry[f"kv{start + (step.physical - start + 1) % layers}"]}
+
+    def no_second_gate(gate, anchor, hidden):
+        return hidden if family.running.step.cycle == 1 else blend(gate, anchor, hidden)
+    return {
+        "window one row too short": (window_rows(short), None),
+        "window one row too long": (window_rows(long), None),
+        "window shifted by one, without the row itself": (window_rows(shifted), None),
+        "overlap counted once, dropped from the window": (banks(once(1)), None),
+        "overlap counted once, dropped from the selection": (banks(once(0)), None),
+        "two softmaxes, averaged": (banks(two_softmaxes), None),
+        "second gate left out": (lambda: replaced(model, "damp_blend", no_second_gate), None),
+        "gates swapped": (lambda: replaced(model, "gate_names", lambda cycle: names(1 - cycle)), None),
+        "second pass reads the next layer's keys": (nullcontext, neighbour),
+        "window rows read the first pass's keys and values": (
+            lambda: replaced(reference, "eager_attention_forward", first_pass_records), None),
+        "second pass selects anew": (lambda: replaced(reference.GlmLoopAttention, "forward", anew), None),
+    }
+
+
+def run(family, tokens, **options):
+    result = Run.__new__(Run)
+    family.running = result
+    result.__init__(family, tokens, **options)
+    return result
+
+
+def flips(result, wanted):
+    """How often BF16 rounding alone changes a choice, and how far that moves single rows."""
+    counts = {}
+    for i, (ids, _) in result.routes.items():
+        counts.setdefault(f"{i:02d}", {})["rows with another expert"] = (ids != wanted.routes[i][0]).any(-1).sum().item()
+    for i in result.selection:
+        a, b = (positions(r.selection[i]) for r in (result, wanted))
+        counts.setdefault(f"{i:02d}", {}).update({"rows with another selection": (a != b).any(-1).sum().item(),
+                                                  "positions exchanged at most": (a & ~b).sum(-1).max().item()})
+    rows = {}
+    for i, value in result.hidden.items():
+        change = (value.double() - wanted.hidden[i]).norm(dim=-1) / wanted.hidden[i].double().norm(dim=-1)
+        rows[f"{i:02d}"] = [change.quantile(q).item() for q in (0.5, 0.99, 1.0)]
+    return {"logical layer": counts, "row error of hidden.NN: median, 99%, worst": rows}
+
+
+def compare(out, family, tokens, wanted):
+    """Errors of every mistake and of the BF16 model, whole and layer by layer; each is written at once."""
+    import torch
+    from safetensors.torch import save_file
+    normal = {}
+    results = {"mistakes": {}, "mistakes_single": {}, "bf16": {}, "shares": {}}
+    (out / "single").mkdir()
+    start, layers = family.config.loop_prelude_layers, family.config.loop_layers
+
+    def both(name, context=nullcontext, whole=None, single=None, **options):
+        for target, layerwise in (("mistakes", False), ("mistakes_single", True)):
+            with context():
+                result = run(family, tokens, single=layerwise, source=wanted,
+                             **((single if layerwise else whole) or {}), **options)
+            results[target][name] = result.errors(wanted)
+            if name == "bf16":
+                results["bf16"]["layer by layer" if layerwise else "whole"] = flips(result, wanted)
+                if layerwise:
+                    normal.update(result.hidden)
+            elif layerwise and "first" in (single or {}):
+                changed = {i: v for i, v in result.hidden.items() if not torch.equal(v, wanted.hidden[i])}
+                save_file({f"hidden.{i:02d}": v.contiguous().clone() for i, v in changed.items()},
+                          out / "single" / (re.sub("[^a-z0-9]+", "-", name) + ".safetensors"))
+                results["shares"][name] = {f"{i:02d}": share(normal[i], v, wanted.hidden[i]) for i, v in changed.items()}
+            for file, value in results.items():
+                (out / f"{file}.json").write_text(json.dumps(value, indent=1) + "\n")
+            print(f"{target}: {name}", {k: "%.1e/%.1e" % tuple(v) for k, v in results[target][name].items()}, flush=True)
+    rounded = run(family, tokens, fp8=True)
+    save_file(rounded.tensors(tokens), out / "reference_fp8_experts.safetensors")
+    results["mistakes"]["experts' input in FP8"] = rounded.errors(wanted)
+    results["mistakes_single"]["experts' input in FP8"] = run(family, tokens, fp8=True, source=wanted, single=True).errors(wanted)
+    last = start + 2 * layers
+    for target in ("mistakes", "mistakes_single"):
+        results[target]["second blend's input taken for its output"] = {
+            f"{last:02d}": relative(wanted.raw[last], wanted.hidden[last])}
+    both("bf16", bf16=True)
+    both("untiled F32", tiled=False)
+    # No mistake reaches further back than the first blend; layer by layer none reaches the coda.
+    first = start + layers - 1
+    for name, (context, reads) in mistakes(family).items():
+        both(name, context, whole={"first": first}, single={"first": first, "stop": last}, reads=reads)
+
+
+def share(value, mistake, wanted):
+    """How much of a mistake is in ``value``: 1 if it makes it, near 0 if it only rounds differently."""
+    e, d = value.double() - wanted, mistake.double() - wanted
+    return ((e * d).sum() / (d * d).sum()).item()
+
+
+def positions(ids):
+    """Causal selection as a [T, T] mask."""
+    import torch
+    count = len(ids)
+    return torch.zeros(count, count, dtype=torch.bool).scatter_(1, ids.long(), True).tril()
+
+
+def build(out, text, tokens):
+    from safetensors.torch import save_file
+    from transformers.models.glm_loop import modeling_glm_loop
+    layer_major.DEVICE = "cpu"
+    with stand_in(modeling_glm_loop):
+        write_checkpoint(out / "checkpoint", text)
+        family = Family(out / "checkpoint", "cpu")
+        family.configure()
+        wanted = run(family, tokens)
+        save_file(wanted.tensors(tokens), out / "reference.safetensors")
+        print("reference.safetensors written", flush=True)
+        compare(out, family, tokens, wanted)
+    return family
+
+
+def main():
+    import numpy as np
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--tokens", type=int, default=2300)
+    args = parser.parse_args()
+    build(args.out, TEXT, np.random.default_rng(0).integers(16, TEXT["vocab_size"], args.tokens).tolist())
+
+
+if __name__ == "__main__":
+    main()
