@@ -71,7 +71,21 @@ fn int8row_matches_hand_computed_values() {
     // Halfway cases go to even: 1 + 1.5 / 128 up to 1 + 2 / 128, and 1 + 0.5 / 128 down to 1.
     let out = embedding([2, 1], &[0x3c0c, 0x3c04], &[129, 129]).unwrap();
     assert_eq!(bf16(&out), [0x3f82, 0x3f80]);
+    let scales = [0x0c, 0x3c, 0x04, 0x3c];
+    let packed = [129, 129];
+    let decode = |s: &[u8], p: &[u8], dst: &mut [u8]| {
+        Bf16Rows::decode_int8_block(EMBEDDING, DECODE_ROWS..DECODE_ROWS + 2, 1, s, p, dst)
+    };
+    let mut block = [0; 4];
+    decode(&scales, &packed, &mut block).unwrap();
+    assert_eq!(block.as_slice(), out);
+    assert!(decode(&scales[..3], &packed, &mut block).is_err());
+    assert!(decode(&scales, &packed[..1], &mut block).is_err());
+    assert!(decode(&scales, &packed, &mut block[..3]).is_err());
     for scale in [0x0000u16, 0x8000, 0x7c00, 0x7e00] {
+        let [lo, hi] = scale.to_le_bytes();
+        let err = decode(&[0x0c, 0x3c, lo, hi], &packed, &mut block).unwrap_err();
+        assert!(err.to_string().contains(&format!("scale of row {}", DECODE_ROWS + 1)));
         let error = embedding([2, 1], &[0x3c00, scale], &[1, 1]).unwrap_err().to_string();
         assert!(error.contains(EMBEDDING) && error.contains("scale of row 1"), "{scale:#x}: {error}");
     }

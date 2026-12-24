@@ -555,7 +555,7 @@ impl ExpectedCoverage {
     }
     /// Whether a generated range touches a delivered run, without expanding
     /// the shape into per-row intervals.
-    fn overlaps(&self, start: u64, end: u64) -> bool {
+    pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
         fn inner(dims: &[(u64, u64)], run: u64, start: u64, end: u64) -> bool {
             let Some((&(count, stride), rest)) = dims.split_first() else { return start < run && end > 0 };
             let step = start / stride;
