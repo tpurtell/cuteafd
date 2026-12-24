@@ -25,7 +25,8 @@ fn bench(gpus: usize, run: impl FnOnce(Bench<'_, '_>) -> Result<()>) -> Result<(
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
     let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &[&DRAFT[..], &["--draft-sequences", "2"]].concat())?;
     let (args, planned) = (&deployment.args, &deployment.planned);
-    with_programs(&deployment, true, planned.taps(), |fixture, library, programs, engine, mut host| {
+    // The fixture has no kernel for taps, so the drafter gets the states without their contents.
+    with_programs(&deployment, true, &[], |fixture, library, programs, engine, mut host| {
         fixture.accept_fp8_linear(library)?;
         let admitted = &planned.inputs.draft.as_ref().context("no drafter in the plan")?.drafter;
         let drafter = Drafter::start(library, programs, admitted, &engine, &host, |load| load())?;
