@@ -593,6 +593,84 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
         library: &library,
         id,
     });
+    use crate::shared::{
+        experts::rtx::dense::{Operand, RankLayout},
+        memory::push_fitq2_exact::exact_lands,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::plan_exact_staging, serving_capacity::WeightArenaLayout,
+    };
+    use std::os::unix::fs::FileExt;
+    let (root, _) = namespace(view.snapshot())?;
+    let mut mounted = crate::shared::fitq2_staging::Fitq2SourceReader::new(view.snapshot());
+    let records = plan_exact_staging(view)?;
+    let mut names = records
+        .iter()
+        .filter(|r| r.part.byte_length <= 65536)
+        .map(|r| (r.record_name.clone(), r.part.byte_length as usize))
+        .take(2)
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 2);
+    let layout = WeightArenaLayout::new("exact", names.clone())?;
+    let layouts = [layout.clone(), layout.clone()];
+    names[0].1 += 1;
+    let wrong_size = format!("{}: FITQ exact view differs from record", names[0].0);
+    let err = exact_lands(
+        view,
+        &[layout.clone(), WeightArenaLayout::new("bad", names)?],
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), wrong_size);
+
+    use cuteafd_loader_io::formats::{
+        exl3_contract::{mtp, routed},
+        fitq2::Kind,
+    };
+    let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
+    let (encoded, _) = view
+        .fitq2()
+        .unwrap()
+        .records
+        .iter()
+        .find(|(name, record)| {
+            matches!(record.kind, Kind::Linear { .. }) && !mtp(name, count) && !routed(name)
+        })
+        .context("missing encoded FITQ backbone projection")?;
+    let err = exact_lands(
+        view,
+        &[
+            WeightArenaLayout::new("encoded", [(encoded.clone(), 1)])?,
+            layout.clone(),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("{encoded}: expected active FITQ exact weight")
+    );
+    let lands = exact_lands(view, &layouts)?;
+    let mut backing = vec![0u8; layout.view_bytes()];
+    let plans = lands
+        .iter()
+        .zip(devices)
+        .map(|(lands, device)| {
+            let buffer = cuteafd_ffi::CuteafdDeviceBuffer {
+                ptr: backing.as_mut_ptr().cast(),
+                bytes: backing.len(),
+                device_id: device.id,
+                flags: 0,
+            };
+            let operand = Operand {
+                device: device.id,
+                buffer,
+                bytes: buffer.bytes,
+                lands: lands.clone(),
+            };
+            Ok(RankLayout::new(vec![operand], vec![], device.id)?.plan())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let base = plans[0].base;
+    let dense = Some(Ok((plans, vec![NoDense, NoDense])));
     let mut drivers = Vec::new();
     let mut workers = Vec::new();
     for spark in sparks {
@@ -607,20 +685,55 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
     // so the CPU fixture exercises the required-delivery abort path.
     let mut checked = false;
     let (received, driven) =
-        local.receive_sets_with::<NoDense, _>(devices.to_vec(), None, sparks.len(), None, || {
+        local.receive_sets_with::<NoDense, _>(devices.to_vec(), None, sparks.len(), dense, || {
             let mut drivers = drivers;
             coordinate(&mut drivers, |offers| {
                 let mixed = group.checked(offers, Some(&ranks))?;
                 let first = sparks.len();
                 assert_eq!(mixed.arenas.len(), first + 2);
+                let mut files = std::collections::HashMap::new();
                 for rank in first..first + 2 {
                     assert_eq!(mixed.arenas[rank], offers[rank].arena_bytes);
+                    let entries = mixed
+                        .plan
+                        .entries
+                        .iter()
+                        .filter(|e| e.rank as usize == rank);
+                    let exact = entries
+                        .clone()
+                        .filter(|e| e.dst_base < base)
+                        .collect::<Vec<_>>();
+                    assert_eq!(exact.len(), lands[rank - first].len());
+                    for (rect, at) in &lands[rank - first] {
+                        let entry = exact.iter().find(|e| e.dst_base == *at as u64).unwrap();
+                        assert_eq!(entry.src_base, rect.base);
+                        let record = records.iter().find(|r| r.record_name == rect.name).unwrap();
+                        let target = layout.view(&record.record_name).unwrap();
+                        assert_eq!(entry.dst_base, target.offset() as u64);
+                        let mut expected = vec![0u8; target.bytes()];
+                        mounted.read_exact_at(&record.part, 0, &mut expected)?;
+                        let pushed = &mut backing[*at..*at + target.bytes()];
+                        let file = match files.entry(entry.file) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(std::fs::File::open(
+                                    root.join(&mixed.plan.files[entry.file as usize]),
+                                )?)
+                            }
+                        };
+                        file.read_exact_at(pushed, entry.src_base)?;
+                        assert_eq!(pushed, expected.as_slice());
+                        assert_eq!(
+                            mixed.plan.patterns[entry.pattern as usize].run as usize,
+                            rect.bytes()
+                        );
+                    }
                     assert!(
                         mixed
                             .plan
                             .entries
                             .iter()
-                            .any(|entry| entry.rank as usize == rank)
+                            .any(|entry| entry.rank as usize == rank && entry.dst_base >= base)
                     );
                 }
                 eprintln!(

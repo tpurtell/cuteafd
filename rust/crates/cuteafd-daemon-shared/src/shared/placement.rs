@@ -1028,15 +1028,18 @@ impl SparkAdmission {
         self.start_group(peers, coordinator, None)
     }
 
-    /// Routed-only FITQ transaction. Family startup stays disabled until dense
-    /// delivery and hardware qualification are complete. Each TP2 pair owns a
-    /// separate backing in the supplied order on both coordinator devices.
-    pub fn load_fitq2_routed<'d>(mut self, peers: &[SocketAddr],
+    /// One provisional exact arena and separately retired routed sets per GPU.
+    /// Layout keys are whole active exact record names. Family startup stays
+    /// disabled pending encoded core support and hardware qualification.
+    pub fn load_fitq2_exact_routed<'d>(mut self, peers: &[SocketAddr],
         devices: [super::memory::device::Device<'d>; 2],
+        layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; 2],
         sets: Vec<[super::memory::push_fitq2::RtxSet; 2]>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)
-        -> Result<Vec<Vec<super::memory::weight_arena::ReadyArena<'d>>>> {
-        use super::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, NoDense, PushPolicy, PushedExperts};
+        -> Result<Vec<super::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
+        use super::experts::rtx::{dense, push::{CoordinatorExperts, CoordinatorPush, PushPolicy, PushedExperts}};
+        use super::memory::{push_fitq2_exact::{CoordinatorWeights, exact_lands}, weight_arena::DeviceWeightArena};
+        use cuteafd_core::memory_layout::ArenaTag;
         let sparks = self.assignments.len();
         ensure!(sparks > 0 && sparks == peers.len() && !self.selection.layers().is_empty()
             && self.execution_owners.is_some() && self.push_view.fitq2().is_some()
@@ -1054,16 +1057,29 @@ impl SparkAdmission {
         let experts = CoordinatorExperts::Sets(sets.into_iter()
             .map(|pair| CoordinatorExperts::Fitq2(Box::new(pair))).collect());
         let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, 2, Some(experts))?;
+        let lands = exact_lands(&self.push_view, &layouts)?;
+        let exact = devices.into_iter().zip(layouts).map(|(device, layout)|
+            DeviceWeightArena::new(device, layout, ArenaTag::weights("fitq2/coordinator")))
+            .collect::<Result<Vec<_>>>()?;
+        let operands = exact.iter().zip(lands).map(|(arena, lands)| {
+            let buffer = arena.allocation().buffer;
+            dense::Operand { device: buffer.device_id, bytes: buffer.bytes, buffer, lands }
+        }).collect();
+        let dense = dense::plan_ranks(snapshot, operands, Vec::new(), &devices, sparks)?;
         self.push_snapshot = Some(snapshot.to_owned());
         self.selection = self.selection.with_push_weights();
         let pending = self.start_group(peers, Some((streams, ranks)), Some((family, prefill, tile_order)))?;
         load_while_admitting(Some(pending), || {
-            let (received, ()) = push.receive_sets_with::<NoDense, _>(devices.to_vec(), None, sparks, None, || ());
-            received?.context("FITQ TP2 group did not commit")?.into_iter().map(|sets|
-                sets.into_iter().map(|set| match set {
+            let (received, ()) = push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(dense)), || ());
+            let received = received?.context("FITQ TP2 group did not commit")?;
+            ensure!(received.len() == exact.len(), "FITQ coordinator rank count changed");
+            exact.into_iter().zip(received).map(|(exact, sets)| {
+                let routed = sets.into_iter().map(|set| match set {
                     PushedExperts::Fitq2(owner) => Ok(owner),
                     _ => anyhow::bail!("non-FITQ owner in FITQ TP2 group"),
-                }).collect()).collect()
+                }).collect::<Result<_>>()?;
+                Ok(CoordinatorWeights { exact, routed })
+            }).collect()
         })
     }
 
