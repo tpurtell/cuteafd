@@ -6,6 +6,9 @@ use std::{collections::VecDeque, rc::Rc};
 
 const STAGING: usize = 16;
 
+/// Stands for an op that is left out.
+const NOTHING: Op = Op::PackRows { columns: 0..0 };
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Flag { Direct, Swap(Swap, usize), Join(usize) }
 
@@ -69,7 +72,7 @@ impl Machine {
     fn queue(&mut self, unit: usize, uploads: &[Rc<Uploads>; 2], ops: &[Op], ends: &[Step]) {
         for op in ops {
             for (n, gpu) in self.gpus.iter_mut().enumerate() {
-                if n == 1 && op.lead_only() { continue; }
+                if n == 1 && op.lead_only() || *op == NOTHING { continue; }
                 let steps = match *op {
                     Op::Share if self.mistake == Some(Mistake::NoMeeting) && n == 0 => vec![Step::Share],
                     Op::Share => vec![Step::Share, Step::Wait(Flag::Direct)],
@@ -457,7 +460,7 @@ fn a_missing_step_is_noticed_on_two_gpus() {
         for skip in parts.into_iter().flatten().chain(schedule.entry.clone()).chain(schedule.exit.clone()) {
             let mut ops = schedule.ops.clone();
             // The places in the list stay the same.
-            ops[skip] = Op::PackRows { columns: usize::MAX..usize::MAX };
+            ops[skip] = NOTHING;
             if right(phase, &ops) { unnoticed.push((skip, &schedule.ops[skip])); }
         }
         assert!(unnoticed.is_empty(), "{phase:?}: nobody misses {unnoticed:?}");
@@ -477,7 +480,7 @@ fn wrong_order_between_the_gpus_is_noticed() {
     assert!(noticed(Some(Mistake::OneJoinBuffer), &prefill), "one buffer for all joins");
     // Rows are stored after the join that tells the other GPU that they are there.
     let mut late = prefill.clone();
-    for at in 0..late.ops.len() {
+    for at in (0..late.ops.len()).rev() {
         if matches!(late.ops[at], Op::Store { .. }) {
             let join = (at..late.ops.len()).find(|&n| matches!(late.ops[n], Op::Join { .. })).unwrap();
             late.ops[at..=join].rotate_left(1);

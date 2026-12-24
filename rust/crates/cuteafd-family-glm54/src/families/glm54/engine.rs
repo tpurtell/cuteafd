@@ -668,7 +668,10 @@ mod tests {
                     let limit = table.len() / 12;
                     let sum = |plane: usize| table[(3 * plane + 2) * limit..][..counts[plane]].iter().sum::<u64>() as usize;
                     let own = (start..start + rows).filter(|row| row / 64 % 2 == gpu).count();
-                    assert_eq!([0, 1, 2, 3].map(sum), [656, 128, 4, 656].map(|row| own * row));
+                    assert_eq!([0, 1, 2].map(sum), [656, 128, 4].map(|row| own * row));
+                    // Of the window, the pages that the next row still reads.
+                    let live = (start.max((start + rows).saturating_sub(127) / 64 * 64)..start + rows).filter(|row| row / 64 % 2 == gpu).count();
+                    assert_eq!(sum(3), live * 656, "rows {start}..{}", start + rows);
                     let staged = pair.staging.view("kv").unwrap().bytes() as u64;
                     assert!((0..counts[3]).all(|n| table[9 * limit + n] + table[11 * limit + n] <= staged
                         && table[10 * limit + n] >= (layout.first_window_page() * cache.page_bytes) as u64));

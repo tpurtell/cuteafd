@@ -226,7 +226,9 @@ mod tests {
         for name in ["stage", "query", "attention", "values", "gate", "up", "activated"] {
             assert_eq!(two.step.view(name).unwrap().bytes() * 2, one.step.view(name).unwrap().bytes(), "{name}");
         }
-        assert!(two.step.view("logits").is_none() && two.waves[0].1.view("wire").is_none());
+        assert!(two.step.view("logits").is_none());
+        // It computes its half of the experts from its own rows.
+        assert_eq!(two.waves[0].1.view("wire").unwrap().bytes(), one.waves[0].1.view("wire").unwrap().bytes());
         assert_eq!(two.step.view("reduction").unwrap().bytes(), 2752 * 6144 * 4);
         assert!(one.step.view("reduction").is_none());
         // Every uploaded table has its place on the card, under the same name and size.
