@@ -1242,6 +1242,7 @@ class CausalPass:
         """Run the unit's core forward: ``CoreEncodes``'s captures, each ``(modules, raw Hessian, widths)``."""
         captures = []
         for capture in self.adapter.stages(module, context):
+            self.journal.beat()
             if self.curve is not None:
                 self.curve.core(context, capture)
                 continue
@@ -1279,6 +1280,7 @@ class CausalPass:
                     accumulator = self._accumulator(width)
                     for record in capture.rows():
                         accumulator.add(record)
+                        self.journal.beat()
                 raw = raw_hessian(accumulator)
                 del accumulator
                 if self.cache:
@@ -1345,9 +1347,21 @@ class CausalPass:
                 replay_reads.setdefault(read.replay, []).append(read)
         groups = [read for read in plan[1:] if not read.native and not read.predict and not read.replay]
         evidence = dict(hessians={}, modules={}, prefetch={})
-        context = UnitContext(unit, self.device,
-                              (lambda *keys, start=0, stop=None: journal.edge().records(
-                                  *keys, start=start, stop=stop, device=self.device)),
+        def edge(*keys, start=0, stop=None):
+            stream = journal.edge().records(*keys, start=start, stop=stop, device=self.device)
+
+            def beat_records():
+                try:
+                    for item in stream:
+                        journal.beat()
+                        yield item
+                        journal.beat()
+                finally:
+                    stream.close()
+
+            return beat_records()
+
+        context = UnitContext(unit, self.device, edge,
                               lambda name: journal.scratch(unit, name),
                               hessian=None if forward_only else (self._accumulator if self.outputs else None),
                               persistent=lambda name: journal.root / "stores" / name)
@@ -1419,7 +1433,8 @@ class CausalPass:
         if self.offline is None:
             if forward_only:
                 for _ in self.adapter.stages(module, context):
-                    pass
+                    journal.beat()
+                journal.beat()
                 captures = []
             else:
                 captures = self.captures(module, context, evidence)
@@ -1464,6 +1479,7 @@ class CausalPass:
                                      {f"k{bits}.{key}": value for bits, tensors in packed.items()
                                       for key, value in tensors.items()})
                         output.sink.core(unit, name, packed, metrics)
+                journal.beat()
         combined = bank = boundary = None
         boundary_written = False
         if core is not None and (routed is None or not core.parallel):
