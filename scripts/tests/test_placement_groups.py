@@ -1784,6 +1784,32 @@ def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch)
         assert actual == baseline, geom
 
 
+@pytest.mark.parametrize("geometry", ["nemochonk_nano", "nemochonk_flash", "qwen4moe"])
+def test_grouped_fitq_q_a8_matches_shipped_activation_and_routing(tmp_path, monkeypatch, geometry):
+    from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
+    from scripts.tests.test_compare_sm_exports import _recorded_exl3, _shipped_exl3
+
+    package = _module("grouped_fitq_q_a8", "python/tools/aot/package_exl3_aot.py")
+    extra = ["--role", "coordinator", "--geometry", geometry, "--capacities", "128,256",
+             "--bits", "2020,2030", "--codebook", "fitq", "--fitq-q-a8"]
+    args = package_options({"exporter": "package_exl3_aot.py", "args": extra})
+    grouped = []
+    for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(package, geometry, args):
+        if suffix != "-a8":
+            continue
+        assert rows == 256 and options.pop("compile_only") is True
+        if geometry == "qwen4moe":
+            assert "activation" not in options and "routing" not in options
+        else:
+            assert options["activation"] == "clamped_relu2" and options["routing"] == "packed"
+        grouped.append(json.dumps([width, experts, rows, topk, dtype, list(bits), options], sort_keys=True))
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+    shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
+    assert grouped
+    assert sorted(grouped) == sorted(spec for name, spec in recorded if name.endswith("-a8"))
+    assert sorted(grouped) == sorted(spec for spec in shipped if json.loads(spec)[-1].get("activations") == "a8")
+
+
 def test_pinned_miss_cannot_install_a_different_group(tmp_path, pair):
     _, workers = pair
     first, second, _ = workers

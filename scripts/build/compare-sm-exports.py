@@ -994,10 +994,13 @@ def _export_exl3(extra, output, compute=None):
             # package_exl3_aot.py exports them; a baseline package that predates them has no selector.
             a8 = getattr(package, "fitq_ws_a8_export", None)
             if q_a8 and role == "coordinator" and rows > 128:
-                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
+                activation = options.get("activation")
+                routing = "packed" if activation in getattr(package, "UNGATED_ACTIVATIONS", ()) else "auto"
+                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, routing, topk,
                        dtype, compile_only=True, hidden=options["hidden"], codebook=codebook,
                        swiglu_limit=package.swiglu_limit(geometry), warp_specialized=True, route_block=64,
-                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True, fitq_q_geometry=geometry)
+                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True, fitq_q_geometry=geometry,
+                       **({"activation": activation} if activation else {}))
             elif (not fitq_q or q_a8) and a8 is not None and a8(role, profile, codebook, compact, default_options):
                 a8_options = getattr(package, "fitq_ws_a8_options",
                                      lambda _role, options: {**options, "activations": "a8"})

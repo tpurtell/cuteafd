@@ -116,11 +116,16 @@ def exl3_variants(package, geometry, args):
                 variants.extend(("-" + name, options | extra) for name, extra in
                                 package.decode_schedule_variants(geometry, role, profile, rows))
             if q_a8 and rows > 128:
-                variants.append(("-a8", dict(
+                a8 = dict(
                     compile_only=True, hidden=options["hidden"], codebook=codebook, swiglu_limit=limit,
                     warp_specialized=True, route_block=64, ws_dynamic_tiles=True, activations="a8",
-                    broadcast_suh=True, fitq_q_geometry=geometry)))
-            elif (not package.fitq_q(codebook, bits)
+                    broadcast_suh=True, fitq_q_geometry=geometry)
+                if "activation" in options:
+                    a8["activation"] = options["activation"]
+                if options.get("activation") in package.UNGATED_ACTIVATIONS:
+                    a8["routing"] = "packed"
+                variants.append(("-a8", a8))
+            elif ((not package.fitq_q(codebook, bits) or q_a8)
                     and package.fitq_ws_a8_export(role, profile, codebook, False, default)):
                 variants.append(("-a8", package.fitq_ws_a8_options(
                     role, default, geometry=geometry, width=width, capacity=rows, bits=bits)))
