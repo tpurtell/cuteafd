@@ -10,6 +10,7 @@ use cuteafd_loader_placement::{
 
 pub struct CoordinatorWeights<'d> {
     pub core: DeviceWeightArena<'d>,
+    pub exact: Option<DeviceWeightArena<'d>>,
     pub routed: Vec<ReadyArena<'d>>,
 }
 

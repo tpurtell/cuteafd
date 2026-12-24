@@ -9,7 +9,7 @@ use super::{
 };
 use crate::shared::experts::rtx::{
     dense::{self, HostStaging, Rect},
-    push::DensePlan,
+    push::{Combined, DensePlan},
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::ArenaTag;
@@ -383,9 +383,9 @@ impl Recipe {
                 .sum::<usize>()
     }
 
-    fn append(&self, b: &mut Builder, rank: u32, host: u64) -> Result<()> {
+    fn append(&self, b: &mut Builder, rank: u32, host: u64, base: u64) -> Result<()> {
         for (rect, at) in &self.exact {
-            dense::append(rect, b, rank, *at as u64)?;
+            dense::append(rect, b, rank, base + *at as u64)?;
         }
         let mut source = b.fitq2_sources(&self.snapshot)?;
         for e in &self.matrices {
@@ -393,7 +393,7 @@ impl Recipe {
             for (rows, at, len, _) in e.blocks() {
                 let dst = Destination {
                     rank,
-                    offset: at as u64,
+                    offset: base + at as u64,
                     bytes: len as u64,
                 };
                 if let Some(tile) = e.tile_bytes() {
@@ -449,7 +449,7 @@ impl Recipe {
             let mut scale = at + p.tiles_bytes;
             let dst = |at: usize, bytes: usize| Destination {
                 rank,
-                offset: at as u64,
+                offset: base + at as u64,
                 bytes: bytes as u64,
             };
             for band in &p.output_bands {
@@ -524,7 +524,7 @@ impl Recipe {
             &namespace(&self.snapshot)?.0,
             vec![layout.logical_bytes() as u64],
         );
-        self.append(&mut builder, 0, bytes as u64)?;
+        self.append(&mut builder, 0, bytes as u64, 0)?;
         let coverage = ExpectedCoverage::from_plan(&builder.finish()?, 0)?;
         for e in &self.matrices {
             let mut next = e.start;
@@ -591,24 +591,38 @@ impl Recipe {
             staging.bytes()? <= budget,
             "FITQ dense host admission exceeded"
         );
-        let owner = LoadingArena::new(
-            device,
-            layout.with_weights(weights)?,
-            coverage,
-            ArenaTag::weights("fitq2/coordinator"),
-        )?;
-        let recipe = Arc::new(self);
-        let wire = recipe.clone();
+        let receiver = self.receiver(device, out, layout.with_weights(weights)?, coverage)?;
+        let wire = receiver.recipe.clone();
         let plan = DensePlan {
             base: (bytes as u64)
                 .checked_next_multiple_of(256)
                 .context("FITQ rank base overflow")?,
-            host_bytes: recipe.tail as u64,
+            host_bytes: wire.tail as u64,
             host_staging: staging,
             peer_copies: vec![],
-            append: Box::new(move |b, rank, host| wire.append(b, rank, host)),
+            append: Box::new(move |b, rank, host| wire.append(b, rank, host, 0)),
         };
-        Ok((plan, Receiver { recipe, owner, out }))
+        Ok((plan, receiver))
+    }
+
+    fn receiver<'a, 'd>(
+        self,
+        device: Device<'d>,
+        out: &'a mut Option<ReadyArena<'d>>,
+        layout: ArenaLayout,
+        coverage: ExpectedCoverage,
+    ) -> Result<Receiver<'a, 'd>> {
+        let owner = LoadingArena::new(
+            device,
+            layout,
+            coverage,
+            ArenaTag::weights("fitq2/coordinator"),
+        )?;
+        Ok(Receiver {
+            recipe: Arc::new(self),
+            owner,
+            out,
+        })
     }
 }
 
@@ -805,6 +819,100 @@ pub fn host_demand(
         };
     }
     Ok(demand)
+}
+
+impl DenseHostDemand {
+    // Combined::done consumes and drops the exact initializer (including
+    // its pinned buffer) before starting the dense one on this rank.
+    pub fn with_packed(self, packed: &PackedPlan) -> Result<HostStaging> {
+        let a = self.staging;
+        let b = packed.staging();
+        let total = HostStaging {
+            staging_bytes: a.staging_bytes.max(b.staging_bytes),
+            largest_step: a.largest_step.max(b.largest_step),
+            table_bytes: a
+                .table_bytes
+                .checked_add(b.table_bytes)
+                .context("FITQ coordinator tables overflow")?,
+        };
+        total.bytes()?;
+        Ok(total)
+    }
+}
+
+type Pair<'a, 'd> = Combined<Receiver<'a, 'd>, Receiver<'a, 'd>>;
+
+pub(crate) fn prepare_packed<'a, 'd>(
+    view: &CheckpointView,
+    layouts: [WeightArenaLayout; 2],
+    packed: [PackedPlan; 2],
+    devices: [Device<'d>; 2],
+    contract: Option<DenseContract<'_>>,
+    budgets: [usize; 2],
+    outputs: &'a mut [Option<ReadyArena<'d>>; 2],
+    exact: &'a mut [Option<ReadyArena<'d>>; 2],
+) -> Result<(Vec<DensePlan>, Vec<Pair<'a, 'd>>)> {
+    let mut admitted = Vec::new();
+    for (rank, (layout, pack)) in layouts.into_iter().zip(packed).enumerate() {
+        ensure!(
+            pack.matches_snapshot(view) && pack.layout().id() != layout.id(),
+            "invalid FITQ packed arena identity"
+        );
+        let recipe = rank_recipe(view, &layout, rank, contract.as_ref())?;
+        let (arena, coverage, staging) = recipe.price(&layout)?;
+        let demand = DenseHostDemand {
+            tail: recipe.tail,
+            staging,
+        };
+        let combined = demand.with_packed(&pack)?;
+        ensure!(
+            combined.bytes()? <= budgets[rank],
+            "FITQ combined host admission exceeded"
+        );
+        let base = pack
+            .layout()
+            .bytes()
+            .checked_next_multiple_of(256)
+            .and_then(|n| n.checked_add(layout.bytes().checked_next_multiple_of(256)?))
+            .context("FITQ combined base overflow")?;
+        base.checked_add(recipe.tail)
+            .context("FITQ combined tail overflow")?;
+        admitted.push((
+            arena.with_weights(layout)?,
+            pack,
+            recipe,
+            coverage,
+            combined,
+            base,
+        ));
+    }
+    let mut ranks = Vec::new();
+    for (rank, ((layout, pack, recipe, coverage, combined, base), (core_out, exact_out))) in
+        admitted
+            .into_iter()
+            .zip(outputs.iter_mut().zip(exact))
+            .enumerate()
+    {
+        let budget = pack.staging().bytes()?;
+        let (first, left) = pack.prepare(devices[rank], exact_out, budget)?;
+        let right = recipe.receiver(devices[rank], core_out, layout, coverage)?;
+        // Exact has no host tail. Its aligned span shifts only dense device
+        // offsets. The outer Combined places dense signs after *all* sets.
+        let offset = first.base;
+        let wire = right.recipe.clone();
+        let plan = DensePlan {
+            base: base as u64,
+            host_bytes: wire.tail as u64,
+            host_staging: combined,
+            peer_copies: vec![],
+            append: Box::new(move |b, rank, host| {
+                (first.append)(b, rank, host)?;
+                wire.append(b, rank, host, offset)
+            }),
+        };
+        ranks.push((plan, Combined::new(left, offset, right)?));
+    }
+    Ok(ranks.into_iter().unzip())
 }
 
 pub(crate) fn prepare<'a, 'd>(
@@ -1017,10 +1125,122 @@ fn real_spark_fitq2_dense() -> Result<()> {
             }
             receiver.done()?;
         }
+
+        // Re-deliver both ranks with a separate exact arena and an outer
+        // destination so the dense signs no longer follow the device bytes.
+        let key = "model.language_model.layers.0.linear_attn.A_log";
+        let packed = || {
+            PackedPlan::new(
+                &view,
+                WeightArenaLayout::new("packed", [(key.into(), 256)])?,
+                256,
+                |_| ExactOperand {
+                    records: vec![key.into()],
+                    f32: true,
+                },
+            )
+        };
+        let pair = || -> Result<_> { Ok([packed()?, packed()?]) };
+        let combined = [
+            demand[0].with_packed(&packed()?)?.bytes()?,
+            demand[1].with_packed(&packed()?)?.bytes()?,
+        ];
+        let mut joined = [None, None];
+        let mut packed_out = [None, None];
+        for rank in 0..2 {
+            let mut short = combined;
+            short[rank] -= 1;
+            let err = prepare_packed(
+                &view,
+                [layout.clone(), layout.clone()],
+                pair()?,
+                [device; 2],
+                contract(),
+                short,
+                &mut joined,
+                &mut packed_out,
+            )
+            .err()
+            .context("accepted short combined host budget")?;
+            ensure!(err.to_string() == "FITQ combined host admission exceeded");
+        }
+        let (wires, pairs) = prepare_packed(
+            &view,
+            [layout.clone(), layout.clone()],
+            pair()?,
+            [device; 2],
+            contract(),
+            combined,
+            &mut joined,
+            &mut packed_out,
+        )?;
+        for (rank, (wire, pair)) in wires.iter().zip(pairs).enumerate() {
+            ensure!(wire.host_staging.bytes()? == combined[rank]);
+            // A second real operand stands in for the intervening routed
+            // arena. Its nonzero extent forces the outer host-tail gap.
+            let mut extra_out = None;
+            let extra = packed()?;
+            let budget = extra.staging().bytes()?;
+            let (_, extra) = extra.prepare(device, &mut extra_out, budget)?;
+            let mut builder = Builder::new(&root, vec![wire.base + 512 + wire.host_bytes]);
+            dense::append(&extra.recipe.exact[0].0, &mut builder, 0, wire.base)?;
+            let mut receiver = Combined::new(pair, wire.base, extra)?;
+            let host = receiver.logical_bytes() as u64 - wire.host_bytes;
+            ensure!(host == wire.base + 512 && wire.host_bytes > 0);
+            (wire.append)(&mut builder, 0, host)?;
+            let checked = builder.finish()?;
+            let image = land(&checked, &root).pop().unwrap();
+            ensure!(receiver.check_fragment(255, 2).is_err());
+            for entry in checked.plan.entries.iter().rev() {
+                let pattern = &checked.plan.patterns[entry.pattern as usize];
+                for (_, dst) in pattern.runs().into_iter().rev() {
+                    let at = entry.dst_base + dst;
+                    let n = pattern.run as usize;
+                    let data = &image[at as usize..at as usize + n];
+                    receiver.check_fragment(at, n as u64)?;
+                    if at >= host {
+                        receiver.copy_validation(at, data)?;
+                    } else {
+                        device.run(|| {
+                            library.copy_h2d(receiver.destination(at as usize, n)?, data)
+                        })?;
+                        receiver.copied(at, n as u64)?;
+                    }
+                }
+            }
+            receiver.done()?;
+        }
+        let record = plan_exact_staging(&view)?
+            .into_iter()
+            .find(|r| r.record_name == key)
+            .context("A_log")?;
+        let mut raw = vec![0; record.part.byte_length as usize];
+        std::os::unix::fs::FileExt::read_exact_at(
+            &std::fs::File::open(snapshot.join(record.part.shard))?,
+            &mut raw,
+            record.part.byte_offset,
+        )?;
+        let mut want = raw
+            .chunks_exact(2)
+            .flat_map(|x| [0, 0, x[0], x[1]])
+            .collect::<Vec<_>>();
+        want.resize(256, 0);
+        for out in packed_out {
+            let exact = out
+                .unwrap()
+                .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+            let mut got = vec![0; 256];
+            library.copy_d2h_quiescent(&mut got, exact.view(key, 256)?.buffer)?;
+            ensure!(got == want, "joined exact mismatch");
+        }
         for (rank, output) in outputs.into_iter().enumerate() {
             let selected = &selected[rank];
             let plan = &plans[rank];
             let arena = output
+                .unwrap()
+                .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+            let joined_arena = joined[rank]
+                .take()
                 .unwrap()
                 .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
             let mut oracle = HostArenaSink::new(layout.clone());
@@ -1030,6 +1250,11 @@ fn real_spark_fitq2_dense() -> Result<()> {
             for (name, target) in layout.views() {
                 let mut data = vec![0; target.bytes()];
                 library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
+                ensure!(data == oracle.view_bytes(name)?, "single dense mismatch");
+                library.copy_d2h_quiescent(
+                    &mut data,
+                    joined_arena.view(name, target.bytes())?.buffer,
+                )?;
                 ensure!(
                     data == oracle.view_bytes(name)?,
                     "{split:?} {rank} {name} differs"
