@@ -282,6 +282,10 @@ foreach(kind kimi minimax hy4f hy4)
     BORROW_POINTWISE_GROUP ${borrow_groups} BORROW_POINTWISE_PROGRAMS ${borrowed_programs}
     EXTRA_DEPENDS "${tower_inventory}")
 endforeach()
+# GLM-5.4 needs only the runtime-row attention; its other kernels are vision_glm.cuh's.
+cuteafd_vision_owner_entry(tower_glm54 HEAD_DIM 64 POINTWISE_GROUP tower_glm54
+  PROGRAMS vision_dynamic_attention_h16_d64 ARGS --group tower --tower glm54
+  EXTRA_DEPENDS "${tower_inventory}")
 get_property(owner_outputs GLOBAL PROPERTY CUTEAFD_VISION_OWNER_OUTPUTS)
 list(APPEND CUTEAFD_VISION_ATTENTION_OUTPUTS ${owner_outputs})
 list(REMOVE_DUPLICATES CUTEAFD_VISION_ATTENTION_OUTPUTS)

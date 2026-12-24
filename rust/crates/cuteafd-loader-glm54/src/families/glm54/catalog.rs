@@ -8,7 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_loader_io::formats::exl3_storage::{core_width, fitq_dense_code};
 use cuteafd_loader_io::formats::fitq2::{Kind, Manifest, Record};
-use cuteafd_loader_io::media::vision_contracts::glm;
+use cuteafd_loader_io::media::vision_contracts::glm::GLM54;
 use cuteafd_loader_placement::formats::fitq2::{
     dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice, Fitq2RoutedPrograms,
 };
@@ -263,7 +263,7 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
             }
         }
     }
-    for (name, shape) in glm::tensors(cfg.vision.out_hidden) {
+    for (name, shape) in GLM54.tensors() {
         add(format!("{VISION}{name}"), Role::Vision, &shape, Forms::Bf16);
     }
     out

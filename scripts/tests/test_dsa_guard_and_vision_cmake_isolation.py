@@ -1225,12 +1225,12 @@ print(json.dumps({{
 
 def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_registry_contract(tmp_path: Path):
     """Real CMake configure + real Ninja build with stub exporter + real vision-owner-registry.py:
-    - Total vision exports = 14 (down from 18); each of kimi, minimax, hy4f, hy4 runs ONCE.
+    - Total vision exports = 15; each of kimi, minimax, hy4f, hy4 runs ONCE.
     - Zero pointwise_tower_* directories or invocations exist.
-    - Exact 113 deduplicated objects in exact order, all emitted on disk by Ninja.
+    - Exact 114 deduplicated objects in exact order, all emitted on disk by Ninja.
     - vision-owner-registry.py runs as part of the Ninja build and emits valid vision_owner_entries.h.
     - Second Ninja build is a 0-invocation no-op.
-    - Editing vision_tower_programs.py rebuilds ONLY the 4 generic tower exports.
+    - Editing vision_tower_programs.py rebuilds ONLY the 5 generic tower exports.
     """
     if shutil.which("cmake") is None:
         pytest.skip("cmake not installed")
@@ -1410,6 +1410,7 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
         "kimi": ["vision_projection_h4096_o4096", "vision_gelu_h4096"],
         "minimax": [],
         "hy4f": [],
+        "glm54": [],
         "hy4": [
             "vision_patches_raster_p16_t1",
             "vision_residual_h1536",
@@ -1438,14 +1439,14 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
             assert edge_match is not None, f"missing ninja build edge for tower_{kind}"
             assert "vision_tower_programs.py" in edge_match.group(1), edge_match.group(1)
 
-    # 2. Verify deduplicated CUTEAFD_NATIVE_SOURCES has exact 113 entries (1 .cc + 112 unique .o) in order!
+    # 2. Verify deduplicated CUTEAFD_NATIVE_SOURCES has exact 114 entries (1 .cc + 113 unique .o) in order!
     vision_dir = build / "vision_attention"
     native_sources = [line for line in (build / "native_sources.txt").read_text().splitlines() if line.strip()]
     assert native_sources[0] == "shared/src/vision_attention_aot.cc"
-    assert len(native_sources) == 113, f"expected 113 CUTEAFD_NATIVE_SOURCES entries, got {len(native_sources)}"
+    assert len(native_sources) == 114, f"expected 114 CUTEAFD_NATIVE_SOURCES entries, got {len(native_sources)}"
     owner_objects = [line for line in native_sources if line.endswith(".o")]
     assert len(owner_objects) == len(set(owner_objects)), "duplicate .o files in CUTEAFD_NATIVE_SOURCES!"
-    assert len(owner_objects) == 112, f"expected exact 112 vision .o objects, got {len(owner_objects)}"
+    assert len(owner_objects) == 113, f"expected exact 113 vision .o objects, got {len(owner_objects)}"
     raw_objects = [line for line in (build / "owner_objects_raw.txt").read_text().splitlines() if line.strip()]
     raw_tower_objects = [obj for obj in raw_objects if "/tower_" in obj]
     assert len(raw_tower_objects) == len(set(raw_tower_objects)), "duplicate tower .o files!"
@@ -1454,8 +1455,8 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
     # 3. Verify entries.json matches exact --list-tower-programs order, head_dim, group, and borrowing dirs.
     entries = json.loads((vision_dir / "entries.json").read_text(encoding="utf-8"))
     by_group = {e["pointwise_group"]: e for e in entries if e["pointwise_group"].startswith("tower_")}
-    assert set(by_group) == {"tower_kimi", "tower_minimax", "tower_hy4f", "tower_hy4"}
-    expected_dims = {"kimi": 128, "minimax": 80, "hy4f": 72, "hy4": 96}
+    assert set(by_group) == {"tower_kimi", "tower_minimax", "tower_hy4f", "tower_hy4", "tower_glm54"}
+    expected_dims = {"kimi": 128, "minimax": 80, "hy4f": 72, "hy4": 96, "glm54": 64}
     expected_lender_dirs = {
         "vision_projection_h4096_o4096": str(vision_dir / "pointwise_muse"),
         "vision_gelu_h4096": str(vision_dir / "pointwise_muse"),
@@ -1478,7 +1479,7 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
     assert owner_objects == expected_ordered_objects
 
     tower_progs_mod = _load_module("vtp_check", "python/tools/aot/vision_tower_programs.py")
-    for kind in ("kimi", "minimax", "hy4f", "hy4"):
+    for kind in ("kimi", "minimax", "hy4f", "hy4", "glm54"):
         entry = by_group[f"tower_{kind}"]
         assert entry["head_dim"] == expected_dims[kind]
         assert entry["windowed"] is False
@@ -1508,13 +1509,13 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
     b1 = subprocess.run(build_cmd, capture_output=True, text=True, timeout=120)
     assert b1.returncode == 0, b1.stdout + b1.stderr
 
-    # Exact 14 export invocations (down from 18): 4 generic towers (1 each) + 10 non-tower commands.
+    # Exact 15 export invocations: 5 generic towers (1 each) + 10 non-tower commands.
     run1_invocations = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(run1_invocations) == 14, f"expected 14 vision exports (down from 18), got {len(run1_invocations)}: {run1_invocations}"
+    assert len(run1_invocations) == 15, f"expected 15 vision exports, got {len(run1_invocations)}: {run1_invocations}"
     tower_runs = [inv["tower"] for inv in run1_invocations if inv["group"] == "tower"]
-    assert sorted(tower_runs) == ["hy4", "hy4f", "kimi", "minimax"]
+    assert sorted(tower_runs) == ["glm54", "hy4", "hy4f", "kimi", "minimax"]
 
-    # Every single one of the 112 .o and .h files must exist on disk, plus vision_owner_entries.h!
+    # Every single one of the 113 .o and .h files must exist on disk, plus vision_owner_entries.h!
     for obj in owner_objects:
         assert Path(obj).is_file(), f"missing built object: {obj}"
         assert Path(obj).with_suffix(".h").is_file(), f"missing built header: {obj}"
@@ -1523,7 +1524,7 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
     assert registry_out.is_file(), "vision_owner_entries.h was not generated by build!"
     header_text = registry_out.read_text(encoding="utf-8")
     assert "#define CUTEAFD_VISION_OWNER_ENTRIES " in header_text
-    for kind in ("kimi", "minimax", "hy4f", "hy4"):
+    for kind in ("kimi", "minimax", "hy4f", "hy4", "glm54"):
         assert f'{{{expected_dims[kind]}, false, "tower_{kind}", {{' in header_text
     includes = re.findall(r'^#include "([^"]+)"$', header_text, re.MULTILINE)
     assert includes
@@ -1538,7 +1539,7 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
     run2_invocations = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert run2_invocations == [], f"second build should be a no-op, got {run2_invocations}"
 
-    # 6. Editing vision_tower_programs.py MUST rebuild ONLY the 4 generic tower exports!
+    # 6. Editing vision_tower_programs.py MUST rebuild ONLY the 5 generic tower exports!
     temp_tower_inventory.write_text(
         temp_tower_inventory.read_text(encoding="utf-8") + "\n# trigger tower rebuild\n",
         encoding="utf-8",
@@ -1548,6 +1549,6 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
     b3 = subprocess.run(build_cmd, capture_output=True, text=True, timeout=120)
     assert b3.returncode == 0, b3.stdout + b3.stderr
     run3_invocations = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(run3_invocations) == 4, f"editing vision_tower_programs.py should rebuild only the 4 towers, got {run3_invocations}"
-    assert sorted(inv["tower"] for inv in run3_invocations) == ["hy4", "hy4f", "kimi", "minimax"]
+    assert len(run3_invocations) == 5, f"editing vision_tower_programs.py should rebuild only the 5 towers, got {run3_invocations}"
+    assert sorted(inv["tower"] for inv in run3_invocations) == ["glm54", "hy4", "hy4f", "kimi", "minimax"]
     assert all(inv["group"] == "tower" for inv in run3_invocations)

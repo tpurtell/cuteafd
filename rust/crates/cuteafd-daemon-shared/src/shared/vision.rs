@@ -2,6 +2,7 @@
 //! MiMo arithmetic/order is ported from Hugh Madden's mimo26f-afd v1.3.0,
 //! crates/mimo26-coordinator/src/vision.rs; weights are resident, never transient.
 mod glm_flash;
+pub mod glm54;
 pub mod encoder;
 pub mod kimi;
 mod muse;
@@ -267,10 +268,10 @@ fn tower_catalog_matching(snapshot: &Path, owns: impl Fn(&str) -> bool)
 impl TowerSpec {
     pub fn from_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, max_tokens: usize) -> Result<Self> {
         let cfg = view.config().map_err(|error| VisionError::Unsupported(error.to_string()))?;
-        if cfg["model_type"] == "glm5_next" {
-            Self::glm_flash_view(view, max_tokens)
-        } else {
-            Self::from_snapshot(view.snapshot(), max_tokens)
+        match cfg["model_type"].as_str() {
+            Some("glm5_next") => Self::glm_flash_view(view, max_tokens),
+            Some("glm_loop") => Self::glm54_view(view, max_tokens),
+            _ => Self::from_snapshot(view.snapshot(), max_tokens),
         }
     }
 
@@ -281,6 +282,7 @@ impl TowerSpec {
             Some("mimo_v2") => Self::mimo(snapshot, max_tokens),
             Some("qwen4_exp" | "qwen4_moe") => Self::qwen_from_config(snapshot, &cfg, max_tokens.min(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS)),
             Some("glm5_next") => Self::glm_flash(snapshot, max_tokens),
+            Some("glm_loop") => Self::glm54(snapshot, max_tokens),
             Some("muse_spark" | "muse_glimmer") => Self::muse(snapshot, max_tokens),
             Some("inkling2"|"inkling2_loop"|"step5_vl") => Self::perception(snapshot,max_tokens),
             Some("kimi_k3"|"kimi_k31") => kimi::tower(snapshot,max_tokens)
@@ -313,6 +315,7 @@ impl TowerSpec {
         match self.native.reserved {
             2 => ImageFamily::Qwen,
             LING_STILL => ImageFamily::LingStill,
+            3 if self.native.merger_width == 6144 => ImageFamily::Glm54,
             3 => ImageFamily::GlmFlash,
             5 => ImageFamily::Muse,
             6 => ImageFamily::Inkling2,
@@ -454,6 +457,7 @@ impl TowerSpec {
             cuteafd_loader_io::media::ImageFamily::LingStill => "ling3",
             cuteafd_loader_io::media::ImageFamily::Qwen => "qwen4",
             cuteafd_loader_io::media::ImageFamily::GlmFlash => "glm5_flash",
+            cuteafd_loader_io::media::ImageFamily::Glm54 => "glm54",
             cuteafd_loader_io::media::ImageFamily::Muse if self.native.geometry_reserved & muse::RASTER_POSITION != 0 => "muse_glimmer",
             cuteafd_loader_io::media::ImageFamily::Muse => "muse_spark",
             cuteafd_loader_io::media::ImageFamily::Mistral if self.native.geometry_reserved != 0 => {
