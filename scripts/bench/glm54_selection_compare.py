@@ -1,33 +1,47 @@
 #!/usr/bin/env python3
 """Compares the tokens that a GLM-5.4 server has attended to with those that the reference selects (#1271).
 
-  glm54_selection_compare.py limits REFERENCE.npz ROUNDED.npz... > LIMITS.json
+  glm54_selection_compare.py compare DUMP REFERENCE.npz --inputs same|quantized [--from N] [--since MARK.json] [--json OUT]
   glm54_selection_compare.py mark DUMP > MARK.json
-  glm54_selection_compare.py compare DUMP REFERENCE.npz LIMITS.json [--from N] [--since MARK.json] [--json OUT]
+  glm54_selection_compare.py limits REFERENCE.npz ROUNDED.npz...
 
 DUMP is the folder of `CUTEAFD_DIAG_SELECTION_DUMP` (docs/options.md): one file per logical layer, so the two passes of a
 looped layer are two files. The .npz files hold the scores of the reference's indexers for one text, from
 python/reference/families/glm54/selection.py: `first` (the first row that has to choose), `tokens`, `layers` (logical
 layers of the indexers) and `scores<layer>` [rows, tokens], -inf where a row may not look.
 
-Checked, for every row from `first` (or N) to the end of the text:
+Hard checks. They need no scores, allow no difference, and always decide:
 
-* all 49 files are there with the right source, and every row is in each of them;
-* a list of the first pass, the prelude or the coda has the reference's tokens, up to what rounding explains;
+* all 49 files are there with the right source, and every row from `first` (or N) to the end of the text is in each;
+* all layers have run the same rows in the same steps, repeated ones too, and these steps are those of one request;
+* every row names 2,048 tokens, each once and none behind the row; a row before 2,048 names all of its tokens;
 * a list of the second pass is exactly the one that its indexer has selected in the first, and the last 128 rows.
 
-A row that was run more than once (a rejected draft is) counts as it was run last, so the text has to be the only
-one of its length since MARK. The third check needs no reference. Layers that REFERENCE does not have are named.
+A row that was run more than once (a rejected draft is) counts as it was run last. That is only right within one request, so
+every request needs a mark of its own, made right before it while the server has nothing else to do; without a mark the request
+has to be the only one in DUMP. N has to be the first position that the request has computed itself: 2,048 for a cold prompt,
+and the number of reused tokens, if that is larger, after a hit in the prefix cache or when a cancelled request is asked again.
+Both are checked. Ask for a few tokens more than the text has: drafts of the very last step may be wrong and are not run again.
 
-How far lists differ is measured in misses: tokens of the reference's list that the server's does not have, as a share of
-those that a list drawn by chance would miss. Next to 2,048 tokens any two lists are nearly the same, and that share takes
-it into account. 0 is the same list, 1 a list that has nothing to do with the reference's.
-`limits` measures this for the reference with the server's rounding (ROUNDED) and allows MARGIN times the largest value;
-it refuses limits that the list of the row before, of another layer, or shifted by a token would meet.
+What the hard checks can't see: a wrong list that is as long as it should be and that both passes share, and a repeated step
+that was not recorded in any layer. Only the misses show those, and only --inputs same judges them.
+
+How far the lists are from the reference's is measured in misses: tokens of the reference's list that the server's does not
+have, as a share of those that a list drawn by chance would miss. Next to 2,048 tokens any two lists are nearly the same, and
+that share takes it into account. 0 is the same list, 1 a list that has nothing to do with the reference's. What explains
+misses depends on what the indexers get (--inputs):
+
+* same: the server computes with the reference's values, so only rounding differs. ROUNDING is the limit, and decides.
+* quantized: the layers in front of an indexer are quantized and the reference's are not. That moves its input by far more
+  than rounding does, and nobody has measured how far. So there is no limit: the misses are reported and decide nothing.
+
+`limits` measures the misses of the reference with the server's rounding (ROUNDED), for ROUNDING. It takes MARGIN times the
+largest and refuses limits that the list of the row before, of another layer, or shifted by a token would meet.
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import sys
 from pathlib import Path
@@ -41,6 +55,12 @@ TOPK, WINDOW = 2048, 128
 INDEXERS = [0, 1, 2, *range(6, 75, 4)]          # physical layers
 SECOND = range(54, 82)                          # logical layers of the second pass over the physical layers 26 to 53
 MARGIN = 2.0
+DECODE_ROWS = 128                               # the most that a decode step can have, and only those have drafts
+# The limit for `--inputs same`, from the reference alone and before any server had written a list. Its reason: index keys and
+# queries in FP8, 0.5 to 1% noise on the inputs of INT8 matrices, 3 to 4% on FP8 keys and values. The reference with these misses
+# at most 0.0733 over all rows and 0.1951 in one row (text of 3,177 tokens, three indexers); this is twice that. The lists of other
+# layers or rows miss 0.98 and more there.
+ROUNDING = dict(all=0.147, row=0.390)
 # A single row is judged only if chance would miss this many tokens of its list.
 LEAST = 64
 
@@ -116,8 +136,48 @@ def mark(dump) -> dict:
     return {path.name: len(read_layer(path)["position"]) for path in sorted(Path(dump).glob("layer-*.bin"))}
 
 
+def broken(file, second) -> list[tuple[str, int]]:
+    """What no list may be, whatever was selected: how many rows are, and the first position."""
+    positions, ids = file["position"].astype(np.int64), file["ids"].astype(np.int64)
+    used = np.arange(ids.shape[1]) < file["count"][:, None]
+    count = file["count"].astype(np.int64)
+    token, kind = ids // file["heads"], ids % file["heads"]
+    own, window = used & (kind == 0), used & (kind == 1)
+    found = {
+        "have another number of tokens than they say": (count < 0) | (count > ids.shape[1]) | (~used & (ids != -1)).any(-1),
+        "name a token twice, or not in order": (used[:, 1:] & (ids[:, 1:] <= ids[:, :-1])).any(-1),
+        "name a token behind them, or have another frontier": (used & ((ids < 0) | (token > positions[:, None]))).any(-1) | (file["frontier"] != positions + 1),
+        f"do not have {TOPK} tokens": (own.sum(-1) != TOPK) & (positions >= TOPK),
+        f"leave tokens out, with no more than {TOPK} to choose from": (own.sum(-1) != positions + 1) & (positions < TOPK),
+    }
+    if second:
+        found["have another window"] = (window.sum(-1) != np.minimum(positions + 1, WINDOW)) | (window & (token <= positions[:, None] - WINDOW)).any(-1)
+    return [(what, rows) for what, rows in ((what, positions[rows]) for what, rows in found.items()) if len(rows)]
+
+
+def one_request(steps, positions, start) -> list[str]:
+    """Why these rows, in the order in which they ran, are not those of one request that begins at ``start``."""
+    faults = []
+    same = steps[1:] == steps[:-1]
+    if (positions[1:][same] != positions[:-1][same] + 1).any() or (np.diff(steps) < 0).any() or (np.diff(steps) > 1).any():
+        faults.append("a step has rows that do not follow each other, or a step is missing")
+    begins = np.flatnonzero(np.r_[True, ~same])
+    first, last = positions[begins], positions[np.r_[begins[1:] - 1, len(positions) - 1]]
+    # The next step may only take drafts back: rows of a decode step, and not its first one.
+    again = (first[1:] <= first[:-1]) | (first[1:] <= last[:-1]) & (last[:-1] - first[:-1] >= DECODE_ROWS)
+    gap = first[1:] > last[:-1] + 1
+    if again.any():
+        faults.append(f"position {first[1:][again][0]} is run after a step with {first[:-1][again][0]} to {last[:-1][again][0]}, which can't be a rejected draft: more than one request, or not in order. "
+                      "Every request needs a mark of its own")
+    if gap.any():
+        faults.append(f"no step has run position {last[:-1][gap][0] + 1}, and the next one begins at {first[1:][gap][0]}")
+    if max(int(first[0]), TOPK) != start:
+        faults.append(f"the request begins at position {first[0]}, and the comparison at {start}: --from has to be the first position that it computed itself")
+    return faults
+
+
 def compare(dump, reference, allowed, *, start=None, since=None) -> tuple[list[dict], list[str]]:
-    """A line per layer, and what is wrong."""
+    """A line per layer, and what is wrong. ``allowed``: the most misses over all rows and in one row, or None to judge no list by them."""
     first, tokens, scores = load(reference)
     first = first if start is None else start
     if not TOPK <= first < len(tokens):
@@ -126,52 +186,51 @@ def compare(dump, reference, allowed, *, start=None, since=None) -> tuple[list[d
     found = {int(path.stem[6:]) for path in Path(dump).glob("layer-*.bin")}
     if found != set(wanted):
         faults.append(f"layers missing: {sorted(set(wanted) - found)}, not expected: {sorted(found - set(wanted))}")
+    runs = {}
     for layer in sorted(found & set(wanted)):
         file, second = read_layer(Path(dump) / f"layer-{layer:03}.bin"), layer in SECOND
         header = dict(layer=layer, source=wanted[layer], heads=2 if second else 1, unit_tokens=1, width=TOPK + (WINDOW if second else 0))
         if any(file[key] != value for key, value in header.items()):
             faults.append(f"layer {layer}: the file says {({key: file[key] for key in header})}, expected {header}")
             continue
+        for what, at in broken(file, second):
+            faults.append(f"layer {layer} ({part(layer)}): {len(at)} rows {what}, the first at position {at[0]}")
         skip = (since or {}).get(f"layer-{layer:03}.bin", 0)
+        if skip > len(file["position"]):
+            faults.append(f"layer {layer}: {len(file['position'])} rows, and {skip} when the mark was made: a mark of another folder")
+            continue
+        steps = file["step"][skip:].astype(np.int64)
+        runs[layer] = steps - (steps[0] if len(steps) else 0), file["position"][skip:]
         last = {int(position): row for row, position in enumerate(file["position"]) if row >= skip}
         gone = [int(p) for p in positions if int(p) not in last]
         if gone:
             faults.append(f"layer {layer}: {len(gone)} rows are missing, the first at position {gone[0]}")
             continue
-        rows = [last[int(p)] for p in positions]
-        kinds = np.zeros((2, len(positions), len(tokens)), bool)
-        strange = None
-        for n, row in enumerate(rows):
+        files[layer] = np.zeros((len(positions), len(tokens)), bool)
+        for own, position in zip(files[layer], positions):
+            row = last[int(position)]
             ids = file["ids"][row][:file["count"][row]]
-            token, kind = ids // file["heads"], ids % file["heads"]
-            if len(ids) and token.max() >= len(tokens) or file["frontier"][row] != positions[n] + 1:
-                strange = strange or f"position {positions[n]} names a token past the text, or has another frontier"
-                continue
-            kinds[kind, n, token] = True
-        if strange:
-            faults.append(f"layer {layer}: {strange}")
-            continue
-        files[layer] = kinds
-    for layer, (own, window) in files.items():
+            token = ids[ids % file["heads"] == 0] // file["heads"]
+            own[token[(token >= 0) & (token < len(tokens))]] = True
+    # Before anything is said about the last run of a row: it is the last one only if every layer has run the same.
+    kinds = Counter((steps.tobytes(), at.tobytes()) for steps, at in runs.values())
+    if kinds:
+        usual = kinds.most_common(1)[0][0]
+        others = [layer for layer, (steps, at) in runs.items() if (steps.tobytes(), at.tobytes()) != usual]
+        if others:
+            faults.append(f"layers {others} have run other rows than the others, or in another order or other steps")
+        for steps, at in {(steps.tobytes(), at.tobytes()): (steps, at) for steps, at in runs.values()}.values():
+            faults.extend(one_request(steps, at, first) if len(at) else ["nothing was run since the mark"])
+    for layer, own in files.items():
         source, line = wanted[layer], dict(layer=layer, part=part(layer), source=wanted[layer])
         if layer in SECOND:
             line["physical"] = layer - 28
-            right = np.zeros_like(window)
-            for n, position in enumerate(positions):
-                right[n, position + 1 - WINDOW:position + 1] = True
-            bad = (window != right).any(-1)
-            if bad.any():
-                faults.append(f"layer {layer} (second pass): {bad.sum()} rows have another window, the first at position {positions[bad][0]}")
             if source in files:
-                bad = (own != files[source][0]).any(-1)
+                bad = (own != files[source]).any(-1)
                 line["as_selected"] = bool(not bad.any())
                 if bad.any():
                     faults.append(f"layer {layer} (second pass): {bad.sum()} rows do not have the list that layer {source} selected in the "
                                   f"first pass, the first at position {positions[bad][0]}")
-        counts = own.sum(-1)
-        if (counts != TOPK).any():
-            n = int((counts != TOPK).argmax())
-            faults.append(f"layer {layer}: position {positions[n]} has {counts[n]} tokens, not {TOPK}")
         if source in scores:
             part_of = scores[source][first - (len(tokens) - len(scores[source])):]
             right = chosen(part_of)
@@ -183,8 +242,8 @@ def compare(dump, reference, allowed, *, start=None, since=None) -> tuple[list[d
             distance = np.abs(finite - edge) / np.nanstd(finite, axis=-1)[:, None]
             line["farthest"] = float(np.nanmax(np.where(right ^ own, distance, 0)))
             for key, what in (("all", "over all rows"), ("row", "in one row")):
-                if not line[key] <= allowed["limits"][key]:
-                    faults.append(f"layer {layer} ({part(layer)}): misses {line[key]:.3f} of a chance list {what}, allowed {allowed['limits'][key]:.3f}")
+                if allowed is not None and not line[key] <= allowed[key]:
+                    faults.append(f"layer {layer} ({part(layer)}): misses {line[key]:.3f} of a chance list {what}, allowed {allowed[key]:.3f}")
         lines.append(line)
     if not any("matching" in line for line in lines):
         faults.append("no list could be compared with the reference")
@@ -197,7 +256,10 @@ def report(lines, faults, allowed) -> None:
     for line in known:
         print(f"{line['layer']:5}  {line['part']:11}  {line['source']:7}  {line['matching']:8.2%}  {line['worst']:9.2%} ({line['worst_position']:6})"
               f"  {line['all']:17.3f}, {line['row']:.3f}      {line['farthest']:.2f} sd")
-    print(f"allowed: {allowed['limits']['all']:.3f} over all rows, {allowed['limits']['row']:.3f} in one row")
+    if allowed is None:
+        print("The inputs of the indexers are quantized: the numbers above have no limit and decide nothing. The hard checks do.")
+    else:
+        print(f"allowed for rounding: {allowed['all']:.3f} over all rows, {allowed['row']:.3f} in one row")
     unknown = [line["layer"] for line in lines if "matching" not in line]
     if unknown:
         print(f"without a reference: {len(unknown)} layers, {unknown}")
@@ -205,7 +267,7 @@ def report(lines, faults, allowed) -> None:
     print(f"second pass: {sum(line.get('as_selected', False) for line in second)} of {len(SECOND)} layers have exactly the list of the first pass")
     for fault in faults:
         print("WRONG:", fault)
-    print("DIFFERENT" if faults else "EQUAL up to rounding")
+    print("DIFFERENT" if faults else "HARD CHECKS PASSED, the misses are not judged" if allowed is None else "EQUAL up to rounding")
 
 
 def main() -> int:
@@ -213,7 +275,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     sub = commands.add_parser("limits"); sub.add_argument("reference"); sub.add_argument("rounded", nargs="+")
     sub = commands.add_parser("mark"); sub.add_argument("dump")
-    sub = commands.add_parser("compare"); sub.add_argument("dump"); sub.add_argument("reference"); sub.add_argument("limits")
+    sub = commands.add_parser("compare"); sub.add_argument("dump"); sub.add_argument("reference"); sub.add_argument("--inputs", choices=["same", "quantized"], required=True)
     sub.add_argument("--from", dest="start", type=int); sub.add_argument("--since"); sub.add_argument("--json")
     args = parser.parse_args()
     if args.command == "limits":
@@ -222,12 +284,12 @@ def main() -> int:
     if args.command == "mark":
         print(json.dumps(mark(args.dump)))
         return 0
-    allowed = json.loads(Path(args.limits).read_text())
+    allowed = ROUNDING if args.inputs == "same" else None
     since = json.loads(Path(args.since).read_text()) if args.since else None
     lines, faults = compare(args.dump, args.reference, allowed, start=args.start, since=since)
     report(lines, faults, allowed)
     if args.json:
-        Path(args.json).write_text(json.dumps(dict(lines=lines, faults=faults, limits=allowed["limits"]), indent=1))
+        Path(args.json).write_text(json.dumps(dict(lines=lines, faults=faults, inputs=args.inputs, limits=allowed), indent=1))
     return int(bool(faults))
 
 

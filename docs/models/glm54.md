@@ -128,34 +128,71 @@ server can write its lists to files, and a script compares them with the referen
 
 ```bash
 CUTEAFD_DIAG_SELECTION_DUMP=/abs/empty/dir CUTEAFD_DIAG_SELECTION_DUMP_FROM=2048 ./run.sh --wip SLOT   # mount the folder
-scripts/bench/glm54_selection_compare.py compare /abs/empty/dir REFERENCE.npz LIMITS.json
+scripts/bench/glm54_selection_compare.py mark /abs/empty/dir > MARK.json                                # before every request
+scripts/bench/glm54_selection_compare.py compare /abs/empty/dir REFERENCE.npz --inputs same --since MARK.json
 ```
 
 [options.md](../options.md) says what the files hold. The variable is off by default, and then nothing is read back and
 nothing allocated. It needs `DECODE_GRAPHS=off`, the default, and works on one card and on two, in prefill and in decode,
 with drafts on. Send one request at a time, because the files don't say whose row it is.
 
-The script checks three things for every row that has to choose:
+**Every request needs a mark of its own**, made while the server has nothing else to do. The files are only ever added to, and
+a row that was run again, as after a rejected draft, counts as it was run last; without a fresh mark that could be another
+request's row. After a hit in the prefix cache, or when a cancelled request is asked again, `--from` has to be the first
+position that the request has computed itself, if that is above 2,048. Ask for a few tokens more than the text has, because
+drafts of the very last step are not run again.
 
-- A list of the first pass, and of the layers in front of the loop and behind it, is the reference's, up to rounding. The
-  reference's scores come from `python/reference/families/glm54/selection.py`, on the CPU.
+**Hard checks** need no reference, allow no difference and always decide:
+
+- All 49 files are there, each with the right source, and every row that has to choose is in each of them.
+- All layers have run the same rows in the same steps, repeated ones too, and the steps are those of one request that
+  begins at `--from`: no gap, no step missing, nothing taken back but drafts.
+- Every row names 2,048 tokens, each once and none behind the row. A row before that names all of its tokens.
 - A list of the second pass is exactly the one that the first pass has selected for this layer, and the last 128 rows.
-  This needs no reference.
-- All 49 files are there, each with the right source, and every row is in each of them.
 
-**What rounding explains.** The server keeps the index's keys and queries in FP8, so its scores differ a little, and
-tokens next to the cut change places. The limits come from the reference alone, before any server has written a list: it
-ran with FP8 keys and queries as the server has them, and with 0.5 to 1% noise on the inputs of the INT8 matrices and 3 to 4%
-on the FP8 keys and values. Misses are counted against those of a list drawn by chance, because just past 2,048 tokens
-all lists are nearly the same. For the test prompt (1,132 rows, three layers with weights):
+**Misses** are the reference's tokens that a list does not have, counted against those of a list drawn by chance, because just
+past 2,048 tokens all lists are nearly the same. The reference's scores come from `python/reference/families/glm54/selection.py`,
+on the CPU. What a server may miss depends on what its indexers get, so there are two cases, and `--inputs` says which:
 
-| List | Matching tokens, all rows | Worst row | Misses against chance, all rows | Worst row |
-| --- | --- | --- | --- | --- |
-| The reference with the server's rounding | 98.5 to 99.3% | 94.9% | 0.03 to 0.07 | 0.20 |
-| Allowed (twice that) | | | 0.15 | 0.39 |
-| List of the row before, of another layer, or one token off | 79.6 to 80.4% | 58.6% | 0.98 to 1.00 | |
+- `same`: the server computes with the reference's own values, as with the package of known tokens. Only rounding is left: the
+  index's keys and queries are FP8, so tokens next to the cut change places. The limit comes from the reference alone, before
+  any server had written a list. It ran with FP8 keys and queries as the server has them, and with 0.5 to 1% noise on the inputs of
+  the INT8 matrices and 3 to 4% on the FP8 keys and values:
 
-One wrong row is noticed from about position 2,115 on; between 2,048 and there only many of them are.
+  | List (text of 3,177 tokens, three layers with weights) | Matching tokens, all rows | Worst row | Misses, all rows | Worst row |
+  | --- | --- | --- | --- | --- |
+  | The reference with the server's rounding | 98.5 to 99.3% | 94.9% | 0.03 to 0.07 | 0.20 |
+  | Allowed (twice that) | | | 0.147 | 0.390 |
+  | List of the row before, of another layer, or one token off | 79.6 to 80.4% | 58.6% | 0.98 to 1.00 | |
+
+  One wrong row is noticed from about position 2,115 on; between 2,048 and there only many of them are.
+- `quantized`: a package made from the real weights. The layers in front of an indexer are quantized and the reference's are not,
+  which moves its input, and nobody has measured how far. The misses are printed and decide nothing. For orientation, the
+  reference with FP8 keys and queries, and with noise on the input of all 21 indexers (text of 3,226 tokens):
+
+  | Noise, as a share of the row's rms | none | 3% | 10% | 20% | 40% |
+  | --- | --- | --- | --- | --- | --- |
+  | Misses over all rows, best to worst layer | 0.02 to 0.05 | 0.02 to 0.05 | 0.03 to 0.06 | 0.04 to 0.07 | 0.07 to 0.13 |
+
+  The lists of the row before miss 0.11 to 0.39 there, those of the nearest other layer 0.23 to 0.85. So a limit that lets 40%
+  pass would let a wrong list pass, and it is not known that less is enough.
+
+With `quantized`, a wrong list goes unnoticed if it is as long as it should be, names no later token and is shared by both passes: the
+lists of two indexers swapped, or those of the row before. The package of known tokens is what shows these.
+
+**The reference's scores for the real weights** are recalculated on the CPU from the inputs that the reference run has stored. Of
+24,738 rows (21 indexers, 1,178 rows each) 24,735 select exactly what that run selected; in three rows one token differs. Such
+a swap counts as rounding if the FP32 gap of the two tokens is no larger than the larger FP32 error of the two, measured
+against FP64, and if FP64 makes the same choice or its gap is within that error, too:
+
+| Logical layer, position | Gap in FP32 | FP32 error of the two tokens | Gap in FP64 | FP64 chooses | Rounding |
+| --- | --- | --- | --- | --- | --- |
+| 22, 2,106 | 3.05e-5 | 9.1e-6 and 1.85e-4 | 1.63e-4 | as stored | yes |
+| 82, 2,824 | 0 | 1.17e-5 and 1.92e-5 | 3.08e-5 | as stored | not by this rule: the gap in FP64 is larger than either error |
+| 98, 3,186 | 1.4e-6 | 3.30e-5 and 3.9e-6 | 2.77e-5 | as stored | yes |
+
+The first limits for this were a gap of about 1e-6, once absolute and once relative to the row's largest score. Both were too
+tight: the two tokens of layer 22 have scores of -143, where one FP32 step is already 1.5e-5.
 
 **Status, 2026-12-25:** tested on the CPU only, with the real engine on stand-in kernels: one card with `fp8` and `i4m` KV, two
 cards with `fp8`. No server has written its lists yet.

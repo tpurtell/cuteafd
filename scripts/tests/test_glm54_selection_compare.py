@@ -18,7 +18,7 @@ KNOWN = (1, 30, 46)  # the indexers that the reference has scores of
 
 @pytest.fixture(autouse=True)
 def small(monkeypatch):
-    for name, value in dict(TOPK=TOPK, WINDOW=WINDOW, LEAST=8).items():
+    for name, value in dict(TOPK=TOPK, WINDOW=WINDOW, LEAST=8, DECODE_ROWS=8).items():
         monkeypatch.setattr(compare, name, value)
 
 
@@ -54,14 +54,22 @@ def lists(values):
     return out
 
 
-def write(folder, files):
+def steps(rows):
+    """The step of every row as the engine counts them: here of four rows, or fewer if the positions don't go on."""
+    out = [0] if rows else []
+    for (before, _), (position, _) in zip(rows, rows[1:]):
+        out.append(out[-1] + (position != before + 1 or position % 4 == 3))
+    return out
+
+
+def write(folder, files, numbered=steps):
     folder.mkdir(exist_ok=True)
     for layer, rows in files.items():
         second = layer in compare.SECOND
         width = TOPK + (WINDOW if second else 0)
         with open(folder / f"layer-{layer:03}.bin", "wb") as file:
             file.write(b"SSEL0001" + struct.pack("<6IQ", layer, width, 1, compare.sources()[layer], 2 if second else 1, 0, len(rows)))
-            for step, (position, ids) in enumerate(rows):
+            for step, (position, ids) in zip(numbered(rows), rows):
                 padded = np.full(width, -1, "<i4")
                 padded[:len(ids)] = ids
                 file.write(struct.pack("<QQii", step, position, position + 1, len(ids)) + padded.tobytes())
@@ -71,7 +79,7 @@ def write(folder, files):
 @pytest.fixture
 def case(tmp_path):
     reference = save(tmp_path / "clean.npz", scores(1))
-    allowed = compare.limits(reference, [save(tmp_path / "rounded.npz", scores(1, 0.03))])
+    allowed = compare.limits(reference, [save(tmp_path / "rounded.npz", scores(1, 0.03))])["limits"]
     return tmp_path, reference, allowed, lists(scores(1, 0.03))
 
 
@@ -165,15 +173,22 @@ def test_the_last_run_of_a_row_counts(case):
     folder, reference, allowed, files = case
     wrong = lists(scores(2))
     # Rejected drafts first, then the same rows with the right tokens.
-    again = {layer: rows[:100] + wrong[layer][100:105] + rows[100:] for layer, rows in files.items()}
+    again = {layer: rows[:100] + wrong[layer][100:103] + rows[100:] for layer, rows in files.items()}
     assert not compare.compare(write(folder / "again", again), reference, allowed)[1]
-    late = {layer: rows + wrong[layer][100:] for layer, rows in files.items()}
-    assert compare.compare(write(folder / "late", late), reference, allowed)[1]
+    late = {layer: rows[:103] + wrong[layer][100:] for layer, rows in files.items()}
+    faults = compare.compare(write(folder / "late", late), reference, allowed)[1]
+    assert faults and all("misses" in fault for fault in faults)
     # Another text behind a mark, of which only the end was run.
     dump = write(folder / "late", {layer: wrong[layer] + rows[100:] for layer, rows in files.items()})
     since = compare.mark(write(folder / "before", wrong))
     assert not compare.compare(dump, reference, allowed, start=TOPK + 100, since=since)[1]
-    assert "rows are missing" in compare.compare(dump, reference, allowed, since=since)[1][0]
+    faults = compare.compare(dump, reference, allowed, since=since)[1]
+    assert any("rows are missing" in fault for fault in faults) and any("--from has to be the first position" in fault for fault in faults)
+    # Too late a --from leaves rows out that this request has computed, and without the mark it is two requests.
+    assert ["--from has to be" in fault for fault in compare.compare(dump, reference, allowed, start=TOPK + 101, since=since)[1]] == [True]
+    assert any("more than one request" in fault for fault in compare.compare(dump, reference, allowed)[1])
+    assert any("a mark of another folder" in fault for fault in compare.compare(dump, reference, allowed, since=dict.fromkeys(since, 10 ** 6))[1])
+    assert "nothing was run since the mark" in compare.compare(dump, reference, allowed, since=compare.mark(dump))[1]
 
 
 def test_limits_that_a_wrong_list_would_meet_are_refused(tmp_path):
@@ -186,15 +201,133 @@ def test_limits_that_a_wrong_list_would_meet_are_refused(tmp_path):
         compare.limits(reference, [tmp_path / "other.npz"])
 
 
+def in_layers(change, layers=None):
+    """``change`` for the rows of these layers, or of all."""
+    def plant(files):
+        for layer in files if layers is None else layers:
+            files[layer] = change(files[layer])
+    return plant
+
+
+def once_more(rows): return rows[:11] + rows[10:]
+def drafts_again(rows): return rows[:60] + rows[50:]
+def left_out(rows): return rows[:40] + rows[45:]
+def turned(rows): return rows[:40] + rows[45:50] + rows[40:45] + rows[50:]
+def labelled(by): return lambda rows: rows[:40] + [(rows[40][0] + by, rows[40][1])] + rows[41:]
+
+
+SECOND, FIRST = tuple(range(54, 82)), tuple(layer for layer in compare.sources() if layer not in range(54, 82))
+
+
+@pytest.mark.parametrize("plant, message", [
+    (in_layers(once_more, [layer for layer in compare.sources() if layer]), "layers [0] have run other rows"),
+    (in_layers(drafts_again, SECOND), "have run other rows"), (in_layers(drafts_again, FIRST), "have run other rows"),
+    (in_layers(drafts_again, [60]), "layers [60] have run other rows"),
+    (in_layers(left_out), "no step has run position 104"), (in_layers(left_out, [2]), "layers [2] have run other rows"),
+    (in_layers(turned), "more than one request, or not in order"), (in_layers(turned, [2]), "layers [2] have run other rows"),
+    (in_layers(labelled(1)), "rows are missing"), (in_layers(labelled(-1)), "rows are missing"),
+    (in_layers(labelled(1), [2]), "layers [2] have run other rows"), (in_layers(labelled(-1), [2]), "layers [2] have run other rows"),
+    (in_layers(lambda rows: rows + rows), "more than one request"), (in_layers(lambda rows: rows[5:]), "the request begins at position 69")])
+def test_other_rows_or_another_order_are_noticed(case, plant, message):
+    folder, reference, _, files = case
+    plant(files)
+    _, faults = compare.compare(write(folder / "dump", files), reference, None)
+    assert any(message in fault for fault in faults), faults
+
+
+def test_steps_of_their_own_are_compared_too(case):
+    """Decode steps of one row pass; the same rows in other steps in one layer do not, nor does a number left out."""
+    folder, reference, _, files = case
+    each = lambda rows: list(range(len(rows)))
+    assert not compare.compare(write(folder / "each", files, each), reference, None)[1]
+    write(folder / "each", {2: files[2]})
+    assert "layers [2] have run other rows" in compare.compare(folder / "each", reference, None)[1][0]
+    left = lambda rows: [n + (n > 50) for n in range(len(rows))]
+    assert "a step is missing" in compare.compare(write(folder / "left", files, left), reference, None)[1][0]
+    hole = {layer: rows[:41] + rows[42:] for layer, rows in files.items()}
+    faults = compare.compare(write(folder / "hole", hole, lambda rows: [n // 4 for n in range(len(rows))]), reference, None)[1]
+    assert any("a step has rows that do not follow each other" in fault for fault in faults)
+
+
+@pytest.mark.parametrize("value, message", [(1, "behind them"), (-1000, "behind them")])
+@pytest.mark.parametrize("layer", [0, 1, 60])
+def test_a_token_that_does_not_exist_is_refused_whatever_is_allowed(case, layer, value, message):
+    """The one that codex found: the last token of a row becomes the one after the row, or is below 0."""
+    folder, reference, _, files = case
+    position, ids = files[layer][10]
+    ids = ids.copy()
+    ids[-1 if value > 0 else 0] = (position + 1) * (2 if layer == 60 else 1) if value > 0 else value
+    files[layer][10] = position, ids
+    _, faults = compare.compare(write(folder / "dump", files), reference, dict(all=np.inf, row=np.inf))
+    assert any(f"layer {layer} " in fault and message in fault for fault in faults), faults
+
+
+def twice(files):
+    """One token is there twice and another one is missing."""
+    position, ids = files[0][20]
+    files[0][20] = position, np.sort(np.concatenate([ids[1:], ids[-1:]]))
+
+
+def behind(files):
+    """A row sees the token after it."""
+    position, ids = files[0][20]
+    files[0][20] = position, np.append(ids[:-1], position + 1)
+
+
+def few(files):
+    files[0][20] = files[0][20][0], files[0][20][1][:-1]
+
+
+def early(files):
+    """A row with nothing to choose from leaves a token out."""
+    files[0].insert(0, (30, np.arange(30)))
+
+
+@pytest.mark.parametrize("plant, message", [(twice, "1 rows name a token twice"), (behind, "1 rows name a token behind them"), (few, "1 rows do not have 64 tokens"),
+    (early, "1 rows leave tokens out"), (missing, "layers missing: [60]"), (window, "136 rows have another window"), (other, "rows do not have the list that layer 30 selected")])
+def test_hard_checks_decide_whatever_the_indexers_get(case, plant, message):
+    folder, reference, allowed, files = case
+    plant(files)
+    for limit in (allowed, None):
+        _, faults = compare.compare(write(folder / f"dump-{limit is None}", files), reference, limit)
+        assert any(message in fault for fault in faults), faults
+
+
+def test_a_second_request_is_no_rejected_draft(case):
+    """It begins behind the first one's only step, a long one of the prompt."""
+    folder, reference, _, files = case
+    prompt = lambda rows: [0] * TOPK + list(range(1, len(rows) - TOPK + 1))
+    dump = write(folder / "dump", {layer: rows[:TOPK] + rows[TOPK - 3:] for layer, rows in files.items()}, prompt)
+    assert any("more than one request" in fault for fault in compare.compare(dump, reference, None)[1])
+    assert not compare.compare(write(folder / "one", files, prompt), reference, None)[1]
+
+
+def test_misses_of_quantized_inputs_are_reported_and_not_judged(case):
+    folder, reference, allowed, _ = case
+    far = lists(scores(1, 0.6))
+    for layer in far:  # the rows with nothing to choose from are there as well
+        for position in reversed(range(TOPK)):
+            ids = np.arange(position + 1)
+            far[layer].insert(0, (position, np.sort(np.concatenate([2 * ids, 2 * ids[-WINDOW:] + 1])) if layer in compare.SECOND else ids))
+    dump = write(folder / "dump", far)
+    assert any("misses" in fault for fault in compare.compare(dump, reference, allowed)[1])
+    lines, faults = compare.compare(dump, reference, None)
+    assert not faults and all(line["all"] > allowed["all"] for line in lines if "matching" in line)
+
+
 def test_command_line(case, capsys, monkeypatch):
     folder, reference, allowed, files = case
-    dump, limits = write(folder / "dump", files), folder / "limits.json"
-    limits.write_text(json.dumps(allowed))
+    dump = write(folder / "dump", files)
+    monkeypatch.setattr(compare, "ROUNDING", allowed)
     run = lambda *args: monkeypatch.setattr(sys, "argv", ["compare", *map(str, args)]) or compare.main()
-    assert run("compare", dump, reference, limits, "--json", folder / "out.json") == 0
+    assert run("compare", dump, reference, "--inputs", "same", "--json", folder / "out.json") == 0
     assert "EQUAL up to rounding" in capsys.readouterr().out and not json.loads((folder / "out.json").read_text())["faults"]
+    assert run("compare", dump, reference, "--inputs", "quantized") == 0
+    assert "HARD CHECKS PASSED, the misses are not judged" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        run("compare", dump, reference)
     (dump / "layer-060.bin").unlink()
-    assert run("compare", dump, reference, limits) == 1
+    assert run("compare", dump, reference, "--inputs", "same") == 1
     assert "DIFFERENT" in capsys.readouterr().out
     assert run("mark", dump) == 0 and json.loads(capsys.readouterr().out)["layer-001.bin"] == TOKENS - TOPK
 

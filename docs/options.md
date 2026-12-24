@@ -2375,7 +2375,7 @@ GLM-5.4 differs in these points:
 - Drafts stay on. Rows of rejected drafts are recorded as well and once more when they are run again, so the last record
   of a position is the one that counts. The one-row step at the start of a server is recorded at position 0.
 - A packed prefill unit is recorded with every prompt's own pages. As for decode steps of several requests, the
-  records don't say whose row it is: to compare lists, send one request at a time.
+  records don't say whose row it is: to compare lists, send one request at a time, and make a mark before each.
 - `DIR` has to be empty and writable for the server: it never writes over a file, and an error while writing stops it.
 
 `scripts/bench/glm54_selection_compare.py` compares the files with the reference's selection
