@@ -74,6 +74,13 @@ struct Cli {
                     options.drafter_bytes = 256 << 20;
                     options.context_tokens = 32768;
                 }
+                "glm54" => {
+                    let inputs = testing::write_glm54_planner_inputs(dir.path(), |_| "fq4");
+                    options.workspace_manifest = Some(inputs.programs);
+                    options.glm5_drafter_snapshot = Some(inputs.drafter);
+                    options.context_tokens = 32768;
+                    placement = ExpertPlacement::from_spark_ranks(4);
+                }
                 "muse_spark" => {
                     // This fixture pins a 32K diagnostic pool; the shared
                     // contract correctly refuses a larger compiled context.
@@ -120,7 +127,7 @@ struct Cli {
                     assert_eq!(cuteafd_engine::media::EmbeddingCache::new(bytes).capacity(), bytes);
                     bytes as u64
                 };
-                let planned = if matches!(adapter.id(), "glm5_flash" | "muse_glimmer" | "qwen4_moe") {
+                let planned = if matches!(adapter.id(), "glm5_flash" | "glm54" | "muse_glimmer" | "qwen4_moe") {
                     use cuteafd_loader_placement::{placement::planner::Location, placement::planner::Phase};
                     let ledger = report.phase_ledger.as_ref().context("joint physical ledger")?;
                     let host = ledger.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
@@ -133,16 +140,16 @@ struct Cli {
                     let zero_ledger = zero.phase_ledger.as_ref().context("zero-cache physical ledger")?;
                     let zero_owned = |phase| zero_ledger.phases.iter().find(|row|
                         row.budget == host.id && row.phase == phase).unwrap().owned;
-                    if matches!(adapter.id(), "glm5_flash" | "muse_glimmer") {
+                    if matches!(adapter.id(), "glm5_flash" | "glm54" | "muse_glimmer") {
                         assert_eq!(owned(Phase::PostTargetKv), zero_owned(Phase::PostTargetKv),
                             "media cache must not exist before Warmup");
                         for phase in [Phase::Warmup, Phase::Ready, Phase::Growth] {
                             assert_eq!(owned(phase) - zero_owned(phase), runtime);
                         }
-                        if adapter.id() == "muse_glimmer" {
+                        if matches!(adapter.id(), "glm54" | "muse_glimmer") {
                             let host_items = report.host_ledger.as_ref().context("host media ledger")?.items.iter()
                                 .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>();
-                            assert_eq!(host_items, runtime, "muse_glimmer host_ledger and phase_ledger must agree");
+                            assert_eq!(host_items, runtime, "{} host_ledger and phase_ledger must agree", adapter.id());
                         }
                     } else {
                         // `QwenEncoders::extend` prices `qwen.encoder.*.media` at `Lifetime::TARGET`
@@ -165,7 +172,7 @@ struct Cli {
             }
             covered.insert(adapter.id());
         }
-        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "mimo_v2", "muse_glimmer", "muse_spark", "qwen4", "qwen4_moe"]));
+        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "glm54", "mimo_v2", "muse_glimmer", "muse_spark", "qwen4", "qwen4_moe"]));
         assert!(!cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41.media_cache_headroom());
         Ok(())
     }
