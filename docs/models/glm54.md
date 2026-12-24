@@ -22,7 +22,7 @@ FITQ 2.0 packages with a 6-bit (or plain 8-bit) core. The original BF16 checkpoi
 refused by name. The packages hold the vision tower; the drafter is a checkpoint of its own.
 
 Ordinary snapshots load from the mount. In a SparkNest namespace the main checkpoint requires group push.
-The current push path needs two RTX cards and at least one routed layer assigned to the Sparks. Startup stops
+The push path needs one or two RTX cards and at least one routed layer assigned to the Sparks. Startup stops
 if the group cannot form or commit, without retrying through the mount. Live push remains unverified.
 
 ## Layouts
