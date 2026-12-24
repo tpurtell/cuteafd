@@ -6,6 +6,7 @@ use crate::shared::{
     fitq2_staging::{stage_bf16_rows, stage_dense_projections, take_dense_weights, DeviceWeightArenaSink, Fitq2ArenaSink,
         Fitq2SourceReader},
     memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena},
+    token_io::TokenEmbedding,
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
@@ -217,6 +218,7 @@ pub struct Weights<'a> {
     cfg: GlmLoopConfig,
     exact: BTreeMap<String, Allocation<'a>>,
     encoded: BTreeMap<String, CoreWeights<'a>>,
+    embedding: TokenEmbedding<'a>,
 }
 
 /// A matrix as the package stores it.
@@ -235,8 +237,13 @@ impl<'a> Weights<'a> {
         // Refuses a region that is not covered completely.
         let mut exact = sink.into_allocations()?;
         let encoded = take_dense_weights(&card.staging, &mut exact)?;
-        Ok(Self { cfg: catalog.cfg.clone(), exact, encoded })
+        let table = exact.remove(catalog::EMBEDDING).context("GLM-5.4 has no embedding")?;
+        let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
+        let embedding = TokenEmbedding::resident(Bf16Rows::open(view.snapshot(), manifest, catalog::EMBEDDING)?, table)?;
+        Ok(Self { cfg: catalog.cfg.clone(), exact, encoded, embedding })
     }
+
+    pub fn embedding(&self) -> &TokenEmbedding<'a> { &self.embedding }
 
     /// An unencoded region.
     pub fn buffer(&self, name: &str) -> Result<Buffer> {

@@ -36,8 +36,8 @@ pub struct ExpertCall {
 
 /// The parts of a step outside the launch list. All work is ordered on `stream`.
 pub trait StepHost {
-    /// Fills `rows` BF16 rows of `hidden`: tokens, and image rows in their places.
-    fn embed(&mut self, hidden: Buffer, rows: usize, stream: *mut c_void) -> Result<()>;
+    /// Fills `rows` BF16 rows of `hidden`: tokens, and image rows in their places. `wave` is the step's arena.
+    fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()>;
     fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()>;
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()>;
     /// `hidden` is the complete stream before logical layer `boundary`.
@@ -168,12 +168,20 @@ impl<'a> Engine<'a> {
         self.stream.device.run(|| unsafe { self.stream.device.library.cuda_stream_synchronize(self.stream.raw) })
     }
 
+    /// A buffer of a step's own arena.
+    pub fn wave_buffer(&self, wave: usize, name: &str) -> Result<Buffer> {
+        named(self.waves.get(wave).with_context(|| format!("GLM-5.4 has no wave {wave}"))?, name)
+    }
+
+    /// FP32 rows over the vocabulary.
+    pub fn logits(&self) -> Result<Buffer> { named(&self.step, "logits") }
+
     /// The whole buffer behind an operand.
     pub fn buffer(&self, wave: usize, buf: Buf) -> Result<Buffer> {
-        if let Some((arena, name)) = field(buf) {
-            let arena = match arena { Arena::Wave => self.waves.get(wave).with_context(|| format!("GLM-5.4 has no wave {wave}"))?, Arena::Step => &self.step };
-            let place = arena.layout().view(&name).with_context(|| format!("{} has no buffer {name}", arena.layout().id()))?;
-            return view(arena.allocation().buffer, place.offset(), place.bytes());
+        match field(buf) {
+            Some((Arena::Wave, name)) => return self.wave_buffer(wave, &name),
+            Some((Arena::Step, name)) => return named(&self.step, &name),
+            None => {}
         }
         match buf {
             Buf::Records(bank) => self.cache.bank(bank),
@@ -186,7 +194,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Writes a table behind the work already queued, which may still read the last one.
-    fn write(&self, wave: usize, buf: Buf, data: &[u8]) -> Result<()> {
+    pub(super) fn write(&self, wave: usize, buf: Buf, data: &[u8]) -> Result<()> {
         if data.is_empty() { return Ok(()); }
         let buffer = view(self.buffer(wave, buf)?, 0, data.len())?;
         // SAFETY: a live buffer of this device; the call stages `data` before it returns.
@@ -268,7 +276,7 @@ impl<'a> Engine<'a> {
             }
             Op::SendExperts { logical, physical } => host.send(self.call(frame, logical, physical)?, stream),
             Op::LandExperts { logical, physical } => host.land(self.call(frame, logical, physical)?, stream),
-            Op::Embed => host.embed(buffer(Buf::Hidden)?, rows, stream),
+            Op::Embed => host.embed(buffer(Buf::Hidden)?, rows, frame.wave, stream),
             Op::Tap { boundary } => host.tap(boundary, buffer(Buf::Hidden)?, rows, stream),
             Op::Head => host.head(buffer(Buf::Input)?, rows, stream),
         }
@@ -279,6 +287,11 @@ impl<'a> Engine<'a> {
         Ok(ExpertCall { logical, physical, rows: frame.tables.rows, input: buffer(Buf::Wire)?, route_ids: buffer(Buf::RouteIds)?,
             route_weights: buffer(Buf::RouteWeights)?, shared: buffer(Buf::Shared)?, delta: buffer(Buf::Delta)? })
     }
+}
+
+fn named(arena: &DeviceArena<'_, arena_class::ReadWrite>, name: &str) -> Result<Buffer> {
+    let place = arena.layout().view(name).with_context(|| format!("{} has no buffer {name}", arena.layout().id()))?;
+    view(arena.allocation().buffer, place.offset(), place.bytes())
 }
 
 fn bytes<T: Copy>(values: &[T]) -> &[u8] {

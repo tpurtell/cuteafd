@@ -7,6 +7,9 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
+cuteafd-api = { path = "../cuteafd-api" }
+cuteafd-bench = { path = "../cuteafd-bench" }
 cuteafd-core = { path = "../cuteafd-core" }
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared" }
 cuteafd-engine = { path = "../cuteafd-engine" }
@@ -17,6 +20,7 @@ cuteafd-loader-io = { path = "../cuteafd-loader-io" }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
 cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
 cuteafd-transport = { path = "../cuteafd-transport" }
+serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
