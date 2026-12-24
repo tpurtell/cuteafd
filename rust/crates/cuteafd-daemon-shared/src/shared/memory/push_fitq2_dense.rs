@@ -686,10 +686,12 @@ impl PushDestination for Receiver<'_, '_> {
             };
             let scratch = scratch.bytes_mut();
             for fix in &recipe.fixes {
-                let src = arena.buffer(fix.start..fix.start + fix.raw)?;
-                if let Err(err) = stream.copy_d2h(&mut scratch[..fix.raw], src) {
-                    stream.drain_or_abort("FITQ packed readback");
-                    return Err(err);
+                if fix.raw > 0 {
+                    let src = arena.buffer(fix.start..fix.start + fix.raw)?;
+                    if let Err(err) = stream.copy_d2h(&mut scratch[..fix.raw], src) {
+                        stream.drain_or_abort("FITQ packed readback");
+                        return Err(err);
+                    }
                 }
                 fix.expand(&mut scratch[..fix.extent]);
                 upload(fix.start, fix.extent)?;
@@ -1140,7 +1142,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
                 &view,
                 WeightArenaLayout::new("packed", [(key.into(), 256)])?,
                 256,
-                |_| ExactOperand {
+                |_| ExactOperand::Records {
                     records: vec![key.into()],
                     f32: true,
                 },

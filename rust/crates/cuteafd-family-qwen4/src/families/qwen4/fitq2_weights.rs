@@ -1067,7 +1067,9 @@ impl<'a> ExactStreamUploader<'a> {
     ) -> Result<Allocation<'b>> {
         let alloc = arena.view(&format!("{p}.ple.scale"), 256)?;
         if self.committed {
-            exact.ple_scale_exact(p)?.context("missing committed PLE scale")?;
+            // Packed initialization widened the physical scalar or wrote
+            // the unit default before publication. Validate metadata only.
+            exact.ple_scale_exact(p)?;
             return Ok(alloc);
         }
         let mut initial = [0u8; 256];
