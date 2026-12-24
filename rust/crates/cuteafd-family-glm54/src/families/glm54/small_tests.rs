@@ -392,7 +392,9 @@ impl Model<'_> {
     /// nobody stores or copies there is what [`Engine::poison`] has left.
     fn misses_what_is_not_stored(&mut self, plain: &Run, prompt: &Prompt) -> Result<()> {
         let split = prompt.tokens.len() - DECODE;
-        for what in ["records", "window rows", "index keys"] {
+        // An indexer that may select every row there is reads no key that matters.
+        let keys = (prompt.tokens.len() > self.engine.cfg.index_topk).then_some("index keys");
+        for what in ["records", "window rows"].into_iter().chain(keys) {
             self.prefilled(2, split, prompt)?;
             self.engine.drain()?;
             for gpu in &self.engine.gpus {
