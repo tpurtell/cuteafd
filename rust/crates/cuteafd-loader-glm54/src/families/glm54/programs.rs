@@ -54,7 +54,7 @@ fn required(cfg: &GlmLoopConfig, gpus: usize, decode_rows: usize) -> Vec<Name> {
     let kv = cfg.kv_cache.fp8_base_program_suffix(true);
     let mut names = Vec::new();
     let mut add = |name: String| names.push(Name::Exact(name));
-    for name in ["mrope_rows", "loop_boundary", "loop_indices", "norm", "router_scores"] { add(format!("glm54_{name}")); }
+    for name in ["mrope_rows", "loop_boundary", "loop_indices", "norm", "router_scores", "expert_input_quant"] { add(format!("glm54_{name}")); }
     for width in [cfg.dense_intermediate, cfg.moe_intermediate * cfg.shared_experts] {
         add(format!("{share}_stage_swiglu_i{}", width / gpus));
     }
