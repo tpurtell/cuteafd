@@ -48,7 +48,7 @@ use std::{
 pub struct DenseContract<'a> {
     pub expected: &'a BTreeMap<String, Vec<usize>>,
     pub widths: &'static [usize],
-    pub selection: Option<&'a dyn Fn(&CheckpointView, usize) -> Result<BTreeMap<String, Selection>>>,
+    pub selection: Option<&'a dyn Fn(&CheckpointView, usize, &[Projection]) -> Result<BTreeMap<String, Selection>>>,
     pub split: &'a dyn Fn(&str) -> Option<CoreSplit>,
 }
 
@@ -816,7 +816,7 @@ fn rank_recipe(
             projections.push(p);
         }
     }
-    let selected = contract.and_then(|c| c.selection).map(|f| f(view, rank)).transpose()?;
+    let selected = contract.and_then(|c| c.selection).map(|f| f(view, rank, &projections)).transpose()?;
     Recipe::new(view, layout, projections, contract.map(|c| c.expected), selected)
 }
 
