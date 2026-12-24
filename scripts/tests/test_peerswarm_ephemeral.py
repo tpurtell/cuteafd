@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -132,6 +133,18 @@ def test_partial_rollout_preserves_labels_and_blocks_old_callers():
         assert 'v2:' not in out.stdout
 
 
+def _expected_host_default_cap(meminfo=Path('/proc/meminfo')):
+    try:
+        totals = re.findall(r'^MemTotal:\s+([0-9]+)\s+kB\s*$', meminfo.read_text(), re.M)
+    except OSError:
+        return '24g'
+    if len(totals) == 1 and re.fullmatch(r'[1-9][0-9]{0,15}', totals[0]):
+        half_bytes = int(totals[0]) * 512
+        if half_bytes < 24 * 1024**3:
+            return str(max(6 * 1024**2, half_bytes))
+    return '24g'
+
+
 @pytest.mark.parametrize('requested,expected', [
     ('', '24g'),
     ('16g', '16g'),
@@ -146,20 +159,68 @@ def test_partial_rollout_preserves_labels_and_blocks_old_callers():
     ('6291456b', '6291456b'),
     ('6291456B', '6291456B'),
 ])
-def test_unmanaged_memory_helper_accepts_default_and_valid_caps(requested, expected):
+def test_unmanaged_memory_helper_accepts_default_and_valid_caps(tmp_path, requested, expected):
     # Caller-exported CUTEAFD_CONTAINER_MEMORY_DEFAULT must be overwritten on source.
+    meminfo = tmp_path / 'meminfo'
+    meminfo.write_text('MemTotal: 192730508 kB\n')
     env = {'PATH': '/usr/bin:/bin', 'CUTEAFD_CONTAINER_MEMORY_DEFAULT': '0'}
     out = subprocess.run(
-        ['bash', '-euc', 'source "$1"; cuteafd_unmanaged_container_memory "$2"', 'test', str(LIB), requested],
+        ['bash', '-euc', 'source "$1"; cuteafd_unmanaged_container_memory "$2" "$3"',
+         'test', str(LIB), requested, str(meminfo)],
         env=env, capture_output=True, text=True,
     )
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == expected
 
 
+@pytest.mark.parametrize('meminfo_text,expected', [
+    ('MemTotal: 192730508 kB\n', '24g'),
+    ('MemTotal: 50331648 kB\n', '24g'),
+    ('MemTotal: 50331646 kB\n', str(24 * 1024**3 - 1024)),
+    ('MemTotal: 16777216 kB\n', str(8 * 1024**3)),
+    ('MemTotal: 16777216 kB', str(8 * 1024**3)),  # no trailing newline
+    ('MemTotal: 16777217 kB\n', str(8 * 1024**3 + 512)),
+    ('MemTotal: 8192 kB\n', str(6 * 1024**2)),  # clamped >= 6 MiB
+    ('', '24g'),
+    ('MemTotal: 16777216 kB\nMemTotal: 16777216 kB\n', '24g'),
+    ('MemTotal: 0 kB\n', '24g'),
+    ('MemTotal: 08192 kB\n', '24g'),
+])
+def test_unmanaged_memory_helper_scales_with_host_memtotal(tmp_path, meminfo_text, expected):
+    meminfo = tmp_path / 'meminfo'
+    meminfo.write_text(meminfo_text)
+    out = subprocess.run(
+        ['bash', '-euc', 'source "$1"; cuteafd_unmanaged_container_memory "" "$2"',
+         'test', str(LIB), str(meminfo)],
+        env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == expected
+
+
+def test_unmanaged_memory_helper_meminfo_fallback_and_explicit_override_on_small_host(tmp_path):
+    # Missing or directory meminfo falls back to 24g.
+    for path in (tmp_path / 'missing', tmp_path):
+        out = subprocess.run(
+            ['bash', '-euc', 'source "$1"; cuteafd_unmanaged_container_memory "" "$2"',
+             'test', str(LIB), str(path)],
+            env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True,
+        )
+        assert out.returncode == 0 and out.stdout.strip() == '24g'
+    # Explicit CUTEAFD_DEV_MEMORY is preserved verbatim even on a small-RAM host.
+    small = tmp_path / 'small-meminfo'
+    small.write_text('MemTotal: 16777216 kB\n')
+    out = subprocess.run(
+        ['bash', '-euc', 'source "$1"; cuteafd_unmanaged_container_memory "16g" "$2"',
+         'test', str(LIB), str(small)],
+        env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True,
+    )
+    assert out.returncode == 0 and out.stdout.strip() == '16g'
+
+
 @pytest.mark.parametrize('bad', [
     '0', '0g', '00g', '-16g', '5m', '6143k', '6291455', '16', '16gb', '10.5g',
-    'max', 'unlimited', ' 16g', '16g --privileged', '1' + '0' * 18,
+    'max', 'unlimited', ' 16g', '16g --privileged', '1' + '0' * 18, '9999999999g',
 ])
 def test_unmanaged_memory_helper_refuses_zero_and_malformed_caps(bad):
     out = subprocess.run(
@@ -249,10 +310,10 @@ def _docker_run_calls(tmp_path):
 
 
 @pytest.mark.parametrize('extra_env,expected_cap', [
-    ({}, '24g'),
+    ({}, None),
     ({'CUTEAFD_DEV_MEMORY': '16g'}, '16g'),
     ({'CUTEAFD_DEV_MEMORY': '48g'}, '48g'),
-    ({'CUTEAFD_BUILD_CACHES': 'off'}, '24g'),
+    ({'CUTEAFD_BUILD_CACHES': 'off'}, None),
 ])
 def test_cuteafd_dev_unmanaged_memory_cap_default_and_override(tmp_path, extra_env, expected_cap):
     repo, env = _make_cuteafd_dev_fixture(tmp_path)
@@ -264,9 +325,10 @@ def test_cuteafd_dev_unmanaged_memory_cap_default_and_override(tmp_path, extra_e
     runs = _docker_run_calls(tmp_path)
     assert len(runs) == 1
     argv = runs[0]
+    expected = _expected_host_default_cap() if expected_cap is None else expected_cap
     assert argv[argv.index('--pids-limit') + 1] == '8192'
-    assert argv[argv.index('--memory') + 1] == expected_cap
-    assert argv[argv.index('--memory-swap') + 1] == expected_cap
+    assert argv[argv.index('--memory') + 1] == expected
+    assert argv[argv.index('--memory-swap') + 1] == expected
     assert argv.count('--memory') == 1 and argv.count('--memory-swap') == 1
     assert '--cidfile' not in argv
 

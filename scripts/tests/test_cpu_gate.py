@@ -3955,8 +3955,9 @@ def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkey
         assert cmd[cmd.index('--network') + 1] == 'none'
         assert cmd[cmd.index('--pull') + 1] == 'never'
         assert cmd[cmd.index('--pids-limit') + 1] == '8192'  # #1250
-        assert cmd[cmd.index('--memory') + 1] == '24g'  # #1259
-        assert cmd[cmd.index('--memory-swap') + 1] == '24g'  # #1259
+        expected_mem = gate.container_memory_default()
+        assert cmd[cmd.index('--memory') + 1] == expected_mem  # #1259
+        assert cmd[cmd.index('--memory-swap') + 1] == expected_mem  # #1259
         assert cmd.count('--memory') == 1 and cmd.count('--memory-swap') == 1
         assert '--read-only' in cmd and '--privileged' not in cmd
         assert 'CUDA_VISIBLE_DEVICES=' in cmd
@@ -3993,7 +3994,22 @@ def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkey
 
 
 def test_container_memory_default_reads_shared_constant_and_fails_closed(tmp_path, monkeypatch):
-    assert gate.container_memory_default() == '24g'
+    meminfo = tmp_path / 'meminfo'
+    cases = [
+        ('MemTotal: 192730508 kB\n', '24g'),
+        ('MemTotal: 50331648 kB\n', '24g'),
+        ('MemTotal: 50331646 kB\n', str(24 * 1024**3 - 1024)),
+        ('MemTotal: 16777216 kB\n', str(8 * 1024**3)),
+        ('MemTotal: 16777217 kB\n', str(8 * 1024**3 + 512)),
+        ('MemTotal: 8192 kB\n', str(6 * 1024**2)),
+        ('', '24g'),
+        ('MemTotal: 16777216 kB\nMemTotal: 16777216 kB\n', '24g'),
+        ('MemTotal: 0 kB\n', '24g'),
+    ]
+    for text, expected in cases:
+        meminfo.write_text(text)
+        assert gate.container_memory_default(meminfo=meminfo) == expected
+    assert gate.container_memory_default(meminfo=tmp_path / 'missing') == '24g'
     fake_repo = tmp_path / 'repo'
     lib = fake_repo / 'scripts/lib/peerswarm-ephemeral.sh'
     lib.parent.mkdir(parents=True)
@@ -4001,12 +4017,13 @@ def test_container_memory_default_reads_shared_constant_and_fails_closed(tmp_pat
     for bad_text in (
         '',
         'CUTEAFD_CONTAINER_MEMORY_DEFAULT=0g\n',
+        'CUTEAFD_CONTAINER_MEMORY_DEFAULT=5m\n',
         'CUTEAFD_CONTAINER_MEMORY_DEFAULT=24g\nCUTEAFD_CONTAINER_MEMORY_DEFAULT=16g\n',
         'CUTEAFD_CONTAINER_MEMORY_DEFAULT=unlimited\n',
     ):
         lib.write_text(bad_text)
         with pytest.raises(ValueError, match='CUTEAFD_CONTAINER_MEMORY_DEFAULT'):
-            gate.container_memory_default()
+            gate.container_memory_default(meminfo=meminfo)
 
 
 def test_mcq_single_pass_wires_overlay_env_and_validates_mcq_timeout(tmp_path, monkeypatch):

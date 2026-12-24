@@ -4104,13 +4104,29 @@ def container_pids_limit():
     return found[0]
 
 
-def container_memory_default():
-    """The default hard memory cap cuteafd-dev.sh and sparkinfer-suite give their containers (#1259)."""
+def container_memory_default(meminfo=Path('/proc/meminfo')):
+    """Default hard memory cap: min(CUTEAFD_CONTAINER_MEMORY_DEFAULT, floor(MemTotal / 2)) >= 6 MiB (#1259)."""
     library = REPO / 'scripts/lib/peerswarm-ephemeral.sh'
     found = re.findall(r'^CUTEAFD_CONTAINER_MEMORY_DEFAULT=([1-9][0-9]*[bBkKmMgG]?)$', library.read_text(), re.M)
     if len(found) != 1:
         raise ValueError(f'{library} must set CUTEAFD_CONTAINER_MEMORY_DEFAULT once, to a positive docker size')
-    return found[0]
+    default = found[0]
+    match = re.fullmatch(r'([1-9][0-9]*)([bBkKmMgG]?)', default)
+    mult = {'': 1, 'b': 1, 'k': 1024, 'm': 1024**2, 'g': 1024**3}[match.group(2).lower()]
+    default_bytes = int(match.group(1)) * mult
+    min_bytes = 6 * 1024**2
+    if default_bytes < min_bytes or default_bytes > (1 << 63) - 1:
+        raise ValueError(f'{library} CUTEAFD_CONTAINER_MEMORY_DEFAULT out of range: {default}')
+    try:
+        text = Path(meminfo).read_text()
+    except OSError:
+        return default
+    totals = re.findall(r'^MemTotal:\s+([0-9]+)\s+kB\s*$', text, re.M)
+    if len(totals) == 1 and re.fullmatch(r'[1-9][0-9]{0,15}', totals[0]):
+        half_bytes = int(totals[0]) * 512
+        if half_bytes < default_bytes:
+            return str(max(min_bytes, half_bytes))
+    return default
 
 
 def _mcq_pythonpath(source):

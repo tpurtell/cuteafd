@@ -4,6 +4,7 @@ Docker is replaced by a stub on PATH that plays the in-container runner, so
 these run on the CPU gate without a GPU or an image.
 """
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -140,6 +141,18 @@ def test_a_listed_file_that_is_not_in_the_source_is_refused(env, tmp_path):
     assert result.returncode == 2 and "is not a file" in result.stderr
 
 
+def _expected_default_memory_cap(meminfo=Path("/proc/meminfo")):
+    try:
+        totals = re.findall(r"^MemTotal:\s+([0-9]+)\s+kB\s*$", meminfo.read_text(), re.M)
+    except OSError:
+        return "24g"
+    if len(totals) == 1 and re.fullmatch(r"[1-9][0-9]{0,15}", totals[0]):
+        half_bytes = int(totals[0]) * 512
+        if half_bytes < 24 * 1024**3:
+            return str(max(6 * 1024**2, half_bytes))
+    return "24g"
+
+
 def test_inputs_are_mounted_and_forwarded(env, tmp_path):
     baseline = tmp_path / "baseline"
     baseline.mkdir()
@@ -154,8 +167,9 @@ def test_inputs_are_mounted_and_forwarded(env, tmp_path):
     assert "PYTHONPATH=/work:/workspace/cuteafd/third_party/transformers/src" in args
     assert "MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1" in args  # #1249
     assert args[args.index("--pids-limit") + 1] == "8192"  # #1250
-    assert args[args.index("--memory") + 1] == "24g"  # #1259
-    assert args[args.index("--memory-swap") + 1] == "24g"  # #1259
+    expected_mem = _expected_default_memory_cap()
+    assert args[args.index("--memory") + 1] == expected_mem  # #1259
+    assert args[args.index("--memory-swap") + 1] == expected_mem  # #1259
     assert args.count("--memory") == 1 and args.count("--memory-swap") == 1
     assert f"{env[3]}:/workspace/cuteafd:ro" in args
     for name, path in (("FIR_BASELINE_SOURCE", baseline), ("CUTEAFD_PE_VENDOR_DIR", vendor),
@@ -209,6 +223,24 @@ def test_unmanaged_memory_override_and_invalid_refusal(env):
     assert args[args.index("--memory") + 1] == "16g"
     assert args[args.index("--memory-swap") + 1] == "16g"
     assert args.count("--memory") == 1 and args.count("--memory-swap") == 1
+    assert not any(a.startswith("CUTEAFD_DEV_MEMORY=") for a in args)
+    assert "CUTEAFD_DEV_MEMORY=" not in (env[1] / "state/provenance.txt").read_text()
+
+
+def test_resume_succeeds_when_cuteafd_dev_memory_changes(env):
+    # A run that hits the default memory cap partway must resume cleanly with a higher cap.
+    partial = run(env, STUB_MODE="partial")
+    assert partial.returncode == 2
+    resumed = run(env, CUTEAFD_DEV_MEMORY="48g")
+    assert resumed.returncode == 0, resumed.stderr
+    assert len((env[1] / "state/results.tsv").read_text().splitlines()) == 3
+    args = (env[1] / "state/docker-args.txt").read_text().splitlines()
+    assert args[args.index("--memory") + 1] == "48g"
+    assert args[args.index("--memory-swap") + 1] == "48g"
+    assert not any(a.startswith("CUTEAFD_DEV_MEMORY=") for a in args)
+    assert "CUTEAFD_DEV_MEMORY=" not in (env[1] / "state/provenance.txt").read_text()
+    rerun = run(env, CUTEAFD_DEV_MEMORY="16g")
+    assert rerun.returncode == 0, rerun.stderr
 
 
 @pytest.mark.parametrize("bad", ["0", "0g", "-16g", "5m", "16gb", "max"])

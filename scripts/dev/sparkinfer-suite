@@ -100,7 +100,7 @@ source_hash=$(cd "$source" && find . -type f ! -name '*.pyc' ! -path './.git/*' 
 inputs=$(
   printf 'HF_HOME=%s\n' "$(printf '%s' "$hf_home" | sha256sum | cut -c1-16)"
   while IFS='=' read -r name value; do
-    [[ "$name" != CUTEAFD_SOURCE_ROOT ]] || continue
+    [[ "$name" != CUTEAFD_SOURCE_ROOT && "$name" != CUTEAFD_DEV_MEMORY ]] || continue
     [[ "$name" =~ ^(CUTEAFD|B12X)_[A-Z0-9_]+$ || " ${extra_env[*]} " == *" $name "* ]] || continue
     printf '%s=%s\n' "$name" "$(printf '%s' "$value" | sha256sum | cut -c1-16)"
   done < <(env | sort)
@@ -131,7 +131,7 @@ fi
 # Checkpoint, fixture and vendor paths the tests read by name: pass each one
 # through and mount it read-only when it is a path on this host.
 while IFS='=' read -r name value; do
-  [[ "$name" != CUTEAFD_SOURCE_ROOT ]] || continue
+  [[ "$name" != CUTEAFD_SOURCE_ROOT && "$name" != CUTEAFD_DEV_MEMORY ]] || continue
   [[ "$name" =~ ^(CUTEAFD|B12X)_[A-Z0-9_]+$ || " ${extra_env[*]} " == *" $name "* ]] || continue
   args+=(-e "$name=$value")
   [[ "$value" == /* && -e "$value" ]] && args+=(-v "$value:$value:ro")
