@@ -100,6 +100,12 @@ impl Launch {
         Ok(Self { view: view.clone(), catalog, plan, shape, precision, dense, steps, bank })
     }
 
+    /// What prefill and decode run in: the dense core and the experts.
+    pub fn activations(&self) -> [(&'static str, fitq_decode::Decode); 2] {
+        let runs = |core, routed| fitq_decode::Decode { core, routed };
+        [("prefill", runs(self.precision.prefill, routed::PROGRAMS.prefill)), ("decode", runs(self.precision.decode, routed::PROGRAMS.decode))]
+    }
+
     /// The programs of the steps and of the dense core, whose code is loaded before the memory is measured.
     pub fn program_set(&self) -> ProgramSet {
         ProgramSet { families: vec!["glm54".into()],

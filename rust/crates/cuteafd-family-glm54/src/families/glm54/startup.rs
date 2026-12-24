@@ -145,16 +145,10 @@ impl Planned {
         Engine::open(programs, devices, &self.launch, self.pages()?, self.taps())
     }
 
-    /// What prefill and decode run in: the dense core and the experts.
-    pub fn activations(&self) -> [(&'static str, Decode); 2] {
-        let core = self.launch.precision;
-        [("prefill", Decode { core: core.prefill, routed: routed::PROGRAMS.prefill }), ("decode", Decode { core: core.decode, routed: routed::PROGRAMS.decode })]
-    }
-
     /// Says what this launch runs, and records it for the server's reports.
     pub fn publish(&self, args: &EngineArgs) {
         let (shape, placement) = (&self.launch.shape, &self.admitted.placement);
-        for (phase, Decode { core, routed }) in self.activations() {
+        for (phase, Decode { core, routed }) in self.launch.activations() {
             let bits = |policy: Policy| if policy.is_int8() { "INT8" } else { "16 bits, as asked for" };
             tracing::info!(phase, core = %core, experts = %routed, "GLM-5.4 activations in {phase}: dense core {}, routed experts {}; LM head 16 bits",
                 bits(core), bits(routed));
@@ -178,7 +172,7 @@ impl Planned {
             None => ResolvedSettings::default().value("draft-fp8", "unused"),
         };
         draft.value("draft-context-slots", args.context_slots()).publish();
-        for (name, (_, runs)) in ["exl3-prefill", "exl3-decode"].into_iter().zip(self.activations()) {
+        for (name, (_, runs)) in ["exl3-prefill", "exl3-decode"].into_iter().zip(self.launch.activations()) {
             set_resolved_with_default(name, &runs.to_string(), &Policy::Int8.to_string());
         }
     }

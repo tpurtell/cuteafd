@@ -44,6 +44,16 @@ fn a_plan_reports_every_device_and_the_host() {
     }
 }
 
+/// The launcher hands the server this decision in place of `auto`.
+#[test]
+fn a_plan_names_the_activations_of_decode() {
+    for (request, runs) in [("auto", "int8"), ("int8", "int8"), ("core:exact,rtx:int8", "core:exact,rtx:int8")] {
+        let report = plan(1, 4, |options| options.layout.as_mut().unwrap().fitq_decode = request.parse().unwrap());
+        let decision = report.exl3_decode.expect(request);
+        assert_eq!((decision.decode.to_string().as_str(), decision.why_exact), (runs, None), "{request}");
+    }
+}
+
 #[test]
 fn what_cannot_run_is_refused_by_name() {
     for (gpus, sparks, reason) in [(1, 0, "rtx0 lacks"), (2, 0, "rtx1 lacks"), (1, 1, "do not fit on 1 Spark")] {

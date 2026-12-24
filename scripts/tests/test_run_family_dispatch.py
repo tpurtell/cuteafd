@@ -7277,12 +7277,14 @@ def _glm54_launch(tmp_path, keys, **kwargs):
 
 @pytest.mark.parametrize("gpus,sparks", [(1, 2), (2, 4)])
 def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, gpus, sparks):
-    result, serve, plan = _glm54_launch(tmp_path, f"RTX_GPUS={gpus}\nSPARK_COUNT={sparks}\nVISION=off\n")
+    result, serve, plan = _glm54_launch(tmp_path, f"RTX_GPUS={gpus}\nSPARK_COUNT={sparks}\nVISION=off\n",
+                                        extra_env={"STUB_PLAN_EXL3_DECODE": "int8|auto: int8, which this launch can run"})
     assert result.returncode == 0, result.stderr
     assert "--speculator dflash2" in plan and f"--spark-ranks {sparks}" in plan and f"--rtx {gpus}" in plan
     assert _kv_flag(plan, "--mla-kv-cache") == "fp8" and "--mla-kv-cache" not in serve, "FP8 is the server's own default"
     assert _kv_flag(serve, "--draft-kv-cache") == _kv_flag(plan, "--draft-kv-cache") == "fp8"
     assert "GLM-5.4-DFlash2" in _kv_flag(serve, "--draft")
+    assert "CUTEAFD_EXL3_DECODE=int8" in serve.replace("\\", ""), "the server gets what the plan made of auto"
     assert _kv_flag(serve, "--prefix-point-boundaries") == "2"
     assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
     assert "--decode-rows" not in serve, "64 rows are the default of both"

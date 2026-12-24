@@ -327,7 +327,7 @@ fn the_engine_runs_what_was_planned() -> Result<()> {
         ensure!((sizes.prefill.rows, sizes.prefill.waves, sizes.prefill.logit_rows) == (128, 2, 64), "{what}: {sizes:?}");
         ensure!(sizes.marks == planned.inputs.mark_slots && sizes.marks > 0, "{what}: {sizes:?}");
         ensure!(planned.prefix(&deployment.args.prefix).host_cache_bytes == HostBudget::Bytes(planned.inputs.host_prefix.quota_bytes));
-        let runs = planned.activations().map(|(phase, runs)| (phase, runs.core.is_int8(), runs.routed.is_int8()));
+        let runs = planned.launch.activations().map(|(phase, runs)| (phase, runs.core.is_int8(), runs.routed.is_int8()));
         ensure!(runs == [("prefill", exact != "prefill", true), ("decode", exact != "decode", true)], "{what}: {runs:?}");
         on_fixture(&deployment, true, |fixture, library, engine, mut host| {
             ensure!(engine.cfg.kv_cache == MlaKvLayout::I8, "{what}: {} KV", engine.cfg.kv_cache);

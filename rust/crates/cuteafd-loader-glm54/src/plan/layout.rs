@@ -9,7 +9,7 @@ use crate::families::glm54::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
-use cuteafd_loader_placement::placement::{executor_modes::GLM54, Onboard, ResidentWeights};
+use cuteafd_loader_placement::{placement::{executor_modes::GLM54, Onboard, ResidentWeights}, plan::fitq_decode::Decision};
 use cuteafd_loader_plan::plan::layout::{
     planner_host_memory, resolve_prefill, unsupported_prefill, HostMemorySample, LayoutOptions,
 };
@@ -118,6 +118,8 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
+    let [(_, prefill), (_, decode)] = launch.activations();
+    report.exl3_decode = Some(Decision { decode, why_exact: None });
     report.phase_ledger = Some(SolvedPhaseLedger::from(&admitted.solved));
     report.host_budget_bytes = inputs.host_prefix.quota_bytes;
     report.host_ledger = Some(crate::families::glm54::placement::host_ledger(&admitted.solved, inputs.host_prefix.quota_bytes)?);
@@ -139,6 +141,7 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
         layers, {} of {} expert layers on the cards {on_cards:?}, prefill {} rows x {} units", placed.attention_summary(),
         placed.pool_tokens, inputs.cfg.kv_cache, inputs.shape.sequences, inputs.cfg.loops.window, held, inputs.routed.len(),
         inputs.shape.prefill_rows, inputs.shape.waves),
+        format!("GLM-5.4: activations in prefill {prefill}, in decode {decode}"),
         "GLM-5.4: the memory of decode graphs is not measured yet; it is scaled from GLM-5.3".into()];
     let mut devices = Vec::new();
     for (gpu, items) in placed.items.iter().enumerate() {
