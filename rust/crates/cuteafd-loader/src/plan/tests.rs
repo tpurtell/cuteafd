@@ -210,7 +210,7 @@ fn glm_flash_unsupported_native_core_width_is_actionable() {
     let reasons = rejected(&report, Component::Attention);
     assert!(reasons.iter().any(|reason| reason.contains(stem)
         && reason.contains("unsupported dense core width K5")
-        && reason.contains("shipping widths [4, 6, 8, fq4p5, fq5, fq5p5]")
+        && reason.contains("shipping widths [4, 6, 8, fq2, fq2p5, fq3, fq3p5, fq4p5, fq5, fq5p5]")
         && reason.contains("trellis_linear exporter program and family dispatch")), "{reasons:?}");
 }
 
