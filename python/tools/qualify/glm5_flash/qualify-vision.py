@@ -10,6 +10,10 @@ only supplies config.json and processor_config.json. Each run also breaks the
 reference on purpose (CONTROLS); a broken reference that still passes the bar
 fails the run. --rehearse runs everything without a card or a library, with the
 reference's own BF16 output standing in for the native tower.
+
+Two halves, so a card only runs the native tower: `--native-only --save-native
+DIR` keeps its stages (ledger and G3 included); `--compare-native DIR` scores
+them against the reference on the CPU.
 """
 from __future__ import annotations
 import argparse
@@ -293,6 +297,16 @@ def merge_transposed(model, config):
 CONTROLS = (clamp_flipped, rows_and_columns_swapped, merge_transposed)
 
 
+def save_native(directory, tokens, stages):
+    directory.mkdir(parents=True, exist_ok=True)
+    np.savez(directory / f"{tokens}.npz", **{str(stage): value for stage, value in stages.items()})
+
+
+def load_native(directory, tokens):
+    with np.load(directory / f"{tokens}.npz") as saved:
+        return {int(stage): saved[stage] for stage in saved.files}
+
+
 def calibrated_metrics(measured, floor, stage):
     result = dict(measured, strict_pass=measured["pass"])
     # GLM's official BF16 output misses the MiMo absolute bar too; G4 gates LM effect.
@@ -308,13 +322,20 @@ def run(args):
     import torch.nn.functional as F
     config = json.loads((args.snapshot / "config.json").read_text())
     tower = TOWERS[config["model_type"]]
-    width, device = tower["width"], "cpu" if args.rehearse else "cuda"
+    width, device = tower["width"], "cuda" if args.library else "cpu"
     tokens_list = image_sizes(args.tokens, tower, args.native_only)
     if max(tokens_list) > tower["tokens"]:
         raise SystemExit(f"{config['model_type']} admits {tower['tokens']} tokens per image")
     tensors = read_visual(args.snapshot) if args.random is None else random_tensors(width, args.random)
     spec, blob = pack_spec(config, tensors)
-    if not args.rehearse:
+    identity = dict(model_type=config["model_type"], weights_sha256=hashlib.sha256(blob).hexdigest(),
+        processor_sha256=hashlib.sha256((args.snapshot / "processor_config.json").read_bytes()).hexdigest())
+    if args.compare_native:
+        native_half = json.loads((args.compare_native / "native.json").read_text())
+        different = [key for key, value in identity.items() if native_half[key] != value]
+        if different or not native_half["g3_pass"] or not native_half["no_encode_device_allocation"]:
+            raise SystemExit(f"{args.compare_native} is not a passing native half of this tower: {different}")
+    if args.library:
         library, cudart = C.CDLL(str(args.library)), C.CDLL("libcudart.so")
         library.cuteafd_vision_required.argtypes = [C.POINTER(Spec), C.POINTER(Ledger)]
         library.cuteafd_vision_create.argtypes = [C.POINTER(Spec), C.c_int32, C.c_uint64, C.POINTER(MediaTags), C.POINTER(C.c_void_p)]
@@ -331,11 +352,10 @@ def run(args):
 
     lut = normalization_lut(args.snapshot)
     owner, required = C.c_void_p(), Ledger()
-    result = dict(checkpoint=str(args.snapshot), model_type=config["model_type"], random_seed=args.random,
+    result = dict(checkpoint=str(args.snapshot), **identity, random_seed=args.random,
         rehearsal=args.rehearse, numerics=1, calibration_policy="glm-bf16-relative-all-stages/2",
-        processor_sha256=hashlib.sha256((args.snapshot / "processor_config.json").read_bytes()).hexdigest(),
         g2={}, bf16_yardstick={}, controls={}, g3={}, encode_ms={})
-    if not args.rehearse:
+    if args.library:
         tags = MediaTags(1, b"vision/glm-oracle/weights", 9, b"vision/glm-oracle/workspace")
         check(library.cuteafd_vision_required(C.byref(spec), C.byref(required)))
         check(library.cuteafd_vision_create(C.byref(spec), 0, required.weights + required.scratch + required.blas_workspace, C.byref(tags), C.byref(owner)))
@@ -347,11 +367,11 @@ def run(args):
         if attn_mask is not None or kwargs.get("is_causal", False):
             raise ValueError("GLM tower reference expects full noncausal attention")
         k, v = k[:, :, :reach[0]], v[:, :, :reach[0]]
-        return torch.cat([original(q[:, :, start:start + 128], k, v, **kwargs)
-            for start in range(0, q.shape[-2], 128)], dim=-2)
+        return torch.cat([original(q[:, :, start:start + 1024], k, v, **kwargs)
+            for start in range(0, q.shape[-2], 1024)], dim=-2)
     F.scaled_dot_product_attention = bounded
     try:
-        if not args.rehearse:
+        if args.library:
             check(library.cuteafd_vision_upload(owner, 0, blob, len(blob)))
         del blob
         model, source = reference_model(config, tensors, device) if not args.native_only else (None, None)
@@ -423,15 +443,20 @@ def run(args):
 
         saved = {}
         for tokens in tokens_list:
-            if not args.rehearse:
+            if args.library:
                 encode(tokens)
-                output, stages, _ = encode(tokens, model is not None)
+                output, stages, _ = encode(tokens, model is not None or args.save_native is not None)
                 saved[tokens] = output
                 result.setdefault("output_sha256", {})[str(tokens)] = hashlib.sha256(output.tobytes()).hexdigest()
                 native = {**stages, 26: (output.astype(np.uint32) << 16).view(np.float32)}
+            if args.save_native:
+                require_stages(native=native)
+                save_native(args.save_native, tokens, native)
             if model is None:
                 continue
             right, floor = reference(tokens), reference_bf16(tokens)
+            if args.compare_native:
+                native = load_native(args.compare_native, tokens)
             if args.rehearse:
                 native = floor
             require_stages(native=native, reference=right, reference_bf16=floor)
@@ -453,9 +478,9 @@ def run(args):
         result.update(g2_pass=bool(result["g2"]) and all(m["pass"] for stages in result["g2"].values() for m in stages.values()),
             controls_pass=bool(result["controls"]) and all(m["caught"] for m in result["controls"].values()))
         reference_pass = args.native_only or result["g2_pass"] and result["controls_pass"]
-        if args.rehearse:
+        if not args.library:
             args.output.write_text(json.dumps(result, indent=2) + "\n")
-            print(json.dumps(dict(event="rehearsal", g2_pass=result["g2_pass"], controls=result["controls"])), flush=True)
+            print(json.dumps(dict(event="rehearsal" if args.rehearse else "compared", g2_pass=result["g2_pass"], controls=result["controls"])), flush=True)
             return 0 if reference_pass else 1
         initial, final = Ledger(), Ledger()
         check(library.cuteafd_vision_get_ledger(owner, C.byref(initial)))
@@ -475,6 +500,8 @@ def run(args):
         result.update(initial_ledger=initial.as_dict(), final_ledger=final.as_dict(),
             g3_pass=bool(result["g3"]) and all(result["g3"].values()))
         args.output.write_text(json.dumps(result, indent=2) + "\n")
+        if args.save_native:
+            (args.save_native / "native.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result), flush=True)
         return 0 if result["no_encode_device_allocation"] and result["g3_pass"] and reference_pass else 1
     finally:
@@ -492,8 +519,12 @@ if __name__ == "__main__":
         help="default: 16, 187, 1024 and the tower's largest image; 187 is added for the controls")
     parser.add_argument("--random", type=int, metavar="SEED")
     parser.add_argument("--native-only", action="store_true")
+    parser.add_argument("--save-native", type=Path, metavar="DIR", help="with --native-only: keep every stage here")
+    parser.add_argument("--compare-native", type=Path, metavar="DIR", help="score the stages kept there, without a card")
     parser.add_argument("--rehearse", action="store_true")
     options = parser.parse_args()
-    if (options.library is None) != options.rehearse or options.rehearse and options.native_only:
-        parser.error("give either --library or --rehearse, and a reference to rehearse")
+    if sum(map(bool, (options.library, options.rehearse, options.compare_native))) != 1:
+        parser.error("give one of --library, --rehearse and --compare-native")
+    if options.native_only and not options.library or options.save_native and not options.native_only:
+        parser.error("--native-only needs --library, and --save-native needs --native-only")
     raise SystemExit(run(options))

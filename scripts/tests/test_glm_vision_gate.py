@@ -56,6 +56,15 @@ def test_glm_comparison_needs_every_stage_on_every_side():
         gate.require_stages(native={**full, 3: None}, reference=full)
 
 
+def test_glm_saved_native_stages_come_back_unchanged(tmp_path):
+    gate = load_gate()
+    stages = {stage: np.random.default_rng(stage).standard_normal((3, 4), np.float32) for stage in gate.STAGES}
+    gate.save_native(tmp_path / "native", 16, stages)
+    loaded = gate.load_native(tmp_path / "native", 16)
+    gate.require_stages(native=loaded)
+    assert all(np.array_equal(loaded[stage], value) and loaded[stage].dtype == np.float32 for stage, value in stages.items())
+
+
 def test_glm_patch_order_duplicates_temporal_axis_and_keeps_merge_units():
     gate = load_gate()
     rgb = np.arange(28 * 56 * 3, dtype=np.uint16).astype(np.uint8).reshape(28, 56, 3)
