@@ -231,7 +231,7 @@ def test_release_scope_verifies_published_routed_fitq_a8_decode_variants():
                            *glmf_slots):
         missing_meta = {
             "geometry": geometry, "codebook": "fitq", "fitq_abi": 1,
-            "files": {"rtx-tp1/m1/libcuteafd_exl3.so": {}},
+            "files": {},
             "variants": [{"directory": "rtx-tp1/m1", "bits": bits, "activations": "a16", "fitq_abi": 1}],
         }
         with pytest.raises(ValueError, match="missing INT8 decode variants"):
@@ -239,7 +239,7 @@ def test_release_scope_verifies_published_routed_fitq_a8_decode_variants():
 
         complete_meta = {
             "geometry": geometry, "codebook": "fitq", "fitq_abi": 1,
-            "files": {f"rtx-tp1/m{c}-a8-decode/libcuteafd_exl3.so": {} for c in (1, 16, 64)},
+            "files": {},
             "variants": [
                 {"directory": f"rtx-tp1/m{c}-a8-decode", "bits": bits, "schedule": "a8-decode",
                  "activations": "a8", "fitq_abi": 1}
