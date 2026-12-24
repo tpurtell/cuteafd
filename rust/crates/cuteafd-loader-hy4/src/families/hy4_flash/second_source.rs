@@ -190,8 +190,8 @@ fn check_table_rows(view: &CheckpointView, tables: &[EngramLayerSource], cfg: &H
             .with_context(|| format!("the FITQ 2.0 package has no BF16 {name}, so nothing shows whether these FP8 tables are \
                 its own model's"))?;
         let EngramLayerSource::SinglePlane { parts, .. } = source else { bail!("layer {layer}: unexpected Engram table layout") };
-        let first = parts.first().with_context(|| format!("layer {layer} has no Engram rows"))?;
-        let rows = first.rows.min(COMPARED_ROWS);
+        let rows = parts.iter().map(|part| part.rows).sum::<u64>().min(COMPARED_ROWS);
+        ensure!(rows > 0, "layer {layer} has no Engram rows");
         let bytes = rows as usize * ENGRAM_EMBED_WIDTH * 2;
         ensure!(own.1.dtype == DType::Bf16 && own.1.byte_length >= bytes as u64, "{name} is {:?} {:?}", own.1.dtype, own.1.shape);
         let read = |path: &Path, offset: u64, bytes: usize| -> Result<Vec<u8>> {
@@ -200,7 +200,12 @@ fn check_table_rows(view: &CheckpointView, tables: &[EngramLayerSource], cfg: &H
             Ok(out)
         };
         let ours = read(&view.snapshot().join(own.0), own.1.byte_offset, bytes)?;
-        let theirs = read(&first.path, first.offset, rows as usize * ENGRAM_FP8_ROW_BYTES)?;
+        // The parts hold the rows in order.
+        let mut theirs = Vec::with_capacity(rows as usize * ENGRAM_FP8_ROW_BYTES);
+        for part in parts {
+            let take = part.rows.min(rows - (theirs.len() / ENGRAM_FP8_ROW_BYTES) as u64);
+            theirs.extend(read(&part.path, part.offset, take as usize * ENGRAM_FP8_ROW_BYTES)?);
+        }
         let other = different_scales(&ours, &theirs);
         ensure!(other == 0, "{other} of the first {rows} rows of Engram layer {layer} differ from the package's own, so these \
             tables belong to another model; name this model's FP8 tables in ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION");

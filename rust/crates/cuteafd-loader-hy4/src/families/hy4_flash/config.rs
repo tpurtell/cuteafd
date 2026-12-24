@@ -502,15 +502,19 @@ impl Hy4DflyConfig {
 
     /// The bundled drafter. A `dfly_*` key or value outside the two releases is refused by name.
     pub fn from_hf(root: &Value, text: &Hy4FlashConfig) -> Result<Option<Self>> {
-        let Some(layers) = root.get("dfly_num_hidden_layers").and_then(Value::as_u64) else {
-            return Ok(None);
-        };
-        let layers = usize::try_from(layers)?;
-        ensure!(layers > 0 && layers <= 16, "invalid Hy4-flash dfly_num_hidden_layers {layers}");
         for key in root.as_object().into_iter().flat_map(|config| config.keys()) {
             ensure!(!key.starts_with("dfly_") || DFLY_KEYS.contains(&key.as_str()), "unknown Hy4-flash drafter setting {key}");
         }
         let given = |key: &str| root.get(key).filter(|value| !value.is_null());
+        let Some(count) = given("dfly_num_hidden_layers") else {
+            // No drafter, unless other settings describe one.
+            if let Some(key) = DFLY_KEYS.iter().find(|key| given(key).is_some()) {
+                bail!("Hy4-flash has {key} but no dfly_num_hidden_layers");
+            }
+            return Ok(None);
+        };
+        let layers = count.as_u64().filter(|count| (1..=16).contains(count))
+            .with_context(|| format!("invalid Hy4-flash dfly_num_hidden_layers {count}"))? as usize;
         let flag = |key: &str, default: bool| given(key).map_or(Ok(default), |value| value.as_bool()
             .with_context(|| format!("Hy4-flash {key} must be true or false, found {value}")));
         // Settings with one supported value; a config that omits the key means that value.

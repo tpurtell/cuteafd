@@ -193,6 +193,24 @@ fn tables_of_another_training_are_refused_by_name() {
         another model; name this model's FP8 tables in ENGRAM_MODEL_ID"), "{error}");
 }
 
+/// Five parts put layer 1's first 1,024 rows into three files.
+#[test]
+fn compared_rows_are_read_across_the_parts() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    package(dir.path(), Vit::Encoded);
+    write_hy4_fp8_engram_source(other.path(), &config(), 5, &tower_shapes()).unwrap();
+    let start = || with_source(select(dir.path()), Some(other.path()), MediaMode::Auto);
+    start().unwrap();
+    let table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+    let per_part = ROWS[0].div_ceil(5);
+    for (changed, differ) in [(per_part - 1, 1), (per_part, 1), (2 * per_part + 7, 1), (1023, 1), (1024, 0)] {
+        write_own_rows(dir.path(), table, ROWS[0], |row| if row == changed { row + 1 } else { row });
+        let error = start().err().map(|error| format!("{error:#}"));
+        assert_eq!(error.is_some(), differ == 1, "row {changed}: {error:?}");
+        assert!(error.is_none_or(|error| error.contains("1 of the first 1024 rows of Engram layer 1 differ")), "row {changed}");
+    }
+}
+
 /// Real rows: a Hy4-flash package takes Hy4-flash's FP8 tables, and Hy4.1-flash's own rows do not fit them.
 #[test]
 #[ignore = "reads downloaded checkpoints under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]

@@ -42,6 +42,11 @@ def test_unknown_settings_are_refused_by_name(release, change, message):
         dfly.Drafter.parse(raw, c)
 
 
+def test_recalled_records_beside_the_candidate_limit():
+    counts = [dfly_replay.recalled(position, 2048, 4) for position in (7, 2047, 2048, 2049, 2050, 2051, 2052, 2053)]
+    assert counts == [7, 2047, 2048, 2045, 2046, 2047, 2048, 2045]
+
+
 @pytest.mark.parametrize("release", [OLD, NEW])
 def test_a_written_proposal_is_replayed(release, tmp_path):
     raw, c = tiny_config(release)
@@ -60,3 +65,8 @@ def test_a_written_proposal_is_replayed(release, tmp_path):
     write("records.0.bf16", torch.cat(records[0], dim=-1)[1:])
     with pytest.raises(ValueError, match="expected 12 recalled records"):
         dfly_replay.load(tmp_path, c, d)
+    # Position 13 of a 12-row recall: two whole groups and one row.
+    for stage, pair in enumerate(records):
+        write(f"records.{stage}.bf16", torch.cat(pair, dim=-1)[:9])
+    (tmp_path / "request.json").write_text(json.dumps({"bonus": 5, "position": 13, "rope_delta": 0, "drafts": tokens}))
+    assert [len(latents) for latents, _ in dfly_replay.load(tmp_path, c, d)[2]] == [9, 9]

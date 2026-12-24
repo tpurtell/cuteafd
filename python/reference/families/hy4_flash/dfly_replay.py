@@ -25,13 +25,18 @@ def bf16(path, columns):
     return raw.view(torch.bfloat16).float().reshape(-1, columns)
 
 
+def recalled(position, most, group):
+    """Records recalled with ``position`` committed rows: all, or whole groups and the last row's own as far as filled."""
+    return position if position <= most else most - group + (position - 1) % group + 1
+
+
 def load(directory, c, d):
     """One written proposal: (request, target hidden state, recalled (latents, rope keys) per draft layer)."""
     request = json.loads((directory / "request.json").read_text())
     width = c.kv_lora_rank + c.qk_rope_head_dim
     records = [bf16(directory / f"records.{stage}.bf16", width).split([c.kv_lora_rank, c.qk_rope_head_dim], dim=-1)
                for stage in range(len(d.target_layers))]
-    recall = min(request["position"], d.recall)
+    recall = recalled(request["position"], d.recall, c.compressed_indexer_compress_ratio)
     if any(len(latents) != recall for latents, _ in records):
         raise ValueError(f"{directory}: expected {recall} recalled records a layer, got {[len(k) for k, _ in records]}")
     return request, bf16(directory / "hidden.bf16", c.hidden_size)[0], records

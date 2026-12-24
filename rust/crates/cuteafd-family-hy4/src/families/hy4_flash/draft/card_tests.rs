@@ -55,7 +55,7 @@ fn drafts_from_recorded_inputs() -> Result<()> {
             let first = pool.len() / record;
             pool.extend(std::fs::read(dir.join(format!("records.{stage}.bf16")))?);
             let mut recall: Vec<i32> = (first as i32..(pool.len() / record) as i32).collect();
-            ensure!(recall.len() == TOPK.min(requests[slot]["position"].as_u64().context("position")? as usize), "{}: records", dir.display());
+            ensure!(recall.len() == recalled(requests[slot]["position"].as_u64().context("position")? as usize), "{}: records", dir.display());
             recall.resize(TOPK, -1);
             library.copy_h2d(drafter.ranks[0].recall(cfg.layers, false, slot, stage)?, &words(&recall))?;
         }

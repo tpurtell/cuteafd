@@ -1067,7 +1067,7 @@ fn run_resume_check(
                     // schedules, with distinct anchors and a different depth per member.
                     let members = [&p_a, &p_b].into_iter().enumerate().map(|(i, p)| {
                         super::draft::Member { slot: p.slot, pos: p.len,
-                            bonus: if i == 0 { tok } else { (tok + 1) % vocab as u32 }, depth: engine.draft_length() - i * 2,
+                            bonus: if i == 0 { tok } else { (tok + 1) % vocab as u32 }, depth: engine.draft_length().saturating_sub(i * 2).max(1),
                             rope_delta: p.rope.delta() }
                     }).collect::<Vec<_>>();
                     let separate = members.iter().map(|m| engine.draft_batch(std::slice::from_ref(m))

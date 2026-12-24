@@ -670,6 +670,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_config_without_drafter_settings_has_no_drafter() {
+        let read = |root: &Value| Hy4DflyConfig::from_hf(root, &Hy4FlashConfig::from_hf(root).unwrap()).map(|config| config.is_some());
+        assert!(!read(&root(json!({}))).unwrap());
+        assert!(!read(&root(json!({"dfly_num_hidden_layers": null, "dfly_mlp_type": null}))).unwrap());
+        for count in [json!(-5), json!("5"), json!(0), json!(17), json!(5.5), json!([5])] {
+            let mut root = root(dfly21());
+            root["dfly_num_hidden_layers"] = count.clone();
+            let error = format!("{:#}", read(&root).unwrap_err());
+            assert!(error.contains(&format!("invalid Hy4-flash dfly_num_hidden_layers {count}")), "{error}");
+        }
+        // An unknown key is named even without a layer count.
+        for (settings, expected) in [(json!({"dfly_new_switch": 1}), "unknown Hy4-flash drafter setting dfly_new_switch"),
+            (json!({"dfly_block_size": 8}), "Hy4-flash has dfly_block_size but no dfly_num_hidden_layers")] {
+            let error = format!("{:#}", read(&root(settings)).unwrap_err());
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
     #[ignore = "needs both vendor checkpoints under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
     fn both_real_checkpoints_have_the_drafter_we_read() {
         use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};

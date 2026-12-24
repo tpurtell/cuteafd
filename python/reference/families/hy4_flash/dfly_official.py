@@ -49,7 +49,7 @@ def tiny_config(release):
                 dsa_skip_attn_post_norm=False, num_hidden_layers=3, layer_types=[SPARSE] * 3,
                 mlp_layer_types=["dense"] * 3, rope_parameters={SPARSE: rope}, hidden_size=32, vocab_size=96,
                 q_lora_rank=24, kv_lora_rank=16, num_attention_heads=4, qk_nope_head_dim=8, qk_rope_head_dim=8,
-                v_head_dim=12, compressed_indexer_candidate_topk=12, rms_norm_eps=1e-5, engram_pad_id=0)
+                v_head_dim=12, compressed_indexer_candidate_topk=12, compressed_indexer_compress_ratio=4, rms_norm_eps=1e-5, engram_pad_id=0)
     raw = dict(model_type="hy_v4_flash", text_config=text, image_token_id=94, video_token_id=95,
                dfly_num_hidden_layers=2, dfly_target_kv_layers=[1, 2], dfly_target_index_layer=[1, 2],
                dfly_target_index_topk=12, dfly_mask_token_id=93, dfly_context_local_window=None,

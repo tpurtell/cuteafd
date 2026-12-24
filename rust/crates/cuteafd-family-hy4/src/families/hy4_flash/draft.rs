@@ -1010,7 +1010,7 @@ impl<'a> Drafter<'a> {
         ensure!(self.valid(member.slot, member.pos), "DFly2 has no taps for this position");
         std::fs::create_dir_all(dir)?;
         let r0 = &self.ranks[0];
-        let recall = BatchMeta::new(&[member], self.cfg.block_rows(), self.cfg.mask_token_id)?.recall[0];
+        let recall = recalled(member.pos);
         let save = |name: &str, plane: Buffer| -> Result<()> {
             let mut raw = vec![0; plane.bytes];
             stream.copy_d2h(&mut raw, plane)?;
@@ -1756,7 +1756,7 @@ impl<'a> Drafter<'a> {
                     }
                 }
             }
-            r0.device.run(|| s0.drain())?;
+            // The copy waits for the lead stream.
             let mut ids = vec![0u8; depth * count * 4];
             s0.copy_d2h(&mut ids, slice_buf(greedy, 0, depth * count * 4)?)?;
             batches.push((count, ids));
@@ -1836,6 +1836,12 @@ impl LeBytes<8> for i64 {
     }
 }
 
+/// The records a tap recalls for a request with `pos` committed rows: all of them, or 511 whole groups of four and the
+/// last committed row's own, as far as it is filled.
+fn recalled(pos: usize) -> usize {
+    if pos <= TOPK { pos } else { TOPK - 4 + (pos - 1) % 4 + 1 }
+}
+
 impl BatchMeta {
     fn new(members: &[Member], block: usize, mask: u32) -> Result<Self> {
         ensure!(
@@ -1855,11 +1861,7 @@ impl BatchMeta {
         };
         for (i, member) in members.iter().enumerate() {
             ensure!(member.pos > 0, "DFly2 requires a committed target row");
-            let recall = if member.pos <= TOPK {
-                member.pos
-            } else {
-                TOPK - 4 + (member.pos - 1) % 4 + 1
-            };
+            let recall = recalled(member.pos);
             let base = i * stride;
             out.ids[i * block] = member.bonus;
             out.anchors.push(member.bonus);
@@ -1905,9 +1907,8 @@ mod tests {
             let meta = BatchMeta::new(&members, block, 120009)?;
             let stride = TOPK + block;
             for (i, m) in members.iter().enumerate() {
-                let recall = meta.recall[i];
-                if block == 6 { assert_eq!(recall, [7, 2048, 2045, 2048][i % 4]); }
-                assert!(recall <= TOPK && recall <= m.pos);
+                let recall = [7, 2048, 2045, 2048][i % 4];
+                assert_eq!(meta.recall[i], recall);
                 for offset in 0..block {
                     let row = i * block + offset;
                     let table = &meta.table[row * stride..(row + 1) * stride];
