@@ -1168,7 +1168,7 @@ fn the_first_draft_allocates_nothing() -> Result<()> {
 }
 
 /// The memory of graphs is counted by GPU number for the whole process, so only one test at a time has any.
-static GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Launches by GPU, and how many graphs were recorded.
 type Launched = ([Vec<RecordedProgramLaunch>; 2], usize);

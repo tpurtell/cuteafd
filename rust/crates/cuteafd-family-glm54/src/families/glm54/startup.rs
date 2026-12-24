@@ -22,6 +22,7 @@ use crate::shared::{
     placement::{load_while_admitting, spark_rings},
     prefix::{budget::HostBudget, PrefixArgs},
     qwen::{scheduler::Prompt, Encoder},
+    selection_dump,
     spark_intake::SparkLink,
     vision::glm54::Glm54Images,
 };
@@ -224,6 +225,9 @@ pub struct Runtime<'r, 'a> {
 
 /// Plans the launch, loads it and hands it to `run`.
 pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>) -> Result<T> {
+    // Refused before anything is loaded.
+    let selections = selection_dump::shared(ID)?;
+    if selections.is_some() && args.decode_graphs { return Err(super::selection::no_graphs()); }
     let view = args.attention.selected_view.clone().map_or_else(|| args.attention.select(&args.snapshot), Ok)?;
     args.attention.validate_view(&view)?;
     crate::cli::publish_core_view(&view);
@@ -287,6 +291,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         report::publish(report::admitted(report::Kind::Dflash2, placed, lead, &ids, solved)?);
     }
     memory_report::release_load_staging(&library)?;
+    if let Some(dump) = selections { engine.attach_selection_dump(dump)?; }
     if args.decode_graphs { engine.record_graphs(&planned.inputs.graph_reserve)?; }
     let window = engine.window_pool(sizes.slots)?;
     let backend = Backend::new(engine, host, window, images, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);

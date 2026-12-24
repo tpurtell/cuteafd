@@ -17,6 +17,7 @@ pub mod prefix;
 pub mod programs;
 pub mod projections;
 pub mod schedule;
+pub mod selection;
 pub mod serve;
 pub mod startup;
 pub mod tables;

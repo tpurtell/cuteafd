@@ -2346,7 +2346,7 @@ capture, so run them on eager arms only. Unset: no readback, no extra launch,
 no stream drain.
 
 `CUTEAFD_DIAG_SELECTION_DUMP=DIR` is a private coordinator-only diagnostic for the
-sparse-selecting families (GLM 5.3, GLM Flash, V4.1, MiniMax M3.1, Kimi K3.1), not a
+sparse-selecting families (GLM 5.3, GLM Flash, GLM-5.4, V4.1, MiniMax M3.1, Kimi K3.1), not a
 launch configuration key; pass it through `wip-cards --arm-env`. Eager decode drains
 the selecting stream after each selector and appends every decode row's selection to
 `DIR/layer-NNN.bin` (`SSEL0001`, one record per row and step, repeated positions kept)
@@ -2359,6 +2359,29 @@ whole). GLM 5.3 and GLM Flash skip startup graph prewarm and Kimi serves without
 startup graphs while it is set; V4.1 needs `GPU_GRAPH_RESERVE=0` to keep its index
 selection eager (GLM Flash refuses that key, #2586). `scripts/bench/sparse_selection_study.py` reads the files (#2576).
 Unset: no drain, no copy, no behavior change.
+
+GLM-5.4 differs in these points:
+
+- It also records prefill, so a prompt's own rows are there. `CUTEAFD_DIAG_SELECTION_DUMP_FROM=2048` leaves out the
+  rows that have nothing to choose. A row takes about 8 KB in each of 49 files, so a prompt of 3,177 tokens takes
+  about 470 MB from there on, and 1.3 GB without it.
+- `layer-NNN.bin` goes by logical layer: 0 to 25, then 26 to 53 for the first pass over these layers, 54 to 81 for the
+  second pass over the same ones, and 82 to 105 for the physical layers 54 to 77. Recorded are the 21 layers with an
+  indexer and all 28 layers of the second pass; `source` in the header is the logical layer that has selected the list.
+- A list of the second pass has up to 2,176 entries and `heads` 2: `2 * token` for a token of the first pass's list,
+  `2 * token + 1` for one of the last 128 rows with the second pass's own keys and values. A token can be there twice.
+- It works on one and on two cards, with `context` attention, the only placement there. In decode each card reads its own
+  pages, and the list of a row is what both read together. In prefill both read all of it, and if their lists differ, the
+  step fails with the position.
+- `DECODE_GRAPHS=on` is refused before anything is loaded: a graph can't be read in the middle.
+- Drafts stay on. Rows of rejected drafts are recorded as well and once more when they are run again, so the last record
+  of a position is the one that counts. The one-row step at the start of a server is recorded at position 0.
+- A packed prefill unit is recorded with every prompt's own pages. As for decode steps of several requests, the
+  records don't say whose row it is: to compare lists, send one request at a time, and make a mark before each.
+- `DIR` has to be empty and writable for the server: it never writes over a file, and an error while writing stops it.
+
+`scripts/bench/glm54_selection_compare.py` compares the files with the reference's selection
+([how](models/glm54.md#which-tokens-the-index-selects)).
 
 `CUTEAFD_DIAG_PEER_WAIT=1` is a private coordinator-only diagnostic for every
 family with a two-GPU head split, not a launch configuration key. Pass it through
