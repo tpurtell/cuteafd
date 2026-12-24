@@ -135,9 +135,13 @@ def split(scope, manifest, revision, tree, dense=None):
             raise ValueError("Ergo static policies differ from the shared recipe")
         for row in [*dense["row_policies"], *static]:
             for field in ("native_program", "native_input", "output_program", "input_mix_program", "a8_program",
-                          "a8_input_program", "fused_program", "fused_f32_program"):
+                          "a8_input_program", "fused_program", "fused_f32_program", "a8_decode_input", "a8_decode_program"):
                 if field in row and prefix + row[field] not in names:
                     raise ValueError(f"missing dense program {row[field]}")
+        for stack in dense.get("a8_decode_stacks", []):
+            for field in ("input_program", "core_program", "output_program"):
+                if prefix + stack[field] not in names:
+                    raise ValueError(f"missing dense program {stack[field]}")
     layout = dict(capacities=manifest["capacities"], runs=[[k, len(list(g))] for k, g in groupby(sequence)])
     for field in ("families", "family_capacities"):
         layout[field] = list(manifest[field])

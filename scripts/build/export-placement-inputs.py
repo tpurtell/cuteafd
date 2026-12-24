@@ -189,6 +189,9 @@ def export_jobs(ernie55f_target=False):
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
         "--dense-trellis-families", "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk",
+        # Every dense family above whose core decodes in INT8 in a regular build. They share matrix shapes, so leaving
+        # one out gives it only a part of its programs.
+        "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glmf,hy4f,nemochonk",
         "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")

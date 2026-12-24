@@ -98,7 +98,7 @@ def _generic_dependencies(request):
         for kernel in ("_fitq_linear", "_native", "_glmf_k8", "_sm120_decode", "_prefill_wide"):
             yield "b12x.gemm.trellis_linear." + kernel
     if owner == "dense_trellis_k6":
-        for kernel in ("_fused_k8", "_fitq_prefill", "_fitq_a8", "_sm120_a8"):
+        for kernel in ("_fused_k8", "_fitq_prefill", "_fitq_a8", "_fitq_a8_decode", "_sm120_a8"):
             yield "b12x.gemm.trellis_linear." + kernel
     if owner == "exlr8_dense":
         yield "b12x.gemm.native_tile_linear"
