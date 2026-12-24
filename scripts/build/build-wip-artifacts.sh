@@ -90,7 +90,7 @@ done
 hy4f_live_core="${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}"
 case "$hy4f_live_core" in ON|OFF) ;; *) echo "CUTEAFD_WIP_HY4F_LIVE_CORE must be ON or OFF" >&2; exit 2 ;; esac
 # Families with FITQ INT8 decode programs in this build; empty for none.
-fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe}"
+fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe;glm54}"
 # FITQ codes besides fq6 and plain8 with dense core programs in this build; empty for none.
 fitq_dense_codes="${CUTEAFD_WIP_FITQ_DENSE_CODES:-}"
 exl3_aot="${CUTEAFD_WIP_EXL3_AOT:-ON}"
@@ -303,7 +303,7 @@ wip_native_key() {
   local context_split_effective=OFF mimo_geoms="" glmf_wide="" max_ctx="" live_rows_effective=""
   if [[ "$role" == coordinator ]]; then
     for family_var in \
-      DSV4 ERNIE55F GLM GLMF HY4 HY4F INKLING2 INKLING2_MINI KIMIK3 LFM3 LING3 MIMO MINIMAX ML4 MUSE MUSE_GLIMMER NEMOCHONK QWEN4 QWEN_DENSE STEP5; do
+      DSV4 ERNIE55F GLM GLM54 GLMF HY4 HY4F INKLING2 INKLING2_MINI KIMIK3 LFM3 LING3 MIMO MINIMAX ML4 MUSE MUSE_GLIMMER NEMOCHONK QWEN4 QWEN_DENSE STEP5; do
       local var_name="CUTEAFD_WIP_${family_var}_AOT"
       [[ "${!var_name:-OFF}" != ON ]] || active_families+=("$family_var")
     done
@@ -370,7 +370,7 @@ wip_native_key() {
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
-    [[ "${fitq_a8_decode-qwen4moe}" == qwen4moe ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$fitq_a8_decode")"
+    [[ "${fitq_a8_decode-qwen4moe;glm54}" == "qwen4moe;glm54" ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$fitq_a8_decode")"
     [[ -z "${fitq_dense_codes:-}" || "$role" != coordinator ]] || printf 'fitq-dense-codes %s\n' "$(_wip_sorted_tokens "$fitq_dense_codes")"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
     if [[ "$exlr8_aot" == ON ]]; then
@@ -492,6 +492,7 @@ cmake \
   -DCUTEAFD_DSV4_MAX_CONTEXT="${CUTEAFD_WIP_DSV4_MAX_CONTEXT:-1048576}" \
   -DCUTEAFD_ENABLE_DSV4_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_DSV4_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_GLM_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_GLM_AOT:-OFF}" || echo OFF)" \
+  -DCUTEAFD_ENABLE_GLM54_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_GLM54_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_CONTEXT_SPLIT_AOT="$( [[ "$role" == coordinator && ( "${CUTEAFD_WIP_GLM_AOT:-OFF}" == ON || "${CUTEAFD_WIP_GLMF_AOT:-OFF}" == ON || "${CUTEAFD_WIP_DSV4_AOT:-OFF}" == ON || "${CUTEAFD_WIP_ML4_AOT:-OFF}" == ON ) ]] && echo "${CUTEAFD_WIP_CONTEXT_SPLIT_AOT:-ON}" || echo OFF)" \
   -DCUTEAFD_ENABLE_MIMO_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_MIMO_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_MIMO_GEOMETRIES="$(g="${CUTEAFD_WIP_MIMO_GEOMETRIES:-mimo}"; echo "${g//,/;}")" \

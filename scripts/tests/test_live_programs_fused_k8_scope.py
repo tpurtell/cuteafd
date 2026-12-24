@@ -309,7 +309,7 @@ def test_full_release_scope_live_programs_validate_every_fused_k8_geometry(
         monkeypatch, dense_fitq=dense_fitq, fused_fitq=fused_fitq, fitq_a8=dense_fitq
     ) as (dense_aot, live_programs):
         all_13 = (
-            "kimik3", "glm", "glmf", "step5", "muse", "ml4",
+            "kimik3", "glm", "glm54", "glmf", "step5", "muse", "ml4",
             "inkling2", "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe", "v41", "nemochonk", "glimmer",
         )
         assert set(all_13) == set(dense_aot.FAMILY_SHAPES)

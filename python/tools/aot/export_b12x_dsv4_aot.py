@@ -3484,7 +3484,7 @@ def context_split_wide_kv_variants(g, decode_rows: int, wide_rows: int, max_cont
 def dense_family_scopes(families, exlr8_family):
     requested = set((families if families is not None else "kimik3").split(","))
     order = (
-        "kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2",
+        "kimik3", "glm", "glm54", "glmf", "step5", "muse", "ml4", "inkling2",
         "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe", "v41", "nemochonk", "glimmer",
     )
     if not requested or requested - set(order):
@@ -4844,12 +4844,12 @@ def parse_args(argv=None):
     parser.add_argument("--fitq-a8-decode", action="store_true",
                         help="add the opt-in INT8 decode cores of the FITQ dense projections (SM120)")
     parser.add_argument("--fitq-a8-decode-families",
-                        help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe; takes qwen4moe,glimmer,nemochonk,glmf)")
+                        help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe; takes qwen4moe,glimmer,nemochonk,glmf,glm54)")
     parser.add_argument("--fitq-dense-codes",
                         help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f and glmf get: "
                              "fq4,fq4p5,fq5,fq5p5 (default: none)")
     parser.add_argument("--dense-trellis-families",
-                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer "
+                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")
     parser.add_argument("--native-expert-families", default="v41,dsv4f,dsv4p",
                         help="native_experts segment packages: v41,dsv4f,dsv4p")

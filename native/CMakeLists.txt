@@ -84,9 +84,9 @@ set(CUTEAFD_GENERIC_SPARK_COUNTS "" CACHE STRING
   "Opt-in generic EXL3/FP8/NVFP4 Spark TP counts (1..6, semicolon list); empty preserves packaged defaults")
 option(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT "Use experimental single-row FP32 vocabulary projection" OFF)
 option(CUTEAFD_HY4F_LIVE_CORE "Add live-row Hy4-Flash m80 route, core and sum programs" OFF)
-set(CUTEAFD_FITQ_A8_DECODE "qwen4moe" CACHE STRING
+set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glm54" CACHE STRING
   "Families exporting FITQ INT8 decode programs. SM120 exports dense cores and supported routed experts. SM121 exports routed experts for qwen4moe, glmf, nemochonk_nano and nemochonk_flash. An empty list exports none")
-set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer)
+set(fitq_a8_decode_families qwen4moe glmf glm54 nemochonk nemochonk_nano nemochonk_flash glimmer)
 foreach(family IN LISTS CUTEAFD_FITQ_A8_DECODE)
   if(NOT family IN_LIST fitq_a8_decode_families)
     message(FATAL_ERROR "CUTEAFD_FITQ_A8_DECODE names ${family}, which has no FITQ INT8 decode programs; it takes ${fitq_a8_decode_families}")
@@ -120,6 +120,7 @@ set(CUTEAFD_GLM_GEOMETRIES "glm;glm2" CACHE STRING
 option(CUTEAFD_ENABLE_MIMO_AOT "Build the MiMo V2 coordinator programs (same table as DeepSeek V4)" OFF)
 set(CUTEAFD_MIMO_GEOMETRIES "mimo" CACHE STRING
   "MiMo program geometries with CUTEAFD_ENABLE_MIMO_AOT: mimo (V2 Flash), mimof (V2.6 Flash MOPD), mimop (V2.6 Pro); suffix 2 selects each two-GPU head split")
+option(CUTEAFD_ENABLE_GLM54_AOT "Add the programs GLM-5.4 needs besides GLM 5.3's (with CUTEAFD_ENABLE_GLM_AOT)" OFF)
 option(CUTEAFD_ENABLE_GLMF_AOT "Build the GLM 5.3 Flash coordinator programs (same table as DeepSeek V4)" OFF)
 option(CUTEAFD_ENABLE_QWEN4_AOT "Build the Qwen 3.8 Flash Next coordinator programs (same table as DeepSeek V4)" OFF)
 option(CUTEAFD_ENABLE_QWEN_DENSE_AOT "Build dense Qwen 3.5/3.8 BF16 coordinator programs (same table as DeepSeek V4)" OFF)

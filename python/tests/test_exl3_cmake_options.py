@@ -714,10 +714,10 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
                 self.assertEqual(families.split(';'), [family.lower().replace('_', '')])
                 self.assertEqual('--fitq-a8-decode' in args.split(';'), expected)
 
-    def test_the_int8_decode_exports_are_on_by_default_for_qwen4_moe_alone(self):
+    def test_the_int8_decode_exports_are_on_by_default_for_qwen4_moe_and_glm54(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        for option, value in (([], 'qwen4moe'), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
+        for option, value in (([], 'qwen4moe;glm54'), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glmf'], 'qwen4moe;glmf'),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glm'], None)):
             with self.subTest(option=option), tempfile.TemporaryDirectory() as temporary:

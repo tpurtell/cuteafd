@@ -1249,8 +1249,8 @@ def family_scopes(cards, config_reader):
                 if count:
                     counts.add(f"hy4f={count}")
         if family == 'glm54':
-            # GLM-5.3's coordinator programs, and slot packages of the FITQ 2.0 experts.
-            env['CUTEAFD_WIP_' + PROGRAM_SWITCHES[family] + '_AOT'] = 'ON'
+            # GLM-5.3's coordinator programs, GLM-5.4's own, and slot packages of the FITQ 2.0 experts.
+            env['CUTEAFD_WIP_GLM_AOT'] = env['CUTEAFD_WIP_GLM54_AOT'] = 'ON'
             if not is_fitq2_card:
                 raise ValueError('GLM-5.4 runs FITQ 2.0 checkpoints only')
             native, _ = fitq2_native_scopes(family, values)
