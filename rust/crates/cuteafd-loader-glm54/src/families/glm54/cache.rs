@@ -134,18 +134,18 @@ mod tests {
     #[test]
     fn sizes_by_hand() {
         let one = CacheLayout::new(&cfg(), 1, 1000, 16, 2752).unwrap();
-        // 16 sequences with 3 pages each, 16 for the first extra page of each, and 26 more.
-        // The first extra page costs 66 rows: 2752 - 16 * 66 = 1696 rows, 26 full pages.
-        assert_eq!(one.window_pages, 16 * 3 + 16 + 26);
+        // Between steps each sequence reads 127 rows, on at most 3 pages. A 4th comes with 3 more rows: 1 + 64 + 64 + 1
+        // rows on 4 pages. All 16 get there with 48 of the unit's rows, and the other 2704 fill 42 more pages.
+        assert_eq!(one.window_pages, 16 * 3 + 16 + 42);
         assert_eq!(one.page_bytes, 64 * 656);
-        assert_eq!(one.bytes().unwrap(), (78 * 1001 + 28 * 90) * 41_984);
+        assert_eq!(one.bytes().unwrap(), (78 * 1001 + 28 * 106) * 41_984);
         assert_eq!(one.index_bytes().unwrap(), 21 * 1001 * 8448);
         // Per token of the pool: 49.97 KiB of records and 2.71 KiB of index keys.
         assert_eq!((one.page_stride() + one.index_page_stride()) / 64, 78 * 656 + 21 * 132);
-        // Two cards: 2 pages between steps, 2 in the first 66 rows, then one page per 128 rows.
+        // Two cards share the pages by turns, so one has at most 2 of 3 or 4. A 5th page, its 3rd, comes with 67 rows.
+        // 16 * 67 rows leave 1680, and each 128 of them add a page: 13.
         let two = CacheLayout::new(&cfg(), 2, 500, 16, 2752).unwrap();
-        assert_eq!(two.window_pages, WindowPages::new(&cfg(), 2).pool_pages(16, 2752));
-        assert!(two.window_pages < one.window_pages);
+        assert_eq!(two.window_pages, 16 * 2 + 16 + 13);
     }
 
     /// A bank ends where the next one starts, for every record format, and the last ones end the allocations.

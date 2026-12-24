@@ -1,0 +1,247 @@
+//! The dense weights of one card, and what running its encoded matrices takes.
+//!
+//! The memory plan and the engine both call [`DenseCore::resolve`], so what is priced is what runs, and a missing
+//! program is refused by tensor before any weight is loaded.
+use super::{catalog::{self, core_split, Operand, Role}, step::StepShape, Catalog, Stored, Tensor};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use cuteafd_ffi::draft_projection::validate_package_geometry as validate_bf16_geometry;
+use cuteafd_ffi::dense_trellis::{package_a8_stack, validate_fitq_abi, validate_package_a8, validate_package_a8_decode_striped,
+    validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS};
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}};
+use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProjectionStaging};
+use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{self, Policy}};
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use serde_json::Value;
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+
+/// What the encoded matrices run in, prefill and decode. The LM head always runs in 16 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DensePrecision {
+    pub prefill: Policy,
+    pub decode: Policy,
+}
+
+#[derive(Debug, Clone)]
+pub struct DenseCard {
+    /// Everything the card holds but the experts: encoded matrices as they are stored, all others by tensor name.
+    pub arena: WeightArenaLayout,
+    /// Where the encoded matrices are read from.
+    pub staging: Vec<DenseProjectionStaging>,
+    /// Scratch that all encoded matrices of the layers share.
+    pub scratch: Option<ProjectionScratchLayout>,
+    /// Scratch of the encoded LM head. Card 0 only.
+    pub head_scratch: Option<ProjectionScratchLayout>,
+    /// `gate` and `up` of one stacked INT8 decode launch, side by side.
+    pub joined_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DenseCore {
+    pub cards: Vec<DenseCard>,
+    /// Every program of the dense matrices.
+    pub programs: BTreeSet<String>,
+    /// The LM head is a BF16 matrix, which runs through cuBLAS.
+    pub blas_head: bool,
+}
+
+/// The indexer's key projection and head weights lie one behind the other, as one matrix of 128 + 32 outputs. This is
+/// the name of its region in the indexer.
+pub const INDEX_KW: &str = "kw";
+
+/// The halves of `kv_b`, which a card holds apart: `<kv_b's name>.w_uk` rotates into the query, `.w_uv` makes the values.
+pub const KV_B: [&str; 2] = ["w_uk", "w_uv"];
+
+/// The rows and columns of an unencoded tensor that card `gpu` holds, or `None` if it holds nothing of it. Two cards
+/// split a tensor as they split its encoded form, and `kv_b` by its outputs, like `q_b`.
+fn exact_share(name: &str, tensor: &Tensor, gpu: usize, gpus: usize) -> Result<Option<Vec<usize>>> {
+    let mut shape = tensor.shape.clone();
+    let split = match tensor.role {
+        Role::Embedding | Role::FinalNorm | Role::Head => return Ok((gpu == 0).then_some(shape)),
+        Role::LoopGate { .. } | Role::LoopGateBias { .. } => CoreSplit::Whole,
+        Role::Layer { operand: Operand::KvB, .. } => CoreSplit::Output,
+        Role::Layer { .. } => core_split(name.strip_suffix(".weight").unwrap_or(name), AttentionPlacement::Context)
+            .unwrap_or(CoreSplit::Whole),
+        Role::Expert { .. } | Role::Vision => bail!("{name} is no dense weight"),
+    };
+    let axis = match split { CoreSplit::Whole => return Ok(Some(shape)), CoreSplit::Output => 0, CoreSplit::Input => 1 };
+    ensure!(shape.len() == 2 && shape[axis] % gpus == 0, "{name}: {gpus} cards cannot share {shape:?}");
+    shape[axis] /= gpus;
+    Ok(Some(shape))
+}
+
+/// The dense tensors that the model runs: no experts, no vision tower and no built-in drafter.
+fn dense(catalog: &Catalog) -> impl Iterator<Item = (&String, &Tensor)> {
+    let layers = catalog.cfg.layers;
+    catalog.tensors.iter().filter(move |(_, tensor)| match tensor.role {
+        Role::Expert { .. } | Role::Vision => false,
+        Role::Layer { layer, .. } => layer < layers,
+        _ => true,
+    })
+}
+
+fn is_head(stem: &str) -> bool { Some(stem) == catalog::HEAD.strip_suffix(".weight") }
+
+/// What selects the programs of an encoded matrix: inputs, outputs, side, width and codebook.
+type Key = (usize, usize, usize, usize, &'static str);
+
+fn key(staging: &DenseProjectionStaging) -> Key {
+    let (marker, [n, k]) = (staging.marker as usize, staging.local_shape);
+    (k, n, if staging.side == TrellisSide::Input { 2 } else { 1 }, core_width(marker), Exl3Codebook::FitqF32.native_name(marker))
+}
+
+/// The scratch of one matrix of the layers in a slot that both prefill units and decode steps use.
+fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: DensePrecision)
+    -> Result<(ProjectionScratchLayout, Vec<String>)> {
+    let (k, n, side, width, book) = key;
+    let rows = shape.most_rows();
+    let mut names = validate_package_geometry_bits(programs, k, n, side, width, book, rows, TrellisDType::Bf16)?;
+    let fused = names.len() == 4;
+    let prefill = precision.prefill.dense().then(|| validate_package_a8(programs, k, n, side, width, book, rows)?
+        .with_context(|| format!("no INT8 prefill program; {}=exact prefills in 16 bits", fitq_prefill::KEY))).transpose()?;
+    let decode = precision.decode.dense().then(||
+        validate_package_a8_decode_striped(programs, k, n, side, width, book, shape.decode_rows)?
+            .with_context(|| format!("no INT8 decode program; {}=exact decodes in 16 bits", fitq_decode::KEY))).transpose()?;
+    let layout = match (&prefill, &decode) {
+        (Some(prefill), Some(decode)) => ProjectionScratchLayout::for_a8_prefill_a8_decode(k, n, shape.decode_rows, rows,
+            fused, book, width, prefill.scratch, decode.scratch)?,
+        (Some(prefill), None) => ProjectionScratchLayout::for_a8_prefill_exact_decode(k, n, shape.decode_rows, rows,
+            fused, book, width, prefill.scratch)?,
+        (None, decode) => {
+            let exact = ProjectionScratchLayout::for_exact_core(k, n, rows, fused, book, width)?;
+            match decode { Some(decode) => exact.with_a8_decode(decode.scratch)?, None => exact }
+        }
+    };
+    for bundle in prefill.into_iter().chain(decode) { names.extend(bundle.programs); }
+    Ok((layout, names))
+}
+
+/// Pairs of `gate` and `up` in one code, which INT8 decode runs in one launch.
+fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeSet<A8StackKey>> {
+    let by_stem: BTreeMap<&str, &DenseProjectionStaging> = staging.iter().map(|s| (s.stem.as_str(), s)).collect();
+    let mut out = BTreeSet::new();
+    for (stem, gate) in &by_stem {
+        let Some(up) = stem.strip_suffix("gate_proj").and_then(|prefix| by_stem.get(format!("{prefix}up_proj").as_str())) else { continue };
+        if gate.marker != up.marker || gate.sign_in_record != up.sign_in_record { continue; }
+        let (k, n, _, width, book) = key(gate);
+        out.insert(A8StackKey::new(k, vec![n, up.local_shape[0]], width, book).with_context(|| format!("{stem}: invalid stack"))?);
+    }
+    Ok(out)
+}
+
+impl DenseCore {
+    /// `programs` is the installed `PROGRAMS.json`, `shape` that of any card of the launch.
+    pub fn resolve(catalog: &Catalog, view: &CheckpointView, programs: &Value, shape: &StepShape, precision: DensePrecision)
+        -> Result<Self> {
+        validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
+        let gpus = shape.gpus;
+        let mut out = Self { cards: Vec::new(), programs: BTreeSet::new(), blas_head: false };
+        let mut found = BTreeMap::<Key, Option<ProjectionScratchLayout>>::new();
+        let mut refused = Vec::new();
+        for gpu in 0..gpus {
+            let mut staging = catalog.dense_staging(view, gpu, gpus, AttentionPlacement::Context)?;
+            staging.retain(|matrix| gpu == 0 || !is_head(&matrix.stem));
+            let (mut scratch, mut head_scratch) = (None::<ProjectionScratchLayout>, None);
+            for matrix in &staging {
+                let key = key(matrix);
+                let failed = |error: anyhow::Error| format!("{} ({} K{} N{}): {error:#}", matrix.record_name, key.4, key.0, key.1);
+                if is_head(&matrix.stem) {
+                    let rows = shape.logit_rows();
+                    match validate_package_geometry_bits(programs, key.0, key.1, key.2, key.3, key.4, rows, TrellisDType::F32) {
+                        Ok(names) => {
+                            head_scratch = Some(ProjectionScratchLayout::for_exact_core(key.0, key.1, rows, names.len() == 4, key.4, key.3)?);
+                            out.programs.extend(names);
+                        }
+                        Err(error) => refused.push(failed(error.into())),
+                    }
+                    continue;
+                }
+                let layout = match found.entry(key) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(match layer_programs(programs, key, shape, precision) {
+                        Ok((layout, names)) => { out.programs.extend(names); Some(layout) }
+                        Err(error) => { refused.push(failed(error)); None }
+                    }),
+                };
+                match (&mut scratch, layout) {
+                    (Some(scratch), Some(layout)) => scratch.merge(layout)?,
+                    (scratch @ None, Some(layout)) => *scratch = Some(layout.clone()),
+                    (_, None) => {}
+                }
+            }
+            let mut joined_bytes = 0;
+            if let Some(scratch) = scratch.as_mut().filter(|_| precision.decode.dense()) {
+                for stack in stacks(&staging)? {
+                    let rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
+                    // Without a stacked program the two matrices run one after the other.
+                    let Some(bundle) = package_a8_stack(programs, &stack, rows)? else { continue };
+                    scratch.cover_a8_decode_stack(rows, stack.output(), bundle.scratch)?;
+                    joined_bytes = joined_bytes.max(shape.decode_rows * stack.output() * 2);
+                    out.programs.extend(bundle.programs);
+                }
+            }
+            let mut regions: Vec<(String, usize)> = staging.iter().flat_map(DenseProjectionStaging::arena_regions).collect();
+            for (name, tensor) in dense(catalog) {
+                let dtype = match &tensor.stored {
+                    Stored::Fitq { .. } => continue,
+                    Stored::Exact(dtype) => *dtype,
+                    // The host turns its rows into BF16.
+                    Stored::Int8Row => cuteafd_core::DType::Bf16,
+                };
+                let Some(share) = exact_share(name, tensor, gpu, gpus)? else { continue };
+                let element = if dtype == cuteafd_core::DType::F32 { 4 } else { 2 };
+                let bytes = share.iter().product::<usize>() * element;
+                let mut bf16 = |[n, k]: [usize; 2]| match validate_bf16_geometry(programs, k, n, shape.most_rows()) {
+                    Ok(program) => { out.programs.insert(program); }
+                    Err(error) => refused.push(format!("{name} (BF16 K{k} N{n}): {error}")),
+                };
+                match tensor.role {
+                    Role::Head => out.blas_head = true,
+                    Role::Layer { operand: Operand::KvB, .. } => {
+                        let cfg = &catalog.cfg;
+                        let head = cfg.qk_nope_head_dim + cfg.v_head_dim;
+                        for (half, dim) in [(KV_B[0], cfg.qk_nope_head_dim), (KV_B[1], cfg.v_head_dim)] {
+                            regions.push((format!("{name}.{half}"), bytes / head * dim));
+                        }
+                        continue;
+                    }
+                    // The key projection stands for both parts of the joined matrix.
+                    Role::Layer { operand: Operand::IndexWeights, .. } => continue,
+                    Role::Layer { layer, operand: Operand::IndexK } => {
+                        let weights = catalog.layer(layer, Operand::IndexWeights)?;
+                        ensure!(weights.stored == tensor.stored && weights.shape[1] == share[1],
+                            "layer {layer}: the indexer's key projection and head weights do not join");
+                        let joined = [share[0] + weights.shape[0], share[1]];
+                        bf16(joined);
+                        let prefix = name.strip_suffix("wk.weight").with_context(|| format!("{name} is not the indexer's key projection"))?;
+                        regions.push((format!("{prefix}{INDEX_KW}"), joined[0] * joined[1] * element));
+                        continue;
+                    }
+                    Role::Layer { operand: Operand::KvA | Operand::IndexQ, .. } => bf16([share[0], share[1]]),
+                    _ if core_split(name.strip_suffix(".weight").unwrap_or(name), AttentionPlacement::Context).is_some() =>
+                        bf16([share[0], share[1]]),
+                    _ => {}
+                }
+                regions.push((name.clone(), bytes));
+            }
+            // The angles of every position, which the rows of a step are looked up in.
+            regions.push(("cos_sin".into(), shape.context * catalog.cfg.qk_rope_head_dim * 4));
+            out.cards.push(DenseCard {
+                arena: WeightArenaLayout::new(format!("glm54.weights.{gpu}"), regions)?,
+                staging, scratch, head_scratch, joined_bytes,
+            });
+        }
+        if let Some(first) = refused.first() {
+            let more = if refused.len() > 1 { format!(", and {} more tensors", refused.len() - 1) } else { String::new() };
+            let markers = out.cards.iter().flat_map(|card| card.staging.iter().map(|matrix| matrix.marker as usize));
+            let hint = dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers).map_or(String::new(), |hint| format!(". {hint}"));
+            return Err(anyhow!("the installed programs cannot run GLM-5.4's dense weights: {first}{more}{hint}"));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests;
