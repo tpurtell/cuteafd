@@ -221,6 +221,18 @@ impl<'a> RoutedPush<'a> {
         Ok(ring.max(self.pinned_bytes()))
     }
 
+    /// Each coordinator set retains its own checked destination footprint,
+    /// constructed independently at rank and offset zero before group rebasing.
+    pub fn coverage_bytes(&self, snapshot: &Path) -> Result<usize> {
+        ensure!(self.destination.rank == 0, "price a standalone FITQ set at rank zero");
+        let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
+        let extent = self.device_bytes().checked_add(self.tail_bytes())
+            .context("FITQ routed extent overflow")?;
+        let mut builder = Builder::new(&root, vec![u64::try_from(extent)?]);
+        self.append(&mut builder, snapshot)?;
+        Ok(ExpectedCoverage::from_plan(&builder.finish()?, 0)?.heap_bytes())
+    }
+
     pub fn append(&self, builder: &mut Builder, snapshot: &Path) -> Result<()> {
         builder.fitq2_routed_matrices(snapshot, self.layers, self.destination)?;
         builder.fitq2_routed_signs(snapshot, &self.signs, self.destination.bytes)
