@@ -1,7 +1,7 @@
 //! Coverage of the INT8 programs required by one launch. Count only unlisted
 //! programs as missing. Malformed listings and unreadable files stay errors.
 use super::{fitq_decode, fitq_prefill};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 #[derive(Default)]
 pub struct Int8Programs {
@@ -33,6 +33,29 @@ impl Int8Programs {
     }
 
     pub fn has_any(&self) -> bool { self.found }
+
+    /// Count each dense geometry once, after validating the listed bundle. A
+    /// missing row-policy field has no name, so report the exporter's stem.
+    pub fn dense_prefill(&mut self, manifest: &serde_json::Value, (k, n, side, bits, book):
+        (usize, usize, usize, usize, &str), rows: usize) -> Result<Option<cuteafd_ffi::dense_trellis::A8Bundle>> {
+        use cuteafd_ffi::dense_trellis::{validate_package_a8, DenseTrellisPolicy};
+        let policy = || DenseTrellisPolicy::from_geometry_metadata(&manifest["families"]["dense_trellis_k6"],
+            k, n, side, bits, book);
+        match validate_package_a8(manifest, k, n, side, bits, book, rows) {
+            Ok(Some(bundle)) => {
+                self.found();
+                Ok(Some(bundle))
+            }
+            Ok(None) => {
+                self.missing(format!("{}_a8 ({book} K{k} N{n} side {side})", policy()?.native));
+                Ok(None)
+            }
+            Err(error) => Err(error).with_context(|| {
+                let name = policy().ok().and_then(|p| p.a8_program).unwrap_or_default();
+                format!("invalid FITQ A8 prefill program {name} ({book} K{k} N{n} side {side})")
+            }),
+        }
+    }
 
     pub fn prefill(&self) -> Result<bool> {
         if self.found && !self.missing.is_empty() {

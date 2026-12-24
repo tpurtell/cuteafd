@@ -15,7 +15,7 @@ use cuteafd_loader_io::media::muse_vision;
 use cuteafd_loader_placement::{
     formats::{fitq2::DenseProjectionStaging, trellis_core::ProjectionScratchLayout},
     placement::{self, graph_reserve, planner as p, FfnMode, LayerMode},
-    plan::{checkpoint::Checkpoint, fitq_decode, fitq_prefill},
+    plan::{checkpoint::Checkpoint, fitq_decode, fitq_prefill, fitq_programs::Int8Programs},
     serving_capacity::decode_graph_buckets::BucketsMode,
     shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES},
 };
@@ -649,29 +649,11 @@ pub fn fitq_prefill_policy_with_manifest(
     }
     let ships_a8 = match (manifest, dense) {
         (Some(manifest), Some(dense)) if !dense.is_empty() => {
-            let geometries = dense_geometries(dense);
-            let mut present = 0usize;
-            for &(k, n, side) in &geometries {
-                if cuteafd_ffi::dense_trellis::validate_package_a8(
-                    manifest,
-                    k,
-                    n,
-                    side,
-                    6,
-                    "fitq_q4k6",
-                    capacity,
-                )?
-                .is_some()
-                {
-                    present += 1;
-                }
+            let mut programs = Int8Programs::default();
+            for (k, n, side) in dense_geometries(dense) {
+                programs.dense_prefill(manifest, (k, n, side, 6, "fitq_q4k6"), capacity)?;
             }
-            ensure!(
-                present == 0 || present == geometries.len(),
-                "Muse-Glimmer FITQ2-K6 manifest ships partial A8 prefill programs ({present}/{})",
-                geometries.len()
-            );
-            present == geometries.len()
+            programs.prefill()?
         }
         _ => true,
     };
@@ -901,7 +883,7 @@ fn inspect_dense_a8_decode_manifest(
         .as_array()
         .context("Glimmer manifest missing programs array")?;
     let has_entry = |name: &str| entries.iter().any(|entry| entry["name"].as_str() == Some(name));
-    let mut present = 0usize;
+    let mut programs = Int8Programs::default();
     let mut missing = Vec::new();
     let mut stray_programs = Vec::new();
     for &(k, n, side) in &geometries {
@@ -959,17 +941,16 @@ fn inspect_dense_a8_decode_manifest(
             }
         })?;
         if bundle.is_some() {
-            present += 1;
+            programs.found();
         }
     }
-    ensure!(
-        present == 0 || present == geometries.len(),
-        "Muse-Glimmer FITQ2-K6 manifest ships partial A8 decode programs ({present}/{}, missing {}); \
-         rebuild with CUTEAFD_FITQ_A8_DECODE including glimmer or set EXL3_DECODE=exact",
-        geometries.len(),
-        missing.join(", "),
-    );
-    if present == 0 {
+    if programs.has_any() && !missing.is_empty() {
+        return Err(programs.decode_refusal("glimmer", format!(
+            "Muse-Glimmer FITQ2-K6 manifest ships partial A8 decode programs (missing {})",
+            missing.join(", "),
+        )));
+    }
+    if !programs.has_any() {
         ensure!(
             stray_programs.is_empty(),
             "Muse-Glimmer FITQ2-K6 manifest contains A8 decode program(s) {} without matching \
