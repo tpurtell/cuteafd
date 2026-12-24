@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, Write},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::Arc,
     time::Instant,
 };
@@ -125,6 +125,21 @@ fn sample(total: usize, fps: f64) -> Vec<usize> {
         .collect()
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("video processing unavailable: cannot run {0}")]
+pub(in crate::openai) struct DecoderUnavailable(&'static str);
+
+// GNU timeout reserves these codes for the wrapper and exec failures.
+// Check them before propagating a short read from an empty decoder pipe.
+fn check_launcher(status: ExitStatus, tool: &'static str) -> Result<()> {
+    match status.code() {
+        Some(124) => anyhow::bail!("video preparation timed out"),
+        Some(125) => Err(DecoderUnavailable("timeout").into()),
+        Some(126 | 127) => Err(DecoderUnavailable(tool).into()),
+        _ => Ok(()),
+    }
+}
+
 // Use an anonymous seekable file so MP4s with trailing moov atoms work too.
 // Never pass an incoming URL to a demuxer. Only local, self-contained formats
 // are enabled. Both subprocesses share the API's original wall clock deadline.
@@ -192,11 +207,10 @@ fn probe(
                 "json",
                 "/proc/self/fd/0",
             ])
-            .output()?;
-        ensure!(
-            out.status.success(),
-            "cannot read MP4/WebM video or video probe timed out"
-        );
+            .output()
+            .context(DecoderUnavailable("timeout"))?;
+        check_launcher(out.status, "ffprobe")?;
+        ensure!(out.status.success(), "cannot read MP4/WebM video");
         let metadata: Value = serde_json::from_slice(&out.stdout)?;
         // Matroska normally omits nb_frames. Also count fragmented MOVs when
         // absent, but never estimate frame indices from duration.
@@ -310,7 +324,8 @@ impl MediaPreparer {
             "pipe:1",
         ])
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .context(DecoderUnavailable("timeout"))?;
         let result = (|| {
             let mut reader = child
                 .stdout
@@ -362,7 +377,8 @@ impl MediaPreparer {
         })();
         // Dropping the reader closes the pipe on early errors. Let timeout
         // reap its decoder even then, so no orphan outlives the request.
-        let status = child.wait()?;
+        let status = child.wait().context(DecoderUnavailable("timeout"))?;
+        check_launcher(status, "ffmpeg")?;
         let prepared = result?;
         ensure!(status.success(), "video decode failed or timed out");
         Ok(prepared)
@@ -378,6 +394,51 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use cuteafd_loader_io::media::{EncoderId, ImageFamily, ProcessorConfig};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn unavailable_video_tools_are_server_errors() -> Result<()> {
+        use crate::openai::Rejection;
+        use axum::http::StatusCode;
+
+        let dir = tempfile::tempdir()?;
+        for tool in ["ffprobe", "ffmpeg"] {
+            let path = dir.path().join(tool);
+            for code in [127, 126] {
+                if code == 126 {
+                    File::create(&path)?;
+                }
+                let status = Command::new("timeout")
+                    .arg("1")
+                    .arg(&path)
+                    .stderr(Stdio::null())
+                    .status()?;
+                assert_eq!(status.code(), Some(code));
+                let rejection = Rejection::visual_media(check_launcher(status, tool).unwrap_err());
+                assert_eq!(rejection.status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    rejection.message,
+                    format!("video processing unavailable: cannot run {tool}")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_deadline_and_bad_media_are_client_errors() {
+        use crate::openai::Rejection;
+        use axum::http::StatusCode;
+        use std::os::unix::process::ExitStatusExt;
+
+        let deadline = check_launcher(ExitStatus::from_raw(124 << 8), "ffmpeg").unwrap_err();
+        let rejection = Rejection::visual_media(deadline);
+        assert_eq!(rejection.status, StatusCode::BAD_REQUEST);
+        assert_eq!(rejection.message, "video preparation timed out");
+        check_launcher(ExitStatus::from_raw(1 << 8), "ffprobe").unwrap();
+        let bad = Rejection::visual_media(anyhow::anyhow!("cannot read MP4/WebM video"));
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn glimmer_video_sampling_and_literal_offsets() {
