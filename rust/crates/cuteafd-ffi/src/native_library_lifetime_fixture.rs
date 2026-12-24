@@ -341,6 +341,14 @@ impl Fixture {
         Ok(())
     }
 
+    /// Clears the list of peer operations, which a long test would fill. All of them must have run.
+    pub fn forget_peer_operations(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: private fixture hook; it only clears the host-memory queue model.
+        let status = unsafe { library.lib.get::<unsafe extern "C" fn() -> i32>(b"fixture_peer_model_forget")?() };
+        anyhow::ensure!(status == 0, "a peer operation has not run yet");
+        Ok(())
+    }
+
     /// Execute peer push/signal/wait and cross-device copies immediately on host memory
     /// (for end-to-end TP2 CPU numerical tests).
     pub fn peer_immediate(&self, library: &NativeLibrary) -> Result<()> {
