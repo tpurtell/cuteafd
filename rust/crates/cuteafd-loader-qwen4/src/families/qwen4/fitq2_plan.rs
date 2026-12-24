@@ -4573,15 +4573,12 @@ mod tests {
         let reason = "missing FITQ MTP routed int8 decode program";
         let explicit = mtp_report(&input, &layout)?;
         let hint = mtp_refusal(&explicit, reason);
-        assert!(hint.what.contains("rtx-tp1/m1-a8-decode") && hint.how.contains("EXL3_DECODE"));
+        assert!(hint.what.contains("rtx-tp1/m1-a8-decode") && hint.what.contains("EXL3_DECODE"));
         layout.fitq_decode = fitq_decode::Request::AUTO;
         let auto = mtp_report(&input, &layout)?;
-        let decision = auto.exl3_decode.context("missing decode fallback")?;
-        assert_eq!(decision.decode, fitq_decode::Decode::EXACT);
-        assert!(decision.why_exact.as_deref().is_some_and(|why| why.contains(reason)));
-        assert!(auto.memory_layout.is_some() && !auto.fits);
+        assert!(mtp_refusal(&auto, reason).what.contains("only some of the INT8 decode programs"));
         layout.fitq_decode = fitq_decode::Request::EXACT;
-        assert_eq!(auto.memory_layout, mtp_report(&input, &layout)?.memory_layout);
+        assert!(mtp_report(&input, &layout)?.memory_layout.is_some());
 
         std::fs::remove_dir_all(tp1)?;
         let target = mtp_report(&input, &LayoutOptions { native_mtp_layers: 0, ..layout.clone() })?;
@@ -8974,9 +8971,9 @@ mod tests {
     }
 
     /// `EXL3_DECODE` over every kind of launch (#1128): what decodes, why it's 16 bits where `auto` can't run int8, and
-    /// that `auto` never refuses or shrinks a launch that `exact` serves. A setting by name starts or is refused.
+    /// that partial builds are refused. A setting by name starts or is refused.
     #[test]
-    fn exl3_decode_runs_int8_by_default_wherever_the_launch_can_and_never_refuses_one() -> Result<()> {
+    fn exl3_decode_runs_int8_by_default_and_refuses_partial_builds() -> Result<()> {
         use crate::families::qwen4::fitq2::test_fixture::{add_int8_decode_cores, add_int8_decode_experts,
             add_int8_decode_programs, install_fitq2_slot_program_bank};
         use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5, FITQ_Q3K5},
@@ -9051,23 +9048,31 @@ mod tests {
                 let exact_decision = exact.exl3_decode.clone().context("exact reports its decode")?;
                 assert_eq!((exact_decision.decode, exact_decision.why_exact), (fitq_decode::Decode::EXACT, None), "{at}");
                 let auto = plan("auto")?;
-                assert!(auto.fits && auto.executable(), "{at}: {:?}", auto.hints);
-                let decision = auto.exl3_decode.clone().context("auto reports its decode")?;
-                assert_eq!(decision.decode.to_string(), if why.is_none() { "int8" } else { "exact" }, "{at}: {decision:?}");
-                match (why, &decision.why_exact) {
-                    (None, None) => {}
-                    (Some(why), Some(said)) => assert!(said.contains(why) && !said.contains("EXL3_DECODE"), "{at}: {said}"),
-                    other => panic!("{at}: {other:?}"),
-                }
-                let int8 = plan("int8")?;
-                match why {
-                    // By name or by default, the same plan.
-                    None => assert_eq!(int8.memory_layout, auto.memory_layout, "{at}"),
-                    Some(why) => {
-                        assert!(!int8.fits && !int8.placement_supported, "{at}: int8 by name is refused");
-                        assert!(int8.hints.iter().any(|hint| hint.what.contains(why)
-                            && hint.what.contains("EXL3_DECODE asks for int8")), "{at}: {:?}", int8.hints);
-                        assert_eq!(auto.memory_layout, exact.memory_layout, "{at}: 16 bits by default is the 16-bit launch");
+                if matches!(*label, "no expert programs" | "no core programs" | "no stacked programs") {
+                    for report in [auto, plan("int8")?] {
+                        assert!(!report.fits && !report.placement_supported, "{at}");
+                        assert!(report.hints.iter().any(|hint| hint.what.contains(why.unwrap())
+                            && hint.what.contains("only some of the INT8 decode programs")), "{at}: {:?}", report.hints);
+                    }
+                } else {
+                    assert!(auto.fits && auto.executable(), "{at}: {:?}", auto.hints);
+                    let decision = auto.exl3_decode.clone().context("auto reports its decode")?;
+                    assert_eq!(decision.decode.to_string(), if why.is_none() { "int8" } else { "exact" }, "{at}: {decision:?}");
+                    match (why, &decision.why_exact) {
+                        (None, None) => {}
+                        (Some(why), Some(said)) => assert!(said.contains(why) && !said.contains("EXL3_DECODE"), "{at}: {said}"),
+                        other => panic!("{at}: {other:?}"),
+                    }
+                    let int8 = plan("int8")?;
+                    match why {
+                        // By name or by default, the same plan.
+                        None => assert_eq!(int8.memory_layout, auto.memory_layout, "{at}"),
+                        Some(why) => {
+                            assert!(!int8.fits && !int8.placement_supported, "{at}: int8 by name is refused");
+                            assert!(int8.hints.iter().any(|hint| hint.what.contains(why)
+                                && hint.what.contains("EXL3_DECODE asks for int8")), "{at}: {:?}", int8.hints);
+                            assert_eq!(auto.memory_layout, exact.memory_layout, "{at}: 16 bits by default is the 16-bit launch");
+                        }
                     }
                 }
                 // One part by name: the other stays at 16 bits.

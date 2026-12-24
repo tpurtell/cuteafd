@@ -1720,7 +1720,9 @@ pub(super) mod tests {
         std::fs::create_dir(&layouts)?;
         assert!(format!("{:#}", start("auto").unwrap_err()).contains("m16-a8-decode/v41_exl3.json"));
         std::fs::remove_dir(&layouts)?;
-        assert_eq!(start("auto")?, "exact");
+        let error = format!("{:#}", start("auto").unwrap_err());
+        assert!(error.contains("only some of the INT8 decode programs") && error.contains("m16-a8-decode"), "{error}");
+        assert_eq!(start("exact")?, "exact");
         Ok(())
     }
 
@@ -5076,8 +5078,15 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
 
+        // The slot fixture has routed INT8 programs but no dense INT8 bank.
+        let auto = make_args(snap.path(), &manifest, &["--local-experts"])?;
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let err = prepare_fitq2_execution_gate(&auto, &cfg, view, MountMode::DirectMount, &[188]).err()
+            .context("auto accepted an incomplete INT8 bank")?;
+        assert!(format!("{err:#}").contains("only some of the INT8 decode programs"), "{err:#}");
+
         // 1 RTX, all layers local.
-        let args = make_args(snap.path(), &manifest, &["--local-experts"])?;
+        let args = make_args(snap.path(), &manifest, &["--local-experts", "--exl3-decode", "exact"])?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         let (catalog, topology) = validate_qwen4_fitq2_cli_and_catalog(&args, &cfg, &view, MountMode::DirectMount)?;
         assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }));
