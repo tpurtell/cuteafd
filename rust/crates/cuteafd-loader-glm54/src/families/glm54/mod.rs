@@ -1,12 +1,20 @@
+pub mod cache;
 pub mod catalog;
 pub mod config;
+pub mod context;
 pub mod draft;
 pub mod layers;
+pub mod programs;
 pub mod routed;
+pub mod step;
 pub mod window;
+pub use cache::{CacheLayout, MarkLayout};
 pub use catalog::{Catalog, Operand, Role, Stored, Tensor};
 pub use config::{GlmLoopConfig, GlmLoopVisionConfig, LoopConfig, MediaTokens};
+pub use context::ContextLayout;
 pub use layers::{Cycle, KvBank, LayerPlan, LogicalLayer, Region, TopK};
+pub use programs::StepPrograms;
+pub use step::{StepLayout, StepShape};
 pub use window::WindowPages;
 
 #[cfg(any(test, feature = "test-support"))]
