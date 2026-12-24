@@ -1156,6 +1156,8 @@ A8_DECODE_STACKS = {
     ),
 }
 QWEN4MOE_JOINED_ACT = "qwen4moe_shared_act_joined"
+# Programs that the engine runs beside a stack's own three (`a8_stack.rs`, `declared_programs`): stack -> their names.
+A8_DECODE_STACK_COMPANIONS = {"shared_gate_up": (QWEN4MOE_JOINED_ACT,)}
 
 
 def _a8_decode_input(k, book):
@@ -1180,15 +1182,17 @@ def _a8_decode_keys(families, extra):
 
 def fitq_a8_decode_needs(families=FITQ_A8_DECODE_DEFAULT_FAMILIES):
     """What INT8 decode of each family needs of a build, whatever other families it has: family -> its matrices
-    [K, N, side, bits, codebook] and its stacks [K, output widths, bits, codebook]. The release check reads it."""
+    [K, N, side, bits, codebook], its stacks [K, output widths, bits, codebook] and the companions of those stacks by
+    name. The release check reads it."""
     result = {}
     for family in families:
         keys = {(*key[:3], key[3] if len(key) > 3 else 6, book) for key, book in _a8_decode_keys((family,), ())}
         books = sorted({(bits, book) for *_, bits, book in keys})
+        stacks = [(stem, [k, list(widths), bits, book]) for stem, k, widths, _ in A8_DECODE_STACKS.get(family, ())
+                  for bits, book in books if all((k, n, 1, bits, book) in keys for n in widths)]
         result[family] = dict(
-            matrices=[list(key) for key in sorted(keys)],
-            stacks=[[k, list(widths), bits, book] for _, k, widths, _ in A8_DECODE_STACKS.get(family, ())
-                    for bits, book in books if all((k, n, 1, bits, book) in keys for n in widths)])
+            matrices=[list(key) for key in sorted(keys)], stacks=[stack for _, stack in stacks],
+            companions=sorted({name for stem, _ in stacks for name in A8_DECODE_STACK_COMPANIONS.get(stem, ())}))
     return result
 
 

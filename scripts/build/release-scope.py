@@ -862,11 +862,12 @@ def check_fitq_dense_int8_decode(needs, dense, programs):
               for row in dense.get('a8_decode_stacks', []) if complete(row, 'input_program', 'core_program', 'output_program')}
     problems = []
     for family in dense.get('architectures', []):
-        need = needs.get(family, dict(matrices=[], stacks=[]))
+        need = needs.get(family, dict(matrices=[], stacks=[], companions=[]))
         absent = [f'{k} x {n} side {side} {bits} bits {book}' for k, n, side, bits, book in need['matrices']
                   if (k, n, side, bits, book) not in matrices]
         absent += [f'stack {k} x {"+".join(map(str, widths))} {bits} bits {book}' for k, widths, bits, book in need['stacks']
                    if (k, tuple(widths), bits, book) not in stacks]
+        absent += [name for name in need['companions'] if 'dense_trellis_k6_' + name not in names]
         if absent:
             problems.append(f'{family} ({len(absent)}): {"; ".join(absent)}')
     require(not problems, f'PROGRAMS.json lacks dense INT8 decode programs that its families need: {" | ".join(problems)}')

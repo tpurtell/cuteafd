@@ -139,9 +139,11 @@ def split(scope, manifest, revision, tree, dense=None):
                 if field in row and prefix + row[field] not in names:
                     raise ValueError(f"missing dense program {row[field]}")
         for stack in dense.get("a8_decode_stacks", []):
-            for field in ("input_program", "core_program", "output_program"):
-                if prefix + stack[field] not in names:
-                    raise ValueError(f"missing dense program {stack[field]}")
+            # The engine runs one more program behind this stack (`a8_stack.rs`, `declared_programs`).
+            joined = ["qwen4moe_shared_act_joined"] if stack["stack"] == "shared_gate_up" else []
+            for program in [stack["input_program"], stack["core_program"], stack["output_program"], *joined]:
+                if prefix + program not in names:
+                    raise ValueError(f"missing dense program {program}")
     layout = dict(capacities=manifest["capacities"], runs=[[k, len(list(g))] for k, g in groupby(sequence)])
     for field in ("families", "family_capacities"):
         layout[field] = list(manifest[field])

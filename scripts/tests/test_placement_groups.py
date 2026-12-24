@@ -135,6 +135,36 @@ def test_dense_recipe_has_all_int8_decode_programs_of_every_family(monkeypatch):
     assert (len(needed), len(listed)) == (38, 10)
 
 
+def test_no_int8_decode_program_of_the_catalog_can_go_missing(monkeypatch):
+    """Every INT8 decode program that the exporter makes for the placement families, removed one at a time."""
+    for name in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
+    dense, families = _dense()
+    decode, header = declarations.a8_decode_families(JOBS["all"][0][2]), {"row_policies": dense.row_policies(families)}
+    dense.add_fitq_a8_decode(work := [], header, families, a8_families=decode)
+    int8 = [item[1] for item in work]
+    recipe = dict(architectures=families, **header)
+    fields = ("native_program", "native_input", "output_program", "input_mix_program", "a8_program", "a8_input_program",
+              "fused_program", "fused_f32_program")
+    regular = {row[field] for row in recipe["row_policies"] for field in fields if field in row}
+    assert len(set(int8)) == len(int8) and not regular & set(int8) and dense.QWEN4MOE_JOINED_ACT in int8
+    recipe["static_row_policies"] = static = dense.static_row_policies(families)
+    regular |= {row[field] for row in static for field in fields if field in row}
+
+    def split(names):
+        # The programs as the exporter names them; `split` reads nothing else of them here.
+        manifest = dict(schema=1, capability=[12, 0], sparkinfer_revision=LOCK["revision"], capacities={},
+                        families={"dense_trellis_k6": recipe}, family_capacities={},
+                        programs=[dict(name=f"dense_trellis_k6_{name}", family="dense_trellis_k6", op="trellis_linear",
+                                       labels=[f"dense_trellis_k6_{name}"]) for name in names])
+        return normalizer.split("all", manifest, LOCK["revision"], LOCK["source_tree_sha256"], recipe)
+
+    split([*regular, *int8])
+    for name in int8:
+        with pytest.raises(ValueError, match=f"missing dense program {name}$"):
+            split([*regular, *(other for other in int8 if other != name)])
+
+
 def test_group_worker_loads_the_int8_decode_kernels_before_it_seals_its_sources():
     from scripts.lib.placement_groups.compiler import _generic_dependencies
 
@@ -1126,7 +1156,7 @@ def test_every_program_a_dense_policy_names_is_in_the_catalog():
 
     # INT8 decode: the programs of a matrix, and those of a stack.
     int8 = dict(architectures=["hy4f"], row_policies=[dict(policy, a8_decode_input="int8_in", a8_decode_program="int8_core")],
-                a8_decode_stacks=[dict(input_program="stack_in", core_program="stack_core", output_program="stack_out")])
+                a8_decode_stacks=[dict(stack="pair", input_program="stack_in", core_program="stack_core", output_program="stack_out")])
     int8_names = [*names[:3], "int8_in", "int8_core", "stack_in", "stack_core", "stack_out"]
     split(int8_names, int8, int8)
     for name in int8_names[3:]:

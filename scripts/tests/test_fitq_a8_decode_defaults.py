@@ -392,6 +392,58 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
             check({**header, "row_policies": rows}, programs)
 
 
+def _engine_program_constants():
+    """The fixed names of dense programs in the engine; a constant that ends in PREFIX is the start of a name."""
+    found = set()
+    for path in (ROOT / "rust/crates").rglob("*.rs"):
+        found.update(name for constant, name in re.findall(
+            r'const ([A-Z0-9_]+): &str\s*=\s*"dense_trellis_k6_(\w+)"', path.read_text()) if not constant.endswith("PREFIX"))
+    return found
+
+
+def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch):
+    """All families: each program that the engine takes from a PROGRAMS.json for INT8 decode, removed one at a time."""
+    release = _load_module("fitq_a8_decode_release_removal", RELEASE_SCOPE)
+    dense = _load_module("fitq_a8_removal_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    needs, families = release.fitq_dense_int8_decode(ROOT), ("glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
+    # The engine finds the programs of a matrix and of a stack in the header, and the companions by fixed names.
+    companions = {name for names in dense.A8_DECODE_STACK_COMPANIONS.values() for name in names}
+    assert _engine_program_constants() == companions == {name for need in needs.values() for name in need["companions"]}
+    for built in (families, *((family,) for family in families)):
+        header, programs = _build_of(dense, built, monkeypatch)
+        rows = [row for row in header["row_policies"] if "a8_decode_program" in row]
+        wanted = {row[key] for row in rows for key in ("a8_decode_input", "a8_decode_program", "output_program")}
+        wanted |= {stack[key] for stack in header["a8_decode_stacks"] for key in ("input_program", "core_program", "output_program")}
+        if "qwen4moe" in built:
+            wanted |= companions
+        # Nothing that the exporter makes for INT8 decode is unknown to this list.
+        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(built)}, built)
+        assert {item[1] for item in work} <= wanted
+        release.check_fitq_dense_int8_decode(needs, header, programs)
+        for name in sorted(wanted):
+            with pytest.raises(ValueError, match="lacks dense INT8 decode programs that its families need"):
+                release.check_fitq_dense_int8_decode(
+                    needs, header, [p for p in programs if p["name"] != "dense_trellis_k6_" + name])
+    # Without the program that reads the stacked gate and up rows, the engine refuses Qwen4 alone.
+    header, programs = _build_of(dense, families, monkeypatch)
+    with pytest.raises(ValueError, match=r"need: qwen4moe \(1\): qwen4moe_shared_act_joined$"):
+        release.check_fitq_dense_int8_decode(
+            needs, header, [p for p in programs if not p["name"].endswith("qwen4moe_shared_act_joined")])
+    # Bucketed decode graphs run live twins of the same programs, today for Muse-Glimmer alone.
+    assert dense.FITQ_A8_DECODE_LIVE_CONSUMERS == ("glimmer",)
+    with monkeypatch.context() as patch:
+        patch.setattr(dense, "_probed", lambda name: True)
+        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(families)}, families,
+                                 live_families=dense.FITQ_A8_DECODE_LIVE_CONSUMERS)
+    live = ["dense_trellis_k6_" + item[1] for item in work if item[1].endswith("_live")]
+    assert len(live) == 15
+    programs += [{"family": "dense_trellis_k6", "name": name} for name in live]
+    release.check_default_fitq_dense_a8_decode("muse_glimmer", header, programs)
+    for name in live:
+        with pytest.raises(ValueError, match="missing glimmer FITQ dense INT8 decode live twin"):
+            release.check_default_fitq_dense_a8_decode("muse_glimmer", header, [p for p in programs if p["name"] != name])
+
+
 def test_release_requirements_carry_the_int8_decode_programs_of_every_family(tmp_path):
     release = _load_module("fitq_a8_decode_release_requirements", RELEASE_SCOPE)
     record, = [entry for entry in release.requirements(ROOT, ROOT / release.DEFAULT_MATRIX, "all")
