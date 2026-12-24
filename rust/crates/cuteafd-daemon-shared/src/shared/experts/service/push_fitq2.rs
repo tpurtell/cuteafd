@@ -846,7 +846,13 @@ fn glm54_spark_push_checks_physical_selection_and_extent() -> Result<()> {
         let prepare =
             |cfg: &NativeExpertServiceConfig| plan(cfg, &source, &layers, &rp, dir.path(), 0);
         if rank == 0 {
-            assert!(prepare(&cfg).is_err());
+            assert_eq!(
+                prepare(&cfg)
+                    .err()
+                    .expect("invalid plan accepted")
+                    .to_string(),
+                "not a SparkNest namespace"
+            );
             super::tests::sparknest_namespace(dir.path())?;
         }
         let delivery = prepare(&cfg)?;
@@ -864,13 +870,34 @@ fn glm54_spark_push_checks_physical_selection_and_extent() -> Result<()> {
             placement: push_placement(&rp, &layers)?,
         });
         cfg.fitq_programs = Some(Policy::Exact.into());
-        assert!(prepare(&cfg).is_err());
+        assert_eq!(
+            prepare(&cfg)
+                .err()
+                .expect("invalid plan accepted")
+                .to_string(),
+            "GLM-5.4 Spark push requires INT8 prefill and decode"
+        );
         cfg.fitq_programs = Some(PROGRAMS);
         cfg.selected_layers = Some(vec![3, 26, 77]);
-        assert!(prepare(&cfg).is_err());
+        assert_eq!(
+            prepare(&cfg)
+                .err()
+                .expect("invalid plan accepted")
+                .to_string(),
+            "FITQ Spark layer or rank differs from selection"
+        );
         cfg.selected_layers = Some(selected.to_vec());
         cfg.device_budget = rp.resident_bytes as usize - 1;
-        assert!(prepare(&cfg).is_err());
+        assert_eq!(
+            prepare(&cfg)
+                .err()
+                .expect("invalid plan accepted")
+                .to_string(),
+            format!(
+                "rank weight arena needs {} bytes, admitted {}",
+                rp.resident_bytes, cfg.device_budget
+            )
+        );
     }
     let group = Fitq2SparkGroup {
         view: &view,
@@ -886,9 +913,23 @@ fn glm54_spark_push_checks_physical_selection_and_extent() -> Result<()> {
         ExpectedCoverage::from_plan(&checked, offer.rank as u32)?;
     }
     offers[1].arena_bytes -= 1;
-    assert!(group.checked(&offers, None).is_err());
+    assert_eq!(
+        group
+            .checked(&offers, None)
+            .err()
+            .expect("invalid offer accepted")
+            .to_string(),
+        "worker-reported push placement differs from admitted balanced residency"
+    );
     offers[1].arena_bytes += 1;
     offers[0].placement[0].fingerprint.push('x');
-    assert!(group.checked(&offers, None).is_err());
+    assert_eq!(
+        group
+            .checked(&offers, None)
+            .err()
+            .expect("invalid offer accepted")
+            .to_string(),
+        "worker-reported push placement differs from admitted balanced residency"
+    );
     Ok(())
 }
