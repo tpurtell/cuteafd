@@ -263,6 +263,41 @@ mod tests {
         );
     }
     #[test]
+    fn glm54_tower_loads_from_a_fitq_2_package() {
+        use cuteafd_loader_glm54::families::glm54::testing;
+        use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
+        let dir = tempfile::tempdir().unwrap();
+        testing::write(dir.path(), |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        assert!(view.fitq2().is_some());
+        // The coordinator opens the view, a Spark worker the snapshot.
+        for spec in [TowerSpec::from_view(&view, 8000).unwrap(), TowerSpec::from_snapshot(dir.path(), 8000).unwrap()] {
+            assert_eq!((spec.reads.len(), spec.native.weight_bytes), (347, 1_312_600_128));
+            assert_eq!(spec.reads.iter().map(|read| read.metadata.byte_length).sum::<u64>(), 1_311_815_680);
+            // Every read lies where the shard's own header puts the tensor.
+            let mut shards = BTreeMap::new();
+            for read in &spec.reads {
+                let headers = shards.entry(&read.path).or_insert_with(||
+                    cuteafd_loader_io::read_safetensors_metadata(&read.path).unwrap());
+                let header = headers.iter().find(|meta| meta.name == read.metadata.name).unwrap();
+                assert_eq!((header.byte_offset, header.byte_length), (read.metadata.byte_offset, read.metadata.byte_length));
+            }
+            let processor = cuteafd_loader_io::media::ProcessorConfig::for_family(cuteafd_loader_io::media::ImageFamily::Glm54);
+            let shake = super::super::worker::image_handshake(&spec, &processor, cuteafd_loader_io::media::EncoderId([0; 32]), [0; 32]);
+            assert_eq!((shake.max_patches, shake.max_output_rows, shake.output_width), (32_000, 8_000, 6144));
+        }
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&view).unwrap();
+        let inventory = StillTowerInventory::from_checkpoint(&checkpoint, 8000).unwrap();
+        assert_eq!((inventory.arena.bytes() as u64, inventory.scratch), (1_312_600_128, 955_753_216));
+        // A package without one of the tower's tensors is refused by its name.
+        let dir = tempfile::tempdir().unwrap();
+        testing::write(dir.path(), |manifest| {
+            manifest["tensors"].as_object_mut().unwrap().remove("model.visual.merger.proj.weight").unwrap();
+        });
+        let error = TowerSpec::from_snapshot(dir.path(), 8000).unwrap_err().to_string();
+        assert!(error.contains("model.visual.merger.proj.weight"), "{error}");
+    }
+    #[test]
     fn glm54_tower_is_flash_with_a_wider_unclamped_merger() {
         let (dir, flash_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let bytes = write_tower(dir.path(), &config54(), &GLM54);

@@ -1666,6 +1666,9 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     if matches!(family.id(), "qwen4" | "qwen4_moe") && checkpoint.config.get("vision_config").is_some() {
         report.max_image_tokens = Some(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS);
     }
+    if family.id() == "glm54" {
+        report.max_image_tokens = Some(cuteafd_loader_io::media::GLM54_MAX_IMAGE_TOKENS);
+    }
     // Mistral Large 4 & NemoChonk: their processor's span cap (merged rows plus one marker row
     // each), which the coordinator's preparer and every Spark replica's tower are built to.
     if (family.id() == "mistral_large4" && checkpoint.config.get("vision_config").is_some())
