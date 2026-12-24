@@ -63,7 +63,7 @@ def test_glm_qualifier_uses_snapshot_normalization_not_fixed_defaults(tmp_path):
 
 def test_glm_shapes_and_calibrated_floor_keep_strict_failure():
     gate = load_gate()
-    for count in (256, 1024, 4096):
+    for count in gate.GRIDS:
         gh, gw, rgb = gate.fixture(count)
         assert gh * gw == count * 4
         assert rgb.shape == (gh * 14, gw * 14, 3)
@@ -72,6 +72,30 @@ def test_glm_shapes_and_calibrated_floor_keep_strict_failure():
     measured = gate.common.calibrated_metrics(native, floor)
     assert measured["pass"] and not measured["strict_pass"]
     assert not gate.common.calibrated_metrics(dict(native, mean_cosine=0.99949), floor)["pass"]
+
+
+@pytest.mark.parametrize("model_type,width,limit,tokens,reserved", [
+    ("glm5_next", 4096, 10.0, 4096, 0), ("glm_loop", 6144, None, 8000, 1)])
+def test_glm_towers_share_one_packing(model_type, width, limit, tokens, reserved):
+    gate = load_gate()
+    vision = dict(depth=24, hidden_size=1024, intermediate_size=4096, num_heads=16, out_hidden_size=width,
+        patch_size=14, temporal_patch_size=2, spatial_merge_size=2, projection_intermediate_size=10240,
+        in_channels=3, rms_norm_eps=1e-5, attention_bias=True, hidden_act="silu")
+    if limit is not None:
+        vision["swiglu_limit"] = limit
+    config = dict(model_type=model_type, text_config=dict(hidden_size=width), vision_config=vision)
+    # Zero-filled views: shapes and names are what packing checks.
+    tensors = {name: np.broadcast_to(np.uint16(0), shape) for name, shape in gate.shapes(width).items()}
+    assert len(tensors) == 347
+    spec, blob = gate.pack_spec(config, tensors)
+    assert (spec.output_width, spec.merger_width, spec.max_tokens, spec.geometry_reserved) == (width, width, tokens, reserved)
+    assert spec.weight_bytes == len(blob)
+    assert max(gate.GRIDS) >= tokens and gate.GRIDS[tokens][0] * gate.GRIDS[tokens][1] == tokens * 4
+    other = "glm_loop" if model_type == "glm5_next" else "glm5_next"
+    with pytest.raises(ValueError):
+        gate.pack_spec(dict(config, model_type=other), tensors)
+    with pytest.raises(ValueError):
+        gate.pack_spec(config, dict(tensors, extra=tensors["downsample.bias"]))
 
 
 def test_glm_bf16_relative_floor_preserves_strict_merger_miss():

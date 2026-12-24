@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""GLM Flash G2/G3, inside the matching architecture's CUDA container.
+"""GLM Flash and GLM-5.4 G2/G3, inside the matching architecture's CUDA container.
 
 Only model.visual.* payloads are read. Compare pinned official FP32 stages and
 an official BF16 floor; never hide strict verdicts. G3 repeats interleaved shapes
 and uses the native allocation ledger, not GB10 free-memory fluctuations.
+
+--random SEED draws every weight instead of reading a shard; the snapshot then
+only supplies config.json and processor_config.json. Each run also breaks the
+reference on purpose (CONTROLS); a broken reference that still passes the bar
+fails the run. --rehearse runs everything without a card or a library, with the
+reference's own BF16 output standing in for the native tower.
 """
 from __future__ import annotations
 import argparse
+import contextlib
 import ctypes as C
 import hashlib
 import importlib.util
@@ -25,7 +32,20 @@ NO_OFFSET = (1 << 64) - 1
 
 
 Spec = common.Spec
+class MediaTags(C.Structure):
+    _fields_ = [("weight_kind", C.c_uint32), ("weight_owner", C.c_char_p),
+        ("workspace_kind", C.c_uint32), ("workspace_owner", C.c_char_p)]
 
+
+# LM width (and merger width), SwiGLU limit, largest image, geometry_reserved,
+# reference module and the name of its rotary table.
+TOWERS = {
+    "glm5_next": dict(width=4096, limit=10, tokens=4096, reserved=0, module="glm5_next",
+        model="Glm5NextVisionModel", config="Glm5NextVisionConfig", rotary="rotary_pos_emb"),
+    "glm_loop": dict(width=6144, limit=None, tokens=8000, reserved=1, module="glm_loop",
+        model="GlmLoopVisionModel", config="GlmLoopVisionConfig", rotary="rotary_emb"),
+}
+GRIDS = {16: (8, 8), 187: (22, 34), 256: (16, 64), 1024: (32, 128), 4096: (64, 256), 8000: (160, 200)}
 
 def read_visual(snapshot):
     index = json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
@@ -50,20 +70,60 @@ def read_visual(snapshot):
     return tensors
 
 
+def shapes(width):
+    """Every tensor of the official tower."""
+    result = {"patch_embed.proj.weight": [1024, 3, 2, 14, 14], "patch_embed.proj.bias": [1024]}
+    for i in range(24):
+        for name, shape in (("attn.qkv.weight", [3072, 1024]), ("attn.qkv.bias", [3072]),
+            ("attn.proj.weight", [1024, 1024]), ("attn.proj.bias", [1024]), ("attn.q_norm.weight", [64]),
+            ("attn.k_norm.weight", [64]), ("norm1.weight", [1024]), ("norm2.weight", [1024]),
+            ("mlp.gate_proj.weight", [4096, 1024]), ("mlp.gate_proj.bias", [4096]),
+            ("mlp.up_proj.weight", [4096, 1024]), ("mlp.up_proj.bias", [4096]),
+            ("mlp.down_proj.weight", [1024, 4096]), ("mlp.down_proj.bias", [1024])):
+            result[f"blocks.{i}.{name}"] = shape
+    return result | {"post_layernorm.weight": [1024], "downsample.weight": [width, 1024, 2, 2],
+        "downsample.bias": [width], "merger.proj.weight": [width, width],
+        "merger.post_projection_norm.weight": [width], "merger.post_projection_norm.bias": [width],
+        "merger.gate_proj.weight": [10240, width], "merger.up_proj.weight": [10240, width],
+        "merger.down_proj.weight": [width, 10240]}
+
+
+def random_tensors(width, seed):
+    """BF16 weights that keep activations finite and use every branch: gate/up reach
+    past 10, where a clamp would show, and attention is neither flat nor one-hot."""
+    rng, result = np.random.default_rng(seed), {}
+    for name, shape in shapes(width).items():
+        value = rng.standard_normal(shape, np.float32)
+        if name.endswith("bias"):
+            value *= 0.05
+        elif len(shape) == 1:
+            value = (1.5 if ".q_norm." in name or ".k_norm." in name else 1.0) + 0.1 * value
+        else:
+            fan_in = int(np.prod(shape[1:]))
+            gain = 4.0 if "gate_proj" in name or "up_proj" in name else 0.1 if "down_proj" in name else 1.0
+            value *= gain / np.sqrt(fan_in)
+        result[name] = (value.view(np.uint32) >> 16).astype(np.uint16)
+    return result
+
+
 def pack_spec(config, tensors):
+    tower = TOWERS.get(config["model_type"])
+    if tower is None:
+        raise ValueError(f"no GLM tower for {config['model_type']}")
+    width = tower["width"]
     vision = config["vision_config"]
     expected = {"depth": 24, "hidden_size": 1024, "intermediate_size": 4096,
-        "num_heads": 16, "out_hidden_size": 4096, "patch_size": 14,
+        "num_heads": 16, "out_hidden_size": width, "patch_size": 14,
         "temporal_patch_size": 2, "spatial_merge_size": 2,
         "projection_intermediate_size": 10240, "in_channels": 3}
-    if (config["model_type"] != "glm5_next" or config["text_config"]["hidden_size"] != 4096
+    if (config["text_config"]["hidden_size"] != width
             or any(vision[k] != v for k, v in expected.items())
-            or vision["rms_norm_eps"] != 1e-5 or vision["swiglu_limit"] != 10
+            or vision["rms_norm_eps"] != 1e-5 or vision.get("swiglu_limit") != tower["limit"]
             or not vision["attention_bias"] or vision["hidden_act"] != "silu"):
         raise ValueError("unsupported official GLM vision geometry")
-    spec = Spec(abi_version=2, reserved=3, max_tokens=4096, output_width=4096,
+    spec = Spec(abi_version=2, reserved=3, max_tokens=tower["tokens"], output_width=width,
         hidden=1024, depth=24, heads=16, kv_heads=16, head_dim=64, intermediate=4096,
-        patch_size=14, merger_width=4096, norm_eps=1e-5)
+        patch_size=14, merger_width=width, norm_eps=1e-5, geometry_reserved=tower["reserved"])
     for name in ("patch_bias", "pos_embed", "merger_norm_bias", "merger_fc1_bias", "merger_fc2_bias"):
         setattr(spec, name, NO_OFFSET)
     for name, count in (("merger_extra", 8), ("norm1_bias", spec.depth), ("norm2_bias", spec.depth), ("q_norm", spec.depth), ("k_norm", spec.depth)):
@@ -109,14 +169,14 @@ def pack_spec(config, tensors):
         spec.k_norm[i] = put(get(prefix + "attn.k_norm.weight", [64], True))
     spec.merger_norm = put(get("post_layernorm.weight", [1024], True))
     for i, name, shape, vector in (
-        (0, "downsample.weight", [4096, 1024, 2, 2], False),
-        (1, "downsample.bias", [4096], True),
-        (2, "merger.proj.weight", [4096, 4096], False),
-        (3, "merger.post_projection_norm.weight", [4096], True),
-        (6, "merger.down_proj.weight", [4096, 10240], False)):
+        (0, "downsample.weight", [width, 1024, 2, 2], False),
+        (1, "downsample.bias", [width], True),
+        (2, "merger.proj.weight", [width, width], False),
+        (3, "merger.post_projection_norm.weight", [width], True),
+        (6, "merger.down_proj.weight", [width, 10240], False)):
         spec.merger_extra[i] = put(get(name, shape, vector))
-    spec.merger_norm_bias = put(get("merger.post_projection_norm.bias", [4096], True))
-    spec.merger_extra[4] = put(np.concatenate([get(f"merger.{name}_proj.weight", [10240, 4096]) for name in ("gate", "up")]))
+    spec.merger_norm_bias = put(get("merger.post_projection_norm.bias", [width], True))
+    spec.merger_extra[4] = put(np.concatenate([get(f"merger.{name}_proj.weight", [10240, width]) for name in ("gate", "up")]))
     if mapped != set(tensors):
         raise ValueError(f"unmapped official tower tensors: {sorted(set(tensors) - mapped)}")
     spec.inv_freq = put((1 / np.power(np.float32(10000), np.arange(16, dtype=np.float32) / 16)).astype(np.float32))
@@ -140,7 +200,7 @@ def normalization_lut(snapshot):
 
 
 def fixture(tokens):
-    gh, gw = {256: (16, 64), 1024: (32, 128), 4096: (64, 256)}[tokens]
+    gh, gw = GRIDS[tokens]
     yy, xx = np.indices((gh * 14, gw * 14), dtype=np.uint32)
     rgb = np.stack([(xx * 7 + yy * 3) % 256, (xx // 8 + yy * 11) % 256,
         ((xx // 32) ^ (yy // 16)) * 31 % 256], axis=-1).astype(np.uint8)
@@ -155,18 +215,62 @@ def patches(rgb, lut):
     return np.ascontiguousarray(np.repeat(values[:, :, :, :, :, None], 2, axis=5).reshape(gh * gw, 1176))
 
 
-def reference_model(config, tensors):
+def reference_model(config, tensors, device):
     import torch
-    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
-    from transformers.models.glm5_next import modeling_glm5_next as ref
-    vision = Glm5NextVisionConfig(**config["vision_config"])
+    tower = TOWERS[config["model_type"]]
+    package = f"transformers.models.{tower['module']}"
+    settings = importlib.import_module(f"{package}.configuration_{tower['module']}")
+    ref = importlib.import_module(f"{package}.modeling_{tower['module']}")
+    vision = getattr(settings, tower["config"])(**config["vision_config"])
     vision._attn_implementation = "sdpa"
-    model = ref.Glm5NextVisionModel(vision)
+    model = getattr(ref, tower["model"])(vision)
     state = {key: torch.from_numpy((value.astype(np.uint32) << 16).view(np.float32)) for key, value in tensors.items()}
     model.load_state_dict(state, strict=True)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    return model.cuda().float().eval(), Path(ref.__file__)
+    return model.to(device).float().eval(), Path(ref.__file__)
+
+
+@contextlib.contextmanager
+def clamp_flipped(model, config):
+    """The other tower's SwiGLU: clamped where it must not be, and the reverse."""
+    wrong = 10.0 if TOWERS[config["model_type"]]["limit"] is None else None
+    layers = [block.mlp for block in model.blocks] + [model.merger]
+    saved = [layer.swiglu_limit for layer in layers]
+    try:
+        for layer in layers:
+            layer.swiglu_limit = wrong
+        yield
+    finally:
+        for layer, value in zip(layers, saved):
+            layer.swiglu_limit = value
+
+
+@contextlib.contextmanager
+def rows_and_columns_swapped(model, config):
+    """Rotary H and W exchanged."""
+    rotary = getattr(model, TOWERS[config["model_type"]]["rotary"])
+    handle = rotary.register_forward_pre_hook(lambda _module, inputs: (inputs[0], inputs[1].flip(-1)))
+    try:
+        yield
+    finally:
+        handle.remove()
+
+
+@contextlib.contextmanager
+def merge_transposed(model, config):
+    """The 2x2 downsample read column first."""
+    weight = model.downsample.weight.data
+    try:
+        model.downsample.weight.data = weight.transpose(2, 3).contiguous()
+        yield
+    finally:
+        model.downsample.weight.data = weight
+
+
+# Applied to the smallest image that is not square. Past 16384 patches one more
+# control drops the keys that the older full-image program could not reach.
+CONTROLS = (clamp_flipped, rows_and_columns_swapped, merge_transposed)
 
 
 def calibrated_metrics(measured, floor, stage):
@@ -183,17 +287,23 @@ def run(args):
     import torch
     import torch.nn.functional as F
     config = json.loads((args.snapshot / "config.json").read_text())
-    tensors = read_visual(args.snapshot)
+    tower = TOWERS[config["model_type"]]
+    width, device = tower["width"], "cpu" if args.rehearse else "cuda"
+    tokens_list = args.tokens or [16, 187, 1024, tower["tokens"]]
+    if max(tokens_list) > tower["tokens"]:
+        raise SystemExit(f"{config['model_type']} admits {tower['tokens']} tokens per image")
+    tensors = read_visual(args.snapshot) if args.random is None else random_tensors(width, args.random)
     spec, blob = pack_spec(config, tensors)
-    library, cudart = C.CDLL(str(args.library)), C.CDLL("libcudart.so")
-    library.cuteafd_vision_required.argtypes = [C.POINTER(Spec), C.POINTER(Ledger)]
-    library.cuteafd_vision_create.argtypes = [C.POINTER(Spec), C.c_int32, C.c_uint64, C.POINTER(C.c_void_p)]
-    library.cuteafd_vision_upload.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_uint64]
-    library.cuteafd_vision_encode.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, C.c_void_p, C.c_int32, C.c_int32, C.c_void_p, C.c_uint64, OBSERVER, C.c_void_p]
-    library.cuteafd_vision_get_ledger.argtypes = [C.c_void_p, C.POINTER(Ledger)]
-    library.cuteafd_vision_destroy.argtypes = [C.c_void_p]
-    cudart.cudaMemcpy.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int]
-    cudart.cudaMemGetInfo.argtypes = [C.POINTER(C.c_size_t), C.POINTER(C.c_size_t)]
+    if not args.rehearse:
+        library, cudart = C.CDLL(str(args.library)), C.CDLL("libcudart.so")
+        library.cuteafd_vision_required.argtypes = [C.POINTER(Spec), C.POINTER(Ledger)]
+        library.cuteafd_vision_create.argtypes = [C.POINTER(Spec), C.c_int32, C.c_uint64, C.POINTER(MediaTags), C.POINTER(C.c_void_p)]
+        library.cuteafd_vision_upload.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_uint64]
+        library.cuteafd_vision_encode.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, C.c_void_p, C.c_int32, C.c_int32, C.c_void_p, C.c_uint64, OBSERVER, C.c_void_p]
+        library.cuteafd_vision_get_ledger.argtypes = [C.c_void_p, C.POINTER(Ledger)]
+        library.cuteafd_vision_destroy.argtypes = [C.c_void_p]
+        cudart.cudaMemcpy.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int]
+        cudart.cudaMemGetInfo.argtypes = [C.POINTER(C.c_size_t), C.POINTER(C.c_size_t)]
 
     def check(status):
         if status:
@@ -201,40 +311,44 @@ def run(args):
 
     lut = normalization_lut(args.snapshot)
     owner, required = C.c_void_p(), Ledger()
-    check(library.cuteafd_vision_required(C.byref(spec), C.byref(required)))
-    check(library.cuteafd_vision_create(C.byref(spec), 0, required.weights + required.scratch + required.blas_workspace, C.byref(owner)))
-    original = F.scaled_dot_product_attention
-    # Split independent query rows to bound official FP32 math scratch at 16K.
+    result = dict(checkpoint=str(args.snapshot), model_type=config["model_type"], random_seed=args.random,
+        rehearsal=args.rehearse, numerics=1, calibration_policy="glm-bf16-relative-all-stages/2",
+        processor_sha256=hashlib.sha256((args.snapshot / "processor_config.json").read_bytes()).hexdigest(),
+        g2={}, bf16_yardstick={}, controls={}, g3={}, encode_ms={})
+    if not args.rehearse:
+        tags = MediaTags(1, b"vision/glm-oracle/weights", 9, b"vision/glm-oracle/workspace")
+        check(library.cuteafd_vision_required(C.byref(spec), C.byref(required)))
+        check(library.cuteafd_vision_create(C.byref(spec), 0, required.weights + required.scratch + required.blas_workspace, C.byref(tags), C.byref(owner)))
+        result.update(device=torch.cuda.get_device_name(0), sm=torch.cuda.get_device_capability(0),
+            ledger=required.as_dict(), library_sha256=hashlib.sha256(args.library.read_bytes()).hexdigest())
+    original, reach = F.scaled_dot_product_attention, [None]
+    # Split independent query rows to bound official FP32 math scratch.
     def bounded(q, k, v, attn_mask=None, **kwargs):
         if attn_mask is not None or kwargs.get("is_causal", False):
             raise ValueError("GLM tower reference expects full noncausal attention")
+        k, v = k[:, :, :reach[0]], v[:, :, :reach[0]]
         return torch.cat([original(q[:, :, start:start + 128], k, v, **kwargs)
             for start in range(0, q.shape[-2], 128)], dim=-2)
     F.scaled_dot_product_attention = bounded
-    result = dict(checkpoint=str(args.snapshot), device=torch.cuda.get_device_name(0),
-        sm=torch.cuda.get_device_capability(0), numerics=1, ledger=required.as_dict(),
-        calibration_policy="glm-bf16-relative-all-stages/2",
-        library_sha256=hashlib.sha256(args.library.read_bytes()).hexdigest(),
-        processor_sha256=hashlib.sha256((args.snapshot / "processor_config.json").read_bytes()).hexdigest(),
-        g2={}, bf16_yardstick={}, g3={}, encode_ms={})
     try:
-        check(library.cuteafd_vision_upload(owner, 0, blob, len(blob)))
+        if not args.rehearse:
+            check(library.cuteafd_vision_upload(owner, 0, blob, len(blob)))
         del blob
-        model, source = reference_model(config, tensors) if not args.native_only else (None, None)
+        model, source = reference_model(config, tensors, device) if not args.native_only else (None, None)
         if source:
             result["modeling_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
         del tensors
 
         def encode(tokens, observe=False):
             gh, gw, rgb = fixture(tokens)
-            output, stages, errors = np.empty((tokens, 4096), np.uint16), {}, []
-            def callback(_ctx, stage, pointer, rows, width, column):
+            output, stages, errors = np.empty((tokens, width), np.uint16), {}, []
+            def callback(_ctx, stage, pointer, rows, columns, column):
                 try:
                     if stage == 26:
                         return 0
                     if column:
                         raise ValueError("GLM stage unexpectedly reordered columns")
-                    value = np.empty((rows, width), np.float32)
+                    value = np.empty((rows, columns), np.float32)
                     check(cudart.cudaMemcpy(value.ctypes.data, pointer, value.nbytes, 2))
                     stages[stage] = value
                     return 0
@@ -249,47 +363,79 @@ def run(args):
                 raise RuntimeError(errors)
             return output, stages, (time.perf_counter() - started) * 1000
 
+        def reference(tokens):
+            """The official tower at its present dtype: observed stages, 26 the output."""
+            gh, gw, rgb = fixture(tokens)
+            stages = {}
+            def hook(stage):
+                def capture(_module, _inputs, value):
+                    stages[stage] = value.detach().float().cpu().numpy()
+                return capture
+            hooks = [model.patch_embed.register_forward_hook(hook(0)),
+                model.post_layernorm.register_forward_hook(hook(25))]
+            hooks += [block.register_forward_hook(hook(i + 1)) for i, block in enumerate(model.blocks) if (i + 1) % 4 == 0]
+            try:
+                with torch.inference_mode(), torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                    stages[26] = model(torch.from_numpy(patches(rgb, lut)).to(device),
+                        torch.tensor([[1, gh, gw]], device=device)).pooler_output.float().cpu().numpy()
+            finally:
+                for handle in hooks:
+                    handle.remove()
+            return stages
+
+        def reference_bf16(tokens):
+            rotary = getattr(model, tower["rotary"])
+            inv_freq = rotary.inv_freq.detach().clone()
+            model.bfloat16()
+            # Rotary angles are computed in FP32 by the official tower.
+            rotary.inv_freq = inv_freq
+            try:
+                return reference(tokens)
+            finally:
+                model.float()
+                rotary.inv_freq = inv_freq
+
+        def control(tokens, name, wrong, right, native, floor):
+            """A reference broken on purpose must miss the bar the tower passes."""
+            yardstick = common.metrics(floor[26], right[26])
+            measured = calibrated_metrics(common.metrics(native[26], wrong[26]), yardstick, 26)
+            result["controls"][f"{name}/{tokens}"] = dict(measured, caught=not measured["pass"])
+
         saved = {}
-        for tokens in args.tokens:
-            encode(tokens)
-            native, stages, _ = encode(tokens, model is not None)
-            saved[tokens] = native
-            result.setdefault("output_sha256", {})[str(tokens)] = hashlib.sha256(native.tobytes()).hexdigest()
-            if model is not None:
-                gh, gw, rgb = fixture(tokens)
-                grid = torch.tensor([[1, gh, gw]], device="cuda")
-                refs, hooks = {}, []
-                def hook(stage):
-                    def capture(_module, _inputs, value):
-                        refs[stage] = value.detach().float().cpu().numpy()
-                    return capture
-                hooks.append(model.patch_embed.register_forward_hook(hook(0)))
-                hooks.append(model.post_layernorm.register_forward_hook(hook(25)))
-                for i, block in enumerate(model.blocks):
-                    if (i + 1) % 4 == 0:
-                        hooks.append(block.register_forward_hook(hook(i + 1)))
+        for tokens in tokens_list:
+            if not args.rehearse:
+                encode(tokens)
+                output, stages, _ = encode(tokens, model is not None)
+                saved[tokens] = output
+                result.setdefault("output_sha256", {})[str(tokens)] = hashlib.sha256(output.tobytes()).hexdigest()
+                native = {**stages, 26: (output.astype(np.uint32) << 16).view(np.float32)}
+            if model is None:
+                continue
+            right, floor = reference(tokens), reference_bf16(tokens)
+            if args.rehearse:
+                native = floor
+            yardstick = {str(stage): common.metrics(value, right[stage]) for stage, value in floor.items()}
+            result["bf16_yardstick"][str(tokens)] = yardstick
+            result["g2"][str(tokens)] = {str(stage): calibrated_metrics(common.metrics(value, right[stage]), yardstick[str(stage)], stage)
+                for stage, value in native.items()}
+            print(json.dumps(dict(event="G2", tokens=tokens, stages=result["g2"][str(tokens)])), flush=True)
+            if tokens == min((t for t in tokens_list if GRIDS[t][0] != GRIDS[t][1]), default=None):
+                for broken in CONTROLS:
+                    with broken(model, config):
+                        control(tokens, broken.__name__, reference(tokens), right, native, floor)
+            if tokens * 4 > 16384:
+                reach[0] = 16384
                 try:
-                    with torch.inference_mode(), torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
-                        ref = model(torch.from_numpy(patches(rgb, lut)).cuda(), grid).pooler_output.float().cpu().numpy()
-                    measured = {str(stage): common.metrics(value, refs[stage]) for stage, value in stages.items()}
-                    measured["26"] = common.metrics((native.astype(np.uint32) << 16).view(np.float32), ref)
-                    fp32_refs, refs = refs, {}
-                    inv_freq = model.rotary_pos_emb.inv_freq.detach().clone()
-                    model.bfloat16()
-                    # Rotary angles are computed in FP32 by the official tower.
-                    model.rotary_pos_emb.inv_freq = inv_freq
-                    with torch.inference_mode(), torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
-                        floor = model(torch.from_numpy(patches(rgb, lut)).cuda(), grid).pooler_output.float().cpu().numpy()
-                    yardstick = {str(stage): common.metrics(value, fp32_refs[stage]) for stage, value in refs.items()}
-                    yardstick["26"] = common.metrics(floor, ref)
-                    result["bf16_yardstick"][str(tokens)] = yardstick
-                    result["g2"][str(tokens)] = {stage: calibrated_metrics(value, yardstick[stage], stage) for stage, value in measured.items()}
-                    model.float()
-                    model.rotary_pos_emb.inv_freq.copy_(inv_freq)
+                    control(tokens, "keys_past_16384_dropped", reference(tokens), right, native, floor)
                 finally:
-                    for handle in hooks:
-                        handle.remove()
-                print(json.dumps(dict(event="G2", tokens=tokens, stages=result["g2"][str(tokens)])), flush=True)
+                    reach[0] = None
+        result.update(g2_pass=bool(result["g2"]) and all(m["pass"] for stages in result["g2"].values() for m in stages.values()),
+            controls_pass=bool(result["controls"]) and all(m["caught"] for m in result["controls"].values()))
+        reference_pass = args.native_only or result["g2_pass"] and result["controls_pass"]
+        if args.rehearse:
+            args.output.write_text(json.dumps(result, indent=2) + "\n")
+            print(json.dumps(dict(event="rehearsal", g2_pass=result["g2_pass"], controls=result["controls"])), flush=True)
+            return 0 if reference_pass else 1
         initial, final = Ledger(), Ledger()
         check(library.cuteafd_vision_get_ledger(owner, C.byref(initial)))
         def memory():
@@ -299,28 +445,34 @@ def run(args):
                         cuda_free_scope="raw cudaMemGetInfo; GB10 under-reports reclaimable page cache")
         before = memory()
         for repeat in range(3):
-            for tokens in reversed(args.tokens) if repeat % 2 else args.tokens:
+            for tokens in reversed(tokens_list) if repeat % 2 else tokens_list:
                 value, _, elapsed = encode(tokens)
                 result["encode_ms"].setdefault(str(tokens), []).append(elapsed)
                 result["g3"][str(tokens)] = result["g3"].get(str(tokens), True) and bool(np.array_equal(value, saved[tokens]))
         check(library.cuteafd_vision_get_ledger(owner, C.byref(final)))
         result.update(common.allocation_metrics(initial, final, before, memory(), result["sm"]))
         result.update(initial_ledger=initial.as_dict(), final_ledger=final.as_dict(),
-            g2_pass=bool(result["g2"]) and all(m["pass"] for stages in result["g2"].values() for m in stages.values()),
             g3_pass=bool(result["g3"]) and all(result["g3"].values()))
         args.output.write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result), flush=True)
-        return 0 if result["no_encode_device_allocation"] and result["g3_pass"] and (result["g2_pass"] or args.native_only) else 1
+        return 0 if result["no_encode_device_allocation"] and result["g3_pass"] and reference_pass else 1
     finally:
         F.scaled_dot_product_attention = original
-        check(library.cuteafd_vision_destroy(owner))
+        if owner.value:
+            check(library.cuteafd_vision_destroy(owner))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
-    parser.add_argument("--library", type=Path, required=True)
+    parser.add_argument("--library", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--tokens", type=int, nargs="+", default=[256, 1024, 4096], choices=[256, 1024, 4096])
+    parser.add_argument("--tokens", type=int, nargs="+", choices=sorted(GRIDS),
+        help="default: 16, 187, 1024 and the tower's largest image")
+    parser.add_argument("--random", type=int, metavar="SEED")
     parser.add_argument("--native-only", action="store_true")
-    raise SystemExit(run(parser.parse_args()))
+    parser.add_argument("--rehearse", action="store_true")
+    options = parser.parse_args()
+    if (options.library is None) != options.rehearse or options.rehearse and options.native_only:
+        parser.error("give either --library or --rehearse, and a reference to rehearse")
+    raise SystemExit(run(options))
