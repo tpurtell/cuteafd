@@ -431,9 +431,7 @@ def requirements(repo, matrix, scope):
         elif family == 'qwen4':
             programs = {'qwen4'}
         elif family == 'qwen4_moe':
-            programs = {'qwen4moe'}
-            if 'fitq_packages' in entry:
-                programs.add('dense_trellis_k6')
+            programs = {'qwen4moe', 'dense_trellis_k6'}
         elif family == 'qwen3_5':
             programs = {'qwen35' if '9b' in values['MODEL_ID'].lower() else 'qwen38'}
         elif family == 'step5':

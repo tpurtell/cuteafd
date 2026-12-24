@@ -378,25 +378,37 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
                 "muse_glimmer", needs, header, [p for p in programs if p["name"] != name])
 
 
-SINGLE_FAMILY_CONFIGS = {
-    "glm5_flash": "glm53-flash-exl3-k4-mc-mul1-min", "hy4_flash": "hy4-flash-exl3-k4-mc-min",
-    "nemochonk": "nemochonk-nano-mxfp4-min", "muse_glimmer": "muse-glimmer-1.5-30b-fitq2-k6-min"}
+FITQ_CONFIGS = sorted(path.stem for path in (ROOT / "examples/configs").glob("*fitq*.config"))
 
 
-@pytest.mark.parametrize("family", ["qwen4_moe", *SINGLE_FAMILY_CONFIGS])
-def test_a_release_of_one_family_wants_its_int8_decode_programs(tmp_path, monkeypatch, family):
-    """From the release entry to the image check: the entry brings its own family's part of the list, and no other (#1241)."""
+def test_every_fitq_config_says_so_in_its_name():
+    named = {path.stem for path in (ROOT / "examples/configs").glob("*.config") if "fitq" in path.read_text().lower()}
+    assert named == set(FITQ_CONFIGS) and {name.split("-")[0] for name in named} >= {"hy4", "muse", "qwen4"}
+
+
+@pytest.mark.parametrize("config", ["all", "nemochonk-nano-mxfp4-min", *FITQ_CONFIGS])
+def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, monkeypatch, config):
+    """From the release entry to the image check, for every FITQ config named by itself: the entry brings its own
+    family's part of the list, and no other (#1241). `all`: the entries of the full release; GLM Flash has no FITQ
+    config of its own yet, and NemoChonk neither FITQ config nor release entry."""
     release = _load_module("fitq_a8_decode_release_alone", RELEASE_SCOPE)
     dense = _load_module("fitq_a8_alone_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
-    matrix, scope = ROOT / release.DEFAULT_MATRIX, "all"  # Qwen4's FITQ entries are in no narrower scope.
-    if family in SINGLE_FAMILY_CONFIGS:
-        matrix, scope = tmp_path / "matrix.json", "alone"
-        matrix.write_text(json.dumps({"entries": [
-            {"name": scope, "config": f"examples/configs/{SINGLE_FAMILY_CONFIGS[family]}.config"}]}))
+    matrix = ROOT / release.DEFAULT_MATRIX
+    if config != "all":
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+        monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+        matrix = tmp_path / "matrix.json"
+        matrix.write_text(json.dumps({"entries": [{"name": config, "config": f"examples/configs/{config}.config"}]}))
+        if config.startswith("hy4-flash"):  # Its codes come from the package.
+            snapshots = _load_module("fitq_a8_snapshots", ROOT / "scripts/tests/test_wip_aot_scopes.py")
+            snapshots._write_fitq2_snapshot(snapshots._install_hf_cached_snapshot(
+                tmp_path / "hf", "wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw", "a" * 40), family="hy4_flash", routed_codes=("fq2p5", "fq3"))
+    entries = [entry for entry in release.requirements(ROOT, matrix, config)
+               if entry["family"] in release.FITQ_DENSE_A8_DECODE_INVENTORY]
+    found = {entry["family"] for entry in entries}
+    assert found == {"glm5_flash", "hy4_flash", "qwen4_moe"} if config == "all" else len(entries) == 1
     monkeypatch.setattr(release, "check_qwen4_moe_kit", lambda *_: None)
-    name = release.FITQ_DENSE_A8_DECODE_INVENTORY[family]
     needs = release.fitq_dense_int8_decode(ROOT)
-    header, programs = _build_of(dense, (name,), monkeypatch)
     (tmp_path / "share").mkdir()
 
     def check(entry, header, programs):
@@ -404,16 +416,16 @@ def test_a_release_of_one_family_wants_its_int8_decode_programs(tmp_path, monkey
             {"programs": programs, "families": {"dense_trellis_k6": header}}))
         release.check_inventory(tmp_path, "coordinator", [entry], symbols=set())
 
-    entries = [entry for entry in release.requirements(ROOT, matrix, scope)
-               if entry["family"] == family and "dense_trellis_k6" in entry["programs"]]
-    assert len(entries) == (3 if family == "qwen4_moe" else 1)
-    missing = "qwen4moe_shared_act_joined" if family == "qwen4_moe" else next(
-        row["a8_decode_program"] for row in header["row_policies"] if "a8_decode_program" in row)
     for entry in entries:
+        name = release.FITQ_DENSE_A8_DECODE_INVENTORY[entry["family"]]
+        assert "dense_trellis_k6" in entry["programs"], entry["name"]
         assert entry["fitq_dense_int8_decode"] == {name: needs[name]}
+        header, programs = _build_of(dense, (name,), monkeypatch)
+        missing = "qwen4moe_shared_act_joined" if name == "qwen4moe" else next(
+            row["a8_decode_program"] for row in header["row_policies"] if "a8_decode_program" in row)
         # The entry's other packages and programs have their own tests.
-        entry = dict(name=entry["name"], family=family, programs=["dense_trellis_k6"], experts=[], spark_experts=[],
-                     spark_count=0, context_split=False, audio=False, dual=False, qwen4_moe_kit={},
+        entry = dict(name=entry["name"], family=entry["family"], programs=["dense_trellis_k6"], experts=[],
+                     spark_experts=[], spark_count=0, context_split=False, audio=False, dual=False, qwen4_moe_kit={},
                      fitq_dense_int8_decode=entry["fitq_dense_int8_decode"])
         check(entry, header, programs)
         with pytest.raises(ValueError, match=rf"need: {name} \(\d+\)"):
