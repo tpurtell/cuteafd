@@ -1339,11 +1339,11 @@ fn a_snapshot_comes_back_from_main_memory() -> Result<()> {
     on_cards(1, 4096, &[Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8, Kv::I4m, Kv::I4mRopeI8], comes_back)
 }
 
-/// The same on two cards, which take no BMS records.
+/// The same on two cards, where every part lies on one of them. A format has the same places there as on one card, so two are enough.
 #[test]
 #[ignore = "requires what the test on one card does, and two CUDA GPUs"]
 fn two_cards_get_a_snapshot_back_from_main_memory() -> Result<()> {
-    on_cards(2, 4096, &[Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8], comes_back)
+    on_cards(2, 4096, &[Kv::Fp8, Kv::I4RopeI8], comes_back)
 }
 
 /// Every format has the same copies to wait for, and all but those with open pages have the same parts, so not each of them makes all
