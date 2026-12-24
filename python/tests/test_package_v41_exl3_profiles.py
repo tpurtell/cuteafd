@@ -2711,13 +2711,64 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertEqual({tuple(v['tile']) for v in decode}, {(64, 256, 64, 256)},
                                  f'{geometry}: one reduction for every capacity')
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
-        # A code without an INT8 form, a Spark package and another codebook refuse the option.
-        for role, bits, codebook in (('coordinator', (4, 1035), 'fitq'), ('spark', (10325, 10235), 'fitq'),
+        # A code without an INT8 form and another codebook refuse the option.
+        for role, bits, codebook in (('coordinator', (4, 1035), 'fitq'), ('spark', (4, 1035), 'fitq'),
                                      ('coordinator', (3, 4), 'mul1')):
             with self.subTest(refused=(role, bits, codebook)), tempfile.TemporaryDirectory() as root:
                 with self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
                     self.build_fixture(Path(root), role, bits, geometry='qwen4moe', capacities=(1,), codebook=codebook,
                                        fitq_a8_decode=True)
+
+    def test_int8_decode_refuses_mismatched_role_before_export(self):
+        for role, wrong in (('spark', 'fp32'), ('coordinator', 'bf16')):
+            profile, width, experts, topk, _, destinations = package.build_profiles(role, 'qwen4moe')[0]
+            profiles = [(profile, width, experts, topk, wrong, destinations)]
+            for bits in ((10325, 10235), package.FITQ_SLOT_CLASSES['L']):
+                with self.subTest(role=role, bits=bits), tempfile.TemporaryDirectory() as root:
+                    with patch.object(package, 'build_profiles', return_value=profiles), self.assertRaisesRegex(
+                            ValueError, f'INT8 decode for {role} requires'):
+                        self.build_fixture(Path(root), role, bits, geometry='qwen4moe', codebook='fitq',
+                                           fitq_a8_decode=True)
+                    self.caps.require_routed_fitq_a8_decode.assert_not_called()
+
+    def test_slot_int8_decode_support_by_role(self):
+        self.assertFalse(package.fitq_slot_a8_decode('nemochonk_nano', 'H'), 'inventory uses the coordinator')
+        for role in ('spark', 'coordinator'):
+            for geometry in ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f'):
+                for cls, bits in package.FITQ_SLOT_CLASSES.items():
+                    with self.subTest(role=role, geometry=geometry, cls=cls):
+                        allowed = cls != 'X' and (geometry == 'qwen4moe' or role == 'spark' and geometry != 'hy4f')
+                        self.assertEqual(package.supports_a8_decode(geometry, role, bits), allowed)
+
+    def test_spark_int8_decode_adds_native_bf16_siblings_to_every_layout(self):
+        for geometry in ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash'):
+            with self.subTest(geometry=geometry), tempfile.TemporaryDirectory() as root:
+                common = dict(geometry=geometry, capacities=(1, 16, 80, 128, 256), codebook='fitq',
+                              fitq_q_a8=geometry == 'qwen4moe')
+                out, manifest, _, _ = self.build_fixture(Path(root), 'spark', (10325, 10235), fitq_a8_decode=True, **common)
+                package.verify(out)
+                layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
+                decode = [v for v in manifest['variants'] if v['directory'].endswith('-a8-decode')]
+                self.assertEqual({v['directory'] for v in decode},
+                                 {f'{layout}/m{c}-a8-decode' for layout in layouts for c in (1, 16, 64)})
+                for variant in decode:
+                    meta = json.loads((out / variant['directory'] / 'v41_exl3.json').read_text())
+                    self.assertTrue(package.a8_decode_contract(manifest, variant, meta))
+                    self.assertFalse(package.a8_decode_contract({**manifest, 'role': 'coordinator'}, variant, meta))
+                    self.assertEqual(meta.get('activation', 'silu'), package.activation(geometry))
+                    self.assertEqual(meta['swiglu_limit'], package.swiglu_limit(geometry))
+                    for bad in ({'compute': [12, 0]}, {'output_dtype': 'fp32'}):
+                        self.assertFalse(package.a8_decode_contract(manifest, variant, {**meta, **bad}))
+                if len(layouts) > 1:
+                    missing = min(layouts)
+                    manifest['variants'] = [v for v in manifest['variants']
+                                            if v not in decode or v['directory'].split('/')[0] != missing]
+                    (out / 'manifest.json').write_text(json.dumps(manifest))
+                    with self.assertRaisesRegex(ValueError, 'Spark layouts missing FITQ INT8 decode'):
+                        package.verify(out)
+        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
+            self.build_fixture(Path(root), 'spark', (10325, 10235), geometry='qwen4moe', codebook='fitq',
+                               fitq_a8_decode=True, loopback=True)
 
     def test_slot_packages_hold_every_program_of_every_path_and_nothing_else(self):
         """#1053: a slot package needs no other package, and verify refuses one that lacks a program."""
@@ -2733,7 +2784,8 @@ class PackageProfileTests(unittest.TestCase):
                 ('nemochonk_nano', 'coordinator', 'H', None), ('nemochonk_nano', 'spark', 'L', None)):
             gated = geometry in ('qwen4moe', 'glmf', 'hy4f')
             menu = package.FITQ_SLOT_CLASSES[slot_class]
-            for a8_decode in (False, True) if (geometry, role) == ('qwen4moe', 'coordinator') else (False,):
+            decode_supported = geometry == 'qwen4moe' or (role == 'spark' and slot_class != 'X')
+            for a8_decode in (False, True) if decode_supported else (False,):
                 with self.subTest(geometry=geometry, role=role, a8_decode=a8_decode), tempfile.TemporaryDirectory() as root:
                     out, manifest, pairs, _ = self.build_fixture(
                         Path(root), role, menu, geometry=geometry, capacities=capacities, codebook='fitq',
@@ -2881,7 +2933,6 @@ class PackageProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
         for change, message in ((dict(fitq_q_a8=True), '--fitq-q-a8 requires'), (dict(loopback=True), 'slot packages take no'),
-                                (dict(role='spark', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='glmf', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='nemochonk_nano', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='nemochonk_flash', fitq_a8_decode=True), '--fitq-a8-decode requires')):
@@ -3479,7 +3530,7 @@ class PackageProfileTests(unittest.TestCase):
     def test_nemochonk_flash_and_nano_fitq2_packaging_and_fail_closed_pin_guard(self):
         # #993 Phase 3: NemoChonk Flash (1536, 7168, 512, 10) and Nano (768, 4096, 512, 10)
         # ungated clamped_relu2(16.0) FITQ 2.0 packages,
-        # SM120 coordinator A16 & opt-in --fitq-q-a8 broadcast_suh, SM121 Spark A16-only (#31367),
+        # SM120 coordinator A16 & opt-in --fitq-q-a8 broadcast_suh, SM121 Spark A16-only prefill (#31367),
         # m16 canonical decode tile pinning, zero segments, and fail-closed old-pin refusal.
         self.assertEqual(package.GEOMETRIES['nemochonk_flash'], (1536, 7168, 512, 10))
         self.assertEqual(package.GEOMETRIES['nemochonk_nano'], (768, 4096, 512, 10))
@@ -3574,7 +3625,7 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertFalse(meta['fitq_ws_a8'].get('shared_fc1_rotation', False))
             self.assertEqual(package.verify(out)['fitq_abi'], 1)
 
-        # SM121 Spark runs A16 only (cooperative decode + WS A16 prefill, zero -a8 siblings, zero segments),
+        # With INT8 decode off, Spark runs A16 only (cooperative decode + WS A16 prefill, zero -a8 siblings),
         # and refuses --fitq-q-a8 fail-closed (#31367).
         for bits in ((10325, 10235), (4, 1046)):
             with self.subTest(spark_bits=bits), tempfile.TemporaryDirectory() as root:

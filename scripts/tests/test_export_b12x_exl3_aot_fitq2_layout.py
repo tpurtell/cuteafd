@@ -142,6 +142,7 @@ def _setup_exporter(monkeypatch: pytest.MonkeyPatch, sparkinfer_source: Path, co
         "require_routed_fitq",
         "require_routed_fitq_q",
         "require_routed_fitq_q_a8",
+        "require_routed_fitq_a8_decode",
         "require_routed_fitq_q_spark_a8",
         "require_routed_fitq_ws_a8",
         "require_routed_fitq_ws_a8_shared_rotation",
@@ -181,7 +182,8 @@ def _setup_exporter(monkeypatch: pytest.MonkeyPatch, sparkinfer_source: Path, co
         shared_rot = bool(kwargs.get("ws_shared_fc1_rotation", False))
         fitq_q_codes = tuple(FITQ_Q_CODES.get(k) for k in bits) if codebook == "fitq" else (None, None)
 
-        is_fitq_a8 = codebook == "fitq" and activations == "a8"
+        decode = kwargs.get("a8_decode", False)
+        is_fitq_a8 = codebook == "fitq" and activations == "a8" and not decode
         ws_words = 4096
         contract = None
         if is_fitq_a8:
@@ -224,6 +226,7 @@ def _setup_exporter(monkeypatch: pytest.MonkeyPatch, sparkinfer_source: Path, co
             fc2_dtype=kwargs.get("fc2_dtype", "fp16"),
             tier_keys=bits,
             fitq_q_codes=fitq_q_codes,
+            fitq_a8_decode=decode,
             broadcast_suh=broadcast_suh,
             fitq_ws_a8_fused_reduce=is_fitq_a8,
             fitq_ws_a8_in_kernel_finalize=is_fitq_a8 and compute == (12, 1),
@@ -325,6 +328,21 @@ def _make_fake_c6_tree(root: Path, *, has_fitq2_routed: bool) -> Path:
     if has_fitq2_routed:
         (w4a16 / "fitq2_routed.py").write_text("# C6 FITQ 2.0 Option-C routed module\n", encoding="utf-8")
     return tree
+
+
+@pytest.mark.parametrize("compute,output", [((12, 0), "fp32"), ((12, 1), "bf16")])
+def test_paired_int8_decode_replies_match_target(tmp_path, monkeypatch, compute, output):
+    exporter = _setup_exporter(monkeypatch, _make_fake_c6_tree(tmp_path, has_fitq2_routed=True), compute)
+    args = dict(intermediate=3584, experts=512, capacity=64, bits=(10325, 10235), routing="packed",
+                topk=10, hidden=1536, activation="clamped_relu2", swiglu_limit=16.0,
+                codebook="fitq", activations="a8", a8_decode=True)
+    manifest = exporter.export(tmp_path / "paired", **args, output_dtype=output)
+    assert manifest["a8_decode"] and manifest["output_dtype"] == output
+    assert manifest["fitq2_routed_layout"] == "option_c_input_major"
+    assert "fitq_ws_a8" not in manifest
+    assert [obj["label"] for obj in manifest["objects"]] == ["v41_exl3_core", "v41_exl3_sum"]
+    with pytest.raises(ValueError, match="SM120 FP32 or SM121 BF16"):
+        exporter.export(tmp_path / "invalid", **args, output_dtype="fp32" if output == "bf16" else "bf16")
 
 
 def test_c6_option_c_layout_stamped_for_all_glmf_qwen4_and_nemochonk_fitq2_exports(

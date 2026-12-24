@@ -153,10 +153,22 @@ pub fn spark_workspace_bound(
     executions: &SparkExecutions,
     manifests: impl Fn(&[u32]) -> Result<Vec<Value>>,
 ) -> Result<SparkWorkspaceBytes> {
+    spark_program_workspace_bound(geometry, executions, Policy::Exact.into(), manifests)
+}
+
+/// Price the same capacity ladder the remote worker loads, including the m64
+/// INT8 cover and the first prefill program at m256 for 65..=128 rows.
+pub fn spark_program_workspace_bound(
+    geometry: ExpertGeometry,
+    executions: &SparkExecutions,
+    programs: RoutedPrograms,
+    manifests: impl Fn(&[u32]) -> Result<Vec<Value>>,
+) -> Result<SparkWorkspaceBytes> {
+    programs.check_spark_executions(executions)?;
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
     executions
         .workspace_bytes(|extent| -> Result<OwnerBytes> {
-            let caps = row_policy.capacities(extent.capacity as usize)?;
+            let caps = programs.capacities(row_policy, extent.capacity as usize)?;
             let scratch = exl3_workspace_bytes(&manifests(&caps)?, !geometry.exl3_bf16_input(), Exl3Epilogue::Sum)
                 .map_err(|e| anyhow::anyhow!("Spark offline workspace layout: {e}"))?;
             exl3_singleton_owner_bytes(scratch, geometry, extent)
@@ -311,7 +323,7 @@ impl RoutedLayout {
             path.display()
         );
         let tile_order = parse_fitq2_routed_layout(manifest, path)?;
-        if expected_a8 && self.spark {
+        if kernel == SlotKernel::A8Prefill && self.spark {
             ensure!(
                 manifest
                     .pointer("/fitq_ws_a8/shared_fc1_rotation")

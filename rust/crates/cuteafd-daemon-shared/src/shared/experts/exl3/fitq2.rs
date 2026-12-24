@@ -39,6 +39,23 @@ use std::collections::BTreeSet;
 
 pub use cuteafd_loader_placement::formats::fitq2::routed_layout_name;
 
+/// Check the whole backbone on both sides of the Spark selection. Class H's
+/// package menu omits fq5 even when a layer uses it. Paired plans can also
+/// include an empty sibling tier absent from the checkpoint records.
+pub(crate) fn check_spark_decode_tiers(
+    view: &CheckpointView,
+    programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
+    package_tiers: impl IntoIterator<Item = usize>,
+) -> Result<()> {
+    if !programs.decode.routed() {
+        return Ok(());
+    }
+    let mut tiers: BTreeSet<_> = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?
+        .into_values().flatten().collect();
+    tiers.extend(package_tiers);
+    programs.check_decode_tiers(&tiers.into_iter().collect::<Vec<_>>())
+}
+
 fn strip_routed_module_suffix(prefix: &str) -> &str {
     for suffix in [".mlp", ".ffn", ".block_sparse_moe"] {
         if let Some(stem) = prefix.strip_suffix(suffix) {

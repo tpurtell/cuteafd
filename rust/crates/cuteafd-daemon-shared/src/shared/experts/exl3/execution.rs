@@ -7,6 +7,7 @@ pub use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3Workspace
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Exl3Kernel, V41Exl3Routes};
 use serde::Deserialize;
+use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, ffi::c_void, path::{Path, PathBuf}, rc::Rc};
 
@@ -62,32 +63,45 @@ impl Exl3Schedule {
     }
 }
 
-/// Which sibling of each capacity a Spark EXL3 worker runs: the decode schedule
-/// (`--exl3-schedule`, decode capacities 1 and 80) and the routed prefill
-/// activations (`EXL3_PREFILL`, capacities above 128 rows). The two never
-/// name the same capacity.
+/// The Spark rank's resolved EXL3 siblings. INT8 decode replaces 16-bit
+/// decode and its optional GB10 schedule independently of routed prefill.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Exl3Exports {
     pub schedule: Exl3Schedule,
     pub prefill: Exl3Prefill,
+    pub int8_decode: bool,
 }
 
 impl From<Exl3Schedule> for Exl3Exports {
-    fn from(schedule: Exl3Schedule) -> Self { Self { schedule, prefill: Exl3Prefill::A16 } }
+    fn from(schedule: Exl3Schedule) -> Self { Self { schedule, ..Self::default() } }
 }
 
 impl Exl3Exports {
+    pub fn programs(self) -> RoutedPrograms {
+        RoutedPrograms { decode: if self.int8_decode { Policy::Int8 } else { Policy::Exact }, ..self.prefill.into() }
+    }
+
+    pub fn capacities(self, capacity: u32) -> Result<Vec<u32>> {
+        self.programs().capacities(Exl3RowPolicy::active(), capacity as usize)
+    }
+
     /// The export directory a capacity runs.
     pub fn directory(self, root: &Path, capacity: u32) -> PathBuf {
-        if self.prefill.a8(capacity) { self.prefill.directory(root, capacity) }
+        if self.int8_decode { root.join(self.programs().export(capacity)) }
+        else if self.prefill.a8(capacity) { self.prefill.directory(root, capacity) }
         else { self.schedule.directory(root, capacity) }
     }
 
-    pub fn validate(self, row_policy: Exl3RowPolicy) -> Result<()> { self.schedule.validate(row_policy) }
+    pub fn validate(self, row_policy: Exl3RowPolicy) -> Result<()> {
+        ensure!(!self.int8_decode || self.schedule == Exl3Schedule::Default,
+            "Spark INT8 decode cannot use the 16-bit GB10 decode schedule");
+        self.schedule.validate(row_policy)
+    }
 
     /// The package's variant label of a capacity's export.
     fn label(self, capacity: u32) -> Option<&'static str> {
-        if self.prefill.a8(capacity) { Some("a8") }
+        if self.programs().a8_decode(capacity) { Some("a8-decode") }
+        else if self.prefill.a8(capacity) { Some("a8") }
         else { self.schedule.scheduled(capacity).then_some(self.schedule.name()) }
     }
 
@@ -113,10 +127,16 @@ impl Exl3Exports {
         }
         let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
             "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),
-            if self.prefill.a8(capacity) { " (int8 prefill needs this A8 sibling; EXL3_PREFILL=exact keeps A16)" } else { "" }))?;
+            if self.programs().a8_decode(capacity) { " (int8 decode needs the a8-decode sibling; build with --fitq-a8-decode)" }
+            else if self.prefill.a8(capacity) { " (int8 prefill needs this A8 sibling; EXL3_PREFILL=exact keeps A16)" }
+            else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;
-        self.prefill.check_export(capacity, &serde_json::from_slice(&bytes)?)
-            .with_context(|| directory.display().to_string())?;
+        let manifest = serde_json::from_slice(&bytes)?;
+        if self.int8_decode {
+            self.programs().check_export(capacity, &manifest)
+        } else {
+            self.prefill.check_export(capacity, &manifest)
+        }.with_context(|| directory.display().to_string())?;
         let scheduled = self.schedule.scheduled(capacity);
         let package_root = root.parent().context("EXL3 layout directory has no package parent")?;
         let package_path = package_root.join("manifest.json");
@@ -160,8 +180,7 @@ impl Exl3Exports {
 /// the RTX TP2 ranks, the 1-RTX whole layer and the Spark workers share the rule.
 /// `A8` runs the `m<capacity>-a8` siblings of the prefill capacities (above
 /// [`Self::DECODE_ROWS`]): FITQ's fused direct-reduce, or MUL1's programs that keep their
-/// FC2 rows. Decode and verify steps never exceed those rows, so they always run the A16
-/// exports. A lane runs the resolved [`Policy`](cuteafd_loader_placement::plan::fitq_prefill::Policy)
+/// FC2 rows. Decode and verify steps use their own precision. A lane runs the resolved [`Policy`](cuteafd_loader_placement::plan::fitq_prefill::Policy)
 /// its package was priced at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Exl3Prefill {
@@ -4578,8 +4597,8 @@ mod tests {
 
         for (layout_name, expected_width) in [("rtx-tp1", 512usize), ("rtx-tp2", 256usize)] {
             let root = pkg.join(layout_name);
-            let a16 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A16 };
-            let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
+            let a16 = Exl3Exports { int8_decode: false, schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A16 };
+            let a8 = Exl3Exports { int8_decode: false, schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
 
             let mut a16_dirs = Vec::new();
             let mut a8_dirs = Vec::new();

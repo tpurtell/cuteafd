@@ -292,7 +292,7 @@ impl<'a> WarmModules<'a> {
         {
             let residency_refs: Vec<&_> = rank_plan.residencies.iter().collect();
             let row_policy = Exl3RowPolicy::for_geometry(source.geometry);
-            let caps = row_policy.capacities(config.capacity as usize)?;
+            let caps = exports.programs().capacities(row_policy, config.capacity as usize)?;
             let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
             let mut modules = Vec::with_capacity(caps.len());
             for cap in caps {
@@ -317,7 +317,7 @@ impl<'a> WarmModules<'a> {
 
     pub(super) fn warm_exl3(library: &'a NativeLibrary, directory: &std::path::Path, rows: u32,
         exports: crate::shared::experts::exl3::execution::Exl3Exports, format: Exl3InputFormat) -> Result<Self> {
-        let modules = cuteafd_core::Exl3RowPolicy::active().capacities(rows as usize)?
+        let modules = exports.capacities(rows)?
             .into_iter().map(|capacity| {
                 // SAFETY: exports were validated above; no arenas or weights are allocated.
                 unsafe { Exl3Modules::load(library, &exports.directory(directory, capacity), format) }
@@ -365,7 +365,7 @@ impl<'a> WarmModules<'a> {
                 let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook())?;
                 Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
                 config.validate_exl3_residency(catalog, &directory)?;
-                let modules = cuteafd_core::Exl3RowPolicy::active().capacities(config.capacity as usize)?
+                let modules = exports.capacities(config.capacity)?
                     .into_iter().map(|capacity| {
                         // SAFETY: exports were validated above; no arenas or weights are allocated.
                         unsafe { Exl3Modules::load(library,
@@ -685,7 +685,7 @@ mod tests {
             library: lib_dir.join("libnative.so"),
             exl3_aot_dir: None,
             exl3_schedule: Default::default(),
-            fitq_prefill: Default::default(),
+            fitq_programs: Default::default(),
             fp8_package: None,
             snapshot,
             exlr8_manifest: None,
@@ -944,7 +944,7 @@ mod tests {
             library: once0_fixture.module_path().to_path_buf(),
             exl3_aot_dir: None,
             exl3_schedule: Default::default(),
-            fitq_prefill: Default::default(),
+            fitq_programs: Default::default(),
             fp8_package: None,
             snapshot,
             exlr8_manifest: None,

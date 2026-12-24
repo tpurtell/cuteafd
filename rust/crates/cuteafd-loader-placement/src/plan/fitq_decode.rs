@@ -194,7 +194,7 @@ impl fmt::Display for Decode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { show_parts(f, self.core, self.routed) }
 }
 
-/// The programs a launch's routed experts run on the RTX cards: prefill and decode, each resolved.
+/// The programs a launch's routed experts run: prefill and decode, each resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoutedPrograms {
     pub prefill: Policy,
@@ -208,6 +208,33 @@ impl From<Policy> for RoutedPrograms {
     fn from(prefill: Policy) -> Self { Self { prefill, decode: Policy::Exact, c6_decode: false } }
 }
 impl RoutedPrograms {
+    /// Staged weights serve both paths, so either INT8 program needs the A8 checkpoint contract.
+    pub fn staging_policy(self) -> Policy {
+        if self.decode.routed() { Policy::Int8 } else { self.prefill }
+    }
+
+    pub fn check_decode_tiers(self, tiers: &[usize]) -> Result<()> {
+        Decode { core: Policy::Exact, routed: self.decode }.check_tiers(tiers)
+    }
+
+    /// Spark workers bind a single shared ladder for all lanes. Never let a decode
+    /// lane cross onto a prefill program or price an old m80 owner for m64.
+    pub fn check_spark_executions(self, executions: &cuteafd_core::SparkExecutions) -> Result<()> {
+        ensure!(!self.c6_decode, "the C6 slot kernel requires SM120");
+        if self.decode == Policy::Int8 {
+            executions.validate()?;
+            ensure!(executions.decode.iter().all(|lane| lane.capacity <= MAX_ROWS),
+                "Spark INT8 decode and verify lanes stop at {MAX_ROWS} rows");
+            let exports = self.capacities(cuteafd_core::Exl3RowPolicy::Nearest, 4096)?;
+            for extent in executions.owners() {
+                ensure!(exports.iter().find(|&&c| c >= extent.capacity) == Some(&extent.compiled),
+                    "Spark INT8 {:?} owner of {} rows has the wrong covering export m{}",
+                    extent.owner, extent.capacity, extent.compiled);
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a capacity is one of the INT8 decode exports.
     pub fn a8_decode(self, capacity: u32) -> bool { self.decode == Policy::Int8 && capacity <= MAX_ROWS }
 

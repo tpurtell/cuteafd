@@ -2,7 +2,7 @@
 pub mod layers;
 pub mod preweight;
 
-use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
+use cuteafd_loader_placement::plan::{checkpoint::Exlr8Codec, fitq_decode::RoutedPrograms};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, ModelAdmissionResponse, SparkRings};
 use cuteafd_loader_placement::{placement::SparkAssignment, placement::SparkResidentLayout, placement::SparkWorkingSet};
@@ -335,7 +335,7 @@ impl SparkAdmission {
         working: &SparkWorkingSet,
         world: usize,
         model: ModelAdmission,
-        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        programs: impl Into<RoutedPrograms>,
         ranks: &[Fitq2SparkRankInput<'_>],
     ) -> Result<Self> {
         let internal: Vec<Fitq2SparkRankInternal<'_>> = ranks
@@ -346,7 +346,7 @@ impl SparkAdmission {
                 device_budget: r.device_budget,
             })
             .collect();
-        Self::plan_fitq2_impl(view, geometry, working, world, model, prefill, &internal, true)
+        Self::plan_fitq2_impl(view, geometry, working, world, model, programs.into(), &internal, true)
     }
 
     /// Coordinator-side native FITQ 2.0 Spark admission for separated SM120 coordinator builds
@@ -363,7 +363,7 @@ impl SparkAdmission {
         working: &SparkWorkingSet,
         world: usize,
         model: ModelAdmission,
-        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        programs: impl Into<RoutedPrograms>,
         ranks: &[Fitq2RemoteSparkRankInput<'_>],
     ) -> Result<Self> {
         let internal: Vec<Fitq2SparkRankInternal<'_>> = ranks
@@ -374,7 +374,7 @@ impl SparkAdmission {
                 device_budget: r.device_budget,
             })
             .collect();
-        Self::plan_fitq2_impl(view, geometry, working, world, model, prefill, &internal, false)
+        Self::plan_fitq2_impl(view, geometry, working, world, model, programs.into(), &internal, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -384,7 +384,7 @@ impl SparkAdmission {
         working: &SparkWorkingSet,
         world: usize,
         model: ModelAdmission,
-        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        programs: RoutedPrograms,
         ranks: &[Fitq2SparkRankInternal<'_>],
         verify_local_packages: bool,
     ) -> Result<Self> {
@@ -400,15 +400,17 @@ impl SparkAdmission {
             "FITQ 2.0 Spark admission requires original FITQ 2.0 view, got {}",
             view.mode().name()
         );
-        if prefill.routed() {
+        if programs.staging_policy().routed() {
             manifest
                 .a8
                 .require_a8()
-                .context("FITQ 2.0 Spark A8 prefill rejected by checkpoint manifest")?;
+                .context("FITQ 2.0 Spark INT8 rejected by checkpoint manifest")?;
         }
+        fitq2::check_spark_decode_tiers(view, programs,
+            ranks.iter().flat_map(|r| r.plans).flat_map(|p| &p.tiers).map(|t| t.marker as usize))?;
         model.validate(geometry)?;
         let selection = Self::selection(view, geometry, working, world, &model, None, None)?
-            .with_fitq_prefill(prefill);
+            .with_fitq_programs(programs)?;
 
         if working.spark_layers.is_empty() {
             ensure!(
@@ -547,7 +549,7 @@ impl SparkAdmission {
                     ep_groups,
                     rank,
                     package,
-                    prefill,
+                    programs,
                     rank_plan.tile_order,
                     &rank_plan.residencies,
                 )?,
@@ -645,19 +647,19 @@ impl SparkAdmission {
     /// binds the selected rank residencies and admits a worker against its budget.
     pub fn fitq2_tp_workspace(
         model: &ModelAdmission, geometry: ExpertGeometry, world: usize, rank: usize,
-        package: &std::path::Path, prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        package: &std::path::Path, programs: impl Into<RoutedPrograms>,
         order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
         ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world, "invalid FITQ Spark rank");
         model.validate(geometry)?;
-        Self::fitq2_workspace(model, geometry, world, 1, rank, package, prefill, order, &[])
+        Self::fitq2_workspace(model, geometry, world, 1, rank, package, programs.into(), order, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fitq2_workspace(
         model: &ModelAdmission, geometry: ExpertGeometry, routed_tp: usize, ep_groups: usize,
         rank: usize, package: &std::path::Path,
-        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        programs: RoutedPrograms,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
         residencies: &[cuteafd_loader_placement::V41Exl3Residency],
     ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
@@ -691,7 +693,8 @@ impl SparkAdmission {
             "bf16"
         };
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        let exl3_prefill = Exl3Prefill::from(prefill);
+        programs.check_spark_executions(&model.executions)?;
+        let exl3_prefill = Exl3Prefill::from(programs.prefill);
         let hidden = u64::from(geometry.hidden);
         let input_row = if fp8_wire {
             hidden
@@ -709,7 +712,7 @@ impl SparkAdmission {
 
         let mut required_capacities = BTreeSet::new();
         for extent in model.executions.owners() {
-            for cap in row_policy.capacities(extent.capacity as usize)? {
+            for cap in programs.capacities(row_policy, extent.capacity as usize)? {
                 required_capacities.insert(cap);
             }
         }
@@ -733,7 +736,7 @@ impl SparkAdmission {
                 package,
                 Exl3Codebook::FitqF32,
                 cap,
-                prefill,
+                programs,
             )?;
             Exl3Execution::validate_fitq2_manifest(
                 &meta,
@@ -751,7 +754,7 @@ impl SparkAdmission {
                 "FITQ 2.0 Spark rank {rank} m{cap} requires SM121 non-segment {expected_output_dtype}-output Option-C export (got output_dtype={:?})",
                 meta.get("output_dtype")
             );
-            let dir = exl3_prefill.directory(package, cap);
+            let dir = package.join(programs.export(cap));
             if !residency_refs.is_empty() {
                 Exl3Execution::validate_planned_residencies(&dir, &residency_refs, geometry)?;
             }
@@ -763,7 +766,7 @@ impl SparkAdmission {
         let workspace = model
             .executions
             .workspace_bytes(|extent| -> Result<OwnerBytes> {
-                let caps = row_policy.capacities(extent.capacity as usize)?;
+                let caps = programs.capacities(row_policy, extent.capacity as usize)?;
                 let owner_manifests: Vec<serde_json::Value> = caps
                     .iter()
                     .map(|c| {

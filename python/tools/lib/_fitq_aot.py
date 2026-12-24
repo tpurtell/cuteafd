@@ -19,9 +19,11 @@ FITQ_Q_BITS = FITQ_NATIVE_PAIRS
 FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
 # What the engine runs: the geometries with paired routed INT8 decode, and FITQ 2.0's FP32 row scales.
 FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash")
-# Slot-package routed INT8 decode: Qwen4 MoE only (NemoChonk slot-package INT8 decode waits on paired 2x RTX measurements),
-# and the classes whose kernel exists: fq5p5 has no INT8 form.
-FITQ_SLOT_A8_DECODE_GEOMETRIES = ("qwen4moe",)
+# Native compute capability and top-k reply type of both paired and slot decode programs.
+FITQ_A8_DECODE_TARGETS = {"coordinator": ((12, 0), "fp32"), "spark": ((12, 1), "bf16")}
+# SM120 slot decode is Qwen4 MoE only pending paired RTX measurements. SM121
+# supports slots for all paired geometries. Neither has an INT8 form of fq5p5.
+FITQ_SLOT_A8_DECODE_GEOMETRIES = {"coordinator": ("qwen4moe",), "spark": FITQ_A8_DECODE_GEOMETRIES}
 FITQ_SLOT_A8_DECODE_CLASSES = ("L", "M", "H")
 FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
 # Mirror exl3_storage::tier_tag.
@@ -64,9 +66,12 @@ def fitq_slot_classes(geometry):
     return {name: menu for name, menu in FITQ_SLOT_CLASSES.items() if geometry in FITQ_SLOT_CLASS_GEOMETRIES[name]}
 
 
-def fitq_slot_a8_decode(geometry, slot_class):
-    """Whether the packages of this geometry and class can hold the routed INT8 decode."""
-    return geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES and slot_class in FITQ_SLOT_A8_DECODE_CLASSES
+def fitq_slot_a8_decode(geometry, slot_class, *, role="coordinator"):
+    """Whether this role can package routed INT8 decode for the geometry and slot class.
+
+    Release inventory checks call the two-argument coordinator query across build revisions.
+    """
+    return geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES.get(role, ()) and slot_class in FITQ_SLOT_A8_DECODE_CLASSES
 
 
 def fitq_slot_arguments(int8_prefill):

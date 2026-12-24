@@ -117,6 +117,9 @@ def _info_words(output: Path) -> list[int]:
 
 
 @pytest.mark.parametrize("compute,cls,tile,geometry", [
+    ((12, 1), "H", "input_major", dict(hidden=2048, intermediate=128, experts=128, capacity=64, topk=8)),
+    ((12, 1), "L", "input_major", dict(hidden=1536, intermediate=3584, experts=512, capacity=16, topk=10,
+                                       activation="clamped_relu2", swiglu_limit=16.0)),
     ((12, 0), "H", "input_major", dict(hidden=2048, intermediate=512, experts=256, capacity=64, topk=8)),
     ((12, 0), "M", "n64_major", dict(hidden=4096, intermediate=1024, experts=288, capacity=1, topk=8)),
     ((12, 0), "L", "input_major", dict(hidden=1536, intermediate=3584, experts=768, capacity=16, topk=10,
@@ -128,8 +131,9 @@ def test_slot_class_export_records_its_class_and_writes_slot_info_words(
     out = tmp_path / "slots"
     g = dict(geometry)
     manifest = exporter.export_slots(out, g.pop("intermediate"), g.pop("experts"), g.pop("capacity"), cls, "a8_decode",
-                                     output_dtype="fp32", tile_order=tile, **g)
+                                     output_dtype="bf16" if compute == (12, 1) else "fp32", tile_order=tile, **g)
     (call,) = calls
+    assert call["full_rotation_output_dtype"] == manifest["output_dtype"]
     assert "fitq_srow_bytes" not in call
     assert (call["slot_class"], call["route_num_experts"], call["tile_order"],
             call["moe_block_size"]) == (cls, manifest["experts"], tile, 8)
@@ -150,7 +154,8 @@ def test_slot_class_export_records_its_class_and_writes_slot_info_words(
     assert words[:7] == [4, manifest["hidden"], manifest["intermediate"], manifest["experts"],
                          manifest["capacity"], manifest["top_k"], 4]
     assert words[7:11] == [44, 20, len(total["pointer_slots"]), len(total["scalar_slots"])]
-    assert words[11:] == [{"L": 1, "M": 2, "H": 3}[cls], _MASKS[cls], 0 if tile == "input_major" else 1, 1, 4]
+    assert words[11:15] == [{"L": 1, "M": 2, "H": 3}[cls], _MASKS[cls], 0 if tile == "input_major" else 1, 1]
+    assert words[15] == (2 if compute == (12, 1) else 4)
 
 
 @pytest.mark.parametrize("compute,path,capacity,options,compiled", [
@@ -199,8 +204,8 @@ def test_slot_mode_refuses_unknown_classes_orders_prefill_and_old_pins(
         ((512, 256, 8, "X", "a8_decode"), {}, "slot class"),
         ((512, 256, 8, "H", "decode"), {}, "slot path"),
         ((512, 256, 16, "H", "a8_decode"), dict(tile_order="k64"), "tile order"),
-        ((512, 256, 80, "H", "a8_decode"), {}, "INT8 decode requires FP32 output and capacities"),
-        ((512, 256, 16, "H", "a8_decode"), dict(output_dtype="bf16"), "INT8 decode requires FP32 output"),
+        ((512, 256, 80, "H", "a8_decode"), {}, "INT8 decode requires capacities"),
+        ((512, 256, 16, "H", "a8_decode"), dict(output_dtype="bf16"), "INT8 decode requires SM120 FP32"),
         ((512, 4, 16, "H", "a16_decode"), dict(slot_kernel="generic"), "1..128 rows"),
         ((512, 256, 129, "H", "a16_decode"), dict(slot_kernel="generic"), "1..128 rows"),
         ((512, 256, 128, "H", "a16_prefill"), {}, "129..4096 rows"),
@@ -217,9 +222,10 @@ def test_slot_mode_refuses_unknown_classes_orders_prefill_and_old_pins(
         with pytest.raises(ValueError, match="native info version 4"):
             exporter.write_bridge(tmp_path / "z", {**manifest, **bad})
     spark, _ = _slot_exporter(monkeypatch, tmp_path / "spark", (12, 1))
-    for path, kwargs in (("a8_decode", {}), ("a16_decode", dict(slot_kernel="c6"))):
-        with pytest.raises(ValueError, match="SM120 coordinator programs"):
-            spark.export_slots(tmp_path / "w", 512, 256, 16, "L", path, **base, **kwargs)
+    with pytest.raises(ValueError, match="SM121 BF16"):
+        spark.export_slots(tmp_path / "w", 512, 256, 16, "L", "a8_decode", **base)
+    with pytest.raises(ValueError, match="SM120 coordinator programs"):
+        spark.export_slots(tmp_path / "w", 512, 256, 16, "L", "a16_decode", slot_kernel="c6", **base)
     # A pin whose programs take their arguments in another order never reaches a package.
     other, _ = _slot_exporter(monkeypatch, tmp_path / "other", pointers=(*_SLOT_POINTERS[1::-1], *_SLOT_POINTERS[2:]))
     with pytest.raises(ValueError, match="takes other runtime arguments"):

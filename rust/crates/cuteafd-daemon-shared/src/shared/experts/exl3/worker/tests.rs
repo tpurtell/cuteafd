@@ -137,18 +137,155 @@ fn exl3_route_dump_records_match_the_benchmark_format() -> Result<()> {
 }
 
 #[test]
+fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()> {
+    use crate::shared::{experts::rtx::exl3::fitq2::fixture::slot_export_manifest,
+        placement::{SparkAdmission, fitq2_fixture::write_spark_fitq2_package}};
+    use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkExecutions, SparkIngress, SparkRings};
+    use cuteafd_loader_io::formats::{exl3_storage::{FITQ_Q3K2P5, FITQ_Q2K3P5}, fitq2::slots::SlotClass};
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use cuteafd_transport::worker_selection::ModelAdmission;
+
+    let exports = Exl3Exports { int8_decode: true, ..Default::default() };
+    let programs = exports.programs();
+    let caps = exports.capacities(128)?;
+    assert_eq!(caps, [1, 16, 64, 256]);
+    assert!(Exl3Exports { schedule: Exl3Schedule::Gb10, ..exports }.validate(Exl3RowPolicy::GlmFlashK64).is_err());
+    let order = ExpertTileOrder::InputMajor;
+    for (geometry, slots) in [(ExpertGeometry::QWEN4_MOE, true), (ExpertGeometry::NEMOCHONK_FLASH, false)] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("tp2-rank0");
+        if !slots {
+            write_spark_fitq2_package(&root, geometry, 2, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5],
+                order, &caps, "bf16", None, None)?;
+        }
+        let model = ModelAdmission::new(vec![SparkEndpoint { ring_depth: None, capacity: 128,
+            ingress: SparkIngress::Bf16, partial_reply_bytes: None }],
+            SparkRings { max_frame_bytes: 64 << 20, depth: 2, slot_bytes: 2 << 20, alignment: 4096 },
+            SparkExecutions::admit(&[16, 64], 128, 128, 1, &caps)?)?;
+        let quote = || SparkAdmission::fitq2_tp_workspace(&model, geometry, 2, 0, &root, programs, order);
+        assert!(quote().is_err());
+        let mut dirs = vec![];
+        for &cap in &caps {
+            let dir = exports.directory(&root, cap);
+            let doc = if slots {
+                slot_export_manifest(geometry, 2, 1, SlotClass::L, programs.slot_kernel(cap), order, [12, 1], "bf16", cap)
+            } else {
+                let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                    root.join(format!("m{cap}/v41_exl3.json")))?)?;
+                if programs.a8_decode(cap) {
+                    doc["a8_decode"] = true.into();
+                    doc["activations"] = "a8".into();
+                    doc.as_object_mut().unwrap().remove("route_block");
+                }
+                doc
+            };
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
+            exports.check_export(&root, cap)?;
+            dirs.push(dir);
+        }
+        let workspace = quote()?;
+        if slots {
+            use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe, spark_program_workspace_bound};
+            let offline = spark_program_workspace_bound(geometry, &model.executions, programs, |caps| {
+                Ok(caps.iter().map(|&cap| offline_capacity_manifest(geometry, OfflineRecipe::Slots { spark: true },
+                    geometry.intermediate as usize / 2, geometry.experts as usize, cap, false)).collect())
+            })?;
+            assert_eq!(workspace, offline);
+        }
+        let mut device = 0;
+        for extent in model.executions.owners() {
+            let owner = &dirs[..exports.capacities(extent.capacity)?.len()];
+            let bytes = Exl3Workspace::plan(owner, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
+            device += bytes as u64 + u64::from(extent.capacity) * u64::from(geometry.hidden * 2 + geometry.topk * 8);
+        }
+        assert_eq!(workspace.device_bytes, device);
+        assert_eq!(workspace.pinned_bytes, (16 + 64 + 128) * u64::from(geometry.topk * 8));
+        for exact_prefill in [false, true] {
+            let selection = Exl3Selection::Ladder { row_policy: Exl3RowPolicy::Nearest,
+                reduction_plan: Exl3ReductionPlan::new(&dirs)?, exact_prefill };
+            assert!(selection.select(0, 0, caps.iter().map(|&c| c as usize)).is_err());
+            for rows in 1..=128 {
+                let (idx, _) = selection.select(0, rows, caps.iter().map(|&c| c as usize))?;
+                assert_eq!(caps[idx], if exact_prefill || rows > 64 { 256 }
+                    else if rows == 1 { 1 } else if rows <= 16 { 16 } else { 64 });
+            }
+        }
+        let file = dirs[2].join("v41_exl3.json");
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+        doc.as_object_mut().unwrap().remove("a8_decode");
+        std::fs::write(file, serde_json::to_vec(&doc)?)?;
+        assert!(quote().is_err() && exports.check_export(&root, 64).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn spark_int8_decode_and_prefill_check_distinct_slot_contracts_and_package_labels() -> Result<()> {
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
+    use cuteafd_loader_placement::{formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms}, plan::fitq_prefill::Policy};
+    use cuteafd_loader_plan::plan::fitq_bank::RoutedLayout;
+    use serde_json::json;
+
+    let package = tempfile::tempdir()?;
+    let root = package.path().join("tp2-rank0");
+    let exports = Exl3Exports { int8_decode: true, prefill: Policy::Int8.into(), ..Default::default() };
+    let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+    let class = SlotClass::L;
+    let order = ExpertTileOrder::InputMajor;
+    let layout = RoutedLayout { geometry, spark: true, width: geometry.intermediate as usize / 2,
+        experts: geometry.experts as usize, routed: Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false }) };
+    let mut variants = vec![];
+    let mut dirs = vec![];
+    let caps = exports.capacities(128)?;
+    assert!(exports.check_export(&root, 64).unwrap_err().to_string().contains("--fitq-a8-decode"));
+    for &cap in &caps {
+        let (kernel, label) = if cap <= 64 { (SlotKernel::A8Decode, "a8-decode") } else { (SlotKernel::A8Prefill, "a8") };
+        let mut doc = slot_export_manifest(geometry, 2, 1, class, kernel, order, [12, 1], "bf16", cap);
+        let directory = exports.directory(&root, cap);
+        let path = directory.join("v41_exl3.json");
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        assert_eq!(layout.check_manifest(&doc, &path, cap, kernel)?, order);
+        if kernel == SlotKernel::A8Prefill {
+            doc["fitq_ws_a8"]["shared_fc1_rotation"] = false.into();
+            assert!(layout.check_manifest(&doc, &path, cap, kernel).unwrap_err().to_string().contains("shared_fc1_rotation"));
+        } else {
+            assert!(doc.get("fitq_ws_a8").is_none());
+        }
+        variants.push(json!({"directory": directory.strip_prefix(package.path())?, "schedule": label}));
+        dirs.push(directory);
+    }
+    let publish = |variants: &[serde_json::Value]| std::fs::write(package.path().join("manifest.json"),
+        json!({"schema":"cuteafd.exl3-package.v1", "variants":variants}).to_string());
+    publish(&variants)?;
+    for &cap in &caps { exports.check_export(&root, cap)?; }
+    let selection = Exl3Selection::Ladder { row_policy: Exl3RowPolicy::Nearest,
+        reduction_plan: Exl3ReductionPlan::new(&dirs)?, exact_prefill: false };
+    for rows in 65..=128 {
+        let (idx, _) = selection.select(0, rows, caps.iter().map(|&c| c as usize))?;
+        assert!(dirs[idx].ends_with("m256-a8"));
+    }
+    variants[2]["schedule"] = "a8".into();
+    publish(&variants)?;
+    assert!(exports.check_export(&root, 64).unwrap_err().to_string().contains("packaged decode schedule"));
+    Ok(())
+}
+
+#[test]
 fn exl3_worker_capacity_bounds() -> Result<()> {
-    assert_eq!(Exl3Worker::capacities(1)?, vec![1]);
-    assert_eq!(Exl3Worker::capacities(16)?, vec![1, 16, 80]);
-    assert_eq!(Exl3Worker::capacities(40)?, vec![1, 16, 80]);
-    assert_eq!(Exl3Worker::capacities(128)?, vec![1, 16, 80, 128]);
+    assert_eq!(Exl3Exports::default().capacities(1)?, vec![1]);
+    assert_eq!(Exl3Exports::default().capacities(16)?, vec![1, 16, 80]);
+    assert_eq!(Exl3Exports::default().capacities(40)?, vec![1, 16, 80]);
+    assert_eq!(Exl3Exports::default().capacities(128)?, vec![1, 16, 80, 128]);
     assert_eq!(
-        Exl3Worker::capacities(4096)?,
+        Exl3Exports::default().capacities(4096)?,
         vec![1, 16, 80, 128, 256, 1024, 2048, 2752, 4096]
     );
-    assert_eq!(Exl3Worker::capacities(2752)?, vec![1, 16, 80, 128, 256, 1024, 2048, 2752]);
-    assert!(Exl3Worker::capacities(0).is_err());
-    assert!(Exl3Worker::capacities(4097).is_err());
+    assert_eq!(Exl3Exports::default().capacities(2752)?, vec![1, 16, 80, 128, 256, 1024, 2048, 2752]);
+    assert!(Exl3Exports::default().capacities(0).is_err());
+    assert!(Exl3Exports::default().capacities(4097).is_err());
     Ok(())
 }
 
@@ -232,8 +369,8 @@ fn fitq_prefill_runs_the_a8_prefill_siblings_and_refuses_mislabels() -> Result<(
     use cuteafd_loader_placement::plan::fitq_prefill::Policy;
     let package = tempfile::tempdir()?;
     let root = package.path().join("tp2-rank0");
-    let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Policy::Int8.into() };
-    let exact = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Policy::Exact.into() };
+    let a8 = Exl3Exports { int8_decode: false, schedule: Exl3Schedule::Default, prefill: Policy::Int8.into() };
+    let exact = Exl3Exports { int8_decode: false, schedule: Exl3Schedule::Default, prefill: Policy::Exact.into() };
     assert_eq!(exact, Exl3Exports::from(Exl3Schedule::Default));
     let capacities = Exl3RowPolicy::GlmFlashK64.capacities(4096)?;
     assert_eq!(capacities.iter().map(|&c| a8.directory(&root, c).file_name().unwrap().to_str().unwrap().to_owned())
@@ -294,7 +431,7 @@ fn fitq_prefill_runs_the_a8_prefill_siblings_and_refuses_mislabels() -> Result<(
 #[test]
 fn fitq_prefill_binds_packaged_k4_a8_siblings_and_names_absent_ones() -> Result<()> {
     use super::super::execution::{Exl3Exports, Exl3Prefill};
-    let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
+    let a8 = Exl3Exports { int8_decode: false, schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
     let exact = Exl3Exports::from(Exl3Schedule::Default);
     for (tiers, with_a8) in [([4, 1046], true), ([4, 1046], false)] {
         let package = tempfile::tempdir()?;
@@ -361,7 +498,7 @@ fn a8_siblings_refuse_decode_schedules_and_unknown_activation_labels() -> Result
     use super::super::execution::{Exl3Exports, Exl3Prefill};
     let package = tempfile::tempdir()?;
     let root = package.path().join("tp2-rank0");
-    let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
+    let a8 = Exl3Exports { int8_decode: false, schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
     let write = |name: &str, meta: serde_json::Value, recorded: Option<&str>, label: Option<&str>| -> Result<()> {
         let directory = root.join(name);
         std::fs::create_dir_all(&directory)?;
@@ -1265,7 +1402,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
             worker_timing: None,
             executions: Vec::new(),
             segments: None,
-            selection: Exl3Selection::Ladder { row_policy: Exl3RowPolicy::Nearest,
+            selection: Exl3Selection::Ladder { exact_prefill: false, row_policy: Exl3RowPolicy::Nearest,
                 reduction_plan: Exl3ReductionPlan::new(std::slice::from_ref(&m1))? },
             input_format: Exl3InputFormat::Fp8K32,
             capacity: 16,
