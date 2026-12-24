@@ -662,6 +662,13 @@ impl Fixture {
         Ok(())
     }
 
+    /// FP8 linear layers succeed without computing anything, for tests of what surrounds them.
+    pub fn accept_fp8_linear(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: this private fixture export only sets a flag.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_accept_fp8_linear")?(); }
+        Ok(())
+    }
+
     /// Execute `draft_bf16_k{k}_n{n}` launches as real CPU BF16 GEMMs over host memory.
     pub fn execute_bf16_linear(&self, library: &NativeLibrary) -> Result<()> {
         let kernels = self.kernels_lib(library)?;

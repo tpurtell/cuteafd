@@ -2221,10 +2221,12 @@ int cuteafd_v41_hc_mixes_workspace(const uint16_t *residual, const float *projec
     (void)scratch; (void)bytes;
     return cuteafd_v41_hc_mixes(residual, projection, scale, base, pre, post, comb, rows, stream);
 }
+static int accept_fp8_linear;
+void fixture_accept_fp8_linear(void) { accept_fp8_linear = 1; }
 int cuteafd_fp8_w8a16_linear(const void *x, const void *w, const void *s, void *out,
         int f32, int rows, int k, int n, void *scratch, size_t bytes, void *stream) {
     (void)x; (void)w; (void)s; (void)out; (void)f32; (void)rows;
-    (void)k; (void)n; (void)scratch; (void)bytes; (void)stream; return 98;
+    (void)k; (void)n; (void)scratch; (void)bytes; (void)stream; return accept_fp8_linear ? 0 : 98;
 }
 int cuteafd_fp8_linear(const void *x, const void *w, const void *s, void *out,
         int f32, int rows, int k, int n, int mode, void *scratch, size_t bytes, void *stream) {
