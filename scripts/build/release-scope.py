@@ -806,18 +806,28 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
     """A build of this family alone: all that INT8 decode needs, and complete programs for all that the build lists."""
     prefix = FITQ_DENSE_A8_DECODE_INVENTORY[family]
     require(dense.get('fitq_abi') == 1, 'PROGRAMS.json FITQ ABI mismatch')
-    check_fitq_dense_int8_decode(needs, dense, programs, (prefix,))
     names = {p.get('name') for p in programs if p.get('family') == 'dense_trellis_k6' and isinstance(p.get('name'), str)}
-    # A build can list codes on request that `needs` doesn't have (fq4p5, fq5, fq5p5).
-    for stack in dense.get('a8_decode_stacks', []):
-        require(not stack['core_program'].startswith(f'trellis_{prefix}_')
-                or all('dense_trellis_k6_' + stack[key] in names for key in ('input_program', 'core_program', 'output_program')),
-                f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
+    stacks = [stack for stack in dense.get('a8_decode_stacks', []) if stack['core_program'].startswith(f'trellis_{prefix}_')]
     policies = [row for row in dense.get('row_policies', [])
                 if row.get('shape', '').startswith(prefix + '_')
                 and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
                 and not row.get('shape', '').startswith('hy4f_kv_b_')  # decoded while loading
                 and str(row.get('codebook', '')).startswith('fitq_')]
+    # `needs` leaves out the codes that a build has on request (fq4, fq4p5, fq5, fq5p5). The exporter makes such a code
+    # for every fq6 matrix and stack of the family, or for none.
+    need, fq6 = needs[prefix], [6, 'fitq_q4k6']
+    codes = {(stack['bits'], stack['codebook']) for stack in stacks} | {(row.get('bits', 6), row['codebook']) for row in policies}
+    extra = sorted(codes - {tuple(matrix[3:]) for matrix in need['matrices']})
+    matrices = need['matrices'] + [[*matrix[:3], *code] for code in extra for matrix in need['matrices'] if matrix[3:] == fq6]
+    # Every matrix of a listed stack also runs alone; the engine stacks matrices of side 1 only.
+    alone = [[stack['input_features'], width, 1, stack['bits'], stack['codebook']] for stack in stacks for width in stack['output_widths']]
+    matrices += [matrix for matrix in alone if matrix not in matrices]
+    check_fitq_dense_int8_decode({prefix: dict(
+        need, matrices=matrices, stacks=need['stacks'] + [[*stack[:2], *code] for code in extra for stack in need['stacks'] if stack[2:] == fq6],
+    )}, dense, programs, (prefix,))
+    for stack in stacks:
+        require(all('dense_trellis_k6_' + stack[key] in names for key in ('input_program', 'core_program', 'output_program')),
+                f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
     for row in policies:
         require(all(row.get(key) and 'dense_trellis_k6_' + row[key] in names for key in ('a8_decode_input', 'a8_decode_program')),
                 f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')

@@ -250,12 +250,15 @@ def test_release_scope_verifies_published_routed_fitq_a8_decode_variants():
     release.check_default_fitq_routed_a8_decode("exl3-nemochonk_nano-slotL-fitq", slot_meta, ["rtx-tp1"])
 
 
-def _build_of(dense, families, monkeypatch):
-    """The dense part of the PROGRAMS.json that the exporter's work list gives for these families; nothing is compiled."""
+def _build_of(dense, families, monkeypatch, codes=()):
+    """The dense part of the PROGRAMS.json that the exporter's work list gives for these families, with the codes on
+    request; nothing is compiled."""
     for name in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
         monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
     header = {"architectures": list(families), "row_policies": dense.row_policies(families), "fitq_abi": 1}
     work = []
+    if codes:
+        dense.add_fitq_extra_codes(work, header, families, codes)
     dense.add_fitq_a8_decode(work, header, families)
     names = {item[1] for item in work} | {row["output_program"] for row in header["row_policies"]}
     return header, [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in sorted(names)]
@@ -422,15 +425,63 @@ def test_a_release_of_one_family_wants_its_int8_decode_programs(tmp_path, monkey
             check(entry, {**header, "fitq_abi": 0}, programs)
         with pytest.raises(ValueError, match="'fitq_dense_int8_decode'$"):
             check({key: value for key, value in entry.items() if key != "fitq_dense_int8_decode"}, header, programs)
-        # A code beyond the list: what the build names, it has.
-        row = next(row for row in header["row_policies"] if "a8_decode_program" in row and row["shape"].startswith(name + "_"))
-        extra = {**row, "bits": 5, "codebook": "fitq_t4", "a8_decode_program": "not_there"}
-        with pytest.raises(ValueError, match=f"missing {name} FITQ dense INT8 decode programs"):
-            check(entry, {**header, "row_policies": [*header["row_policies"], extra]}, programs)
-        for stack in header["a8_decode_stacks"][:1]:
-            stacks = [*header["a8_decode_stacks"], {**stack, "bits": 5, "codebook": "fitq_t4", "output_program": "not_there"}]
-            with pytest.raises(ValueError, match=f"missing {name} FITQ dense INT8 decode programs"):
-                check(entry, {**header, "a8_decode_stacks": stacks}, programs)
+
+
+@pytest.mark.parametrize("name", ["glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer"])
+@pytest.mark.parametrize("codes", [("fq5",), ("fq4", "fq4p5", "fq5", "fq5p5")], ids=["fq5", "all"])
+def test_a_build_with_codes_on_request_has_them_for_every_matrix_and_stack(monkeypatch, name, codes):
+    """Removes each INT8 decode program, each matrix and each stack of the build, one at a time (#1241)."""
+    release = _load_module("fitq_a8_decode_release_codes", RELEASE_SCOPE)
+    dense = _load_module("fitq_a8_codes_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    if name not in dense.FITQ_EXTRA_FAMILIES:  # Has none of these codes today; the same rule would hold.
+        assert dense.FITQ_EXTRA_FAMILIES == ("hy4f", "glmf")
+        monkeypatch.setattr(dense, "FITQ_EXTRA_FAMILIES", (name,))
+    family = next(family for family, short in release.FITQ_DENSE_A8_DECODE_INVENTORY.items() if short == name)
+    needs = {name: release.fitq_dense_int8_decode(ROOT)[name]}
+    header, programs = _build_of(dense, (name,), monkeypatch, codes)
+    rows, stacks = header["row_policies"], header["a8_decode_stacks"]
+    int8 = [row for row in rows if "a8_decode_program" in row]
+    books = {dense.FITQ_EXTRA_CODES[code] for code in codes}
+    fq6 = sum(matrix[3] == 6 for matrix in needs[name]["matrices"])
+    assert sum((row["codebook"], row.get("bits", 6)) in books for row in int8) == fq6 * len(codes)
+    assert sum((stack["codebook"], stack["bits"]) in books for stack in stacks) == len(
+        dense.A8_DECODE_STACKS.get(name, ())) * len(codes)
+
+    def check(header, programs):
+        release.check_default_fitq_dense_a8_decode(family, needs, header, programs)
+
+    def refused(header, programs):
+        with pytest.raises(ValueError, match=f"its families need: {name} |missing {name} FITQ dense INT8 decode programs"):
+            check(header, programs)
+
+    check(header, programs)
+    for program in {row[key] for row in int8 for key in ("a8_decode_input", "a8_decode_program")} | {
+            stack[key] for stack in stacks for key in ("input_program", "core_program", "output_program")}:
+        refused(header, [p for p in programs if p["name"] != "dense_trellis_k6_" + program])
+    for row in int8:
+        refused({**header, "row_policies": [other for other in rows if other is not row]}, programs)
+        # The matrix is there, but without its INT8 programs.
+        bare = {key: value for key, value in row.items() if not key.startswith("a8_decode_")}
+        refused({**header, "row_policies": [bare if other is row else other for other in rows]}, programs)
+        # Under another family's name, it counts: families share equal matrices.
+        check({**header, "row_policies": [{**row, "shape": "other_x"} if other is row else other for other in rows]}, programs)
+    for stack in stacks:
+        refused({**header, "a8_decode_stacks": [other for other in stacks if other is not stack]}, programs)
+    # A stack that the list doesn't know: each of its matrices still has to run alone.
+    for stack in stacks[:1]:
+        other = {**stack, "output_widths": [*stack["output_widths"][:-1], 128]}
+        refused({**header, "a8_decode_stacks": [*stacks, other]}, programs)
+        # And all its programs have to be there, like those of a matrix of a size that the list doesn't know.
+        other = {**stack, "output_widths": stack["output_widths"][:1]}
+        check({**header, "a8_decode_stacks": [*stacks, other]}, programs)
+        for key in ("input_program", "core_program", "output_program"):
+            value = f"trellis_{name}_not_there"
+            refused({**header, "a8_decode_stacks": [*stacks, {**other, key: value}]}, programs)
+    row = next(row for row in int8 if row["shape"].startswith(name + "_"))
+    other = {**row, "output_features": 128}
+    check({**header, "row_policies": [*rows, other]}, programs)
+    for key in ("a8_decode_input", "a8_decode_program"):
+        refused({**header, "row_policies": [*rows, {**other, key: "not_there"}]}, programs)
 
 
 def test_release_requirements_carry_the_int8_decode_programs_of_every_family(tmp_path):
