@@ -2,12 +2,15 @@
 
 Every step hands its result to the next one as the engine does, across the cards: scored top-k, merge of the
 candidates, index rows of both banks, half heads, combine; in prefill the gathers of the other card's pages and the
-attention of a card's own heads. The references are calculated from the stored records in FP64.
+attention of a card's own heads. The references are calculated from the stored records in FP64. Every program also has to
+give the same bits on both cards from the same input. A failed case is reported and the others still run; a program that
+cannot be launched ends the test.
 Usage: glm54_two_cards_selftest.py --kernels libcuteafd_kernels.so --manifest PROGRAMS.json
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import json
 import math
@@ -25,7 +28,7 @@ FORMATS = {"fp8": "", "bf16": "_kvbf16", "i8:bf16": "_kvi8", "i8:i8": "_kvi8_i8"
            "i4m:bf16": "_kvi4m", "i4m:i8": "_kvi4m_i8"}
 HEADS, HALF, K, WIDE, WINDOW, SCALE = 64, 32, 2048, 2176, 128, 0.0625
 HIDDEN, INDEX_HEADS, SPLITS = 6144, 32, 12
-MISTAKES = ("scored", "merge", "heads", "combine", "live", "gather", "prefill", "boundary")
+MISTAKES = ("scored", "merge", "heads", "combine", "live", "gather", "prefill", "cards", "boundary")
 
 
 class Library:
@@ -43,9 +46,11 @@ class Library:
         for i in range(self.lib.cuteafd_kernels_program_count()):
             info = Info()
             assert self.lib.cuteafd_kernels_program_info(i, ctypes.byref(info)) == 0
-            self.at[info.name.decode()] = i
+            self.at[info.name.decode()] = i, info.pointers
         self.specs = {p["name"]: p for p in json.loads(Path(manifest).read_text())["programs"]}
-        self.ran, self.names, self.loaded = set(), set(), set()
+        for name, spec in self.specs.items():
+            assert name in self.at and self.at[name][1] == len(spec["pointers"]), f"{name}: the library and its manifest differ"
+        self.names, self.loaded = set(), set()
 
     def device(self, gpu):
         return f"cuda:{gpu}"
@@ -55,18 +60,22 @@ class Library:
             torch.cuda.synchronize(gpu)
 
     def spec(self, gpu, name):
+        """The program's manifest entry and scratch sizes on this card. The library has one entry per name and picks the
+        variant for the card's core count itself; only the scratch sizes depend on it here."""
         spec = self.specs[name]
         if "card_plans" not in spec:
-            return name, spec, spec["scratch_bytes_at_capacity"]
-        cores = torch.cuda.get_device_properties(gpu).multi_processor_count
-        plan, = [plan for plan in spec["card_plans"] if plan["sm_count"] == cores]
-        return plan["label"], spec, plan["scratch_bytes_at_capacity"]
+            return spec, spec["scratch_bytes_at_capacity"]
+        plan, = [plan for plan in spec["card_plans"] if plan["sm_count"] == self.cores(gpu)]
+        return spec, plan["scratch_bytes_at_capacity"]
+
+    def cores(self, gpu):
+        return torch.cuda.get_device_properties(gpu).multi_processor_count
 
     def scratch(self, gpu, name):
-        return self.spec(gpu, name)[2]["scratch"]
+        return self.spec(gpu, name)[1]["scratch"]
 
     def launch(self, gpu, name, operands, scalars):
-        label, spec, _ = self.spec(gpu, name)
+        spec, _ = self.spec(gpu, name)
         assert list(operands) == [p["name"] for p in spec["pointers"]], (name, list(operands))
         assert len(scalars) == len(spec["scalars"]), name
         types = {"float8_e4m3fn": torch.float8_e4m3fn, "bfloat16": torch.bfloat16, "float32": torch.float32,
@@ -74,17 +83,19 @@ class Library:
         for p in spec["pointers"]:
             value = operands[p["name"]]
             assert value is None or (value.dtype == types[p["dtype"]] and value.is_contiguous()), (name, p["name"])
+        self.call(gpu, name, self.at[name][0], operands, scalars)
+        self.names.add(name)
+
+    def call(self, gpu, name, at, operands, scalars):
         pointers = (ctypes.c_void_p * len(operands))(*(None if v is None else v.data_ptr() for v in operands.values()))
         values = (ctypes.c_uint64 * len(scalars))(*(s & (2 ** 64 - 1) for s in scalars))
         with torch.cuda.device(gpu):
-            if (gpu, label) not in self.loaded:
-                assert self.lib.cuteafd_kernels_program_load(self.at[label]) == 0, label
-                self.loaded.add((gpu, label))
-            status = self.lib.cuteafd_kernels_program_launch(self.at[label], pointers, values,
-                                                             torch.cuda.current_stream().cuda_stream)
-        assert status == 0, (label, status)
-        self.ran.add(label)
-        self.names.add(name)
+            status = 0 if (gpu, name) in self.loaded else self.lib.cuteafd_kernels_program_load(at)
+            self.loaded.add((gpu, name))
+            status = status or self.lib.cuteafd_kernels_program_launch(at, pointers, values,
+                                                                       torch.cuda.current_stream().cuda_stream)
+        if status:
+            raise RuntimeError(f"{name} on card {gpu}: status {status}")
 
 
 def error(got, want):
@@ -94,8 +105,9 @@ def error(got, want):
 class Case:
     """One sequence of ``pages`` pages, alternating between the cards, in both banks; ``rows`` decode rows on it."""
 
-    def __init__(self, lib, *, pages=100, rows=128, unit=256, high=2 ** 31 // 23616 + 3, plant=""):
+    def __init__(self, lib, *, pages=100, rows=128, unit=1024, high=2 ** 31 // 23616 + 3, plant=""):
         self.lib, self.pages, self.rows, self.unit, self.plant = lib, pages, rows, unit, plant
+        self.failed = []
         self.gen = gen = torch.Generator().manual_seed(1202)
         self.count = pages * 64
         # Slots of the KV and the index pool of each card; bank A's and bank B's pages lie scattered in the same pools.
@@ -121,8 +133,19 @@ class Case:
         self.banks = [(base + torch.randn(self.count, 576, generator=gen) * 0.25).bfloat16() for _ in (0, 1)]
         self.q = ((torch.randn(rows, HEADS, 576, generator=gen) + lean * 0.5) * 0.3).bfloat16()
 
+    @contextmanager
+    def part(self, what):
+        """One comparison: a failure is reported and the test goes on, except with a planted mistake."""
+        try:
+            yield
+        except AssertionError as found:
+            if self.plant:
+                raise
+            print(f"FAILED {what}: {found}", flush=True)
+            self.failed.append(what)
+
     def put(self, gpu, tensor):
-        return tensor.to(self.lib.device(gpu))
+        return tensor.to(self.lib.device(gpu)).contiguous()
 
     def full(self, gpu, shape, value, dtype):
         return torch.full(shape, value, dtype=dtype, device=self.lib.device(gpu))
@@ -261,6 +284,14 @@ class Case:
                     self.lib.sync()
                     same(ops["out"][:few], parts[gpu, half][0][:few], f"{name} at {few} rows")
                     same(ops["lse"][:few], parts[gpu, half][1][:few], f"{name} at {few} rows")
+                other = 1 - gpu
+                ops = {k: None if v is None else self.put(other, self.pools[gpu] if k == "cache" else v) for k, v in ops.items()}
+                ops["out"].fill_(7), ops["lse"].fill_(7)
+                self.lib.launch(other, name, ops, (rows,))
+                self.lib.sync()
+                with self.part(f"{name}, card {gpu}'s pages on both cards"):
+                    for what, want in zip(("out", "lse"), parts[gpu, half]):
+                        same(ops[what][:rows], want, what)
         halves = []
         for half in (0, 1):  # card 0 owns the first 32 heads, and gets the other card's part of them
             source = 1 - half if self.plant == "heads" else half
@@ -271,6 +302,12 @@ class Case:
             ops = dict(o0=pad(o0), l0=pad(l0), o1=pad(o1), l1=pad(l1), sink=None, out=self.full(half, (rows + 3, HALF, 512), 7, torch.bfloat16))
             self.twin(half, "glm54_lse_combine2", ops, (rows + 3,), rows, ("out",))
             halves.append(ops["out"][:rows].cpu())
+            ops = {k: None if v is None else self.put(1 - half, v) for k, v in ops.items()}
+            ops["out"].fill_(7)
+            self.lib.launch(1 - half, "glm54_lse_combine2", ops, (rows,))
+            self.lib.sync()
+            with self.part(f"glm54_lse_combine2 {kv} on both cards"):
+                same(ops["out"][:rows], halves[-1], "out")
         got, positions = torch.cat(halves, 1), positions[:rows]
         want = self.attended(self.q, positions, self.picks, both)
         self.judge(f"decode {kv} m{m} {'both banks' if both else 'one bank'}", got, want, self.one_card(kv, m, rows, both, "decode"),
@@ -322,7 +359,7 @@ class Case:
         q = ((torch.randn(rows, HEADS, 576, generator=gen)) * 0.3).bfloat16()
         self.prefill_rows = q, positions, picks
         near = torch.arange((first - WINDOW + 1) // 64 // 2 * 2, self.pages)  # the ring's pages, from an even one on
-        parts = {False: [], True: []}
+        parts, chosen = {}, []
         for gpu in (0, 1):
             keys = torch.randint(0, 256, (self.pages, 8448), generator=gen, dtype=torch.uint8)
             got = self.full(gpu, keys.shape, 0xCD, torch.uint8)
@@ -339,10 +376,11 @@ class Case:
                     self.lib.launch(gpu, f"glm54_paged_staging_gather_kv{tag}", ops, (len(table) * 64, 2, place))
             self.lib.sync()
             if self.plant != "prefill":
-                same(got.cpu(), keys, f"card {gpu}'s copy of the index pages")
-                same(staged[:self.pages].cpu(), self.raw[0], f"card {gpu}'s copy of bank A")
-                same(staged[self.pages:self.pages + len(near)].cpu(), self.raw[1][near], f"card {gpu}'s copy of the window")
-                assert (staged[self.pages + len(near):] == 0xFF).all(), "a gather writes behind its pages"
+                with self.part(f"prefill {kv}: pages gathered on card {gpu}"):
+                    same(got, keys, "index pages")
+                    same(staged[:self.pages], self.raw[0], "bank A")
+                    same(staged[self.pages:self.pages + len(near)], self.raw[1][near], "window")
+                    assert (staged[self.pages + len(near):] == 0xFF).all(), "a gather writes behind its pages"
             topk = torch.stack(picks).int()
             ring = torch.empty(len(near), dtype=torch.int32)
             ring[near % len(near)] = (torch.arange(len(near)) + self.pages).int()
@@ -350,18 +388,37 @@ class Case:
                        window_pages=self.put(gpu, ring), indices=self.full(gpu, (rows, WIDE), 7, torch.int32),
                        lengths=self.full(gpu, (rows,), 7, torch.int32))
             self.lib.launch(gpu, "glm54_loop_indices", ops, (rows, len(near), 0))
+            chosen.append((ops["indices"], ops["lengths"]))
             for both, slots, lengths in ((False, ops["topk"], ops["topk_lengths"]), (True, ops["indices"], ops["lengths"])):
                 name = f"glm54_tp2_{'loop_' if both else ''}sparse_mla_prefill{tag}_m4096"
-                run = dict(zip([p["name"] for p in self.lib.specs[name]["pointers"]],
-                               (self.put(gpu, q[:, gpu * HALF:(gpu + 1) * HALF].contiguous()), staged, slots, lengths,
-                                self.full(gpu, (rows, HALF, 512), 7, torch.bfloat16),
-                                self.full(gpu, (self.lib.scratch(gpu, name),), 255, torch.uint8))))
-                self.lib.launch(gpu, name, run, (rows,))
-                self.lib.sync()
-                parts[both].append(run[list(run)[4]].cpu())
-        for both, halves in parts.items():
-            self.judge(f"prefill {kv} {'both banks' if both else 'one bank'}", torch.cat(halves, 1),
-                       self.attended(q, positions, picks, both), self.one_card(kv, 4096, rows, both, "prefill"), 0.0)
+                for half in (0, 1):  # a card's own heads are half ``gpu``; the other half is for the comparison of the cards
+                    heads = self.put(gpu, q[:, half * HALF:(half + 1) * HALF].contiguous())
+                    if self.plant == "cards" and gpu:
+                        heads[5, 3] = 0
+                    run = dict(zip([p["name"] for p in self.lib.specs[name]["pointers"]],
+                                   (heads, staged, slots, lengths, self.full(gpu, (rows, HALF, 512), 7, torch.bfloat16),
+                                    self.full(gpu, (self.lib.scratch(gpu, name),), 255, torch.uint8))))
+                    out = run[list(run)[4]]
+                    self.lib.launch(gpu, name, run, (rows,))
+                    self.lib.sync()
+                    parts[both, gpu, half] = out.cpu()
+                    out.fill_(7)
+                    self.lib.launch(gpu, name, run, (rows,))
+                    self.lib.sync()
+                    with self.part(f"{name}, heads {half * HALF} on, twice on card {gpu}"):
+                        same(out, parts[both, gpu, half], "out")
+        with self.part(f"prefill {kv}: index rows on both cards"):
+            for what, a, b in zip(("indices", "lengths"), *chosen):
+                same(a, b, what)
+        for both in (False, True):
+            what = f"prefill {kv} {'both banks' if both else 'one bank'}"
+            for half in (0, 1):
+                with self.part(f"{what}: heads {half * HALF} on, on both cards"):
+                    same(parts[both, 0, half], parts[both, 1, half], "out")
+                    print(f"{what}: heads {half * HALF} on, same bits on both cards", flush=True)
+            with self.part(what):
+                self.judge(what, torch.cat([parts[both, gpu, gpu] for gpu in (0, 1)], 1), self.attended(q, positions, picks, both),
+                           self.one_card(kv, 4096, rows, both, "prefill"), 0.0)
 
     # ------------------------------------------------------------------------------------------------ one card
 
@@ -374,20 +431,21 @@ class Case:
                     gate_b=torch.tensor([-0.4], dtype=torch.bfloat16))
         want = ref.blend(ref.merge_residual(host["residual"], host["delta0"], host["delta1"], 2, True), host["cycle_input"], host["beta"])
         got = {}
-        for suffix, count in (("", live), ("_live", rows)):
-            ops = {k: self.put(0, v.clone()) for k, v in host.items()}
+        for gpu, suffix, count in ((0, "", live), (0, "_live", rows), (1, "", live), (1, "_live", rows)):
+            ops = {k: self.put(gpu, v.clone()) for k, v in host.items()}
             if suffix:
-                ops["live_rows_ptr"] = self.full(0, (1,), live, torch.int32)
-            self.lib.launch(0, f"glm54_loop_boundary_head_split{suffix}", ops, (count, 1 if self.plant == "boundary" else 2, 1))
+                ops["live_rows_ptr"] = self.full(gpu, (1,), live, torch.int32)
+            self.lib.launch(gpu, f"glm54_loop_boundary_head_split{suffix}", ops, (count, 1 if self.plant == "boundary" else 2, 1))
             self.lib.sync()
             for name in ("residual", "cycle_input"):
                 same(ops[name][:live].cpu().float(), want[:live], f"boundary{suffix} {name}")
             for name in ("residual", "cycle_input", "beta"):
                 same(ops[name][live:].cpu(), host[name][live:], f"boundary{suffix} {name} behind the live rows")
-            got[suffix] = ops["beta"][:live].cpu()
-        same(got[""], got["_live"], "gate values")
+            got[gpu, suffix] = ops["beta"][:live].cpu()
+        for key, value in got.items():
+            same(value, got[0, ""], f"gate values of card {key[0]}{key[1]}")
         near = ref.beta_candidates(ref.gate_logit(want[:live], host["gate_w"], host["gate_b"]))
-        assert (near == got[""]).any(0).all(), "gate values are more than one step off"
+        assert (near == got[0, ""]).any(0).all(), "gate values are more than one step off"
 
 
 def best(scores):
@@ -407,26 +465,37 @@ def same(got, want, what):
 
 def run(lib, formats, mistakes=MISTAKES, **size):
     case = Case(lib, **size)
-    case.boundary()
+    for kv in formats:
+        case.load(kv)
+        case.prefill(kv)
+    with case.part("loop boundary"):
+        case.boundary()
     topk = {}
     for m, rows in ((64, 41), (128, 101)):
-        topk[m] = case.topk(m, rows)
-    print("index: scored top-k and merge exact on both cards", flush=True)
+        with case.part(f"index, m{m}"):
+            topk[m] = case.topk(m, rows)
+            print(f"index m{m}: scored top-k and merge exact on both cards", flush=True)
     for kv in formats:
         case.load(kv)
         for both in (False, True):
-            got = {m: case.decode(kv, m, rows, topk[m], both) for m, rows in ((64, 41), (128, 101))
-                   if m == 64 or not kv.startswith("i4m")}
-            if 128 in got:
-                same(got[128][:41], got[64], f"{kv}: the 128-row programs on the first 41 rows")
-        case.prefill(kv)
-    ran = set(lib.ran)
+            got = {}
+            for m, rows in ((64, 41), (128, 101)):
+                if m in topk and (m == 64 or not kv.startswith("i4m")):
+                    with case.part(f"decode {kv} m{m} {'both banks' if both else 'one bank'}"):
+                        got[m] = case.decode(kv, m, rows, topk[m], both)
+            if len(got) == 2:
+                with case.part(f"decode {kv}: the 128-row programs on the first 41 rows"):
+                    same(got[128][:41], got[64], "out")
     if set(formats) == set(FORMATS):
         # What only two cards run, and the one-card decode that no other test has launched from the library.
         wanted = {name for name, spec in lib.specs.items() if spec["family"].startswith("glm54") and re.search(
             r"_partial_|_scored_|candidate_merge|lse_combine|staging_gather|tp2_.*sparse_mla|sparse_mla_decode|head_split", name)
             and "norm" not in name}
-        assert wanted <= lib.names, f"not launched: {sorted(wanted - lib.names)}"
+        with case.part("every two-card program launched"):
+            assert wanted <= lib.names, f"missing: {sorted(wanted - lib.names)}"
+    names = sorted(lib.names)
+    if case.failed:
+        raise SystemExit(f"{len(case.failed)} cases failed:\n" + "\n".join(case.failed))
     case.load("bf16")
     for mistake in mistakes:
         case.plant = mistake
@@ -435,7 +504,7 @@ def run(lib, formats, mistakes=MISTAKES, **size):
                 case.boundary()
             elif mistake in ("scored", "merge", "live"):
                 case.topk(64, 41)
-            elif mistake in ("gather", "prefill"):
+            elif mistake in ("gather", "prefill", "cards"):
                 case.prefill("bf16")
             else:
                 case.decode("bf16", 64, 41, topk[64], True)
@@ -443,7 +512,7 @@ def run(lib, formats, mistakes=MISTAKES, **size):
             print(f"planted mistake {mistake!r} found: {found}", flush=True)
         else:
             raise SystemExit(f"planted mistake {mistake!r} was not noticed")
-    print(f"{len(ran)} exported programs ran:\n" + "\n".join(sorted(ran)))
+    print(f"{len(names)} exported programs ran:\n" + "\n".join(names))
 
 
 def main():
