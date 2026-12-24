@@ -15,6 +15,8 @@
 #   check-layers single layers on the same inputs, looped ones included: tiles against the untiled code, planted
 #             mistakes, bits that must not change, and the reply sizes of the pilot's layers; into OUT-layers
 #   loop-probe the first looped layer in both passes, into OUT-loop-probe; after a pilot, the full run's estimate
+#   route-check a failed prefix proof's short text again: ours, the untiled code, and that code with our experts;
+#             a tipped choice or a fault (route_check.py); into OUT-route-check
 #   layers    the panel's layers and their reply sizes (replies.py), without the prefix qualification
 #   prefix    the prefix qualification alone; it cannot be resumed
 #   golden    prefix qualification if it is still missing, then the panel
@@ -95,6 +97,12 @@ case "$MODE" in
     O="/out/$(basename "$OUT")"
     CMD=(python3 python/reference/families/glm54/check_layers.py --snapshot "$SNAP" --windows /windows.json --pilot "$O"
       --out "$O-layers" --texts ${TAPS//,/ } --gpu-memory-gib 76) ;;
+  route-check)
+    TAPS=""; panel
+    PROOF=("$OUT"/prefix-gate-*/input.json); [[ ${#PROOF[@]} == 1 && -f "${PROOF[0]}" ]] || { echo "no single failed proof in $OUT" >&2; exit 2; }
+    O="/out/$(basename "$OUT")"
+    CMD=(python3 python/reference/families/glm54/route_check.py --snapshot "$SNAP" --proof "$O/$(basename "$(dirname "${PROOF[0]}")")"
+      --out "$O-route-check" --gpu-memory-gib 76) ;;
   loop-probe) TAPS=""; panel --loop-probe ;;
   layers|prefix|golden)
     GOLDEN[1]=python/reference/families/glm54/replies.py

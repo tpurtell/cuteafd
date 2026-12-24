@@ -1081,6 +1081,120 @@ def test_a_tie_in_a_real_layer(official, snapshot, tmp_path, monkeypatch, one_th
     assert all(row["tipped"]["w0"] == [] and row["stable_selection"] is False for row in (result[0], result[1], result[3]))
 
 
+def test_why_a_proof_failed(official, snapshot, tmp_path, monkeypatch, one_thread, capsys):
+    """route_check: a planted near-tie is proven as one, and a clear gap, a wrong layer or other inputs are not."""
+    import torch
+    from families.glm54 import golden, route_check
+    monkeypatch.setattr(golden.model, "check_gate_epsilon", lambda _: None)
+    family = golden.Family(snapshot, "cpu")
+    family.configure()
+    tokens, layer, plain, load = random_tokens(96, 7), 7, route_check.run, golden.Family.load_layer
+    assert family.steps[layer].cycle == 1
+    noise = torch.from_numpy(np.random.default_rng(3).standard_normal((1, 96, 48)).astype("f4"))
+    plan, seen = {"noise": 3e-6}, {}
+
+    def run(family, module, index, hidden, carry, arm, chosen=None):
+        bias = getattr(getattr(module[0].mlp, "gate", None), "e_score_correction_bias", None)
+        lift = plan.get("other_router", 0) if arm == "official" and index == layer else 0
+        if lift:
+            bias[plan["expert"]] += lift
+        output, carry, choices, ids = plain(family, module, index, hidden, carry, arm, chosen)
+        if lift:
+            bias[plan["expert"]] -= lift
+        if index == layer:
+            seen.setdefault(arm, choices.made["experts"])
+        if arm != "ours" and index == layer - 1:
+            output = output * (1 + plan["noise"] * noise)
+        if arm != "ours" and index == layer + 1:
+            output = output * (1 + plan.get("wrong_layer", 0) * noise)
+        if arm != "ours" and index == 3 and plan.get("other_state"):
+            carry = {**carry, "kv3": carry["kv3"] * (1 + plan["other_state"])}
+        return output, carry, choices, ids
+
+    def load_layer(self, index):
+        module = load(self, index)
+        if index == layer and "bias" in plan:
+            module[0].mlp.gate.e_score_correction_bias[plan["expert"]] += plan["bias"]
+        return module
+    monkeypatch.setattr(route_check, "run", run)
+    monkeypatch.setattr(golden.Family, "load_layer", load_layer)
+
+    def result(**changes):
+        plan.update(changes)
+        with torch.inference_mode():
+            *layers, last = route_check.check(golden.Family(snapshot, "cpu"), tokens)
+        for name in changes:
+            if name not in ("expert", "bias"):
+                plan.pop(name)
+        plan.setdefault("noise", 3e-6)
+        return [row["layer"] for row in layers], last["result"]
+    # Move one expert so that the noise decides between it and the last chosen one, in one token.
+    layers, last = result()
+    assert last["first"] is None and not last["verdict"]["proven"]
+    (ours, chosen, _), (theirs, _, _) = seen["ours"], seen["official"]
+    low = ours.masked_fill(~chosen, torch.inf).argmin(-1, keepdim=True)
+    high = ours.masked_fill(chosen, -torch.inf).argmax(-1, keepdim=True)
+    gaps = [(s.gather(1, low) - s.gather(1, high)).double()[:, 0] for s in (ours, theirs)]
+    row = int((gaps[0] - gaps[1]).abs().argmax())
+    assert (gaps[0] - gaps[1])[row].abs() > 1e-6
+    plan["expert"], plan["bias"] = int(high[row]), float(gaps[0][row] + gaps[1][row]) / 2
+    layers, last = result()
+    first = last["first"]
+    assert last["verdict"] == {"proven": True, "rules": dict.fromkeys(last["verdict"]["rules"], True)}, last["verdict"]
+    assert (first["layer"], first["cycle"], [e["row"] for e in first["entries"]]) == (layer, 1, [row])
+    (entry,) = first["entries"]
+    assert 0 < entry["gap"] <= entry["moved_by_input"] < 1e-4 and entry["input_error"] < 1e-5
+    assert entry["first_pass"]["layer"] == 3 and first["state_read"].keys() == {f"topk{family.steps[layer].selector}", "kv3"}
+    assert layers[layer]["official"]["experts"]["tokens"] == layers[layer]["forced"]["experts"]["tokens"] == 1
+    assert layers[layer]["forced_wishes"]["all"] == 1 and layers[layer]["forced_wishes"]["no_close_call"] == 0
+    # The experts are really forced: the free version is off by a whole expert in that token, the forced one is not.
+    assert layers[layer]["official"]["worst_at"] == row and layers[layer]["official"]["worst_token"] > 1e-3
+    assert layers[layer]["forced"]["worst_token"] < 1e-4
+    forced = last["compared_with_ours"]
+    assert forced["forced"]["kl"] < 1e-8 < forced["official"]["kl"]
+
+    def broken(rule, **changes):
+        found = result(**changes)[1]["verdict"]
+        assert not found["proven"] and [k for k, v in found["rules"].items() if not v] == rule, found
+    broken(["forced agrees to the logits"], wrong_layer=.05)
+    broken(["same state read"], other_state=2e-4)
+    broken(["inputs agree"], noise=3e-5)
+    tie = plan.pop("bias")
+    # The official router alone prefers another expert: a clear gap, with inputs that agree.
+    broken(["gap within what the input moved"], other_router=.2)
+    plan["bias"] = tie
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    with pytest.raises(ValueError, match="does not compute in F32"):
+        result()
+
+
+def test_route_check_repeats_the_proof(official, snapshot, tmp_path, monkeypatch, one_thread, capsys):
+    """From a proof's own files it reaches the proof's bits in both versions, over the top-k limit too."""
+    from families.glm54 import golden, route_check
+    runner_on_cpu(monkeypatch)
+    monkeypatch.setattr(golden.model, "verify_snapshot_pins", lambda _: None)
+    monkeypatch.setattr(golden.model, "check_gate_epsilon", lambda _: None)
+    (tmp_path / "windows.json").write_text(json.dumps(panel([700])))
+    common = ["x", "--snapshot", str(snapshot), "--device", "cpu"]
+    monkeypatch.setattr(sys, "argv", [*common, "--windows", str(tmp_path / "windows.json"), "--out", str(tmp_path / "full"),
+                                      "--prefix-only"])
+    golden.main()
+    (proof,) = (p.parent for p in (tmp_path / "full").glob("prefix-gate-*/input.json"))
+    monkeypatch.setattr(sys, "argv", [*common, "--proof", str(proof), "--out", str(tmp_path / "check")])
+    route_check.main()
+    found = json.loads((tmp_path / "check/result.json").read_bytes())
+    assert found["same_bits_as_the_failed_proof"] == {"ours": True, "official": True} and found["tokens"] == 512
+    stored = json.loads((proof / "official-forward.json").read_bytes())
+    assert found["compared_with_ours"]["official"]["kl"] == pytest.approx(stored["kl"], rel=1e-3, abs=1e-15)
+    layers = json.loads((tmp_path / "check/layers.json").read_bytes())["layers"]
+    assert len(layers) == 13 and all("selection" in row["official"] for row in layers if family_selects(row))
+    assert "NOT PROVEN" in capsys.readouterr().out
+
+
+def family_selects(row):
+    return not row["cycle"] and TEXT["indexer_types"][row["physical"]] == "full"
+
+
 def check_taps(family, whole, root, manifest):
     """Every kept value of two texts, one past the top-k limit, against the official whole-model forward."""
     import torch
