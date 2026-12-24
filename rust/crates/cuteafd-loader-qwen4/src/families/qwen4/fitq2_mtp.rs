@@ -391,7 +391,7 @@ impl MtpNative {
         if self.dense.is_empty() && self.fp8.is_empty() {
             return Ok(Vec::new());
         }
-        let manifest: serde_json::Value = serde_json::from_reader(std::fs::File::open(manifest)?)?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
         if self.split_feedback() {
             ensure!(manifest["programs"].as_array().is_some_and(|rows| rows.iter()
                 .any(|row| row["name"] == "qwen4moe_mtp_norm")), "missing qwen4moe_mtp_norm for split MTP feedback");

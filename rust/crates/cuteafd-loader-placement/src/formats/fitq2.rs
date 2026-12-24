@@ -2806,6 +2806,30 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn fitq2_mtp_sequential_load_sums_residency_and_reuses_staging() -> Result<()> {
+        let first = ResidentAccounting {
+            exact_bytes: 12, total_resident_bytes: 12, peak_transient_staging_bytes: 32, ..Default::default()
+        };
+        let next = ResidentAccounting {
+            routed_descriptor_bytes: 24, total_resident_bytes: 24, peak_transient_staging_bytes: 16, ..Default::default()
+        };
+        let combined = first.clone().with_sequential_load(&next)?;
+        assert_eq!(combined, next.clone().with_sequential_load(&first)?);
+        assert_eq!((combined.total_resident_bytes, combined.other_bytes), (36, 0));
+        assert_eq!(combined.peak_transient_staging_bytes, 32);
+        let full = ResidentAccounting {
+            exact_bytes: u64::MAX, total_resident_bytes: u64::MAX, ..Default::default()
+        };
+        assert!(full.clone().with_sequential_load(&first).is_err()); // named component overflow
+        assert!(full.with_sequential_load(&next).is_err()); // total overflow
+        let invalid = ResidentAccounting { other_bytes: 1, ..next.clone() };
+        assert!(first.clone().with_sequential_load(&invalid).is_err());
+        let stale = ResidentAccounting { total_resident_bytes: 0, ..first };
+        assert!(stale.with_sequential_load(&next).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn view_and_dense_planner_match_allocations() -> Result<()> {
         for split in [false, true] {
             let dir = tempfile::tempdir()?;

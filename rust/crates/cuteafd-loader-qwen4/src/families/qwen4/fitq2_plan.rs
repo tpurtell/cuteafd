@@ -2569,6 +2569,15 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         parsed,
         sequences,
     });
+    #[derive(Debug, thiserror::Error)]
+    enum MtpBinding {
+        #[error("Qwen4 FITQ MTP needs a complete fq6 core and quantized experts")]
+        Checkpoint,
+        #[error("Qwen4 FITQ MTP core program bank")]
+        Core,
+        #[error("Qwen4 FITQ MTP TP1 program bank")]
+        Routed(String),
+    }
     let ((topology, bank, mtp), why_exact) = match resolve_decode_and(
         &catalog,
         &topology,
@@ -2583,10 +2592,10 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
                 return Ok(None);
             }
             let plan = MtpNative::plan(ctx.view, MtpNativeFormat::Fq6, bank.tile_order, 0)
-                .context("Qwen4 FITQ MTP needs a complete fq6 core and quantized experts")?;
-            plan.admit_programs(bank, topology, &rank_sms, &manifest_path)?;
+                .context(MtpBinding::Checkpoint)?;
+            plan.admit_programs(bank, topology, &rank_sms, &manifest_path).context(MtpBinding::Core)?;
             let workspace = plan.installed_workspace(&manifest_path, topology)
-                .context("Qwen4 FITQ MTP TP1 program bank")?;
+                .with_context(|| MtpBinding::Routed(super::package_name(plan.programs.bits())))?;
             Ok(Some((plan, workspace)))
         },
     ) {
@@ -2598,6 +2607,16 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
             );
         }
         Err(err) => {
+            if let Some(binding) = err.downcast_ref::<MtpBinding>() {
+                let how = match binding {
+                    MtpBinding::Checkpoint => "Use a bundled fq6 MTP checkpoint with quantized experts.".into(),
+                    MtpBinding::Core => "Install PROGRAMS.json with the matching MTP core exports.".into(),
+                    MtpBinding::Routed(package) => format!(
+                        "Install the draft package exl3/{package}/rtx-tp1 beside --workspace-manifest."
+                    ),
+                };
+                return refusal_plan(format!("{err:#}"), how);
+            }
             return refusal_plan(
                 format!("Qwen4 MoE native FITQ 2.0 program bank missing or incompatible: {err:#}"),
                 format!(
@@ -2635,7 +2654,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
     )?);
 
     let draft_admission = if let Some((plan, workspace)) = &mtp {
-        let programs = serde_json::from_reader(std::fs::File::open(&manifest_path)?)?;
+        let programs = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
         let prefill_scratch = qwen4_moe_step_scratch_from_manifest(
             &programs, false, topology.decode_rows, topology.prefill_rows, layout.qwen_kv, None, true, false,
         )?;
@@ -4345,7 +4364,7 @@ mod tests {
         test_fixture::{
             install_fitq2_program_bank, install_fitq2_program_bank_for_core,
             write_compact_qwen4_fitq2_patterned_snapshot, write_qwen4_fitq2_snapshot,
-            Qwen4Fitq2FixtureSpec,
+            write_qwen4_fitq2_snapshot_with_mtp, MtpFixtureCore, Qwen4Fitq2FixtureSpec,
         },
         verify_program_bank, verify_program_bank_with_draft, QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_4BPW_PAIR,
         QWEN4_FITQ2_FLAT_3P5_PAIR,
@@ -4355,7 +4374,7 @@ mod tests {
     use cuteafd_loader_plan::plan::{
         family::Family,
         testing::SimulatedHost,
-        ExpertPlacement, PlanInput, PlanOptions,
+        ExpertPlacement, PlanInput, PlanOptions, PlanReport,
     };
 
     fn make_layout_options(
@@ -4373,14 +4392,9 @@ mod tests {
         layout
     }
 
-    #[test]
-    #[ignore = "requires CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT and CUTEAFD_QWEN4_FITQ_MTP_MANIFEST"]
-    fn fitq2_mtp_plans_real_snapshot_without_authorizing_launch() -> Result<()> {
-        let root = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT")?);
-        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_MANIFEST")?);
-        let input = PlanInput::open_with_families(&root, crate::FAMILIES)?;
-        let host = SimulatedHost::raptor();
-        let mut layout = make_layout_options(vec![host.gpu_bytes], 0, Some(manifest));
+    fn mtp_layout(manifest: &std::path::Path, ranks: usize) -> LayoutOptions {
+        let mut layout = make_layout_options(vec![SimulatedHost::raptor().gpu_bytes; ranks], 0, Some(manifest.into()));
+        layout.native_mtp_layers = 2;
         layout.fitq_prefill = Request::Exact;
         layout.fitq_decode = fitq_decode::Request::EXACT;
         layout.context_tokens = 32768;
@@ -4390,24 +4404,36 @@ mod tests {
         layout.state_slots = Some(1);
         layout.mimo_prefix_entries = 0;
         layout.host_cache_bytes = Some(0);
-        let plan = |depth| {
-            let mut layout = layout.clone();
-            layout.native_mtp_layers = depth;
-            let options = PlanOptions {
-                layout: Some(layout), inventory_host_memory: Some(host.host_ram), ..Default::default()
-            };
-            input.plan_spark_count(&options, 0, Some(0))
+        layout
+    }
+
+    fn mtp_report(input: &PlanInput, layout: &LayoutOptions) -> Result<PlanReport> {
+        let options = PlanOptions {
+            layout: Some(layout.clone()),
+            fitq_decode: layout.fitq_decode,
+            inventory_host_memory: Some(SimulatedHost::raptor().host_ram),
+            ..Default::default()
         };
-        let target = plan(0)?;
+        Ok(input.plan_spark_count(&options, 0, Some(0))?)
+    }
+
+    fn check_mtp_memory(input: &PlanInput, layout: &LayoutOptions) -> Result<MtpNative> {
+        let target = mtp_report(input, &LayoutOptions { native_mtp_layers: 0, ..layout.clone() })?;
         assert!(target.executable(), "{:?}", target.hints);
-        let report = plan(2)?;
+        let report = mtp_report(input, layout)?;
         assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
         assert!(!report.executable() && !report.wip_launchable() && !report.fits);
-        assert_eq!(report.speculator, Some("mtp"));
+        assert!(!report.placement_supported);
+        assert_eq!(report.speculator, Some("mtp"), "{:?}", report.hints);
         assert!(report.hints.iter().any(|h| h.what.contains("memory plan only")), "{:?}", report.hints);
         let memory = report.memory_layout.context("missing FITQ MTP memory plan")?;
         assert_eq!(memory.pool_tokens, 32768);
+        assert_eq!(memory.devices.len(), layout.rtx_bytes.len());
+        for other in &memory.devices[1..] {
+            assert!(!other.items.iter().any(|item| item.group.starts_with("MTP ")));
+        }
         let entry = &memory.devices[0];
+        assert_eq!(entry.index, 0);
         assert!(entry.used_bytes() <= entry.capacity_bytes);
         let bytes = |group: &str| -> u64 {
             let rows = entry.items.iter().filter(|i| i.group == group).collect::<Vec<_>>();
@@ -4415,17 +4441,153 @@ mod tests {
             assert!(rows[0].bytes > 0, "{group}");
             rows[0].bytes
         };
-        let weights = bytes("MTP core arena") + bytes("MTP routed arena");
+        let inventory = report.fitq2.context("missing FITQ inventory")?;
+        let order = inventory.expert_tile_order.context("missing tile order")?;
+        let view = input.checkpoint().view.as_ref().context("missing FITQ view")?;
+        let draft = MtpNative::plan(view, MtpNativeFormat::Fq6, order, 0)?;
+        let core = bytes("MTP core arena");
+        let routed = bytes("MTP routed arena");
+        assert_eq!(core, draft.arena().bytes() as u64);
+        assert_eq!(routed, draft.expert_arena().bytes() as u64);
+        let weights = core + routed;
         let workspace = [bytes("MTP routed workspace 0"), bytes("MTP routed workspace 1")];
         let kv = bytes("MTP KV record pool");
-        let acc = report.fitq2.unwrap().resident_accounting.unwrap();
+        let acc = inventory.resident_accounting.unwrap();
         let base = target.fitq2.unwrap().resident_accounting.unwrap();
+        let mtp = draft.accounting()?;
+        mtp.validate()?;
+        assert_eq!((mtp.total_resident_bytes, mtp.other_bytes), (weights, 0));
+        let peak = draft.staging_bytes()?.into_iter().map(|(_, bytes)| bytes).max().unwrap();
+        assert_eq!(mtp.peak_transient_staging_bytes, peak);
         acc.validate()?;
+        assert_eq!(acc.other_bytes, 0);
+        assert_eq!(acc.peak_transient_staging_bytes, base.peak_transient_staging_bytes.max(peak));
         assert_eq!(acc.total_resident_bytes, base.total_resident_bytes + weights);
         assert!(acc.exact_bytes > base.exact_bytes);
         assert!(acc.dense_matrix_bytes.total()? > base.dense_matrix_bytes.total()?);
         assert!(acc.routed_matrix_bytes.total()? > base.routed_matrix_bytes.total()?);
         eprintln!("MTP weights {weights}, routed workspace {workspace:?}, KV {kv}");
+        Ok(draft)
+    }
+
+    #[test]
+    #[ignore = "requires CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT and CUTEAFD_QWEN4_FITQ_MTP_MANIFEST"]
+    fn fitq2_mtp_plans_real_snapshot_without_authorizing_launch() -> Result<()> {
+        let root = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT")?);
+        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_MANIFEST")?);
+        let input = PlanInput::open_with_families(&root, crate::FAMILIES)?;
+        check_mtp_memory(&input, &mtp_layout(&manifest, 1))?;
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_mtp_plans_whole_draft_on_rank_zero_without_authorizing_launch() -> Result<()> {
+        use crate::families::qwen4::fitq2::test_fixture::install_fitq2_slot_program_bank;
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75},
+            fitq2::slots::SlotClass,
+        };
+        let order = ExpertTileOrder::InputMajor;
+        let slots = [FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
+        let kit = tempfile::tempdir()?;
+        install_fitq2_slot_program_bank(kit.path(), SlotClass::L, order)?;
+        let manifest = install_fitq2_program_bank(kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
+        let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        for core in [MtpFixtureCore::Fq6WithBf16Feedback, MtpFixtureCore::Fq6] {
+            for codes in [QWEN4_FITQ2_3BPW_PAIR.as_slice(), slots.as_slice()] {
+                let snap = tempfile::tempdir()?;
+                write_qwen4_fitq2_snapshot_with_mtp(snap.path(), &spec, Some((core, codes)))?;
+                let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
+                for ranks in [1, 2] {
+                    let mut draft = check_mtp_memory(&input, &mtp_layout(&manifest, ranks))?;
+                    assert_eq!(draft.split_feedback(), core == MtpFixtureCore::Fq6);
+                    assert_eq!(draft.programs.pair(), (codes.len() == 2).then_some(QWEN4_FITQ2_3BPW_PAIR));
+                    assert_eq!(draft.routed.tiers.len(), codes.len());
+                    draft.routed.arena_bytes += 1;
+                    assert!(draft.accounting().is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mtp_refusal<'a>(report: &'a PlanReport, reason: &str) -> &'a Hint {
+        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+        assert!(!report.executable() && !report.wip_launchable() && !report.fits);
+        assert!(!report.placement_supported && report.memory_layout.is_none());
+        report.hints.iter().find(|h| h.what.contains(reason))
+            .unwrap_or_else(|| panic!("missing {reason} in {:?}", report.hints))
+    }
+
+    #[test]
+    fn fitq2_mtp_refuses_complete_legacy_bf16_core() -> Result<()> {
+        let snap = tempfile::tempdir()?;
+        let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        write_qwen4_fitq2_snapshot_with_mtp(snap.path(), &spec, Some((MtpFixtureCore::Bf16, &spec.routed_codes)))?;
+        let kit = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
+        let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
+        let view = input.checkpoint().view.as_ref().context("missing FITQ view")?;
+        let legacy = MtpNative::plan(view, MtpNativeFormat::Bf16, ExpertTileOrder::InputMajor, 0)?;
+        assert!(legacy.accounting().is_err());
+        let layout = mtp_layout(&manifest, 1);
+        let report = mtp_report(&input, &layout)?;
+        let hint = mtp_refusal(&report, "missing fq6 MTP projection");
+        assert!(hint.how.contains("fq6 MTP checkpoint") && !hint.how.contains("exl3/"));
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_mtp_tp2_requires_tp1_and_jointly_resolves_int8_decode() -> Result<()> {
+        use crate::families::qwen4::fitq2::{
+            package_name, test_fixture::{add_int8_decode_experts, add_int8_decode_programs},
+        };
+        let snap = tempfile::tempdir()?;
+        let (target_pair, draft_pair) = (QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_4BPW_PAIR);
+        let spec = Qwen4Fitq2FixtureSpec::for_pair(target_pair);
+        let draft = (MtpFixtureCore::Fq6WithBf16Feedback, draft_pair.as_slice());
+        write_qwen4_fitq2_snapshot_with_mtp(snap.path(), &spec, Some(draft))?;
+        let kit = tempfile::tempdir()?;
+        install_fitq2_program_bank(kit.path(), draft_pair, true, false, 1, true)?;
+        let manifest = install_fitq2_program_bank(kit.path(), target_pair, true, false, 1, true)?;
+        add_int8_decode_programs(&manifest, target_pair)?;
+        add_int8_decode_experts(&manifest, draft_pair)?;
+        let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
+        let mut layout = mtp_layout(&manifest, 2);
+        let mut bad = layout.clone();
+        bad.qwen_kv = cuteafd_core::GqaRowServingLayout::I4m;
+        mtp_refusal(&mtp_report(&input, &bad)?, "requires non-BMS KV");
+        bad = layout.clone();
+        bad.native_mtp_layers = FITQ2_DECODE_ROWS;
+        mtp_refusal(&mtp_report(&input, &bad)?, "depth below decode capacity");
+
+        layout.fitq_decode = fitq_decode::Request::INT8;
+        let both = mtp_report(&input, &layout)?;
+        assert!(both.memory_layout.is_some(), "{:?}", both.hints);
+        assert!(both.exl3_decode.unwrap().decode.int8());
+
+        // Remove a single TP1 export. The complete TP2 target still permits int8.
+        let draft_path = format!("exl3/{}/rtx-tp1", package_name(&draft_pair));
+        let tp1 = kit.path().join(&draft_path);
+        std::fs::remove_file(tp1.join("m1-a8-decode/v41_exl3.json"))?;
+        let reason = "missing FITQ MTP routed int8 decode program";
+        let explicit = mtp_report(&input, &layout)?;
+        let hint = mtp_refusal(&explicit, reason);
+        assert!(hint.what.contains("rtx-tp1/m1-a8-decode") && hint.how.contains("EXL3_DECODE"));
+        layout.fitq_decode = fitq_decode::Request::AUTO;
+        let auto = mtp_report(&input, &layout)?;
+        let decision = auto.exl3_decode.context("missing decode fallback")?;
+        assert_eq!(decision.decode, fitq_decode::Decode::EXACT);
+        assert!(decision.why_exact.as_deref().is_some_and(|why| why.contains(reason)));
+        assert!(auto.memory_layout.is_some() && !auto.fits);
+        layout.fitq_decode = fitq_decode::Request::EXACT;
+        assert_eq!(auto.memory_layout, mtp_report(&input, &layout)?.memory_layout);
+
+        std::fs::remove_dir_all(tp1)?;
+        let target = mtp_report(&input, &LayoutOptions { native_mtp_layers: 0, ..layout.clone() })?;
+        assert!(target.executable(), "{:?}", target.hints);
+        let missing = mtp_report(&input, &layout)?;
+        assert!(mtp_refusal(&missing, &draft_path).how.contains(&draft_path));
         Ok(())
     }
 
