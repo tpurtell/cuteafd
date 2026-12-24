@@ -19,6 +19,7 @@ use cuteafd_loader_hy4::{families::hy4_flash::admission, families::hy4_flash::ad
 use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::PrefillShape, placement::planner::Phase, placement::planner::Receipt, placement::planner::Recipe, placement::planner::ResolvedPlan, placement::ArchContext, placement::AttentionPlacement, placement::Onboard, plan::Checkpoint};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_hy4::families::hy4_flash::{fitq2::{dense::DenseRows, launch::{Launch, LaunchRequest}}, records::KvFormats};
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{self, Policy, Request, ROUTED_DECODE_ROWS}};
 use super::fitq2::experts::CardExperts;
 use std::{
     collections::BTreeMap,
@@ -559,6 +560,51 @@ fn reconcile_runtime_inventory(
     Ok(())
 }
 
+/// Only the final placement tells us whether the cards' checked expert programs actually run.
+/// Older EXL3 checkpoints have no FITQ launch and run at 16 bits in both phases.
+fn publish_activations(launch: Option<&Launch>, requested: Request, rtx: bool, sparks: bool) -> Result<()> {
+    let core = launch.map_or(Policy::Exact, |l| l.dense.modes.prefill);
+    let card = launch.map_or(Policy::Exact, |l| l.bank.programs.prefill);
+    let spark = launch.map_or(Policy::Exact, |l| l.bank.spark_prefill);
+    let (prefill, default) = fitq_prefill::reported(requested, |request| {
+        let Some(launch) = launch else { return Ok(vec![]) };
+        let auto = request != requested;
+        let mut parts = vec![("core", if auto { request.fitq_core() } else { core })];
+        if rtx {
+            let policy = if auto && requested.routed() == Request::Exact {
+                launch.bank.auto_card_prefill(&launch.view, launch.dense.rows.decode)?
+            } else { card };
+            parts.push(("rtx", policy));
+        }
+        if sparks { parts.push(("sparks", if auto { Policy::Exact } else { spark })); }
+        Ok(parts)
+    })?;
+    cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &default);
+    let decode = launch.map_or(fitq_decode::Decode::EXACT, |l| l.decode.decode);
+    // A planned fallback reaches the server as `exact` too. Keep it distinct from an explicit override.
+    let default = match launch {
+        Some(l) if l.decode.fallback_reason().is_none() => fitq_decode::Request::CORE_INT8.opt_in(),
+        _ => fitq_decode::Decode::EXACT,
+    };
+    cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), &default.to_string());
+
+    let core = if core.is_int8() { "INT8 (all rows)" } else { "A16" };
+    let experts = |active: bool, policy: Policy| {
+        if !active { "unused".to_owned() }
+        else if policy.is_int8() { format!("INT8 above {ROUTED_DECODE_ROWS} rows, A16 otherwise") }
+        else { "A16".to_owned() }
+    };
+    let rtx_experts = experts(rtx, card);
+    let spark_experts = experts(sparks, spark);
+    if let Some(missing) = launch.filter(|_| rtx).and_then(|l| l.bank.missing_card_a8.as_deref()) {
+        tracing::warn!(%requested, %prefill, core, %rtx_experts, %spark_experts, missing = %missing.display(),
+            "EXL3 prefill: auto fell back to 16-bit RTX experts because the build lacks INT8 programs");
+    } else {
+        tracing::info!(%requested, %prefill, core, %rtx_experts, %spark_experts, "EXL3 prefill");
+    }
+    Ok(())
+}
+
 pub async fn run(mut args: ServeArgs) -> Result<()> {
     ensure!(cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?.is_none(),
         "Hy4 MUL1 prefill qualification is restricted to the golden runners");
@@ -1004,6 +1050,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let onboard_count = admitted.onboard;
             let onboarded_layers = routed_layers[..onboard_count].to_vec();
             if onboarded_layers.len() != checked_layers { card_experts = check_cards(&admitted, &onboarded_layers)?; }
+            publish_activations(launch.as_ref(), worker_args.exl3_prefill, onboard_count > 0, onboard_count < routed_layers.len())?;
             let pool_tokens = admitted.solved.pool_tokens;
             let chosen_pages = usize::try_from(pool_tokens / admitted.solved.pool_page_rows)?;
             let served_context = usize::try_from(admitted.solved.served_context())?;
@@ -1334,6 +1381,70 @@ mod tests {
     }
 
     #[test]
+    fn prefill_log_and_fidelity_settings_use_the_admitted_programs() -> anyhow::Result<()> {
+        use super::{publish_activations, AttentionPlacement, Checkpoint, DenseRows, Launch, LaunchRequest, Request};
+        use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, Catalog};
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+        use std::sync::{Arc, Mutex};
+        use tracing::{span::{Attributes, Id, Record}, Event, Level, Metadata, Subscriber};
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<(Level, String)>>>);
+        impl Subscriber for Log {
+            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Vec::new();
+                event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    fields.push(format!("{}={value:?}", field.name()));
+                });
+                self.0.lock().unwrap().push((*event.metadata().level(), fields.join(" ")));
+            }
+        }
+        let report = |launch: Option<&Launch>, requested, rtx, sparks, prefill: &str, decode: &str, level| {
+            let log = Log::default();
+            let (result, settings) = cuteafd_bench::context::capture_resolved(|| tracing::subscriber::with_default(
+                log.clone(), || publish_activations(launch, requested, rtx, sparks)));
+            result.unwrap();
+            settings.assert_resolved();
+            assert_eq!(settings.0, [("exl3-prefill".into(), prefill.into()), ("exl3-decode".into(), decode.into())]);
+            let lines = log.0.lock().unwrap();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].0, level);
+            lines[0].1.clone()
+        };
+        let line = report(None, Request::Auto, true, false, "exact", "exact", Level::INFO);
+        assert!(line.contains("A16") && !line.contains("INT8"), "{line}");
+
+        let dir = tempfile::tempdir()?;
+        let installed = fixture::install(dir.path(), |_| None);
+        let checkpoint = Checkpoint::open_view(&installed.view)?;
+        let catalog = Arc::new(Catalog::open(&installed.view)?);
+        let open = |prefill, buckets| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest {
+            programs: &installed.programs, gpus: 1, attention: AttentionPlacement::Heads, sparks: 2,
+            rows: DenseRows { prefill: 256, decode: 64 }, prefill, decode: Default::default(),
+            buckets, prefill_reply: cuteafd_core::SparkReplyFormat::Bf16,
+        });
+        let decode = "core:int8,rtx:exact";
+        let launch = open(Request::Auto, BucketsMode::Auto)?;
+        let line = report(Some(&launch), Request::Auto, true, true, "core:int8,rtx:int8,sparks:exact", decode, Level::INFO);
+        assert!(line.contains("INT8 (all rows)") && line.contains("INT8 above 128 rows") && line.contains("spark_experts=A16"), "{line}");
+        let bucketed = open(Request::Auto, BucketsMode::On)?;
+        report(Some(&bucketed), Request::Auto, true, false, "int8", "exact", Level::INFO);
+        std::fs::remove_dir_all(launch.bank.card_dir().join("m256-a8"))?;
+        let launch = open(Request::Auto, BucketsMode::Auto)?;
+        let line = report(Some(&launch), Request::Auto, true, false, "core:int8,rtx:exact", decode, Level::WARN);
+        assert!(line.contains("rtx-tp1/m256-a8/v41_exl3.json"), "{line}");
+        report(Some(&launch), Request::Auto, false, true, "core:int8,sparks:exact", decode, Level::INFO);
+        report(Some(&open(Request::Exact, BucketsMode::Auto)?), Request::Exact, true, false, "exact", decode, Level::INFO);
+        Ok(())
+    }
+
+    #[test]
     fn serve_hy4f_cli_and_resolved_seam_match() -> anyhow::Result<()> {
         let argv = [
             "cuteafd",
@@ -1372,6 +1483,7 @@ mod tests {
             let prefill = args.prefill()?;
             let decode_rows = args.resolved_decode_rows(2)?;
             assert_eq!(decode_rows, 32);
+            super::publish_activations(None, args.exl3_prefill, true, false)?;
             cuteafd_bench::context::ResolvedSettings::default()
                 .value("decode-rows", decode_rows)
                 .value("dfly2", args.dfly2 == Some(true))

@@ -179,9 +179,14 @@ pub struct Decision {
 pub const WHY_ENV: &str = "CUTEAFD_EXL3_DECODE_WHY";
 
 impl Decision {
+    /// Why `auto` chose 16 bits, whether the server resolved it here or received the plan's answer.
+    pub fn fallback_reason(&self) -> Option<String> {
+        self.why_16_bits(std::env::var(WHY_ENV).ok())
+    }
+
     /// The server's start line: what decode runs in and, as a warning, why an `auto` part runs at 16 bits.
     pub fn log(&self, requested: Request) {
-        match self.why_16_bits(std::env::var(WHY_ENV).ok()) {
+        match self.fallback_reason() {
             Some(why) => tracing::warn!(%requested, decode = %self.decode, "EXL3 decode: {KEY}=auto runs at 16 bits, because {why}"),
             None => tracing::info!(%requested, decode = %self.decode, "EXL3 decode"),
         }

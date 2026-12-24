@@ -185,7 +185,10 @@ fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
         }
         // Prefill in decode batches of over 128 rows would run decode in INT8.
         let wide = RoutedRequest { decode_rows: 129, ..launch(&programs) };
-        assert_eq!(RoutedBank::open(&package.view, &package.catalog, &wide)?.programs.prefill, Policy::Exact);
+        for request in [wide, RoutedRequest { rows: 128, ..launch(&programs) }] {
+            let bank = RoutedBank::open(&package.view, &package.catalog, &request)?;
+            assert_eq!((bank.programs.prefill, bank.missing_card_a8), (Policy::Exact, None));
+        }
         assert!(refusal(package, RoutedRequest { prefill: Request::Int8, ..wide }).contains("DECODE_ROWS"));
     }
     Ok(())
@@ -318,6 +321,7 @@ fn activations_that_rule_out_int8_are_respected() -> Result<()> {
         let bank = |prefill| RoutedBank::open(&view, &catalog, &RoutedRequest { sparks: 2, prefill, ..launch(&programs) });
         let auto = bank(Request::Auto)?;
         assert_eq!(auto.programs.prefill, if allowed { Policy::Int8 } else { Policy::Exact }, "{block}");
+        assert_eq!(auto.missing_card_a8, None, "{block}");
         assert_eq!(auto.spark_prefill, Policy::Exact, "{block}");
         match bank(Request::Int8) {
             Ok(bank) => assert!(allowed && (bank.programs.prefill, bank.spark_prefill) == (Policy::Int8, Policy::Int8), "{block}"),
