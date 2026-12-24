@@ -176,7 +176,7 @@ class _Probe:
         return store
 
     def _edge(self, store):
-        return lambda *keys, start=0: store.records(*keys, start=start, device=self.device)
+        return lambda *keys, start=0, stop=None: store.records(*keys, start=start, stop=stop, device=self.device)
 
     def _scratch(self, name):
         return journaling.RecordStore(self.work / "scratch" / str(time.monotonic_ns()) / name, durable=False)
@@ -331,11 +331,14 @@ class _Probe:
         del core
         count = min(EXPERT_ROUNDS * self.workers, len(groups))
         spec = replace(spec, count=min(spec.count, count * spec.group_size))
+        row_slice = ((0, min(geometry["tokens"], spec.output_sum_max_rows))
+                     if spec.output_sum_max_rows and spec.output_sum_max_rows < geometry["tokens"] else None)
         with self.source.open(groups[:count], self.work / "prefetch/experts") as prefetcher:
             encode.fit_groups(bank, spec, self.long.expert_math(forward.module, context), groups[:count], prefetcher,
                               codecs=self.causal.targets, contract=self.contract, workers=self.workers,
                               commit=lambda group, results: None,
-                              reducer=bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None),
+                              reducer=bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None,
+                                                   row_slice=row_slice),
                               device=self.device, progress=lambda done: memory.sample())
         return dict(tokens=geometry["tokens"], groups=count, workers=self.workers,
                     memory=memory.close(self.step, per_round=self.workers))

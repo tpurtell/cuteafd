@@ -108,6 +108,10 @@ def _ref_decoder_layer(
     deduplicate_overlap: bool = False,
     fp32_expert_sum: bool = False,
     indexer_calls: list[int] | None = None,
+    recorded_core: dict[str, list[torch.Tensor]] | None = None,
+    recorded_moe: dict[int, list[torch.Tensor]] | None = None,
+    cycle_tag: str | None = None,
+    recorded_core_by_cycle: dict[tuple[str, str], list[torch.Tensor]] | None = None,
 ):
     """Exact unchunked GlmLoopDecoderLayer forward from modeling_glm_loop.py."""
     p = f"{glm54.PREFIX}layers.{layer_idx}."
@@ -120,13 +124,23 @@ def _ref_decoder_layer(
     kv_lora = int(text_cfg["kv_lora_rank"])
     scaling = qk_dim ** -0.5
 
+    def _rec_core(leaf: str, tensor: torch.Tensor):
+        flat = tensor.reshape(-1, tensor.shape[-1]).clone()
+        name = p + leaf
+        if recorded_core is not None:
+            recorded_core.setdefault(name, []).append(flat)
+        if recorded_core_by_cycle is not None and cycle_tag is not None:
+            recorded_core_by_cycle.setdefault((name, cycle_tag), []).append(flat)
+
     B, T, _ = hidden.shape
     min_val = torch.finfo(hidden.dtype).min
     x = _ref_rms_norm(hidden, tensors[p + "input_layernorm.weight"], eps)
+    _rec_core("self_attn.q_a_proj", x)
     q_resid = _ref_rms_norm(F.linear(x, tensors[p + "self_attn.q_a_proj.weight"]), tensors[p + "self_attn.q_a_layernorm.weight"], eps)
+    _rec_core("self_attn.q_b_proj", q_resid)
     q_states = F.linear(q_resid, tensors[p + "self_attn.q_b_proj.weight"]).view(B, T, heads, qk_dim).transpose(1, 2)
-    q_pass, q_rot = torch.split(q_states, [qk_nope, qk_rope], dim=-1)
     kv_pass, k_rot = torch.split(F.linear(x, tensors[p + "self_attn.kv_a_proj_with_mqa.weight"]), [kv_lora, qk_rope], dim=-1)
+    q_pass, q_rot = torch.split(q_states, [qk_nope, qk_rope], dim=-1)
     k_pass = _ref_rms_norm(kv_pass, tensors[p + "self_attn.kv_a_layernorm.weight"], eps).view(B, 1, T, kv_lora)
     k_rot = k_rot.view(B, 1, T, qk_rope)
     q_rot, k_rot = _ref_rope_interleave(q_rot, k_rot, *pos_emb, unsqueeze_dim=1)
@@ -180,22 +194,29 @@ def _ref_decoder_layer(
 
     aw = torch.matmul(q_full, k_states.transpose(-1, -2)) * scaling + prefix_mask
     aw = F.softmax(aw, dim=-1, dtype=torch.float32).to(hidden.dtype)
-    ao = torch.matmul(aw, v_states).transpose(1, 2).contiguous().reshape(B, T, -1)
-    ao = F.linear(ao, tensors[p + "self_attn.o_proj.weight"])
+    ao_in = torch.matmul(aw, v_states).transpose(1, 2).contiguous().reshape(B, T, -1)
+    _rec_core("self_attn.o_proj", ao_in)
+    ao = F.linear(ao_in, tensors[p + "self_attn.o_proj.weight"])
     residual = hidden + ao
     mlp_in = _ref_rms_norm(residual, tensors[p + "post_attention_layernorm.weight"], eps)
     sparse = is_mtp or text_cfg["mlp_layer_types"][layer_idx] == "sparse"
     if not sparse:
-        mlp_out = F.linear(
-            F.silu(F.linear(mlp_in, tensors[p + "mlp.gate_proj.weight"])) * F.linear(mlp_in, tensors[p + "mlp.up_proj.weight"]),
-            tensors[p + "mlp.down_proj.weight"],
-        )
+        _rec_core("mlp.gate_proj", mlp_in)
+        _rec_core("mlp.up_proj", mlp_in)
+        down_in = F.silu(F.linear(mlp_in, tensors[p + "mlp.gate_proj.weight"])) * F.linear(mlp_in, tensors[p + "mlp.up_proj.weight"])
+        _rec_core("mlp.down_proj", down_in)
+        mlp_out = F.linear(down_in, tensors[p + "mlp.down_proj.weight"])
     else:
-        shared = F.linear(
+        _rec_core("mlp.shared_experts.gate_proj", mlp_in)
+        _rec_core("mlp.shared_experts.up_proj", mlp_in)
+        shared_down_in = (
             F.silu(F.linear(mlp_in, tensors[p + "mlp.shared_experts.gate_proj.weight"]))
-            * F.linear(mlp_in, tensors[p + "mlp.shared_experts.up_proj.weight"]),
-            tensors[p + "mlp.shared_experts.down_proj.weight"],
+            * F.linear(mlp_in, tensors[p + "mlp.shared_experts.up_proj.weight"])
         )
+        _rec_core("mlp.shared_experts.down_proj", shared_down_in)
+        shared = F.linear(shared_down_in, tensors[p + "mlp.shared_experts.down_proj.weight"])
+        if recorded_moe is not None:
+            recorded_moe.setdefault(layer_idx, []).append(mlp_in.reshape(-1, mlp_in.shape[-1]).clone())
         n_exp = int(text_cfg["n_routed_experts"])
         inter = int(text_cfg["moe_intermediate_size"])
         gate_up = torch.empty((n_exp, 2 * inter, int(text_cfg["hidden_size"])), dtype=mlp_in.dtype)
@@ -234,6 +255,10 @@ def _ref_full_model(
     *,
     deduplicate_overlap: bool = False,
     fp32_expert_sum: bool = False,
+    recorded_core: dict[str, list[torch.Tensor]] | None = None,
+    recorded_moe: dict[int, list[torch.Tensor]] | None = None,
+    recorded_core_by_cycle: dict[tuple[str, str], list[torch.Tensor]] | None = None,
+    coda_shared_topk_from_layer: int | None = None,
 ):
     """Exact end-to-end GlmLoopTextModel.forward + optional MTP layer."""
     text_cfg = doc["text_config"]
@@ -254,13 +279,16 @@ def _ref_full_model(
     n_layers = int(text_cfg["num_hidden_layers"])
     out = {"embed": h}
     topk = None
+    topk_by_layer = {}
     indexer_calls = []
 
     for i in range(prelude):
         h, topk, _ = _ref_decoder_layer(
             text_cfg, tensors, i, h, pos_emb, attn_mask,
             prev_topk=topk, fp32_expert_sum=fp32_expert_sum, indexer_calls=indexer_calls,
+            recorded_core=recorded_core, recorded_moe=recorded_moe,
         )
+        topk_by_layer[i] = topk
         out[f"layer-{i:02d}"] = h
 
     first_topk, first_kv = [], []
@@ -278,22 +306,34 @@ def _ref_full_model(
                 deduplicate_overlap=deduplicate_overlap,
                 fp32_expert_sum=fp32_expert_sum,
                 indexer_calls=indexer_calls,
+                recorded_core=recorded_core,
+                recorded_moe=recorded_moe,
+                cycle_tag=f"c{cycle}",
+                recorded_core_by_cycle=recorded_core_by_cycle,
             )
             if cycle == 0:
                 topk = cur_topk
+                topk_by_layer[i] = cur_topk
                 first_topk.append(cur_topk)
                 first_kv.append(kv)
         h = cycle_in + beta * (h - cycle_in)
         out[f"after_cycle_{cycle}"] = h
 
     for i in range(loop_end, n_layers):
+        use_topk = topk
+        if coda_shared_topk_from_layer is not None and text_cfg["indexer_types"][i] == "shared":
+            use_topk = topk_by_layer[coda_shared_topk_from_layer]
         h, topk, _ = _ref_decoder_layer(
             text_cfg, tensors, i, h, pos_emb, attn_mask,
-            prev_topk=topk, fp32_expert_sum=fp32_expert_sum, indexer_calls=indexer_calls,
+            prev_topk=use_topk, fp32_expert_sum=fp32_expert_sum, indexer_calls=indexer_calls,
+            recorded_core=recorded_core, recorded_moe=recorded_moe,
         )
+        topk_by_layer[i] = topk
         out[f"layer-{i:02d}"] = h
 
     normed = _ref_rms_norm(h, tensors[glm54.NORM], float(text_cfg["rms_norm_eps"]))
+    if recorded_core is not None:
+        recorded_core.setdefault("lm_head", []).append(normed.reshape(-1, normed.shape[-1]).clone())
     out["head_normed"] = normed
 
     if int(text_cfg.get("num_nextn_predict_layers", 0)) == 1:
@@ -312,6 +352,7 @@ def _ref_full_model(
         mtp_out, _, _ = _ref_decoder_layer(
             text_cfg, tensors, mtp_idx, mtp_h, mtp_pos_emb, mtp_mask,
             is_mtp=True, fp32_expert_sum=fp32_expert_sum,
+            recorded_core=recorded_core, recorded_moe=recorded_moe,
         )
         out[f"layer-{mtp_idx:02d}"] = mtp_out
 
@@ -501,13 +542,20 @@ def test_end_to_end_forward_parity_dense_bitwise_and_sparse_nmse(snapshot, dense
         # Phase B Cycle-1 dual-bank + damp blend exit is bit-identical to reference!
         assert torch.equal(edges_d["layer-03"][idx]["hidden"], ref["after_cycle_1"])
         assert torch.equal(edges_d["layer-04"][idx]["hidden"], ref["layer-04"])
+        assert torch.equal(edges_d["layer-05"][idx]["hidden"], ref["layer-05"])
         assert torch.equal(edges_d["head"][idx]["hidden"], ref["head_normed"][:, :-1])
-        # MTP layer-05 is always sparse MoE (FP32 ascending-expert sum vs BF16 eager reference).
-        assert probe.nmse(edges_d["layer-05"][idx]["hidden"], ref["layer-05"]) <= glm54.REFERENCE_BAR
+        # MTP layer-06 is always sparse MoE (FP32 ascending-expert sum vs BF16 eager reference).
+        assert probe.nmse(edges_d["layer-06"][idx]["hidden"], ref["layer-06"]) <= glm54.REFERENCE_BAR
 
         # Prove overlapping positions really appear in BOTH banks (deduplicating changes Cycle-1 output)!
         ref_dedup = _ref_full_model(doc_d, tensors_d, p_ids, deduplicate_overlap=True)
         assert not torch.equal(ref["after_cycle_1"], ref_dedup["after_cycle_1"])
+        # Prove coda shared-indexer layer-05 genuinely uses layer-04's top-k (NOT layer-00's or layer-02's)!
+        if p_ids.numel() > tiny.INDEX_TOPK:
+            ref_wrong_l0 = _ref_full_model(doc_d, tensors_d, p_ids, coda_shared_topk_from_layer=0)
+            ref_wrong_l2 = _ref_full_model(doc_d, tensors_d, p_ids, coda_shared_topk_from_layer=2)
+            assert not torch.equal(ref["layer-05"], ref_wrong_l0["layer-05"])
+            assert not torch.equal(ref["layer-05"], ref_wrong_l2["layer-05"])
 
     # Part B: Full sparse MoE looped model -> FP32 ascending-expert sum vs BF16 eager reference within tight bar.
     doc_s, tensors_s = _load_all_tensors(snapshot)
@@ -543,9 +591,10 @@ def test_end_to_end_forward_parity_dense_bitwise_and_sparse_nmse(snapshot, dense
             ("layer-01", edges_s["layer-01"][idx]["hidden"], ref_fp32["layer-01"], ref_bf16["layer-01"]),
             ("cycle0-03.c1", edges_s["cycle0-03"][idx]["hidden_c1"], ref_fp32["after_cycle_0"], ref_bf16["after_cycle_0"]),
             ("layer-03.c1_exit", edges_s["layer-03"][idx]["hidden"], ref_fp32["after_cycle_1"], ref_bf16["after_cycle_1"]),
-            ("layer-04.coda", edges_s["layer-04"][idx]["hidden"], ref_fp32["layer-04"], ref_bf16["layer-04"]),
+            ("layer-04.coda_full", edges_s["layer-04"][idx]["hidden"], ref_fp32["layer-04"], ref_bf16["layer-04"]),
+            ("layer-05.coda_shared", edges_s["layer-05"][idx]["hidden"], ref_fp32["layer-05"], ref_bf16["layer-05"]),
             ("head", edges_s["head"][idx]["hidden"], ref_fp32["head_normed"][:, :-1], ref_bf16["head_normed"][:, :-1]),
-            ("layer-05.mtp", edges_s["layer-05"][idx]["hidden"], ref_fp32["layer-05"], ref_bf16["layer-05"]),
+            ("layer-06.mtp", edges_s["layer-06"][idx]["hidden"], ref_fp32["layer-06"], ref_bf16["layer-06"]),
         ):
             diff_fp32 = float((actual.float() - exp_fp32.float()).abs().max().item())
             max_abs_fp32sum[label] = max(max_abs_fp32sum.get(label, 0.0), diff_fp32)
@@ -593,6 +642,7 @@ def test_joint_cycle0_plus_cycle1_hessian_exactness_and_sensitivity(snapshot, tm
     assert base_ev["layer-00"]["hessians"][f"{glm54.PREFIX}layers.0.self_attn.q_a_proj"]["count"] == total_tokens
     assert base_ev["layer-01"]["hessians"][f"{glm54.PREFIX}layers.1.self_attn.q_a_proj"]["count"] == total_tokens
     assert base_ev["layer-04"]["hessians"][f"{glm54.PREFIX}layers.4.self_attn.q_a_proj"]["count"] == total_tokens
+    assert base_ev["layer-05"]["hessians"][f"{glm54.PREFIX}layers.5.self_attn.q_a_proj"]["count"] == total_tokens
     for lu, idx in (("layer-02", 2), ("layer-03", 3)):
         for leaf in ("self_attn.q_a_proj", "self_attn.q_b_proj", "self_attn.o_proj", "mlp.shared_experts.down_proj"):
             assert base_ev[lu]["hessians"][f"{glm54.PREFIX}layers.{idx}.{leaf}"]["count"] == 2 * total_tokens
@@ -681,13 +731,13 @@ def test_layer_probe_passes_all_kinds_and_fails_closed(snapshot, tmp_path, monke
         "layer-03": "loop_exit, sparse, shared",
         "layer-04": "sparse, full",
         "head": "head",
-        "layer-05": "mtp",
+        "layer-06": "mtp",
     }
     assert by_unit["layer-00"]["arithmetic"]["exact"] and by_unit["layer-00"]["arithmetic"]["equal"]
     assert by_unit["head"]["arithmetic"]["exact"] and by_unit["head"]["arithmetic"]["equal"]
     # Looped layer-02 is widest (2x tokens) and probed with 2 * sum(PROMPTS) rows!
     assert by_unit["layer-02"]["experts"]["tokens"] == 2 * sum(tiny.PROMPTS)
-    for u in ("layer-01", "layer-02", "layer-03", "layer-04", "layer-05"):
+    for u in ("layer-01", "layer-02", "layer-03", "layer-04", "layer-06"):
         assert 0.0 <= by_unit[u]["arithmetic"]["nmse"] <= glm54.REFERENCE_BAR
 
     # Negative check: perturbing our calibration path (expert down / finish) must fail closed!
@@ -709,7 +759,7 @@ def test_audit_checks_damp_gates_and_vision_tower(snapshot, tmp_path):
     assert load("glm54") is glm54.Adapter
     source = sourcing.SnapshotSource(snapshot)
     report = glm54.Adapter(source, tiny.prompts()).audit()
-    assert report["layers"] == 5 and report["effective_layers"] == 7 and report["mtp_layer"] == 5
+    assert report["layers"] == 6 and report["effective_layers"] == 8 and report["mtp_layer"] == 6
 
     # Missing damp gate fails closed.
     bad = tmp_path / "missing-gate"
@@ -752,7 +802,7 @@ def test_end_to_end_fitq2_6b_core_4b_expert_verify_cleanup_and_resume(snapshot, 
     assert out_cfg["quantization_config"]["quant_method"] == "fitq"
     addendum = json.loads((pkg_dir / fitq2.ADDENDUM).read_text())
     assert addendum["family"] == "glm54"
-    assert "reply_ref" in addendum and addendum["reply_ref"]["layers"] == [1, 2, 3, 4]
+    assert "reply_ref" in addendum and addendum["reply_ref"]["layers"] == [1, 2, 3, 4, 5]
 
     manifest = json.loads((pkg_dir / fitq2.MANIFEST).read_text())
     recs = manifest["tensors"]
@@ -764,7 +814,7 @@ def test_end_to_end_fitq2_6b_core_4b_expert_verify_cleanup_and_resume(snapshot, 
         f"{glm54.PREFIX}layers.0.self_attn.kv_a_proj_with_mqa.weight",
         f"{glm54.PREFIX}layers.2.self_attn.kv_a_proj_with_mqa.weight",
         f"{glm54.PREFIX}layers.2.self_attn.kv_b_proj.weight",
-        f"{glm54.PREFIX}layers.5.eh_proj.weight",
+        f"{glm54.PREFIX}layers.6.eh_proj.weight",
         "model.visual.merger.proj.weight",
     ):
         assert recs[exact_name]["kind"] == "exact" and recs[exact_name]["dtype"] == "BF16"
@@ -775,13 +825,15 @@ def test_end_to_end_fitq2_6b_core_4b_expert_verify_cleanup_and_resume(snapshot, 
         f"{glm54.PREFIX}layers.2.self_attn.q_b_proj.weight",
         f"{glm54.PREFIX}layers.2.self_attn.o_proj.weight",
         f"{glm54.PREFIX}layers.2.mlp.shared_experts.down_proj.weight",
+        f"{glm54.PREFIX}layers.5.self_attn.o_proj.weight",
         "lm_head.weight",
     ):
         assert recs[core_name]["kind"] == "packed" and recs[core_name]["code"] == "fq6"
     for exp_name in (
         f"{glm54.PREFIX}layers.2.mlp.experts.0.gate_proj.weight",
         f"{glm54.PREFIX}layers.3.mlp.experts.15.down_proj.weight",
-        f"{glm54.PREFIX}layers.5.mlp.experts.0.up_proj.weight",
+        f"{glm54.PREFIX}layers.5.mlp.experts.7.up_proj.weight",
+        f"{glm54.PREFIX}layers.6.mlp.experts.0.up_proj.weight",
     ):
         assert recs[exp_name]["kind"] == "packed" and recs[exp_name]["code"] == "fq4"
 
@@ -794,7 +846,7 @@ def test_end_to_end_fitq2_6b_core_4b_expert_verify_cleanup_and_resume(snapshot, 
                  "loop_region_gate_1_1.weight", "loop_region_gate_1_1.bias",
                  "model.visual.merger.down_proj.weight",
                  f"{glm54.PREFIX}layers.2.self_attn.kv_a_proj_with_mqa.weight",
-                 f"{glm54.PREFIX}layers.5.eh_proj.weight"):
+                 f"{glm54.PREFIX}layers.6.eh_proj.weight"):
         assert torch.equal(out_tensors[name], src_tensors[name])
 
     # Post-seal cleanup: ZERO leftover loop/topk stores under journal/stores or heldout/stores!
@@ -839,8 +891,8 @@ def test_width_map_and_pilot_across_loop_boundary(snapshot, tmp_path, monkeypatc
     adapter = glm54.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
     assert adapter.pilot_units(2) == ["embed", "layer-00", "layer-01"]
     assert adapter.pilot_units(3) == ["embed", "layer-00", "layer-01", "cycle0-02", "cycle0-03", "layer-02"]
-    assert adapter.pilot_units(5) == [
-        "embed", "layer-00", "layer-01", "cycle0-02", "cycle0-03", "layer-02", "layer-03", "layer-04"
+    assert adapter.pilot_units(6) == [
+        "embed", "layer-00", "layer-01", "cycle0-02", "cycle0-03", "layer-02", "layer-03", "layer-04", "layer-05"
     ]
 
     # Run a --layers 3 pilot end-to-end.
@@ -882,11 +934,524 @@ def test_width_map_and_pilot_across_loop_boundary(snapshot, tmp_path, monkeypatc
 
 
 # ----------------------------------------------------------------------------
-# 5. Real 753.9B GLM-5.4-BF16 geometry, maxq VRAM/RAM/disk footprint & header audit
+# 5. Direct independent core + expert Hessians & 6-fault contract proof
 # ----------------------------------------------------------------------------
 
+def test_direct_core_and_expert_hessians_and_six_fault_contracts(snapshot, tmp_path, monkeypatch):
+    """Independently compute every core and routed-expert (stage 0 & stage 1) Hessian in FP64 from the
+    exact reference forward and prove all 6 planted-fault classes are caught."""
+    doc, tensors = _load_all_tensors(snapshot)
+    text_cfg = doc["text_config"]
+    prompts = tiny.prompts()
+
+    # 1. Run full cli.run capturing raw core Hessians (CausalPass.captures) and raw expert Hessians (encode.capture_stage).
+    base = tmp_path / "direct"
+    recipe_path = tiny.write_fitq2_recipe(base / "recipe.toml", snapshot, base / "output", core_code="fq6", expert_bits=4)
+    core_caps: dict[str, tuple[torch.Tensor, int]] = {}
+    expert_caps: dict[tuple[str, int, int], tuple[torch.Tensor, int]] = {}
+    cur_unit = [None]
+    orig_unit = calibrate.CausalPass.unit
+    orig_captures = calibrate.CausalPass.captures
+    orig_capture_stage = encode.capture_stage
+
+    def wrapped_unit(self, unit):
+        cur_unit[0] = unit
+        return orig_unit(self, unit)
+
+    def wrapped_captures(self, module, context, evidence):
+        res = orig_captures(self, module, context, evidence)
+        for mods, raw, _ in res:
+            for name in mods:
+                core_caps[name] = (raw["H"].detach().cpu().clone(), int(raw["count"]))
+        return res
+
+    def wrapped_capture_stage(bank, experts, weights, stage, parts, **kw):
+        res = orig_capture_stage(bank, experts, weights, stage, parts, **kw)
+        if res is not None:
+            for e, raw in res.items():
+                expert_caps[(cur_unit[0], int(e), int(stage))] = (raw["H"].detach().cpu().clone(), int(raw["count"]))
+        return res
+
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(base / "root", patch)
+        patch.setattr(calibrate.CausalPass, "unit", wrapped_unit)
+        patch.setattr(calibrate.CausalPass, "captures", wrapped_captures)
+        patch.setattr(encode, "capture_stage", wrapped_capture_stage)
+        res = cli.run(cli.Recipe.load(recipe_path), base / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+    assert res["status"] == "complete"
+
+    # 2. Independently record every core & MoE input from exact reference forward (with per-cycle split on looped layers).
+    recorded_core: dict[str, list[torch.Tensor]] = {}
+    recorded_moe: dict[int, list[torch.Tensor]] = {}
+    recorded_by_cycle: dict[tuple[str, str], list[torch.Tensor]] = {}
+    for p_ids in prompts:
+        _ref_full_model(
+            doc, tensors, p_ids, fp32_expert_sum=True,
+            recorded_core=recorded_core, recorded_moe=recorded_moe, recorded_core_by_cycle=recorded_by_cycle,
+        )
+
+    total_tokens = sum(tiny.PROMPTS)
+    # Verify every core Hessian matches exact FP64 X^T X (< 1e-4 relative error) and catches Faults 1 & 2.
+    assert set(core_caps) == set(recorded_core)
+    worst_core_rel = 0.0
+    for name, (h_got, count_got) in sorted(core_caps.items()):
+        x_ref = torch.cat(recorded_core[name], dim=0).double()
+        h_ref = (x_ref.T @ x_ref).float()
+        rel = float((h_got - h_ref).norm() / h_ref.norm())
+        worst_core_rel = max(worst_core_rel, rel)
+        assert rel < 1e-4, f"core Hessian mismatch for {name}: rel={rel:.3e}"
+        if name == "lm_head":
+            assert count_got == total_tokens
+        else:
+            lidx = int(name.split(".layers.")[1].split(".")[0])
+            expected_n = (
+                sum(n - 1 for n in tiny.PROMPTS) if lidx == tiny.LAYERS
+                else (2 * total_tokens if tiny.PRELUDE <= lidx < tiny.PRELUDE + tiny.LOOP_LAYERS else total_tokens)
+            )
+            assert count_got == len(x_ref) == expected_n, (name, count_got, len(x_ref), expected_n)
+
+    # Fault 1 (cycle-1 twice / cycle-0 never) & Fault 2 (o_proj cycle-0 twice): prove 2*H_c0 and 2*H_c1 differ strongly!
+    for lidx in range(tiny.PRELUDE, tiny.PRELUDE + tiny.LOOP_LAYERS):
+        for leaf in ("self_attn.q_a_proj", "self_attn.o_proj", "mlp.shared_experts.down_proj"):
+            name = f"{glm54.PREFIX}layers.{lidx}.{leaf}"
+            x0 = torch.cat(recorded_by_cycle[(name, "c0")], dim=0).double()
+            x1 = torch.cat(recorded_by_cycle[(name, "c1")], dim=0).double()
+            h_got = core_caps[name][0].double()
+            h_only_c0 = 2.0 * (x0.T @ x0)
+            h_only_c1 = 2.0 * (x1.T @ x1)
+            assert float((h_got - h_only_c0).norm() / h_got.norm()) > 1e-2
+            assert float((h_got - h_only_c1).norm() / h_got.norm()) > 1e-2
+
+    # 3. Verify every routed expert Hessian (stage 0 & stage 1) across ALL sparse layers including looped & coda!
+    # Catches Fault 3 (stage 0 missing sqrt(gamma)) & Fault 4 (stage 1 down_proj missing sqrt(gamma)).
+    n_exp = int(text_cfg["n_routed_experts"])
+    inter = int(text_cfg["moe_intermediate_size"])
+    top_k = int(text_cfg["num_experts_per_tok"])
+    scale = float(text_cfg["routed_scaling_factor"])
+    alpha = 32  # recipe min_expert_rows
+    worst_exp_rel = 0.0
+    checked_exp = 0
+    for lidx in range(tiny.LAYERS + 1):
+        unit = f"layer-{lidx:02d}"
+        if (unit, 0, 0) not in expert_caps:
+            continue
+        p = f"{glm54.PREFIX}layers.{lidx}."
+        x_all = torch.cat(recorded_moe[lidx], dim=0)  # BF16 [N, H]
+        sc = F.linear(x_all.float(), tensors[p + "mlp.gate.weight"].float()).sigmoid()
+        bias = tensors[p + "mlp.gate.e_score_correction_bias"].float()
+        ids = (sc + bias).topk(top_k, dim=-1, sorted=False).indices
+        gamma = sc.gather(1, ids)
+        gamma = gamma / (gamma.sum(dim=-1, keepdim=True) + 1e-20) * scale
+        n_total = len(x_all)
+        for e in range(n_exp):
+            tok_idx, slot_idx = torch.where(ids == e)
+            g_nat = gamma[tok_idx, slot_idx].double()
+            w_nat = float(g_nat.sum().item())
+            w_gu = torch.cat((tensors[f"{p}mlp.experts.{e}.gate_proj.weight"],
+                              tensors[f"{p}mlp.experts.{e}.up_proj.weight"]), dim=0)
+            for st in (0, 1):
+                h_got, c_got = expert_caps[(unit, e, st)]
+                if st == 0:
+                    x_nat = x_all[tok_idx].double()
+                    x_pr = x_all.double()
+                else:
+                    g0, u0 = F.linear(x_all[tok_idx], w_gu).chunk(2, dim=-1)
+                    x_nat = (F.silu(g0) * u0).double()
+                    gp, up = F.linear(x_all, w_gu).chunk(2, dim=-1)
+                    x_pr = (F.silu(gp) * up).double()
+                h_pr = x_pr.T @ x_pr
+                prior_w = min(alpha, n_total)
+                ident = max(0, alpha - n_total)
+                if len(tok_idx) and w_nat > 0:
+                    h_nat = (x_nat * g_nat[:, None]).T @ x_nat
+                    h_ref = h_nat + (w_nat / len(tok_idx)) * (prior_w / n_total) * h_pr
+                    if ident:
+                        h_ref.diagonal().add_(ident * (w_nat / len(tok_idx)))
+                    # Prove unweighted Hessian differs materially from weighted reference (catches Faults 3 & 4)!
+                    h_unweighted = x_nat.T @ x_nat + (prior_w / n_total) * h_pr
+                    assert float((h_got.double() - h_unweighted).norm() / h_ref.norm()) > 1e-2
+                else:
+                    h_ref = (prior_w / n_total) * h_pr
+                    if ident:
+                        h_ref.diagonal().add_(ident)
+                rel = float((h_got.double() - h_ref).norm() / h_ref.norm())
+                worst_exp_rel = max(worst_exp_rel, rel)
+                assert rel < 1e-4, f"expert Hessian mismatch {(unit, e, st)}: rel={rel:.3e}"
+                assert c_got == len(tok_idx) + alpha
+                checked_exp += 1
+    assert checked_exp == 6 * n_exp * 2  # layers 1,2,3,4,5 + MTP 6
+
+    # 4. Fault 5: indexer k_norm uses eps=1e-6 (NOT rms_norm_eps=1e-5).
+    gen = torch.Generator().manual_seed(314)
+    seq_len = 24
+    x_small = (torch.randn((1, seq_len, 128), generator=gen) * 1e-3).to(torch.bfloat16)
+    p0 = f"{glm54.PREFIX}layers.0."
+    pos = torch.arange(seq_len, dtype=torch.long).unsqueeze(0)
+    pos_emb = _ref_mrope(text_cfg, x_small, pos)
+    q_resid = _ref_rms_norm(
+        F.linear(x_small, tensors[p0 + "self_attn.q_a_proj.weight"]),
+        tensors[p0 + "self_attn.q_a_layernorm.weight"], 1e-5,
+    )
+    wq_b = tensors[p0 + "self_attn.indexer.wq_b.weight"]
+    wk = tensors[p0 + "self_attn.indexer.wk.weight"]
+    kn_w = tensors[p0 + "self_attn.indexer.k_norm.weight"].float()
+    kn_b = tensors[p0 + "self_attn.indexer.k_norm.bias"].float()
+    wp = tensors[p0 + "self_attn.indexer.weights_proj.weight"]
+    tk_ours = glm54.indexer_topk(
+        x_small, q_resid, pos_emb, wq_b, wk, kn_w, kn_b, wp,
+        index_n_heads=2, index_head_dim=128, qk_rope_head_dim=64, index_topk=8,
+        query_block=seq_len, indexer_bytes=1 << 20,
+    )
+
+    def _indexer_with_eps(kn_eps: float) -> torch.Tensor:
+        iq = F.linear(q_resid, wq_b).view(1, seq_len, 2, 128)
+        iq_r, iq_p = torch.split(iq, [64, 64], dim=-1)
+        ik = F.layer_norm(F.linear(x_small, wk).float(), (128,), kn_w, kn_b, kn_eps).to(x_small.dtype).unsqueeze(2)
+        ik_r, ik_p = torch.split(ik, [64, 64], dim=-1)
+        iq_r, ik_r = _ref_rope_interleave(iq_r, ik_r, *pos_emb, unsqueeze_dim=2)
+        iq = _ref_hadamard(torch.cat((iq_r, iq_p), dim=-1))
+        ik = _ref_hadamard(torch.cat((ik_r, ik_p), dim=-1).squeeze(2))
+        sc_idx = F.relu(torch.matmul(iq.float(), ik.transpose(-1, -2).float().unsqueeze(1)) * (128 ** -0.5))
+        w_idx = F.linear(x_small.float(), wp.float()) * (2 ** -0.5)
+        causal = torch.triu(torch.ones((seq_len, seq_len), dtype=torch.bool), diagonal=1)
+        mask = torch.zeros((1, seq_len, seq_len), dtype=x_small.dtype).masked_fill(causal, torch.finfo(x_small.dtype).min)
+        return (torch.matmul(w_idx.unsqueeze(-2), sc_idx).squeeze(-2) + mask).topk(8, dim=-1).indices.to(torch.int32)
+
+    tk_1e6 = _indexer_with_eps(1e-6)
+    tk_1e5 = _indexer_with_eps(1e-5)
+    assert torch.equal(tk_ours, tk_1e6)
+    assert not torch.equal(tk_1e6, tk_1e5), "expected k_norm eps 1e-6 vs 1e-5 to differ at scale 1e-3"
+    print(f"\n[glm54 direct hessians] core={len(core_caps)} worst_rel={worst_core_rel:.3e}; "
+          f"experts={checked_exp} worst_rel={worst_exp_rel:.3e}")
+
+
+# ----------------------------------------------------------------------------
+# 6. Whole-document replay partitioning (G=1 vs G=2 vs G=3) bit-identity
+# ----------------------------------------------------------------------------
+
+def test_whole_document_replay_partitioning_is_bit_identical(snapshot, tmp_path, monkeypatch):
+    # 1. Pure partitioner geometry checks.
+    assert glm54.document_partitions([20, 6, 14, 11], max_rows=100) == ((0, 4, 0, 51),)
+    p2 = glm54.document_partitions([20, 6, 14, 11], max_rows=26)
+    assert p2 == ((0, 2, 0, 26), (2, 4, 26, 51))
+    p3 = glm54.document_partitions([20, 6, 14, 11], max_rows=22)
+    assert p3 == ((0, 1, 0, 20), (1, 3, 20, 40), (3, 4, 40, 51))
+    p_loop = glm54.document_partitions([20, 6, 14, 11], max_rows=45, multiplier=2)
+    assert p_loop == ((0, 1, 0, 40), (1, 3, 40, 80), (3, 4, 80, 102))
+
+    # 2. Direct _Reducer + encode.replay_expert bit-identity with chunk_rows=7 crossing slice boundaries!
+    gen = torch.Generator().manual_seed(2026)
+    tokens, width, inter, experts, top_k = 51, 128, 128, 16, 8
+    x = torch.randn((tokens, width), generator=gen, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=gen)[:top_k] for _ in range(tokens)]).to(torch.int32)
+    gamma = torch.rand((tokens, top_k), generator=gen, dtype=torch.float32)
+    bank = calibrate.ExpertBank([(x, ids, gamma)], tokens=tokens, width=width, experts=experts, top_k=top_k,
+                                device="cpu", input_dtype=torch.bfloat16, prior_weight=0)
+    spec = calibrate.ExpertSpec(count=experts, top_k=top_k, width=width, group_size=4, stages=glm54.EXPERT_STAGES,
+                                input_dtype=torch.bfloat16, chunk_rows=7, reduce_on_cpu=True)
+    math_ops = glm54._Experts("p.", width, inter)
+    weights = {
+        e: {
+            "gate_proj": (torch.randn((inter, width), generator=gen) * 0.1).to(torch.bfloat16),
+            "up_proj": (torch.randn((inter, width), generator=gen) * 0.1).to(torch.bfloat16),
+            "down_proj": (torch.randn((width, inter), generator=gen) * 0.1).to(torch.bfloat16),
+        }
+        for e in range(experts)
+    }
+    bufs = encode.GatherBuffers.allocate(spec, torch.device("cpu"))
+    ws = math_ops.workspace(torch.device("cpu"))
+    r_full = bank.reducer(result_device="cpu")
+    for e in range(experts):
+        r_full.add(e, encode.replay_expert(bank, e, weights[e], math=math_ops, buffers=bufs, workspace=ws))
+    full_out = r_full.finish()
+
+    for slices in (p2, p3):
+        parts = []
+        for _, _, r0, r1 in slices:
+            r_part = bank.reducer(result_device="cpu", row_slice=(r0, r1))
+            for e in range(experts):
+                r_part.add(e, encode.replay_expert(bank, e, weights[e], math=math_ops, buffers=bufs, workspace=ws,
+                                                   row_slice=(r0, r1)))
+            parts.append(r_part.finish())
+        assert torch.equal(torch.cat(parts, dim=0), full_out)
+
+    # 3. Full end-to-end FITQ 2.0 encode + standalone reply_ref at G=1 vs G=2 vs G=3 -> byte-for-byte identical!
+    from mcq import reply_ref
+
+    def run_with_cap(label: str, cap_bytes: int):
+        run_dir = tmp_path / label
+        recipe_path = tiny.write_fitq2_recipe(run_dir / "recipe.toml", snapshot, run_dir / "output", core_code="fq6", expert_bits=4)
+        with monkeypatch.context() as patch:
+            tiny.prepare_fitq2_patch(run_dir / "root", patch)
+            patch.setattr(glm54, "OUTPUT_SUM_CAP_BYTES", cap_bytes)
+            adapter_check = glm54.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
+            loop_groups = len(adapter_check.expert_groups("layer-02").replay_slices)
+            single_groups = len(adapter_check.expert_groups("layer-01").replay_slices)
+            res = cli.run(cli.Recipe.load(recipe_path), run_dir / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+            rr_dir = run_dir / "reply-ref"
+            reply_ref.source_pass(
+                glm54.Adapter, sourcing.SnapshotSource(snapshot), tiny.prompts(), rr_dir,
+                corpus_digest="tiny", dataset=tiny.MANIFEST["dataset"], device="cpu",
+                window_tokens=1 << 20, commit="0" * 40,
+            )
+        assert res["status"] == "complete"
+        (_, info), = res["packages"].items()
+        pkg = Path(info["output"])
+        shards = {p.name: p.read_bytes() for p in sorted(pkg.glob("model*.safetensors"))}
+        layers = {
+            json.loads(p.read_text())["unit"]: json.loads(p.read_text())["evidence"]
+            for p in sorted((run_dir / "root/journal/layers").glob("*.json"))
+        }
+        return dict(
+            loop_groups=loop_groups,
+            single_groups=single_groups,
+            weights_sha256=json.loads((pkg / fitq2.ADDENDUM).read_text())["base"]["weights_sha256"],
+            shards=shards,
+            reply_ref_pkg=(pkg / reply_ref.SIDECAR).read_bytes(),
+            reply_ref_standalone=(rr_dir / "output" / reply_ref.SIDECAR).read_bytes(),
+            hessians={u: ev["hessians"] for u, ev in layers.items()},
+            frontiers={u: ev.get("frontier") for u, ev in layers.items()},
+        )
+
+    g1 = run_with_cap("g1", 24 << 30)
+    g2 = run_with_cap("g2", 52 * tiny.WIDTH * 4)   # single=1, loop=2
+    g3 = run_with_cap("g3", 26 * tiny.WIDTH * 4)   # single=2, loop=4 (G >= 3 on looped layers!)
+    assert (g1["single_groups"], g1["loop_groups"]) == (1, 1)
+    assert (g2["single_groups"], g2["loop_groups"]) == (1, 2)
+    assert g3["single_groups"] == 2 and g3["loop_groups"] >= 3
+
+    for other in (g2, g3):
+        assert other["weights_sha256"] == g1["weights_sha256"]
+        assert other["shards"] == g1["shards"]
+        assert other["hessians"] == g1["hessians"]
+        assert other["frontiers"] == g1["frontiers"]
+        assert other["reply_ref_pkg"] == g1["reply_ref_pkg"] == other["reply_ref_standalone"]
+
+
+# ----------------------------------------------------------------------------
+# 7. Resume checksum verification, startup cleanup, tight disk check & ASSETS preflight
+# ----------------------------------------------------------------------------
+
+def test_resume_verifies_loop_stores_cleanup_disk_and_assets_preflight(snapshot, tmp_path, monkeypatch):
+    driver = str(Path(__file__).resolve().parent / "mcq_glm54_tiny.py")
+
+    def kill_run(name: str, *extra_args: str) -> tuple[Path, Path]:
+        base = tmp_path / name
+        recipe = tiny.write_fitq2_recipe(base / "recipe.toml", snapshot, base / "output", core_code="fq6", expert_bits=4)
+        root = base / "root"
+        proc = subprocess.run(
+            [sys.executable, driver, "--recipe", str(recipe), "--root", str(root), "--workers", "1", *extra_args],
+            check=False,
+        )
+        assert proc.returncode == 137
+        return recipe, root
+
+    # 1. Corrupting loop-kv-02, topk-02, OR loop-c0-entry after a crash MUST fail closed with JournalCorrupt!
+    for label, kill_args, store_rel in (
+        ("corrupt-kv", ("--kill-unit", "layer-02", "--kill-groups", "1"), "journal/stores/loop-kv-02"),
+        ("corrupt-topk", ("--kill-unit", "layer-02", "--kill-groups", "1"), "journal/stores/topk-02"),
+        ("corrupt-entry", ("--kill-unit", "cycle0-03", "--kill-groups", "1"), "journal/stores/loop-c0-entry"),
+    ):
+        recipe, root = kill_run(label, *kill_args)
+        seg = next((root / store_rel).glob("segment-*.bin"))
+        data = bytearray(seg.read_bytes())
+        assert len(data) > 0
+        data[0] ^= 0xFF
+        seg.write_bytes(bytes(data))
+        with monkeypatch.context() as patch:
+            tiny.prepare_fitq2_patch(root, patch)
+            with pytest.raises(journaling.JournalCorrupt):
+                cli.run(cli.Recipe.load(recipe), root, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+
+    # 2. Even AFTER the first resumed unit (layer-02) seals (clearing journal.resumed), corrupting loop-kv-03
+    #    MUST STILL fail closed with JournalCorrupt on layer-03!
+    recipe2, root2 = kill_run("corrupt-second-layer", "--kill-unit", "layer-02", "--kill-groups", "1")
+    seg3 = next((root2 / "journal/stores/loop-kv-03").glob("segment-*.bin"))
+    data3 = bytearray(seg3.read_bytes())
+    data3[0] ^= 0xAA
+    seg3.write_bytes(bytes(data3))
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(root2, patch)
+        with pytest.raises(journaling.JournalCorrupt):
+            cli.run(cli.Recipe.load(recipe2), root2, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+
+    # 3. Kill between journal.seal("cycle0-03") and on_sealed("cycle0-03") -> strands loop-c0-entry on disk.
+    #    Startup idempotent cleanup MUST delete loop-c0-entry immediately on resume (before layer-02 starts)!
+    recipe3, root3 = kill_run("stranded-post-seal", "--kill-before-on-sealed", "cycle0-03")
+    assert (root3 / "journal/stores/loop-c0-entry").exists()
+    assert (root3 / "journal/stores/loop-c0-beta").exists()
+    saw_clean_before_layer02 = []
+    orig_build = glm54.Adapter.build
+
+    def check_clean_build(self, unit, tensors, context):
+        if unit == "layer-02":
+            saw_clean_before_layer02.append(not (root3 / "journal/stores/loop-c0-entry").exists())
+        return orig_build(self, unit, tensors, context)
+
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(root3, patch)
+        patch.setattr(glm54.Adapter, "build", check_clean_build)
+        res3 = cli.run(cli.Recipe.load(recipe3), root3, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+    assert res3["status"] == "complete"
+    assert saw_clean_before_layer02 and all(saw_clean_before_layer02)
+    assert not (root3 / "journal/stores").exists() or list((root3 / "journal/stores").iterdir()) == []
+
+    # 4. Disk check on resume MUST NOT double-count existing journal/stores + journal/edge files!
+    recipe4, root4 = kill_run("tight-disk-resume", "--kill-unit", "layer-02", "--kill-groups", "1")
+    existing_stores = cli._dir_bytes(root4 / "journal/stores")
+    existing_edge = cli._dir_bytes(root4 / "journal/edge")
+    assert existing_stores > 0 and existing_edge > 0
+    # Compute exact resumed disk requirement vs fresh (double-counted) requirement.
+    loaded4 = cli.Recipe.load(recipe4)
+    src4 = sourcing.SnapshotSource(snapshot)
+    ad4 = glm54.Adapter(src4, tiny.prompts(), core_widths=(6,), expert_bits=4)
+    plan4 = fitq2.Plan.from_adapter(ad4, core_code="fq6")
+    frontier4 = json.loads((root4 / "journal/frontier.json").read_text())
+    rem_output = plan4.total_bytes - sum(frontier4["files"].values())
+    rem_plan4 = [g for u in ad4.units() if u not in frontier4["units"] for g in calibrate.read_plan(ad4, u)]
+    ws4 = ad4.working_set(1)
+    fresh_req = rem_output + sum(ws4["disk"].values()) + sourcing.default_disk_window(rem_plan4)
+    deducted_stores = min(existing_stores, ws4["disk"]["loop_kv"] + ws4["disk"]["loop_entry"] + ws4["disk"]["loop_topk"])
+    deducted_edge = min(existing_edge, ws4["disk"]["edge"])
+    resumed_req = fresh_req - deducted_stores - deducted_edge
+    assert resumed_req < fresh_req
+    tight_budgets = dict(mem_available=64 << 30, container_remaining=None, disk_free=resumed_req + 1024)
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(root4, patch)
+        res4 = cli.run(loaded4, root4, device="cpu", workers=1, witness=True, budgets=tight_budgets)
+    assert res4["status"] == "complete"
+
+    # 5. Early ASSETS preflight fails immediately BEFORE layer 0 when a required asset is missing!
+    bad_snap = tiny.snapshot_path(tmp_path / "missing-asset", "glm54-no-proc")
+    shutil.copytree(snapshot, bad_snap)
+    (bad_snap / "processor_config.json").unlink()
+    bad_dir = tmp_path / "missing-asset-run"
+    bad_recipe = tiny.write_fitq2_recipe(bad_dir / "recipe.toml", bad_snap, bad_dir / "output")
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(bad_dir / "root", patch)
+        with pytest.raises(FileNotFoundError, match="processor_config.json"):
+            cli.run(cli.Recipe.load(bad_recipe), bad_dir / "root", device="cpu", workers=1, budgets=tiny.BUDGETS)
+    assert not (bad_dir / "root/journal/frontier.json").exists()
+
+
+def test_multi_package_mid_layer_crash_and_resume(snapshot, tmp_path, monkeypatch):
+    """Verify two-package single-pass runs (both plain [[4], [3]] and mixed Ladder [[4], [3, 3.5]] @ 3.25bpw
+    with partitioned replay) recover byte-identically when killed strictly between Package A and Package B
+    during a looped layer's expert write and during its per-package seal."""
+    driver = str(Path(__file__).resolve().parent / "mcq_glm54_tiny.py")
+
+    def snapshot_packages(output_dir: Path) -> dict[str, dict]:
+        out = {}
+        for pkg in sorted(p for p in output_dir.iterdir() if p.is_dir()):
+            add = json.loads((pkg / fitq2.ADDENDUM).read_text())
+            out[pkg.name] = dict(
+                weights_sha256=add["base"]["weights_sha256"],
+                shards={s.name: s.read_bytes() for s in sorted(pkg.glob("model*.safetensors"))},
+                manifest=(pkg / fitq2.MANIFEST).read_bytes(),
+            )
+        return out
+
+    # Part A: Two plain packages [[4], [3]] killed between Package A and Package B on layer-02 (experts)
+    #         AND between Package A and Package B on layer-03 (seal) -> both packages byte-identical!
+    base_43 = tmp_path / "mp43-clean"
+    rec_43 = tiny.write_fitq2_recipe(
+        base_43 / "recipe.toml", snapshot, base_43 / "output",
+        core_code="fq6", expert_bits=4, expert_widths=[[4], [3]], expert_target=[4, 3],
+    )
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(base_43 / "root", patch)
+        res_43 = cli.run(cli.Recipe.load(rec_43), base_43 / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+    assert res_43["status"] == "complete" and len(res_43["packages"]) == 2
+    assert all(info["verify_fitq2"] == "passed" for info in res_43["packages"].values())
+    expected_43 = snapshot_packages(base_43 / "output")
+
+    crash_43 = tmp_path / "mp43-crash"
+    rec_c43 = tiny.write_fitq2_recipe(
+        crash_43 / "recipe.toml", snapshot, crash_43 / "output",
+        core_code="fq6", expert_bits=4, expert_widths=[[4], [3]], expert_target=[4, 3],
+    )
+    # Kill 1: between Package A and Package B during layer-02 experts commit!
+    p1 = subprocess.run(
+        [sys.executable, driver, "--recipe", str(rec_c43), "--root", str(crash_43 / "root"),
+         "--workers", "1", "--kill-between-pkg-experts", "layer-02"],
+        check=False,
+    )
+    assert p1.returncode == 137
+    # Kill 2: between Package A and Package B during layer-03 sink seal!
+    p2 = subprocess.run(
+        [sys.executable, driver, "--recipe", str(rec_c43), "--root", str(crash_43 / "root"),
+         "--workers", "1", "--kill-between-pkg-seal", "layer-03"],
+        check=False,
+    )
+    assert p2.returncode == 137
+    # Final resume completes BOTH packages cleanly!
+    p3 = subprocess.run(
+        [sys.executable, driver, "--recipe", str(rec_c43), "--root", str(crash_43 / "root"), "--workers", "1"],
+        check=True,
+    )
+    assert p3.returncode == 0
+    assert snapshot_packages(crash_43 / "output") == expected_43
+
+    # Part B: Two packages with Ladder mix [[4], [3, 3.5]] @ target [4, 3.25] AND G=2 partitioned replay,
+    #         killed between Package A and Package B on looped layer-02 -> both packages byte-identical!
+    cap_g2 = 52 * tiny.WIDTH * 4  # single=1, loop=2
+    base_mix = tmp_path / "mpmix-clean"
+    rec_mix = tiny.write_fitq2_recipe(
+        base_mix / "recipe.toml", snapshot, base_mix / "output",
+        core_code="fq6", expert_bits=4, expert_widths=[[4], [3, 3.5]], expert_target=[4, 3.25],
+    )
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(base_mix / "root", patch)
+        patch.setattr(glm54, "OUTPUT_SUM_CAP_BYTES", cap_g2)
+        res_mix = cli.run(cli.Recipe.load(rec_mix), base_mix / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+    assert res_mix["status"] == "complete" and len(res_mix["packages"]) == 2
+    assert all(info["verify_fitq2"] == "passed" for info in res_mix["packages"].values())
+    expected_mix = snapshot_packages(base_mix / "output")
+
+    crash_mix = tmp_path / "mpmix-crash"
+    rec_cmix = tiny.write_fitq2_recipe(
+        crash_mix / "recipe.toml", snapshot, crash_mix / "output",
+        core_code="fq6", expert_bits=4, expert_widths=[[4], [3, 3.5]], expert_target=[4, 3.25],
+    )
+    pm1 = subprocess.run(
+        [sys.executable, driver, "--recipe", str(rec_cmix), "--root", str(crash_mix / "root"),
+         "--workers", "1", "--output-sum-cap", str(cap_g2), "--kill-between-pkg-experts", "layer-02"],
+        check=False,
+    )
+    assert pm1.returncode == 137
+    pm2 = subprocess.run(
+        [sys.executable, driver, "--recipe", str(rec_cmix), "--root", str(crash_mix / "root"),
+         "--workers", "1", "--output-sum-cap", str(cap_g2)],
+        check=True,
+    )
+    assert pm2.returncode == 0
+    assert snapshot_packages(crash_mix / "output") == expected_mix
+
+
+# ----------------------------------------------------------------------------
+# 8. Real 753.9B GLM-5.4-BF16 geometry, real maxq (94 GiB RAM / 96 GiB VRAM) & Panel v5 admission
+# ----------------------------------------------------------------------------
+
+def _panel_v5_lengths() -> list[int]:
+    """Load real Panel v5 document lengths (2,322 records, 1,894,806 tokens, max 33,077, 114 records > 2048
+    totaling 832,561 tokens), or build an exact-statistics fallback when running outside peerswarm."""
+    v5_path = Path("/home/tj/Developer/cuteafd/peerswarm.state/work/data/2026/12/24/review-4398-scripts/v5.json")
+    if v5_path.is_file():
+        return [int(x) for x in json.loads(v5_path.read_text())["n"]]
+    # Deterministic exact-summary fallback matching real Panel v5 statistics:
+    # count=2322, sum=1_894_806, max=33_077, >2048 count=114, >2048 sum=832_561.
+    long_docs = [33_077] + [7_075] * 112 + [7_084]
+    assert len(long_docs) == 114 and sum(long_docs) == 832_561
+    short_target = 1_894_806 - 832_561
+    short_count = 2322 - 114
+    q, r = divmod(short_target, short_count)
+    short_docs = [q + (1 if i < r else 0) for i in range(short_count)]
+    return short_docs + long_docs
+
+
 def test_real_753b_geometry_working_set_and_plan(tmp_path):
-    """Verify full 753.9B GLM-5.4-BF16 (78L + MTP L78, 512x2048) audit, FITQ 2.0 plan, and maxq 96 GiB admission."""
+    """Verify full 753.9B GLM-5.4-BF16 (78L + MTP L78) audit, FITQ 2.0 plan, and REAL maxq
+    (94 GiB host RAM, 96 GiB VRAM / 76.5 GiB cap) admission on BOTH 512x2048 AND full Panel v5 (1,894,806 tokens)."""
     plan_dir = Path("/home/tj/Developer/cuteafd/peerswarm.state/work/data/2026/12/24/glm54-plan/src/hf-GLM-5.4-BF16")
     if (plan_dir / "config.json").is_file() and (plan_dir / "headers.json").is_file():
         doc = json.loads((plan_dir / "config.json").read_text())
@@ -945,41 +1510,99 @@ def test_real_753b_geometry_working_set_and_plan(tmp_path):
         def inventory(self):
             return inv
 
-    # 512 x 2048 calibration prompts (1,048,576 tokens) without allocating 1M ints per tensor
-    fake_prompts = [torch.empty((1, 2048), dtype=torch.int64) for _ in range(512)]
-    adapter = glm54.Adapter(_HeaderOnlySource(), fake_prompts, core_widths=(6,), expert_bits=4)
-    audit = adapter.audit()
+    # Real maxq specs: 94 GiB host MemAvailable (84 GiB after 10 GiB OS_RESERVE), 96 GiB VRAM / 76.5 GiB GPU cap.
+    maxq_budgets = dict(
+        mem_available=94 << 30,
+        container_remaining=None,
+        device_free=94 << 30,
+        device_cap=int(76.5 * (1 << 30)),
+    )
+
+    # A. 512 x 2048 baseline check (1,048,576 tokens)
+    prompts_1m = [torch.empty((1, 2048), dtype=torch.int64) for _ in range(512)]
+    ad_1m = glm54.Adapter(_HeaderOnlySource(), prompts_1m, core_widths=(6,), expert_bits=4)
+    audit = ad_1m.audit()
     assert audit["layers"] == 78 and audit["effective_layers"] == 106 and audit["mtp_layer"] == 78
     assert sum(audit["tensors"].values()) == 59_936
 
-    # Plan full 6b-core / 4b-expert FITQ 2.0 package.
-    plan = fitq2.Plan.from_adapter(adapter, core_code="fq6")
+    plan = fitq2.Plan.from_adapter(ad_1m, core_code="fq6")
     assert len(plan.units) == 81  # embed + 78 decoder + head + MTP 78 (cycle0-26..53 excluded!)
     assert 350 * (1 << 30) < plan.total_bytes < 420 * (1 << 30)
 
-    # Check exact maxq (96 GiB VRAM, 80% cap = 76.8 GiB) footprint at workers=4!
-    ws4 = adapter.working_set(workers=4)
-    dev_total = sum(ws4["device"].values())
-    host_total = sum(ws4["host"].values())
-    assert dev_total < 70 * (1 << 30)  # ~67.6 GiB <= 76.8 GiB cap!
-    assert host_total == 48 * (1 << 30)
-    assert ws4["disk"]["loop_kv"] == 28 * (512 * 2048) * 576 * 2  # 31.50 GiB
-    assert ws4["disk"]["loop_entry"] == (512 * 2048) * 6144 * 2   # 12.00 GiB
-    assert ws4["disk"]["loop_topk"] == 0                          # 0 bytes at seq_len <= 2048!
-    profiles.admit(
-        profiles.profile("rtx"),
-        device_owners=ws4["device"],
-        host_owners=ws4["host"],
-        mem_available=128 << 30,
-        device_free=94 << 30,
-        device_cap=int((96 << 30) * 0.8),
-    )
+    rp_1m = [g for u in ad_1m.units() for g in calibrate.read_plan(ad_1m, u)]
+    ws_1m_4 = ad_1m.working_set(workers=4)
+    assert ws_1m_4["host"]["output_sum"] <= glm54.OUTPUT_SUM_CAP_BYTES
+    assert ws_1m_4["disk"]["loop_kv"] == 28 * (512 * 2048) * 576 * 2  # 31.50 GiB
+    assert ws_1m_4["disk"]["loop_topk"] == 0
+    cli._admit_memory(ad_1m, rp_1m, profiles.profile("rtx"), 4, "cuda:0", maxq_budgets, plans=[plan])
+
+    # B. REAL Panel v5 (2,322 records, 1,894,806 base tokens -> 3,789,612 joint looped tokens, max 33,077)!
+    v5_lens = _panel_v5_lengths()
+    assert len(v5_lens) == 2322 and sum(v5_lens) == 1_894_806 and max(v5_lens) == 33_077
+    prompts_v5 = [torch.empty((1, n), dtype=torch.int64) for n in v5_lens]
+    ad_v5 = glm54.Adapter(_HeaderOnlySource(), prompts_v5, core_widths=(6,), expert_bits=4)
+    rp_v5 = [g for u in ad_v5.units() for g in calibrate.read_plan(ad_v5, u)]
+    loop_spec_v5 = ad_v5.expert_groups("layer-26")
+    single_spec_v5 = ad_v5.expert_groups("layer-03")
+    assert len(loop_spec_v5.replay_slices) == 4    # 86.74 GiB / 24 GiB cap -> 4 balanced whole-doc groups (~21.7 GiB!)
+    assert len(single_spec_v5.replay_slices) == 2  # 43.37 GiB / 24 GiB cap -> 2 balanced whole-doc groups (~21.7 GiB!)
+
+    # workers=4 on 96 GiB card exceeds 76.5 GiB cap (86.3 GiB) -> fails closed cleanly!
+    with pytest.raises(MemoryError, match="GPU memory share"):
+        cli._admit_memory(ad_v5, rp_v5, profiles.profile("rtx"), 4, "cuda:0", maxq_budgets, plans=[plan])
+
+    # workers=2 admits cleanly on REAL maxq (94 GiB RAM / 76.5 GiB VRAM cap) with >= 10 GiB VRAM & >= 50 GiB host RAM headroom!
+    admitted_v5 = cli._admit_memory(ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0", maxq_budgets, plans=[plan])
+    pools = {row["pool"]: row for row in admitted_v5["pools"]}
+    assert pools["GPU memory share"]["required"] < 67 * (1 << 30)  # ~65.63 GiB <= 76.5 GiB cap!
+    assert pools["host RAM"]["required"] < 36 * (1 << 30)          # ~33.3 GiB <= 84.0 GiB available!
+    ws_v5_2 = ad_v5.working_set(workers=2)
+    assert ws_v5_2["host"]["output_sum"] < 23 * (1 << 30)          # ~21.7 GiB!
+    prefetch_disk = sourcing.default_disk_window(rp_v5)
+    assert prefetch_disk < 22 * (1 << 30)                          # replay copies stay 1 layer (~20.3 GiB MTP), NOT 4x!
+    peak_nvme = plan.total_bytes + sum(ws_v5_2["disk"].values()) + prefetch_disk
+    assert peak_nvme < 700 * (1 << 30)                             # ~634 GiB << 2.5 TB NVMe free!
+
+    # C. Multi-package real-maxq admission: two simultaneous expert widths in ONE single pass!
+    #    Case 1: [[4], [3]] (K4 + K3 plain packages)
+    #    Case 2: [[4], [3, 3.5]] @ target [4, 3.25] (K4 + 3.25bpw Ladder mix)
+    from mcq import allocate
+    ad_v5_k3 = glm54.Adapter(_HeaderOnlySource(), prompts_v5, core_widths=(6,), expert_bits=3)
+    plan_k3 = fitq2.Plan.from_adapter(ad_v5_k3, core_code="fq6")
+    codec_f2 = encode.Fitq2Codec()
+    mats_v5 = allocate.matrices(ad_v5)
+    ladder_325 = allocate.Ladder((3, 3.5), 3.25, mats_v5, codec_f2)
+    plan_325 = fitq2.Plan.from_adapter(ad_v5, core_code="fq6", mix=ladder_325)
+
+    # Case 1: [4, 3] two-package admission on real maxq (workers=2)
+    adm_43 = cli._admit_memory(ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0", maxq_budgets, plans=[plan, plan_k3])
+    pools_43 = {row["pool"]: row for row in adm_43["pools"]}
+    nvme_43 = plan.total_bytes + plan_k3.total_bytes + sum(ws_v5_2["disk"].values()) + prefetch_disk
+    assert pools_43["GPU memory share"]["required"] < 67 * (1 << 30)
+    assert pools_43["host RAM"]["required"] < 36 * (1 << 30)
+    assert nvme_43 < 1000 * (1 << 30)  # ~910 GiB << ~2.5 TB free on maxq!
+
+    # Case 2: [4, 3.25] mixed Ladder two-package admission on real maxq (workers=2)
+    rp_v5_mix = [g for u in ad_v5.units() for g in calibrate.read_plan(ad_v5, u, mix=ladder_325)]
+    adm_4325 = cli._admit_memory(ad_v5, rp_v5_mix, profiles.profile("rtx"), 2, "cuda:0", maxq_budgets, plans=[plan, plan_325])
+    pools_4325 = {row["pool"]: row for row in adm_4325["pools"]}
+    prefetch_disk_mix = sourcing.default_disk_window(rp_v5_mix)
+    nvme_4325 = plan.total_bytes + plan_325.total_bytes + sum(ws_v5_2["disk"].values()) + prefetch_disk_mix
+    assert pools_4325["GPU memory share"]["required"] < 67 * (1 << 30)
+    assert pools_4325["host RAM"]["required"] < 36 * (1 << 30)
+    assert prefetch_disk_mix < 22 * (1 << 30)
+    assert nvme_4325 < 1000 * (1 << 30)  # ~931 GiB << ~2.5 TB free on maxq!
+
     print(
-        f"\n[glm54 753.9B maxq 512x2048] tensors={audit['tensors']} "
-        f"plan_files={len(plan.files)} plan_bytes={plan.total_bytes / (1 << 30):.2f}GiB "
-        f"vram_w4={dev_total / (1 << 30):.2f}GiB "
-        f"vram_w2={sum(adapter.working_set(2)['device'].values()) / (1 << 30):.2f}GiB "
-        f"vram_w1={sum(adapter.working_set(1)['device'].values()) / (1 << 30):.2f}GiB "
-        f"host_ram={host_total / (1 << 30):.2f}GiB "
-        f"disk={ {k: round(v / (1 << 30), 2) for k, v in ws4['disk'].items()} }"
+        f"\n[glm54 753.9B Panel-v5 real-maxq] tokens={sum(v5_lens):,} (joint={2*sum(v5_lens):,}) "
+        f"replay_groups(single={len(single_spec_v5.replay_slices)}, loop={len(loop_spec_v5.replay_slices)}) "
+        f"vram_w2={pools['GPU memory share']['required'] / (1 << 30):.2f}/{pools['GPU memory share']['available'] / (1 << 30):.2f}GiB "
+        f"host_ram={pools['host RAM']['required'] / (1 << 30):.2f}/{pools['host RAM']['available'] / (1 << 30):.2f}GiB "
+        f"(owners={ {k: round(v / (1 << 30), 2) for k, v in pools['host RAM']['owners'].items()} }) "
+        f"attention={ws_v5_2['attention'] / (1 << 30):.2f}GiB "
+        f"disk={ {k: round(v / (1 << 30), 2) for k, v in ws_v5_2['disk'].items()} } "
+        f"prefetch_disk={prefetch_disk / (1 << 30):.2f}GiB "
+        f"plans(K4={plan.total_bytes / (1 << 30):.2f}, K3={plan_k3.total_bytes / (1 << 30):.2f}, 3.25bpw={plan_325.total_bytes / (1 << 30):.2f})GiB "
+        f"peak_nvme(1pkg={peak_nvme / (1 << 30):.2f}, K4+K3={nvme_43 / (1 << 30):.2f}, K4+3.25={nvme_4325 / (1 << 30):.2f})GiB "
+        f"host_2pkg(K4+K3={pools_43['host RAM']['required'] / (1 << 30):.2f}, K4+3.25={pools_4325['host RAM']['required'] / (1 << 30):.2f})GiB"
     )

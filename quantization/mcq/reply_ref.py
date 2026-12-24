@@ -184,6 +184,12 @@ class ReplyRefPass:
 
     def run(self):
         self.sums.check(self.journal)
+        on_sealed = getattr(self.adapter, "on_sealed", None)
+        if on_sealed is not None:
+            for unit in self.journal.sealed:
+                on_sealed(unit, calibrate.UnitContext(
+                    unit, self.device, None, None,
+                    persistent=lambda name: self.journal.root / "stores" / name))
         for unit in self.adapter.units():
             if unit not in self.journal.sealed:
                 self.unit(unit)
@@ -194,7 +200,8 @@ class ReplyRefPass:
         forward_only = bool(getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit))
         plan = adapter.read_plan(unit)
         context = calibrate.UnitContext(
-            unit, device, (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=device)),
+            unit, device, (lambda *keys, start=0, stop=None: journal.edge().records(
+                *keys, start=start, stop=stop, device=device)),
             lambda name: journal.scratch(unit, name),
             persistent=lambda name: journal.root / "stores" / name)
         journal.progress(phase="core", unit=unit, groups_done=0, groups=max(0, len(plan) - 1))
@@ -212,41 +219,88 @@ class ReplyRefPass:
             pass    # source forward to the routed input: nothing is captured or encoded
         spec = adapter.expert_groups(unit)
         combined, evidence = None, {}
+        boundary_written = False
         if spec is not None:
             math = adapter.expert_math(module, context)
             weights = self._resident(plan[1:], spec, math, unit)
             accumulator = None if forward_only else calibrate.DownInputMean(spec.count, math.intermediate, device)
             combined_device = torch.device("cpu") if spec.reduce_on_cpu else device
-            combined = torch.empty((adapter.tokens(unit), spec.width), device=combined_device,
-                                   dtype=getattr(adapter, "combined_dtype", torch.float32))
+            combined_dtype = getattr(adapter, "combined_dtype", torch.float32)
             buffers, workspace = encode.GatherBuffers.allocate(spec, device), math.workspace(device)
-            offset = 0
             journal.progress(phase="experts")
-            for window, count in _windows(adapter.routes(module, context), self.window_tokens):
-                bank = calibrate.ExpertBank(window, tokens=count, width=spec.width, experts=spec.count,
-                                            top_k=spec.top_k, device=device, input_dtype=spec.input_dtype,
-                                            prior_weight=0)
-                del window
-                reducer = bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None)
-                for expert in range(spec.count):
-                    reducer.add(expert, self._outputs(bank, expert, weights[expert], math, accumulator,
-                                                      buffers, workspace))
-                combined[offset:offset + count].copy_(reducer.finish())
-                offset += count
-                del bank, reducer
-                self._hook("window", unit=unit, tokens=offset)
-            if offset != len(combined):
-                raise ValueError(f"{unit} routed {offset} tokens, expected {len(combined)}")
+            slices = spec.replay_slices if len(spec.replay_slices) > 1 else ()
+            if slices:
+                edge = journal.next_edge(unit)
+                routes_iter = iter(adapter.routes(module, context))
+                total_offset = 0
+                for rec_start, rec_stop, row_start, row_stop in slices:
+                    slice_rows = row_stop - row_start
+                    slice_batches, gathered = [], 0
+                    while gathered < slice_rows:
+                        batch = next(routes_iter)
+                        slice_batches.append(batch)
+                        gathered += len(batch[0])
+                    if gathered != slice_rows:
+                        raise ValueError(f"{unit}: route slice {gathered} != expected {slice_rows}")
+                    part_combined = torch.empty((slice_rows, spec.width), device=combined_device, dtype=combined_dtype)
+                    part_offset = 0
+                    for window, count in _windows(slice_batches, self.window_tokens):
+                        bank = calibrate.ExpertBank(window, tokens=count, width=spec.width, experts=spec.count,
+                                                    top_k=spec.top_k, device=device, input_dtype=spec.input_dtype,
+                                                    prior_weight=0)
+                        del window
+                        reducer = bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None)
+                        for expert in range(spec.count):
+                            reducer.add(expert, self._outputs(bank, expert, weights[expert], math, accumulator,
+                                                              buffers, workspace))
+                        part_combined[part_offset:part_offset + count].copy_(reducer.finish())
+                        part_offset += count
+                        total_offset += count
+                        del bank, reducer
+                        self._hook("window", unit=unit, tokens=total_offset)
+                    del slice_batches
+                    context.record_slice = (rec_start, rec_stop)
+                    try:
+                        for record in adapter.finish(module, context, part_combined, None):
+                            for value in record.values():
+                                if value.is_floating_point() and not bool(torch.isfinite(value).all()):
+                                    raise ValueError(f"{unit} produced nonfinite activations")
+                            edge.append(record)
+                    finally:
+                        context.record_slice = None
+                    del part_combined
+                if next(routes_iter, None) is not None or total_offset != adapter.tokens(unit):
+                    raise ValueError(f"{unit} routed {total_offset} tokens, expected {adapter.tokens(unit)}")
+                boundary_written = True
+            else:
+                combined = torch.empty((adapter.tokens(unit), spec.width), device=combined_device, dtype=combined_dtype)
+                offset = 0
+                for window, count in _windows(adapter.routes(module, context), self.window_tokens):
+                    bank = calibrate.ExpertBank(window, tokens=count, width=spec.width, experts=spec.count,
+                                                top_k=spec.top_k, device=device, input_dtype=spec.input_dtype,
+                                                prior_weight=0)
+                    del window
+                    reducer = bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None)
+                    for expert in range(spec.count):
+                        reducer.add(expert, self._outputs(bank, expert, weights[expert], math, accumulator,
+                                                          buffers, workspace))
+                    combined[offset:offset + count].copy_(reducer.finish())
+                    offset += count
+                    del bank, reducer
+                    self._hook("window", unit=unit, tokens=offset)
+                if offset != len(combined):
+                    raise ValueError(f"{unit} routed {offset} tokens, expected {len(combined)}")
             del weights, buffers, workspace
             if accumulator is not None:
                 evidence = dict(reply_ref=self.sums.save(unit, accumulator))
                 del accumulator
-        edge = journal.next_edge(unit)
-        for record in adapter.finish(module, context, combined, None):
-            for value in record.values():
-                if value.is_floating_point() and not bool(torch.isfinite(value).all()):
-                    raise ValueError(f"{unit} produced nonfinite activations")
-            edge.append(record)
+        if not boundary_written:
+            edge = journal.next_edge(unit)
+            for record in adapter.finish(module, context, combined, None):
+                for value in record.values():
+                    if value.is_floating_point() and not bool(torch.isfinite(value).all()):
+                        raise ValueError(f"{unit} produced nonfinite activations")
+                edge.append(record)
         del combined, module
         if device.type == "cuda":
             torch.cuda.empty_cache()

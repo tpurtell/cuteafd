@@ -61,8 +61,9 @@ ENVELOPE = "eh_proj"
 MTP_ENVELOPE_LEAVES = ("enorm", "hnorm", "eh_proj")
 SHARED_ROLES = {ENVELOPE: ENVELOPE_ROLE}
 
-GROUP_SIZE = 8                  # experts per read unit: keeps 4-worker VRAM <= 67.6 GiB on 96 GiB maxq
+GROUP_SIZE = 8                  # experts per read unit: keeps 2-worker VRAM <= 66 GiB on 96 GiB maxq for Panel v5
 CHUNK_ROWS = 2048
+OUTPUT_SUM_CAP_BYTES = 24 << 30 # cap host-RAM FP32 output_sum per whole-document replay pass (G=4 for Panel v5 -> ~21.7 GiB)
 QUERY_BLOCK = 2048              # bounded query block for whole long documents
 ATTENTION_BYTES = 512 << 20     # deterministic FP32 score-buffer cap per attention chunk (never reads free VRAM)
 INDEXER_BYTES = 256 << 20       # deterministic FP32 score-buffer cap per indexer chunk
@@ -258,9 +259,10 @@ def indexer_topk(
         q_len = stop - start
         if stop < k_eff:
             # Every causal position 0..q_pos lies strictly inside 0..stop-1; pad unused slots with 0.
-            prefix = torch.arange(stop, dtype=torch.int32, device=device)
-            if stop < k_eff:
-                prefix = torch.cat((prefix, torch.zeros(k_eff - stop, dtype=torch.int32, device=device)))
+            prefix = torch.cat((
+                torch.arange(stop, dtype=torch.int32, device=device),
+                torch.zeros(k_eff - stop, dtype=torch.int32, device=device),
+            ))
             out[:, start:stop] = prefix.view(1, 1, k_eff).expand(batch_size, q_len, k_eff)
             continue
         scores = F.relu(torch.matmul(q[:, start:stop].float(), k_t_all[..., :stop]) * scale)
@@ -627,6 +629,41 @@ def _open_persistent_store(path: Path) -> journaling.RecordStore:
 
 def _remove_persistent_store(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
+
+
+def document_partitions(
+    lengths: list[int], max_rows: int, *, multiplier: int = 1
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Partition whole documents into balanced contiguous ``(rec_start, rec_stop, row_start, row_stop)`` slices
+    each holding at most ``max_rows`` rows (except when a single document exceeds ``max_rows``)."""
+    if not lengths or max_rows <= 0:
+        return ()
+    doc_rows = [int(n) * multiplier for n in lengths]
+    total = sum(doc_rows)
+    if total <= max_rows or len(doc_rows) == 1:
+        return ((0, len(doc_rows), 0, total),)
+
+    def pack(limit: int) -> list[tuple[int, int, int, int]]:
+        parts, rec_start, row_start, cur = [], 0, 0, 0
+        for idx, rows in enumerate(doc_rows):
+            if cur > 0 and cur + rows > limit:
+                parts.append((rec_start, idx, row_start, row_start + cur))
+                rec_start, row_start, cur = idx, row_start + cur, rows
+            else:
+                cur += rows
+        parts.append((rec_start, len(doc_rows), row_start, row_start + cur))
+        return parts
+
+    target_groups = len(pack(max_rows))
+    lo = max(max(doc_rows), (total + target_groups - 1) // target_groups)
+    hi = max(max_rows, lo)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(pack(mid)) <= target_groups:
+            hi = mid
+        else:
+            lo = mid + 1
+    return tuple(pack(lo))
 
 
 class _Workspace:
@@ -1061,6 +1098,21 @@ class Adapter:
             sizes[unit] += extent.nbytes * (2 if widen else 1)
         return max(sizes.values(), default=0)
 
+    def _replay_slices(self, unit: str) -> tuple[tuple[int, int, int, int], ...]:
+        if not self.prompts or unit in ("embed", "head"):
+            return ()
+        index = self._index(unit)
+        if not self._sparse(index):
+            return ()
+        lengths = (
+            [ids.numel() - 1 for ids in self.prompts]
+            if self._is_mtp(unit)
+            else [ids.numel() for ids in self.prompts]
+        )
+        multiplier = 2 if self._is_loop_joint(unit) else 1
+        max_rows = max(1, OUTPUT_SUM_CAP_BYTES // (self.width * 4))
+        return document_partitions(lengths, max_rows, multiplier=multiplier)
+
     def working_set(self, workers: int) -> dict:
         """Peak named device, host RAM, and scratch disk owners for the two-stream joint Cycle-0+1 algorithm."""
         base_tokens = self.tokens("embed")
@@ -1071,7 +1123,8 @@ class Adapter:
         kv_width = int(self.config["kv_lora_rank"]) + int(self.config["qk_rope_head_dim"])
         index_topk = int(self.config["index_topk"])
 
-        # Host-backed FP32 _Reducer (reduce_on_cpu=True) keeps output_sum off VRAM.
+        # Host-backed FP32 _Reducer (reduce_on_cpu=True) partitioned into whole-document slices keeps
+        # output_sum off VRAM and bounded in host RAM (<= OUTPUT_SUM_CAP_BYTES).
         input_bank = peak_tokens * width * 2
         routes = calibrate.ExpertBank.device_bytes(
             tokens=peak_tokens, width=width, top_k=top_k, input_dtype=torch.bfloat16
@@ -1082,15 +1135,46 @@ class Adapter:
             core=self._routed_core_bytes(),
             **bf16_swiglu_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE, chunk_rows=CHUNK_ROWS),
         )
-        host = dict(output_sum=peak_tokens * width * 4)
+        peak_sum_rows = max(
+            (stop - start for u in self._all if self.expert_groups(u) is not None
+             for _, _, start, stop in self._replay_slices(u)),
+            default=peak_tokens,
+        )
+        max_len = max((ids.numel() for ids in self.prompts), default=0)
+        edge_rec = 2 * max_len * width * 2
+        stage_buf = (
+            max(journaling.STAGE_BYTES, 1 << (journaling._aligned(edge_rec) - 1).bit_length())
+            if edge_rec else 0
+        )
+        mlp_rec = max_len * width * 2
+        mlp_buf = (
+            max(journaling.STAGE_BYTES, 1 << (journaling._aligned(mlp_rec) - 1).bit_length())
+            if mlp_rec else 0
+        )
+        # Active RecordStore staging pools during finish (edge reader + next_edge writer + mlp reader).
+        record_staging = (2 * journaling.STAGE_DEPTH * stage_buf + journaling.STAGE_DEPTH * mlp_buf) if stage_buf else 0
+        host = dict(output_sum=peak_sum_rows * width * 4, record_staging=record_staging)
 
-        loop_anchors = sum(1 for i in range(self.prelude, self.loop_end) if self.indexer_types[i] == "full")
+        # Peak number of simultaneously live persistent topk-{anchor} stores across the pass.
+        created_at = {
+            (self._cycle0_unit(anchor) if self._is_loop_layer(anchor) else self._unit(anchor)): anchor
+            for anchor in self._topk_last_unit
+        }
+        deleted_at: dict[str, list[int]] = {}
+        for anchor, last_u in self._topk_last_unit.items():
+            deleted_at.setdefault(last_u, []).append(anchor)
+        live = peak_topk_stores = 0
+        for u in self.units():
+            if u in created_at:
+                live += 1
+                peak_topk_stores = max(peak_topk_stores, live)
+            live -= len(deleted_at.get(u, ()))
         long_topk_tokens = sum(ids.numel() for ids in self.prompts if ids.numel() > index_topk)
         disk = dict(
             edge=2 * peak_tokens * width * 2,
             loop_kv=self.loop_layers * base_tokens * kv_width * 2,
-            loop_entry=base_tokens * width * 2,
-            loop_topk=loop_anchors * long_topk_tokens * index_topk * 4,
+            loop_entry=base_tokens * (width * 2 + 2),
+            loop_topk=peak_topk_stores * long_topk_tokens * index_topk * 4,
             scratch=peak_tokens * width * 2,
         )
         return dict(device=device, host=host, disk=disk, attention=peak_tokens * width * 2)
@@ -1338,12 +1422,12 @@ class Adapter:
     def _iter_topk_records(self, context, index: int):
         anchor = self._anchor[index]
         path = self._store_path(context, self._topk_store_name(anchor))
-        for _, rec in journaling.RecordStore.load(path).records(device=context.device):
+        for _, rec in journaling.RecordStore.load(path, verify=True).records(device=context.device):
             yield rec.get("topk")
 
     def _iter_kv_records(self, context, index: int):
         path = self._store_path(context, self._kv_store_name(index))
-        for _, rec in journaling.RecordStore.load(path).records("kv_norm", "k_pe", device=context.device):
+        for _, rec in journaling.RecordStore.load(path, verify=True).records("kv_norm", "k_pe", device=context.device):
             yield rec["kv_norm"].unsqueeze(1), rec["k_pe"].unsqueeze(1)
 
     def _standalone_loop_pair(self, block, state: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1583,6 +1667,7 @@ class Adapter:
         index = self._index(unit)
         if not self._sparse(index):
             return None
+        max_rows = max(1, OUTPUT_SUM_CAP_BYTES // (self.width * 4))
         return calibrate.ExpertSpec(
             count=int(self.config["n_routed_experts"]),
             top_k=int(self.config["num_experts_per_tok"]),
@@ -1593,6 +1678,8 @@ class Adapter:
             input_dtype=torch.bfloat16,
             chunk_rows=CHUNK_ROWS,
             reduce_on_cpu=True,
+            replay_slices=self._replay_slices(unit),
+            output_sum_max_rows=max_rows,
         )
 
     def routes(self, module, context):
@@ -1654,19 +1741,26 @@ class Adapter:
         block = module
         index = block.layer_idx
         offset = 0
+        rec_slice = context.record_slice
+        rec_start = 0 if rec_slice is None else rec_slice[0]
+        rec_stop = None if rec_slice is None else rec_slice[1]
+
+        def _check_consumed():
+            if combined is not None and offset != len(combined):
+                raise ValueError(f"{unit}: finish consumed {offset} routed rows, expected {len(combined)}")
 
         # Phase A: cycle0-P .. cycle0-{E-1}
         if self.is_forward_only(unit):
             if index == self.loop_end - 1:
                 c0_entry_iter = journaling.RecordStore.load(
-                    self._store_path(context, "loop-c0-entry")
-                ).records("hidden", device=device)
+                    self._store_path(context, "loop-c0-entry"), verify=True
+                ).records("hidden", start=rec_start, stop=rec_stop, device=device)
                 c0_beta_iter = journaling.RecordStore.load(
-                    self._store_path(context, "loop-c0-beta")
-                ).records("beta", device=device)
+                    self._store_path(context, "loop-c0-beta"), verify=True
+                ).records("beta", start=rec_start, stop=rec_stop, device=device)
                 for (_, state), (_, kept), (_, entry), (_, beta_rec) in zip(
-                    context.edge("hidden"),
-                    context.state["mlp"].records(device=device),
+                    context.edge("hidden", start=rec_start, stop=rec_stop),
+                    context.state["mlp"].records(start=rec_start, stop=rec_stop, device=device),
                     c0_entry_iter,
                     c0_beta_iter,
                     strict=True,
@@ -1675,20 +1769,26 @@ class Adapter:
                     x_in_0 = entry["hidden"]
                     h_26_c1 = blend_cycle_output(x_in_0, h_out, beta_rec["beta"])
                     yield dict(hidden_c0=x_in_0, hidden_c1=h_26_c1)
+                _check_consumed()
                 return
             for (_, state), (_, kept) in zip(
-                context.edge("hidden"), context.state["mlp"].records(device=device), strict=True
+                context.edge("hidden", start=rec_start, stop=rec_stop),
+                context.state["mlp"].records(start=rec_start, stop=rec_stop, device=device),
+                strict=True,
             ):
                 h_out, offset = self._finish_stream(block, state["hidden"], kept, combined, offset, eps)
                 yield dict(hidden=h_out)
+            _check_consumed()
             return
 
         # Phase B: layer-P .. layer-{E-1} (two-stream joint pass)
         if self._is_loop_joint(unit):
             standalone = context.persistent is None
-            mlp_iter = iter(context.state["mlp"].records(device=device))
+            mlp_start = 2 * rec_start
+            mlp_stop = None if rec_stop is None else 2 * rec_stop
+            mlp_iter = iter(context.state["mlp"].records(start=mlp_start, stop=mlp_stop, device=device))
             if standalone:
-                for _, state in context.edge("hidden"):
+                for _, state in context.edge("hidden", start=rec_start, stop=rec_stop):
                     h_c0, h_c1, _ = self._standalone_loop_pair(block, state)
                     _, kept_c0 = next(mlp_iter)
                     _, kept_c1 = next(mlp_iter)
@@ -1698,17 +1798,23 @@ class Adapter:
                         beta_1 = damp_beta(h_c1, block.w["damp_gate.weight"], block.w["damp_gate.bias"])
                         h_c1_out = blend_cycle_output(h_c1, h_c1_out, beta_1)
                     yield dict(hidden=h_c1_out)
+                if next(mlp_iter, None) is not None:
+                    raise ValueError(f"{unit}: unconsumed mlp records after standalone finish")
+                _check_consumed()
                 return
 
             if index == self.loop_end - 1:
                 c1_entry_iter = journaling.RecordStore.load(
-                    self._store_path(context, "loop-c1-entry")
-                ).records("hidden", device=device)
+                    self._store_path(context, "loop-c1-entry"), verify=True
+                ).records("hidden", start=rec_start, stop=rec_stop, device=device)
                 c1_beta_iter = journaling.RecordStore.load(
-                    self._store_path(context, "loop-c1-beta")
-                ).records("beta", device=device)
+                    self._store_path(context, "loop-c1-beta"), verify=True
+                ).records("beta", start=rec_start, stop=rec_stop, device=device)
                 for (_, state), (_, entry), (_, beta_rec) in zip(
-                    context.edge("hidden_c0", "hidden_c1"), c1_entry_iter, c1_beta_iter, strict=True
+                    context.edge("hidden_c0", "hidden_c1", start=rec_start, stop=rec_stop),
+                    c1_entry_iter,
+                    c1_beta_iter,
+                    strict=True,
                 ):
                     _, kept_c0 = next(mlp_iter)
                     _, kept_c1 = next(mlp_iter)
@@ -1716,35 +1822,47 @@ class Adapter:
                     h_c1_out, offset = self._finish_stream(block, state["hidden_c1"], kept_c1, combined, offset, eps)
                     h_54 = blend_cycle_output(entry["hidden"], h_c1_out, beta_rec["beta"])
                     yield dict(hidden=h_54)
+                if next(mlp_iter, None) is not None:
+                    raise ValueError(f"{unit}: unconsumed mlp records after loop-exit finish")
+                _check_consumed()
                 return
 
-            for _, state in context.edge("hidden_c0", "hidden_c1"):
+            for _, state in context.edge("hidden_c0", "hidden_c1", start=rec_start, stop=rec_stop):
                 _, kept_c0 = next(mlp_iter)
                 _, kept_c1 = next(mlp_iter)
                 h_c0_out, offset = self._finish_stream(block, state["hidden_c0"], kept_c0, combined, offset, eps)
                 h_c1_out, offset = self._finish_stream(block, state["hidden_c1"], kept_c1, combined, offset, eps)
                 yield dict(hidden_c0=h_c0_out, hidden_c1=h_c1_out)
+            if next(mlp_iter, None) is not None:
+                raise ValueError(f"{unit}: unconsumed mlp records after loop finish")
+            _check_consumed()
             return
 
         # Prelude, Coda, and optional MTP
         is_mtp = block.is_mtp
+        prompt_slice = self.prompts if rec_slice is None else self.prompts[rec_start:rec_stop]
         items = (
             zip(
-                context.edge("hidden", "position_ids"),
-                context.state["mlp"].records(device=device),
-                self.prompts,
+                context.edge("hidden", "position_ids", start=rec_start, stop=rec_stop),
+                context.state["mlp"].records(start=rec_start, stop=rec_stop, device=device),
+                prompt_slice,
                 strict=True,
             )
             if is_mtp
             else (
                 (state, kept, None)
-                for state, kept in zip(context.edge("hidden"), context.state["mlp"].records(device=device), strict=True)
+                for state, kept in zip(
+                    context.edge("hidden", start=rec_start, stop=rec_stop),
+                    context.state["mlp"].records(start=rec_start, stop=rec_stop, device=device),
+                    strict=True,
+                )
             )
         )
         for (_, state), (_, kept), ids in items:
             hidden = self._mtp_hidden(block, state, ids)[0] if is_mtp else state["hidden"]
             h_out, offset = self._finish_stream(block, hidden, kept, combined, offset, eps)
             yield dict(hidden=h_out)
+        _check_consumed()
 
     def on_sealed(self, unit: str, context) -> None:
         """Delete expired durable loop/topk stores strictly AFTER ``journal.seal(unit)``."""

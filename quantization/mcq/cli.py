@@ -823,8 +823,7 @@ def _admit_memory(adapter, read_plan, profile, workers, device, budgets, *, plan
     working = adapter.working_set(workers)
     # Host owners: the prefetch RAM window, adapter host buffers, and any deferred exact tensors held until seal.
     host = dict(working.get("host") or {}, **(dict(prefetch=sourcing.default_ram_window(read_plan)) if read_plan else {}))
-    deferred = max((plan.deferred_exact_bytes() for plan in (plans or ()) if hasattr(plan, "deferred_exact_bytes")),
-                   default=0)
+    deferred = sum(plan.deferred_exact_bytes() for plan in (plans or ()) if hasattr(plan, "deferred_exact_bytes"))
     if deferred:
         host["deferred_exact"] = deferred
     if resolved is not None and (resolved.embedding == "int8row" or resolved.quantized_vision):
@@ -839,6 +838,12 @@ def _admit_memory(adapter, read_plan, profile, workers, device, budgets, *, plan
                           device_free=budgets.get("device_free"), device_cap=budgets.get("device_cap"))
 
 
+def _dir_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(entry.stat().st_size for entry in path.rglob("*") if entry.is_file())
+
+
 def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, *, resolved=None):
     """Fail closed before the probe and layer 0: the memory and the disk peak. Returns the device bytes that
     Hessians may wait in, whether a layer's attention outputs fit in host memory, and whether the device can write a
@@ -848,8 +853,24 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
     free_bytes = (budgets or {}).get("disk_free") or {str(path): shutil.disk_usage(path).free
                                                       for path in (root, recipe.output)}
     committed, working = journal.committed(), adapter.working_set(workers)
+    root_disk = dict(working["disk"], prefetch=sourcing.default_disk_window(read_plan))
+    # On resume, durable cross-unit stores and the sealed activation edge already occupy space on ``root``;
+    # deduct their existing bytes so resume does not double-count them against ``disk_free``.
+    existing_stores = _dir_bytes(journal.root / "stores")
+    if existing_stores:
+        for key in sorted(root_disk):
+            if key in ("edge", "scratch", "prefetch"):
+                continue
+            deduct = min(root_disk[key], existing_stores)
+            root_disk[key] -= deduct
+            existing_stores -= deduct
+            if not existing_stores:
+                break
+    existing_edge = _dir_bytes(journal.root / "edge")
+    if existing_edge and "edge" in root_disk:
+        root_disk["edge"] = max(0, root_disk["edge"] - min(root_disk["edge"], existing_edge))
     disk = {str(recipe.output): dict(output=sum(plan.total_bytes for plan in plans) - sum(committed.values())),
-            str(root): dict(working["disk"], prefetch=sourcing.default_disk_window(read_plan))}
+            str(root): root_disk}
     if os.stat(root).st_dev == os.stat(recipe.output).st_dev:
         disk = {str(root): {**disk[str(recipe.output)], **disk[str(root)]}}
     for path, owners in disk.items():
@@ -1011,6 +1032,16 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     probes = [torch.as_tensor(ids) for ids in adapter.probes(_records(root, recipe, "heldout")[0])]
     carried = heldout.Carried(adapter_class(source, probes, units=scope, **_options(recipe)), journal, root / "heldout",
                               device)
+    if journal.sealed:
+        # Re-run idempotent post-seal cleanup before disk admission so a kill between seal and on_sealed
+        # never strands persistent loop/topk stores on disk.
+        on_sealed = getattr(adapter, "on_sealed", None)
+        if on_sealed is not None:
+            for sealed_unit in journal.sealed:
+                on_sealed(sealed_unit, calibrate.UnitContext(
+                    sealed_unit, torch.device(device), None, None,
+                    persistent=lambda name: journal.root / "stores" / name))
+        carried.cleanup_sealed(journal.sealed, journal.edge_unit)
 
     def seal(unit):
         if getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit):

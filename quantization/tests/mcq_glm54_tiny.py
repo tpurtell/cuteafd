@@ -1,10 +1,10 @@
 """A seeded random tiny GLM-5.4 (``glm_loop``) snapshot with the real config schema for MCQ CPU tests.
 
-Five physical decoder layers -> seven logical layers:
+Six physical decoder layers -> eight logical layers:
 - Prelude (2): ``layer-00`` (dense, full indexer), ``layer-01`` (sparse, shared indexer)
 - Loop (2, 2 cycles): ``layer-02`` (sparse, full indexer), ``layer-03`` (sparse, shared indexer)
-- Coda (1): ``layer-04`` (sparse, full indexer)
-- Bundled MTP drafter: ``layer-05`` (sparse, full indexer)
+- Coda (2): ``layer-04`` (sparse, full indexer), ``layer-05`` (sparse, shared indexer)
+- Bundled MTP drafter: ``layer-06`` (sparse, full indexer)
 Plus ``loop_region_gate_1_{0,1}.{weight,bias}`` and a 2-block ``GlmLoopVisionModel`` tower.
 Every weight, norm, bias, router bias, and damp gate is seeded random (never ``zeros``).
 """
@@ -29,10 +29,10 @@ from mcq import fork
 from mcq.adapters import glm54
 
 PREFIX = glm54.PREFIX
-LAYERS = 5
+LAYERS = 6
 PRELUDE = 2
 LOOP_LAYERS = 2
-CODA = 1
+CODA = 2
 EXPERTS = 16
 WIDTH = 128
 INTERMEDIATE = 256
@@ -78,7 +78,7 @@ VISION = dict(
 
 
 def text_config(*, all_dense: bool = False, has_mtp: bool = True) -> dict:
-    mlp_types = ["dense"] * LAYERS if all_dense else ["dense", "sparse", "sparse", "sparse", "sparse"]
+    mlp_types = ["dense"] * LAYERS if all_dense else ["dense", "sparse", "sparse", "sparse", "sparse", "sparse"]
     return dict(
         model_type="glm_loop_text",
         attention_bias=False,
@@ -93,7 +93,7 @@ def text_config(*, all_dense: bool = False, has_mtp: bool = True) -> dict:
         index_share_for_mtp_iteration=True,
         index_topk=INDEX_TOPK,
         indexer_rope_interleave=True,
-        indexer_types=["full", "shared", "full", "shared", "full"],
+        indexer_types=["full", "shared", "full", "shared", "full", "shared"],
         intermediate_size=INTERMEDIATE,
         kv_lora_rank=128,
         layer_types=["indexed_attention"] * LAYERS,
@@ -276,7 +276,7 @@ def fake_fitq2_encode_many(specs, *, device=None, max_batch=None, **_):
     ]
 
 
-def prepare_fitq2(root: Path, set_attribute=setattr):
+def prepare_fitq2(root: Path):
     """Install fast deterministic FITQ 2.0 encoder stub, corpus stand-in, and commit pin."""
     from mcq import cli, encode, probe, reply_ref
 
@@ -286,17 +286,13 @@ def prepare_fitq2(root: Path, set_attribute=setattr):
         encode_projections=fake_fitq2_encode_many,
         reconstruct_rotated=REAL_FITQ2.reconstruct_rotated,
     )
-    set_attribute(fork, "fork_module", lambda name: stub if name == "exllamav3.modules.quant.exl3_lib.fitq2" else real(name))
-    set_attribute(cli, "_records", records)
-    set_attribute(reply_ref, "producer_commit", lambda commit=None: commit or "0" * 40)
-    set_attribute(probe, "ROUNDS", 1)
-    set_attribute(probe, "EXPERT_ROUNDS", 1)
+    fork.fork_module = lambda name: stub if name == "exllamav3.modules.quant.exl3_lib.fitq2" else real(name)
+    cli._records = records
+    reply_ref.producer_commit = lambda commit=None: commit or "0" * 40
+    probe.ROUNDS = 1
+    probe.EXPERT_ROUNDS = 1
     for bits in list(encode.ERROR_BARS):
-        if set_attribute is setattr:
-            encode.ERROR_BARS[bits] = 1e9
-        else:
-            # pytest MonkeyPatch exposes setitem separately; caller can pass patch or use prepare_fitq2_patch
-            encode.ERROR_BARS[bits] = 1e9
+        encode.ERROR_BARS[bits] = 1e9
     (Path(root) / "corpus").mkdir(parents=True, exist_ok=True)
     (Path(root) / "corpus/manifest.json").write_text(json.dumps(MANIFEST, sort_keys=True))
 
@@ -323,7 +319,8 @@ def prepare_fitq2_patch(root: Path, patch):
 
 
 def write_fitq2_recipe(path: Path, snapshot: Path, output: Path, *, core_code: str = "fq6", expert_bits: int = 4,
-                       minimum: int = 32, width_map: Path | None = None) -> Path:
+                       minimum: int = 32, width_map: Path | None = None,
+                       expert_widths: list | None = None, expert_target: list | int | float | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         'adapter = "glm54"',
@@ -338,6 +335,10 @@ def write_fitq2_recipe(path: Path, snapshot: Path, output: Path, *, core_code: s
     else:
         lines.append(f"expert_bits = {expert_bits}")
         lines.append(f'core_code = "{core_code}"')
+        if expert_widths is not None:
+            lines.append(f"expert_widths = {json.dumps(expert_widths)}")
+        if expert_target is not None:
+            lines.append(f"expert_target = {json.dumps(expert_target)}")
     lines.extend([
         "",
         "[numerics]",
@@ -351,8 +352,8 @@ def write_fitq2_recipe(path: Path, snapshot: Path, output: Path, *, core_code: s
 
 
 def main():
-    """Subprocess driver for kill-and-resume tests (``os._exit(137)`` mid-unit)."""
-    from mcq import cli
+    """Subprocess driver for kill-and-resume tests (``os._exit(137)`` mid-unit, post-seal, or between packages)."""
+    from mcq import cli, fitq2
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--recipe", required=True, type=Path)
@@ -360,9 +361,53 @@ def main():
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--kill-unit")
     parser.add_argument("--kill-groups", type=int)
+    parser.add_argument("--kill-before-on-sealed")
+    parser.add_argument("--kill-between-pkg-experts")
+    parser.add_argument("--kill-between-pkg-seal")
+    parser.add_argument("--output-sum-cap", type=int)
     args = parser.parse_args()
     prepare_fitq2(args.root)
+    if args.output_sum_cap is not None:
+        glm54.OUTPUT_SUM_CAP_BYTES = args.output_sum_cap
     recipe = cli.Recipe.load(args.recipe)
+
+    if args.kill_before_on_sealed:
+        orig_on_sealed = glm54.Adapter.on_sealed
+
+        def kill_on_sealed(self, unit, context):
+            if unit == args.kill_before_on_sealed:
+                os._exit(137)
+            return orig_on_sealed(self, unit, context)
+
+        glm54.Adapter.on_sealed = kill_on_sealed
+
+    if args.kill_between_pkg_experts:
+        orig_experts = fitq2.Writer.experts
+        seen_dirs: set[str] = set()
+
+        def kill_between_experts(self, unit, group, packed, metrics):
+            orig_experts(self, unit, group, packed, metrics)
+            if unit == args.kill_between_pkg_experts:
+                seen_dirs.add(self.directory)
+                # Exit strictly after Package A wrote its group and BEFORE Package B writes the same group!
+                if len(seen_dirs) == 1:
+                    os._exit(137)
+
+        fitq2.Writer.experts = kill_between_experts
+
+    if args.kill_between_pkg_seal:
+        orig_seal = fitq2.Writer.seal
+        seen_seal_dirs: set[str] = set()
+
+        def kill_between_seal(self, unit):
+            orig_seal(self, unit)
+            if unit == args.kill_between_pkg_seal:
+                seen_seal_dirs.add(self.directory)
+                # Exit strictly after Package A sealed this unit and BEFORE Package B seals it!
+                if len(seen_seal_dirs) == 1:
+                    os._exit(137)
+
+        fitq2.Writer.seal = kill_between_seal
 
     def die(unit, done):
         if (unit, done) == (args.kill_unit, args.kill_groups):

@@ -562,13 +562,13 @@ class ExpertBank:
                        selection_xxh3_128=digest.hexdigest(), prior_contract=PRIOR_CONTRACT,
                        identity_contract=IDENTITY_CONTRACT)
 
-    def reducer(self, weighted_buffer=None, *, result_device=None):
-        return _Reducer(self, weighted_buffer, result_device=result_device)
+    def reducer(self, weighted_buffer=None, *, result_device=None, row_slice=None):
+        return _Reducer(self, weighted_buffer, result_device=result_device, row_slice=row_slice)
 
     @torch.inference_mode()
-    def combine(self, expert_outputs, *, weighted_buffer=None, result_device=None):
+    def combine(self, expert_outputs, *, weighted_buffer=None, result_device=None, row_slice=None):
         """Call expert_outputs(expert, natural_rows) for ordered unweighted chunks."""
-        reducer = self.reducer(weighted_buffer, result_device=result_device)
+        reducer = self.reducer(weighted_buffer, result_device=result_device, row_slice=row_slice)
         for expert in range(self.experts):
             reducer.add(expert, expert_outputs(expert, self.natural(expert)[0]))
         return reducer.finish()
@@ -582,13 +582,24 @@ class _Reducer:
     to ``"cpu"`` keeps the FP32 accumulator in host RAM while weighting still
     runs on the bank's device; because each expert's routed row indices are
     distinct and experts arrive strictly ascending, the IEEE-754 sum order is
-    bit-identical.
+    bit-identical. Setting ``row_slice = (start, stop)`` accumulates only rows
+    in ``[start, stop)`` into a ``[stop - start, width]`` buffer while preserving
+    bit-identical FP32 summation order.
     """
 
-    def __init__(self, bank, weighted_buffer, *, result_device=None):
+    def __init__(self, bank, weighted_buffer, *, result_device=None, row_slice=None):
         self.bank, self.weighted_buffer, self.next = bank, weighted_buffer, 0
         device = bank.inputs.device if result_device is None else torch.device(result_device)
-        self.result = torch.zeros(bank.inputs.shape, dtype=torch.float32, device=device)
+        total = len(bank.inputs)
+        if row_slice is None:
+            start, stop = 0, total
+        else:
+            start, stop = int(row_slice[0]), int(row_slice[1])
+            if not (0 <= start <= stop <= total):
+                raise ValueError(f"invalid reducer row_slice {(start, stop)} for {total} tokens")
+        self.row_start, self.row_stop = start, stop
+        self.row_slice = None if (start == 0 and stop == total) else (start, stop)
+        self.result = torch.zeros((stop - start, bank.inputs.shape[1]), dtype=torch.float32, device=device)
 
     @torch.inference_mode()
     def add(self, expert, outputs):
@@ -597,23 +608,56 @@ class _Reducer:
         result = self.result
         compute_device = self.bank.inputs.device
         rows, gamma = self.bank.natural(expert)
+        row_start, row_stop = self.row_start, self.row_stop
+        full_slice = self.row_slice is None
+        if not full_slice and len(rows):
+            lo_all = int(torch.searchsorted(rows, row_start, side="left").item())
+            hi_all = int(torch.searchsorted(rows, row_stop, side="left").item())
+        else:
+            lo_all, hi_all = 0, len(rows)
         offset = 0
-        for output in outputs:
+        for item in outputs:
+            if isinstance(item, tuple) and len(item) == 2 and item[0] is None:
+                count = int(item[1])
+                end = offset + count
+                if full_slice or count <= 0 or end > len(rows) or not (end <= lo_all or offset >= hi_all):
+                    raise ValueError("invalid skipped routed expert chunk")
+                offset = end
+                continue
+            output = item
             end = offset + len(output)
             if (not len(output) or end > len(rows) or output.ndim != 2
                     or output.shape[1] != result.shape[1] or output.device != compute_device
                     or output.dtype not in (torch.bfloat16, torch.float32)):
                 raise ValueError("invalid routed expert output chunk")
-            if self.weighted_buffer is None or len(self.weighted_buffer) < len(output):
-                self.weighted_buffer = torch.empty(output.shape, device=compute_device, dtype=torch.float32)
-            weighted = self.weighted_buffer[:len(output)]
-            if weighted.shape != output.shape or weighted.dtype != result.dtype or weighted.device != compute_device:
-                raise ValueError("incorrect weighted reduction workspace")
-            torch.mul(output, gamma[offset:end, None], out=weighted)
-            if result.device == compute_device:
-                result.index_add_(0, rows[offset:end], weighted)
+            if full_slice:
+                if self.weighted_buffer is None or len(self.weighted_buffer) < len(output):
+                    self.weighted_buffer = torch.empty(output.shape, device=compute_device, dtype=torch.float32)
+                weighted = self.weighted_buffer[:len(output)]
+                if weighted.shape != output.shape or weighted.dtype != result.dtype or weighted.device != compute_device:
+                    raise ValueError("incorrect weighted reduction workspace")
+                torch.mul(output, gamma[offset:end, None], out=weighted)
+                if result.device == compute_device:
+                    result.index_add_(0, rows[offset:end], weighted)
+                else:
+                    result.index_add_(0, rows[offset:end].to(result.device), weighted.to(result.device))
             else:
-                result.index_add_(0, rows[offset:end].to(result.device), weighted.to(result.device))
+                lo = max(0, lo_all - offset)
+                hi = min(len(output), hi_all - offset)
+                if hi > lo:
+                    sub_out = output[lo:hi]
+                    sub_gamma = gamma[offset + lo:offset + hi]
+                    sub_rows = rows[offset + lo:offset + hi] - row_start
+                    if self.weighted_buffer is None or len(self.weighted_buffer) < len(sub_out):
+                        self.weighted_buffer = torch.empty(sub_out.shape, device=compute_device, dtype=torch.float32)
+                    weighted = self.weighted_buffer[:len(sub_out)]
+                    if weighted.shape != sub_out.shape or weighted.dtype != result.dtype or weighted.device != compute_device:
+                        raise ValueError("incorrect weighted reduction workspace")
+                    torch.mul(sub_out, sub_gamma[:, None], out=weighted)
+                    if result.device == compute_device:
+                        result.index_add_(0, sub_rows, weighted)
+                    else:
+                        result.index_add_(0, sub_rows.to(result.device), weighted.to(result.device))
             offset = end
         if offset != len(rows):
             raise ValueError("incomplete routed expert output")
@@ -683,6 +727,8 @@ class ExpertSpec:
     input_dtype: torch.dtype = torch.float32
     chunk_rows: int = 2048
     reduce_on_cpu: bool = False
+    replay_slices: tuple[tuple[int, int, int, int], ...] = ()
+    output_sum_max_rows: int | None = None
 
 
 class ExpertMath(Protocol):
@@ -720,6 +766,8 @@ class UnitContext:
     placed: RoutedInputs | None = None
     # persistent(name) -> Path for cross-unit durable stores that survive unit seals (None in standalone probes).
     persistent: Callable[[str], Path] | None = None
+    # Active whole-document ``(rec_start, rec_stop)`` slice during partitioned routed replay (None = all records).
+    record_slice: tuple[int, int] | None = None
 
     def routed_inputs(self):
         """The store for a layer's ``normalized`` (the MoE input) and ``attention`` (the attention output), which
@@ -789,14 +837,16 @@ class RoutedInputs:
     def complete(self):
         self.store.complete()
 
-    def records(self, *keys, device):
+    def records(self, *keys, start=0, stop=None, device="cpu"):
         """As ``RecordStore.records``; without ``keys``, whole records."""
         stored = [key for key in keys if key != "normalized"]
-        rest = self.store.records(*stored, device=device) if stored or not keys else ((i, {}) for i in range(len(self.index)))
+        end = len(self.index) if stop is None else min(stop, len(self.index))
+        rest = (self.store.records(*stored, start=start, stop=stop, device=device) if stored or not keys
+                else ((i, {}) for i in range(start, end)))
         for ordinal, record in rest:
             if not keys or "normalized" in keys:
-                start, shape = self.index[ordinal]
-                record["normalized"] = self.rows[start:start + shape[:-1].numel()].view(shape)
+                row_start, shape = self.index[ordinal]
+                record["normalized"] = self.rows[row_start:row_start + shape[:-1].numel()].view(shape)
             yield ordinal, record
 
 
@@ -1016,17 +1066,29 @@ def mixed(mix, unit):
     return mix is not None and unit in mix.layers
 
 
-def read_plan(adapter, unit, *, mix=None):
+def read_plan(adapter, unit, *, mix=None, offline=False):
     """The unit's reads in take order. In a layer of ``mix`` every expert group is read twice: once before any encode,
-    for the choice of their widths (``predict`` units), then as usual. Both reads go through the prefetcher, so the
-    plan and the pass must agree on it."""
+    for the choice of their widths (``predict`` units), then as usual. When ``expert_groups(unit).replay_slices``
+    partitions routed replay into ``G >= 2`` whole-document slices (and ``offline`` is False), expert groups are
+    appended ``G - 1`` additional times with ``replay = 1..G-1`` (right after ``predict`` in mix mode, or after
+    ``groups`` otherwise). Both reads go through the prefetcher, so the plan and the pass must agree on it."""
     plan = adapter.read_plan(unit)
-    if not mixed(mix, unit):
-        return plan
     groups = [read for read in plan[1:] if not read.native]
     first = next((index for index, read in enumerate(plan) if index and not read.native), len(plan))
-    copies = [replace(read, id=f"{read.id}/predict", keep_original=False, predict=True) for read in groups]
-    return [*plan[:first], *copies, *plan[first:]]
+    spec = None if offline else adapter.expert_groups(unit)
+    replay_count = len(spec.replay_slices) if (spec is not None and len(spec.replay_slices) > 1) else 1
+    replay_copies = [
+        replace(read, id=f"{read.id}/replay-{part}", layer=f"{read.layer}/replay-{part}",
+                keep_original=False, replay=part)
+        for part in range(1, replay_count)
+        for read in groups
+    ]
+    if mixed(mix, unit):
+        predict_copies = [replace(read, id=f"{read.id}/predict", keep_original=False, predict=True) for read in groups]
+        return [*plan[:first], *predict_copies, *replay_copies, *plan[first:]]
+    if replay_copies:
+        return [*plan, *replay_copies]
+    return plan
 
 
 class CausalPass:
@@ -1124,6 +1186,14 @@ class CausalPass:
         interval = sys.getswitchinterval()
         sys.setswitchinterval(SWITCH_INTERVAL)
         try:
+            on_sealed = getattr(self.adapter, "on_sealed", None)
+            if on_sealed is not None:
+                for unit in self.journal.sealed:
+                    on_sealed(unit, UnitContext(
+                        unit, self.device, None, None,
+                        persistent=lambda name: self.journal.root / "stores" / name))
+            if self.carried is not None and self.journal.sealed:
+                self.carried.cleanup_sealed(self.journal.sealed, self.journal.edge_unit)
             for unit in self.adapter.units():
                 if unit in self.journal.sealed:
                     continue
@@ -1138,12 +1208,10 @@ class CausalPass:
         from . import predict
         return predict.Mix(self.mixes, unit, self.outputs[0].codec, self.mix_room)
 
-    def _boundary(self, unit, module, context, combined, bank, evidence):
-        """Writes the unit's output, the next unit's input. It becomes the edge when the unit seals."""
-        edge = self.journal.next_edge(unit)
-
-        def write():
-            state = xxhash.xxh3_128()
+    def _write_boundary_slice(self, unit, module, context, combined, bank, edge, state, record_slice):
+        prev_slice = context.record_slice
+        context.record_slice = record_slice
+        try:
             for record in self.adapter.finish(module, context, combined, bank):
                 for value in record.values():
                     if value.is_floating_point() and not bool(torch.isfinite(value).all()):
@@ -1152,6 +1220,16 @@ class CausalPass:
                         state.update(tensor_digest(value).encode())
                 edge.append(record)
                 self.journal.beat()
+        finally:
+            context.record_slice = prev_slice
+
+    def _boundary(self, unit, module, context, combined, bank, evidence):
+        """Writes the unit's output, the next unit's input. It becomes the edge when the unit seals."""
+        edge = self.journal.next_edge(unit)
+
+        def write():
+            state = xxhash.xxh3_128()
+            self._write_boundary_slice(unit, module, context, combined, bank, edge, state, None)
             edge.drain()
             if self.witness:
                 evidence["frontier"] = state.hexdigest()
@@ -1258,13 +1336,18 @@ class CausalPass:
         timing = journal.begin_unit_timing()
         forward_only = _is_forward_only(adapter, unit)
         mix = None if forward_only else self._mix(unit)
-        plan = read_plan(adapter, unit, mix=None if forward_only else self.mix)
+        plan = read_plan(adapter, unit, mix=None if forward_only else self.mix, offline=self.offline is not None)
         natives = [read for read in plan[1:] if read.native]
         predict_reads = [read for read in plan[1:] if read.predict]
-        groups = [read for read in plan[1:] if not read.native and not read.predict]
+        replay_reads: dict[int, list] = {}
+        for read in plan[1:]:
+            if read.replay:
+                replay_reads.setdefault(read.replay, []).append(read)
+        groups = [read for read in plan[1:] if not read.native and not read.predict and not read.replay]
         evidence = dict(hessians={}, modules={}, prefetch={})
         context = UnitContext(unit, self.device,
-                              (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
+                              (lambda *keys, start=0, stop=None: journal.edge().records(
+                                  *keys, start=start, stop=stop, device=self.device)),
                               lambda name: journal.scratch(unit, name),
                               hessian=None if forward_only else (self._accumulator if self.outputs else None),
                               persistent=lambda name: journal.root / "stores" / name)
@@ -1382,6 +1465,7 @@ class CausalPass:
                                       for key, value in tensors.items()})
                         output.sink.core(unit, name, packed, metrics)
         combined = bank = boundary = None
+        boundary_written = False
         if core is not None and (routed is None or not core.parallel):
             commit_core()
             core = None
@@ -1418,7 +1502,17 @@ class CausalPass:
             timing.mark("core_finish_ns")
             journal.progress(phase="experts")
             timing.mark("experts_progress_ns")
-            reducer = (bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None)
+            slices = (spec.replay_slices if (len(spec.replay_slices) > 1 and self.offline is None) else ())
+            if slices:
+                prev_rec = prev_row = 0
+                for rec_start, rec_stop, row_start, row_stop in slices:
+                    if rec_start != prev_rec or row_start != prev_row or rec_stop <= rec_start or row_stop <= row_start:
+                        raise ValueError(f"{unit}: invalid replay_slices {slices}")
+                    prev_rec, prev_row = rec_stop, row_stop
+                if prev_row != adapter.tokens(unit) or len(replay_reads) != len(slices) - 1:
+                    raise ValueError(f"{unit}: replay_slices do not match unit tokens or read plan")
+            first_row_slice = (slices[0][2], slices[0][3]) if slices else None
+            reducer = (bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None, row_slice=first_row_slice)
                        if bank is not None else None)
             means = (None if forward_only else DownInputMean(spec.count, math.intermediate, self.device)
                      if self.reply_ref is not None and unit in self.reply_ref.units else None)
@@ -1450,12 +1544,42 @@ class CausalPass:
                     output.sink.original(unit, lease)
 
             def routed_sum():
-                combined = reducer.finish() if reducer is not None else None
+                nonlocal reducer
+                result = reducer.finish() if reducer is not None else None
+                reducer = None
                 if means is not None:
                     evidence["reply_ref"] = self.reply_ref.save(unit, means)
                 if beside is not None:
                     self.carried.finish(beside)
-                return combined
+                return result
+
+            def write_partitioned_boundary():
+                nonlocal boundary_written
+                edge = journal.next_edge(unit)
+                state = xxhash.xxh3_128()
+                first_combined = routed_sum()
+                self._write_boundary_slice(unit, module, context, first_combined, bank, edge, state,
+                                           (slices[0][0], slices[0][1]))
+                del first_combined
+                for part, (rec_start, rec_stop, row_start, row_stop) in enumerate(slices[1:], 1):
+                    journal.progress(phase="replay")
+                    part_reducer = bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None,
+                                                row_slice=(row_start, row_stop))
+                    encoding.fit_groups(
+                        bank, spec, math, replay_reads[part], self.prefetcher,
+                        codecs=(), contract=self.contract, workers=self.workers,
+                        commit=lambda group, results: None, reducer=part_reducer, device=self.device,
+                        witness=False, progress=lambda done: journal.beat(),
+                    )
+                    part_combined = part_reducer.finish()
+                    del part_reducer
+                    self._write_boundary_slice(unit, module, context, part_combined, bank, edge, state,
+                                               (rec_start, rec_stop))
+                    del part_combined
+                edge.drain()
+                if self.witness:
+                    evidence["frontier"] = state.hexdigest()
+                boundary_written = True
 
             capture = None if (forward_only or self.curve is None) else functools.partial(
                 self.curve.experts, unit, bank, spec, math, self.contract)
@@ -1471,13 +1595,20 @@ class CausalPass:
                     fit(groups, codecs=(), commit=lambda group, results: None, reducer=reducer, witness=False,
                         progress=progress, original=None, means=None, beside=beside)
                     journal.progress(phase="replay")
-                    combined, reducer = routed_sum(), None
+                    if slices:
+                        write_partitioned_boundary()
+                    else:
+                        combined = routed_sum()
             elif mix is not None:
                 # The source experts' replay needs no encode: it goes with the first read, the next boundary after it.
                 journal.progress(phase="predict", groups_done=0)
                 fit(predict_reads, codecs=(), commit=lambda group, results: None, reducer=reducer, means=means,
                     beside=beside, progress=lambda done: journal.progress(phase="predict", groups_done=done))
-                combined, reducer = routed_sum(), None
+                if slices:
+                    journal.progress(phase="replay")
+                    write_partitioned_boundary()
+                else:
+                    combined = routed_sum()
                 widths = mix.choose()
                 for output in self.outputs:
                     output.sink.decide(widths[output.key])
@@ -1490,12 +1621,13 @@ class CausalPass:
                 evidence["expert_energy"], evidence["expert_uses"] = mix.energy(), mix.uses()
                 evidence["hessians_kept"], evidence["hessians_rebuilt"] = mix.kept, mix.rebuilt
                 timing.mark("predict_ns")
-                if self.offline is None:
+                if self.offline is None and not boundary_written:
                     if not self.beside_encode:      # written at once: the watchdog times it as replay, not as a group
                         journal.progress(phase="replay")
                     boundary = Boundary(self._boundary(unit, module, context, combined, bank, evidence), self.device,
                                         beside=self.beside_encode)
                 del combined
+                combined = None
                 journal.progress(phase="experts", groups_done=0)
                 with boundary if boundary is not None else contextlib.nullcontext():
                     fit(groups, codecs=targets, commit=commit, reducer=None, witness=self.witness, progress=progress,
@@ -1505,8 +1637,11 @@ class CausalPass:
                 fit(groups, codecs=targets, commit=commit, reducer=reducer, witness=self.witness, progress=progress,
                     original=original, means=means, beside=beside)
                 journal.progress(phase="replay")
-                combined, reducer = routed_sum(), None
-        if boundary is None and self.offline is None:
+                if slices:
+                    write_partitioned_boundary()
+                else:
+                    combined = routed_sum()
+        if boundary is None and not boundary_written and self.offline is None:
             self._boundary(unit, module, context, combined, bank, evidence)()
             del combined
         del bank, module

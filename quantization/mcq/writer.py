@@ -434,6 +434,11 @@ class Writer:
         mine = [self._file(filename) for filename in plan.files]
         if [name for name in journal.planned if name.startswith(self.directory + "/")] != mine:
             raise ValueError("the journal was opened with a different file plan")
+        missing_assets = [asset for asset in adapter.assets if not (adapter.source.snapshot / asset).is_file()]
+        if missing_assets:
+            raise FileNotFoundError(
+                f"source snapshot {adapter.source.snapshot} is missing required package assets: {missing_assets}"
+            )
         source = adapter.source
         if not source.repo or not source.revision:
             raise ValueError("a package needs its pinned source repository and revision")

@@ -114,11 +114,11 @@ class Carried:
     def begin(self, unit):
         journal, previous = self.journal, self.journal.edge_unit
 
-        def edge(*keys, start=0):
+        def edge(*keys, start=0, stop=None):
             if previous is None:
                 raise ValueError("no held-out boundary yet")
             return journaling.RecordStore.load(self._edge(previous), verify=journal.resumed).records(
-                *keys, start=start, device=self.device)
+                *keys, start=start, stop=stop, device=self.device)
         return SourceForward(self.adapter, unit, edge, lambda name: journal.scratch(unit, f"heldout-{name}"), self.device,
                              Captures(self.directory / unit) if unit in self.first else None,
                              persistent=lambda name: self.directory / "stores" / name)
@@ -132,11 +132,27 @@ class Carried:
         boundary.complete()
 
     def sealed(self, unit):
-        for path in (self.directory / "edge").iterdir():
-            if path.name != unit:
-                shutil.rmtree(path)
+        edge_dir = self.directory / "edge"
+        if edge_dir.exists():
+            for path in edge_dir.iterdir():
+                if path.name != unit:
+                    shutil.rmtree(path)
         on_sealed = getattr(self.adapter, "on_sealed", None)
         if on_sealed is not None:
             on_sealed(unit, calibrate.UnitContext(
                 unit, torch.device(self.device), None, None,
                 persistent=lambda name: self.directory / "stores" / name))
+
+    def cleanup_sealed(self, units, edge_unit):
+        """Idempotent startup cleanup for already-sealed units after a crash between seal and cleanup."""
+        edge_dir = self.directory / "edge"
+        if edge_dir.exists() and edge_unit is not None:
+            for path in edge_dir.iterdir():
+                if path.name != edge_unit:
+                    shutil.rmtree(path)
+        on_sealed = getattr(self.adapter, "on_sealed", None)
+        if on_sealed is not None:
+            for unit in units:
+                on_sealed(unit, calibrate.UnitContext(
+                    unit, torch.device(self.device), None, None,
+                    persistent=lambda name: self.directory / "stores" / name))
