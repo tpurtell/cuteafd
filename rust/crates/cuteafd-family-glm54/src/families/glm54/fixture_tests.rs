@@ -102,6 +102,11 @@ fn operands(cfg: &GlmLoopConfig, manifest: &mut Value, gpus: usize, phase: Phase
         entry["pointers"] = pointers.iter().map(|name| json!({"name": name})).collect();
         entry["scalars"] = vec![json!({"type": "int32"}); *scalars].into();
         entry["capacity_rows"] = 4096.into();
+        // A decode step's rows are counted on the card.
+        if entry["name"].as_str().is_some_and(|name| name.ends_with("_live")) {
+            entry["pointers"].as_array_mut().context("pointers")?.push(json!({"name": "live_rows_ptr"}));
+            entry["geometry"]["live_rows"] = true.into();
+        }
     }
     Ok(())
 }
