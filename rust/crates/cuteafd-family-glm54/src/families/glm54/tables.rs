@@ -167,10 +167,12 @@ pub struct Block {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gathered {
     pub tables: StepTables,
-    /// By owner: its history pages up to the end of the unit. Page `n` of GPU `g`'s list goes to place `2 * n + g`.
+    /// By owner: all history pages of the sequence, so that every unit of a call has the same list. Page `n` of GPU `g`'s
+    /// list goes to place `2 * n + g`.
     pub history: [Vec<i32>; 2],
-    /// How many of them have rows in front of the unit.
+    /// How many of them have rows in front of the unit, and how many in front of its end.
     before: [usize; 2],
+    within: [usize; 2],
     /// By owner: the window pages in front of the unit that it still reads. They go to every other place, too.
     pub window: [Vec<i32>; 2],
     window_places: [usize; 2],
@@ -200,7 +202,7 @@ impl Store {
 impl Gathered {
     /// The history pages of `owner` that a layer gathers. The second cycle (`second`) also reads what the first one has
     /// written for the unit itself.
-    pub fn pages(&self, owner: usize, second: bool) -> usize { if second { self.history[owner].len() } else { self.before[owner] } }
+    pub fn pages(&self, owner: usize, second: bool) -> usize { if second { self.within[owner] } else { self.before[owner] } }
 
     /// The copies of [`Op::Store`](super::schedule::Op::Store) on GPU `gpu`, as the program takes them: for the records, the
     /// index keys, their scales and the window's records each `limit` sources, targets and sizes. With it their numbers.
@@ -250,18 +252,20 @@ impl Gathered {
         tables.sequences = vec![Shape { first: 0, rows: span.rows, history: Table { offset: 0, width: count, stride: 0 },
             window: Table { offset: 0, width: columns, stride: 0 } }];
 
-        let mut out = Self { tables, history: Default::default(), before: [0; 2], window: Default::default(),
+        let mut out = Self { tables, history: Default::default(), before: [0; 2], within: [0; 2], window: Default::default(),
             window_places: [0, 1].map(|owner| staging_pages + (owner + first_page) % 2), store_history: Default::default(),
             store_window: Default::default() };
         let rows_on = |logical: usize| {
             let first = start.max(logical * PAGE_ROWS) - logical * PAGE_ROWS;
             (first, end.min((logical + 1) * PAGE_ROWS) - logical * PAGE_ROWS - first)
         };
-        for (logical, &page) in span.pages[..count].iter().enumerate() {
+        for (logical, &page) in span.pages.iter().take(layout.context.div_ceil(PAGE_ROWS)).enumerate() {
             let owner = logical % 2;
             let page = page as usize;
             ensure!(page % 2 == owner && page < 2 * layout.history_pages, "GLM-5.4 page {logical} of a sequence cannot be {page}");
             out.history[owner].push(i32::try_from(page / 2)?);
+            if logical >= count { continue; }
+            out.within[owner] += 1;
             // The unit may go on in the middle of a page.
             if logical * PAGE_ROWS < start { out.before[owner] += 1; }
             if (logical + 1) * PAGE_ROWS > start {

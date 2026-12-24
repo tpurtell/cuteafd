@@ -21,7 +21,7 @@ use cuteafd_loader_glm54::families::glm54::{
     dense::{DenseCard, DensePrecision}, window::PAGE_ROWS, CacheLayout, ContextLayout, GlmLoopConfig, LayerPlan, StepLayout, StepPrograms, WindowPages,
 };
 use cuteafd_loader_io::media::rope::mrope_axes;
-use std::{ffi::c_void, ops::Range, rc::Rc};
+use std::{cell::RefCell, ffi::c_void, ops::Range, rc::Rc};
 
 /// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8. A looped layer's experts are
 /// called once per cycle: weights go by `physical`, everything that belongs to the call by `logical`.
@@ -109,6 +109,8 @@ struct Half<'a> {
     staging: DeviceArena<'a, arena_class::ReadWrite>,
     staging_pages: usize,
     turns: Turns,
+    /// The history pages in the `gather` table, by owner.
+    gathered: RefCell<[Vec<i32>; 2]>,
 }
 
 /// Everything on one GPU.
@@ -488,9 +490,10 @@ impl<'a> Gpu<'a> {
         let scratch = decode.scratch_bytes().max(prefill.scratch_bytes()) as usize;
         ensure!(scratch <= plan.programs.scratch, "GLM-5.4's programs take {scratch} bytes of scratch, the plan has {}", plan.programs.scratch);
         let arena = |layout| DeviceArena::new(device, layout, ArenaTag::workspace("glm54/step"));
+        let uploads = pair.as_ref().map(|pair| pair.uploads.clone());
         let half = pair.map(|pair| {
             let half = Half { context: arena(pair.workspace)?, staging: DeviceArena::new(device, pair.staging, ArenaTag::workspace("glm54/staging"))?,
-                staging_pages: pair.staging_pages, turns: Turns::default() };
+                staging_pages: pair.staging_pages, turns: Turns::default(), gathered: RefCell::default() };
             Ok::<_, anyhow::Error>(half)
         }).transpose()?;
         let out = Self {
@@ -501,16 +504,35 @@ impl<'a> Gpu<'a> {
             stream: Rc::new(Stream::new(device)?),
             rank, weights, projections, decode, prefill, half,
         };
+        // Pinned memory for every table, before one GPU can wait for the other.
+        for (wave, (_, uploads)) in step.uploads.iter().enumerate() {
+            for (name, _) in uploads.views() { out.reserve(out.wave_buffer(wave, name)?)?; }
+        }
+        if let (Some(uploads), Some(half)) = (uploads, &out.half) {
+            for (name, _) in uploads.views() {
+                let table = named(&half.context, name)?;
+                // Lists of pages come by owner.
+                let parts = if name.starts_with("gather") { 2 } else { 1 };
+                for part in 0..parts { out.reserve(view(table, part * table.bytes / parts, table.bytes / parts)?)?; }
+            }
+        }
         let axes = mrope_axes(cfg.mrope_section).into_iter().map(i32::from).collect::<Vec<_>>();
         let index = (0..rows as i64).collect::<Vec<_>>();
-        out.write(0, Buf::Axes, bytes(&axes))?;
-        out.write(0, Buf::RowIndex, bytes(&index))?;
+        for (buf, data) in [(Buf::Axes, bytes(&axes)), (Buf::RowIndex, bytes(&index))] {
+            let buffer = out.buffer(0, buf)?;
+            device.run(|| device.library.copy_h2d(buffer, data))?;
+        }
         Ok(out)
     }
 
     pub fn drain(&self) -> Result<()> {
         // SAFETY: the engine's own live stream.
         self.stream.device.run(|| unsafe { self.stream.device.library.cuda_stream_synchronize(self.stream.raw) })
+    }
+
+    fn reserve(&self, buffer: Buffer) -> Result<()> {
+        // SAFETY: a live buffer of this device, which only this stream uses.
+        self.stream.device.run(|| unsafe { self.stream.device.library.reserve_h2d_ordered(buffer, self.stream.raw) })
     }
 
     pub fn rank_device(&self) -> RankDevice { RankDevice { device: self.stream.device.id, stream: self.stream.raw } }
@@ -543,21 +565,27 @@ impl<'a> Gpu<'a> {
     /// Writes a table behind the work already queued, which may still read the last one.
     pub(super) fn write(&self, wave: usize, buf: Buf, data: &[u8]) -> Result<()> { self.upload(self.buffer(wave, buf)?, data) }
 
+    /// `buffer` is the whole table, for which the pinned copy has room from the start.
     fn upload(&self, buffer: Buffer, data: &[u8]) -> Result<()> {
-        if data.is_empty() { return Ok(()); }
-        let buffer = view(buffer, 0, data.len())?;
         // SAFETY: a live buffer of this device; the call stages `data` before it returns.
         self.stream.device.run(|| unsafe { self.stream.device.library.copy_h2d_ordered(buffer, data, self.stream.raw) })
     }
 
     /// Uploads what the gathers and stores of a prefill unit copy, and gives the numbers of blocks to store.
     fn upload_gathered(&self, slot: usize, unit: &Gathered) -> Result<[usize; 4]> {
-        let context = &self.half()?.context;
+        let half = self.half()?;
+        let context = &half.context;
+        let list = |name: &str, owner: usize, pages: &[i32]| {
+            let table = named(context, name)?;
+            self.upload(view(table, owner * table.bytes / 2, table.bytes / 2)?, bytes(pages))
+        };
         for owner in 0..2 {
-            // Every unit has the pages of the one before it and more, so the units in flight share this list.
-            for (name, pages) in [("gather".to_owned(), &unit.history[owner]), (format!("gather_windows.{slot}"), &unit.window[owner])] {
-                let table = named(context, &name)?;
-                self.upload(view(table, owner * table.bytes / 2, table.bytes / 2)?, bytes(pages))?;
+            list(&format!("gather_windows.{slot}"), owner, &unit.window[owner])?;
+            // The units of a call share this one. Uploading it again would wait for the unit in front.
+            let last = &mut half.gathered.borrow_mut()[owner];
+            if *last != unit.history[owner] {
+                list("gather", owner, &unit.history[owner])?;
+                last.clone_from(&unit.history[owner]);
             }
         }
         let table = named(context, &format!("commit.{slot}"))?;

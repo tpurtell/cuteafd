@@ -118,8 +118,7 @@ impl Cards {
         self.own = stored;
         // The second cycle finds the rows of the unit itself in the pages, too.
         for owner in 0..2 {
-            ensure!(unit.history[owner].len() == unit.pages(owner, true));
-            for (n, &id) in unit.history[owner].iter().enumerate() {
+            for (n, &id) in unit.history[owner][..unit.pages(owner, true)].iter().enumerate() {
                 let first = (2 * n + owner) * PAGE_ROWS;
                 let rows = (start + rows).min(first + PAGE_ROWS) - first;
                 ensure!((0..rows).all(|row| self.own[owner][id as usize * PAGE_ROWS + row] == Some((s, first + row))), "page {n} of GPU {owner}");
