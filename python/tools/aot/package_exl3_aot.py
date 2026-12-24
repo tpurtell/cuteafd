@@ -24,7 +24,7 @@ from _fitq_aot import (
     FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_TARGETS,
     FITQ_CLAMPED_PAIR_A8_GEOMETRIES, FITQ_K4_PAIR,
     FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES,
-    FITQ_SLOT_CLASS_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_a8_decode, fitq_slot_arguments,
+    FITQ_SLOT_CLASS_GEOMETRIES, FITQ_SLOT_ONLY_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_a8_decode, fitq_slot_arguments,
     fitq_slot_class, fitq_slot_classes,
 )
 
@@ -702,13 +702,13 @@ UNGATED_ACTIVATIONS = frozenset({'relu2', 'clamped_relu2'})
 # FITQ_GEOMETRIES take native FITQ 2.0 packages besides.
 MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f', 'ergo', 'v41', 'v41_dspark'})
 CODEBOOKS = ('mcg', 'mul1', 'fitq')
-# MC-FITQ routed experts (native FITQ 2.0 marker pairs): GLM 5.3 Flash, Qwen4 MoE, Hy4-flash
+# MC-FITQ routed experts (native FITQ 2.0 marker pairs, for GLM-5.4 slot packages only): GLM 5.3 Flash, Qwen4 MoE, Hy4-flash
 # and NemoChonk Nano/Flash coordinator and Spark layouts. The kernels run over resident
 # per-expert BF16-input weights, so FITQ has no compact or wire-input export: Spark
 # packages carry the worlds that split the intermediate into whole H128 blocks evenly.
 # Gated K4 merged-wave programs (#659) read BF16 rows the worker decodes from each
 # member's FP8 K32 wire rows; ungated NemoChonk runs singleton BF16 ingress (no segments).
-FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe', 'nemochonk_nano', 'nemochonk_flash', 'hy4f'})
+FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe', 'nemochonk_nano', 'nemochonk_flash', 'hy4f', 'glm'})
 # MUL1 half-rate K=2.5 routed experts (#887): width key 25 (40-int16 tiles, KA=2, MASK=0xAAAA)
 # beside K=3, in that tier order. DeepSeek V4.1 only: no wire input and no row-address segments.
 MUL1_K2P5 = 25
@@ -769,12 +769,14 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     slot_class = bits is not None and fitq_slot_class(codebook, bits) or None
     if slot_class and geometry not in FITQ_SLOT_CLASS_GEOMETRIES[slot_class]:
         raise ValueError(f'EXL3 geometry {geometry} has no loader for FITQ 2.0 slot packages of class {slot_class}')
+    if codebook == 'fitq' and geometry in FITQ_SLOT_ONLY_GEOMETRIES and bits is not None and not slot_class:
+        raise ValueError(f'EXL3 geometry {geometry} takes FITQ 2.0 slot packages only, not bits {list(bits)}')
     native = slot_class or bits is not None and tuple(bits) in FITQ_NATIVE_TAGS
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
                                or (bits is not None and not native)
                                or (role is not None and role not in ('coordinator', 'spark'))):
         raise ValueError(
-            "EXL3 FITQ routed experts ship GLM Flash, Qwen4 MoE, NemoChonk and Hy4-flash native marker pairs only"
+            "EXL3 FITQ routed experts ship GLM Flash, Qwen4 MoE, NemoChonk and Hy4-flash native marker pairs and slot packages, and GLM-5.4 slot packages, only"
         )
 
 

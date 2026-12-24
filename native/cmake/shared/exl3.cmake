@@ -80,8 +80,8 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   endif()
   set(native_tiers)
   if(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^(q|4q|fq)")
-    if(NOT entry MATCHES "^(glmf|qwen4moe|nemochonk_nano|nemochonk_flash|hy4f):.*-fitq$")
-      message(FATAL_ERROR "Native FITQ pairs require glmf, qwen4moe, nemochonk_nano, nemochonk_flash or hy4f FITQ")
+    if(NOT entry MATCHES "^(glmf|qwen4moe|nemochonk_nano|nemochonk_flash|hy4f|glm):.*-fitq$")
+      message(FATAL_ERROR "Native FITQ pairs require glmf, qwen4moe, nemochonk_nano, nemochonk_flash, hy4f or glm FITQ")
     endif()
     execute_process(COMMAND "${Python3_EXECUTABLE}" "${fitq_registry}" "${CUTEAFD_EXL3_GEOMETRY}" "${CUTEAFD_EXL3_FAMILY_TAG}"
       OUTPUT_VARIABLE native_tiers OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
@@ -266,13 +266,13 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
   endif()
   # Mirror FITQ_A8_DECODE_GEOMETRIES and FITQ_SLOT_A8_DECODE_GEOMETRIES in python/tools/lib/_fitq_aot.py.
-  # The selection list can also include dense-only families.
+  # The selection list can also include dense-only families. GLM-5.4's experts decode in no other way.
   # SM121 ships both the paired and slot INT8 decode programs. The coordinator
-  # uses slot INT8 decode only for Qwen4 MoE. Neither kernel supports fq5/fq5p5.
-  if(CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE
-     AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|nemochonk_nano|nemochonk_flash)$"
+  # uses slot INT8 decode only for Qwen4 MoE and GLM-5.4. Neither kernel supports fq5/fq5p5.
+  if((CUTEAFD_EXL3_GEOMETRY STREQUAL "glm" OR (CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE
+         AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|nemochonk_nano|nemochonk_flash)$"))
      AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)"
-     AND (CUTEAFD_EXL3_ROLE STREQUAL "spark" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe" OR tier_count EQUAL 2))
+     AND (CUTEAFD_EXL3_ROLE STREQUAL "spark" OR CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glm)$" OR tier_count EQUAL 2))
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-a8-decode)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-a8-decode")
   endif()

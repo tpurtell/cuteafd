@@ -2096,7 +2096,7 @@ class PackageProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'FITQ WS A8|mismatch|incomplete'):
                 package.verify(out)
         for role, geometry, bits, profiles in (
-                ('coordinator', 'glm', (4, 1046), ('rtx-tp2',)),
+                ('coordinator', 'step5', (4, 1046), ('rtx-tp2',)),
                 ('coordinator', 'glmf', (3, 4), ('rtx-tp1',))):
             with self.subTest(role=role, geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as root:
                 with self.assertRaisesRegex(ValueError, 'FITQ routed experts ship GLM Flash'):
@@ -2779,12 +2779,14 @@ class PackageProfileTests(unittest.TestCase):
                 ('glmf', 'spark', 'H', tuple(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))),
                 ('glmf', 'spark', 'X', tuple(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))),
                 ('hy4f', 'coordinator', 'X', ('rtx-tp1', 'rtx-tp2')),
+                ('glm', 'coordinator', 'H', ('rtx-tp1', 'rtx-tp2')),
+                ('glm', 'spark', 'H', tuple(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))),
                 ('qwen4moe', 'coordinator', 'L', ('rtx-tp1', 'rtx-tp2')),
                 ('qwen4moe', 'spark', 'M', ('tp1-rank0', 'tp2-rank0', 'tp2-rank1', *(f'tp4-rank{r}' for r in range(4)))),
                 ('nemochonk_nano', 'coordinator', 'H', None), ('nemochonk_nano', 'spark', 'L', None)):
-            gated = geometry in ('qwen4moe', 'glmf', 'hy4f')
+            gated = geometry in ('qwen4moe', 'glmf', 'hy4f', 'glm')
             menu = package.FITQ_SLOT_CLASSES[slot_class]
-            decode_supported = geometry == 'qwen4moe' or (role == 'spark' and slot_class != 'X')
+            decode_supported = geometry in ('qwen4moe', 'glm') or (role == 'spark' and slot_class != 'X')
             for a8_decode in (False, True) if decode_supported else (False,):
                 with self.subTest(geometry=geometry, role=role, a8_decode=a8_decode), tempfile.TemporaryDirectory() as root:
                     out, manifest, pairs, _ = self.build_fixture(
@@ -2910,7 +2912,7 @@ class PackageProfileTests(unittest.TestCase):
         for name, menu in menus.items():
             self.assertEqual(package.fitq_slot_class('fitq', list(menu)), name)
             self.assertIsNone(package.fitq_slot_class('mul1', list(menu)))
-            for geometry in ('qwen4moe', 'nemochonk_nano', 'nemochonk_flash'):
+            for geometry in ('qwen4moe', 'nemochonk_nano', 'nemochonk_flash', 'glm'):
                 if name != 'X':
                     package.check_codebook(geometry, 'fitq', list(menu), 'spark')
                     continue
@@ -2920,8 +2922,8 @@ class PackageProfileTests(unittest.TestCase):
             package.check_codebook('glmf', 'fitq', list(menu), 'spark')
             package.check_codebook('hy4f', 'fitq', list(menu), 'coordinator')
             package.check_codebook('hy4f', 'fitq', list(menu), 'spark')
-            with self.assertRaisesRegex(ValueError, 'glm has no loader for FITQ 2.0 slot packages'):
-                package.check_codebook('glm', 'fitq', list(menu), 'coordinator')
+            with self.assertRaisesRegex(ValueError, 'kimik3 has no loader for FITQ 2.0 slot packages'):
+                package.check_codebook('kimik3', 'fitq', list(menu), 'coordinator')
         names = {package.package_name('hy4f', list(menu), 'fitq') for menu in menus.values()}
         self.assertEqual(len(names), len(menus), 'every class has its own package name')
         self.assertIn('exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq', names)
@@ -2932,6 +2934,9 @@ class PackageProfileTests(unittest.TestCase):
             'hy4f', 'coordinator', 1536, 'X', (16,), a8_decode=True)))
         with self.assertRaises(ValueError):
             package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
+        with self.assertRaisesRegex(ValueError, 'glm takes FITQ 2.0 slot packages only'):
+            package.check_codebook('glm', 'fitq', [2020, 2030], 'coordinator')
+        package.check_codebook('glm', 'mul1', [4, 5], 'coordinator')
         for change, message in ((dict(fitq_q_a8=True), '--fitq-q-a8 requires'), (dict(loopback=True), 'slot packages take no'),
                                 (dict(geometry='glmf', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='nemochonk_nano', fitq_a8_decode=True), '--fitq-a8-decode requires'),

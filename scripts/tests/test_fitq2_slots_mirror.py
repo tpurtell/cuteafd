@@ -117,7 +117,7 @@ def test_exporter_registry_has_the_engines_classes_names_and_families() -> None:
         geometries.update({cls: set(re.findall(r'"(\w+)"', names)) for cls in re.findall(r"Self::(\w)", classes)})
     assert list(registry.FITQ_SLOT_CLASSES) == list(registry.FITQ_SLOT_CLASS_GEOMETRIES) == sorted(tables, key="LMHX".index)
     package = {"glmf": "glm5_flash", "qwen4moe": "qwen4_moe", "nemochonk_nano": "nemochonk",
-               "nemochonk_flash": "nemochonk", "hy4f": "hy4_flash"}
+               "nemochonk_flash": "nemochonk", "hy4f": "hy4_flash", "glm": "glm54"}
     for cls, bits in registry.FITQ_SLOT_CLASSES.items():
         block = re.search(rf"const {tables[cls]}: \[usize; \d+\] = \[(.*?)\];", source, re.S)[1]
         assert tuple(symbols[s.strip()] for s in block.split(",") if s.strip()) == bits, cls
@@ -125,7 +125,7 @@ def test_exporter_registry_has_the_engines_classes_names_and_families() -> None:
     # A name per class: X's INT8 decode menu would be H's.
     assert len(set(registry.FITQ_SLOT_TAGS.values())) == len(registry.FITQ_SLOT_CLASSES)
     # The classes of the families without X, whose package lists must not grow with it.
-    for geometry in ("qwen4moe", "nemochonk_nano", "nemochonk_flash"):
+    for geometry in ("qwen4moe", "nemochonk_nano", "nemochonk_flash", "glm"):
         assert list(registry.fitq_slot_classes(geometry)) == ["L", "M", "H"]
     int8 = _rust_tables()[1]["a8_decode"]
     assert registry.FITQ_SLOT_A8_DECODE_CLASSES == tuple(int8)
