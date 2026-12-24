@@ -8,7 +8,7 @@
 #   gpu-tests the tests that need a card: selection and all layers for texts of unequal length
 #   verify    SHA256 of every shard against its blob name, CPU only
 #   check     pins and all tensor headers, CPU only
-#   pilot     times the first 8 logical layers (3 dense, 5 MoE) into OUT-pilot; never a golden
+#   pilot     times the first 8 logical layers (3 dense, 5 MoE); golden with the same OUT continues after them
 #   golden    prefix qualification, then the panel
 #
 # --source holds transformers-253bd4a7 (the pinned PR checkout) and hub2-<arch> (its huggingface-hub).
@@ -58,7 +58,7 @@ panel() {  # OUT: the runner keeps its state beside it, so mount the parent
   [[ -n "$WINDOWS" && -n "$OUT" ]] || { echo "$MODE needs --windows and --out" >&2; exit 2; }
   mkdir -p "$(dirname "$OUT")"
   ARGS+=("${GPU[@]}" -v "$(realpath "$WINDOWS"):/windows.json:ro" -v "$(realpath "$(dirname "$OUT")"):/out")
-  CMD=("${GOLDEN[@]}" --windows /windows.json --out "/out/$(basename "$OUT")$1" --gpu-memory-gib 76 "${@:2}")
+  CMD=("${GOLDEN[@]}" --windows /windows.json --out "/out/$(basename "$OUT")" --gpu-memory-gib 76 "$@")
 }
 case "$MODE" in
   rehearse) ARGS+=("${CPU[@]}"); CMD=("${TESTS[@]}") ;;
@@ -68,8 +68,8 @@ case "$MODE" in
     grep -vqE "^[0-9a-f]{64}  " /tmp/sums && { echo "blob names are not SHA256" >&2; exit 1; }
     xargs -P 4 -d "\n" -I{} sh -c "printf \"%s\n\" \"\$1\" | sha256sum -c -" _ {} < /tmp/sums' _ "$SNAP") ;;
   check) ARGS+=("${CPU[@]}"); CMD=("${GOLDEN[@]}" --check-only --media) ;;
-  pilot) panel -pilot --pilot-layers 8 ;;
-  golden) panel "" ;;
+  pilot) panel --pilot-layers 8 ;;
+  golden) panel ;;
   *) echo "unknown mode: $MODE" >&2; exit 2 ;;
 esac
 if (( DRY )); then printf '%q ' "${ARGS[@]}" "$IMAGE" "${CMD[@]}"; echo; exit 0; fi

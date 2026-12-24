@@ -178,7 +178,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-only", action="store_true", help="pins and all text headers, with --media the tower's too; no weights")
     mode.add_argument("--prefix-only", action="store_true", help="qualify the prefix and official arm, then stop")
-    mode.add_argument("--pilot-layers", type=int, help="time the first N logical layers; never a golden")
+    mode.add_argument("--pilot-layers", type=int, help="time the first N logical layers (pilot.json), then stop; a full run with the same "
+                           "--out, code and image continues after them")
     args = parser.parse_args()
     model.verify_snapshot_pins(args.snapshot)
     family = Family(args.snapshot, "cpu" if args.check_only else args.device)

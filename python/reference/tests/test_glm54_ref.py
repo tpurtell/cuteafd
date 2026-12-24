@@ -594,7 +594,7 @@ def panel(lengths):
 
 
 def test_runner_end_to_end_with_an_interruption_in_the_second_pass(family, whole, snapshot, tmp_path, monkeypatch):
-    """Prefix gate, official arm, panel, a crash at logical layer 8 and a resume give the official logits."""
+    """Pilot, prefix gate, official arm, panel, a crash at logical layer 8 and a resume give the official logits."""
     import torch
     import layer_major
     monkeypatch.setattr(layer_major, "verify_snapshot", lambda manifest, path: {"snapshot_revision": Path(path).name})
@@ -607,6 +607,14 @@ def test_runner_end_to_end_with_an_interruption_in_the_second_pass(family, whole
     args = SimpleNamespace(snapshot=snapshot, windows=windows, out=tmp_path / "golden", exits=[5, 9])
     forward, seen = family.forward, []
 
+    def count(module, index, hidden, carry):
+        seen.append(index)
+        return forward(module, index, hidden, carry)
+    family.forward = count
+    pilot = layer_major.run(SimpleNamespace(**vars(args), pilot_layers=6), family)
+    assert [row["layer"] for row in pilot] == list(range(6)) == sorted(set(seen))
+    seen.clear()
+
     def crash(module, index, hidden, carry):
         full_panel = (args.out / "qualified-gate.json").exists()
         seen.append((full_panel, index))
@@ -616,6 +624,8 @@ def test_runner_end_to_end_with_an_interruption_in_the_second_pass(family, whole
     family.forward = crash
     with pytest.raises(KeyboardInterrupt):
         layer_major.run(args, family)
+    # The panel took over the pilot's layers; only the prefix gate computed them for its own texts.
+    assert {index for full_panel, index in seen if full_panel} == {6, 7, 8}
     state = json.loads((tmp_path / "golden-layer-state/latest.json").read_bytes())
     assert state["layer"] == 7 and set(state["windows"]["w0"]) == {
         "hidden", "anchor1", "kv4", "kv5", "topk3", "topk5"}
