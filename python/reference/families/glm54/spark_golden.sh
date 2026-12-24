@@ -77,6 +77,7 @@ case "$MODE" in
 esac
 if (( DRY )); then printf '%q ' "${ARGS[@]}" "$IMAGE" "${CMD[@]}"; echo; exit 0; fi
 
+echo "$MODE on $(hostname), commit $(git -C "$REPO" rev-parse HEAD), $(date -Is)"
 stop() { docker stop -t 10 "$NAME" >/dev/null 2>&1 || true; }
 trap stop EXIT
 trap 'exit 143' INT TERM

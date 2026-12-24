@@ -268,6 +268,8 @@ def need(device):
     import torch
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("no GPU")
+    if device == "cuda":  # a container's limit does not cover the card's memory on a Spark
+        torch.cuda.set_per_process_memory_fraction(min(1.0, 16 * 2 ** 30 / torch.cuda.get_device_properties(0).total_memory))
 
 
 @pytest.mark.parametrize("device", DEVICES)
