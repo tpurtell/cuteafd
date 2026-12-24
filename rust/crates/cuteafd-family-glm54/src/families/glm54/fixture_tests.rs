@@ -471,7 +471,7 @@ fn the_engine_runs_what_was_planned() -> Result<()> {
                 let head = format!("_n{}", engine.cfg.vocab_size);
                 let matrices = names.iter().filter(|name| name.starts_with("dense_trellis_k6_trellis_glm_") && !name.contains(&head)).collect::<Vec<_>>();
                 ensure!(!matrices.is_empty(), "{what}: no matrices in {names:?}");
-                let suffix = if decode { "_a8_decode" } else { "_a8" };
+                let suffix = if decode { "_a8_decode_live" } else { "_a8" };
                 for name in matrices { ensure!(name.ends_with(suffix) == core && name.contains("_a8") == core, "{what}, decode {decode}: {name}"); }
                 let attention = names.iter().filter(|name| name.contains("sparse_mla")).collect::<Vec<_>>();
                 ensure!(!attention.is_empty() && attention.iter().all(|name| name.contains("_kvi8")), "{what}: {attention:?}");
