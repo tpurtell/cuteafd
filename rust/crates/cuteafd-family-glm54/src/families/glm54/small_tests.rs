@@ -16,6 +16,7 @@ use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, 
 use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
+use cuteafd_loader_placement::placement::graph_reserve;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
 use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc};
@@ -363,6 +364,21 @@ impl Model<'_> {
         Ok(plain)
     }
 
+    /// The same with decode steps as graphs, which must give the bits of `plain`.
+    fn whole_as_graphs(&mut self, plain: &Run, prompt: &Prompt) -> Result<()> {
+        let reserves = (0..self.engine.gpus.len()).map(|gpu| graph_reserve::current_envelope_bytes(gpu, 1 << 30)).collect::<Result<Vec<_>, _>>()?;
+        self.engine.record_graphs(&reserves)?;
+        let run = self.whole(prompt)?;
+        let held = self.engine.graphs.as_ref().context("no graphs")?.held();
+        println!("graphs by card: {held:?}");
+        // A stand-in's launches are no nodes, so it keeps no graph.
+        ensure!(rehearsal() || held.iter().all(|&held| held > 0), "no graph was made");
+        if !prompt.gives_bits() { return Ok(()); }
+        for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "graphs give other states before layer {boundary}"); }
+        ensure!(run.logits == plain.logits, "graphs give other logits");
+        Ok(())
+    }
+
     /// The first `split` rows in units, in a slot and work buffers without anything of an earlier run.
     fn prefilled(&mut self, slot: usize, split: usize, prompt: &Prompt) -> Result<Run> {
         self.engine.poison(poisoned())?;
@@ -681,7 +697,10 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, view)?;
             let engine = engine(&devices[..*gpus], &programs, &manifest, &catalog, view, core, &shape(*gpus), precision)?;
             let window = engine.window_pool(4)?;
-            Model { layers: engine.lists.decode.layers.len(), engine, window }.whole(&prompt)
+            let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
+            let run = model.whole(&prompt)?;
+            model.whole_as_graphs(&run, &prompt)?;
+            Ok(run)
         }).collect::<Result<Vec<_>>>()?.into_iter();
         if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
         let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
@@ -828,6 +847,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
     for ((mistake, state), share) in &check.shares { println!("  {mistake} {state}: {:.4}", share.value()); }
 
     let run = model.whole(prompt)?;
+    model.whole_as_graphs(&run, prompt)?;
     save(&check.saved, "whole", &run)?;
     let mut faults = check.faults();
     if check.mistakes.iter().any(|(name, _)| name == SHIFTED) {
