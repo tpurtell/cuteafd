@@ -189,6 +189,18 @@ impl Check {
         Ok(Self { reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
     }
 
+    /// Every state that the comparison asks for is there, and every mistake shows in one of them.
+    fn complete(&self) -> Result<()> {
+        let states = (0..=13).map(|n| format!("hidden.{n:02}")).chain(["raw.06".into(), "raw.10".into()]).collect::<Vec<_>>();
+        for state in states.iter().map(String::as_str).chain(["tokens", "logits"]) { ensure!(self.reference.has(state), "the reference has no {state}"); }
+        for (name, mistake) in &self.mistakes {
+            let shown = states.iter().filter(|state| mistake.has(state)).collect::<Vec<_>>();
+            ensure!(!shown.is_empty(), "mistake {name} shows in no state");
+            println!("  {name}: {shown:?}");
+        }
+        Ok(())
+    }
+
     fn add(&mut self, state: &str, rows: Range<usize>, found: &[f32], hidden: usize) -> Result<()> {
         let wanted = self.reference.states(state, rows.clone())?;
         self.errors.entry(state.to_owned()).or_default().add(found, &wanted, hidden);
@@ -264,7 +276,7 @@ fn a_small_model_matches_the_reference() -> Result<()> {
     let folder = std::path::PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     // Not into /tmp: it is as large as the checkpoint.
-    let package = tempfile::tempdir_in(&folder)?;
+    let package = tempfile::tempdir_in(".")?;
     testing::write_as(&cfg, package.path(), |name| !name.contains(".experts.") && !name.ends_with("_bias"), |_| {});
     testing::fill(&cfg, package.path(), &folder.join("checkpoint"))?;
     let checkpoint = CheckpointView::select(package.path(), CoreView::Original)?;
@@ -274,17 +286,28 @@ fn a_small_model_matches_the_reference() -> Result<()> {
     let core = DenseCore::resolve(&catalog(Kv::Fp8)?, &checkpoint, &testing::dense_programs(), &shape, precision)?;
     let manifest_path = std::path::PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
-    println!("package and plan are ready");
+    let check = Check::open(&folder)?;
+    check.complete()?;
+    println!("package, plan and {} planted mistakes are ready", check.mistakes.len());
     if var("CUTEAFD_GLM54_REHEARSE").is_ok() { return Ok(()); }
 
     // SAFETY: a library of our own build.
     let library = unsafe { NativeLibrary::load(var("CUTEAFD_NATIVE_LIB")?)? };
     library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
     let programs = library.programs()?.with_manifest(&manifest_path)?;
-    let failed = unloadable(&programs, programs.names().map(str::to_owned).collect());
+    // First everything the engine binds, for all formats and for two cards as well; the rest is reported at the end.
+    let mut needed = core.programs.clone();
+    for kv in [Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8] {
+        for (gpus, decode_rows) in [(1, 64), (1, 128), (2, 64), (2, 128)] {
+            let cfg = GlmLoopConfig { kv_cache: kv, ..GlmLoopConfig::from_hf(&testing::config())? };
+            needed.extend(StepPrograms::resolve(&cfg, &manifest, &vec![library.sm_count()? as u32; gpus], decode_rows)?.names);
+        }
+    }
+    let rest = programs.names().filter(|name| !needed.contains(*name)).map(str::to_owned).collect();
+    let failed = unloadable(&programs, needed.into_iter().collect());
     ensure!(failed.is_empty(), "{} programs do not load on this card: {failed:#?}", failed.len());
     let device = Device { library: &library, id: 0 };
-    let mut faults = Vec::new();
+    let mut faults = unloadable(&programs, rest);
     // BF16 records round least, so small mistakes stand out; FP8 is what ships.
     for kv in [Kv::Bf16, Kv::Fp8] {
         println!("== {kv} KV");
