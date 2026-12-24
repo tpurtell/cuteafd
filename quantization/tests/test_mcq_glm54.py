@@ -1246,11 +1246,15 @@ def test_resume_verifies_loop_stores_cleanup_disk_and_assets_preflight(snapshot,
         assert proc.returncode == 137
         return recipe, root
 
-    # 1. Corrupting loop-kv-02, topk-02, OR loop-c0-entry after a crash MUST fail closed with JournalCorrupt!
+    # 1. Corrupting loop-kv-02, topk-02, loop-c0-entry, loop-c0-beta, loop-c1-entry, OR loop-c1-beta
+    #    after a crash MUST fail closed with JournalCorrupt!
     for label, kill_args, store_rel in (
         ("corrupt-kv", ("--kill-unit", "layer-02", "--kill-groups", "1"), "journal/stores/loop-kv-02"),
         ("corrupt-topk", ("--kill-unit", "layer-02", "--kill-groups", "1"), "journal/stores/topk-02"),
         ("corrupt-entry", ("--kill-unit", "cycle0-03", "--kill-groups", "1"), "journal/stores/loop-c0-entry"),
+        ("corrupt-c0-beta", ("--kill-unit", "cycle0-03", "--kill-groups", "1"), "journal/stores/loop-c0-beta"),
+        ("corrupt-c1-entry", ("--kill-unit", "layer-03", "--kill-groups", "1"), "journal/stores/loop-c1-entry"),
+        ("corrupt-c1-beta", ("--kill-unit", "layer-03", "--kill-groups", "1"), "journal/stores/loop-c1-beta"),
     ):
         recipe, root = kill_run(label, *kill_args)
         seg = next((root / store_rel).glob("segment-*.bin"))
@@ -1275,17 +1279,30 @@ def test_resume_verifies_loop_stores_cleanup_disk_and_assets_preflight(snapshot,
         with pytest.raises(journaling.JournalCorrupt):
             cli.run(cli.Recipe.load(recipe2), root2, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
 
-    # 3. Kill between journal.seal("cycle0-03") and on_sealed("cycle0-03") -> strands loop-c0-entry on disk.
-    #    Startup idempotent cleanup MUST delete loop-c0-entry immediately on resume (before layer-02 starts)!
+    # 3. Kill between journal.seal("cycle0-03") and on_sealed("cycle0-03") -> strands loop-c0-entry/beta
+    #    AND heldout/edge/cycle0-02 + heldout/stores/loop-c0-{entry,beta} on disk.
+    #    Startup idempotent cleanup MUST delete all stranded journal & heldout artifacts immediately on resume
+    #    (before layer-02 starts)!
     recipe3, root3 = kill_run("stranded-post-seal", "--kill-before-on-sealed", "cycle0-03")
     assert (root3 / "journal/stores/loop-c0-entry").exists()
     assert (root3 / "journal/stores/loop-c0-beta").exists()
+    assert (root3 / "heldout/stores/loop-c0-entry").exists()
+    assert (root3 / "heldout/stores/loop-c0-beta").exists()
+    assert (root3 / "heldout/edge/cycle0-02").exists()
+    assert (root3 / "heldout/edge/cycle0-03").exists()
     saw_clean_before_layer02 = []
     orig_build = glm54.Adapter.build
 
     def check_clean_build(self, unit, tensors, context):
         if unit == "layer-02":
-            saw_clean_before_layer02.append(not (root3 / "journal/stores/loop-c0-entry").exists())
+            saw_clean_before_layer02.append(
+                not (root3 / "journal/stores/loop-c0-entry").exists()
+                and not (root3 / "journal/stores/loop-c0-beta").exists()
+                and not (root3 / "heldout/stores/loop-c0-entry").exists()
+                and not (root3 / "heldout/stores/loop-c0-beta").exists()
+                and not (root3 / "heldout/edge/cycle0-02").exists()
+                and (root3 / "heldout/edge/cycle0-03").exists()
+            )
         return orig_build(self, unit, tensors, context)
 
     with monkeypatch.context() as patch:
@@ -1606,3 +1623,417 @@ def test_real_753b_geometry_working_set_and_plan(tmp_path):
         f"peak_nvme(1pkg={peak_nvme / (1 << 30):.2f}, K4+K3={nvme_43 / (1 << 30):.2f}, K4+3.25={nvme_4325 / (1 << 30):.2f})GiB "
         f"host_2pkg(K4+K3={pools_43['host RAM']['required'] / (1 << 30):.2f}, K4+3.25={pools_4325['host RAM']['required'] / (1 << 30):.2f})GiB"
     )
+
+
+# ----------------------------------------------------------------------------
+# 9. Review #4413 hardening: older-layer bitflip, mcq narrow CLI, and admission/cleanup unit tests
+# ----------------------------------------------------------------------------
+
+def test_resume_verify_fitq2_catches_older_sealed_layer_bitflip(snapshot, tmp_path, monkeypatch):
+    """A 1-bit flip in an older sealed layer's shard payload (past the last-layer XXH3 recovery check)
+    is caught fail-closed by ``verify-fitq2``'s full ``tensor_sha256`` check before ``run.json`` is written."""
+    driver = str(Path(__file__).resolve().parent / "mcq_glm54_tiny.py")
+    base = tmp_path / "dmg-old"
+    recipe_path = tiny.write_fitq2_recipe(base / "recipe.toml", snapshot, base / "output", core_code="fq6", expert_bits=4)
+    root = base / "root"
+    # Kill mid-layer-03: sealed units are embed, layer-00, layer-01, cycle0-02, cycle0-03, layer-02.
+    # Journal._recover() only checks layer-02's segments, NOT layer-00 (dense core) or layer-01 (routed expert).
+    proc = subprocess.run(
+        [sys.executable, driver, "--recipe", str(recipe_path), "--root", str(root),
+         "--workers", "1", "--kill-unit", "layer-03", "--kill-groups", "1"],
+        check=False,
+    )
+    assert proc.returncode == 137
+
+    # Locate exact byte offsets of an older sealed dense core (layer-00) and routed expert (layer-01) record.
+    loaded = cli.Recipe.load(recipe_path)
+    src = sourcing.SnapshotSource(snapshot)
+    ad = glm54.Adapter(src, tiny.prompts(), core_widths=(6,), expert_bits=4)
+    plan = fitq2.Plan.from_adapter(ad, core_code="fq6")
+    pkg_name = cli.packages(loaded, src, root)[0].name
+
+    for label, part_name in (
+        ("older-core", f"{glm54.PREFIX}layers.0.self_attn.q_a_proj.weight.streams"),
+        ("older-expert", f"{glm54.PREFIX}layers.1.mlp.experts.0.gate_proj.weight.streams"),
+    ):
+        case_dir = tmp_path / label
+        shutil.copytree(base, case_dir)
+        case_recipe_path = case_dir / "recipe.toml"
+        case_recipe_path.write_text(case_recipe_path.read_text().replace(str(base), str(case_dir)))
+        filename, slot = plan.entries[part_name]
+        shard_path = case_dir / "output" / pkg_name / filename
+        abs_offset = plan.data_offsets[filename] + slot.offset + 17
+        raw = bytearray(shard_path.read_bytes())
+        raw[abs_offset] ^= 1
+        shard_path.write_bytes(raw)
+        with monkeypatch.context() as patch:
+            tiny.prepare_fitq2_patch(case_dir / "root", patch)
+            with pytest.raises(fitq2_verify.Problems, match="tensor_sha256 mismatch"):
+                cli.run(cli.Recipe.load(case_recipe_path), case_dir / "root", device="cpu", workers=1,
+                        witness=True, budgets=tiny.BUDGETS)
+        assert not (case_dir / "root/run.json").exists()
+
+
+def _dir_snapshot(path: Path) -> dict[str, bytes]:
+    if not path.exists():
+        return {}
+    return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
+
+
+def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_invalid(
+    snapshot, tmp_path, monkeypatch, capsys
+):
+    """End-to-end ``mcq narrow`` test: simulate a late 3-bit error-bar failure on ``[[4], [3]]``,
+    narrow to ``[[4]]`` (and plain ``expert_bits = 4``), resume, and assert byte-for-byte identity
+    against a clean uninterrupted ``[[4]]`` run, plus fail-closed negative tests leaving disk untouched."""
+    # 1. Clean uninterrupted [[4]] reference run.
+    clean_dir = tmp_path / "clean-4"
+    clean_recipe = tiny.write_fitq2_recipe(
+        clean_dir / "recipe.toml", snapshot, clean_dir / "output",
+        core_code="fq6", expert_bits=4, expert_widths=[[4]], expert_target=[4],
+    )
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(clean_dir / "root", patch)
+        clean_res = cli.run(cli.Recipe.load(clean_recipe), clean_dir / "root", device="cpu", workers=1,
+                            witness=True, budgets=tiny.BUDGETS)
+    assert clean_res["status"] == "complete"
+    (k4_name, clean_info), = clean_res["packages"].items()
+    clean_pkg = Path(clean_info["output"])
+    clean_receipt = json.loads((clean_dir / "root/packages" / k4_name / cli.FITQ2_RECEIPT).read_text())
+
+    # 2. Two-package [[4], [3]] run failing on the last unit (layer-06) due to a 3-bit training error bar!
+    fail_dir = tmp_path / "fail-43"
+    fail_recipe = tiny.write_fitq2_recipe(
+        fail_dir / "recipe.toml", snapshot, fail_dir / "output",
+        core_code="fq6", expert_bits=4, expert_widths=[[4], [3]], expert_target=[4, 3],
+    )
+    orig_checked = encode._checked
+
+    def fail_k3_last_layer(name, weight, codec, bits, packed, record, *, max_error=None):
+        if bits == 3 and ".layers.6.mlp.experts.15.gate_proj" in name:
+            raise ValueError(f"{name} fitq2 K3 training error outside contract: 0.05")
+        return orig_checked(name, weight, codec, bits, packed, record, max_error=max_error)
+
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(fail_dir / "root", patch)
+        patch.setattr(encode, "_checked", fail_k3_last_layer)
+        with pytest.raises(ValueError, match="K3 training error outside contract"):
+            cli.run(cli.Recipe.load(fail_recipe), fail_dir / "root", device="cpu", workers=1,
+                    witness=True, budgets=tiny.BUDGETS)
+    assert not (fail_dir / "root/run.json").exists()
+    sealed_before = json.loads((fail_dir / "root/journal/frontier.json").read_text())["units"]
+    assert len(sealed_before) == 10 and sealed_before[-1] == "head"
+    k3_name = next(p.name for p in (fail_dir / "output").iterdir() if "K3" in p.name)
+    assert (fail_dir / "root/probe.json").is_file()
+
+    # 3. Positive path A: --dry-run leaves disk untouched, then CLI `narrow` to [[4]] + resume -> byte-identical!
+    conv_a = tmp_path / "conv-listed-4"
+    shutil.copytree(fail_dir, conv_a)
+    new_recipe_a = tiny.write_fitq2_recipe(
+        conv_a / "recipe-4.toml", snapshot, conv_a / "output",
+        core_code="fq6", expert_bits=4, expert_widths=[[4]], expert_target=[4],
+    )
+    before_dry = _dir_snapshot(conv_a)
+    cli.main(["narrow", "--recipe", str(new_recipe_a), "--root", str(conv_a / "root"), "--dry-run"])
+    dry_report = json.loads(capsys.readouterr().out)
+    assert dry_report["status"] == "dry-run"
+    assert dry_report["kept_packages"] == [k4_name]
+    assert dry_report["dropped_packages"] == [k3_name]
+    assert dry_report["sealed_units"] == 10 and dry_report["last_unit"] == "head"
+    assert _dir_snapshot(conv_a) == before_dry
+
+    cli.main(["narrow", "--recipe", str(new_recipe_a), "--root", str(conv_a / "root")])
+    narrow_report = json.loads(capsys.readouterr().out)
+    assert narrow_report["status"] == "narrowed"
+    assert not (conv_a / "output" / k3_name).exists()
+    assert not (conv_a / "root/journal/metrics" / k3_name).exists()
+    assert not (conv_a / "root/probe.json").exists()
+    assert (conv_a / "output" / k4_name).is_dir()
+    assert (conv_a / "root/journal/edge").is_dir()
+    assert (conv_a / "root/heldout").is_dir()
+
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(conv_a / "root", patch)
+        res_a = cli.run(cli.Recipe.load(new_recipe_a), conv_a / "root", device="cpu", workers=1,
+                        witness=True, budgets=tiny.BUDGETS)
+    assert res_a["status"] == "complete" and list(res_a["packages"]) == [k4_name]
+    assert res_a["packages"][k4_name]["verify_fitq2"] == "passed"
+    pkg_a = Path(res_a["packages"][k4_name]["output"])
+    assert _dir_snapshot(pkg_a) == _dir_snapshot(clean_pkg)
+    receipt_a = json.loads((conv_a / "root/packages" / k4_name / cli.FITQ2_RECEIPT).read_text())
+    assert dict(receipt_a, output="X") == dict(clean_receipt, output="X")
+
+    # 4. Positive path B: narrow [[4], [3]] -> plain `expert_bits = 4` (no expert_widths):
+    #    every weight shard, manifest, index, config, errors CSV, reply-ref, and verify-fitq2 content
+    #    is byte-for-byte identical to clean [[4]]; only cuteafd.json provenance reflects the plain recipe!
+    conv_b = tmp_path / "conv-plain-4"
+    shutil.copytree(fail_dir, conv_b)
+    new_recipe_b = tiny.write_fitq2_recipe(
+        conv_b / "recipe-plain4.toml", snapshot, conv_b / "output",
+        core_code="fq6", expert_bits=4,
+    )
+    cli.narrow(cli.Recipe.load(new_recipe_b), conv_b / "root")
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(conv_b / "root", patch)
+        res_b = cli.run(cli.Recipe.load(new_recipe_b), conv_b / "root", device="cpu", workers=1,
+                        witness=True, budgets=tiny.BUDGETS)
+    assert res_b["status"] == "complete" and res_b["packages"][k4_name]["verify_fitq2"] == "passed"
+    pkg_b = Path(res_b["packages"][k4_name]["output"])
+    snap_clean, snap_b = _dir_snapshot(clean_pkg), _dir_snapshot(pkg_b)
+    assert set(snap_b) == set(snap_clean)
+    diff_files = [name for name in snap_clean if snap_b[name] != snap_clean[name]]
+    assert diff_files == [fitq2.ADDENDUM]
+    add_clean = json.loads(snap_clean[fitq2.ADDENDUM])
+    add_b = json.loads(snap_b[fitq2.ADDENDUM])
+    assert add_b["base"] == add_clean["base"] and add_b["source"] == add_clean["source"]
+    assert "expert_widths" not in add_b["provenance"]["recipe"]
+    receipt_b = json.loads((conv_b / "root/packages" / k4_name / cli.FITQ2_RECEIPT).read_text())
+    assert receipt_b["weights_sha256"] == clean_receipt["weights_sha256"]
+    assert receipt_b["decode"] == clean_receipt["decode"]
+    assert {k: v for k, v in receipt_b["inventory"].items() if k != fitq2.ADDENDUM} == {
+        k: v for k, v in clean_receipt["inventory"].items() if k != fitq2.ADDENDUM
+    }
+
+    # 5. Negative tests: every mismatch / invalid subset / unsealed or corrupt journal fails closed
+    #    WITHOUT modifying a single byte on disk!
+    def assert_refused_untouched(label: str, *, setup=None, recipe_fn, exc_type):
+        case = tmp_path / f"neg-{label}"
+        shutil.copytree(fail_dir, case)
+        if setup is not None:
+            setup(case)
+        rec = recipe_fn(case)
+        before = _dir_snapshot(case)
+        with pytest.raises(exc_type):
+            cli.narrow(rec, case / "root")
+        assert _dir_snapshot(case) == before, f"negative narrow {label!r} mutated disk state!"
+
+    # (a) Mismatched source snapshot (different revision AND different safetensors header XXH3)
+    other_rev_snap = tiny.write_snapshot(
+        tmp_path / "other-rev/hub/models--test--glm54-tiny/snapshots" / ("b" * 40), seed=99
+    )
+    assert_refused_untouched(
+        "source-revision",
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", other_rev_snap, c / "output", core_code="fq6", expert_bits=4,
+            expert_widths=[[4]], expert_target=[4],
+        )),
+        exc_type=journaling.IdentityMismatch,
+    )
+    other_hdr_snap = tiny.snapshot_path(tmp_path / "other-hdr", "glm54-tiny")
+    shutil.copytree(snapshot, other_hdr_snap)
+    shard1 = other_hdr_snap / "model-00001-of-00002.safetensors"
+    save_file(load_file(str(shard1)), str(shard1), metadata={"format": "pt", "changed": "1"})
+    assert_refused_untouched(
+        "source-header",
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", other_hdr_snap, c / "output", core_code="fq6", expert_bits=4,
+            expert_widths=[[4]], expert_target=[4],
+        )),
+        exc_type=journaling.IdentityMismatch,
+    )
+    # (b) Mismatched panel_revision
+    assert_refused_untouched(
+        "panel",
+        recipe_fn=lambda c: cli.Recipe.load(
+            (c / "bad.toml").write_text(
+                tiny.write_fitq2_recipe(
+                    c / "bad.toml", snapshot, c / "output", core_code="fq6", expert_bits=4,
+                    expert_widths=[[4]], expert_target=[4],
+                ).read_text().replace(tiny.PANEL, "f" * 40)
+            ) and (c / "bad.toml")
+        ),
+        exc_type=journaling.IdentityMismatch,
+    )
+    # (c) Mismatched core_code (fq5 vs fq6)
+    assert_refused_untouched(
+        "core-code",
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", snapshot, c / "output", core_code="fq5", expert_bits=4,
+            expert_widths=[[4]], expert_target=[4],
+        )),
+        exc_type=journaling.IdentityMismatch,
+    )
+    # (d) Adding a new width [[4], [2]]
+    assert_refused_untouched(
+        "added-width",
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", snapshot, c / "output", core_code="fq6", expert_bits=4,
+            expert_widths=[[4], [2]], expert_target=[4, 2],
+        )),
+        exc_type=journaling.IdentityMismatch,
+    )
+    # (e) Not a strict subset (same packages [[4], [3]])
+    assert_refused_untouched(
+        "same-set",
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", snapshot, c / "output", core_code="fq6", expert_bits=4,
+            expert_widths=[[4], [3]], expert_target=[4, 3],
+        )),
+        exc_type=journaling.IdentityMismatch,
+    )
+    # (f) Empty package set refused at Recipe.load
+    empty_path = tmp_path / "empty.toml"
+    tiny.write_fitq2_recipe(empty_path, snapshot, tmp_path / "out", core_code="fq6", expert_bits=4,
+                            expert_widths=[], expert_target=[])
+    with pytest.raises(ValueError, match="expert_widths"):
+        cli.Recipe.load(empty_path)
+    # (g) Unsealed journal (no frontier.json)
+    assert_refused_untouched(
+        "unsealed",
+        setup=lambda c: (c / "root/journal/frontier.json").unlink(),
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", snapshot, c / "output", core_code="fq6", expert_bits=4,
+            expert_widths=[[4]], expert_target=[4],
+        )),
+        exc_type=journaling.JournalCorrupt,
+    )
+    # (h) Corrupt journal (tampered surviving last-layer shard byte)
+    def corrupt_surviving_head(c: Path):
+        last = json.loads((c / "root/journal/layers/00009.json").read_text())
+        rel, seg = next((k, v) for k, v in last["files"].items() if k.startswith(k4_name + "/"))
+        p = c / "output" / rel
+        raw = bytearray(p.read_bytes())
+        raw[seg["start"]] ^= 1
+        p.write_bytes(raw)
+
+    assert_refused_untouched(
+        "corrupt-surviving-shard",
+        setup=corrupt_surviving_head,
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", snapshot, c / "output", core_code="fq6", expert_bits=4,
+            expert_widths=[[4]], expert_target=[4],
+        )),
+        exc_type=journaling.JournalCorrupt,
+    )
+    # (i) Finished run (run.json already present)
+    assert_refused_untouched(
+        "finished",
+        setup=lambda c: (c / "root/run.json").write_text('{"status":"complete"}\n'),
+        recipe_fn=lambda c: cli.Recipe.load(tiny.write_fitq2_recipe(
+            c / "bad.toml", snapshot, c / "output", core_code="fq6", expert_bits=4,
+            expert_widths=[[4]], expert_target=[4],
+        )),
+        exc_type=ValueError,
+    )
+
+
+def test_admit_resume_disk_deduction_multipkg_deferred_record_staging_and_heldout_cleanup(snapshot, tmp_path):
+    """Direct unit tests closing the 4 remaining Review #4413 coverage gaps:
+    1. Resume disk accounting deducts existing ``journal/stores`` & ``journal/edge`` (passes resumed, fails fresh).
+    2. Multi-package ``deferred_exact_bytes()`` sums across packages in ``_admit_memory``.
+    3. ``record_staging`` is counted in ``_admit_memory`` host RAM owners.
+    4. ``heldout.Carried.cleanup_sealed`` removes stale ``heldout/edge/*`` and expired ``heldout/stores/*``."""
+    from mcq import heldout
+
+    src = sourcing.SnapshotSource(snapshot)
+    prompts = tiny.prompts()
+    ad4 = glm54.Adapter(src, prompts, core_widths=(6,), expert_bits=4)
+    ad3 = glm54.Adapter(src, prompts, core_widths=(6,), expert_bits=3)
+    plan4 = fitq2.Plan.from_adapter(ad4, core_code="fq6")
+    plan3 = fitq2.Plan.from_adapter(ad3, core_code="fq6")
+    rp = [g for u in ad4.units() for g in calibrate.read_plan(ad4, u)]
+    rtx = profiles.profile("rtx")
+
+    # 1. Direct _admit_memory check for record_staging.
+    ws = ad4.working_set(1)
+    assert ws["host"]["record_staging"] > 0
+    generous = dict(mem_available=64 << 30, container_remaining=None, device_free=64 << 30, device_cap=64 << 30)
+    adm1 = cli._admit_memory(ad4, rp, rtx, 1, "cuda:0", generous, plans=[plan4])
+    host1 = next(row for row in adm1["pools"] if row["pool"] == "host RAM")
+    assert host1["owners"]["record_staging"] == ws["host"]["record_staging"]
+    req1 = host1["required"]
+    assert req1 > ws["host"]["record_staging"]
+    # Exact budget passes; 1 byte short (which would pass if record_staging were omitted) fails closed!
+    cli._admit_memory(ad4, rp, rtx, 1, "cuda:0", dict(generous, mem_available=profiles.OS_RESERVE_BYTES + req1),
+                      plans=[plan4])
+    with pytest.raises(MemoryError, match="host RAM"):
+        cli._admit_memory(ad4, rp, rtx, 1, "cuda:0",
+                          dict(generous, mem_available=profiles.OS_RESERVE_BYTES + req1 - 1), plans=[plan4])
+
+    # 2. Direct _admit_memory check that multi-package deferred_exact_bytes() sums across packages.
+    d4, d3 = plan4.deferred_exact_bytes(), plan3.deferred_exact_bytes()
+    assert d4 > 0 and d3 == d4
+    assert host1["owners"]["deferred_exact"] == d4
+    adm2 = cli._admit_memory(ad4, rp, rtx, 1, "cuda:0", generous, plans=[plan4, plan3])
+    host2 = next(row for row in adm2["pools"] if row["pool"] == "host RAM")
+    assert host2["owners"]["deferred_exact"] == d4 + d3
+    assert host2["required"] == req1 + d3
+    between = profiles.OS_RESERVE_BYTES + req1 + (d3 // 2)
+    cli._admit_memory(ad4, rp, rtx, 1, "cuda:0", dict(generous, mem_available=between), plans=[plan4])
+    with pytest.raises(MemoryError, match="host RAM"):
+        cli._admit_memory(ad4, rp, rtx, 1, "cuda:0", dict(generous, mem_available=between), plans=[plan4, plan3])
+    cli._admit_memory(ad4, rp, rtx, 1, "cuda:0",
+                      dict(generous, mem_available=profiles.OS_RESERVE_BYTES + req1 + d3), plans=[plan4, plan3])
+
+    # 3. Direct cli._admit check: tight disk budget passes when resumed (deducting existing journal/stores &
+    #    journal/edge) and fails with InsufficientDisk when fresh (no existing stores/edge)!
+    out_dir = tmp_path / "disk-out"
+    out_dir.mkdir()
+    rec_disk = cli.Recipe.load(tiny.write_fitq2_recipe(tmp_path / "disk.toml", snapshot, out_dir))
+    resumed_root = tmp_path / "disk-resumed"
+    fresh_root = tmp_path / "disk-fresh"
+    j_resumed = journaling.Journal(resumed_root / "journal", out_dir, dict(test="disk-r"), [])
+    j_fresh = journaling.Journal(fresh_root / "journal", out_dir, dict(test="disk-f"), [])
+    try:
+        # Populate realistic existing durable stores + edge bytes ONLY in resumed_root.
+        (resumed_root / "journal/stores/loop-kv-02").mkdir(parents=True)
+        store_bytes = min(16_384, ws["disk"]["loop_kv"])
+        edge_bytes = min(16_384, ws["disk"]["edge"])
+        assert store_bytes > 0 and edge_bytes > 0
+        (resumed_root / "journal/stores/loop-kv-02/segment-00000.bin").write_bytes(b"\x00" * store_bytes)
+        (resumed_root / "journal/edge/prev").mkdir(parents=True)
+        (resumed_root / "journal/edge/prev/segment-00000.bin").write_bytes(b"\x00" * edge_bytes)
+
+        fresh_disk_need = plan4.total_bytes + sum(ws["disk"].values()) + sourcing.default_disk_window(rp)
+        resumed_disk_need = fresh_disk_need - store_bytes - edge_bytes
+        tight_free = resumed_disk_need + 1024
+        assert resumed_disk_need < tight_free < fresh_disk_need
+
+        # Resumed passes at tight_free (and fails 1 byte below resumed_disk_need).
+        cli._admit(j_resumed, ad4, [plan4], rp, rtx, 1, rec_disk, resumed_root, "cuda:0",
+                   dict(generous, disk_free=tight_free))
+        with pytest.raises(sourcing.InsufficientDisk):
+            cli._admit(j_resumed, ad4, [plan4], rp, rtx, 1, rec_disk, resumed_root, "cuda:0",
+                       dict(generous, disk_free=resumed_disk_need - 1))
+        # Fresh fails at the exact same tight_free because stores/edge are not yet on disk!
+        with pytest.raises(sourcing.InsufficientDisk):
+            cli._admit(j_fresh, ad4, [plan4], rp, rtx, 1, rec_disk, fresh_root, "cuda:0",
+                       dict(generous, disk_free=tight_free))
+    finally:
+        j_resumed.close()
+        j_fresh.close()
+
+    # 4. Direct heldout.Carried.cleanup_sealed check: removes stale heldout/edge/* and expired heldout/stores/*
+    #    while preserving the live edge and still-needed persistent stores, idempotently.
+    h_dir = tmp_path / "heldout-cleanup"
+    j_h = journaling.Journal(tmp_path / "heldout-journal", out_dir, dict(test="h-clean"), [])
+    try:
+        carried = heldout.Carried(ad4, j_h, h_dir, "cpu")
+        for rel in (
+            "edge/layer-01",
+            "edge/cycle0-02",
+            "edge/cycle0-03",
+            "stores/loop-c0-entry",
+            "stores/loop-c0-beta",
+            "stores/loop-kv-02",
+            "stores/topk-02",
+        ):
+            d = h_dir / rel
+            d.mkdir(parents=True)
+            (d / "segment-00000.bin").write_bytes(b"data")
+
+        sealed = ["embed", "layer-00", "layer-01", "cycle0-02", "cycle0-03"]
+        carried.cleanup_sealed(sealed, "cycle0-03")
+        assert not (h_dir / "edge/layer-01").exists()
+        assert not (h_dir / "edge/cycle0-02").exists()
+        assert (h_dir / "edge/cycle0-03").is_dir()
+        assert not (h_dir / "stores/loop-c0-entry").exists()
+        assert not (h_dir / "stores/loop-c0-beta").exists()
+        assert (h_dir / "stores/loop-kv-02").is_dir()
+        assert (h_dir / "stores/topk-02").is_dir()
+        # Second call is idempotent.
+        carried.cleanup_sealed(sealed, "cycle0-03")
+        assert (h_dir / "edge/cycle0-03").is_dir()
+        assert (h_dir / "stores/loop-kv-02").is_dir()
+    finally:
+        j_h.close()

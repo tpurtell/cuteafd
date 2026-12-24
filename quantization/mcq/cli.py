@@ -1,4 +1,6 @@
 """``python -m quantization.mcq {audit,corpus,probe,run,verify} --recipe RECIPE --root RUN_ROOT``
+and ``python -m quantization.mcq narrow --recipe NEW_RECIPE --root RUN_ROOT [--dry-run]``
+(convert a saved multi-package run into a strict subset-package resumable run without losing sealed layers or activations)
 and ``python -m quantization.mcq publish OUTPUT --repo ORG/NAME --baseline FILE --root RUN_ROOT/packages/NAME [--dry-run]``
 and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT/packages/NAME`` (the packet and the token-free Hub audit
 that ``mc_postpublish stage`` takes; see ``postpublish_inputs.py``)
@@ -1164,11 +1166,321 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
     return report
 
 
+_MIX_NUMERIC_FILES = frozenset({"allocate.py", "predict.py", "distortion.py", "fitq2_distortion.json"})
+_FIXED_RECIPE_KEYS = ("adapter", "core_widths", "panel_revision", "activations", "long_context",
+                      "refit_scales", "core_code", "width_map_canonical_sha256", "pins", "units")
+_PACKAGE_RECIPE_KEYS = frozenset({"codebooks", "expert_bits", "expert_widths", "expert_target"})
+
+
+def _recipe_package_specs(recipe_id):
+    """Canonical per-package specification tuples from ``identity['recipe']``."""
+    if recipe_id.get("width_map_canonical_sha256") is not None:
+        return [("width_map", recipe_id["width_map_canonical_sha256"])]
+    if recipe_id.get("core_code") is not None:
+        if "expert_widths" in recipe_id:
+            widths = recipe_id["expert_widths"]
+            targets = recipe_id["expert_target"]
+            if not isinstance(targets, list):
+                targets = [targets] * len(widths)
+            if len(widths) != len(targets):
+                raise ValueError("saved recipe expert_widths and expert_target lengths disagree")
+            return [("fitq2", tuple(w), t) for w, t in zip(widths, targets)]
+        bits = recipe_id["expert_bits"]
+        return [("fitq2", (bits,), bits)]
+    specs = []
+    for entry in recipe_id["codebooks"]:
+        cb, eb = (entry, recipe_id["expert_bits"]) if isinstance(entry, str) else (entry["codebook"], entry["expert_bits"])
+        if "expert_widths" in recipe_id:
+            for pair in recipe_id["expert_widths"]:
+                specs.append((cb, tuple(pair), recipe_id["expert_target"]))
+        else:
+            specs.append((cb, (eb,), eb))
+    return specs
+
+
+def _group_package_files(planned, *, corrupt_error):
+    """Map package directory name -> ordered planned relative file paths, refusing unsafe paths."""
+    grouped = {}
+    for rel in planned:
+        if not isinstance(rel, str) or "/" not in rel:
+            raise corrupt_error(f"invalid planned file path in journal: {rel!r}")
+        pkg = rel.split("/", 1)[0]
+        if not pkg or pkg in (".", "..") or ".." in Path(rel).parts or Path(rel).is_absolute():
+            raise corrupt_error(f"unsafe planned file path in journal: {rel!r}")
+        grouped.setdefault(pkg, []).append(rel)
+    return grouped
+
+
+def _verify_segment(output_dir, name, segment, *, corrupt_error):
+    """Verify one committed output segment's XXH3 digest (matching ``Journal._check_segment``)."""
+    import xxhash
+    if (not isinstance(segment, dict) or type(segment.get("start")) is not int
+            or type(segment.get("committed")) is not int or not isinstance(segment.get("xxh3_128"), str)
+            or segment["start"] < 0 or segment["committed"] < segment["start"]):
+        raise corrupt_error(f"malformed segment record for {name}")
+    path = output_dir / name
+    if not path.is_file():
+        raise corrupt_error(f"committed output file is missing: {name}")
+    state, offset = xxhash.xxh3_128(), segment["start"]
+    with path.open("rb") as file:
+        file.seek(offset)
+        while offset < segment["committed"]:
+            block = file.read(min(8 << 20, segment["committed"] - offset))
+            if not block:
+                break
+            state.update(block)
+            offset += len(block)
+    if offset != segment["committed"] or state.hexdigest() != segment["xxh3_128"]:
+        raise corrupt_error(f"committed bytes of {name} differ from the journal")
+
+
+def _load_json_dict(path, label, *, corrupt_error):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise corrupt_error(f"{label} is missing or unreadable: {path}") from error
+    if not isinstance(data, dict):
+        raise corrupt_error(f"{label} is not a JSON object: {path}")
+    return data
+
+
+def narrow(recipe, root, *, layers=None, dry_run=False):
+    """Convert an interrupted multi-package run root into a strict subset-package resumable run.
+
+    Verifies that ``recipe`` matches the saved run's numeric identity in every field except dropping one or
+    more packages, validates every sealed layer manifest and surviving committed output segment before
+    mutating any file, then atomically rewrites ``journal/{identity,frontier,layers/*}.json`` via MCQ's
+    own identity and file-plan builders and removes dropped package outputs, metrics, and stale ``probe.json``.
+    """
+    from . import adapters, journal as journaling
+    root = Path(root).resolve()
+    journal_root = root / "journal"
+    if not journal_root.is_dir():
+        raise journaling.JournalCorrupt(f"no journal directory under {root}")
+    if (root / "run.json").exists():
+        raise ValueError(f"refusing to narrow a finished run: {root / 'run.json'} already exists")
+    if not (root / "corpus/manifest.json").is_file():
+        raise journaling.JournalCorrupt(f"prepared corpus manifest is missing: {root / 'corpus/manifest.json'}")
+    if not (journal_root / "identity.json").is_file():
+        raise journaling.JournalCorrupt(f"saved journal identity is missing: {journal_root / 'identity.json'}")
+    if not (journal_root / "frontier.json").is_file():
+        raise journaling.JournalCorrupt(f"cannot narrow an unsealed journal: {journal_root / 'frontier.json'} is missing")
+
+    adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
+    scope = _pilot(adapter_class, source, recipe, layers)
+    resolved = _resolve_width_map(recipe, adapter_class, source)
+    adapter = adapter_class(source, [], units=scope, **_options(recipe))
+    adapter.audit()
+    rows = packages(recipe, source, root, resolved=resolved, adapter=adapter)
+    codecs = {row.codebook: row.codec(recipe.refit_scales) for row in rows}
+    plans, splits = _package_plans(recipe, adapter_class, source, adapter, scope, rows, codecs, resolved=resolved)
+    new_identity = _identity(recipe, root, source, adapter, units=adapter.units())
+    new_key = journaling.digest(new_identity)
+    new_files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.name].files]
+    new_file_set = set(new_files)
+
+    with _output_fence(recipe.output) as acquire:
+        acquire(existing_only=True)
+        saved = _load_json_dict(journal_root / "identity.json", "identity.json",
+                                corrupt_error=journaling.JournalCorrupt)
+        old_identity = saved.get("identity")
+        old_key = saved.get("key")
+        old_files = saved.get("files")
+        if (saved.get("schema") != journaling.SCHEMA or not isinstance(old_identity, dict)
+                or not isinstance(old_key, str) or old_key != journaling.digest(old_identity)
+                or not isinstance(old_files, list) or not old_files):
+            raise journaling.JournalCorrupt("saved identity.json is malformed or inconsistent")
+
+        for field_name in ("schema", "source", "corpus", "fork", "contract"):
+            if old_identity.get(field_name) != new_identity.get(field_name):
+                raise journaling.IdentityMismatch(
+                    f"new recipe differs from saved run in {field_name!r}")
+
+        old_nf, new_nf = old_identity.get("numeric_files"), new_identity.get("numeric_files")
+        if not isinstance(old_nf, dict) or not isinstance(new_nf, dict):
+            raise journaling.JournalCorrupt("saved identity.json has invalid numeric_files")
+        added_nf = set(new_nf) - set(old_nf)
+        dropped_nf = set(old_nf) - set(new_nf)
+        if added_nf or not (dropped_nf <= _MIX_NUMERIC_FILES):
+            raise journaling.IdentityMismatch(
+                f"numeric_files differ beyond dropping mix files: added={sorted(added_nf)} "
+                f"dropped={sorted(dropped_nf)}")
+        changed_nf = [name for name in new_nf if old_nf[name] != new_nf[name]]
+        if changed_nf:
+            raise journaling.IdentityMismatch(
+                f"numeric_files changed since the saved run: {sorted(changed_nf)}")
+
+        old_rec, new_rec = old_identity.get("recipe"), new_identity.get("recipe")
+        if not isinstance(old_rec, dict) or not isinstance(new_rec, dict):
+            raise journaling.JournalCorrupt("saved identity.json has invalid recipe")
+        for key in _FIXED_RECIPE_KEYS:
+            if old_rec.get(key) != new_rec.get(key):
+                raise journaling.IdentityMismatch(
+                    f"new recipe differs from saved run in recipe.{key}: {new_rec.get(key)!r} != {old_rec.get(key)!r}")
+        for key in sorted((set(old_rec) | set(new_rec)) - set(_FIXED_RECIPE_KEYS) - _PACKAGE_RECIPE_KEYS):
+            if old_rec.get(key) != new_rec.get(key):
+                raise journaling.IdentityMismatch(
+                    f"new recipe differs from saved run in recipe.{key}: {new_rec.get(key)!r} != {old_rec.get(key)!r}")
+
+        old_specs = _recipe_package_specs(old_rec)
+        new_specs = _recipe_package_specs(new_rec)
+        if not new_specs or not (set(new_specs) < set(old_specs)):
+            raise journaling.IdentityMismatch(
+                f"new recipe packages {new_specs} must be a non-empty strict subset of saved packages {old_specs}")
+
+        old_by_pkg = _group_package_files(old_files, corrupt_error=journaling.JournalCorrupt)
+        new_by_pkg = _group_package_files(new_files, corrupt_error=journaling.JournalCorrupt)
+        if not new_by_pkg or not (set(new_by_pkg) < set(old_by_pkg)):
+            raise journaling.IdentityMismatch(
+                f"new recipe package directories {sorted(new_by_pkg)} must be a non-empty strict subset of "
+                f"saved packages {sorted(old_by_pkg)}")
+        for pkg, pkg_files in new_by_pkg.items():
+            if pkg_files != old_by_pkg[pkg]:
+                raise journaling.IdentityMismatch(
+                    f"surviving package {pkg!r} file plan differs from the saved journal")
+        dropped_pkgs = [pkg for pkg in old_by_pkg if pkg not in new_by_pkg]
+
+        frontier = _load_json_dict(journal_root / "frontier.json", "frontier.json",
+                                   corrupt_error=journaling.JournalCorrupt)
+        if frontier.get("key") != old_key:
+            raise journaling.IdentityMismatch("frontier.json belongs to a different numeric identity")
+        sealed_units = frontier.get("units")
+        if (not isinstance(sealed_units, list) or not sealed_units
+                or not all(isinstance(u, str) for u in sealed_units)
+                or adapter.units()[:len(sealed_units)] != sealed_units):
+            raise journaling.JournalCorrupt("frontier.json has empty or invalid sealed units")
+        frontier_files = frontier.get("files")
+        if (not isinstance(frontier_files, dict) or set(frontier_files) != set(old_files)
+                or not all(type(v) is int and v >= 0 for v in frontier_files.values())):
+            raise journaling.JournalCorrupt("frontier.json files do not match the saved file plan")
+
+        layers_dir = journal_root / "layers"
+        if not layers_dir.is_dir():
+            raise journaling.JournalCorrupt("journal layers directory is missing")
+        loaded_layers = []
+        for ordinal, unit in enumerate(sealed_units):
+            layer_path = layers_dir / f"{ordinal:05d}.json"
+            layer = _load_json_dict(layer_path, f"layers/{ordinal:05d}.json",
+                                    corrupt_error=journaling.JournalCorrupt)
+            if (layer.get("key") != old_key or layer.get("unit") != unit or layer.get("ordinal") != ordinal
+                    or not isinstance(layer.get("files"), dict) or not (set(layer["files"]) <= set(old_files))):
+                raise journaling.JournalCorrupt(
+                    f"layer manifest {layer_path.name} disagrees with saved identity or frontier")
+            loaded_layers.append((layer_path, layer))
+        last_layer = loaded_layers[-1][1]
+        if last_layer.get("chain") != frontier.get("chain"):
+            raise journaling.JournalCorrupt("last layer manifest chain disagrees with frontier.json")
+
+        edge_unit = frontier.get("edge")
+        if edge_unit is not None:
+            if not isinstance(edge_unit, str):
+                raise journaling.JournalCorrupt("frontier.json edge is not a string")
+            edge_index = journal_root / "edge" / journaling.Journal._edge_name(edge_unit) / "index.json"
+            if not edge_index.is_file():
+                raise journaling.JournalCorrupt(f"committed activation edge index is missing: {edge_index}")
+
+        # Verify surviving output files exist, meet committed length, and pass last-layer XXH3 checks.
+        for name in new_files:
+            committed = frontier_files[name]
+            path = recipe.output / name
+            if not path.exists():
+                if committed:
+                    raise journaling.JournalCorrupt(f"committed surviving output file is missing: {name}")
+                continue
+            size = path.stat().st_size
+            if size < committed:
+                raise journaling.JournalCorrupt(
+                    f"surviving output file {name} is shorter ({size}) than committed length ({committed})")
+        for name, segment in last_layer["files"].items():
+            if name in new_file_set:
+                _verify_segment(recipe.output, name, segment, corrupt_error=journaling.JournalCorrupt)
+
+        # Verify surviving packages' per-unit metrics are intact.
+        is_forward_only = getattr(adapter, "is_forward_only", lambda u: False)
+        for pkg in new_by_pkg:
+            pkg_metrics = journal_root / "metrics" / pkg
+            for unit in sealed_units:
+                if is_forward_only(unit):
+                    continue
+                if recipe.is_fitq2:
+                    _load_json_dict(pkg_metrics / f"{unit}.fitq2.json", f"metrics/{pkg}/{unit}.fitq2.json",
+                                    corrupt_error=journaling.JournalCorrupt)
+                elif splits.get(pkg) is not None:
+                    if not (pkg_metrics / f"{unit}.json").is_file():
+                        raise journaling.JournalCorrupt(f"surviving mix metrics missing: metrics/{pkg}/{unit}.json")
+
+        removed = []
+        for pkg in dropped_pkgs:
+            for candidate in (recipe.output / pkg, journal_root / "metrics" / pkg, root / "packages" / pkg):
+                if candidate.exists():
+                    removed.append(candidate)
+        probe_path = root / "probe.json"
+        if probe_path.exists():
+            removed.append(probe_path)
+
+        report = dict(
+            status="dry-run" if dry_run else "narrowed",
+            root=str(root),
+            output=str(recipe.output),
+            old_key=old_key,
+            new_key=new_key,
+            sealed_units=len(sealed_units),
+            last_unit=sealed_units[-1],
+            kept_packages=list(new_by_pkg),
+            dropped_packages=dropped_pkgs,
+            removed_paths=[str(path) for path in removed],
+        )
+        if dry_run:
+            return report
+
+        # Rewrite journal manifests atomically: layers -> orphan cleanup -> frontier -> identity, then prune dropped artifacts.
+        keep_layer_names = set()
+        for layer_path, layer in loaded_layers:
+            keep_layer_names.add(layer_path.name)
+            updated_layer = dict(
+                layer,
+                key=new_key,
+                files={name: seg for name, seg in layer["files"].items() if name in new_file_set},
+            )
+            journaling.atomic_json(layer_path, updated_layer)
+        for stray in layers_dir.iterdir():
+            if stray.name not in keep_layer_names:
+                stray.unlink()
+        updated_frontier = dict(
+            frontier,
+            key=new_key,
+            files={name: frontier_files[name] for name in new_files},
+        )
+        journaling.atomic_json(journal_root / "frontier.json", updated_frontier)
+        updated_identity = dict(schema=journaling.SCHEMA, key=new_key, identity=new_identity, files=new_files)
+        journaling.atomic_json(journal_root / "identity.json", updated_identity)
+
+        for path in removed:
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
+
+        with (journal_root / "events.jsonl").open("a") as events:
+            events.write(journaling.canonical(dict(
+                event="narrow",
+                time=time.time(),
+                old_key=old_key,
+                new_key=new_key,
+                sealed_units=len(sealed_units),
+                kept_packages=list(new_by_pkg),
+                dropped_packages=dropped_pkgs,
+            )) + "\n")
+            events.flush()
+            os.fsync(events.fileno())
+        return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m quantization.mcq", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("audit", "corpus", "fitq2-card", "postpublish-inputs", "probe", "publish",
-                                            "release", "run", "verify", "verify-fitq2"))
+    parser.add_argument("command", choices=("audit", "corpus", "fitq2-card", "narrow", "postpublish-inputs", "probe",
+                                            "publish", "release", "run", "verify", "verify-fitq2"))
     parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
     parser.add_argument("--width-map", type=Path,
                         help="audit, probe, run: FITQ 2.0 qf-widthmap/1 JSON width map")
@@ -1184,7 +1496,7 @@ def main(argv=None):
     parser.add_argument("--gpu-share", type=float, default=profiles.GPU_SHARE,
                         help="probe, run, verify: this process's share of the card's memory (default %(default)s); "
                              "on a GB10 of the unified memory")
-    parser.add_argument("--layers", type=int, help="audit, run, verify: a pilot of the embedding and the first N layers")
+    parser.add_argument("--layers", type=int, help="audit, narrow, run, verify: a pilot of the embedding and the first N layers")
     parser.add_argument("--panel", type=Path, help="corpus: the pinned panel dataset snapshot")
     parser.add_argument("--workers", type=int, help="probe, run: expert slot workers (default: the memory profile's)")
     parser.add_argument("--codebook", help="verify: the package to check, by codebook (needed when the recipe "
@@ -1205,7 +1517,8 @@ def main(argv=None):
                              help="publish: original Panel v5 receipts directory (complete.json or run.json, and packages/)")
     publication.add_argument("--baseline", type=Path, help="publish: the package's sha256sum baseline file; verify: record the package inventory from it")
     publication.add_argument("--dry-run", action="store_true",
-                             help="publish: print files, sizes and batches only; release: print the plan only")
+                             help="narrow: validate and report without modifying disk state; "
+                                  "publish: print files, sizes and batches only; release: print the plan only")
     hub_lfs.add_arguments(publication)
     publication.add_argument("--package", help="release: the package to release, by name (run.json)")
     publication.add_argument("--card", type=Path, help="release: the approved model card, installed as README.md; "
@@ -1265,6 +1578,10 @@ def main(argv=None):
     if args.recipe is None:
         parser.error(f"{args.command} needs --recipe")
     recipe = Recipe.load(args.recipe) if args.width_map is None else Recipe.load(args.recipe, width_map=args.width_map)
+    if args.command == "narrow":
+        result = narrow(recipe, args.root, layers=args.layers, dry_run=args.dry_run)
+        print(json.dumps(result, sort_keys=True), flush=True)
+        return
     args.root.mkdir(parents=True, exist_ok=True)
     if args.command == "corpus":
         if args.panel is None:
