@@ -732,7 +732,8 @@ def test_release_requires_the_glm54_programs(tmp_path: Path, monkeypatch) -> Non
     dense = {"fitq_abi": 1, "a8_decode_stacks": stacks, "row_policies": row_policies}
     exact = {row[key] for row in row_policies for key in ("a8_decode_input", "a8_decode_program")}
     exact |= {stack[key] for stack in stacks for key in ("input_program", "core_program", "output_program")}
-    decode = sorted(exact | {name + "_live" for name in exact} | {row["output_program"] for row in row_policies})
+    exact |= {row["output_program"] for row in row_policies}
+    decode = sorted(exact | {name + "_live" for name in exact})
     programs = [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in decode]
     programs += [{"family": "glm54", "name": "glm54_norm", "op": "norm"},
                  {"family": "glm54", "name": "glm54_topk", "op": "scored_index_topk"},
@@ -755,7 +756,7 @@ def test_release_requires_the_glm54_programs(tmp_path: Path, monkeypatch) -> Non
     with pytest.raises(ValueError, match="missing context-split programs"):
         check(two, "glm54_topk")
     for name in decode:
-        with pytest.raises(ValueError, match=r"needs?: glm54 \(\d+\): |missing glm54 FITQ dense INT8 decode live twin"):
+        with pytest.raises(ValueError, match=r"need: glm54 \(\d+\): "):
             check(one, "dense_trellis_k6_" + name)
     programs = [program for program in programs if program["family"] != "glm54"]
     with pytest.raises(ValueError, match="missing program families .'glm54'"):

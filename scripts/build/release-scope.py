@@ -631,7 +631,9 @@ def check_package(root, package, layouts, role, verified=None, *, flash_geometry
         variants = {v['directory'] for v in manifest.get('variants', [])}
         present = {directory.split('/')[0] for directory in variants}
         if role == 'expert':
-            missing = sorted(layout + '/m1' for layout in layouts if layout + '/m1' not in variants)
+            int8_only = package.endswith('-fitq') and package.split('-')[1] in FITQ_INT8_ONLY_GEOMETRIES
+            smallest = '/m1-a8-decode' if int8_only else '/m1'
+            missing = sorted(layout + smallest for layout in layouts if layout + smallest not in variants)
             require(not missing, f'{package}: missing m1 variants {missing}')
     else:
         present = set(manifest.get('layouts', {}))

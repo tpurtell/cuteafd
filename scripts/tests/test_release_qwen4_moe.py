@@ -227,7 +227,7 @@ def test_an_int8_only_package_needs_every_int8_program_and_no_16_bit_one(release
 
     check(programs)
     for gone in programs:
-        with pytest.raises(ValueError, match=rf"entry files .*missing INT8 FITQ 2.0 programs \['{layout}/{gone}'\]"):
+        with pytest.raises(ValueError, match=rf"entry files .*missing (INT8 FITQ 2.0 programs|m1 variants) \['{layout}/{gone}'\]"):
             check([program for program in programs if program != gone])
     for gone in release.FITQ_PROGRAM_FILES:
         with pytest.raises(ValueError, match="entry files .*missing FITQ 2.0 program files .*" + re.escape(gone)):

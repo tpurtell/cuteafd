@@ -559,6 +559,7 @@ def test_family_golden_roots_map_to_their_precision(family, fragment):
 
 
 def test_glm54_root_is_looked_up_for_its_own_family_only():
+    pytest.importorskip('torch')  # GLM-5.4's own check reads its arithmetic from golden.py.
     root = packager.golden_root('glm54')
     assert packager.reference_precision(dict(root_arithmetic=root), dict(family='glm54')) == 'BF16 checkpoint (F32 computation)'
     with pytest.raises(ValueError, match='invalid GLM-5.4 root arithmetic'):
