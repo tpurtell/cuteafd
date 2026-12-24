@@ -621,6 +621,10 @@ pub struct Hy4Prefix<'a> {
 }
 
 impl<'a> Hy4Prefix<'a> {
+    /// Rank `rank`'s prefix copy stream.
+    #[cfg(test)]
+    pub(super) fn copy_stream(&self, rank: usize) -> *mut std::ffi::c_void { self.ranks[rank].copies.streams(0).0 }
+
     pub fn new(ranks: Vec<Rc<Hy4CacheRank<'a>>>, pad_id: u32, parity: bool) -> Result<Self> {
         ensure!(!ranks.is_empty(), "Hy4Prefix requires at least one rank");
         ensure!(!parity || ranks.len() == 2, "Hy4Prefix parity pool requires two coordinator ranks");
@@ -631,8 +635,12 @@ impl<'a> Hy4Prefix<'a> {
                 ranks[0].pages,
                 ranks[1].pages
             );
+            PrefixCopies::pair([(&ranks[0].copies, 0, &ranks[0].readers), (&ranks[1].copies, 0, &ranks[1].readers)])?;
         }
-        Ok(Self { ranks, pad_id, parity, engram_source: None })
+        let built = Self { ranks, pad_id, parity, engram_source: None };
+        let layout = cuteafd_engine::prefix::PrefixFamily::layout(&built);
+        for rank in &built.ranks { rank.copies.check_layout(&layout)?; }
+        Ok(built)
     }
 
     /// Name the second checkpoint (its companion digest) whose Engram tables shaped the cached states.
@@ -1243,9 +1251,19 @@ mod tests {
             // Restore with an extra token forcing a COW TailCopy on the partial tail page (owner = (len/64)&1).
             let mut ext = tokens.clone();
             ext.push(9999);
-            let restored = cache.admit(&family, &ext, len + 64, false, |units| {
+            // Both GPUs gather this page, wherever it lives: an earlier gather must be over before the copy, and the
+            // next prefill's first gather must see it (#1231). Without a host cache nothing else drains here.
+            let owner = [&rank0, &rank1][(len / PAGE_ROWS) & 1];
+            let mut restored = None;
+            let missing = crate::shared::peer_split::order::recorded::unfenced(&fixture, &library,
+                &[&rank0.readers[0], &rank1.readers[0]], owner.copies.streams(0).0, || {
+                    restored = Some(cache.admit(&family, &ext, len + 64, false, |units| {
                 Hy4Placement::new(units, 1, cfg.engram_pad_id)
-            })?;
+            })?);
+                    Ok(())
+                })?;
+            assert!(missing.is_empty(), "tail page of {len} rows on GPU {}: {missing:?}", owner.device.id);
+            let restored = restored.expect("restored");
             assert_eq!(restored.resume, len);
             let mut restored_p = restored.placement.clone();
             restored_p.set_engram_tail_from_prefix(&tokens, cfg.engram_pad_id);
@@ -1267,6 +1285,15 @@ mod tests {
             cache.release(&family, &src.units)?;
             cache.release(&family, &restored.placement.units)?;
         }
+
+        // Either card's cache may outlive the other and the prefix: it still drains against live readers, and the pairing
+        // keeps nothing beyond it (#1231).
+        let gone = Rc::downgrade(&rank1.readers[0]);
+        drop((cache, family, rank1));
+        assert!(gone.upgrade().is_some());
+        rank0.drain()?;
+        drop(rank0);
+        assert!(gone.upgrade().is_none());
         Ok(())
     }
 }

@@ -126,6 +126,10 @@ pub struct GoldenArgs {
     /// Compare serial greedy continuation to forced multi-row verify with those same tokens.
     #[arg(long, requires = "resume_at", conflicts_with = "resume_dfly2")]
     pub resume_verify: bool,
+    /// `--resume-at` holds each restore's copy stream on purpose ([`held_restore_tests`]).
+    #[cfg(test)]
+    #[arg(skip)]
+    pub hold_restore_copies: bool,
     #[command(flatten)]
     pub l2: crate::shared::l2_prefetch::L2PrefetchArgs,
 }
@@ -282,6 +286,8 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     } else {
         max_seq.div_ceil(64).max(16)
     };
+    #[cfg(test)]
+    let max_pages = if args.hold_restore_copies { held_restore_tests::PAGES } else { max_pages };
 
     // Set process-wide routed-expert geometry BEFORE NativeLibrary::load so C++
     // `cuteafd_set_expert_hidden(1536)` configures `exl3_wire` and routed kernels.
@@ -390,6 +396,9 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         } else {
             0
         };
+        let sequences = 2;
+        #[cfg(test)]
+        let (sequences, marks) = if args.hold_restore_copies { held_restore_tests::SLOTS } else { (sequences, marks) };
         Hy4Engine::new_multi_golden(
             &devices,
             &programs,
@@ -402,7 +411,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             decode_rows,
             prefill_waves,
             local_pages,
-            2,
+            sequences,
             local_pages * if context_split { 128 } else { 64 },
             local_pages * if context_split { 128 } else { 64 },
             marks,
@@ -539,6 +548,10 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                 tokens.extend_from_slice(&base);
             }
             tokens.truncate(max_resume);
+        }
+        #[cfg(test)]
+        if args.hold_restore_copies {
+            return held_restore_tests::check(&mut engine, &tokens, &args.resume_at, args.resume_rows, unit);
         }
         return run_resume_check(&mut engine, &tokens, &args.resume_at, args.resume_rows, unit,
             args.resume_host, args.resume_dfly2, args.resume_verify, args.decode_graphs, args.save_logits.as_deref());
@@ -791,6 +804,47 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     Ok(())
 }
 
+/// Appends `slice` to `placement` as serving's prefill units; the last row's logits, or none without `head`.
+fn resume_prefill(engine: &mut Hy4Engine<'_>, placement: &mut super::cache::Hy4Placement, slice: &[u32], unit_rows: usize,
+    head: bool) -> Result<Vec<f32>> {
+    use super::execution::HeadMode;
+    use crate::shared::prefill_pipeline::{sequence_units, UnitSegment};
+    use cuteafd_loader_io::formats::mapped_table::ReadPriority;
+
+    let (library, layers) = (engine.library(), engine.cfg.layers);
+    let start = placement.len;
+    let mut units = sequence_units(slice.len(), unit_rows, engine.prefill_waves(), layers)?;
+    let last_idx = units.len() - 1;
+    for (i, u) in units.iter_mut().enumerate() {
+        let u_start = start + u.rows.start;
+        let u_end = start + u.rows.end;
+        u.rows = u_start..u_end;
+        u.segments = vec![UnitSegment {
+            sequence: 0,
+            rows: 0..u.rows.len(),
+            tokens: u_start..u_end,
+            prompt_end: i == last_idx,
+            snapshot: false,
+            head: head && i == last_idx,
+        }];
+    }
+    let mut next = [placement.clone()];
+    let mut last_logits = Vec::new();
+    engine.run_units(
+        &mut next,
+        &[slice],
+        &units,
+        ReadPriority::Prefill,
+        |u| if head && u.index == last_idx { HeadMode::LastPerSeq } else { HeadMode::None },
+        &mut |_, _, tile| {
+            last_logits = tile.to_host(library)?;
+            Ok(())
+        },
+    )?;
+    *placement = next.into_iter().next().unwrap();
+    Ok(last_logits)
+}
+
 fn run_resume_check(
     engine: &mut Hy4Engine<'_>,
     tokens: &[u32],
@@ -805,7 +859,7 @@ fn run_resume_check(
 ) -> Result<()> {
     use super::cache::Hy4Placement;
     use super::execution::HeadMode;
-    use crate::shared::prefill_pipeline::{sequence_units, Unit, UnitSegment};
+    use crate::shared::prefill_pipeline::{Unit, UnitSegment};
     use crate::shared::prefix::CudaCopyEngine;
     use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
     use cuteafd_loader_io::formats::mapped_table::ReadPriority;
@@ -847,39 +901,8 @@ fn run_resume_check(
     let layers = engine.cfg.layers;
     let vocab = engine.cfg.vocab_size;
 
-    let run_prefill = |engine: &mut Hy4Engine<'_>, placement: &mut Hy4Placement, slice: &[u32]| -> Result<Vec<f32>> {
-        let start = placement.len;
-        let mut units = sequence_units(slice.len(), unit_rows, engine.prefill_waves(), layers)?;
-        let last_idx = units.len() - 1;
-        for (i, u) in units.iter_mut().enumerate() {
-            let u_start = start + u.rows.start;
-            let u_end = start + u.rows.end;
-            u.rows = u_start..u_end;
-            u.segments = vec![UnitSegment {
-                sequence: 0,
-                rows: 0..u.rows.len(),
-                tokens: u_start..u_end,
-                prompt_end: i == last_idx,
-                snapshot: false,
-                head: i == last_idx,
-            }];
-        }
-        let mut next = [placement.clone()];
-        let mut last_logits = Vec::new();
-        engine.run_units(
-            &mut next,
-            &[slice],
-            &units,
-            ReadPriority::Prefill,
-            |u| if u.index == last_idx { HeadMode::LastPerSeq } else { HeadMode::None },
-            &mut |_, _, tile| {
-                last_logits = tile.to_host(library)?;
-                Ok(())
-            },
-        )?;
-        *placement = next.into_iter().next().unwrap();
-        Ok(last_logits)
-    };
+    let run_prefill = |engine: &mut Hy4Engine<'_>, placement: &mut Hy4Placement, slice: &[u32]|
+        resume_prefill(engine, placement, slice, unit_rows, true);
 
     let run_verify = |engine: &mut Hy4Engine<'_>, placement: &mut Hy4Placement, input: &[u32], keep: usize| -> Result<Vec<f32>> {
         let pos = placement.len;
@@ -1144,10 +1167,14 @@ fn default_prefill_unit(max_seq: usize) -> usize {
 }
 
 #[cfg(test)]
+#[path = "golden/held_restore_tests.rs"]
+mod held_restore_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn buckets_on_refuses_a_dump_directory() {
-        let prod = include_str!("golden.rs").split("#[cfg(test)]").next().unwrap();
+        let prod = include_str!("golden.rs").split("\n#[cfg(test)]\nmod tests {").next().unwrap();
         let guard = prod.find("--decode-graph-buckets on needs graph replay, which --dump-dir disables").unwrap();
         assert!(guard < prod.find("engine.configure_live_buckets(").unwrap());
     }

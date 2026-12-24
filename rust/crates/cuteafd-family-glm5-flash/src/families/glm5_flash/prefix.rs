@@ -222,7 +222,10 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
             .map(|rank| Ok(vec![crate::shared::prefix::Reader {
                 device: engine.on(rank, || engine.library.cuda_get_device())?, stream: engine.stream_of(rank) }]))
             .collect::<Result<_>>()?)?;
-        Ok(Self { engine, paged, mark_bytes, page_bytes, arenas, slots, mark_units, runtime, copies })
+        if engine.context_kv() { crate::shared::prefix::PrefixCopies::pair([(&copies, 0, &[]), (&copies, 1, &[])])?; }
+        let built = Self { engine, paged, mark_bytes, page_bytes, arenas, slots, mark_units, runtime, copies };
+        built.copies.check_layout(&built.layout())?;
+        Ok(built)
     }
 
     pub fn mark_bytes(&self) -> usize {

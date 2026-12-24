@@ -264,6 +264,8 @@ fn run_submission<T>(
     require_live()?;
     let _in_flight = crate::shared::stack_dump::in_flight();
     let mut guard = SubmissionGuard(Some(shutdown));
+    // Ends before `cancel` or `shutdown`, which may drain prefix copies.
+    let step = crate::shared::prefix::copy_stream::engine_step();
     // Test-only (`shared::fault`): fail a recoverable boundary before its body
     // queues anything, exercising the same request-local path every adopter uses.
     let result = if cancel.is_some() && crate::shared::fault::fire(crate::shared::fault::Site::BeforeSubmission) {
@@ -272,6 +274,7 @@ fn run_submission<T>(
     } else {
         body(&guard.scope())
     };
+    drop(step);
     let mut cause = match result {
         Ok(value) => {
             guard.0.take();
