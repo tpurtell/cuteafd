@@ -12,7 +12,7 @@ pub mod landing;
 pub mod push;
 pub mod weights;
 pub mod core_runtime;
-pub mod drafter;
+pub use crate::shared::draft::glm_drafter as drafter;
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
