@@ -26,6 +26,10 @@ fn checkpoint_with_routed(dir: &Path, routed: [i64; 2]) -> Result<()> {
 /// FITQ 2.0 fixture checkpoint via the repo generator (`generate_sparse_checkpoint`, zero
 /// synthetic `np.zeros` fixtures) with explicit per-layer routed expert codes.
 fn checkpoint_with_routed_codes(dir: &Path, routed: &[(i64, &[&str])]) -> Result<()> {
+    generate_target(dir, routed, None)
+}
+
+fn generate_target(dir: &Path, routed: &[(i64, &[&str])], full: Option<&GlmNextConfig>) -> Result<()> {
     let mut linears = vec![FixtureLinearSpec {
         record_name: "lm_head.weight".into(),
         layer: -1,
@@ -97,6 +101,26 @@ fn checkpoint_with_routed_codes(dir: &Path, routed: &[(i64, &[&str])]) -> Result
             44,
         ));
     }
+    let mut signs = vec![("hidden", 4096, 44, 0), ("intermediate", 2048, 44, 0)];
+    if let Some(cfg) = full {
+        signs.push(("mla", 256, 44, 0));
+        for (record_name, shape) in cuteafd_loader_glm5_flash::families::glm5_flash::core::expected(cfg) {
+            if record_name == "lm_head.weight" { continue; }
+            let layer = record_name.split('.').nth(3).unwrap().parse()?;
+            linears.push(FixtureLinearSpec {
+                record_name, layer, role: "proj".into(), shape: [shape[0], shape[1]],
+                code: "fq6".into(), shard: 0,
+                sign_in: match shape[1] { 4096 => "hidden", 2048 => "intermediate", 256 => "mla", _ => unreachable!() }.into(),
+            });
+        }
+        tensors.push(("model.language_model.norm.weight".into(), "BF16", vec![cfg.hidden], -1));
+        for layer in 0..cfg.layers {
+            runtime::raw_operands(cfg, layer, |_, name, shape, _| {
+                tensors.push((name.into(), "BF16", shape.to_vec(), layer as i64));
+                Ok(())
+            })?;
+        }
+    }
     let mut exact: Vec<_> = tensors
         .iter()
         .map(|(name, dtype, shape, layer)| {
@@ -116,7 +140,7 @@ fn checkpoint_with_routed_codes(dir: &Path, routed: &[(i64, &[&str])]) -> Result
         1,
         45,
         Some(Some(128)),
-        &[("hidden", 4096, 44, 0), ("intermediate", 2048, 44, 0)],
+        &signs,
         &linears,
         &exact,
     );
@@ -129,7 +153,7 @@ fn checkpoint_with_routed_codes(dir: &Path, routed: &[(i64, &[&str])]) -> Result
         mlp[layer as usize] = "sparse";
     }
     let config = json!({
-        "model_type":"glm5_next","quantization_config":generated["quantization_config"],
+        "architectures":["Glm5NextForConditionalGeneration"],"model_type":"glm5_next","quantization_config":generated["quantization_config"],
         "num_hidden_layers":45,"mlp_layer_types":mlp,"layer_types":attention,
         "hidden_size":4096,"vocab_size":8192,"intermediate_size":2048,"n_routed_experts":288,
         "num_experts_per_tok":8,"moe_intermediate_size":2048,"swiglu_limit":10.0,
@@ -1643,5 +1667,56 @@ fn glmf_fitq2_slot_spark_worker_mount() -> Result<()> {
     assert_eq!(mounted.workers.len(), model.executions.owners().count());
     drop(mounted);
     assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+    Ok(())
+}
+
+#[test]
+fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
+    use crate::shared::experts::{exl3::aot_layout_directory_for, rtx::exl3::fitq2::fixture::write_rtx_package};
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_io::{Exl3Codebook, formats::exl3_storage::FITQ_FQ_TIERS};
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+
+    if receipt_child("glmf_fitq2_prepare_and_mount_tp2")? { return Ok(()); }
+    let geometry = ExpertGeometry::GLM5_FLASH;
+    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.extent_only(&library)?;
+    let devices = [0, 1].map(|id| Device { library: &library, id });
+    for device in devices { fixture.configure_memory(&library, device.id, 32 << 30)?; }
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--decode-rows", "128", "--exl3-prefill", "exact"]);
+    args.native_lib = dir.path().join("native.so");
+    args.snapshot = dir.path().to_owned();
+    args.prefill_rows = 128;
+    args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+    checkpoint(dir.path())?;
+    let cfg = GlmNextConfig::from_hf(&CheckpointView::select(dir.path(), CoreView::Original)?.config()?)?
+        .with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+    generate_target(dir.path(), &[(43, &["fq2", "fq3"]), (44, &["fq2", "fq3"])], Some(&cfg))?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let package = aot_layout_directory_for(&args.native_lib, &FITQ_FQ_TIERS, Exl3Codebook::FitqF32, "rtx-tp2");
+    write_rtx_package(&package, geometry, 2, FITQ_FQ_TIERS, ExpertTileOrder::InputMajor, [12, 0], "fp32", false)?;
+    let _modules = cpu_modules(&package, 128, 4)?;
+    let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+    input.spark_ranks = 0;
+    input.prefill_lanes = 1;
+    input.prefill_rows = 128;
+    input.decode_rows = 128;
+    input.speculation = false;
+    input.drafter_bytes = 0;
+    input.drafter_weights.0 = 0;
+    input.expert_workspace = 0;
+    input.tp2_workspace = [0; 2];
+    let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+    let (admitted, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
+    assert_eq!(pending.reported_prefill(&args, true)?, ("exact".into(), "core:int8,rtx:exact".into()));
+    let mounted = pending.mount(&cfg, &admitted, &devices)?;
+    for layers in [&mounted.model.layers, &mounted.peer] {
+        assert_eq!(layers.len(), cfg.layers);
+        assert_eq!(layers[0].operands["attn.fn"].buffer.bytes, 24 * 4 * cfg.hidden * 4);
+    }
     Ok(())
 }

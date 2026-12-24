@@ -448,6 +448,25 @@ mod tests {
 
     /// The launcher gives the server the plan's answer, so the plan's reason for 16 bits comes with it.
     #[test]
+    fn partial_decode_requests_obey_the_mounted_activation_block() {
+        use cuteafd_loader_io::formats::fitq2::A8Block::{Default, WholeToken, Block};
+        for mode in ["core:auto,rtx:int8", "core:int8,rtx:auto", "core:auto", "rtx:auto"] {
+            let request = mode.parse::<Request>().unwrap();
+            for block in [Default, Block(128)] {
+                assert_eq!(request.for_a8_block(block).unwrap(), request);
+            }
+            for block in [WholeToken, Block(64)] {
+                let resolved = request.for_a8_block(block);
+                if mode.contains("int8") {
+                    assert!(resolved.unwrap_err().to_string().contains("a8_block_size=128"));
+                } else {
+                    assert_eq!(resolved.unwrap(), Request::EXACT);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_server_at_16_bits_has_the_reason_of_the_plan() {
         let core = Decode { core: Policy::Int8, routed: Policy::Exact };
         let decision = |decode, why: Option<&str>| Decision { decode, why_exact: why.map(Into::into) };

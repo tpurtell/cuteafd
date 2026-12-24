@@ -1186,6 +1186,11 @@ fn glmf_dense_int8_nextn_startup_workspace_and_launches() -> Result<()> {
         for request in [Request::AUTO, Request::CORE_INT8, "rtx:int8".parse().unwrap(), Request::INT8] {
             let result = bind(request);
             if !allowed && request.int8() {
+                let mla = kv::MlaProjection::load(
+                    &draft, &mounted[0], &cfg, &programs, dir.path(), 64, 64, request,
+                );
+                let err = mla.err().context("incompatible NextN MLA accepted")?;
+                assert!(format!("{err:#}").contains("a8_block_size=128"), "{err:#}");
                 let err = result.err().context("incompatible NextN accepted")?;
                 assert!(format!("{err:#}").contains("a8_block_size=128"), "{err:#}");
                 continue;

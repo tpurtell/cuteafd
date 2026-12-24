@@ -844,24 +844,26 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         .as_ref()
         .map_or(ctx.options.fitq_decode, |l| l.fitq_decode)
         .for_a8_block(block)?;
+    let decode_rows = ctx.options.layout.as_ref().map_or_else(
+        || ctx.options.decode_rows.unwrap_or(crate::serving_capacity::GLMF_DECODE_ROWS as u32),
+        |layout| layout.decode_rows,
+    ).max(1);
+    let prefill = ctx
+        .options
+        .layout
+        .as_ref()
+        .map_or(ctx.options.fitq_prefill, |l| l.fitq_prefill)
+        .for_a8_block(block)?
+        .for_decode_rows(decode_rows)?;
     if decode.int8() {
         decode.check_checkpoint(
             ctx.view.snapshot(),
             "glm5_flash",
             Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
         )?;
-        let decode_rows = match ctx.options.layout.as_ref() {
-            Some(l) => usize::try_from(l.decode_rows.max(1))?,
-            None => usize::try_from(
-                ctx.options
-                    .decode_rows
-                    .unwrap_or(crate::serving_capacity::GLMF_DECODE_ROWS as u32)
-                    .max(1),
-            )?,
-        };
         crate::families::glm5_flash::core_admission::check_decode(
             decode,
-            decode_rows,
+            usize::try_from(decode_rows)?,
             ctx.options.placement.spark_ranks() > 0,
         )?;
         // Which codes a slot package decodes at INT8 is for its installed programs to say (`exl3_workspace_with_decode`).
@@ -874,12 +876,6 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     if decode.opt_in().core.dense() {
         check_stack_signs(&dense)?;
     }
-    let prefill = ctx
-        .options
-        .layout
-        .as_ref()
-        .map_or(ctx.options.fitq_prefill, |l| l.fitq_prefill)
-        .for_a8_block(block)?;
     use crate::placement::families::glm5_flash::admission::fitq2::routed_arena;
 
     // The inventory reports one shard. Check every rank against admission
@@ -1614,6 +1610,18 @@ mod tests {
         ] {
             set_activation_block(dir.path(), block)?;
             let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            if allowed {
+                for prefill in ["auto", "core:int8,rtx:exact"] {
+                    let opts = PlanOptions {
+                        fitq_prefill: prefill.parse().unwrap(),
+                        decode_rows: Some(128),
+                        spark_budget_bytes: Some(1 << 30),
+                        inventory_host_memory: Some((16 << 30, 8 << 30)),
+                        ..Default::default()
+                    };
+                    assert_eq!(input.plan_spark_count(&opts, 2, Some(0))?.runtime, Some(RuntimeStatus::Planned));
+                }
+            }
             for (prefill, decode) in [
                 ("auto", "auto"), ("exact", "exact"), ("int8", "exact"), ("core:int8", "exact"),
                 ("core:exact,rtx:int8", "exact"), ("exact", "core:int8"), ("exact", "rtx:int8"), ("exact", "int8"),
