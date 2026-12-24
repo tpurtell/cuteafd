@@ -73,7 +73,7 @@ pub struct EngineArgs {
     pub prefill_span_rows: Option<u64>,
     #[arg(long, value_enum, default_value_t)]
     pub prefill_packing: PackingMode,
-    /// Run decode steps as CUDA graphs. Off until a card has shown what they gain.
+    /// Runs decode steps as CUDA graphs. Off until a run with real weights has shown what they gain.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
     /// Snapshot of the DFlash2 drafter.

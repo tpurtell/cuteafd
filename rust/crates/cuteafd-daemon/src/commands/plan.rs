@@ -1445,7 +1445,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         }
     }
     resolve_kv_config(args, family, cfg)?;
-    // Other families default to on.
+    // Other families default to on. GLM-5.4 does not before a run with real weights has shown the gain.
     if family == "glm54" && !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
     if matches!(family, "nemochonk" | "glm54")
         && !args.explicit_settings.contains("host_cache_bytes")

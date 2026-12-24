@@ -87,7 +87,7 @@ used, and `TP2_DFLASH=on` is refused.
 | Setting | Limit |
 | --- | --- |
 | `DECODE_ROWS` | 64, the default |
-| `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs, which no card has measured yet |
+| `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. What they gain is not measured yet |
 | `EMBEDDING` | `gpu` |
 | `EXPERT_USAGE`, `L2_PREFETCH` | not supported |
 | `PREFILL_PACKING` | one card only; two cards run each prompt on its own |
@@ -114,7 +114,8 @@ As of 2026-12-24:
 | Engine against the reference, small model, BF16 matrices and stand-in experts | one RTX PRO 6000 |
 | Decode attention on an RTX 5090 (170 SMs, 24 programs of its own) | never |
 | Core in 16 bits | 36 of its programs never |
-| Two RTX cards, compressed replies of the Sparks | not yet |
+| Small model going on from a snapshot on the cards, decode steps as CUDA graphs, FP8 and BF16 KV | one and two RTX PRO 6000: the same bits as without |
+| Compressed replies of the Sparks | not yet |
 | The server on one RTX PRO 6000 and two Sparks, 3-bit package of the full size, all weights zero, images off | loads, answers prompts of up to 12,013 tokens and four requests at once; every device within 0.7 GiB of its plan |
 | The server on one RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, 40 GiB container with 10 GiB of host cache | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from the host cache; the card within 0.1 GiB of its plan, the Sparks within 0.6 GiB by their free memory |
 | The server on two cards | not yet |

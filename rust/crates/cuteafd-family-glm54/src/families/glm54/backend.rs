@@ -197,7 +197,7 @@ impl<'a, M> Backend<'a, M> {
     }
 
     /// How many graphs ran again.
-    pub(super) fn replayed(&self) -> u64 { self.engine.graphs.as_ref().map_or(0, |graphs| graphs.replayed.get()) }
+    pub(super) fn replayed(&self) -> u64 { self.engine.graphs.as_ref().map_or(0, |graphs| graphs.ran.get()[0] as u64) }
 
     pub(super) fn sizes(&self) -> Sizes { self.sizes }
 

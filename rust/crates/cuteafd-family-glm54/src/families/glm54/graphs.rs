@@ -88,10 +88,13 @@ pub struct Graphs<'a> {
     pub sections: Vec<Section>,
     banks: Vec<Bank<'a>>,
     cycles: RefCell<EventCycles<'a>>,
-    /// Launches of a graph that was there already.
-    pub replayed: Cell<u64>,
+    /// Sections that ran as a graph from before, as one recorded for them, and without one.
+    pub ran: Cell<[usize; 3]>,
     /// Decode steps run without graphs for now, so that the golden check can compare both.
     pub paused: Cell<bool>,
+    /// The mistake of a graph that outlives the width of its page table: every step takes that of a table with so many columns.
+    #[cfg(test)]
+    pub narrow: Cell<Option<usize>>,
 }
 
 impl<'a> Graphs<'a> {
@@ -100,7 +103,11 @@ impl<'a> Graphs<'a> {
         let banks = streams.clone().zip(reserves).map(|(stream, &reserve)| stream.device.run(|| Bank::new(stream, reserve))).collect::<Result<Vec<_>>>()?;
         let owners = streams.clone().map(|stream| (stream.device.id, stream.raw)).collect::<Vec<_>>();
         let library = streams.clone().next().context("graphs without a GPU")?.device.library;
-        Ok(Self { sections: sections(list), banks, cycles: RefCell::new(EventCycles::new(library, &owners)?), replayed: Cell::default(), paused: Cell::default() })
+        Ok(Self { sections: sections(list), banks, cycles: RefCell::new(EventCycles::new(library, &owners)?),
+            ran: Default::default(),
+            paused: Default::default(),
+            #[cfg(test)]
+            narrow: Default::default() })
     }
 
     /// One decode step, whose launches `step` queues. Graphs that the cache gives up are freed in front of it, once the steps
@@ -127,10 +134,16 @@ impl<'a> Graphs<'a> {
     pub fn run(&self, n: usize, stream: &Stream<'a>, section: &Section, shape: &Shape, mut launches: impl FnMut() -> Result<()>) -> Result<()> {
         if section.launches[n] <= 2 { return launches(); }
         let (bank, key) = (&self.banks[n], Self::key(section, shape));
+        #[cfg(test)]
+        let key = Key { columns: key.columns.min(self.narrow.get().unwrap_or(usize::MAX)), ..key };
         stream.device.run(|| {
             let found = bank.graphs.borrow_mut().cached_launch(&key).map(|graph| graph.raw);
-            self.replayed.set(self.replayed.get() + u64::from(found.is_some()));
-            let Some(raw) = found.map_or_else(|| bank.record(stream, key, &mut launches), |raw| Ok(Some(raw)))? else { return launches() };
+            let old = found.is_some();
+            let made = found.map_or_else(|| bank.record(stream, key, &mut launches), |raw| Ok(Some(raw)))?;
+            let mut ran = self.ran.get();
+            ran[if old { 0 } else if made.is_some() { 1 } else { 2 }] += 1;
+            self.ran.set(ran);
+            let Some(raw) = made else { return launches() };
             // SAFETY: as for the recording; the bank or the driver keeps the graph until its launch has passed.
             unsafe { decode_graph::launch(stream.device.library, raw, stream.raw, bank.graphs.borrow().launch_tally()) }
         })
