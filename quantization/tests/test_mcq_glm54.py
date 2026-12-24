@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -1800,19 +1801,66 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
         core_code="fq6", expert_bits=4, expert_widths=[[4]], expert_target=[4],
     )
     before_dry = _dir_snapshot(conv_a)
+    capsys.readouterr()
     cli.main(["narrow", "--recipe", str(new_recipe_a), "--root", str(conv_a / "root"), "--dry-run"])
-    dry_report = json.loads(capsys.readouterr().out)
+    dry_cap = capsys.readouterr()
+    dry_report = json.loads(dry_cap.out)
     assert dry_report["status"] == "dry-run"
     assert dry_report["kept_packages"] == [k4_name]
     assert dry_report["dropped_packages"] == [k3_name]
     assert dry_report["sealed_units"] == 10 and dry_report["last_unit"] == "head"
     assert Path(dry_report["backup_dir"]).name == backup_name
     assert any(Path(r["dst"]).name == dropped_k3_name for r in dry_report["renamed_paths"])
+    assert dropped_k3_name in dry_report["disk_space_note"] and "rm -rf" in dry_report["disk_space_note"]
+    assert dry_cap.err == ""
     assert _dir_snapshot(conv_a) == before_dry
 
-    cli.main(["narrow", "--recipe", str(new_recipe_a), "--root", str(conv_a / "root")])
-    narrow_report = json.loads(capsys.readouterr().out)
+    # Spy on os.rename and journaling.fsync_directory to verify EVERY rename fsyncs dst.parent AND
+    # src.parent (when src.parent != dst.parent) AFTER the rename!
+    rename_fsync_log: list[tuple[str, tuple[Path, ...]]] = []
+    real_rename = os.rename
+    real_fsync_dir = journaling.fsync_directory
+
+    def spy_rename(src, dst, *args, **kwargs):
+        real_rename(src, dst, *args, **kwargs)
+        rename_fsync_log.append(("rename", (Path(src).resolve(), Path(dst).resolve())))
+
+    def spy_fsync_dir(path):
+        real_fsync_dir(path)
+        rename_fsync_log.append(("fsync", (Path(path).resolve(),)))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", spy_rename)
+        patch.setattr(journaling, "fsync_directory", spy_fsync_dir)
+        cli.main(["narrow", "--recipe", str(new_recipe_a), "--root", str(conv_a / "root")])
+    narrow_cap = capsys.readouterr()
+    narrow_report = json.loads(narrow_cap.out)
     assert narrow_report["status"] == "narrowed" and narrow_report["resumed"] is False
+    assert dropped_k3_name in narrow_report["disk_space_note"]
+    assert "disk space" in narrow_report["disk_space_note"].lower() and "rm -rf" in narrow_report["disk_space_note"]
+    assert dropped_k3_name in narrow_cap.err and "rm -rf" in narrow_cap.err
+    assert ".dropped-" in (cli.__doc__ or "") and "rm -rf" in (cli.__doc__ or "")
+    # Verify every planned rename in narrow was immediately followed by fsync_directory on dst.parent
+    # (and on src.parent when moving across directories, e.g. journal/metrics and root/probe.json)!
+    expected_renames = {
+        (Path(entry["src"]).resolve(), Path(entry["dst"]).resolve()) for entry in narrow_report["renamed_paths"]
+    }
+    assert any(src.parent == dst.parent for src, dst in expected_renames)
+    assert any(src.parent != dst.parent for src, dst in expected_renames)
+    seen_renames = set()
+    for pos, (ev, paths) in enumerate(rename_fsync_log):
+        if ev != "rename" or paths not in expected_renames:
+            continue
+        src_p, dst_p = paths
+        seen_renames.add(paths)
+        assert pos + 1 < len(rename_fsync_log) and rename_fsync_log[pos + 1] == ("fsync", (dst_p.parent,)), (
+            f"rename {src_p} -> {dst_p} did not fsync dst.parent {dst_p.parent}"
+        )
+        if src_p.parent != dst_p.parent:
+            assert pos + 2 < len(rename_fsync_log) and rename_fsync_log[pos + 2] == ("fsync", (src_p.parent,)), (
+                f"cross-dir rename {src_p} -> {dst_p} did not fsync src.parent {src_p.parent}"
+            )
+    assert seen_renames == expected_renames
     assert not (conv_a / "output" / k3_name).exists()
     assert not (conv_a / "root/journal/metrics" / k3_name).exists()
     assert not (conv_a / "root/probe.json").exists()
@@ -1856,11 +1904,19 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
         core_code="fq6", expert_bits=4, expert_widths=[[4]], expert_target=[4],
     ))
     before_busy = _dir_snapshot(busy_case)
-    # Verify both in-process shared fence (same inode LOCK_SH) AND cross-process shared fence!
+    # Verify both in-process shared fence (same inode LOCK_SH) AND cross-process shared fence on output,
+    # AND independently verify the journal lock alone (distinct from output lock, e.g. concurrent narrow)!
     with cli._output_fence(busy_case / "output"):
         for dry in (False, True):
             with pytest.raises(ValueError, match="busy"):
                 cli.narrow(busy_recipe, busy_case / "root", dry_run=dry)
+    assert _dir_snapshot(busy_case) == before_busy
+
+    for cleanup_mode in (False, True):
+        with cli.package_fence(busy_case / "root/journal", cleanup=cleanup_mode):
+            for dry in (False, True):
+                with pytest.raises(ValueError, match="busy"):
+                    cli.narrow(busy_recipe, busy_case / "root", dry_run=dry)
     assert _dir_snapshot(busy_case) == before_busy
 
     ready_flag = tmp_path / "lock-ready"
@@ -1946,9 +2002,39 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
             assert (cdir / "root/journal/metrics" / k3_name).is_dir()
             assert (cdir / "root/probe.json").is_file()
 
-        # Interrupted narrow toward [[4]] refuses narrowing toward a different subset [[3]].
-        with pytest.raises(journaling.IdentityMismatch, match="interrupted narrow"):
+        # Interrupted narrow toward [[4]] refuses narrowing toward a different subset [[3]],
+        # and MUST NOT advise restoring from backup (which could destroy newer progress if an encode ran).
+        with pytest.raises(journaling.IdentityMismatch, match="interrupted narrow") as mismatch_exc:
             cli.narrow(rec3, cdir / "root")
+        assert "restore from backup" not in str(mismatch_exc.value).lower()
+
+        # On a copy of the interrupted narrow, verify live-file comparison on narrow rerun protects newer
+        # progress: if live frontier.json, layers/00000.json, or identity.json diverged from both backup
+        # and target (e.g. an encode continued past the interruption), narrow refuses fail-closed without
+        # touching disk and points to inspecting/clearing the stale backup rather than restoring it!
+        if label == "before-layer-1":
+            for div_name, rel_path, mutate_fn in (
+                ("frontier", "root/journal/frontier.json", lambda d: d.update(chain="deadbeef" * 4)),
+                ("layer", "root/journal/layers/00000.json", lambda d: d.update(chain="deadbeef" * 4)),
+                ("identity", "root/journal/identity.json", lambda d: d.update(key="deadbeef" * 4)),
+            ):
+                div_dir = tmp_path / f"crash-diverge-{div_name}"
+                shutil.copytree(cdir, div_dir)
+                div_rec4 = cli.Recipe.load(tiny.write_fitq2_recipe(
+                    div_dir / "recipe-4.toml", snapshot, div_dir / "output",
+                    core_code="fq6", expert_bits=4, expert_widths=[[4]], expert_target=[4],
+                ))
+                target_path = div_dir / rel_path
+                doc = json.loads(target_path.read_text())
+                mutate_fn(doc)
+                target_path.write_text(json.dumps(doc))
+                before_div = _dir_snapshot(div_dir)
+                with pytest.raises(journaling.JournalCorrupt, match="matches neither original backup nor target narrow") as div_exc:
+                    cli.narrow(div_rec4, div_dir / "root")
+                div_msg = str(div_exc.value).lower()
+                assert "restore from backup" not in div_msg
+                assert "stale backup" in div_msg and "rather than restoring" in div_msg
+                assert _dir_snapshot(div_dir) == before_div
 
         # Re-running narrow with [[4]] completes cleanly (resumed=True)!
         rep = cli.narrow(rec4, cdir / "root")
@@ -2152,6 +2238,29 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
         )),
         exc_type=ValueError,
     )
+    # (l) Post-lock run.json TOCTOU check: if an encode finishes and writes run.json AFTER narrow's
+    #     pre-lock check (while narrow computes identity/plans) and BEFORE narrow acquires the exclusive
+    #     lock, narrow MUST refuse fail-closed without creating any backup or renaming any output!
+    toctou_case = tmp_path / "neg-finished-toctou"
+    shutil.copytree(fail_dir, toctou_case)
+    toctou_rec = cli.Recipe.load(tiny.write_fitq2_recipe(
+        toctou_case / "recipe-4.toml", snapshot, toctou_case / "output",
+        core_code="fq6", expert_bits=4, expert_widths=[[4]], expert_target=[4],
+    ))
+    before_toctou = _dir_snapshot(toctou_case)
+    orig_identity_fn = cli._identity
+
+    def inject_finish_during_identity(*args, **kwargs):
+        (toctou_case / "root/run.json").write_text('{"status":"complete"}\n')
+        return orig_identity_fn(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_identity", inject_finish_during_identity)
+        with pytest.raises(ValueError, match="finished run"):
+            cli.narrow(toctou_rec, toctou_case / "root")
+    after_toctou = _dir_snapshot(toctou_case)
+    assert after_toctou.pop("root/run.json") == b'{"status":"complete"}\n'
+    assert after_toctou == before_toctou
 
 
 def test_admit_resume_disk_deduction_multipkg_deferred_record_staging_and_heldout_cleanup(snapshot, tmp_path):
