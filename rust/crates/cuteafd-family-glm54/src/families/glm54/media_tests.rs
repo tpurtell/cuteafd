@@ -25,7 +25,7 @@ use cuteafd_engine::{
 };
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_glm54::families::glm54::{testing, window::PAGE_ROWS, GlmLoopConfig, LayerPlan, WindowPages};
-use cuteafd_loader_io::media::{rope::{ImageSpan, RopePositions}, EncoderId, ImageGrid, PreparedImage, ProcessorId};
+use cuteafd_loader_io::media::{rope::{ImageSpan, RopePositions}, EncoderId, ImageGrid, PreparedImage, PreprocessId};
 use std::{collections::{BTreeMap, HashMap}, ops::Range, sync::Arc};
 
 const BEGIN: u32 = 154830;
@@ -39,7 +39,7 @@ const PAGES: usize = 64;
 /// An image of `h` x `w` tokens. The tower is a stand-in, so its pixels are empty and `id` tells it apart.
 fn picture(id: u8, h: u32, w: u32) -> Arc<PreparedImage> {
     let (width, height) = (28 * w, 28 * h);
-    Arc::new(PreparedImage { key: ImageKey([id; 32]), encoder: EncoderId([1; 32]), processor: ProcessorId([2; 32]), grid: ImageGrid { t: 1, h: 2 * h, w: 2 * w },
+    Arc::new(PreparedImage { key: ImageKey([id; 32]), encoder: EncoderId([1; 32]), processor: PreprocessId([2; 32]), grid: ImageGrid { t: 1, h: 2 * h, w: 2 * w },
         rgb8: vec![0; (3 * width * height) as usize].into(), pixels: ImagePixels::full(width, height), tokens: (h * w) as usize })
 }
 
