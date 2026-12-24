@@ -1,11 +1,10 @@
-//! TP2 core delivery. The committed owners stay together until the engine
-//! can adopt both the resident embedding and all routed sets without I/O.
+//! TP2 core delivery. Bind committed arena views without reopening the checkpoint.
 use super::*;
 use crate::shared::{
     memory::{
         push_fitq2::RtxSet,
         push_fitq2_dense::{self, DenseContract, Initializer, Selection, Slice},
-        push_fitq2_exact::CoordinatorWeights,
+        weight_arena::ReadyArena,
     },
     placement::SparkAdmission,
 };
@@ -115,6 +114,11 @@ fn split(stem: &str) -> Option<CoreSplit> {
     core_split(stem, AttentionPlacement::Context)
 }
 
+pub struct Delivered<'d> {
+    pub weights: Weights<'d>,
+    pub routed: Vec<ReadyArena<'d>>,
+}
+
 pub struct Group<'a> {
     launch: &'a Launch,
     expected: BTreeMap<String, Vec<usize>>,
@@ -187,7 +191,7 @@ impl<'a> Group<'a> {
         devices: [Device<'d>; 2],
         admitted_host: [usize; 2],
         sets: Vec<[RtxSet; 2]>,
-    ) -> Result<[CoordinatorWeights<'d>; 2]> {
+    ) -> Result<[Delivered<'d>; 2]> {
         let count = sets.len();
         let delivered = admission.load_fitq2_core_routed(
             peers,
@@ -199,17 +203,37 @@ impl<'a> Group<'a> {
             sets,
             self.launch.bank.tile_order,
         )?;
-        for (rank, owners) in delivered.iter().enumerate() {
+        let [first, second] = delivered
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("GLM-5.4 group did not deliver both cards"))?;
+        let adopt = |rank: usize,
+                     owners: crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>|
+         -> Result<_> {
+            let card = &self.launch.dense.cards[rank];
             ensure!(
                 owners.exact.is_none()
                     && owners.routed.len() == count
-                    && owners.core.layout() == &self.launch.dense.cards[rank].arena,
+                    && owners.core.layout() == &card.arena
+                    && owners.core.allocation().device.id == devices[rank].id,
                 "GLM-5.4 delivered owners differ from admission"
             );
-        }
-        delivered
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("GLM-5.4 group did not deliver both cards"))
+            // Each view retains the shared backing after the arena handle drops.
+            let exact = card
+                .arena
+                .views()
+                .iter()
+                .map(|(name, extent)| Ok((name.clone(), owners.core.view(name, extent.bytes())?)))
+                .collect::<Result<_>>()?;
+            let catalog = &self.launch.catalog;
+            let weights = Weights::bind(catalog, card, rank, exact, |table| {
+                TokenEmbedding::pushed_bf16(catalog.cfg.vocab_size, catalog.cfg.hidden, table)
+            })?;
+            Ok(Delivered {
+                weights,
+                routed: owners.routed,
+            })
+        };
+        Ok([adopt(0, first)?, adopt(1, second)?])
     }
 }
 

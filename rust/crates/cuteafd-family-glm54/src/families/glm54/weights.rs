@@ -248,10 +248,9 @@ impl<'a> Weights<'a> {
         stage(view, &catalog.cfg, &fills(catalog, view, card, gpu, gpus)?, context, &mut sink)?;
         stage_dense_projections(view.snapshot(), &card.staging, &mut sink)?;
         // Refuses a region that is not covered completely.
-        let mut exact = sink.into_allocations()?;
-        let encoded = take_dense_weights(&card.staging, &mut exact)?;
+        let exact = sink.into_allocations()?;
         let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
-        let embedding = exact.remove(catalog::EMBEDDING).map(|table| {
+        Self::bind(catalog, card, gpu, exact, |table| {
             if matches!(catalog.get(catalog::EMBEDDING)?.stored, Stored::Int8Row) {
                 return TokenEmbedding::resident(Bf16Rows::open(view.snapshot(), manifest, catalog::EMBEDDING)?, table);
             }
@@ -259,7 +258,13 @@ impl<'a> Weights<'a> {
             let part = PhysicalPart::from_record(record, "data")?;
             TokenEmbedding::resident_shard(EmbedSource { path: view.snapshot().join(part.shard), offset: part.byte_offset,
                 vocab: catalog.cfg.vocab_size, hidden: catalog.cfg.hidden, snapshot: Some(view.snapshot().to_owned()), tensor_name: part.tensor_name }, table)
-        }).transpose()?;
+        })
+    }
+
+    fn bind(catalog: &Catalog, card: &DenseCard, gpu: usize, mut exact: BTreeMap<String, Allocation<'a>>,
+        bind_embedding: impl FnOnce(Allocation<'a>) -> Result<TokenEmbedding<'a>>) -> Result<Self> {
+        let encoded = take_dense_weights(&card.staging, &mut exact)?;
+        let embedding = exact.remove(catalog::EMBEDDING).map(bind_embedding).transpose()?;
         ensure!(embedding.is_some() == (gpu == 0), "GLM-5.4's embedding belongs on GPU 0");
         Ok(Self { cfg: catalog.cfg.clone(), exact, encoded, embedding })
     }
