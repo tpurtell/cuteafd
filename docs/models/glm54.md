@@ -68,8 +68,10 @@ is refused.
   shared system prompt, so another question behind it doesn't compute it again.
 - A snapshot takes 3.5 MB on one card with FP8 KV. `PREFIX_CACHE_MARK_MIB` limits those on the cards.
 - The host cache is off (`HOST_CACHE_BYTES=0`), because no test has shown yet that a conversation restored from there goes
-  on with the same tokens; `HOST_CACHE_BYTES=32GiB` turns it on. Without it, snapshots stay on the cards only. `auto`
-  takes a quarter of the host's memory, or of the container's limit, and at most 32 GiB.
+  on with the same tokens; `HOST_CACHE_BYTES=32GiB` turns it on. The smallest size is 512 MiB. `auto`
+  takes a quarter of the host's memory, or of the container's limit, and at most 32 GiB. Without the host cache,
+  snapshots stay on the cards only. With it, every stored conversation gets the window of the second pass from there, also
+  if all its pages are still on the card.
 - With one card, four Sparks, 4 bits and images, the coordinator needs 7.2 GiB of host memory by its plan, half of it only
   while it loads, beside the 8 GiB that stay free. A container of 40 GiB is enough, and nothing else takes what the
   cache leaves. With a host cache of 32 GiB it needs 36.8 GiB, and a container of 64 GiB. No server has started with 64 yet.

@@ -473,6 +473,7 @@ fn a_start_with_sparks_is_planned_or_refused_by_name() -> Result<()> {
     refused(4, &["--exl3-decode", "exact"], None, &["16-bit experts"])?;
     refused(4, &["--mla-kv-cache", "i4m"], None, &["i4m", "MLA_KV_CACHE=fp8"])?;
     refused(4, &["--prefix-partial", "on"], None, &["--prefix-partial"])?;
+    refused(4, &["--host-cache-bytes", "511MiB"], None, &["511 MiB", "HOST_CACHE_BYTES to at least 512 MiB"])?;
     refused(4, &["--attention-placement", "context"], None, &["two coordinator GPUs"])?;
     refused(4, &["--embedding-placement", "host"], None, &["--embedding-placement gpu"])?;
     refused(4, &["--decode-rows", "128"], None, &["64"])
