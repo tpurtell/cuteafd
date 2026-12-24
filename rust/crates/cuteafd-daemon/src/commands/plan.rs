@@ -5112,6 +5112,7 @@ mod tests {
             map.insert("dfly_enable_hidden_correction".into(), serde_json::json!(true));
             map.insert("dfly_mtp_fusion".into(), serde_json::json!("slot0"));
             map.insert("dfly_context_local_window".into(), serde_json::Value::Null);
+            map.insert("speculative_config".into(), serde_json::json!({"method": "dfly", "num_speculative_tokens": 5}));
         }
         cfg
     }
@@ -5637,7 +5638,8 @@ mod tests {
             invalid_dfly["dfly_context_local_window"] = serde_json::json!(512);
             write_mc_metadata_only(&snap, &orig_cfg, Some(&invalid_dfly));
             let err = run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "dfly2", &manifest).unwrap_err();
-            assert!(err.contains("shared full recall"), "{family} invalid dfly2 in k8-compact: {err}");
+            let refusal = if family == "hy4_flash" { "dfly_context_local_window=512" } else { "shared full recall" };
+            assert!(err.contains(refusal), "{family} invalid dfly2 in k8-compact: {err}");
             run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "off", &target_only_manifest)
                 .unwrap_or_else(|e| panic!("{family} invalid dfly2 speculator=off: {e}"));
 
