@@ -56,10 +56,10 @@ CONTROL_TOKENS = 187
 STAGES = (0, 4, 8, 12, 16, 20, 24, 25, 26)
 
 
-def image_sizes(requested, tower, native_only):
-    """A run against the reference always has the image that the controls need."""
-    sizes = list(requested or [16, CONTROL_TOKENS, 1024, tower["tokens"]])
-    if not native_only and CONTROL_TOKENS not in sizes:
+def image_sizes(args, tower):
+    """The sizes of either half. Whatever meets the reference, now or later, has the image that the controls need."""
+    sizes = list(args.tokens or [16, CONTROL_TOKENS, 1024, tower["tokens"]])
+    if (args.save_native or not args.native_only) and CONTROL_TOKENS not in sizes:
         sizes.append(CONTROL_TOKENS)
     return sizes
 
@@ -302,6 +302,12 @@ def save_native(directory, tokens, stages):
     np.savez(directory / f"{tokens}.npz", **{str(stage): value for stage, value in stages.items()})
 
 
+def require_saved(directory, sizes):
+    missing = [tokens for tokens in sizes if not (directory / f"{tokens}.npz").is_file()]
+    if missing:
+        raise SystemExit(f"{directory} has no native stages for {missing} image tokens; save them with --save-native first")
+
+
 def load_native(directory, tokens):
     with np.load(directory / f"{tokens}.npz") as saved:
         return {int(stage): saved[stage] for stage in saved.files}
@@ -323,9 +329,11 @@ def run(args):
     config = json.loads((args.snapshot / "config.json").read_text())
     tower = TOWERS[config["model_type"]]
     width, device = tower["width"], "cuda" if args.library else "cpu"
-    tokens_list = image_sizes(args.tokens, tower, args.native_only)
+    tokens_list = image_sizes(args, tower)
     if max(tokens_list) > tower["tokens"]:
         raise SystemExit(f"{config['model_type']} admits {tower['tokens']} tokens per image")
+    if args.compare_native:
+        require_saved(args.compare_native, tokens_list)
     tensors = read_visual(args.snapshot) if args.random is None else random_tensors(width, args.random)
     spec, blob = pack_spec(config, tensors)
     identity = dict(model_type=config["model_type"], weights_sha256=hashlib.sha256(blob).hexdigest(),
@@ -333,8 +341,11 @@ def run(args):
     if args.compare_native:
         native_half = json.loads((args.compare_native / "native.json").read_text())
         different = [key for key, value in identity.items() if native_half[key] != value]
-        if different or not native_half["g3_pass"] or not native_half["no_encode_device_allocation"]:
-            raise SystemExit(f"{args.compare_native} is not a passing native half of this tower: {different}")
+        if different:
+            raise SystemExit(f"{args.compare_native} belongs to another tower: {different} differ")
+        failed = [key for key in ("g3_pass", "no_encode_device_allocation") if not native_half[key]]
+        if failed:
+            raise SystemExit(f"the native half in {args.compare_native} failed: {failed}")
     if args.library:
         library, cudart = C.CDLL(str(args.library)), C.CDLL("libcudart.so")
         library.cuteafd_vision_required.argtypes = [C.POINTER(Spec), C.POINTER(Ledger)]

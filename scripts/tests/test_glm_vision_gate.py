@@ -3,6 +3,7 @@ import ctypes
 import importlib.util
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -35,9 +36,11 @@ def test_glm_reference_run_always_has_an_image_for_the_controls():
     assert height != width
     for tower in gate.TOWERS.values():
         for requested in (None, [16], [16, 187], [1024]):
-            sizes = gate.image_sizes(requested, tower, native_only=False)
+            sizes = gate.image_sizes(SimpleNamespace(tokens=requested, native_only=False, save_native=None), tower)
             assert sizes.count(gate.CONTROL_TOKENS) == 1 and set(requested or ()) <= set(sizes)
-        assert gate.image_sizes([16], tower, native_only=True) == [16]
+            # The half on the card saves what the comparison will ask for.
+            assert gate.image_sizes(SimpleNamespace(tokens=requested, native_only=True, save_native=Path("kept")), tower) == sizes
+        assert gate.image_sizes(SimpleNamespace(tokens=[16], native_only=True, save_native=None), tower) == [16]
 
 
 def test_glm_comparison_needs_every_stage_on_every_side():
@@ -62,6 +65,9 @@ def test_glm_saved_native_stages_come_back_unchanged(tmp_path):
     gate.save_native(tmp_path / "native", 16, stages)
     loaded = gate.load_native(tmp_path / "native", 16)
     gate.require_stages(native=loaded)
+    gate.require_saved(tmp_path / "native", [16])
+    with pytest.raises(SystemExit, match=r"no native stages for \[187\] image tokens"):
+        gate.require_saved(tmp_path / "native", [16, 187])
     assert all(np.array_equal(loaded[stage], value) and loaded[stage].dtype == np.float32 for stage, value in stages.items())
 
 
