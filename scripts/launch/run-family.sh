@@ -2856,8 +2856,8 @@ if [[ "$family" == qwen3_5 || "$family" == qwen4 ]]; then
   family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES 1)")
 fi
 if [[ "$family" == glm54 ]]; then
-  # A GLM-5.4 request can only go on where a snapshot ends, and its template drops old thinking:
-  # the starts of the last two messages are where the next turn still agrees.
+  # A GLM-5.4 request goes on only where a snapshot was taken. The one in front of the last question is the end of a
+  # shared system prompt, which the next question then doesn't compute again.
   family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES 2)" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
 fi
 if [[ "$family" == lfm3 || "$family" == muse_glimmer ]]; then
