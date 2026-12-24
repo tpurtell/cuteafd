@@ -94,7 +94,7 @@ impl Reference {
                 mix(("swiglu", shared, project(f, Matrix::Gate, x), project(f, Matrix::Up, x))));
             h = h.wrapping_add(if f < 3 { mlp(false) } else {
                 let routes = mix(("routes", mix(("router", x, Weight::Router(f)))));
-                mix(("experts", f, x, routes)).wrapping_add(mlp(true))
+                mix(("experts", f, mix(("fp8", x)), routes)).wrapping_add(mlp(true))
             });
         }
         taps.insert(106, h);
@@ -152,7 +152,7 @@ impl Planes {
             Op::SelectRoutes { .. } => return self.map(Buf::RouteIds, &[Buf::RouterLogits], |x| mix(("routes", x[0]))),
             &Op::SendExperts { logical, physical } => {
                 ensure!(self.out.is_none(), "two expert calls are out");
-                let (x, routes) = (self.get(Buf::Input)?, self.get(Buf::RouteIds)?);
+                let (x, routes) = (self.get(Buf::Wire)?, self.get(Buf::RouteIds)?);
                 let sent = x.iter().zip(routes).map(|(x, routes)| mix(("experts", physical, x, routes))).collect();
                 self.out = Some((logical, physical, sent));
                 return Ok(());
@@ -290,6 +290,10 @@ impl Planes {
             Kernel::SwigluDense | Kernel::SwigluShared => {
                 let shared = kernel == Kernel::SwigluShared;
                 self.map(at("hidden")?, &[at("gate")?, at("up")?], |x| mix(("swiglu", shared, x[0], x[1])))?;
+            }
+            Kernel::ExpertInput => {
+                ensure!(at("scale_rows_ptr")? == Buf::WireScales, "the exponents belong behind the values");
+                self.map(at("values_ptr")?, &[at("source_ptr")?], |x| mix(("fp8", x[0])))?;
             }
             Kernel::RouterScores => { let w = weight("w")?; self.map(at("logits")?, &[at("x")?], |x| mix(("router", x[0], w)))?; }
         }

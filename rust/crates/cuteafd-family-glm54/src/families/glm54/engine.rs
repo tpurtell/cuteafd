@@ -8,7 +8,7 @@ use super::{
     weights::{matrix_shape, router_bias, Weights},
     window::WindowPool,
 };
-use crate::shared::{memory::{device::{Allocation, Device, Stream}, weight_arena::DeviceArena, Tag}, prefix::view};
+use crate::shared::{launch_grid::Fp8QuantizeGrid, memory::{device::{Allocation, Device, Stream}, weight_arena::DeviceArena, Tag}, prefix::view};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{arena_class, ArenaTag};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer};
@@ -18,7 +18,7 @@ use cuteafd_loader_glm54::families::glm54::{
 use cuteafd_loader_io::media::rope::mrope_axes;
 use std::{ffi::c_void, ops::Range};
 
-/// One call of a layer's experts. `input` are the rows after the post-attention norm. A looped layer's experts are
+/// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8. A looped layer's experts are
 /// called once per cycle: weights go by `physical`, everything that belongs to the call by `logical`.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpertCall {
@@ -132,7 +132,8 @@ impl<'a> Engine<'a> {
         let layout = Layout { history_pages: plan.cache.history_pages, context: plan.context, topk: cfg.index_topk, decode_rows: plan.decode_rows };
         ensure!(layout.first_window_page() == plan.cache.window_ids().start, "GLM-5.4's window pages do not follow the padding page");
         let projections = Projections::load(device, programs, &cfg, &schedule, &weights, plan.card, plan.precision, rows)?;
-        let bind = |route| device.run(|| Bound::new(programs, &cfg, &schedule, route));
+        let quantize = Fp8QuantizeGrid::new(device.run(|| device.library.sm_count())?, None)?;
+        let bind = |route| device.run(|| Bound::new(programs, &cfg, &schedule, route, quantize));
         let (decode, prefill) = (bind(decode_route)?, bind(Route::Prefill)?);
         let scratch = decode.scratch_bytes().max(prefill.scratch_bytes()) as usize;
         ensure!(scratch <= plan.programs.scratch, "GLM-5.4's programs take {scratch} bytes of scratch, the plan has {}", plan.programs.scratch);
@@ -270,7 +271,7 @@ impl<'a> Engine<'a> {
 
     fn call(&self, frame: &Frame, logical: usize, physical: usize) -> Result<ExpertCall> {
         let buffer = |buf| self.buffer(frame.wave, buf);
-        Ok(ExpertCall { logical, physical, rows: frame.tables.rows, input: buffer(Buf::Input)?, route_ids: buffer(Buf::RouteIds)?,
+        Ok(ExpertCall { logical, physical, rows: frame.tables.rows, input: buffer(Buf::Wire)?, route_ids: buffer(Buf::RouteIds)?,
             route_weights: buffer(Buf::RouteWeights)?, shared: buffer(Buf::Shared)?, delta: buffer(Buf::Delta)? })
     }
 }

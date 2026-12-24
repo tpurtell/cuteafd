@@ -1,5 +1,6 @@
 //! The manifest's names for the launches of a [`Schedule`], and the scalars each one takes.
 use super::schedule::{Buf, Kernel, Op, Schedule, Shape, Value};
+use crate::shared::launch_grid::Fp8QuantizeGrid;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
 use cuteafd_loader_glm54::families::glm54::GlmLoopConfig;
@@ -45,11 +46,12 @@ pub fn name(cfg: &GlmLoopConfig, kernel: Kernel, route: Route) -> String {
         Kernel::SwigluShared => format!("glm54_stage_swiglu_i{}", cfg.moe_intermediate * cfg.shared_experts),
         Kernel::RouterScores if m == 128 => "glm54_router_scores_m128".into(),
         Kernel::RouterScores => "glm54_router_scores".into(),
+        Kernel::ExpertInput => "glm54_expert_input_quant".into(),
     }
 }
 
 /// The scalars of one launch. `plan_rows` belongs to the decode attention alone; its prefill export has none.
-pub fn scalars(values: &[Value], shape: &Shape, route: Route) -> Result<Vec<Scalar>> {
+pub fn scalars(values: &[Value], shape: &Shape, route: Route, quantize_blocks: usize) -> Result<Vec<Scalar>> {
     let int = |n: usize| i32::try_from(n).map(Scalar::I32).context("GLM-5.4 launch scalar past 32 bits");
     values.iter().filter(|value| !(route == Route::Prefill && **value == Value::PlanRows)).map(|value| match *value {
         Value::Rows => int(shape.rows),
@@ -58,6 +60,7 @@ pub fn scalars(values: &[Value], shape: &Shape, route: Route) -> Result<Vec<Scal
         Value::TableStride => int(shape.history.stride),
         Value::WindowWidth => int(shape.window.width),
         Value::WindowStride => int(shape.window.stride),
+        Value::QuantizeBlocks => int(quantize_blocks),
         Value::Fixed(value) => Ok(Scalar::I32(value)),
     }).collect()
 }
@@ -65,11 +68,14 @@ pub fn scalars(values: &[Value], shape: &Shape, route: Route) -> Result<Vec<Scal
 /// The programs of one route, bound with the operands the schedule gives them.
 pub struct Bound<'a> {
     route: Route,
+    hidden: usize,
+    quantize: Fp8QuantizeGrid,
     programs: BTreeMap<Kernel, BoundProgram<'a>>,
 }
 
 impl<'a> Bound<'a> {
-    pub fn new(programs: &Programs<'a>, cfg: &GlmLoopConfig, schedule: &Schedule, route: Route) -> Result<Self> {
+    pub fn new(programs: &Programs<'a>, cfg: &GlmLoopConfig, schedule: &Schedule, route: Route,
+        quantize: Fp8QuantizeGrid) -> Result<Self> {
         let mut bound = BTreeMap::new();
         for op in &schedule.ops {
             let Op::Program { kernel, pointers, .. } = op else { continue };
@@ -79,7 +85,7 @@ impl<'a> Bound<'a> {
             // Refuses a manifest whose operands have another order.
             bound.insert(*kernel, programs.bound(&name, &operands).with_context(|| format!("binding {name}"))?);
         }
-        Ok(Self { route, programs: bound })
+        Ok(Self { route, hidden: cfg.hidden, quantize, programs: bound })
     }
 
     /// Bytes the largest launch takes as `scratch`, from the programs' own metadata.
@@ -97,8 +103,9 @@ impl<'a> Bound<'a> {
         ensure!((1..=self.route.capacity()).contains(&shape.rows), "{} takes up to {} rows, not {}",
             program.spec().name, self.route.capacity(), shape.rows);
         let pointers = pointers.iter().map(|&(_, buf)| address(buf)).collect::<Result<Vec<_>>>()?;
+        let scalars = scalars(values, shape, self.route, self.quantize.blocks(shape.rows, self.hidden))?;
         // SAFETY: the caller's contract.
-        unsafe { program.launch(&pointers, &scalars(values, shape, self.route)?, stream) }
+        unsafe { program.launch(&pointers, &scalars, stream) }
     }
 }
 
@@ -117,7 +124,7 @@ mod tests {
         assert!(Route::decode(0).is_err() && Route::decode(129).is_err());
         let route = Route::decode(64).unwrap();
         let table = Table { offset: 0, width: 64, stride: 64 };
-        let plan = |rows| format!("{:?}", scalars(&[Value::PlanRows], &Shape { first: 0, rows, history: table, window: table }, route).unwrap());
+        let plan = |rows| format!("{:?}", scalars(&[Value::PlanRows], &Shape { first: 0, rows, history: table, window: table }, route, 0).unwrap());
         assert_eq!(plan(1), plan(64));
     }
 
@@ -140,9 +147,10 @@ mod tests {
         let schedule = Schedule::new(&cfg, &LayerPlan::new(&cfg), &[]);
         let shape = Shape { first: 0, rows: 7, history: Table { offset: 0, width: 3, stride: 0 }, window: Table { offset: 0, width: 5, stride: 0 } };
         let of = |wanted: Kernel, route| schedule.ops.iter().find_map(|op| match op {
-            Op::Program { kernel, scalars: values, .. } if *kernel == wanted => Some(format!("{:?}", scalars(values, &shape, route).unwrap())), _ => None }).unwrap();
+            Op::Program { kernel, scalars: values, .. } if *kernel == wanted => Some(format!("{:?}", scalars(values, &shape, route, 21).unwrap())), _ => None }).unwrap();
         assert_eq!(of(Kernel::IndexTopk, Route::Prefill), "[I32(7), I32(3), I32(0)]");
         assert_eq!(of(Kernel::LoopIndices, Route::Prefill), "[I32(7), I32(5), I32(0)]");
+        assert_eq!(of(Kernel::ExpertInput, Route::Prefill), "[I32(7), I32(21)]");
         assert_eq!(of(Kernel::LoopAttention, Route::Prefill), "[I32(7)]");
         assert_eq!(of(Kernel::LoopAttention, Route::decode(64).unwrap()), "[I32(7), I32(64)]");
     }

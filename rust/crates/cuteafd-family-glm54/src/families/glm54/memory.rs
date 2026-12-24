@@ -51,6 +51,7 @@ pub fn field(buf: Buf) -> Option<(Arena, String)> {
         Buf::RouterLogits => "router_logits",
         Buf::RouteIds => "route_ids",
         Buf::RouteWeights => "route_weights",
+        Buf::Wire | Buf::WireScales => "wire",
         Buf::Shared => "shared",
         Buf::CosSin | Buf::Scratch | Buf::TopkScratch | Buf::Records(_) | Buf::IndexKeys(_) | Buf::Weight(_) => return None,
     };
@@ -89,6 +90,7 @@ pub fn row_bytes(cfg: &GlmLoopConfig, buf: Buf) -> Option<usize> {
         Buf::Gate | Buf::Up | Buf::Activated => inter * 2,
         Buf::RouterLogits => cfg.experts * 4,
         Buf::RouteIds | Buf::RouteWeights => cfg.topk * 4,
+        Buf::Wire | Buf::WireScales => cfg.hidden + cfg.hidden / 32,
         Buf::CosSin | Buf::Axes | Buf::PageTable | Buf::WindowTable | Buf::Scratch | Buf::TopkScratch
             | Buf::Records(_) | Buf::IndexKeys(_) | Buf::Weight(_) => return None,
     })
@@ -100,6 +102,7 @@ pub fn offset(cfg: &GlmLoopConfig, buf: Buf, shape: &Shape) -> usize {
     match buf {
         Buf::PageTable => shape.history.offset * 4,
         Buf::WindowTable => shape.window.offset * 4,
+        Buf::WireScales => cfg.hidden + offset(cfg, Buf::Wire, shape),
         _ => row_bytes(cfg, buf).map_or(0, |bytes| shape.first * bytes),
     }
 }
@@ -140,6 +143,8 @@ mod tests {
             for &(_, buf) in pointers {
                 let known = matches!(buf, Buf::CosSin | Buf::Scratch | Buf::TopkScratch | Buf::Records(_) | Buf::IndexKeys(_) | Buf::Weight(_));
                 assert_eq!(field(buf).is_none(), known, "{buf:?}");
+                // The exponents lie inside the rows of `Wire`.
+                if buf == Buf::WireScales { continue; }
                 if let Some((_, name)) = field(buf) { places.insert(buf, name); }
             }
         }

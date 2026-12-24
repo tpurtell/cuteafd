@@ -84,6 +84,10 @@ pub enum Buf {
     RouterLogits,
     RouteIds,
     RouteWeights,
+    /// The experts' input: FP8 rows, each with its exponents behind the values.
+    Wire,
+    /// The exponents of the first row of `Wire`.
+    WireScales,
     Shared,
     // Program scratch: contents never outlive a launch.
     Scratch,
@@ -101,7 +105,7 @@ impl Buf {
     pub fn outlives_part(self) -> bool {
         matches!(self, Self::CosSinRows | Self::Hidden | Self::CycleInput | Self::Beta | Self::LoopRows(_)
             | Self::LoopLengths(_) | Self::Topk | Self::Input | Self::Delta | Self::RouteIds | Self::RouteWeights
-            | Self::Shared)
+            | Self::Wire | Self::WireScales | Self::Shared)
     }
 }
 
@@ -126,6 +130,8 @@ pub enum Kernel {
     SwigluDense,
     SwigluShared,
     RouterScores,
+    /// The experts' BF16 rows in FP8.
+    ExpertInput,
 }
 
 /// A scalar of a program. Row counts and table shapes come from the [`Shape`] of the launch.
@@ -138,6 +144,8 @@ pub enum Value {
     TableStride,
     WindowWidth,
     WindowStride,
+    /// Blocks of the launch that quantizes the experts' input.
+    QuantizeBlocks,
     Fixed(i32),
 }
 
@@ -152,7 +160,7 @@ pub enum Op {
     PackRows { columns: Range<usize> },
     /// Top experts and their weights from the router's logits.
     SelectRoutes { layer: usize },
-    /// Starts the routed experts on `Input`: a request to the Sparks, or nothing on an RTX. The experts are those of
+    /// Starts the routed experts on `Wire`: a request to the Sparks, or nothing on an RTX. The experts are those of
     /// `physical`, which a looped layer calls once per cycle; `logical` tells the calls apart.
     SendExperts { logical: usize, physical: usize },
     /// `Delta` = routed experts + `Shared`.
@@ -353,6 +361,9 @@ impl Schedule {
                 b.ops.push(program(Kernel::RouterScores, &[("x", Buf::Input),
                     ("w", Buf::Weight(Weight::Router(physical))), ("logits", Buf::RouterLogits)], &[Value::Rows]));
                 b.ops.push(Op::SelectRoutes { layer: physical });
+                // The program has a fourth pointer that it does not use.
+                b.ops.push(program(Kernel::ExpertInput, &[("source_ptr", Buf::Input), ("values_ptr", Buf::Wire),
+                    ("scale_rows_ptr", Buf::WireScales), ("scale_mma_ptr", Buf::Scratch)], &[Value::Rows, Value::QuantizeBlocks]));
             } else {
                 b.mlp(physical, Kernel::SwigluDense, Buf::Delta);
             }
