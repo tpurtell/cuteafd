@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import types
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -263,13 +264,13 @@ def test_release_scope_check_inventory_verifies_published_fitq_a8_decode_program
                 {"family": "dense_trellis_k6", "name": f"dense_trellis_k6_{stack_out}"},
             ])
             stacks.append({"input_program": in_name, "core_program": stack_core, "output_program": stack_out,
-                           "input_features": 4096, "output_widths": [512, 512], "codebook": "fitq_q4k6"})
+                           "input_features": 4096, "output_widths": [512, 512], "codebook": "fitq_q4k6", "bits": 6})
         good_manifest = {
             "programs": good_progs,
             "families": {"dense_trellis_k6": {
                 "fitq_abi": 1,
                 "row_policies": [{
-                    "shape": f"{prefix}_x", "codebook": "fitq_q4k6", "input_features": 4096, "output_features": 512,
+                    "shape": f"{prefix}_x", "codebook": "fitq_q4k6", "input_features": 4096, "output_features": 512, "sharded_side": 1,
                     "a8_decode_input": in_name, "a8_decode_program": core_name,
                 }],
                 "a8_decode_stacks": stacks,
@@ -286,6 +287,8 @@ def test_release_scope_check_inventory_verifies_published_fitq_a8_decode_program
         policies = good_manifest["families"]["dense_trellis_k6"]["row_policies"]
         for edit, passes in (({"shape": "other_x"}, has_stacks), ({"shape": "other_x", "output_features": 1024}, False),
                              ({"shape": "other_x", "codebook": "fitq_t4"}, False), ({"shape": "other_x", "a8_decode_program": None}, False),
+                             ({"shape": "other_x", "bits": 6}, has_stacks), ({"shape": "other_x", "bits": 8}, False),
+                             ({"shape": "other_x", "sharded_side": 2}, False),
                              (None, False)):
             good_manifest["families"]["dense_trellis_k6"]["row_policies"] = ([{**policies[0], **edit}] if edit else []) + policies[1:]
             (root / "share/PROGRAMS.json").write_text(json.dumps(good_manifest))
@@ -338,3 +341,134 @@ def test_release_scope_check_inventory_verifies_published_fitq_a8_decode_program
                       "activations": "a16", "fitq_abi": 1}],
     }
     release.check_default_fitq_routed_a8_decode("exl3-nemochonk_nano-slotL-fitq", slot_meta, ["rtx-tp1"])
+
+
+def _build_of(dense, families, monkeypatch):
+    """The dense part of the PROGRAMS.json that the exporter's work list gives for these families; nothing is compiled."""
+    for name in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
+    header = {"architectures": list(families), "row_policies": dense.row_policies(families), "fitq_abi": 1}
+    work = []
+    dense.add_fitq_a8_decode(work, header, families)
+    names = {item[1] for item in work} | {row["output_program"] for row in header["row_policies"]}
+    return header, [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in sorted(names)]
+
+
+def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_build(tmp_path, monkeypatch):
+    """NemoChonk Nano shares two matrix sizes with Hy4-flash's draft, which has no FITQ code: a build of both once
+    lacked four of its programs and four of its stacks (#1238)."""
+    release = _load_module("fitq_a8_decode_release_scope", RELEASE_SCOPE)
+    before = dict(sys.modules)
+    needs = release.fitq_dense_int8_decode(ROOT)
+    assert sys.modules.get("_pinned_sparkinfer") is before.get("_pinned_sparkinfer")
+    dense = _load_module("fitq_a8_release_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    families = ("glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
+    assert set(needs) == set(families) == set(dense.FITQ_A8_DECODE_FAMILIES)
+    assert needs == dense.fitq_a8_decode_needs(), "the pinned SparkInfer has every code of the table"
+    assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
+        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (72, 8), "glimmer": (10, 0)}
+    entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
+                 context_split=False, audio=False, fitq_dense_int8_decode=needs)
+    (tmp_path / "share").mkdir()
+
+    def check(header, programs):
+        (tmp_path / "share/PROGRAMS.json").write_text(json.dumps(
+            {"programs": programs, "families": {"dense_trellis_k6": header}}))
+        release.check_inventory(tmp_path, "coordinator", [entry], symbols=set())
+
+    for built in (families, families[::-1], *((family,) for family in families)):
+        check(*_build_of(dense, built, monkeypatch))
+    check({"architectures": ["kimik3"], "row_policies": []}, [])
+
+    # Exactly the build of #1238: the merged table decides which programs there are.
+    merged = {(dense._key(item), book) for item in dense.shapes_for(families) if dense._runs_a8(item[0])
+              for book in dense._codebooks(item[0], dense._bits(item)) if dense._is_fitq_codebook(book)}
+    with monkeypatch.context() as patch:
+        patch.setattr(dense, "_a8_decode_keys", lambda *_: merged)
+        broken = _build_of(dense, families, monkeypatch)
+    with pytest.raises(ValueError) as error:
+        check(*broken)
+    text = str(error.value)
+    assert "nemochonk (8): " in text and " | " not in text, text
+    for n in (4608, 9216):
+        assert f"3072 x {n} side 1 6 bits fitq_q4k6" in text and f"3072 x {n} side 1 8 bits fitq_plain8" in text
+    assert text.count("stack 3072 x 3072+9216+4608+1536") == text.count("stack 3072 x 1536+4608+2304+768") == 2
+
+    # One program less: the family that needs it is named, also when the entry has another family's name.
+    header, programs = _build_of(dense, families, monkeypatch)
+    row = next(row for row in header["row_policies"] if row["shape"].startswith("hy4f_") and
+               [row["input_features"], row["output_features"], 1, 6, "fitq_q4k6"] in needs["nemochonk"]["matrices"]
+               and "a8_decode_program" in row and row["codebook"] == "fitq_q4k6")
+    for key in ("a8_decode_input", "a8_decode_program", "output_program"):
+        with pytest.raises(ValueError, match=r"lacks dense INT8 decode programs that its families need: .*nemochonk"):
+            check(header, [p for p in programs if p["name"] != "dense_trellis_k6_" + row[key]])
+    for edit in ({"sharded_side": 2}, {"bits": 8}):
+        rows = [{**other, **edit} if other is row else other for other in header["row_policies"]]
+        with pytest.raises(ValueError, match="nemochonk"):
+            check({**header, "row_policies": rows}, programs)
+
+
+def _engine_program_constants():
+    """The fixed names of dense programs in the engine; a constant that ends in PREFIX is the start of a name."""
+    found = set()
+    for path in (ROOT / "rust/crates").rglob("*.rs"):
+        found.update(name for constant, name in re.findall(
+            r'const ([A-Z0-9_]+): &str\s*=\s*"dense_trellis_k6_(\w+)"', path.read_text()) if not constant.endswith("PREFIX"))
+    return found
+
+
+def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch):
+    """All families: each program that the engine takes from a PROGRAMS.json for INT8 decode, removed one at a time."""
+    release = _load_module("fitq_a8_decode_release_removal", RELEASE_SCOPE)
+    dense = _load_module("fitq_a8_removal_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    needs, families = release.fitq_dense_int8_decode(ROOT), ("glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
+    # The engine finds the programs of a matrix and of a stack in the header, and the companions by fixed names.
+    companions = {name for names in dense.A8_DECODE_STACK_COMPANIONS.values() for name in names}
+    assert _engine_program_constants() == companions == {name for need in needs.values() for name in need["companions"]}
+    for built in (families, *((family,) for family in families)):
+        header, programs = _build_of(dense, built, monkeypatch)
+        rows = [row for row in header["row_policies"] if "a8_decode_program" in row]
+        wanted = {row[key] for row in rows for key in ("a8_decode_input", "a8_decode_program", "output_program")}
+        wanted |= {stack[key] for stack in header["a8_decode_stacks"] for key in ("input_program", "core_program", "output_program")}
+        if "qwen4moe" in built:
+            wanted |= companions
+        # Nothing that the exporter makes for INT8 decode is unknown to this list.
+        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(built)}, built)
+        assert {item[1] for item in work} <= wanted
+        release.check_fitq_dense_int8_decode(needs, header, programs)
+        for name in sorted(wanted):
+            with pytest.raises(ValueError, match="lacks dense INT8 decode programs that its families need"):
+                release.check_fitq_dense_int8_decode(
+                    needs, header, [p for p in programs if p["name"] != "dense_trellis_k6_" + name])
+    # Without the program that reads the stacked gate and up rows, the engine refuses Qwen4 alone.
+    header, programs = _build_of(dense, families, monkeypatch)
+    with pytest.raises(ValueError, match=r"need: qwen4moe \(1\): qwen4moe_shared_act_joined$"):
+        release.check_fitq_dense_int8_decode(
+            needs, header, [p for p in programs if not p["name"].endswith("qwen4moe_shared_act_joined")])
+    # Bucketed decode graphs run live twins of the same programs, today for Muse-Glimmer alone.
+    assert dense.FITQ_A8_DECODE_LIVE_CONSUMERS == ("glimmer",)
+    with monkeypatch.context() as patch:
+        patch.setattr(dense, "_probed", lambda name: True)
+        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(families)}, families,
+                                 live_families=dense.FITQ_A8_DECODE_LIVE_CONSUMERS)
+    live = ["dense_trellis_k6_" + item[1] for item in work if item[1].endswith("_live")]
+    assert len(live) == 15
+    programs += [{"family": "dense_trellis_k6", "name": name} for name in live]
+    release.check_default_fitq_dense_a8_decode("muse_glimmer", header, programs)
+    for name in live:
+        with pytest.raises(ValueError, match="missing glimmer FITQ dense INT8 decode live twin"):
+            release.check_default_fitq_dense_a8_decode("muse_glimmer", header, [p for p in programs if p["name"] != name])
+
+
+def test_release_requirements_carry_the_int8_decode_programs_of_every_family(tmp_path):
+    release = _load_module("fitq_a8_decode_release_requirements", RELEASE_SCOPE)
+    record, = [entry for entry in release.requirements(ROOT, ROOT / release.DEFAULT_MATRIX, "all")
+               if "fitq_dense_int8_decode" in entry]
+    assert record["fitq_dense_int8_decode"] == release.fitq_dense_int8_decode(ROOT)
+    assert json.loads(json.dumps(record)) == record
+    # A narrower scope wants its own entries only.
+    names = [entry["name"] for entry in json.loads((ROOT / release.DEFAULT_MATRIX).read_text())["entries"]][:1]
+    assert [entry["name"] for entry in release.requirements(ROOT, ROOT / release.DEFAULT_MATRIX, names[0])] == names
+    # A Spark image has no dense programs, and an older revision no table.
+    release.check_inventory(tmp_path, "expert", [record], symbols=set())
+    assert release.fitq_dense_int8_decode(tmp_path) is None

@@ -1,4 +1,5 @@
 """Private, CPU-only group publication. Historical inputs are independent parity evidence."""
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import fcntl
@@ -11,10 +12,11 @@ import shutil
 import subprocess
 import sys
 import time
+from unittest.mock import MagicMock
 
 import pytest
 
-from scripts.lib.placement_groups import assembly, catalog, identity, normalizer, records, store
+from scripts.lib.placement_groups import assembly, catalog, declarations, identity, normalizer, recipes, records, sources, store
 from scripts.tests.test_kernel_records import generic_job
 from scripts.lib.placement_parity_receipt import archive_spec
 
@@ -78,6 +80,124 @@ def test_dense_union_and_package_owners():
     assert assigned["fp8/fp8-nemochonk_nano"] == "nemochonk"
     assert assigned["exl3/exl3-v41-k2p53-mul1"] == "v41"
     assert assigned["exl3/exl3-v41_dspark-k34-mul1"] == "v41"
+
+
+def _int8_decode_of_recipe(dense, recipe):
+    """(needed, listed) INT8 decode programs per dense family that has any, as (matrix, codebook) pairs."""
+    listed = {(row["input_features"], row["output_features"], row["sharded_side"], row.get("bits", 6), row["codebook"])
+              for row in recipe["row_policies"] if "a8_decode_program" in row}
+    result = {}
+    for family in dense.FITQ_A8_DECODE_FAMILIES:
+        if family in recipe["architectures"]:
+            needed = {(item[1], item[2], item[3], dense._bits(item), book) for item in dense.shapes_for((family,))
+                      if dense._runs_a8(item[0]) for book in dense._codebooks(item[0], dense._bits(item))
+                      if dense._is_fitq_codebook(book)}
+            result[family] = needed, needed & listed
+    return result
+
+
+def test_placement_requests_dense_int8_decode_for_the_families_of_the_regular_build():
+    args = JOBS["all"][0][2]
+    dense, families = _dense()
+    assert set(declarations.a8_decode_families(args)) == set(dense.FITQ_A8_DECODE_DEFAULT_FAMILIES) & set(families)
+    assert declarations.a8_decode_families(["--dense-trellis-families", "glm"]) == ()
+    with pytest.raises(ValueError, match="missing or repeated catalog option --fitq-a8-decode-families"):
+        declarations.a8_decode_families(["--fitq-a8-decode"])
+    dsv4 = _module("grouped_dsv4_args", "python/tools/aot/export_b12x_dsv4_aot.py")
+    parsed = dsv4.parse_args(["--output-dir", "unused", *args])
+    assert parsed.fitq_a8_decode and tuple(parsed.fitq_a8_decode_families.split(",")) == declarations.a8_decode_families(args)
+
+
+def test_dense_recipe_has_all_int8_decode_programs_of_every_family(monkeypatch):
+    """Families share matrix shapes: with one of them missing from the list, it finds a part of its programs."""
+    # The recipe only names the programs. Their factories need the compiler, which a CPU host doesn't have.
+    for name in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
+    dense, families = _dense()
+    decode = declarations.a8_decode_families(JOBS["all"][0][2])
+    plain, recipe = catalog.dense_recipe(dense, families), catalog.dense_recipe(dense, families, decode)
+    assert "a8_decode_stacks" not in plain and not any("a8_decode_program" in row for row in plain["row_policies"])
+    # The INT8 programs are added; nothing else of the recipe changes.
+    names = ("a8_decode_input", "a8_decode_program")
+    assert [{k: v for k, v in row.items() if k not in names} for row in recipe["row_policies"]] == plain["row_policies"]
+    assert {k: v for k, v in recipe.items() if k not in ("row_policies", "a8_decode_stacks")} == {
+        k: v for k, v in plain.items() if k != "row_policies"}
+    found = _int8_decode_of_recipe(dense, recipe)
+    assert set(found) == set(decode) and all(needed and needed == listed for needed, listed in found.values())
+    stacks = {stack["core_program"] for stack in recipe["a8_decode_stacks"]}
+    for family in decode:
+        assert {stem for stem, *_ in dense.A8_DECODE_STACKS[family]} == {
+            stack["stack"] for stack in recipe["a8_decode_stacks"] if stack["core_program"].startswith(f"trellis_{family}_")}
+    assert len(stacks) == len(recipe["a8_decode_stacks"])
+    # NemoChonk without Hy4-flash: 10 of Hy4-flash's 38 programs, a build that it refuses.
+    without = catalog.dense_recipe(dense, families, tuple(family for family in decode if family != "hy4f"))
+    needed, listed = _int8_decode_of_recipe(dense, without)["hy4f"]
+    assert (len(needed), len(listed)) == (38, 10)
+
+
+def test_no_int8_decode_program_of_the_catalog_can_go_missing(monkeypatch):
+    """Every INT8 decode program that the exporter makes for the placement families, removed one at a time."""
+    for name in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
+    dense, families = _dense()
+    decode, header = declarations.a8_decode_families(JOBS["all"][0][2]), {"row_policies": dense.row_policies(families)}
+    dense.add_fitq_a8_decode(work := [], header, families, a8_families=decode)
+    int8 = [item[1] for item in work]
+    recipe = dict(architectures=families, **header)
+    fields = ("native_program", "native_input", "output_program", "input_mix_program", "a8_program", "a8_input_program",
+              "fused_program", "fused_f32_program")
+    regular = {row[field] for row in recipe["row_policies"] for field in fields if field in row}
+    assert len(set(int8)) == len(int8) and not regular & set(int8) and dense.QWEN4MOE_JOINED_ACT in int8
+    recipe["static_row_policies"] = static = dense.static_row_policies(families)
+    regular |= {row[field] for row in static for field in fields if field in row}
+
+    def split(names):
+        # The programs as the exporter names them; `split` reads nothing else of them here.
+        manifest = dict(schema=1, capability=[12, 0], sparkinfer_revision=LOCK["revision"], capacities={},
+                        families={"dense_trellis_k6": recipe}, family_capacities={},
+                        programs=[dict(name=f"dense_trellis_k6_{name}", family="dense_trellis_k6", op="trellis_linear",
+                                       labels=[f"dense_trellis_k6_{name}"]) for name in names])
+        return normalizer.split("all", manifest, LOCK["revision"], LOCK["source_tree_sha256"], recipe)
+
+    split([*regular, *int8])
+    for name in int8:
+        with pytest.raises(ValueError, match=f"missing dense program {name}$"):
+            split([*regular, *(other for other in int8 if other != name)])
+
+
+def test_group_worker_loads_the_int8_decode_kernels_before_it_seals_its_sources():
+    from scripts.lib.placement_groups.compiler import _generic_dependencies
+
+    # The factories of the INT8 decode programs import their kernels only when they compile.
+    factories = (ROOT / "third_party/sparkinfer/b12x/integration/cuteafd/trellis_linear.py").read_text()
+    kernels = {node.module for item in ast.parse(factories).body
+               if isinstance(item, (ast.FunctionDef, ast.ClassDef)) and "a8_decode" in item.name
+               for node in ast.walk(item) if isinstance(node, ast.ImportFrom)}
+    assert kernels == {"b12x.gemm.trellis_linear._fitq_a8_decode"}
+    assert kernels <= set(_generic_dependencies(
+        {"owner": "shared-core", "name": "all/programs/shared-core/dense_trellis_k6"}))
+
+
+def test_declarations_accept_stacks_only_with_the_int8_decode_option(monkeypatch):
+    monkeypatch.setattr(declarations.normalizer, "split", lambda *_: ("layout", {}))
+    base = ["--decode-rows", "64", "--prefill-rows", "4096", "--max-context", "1048576", "--dense-trellis-families", "hy4f"]
+    option = ["--fitq-a8-decode", "--fitq-a8-decode-families", "hy4f"]
+    manifest = dict(capacities=dict(decode_rows=64, prefill_rows=4096, max_context=1048576),
+                    families=dict(dense_trellis_k6={}), programs=[])
+    plain = dict(architectures=["hy4f"], row_policies=[])
+    stacked = dict(plain, a8_decode_stacks=[])
+
+    def accept(args, dense):
+        jobs = dict(all=[["programs", "export_b12x_dsv4_aot.py", args]], v4=[])
+        trees = dict(engine=sources.Tree({
+            recipes.JOBS: sources.File("100644", json.dumps(jobs).encode()),
+            sources.LOCK: sources.File("100644", json.dumps(LOCK).encode())}))
+        return declarations._generic(trees, "all", manifest, dense)
+
+    assert accept(base, plain) == accept(base + option, stacked) == ("layout", [])
+    for args, dense in ((base, stacked), (base + option, plain), (base + option, dict(stacked, other=[]))):
+        with pytest.raises(ValueError, match="missing or inconsistent shared dense recipe"):
+            accept(args, dense)
 
 
 def _archive(root, digest):
@@ -1033,6 +1153,18 @@ def test_every_program_a_dense_policy_names_is_in_the_catalog():
         split(names[1:3], ergo, ergo)
     with pytest.raises(ValueError, match="Ergo static policies differ"):
         split(names[:3], dict(architectures=["ergo"], row_policies=[]), ergo)
+
+    # INT8 decode: the programs of a matrix, and those of a stack.
+    int8 = dict(architectures=["hy4f"], row_policies=[dict(policy, a8_decode_input="int8_in", a8_decode_program="int8_core")],
+                a8_decode_stacks=[dict(stack="pair", input_program="stack_in", core_program="stack_core", output_program="stack_out")])
+    int8_names = [*names[:3], "int8_in", "int8_core", "stack_in", "stack_core", "stack_out"]
+    split(int8_names, int8, int8)
+    for name in int8_names[3:]:
+        with pytest.raises(ValueError, match=f"missing dense program {name}"):
+            split([other for other in int8_names if other != name], int8, int8)
+    for key in ("row_policies", "a8_decode_stacks"):
+        with pytest.raises((KeyError, ValueError)):
+            split(int8_names, int8, dict(int8, **{key: []}))
 
     # Non-V4.1 fused MUL1 dense decode programs (`mul1_programs`) obey the exact same bijection.
     dense_mul1 = dict(

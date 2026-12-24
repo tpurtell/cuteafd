@@ -1158,6 +1158,8 @@ A8_DECODE_STACKS = {
     ),
 }
 QWEN4MOE_JOINED_ACT = "qwen4moe_shared_act_joined"
+# Programs that the engine runs beside a stack's own three (`a8_stack.rs`, `declared_programs`): stack -> their names.
+A8_DECODE_STACK_COMPANIONS = {"shared_gate_up": (QWEN4MOE_JOINED_ACT,)}
 
 
 def _a8_decode_input(k, book):
@@ -1170,13 +1172,30 @@ def _a8_decode_stack_core(family, stem, book, bits):
 
 def _a8_decode_keys(families, extra):
     """The geometries and codebooks that INT8 decode of `families` runs: every FITQ matrix that runs in INT8, and
-    each fq6 one also in the `extra` (codebook, bits)."""
-    keys = {(_key(item), book) for item in shapes_for(families) if _runs_a8(item[0])
+    each fq6 one also in the `extra` (codebook, bits). Family by family: `shapes_for` of several keeps only the first
+    one of an equal geometry, which may have no FITQ code (Hy4-flash's draft and NemoChonk's attention)."""
+    keys = {(_key(item), book) for family in families for item in shapes_for((family,)) if _runs_a8(item[0])
             for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
     for item in shapes_for(tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)):
         if (_key(item), "fitq_q4k6") in keys:
             keys.update(((*item[1:4], bits), book) for book, bits in extra)
     return keys
+
+
+def fitq_a8_decode_needs(families=FITQ_A8_DECODE_DEFAULT_FAMILIES):
+    """What INT8 decode of each family needs of a build, whatever other families it has: family -> its matrices
+    [K, N, side, bits, codebook], its stacks [K, output widths, bits, codebook] and the companions of those stacks by
+    name. The release check reads it."""
+    result = {}
+    for family in families:
+        keys = {(*key[:3], key[3] if len(key) > 3 else 6, book) for key, book in _a8_decode_keys((family,), ())}
+        books = sorted({(bits, book) for *_, bits, book in keys})
+        stacks = [(stem, [k, list(widths), bits, book]) for stem, k, widths, _ in A8_DECODE_STACKS.get(family, ())
+                  for bits, book in books if all((k, n, 1, bits, book) in keys for n in widths)]
+        result[family] = dict(
+            matrices=[list(key) for key in sorted(keys)], stacks=[stack for _, stack in stacks],
+            companions=sorted({name for stem, _ in stacks for name in A8_DECODE_STACK_COMPANIONS.get(stem, ())}))
+    return result
 
 
 def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):

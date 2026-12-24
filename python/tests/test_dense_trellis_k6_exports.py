@@ -964,6 +964,39 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
         assert op == base_op and params == {**base_params, "live_rows": True}
 
 
+def test_a_build_of_all_families_has_the_int8_decode_programs_of_each(monkeypatch):
+    """Families share geometries under the name and codebooks of the first one: none may lose programs to another."""
+    module = _fitq_exporter(monkeypatch, True, a8=True)
+    caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
+    caps.require_fitq_a8_decode = lambda: None
+    api = sys.modules["b12x.integration.cuteafd.trellis_linear"]
+    same = lambda **params: params
+    api.compile_trellis_linear_a8_decode_prequant_aot = api.compile_trellis_input_a8_decode_aot = same
+    api.compile_trellis_linear_a8_decode_stacked_aot = same
+    split = SimpleNamespace(compile_qwen4moe_shared_act_joined_aot=same)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_split", split)
+    transform = sys.modules["b12x.integration.cuteafd.trellis_transform"]
+    monkeypatch.setattr(transform, "compile_trellis_output_stacked_aot", same, raising=False)
+
+    def decode(families):
+        manifest = {"row_policies": module["row_policies"](families)}
+        module["add_fitq_a8_decode"]([], manifest, families)
+        matrices = {(p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6), p["codebook"])
+                    for p in manifest["row_policies"] if "a8_decode_program" in p}
+        return matrices, {stack["core_program"] for stack in manifest["a8_decode_stacks"]}
+
+    # The order of `CUTEAFD_DENSE_TRELLIS_FAMILIES`, and the reverse.
+    order = ("glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
+    assert set(order) == set(module["FITQ_A8_DECODE_FAMILIES"])
+    alone = {family: decode((family,)) for family in order}
+    for families in (order, order[::-1]):
+        matrices, stacks = decode(families)
+        for family, (own, own_stacks) in alone.items():
+            assert own and own <= matrices, (family, sorted(own - matrices))
+            assert own_stacks <= stacks, (family, sorted(own_stacks - stacks))
+        assert matrices == set().union(*(own for own, _ in alone.values()))
+
+
 def test_fitq_int8_decode_adds_input_steps_cores_and_stacks_for_selected_and_default_families(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
