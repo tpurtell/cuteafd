@@ -1,5 +1,4 @@
 //! Required-push admission and adoption for a mixed TP2 launch.
-//! Keep disconnected from startup until the Spark worker accepts GLM-5.4.
 use super::*;
 use crate::families::glm54::weights::push::Group;
 use crate::shared::{
@@ -10,7 +9,7 @@ use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
 use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Location, Phase};
 
-struct Transfer {
+pub(super) struct Transfer {
     dense: [usize; 2],
     sets: Vec<[RtxSet; 2]>,
     cards: Vec<experts::CardExperts>,
@@ -51,7 +50,7 @@ fn routed_target<'a>(
 impl Planned {
     // Replay the solver with both concurrent receivers in place of the mount reader.
     // A different placement would invalidate the physical layers just preflighted.
-    fn admit_transfer(&mut self, ids: [i32; 2]) -> Result<Transfer> {
+    pub(super) fn admit_transfer(&mut self, ids: [i32; 2]) -> Result<Transfer> {
         let launch = &self.launch;
         let dense = Group::new(launch)?.demand()?;
         let layers = self.on_cards();
@@ -132,32 +131,17 @@ impl Planned {
         Ok(Transfer { dense, sets, cards })
     }
 
-    #[allow(dead_code)]
-    fn push_engine<'d>(
-        &mut self,
+    pub(super) fn push_engine<'d>(
+        &self,
+        transfer: Transfer,
+        admission: crate::shared::placement::SparkAdmission,
         programs: &'d cuteafd_ffi::programs::Programs<'d>,
         devices: [Device<'d>; 2],
         peers: &[std::net::SocketAddr],
     ) -> Result<(Engine<'d>, Vec<Option<Exl3Tp2<'d>>>)> {
-        let working = SparkWorkingSet {
-            rtx_layers: self.on_cards(),
-            spark_layers: self.on_sparks(),
-            spark_ranks: peers.len(),
-            prefill_lanes: 1,
-        };
-        ensure!(
-            !working.spark_layers.is_empty(),
-            "GLM-5.4 group needs active Sparks"
-        );
-        let Transfer { dense, sets, cards } = self.admit_transfer(devices.map(|d| d.id))?;
+        let layers = self.on_cards();
+        let Transfer { dense, sets, cards } = transfer;
         let launch = &self.launch;
-        let admission = experts::admit_sparks(
-            &launch.view,
-            &launch.bank,
-            &working,
-            self.spark_model()?,
-            &self.budgets("spark", peers.len())?,
-        )?;
         let delivered = Group::new(launch)?.deliver(admission, peers, devices, dense, sets)?;
         let mut mounted = Vec::new();
         let mut ranks = delivered.into_iter();
@@ -170,7 +154,7 @@ impl Planned {
             |rank, device, _| {
                 let delivered = ranks.next().context("missing GLM-5.4 rank")?;
                 let target =
-                    routed_target(rank, &working.rtx_layers, &cards, delivered.routed.len())?;
+                    routed_target(rank, &layers, &cards, delivered.routed.len())?;
                 mounted.push(if let Some(card) = target {
                     let owner = delivered
                         .routed
