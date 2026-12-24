@@ -160,12 +160,17 @@ impl TargetCacheGeometry {
 
     /// Fail closed before admitting a quota unable to retain even one
     /// conversation (one target extent, two marks, optional draft ring).
-    /// The standard slab allocator supplies the exact chunk arithmetic.
+    /// Delegates to the shared [`HostCacheGeometry::validate_quota`] check so
+    /// every family reports the same minimum size and `0` disable hint.
     pub fn validate_host_quota(geometry: cuteafd_core::prefix::HostCacheGeometry,
         bytes: u64, min_tokens: u64) -> Result<()> {
-        ensure!(min_tokens > 0 && bytes > 0
-            && geometry.conversations(bytes, min_tokens, geometry.chunk_bytes().min(bytes)) >= 1,
+        let chunk = geometry.chunk_bytes();
+        ensure!(min_tokens > 0 && bytes > 0,
             "ERNIE host quota {bytes} B cannot retain its smallest exact conversation");
+        geometry.validate_quota(bytes, chunk)?;
+        ensure!(geometry.conversations(bytes, min_tokens, chunk) >= 1,
+            "a host prefix cache of {} can store nothing at {min_tokens} tokens; set HOST_CACHE_BYTES higher, or to 0 to turn it off",
+            cuteafd_core::prefix::format_host_cache_bytes(bytes));
         Ok(())
     }
 

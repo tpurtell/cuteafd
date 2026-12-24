@@ -140,7 +140,7 @@ impl PrefixOwners {
         let host = if rule.entries == 0 || !rule.host { None } else {
             let chunk = geometry.chunk_bytes();
             let quota = geometry.resolve(explicit, resolved.context as u64, slots, host_total, chunk)
-                .context("Ling host prefix quota overflows")?;
+                .context("Ling host prefix quota")?;
             ensure!(quota > 0, "Ling host prefix quota resolves to zero");
             Some((quota, chunk.min(quota)))
         };

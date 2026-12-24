@@ -1638,10 +1638,13 @@ pub(super) mod tests {
             slabs.release_all(&mut memory)?;
             assert_eq!(memory.live_chunks(), 0);
             // A stale FP8-sized one-mark budget can no longer hold the BMS
-            // mark; no pinned chunk should be attempted before the refusal.
-            let stale = args.host_config_for(layout, 4096, fp8.mark_bytes)?;
+            // mark; host config refuses before any pinned chunk is attempted,
+            // and SlabPool independently refuses an undersized mark slab.
+            let cfg_error = args.host_config_for(layout, 4096, fp8.mark_bytes)
+                .err().context("undersized BMS host quota must refuse")?;
+            assert!(cfg_error.to_string().contains("HOST_CACHE_BYTES to at least"), "{cfg_error:#}");
             let mut no_memory = FakePinned::new(0);
-            let error = SlabPool::new(stale.bytes, stale.chunk_bytes as usize, layout.host_layout(), &mut no_memory)
+            let error = SlabPool::new(fp8.mark_bytes, fp8.mark_bytes as usize, layout.host_layout(), &mut no_memory)
                 .err().context("undersized mark slab must refuse")?;
             assert!(error.to_string().contains("Tail slab size"), "{error:#}");
             assert_eq!(no_memory.allocations(), 0);

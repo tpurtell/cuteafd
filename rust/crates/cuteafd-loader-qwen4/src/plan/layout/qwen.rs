@@ -498,11 +498,19 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
         Err(error) => {
             report.fits = false;
             report.placement_supported = false;
-            report.hints.push(cuteafd_loader_plan::plan::Hint {
-                what: format!("qwen4 host prefix cache unsupported (requested {}): {error:#}",
-                    options.host_cache_bytes.map_or_else(|| "auto bytes".into(), |n| format!("{n} bytes"))),
-                how: "Add exact retained page and mark geometry and a host restore implementation for this family/shape, or disable the host tier with --host-cache-bytes 0.".into(),
-            });
+            let (what, how) = match error.chain().find_map(|cause| cause.downcast_ref::<cuteafd_core::prefix::HostCacheQuotaError>()) {
+                Some(cuteafd_core::prefix::HostCacheQuotaError::TooSmall { min_bytes, .. }) => (
+                    format!("qwen4 host prefix cache refused: {error:#}"),
+                    format!("Set HOST_CACHE_BYTES to at least {}, or to 0 to turn it off.",
+                        cuteafd_core::prefix::format_host_cache_bytes(*min_bytes)),
+                ),
+                _ => (
+                    format!("qwen4 host prefix cache unsupported (requested {}): {error:#}",
+                        options.host_cache_bytes.map_or_else(|| "auto bytes".into(), |n| format!("{n} bytes"))),
+                    "Add exact retained page and mark geometry and a host restore implementation for this family/shape, or disable the host tier with --host-cache-bytes 0.".into(),
+                ),
+            };
+            report.hints.push(cuteafd_loader_plan::plan::Hint { what, how });
             (options.host_cache_bytes.unwrap_or(0), options.host_cache_bytes.unwrap_or(0))
         }
     };
@@ -529,7 +537,12 @@ fn host_prefix(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
     let (geometry, context, concurrency) = cuteafd_loader_plan::plan::layout::selected_host_geometry(report, options, input.checkpoint(), model, input)?;
     let chunk = geometry.chunk_bytes();
     let bytes = geometry.resolve(options.host_cache_bytes, context, concurrency, total, chunk)
-        .with_context(|| format!("invalid host snapshot geometry {geometry:?}, context {context}, concurrency {concurrency}"))?;
+        .map_err(|error| match error {
+            cuteafd_core::prefix::HostCacheQuotaError::InvalidGeometry => anyhow::anyhow!(
+                "invalid host snapshot geometry {geometry:?}, context {context}, concurrency {concurrency}: {error}"
+            ),
+            other => anyhow::Error::new(other),
+        })?;
     anyhow::ensure!(bytes > 0, "host prefix quota resolves to zero; use a positive quota or explicitly disable host retention");
     Ok((bytes, chunk.min(bytes)))
 }

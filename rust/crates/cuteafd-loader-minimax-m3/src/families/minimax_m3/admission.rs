@@ -490,7 +490,10 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
             }
         }
         let quota = geometry.resolve(request.host_cache_bytes, context, request.sequences, host_total,
-            geometry.chunk_bytes()).unwrap_or(0);
+            geometry.chunk_bytes()).map_err(|error| refused(
+                format!("MiniMax host prefix cache refused: {error}"),
+                "Set HOST_CACHE_BYTES to at least the required minimum, or to 0 to turn it off.",
+            ))?;
         serving::HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota.max(1)) }
     };
     let capacities = (0..gpus).map(|gpu| request.coordinator.budget(gpu).logical_bytes).collect::<Vec<_>>();

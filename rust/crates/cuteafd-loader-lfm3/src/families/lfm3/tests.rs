@@ -1027,3 +1027,58 @@ fn bms_postpin_candidate_inventory_and_solver() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn lfm3_plan_refuses_undersized_host_cache_and_accepts_zero_and_minimum() -> Result<()> {
+    use cuteafd_loader_plan::plan::{
+        layout::LayoutOptions, testing::BudgetedPlanInput, ExpertPlacement, PlanOptions,
+    };
+    let dir = tempfile::tempdir()?;
+    let manifest_path = dir.path().join("PROGRAMS.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec(&programs::tests::synthetic_fused_manifest(64, 4096))?,
+    )?;
+    let input = BudgetedPlanInput::from_checkpoint_with_families(synthetic_checkpoint(), crate::FAMILIES);
+    let run = |host_cache_bytes| {
+        input.plan(&PlanOptions {
+            placement: ExpertPlacement::Local,
+            decode_rows: Some(64),
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![32 << 30],
+                host_memory: Some((128 << 30, 96 << 30)),
+                host_cache_bytes,
+                concurrency: 4,
+                mimo_prefix_entries: 8,
+                pool_tokens: Some(32768),
+                context_tokens: 8192,
+                workspace_manifest: Some(manifest_path.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    // 0 disables host prefix cache cleanly.
+    let off = run(Some(0))?;
+    assert!(off.fits && off.placement_supported, "{:?}", off.hints);
+    // Undersized explicit values are refused with exact minimum (512 MiB) and 0-off guidance.
+    for (bad, label) in [(1u64, "1 B"), (511 << 20, "511 MiB")] {
+        let msg = match run(Some(bad)) {
+            Err(err) => format!("{err:#}"),
+            Ok(report) => {
+                assert!(!report.fits || !report.placement_supported, "LFM3 must refuse {bad}");
+                report.hints.iter().map(|h| format!("{}: {}", h.what, h.how)).collect::<Vec<_>>().join(" | ")
+            }
+        };
+        assert!(
+            msg.contains(label)
+                && msg.contains("HOST_CACHE_BYTES to at least 512 MiB")
+                && msg.contains("or to 0 to turn it off"),
+            "LFM3 HOST_CACHE_BYTES={bad}: {msg}"
+        );
+    }
+    // Exact minimum (512 MiB) succeeds.
+    let at_min = run(Some(512 << 20))?;
+    assert!(at_min.fits && at_min.placement_supported, "{:?}", at_min.hints);
+    Ok(())
+}

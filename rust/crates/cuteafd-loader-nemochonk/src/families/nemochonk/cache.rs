@@ -610,14 +610,7 @@ pub fn prefix_budget(
         let chunk = host_geom.chunk_bytes();
         let quota = host_geom
             .resolve(request.host_bytes, request.context, request.slots, total, chunk)
-            .context("NemoChonk host prefix quota overflows")?;
-        // Each active slab class owns a separate chunk, even for one row.
-        let minimum = chunk.checked_mul(2 + u64::from(host_geom.draft_page_bytes > 0))
-            .context("NemoChonk host prefix minimum overflows")?;
-        ensure!(
-            quota >= minimum,
-            "NemoChonk host prefix quota {quota} needs at least {minimum} bytes for GDP, DSA and active draft slabs"
-        );
+            .context("NemoChonk host prefix cache refused")?;
         Some((quota, chunk))
     } else {
         None

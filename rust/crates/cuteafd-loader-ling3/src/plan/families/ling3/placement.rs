@@ -156,7 +156,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let host_prefix = if entries == 0 || !host_tier { None } else {
         let chunk = host_geom.chunk_bytes();
         let quota = host_geom.resolve(opts.host_cache_bytes, context, slots, total, chunk)
-            .context("Ling host prefix quota overflows")?;
+            .context("Ling host prefix quota")?;
         ensure!(quota > 0, "Ling host prefix quota resolves to zero");
         Some((quota, chunk.min(quota)))
     };

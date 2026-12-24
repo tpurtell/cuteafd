@@ -449,8 +449,11 @@ pub fn prefix_quota(geometry: cuteafd_core::prefix::HostCacheGeometry, explicit:
     context: u64, concurrency: u64, host_total: u64) -> Result<(u64, u64), Refusal> {
     let chunk = geometry.chunk_bytes();
     let bytes = geometry.resolve(explicit, context, concurrency, host_total, chunk)
-        .ok_or_else(|| Refusal::InvalidFact(format!(
-            "invalid Qwen host prefix geometry {geometry:?}, context {context}, concurrency {concurrency}")))?;
+        .map_err(|error| match error {
+            cuteafd_core::prefix::HostCacheQuotaError::InvalidGeometry => Refusal::InvalidFact(format!(
+                "invalid Qwen host prefix geometry {geometry:?}, context {context}, concurrency {concurrency}")),
+            other => Refusal::InvalidFact(other.to_string()),
+        })?;
     if bytes == 0 {
         return Err(Refusal::InvalidFact(
             "host prefix quota resolves to zero; use a positive quota or explicitly disable host retention".into()));

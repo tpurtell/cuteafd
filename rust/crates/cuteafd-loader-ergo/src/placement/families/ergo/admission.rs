@@ -276,7 +276,7 @@ impl HostInput {
                     self.total,
                     geometry.chunk_bytes(),
                 )
-                .ok_or_else(|| invalid("host prefix quota geometry overflow"))?
+                .map_err(|error| invalid(&error.to_string()))?
         };
         if self.prefix_entries > 0 && self.prefix_bytes != Some(0) && prefix_bytes == 0 {
             return Err(invalid(

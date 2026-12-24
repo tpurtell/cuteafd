@@ -114,7 +114,7 @@ pub(super) fn layout(
         let chunk = host_geom.chunk_bytes();
         let quota = host_geom
             .resolve(opts.host_cache_bytes, context, slots as u64, total, chunk)
-            .context("LFM3 host prefix quota overflows")?;
+            .context("LFM3 host prefix quota")?;
         ensure!(quota > 0, "LFM3 host prefix quota resolves to zero");
         Some((quota, chunk.min(quota)))
     };

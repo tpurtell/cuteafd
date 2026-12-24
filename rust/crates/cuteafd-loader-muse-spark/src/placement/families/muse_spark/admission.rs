@@ -164,7 +164,7 @@ impl HostInput {
         let geometry = host_geometry(cfg, cache, slots)?;
         let prefix_bytes = if self.prefix_entries == 0 { 0 } else {
             geometry.resolve(self.prefix_bytes, context, slots, self.total, geometry.chunk_bytes())
-                .ok_or_else(|| invalid("host prefix quota geometry overflow"))? };
+                .map_err(|error| invalid(&error.to_string()))? };
         if self.prefix_entries > 0 && self.prefix_bytes != Some(0) && prefix_bytes == 0 {
             return Err(invalid("host prefix quota resolves to zero; disable explicitly or provide a positive quota"));
         }
@@ -1763,8 +1763,31 @@ mod contract_tests {
         assert_eq!(quota.prefix_bytes, (32u64 << 30) / chunk * chunk);
         assert_eq!(quota.prefix_chunk, chunk);
         assert_eq!(quota.media_bytes, 123);
+        let min_bytes = host_geometry(
+            &cfg,
+            &crate::families::muse_spark::cache::MuseCacheLayout::with_formats(
+                &cfg,
+                1,
+                crate::families::muse_spark::cache::DEFAULT_KV,
+                crate::families::muse_spark::cache::DEFAULT_KV,
+            )
+            .unwrap(),
+            16,
+        )
+        .unwrap()
+        .min_bytes(chunk)
+        .unwrap();
         input.prefix_bytes = Some(1234);
-        assert_eq!(input.quotas(&cfg, 1 << 20, 16).unwrap().prefix_chunk, 1234);
+        let err = input.quotas(&cfg, 1 << 20, 16).unwrap_err().to_string();
+        assert!(err.contains("1234 B") && err.contains(&cuteafd_core::prefix::format_host_cache_bytes(min_bytes)), "{err}");
+        input.prefix_bytes = Some(min_bytes - 1);
+        assert!(input.quotas(&cfg, 1 << 20, 16).is_err());
+        input.prefix_bytes = Some(min_bytes);
+        let at_min = input.quotas(&cfg, 1 << 20, 16).unwrap();
+        assert_eq!((at_min.prefix_bytes, at_min.prefix_chunk), (min_bytes, chunk));
+        input.prefix_bytes = Some(0);
+        assert_eq!(input.quotas(&cfg, 1 << 20, 16).unwrap().prefix_bytes, 0);
+        input.prefix_bytes = Some(1234);
         input.prefix_entries = 0;
         assert_eq!(input.quotas(&cfg, 1 << 20, 16).unwrap().prefix_bytes, 0);
         input.prefix_entries = 20;

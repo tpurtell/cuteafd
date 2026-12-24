@@ -1658,7 +1658,7 @@ pub fn solve_with_sms(
                 budgets[world].physical_bytes,
                 chunk,
             )
-            .context("Glimmer host prefix overflow")?;
+            .context("Glimmer host prefix quota")?;
         ensure!(quota > 0, "Glimmer host prefix quota resolved to zero");
         Some((quota, chunk.min(quota)))
     } else {

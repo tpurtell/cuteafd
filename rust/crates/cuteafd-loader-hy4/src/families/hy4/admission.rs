@@ -562,10 +562,10 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             host_total,
             host_chunk_bytes,
         )
-        .ok_or_else(|| {
+        .map_err(|error| {
             refused(
-                "Hy4 host prefix quota overflow",
-                "Disable host retention or supply a supported quota.",
+                format!("Hy4 host prefix cache refused: {error}"),
+                "Set HOST_CACHE_BYTES to at least the required minimum, or to 0 to turn it off.",
             )
         })?
     };
