@@ -84,13 +84,20 @@ impl Request {
             );
             return Ok(());
         }
+        if family == "hy4_flash" && codebook == Some(Exl3Codebook::FitqF32) {
+            ensure!(self.routed != Mode::Int8,
+                "{model}: {KEY}={self} asks for int8 decode of the routed experts, and hy4_flash has no programs for it; \
+                 set {KEY} to core:int8 for its dense core, or to exact to decode at 16 bits");
+            return Ok(());
+        }
         if matches!(family, "nemochonk" | "glm5_flash") && codebook == Some(Exl3Codebook::FitqF32) {
             return Ok(());
         }
         ensure!(family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
             "{model}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
              qwen4_moe (core and routed), nemochonk (core and/or routed via {KEY}=core:int8, rtx:int8, or int8), \
-             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash (core and/or routed), \
+             muse_glimmer (core-only via {KEY}=int8 or core:int8), glm5_flash (core and/or routed), and hy4_flash \
+             (core-only via {KEY}=core:int8), \
              not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
@@ -166,6 +173,24 @@ pub struct Decision {
     /// Why an `auto` part runs at 16 bits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why_exact: Option<String>,
+}
+
+/// The reason for 16 bits from the plan, for a server that gets the plan's answer instead of `auto`.
+pub const WHY_ENV: &str = "CUTEAFD_EXL3_DECODE_WHY";
+
+impl Decision {
+    /// The server's start line: what decode runs in and, as a warning, why an `auto` part runs at 16 bits.
+    pub fn log(&self, requested: Request) {
+        match self.why_16_bits(std::env::var(WHY_ENV).ok()) {
+            Some(why) => tracing::warn!(%requested, decode = %self.decode, "EXL3 decode: {KEY}=auto runs at 16 bits, because {why}"),
+            None => tracing::info!(%requested, decode = %self.decode, "EXL3 decode"),
+        }
+    }
+
+    /// The server's own reason, or the one of the plan (`planned`) if the server was started with 16 bits.
+    fn why_16_bits(&self, planned: Option<String>) -> Option<String> {
+        self.why_exact.clone().or(planned.filter(|why| !self.decode.int8() && !why.is_empty()))
+    }
 }
 
 fn serialize_shown<S: serde::Serializer>(decode: &Decode, serializer: S) -> Result<S::Ok, S::Error> {
@@ -339,6 +364,23 @@ mod tests {
     const CORE: Request = Request { core: Mode::Int8, routed: Mode::Exact };
     const ROUTED: Request = Request { core: Mode::Exact, routed: Mode::Int8 };
 
+    /// The launcher gives the server the plan's answer, so the plan's reason for 16 bits comes with it.
+    #[test]
+    fn a_server_at_16_bits_has_the_reason_of_the_plan() {
+        let int8 = Decode { core: Policy::Int8, routed: Policy::Exact };
+        let decision = |decode, why: Option<&str>| Decision { decode, why_exact: why.map(Into::into) };
+        for (decision, planned, want) in [
+            (decision(Decode::EXACT, None), Some("no program"), Some("no program")),
+            (decision(Decode::EXACT, Some("its own")), Some("no program"), Some("its own")),
+            (decision(Decode::EXACT, Some("its own")), None, Some("its own")),
+            (decision(Decode::EXACT, None), None, None),
+            (decision(Decode::EXACT, None), Some(""), None),
+            (decision(int8, None), Some("no program"), None),
+        ] {
+            assert_eq!(decision.why_16_bits(planned.map(Into::into)).as_deref(), want, "{decision:?} {planned:?}");
+        }
+    }
+
     #[test]
     fn the_key_takes_the_prefill_form_and_defaults_to_auto() {
         assert_eq!(Request::default(), Request::AUTO);
@@ -410,19 +452,26 @@ mod tests {
     fn int8_is_refused_wherever_it_has_no_programs() {
         use Exl3Codebook::{FitqF32, Mcg, Mul1};
         let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
-        for family in ["qwen4_moe", "muse_glimmer", "glm5_flash", "nemochonk", "deepseek_v41"] {
+        for family in ["qwen4_moe", "muse_glimmer", "glm5_flash", "nemochonk", "hy4_flash", "deepseek_v41"] {
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 for request in [Request::AUTO, EXACT] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
                 for request in [INT8, CORE, ROUTED] {
                     let asked = request.check_checkpoint(snapshot, family, codebook);
                     if codebook == Some(FitqF32)
                         && (matches!(family, "qwen4_moe" | "nemochonk" | "glm5_flash")
-                            || (family == "muse_glimmer" && matches!(request, INT8 | CORE)))
+                            || (family == "muse_glimmer" && matches!(request, INT8 | CORE))
+                            || (family == "hy4_flash" && request == CORE))
                     {
                         asked.unwrap();
                         continue;
                     }
                     let error = asked.unwrap_err().to_string();
+                    if family == "hy4_flash" && codebook == Some(FitqF32) {
+                        // Until its experts have INT8 decode programs.
+                        assert!(error.starts_with(&format!("org/Model: EXL3_DECODE={request} asks for int8 decode of the routed experts"))
+                            && error.contains("set EXL3_DECODE to core:int8"), "{error}");
+                        continue;
+                    }
                     if family == "muse_glimmer" && codebook == Some(FitqF32) {
                         assert!(error.contains("dense model with no routed experts"), "{error}");
                         continue;

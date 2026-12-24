@@ -124,7 +124,7 @@ eval_line() {{
   [[ "$(_wip_sorted_tokens "$effective_fitq_a8_decode")" == "$(_wip_sorted_tokens "$default_fitq_a8_decode")" || "$role" != coordinator ]] || printf 'fitq-a8-decode %s\\n' "$(_wip_sorted_tokens "$effective_fitq_a8_decode")"
 }}
 printf 'default=[%s]\\n' "$(eval_line coordinator "{expected_str}")"
-printf 'reordered=[%s]\\n' "$(eval_line coordinator "glimmer,glmf;qwen4moe;nemochonk_flash,nemochonk_nano;nemochonk")"
+printf 'reordered=[%s]\\n' "$(eval_line coordinator "glimmer,hy4f,glmf;qwen4moe;nemochonk_flash,nemochonk_nano;nemochonk")"
 printf 'qwen_only=[%s]\\n' "$(eval_line coordinator "qwen4moe")"
 printf 'empty=[%s]\\n' "$(eval_line coordinator "")"
 printf 'expert=[%s]\\n' "$(eval_line expert "")"
@@ -140,12 +140,12 @@ printf 'expert=[%s]\\n' "$(eval_line expert "")"
 
 @pytest.mark.skipif(not (shutil.which("cmake") and shutil.which("ninja")), reason="requires CMake and Ninja")
 def test_cmake_default_enables_dense_and_paired_routed_a8_decode_and_respects_narrowing(tmp_path: Path):
-    """Real CMake configure with native/CMakeLists.txt default block enables all four dense families
+    """Real CMake configure with native/CMakeLists.txt default block enables every dense family
     and paired routed FITQ packages, while explicit narrowing never leaks other families."""
     lists_text = CMAKE_LISTS.read_text(encoding="utf-8")
     block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists_text, flags=re.S | re.M)
 
-    # 1. Dense coordinator union with default CUTEAFD_FITQ_A8_DECODE activates all 4 dense families.
+    # 1. Dense coordinator union with default CUTEAFD_FITQ_A8_DECODE activates every dense family.
     dense_src = tmp_path / "dense_default"
     dense_src.mkdir()
     (dense_src / "CMakeLists.txt").write_text(f"""
@@ -159,6 +159,7 @@ set(CUTEAFD_ENABLE_QWEN4_MOE_AOT ON)
 set(CUTEAFD_ENABLE_GLMF_AOT ON)
 set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON)
 set(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT ON)
+set(CUTEAFD_ENABLE_HY4F_AOT ON)
 set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
 set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;qwen4moe;glimmer")
 set(Python3_EXECUTABLE python3)
@@ -170,7 +171,7 @@ include("{DSV4_CMAKE}")
     argv_default = (build_default / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
     assert "--fitq-a8-decode" in argv_default
     fams_default = argv_default[argv_default.index("--fitq-a8-decode-families") + 1].split(",")
-    assert set(fams_default) == {"qwen4moe", "glimmer", "glmf", "nemochonk"}
+    assert set(fams_default) == {"qwen4moe", "glimmer", "glmf", "nemochonk", "hy4f"}
 
     # Narrowing to qwen4moe alone must pass --fitq-a8-decode-families qwen4moe explicitly (no leak to glmf/glimmer/nemochonk).
     build_narrow = dense_src / "build_narrow"
@@ -219,11 +220,12 @@ def test_release_scope_check_inventory_verifies_published_fitq_a8_decode_program
     """Published coordinator inventory check must fail closed when default FITQ 2.0 INT8 decode programs are missing."""
     release = _load_module("fitq_a8_defaults_release_scope", RELEASE_SCOPE)
 
-    # 1. Dense PROGRAMS.json check for glmf, nemochonk, glimmer, qwen4moe.
+    # 1. Dense PROGRAMS.json check for glmf, nemochonk, glimmer, hy4f.
     for family, prefix, has_stacks in (
         ("glm5_flash", "glmf", True),
         ("nemochonk", "nemochonk", True),
         ("muse_glimmer", "glimmer", False),
+        ("hy4_flash", "hy4f", True),
     ):
         root = tmp_path / family
         (root / "share").mkdir(parents=True)
@@ -260,20 +262,38 @@ def test_release_scope_check_inventory_verifies_published_fitq_a8_decode_program
                 {"family": "dense_trellis_k6", "name": f"dense_trellis_k6_{stack_core}"},
                 {"family": "dense_trellis_k6", "name": f"dense_trellis_k6_{stack_out}"},
             ])
-            stacks.append({"input_program": in_name, "core_program": stack_core, "output_program": stack_out})
+            stacks.append({"input_program": in_name, "core_program": stack_core, "output_program": stack_out,
+                           "input_features": 4096, "output_widths": [512, 512], "codebook": "fitq_q4k6"})
         good_manifest = {
             "programs": good_progs,
             "families": {"dense_trellis_k6": {
                 "fitq_abi": 1,
                 "row_policies": [{
-                    "shape": f"{prefix}_x", "codebook": "fitq_q4k6",
+                    "shape": f"{prefix}_x", "codebook": "fitq_q4k6", "input_features": 4096, "output_features": 512,
                     "a8_decode_input": in_name, "a8_decode_program": core_name,
                 }],
                 "a8_decode_stacks": stacks,
             }},
         }
+        if family == "hy4_flash":  # Its kv_b matrices are decoded while loading and have no INT8 programs.
+            good_manifest["families"]["dense_trellis_k6"]["row_policies"].append(
+                {"shape": "hy4f_kv_b_dsa", "codebook": "fitq_q4k6"})
         (root / "share/PROGRAMS.json").write_text(json.dumps(good_manifest))
         release.check_inventory(root, "coordinator", [entry], symbols=set())
+
+        # A complete stack is not enough: each of its matrices needs a row policy of its size and code with INT8 programs.
+        # The policy may carry the name of another family that has the same shape.
+        policies = good_manifest["families"]["dense_trellis_k6"]["row_policies"]
+        for edit, passes in (({"shape": "other_x"}, has_stacks), ({"shape": "other_x", "output_features": 1024}, False),
+                             ({"shape": "other_x", "codebook": "fitq_t4"}, False), ({"shape": "other_x", "a8_decode_program": None}, False),
+                             (None, False)):
+            good_manifest["families"]["dense_trellis_k6"]["row_policies"] = ([{**policies[0], **edit}] if edit else []) + policies[1:]
+            (root / "share/PROGRAMS.json").write_text(json.dumps(good_manifest))
+            if passes:
+                release.check_inventory(root, "coordinator", [entry], symbols=set())
+                continue
+            with pytest.raises(ValueError, match=f"missing {prefix} FITQ dense row_policies"):
+                release.check_inventory(root, "coordinator", [entry], symbols=set())
 
     # 2. Routed coordinator FITQ EXL3 package check: paired glmf, nemochonk_nano and nemochonk_flash, and glmf's slots.
     fitq_aot = _load_module("fitq_a8_defaults_slot_menus", ROOT / "python/tools/lib/_fitq_aot.py")

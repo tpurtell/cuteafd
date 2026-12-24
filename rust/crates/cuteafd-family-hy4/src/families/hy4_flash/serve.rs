@@ -52,9 +52,13 @@ pub struct ServeArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with on the cards (`auto`: INT8). Sparks and decode run at 16 bits.
+    /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with on the cards (`auto`: INT8). Sparks run at 16 bits.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    /// `EXL3_DECODE`: what decode and verify steps of a FITQ 2.0 package run in (`auto`: INT8 in the
+    /// dense core where the build has its programs, else 16 bits).
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
+    pub exl3_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     #[arg(long, default_value_t = 0)]
     pub device: i32,
     #[arg(long)]
@@ -651,6 +655,9 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let model = cuteafd_loader_hy4::plan::families::hy4_flash::Model::open(&checkpoint)?;
             let catalog = model.fitq2.is_none().then(|| cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
                 &view, cuteafd_loader_hy4::FAMILIES)).transpose()?;
+            if model.fitq2.is_none() {
+                worker_args.exl3_decode.check_checkpoint(&checkpoint.snapshot, "hy4_flash", None)?;
+            }
             let replies = cuteafd_core::spark_reply::requested();
             // The programs of a FITQ 2.0 package, checked before anything is loaded.
             let launch = model.fitq2.clone().map(|catalog| {
@@ -663,9 +670,12 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     sparks: worker_args.peers.len(),
                     rows: DenseRows { prefill: usize::try_from(prefill.unit_rows)?, decode: decode_rows },
                     prefill: worker_args.exl3_prefill,
+                    decode: worker_args.exl3_decode,
+                    buckets: worker_args.decode_graph_buckets.into(),
                     prefill_reply: replies.prefill(false),
                 })
             }).transpose()?;
+            if let Some(launch) = &launch { launch.decode.log(worker_args.exl3_decode); }
             let experts = match (&launch, &catalog) {
                 (Some(launch), _) => Experts::Fitq2(launch),
                 (None, Some(catalog)) => Experts::Exl3(catalog),

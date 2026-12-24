@@ -117,7 +117,7 @@ impl<'a> Rank<'a> {
             for layer in layers {
                 for group in STACK_GROUPS {
                     if let Some(weights) = group.iter().map(|&name| layer.core.get(name)).collect::<Option<Vec<_>>>() {
-                        stacks.bind_group(engine.programs, engine.decode_rows, &weights, &ingress)?;
+                        decode::bind_group(&mut stacks, engine.programs, engine.decode_rows, &weights, &ingress)?;
                     }
                 }
             }
@@ -150,7 +150,7 @@ impl<'a> Rank<'a> {
                 } else { next };
                 if let Some(actual) = &mut actual { actual.merge(&next)?; } else { actual = Some(next); }
             }
-            if let Some(layout) = actual.as_mut().filter(|_| index == 0) { stacks.cover(layout)?; }
+            if let Some(layout) = actual.as_mut().filter(|_| index == 0) { stacks.cover(layout.rows, layout)?; }
             ensure!(actual.as_ref() == expected, "Flash loaded/admitted projection scratch mismatch");
             let mul1 = owner.map(|owner| -> Result<Mul1Prefill<'a>> {
                 // The matrices, this GPU's SM count and the activations must make the admitted owner, byte for byte.

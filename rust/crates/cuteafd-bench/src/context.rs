@@ -384,10 +384,11 @@ fn process_start() -> Option<SystemTime> {
 /// Settings from environment variables that change engine behaviour
 /// (`CUTEAFD_*`), excluding identity, paths and secrets.
 pub fn env_settings() -> Vec<Setting> {
-    const IDENTITY: [&str; 16] = ["CUTEAFD_ENGINE_COMMIT", "CUTEAFD_SPARKINFER_COMMIT", "CUTEAFD_RELEASE_VERSION",
+    const IDENTITY: [&str; 17] = ["CUTEAFD_ENGINE_COMMIT", "CUTEAFD_SPARKINFER_COMMIT", "CUTEAFD_RELEASE_VERSION",
         "CUTEAFD_ROLE", "CUTEAFD_CUDA_ARCH", "CUTEAFD_RELEASE_CONFIG_SHA256", "CUTEAFD_CONSOLE_REVISION",
         "CUTEAFD_NATIVE_LIB", "CUTEAFD_CONSOLE_PAGE", "CUTEAFD_TARGET_PLATFORM", "CUTEAFD_IMAGE",
-        "CUTEAFD_GIT_REMOTE", "CUTEAFD_PYTHON", "CUTEAFD_SPARK_TP_ROLES", "CUTEAFD_CONSOLE_TEXT", "CUTEAFD_API_KEY"];
+        "CUTEAFD_GIT_REMOTE", "CUTEAFD_PYTHON", "CUTEAFD_SPARK_TP_ROLES", "CUTEAFD_CONSOLE_TEXT", "CUTEAFD_API_KEY",
+        "CUTEAFD_EXL3_DECODE_WHY"];
     // Launchers pass these spellings for "the engine's default".
     let neutral = |v: &str| matches!(v, "" | "auto" | "default" | "false" | "off" | "0");
     let mut out: Vec<Setting> = std::env::vars()

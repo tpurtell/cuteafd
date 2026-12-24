@@ -764,6 +764,7 @@ FITQ_DENSE_A8_DECODE_INVENTORY = {
     'glm5_flash': ('glmf', True, False),
     'nemochonk': ('nemochonk', True, False),
     'muse_glimmer': ('glimmer', False, True),
+    'hy4_flash': ('hy4f', True, False),
 }
 FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
 # The geometries whose slot packages have it too (python/tools/lib/_fitq_aot.py; this file also runs without a checkout).
@@ -785,9 +786,18 @@ def check_default_fitq_dense_a8_decode(family, dense, programs):
         require(stacks and all('dense_trellis_k6_' + stack[key] in names for stack in stacks
                                for key in ('input_program', 'core_program', 'output_program')),
                 f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
+        # Every matrix of a stack also runs alone. A shape that several families have is listed once, under any of them.
+        single = {(row.get('input_features'), row.get('output_features'), row.get('codebook'))
+                  for row in dense.get('row_policies', [])
+                  if all(row.get(key) and 'dense_trellis_k6_' + row[key] in names
+                         for key in ('a8_decode_input', 'a8_decode_program'))}
+        require(all((stack['input_features'], width, stack['codebook']) in single
+                    for stack in stacks for width in stack['output_widths']),
+                f'PROGRAMS.json missing {prefix} FITQ dense row_policies with INT8 decode for its stacks')
     policies = [row for row in dense.get('row_policies', [])
                 if row.get('shape', '').startswith(prefix + '_')
                 and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
+                and not row.get('shape', '').startswith('hy4f_kv_b_')  # decoded while loading
                 and str(row.get('codebook', '')).startswith('fitq_')]
     if not has_stacks:
         require(bool(policies), f'PROGRAMS.json missing {prefix} FITQ dense row_policies')

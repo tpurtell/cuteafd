@@ -2,12 +2,13 @@
 //!
 //! The memory plan and the engine both call [`DensePrograms::resolve`], so what is priced is what runs, and a
 //! missing program is refused by tensor before any weight is loaded.
-use cuteafd_ffi::dense_trellis::{validate_fitq_abi, validate_package_a8, validate_package_geometry_bits, TrellisDType};
+use cuteafd_ffi::dense_trellis::{package_a8_stack, validate_fitq_abi, validate_package_a8, validate_package_a8_decode_striped,
+    validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS};
 use anyhow::anyhow;
 use cuteafd_loader_io::formats::exl3_storage::core_width;
 use cuteafd_loader_placement::formats::fitq2::dense_codes_hint;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
-use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy};
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{self, Policy}};
 
 use super::*;
 
@@ -24,6 +25,23 @@ impl DenseRows {
     }
 }
 
+/// What the core runs its activations in, by phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DenseModes {
+    pub prefill: Policy,
+    pub decode: Policy,
+}
+
+/// The matrices that INT8 decode runs in one launch: they read the same rows and lie side by side.
+const PAIRS: [[&str; 2]; 2] = [["mlp.gate_proj", "mlp.up_proj"], ["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"]];
+
+/// Two matrices of one card that INT8 decode runs in one launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DensePair {
+    pub stems: [String; 2],
+    pub key: A8StackKey,
+}
+
 /// One card's part.
 #[derive(Debug, Clone)]
 pub struct DenseCard {
@@ -32,6 +50,8 @@ pub struct DenseCard {
     pub scratch: Option<ProjectionScratchLayout>,
     /// The most card memory that decoding one matrix takes ([`decode_buffers`]), free again after loading.
     pub load_bytes: usize,
+    /// None unless the core decodes in INT8.
+    pub pairs: Vec<DensePair>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,8 +62,7 @@ pub struct DensePrograms {
     pub host_rows: BTreeSet<String>,
     pub cards: Vec<DenseCard>,
     pub rows: DenseRows,
-    /// What the core prefills with. Decode always runs at 16 bits.
-    pub prefill: Policy,
+    pub modes: DenseModes,
     /// Every program the cards load.
     pub programs: BTreeSet<String>,
 }
@@ -73,14 +92,19 @@ impl ProgramKey {
     }
 
     /// The scratch of one matrix that stays encoded, from facts of its programs: whether it has a fused decode
-    /// program, and the scratch of the INT8 program it prefills with. At 16 bits the core keeps a partial sum of
-    /// every row it runs, so with INT8 prefill only decode rows need one.
-    pub fn scratch(&self, rows: DenseRows, fused: bool, a8: Option<usize>) -> Result<ProjectionScratchLayout> {
+    /// program, and the scratch of the INT8 programs it prefills and decodes with. At 16 bits the core keeps a partial
+    /// sum of every row it runs, so with INT8 prefill only decode rows need one.
+    pub fn scratch(&self, rows: DenseRows, fused: bool, a8: Option<usize>, a8_decode: Option<usize>) -> Result<ProjectionScratchLayout> {
         let Self { width, codebook, input, output, .. } = *self;
-        match a8 {
-            Some(bytes) => ProjectionScratchLayout::for_a8_prefill_exact_decode(input, output, rows.decode, rows.most(),
-                fused, codebook, width, bytes),
-            None => ProjectionScratchLayout::for_exact_core(input, output, rows.most(), fused, codebook, width),
+        match (a8, a8_decode) {
+            (Some(prefill), Some(decode)) => ProjectionScratchLayout::for_a8_prefill_a8_decode(input, output, rows.decode,
+                rows.most(), fused, codebook, width, prefill, decode),
+            (Some(prefill), None) => ProjectionScratchLayout::for_a8_prefill_exact_decode(input, output, rows.decode,
+                rows.most(), fused, codebook, width, prefill),
+            (None, decode) => {
+                let exact = ProjectionScratchLayout::for_exact_core(input, output, rows.most(), fused, codebook, width)?;
+                match decode { Some(bytes) => exact.with_a8_decode(bytes), None => Ok(exact) }
+            }
         }
     }
 
@@ -105,13 +129,16 @@ pub fn decode_buffers(source: &DenseProjectionStaging) -> [usize; 5] {
 impl DensePrograms {
     /// `programs` is the installed `PROGRAMS.json`, `modes` those of `weight_layout::target_arenas`.
     pub fn resolve(catalog: &Catalog, manifest: &Manifest, programs: &serde_json::Value, modes: &[LayerMode],
-        gpus: usize, rows: DenseRows, prefill: Policy) -> Result<Self> {
+        gpus: usize, rows: DenseRows, runs: DenseModes) -> Result<Self> {
         ensure!(rows.prefill > 0 && rows.decode > 0, "Hy4-flash needs prefill and decode rows");
         validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         let mut names = BTreeSet::new();
         // The scratch of each program that was found; a refusal names the first tensor that needs one that was not.
         let mut found = BTreeMap::<(ProgramKey, bool), Option<ProjectionScratchLayout>>::new();
         let mut refusals = Vec::new();
+        // INT8 decode programs this launch needs: those that were found, and those the build does not list at all.
+        let (mut int8, mut absent) = (0, 0);
+        let mut refused_pairs = BTreeSet::new();
         let mut cards = Vec::new();
         for gpu in 0..gpus {
             let staging = catalog.dense_rank(manifest, modes, gpus, gpu)?;
@@ -124,14 +151,16 @@ impl DensePrograms {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let result = if decoded { decode_program(&key, programs) } else {
-                            core_programs(&key, programs, rows, prefill)
+                            core_programs(&key, programs, rows, runs)
                         };
                         entry.insert(match result {
                             Ok((layout, used)) => {
+                                int8 += usize::from(!decoded && runs.decode.dense());
                                 names.extend(used);
                                 Some(layout)
                             }
                             Err(error) => {
+                                absent += usize::from(error.is::<NoInt8Program>());
                                 refusals.push(Refusal { tensor: source.record_name.clone(), reason: format!("{error:#}") });
                                 None
                             }
@@ -148,23 +177,70 @@ impl DensePrograms {
                     scratch = Some(layout.clone());
                 }
             }
-            cards.push(DenseCard { staging, scratch, load_bytes });
+            let pairs = if runs.decode.dense() { pairs(&staging) } else { Vec::new() };
+            for DensePair { stems: [stem, _], key } in &pairs {
+                let bundle = package_a8_stack(programs, key, rows.decode.min(FITQ_A8_DECODE_MAX_ROWS));
+                let listed = !matches!(bundle, Ok(None));
+                let error = match bundle {
+                    Ok(Some(bundle)) => {
+                        int8 += 1;
+                        if refusals.is_empty() {
+                            let scratch = scratch.as_mut().context("a pair of matrices without scratch")?;
+                            scratch.cover_joined_a8_decode_stack(rows.decode, key.output(), bundle.scratch)?;
+                            names.extend(bundle.programs);
+                        }
+                        continue;
+                    }
+                    Ok(None) => anyhow!("it is not in the package"),
+                    Err(error) => error.into(),
+                };
+                // The same pair of every layer is refused once.
+                if refused_pairs.insert(key.clone()) {
+                    absent += usize::from(!listed);
+                    refusals.push(Refusal { tensor: format!("{stem}.weight"), reason: format!(
+                        "no usable INT8 decode program for {} K{} N{:?} in one launch: {error:#}", key.codebook(), key.input(), key.widths()) });
+                }
+            }
+            cards.push(DenseCard { staging, scratch, load_bytes, pairs });
         }
         refuse(&refusals, "cannot run on the installed programs").map_err(|error| {
             let markers = catalog.core.values().chain(catalog.decoded.values()).map(|matrix| matrix.bits);
             match dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers) {
                 Some(hint) => anyhow!("{error}. {hint}"),
+                // Only a build without any of them is a reason for `auto` to take 16 bits. One with a part of them is broken.
+                None if absent == refusals.len() && int8 == 0 => fitq_decode::NoInt8(format!("{error}. A build with hy4f in \
+                    CUTEAFD_FITQ_A8_DECODE has them")).into(),
+                None if absent > 0 && int8 > 0 => anyhow!("{error}. This build has only some of the INT8 decode programs that this launch \
+                    needs. A build with hy4f in CUTEAFD_FITQ_A8_DECODE has all of them; {}=exact decodes at 16 bits", fitq_decode::KEY),
                 None => error,
             }
         })?;
         let host_rows = catalog.roles.iter().filter(|(_, role)| **role == Role::HostRows)
             .map(|(name, _)| name.clone()).collect();
-        Ok(Self { core: catalog.core.clone(), host_rows, cards, rows, prefill, programs: names })
+        Ok(Self { core: catalog.core.clone(), host_rows, cards, rows, modes: runs, programs: names })
     }
 }
 
-/// A matrix that stays encoded: the 16-bit programs of its steps and, for INT8 prefill, its INT8 program.
-fn core_programs(key: &ProgramKey, programs: &serde_json::Value, rows: DenseRows, prefill: Policy)
+/// The installed programs have none for INT8 decode of a shape and code that they run at 16 bits.
+#[derive(Debug, thiserror::Error)]
+#[error("no INT8 decode program for {0}")]
+struct NoInt8Program(ProgramKey);
+
+/// The [`PAIRS`] of a card with one code and one record of input signs. The others run one after the other.
+fn pairs(staging: &DenseRank) -> Vec<DensePair> {
+    let by_stem: BTreeMap<_, _> = staging.native.iter().map(|source| (source.stem.as_str(), source)).collect();
+    staging.native.iter().filter_map(|first| {
+        let (prefix, up) = PAIRS.iter().find_map(|[gate, up]| Some((first.stem.strip_suffix(gate)?, up)))?;
+        let second = by_stem.get(format!("{prefix}{up}").as_str())?;
+        let (one, two) = (ProgramKey::new(first), ProgramKey::new(second));
+        if one != two || one.side != 1 || first.sign_in_record != second.sign_in_record { return None; }
+        let key = A8StackKey::new(one.input, vec![one.output, two.output], one.width, one.codebook)?;
+        Some(DensePair { stems: [first.stem.clone(), second.stem.clone()], key })
+    }).collect()
+}
+
+/// A matrix that stays encoded: the 16-bit programs of its steps and, for INT8 prefill and decode, its INT8 programs.
+fn core_programs(key: &ProgramKey, programs: &serde_json::Value, rows: DenseRows, runs: DenseModes)
     -> Result<(ProjectionScratchLayout, Vec<String>)> {
     let ProgramKey { width, codebook, input, output, side } = *key;
     let mut names = validate_package_geometry_bits(programs, input, output, side, width, codebook, rows.most(),
@@ -172,14 +248,22 @@ fn core_programs(key: &ProgramKey, programs: &serde_json::Value, rows: DenseRows
     // The three programs of the 16-bit chain, then the fused decode program if there is one.
     let fused = names.len() == 4;
     let mut a8 = None;
-    if prefill.dense() {
+    if runs.prefill.dense() {
         let bundle = validate_package_a8(programs, input, output, side, width, codebook, rows.most())
             .with_context(|| format!("no usable INT8 prefill program for {key}"))?
             .with_context(|| format!("no INT8 prefill program for {key}; {}=exact prefills at 16 bits", fitq_prefill::KEY))?;
         names.extend(bundle.programs);
         a8 = Some(bundle.scratch);
     }
-    Ok((key.scratch(rows, fused, a8)?, names))
+    let mut a8_decode = None;
+    if runs.decode.dense() {
+        let bundle = validate_package_a8_decode_striped(programs, input, output, side, width, codebook, rows.decode)
+            .with_context(|| format!("no usable INT8 decode program for {key}"))?
+            .ok_or(NoInt8Program(*key))?;
+        names.extend(bundle.programs);
+        a8_decode = Some(bundle.scratch);
+    }
+    Ok((key.scratch(rows, fused, a8, a8_decode)?, names))
 }
 
 /// A matrix decoded while loading: its 16-bit programs, for one row per input.
