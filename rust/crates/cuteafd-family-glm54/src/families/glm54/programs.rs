@@ -1,0 +1,149 @@
+//! The manifest's names for the launches of a [`Schedule`], and the scalars each one takes.
+use super::schedule::{Buf, Kernel, Op, Schedule, Shape, Value};
+use anyhow::{ensure, Context, Result};
+use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
+use cuteafd_loader_glm54::families::glm54::GlmLoopConfig;
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+
+/// Which export of a program runs. It belongs to a deployment, never to a step: plain and speculative decoding must
+/// give the same bits, so the number of rows chooses nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// `capacity` is 64, or 128 if the deployment decodes more than 64 rows at a time.
+    Decode { capacity: usize },
+    Prefill,
+}
+
+impl Route {
+    pub fn decode(decode_rows: usize) -> Result<Self> {
+        ensure!((1..=128).contains(&decode_rows), "GLM-5.4 decodes 1 to 128 rows at a time, not {decode_rows}");
+        Ok(Self::Decode { capacity: if decode_rows > 64 { 128 } else { 64 } })
+    }
+
+    fn capacity(self) -> usize { match self { Self::Decode { capacity } => capacity, Self::Prefill => 4096 } }
+    fn mode(self) -> &'static str { match self { Self::Decode { .. } => "decode", Self::Prefill => "prefill" } }
+}
+
+/// The name of `kernel` on one GPU.
+pub fn name(cfg: &GlmLoopConfig, kernel: Kernel, route: Route) -> String {
+    let (m, mode, kv) = (route.capacity(), route.mode(), cfg.kv_cache.fp8_base_program_suffix(true));
+    match kernel {
+        Kernel::RopeRows => "glm54_mrope_rows".into(),
+        Kernel::Norm => "glm54_norm".into(),
+        Kernel::LoopBoundary => "glm54_loop_boundary".into(),
+        Kernel::LoopIndices => "glm54_loop_indices".into(),
+        Kernel::RankPack => format!("glm54_stage_rank_pack{kv}_m{m}"),
+        Kernel::Absorb => format!("glm54_stage_absorb_bf16_m{m}"),
+        Kernel::QueryRope => format!("glm54_stage_query_rope_m{m}"),
+        Kernel::IndexPost => format!("glm54_stage_index_post_m{m}"),
+        Kernel::IndexTopk => format!("glm54_index_topk_{mode}_m{m}"),
+        Kernel::Attention => format!("glm54_sparse_mla_{mode}{kv}_m{m}"),
+        Kernel::LoopAttention => format!("glm54_loop_sparse_mla_{mode}{kv}_m{m}"),
+        Kernel::Values => format!("glm54_stage_values_bf16_m{m}"),
+        Kernel::SwigluDense => format!("glm54_stage_swiglu_i{}", cfg.dense_intermediate),
+        Kernel::SwigluShared => format!("glm54_stage_swiglu_i{}", cfg.moe_intermediate * cfg.shared_experts),
+        Kernel::RouterScores if m == 128 => "glm54_router_scores_m128".into(),
+        Kernel::RouterScores => "glm54_router_scores".into(),
+    }
+}
+
+/// The scalars of one launch. `plan_rows` belongs to the decode attention alone; its prefill export has none.
+pub fn scalars(values: &[Value], shape: &Shape, route: Route) -> Result<Vec<Scalar>> {
+    let int = |n: usize| i32::try_from(n).map(Scalar::I32).context("GLM-5.4 launch scalar past 32 bits");
+    values.iter().filter(|value| !(route == Route::Prefill && **value == Value::PlanRows)).map(|value| match *value {
+        Value::Rows => int(shape.rows),
+        Value::PlanRows => int(route.capacity()),
+        Value::TableWidth => int(shape.history.width),
+        Value::TableStride => int(shape.history.stride),
+        Value::WindowWidth => int(shape.window.width),
+        Value::WindowStride => int(shape.window.stride),
+        Value::Fixed(value) => Ok(Scalar::I32(value)),
+    }).collect()
+}
+
+/// The programs of one route, bound with the operands the schedule gives them.
+pub struct Bound<'a> {
+    route: Route,
+    programs: BTreeMap<Kernel, BoundProgram<'a>>,
+}
+
+impl<'a> Bound<'a> {
+    pub fn new(programs: &Programs<'a>, cfg: &GlmLoopConfig, schedule: &Schedule, route: Route) -> Result<Self> {
+        let mut bound = BTreeMap::new();
+        for op in &schedule.ops {
+            let Op::Program { kernel, pointers, .. } = op else { continue };
+            if bound.contains_key(kernel) { continue; }
+            let name = name(cfg, *kernel, route);
+            let operands = pointers.iter().map(|&(operand, _)| operand).collect::<Vec<_>>();
+            // Refuses a manifest whose operands have another order.
+            bound.insert(*kernel, programs.bound(&name, &operands).with_context(|| format!("binding {name}"))?);
+        }
+        Ok(Self { route, programs: bound })
+    }
+
+    /// Bytes the largest launch takes as `scratch`, from the programs' own metadata.
+    pub fn scratch_bytes(&self) -> u64 {
+        self.programs.values().flat_map(|program| program.spec().scratch.values().copied()).max().unwrap_or(0)
+    }
+
+    /// # Safety
+    /// `address` gives live memory of the extents the program documents for `shape.rows` rows, on the device the
+    /// programs were bound on, and it stays valid until `stream` has passed this launch.
+    pub unsafe fn launch(&self, op: &Op, shape: &Shape, address: impl Fn(Buf) -> Result<*mut c_void>,
+        stream: *mut c_void) -> Result<()> {
+        let Op::Program { kernel, pointers, scalars: values } = op else { anyhow::bail!("{op:?} is no program") };
+        let program = self.programs.get(kernel).with_context(|| format!("GLM-5.4 {kernel:?} is not bound"))?;
+        ensure!((1..=self.route.capacity()).contains(&shape.rows), "{} takes up to {} rows, not {}",
+            program.spec().name, self.route.capacity(), shape.rows);
+        let pointers = pointers.iter().map(|&(_, buf)| address(buf)).collect::<Result<Vec<_>>>()?;
+        // SAFETY: the caller's contract.
+        unsafe { program.launch(&pointers, &scalars(values, shape, self.route)?, stream) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::glm54::schedule::Table;
+    use cuteafd_loader_glm54::families::glm54::{testing, LayerPlan};
+
+    fn cfg() -> GlmLoopConfig { GlmLoopConfig::from_hf(&testing::config()).unwrap() }
+
+    #[test]
+    fn the_row_count_of_a_step_chooses_no_program() {
+        assert_eq!(Route::decode(1).unwrap(), Route::decode(64).unwrap());
+        assert_eq!(Route::decode(65).unwrap(), Route::decode(128).unwrap());
+        assert!(Route::decode(0).is_err() && Route::decode(129).is_err());
+        let route = Route::decode(64).unwrap();
+        let table = Table { offset: 0, width: 64, stride: 64 };
+        let plan = |rows| format!("{:?}", scalars(&[Value::PlanRows], &Shape { first: 0, rows, history: table, window: table }, route).unwrap());
+        assert_eq!(plan(1), plan(64));
+    }
+
+    #[test]
+    fn both_routes_name_every_program_once() {
+        let cfg = cfg();
+        let schedule = Schedule::new(&cfg, &LayerPlan::new(&cfg), &[]);
+        for (route, attention) in [(Route::decode(64).unwrap(), "glm54_loop_sparse_mla_decode_m64"),
+            (Route::decode(128).unwrap(), "glm54_loop_sparse_mla_decode_m128"), (Route::Prefill, "glm54_loop_sparse_mla_prefill_m4096")] {
+            let names = schedule.ops.iter().filter_map(|op| match op { Op::Program { kernel, .. } => Some((*kernel, name(&cfg, *kernel, route))), _ => None })
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(names[&Kernel::LoopAttention], attention);
+            assert_eq!(names.values().collect::<std::collections::BTreeSet<_>>().len(), names.len());
+        }
+    }
+
+    #[test]
+    fn scalars_follow_the_shape() {
+        let cfg = cfg();
+        let schedule = Schedule::new(&cfg, &LayerPlan::new(&cfg), &[]);
+        let shape = Shape { first: 0, rows: 7, history: Table { offset: 0, width: 3, stride: 0 }, window: Table { offset: 0, width: 5, stride: 0 } };
+        let of = |wanted: Kernel, route| schedule.ops.iter().find_map(|op| match op {
+            Op::Program { kernel, scalars: values, .. } if *kernel == wanted => Some(format!("{:?}", scalars(values, &shape, route).unwrap())), _ => None }).unwrap();
+        assert_eq!(of(Kernel::IndexTopk, Route::Prefill), "[I32(7), I32(3), I32(0)]");
+        assert_eq!(of(Kernel::LoopIndices, Route::Prefill), "[I32(7), I32(5), I32(0)]");
+        assert_eq!(of(Kernel::LoopAttention, Route::Prefill), "[I32(7)]");
+        assert_eq!(of(Kernel::LoopAttention, Route::decode(64).unwrap()), "[I32(7), I32(64)]");
+    }
+}
