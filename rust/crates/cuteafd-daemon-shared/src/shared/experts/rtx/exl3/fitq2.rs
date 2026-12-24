@@ -427,6 +427,26 @@ impl<'a> Exl3Tp2Weights<'a> {
 #[doc(hidden)]
 pub mod fixture {
     use super::*;
+    pub fn write_rtx_decode(root: &Path) -> Result<()> {
+        let base: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("m1/v41_exl3.json"))?)?;
+        for cap in [1u64, 16, 64] {
+            let mut doc = base.clone();
+            doc["capacity"] = cap.into();
+            for name in ["fc2", "output"] {
+                doc["buffers"][name]["bytes"] =
+                    (base["buffers"][name]["bytes"].as_u64().unwrap() * cap).into();
+            }
+            doc["activations"] = "a8".into();
+            doc["a8_decode"] = true.into();
+            doc.as_object_mut().unwrap().remove("route_block");
+            let dir = root.join(format!("m{cap}-a8-decode"));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
+        }
+        Ok(())
+    }
+
     pub fn write_rtx_package(
         root: &Path,
         geometry: ExpertGeometry,
@@ -988,22 +1008,7 @@ mod tests {
             let tmp = tempfile::tempdir()?;
             write_rtx_package(tmp.path(), geom, tp, bits, order, [12, 0], "fp32", false)?;
             assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, int8, order).is_err());
-            let base: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(tmp.path().join("m1/v41_exl3.json"))?)?;
-            for cap in [1u64, 16, 64] {
-                let mut doc = base.clone();
-                doc["capacity"] = cap.into();
-                for name in ["fc2", "output"] {
-                    doc["buffers"][name]["bytes"] =
-                        (base["buffers"][name]["bytes"].as_u64().unwrap() * cap).into();
-                }
-                doc["activations"] = "a8".into();
-                doc["a8_decode"] = true.into();
-                doc.as_object_mut().unwrap().remove("route_block");
-                let dir = tmp.path().join(format!("m{cap}-a8-decode"));
-                std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
-            }
+            fixture::write_rtx_decode(tmp.path())?;
             let exact_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, Policy::Exact, order)?;
             let int8_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, int8, order)?;
             assert_eq!(int8_64[1], exact_64[1]);

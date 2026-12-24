@@ -233,6 +233,13 @@ pub struct DeviceWeightArenaSink<'a> {
     coverage: BTreeMap<String, ViewCoverage>,
 }
 
+/// A named arena view whose entire extent has been initialized by the sink.
+/// This is a reference to the same backing allocation, with no new device storage.
+pub struct StagedView<'a> {
+    pub(crate) name: String,
+    pub(crate) owner: Allocation<'a>,
+}
+
 impl<'a> DeviceWeightArenaSink<'a> {
     pub fn new(device: Device<'a>, arena: &DeviceWeightArena<'a>) -> Result<Self> {
         let mut views = BTreeMap::new();
@@ -252,6 +259,17 @@ impl<'a> DeviceWeightArenaSink<'a> {
             views,
             coverage: BTreeMap::new(),
         })
+    }
+
+    pub fn staged_view(&self, arena: &DeviceWeightArena<'a>, name: &str) -> Result<StagedView<'a>> {
+        let source = self.views.get(name).with_context(|| format!("missing staged view {name}"))?;
+        let bytes = source.buffer.bytes;
+        ensure!(bytes > 0 && self.coverage.get(name).is_some_and(|c| c.is_complete(bytes)),
+            "{name}: incomplete FITQ device view");
+        let owner = arena.view(name, bytes)?;
+        ensure!(owner.buffer.ptr == source.buffer.ptr && owner.device.id == self.device.id
+            && std::ptr::eq(owner.device.library, self.device.library), "{name}: wrong FITQ arena");
+        Ok(StagedView { name: name.into(), owner })
     }
 
     fn slice_view(&self, view_name: &str, offset: usize, len: usize) -> Result<CuteafdDeviceBuffer> {

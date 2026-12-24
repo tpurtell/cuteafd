@@ -461,6 +461,24 @@ fn glm_flash_vision_shape(stem: &str) -> Option<Vec<usize>> {
         (tensor.strip_suffix(".weight") == Some(name)).then_some(shape))
 }
 
+/// Index the BF16 tower by logical name, retaining the physical shard and
+/// tensor key for the vision reader. FITQ role filters see only physical keys.
+pub fn glm_flash_vision_headers(checkpoint: &Checkpoint)
+    -> Result<std::collections::BTreeMap<&str, (&str, &cuteafd_loader_io::SafetensorsTensorMetadata)>, String> {
+    if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
+        return manifest.records.iter().filter(|(name, _)| name.starts_with("model.visual."))
+            .map(|(name, record)| {
+                if record.kind != cuteafd_loader_io::formats::fitq2::Kind::Exact {
+                    return Err(format!("{name} needs an exact BF16 tower tensor"));
+                }
+                let data = record.parts.get("data").ok_or_else(|| format!("{name} missing exact data"))?;
+                Ok((name.as_str(), (record.shard.as_str(), data)))
+            }).collect();
+    }
+    Ok(checkpoint.tensors.iter().filter(|t| t.meta.name.starts_with("model.visual."))
+        .map(|t| (t.meta.name.as_str(), (t.shard.as_str(), &t.meta))).collect())
+}
+
 pub fn glm_flash_vision_resident_weights(checkpoint: &Checkpoint) -> Result<u64, String> {
     let config = &checkpoint.config;
     let v = &config["vision_config"];
@@ -475,13 +493,13 @@ pub fn glm_flash_vision_resident_weights(checkpoint: &Checkpoint) -> Result<u64,
         || v.get("rope_parameters").is_some_and(|rope| rope["rope_type"] != "axial" || rope["rope_theta"].as_f64() != Some(10000.0)) {
         return Err("GLM Flash vision/LM geometry is not supported by the resident tower".into());
     }
-    let tensors: std::collections::BTreeMap<_, _> = checkpoint.tensors.iter()
-        .filter_map(|t| t.meta.name.strip_prefix("model.visual.").map(|name| (name, &t.meta))).collect();
+    let tensors = glm_flash_vision_headers(checkpoint)?;
     let expected = glm_flash_vision_tensors();
     if tensors.len() != expected.len() { return Err(format!("GLM resident tower needs {} tensors, found {}", expected.len(), tensors.len())); }
     let mut bytes = 0;
     for (name, shape) in expected {
-        let tensor = tensors.get(name.as_str()).ok_or_else(|| format!("missing model.visual.{name}"))?;
+        let (_, tensor) = tensors.get(format!("model.visual.{name}").as_str())
+            .ok_or_else(|| format!("missing model.visual.{name}"))?;
         if tensor.dtype != cuteafd_core::DType::Bf16 || tensor.shape != shape
             || tensor.byte_length != (shape.iter().product::<usize>() * 2) as u64 {
             return Err(format!("model.visual.{name} needs BF16 {shape:?}"));

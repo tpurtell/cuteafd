@@ -220,7 +220,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 attention.mode, attention.first_owner as usize).map_err(anyhow::Error::msg)? };
         let host_embedding = options.host_embedding || (options.rtx_bytes[0] <= 32 * GIB && !options.force_gpu_embedding);
         if host_embedding {
-            checkpoint.require_untied_embedding("model.language_model.embed_tokens.weight")?;
+            resident::require_host_embedding(checkpoint)?;
             resident[0].embedding = 0;
             notes.push("embedding placement: host (single pinned mapped copy)".into());
         }
@@ -446,9 +446,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let quota = if options.prefix_entries("glm5_flash") == 0 || options.host_cache_bytes == Some(0) { 0 }
             else { geometry.resolve(options.host_cache_bytes, context, sequences, host.0, geometry.chunk_bytes())
                 .context("invalid Flash host prefix geometry")? };
-        let embedding = if host_embedding { checkpoint.tensors.iter()
-            .filter(|t| t.meta.name == "model.language_model.embed_tokens.weight")
-            .map(|t| t.meta.byte_length).sum() } else { 0 };
+        let embedding = if host_embedding { resident::embedding_bytes(checkpoint, &cfg)? } else { 0 };
         use cuteafd_loader_plan::{plan::encoder, plan::encoder::EncoderGpuBudget, plan::encoder::EncoderHardware, plan::encoder::EncoderKind, plan::encoder::EncoderPlacement, plan::encoder::EncoderRequest, plan::encoder::EncoderSparkBudget};
         let towers = glm_flash_towers(report, checkpoint);
         let (weights, scratch) = match towers.vision {

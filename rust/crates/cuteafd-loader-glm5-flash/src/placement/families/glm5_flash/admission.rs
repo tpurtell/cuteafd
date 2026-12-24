@@ -280,6 +280,19 @@ impl ProcessOwners {
 
 pub fn host_geometry(i: &GlmfInputs<'_>) -> Result<cuteafd_core::prefix::HostCacheGeometry, p::Refusal> {
     let geometry = facts(i).map_err(invalid)?.geometry;
+    host_cache_rows(i, &geometry)
+}
+
+/// The FITQ reader constructs the resident and routed inventories inside admission.
+/// Prefix demand must be known before then and depends only on cache geometry.
+pub fn host_geometry_before_weights(i: &GlmfInputs<'_>) -> Result<cuteafd_core::prefix::HostCacheGeometry, p::Refusal> {
+    let geometry = cache::glm_flash_placed_cache_geometry_rows(i.cfg, i.layers, i.gpus.len(), i.index,
+        i.kda_state_bytes, i.decode_rows, i.attention.mode, i.attention.first_owner as usize).map_err(invalid)?;
+    host_cache_rows(i, &geometry)
+}
+
+fn host_cache_rows(i: &GlmfInputs<'_>, geometry: &cuteafd_loader_placement::serving_capacity::FamilyCacheGeometry)
+    -> Result<cuteafd_core::prefix::HostCacheGeometry, p::Refusal> {
     let ranks = if matches!(i.attention.mode, AttentionPlacement::Heads | AttentionPlacement::Context) {
         &geometry.ranks[..1]
     } else { &geometry.ranks[..] };
