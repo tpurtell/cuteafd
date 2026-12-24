@@ -7,7 +7,7 @@ use crate::shared::{decode_graph::{self, device::{Basis, Cycle, EventCycles, Pre
     memory::device::Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::placement::graph_reserve::Resolved;
-use std::{cell::RefCell, collections::HashSet, ffi::c_void, ops::Range};
+use std::{cell::{Cell, RefCell}, collections::HashSet, ffi::c_void, ops::Range};
 
 const SITE: &str = "glm54.decode";
 
@@ -89,11 +89,12 @@ pub struct Graphs<'a> {
     banks: Vec<Bank<'a>>,
     cycles: RefCell<EventCycles<'a>>,
     /// Sections that ran as a graph from before, as one recorded for them, and without one.
-    #[cfg(test)]
-    pub ran: std::cell::Cell<[usize; 3]>,
+    pub ran: Cell<[usize; 3]>,
+    /// Decode steps run without graphs for now, so that the golden check can compare both.
+    pub paused: Cell<bool>,
     /// The mistake of a graph that outlives the width of its page table: every step takes that of a table with so many columns.
     #[cfg(test)]
-    pub narrow: std::cell::Cell<Option<usize>>,
+    pub narrow: Cell<Option<usize>>,
 }
 
 impl<'a> Graphs<'a> {
@@ -103,8 +104,8 @@ impl<'a> Graphs<'a> {
         let owners = streams.clone().map(|stream| (stream.device.id, stream.raw)).collect::<Vec<_>>();
         let library = streams.clone().next().context("graphs without a GPU")?.device.library;
         Ok(Self { sections: sections(list), banks, cycles: RefCell::new(EventCycles::new(library, &owners)?),
-            #[cfg(test)]
             ran: Default::default(),
+            paused: Default::default(),
             #[cfg(test)]
             narrow: Default::default() })
     }
@@ -137,15 +138,11 @@ impl<'a> Graphs<'a> {
         let key = Key { columns: key.columns.min(self.narrow.get().unwrap_or(usize::MAX)), ..key };
         stream.device.run(|| {
             let found = bank.graphs.borrow_mut().cached_launch(&key).map(|graph| graph.raw);
-            #[cfg(test)]
             let old = found.is_some();
             let made = found.map_or_else(|| bank.record(stream, key, &mut launches), |raw| Ok(Some(raw)))?;
-            #[cfg(test)]
-            {
-                let mut ran = self.ran.get();
-                ran[if old { 0 } else if made.is_some() { 1 } else { 2 }] += 1;
-                self.ran.set(ran);
-            }
+            let mut ran = self.ran.get();
+            ran[if old { 0 } else if made.is_some() { 1 } else { 2 }] += 1;
+            self.ran.set(ran);
             let Some(raw) = made else { return launches() };
             // SAFETY: as for the recording; the bank or the driver keeps the graph until its launch has passed.
             unsafe { decode_graph::launch(stream.device.library, raw, stream.raw, bank.graphs.borrow().launch_tally()) }

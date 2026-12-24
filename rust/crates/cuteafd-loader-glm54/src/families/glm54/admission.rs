@@ -126,6 +126,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         geometry.resolve(request.host_cache_bytes, context.maximum, shape.sequences as u64, host_total, geometry.chunk_bytes())
             .context("the host prefix cache of GLM-5.4 does not fit its quota")?
     };
+    // Pages and snapshots each take whole chunks, so a smaller cache would start and never store anything.
+    ensure!(quota == 0 || geometry.conversations(quota, 1, geometry.chunk_bytes()) > 0, "a host prefix cache of {} MiB can store nothing for \
+        GLM-5.4; set HOST_CACHE_BYTES to at least {} MiB, or to 0 to turn it off", quota >> 20, 2 * geometry.chunk_bytes() >> 20);
 
     let programs = launch.program_set();
     let (mut budgets, mut code) = (Vec::new(), Vec::new());

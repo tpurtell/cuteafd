@@ -186,10 +186,10 @@ impl<'a> Bms<'a> {
     /// By the names of the plan. The pinned copies of `lists` and tables are asked for with `pinned`.
     pub fn owners(&self, gpu: usize, pinned: impl Fn(String, Buffer) -> Result<Owner>) -> Result<Vec<Owner>> {
         let id = |name: &str| format!("glm54.bms.{gpu}.{}", name.replace(' ', "_"));
-        let mut out = vec![Owner::device(id(KV_BMS_STAGING_OWNER), gpu, self.open.rows.buffer),
-            Owner::device(id(KV_BMS_LAUNCH_ROWS_OWNER), gpu, self.launch_rows.buffer), Owner::device(id(KV_BMS_STAGING_SLOTS_OWNER), gpu, self.slots.buffer)];
+        let mut out = vec![Owner::device(id(KV_BMS_STAGING_OWNER), self.open.rows.buffer),
+            Owner::device(id(KV_BMS_LAUNCH_ROWS_OWNER), self.launch_rows.buffer), Owner::device(id(KV_BMS_STAGING_SLOTS_OWNER), self.slots.buffer)];
         for (name, list) in ["seal.history", "seal.window"].into_iter().zip(&self.lists) {
-            out.push(Owner::device(id(name), gpu, list.buffer));
+            out.push(Owner::device(id(name), list.buffer));
             out.push(pinned(id(&format!("{name}.upload")), list.buffer)?);
         }
         for (name, decode) in [("slots.decode.upload", true), ("slots.prefill.upload", false)] { out.push(pinned(id(name), self.slots(decode)?)?); }

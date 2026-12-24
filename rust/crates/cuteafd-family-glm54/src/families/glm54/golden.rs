@@ -112,7 +112,7 @@ impl<'a> Mounted<'_, 'a> {
         let backend = self.backend;
         let pool = self.cache()?.0.pool();
         let logits = match route {
-            Route::Eager => backend.score_device(s, pool)?,
+            Route::Eager => backend.eagerly(|| backend.score_device(s, pool))?,
             Route::Served => {
                 let logits = backend.verify_device(s, false, pool)?;
                 // The rows become part of the sequences the way the scheduler does it.
@@ -173,7 +173,7 @@ impl Runner for Mounted<'_, '_> {
         Ok(out)
     }
 
-    fn replayed(&self) -> u64 { 0 }
+    fn replayed(&self) -> u64 { self.backend.replayed() }
 
     fn state(&mut self, s: &Placement) -> Result<Vec<Part>> {
         let backend = self.backend;

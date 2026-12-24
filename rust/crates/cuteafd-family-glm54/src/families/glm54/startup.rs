@@ -3,7 +3,7 @@
 //! [`Planned`] is the one place that decides. It opens the same launch and gathers the same facts as `cuteafd plan --layout`,
 //! and everything that is built afterwards takes its sizes, formats and activations from it, never from the options.
 use super::{
-    backend::{Backend, Sizes},
+    backend::{Backend, Memory, Sizes},
     draft::{Drafter, Target},
     engine::Engine,
     experts,
@@ -284,7 +284,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     memory_report::release_load_staging(&library)?;
     if args.decode_graphs { engine.record_graphs(&planned.inputs.graph_reserve)?; }
     let window = engine.window_pool(sizes.slots)?;
-    let backend = Backend::new(engine, host, window, images, sizes, args.prefill_packing);
+    let backend = Backend::new(engine, host, window, images, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
     library.cuda_set_device(ids[0])?;
     run(Runtime { planned: &planned, backend, media, preparer, health, check_usage: &|| memory_report::ready::check_usage(&library, &ids, solved) })
 }

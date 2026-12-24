@@ -977,7 +977,7 @@ reserve. The K4 MC checkpoint does not fit either zero-Spark RTX layout.
 ### GLM-5.4 Serving
 
 GLM-5.4 (`glm54`, `glm_loop`) runs from FITQ 2.0 packages with `./run.sh --wip SLOT` or `cuteafd serve-glm54`, on 1 or 2
-RTX PRO 6000 with 2 or 4 Sparks. It has not been served on hardware yet; [its page](models/glm54.md) says what has been tested,
+RTX PRO 6000 with 2 or 4 Sparks. So far it has run on hardware only with a package without weights; [its page](models/glm54.md) says what has been tested,
 which layouts fit and why. These settings differ from the shared ones or have a limit:
 
 | Setting | Default | Accepted |

@@ -4114,7 +4114,10 @@ mod fitq2_service_tests {
             }
             let plain = host::sum(Bf16, of(layer, Bf16), hidden);
             let largest = of(layer, Bf16).iter().flat_map(|reply| host::decode(Bf16, reply, hidden)).fold(0f32, |most, v| most.max(v.abs()));
-            println!("{world} Sparks, layer {layer}, bf16: error {:.5}, largest value of a reply {largest}", error(&plain, &want));
+            let off = error(&plain, &want);
+            println!("{world} Sparks, layer {layer}, bf16: error {off:.5}, largest value of a reply {largest}");
+            // What follows compares with the BF16 replies, so a mistake in all three formats shows only here.
+            if off > live::LIMIT { wrong.push(format!("layer {layer}, bf16: {off:.5} from the reference")); }
             for (format, added_limit) in [(Fp8, live::FP8_REPLY_LIMIT), (Nvfp4, live::NVFP4_REPLY_LIMIT)] {
                 let sum = host::sum(format, of(layer, format), hidden);
                 let ideal = of(layer, Bf16).iter().map(|reply| host::encode(format, &host::decode(Bf16, reply, hidden), hidden)).collect::<Vec<_>>();
@@ -4122,7 +4125,8 @@ mod fitq2_service_tests {
                 let (added, least) = (error(&sum, &plain), error(&host::sum(format, &ideal, hidden), &plain));
                 println!("{world} Sparks, layer {layer}, {format}: error {:.5}, added to bf16 {added:.5}, by the format alone {least:.5}, \
                     limit {added_limit}; {same} of {} bytes as the host encodes them", error(&sum, &want), ideal.iter().map(Vec::len).sum::<usize>());
-                if !(added <= added_limit && added <= 1.05 * least) { wrong.push(format!("layer {layer}, {format}: {added:.5} against {least:.5}")); }
+                // The Spark compresses the BF16 sum it would have sent, so nothing but the format may be lost.
+                if &ideal != of(layer, format) || !(added <= added_limit) { wrong.push(format!("layer {layer}, {format}: {added:.5} against {least:.5}")); }
                 // What a reader can get wrong without an error.
                 let shifted = of(layer, format).iter().map(|reply| reply.chunks_exact(format.row_bytes(hidden).unwrap()).flat_map(|row| {
                     let (values, scales) = row.split_at(if format == Fp8 { hidden } else { hidden / 2 });
@@ -4141,6 +4145,20 @@ mod fitq2_service_tests {
                     println!("{world} Sparks, layer {layer}, {format}, {mistake}: {error:.5}");
                     if error <= added_limit { wrong.push(format!("layer {layer}, {format}, {mistake}: only {error:.5}")); }
                 }
+            }
+        }
+        // Zero and tiny blocks through the same programs.
+        let calls = [Bf16, Fp8, Nvfp4].map(|format| ((26, 16, true), format));
+        let replies = glm54_spark_replies(&library, &native, world, dir.path(), &layers, &Rows::faint(), &calls)?;
+        for (rank, plain) in replies[0].iter().enumerate() {
+            let values = host::decode(Bf16, plain, hidden);
+            for ((_, format), replies) in calls.iter().zip(&replies).skip(1) {
+                let (block, edge) = if *format == Fp8 { (32, 448.0 * 2f32.powi(-126) / 2.0) } else { (16, 6.0 / 512.0) };
+                let most = values.chunks_exact(block).map(|block| block.iter().fold(0f32, |most, v| most.max(v.abs()))).collect::<Vec<_>>();
+                let (zero, tiny) = (most.iter().filter(|&&v| v == 0.0).count(), most.iter().filter(|&&v| v > 0.0 && v <= edge).count());
+                let differ = host::encode(*format, &values, hidden).iter().zip(&replies[rank]).filter(|(a, b)| a != b).count();
+                println!("{world} Sparks, rank {rank}, {format}: {zero} zero and {tiny} tiny blocks of {}, {differ} bytes differ from the host's", most.len());
+                if differ > 0 || zero == 0 || tiny == 0 { wrong.push(format!("rank {rank}, {format}: zero or tiny blocks")); }
             }
         }
         ensure!(wrong.is_empty(), "{}", wrong.join("; "));

@@ -253,9 +253,9 @@ impl<'a> Weights<'a> {
     }
 
     /// The allocation behind all of them.
-    pub fn owner(&self, gpu: usize) -> Result<Owner> {
+    pub fn owner(&self) -> Result<Owner> {
         let backing = self.exact.values().find_map(Allocation::weight_backing).context("GLM-5.4's weights are in no arena")?;
-        Ok(Owner::device(backing.id, gpu, backing.buffer))
+        Ok(Owner::device(backing.id, backing.buffer))
     }
 
     pub fn embedding(&self) -> Result<&TokenEmbedding<'a>> { self.embedding.as_ref().context("GLM-5.4 has its embedding on GPU 0") }

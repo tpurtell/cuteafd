@@ -145,7 +145,7 @@ impl<'a> Host<'a> {
     /// Everything allocated for the LM head and the experts on the cards. The Sparks' link and the drafter report their own.
     pub fn owners(&self, devices: &[i32]) -> Result<Vec<Owner>> {
         let head = self.head.as_ref().and_then(|(head, _)| head.allocation_scratch()).into_iter().flat_map(|scratch| &scratch._owners)
-            .map(|(name, owner)| Owner::device(format!("glm54.head.0.scratch.{}", name.replace(' ', "_")), 0, owner.raw_buffer()));
+            .map(|(name, owner)| Owner::device(format!("glm54.head.0.scratch.{}", name.replace(' ', "_")), owner.raw_buffer()));
         let mut out = head.collect::<Vec<_>>();
         if let Some(cards) = &self.experts {
             out.extend(expert_owners(devices, self.onboard.len(), |inventory| match cards {

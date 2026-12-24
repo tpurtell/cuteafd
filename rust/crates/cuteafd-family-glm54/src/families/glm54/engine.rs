@@ -258,23 +258,23 @@ impl<'a> Engine<'a> {
             let n = gpu.rank.gpu;
             let half = gpu.half.iter().flat_map(|half| [&half.context, &half.staging]);
             out.extend(std::iter::once(&gpu.step).chain(&gpu.waves).chain(half)
-                .map(|arena| Owner::device(arena.layout().id(), n, arena.allocation().raw_buffer())));
+                .map(|arena| Owner::device(arena.layout().id(), arena.allocation().raw_buffer())));
             out.extend([("kv", &*gpu.cache.records), ("index", &*gpu.cache.keys)]
-                .map(|(name, owner)| Owner::device(format!("glm54.cache.{n}.{name}"), n, owner.raw_buffer())));
-            out.push(Owner::device(format!("glm54.scratch.{n}"), n, gpu.scratch.raw_buffer()));
-            out.push(gpu.weights.owner(n)?);
+                .map(|(name, owner)| Owner::device(format!("glm54.cache.{n}.{name}"), owner.raw_buffer())));
+            out.push(Owner::device(format!("glm54.scratch.{n}"), gpu.scratch.raw_buffer()));
+            out.push(gpu.weights.owner()?);
             out.extend(gpu.projections.owners(n));
             let pinned = |id: String, table: Buffer| {
                 let copy = gpu.stream.device.library.ordered_h2d_staging_buffer(table, gpu.stream.raw)?.with_context(|| format!("no pinned copy {id}"))?;
-                Ok(Owner { id, gpu: None, address: copy.ptr as u64, bytes: copy.bytes as u64 })
+                Ok(Owner { id, card: None, address: copy.ptr as u64, bytes: copy.bytes as u64 })
             };
             for (id, table) in &gpu.uploaded { out.push(pinned(id.clone(), *table)?); }
             if let Some(bms) = &gpu.bms { out.extend(bms.owners(n, pinned)?); }
         }
         if let Some(Exchange { attention, halves }) = &self.exchange {
-            out.extend(attention.allocation_buffers().into_iter().enumerate().map(|(n, buffer)| Owner::device(format!("glm54.context_exchange.{n}"), n, buffer)));
+            out.extend(attention.allocation_buffers().into_iter().enumerate().map(|(n, buffer)| Owner::device(format!("glm54.context_exchange.{n}"), buffer)));
             out.extend(halves.allocation_buffers().into_iter().map(|(n, name, buffer)|
-                Owner::device(format!("glm54.peer.{n}.{}", name.trim_start_matches("peer.")), n, buffer)));
+                Owner::device(format!("glm54.peer.{n}.{}", name.trim_start_matches("peer.")), buffer)));
         }
         Ok(out)
     }
@@ -402,7 +402,7 @@ impl<'a> Engine<'a> {
 
     /// Queues the launches `ops` of a step or unit, on both GPUs. A whole decode step runs as graphs, if there are any.
     pub fn run(&self, frame: &Frame, ops: Range<usize>, host: &mut dyn StepHost) -> Result<()> {
-        let Some(graphs) = self.graphs.as_ref().filter(|_| frame.route != Route::Prefill && ops == (0..self.lists.decode.ops.len()))
+        let Some(graphs) = self.graphs.as_ref().filter(|graphs| !graphs.paused.get() && frame.route != Route::Prefill && ops == (0..self.lists.decode.ops.len()))
             else { return self.eager(frame, ops, host) };
         graphs.cycle(|| {
             let mut at = ops.start;
