@@ -2294,13 +2294,34 @@ pub fn resolve_decode(
     rank_sms: &[usize],
     external_draft: Option<Fitq2ExternalDraftBank<'_>>,
 ) -> Result<(Qwen4Fitq2Topology, ProgramBankVerification, Option<String>)> {
-    let ((topology, bank), why_exact) = decode.resolve(|decode| {
-        let topology = topology.clone().with_decode(catalog, decode)?;
-        let bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, rank_sms,
-            external_draft)?;
-        Ok((topology, bank))
-    })?;
+    let ((topology, bank, ()), why_exact) = resolve_decode_and(
+        catalog, topology, manifest_path, decode, prefill, spark_reply, rank_sms, external_draft,
+        |_, _| Ok(()),
+    )?;
     Ok((topology, bank, why_exact))
+}
+
+// Keep the draft inside the same auto-decode decision as the target. A
+// missing INT8 draft export must retry both banks together in exact mode.
+#[allow(clippy::too_many_arguments)]
+fn resolve_decode_and<T>(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    manifest_path: &Path,
+    decode: fitq_decode::Request,
+    prefill: Request,
+    spark_reply: SparkReplyFormat,
+    rank_sms: &[usize],
+    external_draft: Option<Fitq2ExternalDraftBank<'_>>,
+    bind: impl Fn(&Qwen4Fitq2Topology, &mut ProgramBankVerification) -> Result<T>,
+) -> Result<((Qwen4Fitq2Topology, ProgramBankVerification, T), Option<String>)> {
+    decode.resolve(|decode| {
+        let topology = topology.clone().with_decode(catalog, decode)?;
+        let mut bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, rank_sms,
+            external_draft)?;
+        let draft = bind(&topology, &mut bank)?;
+        Ok((topology, bank, draft))
+    })
 }
 
 /// Variant of [`verify_program_bank`] that also validates an optional external DFlash2 drafter's

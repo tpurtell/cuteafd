@@ -1,24 +1,27 @@
 //! Quantized operands of the optional, whole-rank-zero Qwen4 FITQ drafter.
 //! The backbone plan must never include these records. The draft uses its own
 //! expert codes, so its own pair or slot programs, independent of the target's.
-use super::{Qwen4Config, resolve_routed_pair};
+use super::{Qwen4Config, Qwen4Fitq2Topology, resolve_routed_pair};
 use crate::families::qwen4::core::mtp_expected;
 use anyhow::{Context, Result, ensure};
-use cuteafd_core::DType;
+use cuteafd_core::{DType, ExpertGeometry, Exl3RowPolicy};
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide, exl3_contract::routed as is_routed, exl3_storage::FITQ_Q4K6,
     fitq2::Kind,
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        DenseProjectionStaging, ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging,
-        plan_dense_projection, plan_routed_layer_staging_abi,
+        DenseProjectionStaging, ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging, ResidentAccounting, RtxWorkspace,
+        plan_dense_projection, plan_routed_layer_staging_abi, resident_accounting,
     },
     plan::checkpoint::CheckpointView,
+    shared::dense_read::MountLoad,
+    serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, exl3_rtx_output_bytes, exl3_workspace_bytes_with_align},
 };
 use cuteafd_loader_placement::{plan::{checkpoint::Checkpoint, fitq_prefill::{CorePrecision, Policy}},
     serving_capacity::WeightArenaLayout};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use cuteafd_loader_plan::plan::fitq_bank::{RoutedLayout, TileOrder, package_root_beside};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::Path};
 
 /// Source descriptors for the native trellis and expert stagers. Exact norms,
 /// routers and hyper-connections are separate operands.
@@ -274,6 +277,102 @@ impl MtpNative {
             routed,
             programs,
         })
+    }
+
+    /// The mount uses mapped host input windows and a reusable FP8 quantization
+    /// table. Block conversion writes into final arena views with no device copy
+    /// of the BF16 source. Each operation drains before its window is reused.
+    pub fn mount_load(&self) -> Result<MountLoad> {
+        use cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES as TRANSFORM_BYTES;
+        use cuteafd_loader_placement::shared::dense_read::{ReadBatch, STEP_BYTES};
+        let mut load = MountLoad::default();
+        for t in &self.checkpoint().tensors {
+            let m = &t.meta;
+            let rows = if m.shape.len() == 2 { m.shape[0] } else { 1 };
+            let width = usize::try_from(m.byte_length)? / rows;
+            let stem = m.name.strip_suffix(".weight").context("MTP operand name")?;
+            let rows = if self.fp8().contains_key(stem) {
+                let n = rows.min((TRANSFORM_BYTES / width / 128).max(1) * 128);
+                ensure!(
+                    n * width <= STEP_BYTES,
+                    "MTP transform exceeds the pinned staging window"
+                );
+                let table = cuteafd_ffi::programs::fp8_load_table_bytes(n, 128)?;
+                load.pinned_tables = load.pinned_tables.max(table as u64);
+                n
+            } else {
+                rows
+            };
+            load.merge(MountLoad::read(ReadBatch::new(
+                rows, width, width, STEP_BYTES,
+            )?));
+        }
+        Ok(load)
+    }
+
+    /// The dense stager, exact reader and routed stager run one after another.
+    pub fn staging_bytes(&self) -> Result<[(&'static str, u64); 3]> {
+        use cuteafd_loader_placement::formats::fitq2::dense_batch_peak_transient_bytes;
+        Ok([
+            ("dense", dense_batch_peak_transient_bytes(self.dense())?),
+            ("reader", self.reader_bytes()?),
+            ("routed", self.routed.transient_expert_staging_bytes),
+        ])
+    }
+
+    fn reader_bytes(&self) -> Result<u64> {
+        let reader = self.mount_load()?;
+        reader.pinned_source.checked_add(reader.full_row_cache)
+            .and_then(|n| n.checked_add(reader.pinned_tables))
+            .context("MTP dense reader size overflow")
+    }
+
+    /// The core arena packs exact and trellis operands together. Charge each
+    /// matrix once, attributing the remaining views to the exact records.
+    pub(super) fn accounting(&self) -> Result<ResidentAccounting> {
+        ensure!(!self.dense.is_empty(), "expected an fq6 MTP core");
+        let mut acc = resident_accounting(&[], &self.dense, &[&self.routed])?;
+        let dense = acc.dense_matrix_bytes.total()?.checked_add(acc.dense_arena_alignment_bytes)
+            .context("MTP dense arena overflow")?;
+        acc.set_resident_exact_bytes((self.arena.bytes() as u64).checked_sub(dense)
+            .context("MTP dense operands exceed the core arena")?)?;
+        ensure!(acc.total_resident_bytes.checked_sub(self.arena.bytes() as u64)
+            == Some(self.expert_arena.bytes() as u64), "MTP arena accounting differs from the mount");
+        acc.peak_transient_staging_bytes = acc.peak_transient_staging_bytes.max(self.reader_bytes()?);
+        Ok(acc)
+    }
+
+    /// The draft is a whole, independent TP1 package even for a sharded
+    /// target. Check the programs selected for each capacity before pricing it.
+    pub fn installed_workspace(&self, manifest: &Path, topology: &Qwen4Fitq2Topology) -> Result<RtxWorkspace> {
+        let geometry = ExpertGeometry::QWEN4_MOE;
+        let package = package_root_beside(manifest, &super::package_name(self.programs.bits()))?.join("rtx-tp1");
+        let layout = RoutedLayout {
+            geometry, width: self.geometry.moe_intermediate, experts: self.geometry.experts,
+            routed: self.programs, spark: false,
+        };
+        let rows = topology.bound_rows();
+        let policy = topology.routed_programs(self.programs, Policy::Exact);
+        topology.decode.check_tiers(&self.routed.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>())?;
+        let mut order = TileOrder::default();
+        order.record(self.routed.tile_order, manifest)?;
+        layout.check_bank(&package, &topology.bound_capacities()?, Policy::Exact, &mut order)?;
+        let mut manifests = Vec::new();
+        for cap in policy.capacities(Exl3RowPolicy::for_geometry(geometry), rows)? {
+            let export = policy.export(cap);
+            let path = package.join(&export).join("v41_exl3.json");
+            if policy.a8_decode(cap) && !path.try_exists()? {
+                return Err(cuteafd_loader_placement::plan::fitq_decode::NoInt8(
+                    format!("missing FITQ MTP routed int8 decode program {}", path.display())).into());
+            }
+            let value = layout.check_installed(&package, &export, cap, policy.slot_kernel(cap), &mut order)?;
+            policy.check_export(cap, &value).with_context(|| path.display().to_string())?;
+            manifests.push(value);
+        }
+        let scratch = exl3_workspace_bytes_with_align(&manifests, false, Exl3Epilogue::Sum,
+            Exl3WorkspaceAlign::for_rtx_geometry(geometry))?;
+        let output = exl3_rtx_output_bytes(rows as u64, self.geometry.hidden as u64)?;
+        Ok(RtxWorkspace { rows, policy, requests: [usize::try_from(scratch)?, usize::try_from(output)?] })
     }
 
     pub fn split_feedback(&self) -> bool {

@@ -10,7 +10,7 @@
 
 use super::{
     layer_routed_arena_layout, manifest_shard_inventory_sha256, resolve_bank_prefill_policy,
-    resolve_decode, resolve_exact_tensor_layer,
+    resolve_decode_and, resolve_exact_tensor_layer, MtpNative, MtpNativeFormat,
     Fitq2ExternalDraftBank, ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable,
     Qwen4Fitq2RankPartition, Qwen4Fitq2Topology, ResolvedFitq2Prefill, FITQ2_DECODE_ROWS,
     FITQ2_RTX_WORLDS, FITQ2_SPARK_WORLDS,
@@ -2244,19 +2244,29 @@ fn qwen4_fitq2_deployment(
 pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>> {
     let request = ctx.options.layout.as_ref().map_or(ctx.options.fitq_decode, |layout| layout.fitq_decode);
     let exact = request.with_auto(Policy::Exact);
-    let Some(plan) = plan_decoding(ctx, request)? else { return Ok(None) };
-    // Without a decision the launch is refused for another reason.
-    if plan.fits || plan.deployment.exl3_decode.as_ref().is_none_or(|decision| decision.decode == exact)
-        || request == exact.into() { return Ok(Some(plan)); }
-    match plan_decoding(ctx, exact.into())? {
-        Some(mut exact) if exact.fits => {
-            if let Some(decision) = &mut exact.deployment.exl3_decode {
+    let Some(mut plan) = plan_decoding(ctx, request)? else { return Ok(None) };
+    if !plan.fits && request != exact.into()
+        && plan.deployment.exl3_decode.as_ref().is_some_and(|decision| decision.decode != exact)
+    {
+        if let Some(mut fallback) = plan_decoding(ctx, exact.into())?.filter(|candidate| candidate.fits) {
+            if let Some(decision) = &mut fallback.deployment.exl3_decode {
                 decision.why_exact = Some("the int8 decode programs' scratch does not fit beside this launch".into());
             }
-            Ok(Some(exact))
+            plan = fallback;
         }
-        _ => Ok(Some(plan)),
     }
+    // Resolve capacity and the exact fallback before applying the public
+    // launch gate. Never let a successful CPU sizing pass authorize serving.
+    if plan.deployment.speculator == Some("mtp") {
+        plan.runtime = RuntimeStatus::Planned;
+        plan.placement_supported = false;
+        plan.fits = false;
+        plan.hints.push(Hint {
+            what: "Qwen4 FITQ 2.0 native MTP memory plan only. Serving remains disabled pending device qualification.".into(),
+            how: "Set SPECULATOR=dflash2 or off to launch.".into(),
+        });
+    }
+    Ok(Some(plan))
 }
 
 fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Result<Option<ExecutablePlan>> {
@@ -2463,10 +2473,14 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
             "Use ATTENTION_PLACEMENT=auto or layers.".into(),
         );
     }
-    if layout.native_mtp_layers > 0 {
+    let native = layout.native_mtp_layers > 0;
+    if native && (layout.qwen4_moe_drafter_snapshot.is_some()
+        || layout.qwen_kv.bms_layout().is_some()
+        || layout.native_mtp_layers >= FITQ2_DECODE_ROWS)
+    {
         return refusal_plan(
-            "Qwen4 MoE native FITQ 2.0 leaves stored MTP weights inactive".into(),
-            "Set SPECULATOR=dflash2 or off (native_mtp_layers=0).".into(),
+            "Qwen4 FITQ 2.0 MTP requires non-BMS KV, no external DFlash2 and a depth below decode capacity".into(),
+            "Select one drafter, or set SPECULATOR=off.".into(),
         );
     }
     if layout.qwen4_moe_warm_hf_home.is_some() {
@@ -2555,7 +2569,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         parsed,
         sequences,
     });
-    let (topology, bank, why_exact) = match resolve_decode(
+    let ((topology, bank, mtp), why_exact) = match resolve_decode_and(
         &catalog,
         &topology,
         &manifest_path,
@@ -2564,6 +2578,17 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         spark_reply,
         &rank_sms,
         external_bank,
+        |topology, bank| {
+            if !native {
+                return Ok(None);
+            }
+            let plan = MtpNative::plan(ctx.view, MtpNativeFormat::Fq6, bank.tile_order, 0)
+                .context("Qwen4 FITQ MTP needs a complete fq6 core and quantized experts")?;
+            plan.admit_programs(bank, topology, &rank_sms, &manifest_path)?;
+            let workspace = plan.installed_workspace(&manifest_path, topology)
+                .context("Qwen4 FITQ MTP TP1 program bank")?;
+            Ok(Some((plan, workspace)))
+        },
     ) {
         Ok(resolved) => resolved,
         Err(err) if err.is::<fitq_decode::NoInt8>() => {
@@ -2609,9 +2634,17 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         HostMemorySample::Raw,
     )?);
 
-    let draft_admission = external_drafter
-        .as_ref()
-        .map(Fitq2DraftAdmission::ExternalDflash);
+    let draft_admission = if let Some((plan, workspace)) = &mtp {
+        let programs = serde_json::from_reader(std::fs::File::open(&manifest_path)?)?;
+        let prefill_scratch = qwen4_moe_step_scratch_from_manifest(
+            &programs, false, topology.decode_rows, topology.prefill_rows, layout.qwen_kv, None, true, false,
+        )?;
+        Some(Fitq2DraftAdmission::NativeMtp(Fitq2DraftMemory {
+            plan, workspace: *workspace, prefill_scratch,
+        }))
+    } else {
+        external_drafter.as_ref().map(Fitq2DraftAdmission::ExternalDflash)
+    };
     let (memory_layout, fits, hints) = solve_fitq2_memory_layout_with_draft(
         &catalog,
         &topology,
@@ -2625,6 +2658,14 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         draft_admission,
     )?;
 
+    // Preserve target-only staging parity. The draft owns two independent
+    // arenas, and opens its readers only after the target readers retire.
+    let accounting = if let Some((draft, _)) = &mtp {
+        staging.accounting.with_sequential_load(&draft.accounting()?)?
+    } else {
+        staging.accounting
+    };
+    let speculator = if native { Some("mtp") } else { external_drafter.as_ref().map(|_| "dflash2") };
     let unqualified_work_warnings = if layout.inventory {
         Vec::new()
     } else {
@@ -2633,7 +2674,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
             core: ctx.view.mode(),
             rtx,
             sparks: if topology.has_spark_layers() { sparks } else { 0 },
-            speculator: if external_drafter.is_some() { "dflash2" } else { "off" },
+            speculator: speculator.unwrap_or("off"),
             kv: layout.qwen_kv,
             fitq_prefill: bank.resolved_prefill.core,
             fitq_decode: topology.decode,
@@ -2644,7 +2685,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
 
     Ok(Some(ExecutablePlan {
         runtime: RuntimeStatus::Serving,
-        accounting: staging.accounting,
+        accounting,
         expert_tile_order: staging.tile_order,
         host_ledger: None,
         unqualified_work_warnings,
@@ -2663,7 +2704,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
                 prefill_reserve_rows,
                 onboard_layers,
                 sparks,
-                external_drafter.as_ref().map(|_| "dflash2"),
+                speculator,
             )
         },
     }))
@@ -4250,13 +4291,19 @@ pub fn solve_fitq2_memory_layout_with_draft(
         devices.push(dev);
     }
 
+    let mut staging_peak = staging.accounting.peak_transient_staging_bytes;
     let draft_note = match draft {
         Some(Fitq2DraftAdmission::ExternalDflash(drafter)) => format!(
             "; dflash2 {} bytes (draft kv {})",
             drafter.bytes(),
             layout.draft_kv_cache
         ),
-        Some(Fitq2DraftAdmission::NativeMtp(_)) => "; native FITQ MTP".into(),
+        Some(Fitq2DraftAdmission::NativeMtp(mtp)) => {
+            for (_, bytes) in mtp.plan.staging_bytes()? {
+                staging_peak = staging_peak.max(bytes);
+            }
+            format!("; native FITQ MTP ({}, rtx-tp1)", super::package_name(mtp.plan.programs.bits()))
+        }
         None => String::new(),
     };
     let routed_note = match catalog.routed {
@@ -4276,7 +4323,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
         topology.prefill_rows,
         layout.qwen_kv,
         draft_note,
-        staging.accounting.peak_transient_staging_bytes
+        staging_peak
     )];
 
     Ok((
@@ -4324,6 +4371,62 @@ mod tests {
         layout.fitq_prefill = Request::Auto;
         layout.native_mtp_layers = 0;
         layout
+    }
+
+    #[test]
+    #[ignore = "requires CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT and CUTEAFD_QWEN4_FITQ_MTP_MANIFEST"]
+    fn fitq2_mtp_plans_real_snapshot_without_authorizing_launch() -> Result<()> {
+        let root = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT")?);
+        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_MANIFEST")?);
+        let input = PlanInput::open_with_families(&root, crate::FAMILIES)?;
+        let host = SimulatedHost::raptor();
+        let mut layout = make_layout_options(vec![host.gpu_bytes], 0, Some(manifest));
+        layout.fitq_prefill = Request::Exact;
+        layout.fitq_decode = fitq_decode::Request::EXACT;
+        layout.context_tokens = 32768;
+        layout.pool_tokens = Some(32768);
+        layout.decode_graphs = false;
+        layout.concurrency = 1;
+        layout.state_slots = Some(1);
+        layout.mimo_prefix_entries = 0;
+        layout.host_cache_bytes = Some(0);
+        let plan = |depth| {
+            let mut layout = layout.clone();
+            layout.native_mtp_layers = depth;
+            let options = PlanOptions {
+                layout: Some(layout), inventory_host_memory: Some(host.host_ram), ..Default::default()
+            };
+            input.plan_spark_count(&options, 0, Some(0))
+        };
+        let target = plan(0)?;
+        assert!(target.executable(), "{:?}", target.hints);
+        let report = plan(2)?;
+        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+        assert!(!report.executable() && !report.wip_launchable() && !report.fits);
+        assert_eq!(report.speculator, Some("mtp"));
+        assert!(report.hints.iter().any(|h| h.what.contains("memory plan only")), "{:?}", report.hints);
+        let memory = report.memory_layout.context("missing FITQ MTP memory plan")?;
+        assert_eq!(memory.pool_tokens, 32768);
+        let entry = &memory.devices[0];
+        assert!(entry.used_bytes() <= entry.capacity_bytes);
+        let bytes = |group: &str| -> u64 {
+            let rows = entry.items.iter().filter(|i| i.group == group).collect::<Vec<_>>();
+            assert_eq!(rows.len(), 1, "{group}");
+            assert!(rows[0].bytes > 0, "{group}");
+            rows[0].bytes
+        };
+        let weights = bytes("MTP core arena") + bytes("MTP routed arena");
+        let workspace = [bytes("MTP routed workspace 0"), bytes("MTP routed workspace 1")];
+        let kv = bytes("MTP KV record pool");
+        let acc = report.fitq2.unwrap().resident_accounting.unwrap();
+        let base = target.fitq2.unwrap().resident_accounting.unwrap();
+        acc.validate()?;
+        assert_eq!(acc.total_resident_bytes, base.total_resident_bytes + weights);
+        assert!(acc.exact_bytes > base.exact_bytes);
+        assert!(acc.dense_matrix_bytes.total()? > base.dense_matrix_bytes.total()?);
+        assert!(acc.routed_matrix_bytes.total()? > base.routed_matrix_bytes.total()?);
+        eprintln!("MTP weights {weights}, routed workspace {workspace:?}, KV {kv}");
+        Ok(())
     }
 
     #[test]
@@ -4577,7 +4680,7 @@ mod tests {
                 assert!(!tight.fits && !tight.executable(), "{label} {rtx}rtx tight weights-only budget must fail");
                 assert!(tight.memory_layout.is_some());
 
-                // Explicit `Heads` attention placement and active native MTP must both fail closed.
+                // Explicit `Heads` and the fixture's incomplete MTP must both fail closed.
                 let bad_attn = PlanOptions {
                     attention_placement: Some(AttentionPlacement::Heads),
                     layout: Some(make_layout_options(
@@ -4606,8 +4709,10 @@ mod tests {
                 };
                 let bad_mtp_report = input.plan_spark_count(&bad_mtp, 0, Some(0))?;
                 assert!(
-                    !bad_mtp_report.fits && !bad_mtp_report.executable(),
-                    "{label} {rtx}rtx native_mtp_layers>0 must fail closed"
+                    !bad_mtp_report.fits && !bad_mtp_report.executable()
+                        && bad_mtp_report.memory_layout.is_none()
+                        && bad_mtp_report.hints.iter().any(|h| h.what.contains("complete fq6 core")),
+                    "{label} {rtx}rtx incomplete MTP must fail closed: {:?}", bad_mtp_report.hints
                 );
             }
 

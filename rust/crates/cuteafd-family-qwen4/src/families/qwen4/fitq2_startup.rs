@@ -15,7 +15,7 @@
 //!   excludes KV-cache capacity and coordinator serving overhead, which remain gated on
 //!   `#1061` and coordinator KV-pool admission).
 
-use super::{check_draft_target, engine, weights::fitq2_mtp::{DraftExecution, mount_load}, EngineArgs};
+use super::{check_draft_target, engine, weights::fitq2_mtp::DraftExecution, EngineArgs};
 use crate::shared::{
     experts::{
         rtx::exl3::fitq2::RtxRoutedPreflight,
@@ -939,19 +939,8 @@ pub struct Fitq2AdmittedHost {
 pub(super) fn draft_load_staging(
     plan: &cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative,
 ) -> Result<cuteafd_loader_placement::placement::planner::Sequential> {
-    use cuteafd_loader_placement::{
-        formats::fitq2::dense_batch_peak_transient_bytes,
-        placement::planner::Sequential,
-    };
-    let reader = mount_load(plan)?;
-    let reader_bytes = reader.pinned_source.checked_add(reader.full_row_cache)
-        .and_then(|n| n.checked_add(reader.pinned_tables))
-        .context("MTP dense reader size overflow")?;
-    let members = [
-        ("dense", dense_batch_peak_transient_bytes(plan.dense())?),
-        ("reader", reader_bytes),
-        ("routed", plan.routed.transient_expert_staging_bytes),
-    ].into_iter().filter(|(_, bytes)| *bytes > 0).map(|(name, bytes)| {
+    use cuteafd_loader_placement::placement::planner::Sequential;
+    let members = plan.staging_bytes()?.into_iter().filter(|(_, bytes)| *bytes > 0).map(|(name, bytes)| {
         Allocation::buffer(
             format!("qwen.host.fitq2.mtp.{name}"),
             Location::HOST,
@@ -1384,10 +1373,14 @@ pub(super) mod tests {
             &live.catalog, &live.topology, None, args.fitq_prefill, Some(&manifest), live.spark_reply,
         )?;
         let draft = DraftExecution::plan(draft_view, plan, &manifest, live.topology.bound_rows(), live.topology.decode)?;
+        let workspace = plan.installed_workspace(&manifest, &live.topology)?;
+        assert_eq!(workspace, draft.workspace(), "offline TP1 sizing must match runtime binding");
         let memory = Fitq2DraftMemory {
-            plan, workspace: draft.workspace(),
-            // The generated stage programs declare no scratch.
-            prefill_scratch: (0, 0),
+            plan, workspace,
+            prefill_scratch: cuteafd_loader_qwen4::families::qwen4::qwen4_moe_step_scratch_from_manifest(
+                &kit, false, live.topology.decode_rows, live.topology.prefill_rows,
+                args.kv_format, None, true, false,
+            )?,
         };
         let total = 96u64 << 30;
         let (ctx, code) = fitq2_rtx_modeled_startup_bytes(total, 2, 0);
@@ -1462,7 +1455,7 @@ pub(super) mod tests {
         let staging = draft_load_staging(plan)?;
         assert_eq!(staging.members.len(), 2 + usize::from(!plan.dense().is_empty()));
         assert!(staging.members.iter().all(|a| a.lifetime == Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }));
-        let reader = mount_load(plan)?;
+        let reader = plan.mount_load()?;
         let read_bytes = reader.pinned_source + reader.full_row_cache + reader.pinned_tables;
         let dense_bytes = cuteafd_loader_placement::formats::fitq2::dense_batch_peak_transient_bytes(plan.dense())?;
         let routed_bytes = plan.routed.transient_expert_staging_bytes;
@@ -1471,6 +1464,15 @@ pub(super) mod tests {
                 .map(|m| m.bytes), (expected > 0).then_some(expected));
         }
         assert_eq!(staging.peak(), dense_bytes.max(read_bytes).max(routed_bytes));
+
+        // This two-card target still has every TP2 program. Losing a single
+        // draft capacity must refuse the independent TP1 workspace.
+        let package = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(plan.programs.bits());
+        let path = package_root_beside(&manifest, &package)?.join("rtx-tp1")
+            .join(workspace.policy.export(1)).join("v41_exl3.json");
+        fs::remove_file(&path)?;
+        let err = plan.installed_workspace(&manifest, &live.topology).unwrap_err();
+        assert!(format!("{err:#}").contains(&path.display().to_string()), "{err:#}");
         Ok(())
     }
 
