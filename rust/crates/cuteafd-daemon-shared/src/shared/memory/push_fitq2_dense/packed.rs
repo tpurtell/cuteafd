@@ -44,6 +44,7 @@ impl Fix {
 }
 
 pub struct PackedPlan {
+    fingerprint: String,
     layout: WeightArenaLayout,
     recipe: Recipe,
     staging: HostStaging,
@@ -132,10 +133,17 @@ impl PackedPlan {
         let (_, _, staging) = recipe.price(&layout)?;
         staging.bytes()?;
         Ok(Self {
+            fingerprint: view.fingerprint().to_owned(),
             layout,
             recipe,
             staging,
         })
+    }
+
+    pub(super) fn matches_snapshot(&self, view: &CheckpointView) -> bool {
+        self.recipe.snapshot == view.snapshot()
+            && self.fingerprint == view.fingerprint()
+            && self.recipe.tail == 0
     }
 
     pub fn layout(&self) -> &WeightArenaLayout {

@@ -1028,13 +1028,14 @@ impl SparkAdmission {
         self.start_group(peers, coordinator, None)
     }
 
-    /// One provisional core arena and separately retired routed sets per GPU.
+    /// One provisional core arena, an optional packed exact arena and separately retired routed sets per GPU.
     /// Without a contract every view must be an exact record. Host budgets
     /// cover each rank’s recipe, packed tail, expected coverage and transform scratch.
     pub fn load_fitq2_core_routed<'d>(mut self, peers: &[SocketAddr],
         devices: [super::memory::device::Device<'d>; 2],
         layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; 2],
         contract: Option<super::memory::push_fitq2_dense::DenseContract<'_>>,
+        packed: Option<[super::memory::push_fitq2_dense::PackedPlan; 2]>,
         dense_host_bytes: [usize; 2],
         sets: Vec<[super::memory::push_fitq2::RtxSet; 2]>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)
@@ -1060,23 +1061,36 @@ impl SparkAdmission {
             .map(|pair| CoordinatorExperts::Fitq2(Box::new(pair))).collect());
         let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, 2, Some(experts))?;
         let mut core = [None, None];
-        let dense = push_fitq2_dense::prepare(&self.push_view, layouts, devices, contract, dense_host_bytes, &mut core)?;
+        let mut exact = [None, None];
+        let has_exact = packed.is_some();
+        enum Arenas<P, S> { Packed(P), Single(S) }
+        let dense = match packed {
+            Some(plans) => Arenas::Packed(push_fitq2_dense::prepare_packed(&self.push_view, layouts, plans,
+                devices, contract, dense_host_bytes, &mut core, &mut exact)?),
+            None => Arenas::Single(push_fitq2_dense::prepare(&self.push_view, layouts, devices, contract,
+                dense_host_bytes, &mut core)?),
+        };
         self.push_snapshot = Some(snapshot.to_owned());
         self.selection = self.selection.with_push_weights();
         let pending = self.start_group(peers, Some((streams, ranks)), Some((family, prefill, tile_order)))?;
         let received = load_while_admitting(Some(pending), || {
-            let (received, ()) = push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(dense)), || ());
+            let (received, ()) = match dense {
+                Arenas::Packed(pair) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(pair)), || ()),
+                Arenas::Single(single) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(single)), || ()),
+            };
             received?.context("FITQ TP2 group did not commit")
         })?;
         ensure!(received.len() == core.len(), "FITQ coordinator rank count changed");
-        core.into_iter().zip(received).map(|(ready, sets)| {
+        core.into_iter().zip(exact).zip(received).map(|((ready, exact), sets)| {
+            ensure!(exact.is_some() == has_exact, "missing delivered FITQ exact arena");
+            let exact = exact.map(|owner| owner.into_weights(ArenaTag::weights("fitq2/coordinator"))).transpose()?;
             let core = ready.context("missing delivered FITQ core")?
                 .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
             let routed = sets.into_iter().map(|set| match set {
                 PushedExperts::Fitq2(owner) => Ok(owner),
                 _ => anyhow::bail!("non-FITQ owner in FITQ TP2 group"),
             }).collect::<Result<_>>()?;
-            Ok(CoordinatorWeights { core, routed })
+            Ok(CoordinatorWeights { core, exact, routed })
         }).collect()
     }
 

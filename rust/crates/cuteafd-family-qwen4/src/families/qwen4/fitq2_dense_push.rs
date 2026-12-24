@@ -84,18 +84,31 @@ impl DenseAdmission {
     }
 
     pub fn host_bytes(&self) -> Result<[usize; 2]> {
-        // Both plans survive receive. Done initializes one arena at a time,
-        // releasing its pinned scratch before the next allocation.
-        let rank_bytes = |rank: usize| {
-            let dense = self.host[rank].staging;
-            let exact = self.exact[rank].staging();
-            dense
-                .table_bytes
-                .checked_add(exact.table_bytes)
-                .and_then(|tables| tables.checked_add(dense.staging_bytes.max(exact.staging_bytes)))
-                .context("Qwen4 FITQ coordinator host overflow")
-        };
+        let rank_bytes = |rank: usize| self.host[rank].with_packed(&self.exact[rank])?.bytes();
         Ok([rank_bytes(0)?, rank_bytes(1)?])
+    }
+
+    /// Consume the two admitted arena layouts together. Publication waits
+    /// for the same group commit as all routed sets and Spark workers.
+    pub fn deliver<'d>(
+        self,
+        admission: crate::shared::placement::SparkAdmission,
+        peers: &[std::net::SocketAddr],
+        devices: [Device<'d>; 2],
+        admitted_host: [usize; 2],
+        sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; 2]>,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<Vec<crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
+        admission.load_fitq2_core_routed(
+            peers,
+            devices,
+            self.layouts,
+            Some(Self::contract_for(&self.expected)),
+            Some(self.exact),
+            admitted_host,
+            sets,
+            tile_order,
+        )
     }
 
     pub fn concurrent_host_bytes(&self) -> Result<usize> {
