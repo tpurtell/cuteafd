@@ -1178,6 +1178,20 @@ def _a8_decode_keys(families, extra):
     return keys
 
 
+def fitq_a8_decode_needs(families=FITQ_A8_DECODE_DEFAULT_FAMILIES):
+    """What INT8 decode of each family needs of a build, whatever other families it has: family -> its matrices
+    [K, N, side, bits, codebook] and its stacks [K, output widths, bits, codebook]. The release check reads it."""
+    result = {}
+    for family in families:
+        keys = {(*key[:3], key[3] if len(key) > 3 else 6, book) for key, book in _a8_decode_keys((family,), ())}
+        books = sorted({(bits, book) for *_, bits, book in keys})
+        result[family] = dict(
+            matrices=[list(key) for key in sorted(keys)],
+            stacks=[[k, list(widths), bits, book] for _, k, widths, _ in A8_DECODE_STACKS.get(family, ())
+                    for bits, book in books if all((k, n, 1, bits, book) in keys for n in widths)])
+    return result
+
+
 def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
     """Append one launch per stack of `A8_DECODE_STACKS` and FITQ codebook all its matrices have, and list them in the
     manifest's `a8_decode_stacks`.

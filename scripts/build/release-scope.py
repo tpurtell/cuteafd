@@ -16,6 +16,7 @@ import io
 import re
 import runpy
 import tarfile
+import types
 
 PREFIX = 'CUTEAFD_RELEASE_'
 SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'ERGO')
@@ -358,6 +359,7 @@ def ling_spark_contract(repo):
 
 
 EXPERT_PACKAGER = 'python/tools/aot/package_exl3_aot.py'
+DENSE_EXPORTER = 'python/tools/aot/export_b12x_dense_trellis_k6_aot.py'
 
 
 def flash_reply_geometry(repo):
@@ -371,6 +373,32 @@ def flash_reply_geometry(repo):
     hidden, intermediate, experts, top_k = packager['GEOMETRIES']['nemochonk_flash']
     return dict(hidden=hidden, top_k=top_k, intermediate=intermediate, experts=experts,
                 activation=packager['ACTIVATIONS']['nemochonk_flash'])
+
+
+def fitq_dense_int8_decode(repo):
+    """The dense INT8 decode programs each family needs, from the exporter tables of the build revision, or None if
+    that revision has no such table. Never from the build under test: it lists only what it has."""
+    path = repo / DENSE_EXPORTER
+    if not path.is_file():
+        return None
+    search_path, pinned = sys.path[:], sys.modules.get('_pinned_sparkinfer')
+    # The tables need neither the pinned kernel sources nor their capability probes: a build without a code of the
+    # table lacks programs that a release has to have.
+    sys.modules['_pinned_sparkinfer'] = types.ModuleType('_pinned_sparkinfer')
+    try:
+        spec = importlib.util.spec_from_file_location('release_dense_exporter', path)
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+        if not hasattr(exporter, 'fitq_a8_decode_needs'):
+            return None
+        exporter._probed = lambda name: True
+        return exporter.fitq_a8_decode_needs()
+    finally:
+        sys.path[:] = search_path
+        if pinned is None:
+            del sys.modules['_pinned_sparkinfer']
+        else:
+            sys.modules['_pinned_sparkinfer'] = pinned
 
 
 def requirements(repo, matrix, scope):
@@ -482,6 +510,11 @@ def requirements(repo, matrix, scope):
             entry_record['fitq_packages'] = entry['fitq_packages']
         result.append(entry_record)
     if scope == 'all':
+        decode = fitq_dense_int8_decode(repo)
+        if decode is not None:
+            result.append(dict(name='fitq-dense-int8-decode', family='fitq_dense_int8_decode', programs=[], experts=[],
+                               spark_experts=[], spark_count=0, context_split=False, audio=False,
+                               fitq_dense_int8_decode=decode))
         result.append(dict(name='v2.0.0-export-floor', family='release_floor', programs=sorted(PREVIOUS_RELEASE_FLOOR['MIMO_GEOMETRIES']),
                            experts=[], spark_experts=[], spark_count=1, context_split=False, audio=False,
                            packages=previous_release_packages()))
@@ -785,11 +818,12 @@ def check_default_fitq_dense_a8_decode(family, dense, programs):
                                for key in ('input_program', 'core_program', 'output_program')),
                 f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
         # Every matrix of a stack also runs alone. A shape that several families have is listed once, under any of them.
-        single = {(row.get('input_features'), row.get('output_features'), row.get('codebook'))
+        # fq6 policies have no `bits`. The engine stacks matrices of side 1 only.
+        single = {(row.get('input_features'), row.get('output_features'), row.get('bits', 6), row.get('codebook'))
                   for row in dense.get('row_policies', [])
-                  if all(row.get(key) and 'dense_trellis_k6_' + row[key] in names
+                  if row.get('sharded_side') == 1 and all(row.get(key) and 'dense_trellis_k6_' + row[key] in names
                          for key in ('a8_decode_input', 'a8_decode_program'))}
-        require(all((stack['input_features'], width, stack['codebook']) in single
+        require(all((stack['input_features'], width, stack['bits'], stack['codebook']) in single
                     for stack in stacks for width in stack['output_widths']),
                 f'PROGRAMS.json missing {prefix} FITQ dense row_policies with INT8 decode for its stacks')
     policies = [row for row in dense.get('row_policies', [])
@@ -811,6 +845,31 @@ def check_default_fitq_dense_a8_decode(family, dense, programs):
             for key in ('a8_decode_input', 'a8_decode_program'):
                 require('dense_trellis_k6_' + row[key] + '_live' in names,
                         f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode live twin')
+
+
+def check_fitq_dense_int8_decode(needs, dense, programs):
+    """Every family of the build has all dense INT8 decode programs it needs. Its cards don't matter, and an entry
+    counts by its size and code, as in the engine: families with an equal matrix share one, under any of their names."""
+    names = {p.get('name') for p in programs if p.get('family') == 'dense_trellis_k6'}
+
+    def complete(row, *keys):
+        return all(row.get(key) and 'dense_trellis_k6_' + row[key] in names for key in keys)
+
+    matrices = {(row.get('input_features'), row.get('output_features'), row.get('sharded_side'), row.get('bits', 6),
+                 row.get('codebook')) for row in dense.get('row_policies', [])
+                if complete(row, 'a8_decode_input', 'a8_decode_program', 'output_program')}
+    stacks = {(row['input_features'], tuple(row['output_widths']), row['bits'], row['codebook'])
+              for row in dense.get('a8_decode_stacks', []) if complete(row, 'input_program', 'core_program', 'output_program')}
+    problems = []
+    for family in dense.get('architectures', []):
+        need = needs.get(family, dict(matrices=[], stacks=[]))
+        absent = [f'{k} x {n} side {side} {bits} bits {book}' for k, n, side, bits, book in need['matrices']
+                  if (k, n, side, bits, book) not in matrices]
+        absent += [f'stack {k} x {"+".join(map(str, widths))} {bits} bits {book}' for k, widths, bits, book in need['stacks']
+                   if (k, tuple(widths), bits, book) not in stacks]
+        if absent:
+            problems.append(f'{family} ({len(absent)}): {"; ".join(absent)}')
+    require(not problems, f'PROGRAMS.json lacks dense INT8 decode programs that its families need: {" | ".join(problems)}')
 
 
 def check_fitq_package(package, metadata, contract, layouts, role):
@@ -854,6 +913,10 @@ def check_inventory(root, role, wanted, symbols=None):
         try:
             for package, layouts in entry.get('packages', {}).get(role, {}).items():
                 check_package(root, package, layouts, role, verified)
+            if role == 'coordinator' and 'fitq_dense_int8_decode' in entry and (share / 'PROGRAMS.json').is_file():
+                manifest = read_json(share / 'PROGRAMS.json')
+                check_fitq_dense_int8_decode(entry['fitq_dense_int8_decode'],
+                                             manifest.get('families', {}).get('dense_trellis_k6', {}), manifest.get('programs', []))
             if role == 'coordinator' and entry['programs']:
                 manifest = read_json(share / 'PROGRAMS.json')
                 dense = manifest.get('families', {}).get('dense_trellis_k6', {})
@@ -1041,7 +1104,8 @@ def revision_requirements(repo, revision):
     require(matrices, 'build revision is missing its shipping matrix')
     family_inputs = subprocess.check_output([
         'git', '-C', str(repo), 'ls-tree', '--name-only', revision, '--',
-        LING_EXPORTER, QWEN4_MOE_KIT, EXPERT_PACKAGER, 'python/tools/lib/_fitq_aot.py', 'third_party/sparkinfer.lock.json'], text=True).splitlines()
+        LING_EXPORTER, QWEN4_MOE_KIT, EXPERT_PACKAGER, DENSE_EXPORTER,
+        'python/tools/lib/_fitq_aot.py', 'third_party/sparkinfer.lock.json'], text=True).splitlines()
     archive = subprocess.check_output(['git', '-C', str(repo), 'archive', revision, '--',
                                        'scripts/lib', 'examples/configs', 'cuteafd.config', *matrices,
                                        *policy['shared_inputs'], *family_inputs])
