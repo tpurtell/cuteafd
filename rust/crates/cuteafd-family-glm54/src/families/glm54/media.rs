@@ -112,10 +112,10 @@ pub(super) fn snapshot_identity(snapshot: &Path) -> Result<serde_json::Value> {
         "image_processing_pil_glm5_next_sha256": "018845c70e948be10d8d140e738a4e72afc7fa1553dc88819439998c9babacf2",
         "vision_utils_sha256": "bcecd5a92b3266b9926272a549d2b1a0f1fe7646c698c0fa19bd96f976085356",
         "sdpa_attention_sha256": "3459958b5609c45a835ea44224d816281807b375a89f9d6e8dee693136fdd782",
-        "reference_adapter_sha256": "27f44094bbbb62a5dc868823d78b64c01754ee714b77fc311abe7af58c9a2945",
-        "cast_ledger_sha256": "4ecec171ce9cbbdd81c684bc11867947b69dfe136318792ec9f94d275a254e2d",
-        "media_adapter_sha256": "af36af6d17bbd487e5c7e59d2162027366fd6c585a683f037e6be5f0403060a6",
-        "tower_helpers_sha256": "14a885596be1a3c6dfe6aa8bb03621f27a8aa8da458cfd9cc73efd07c012c288",
+        "reference_adapter_sha256": format!("{:x}", Sha256::digest(include_bytes!("../../../../../../python/reference/families/glm54/model.py"))),
+        "cast_ledger_sha256": format!("{:x}", Sha256::digest(include_bytes!("../../../../../../python/reference/families/glm54/f32-cast-ledger.json"))),
+        "media_adapter_sha256": format!("{:x}", Sha256::digest(include_bytes!("../../../../../../python/reference/glm54_media.py"))),
+        "tower_helpers_sha256": format!("{:x}", Sha256::digest(include_bytes!("../../../../../../python/reference/glm_flash_media.py"))),
     }))
 }
 
