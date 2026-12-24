@@ -151,8 +151,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 act = meta.get('activation', 'silu')
                 valid_act = (
                     (act == 'silu' and meta.get('swiglu_limit') == swiglu_limit(manifest['geometry'])
-                     and (manifest['geometry'] == 'qwen4moe' or (
-                         manifest['geometry'] in FITQ_CLAMPED_PAIR_A8_GEOMETRIES and not spark)))
+                     and (manifest['geometry'] == 'qwen4moe'
+                          or manifest['geometry'] in FITQ_CLAMPED_PAIR_A8_GEOMETRIES))
                     or (
                         not spark
                         and act == 'clamped_relu2'
@@ -1622,6 +1622,8 @@ def fitq_ws_a8_options(role: str, options: dict, *, geometry: str | None = None,
         a8.update(broadcast_suh=True, ws_dynamic_tiles=True)
     if role == 'spark' and _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8_shared_rotation():
         a8.update(shared_fc1_rotation=True, ws_dynamic_tiles=True)
+        if fitq_q('fitq', bits) and geometry in FITQ_CLAMPED_PAIR_A8_GEOMETRIES:
+            a8['fitq_q_geometry'] = geometry
     return a8
 
 
@@ -2398,8 +2400,6 @@ def build(args: argparse.Namespace) -> None:
     q_a8 = getattr(args, 'fitq_q_a8', False)
     if q_a8 and not q:
         raise ValueError('--fitq-q-a8 requires a FITQ Q pair')
-    if q_a8 and geometry in FITQ_CLAMPED_PAIR_A8_GEOMETRIES and args.role != 'coordinator':
-        raise ValueError(f'--fitq-q-a8 for {geometry} requires SM120 coordinator and FP32 row scales')
     if q_a8 and args.role == 'spark' and activation(geometry) in UNGATED_ACTIVATIONS:
         raise ValueError(
             f'--fitq-q-a8 is unsupported on Spark for ungated {geometry} '

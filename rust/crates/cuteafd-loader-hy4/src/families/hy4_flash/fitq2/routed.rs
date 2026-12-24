@@ -95,13 +95,12 @@ impl RoutedBank {
                 .map(|c| card_dir.join(Policy::Int8.routed_export(c)).join("v41_exl3.json"))
         } else { None };
         let spark_prefill = if sparks == 0 { Policy::Exact } else {
+            // A Spark without local layouts here checks its own INT8 programs when it loads.
+            let spark_ships_a8 = !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?;
             match routed {
-                // A Spark without local layouts here checks its own INT8 programs when it loads.
-                Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true,
-                    !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?)?,
-                // The two-code packages have no INT8 programs for Sparks.
+                Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true, spark_ships_a8)?,
                 Fitq2RoutedPrograms::Paired(pair) =>
-                    prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, false)?,
+                    prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, spark_ships_a8)?,
             }
         };
 
@@ -128,6 +127,20 @@ impl RoutedBank {
         let capacities = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(self.rows)?;
         let ships = bank_ships_a8(prefill, std::iter::once(self.card_dir()), &capacities)?;
         prefill.routed_for(Some(Exl3Codebook::FitqF32), ships)
+    }
+
+    /// The Spark setting default for a launch that explicitly requested A16. Only the report asks for this.
+    pub fn auto_spark_prefill(&self, view: &CheckpointView, decode_rows: usize) -> Result<Policy> {
+        if self.sparks == 0 { return Ok(Policy::Exact); }
+        let prefill = eligible_prefill(view, decode_rows, Request::Auto)?;
+        let capacities = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(self.rows)?;
+        let spark_dirs = (0..self.sparks).map(|rank| self.spark_dir(rank));
+        let ships = !self.sparks_installed || bank_ships_a8(prefill, spark_dirs, &capacities)?;
+        match self.routed {
+            Fitq2RoutedPrograms::Slots(_) => prefill.routed_for_spark_slots(true, ships),
+            Fitq2RoutedPrograms::Paired(pair) =>
+                prefill.routed_for_spark_tiers(Some(Exl3Codebook::FitqF32), &pair, true, ships),
+        }
     }
 
     /// The programs of every card.

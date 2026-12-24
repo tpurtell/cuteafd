@@ -42,7 +42,8 @@ FITQ_SLOT_CLASSES = {"L": _SLOT_L, "M": _SLOT_M, "H": (*_SLOT_M, 4, 10345, 1046)
 _SLOT_GEOMETRIES = ("glmf", "qwen4moe", "nemochonk_nano", "nemochonk_flash", "hy4f")
 FITQ_SLOT_CLASS_GEOMETRIES = {"L": _SLOT_GEOMETRIES, "M": _SLOT_GEOMETRIES, "H": _SLOT_GEOMETRIES,
                               "X": ("glmf", "hy4f")}
-# Gated geometries with a SwiGLU clamp: SparkInfer compiles the INT8 prefill of their pairs for SM120 only.
+# Gated geometries with a SwiGLU clamp (swiglu_limit=10.0): SparkInfer compiles INT8 prefill for
+# their native FITQ Q pairs on both SM120 coordinator and SM121 Spark.
 FITQ_CLAMPED_PAIR_A8_GEOMETRIES = ("glmf", "hy4f")
 # The codes that no pair program decodes.
 _SLOT_ONLY_TAGS = {20050: "fq0p5", 20075: "fq0p75", 20100: "fq1", 20125: "fq1p25", 20150: "fq1p5", 20175: "fq1p75",

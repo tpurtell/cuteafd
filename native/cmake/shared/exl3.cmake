@@ -253,9 +253,9 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   list(LENGTH CUTEAFD_EXL3_FAMILY_TIERS tier_count)
   # Pre-C6 pins register the same tier markers but decode a different weight layout.
   # Only add the clamped A8 siblings of GLM Flash and Hy4-flash with the native routed decoder and
-  # FP32 row scales. The package retains A16 for exact prefill and decode.
-  if(CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
-     AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
+  # FP32 row scales (on both SM120 coordinator and SM121 Spark). The package retains A16 for exact
+  # prefill and decode.
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
      AND NOT CUTEAFD_EXL3_FAMILY_TAG STREQUAL "4q4k6"
      AND tier_count EQUAL 2
      AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"

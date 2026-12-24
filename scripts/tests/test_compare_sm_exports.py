@@ -2701,38 +2701,58 @@ def test_glmf_fitq_q_clamp_requires_explicit_geometry(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", Mock())
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", Mock())
     exporter = compare_sm.load_file("glmf_clamp_exporter", ROOT / "python/tools/aot/export_b12x_exl3_aot.py")
-    # Identical dimensions do not grant another geometry GLM Flash's clamped SiLU.
-    for geometry, limit in ((None, 10.0), ("qwen4moe", 10.0), ("glmf", None)):
+    # Identical dimensions do not grant another geometry GLM Flash / Hy4-flash's clamped SiLU,
+    # on either SM120 coordinator (broadcast_suh) or SM121 Spark (shared_fc1_rotation).
+    for geometry, limit in ((None, 10.0), ("qwen4moe", 10.0), ("glmf", None), ("hy4f", None)):
         with pytest.raises(ValueError, match="FP32 SiLU or clamped_relu2 coordinator prefill"):
             exporter.export(tmp_path, 2048, 288, 1024, (2020, 2030), "packed", topk=8,
                             output_dtype="fp32", hidden=4096, route_block=64, warp_specialized=True,
                             codebook="fitq", activations="a8", broadcast_suh=True,
                             swiglu_limit=limit, fitq_q_geometry=geometry)
+        with pytest.raises(ValueError, match="BF16 SiLU Spark prefill"):
+            exporter.export(tmp_path, 1024, 288, 1024, (2020, 2030), "packed", topk=8,
+                            output_dtype="bf16", hidden=4096, route_block=64, warp_specialized=True,
+                            codebook="fitq", activations="a8", shared_fc1_rotation=True,
+                            swiglu_limit=limit, fitq_q_geometry=geometry)
 
 
 @pytest.mark.parametrize("q_a8", [False, True])
-def test_glmf_fitq_q_prefill_preserves_clamp_in_both_exporters(monkeypatch, tmp_path, q_a8):
-    extra = ["--geometry", "glmf", "--bits", "2020,2030", "--capacities", "128,256,1024,4096",
-             "--role", "coordinator", "--codebook", "fitq",
+@pytest.mark.parametrize("geometry,role,arch,widths,experts,topk,dtype", [
+    ("glmf", "coordinator", (12, 0), (1024, 2048), 288, 8, "fp32"),
+    ("glmf", "spark", (12, 1), (256, 512, 1024), 288, 8, "bf16"),
+    ("hy4f", "spark", (12, 1), (256, 384, 512, 768, 1536), 512, 16, "bf16"),
+])
+def test_glmf_fitq_q_prefill_preserves_clamp_in_both_exporters(
+    monkeypatch, tmp_path, q_a8, geometry, role, arch, widths, experts, topk, dtype
+):
+    extra = ["--geometry", geometry, "--bits", "2020,2030", "--capacities", "128,256,1024,4096",
+             "--role", role, "--codebook", "fitq",
+             *(["--source-package-layouts"] if role == "spark" else []),
              *(["--fitq-q-a8"] if q_a8 else [])]
     package = _fitq_package()
-    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, arch)
     assert sorted(spec for _, spec in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
     exact_prefill = [json.loads(spec) for target, spec in recorded
                      if not target.endswith("-a8") and json.loads(spec)[2] > 128]
-    assert len(exact_prefill) == 6
-    for width, experts, rows, topk, dtype, bits, options in exact_prefill:
-        assert width in (1024, 2048) and rows in (256, 1024, 4096)
-        assert (experts, topk, dtype) == (288, 8, "fp32")
-        assert options.get("warp_specialized") is True and options.get("ws_dynamic_tiles") is True
-        assert options.get("route_block") == 64 and options.get("tile") == [64, 256, 64, 256]
+    assert len(exact_prefill) == len(widths) * 3
+    for width, exp, rows, k, out_dtype, bits, options in exact_prefill:
+        assert width in widths and rows in (256, 1024, 4096)
+        assert (exp, k, out_dtype) == (experts, topk, dtype)
+        assert options.get("warp_specialized") is True
+        assert options.get("route_block") == 64
+        if role == "coordinator":
+            assert options.get("ws_dynamic_tiles") is True and options.get("tile") == [64, 256, 64, 256]
     siblings = [json.loads(spec) for target, spec in recorded if target.endswith("-a8")]
-    assert len(siblings) == (6 if q_a8 else 0)
-    for width, experts, rows, topk, dtype, bits, options in siblings:
-        assert width in (1024, 2048) and rows in (256, 1024, 4096)
-        assert (experts, topk, dtype) == (288, 8, "fp32")
-        assert options["fitq_q_geometry"] == "glmf"
-        assert options["swiglu_limit"] == 10.0 and options["broadcast_suh"] is True
+    assert len(siblings) == (len(widths) * 3 if q_a8 else 0)
+    for width, exp, rows, k, out_dtype, bits, options in siblings:
+        assert width in widths and rows in (256, 1024, 4096)
+        assert (exp, k, out_dtype) == (experts, topk, dtype)
+        assert options["fitq_q_geometry"] == geometry
+        assert options.get("swiglu_limit", 10.0) == 10.0
+        if role == "coordinator":
+            assert options["broadcast_suh"] is True
+        else:
+            assert options["shared_fc1_rotation"] is True and options["ws_dynamic_tiles"] is True
 
 
 def test_nemochonk_fitq_q_coordinator_stays_cooperative_and_legacy_3arg_baseline_works(monkeypatch, tmp_path):

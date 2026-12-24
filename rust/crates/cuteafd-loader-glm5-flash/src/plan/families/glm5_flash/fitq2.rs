@@ -887,7 +887,7 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
             inv.routed_tp,
             rank,
             spark,
-            prefill == Request::Int8,
+            prefill.routed() == Request::Int8,
             order,
             programs.abi(),
         )?;

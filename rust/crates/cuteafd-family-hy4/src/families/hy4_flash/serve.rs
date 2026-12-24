@@ -53,7 +53,7 @@ pub struct ServeArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with on the cards (`auto`: INT8). Sparks run at 16 bits.
+    /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with (`auto`: INT8 on the cards and on Sparks when the package ships INT8 programs).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     /// `EXL3_DECODE`: what decode and verify steps of a FITQ 2.0 package run in (`auto`: INT8 in the
@@ -576,7 +576,12 @@ fn publish_activations(launch: Option<&Launch>, requested: Request, rtx: bool, s
             } else { card };
             parts.push(("rtx", policy));
         }
-        if sparks { parts.push(("sparks", if auto { Policy::Exact } else { spark })); }
+        if sparks {
+            let policy = if auto && requested.routed() == Request::Exact {
+                launch.bank.auto_spark_prefill(&launch.view, launch.dense.rows.decode)?
+            } else { spark };
+            parts.push(("sparks", policy));
+        }
         Ok(parts)
     })?;
     cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &default);
@@ -1430,8 +1435,9 @@ mod tests {
         });
         let decode = "core:int8,rtx:exact";
         let launch = open(Request::Auto, BucketsMode::Auto)?;
-        let line = report(Some(&launch), Request::Auto, true, true, "core:int8,rtx:int8,sparks:exact", decode, Level::INFO);
-        assert!(line.contains("INT8 (all rows)") && line.contains("INT8 above 128 rows") && line.contains("spark_experts=A16"), "{line}");
+        let line = report(Some(&launch), Request::Auto, true, true, "int8", decode, Level::INFO);
+        assert!(line.contains("INT8 (all rows)") && line.contains("rtx_experts=INT8 above 128 rows")
+            && line.contains("spark_experts=INT8 above 128 rows"), "{line}");
         let bucketed = open(Request::Auto, BucketsMode::On)?;
         report(Some(&bucketed), Request::Auto, true, false, "int8", "exact", Level::INFO);
 
@@ -1448,8 +1454,8 @@ mod tests {
         let launch = open(Request::Auto, BucketsMode::Auto)?;
         let line = report(Some(&launch), Request::Auto, true, false, "core:int8,rtx:exact", decode, Level::WARN);
         assert!(line.contains("rtx-tp1/m256-a8/v41_exl3.json"), "{line}");
-        report(Some(&launch), Request::Auto, false, true, "core:int8,sparks:exact", decode, Level::INFO);
-        report(Some(&open(Request::Exact, BucketsMode::Auto)?), Request::Exact, true, false, "exact", decode, Level::INFO);
+        report(Some(&launch), Request::Auto, false, true, "int8", decode, Level::INFO);
+        report(Some(&open(Request::Exact, BucketsMode::Auto)?), Request::Exact, true, true, "exact", decode, Level::INFO);
         Ok(())
     }
 

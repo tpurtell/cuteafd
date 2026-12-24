@@ -912,6 +912,9 @@ def _export_exl3(extra, output, compute=None):
     else:
         profiles = (package.build_profiles(role, geometry) if "--source-package-layouts" in extra
                     else package.profiles_for_role(role, geometry))
+        if codebook == "fitq" and role == "spark" and hasattr(package, "even_world"):
+            profiles = [entry for entry in profiles
+                        if package.even_world(geometry, int(entry[0].split("-")[0][2:]))]
     qualify = "--qualify-mul1-a8" in extra
     if qualify:
         package.check_mul1_a8_qualification(geometry, role, codebook, bits, capacities)

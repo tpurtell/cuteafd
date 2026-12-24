@@ -247,8 +247,8 @@ class PackageProfileTests(unittest.TestCase):
                        'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
                        'row_addresses', 'codebook', 'activations',
                        'shared_fc1_rotation', 'broadcast_suh', 'mul1_routed_decode'}
-            if fitq_q_a8 and role == 'coordinator' and options.get('activations') == 'a8' \
-                    and not options.get('a8_decode'):
+            if fitq_q_a8 and options.get('activations') == 'a8' and not options.get('a8_decode') \
+                    and (role == 'coordinator' or geometry in package.FITQ_CLAMPED_PAIR_A8_GEOMETRIES):
                 allowed.add('fitq_q_geometry')
                 self.assertEqual(options['fitq_q_geometry'], geometry)
             if fitq_a8_decode:
@@ -2233,15 +2233,24 @@ class PackageProfileTests(unittest.TestCase):
                                  {'m1', 'm16', 'm256', 'm256-a8'} | (
                                      {'m1-c6', 'm16-c6'} if role == 'coordinator' else set()))
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
-        with tempfile.TemporaryDirectory() as root:
-            out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', (2020, 2030), geometry='hy4f',
-                                                     capacities=(16, 256), codebook='fitq', fitq_q_a8=True)
-            self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
-                             {'rtx-tp1/m256-a8', 'rtx-tp2/m256-a8'})
-            package.verify(out)
-        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, 'for hy4f requires SM120'):
-            self.build_fixture(Path(root), 'spark', (2020, 2030), geometry='hy4f', capacities=(16, 256),
-                               codebook='fitq', fitq_q_a8=True)
+        for role, expected_a8 in (
+            ('coordinator', {'rtx-tp1/m256-a8', 'rtx-tp2/m256-a8'}),
+            ('spark', {f'tp{w}-rank{r}/m256-a8' for w in (1, 2, 3, 4, 6) for r in range(w)}),
+        ):
+            with self.subTest(pair_role=role), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), role, (2020, 2030), geometry='hy4f',
+                    capacities=(16, 256), codebook='fitq', fitq_q_a8=True)
+                self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                                 expected_a8)
+                a8_calls = [c for c in calls if c.kwargs.get('activations') == 'a8']
+                self.assertTrue(a8_calls)
+                for c in a8_calls:
+                    self.assertEqual(c.kwargs.get('swiglu_limit', 10.0), 10.0)
+                    self.assertEqual(c.kwargs.get('fitq_q_geometry'), 'hy4f')
+                    self.assertEqual(bool(c.kwargs.get('shared_fc1_rotation')), role == 'spark')
+                    self.assertEqual(bool(c.kwargs.get('broadcast_suh')), role == 'coordinator')
+                package.verify(out)
         for codebook, bits in (('mcg', [4, 5]), ('fitq', [4, 5])):
             with self.subTest(codebook=codebook), self.assertRaises(ValueError):
                 package.check_codebook('hy4f', codebook, bits, 'coordinator')
@@ -2433,10 +2442,39 @@ class PackageProfileTests(unittest.TestCase):
                     path.write_bytes(original)
                     manifest['files'][str(path.relative_to(out))] = {
                         'bytes': path.stat().st_size, 'sha256': package.digest(path)}
-        with tempfile.TemporaryDirectory() as root:
-            with self.assertRaisesRegex(ValueError, 'SM120 coordinator and FP32 row scales'):
-                self.build_fixture(Path(root), 'spark', (2020, 2030), geometry='glmf', capacities=(1024,),
-                                   codebook='fitq', fitq_q_a8=True)
+        for bits in ((2020, 2030), (2030, 4), (10325, 10235)):
+            with self.subTest(spark_bits=bits), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), 'spark', bits, geometry='glmf', capacities=(128, 256, 1024, 4096),
+                    codebook='fitq', fitq_q_a8=True)
+                self.assertEqual(package.verify(out)['fitq_abi'], 1)
+                self.caps.require_routed_fitq_q_spark_a8.assert_called_once_with()
+                self.caps.require_routed_fitq_q_a8.assert_not_called()
+                self.assertEqual(
+                    {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                    {f'tp{w}-rank{r}/m{m}-a8' for w in (2, 4, 8) for r in range(w) for m in (256, 1024, 4096)},
+                )
+                for call in calls:
+                    self.assertEqual(call.kwargs.get('swiglu_limit', 10.0), 10.0)
+                    if call.kwargs.get('activations') == 'a8':
+                        self.assertTrue(call.kwargs['shared_fc1_rotation'])
+                        self.assertTrue(call.kwargs['ws_dynamic_tiles'])
+                        self.assertEqual(call.kwargs['fitq_q_geometry'], 'glmf')
+                        self.assertEqual(call.kwargs['route_block'], 64)
+                for suffix, limit, error in (('-a8', None, 'in its spark form'),
+                                             ('-a8', 7.0, 'in its spark form'),
+                                             ('', None, 'matched A16 and A8 siblings')):
+                    path = out / f'tp2-rank0/m1024{suffix}/v41_exl3.json'
+                    original = path.read_bytes()
+                    path.write_text(json.dumps({**json.loads(original), 'swiglu_limit': limit}))
+                    manifest['files'][str(path.relative_to(out))] = {
+                        'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                    (out / 'manifest.json').write_text(json.dumps(manifest))
+                    with self.assertRaisesRegex(ValueError, error):
+                        package.verify(out)
+                    path.write_bytes(original)
+                    manifest['files'][str(path.relative_to(out))] = {
+                        'bytes': path.stat().st_size, 'sha256': package.digest(path)}
 
     def test_qwen4moe_fitq_q_packages_add_only_coordinator_ws_a8_prefill(self):
         capacities = (1, 16, 80, 128, 256, 1024, 4096)

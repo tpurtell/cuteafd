@@ -14,11 +14,11 @@
 //! - Three-state `a8_block_size`: `Default` and `Block(128)` permit A8; `WholeToken`
 //!   (`null`) and any other `Block(n != 128)` refuse forced A8 and downgrade `auto`
 //!   to A16.
-//! - `#31367` Spark routed prefill policy: `auto` selects Spark A16 for general FITQ
-//!   pairs (`fq2p5+fq3p5`, `fq3p5+fq4p5`, `fq3+fq3p5`, flat `fq3p5`, `fq3p5+fq4`),
-//!   preserves shipped legacy `fq2/fq3` (`[2020, 2030]`) and split `[4, 1046]` Spark
-//!   A8 when shipped and permitted by `a8_block_size`, and refuses forced A8 wherever
-//!   unsupported.
+//! - `#31367` / `#1194` Spark routed prefill policy: `auto` selects Spark INT8 for all 12
+//!   native gated FITQ pairs (`FITQ_ROUTED_PAIRS`, including `fq2p5+fq3p5`, `fq3p5+fq4p5`,
+//!   `fq3+fq3p5`, flat `fq3p5`, `fq3p5+fq4`, `fq2+fq3`, and `[4, 1046]`) and slot packages
+//!   when shipped and permitted by `a8_block_size`, falls back to Spark A16 when an installed
+//!   Spark layout lacks A8 programs, and refuses forced A8 wherever unsupported.
 //! - Spark worlds `1, 2, 4, 8`:
 //!   - `1`: `ep=1, tp=1, width=512, experts=256` (`tp1-rank0`)
 //!   - `2`: `ep=1, tp=2, width=256, experts=256` (`tp2-rank{0..1}`)
@@ -4899,7 +4899,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
                     let table = Qwen4Fitq2MemoryTable::build(
                         &catalog, &topo, None, Request::Auto, Some(&bank), SparkReplyFormat::Bf16,
                     )?;
-                    assert_eq!(table.resolved_prefill.spark_routed, (sparks > 0).then_some(Policy::Exact));
+                    assert_eq!(table.resolved_prefill.spark_routed, (sparks > 0).then_some(Policy::Int8));
                     assert_eq!(table.spark_ranks.len(), sparks);
                     assert_eq!(table.rtx_ranks.len(), rtx);
                 }
@@ -5295,7 +5295,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             bank_dir.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
-            false,
+            true,
             1,
             true,
         )?;
@@ -5357,8 +5357,8 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
                 SparkReplyFormat::Bf16,
             )?;
             assert_eq!(table.spark_ranks.len(), sparks);
-            // #31367: fq2p5+fq3p5 auto-selects Spark A16 (`Policy::Exact`).
-            assert_eq!(table.resolved_prefill.spark_routed, Some(Policy::Exact));
+            // #1194: gated native Q-pairs (including fq2p5+fq3p5) auto-select Spark INT8 when shipped.
+            assert_eq!(table.resolved_prefill.spark_routed, Some(Policy::Int8));
             let expected_width = if sparks == 8 { 128 } else { 512 / sparks };
             let expected_experts = if sparks == 8 { 128 } else { 256 };
             for (rank, s) in table.spark_ranks.iter().enumerate() {
@@ -5381,7 +5381,16 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
                 &[188],
             )?;
             assert_eq!(verified.spark_layouts.len(), sparks);
-            assert_eq!(verified.resolved_prefill.spark_routed, Some(Policy::Exact));
+            assert_eq!(verified.resolved_prefill.spark_routed, Some(Policy::Int8));
+            let exact_verified = verify_program_bank(
+                &catalog,
+                &topo,
+                &manifest,
+                Request::Exact,
+                SparkReplyFormat::Bf16,
+                &[188],
+            )?;
+            assert_eq!(exact_verified.resolved_prefill.spark_routed, Some(Policy::Exact));
             table.check_weight_and_workspace_lower_bound_budgets(&[96 << 30], &vec![128 << 30; sparks])?;
         }
 
@@ -5417,15 +5426,32 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             assert!(err.contains("CORE_VIEW") || err.contains("FITQ"), "{view_kind:?}: {err}");
         }
 
-        // 3. #31367: general pairs (3 bpw, 4 bpw, flat 3.5) run Spark A16 on auto and refuse forced A8.
+        // 3. #1194: all gated native FITQ pairs (including 3 bpw, 4 bpw, flat 3.5) run Spark INT8
+        //    on auto/int8 when Spark A8 is shipped, fall back to A16 on auto when unshipped, and
+        //    refuse forced A8 when unshipped.
         let topo_sparks = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        assert_eq!(
+            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Auto, true, true, SparkReplyFormat::Bf16)?
+                .spark_routed,
+            Some(Policy::Int8)
+        );
+        assert_eq!(
+            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Int8, true, true, SparkReplyFormat::Bf16)?
+                .spark_routed,
+            Some(Policy::Int8)
+        );
+        assert_eq!(
+            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Exact, true, true, SparkReplyFormat::Bf16)?
+                .spark_routed,
+            Some(Policy::Exact)
+        );
         assert_eq!(
             resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Auto, true, false, SparkReplyFormat::Bf16)?
                 .spark_routed,
             Some(Policy::Exact)
         );
         assert!(
-            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Int8, true, true, SparkReplyFormat::Bf16).is_err()
+            resolve_prefill_policy(&sep_cat, &topo_sparks, Request::Int8, true, false, SparkReplyFormat::Bf16).is_err()
         );
         // Compressed Spark prefill replies refused for FITQ 2.0.
         assert!(
@@ -5655,7 +5681,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             bank_dir.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
-            false,
+            true,
             1,
             true,
         )?;
@@ -5751,7 +5777,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             bank_dir.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
-            false,
+            true,
             1,
             true,
         )?;

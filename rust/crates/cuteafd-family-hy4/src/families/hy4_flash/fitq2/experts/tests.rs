@@ -113,21 +113,71 @@ fn cards_bind_the_planned_programs_and_bytes() -> Result<()> {
     Ok(())
 }
 
-/// A two-code package binds its own programs.
+/// A two-code package binds its own programs: INT8 on Sparks when A8 manifests are shipped,
+/// falling back to A16 when only A16 Spark manifests exist (#1194).
 #[test]
 fn a_pair_package_runs_on_cards_and_sparks() -> Result<()> {
     let package = package(half);
-    let programs = package.install("programs", true, 1024);
-    for (cards, sparks) in [(1, 1), (2, 2), (1, 4)] {
-        let bank = package.bank(&programs, cards, sparks, 1024, Request::Auto);
-        assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, Policy::Exact));
-        let devices: Vec<i32> = (0..cards as i32).collect();
-        let checked = check_cards(&package.view, &package.catalog, &bank, &LAYERS, &devices, &vec![96 << 30; cards])?;
-        assert!(checked.iter().all(|card| card.layers.iter().all(|(_, plan)| plan.tiers.len() == 2)));
-        admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(1024)?, &vec![110 << 30; sparks])?;
-        // Batches between two compiled sizes.
-        let bank = package.bank(&programs, cards, sparks, 1000, Request::Auto);
-        admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(1000)?, &vec![110 << 30; sparks])?;
+    let a16_only = package.install("programs-a16", true, 1024);
+    let with_a8 = package.install("programs-a8", true, 1024);
+    let pkg_name = package_name(package.catalog.routed_programs().unwrap());
+    let caps = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(1024).unwrap();
+    for (world, rank) in [1, 2, 4].into_iter().flat_map(|world| (0..world).map(move |rank| (world, rank))) {
+        let layout = with_a8.with_file_name("exl3").join(&pkg_name).join(format!("tp{world}-rank{rank}"));
+        let width = (GEOMETRY.intermediate as usize / world) as u64;
+        let act_stride = (width + width / 16 + 15) & !15;
+        for &cap in caps.iter().filter(|&&c| c > 128) {
+            let rows = u64::from(cap);
+            let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(layout.join(format!("m{cap}/v41_exl3.json")))?)?;
+            let accum_bytes = 2 * rows * (GEOMETRY.hidden as u64 / 2 / 128) * 128 * 4;
+            let tok_exp_off = 1536 + ((accum_bytes + 255) & !255);
+            let ws_words = ((tok_exp_off + ((rows * 4 + 255) & !255)) / 4).max(4 * 48 + 256);
+            doc["activations"] = serde_json::json!("a8");
+            doc["route_block"] = serde_json::json!(64);
+            doc["warp_specialized"] = serde_json::json!(true);
+            doc["ws_dynamic_tiles"] = serde_json::json!(true);
+            doc["buffers"]["workspace"]["bytes"] = serde_json::json!(ws_words * 4);
+            doc["objects"][0]["pointer_slots"].as_array_mut().unwrap()
+                .extend([serde_json::json!("down_svh_ptr"), serde_json::json!("output_ptr")]);
+            doc["objects"][0]["scalar_slots"].as_array_mut().unwrap()
+                .push(serde_json::json!("accum_shift"));
+            doc["objects"][1]["scalar_slots"].as_array_mut().unwrap()
+                .push(serde_json::json!("accum_shift"));
+            doc["fitq_ws_a8"] = serde_json::json!({
+                "abi_version": 315,
+                "schedule": "fused",
+                "accum_bits": 32,
+                "workspace_words": ws_words,
+                "tok_exp_off": tok_exp_off,
+                "in_kernel_finalize": true,
+                "activated_stride_bytes": act_stride,
+                "sum_input": { "buffer": "fc2", "offset_bytes": 0 },
+                "zero_initialized": true,
+                "exclusive_owner": true,
+                "prefill_only": true,
+                "prerotate": true,
+                "broadcast_suh": false,
+                "shared_fc1_rotation": true
+            });
+            let dst = layout.join(format!("m{cap}-a8"));
+            std::fs::create_dir_all(&dst)?;
+            std::fs::write(dst.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
+        }
+    }
+    for (programs, want_spark) in [(&with_a8, Policy::Int8), (&a16_only, Policy::Exact)] {
+        for (cards, sparks) in [(1, 1), (2, 2), (1, 4)] {
+            let bank = package.bank(programs, cards, sparks, 1024, Request::Auto);
+            assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, want_spark));
+            let devices: Vec<i32> = (0..cards as i32).collect();
+            let checked = check_cards(&package.view, &package.catalog, &bank, &LAYERS, &devices, &vec![96 << 30; cards])?;
+            assert!(checked.iter().all(|card| card.layers.iter().all(|(_, plan)| plan.tiers.len() == 2)));
+            let admission = admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(1024)?, &vec![110 << 30; sparks])?;
+            assert_eq!(admission.selection_for_test().fitq_prefill(), Some(want_spark));
+            // Batches between two compiled sizes.
+            let bank = package.bank(programs, cards, sparks, 1000, Request::Auto);
+            assert_eq!(bank.spark_prefill, want_spark);
+            admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(1000)?, &vec![110 << 30; sparks])?;
+        }
     }
     Ok(())
 }
@@ -146,15 +196,18 @@ fn sparks_are_admitted_with_hand_computed_bytes() -> Result<()> {
     let package = package(|_| None);
     let (installed, remote) = (package.install("installed", true, 4096), package.install("remote", false, 4096));
     for sparks in [1, 2, 4] {
-        for prefill in [Request::Auto, Request::Int8] {
+        let mut by_prefill = Vec::new();
+        for (prefill, expected) in [(Request::Auto, Policy::Int8), (Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
             let mut owners = Vec::new();
             for (programs, here) in [(&installed, true), (&remote, false)] {
                 let bank = package.bank(programs, 1, sparks, 4096, prefill);
                 assert_eq!(bank.sparks_installed, here);
+                assert_eq!(bank.spark_prefill, expected, "{sparks} Sparks, {prefill}");
                 let admit = |working: &SparkWorkingSet, rows, budgets: &[usize]|
                     admit_sparks(&package.view, &package.catalog, &bank, working, model(rows)?, budgets);
                 let budgets = vec![110 << 30; sparks];
                 let admission = admit(&working(sparks), 4096, &budgets)?;
+                assert_eq!(admission.selection_for_test().fitq_prefill(), Some(expected), "{sparks} Sparks, {prefill}");
                 assert_eq!(admission.execution_owners_are_upper_bounds(), !here);
                 assert_eq!(admission.assignments_for_test().len(), sparks);
                 for assignment in admission.assignments_for_test() {
@@ -168,7 +221,10 @@ fn sparks_are_admitted_with_hand_computed_bytes() -> Result<()> {
                 assert!(admit(&working(sparks), 4096, &vec![arena(sparks); sparks]).is_err());
             }
             assert_eq!(owners[0], owners[1], "{sparks} Sparks, {prefill}");
+            by_prefill.push(owners.remove(0));
         }
+        assert_eq!(by_prefill[0], by_prefill[1], "{sparks} Sparks: auto matches int8");
+        assert_ne!(by_prefill[0], by_prefill[2], "{sparks} Sparks: auto differs from exact");
     }
     Ok(())
 }
