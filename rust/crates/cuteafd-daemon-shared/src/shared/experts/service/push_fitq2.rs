@@ -372,7 +372,11 @@ impl Fitq2SparkGroup<'_> {
         );
         let source = Fitq2SparkSource::open(self.view, self.family)?;
         let snapshot = self.view.snapshot();
-        let (root, _) = namespace(snapshot)?;
+        let (root, host) = namespace(snapshot)?;
+        ensure!(
+            offers[world..].iter().all(|o| o.host == host),
+            "FITQ coordinator host differs from the selected namespace"
+        );
         let mut builder = Builder::new(&root, offers.iter().map(|o| o.arena_bytes).collect());
         // Keep only one rank's staging descriptors live while building the group.
         for (rank, (assignment, offer)) in self.assignments.iter().zip(offers).enumerate() {
@@ -526,6 +530,7 @@ fn real_spark_fitq2_group() -> Result<()> {
         checked.plan.entries.len(),
         checked.arenas
     );
+    mixed_tp2(&group, &offers)?;
     assert!(group.checked(&offers[..7], None).is_err());
     let (mut staged, rp) =
         source.stage_rank(&selected, 8, 7, usize::MAX, Policy::Exact, tile_order)?;
@@ -543,5 +548,123 @@ fn real_spark_fitq2_group() -> Result<()> {
     offers[7].placement = original;
     offers[7].rank = 0;
     assert!(group.checked(&offers, None).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
+    use crate::shared::{
+        experts::rtx::push::{CoordinatorExperts, CoordinatorPush, NoDense, PushStartupError},
+        memory::{device::Device, push_fitq2::RtxSet},
+    };
+    use cuteafd_loader_placement::formats::fitq2::{
+        fitq2_routed_abi, plan_routed_layer_staging_abi,
+    };
+    use cuteafd_transport::worker_selection::push::{Begin, coordinate, offer};
+    let view = group.view;
+    let rank = |gpu| -> Result<RtxSet> {
+        let layer = plan_routed_layer_staging_abi(
+            view,
+            "model.language_model.layers.1.mlp",
+            2,
+            gpu,
+            1,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+            fitq2_routed_abi(view)?,
+        )?;
+        let refs = [&layer];
+        let routed = RoutedPush::new(&refs, u32::try_from(sparks.len() + gpu)?)?;
+        RtxSet::new(
+            view.snapshot(),
+            vec![layer.clone()].into(),
+            routed.device_bytes(),
+            routed.tail_bytes(),
+            routed.pinned_bytes(),
+        )
+    };
+    let experts = CoordinatorExperts::Fitq2(Box::new([rank(0)?, rank(1)?]));
+    let (local, streams, ranks) = CoordinatorPush::prepare_view(view, None, 2, Some(experts))?;
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
+    let library = fixture.load()?;
+    let devices = [0, 1].map(|id| Device {
+        library: &library,
+        id,
+    });
+    let mut drivers = Vec::new();
+    let mut workers = Vec::new();
+    for spark in sparks {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut stream = TcpStream::connect(listener.local_addr()?)?;
+        drivers.push(listener.accept()?.0);
+        let spark = spark.clone();
+        workers.push(std::thread::spawn(move || offer(&mut stream, Some(spark))));
+    }
+    drivers.extend(streams);
+    // Use the real coordinator's loopback offers. Decline before hub creation
+    // so the CPU fixture exercises the required-delivery abort path.
+    let mut checked = false;
+    let (received, driven) =
+        local.receive_sets_with::<NoDense, _>(devices.to_vec(), None, sparks.len(), None, || {
+            let mut drivers = drivers;
+            coordinate(&mut drivers, |offers| {
+                let mixed = group.checked(offers, Some(&ranks))?;
+                let first = sparks.len();
+                assert_eq!(mixed.arenas.len(), first + 2);
+                for rank in first..first + 2 {
+                    assert_eq!(mixed.arenas[rank], offers[rank].arena_bytes);
+                    assert!(
+                        mixed
+                            .plan
+                            .entries
+                            .iter()
+                            .any(|entry| entry.rank as usize == rank)
+                    );
+                }
+                eprintln!(
+                    "FITQ mixed entries={} arenas={:?}",
+                    mixed.plan.entries.len(),
+                    mixed.arenas
+                );
+                let mut changed = offers.to_vec();
+                changed[first].arena_bytes += 1;
+                assert!(
+                    group
+                        .checked(&changed, Some(&ranks))
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("admitted arenas")
+                );
+                changed[first].arena_bytes -= 1;
+                changed[first + 1].placement = offers[0].placement.clone();
+                assert!(
+                    group
+                        .checked(&changed, Some(&ranks))
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("admitted arenas")
+                );
+                changed[first + 1].placement.clear();
+                changed[first].host.push('x');
+                assert!(group.checked(&changed, Some(&ranks)).is_err());
+                checked = true;
+                anyhow::bail!("mixed refusal")
+            })
+        });
+    driven?;
+    for worker in workers {
+        assert!(
+            matches!(worker.join().unwrap()?, Begin::Declined(reason) if reason.contains("mixed refusal"))
+        );
+    }
+    assert!(checked);
+    assert!(matches!(
+        received.err().unwrap().downcast_ref::<PushStartupError>(),
+        Some(PushStartupError::Uncommitted(_))
+    ));
     Ok(())
 }
