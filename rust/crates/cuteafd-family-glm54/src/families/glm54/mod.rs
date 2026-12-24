@@ -19,3 +19,5 @@ pub mod window;
 mod library_tests;
 #[cfg(test)]
 mod prefix_points_tests;
+#[cfg(test)]
+mod small_tests;

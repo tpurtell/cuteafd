@@ -1,11 +1,15 @@
 //! A GLM-5.4 FITQ 2.0 package in full size: real names, shapes and headers, no data.
 use super::{catalog::{self, Forms, Operand, Role}, routed, GlmLoopConfig};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::Exl3RowPolicy;
 use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, signs_record, write_package, PartSpec}, MANIFEST};
 use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+use cuteafd_loader_placement::plan::checkpoint::{read_json, CheckpointView};
 use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// `config.json` of zai-org/GLM-5.4-BF16.
@@ -23,6 +27,69 @@ pub fn config() -> Value {
 /// `config.json` of Inferact/GLM-5.4-DFlash2.
 pub fn drafter_config() -> Value {
     serde_json::from_str(include_str!("../../../tests/428b7939-dflash2-config.json")).unwrap()
+}
+
+/// A model of 9 layers, 13 logical ones, at the official widths: a dense layer, a selection from before the loop that
+/// its first layer takes, and one from inside the loop that the first layer after it takes.
+pub fn small() -> GlmLoopConfig {
+    let full = GlmLoopConfig::from_hf(&config()).unwrap();
+    GlmLoopConfig {
+        vocab_size: 4096,
+        layers: 9,
+        indexer: [0, 1, 3, 5, 7].iter().fold(vec![false; 9], |mut list, &layer| { list[layer] = true; list }),
+        first_moe_layer: 1,
+        loops: super::LoopConfig { prelude: 2, layers: 4, cycles: 2, coda: 3, ..full.loops },
+        mtp_layers: 0,
+        eos_tokens: vec![2],
+        pad_token: 0,
+        media: super::MediaTokens { image: 7, image_start: 5, image_end: 6, video: 8, video_start: 3, video_end: 4 },
+        ..full
+    }
+}
+
+/// The catalog of a package that [`write_as`] wrote for `cfg`.
+pub fn open(cfg: GlmLoopConfig, view: &CheckpointView) -> Result<catalog::Catalog> {
+    catalog::Catalog::from_manifest(cfg, view.fitq2().context("no FITQ 2.0 manifest")?)
+}
+
+/// Header of a safetensors file, and where its data starts.
+pub fn header(file: &File) -> Result<(Value, u64)> {
+    let mut length = [0; 8];
+    file.read_exact_at(&mut length, 0)?;
+    let mut text = vec![0; u64::from_le_bytes(length) as usize];
+    file.read_exact_at(&mut text, 8)?;
+    Ok((serde_json::from_slice(&text)?, 8 + text.len() as u64))
+}
+
+/// Copies the tensors of the BF16 checkpoint `source` into a package that [`write_as`] wrote with all of them kept.
+/// The experts and the tower stay empty.
+pub fn fill(cfg: &GlmLoopConfig, dir: &Path, source: &Path) -> Result<()> {
+    let target = File::options().read(true).write(true).open(dir.join("model.safetensors"))?;
+    let (places, base) = header(&target)?;
+    let mut missing = catalog::expected(cfg).into_iter().filter(|(_, tensor)| !matches!(tensor.role, Role::Expert { .. } | Role::Vision))
+        .map(|(name, _)| name).collect::<BTreeSet<_>>();
+    let index = read_json(&source.join("model.safetensors.index.json"))?;
+    let shards = index["weight_map"].as_object().context("no weight_map")?.values().filter_map(Value::as_str).collect::<BTreeSet<_>>();
+    let mut window = vec![0; 16 << 20];
+    for shard in shards {
+        let from = File::open(source.join(shard))?;
+        let (tensors, start) = header(&from)?;
+        for (name, tensor) in tensors.as_object().context("no tensors")?.iter().filter(|(name, _)| *name != "__metadata__") {
+            ensure!(missing.remove(name), "{name} is not wanted, or there twice");
+            let place = &places[name];
+            ensure!(tensor["dtype"] == place["dtype"] && tensor["shape"] == place["shape"], "{name}: {tensor} for {place}");
+            let at = |entry: &Value, n: usize| entry["data_offsets"][n].as_u64().context("offset");
+            let (mut read, end, mut write) = (at(tensor, 0)?, at(tensor, 1)?, at(place, 0)?);
+            while read < end {
+                let part = window.len().min((end - read) as usize);
+                from.read_exact_at(&mut window[..part], start + read)?;
+                target.write_all_at(&window[..part], base + write)?;
+                (read, write) = (read + part as u64, write + part as u64);
+            }
+        }
+    }
+    ensure!(missing.is_empty(), "{} tensors have no values: {:?}", missing.len(), missing.iter().take(5).collect::<Vec<_>>());
+    Ok(())
 }
 
 /// Shape of every tensor of the checkpoint.
@@ -43,11 +110,16 @@ pub fn write(dir: &Path, edit: impl Fn(&mut Value)) {
 
 /// [`write`], with the tensors that `keep` names left in BF16.
 pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Value)) {
+    write_as(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, keep, edit);
+}
+
+/// [`write_with`], with the tensors of another configuration. `config.json` stays the official one, and only [`open`]
+/// accepts such a package.
+pub fn write_as(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Value)) {
     let config = config();
-    let cfg = GlmLoopConfig::from_hf(&config).unwrap();
     let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
     let mut signs = BTreeSet::new();
-    for (name, tensor) in catalog::expected(&cfg) {
+    for (name, tensor) in catalog::expected(cfg) {
         let shape = tensor.shape;
         let exact = |dtype| (json!({"kind":"exact","dtype":dtype,"role":"exact","shape":shape}),
             vec![PartSpec("data", dtype, shape.clone(), Vec::new())]);
@@ -221,4 +293,45 @@ pub fn write_programs(dir: &Path, routed: Fitq2RoutedPrograms, cards: &[usize], 
         }
     }
     programs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
+
+    /// Values land under their own names, and only the test's way in opens a package that is not the official model.
+    #[test]
+    fn a_small_model_gets_its_values() {
+        let (cfg, dir, source) = (small(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_as(&cfg, dir.path(), |name| !name.contains(".experts.") && !name.ends_with("_bias"), |_| {});
+        let names = catalog::expected(&cfg).into_iter().filter(|(_, t)| !matches!(t.role, Role::Expert { .. } | Role::Vision)).collect::<Vec<_>>();
+        // Holes everywhere, and one tensor with values.
+        let (mut list, mut end, mut map) = (json!({}), 0, json!({}));
+        for (name, tensor) in &names {
+            let (dtype, width) = if tensor.forms == Forms::F32 { ("F32", 4) } else { ("BF16", 2) };
+            let start = end;
+            end += tensor.shape.iter().product::<usize>() * width;
+            list[name] = json!({"dtype": dtype, "shape": tensor.shape, "data_offsets": [start, end]});
+            map[name] = "a.safetensors".into();
+        }
+        let text = serde_json::to_vec(&list).unwrap();
+        let file = File::create(source.path().join("a.safetensors")).unwrap();
+        file.write_all_at(&(text.len() as u64).to_le_bytes(), 0).unwrap();
+        file.write_all_at(&text, 8).unwrap();
+        file.set_len((8 + text.len() + end) as u64).unwrap();
+        let place = |list: &Value| list[catalog::FINAL_NORM]["data_offsets"][0].as_u64().unwrap();
+        file.write_all_at(&[7; 12288], 8 + text.len() as u64 + place(&list)).unwrap();
+        std::fs::write(source.path().join("model.safetensors.index.json"), json!({"weight_map": map}).to_string()).unwrap();
+        fill(&cfg, dir.path(), source.path()).unwrap();
+
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        assert!(catalog::Catalog::open(&view).is_err());
+        assert_eq!(open(cfg, &view).unwrap().cfg.layers, 9);
+        let target = File::open(dir.path().join("model.safetensors")).unwrap();
+        let (places, base) = header(&target).unwrap();
+        let mut found = vec![0; 12290];
+        target.read_exact_at(&mut found, base + place(&places)).unwrap();
+        assert!(found[..12288].iter().all(|&byte| byte == 7) && found[12288..] == [0, 0]);
+    }
 }

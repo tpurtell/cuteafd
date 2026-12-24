@@ -1,0 +1,422 @@
+//! A small GLM-5.4 with random weights on one card, compared with the reference of #1211 after every logical layer.
+//! The kernels run at their real widths; the experts are a stand-in that both sides compute.
+use super::{
+    engine::{Engine, ExpertCall, Plan, StepHost},
+    memory::row_bytes,
+    schedule::Buf,
+    tables::{Span, StepTables},
+    weights::{Loaded, Weights},
+    window::WindowPool,
+};
+use crate::shared::{memory::{device::Device, weight_arena::DeviceWeightArena}, prefix::view};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
+use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_loader_glm54::families::glm54::{dense::{DenseCore, DensePrecision}, testing, CacheLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
+use cuteafd_loader_io::media::rope::RopePositions;
+use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
+use serde_json::Value;
+use std::{collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::Path};
+
+const UNIT: usize = 1024;
+const DECODE: usize = 64;
+const PAGE: usize = 64;
+/// Error of a layer that starts from the reference's state. Rough: the shares find the known mistakes, this the others.
+const LIMIT: f64 = 0.1;
+
+fn f32s(bytes: &[u8]) -> Vec<f32> { bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() }
+fn i32s(bytes: &[u8]) -> Vec<i32> { bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect() }
+fn from_bf16(bytes: &[u8]) -> Vec<f32> { bytes.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect() }
+
+/// Nearest BF16, ties to even.
+fn to_bf16(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|value| {
+        let bits = value.to_bits();
+        let up = bits & 0xffff > 0x8000 || bits & 0x1ffff == 0x18000;
+        ((bits >> 16) as u16 + u16::from(up)).to_le_bytes()
+    }).collect()
+}
+
+fn e4m3(byte: u8) -> f32 {
+    let (exponent, fraction) = (i32::from(byte >> 3 & 15), f32::from(byte & 7));
+    let size = if exponent == 0 { fraction / 8.0 * 2f32.powi(-6) } else { (1.0 + fraction / 8.0) * 2f32.powi(exponent - 7) };
+    if byte & 0x80 == 0 { size } else { -size }
+}
+
+/// What the stand-in for expert `expert` of physical layer `layer` multiplies its input by.
+fn factor(layer: usize, expert: i32) -> f32 { ((167 * expert as usize + 31 * layer + 13) % 256) as f32 / 128.0 }
+
+/// `Shared` plus the chosen experts, from what the real experts would get: FP8 rows with one exponent per 32 values.
+fn stand_in(layer: usize, hidden: usize, topk: usize, wire: &[u8], ids: &[i32], weights: &[f32], shared: &[f32]) -> Vec<f32> {
+    let row = hidden + hidden / 32;
+    shared.chunks_exact(hidden).enumerate().flat_map(|(n, shared)| {
+        let (values, exponents) = wire[n * row..][..row].split_at(hidden);
+        let sum = (n * topk..(n + 1) * topk).map(|at| weights[at] * factor(layer, ids[at])).sum::<f32>();
+        shared.iter().enumerate().map(|(i, &shared)|
+            shared + sum * e4m3(values[i]) * 2f32.powi(i32::from(exponents[i / 32]) - 127)).collect::<Vec<_>>()
+    }).collect()
+}
+
+struct Host<'e, 'a> {
+    engine: &'e Engine<'a>,
+    tokens: Vec<u32>,
+    /// By boundary.
+    states: BTreeMap<usize, Vec<u8>>,
+    /// By logical layer.
+    routes: BTreeMap<usize, Vec<i32>>,
+    logits: Vec<u8>,
+}
+
+impl Host<'_, '_> {
+    fn read(&self, buffer: Buffer, bytes: usize) -> Result<Vec<u8>> {
+        let mut out = vec![0; bytes];
+        self.engine.stream.copy_d2h(&mut out, view(buffer, 0, bytes)?)?;
+        Ok(out)
+    }
+}
+
+impl StepHost for Host<'_, '_> {
+    fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()> {
+        ensure!(self.tokens.len() == rows, "{} tokens for {rows} rows", self.tokens.len());
+        self.engine.weights.embedding().embed(&self.tokens, self.engine.wave_buffer(wave, "ids")?, 1, hidden, stream)
+    }
+    fn send(&mut self, _: ExpertCall, _: *mut c_void) -> Result<()> { Ok(()) }
+    fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
+        let cfg = &self.engine.cfg;
+        let (h, k, rows) = (cfg.hidden, cfg.topk, call.rows);
+        let ids = i32s(&self.read(call.route_ids, rows * k * 4)?);
+        ensure!(ids.iter().all(|id| (0..cfg.experts as i32).contains(id)), "layer {} chose an expert that does not exist", call.logical);
+        let out = stand_in(call.physical, h, k, &self.read(call.input, rows * (h + h / 32))?, &ids,
+            &f32s(&self.read(call.route_weights, rows * k * 4)?), &from_bf16(&self.read(call.shared, rows * h * 2)?));
+        self.routes.insert(call.logical, ids);
+        // SAFETY: a live buffer with `rows` rows; the call stages the bytes before it returns.
+        unsafe { self.engine.stream.device.library.copy_h2d_ordered(view(call.delta, 0, rows * h * 2)?, &to_bf16(&out), stream) }
+    }
+    fn tap(&mut self, boundary: usize, hidden: Buffer, rows: usize, _: *mut c_void) -> Result<()> {
+        let state = self.read(hidden, rows * self.engine.cfg.hidden * 2)?;
+        self.states.insert(boundary, state);
+        Ok(())
+    }
+    fn head(&mut self, input: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
+        let (cfg, Loaded::Bf16(weight)) = (&self.engine.cfg, self.engine.weights.head()?) else { anyhow::bail!("an encoded head") };
+        let (kept, logits) = (rows.min(DECODE), self.engine.logits()?);
+        // SAFETY: `kept` rows of both buffers, which live as long as the engine.
+        unsafe {
+            self.engine.stream.device.library.vocab_head_rows(view(input, (rows - kept) * cfg.hidden * 2, kept * cfg.hidden * 2)?.ptr,
+                weight.ptr, logits.ptr.cast(), kept, cfg.hidden, cfg.vocab_size, stream)?;
+        }
+        self.logits = self.read(logits, kept * cfg.vocab_size * 4)?;
+        Ok(())
+    }
+}
+
+/// `reference.safetensors`.
+struct Reference { file: File, tensors: Value, base: u64 }
+
+impl Reference {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let (tensors, base) = testing::header(&file)?;
+        Ok(Self { file, tensors, base })
+    }
+    fn has(&self, name: &str) -> bool { self.tensors.get(name).is_some() }
+    /// Rows `rows` of a tensor.
+    fn rows(&self, name: &str, rows: Range<usize>) -> Result<Vec<u8>> {
+        let tensor = self.tensors.get(name).with_context(|| format!("the reference has no {name}"))?;
+        let at = |n: usize| tensor["data_offsets"][n].as_u64().context("offset");
+        let (start, end) = (at(0)?, at(1)?);
+        let row = (end - start) / tensor["shape"][0].as_u64().context("shape")?;
+        ensure!(rows.end as u64 * row <= end - start, "{name} has fewer than {} rows", rows.end);
+        let mut out = vec![0; rows.len() * row as usize];
+        self.file.read_exact_at(&mut out, self.base + start + rows.start as u64 * row)?;
+        Ok(out)
+    }
+    fn states(&self, name: &str, rows: Range<usize>) -> Result<Vec<f32>> { Ok(f32s(&self.rows(name, rows)?)) }
+}
+
+/// Relative errors, over all rows and of the worst one, collected in parts.
+#[derive(Default, Clone, Copy, Debug)]
+struct Error { difference: f64, norm: f64, worst: f64 }
+
+impl Error {
+    fn add(&mut self, found: &[f32], wanted: &[f32], row: usize) {
+        assert_eq!(found.len(), wanted.len());
+        for (found, wanted) in found.chunks_exact(row).zip(wanted.chunks_exact(row)) {
+            let (d, n) = found.iter().zip(wanted).fold((0.0, 0.0), |(d, n), (&a, &b)|
+                (d + (f64::from(a) - f64::from(b)).powi(2), n + f64::from(b).powi(2)));
+            (self.difference, self.norm) = (self.difference + d, self.norm + n);
+            // NaN counts as the worst.
+            let error = (d / n).sqrt();
+            if !(error <= self.worst) { self.worst = error; }
+        }
+    }
+    fn all(&self) -> f64 { (self.difference / self.norm).sqrt() }
+}
+
+/// How much of a mistake the engine makes: the part of its error that points where the mistake points. 1 if it makes the
+/// mistake, about 0 if it only rounds differently, however large either is.
+#[derive(Default, Clone, Copy)]
+struct Share { along: f64, size: f64 }
+
+impl Share {
+    fn add(&mut self, found: &[f32], wanted: &[f32], mistaken: &[f32]) {
+        assert!(found.len() == wanted.len() && found.len() == mistaken.len());
+        for ((&found, &wanted), &mistaken) in found.iter().zip(wanted).zip(mistaken) {
+            let (e, d) = (f64::from(found) - f64::from(wanted), f64::from(mistaken) - f64::from(wanted));
+            (self.along, self.size) = (self.along + e * d, self.size + d * d);
+        }
+    }
+    fn value(&self) -> f64 { self.along / self.size }
+}
+
+/// Every layer alone against the reference, and against the reference with one planted mistake at a time.
+struct Check {
+    reference: Reference,
+    mistakes: Vec<(String, Reference)>,
+    errors: BTreeMap<String, Error>,
+    /// By mistake and state.
+    shares: BTreeMap<(String, String), Share>,
+}
+
+impl Check {
+    fn open(folder: &Path) -> Result<Self> {
+        let mut mistakes = std::fs::read_dir(folder.join("single"))?.map(|entry| {
+            let path = entry?.path();
+            Ok((path.file_stem().context("name")?.to_string_lossy().into_owned(), Reference::open(&path)?))
+        }).collect::<Result<Vec<_>>>()?;
+        mistakes.sort_by(|a, b| a.0.cmp(&b.0));
+        ensure!(!mistakes.is_empty(), "no planted mistakes");
+        Ok(Self { reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
+    }
+
+    fn add(&mut self, state: &str, rows: Range<usize>, found: &[f32], hidden: usize) -> Result<()> {
+        let wanted = self.reference.states(state, rows.clone())?;
+        self.errors.entry(state.to_owned()).or_default().add(found, &wanted, hidden);
+        for (mistake, states) in self.mistakes.iter().filter(|(_, states)| states.has(state)) {
+            self.shares.entry((mistake.clone(), state.to_owned())).or_default().add(found, &wanted, &states.states(state, rows.clone())?);
+        }
+        Ok(())
+    }
+
+    /// What the engine gets wrong.
+    fn faults(&self) -> Vec<String> {
+        let size = self.errors.iter().filter(|(_, error)| !(error.all() < LIMIT)).map(|(state, error)| format!("{state}: error {}", error.all()));
+        let made = self.shares.iter().filter(|(_, share)| !(share.value() < 0.5))
+            .map(|((mistake, state), share)| format!("{state}: {mistake}, share {}", share.value()));
+        size.chain(made).collect()
+    }
+}
+
+struct Model<'a> { engine: Engine<'a>, window: WindowPool, layers: usize }
+
+impl Model<'_> {
+    fn pages(&self, slot: usize) -> Vec<u32> { let each = self.engine.layout.history_pages / 4; ((slot * each) as u32..((slot + 1) * each) as u32).collect() }
+
+    /// One step over `tokens` from row `start` on; the first `keep` rows are accepted.
+    fn step(&mut self, slot: usize, start: usize, tokens: &[u32], keep: usize, prefill: bool) -> Result<(BTreeMap<usize, Vec<u8>>, Vec<u8>)> {
+        let (pages, rope) = (self.pages(slot), RopePositions::default());
+        self.window.reserve(slot, start, tokens.len())?;
+        let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &rope }];
+        let engine = &self.engine;
+        let frame = if prefill { engine.begin_prefill(0, StepTables::prefill(&engine.layout, &self.window, &spans)?)? }
+            else { engine.begin_decode(StepTables::decode(&engine.layout, &self.window, &spans, tokens.len())?)? };
+        let mut host = Host { engine, tokens: tokens.to_vec(), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
+        engine.run(&frame, 0..engine.schedule.ops.len(), &mut host)?;
+        self.window.commit(slot, start + keep)?;
+        Ok((host.states, host.logits))
+    }
+
+    /// The same rows, with every logical layer started from the reference's state. Errors by boundary.
+    fn layers_alone(&mut self, slot: usize, start: usize, tokens: &[u32], check: &mut Check) -> Result<()> {
+        let (pages, rope, rows) = (self.pages(slot), RopePositions::default(), start..start + tokens.len());
+        self.window.reserve(slot, start, tokens.len())?;
+        let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &rope }];
+        let engine = &self.engine;
+        let frame = engine.begin_prefill(0, StepTables::prefill(&engine.layout, &self.window, &spans)?)?;
+        let mut host = Host { engine, tokens: tokens.to_vec(), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
+        engine.run(&frame, engine.schedule.entry.clone(), &mut host)?;
+        let hidden = engine.cfg.hidden;
+        // A blend comes at the start of the layer after it, so such a layer takes the state before the blend.
+        let blends = [6, 10];
+        let before = |boundary: usize| format!("{}.{boundary:02}", if blends.contains(&boundary) { "raw" } else { "hidden" });
+        for layer in 0..self.layers {
+            engine.write(frame_wave(), Buf::Hidden, &to_bf16(&check.reference.states(&before(layer), rows.clone())?))?;
+            engine.write(frame_wave(), Buf::Delta, &vec![0; rows.len() * hidden * 2])?;
+            let end = engine.schedule.layers.get(layer + 1).map_or(engine.schedule.exit.start, |next| next.front.start);
+            engine.run(&frame, engine.schedule.layers[layer].front.start..end, &mut host)?;
+            // The blend at the layer's start is there as its tap.
+            if blends.contains(&layer) { check.add(&format!("hidden.{layer:02}"), rows.clone(), &from_bf16(&host.states[&layer]), hidden)?; }
+            let read = |buf| host.read(engine.buffer(frame_wave(), buf)?, rows.len() * hidden * 2).map(|bytes| from_bf16(&bytes));
+            let found = read(Buf::Hidden)?.into_iter().zip(read(Buf::Delta)?).map(|(a, b)| a + b).collect::<Vec<_>>();
+            check.add(&before(layer + 1), rows.clone(), &found, hidden)?;
+        }
+        self.window.commit(slot, rows.end)
+    }
+}
+
+/// The arena of the first prefill slot.
+fn frame_wave() -> usize { 1 }
+
+#[test]
+#[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB, CUTEAFD_GLM54_PROGRAMS (PROGRAMS.json), CUTEAFD_GLM54_SMALL (glm54-mini) and one CUDA GPU"]
+fn a_small_model_matches_the_reference() -> Result<()> {
+    let var = |key: &str| std::env::var(key).with_context(|| format!("{key} is not set"));
+    let folder = std::path::PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
+    let cfg = testing::small();
+    // Not into /tmp: it is as large as the checkpoint.
+    let package = tempfile::tempdir_in(&folder)?;
+    testing::write_as(&cfg, package.path(), |name| !name.contains(".experts.") && !name.ends_with("_bias"), |_| {});
+    testing::fill(&cfg, package.path(), &folder.join("checkpoint"))?;
+    let checkpoint = CheckpointView::select(package.path(), CoreView::Original)?;
+    let shape = StepShape { gpus: 1, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 4096, sequences: 4 };
+    let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
+    let catalog = |kv_cache| testing::open(GlmLoopConfig { kv_cache, ..cfg.clone() }, &checkpoint);
+    let core = DenseCore::resolve(&catalog(Kv::Fp8)?, &checkpoint, &testing::dense_programs(), &shape, precision)?;
+    let manifest_path = std::path::PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    println!("package and plan are ready");
+    if var("CUTEAFD_GLM54_REHEARSE").is_ok() { return Ok(()); }
+
+    // SAFETY: a library of our own build.
+    let library = unsafe { NativeLibrary::load(var("CUTEAFD_NATIVE_LIB")?)? };
+    library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
+    let programs = library.programs()?.with_manifest(&manifest_path)?;
+    let device = Device { library: &library, id: 0 };
+    let mut faults = Vec::new();
+    // BF16 records round least, so small mistakes stand out; FP8 is what ships.
+    for kv in [Kv::Bf16, Kv::Fp8] {
+        println!("== {kv} KV");
+        let catalog = catalog(kv)?;
+        let engine = engine(device, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
+        faults.extend(compare(engine, &folder)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn engine<'a>(device: Device<'a>, programs: &'a Programs<'a>, manifest: &Value, catalog: &Catalog, checkpoint: &CheckpointView,
+    core: &DenseCore, shape: &StepShape, precision: DensePrecision) -> Result<Engine<'a>> {
+    let (cfg, library) = (&catalog.cfg, device.library);
+    let resolved = StepPrograms::resolve(cfg, manifest, &[library.sm_count()? as u32], DECODE)?;
+    let arena = DeviceWeightArena::new(device, core.cards[0].arena.clone(), ArenaTag::weights("glm54/small"))?;
+    let weights = Weights::load(device, catalog, checkpoint, &core.cards[0], &arena, 0, 1, shape.context)?;
+    let plan = Plan { card: &core.cards[0], precision, cache: CacheLayout::new(cfg, 1, 4 * shape.context / PAGE, 4, UNIT)?,
+        step: shape.layout(cfg)?, programs: &resolved, decode_rows: DECODE, prefill_rows: UNIT, context: shape.context };
+    Engine::new(device, programs, cfg.clone(), weights, plan, &(0..=13).collect::<Vec<_>>())
+}
+
+/// Runs every layer alone and the whole model, and returns what the engine gets wrong.
+fn compare(engine: Engine<'_>, folder: &Path) -> Result<Vec<String>> {
+    let cfg = engine.cfg.clone();
+    let window = engine.window_pool(4)?;
+    let mut model = Model { layers: engine.schedule.layers.len(), engine, window };
+    assert_eq!(model.layers, 13);
+
+    let mut check = Check::open(folder)?;
+    let reference = Reference::open(&folder.join("reference.safetensors"))?;
+    let total = reference.tensors["tokens"]["shape"][0].as_u64().context("tokens")? as usize;
+    let tokens = reference.rows("tokens", 0..total)?.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap()) as u32).collect::<Vec<_>>();
+
+    // Each layer from the reference's state.
+    for start in (0..total).step_by(UNIT) {
+        model.layers_alone(0, start, &tokens[start..total.min(start + UNIT)], &mut check)?;
+    }
+    println!("each layer alone (all rows, worst row):");
+    for (name, error) in &check.errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
+    println!("share of each planted mistake:");
+    for ((mistake, state), share) in &check.shares { println!("  {mistake} {state}: {:.4}", share.value()); }
+
+    // The whole model: the prompt in units, its last 64 rows as decode steps of three kinds.
+    let split = total - DECODE;
+    let mut chain = BTreeMap::<String, Error>::new();
+    let mut runs = Vec::new();
+    for (slot, steps) in [(1usize, vec![(1usize, 1usize); DECODE]), (2, vec![(DECODE, DECODE)]),
+        (3, vec![(17, 5), (64, 30), (2, 1), (1, 1), (33, 20), (7, 7)])] {
+        for start in (0..split).step_by(UNIT) {
+            let rows = start..split.min(start + UNIT);
+            let (states, _) = model.step(slot, start, &tokens[rows.clone()], rows.len(), true)?;
+            if slot != 1 { continue; }
+            for (boundary, state) in states {
+                let name = format!("hidden.{boundary:02}");
+                chain.entry(name.clone()).or_default().add(&from_bf16(&state), &reference.states(&name, rows.clone())?, cfg.hidden);
+            }
+        }
+        let (mut at, mut states, mut logits) = (split, BTreeMap::<usize, Vec<u8>>::new(), Vec::new());
+        for (rows, keep) in steps {
+            // Rejected rows hold other tokens, as a wrong draft does.
+            let draft = (0..rows).map(|n| if n < keep { tokens[at + n] } else { 16 + (tokens[(at + n) % total] + 1) % 4000 }).collect::<Vec<_>>();
+            let (found, scores) = model.step(slot, at, &draft, keep, false)?;
+            for (boundary, state) in found { states.entry(boundary).or_default().extend(&state[..keep * cfg.hidden * 2]); }
+            logits.extend_from_slice(&scores[..keep * cfg.vocab_size * 4]);
+            at += keep;
+        }
+        assert_eq!(at, total, "the steps of slot {slot}");
+        runs.push((states, logits));
+    }
+    for (boundary, state) in &runs[0].0 {
+        let name = format!("hidden.{boundary:02}");
+        chain.entry(name.clone()).or_default().add(&from_bf16(state), &reference.states(&name, split..total)?, cfg.hidden);
+    }
+    let mut scores = Error::default();
+    scores.add(&f32s(&runs[0].1), &reference.states("logits", 0..DECODE)?, cfg.vocab_size);
+    println!("the whole model (all rows, worst row):");
+    for (name, error) in &chain { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
+    println!("  logits: {:.5} {:.5}", scores.all(), scores.worst);
+
+    // Plain and speculative decoding give the same bits, whatever the steps.
+    for (n, run) in runs.iter().enumerate().skip(1) {
+        for (boundary, state) in &run.0 { ensure!(state == &runs[0].0[boundary], "run {n} differs from single rows before layer {boundary}"); }
+        ensure!(run.1 == runs[0].1, "run {n} has other logits");
+    }
+    Ok(check.faults())
+}
+
+#[test]
+fn the_stand_in_reads_the_rows_of_the_experts() {
+    // 1.5 * 2^0 and -2^-6 with scale 2^1, then a shared part.
+    let mut wire = vec![0u8; 33];
+    (wire[0], wire[1], wire[32]) = (0x3c, 0x88, 128);
+    let out = stand_in(3, 32, 2, &wire, &[1, 2], &[0.5, 2.0], &[1.0; 32]);
+    let sum = 0.5 * ((167 + 93 + 13) % 256) as f32 / 128.0 + 2.0 * ((334 + 93 + 13) % 256) as f32 / 128.0;
+    assert_eq!((out[0], out[1], out[2]), (1.0 + sum * 3.0, 1.0 - sum / 32.0, 1.0));
+    assert_eq!(from_bf16(&to_bf16(&[1.0, 1.0 + 1.0 / 256.0, 1.0 + 3.0 / 256.0, -2.5])), [1.0, 1.0, 1.0 + 4.0 / 256.0, -2.5]);
+}
+
+/// A mistake far smaller than the rounding is still found, and rounding alone is no mistake.
+#[test]
+fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir(dir.path().join("single"))?;
+    // SplitMix64: independent numbers in -1..1 for every seed.
+    let values = |seed: u64, size: f32| (1..=8192u64).map(|n| {
+        let x = (seed << 32 | n).wrapping_mul(0x9e3779b97f4a7c15);
+        let x = (x ^ x >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
+        let x = (x ^ x >> 27).wrapping_mul(0x94d049bb133111eb);
+        size * ((x ^ x >> 31) as i64 as f32 / 2f32.powi(63))
+    }).collect::<Vec<_>>();
+    let sum = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a + b).collect::<Vec<_>>();
+    let (wanted, rounding) = (values(1, 1.0), values(2, 0.02));
+    let mistaken = sum(&wanted, &values(3, 0.004));
+    for (path, state) in [("reference.safetensors", &wanted), ("single/window.safetensors", &mistaken)] {
+        let bytes = state.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+        let header = serde_json::json!({"hidden.03": {"dtype": "F32", "shape": [4, 2048], "data_offsets": [0, bytes.len()]}}).to_string();
+        std::fs::write(dir.path().join(path), [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &bytes].concat())?;
+    }
+    for (found, faults) in [(sum(&wanted, &rounding), 0), (sum(&mistaken, &rounding), 1), (values(4, 1.0), 1)] {
+        let mut check = Check::open(dir.path())?;
+        // In two parts, as units come.
+        for rows in [0..1, 1..4] { check.add("hidden.03", rows.clone(), &found[rows.start * 2048..rows.end * 2048], 2048)?; }
+        ensure!(check.faults().len() >= faults && (faults > 0 || check.faults().is_empty()), "{:?} instead of {faults}", check.faults());
+    }
+    Ok(())
+}
+
+/// The config of the small model gives every plane of the engine the size it has in the full one.
+#[test]
+fn the_small_model_has_the_widths_of_the_full_one() {
+    let (small, full) = (testing::small(), GlmLoopConfig::from_hf(&testing::config()).unwrap());
+    for buf in [Buf::Hidden, Buf::Stage, Buf::Query, Buf::Topk, Buf::LoopRows(0), Buf::Gate, Buf::Wire, Buf::IndexFp8] {
+        assert_eq!(row_bytes(&small, buf), row_bytes(&full, buf));
+    }
+}
