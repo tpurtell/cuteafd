@@ -187,12 +187,15 @@ struct Check {
 
 impl Check {
     fn open(folder: &Path) -> Result<Self> {
-        let mut mistakes = std::fs::read_dir(folder.join("single"))?.map(|entry| {
+        // They are calculated after the reference. Until they are there, only the size of the errors is checked.
+        let planted = folder.join("single");
+        let entries = if planted.exists() { std::fs::read_dir(&planted)?.collect::<Vec<_>>() } else { Vec::new() };
+        ensure!(!planted.exists() || !entries.is_empty(), "no planted mistakes in {}", planted.display());
+        let mut mistakes = entries.into_iter().map(|entry| {
             let path = entry?.path();
             Ok((path.file_stem().context("name")?.to_string_lossy().into_owned(), Reference::open(&path)?))
         }).collect::<Result<Vec<_>>>()?;
         mistakes.sort_by(|a, b| a.0.cmp(&b.0));
-        ensure!(!mistakes.is_empty(), "no planted mistakes");
         Ok(Self { reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
     }
 
