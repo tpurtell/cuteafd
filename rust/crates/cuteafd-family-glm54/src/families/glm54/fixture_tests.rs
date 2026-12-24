@@ -362,7 +362,7 @@ fn graphs_launch_what_eager_steps_do() -> Result<()> {
             fixture.configure_capture_nodes(library, 3)?;
             let mut trace = Trace { fixture, library, graphs: BTreeMap::new() };
             // Buckets of 1, 8 and 64 rows with a table of 64 pages, then with one of 128.
-            let steps = [(1, true), (5, true), (7, true), (1, true), (64, true), (40, true)].into_iter().chain([(256, false); 16])
+            let steps = [(1, true), (5, true), (7, true), (1, true), (64, true), (60, true)].into_iter().chain([(256, false); 16])
                 .chain([(6, true), (1, true), (8, true)]).collect::<Vec<_>>();
             let eager = arm(&engine, &mut host, &mut trace, &steps)?;
             ensure!(eager.iter().all(|(launches, recorded)| *recorded == 0 && launches[..gpus].iter().all(|launches| !launches.is_empty())));
