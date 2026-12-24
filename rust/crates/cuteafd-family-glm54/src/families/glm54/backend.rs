@@ -311,7 +311,8 @@ impl<'a, M> Backend<'a, M> {
     /// no request yet.
     pub fn check_memory(&self) -> Result<()> {
         self.first_step().context("GLM-5.4's first step")?;
-        owners::check(self.owners()?, &self.memory.plan, &self.memory.devices)
+        let draft = self.host.borrow().draft_receipts(&self.memory.devices)?;
+        owners::check(self.owners()?, draft, &self.memory.plan, &self.memory.devices)
     }
 
     /// Runs a decode step over the next rows of every sequence. The sequences advance when their rows are accepted.

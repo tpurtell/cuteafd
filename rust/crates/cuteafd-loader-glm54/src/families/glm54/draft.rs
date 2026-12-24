@@ -97,8 +97,9 @@ impl LoopDrafter {
              GLM-5.4 drafts with {MODEL}", taps.boundaries);
         let representation = GlmDraftRepresentation::resolve_from_config(&raw, request.fp8)?;
         let capacity = GlmDraftCapacity::new(request.context_slots, request.sequences, config.block)?;
+        // `Fp8Rows::W8a16` (mode 0), matching `cuteafd-family-glm54/src/families/glm54/draft.rs`.
         let layout = GlmDflashPhysicalLayout::read_tp_with_config(request.snapshot, &config, representation, capacity,
-            request.sms, 2, request.kv_cache, 0, 1)?;
+            request.sms, 0, request.kv_cache, 0, 1)?;
         let weights = gqa_checkpoint_arena_requests_with_config(request.snapshot, &config, representation, 0, 1)?;
         let bridge = match request.home {
             DraftHome::Gpu0 => Vec::new(),
