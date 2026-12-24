@@ -64,6 +64,9 @@ GLM_SHAPES = (
     ("glm_shared_down_tp2", 1024, 6144, 2),
     ("glm_lm_head", 6144, 154880, 1),
 )
+# GLM-5.4 has GLM-5.3's matrices, but its packages are FITQ 2.0 only. Its kv_a stays BF16: 576 outputs are no multiple
+# of the 128-row rotation. Its own family keeps the FITQ programs out of GLM-5.3 builds.
+GLM54_SHAPES = tuple((name.replace("glm_", "glm54_", 1), *shape) for name, *shape in GLM_SHAPES if name != "glm_kv_a_padded")
 # GLM Flash is NoPE: kv_a is N512, not the padded N640 GLM/Kimi operand.
 # Gate/up and q/k/v remain independently calibrated projections.
 GLMF_SHAPES = (
@@ -380,7 +383,7 @@ GLIMMER_SHAPES = (
     ("glimmer_mlp_gu_tp2", 6656, 9984, 1),
     ("glimmer_mlp_down_tp2", 9984, 6656, 2),
 )
-FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES, "glimmer": GLIMMER_SHAPES}
+FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glm54": GLM54_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES, "glimmer": GLIMMER_SHAPES}
 # Vocabulary heads by name: whole, and one card's half of a head split over two.
 LM_HEADS = ("_lm_head", "_lm_head_tp2")
 F32_OUTPUTS = (262144, 131072, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320, 129280, 64640)
@@ -412,7 +415,7 @@ def shapes_for(families):
     result, seen = [], set()
     for family in families:
         for item in (*FAMILY_SHAPES[family], *(tuple((*shape[:4], 8) for shape in FAMILY_SHAPES[family] if _bits(shape) == 6)
-                                                if family in ("kimik3", "glm", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4", "ernie55f", "ergo",
+                                                if family in ("kimik3", "glm", "glm54", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4", "ernie55f", "ergo",
                                                               "qwen4moe", "nemochonk") else ())):
             if _key(item) not in seen:
                 result.append(item)
@@ -568,7 +571,7 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 # as MCG/MUL1 do; until then they run the unfused three-program path.
 FITQ_DENSE_CODES = {6: ("fitq_q4k6",), 8: ("fitq_plain8",)}
 # Families whose every shape has them; Hy4-flash names its own (HY4F_FITQ_STEMS).
-FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe", "nemochonk", "glimmer")
+FITQ_DENSE_FAMILIES = ("glmf", "glm54", "qwen4moe", "nemochonk", "glimmer")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 # Codes a build adds by name (`--fitq-dense-codes`) for the families whose engine binds them, because a package may
 # store any core matrix in any of them: package name -> (SparkInfer codebook, width key).
@@ -796,7 +799,7 @@ def _codebooks(name, bits=6, shared=None):
         return _fitq_dense(bits)
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
-    if name.startswith("glimmer_"):
+    if name.startswith(("glimmer_", "glm54_")):
         return _fitq_dense(bits)
     if name in HY4F_FITQ_STEMS:
         return ("mul1", *_fitq_dense(bits))
@@ -1115,12 +1118,12 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
 FITQ_A8_DECODE_MAX_ROWS = 64
 # The dense families whose engine binds them; every family with dense INT8 decode programs ships by default (#1221).
-FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf")
+FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "glm54")
 FITQ_A8_DECODE_DEFAULT_FAMILIES = FITQ_A8_DECODE_FAMILIES
 # Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
 # add "qwen4moe" once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views, and
 # "nemochonk" once NemoChonk bucketed decode graphs wire live-row step headers (part 2 of #1148).
-FITQ_A8_DECODE_LIVE_CONSUMERS = ("glimmer",)
+FITQ_A8_DECODE_LIVE_CONSUMERS = ("glimmer", "glm54")
 
 
 # Core matrices of one layer that read the same rows and signs: INT8 decode runs them in one launch (#1119, #1148).
@@ -1140,6 +1143,13 @@ A8_DECODE_STACKS = {
         ("dense_gate_up_stack_tp2", 4096, (6144, 6144), True),
         ("shared_gate_up_stack", 4096, (2048, 2048), False),
         ("shared_gate_up_stack_tp2", 4096, (1024, 1024), False),
+    ),
+    "glm54": (
+        # q_a and kv_a read the same rows too, but kv_a is BF16.
+        ("dense_gate_up_stack", 6144, (12288, 12288), True),
+        ("dense_gate_up_stack_tp2", 6144, (6144, 6144), True),
+        ("shared_gate_up_stack", 6144, (2048, 2048), False),
+        ("shared_gate_up_stack_tp2", 6144, (1024, 1024), False),
     ),
     "nemochonk": (
         ("flash_gdp_qkvg", 5632, (5120, 15360, 7680, 2560), True),

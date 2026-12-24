@@ -9,6 +9,8 @@ import struct
 import pytest
 from pathlib import Path
 import runpy
+import shutil
+import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -473,9 +475,9 @@ def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fu
 
 
 def _glmf_build(monkeypatch):
-    """Every dense family but Ergo (static) and the other FITQ core families (Qwen4 MoE, NemoChonk, Glimmer, Hy4-flash)."""
+    """Every dense family but Ergo (static) and the other FITQ core families (GLM-5.4, Qwen4 MoE, NemoChonk, Glimmer, Hy4-flash)."""
     return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"]
-                 if f not in ("ergo", "qwen4moe", "nemochonk", "glimmer", "hy4f"))
+                 if f not in ("ergo", "glm54", "qwen4moe", "nemochonk", "glimmer", "hy4f"))
 
 
 def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=True):
@@ -2237,6 +2239,82 @@ def test_glmf_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch, familie
         assert all(not added[p["a8_decode_program"]]["counter_owner"] for p in (q, kv))
         assert (4096, 154880, 1, book) not in rows
     assert all(added[s["core_program"]]["fitq_abi"] == 1 for s in stacks)
+
+
+@pytest.mark.parametrize("families", [("glm54",), ("glm", "glm54"), ("kimik3", "glm", "glm54", "glmf")])
+def test_glm54_has_int8_programs_for_every_matrix_and_leaves_glm_alone(monkeypatch, families):
+    module = _stack_exporter(monkeypatch)
+    build = lambda names: ([("dense_trellis_k6", *item) for item in module["programs"](families=names, input_dtype="bf16")],
+                           {"row_policies": module["row_policies"](names)})
+    # GLM 5.3's kv_a_padded is the one matrix GLM-5.4 doesn't take: its own has 576 outputs and stays BF16.
+    shapes = {tuple(shape) for name, *shape in module["GLM_SHAPES"] if name != "glm_kv_a_padded"}
+    head = {(6144, 154880, 1)}
+    work, manifest = build(families)
+    before = len(work)
+    module["add_fitq_a8_decode"](work, manifest, families, a8_families=("glm54",), live_families=("glm54",))
+    names = [name for _, name, *_ in work]
+    assert len(names) == len(set(names))
+    if families == ("glm54",):
+        assert not any("mcg" in name or "mul1" in name for name in names)
+    for book, bits in (("fitq_q4k6", 6), ("fitq_plain8", 8)):
+        rows = {(p["input_features"], p["output_features"], p["sharded_side"]): p for p in manifest["row_policies"]
+                if p["codebook"] == book and p.get("bits", 6) == bits}
+        assert (6144, 640, 1) not in rows and shapes <= set(rows)
+        for shape in shapes - head:
+            for key in ("native_program", "native_input", "output_program", "a8_program", "a8_decode_input", "a8_decode_program"):
+                assert rows[shape][key] in names, (shape, key)
+            assert {f"{rows[shape][key]}_live" for key in ("a8_decode_input", "a8_decode_program")} <= set(names)
+        assert "a8_program" not in rows[(6144, 154880, 1)] and "a8_decode_program" not in rows[(6144, 154880, 1)]
+    params = {name: values for _, name, _, values, _ in work[before:]}
+    stacks = manifest["a8_decode_stacks"]
+    assert {(tuple(s["output_widths"]), s["codebook"]) for s in stacks} == {
+        ((n, n), book) for n in (12288, 6144, 2048, 1024) for book in ("fitq_q4k6", "fitq_plain8")} and len(stacks) == 8
+    for s in stacks:
+        n = s["output_widths"][0]
+        # The dense pair has an input step of its own width; the shared pair takes the step of the widest matrix.
+        assert s["input_features"] == 6144 and s["input_owner"] == (2 * n if n >= 6144 else 12288)
+        assert params[s["core_program"]]["counter_owner"] == (n >= 6144)
+        assert params[s["input_program"]]["output_features"] == s["input_owner"]
+        assert {f"{s[key]}_live" for key in ("input_program", "core_program", "output_program")} <= set(names)
+    # A GLM 5.3 build has none of it.
+    plain = [entry[:4] for entry in build(("glm",))[0]]
+    assert not any("fitq" in entry[1] for entry in plain)
+    if families == ("glm", "glm54"):
+        assert [entry[:4] for entry in work if "fitq" not in entry[1] and "glm54" not in entry[1]] == plain
+
+
+@pytest.mark.skipif(not (shutil.which("cmake") and shutil.which("ninja")), reason="requires CMake and Ninja")
+def test_the_glm54_switch_adds_its_core_programs_with_or_without_glm(tmp_path):
+    """The INT8 decode default names glm54, and only the switch builds it."""
+    block, = re.findall(r"^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n",
+                        (ROOT / "native/CMakeLists.txt").read_text(), flags=re.S | re.M)
+    def arguments(name, *switches):
+        source = tmp_path / name
+        source.mkdir()
+        lines = "\n".join(f"set({switch} ON)" for switch in ("CUTEAFD_ENABLE_CUDA", *switches))
+        (source / "CMakeLists.txt").write_text(f"""
+cmake_minimum_required(VERSION 3.24)
+project(glm54_switch NONE)
+{block}
+set(CMAKE_CURRENT_SOURCE_DIR "{ROOT / 'native'}")
+set(CUTEAFD_CUDA_ARCHITECTURES "120")
+{lines}
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
+set(Python3_EXECUTABLE python3)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{ROOT / 'native/cmake/shared/dsv4_programs.cmake'}")
+""")
+        done = subprocess.run(["cmake", "-S", str(source), "-B", str(source / "build"), "-G", "Ninja"],
+                              capture_output=True, text=True, timeout=60)
+        if done.returncode:
+            return done.stderr
+        argv = (source / "build/dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
+        value = lambda key: argv[argv.index(key) + 1].split(",") if key in argv else []
+        return value("--dense-trellis-families"), value("--fitq-a8-decode-families")
+
+    assert arguments("glm", "CUTEAFD_ENABLE_GLM_AOT") == (["glm"], [])
+    assert arguments("glm54", "CUTEAFD_ENABLE_GLM_AOT", "CUTEAFD_ENABLE_GLM54_AOT") == (["glm", "glm54"], ["glm54"])
+    assert arguments("alone", "CUTEAFD_ENABLE_GLM54_AOT") == (["glm54"], ["glm54"])
 
 
 @pytest.mark.parametrize("families", [("glmf",), ("hy4f", "glmf", "qwen4moe", "nemochonk")])

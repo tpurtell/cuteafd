@@ -717,7 +717,7 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
     def test_the_int8_decode_exports_are_on_by_default_for_every_fitq_family(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer'
+        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;glm54'
         for option, value in (([], default_all), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glmf'], 'qwen4moe;glmf'),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glm'], None)):
@@ -899,6 +899,47 @@ include("{dsv4_rules}")
                     self.assertNotIn('--fitq-a8-decode-families', stamp)
                 else:
                     self.assertIn(f'--fitq-a8-decode-families;{expect_fams}', stamp)
+
+    def test_glm54_switch_builds_only_its_own_programs(self):
+        dsv4_rules = RULES.parent / 'dsv4_programs.cmake'
+        script = f'''
+cmake_minimum_required(VERSION 3.24)
+project(dsv4_glm54 NONE)
+set(CUTEAFD_ENABLE_CUDA ON)
+set(CUTEAFD_CUDA_ARCHITECTURES 120 CACHE STRING "test architecture")
+set(CUTEAFD_GLM_GEOMETRIES "glm;glm2" CACHE STRING "")
+set(CUTEAFD_CONTEXT_SPLIT_AOT ON CACHE STRING "")
+set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glm54" CACHE STRING "")
+set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;glm;glm54" CACHE STRING "")
+file(GLOB CUTEAFD_LIVE_PROGRAM_MODULES "{RULES.parents[3]}/python/tools/aot/live_programs/*.py")
+set(Python3_EXECUTABLE python3)
+set(CUTEAFD_SPARKINFER_EXPORT_INPUTS "")
+add_custom_target(cuteafd_verify_sparkinfer_source)
+set(CMAKE_CURRENT_SOURCE_DIR "{RULES.parents[2]}")
+include("{dsv4_rules}")
+'''
+
+        def arguments(*switches, code=0):
+            with tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(script)
+                result = self.cmake(root, build, [f'-DCUTEAFD_ENABLE_{name}_AOT=ON' for name in switches]
+                                    + ([] if code == 0 else ['-DCUTEAFD_CONTEXT_SPLIT_AOT=ONLY']))
+                self.assertEqual(result.returncode != 0, code != 0, result.stdout + result.stderr)
+                return result.stderr if code else (build / 'dsv4_programs.stamp').read_text()
+
+        alone = arguments('GLM54')
+        self.assertIn('--geometry;glm54,glm54_tp2,dense_trellis_k6,expert_reply;', alone)
+        self.assertIn('--context-split;on', alone)
+        self.assertIn('--live-rows;glm54;', alone)
+        self.assertIn('--dense-trellis-families;glm54;', alone)
+        self.assertIn('--fitq-a8-decode-families;glm54', alone)
+        both = arguments('GLM', 'GLM54')
+        self.assertEqual(both.count('dense_trellis_k6'), 1)
+        self.assertIn('--dense-trellis-families;glm,glm54;', both)
+        self.assertNotIn('glm54', arguments('GLM', 'GLMF'))
+        self.assertIn('GLM 5.4 programs cannot be exported with context-split ONLY',
+                      arguments('GLM', 'GLM54', code=1))
 
     def test_fitq_a8_decode_accepts_nemochonk_dense_and_variant_tokens(self):
         # CMakeLists.txt accepts nemochonk alongside nemochonk_nano/nemochonk_flash while keeping default qwen4moe.
