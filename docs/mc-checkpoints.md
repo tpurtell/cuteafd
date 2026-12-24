@@ -137,10 +137,15 @@ python -m quantization.mcq.engram_fp8 check --source SNAPSHOT --tables PACKAGE
 ```
 
 `write` converts the tables of the original checkpoint. `attach` copies them into the finished package, reads every
-file whole against its SHA-256 (if anything fails, the package stays as it was) and adds
-`engram_fp8` to its `cuteafd.json`: the object above plus `source`, the original's `repo` and `revision`. Each layer's
-`sha256` is that of its BF16 table and must be the one in `fitq_manifest.json`. `check` converts blocks of every table
-again and compares the bytes; each table must be in one file.
+file whole against its SHA-256 and adds `engram_fp8` to its `cuteafd.json`: the object above plus `source`, the
+original's `repo` and `revision`. Each layer's `sha256` is that of its BF16 table and must be the one in
+`fitq_manifest.json`. `check` converts blocks of every table again and compares the bytes; each table must be in one
+file.
+
+`attach` is an offline step for one writer. Replacing `cuteafd.json` commits it; until then the package has no FP8
+tables, even if some files are in place. If it is killed before that, or the fsync after it fails, remove
+`.engram-fp8.partial` if it is there and run `attach` again: files with the declared SHA-256 are kept, any other
+content is refused.
 
 The engine requires the same `source` as the package's own. It also compares the scales, not the codes, of each table's
 first 1,024 rows with those of the package's BF16 rows. The BF16 tables are then neither read nor charged. A package

@@ -619,7 +619,7 @@ def test_reply_ref_goes_in_the_addendum(tmp_path):
         fitq2.attach_reply_ref(later, other, store / reply_ref.SIDECAR)
 
 
-def test_fp8_engram_tables_join_a_finished_package(tmp_path, monkeypatch):
+def test_fp8_engram_tables_join_a_finished_package(tmp_path):
     """They come from the package's own BF16 tables; the base, its index and a reply reference stay as they are."""
     import torch
     from safetensors.torch import save_file
@@ -671,9 +671,8 @@ def test_fp8_engram_tables_join_a_finished_package(tmp_path, monkeypatch):
         engram_fp8.attach(tmp_path / "renamed", other)
     assert not list(other.glob("engram*")) and "engram_fp8" not in json.loads((other / fitq2.ADDENDUM).read_text())
 
-    # A package with tables is not attached to again, and none is taken from a package that contradicts itself.
-    with pytest.raises(ValueError, match="already has FP8 Engram tables"):
-        engram_fp8.attach(store, ours)
+    # Attached again nothing changes, and no table is taken from a package that contradicts itself.
+    engram_fp8.attach(store, ours)
     assert {f.name: f.read_bytes() for f in ours.iterdir()} == after
     split = json.loads(after[fitq2.ADDENDUM])
     split["engram_fp8"]["source"]["revision"] = "b" * 40
@@ -684,36 +683,27 @@ def test_fp8_engram_tables_join_a_finished_package(tmp_path, monkeypatch):
             use()
     (ours / fitq2.ADDENDUM).write_bytes(after[fitq2.ADDENDUM])
 
-    # Whatever fails, and however late, leaves the package as it was; the next attempt works.
-    was = {f.name: f.read_bytes() for f in fresh.iterdir()}
-    part = store / "engram-fp8-layer-02-part-00000.safetensors"
-    good = part.read_bytes()
-    part.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
-    with pytest.raises(ValueError, match="layer-02-part-00000.safetensors has SHA256"):
+    # Stopped after the first table, run again.
+    first, second = (f"engram-fp8-layer-{n:02d}-part-00000.safetensors" for n in rows)
+    good = (store / second).read_bytes()
+    (store / second).write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
+    was = {f.name for f in fresh.iterdir()}
+    with pytest.raises(ValueError, match=f"{second} has SHA256"):
         engram_fp8.attach(store, fresh)
-    assert {f.name: f.read_bytes() for f in fresh.iterdir()} == was
-    part.write_bytes(good)
-
-    def failing(real, nth):
-        calls = iter(range(1, 100))
-        def call(*args, **options):
-            if next(calls) == nth:
-                raise OSError(28, "No space left on device")
-            return real(*args, **options)
-        return call
-
-    # Writing the second table, putting it in place, and putting cuteafd.json in place.
-    for owner, name, nth in ((engram_fp8._File, "write", 2), (Path, "rename", 4), (Path, "replace", 1)):
-        with monkeypatch.context() as patch:
-            patch.setattr(owner, name, failing(getattr(owner, name), nth))
-            with pytest.raises(OSError, match="No space left"):
-                engram_fp8.attach(store, fresh)
-        assert {f.name: f.read_bytes() for f in fresh.iterdir()} == was, name
-    # What a killed attempt left behind.
-    (fresh / ".engram-fp8.partial").mkdir()
-    (fresh / ".engram-fp8.partial" / f"{part.name}.partial").write_bytes(b"half")
+    assert {f.name for f in fresh.iterdir()} == was | {first}
+    assert "engram_fp8" not in json.loads((fresh / fitq2.ADDENDUM).read_text())
+    (store / second).write_bytes(good)
+    (fresh / second).write_bytes(b"other")
+    with pytest.raises(ValueError, match=f"{second} is there with other content"):
+        engram_fp8.attach(store, fresh)
+    (fresh / second).unlink()
+    staged = fresh / ".engram-fp8.partial"
+    staged.mkdir()
+    with pytest.raises(ValueError, match="another attach is running or was killed"):
+        engram_fp8.attach(store, fresh)
+    staged.rmdir()
     engram_fp8.attach(store, fresh)
-    assert {f.name for f in fresh.iterdir()} == was.keys() | added
+    assert {f.name for f in fresh.iterdir()} == was | added
     assert fitq2_verify.verify(fresh)["addendum"]["engram_fp8"] == dict(layers=2, parts=2)
 
     # What the verifier finds in a finished package.
