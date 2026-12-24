@@ -98,7 +98,7 @@ def _generic_dependencies(request):
         for kernel in ("_fitq_linear", "_native", "_glmf_k8", "_sm120_decode", "_prefill_wide"):
             yield "b12x.gemm.trellis_linear." + kernel
     if owner == "dense_trellis_k6":
-        for kernel in ("_fused_k8", "_fitq_prefill", "_fitq_a8", "_sm120_a8"):
+        for kernel in ("_fused_k8", "_fitq_prefill", "_fitq_a8", "_fitq_a8_decode", "_sm120_a8"):
             yield "b12x.gemm.trellis_linear." + kernel
     if owner == "exlr8_dense":
         yield "b12x.gemm.native_tile_linear"
@@ -152,6 +152,11 @@ def _setup(request, sms, output):
             from b12x.moe._shared.kernels.w4a16 import (
                 fitq_sm120_a8_coop, fitq_ws_a8_sm120, mixed_trellis_fitq_decode_sm120,
             )
+            if module.fitq_slot_class("fitq", tuple(map(int, args[args.index("--bits") + 1].split(",")))):
+                from b12x.moe._shared.kernels.w4a16 import (
+                    fitq2_routed, fitq2_routed_a8_decode, fitq2_slots, fitq2_slots_a16_decode, fitq2_slots_c6_decode,
+                    fitq2_slots_ws_a16_host, fitq2_slots_ws_a8_host,
+                )
         for kernel in (mixed_trellis, mixed_trellis4):
             Path(kernel.__file__).resolve(strict=True)
     if exporter == "package_fp8_moe_aot.py":

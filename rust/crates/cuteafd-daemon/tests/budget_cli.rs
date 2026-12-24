@@ -649,6 +649,39 @@ fn installed_example_programs(override_path: Option<std::path::PathBuf>, home: &
     manifest
 }
 
+/// GLM-5.4 in both packages on every layout, with the scratch and the programs of a real build in `programs`.
+fn assert_glm54_plans(programs: &std::path::Path) {
+    use cuteafd_loader_plan::plan::{layout::LayoutOptions, testing::SimulatedHost, ExpertPlacement, PlanOptions};
+    let packages: [(&str, fn(usize) -> &'static str); 2] = [("fq4", |_| "fq4"), ("fq3", |_| "fq3")];
+    for (label, code) in packages {
+        let dir = tempfile::tempdir().unwrap();
+        let drafter = cuteafd_loader::plan::testing::write_glm54_planner_inputs(dir.path(), code).drafter;
+        let input = cuteafd_loader::plan::open(dir.path()).unwrap();
+        for (gpus, ranks) in [(1, 2), (1, 4), (2, 2), (2, 4)] {
+            let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks),
+                layout: Some(LayoutOptions {
+                    rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus],
+                    host_memory: Some(SimulatedHost::raptor().host_ram), workspace_manifest: Some(programs.to_owned()),
+                    glm5_drafter_snapshot: Some(drafter.clone()), ..Default::default() }),
+                ..Default::default() }).unwrap_or_else(|error| panic!("{label} GPUs={gpus} Sparks={ranks}: {error:#}"));
+            let layout = format!("{label} GPUs={gpus} Sparks={ranks}: {:?}", report.hints);
+            // The 4-bit package needs more than one card and two Sparks.
+            assert_eq!(report.fits, (label, gpus, ranks) != ("fq4", 1, 2), "{layout}");
+            if report.fits {
+                let pool = report.solver_placement.as_ref().unwrap().pool_tokens;
+                eprintln!("{label} GPUs={gpus} Sparks={ranks}: {pool} tokens");
+                assert!(report.decode_rows == 64 && pool >= 262_144, "{layout}, {pool} tokens");
+            }
+        }
+    }
+}
+
+#[test]
+fn installed_example_programs_plan_glm54() {
+    assert_glm54_plans(&installed_example_programs(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
+        std::path::Path::new(&std::env::var_os("HOME").expect("HOME"))));
+}
+
 #[test]
 fn installed_example_programs_fail_on_missing_override_or_published_default() {
     let home = tempfile::tempdir().unwrap();

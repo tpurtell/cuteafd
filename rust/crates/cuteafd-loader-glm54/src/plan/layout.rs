@@ -1,15 +1,15 @@
 //! `cuteafd plan --layout` for GLM-5.4. It opens the same launch and gathers the same facts as the server.
 use super::ID;
 use crate::families::glm54::{
-    admission::{gather, Cards, FactsRequest},
+    admission::{admit, gather, Cards, FactsRequest, TooSmall},
     draft::{self, DraftHome, DraftRequest},
-    launch::{Launch, LaunchRequest},
-    placement::{spark_location, Glm54Inputs, Shortfall},
+    launch::{self, Launch, LaunchRequest},
+    placement::{spark_location, Glm54Inputs},
     routed, Catalog,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
-use cuteafd_loader_placement::placement::{executor_modes::GLM54, planner::Refusal, Onboard, ResidentWeights};
+use cuteafd_loader_placement::{placement::{executor_modes::GLM54, Onboard, ResidentWeights}, plan::fitq_decode::Decision};
 use cuteafd_loader_plan::plan::layout::{
     planner_host_memory, resolve_prefill, unsupported_prefill, HostMemorySample, LayoutOptions,
 };
@@ -36,44 +36,6 @@ pub(super) fn layout(catalog: &Catalog, input: &PlanInput, report: &mut PlanRepo
             report.refuse_placement(what.clone(), how);
             empty(what)
         }
-    }
-}
-
-/// The experts of the smaller package.
-const SMALL_PACKAGE_BITS: f64 = 3.0;
-
-/// A refusal for lack of memory, with what each device lacks and what helps.
-#[derive(Debug)]
-struct TooSmall {
-    shortfall: Shortfall,
-    refusal: Refusal,
-    remedy: String,
-}
-
-impl std::fmt::Display for TooSmall {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} ({})", self.shortfall, self.refusal) }
-}
-
-impl std::error::Error for TooSmall {}
-
-/// Whether more memory could change the answer.
-fn lacks_memory(refusal: &Refusal) -> bool {
-    matches!(refusal, Refusal::Capacity { .. } | Refusal::PoolExceedsMemoryBound { .. } | Refusal::FullContextShortfall { .. }
-        | Refusal::ResidentWeightLimit { .. })
-}
-
-fn remedy(gpus: usize, sparks: usize, onboard: Onboard, expert_bits: f64) -> String {
-    let layout = match (gpus, sparks) {
-        (_, 0) => "The cards alone can't hold GLM-5.4's experts: add 4 Sparks, or 2 with a second RTX card or the package with 3-bit experts.",
-        (1, 2) if expert_bits > SMALL_PACKAGE_BITS => "Use the GLM-5.4 package with 3-bit experts, 4 Sparks or a second RTX card.",
-        (1, 2) => "Use 4 Sparks or a second RTX card, or lower MAX_CONTEXT, POOL_TOKENS or concurrency.",
-        _ => "Lower MAX_CONTEXT, POOL_TOKENS, PREFILL_ROWS or concurrency.",
-    };
-    match onboard {
-        Onboard::Auto => layout.into(),
-        // All of them on the cards means a launch without Sparks, whatever number the user gives.
-        Onboard::Layers(_) if sparks == 0 => format!("RTX_EXPERT_LAYERS keeps the experts on the cards and Sparks out of the launch: set it to auto. {layout}"),
-        Onboard::Layers(held) => format!("RTX_EXPERT_LAYERS keeps {held} expert layers on the cards: set it to auto. {layout}"),
     }
 }
 
@@ -107,8 +69,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
     let checkpoint = input.checkpoint();
     let view = checkpoint.view.as_ref().context("GLM-5.4 needs a checkpoint view")?;
     let explicit_context = options.context_tokens > 0;
-    let longest = catalog.cfg.max_position_embeddings;
-    let context = if explicit_context { usize::try_from(options.context_tokens)?.min(longest) } else { longest };
+    let context = launch::context(catalog.cfg.max_position_embeddings, options.context_tokens.try_into()?)?;
     let sequences = usize::try_from(options.resolved_concurrency(ID))?;
     let sms = (0..gpus).map(|rank| options.coordinator_sms(rank)).collect::<Vec<_>>();
     let catalog = Arc::new(Catalog { cfg: catalog.cfg.clone().with_kv_cache(options.mla_kv), tensors: catalog.tensors.clone() });
@@ -143,7 +104,8 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         prefix_slots: options.prefix_slots,
         replies: options.spark_reply_formats,
         decode_graphs: options.decode_graphs,
-        expert_usage: options.expert_usage,
+        // The engine counts none.
+        expert_usage: false,
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
     })?;
     fill(&launch, &inputs, report, options, onboard)
@@ -151,22 +113,12 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
 
 /// Solves the launch and writes what it decided into the report.
 fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options: &LayoutOptions, onboard: Onboard) -> Result<MemoryLayout> {
-    let request = inputs.request(onboard, options.spark_reply_formats);
-    let admitted = match inputs.admit(request.clone()) {
-        Ok(admitted) => admitted,
-        Err(refusal) if lacks_memory(&refusal) => return Err(match inputs.shortfall(request) {
-            Ok(Some(shortfall)) => {
-                let remedy = remedy(inputs.shape.gpus, inputs.sparks, onboard, launch.expert_bits()?);
-                TooSmall { shortfall, refusal, remedy }.into()
-            }
-            // What each device lacks is only an explanation: without it the refusal stands as it is.
-            _ => refusal.into(),
-        }),
-        Err(refusal) => return Err(refusal.into()),
-    };
+    let admitted = admit(launch, inputs, onboard, options.spark_reply_formats)?;
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
+    let [(_, prefill), (_, decode)] = launch.activations();
+    report.exl3_decode = Some(Decision { decode, why_exact: None });
     report.phase_ledger = Some(SolvedPhaseLedger::from(&admitted.solved));
     report.host_budget_bytes = inputs.host_prefix.quota_bytes;
     report.host_ledger = Some(crate::families::glm54::placement::host_ledger(&admitted.solved, inputs.host_prefix.quota_bytes)?);
@@ -188,6 +140,7 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
         layers, {} of {} expert layers on the cards {on_cards:?}, prefill {} rows x {} units", placed.attention_summary(),
         placed.pool_tokens, inputs.cfg.kv_cache, inputs.shape.sequences, inputs.cfg.loops.window, held, inputs.routed.len(),
         inputs.shape.prefill_rows, inputs.shape.waves),
+        format!("GLM-5.4: activations in prefill {prefill}, in decode {decode}"),
         "GLM-5.4: the memory of decode graphs is not measured yet; it is scaled from GLM-5.3".into()];
     let mut devices = Vec::new();
     for (gpu, items) in placed.items.iter().enumerate() {

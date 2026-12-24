@@ -174,6 +174,10 @@ def export_jobs(ernie55f_target=False):
                     "hy4:exl3-k45-mul1"))
     # Published K4 checkpoints share t4/q4k6 tiers with FP16 row scales.
     experts.update(("glmf:exl3-k4q4k6-fitq", "qwen4moe:exl3-k4q4k6-fitq"))
+    # GLM-5.4 runs its experts on slot packages: class M holds the 3-bit package, H the 4-bit one.
+    registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
+    slots = registry.fitq_slot_classes("glm")
+    experts.update(f"glm:exl3-k{registry.FITQ_SLOT_TAGS[slots[name]]}-fitq" for name in ("M", "H"))
     # DeepSeek V4.1 EXL3 (Mia, #887): cooperative A16 K=2.5/3 backbone and coordinator-only
     # FP32 K=3/4 dSpark MTP (no Mia example config checked in yet).
     experts.update(("v41:exl3-k2p53-mul1", "v41_dspark:exl3-k34-mul1"))
@@ -182,13 +186,15 @@ def export_jobs(ernie55f_target=False):
                   "dense_trellis_k6", "kimi_split", "expert_partial", "expert_reply",
                   "glm_stage", "glm2_stage", "glmf_stage", "glmf2_stage", "exlr8", "exlr8_dense",
                   "minimax", "inkling2", "inkling2_mini", "native_experts", "ernie55f", "lfm3", "ling3", "ling32", "nemochonk_nano",
-                  "nvfp4_w4a16", "ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp"]
+                  "nvfp4_w4a16", "ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp", "glm54", "glm54_tp2"]
     p3c_args = ["--p3c-k3-kv"] if any(g == "all" or g.startswith(("mimo", "step5", "muse")) for g in geometries) else []
     jobs = [("programs", "export_b12x_dsv4_aot.py", [
         "--geometry", ",".join(geometries), "--max-context", "1048576",
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
-        "--dense-trellis-families", "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk",
+        "--dense-trellis-families", "kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk",
+        # GLM-5.4 plans its core with INT8 decode; the other families' catalogs don't list those programs.
+        "--fitq-a8-decode", "--fitq-a8-decode-families", "glm54",
         "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")
@@ -200,9 +206,8 @@ def export_jobs(ernie55f_target=False):
             suffix = f"-{codebook}" if codebook else ""
             codebook_args = ["--codebook", codebook] if codebook else []
             if codebook == "fitq":
-                registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
-                pair = {tag: pair for pair, tag in registry.FITQ_NATIVE_TAGS.items()}[bits]
-                tiers = list(map(str, pair))
+                codes = {tag: codes for codes, tag in {**registry.FITQ_NATIVE_TAGS, **registry.FITQ_SLOT_TAGS}.items()}[bits]
+                tiers = list(map(str, codes))
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [
                 "--geometry", family, "--bits", ",".join(tiers), "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,

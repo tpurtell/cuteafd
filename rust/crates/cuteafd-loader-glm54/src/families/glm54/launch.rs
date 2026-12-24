@@ -8,13 +8,25 @@ use super::{
     step::StepShape,
     Catalog, ContextLayout, LayerPlan, StepLayout, StepPrograms,
 };
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
-use cuteafd_loader_placement::placement::SparkWorkingSet;
+use cuteafd_loader_placement::placement::{inventory::ProgramSet, SparkWorkingSet};
 use cuteafd_loader_placement::plan::{checkpoint::CheckpointView, fitq_decode, fitq_prefill::{self, Policy}};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::path::Path;
 use std::sync::Arc;
+
+/// GLM-5.4 has no decode graphs yet: it launches every step's programs one by one.
+pub fn check_decode_graphs(on: bool) -> Result<()> {
+    ensure!(!on, "GLM-5.4 has no decode graphs yet; set DECODE_GRAPHS=off");
+    Ok(())
+}
+
+/// The context that a launch is built for: all positions of the model, or as many as `requested`; 0 asks for none in particular.
+pub fn context(longest: usize, requested: usize) -> Result<usize> {
+    ensure!(requested <= longest, "GLM-5.4 has {longest} positions, not {requested}; set MAX_CONTEXT_TOKENS to auto or to no more than that");
+    Ok(if requested == 0 { longest } else { requested })
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct LaunchRequest<'a> {
@@ -92,6 +104,18 @@ impl Launch {
         let precision = request.precision();
         let dense = DenseCore::resolve(&catalog, view, &programs, &shape, precision)?;
         Ok(Self { view: view.clone(), catalog, plan, shape, precision, dense, steps, bank })
+    }
+
+    /// What prefill and decode run in: the dense core and the experts.
+    pub fn activations(&self) -> [(&'static str, fitq_decode::Decode); 2] {
+        let runs = |core, routed| fitq_decode::Decode { core, routed };
+        [("prefill", runs(self.precision.prefill, routed::PROGRAMS.prefill)), ("decode", runs(self.precision.decode, routed::PROGRAMS.decode))]
+    }
+
+    /// The programs of the steps and of the dense core, whose code is loaded before the memory is measured.
+    pub fn program_set(&self) -> ProgramSet {
+        ProgramSet { families: vec!["glm54".into()],
+            names: self.steps.names.iter().chain(&self.dense.programs).cloned().collect(), scratch: Vec::new() }
     }
 
     pub fn on_card(&self, gpu: usize) -> StepShape { StepShape { gpu, ..self.shape } }

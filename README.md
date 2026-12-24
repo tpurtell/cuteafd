@@ -375,6 +375,7 @@ Family pages hold supported checkpoints, engineering notes and known limits:
 [DeepSeek V4.1 Flash](docs/models/deepseek_v41.md),
 [DeepSeek V4 Flash/Pro](docs/models/deepseek_v4.md),
 [GLM 5.3](docs/models/glm5.md), [GLM 5.3 Flash](docs/models/glm5_flash.md),
+[GLM-5.4](docs/models/glm54.md),
 [MiMo V2 Flash / V2.6 Pro](docs/models/mimo_v2.md),
 [Qwen 3.8 Flash Next](docs/models/qwen4.md),
 [Qwen4-35B-A3B](docs/models/qwen4_moe.md), [dense Qwen](docs/models/qwen3_5.md),

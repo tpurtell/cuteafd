@@ -1039,6 +1039,12 @@ fn boot_concurrency_full_plan_matrix() {
             Case { family: "glm5_flash", label: "glm5_flash", dir, topologies: &[(1, 4), (2, 4)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: None }
         }),
         Box::new(|| {
+            // All its layouts and packages are covered in `boot_concurrency_full_plan_matrix_glm54`.
+            let dir = tempfile::tempdir().unwrap();
+            let options = glm54_plan_options(dir.path(), |_| "fq4");
+            Case { family: "glm54", label: "glm54", dir, topologies: &[(1, 4)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: Some(options) }
+        }),
+        Box::new(|| {
             Case { family: "deepseek_v4", label: "deepseek_v4", dir: v4_snapshot(), topologies: &[(1, 4), (2, 4)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: None }
         }),
         Box::new(|| {
@@ -1099,7 +1105,8 @@ fn boot_concurrency_full_plan_matrix() {
                     seen.lock().unwrap().insert(family);
                     let input = within_cpu_limit(PLAN_CPU_LIMIT, &format!("{} open", case.label),
                         || crate::plan::open(case.dir.path())).unwrap();
-                    if !matches!(family, "qwen3_5" | "nemochonk" | "muse_glimmer") {
+                    // GLM-5.4 has FITQ 2.0 packages only, which this catalog does not describe.
+                    if !matches!(family, "qwen3_5" | "nemochonk" | "muse_glimmer" | "glm54") {
                         input.expert_catalog().unwrap();
                     }
                     for &(gpus, ranks) in case.topologies.iter().take(1) {
@@ -1177,7 +1184,7 @@ fn boot_concurrency_full_plan_matrix() {
     // bound) without manufacturing a complete owner inventory or launchable fit.
     assert_kitless_qwen4_moe_concurrency_matrix();
     seen.insert("qwen4_moe");
-    for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2",
+    for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mimo_v2",
         "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
         "ernie55_flash", "ling3", "nemochonk"] {
         assert!(seen.contains(family), "missing concurrency family {family}");
@@ -1188,6 +1195,52 @@ fn boot_concurrency_full_plan_matrix() {
             assert!(seen.contains(id), "missing declared concurrency family {id}");
         }
     }
+}
+
+/// Writes a header-only GLM-5.4 package with experts in `code` into `dir`, and returns the default options of a launch.
+fn glm54_plan_options(dir: &Path, code: fn(usize) -> &'static str) -> PlanOptions {
+    let inputs = testing::write_glm54_planner_inputs(dir, code);
+    PlanOptions { layout: Some(layout::LayoutOptions {
+        host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+        workspace_manifest: Some(inputs.programs), glm5_drafter_snapshot: Some(inputs.drafter), ..Default::default()
+    }), ..Default::default() }
+}
+
+/// Both packages on every layout, at the default and the largest concurrency and one above it.
+#[test]
+fn boot_concurrency_full_plan_matrix_glm54() {
+    let packages = [("fq4", (|_| "fq4") as fn(usize) -> &'static str), ("fq3", |_| "fq3")].map(|(label, code)| {
+        let dir = tempfile::tempdir().unwrap();
+        let options = glm54_plan_options(dir.path(), code);
+        (label, dir, options)
+    });
+    std::thread::scope(|scope| {
+        for (label, dir, base) in &packages {
+            for gpus in [1, 2] {
+                scope.spawn(move || {
+                    let input = crate::plan::open(dir.path()).unwrap();
+                    for ranks in [2, 4] {
+                        let mut options = PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks), ..base.clone() };
+                        options.layout.as_mut().unwrap().rtx_bytes =
+                            vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus];
+                        if (*label, gpus, ranks) == ("fq4", 1, 2) {
+                            let report = input.plan(&options).unwrap();
+                            assert!(!report.fits && report.hints.iter().any(|hint| hint.what.contains("spark0 lacks")), "{}", render(&report));
+                            continue;
+                        }
+                        for c in [options.layout.as_ref().unwrap().resolved_concurrency("glm54"), 64, 65] {
+                            options.layout.as_mut().unwrap().concurrency = c;
+                            let report = check_concurrency_plan_cell(&input, "glm54", label, gpus, ranks, c, &options);
+                            if c == 65 { continue; }
+                            assert_eq!(report.decode_rows, 64);
+                            let pool = report.solver_placement.as_ref().unwrap().pool_tokens;
+                            assert!(pool >= 262_144, "{label} C{c} GPUs={gpus} Sparks={ranks}: {pool}");
+                        }
+                    }
+                });
+            }
+        }
+    });
 }
 
 fn qwen4_moe_snapshot() -> tempfile::TempDir {

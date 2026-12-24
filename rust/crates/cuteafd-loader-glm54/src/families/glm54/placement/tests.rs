@@ -1,5 +1,6 @@
 use super::*;
-use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, step::pinned_tables, testing, Catalog, Launch};
+use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, step::pinned_tables,
+    testing::{self, exported_scratch, INDEX_PREFILL_SCRATCH}, Catalog, Launch};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}, fitq_decode, fitq_prefill};
 use cuteafd_loader_plan::plan::MediaMode;
@@ -27,18 +28,10 @@ pub(crate) fn package(code: &'static str) -> &'static Package {
     let cell = match code { "fq4" => &FQ4, "fq3" => &FQ3, _ => unreachable!() };
     cell.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
-        let [model, programs, drafter] = ["model", "programs", "drafter"].map(|name| {
-            let path = dir.path().join(name);
-            std::fs::create_dir(&path).unwrap();
-            path
-        });
-        testing::write_experts(&model, match code { "fq4" => |_| "fq4", _ => |_| "fq3" });
-        testing::write_drafter(&drafter);
-        let view = CheckpointView::select(&model, CoreView::Original).unwrap();
+        let inputs = testing::write_planner_inputs(dir.path(), match code { "fq4" => |_| "fq4", _ => |_| "fq3" });
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         let catalog = Catalog::open(&view).unwrap();
-        let programs = testing::install(&programs, &catalog.cfg, catalog.routed_programs(&view).unwrap(),
-            exported_scratch);
-        Package { checkpoint: Checkpoint::open_view(&view).unwrap(), catalog, programs, drafter, _dir: dir }
+        Package { checkpoint: Checkpoint::open_view(&view).unwrap(), catalog, programs: inputs.programs, drafter: inputs.drafter, _dir: dir }
     })
 }
 
@@ -142,17 +135,6 @@ fn a_compressed_prefill_reply_is_refused_before_the_start() {
 fn admit(inputs: &Glm54Inputs) -> Result<Admitted, Refusal> {
     inputs.admit(inputs.request(Onboard::Auto, SparkReplyFormats::default()))
 }
-
-/// The scratch of the largest programs in the build of #1202, 2026-12-24. The most a launch binds is the indexer's.
-fn exported_scratch(name: &str) -> usize {
-    match name {
-        "glm54_index_topk_prefill_m4096" => INDEX_PREFILL_SCRATCH,
-        "glm54_scored_index_topk_decode_m64" => 257 << 20,
-        _ => 1 << 20,
-    }
-}
-
-const INDEX_PREFILL_SCRATCH: usize = 742_556_672;
 
 /// The size of every allocation of a solved launch by its name. Two of one name would be one byte charged twice.
 fn owners(solved: &ResolvedPlan) -> BTreeMap<&str, u64> {
