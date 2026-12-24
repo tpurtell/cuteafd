@@ -2796,6 +2796,7 @@ fn main() -> Result<()> {
     }
     // Opt-in only (CUTEAFD_DIAG_STACK_ON_TIMEOUT=1): its handler is installed before any worker thread.
     shared::stack_dump::install();
+    families::glm54::startup::register_push_planner();
     shared::vision::worker::register_v41_vision_worker(families::deepseek_v41::v41_vision_encoder::start_worker);
     shared::qwen3_asr::register_spark_tts_worker(cuteafd_sidecar_tts::spark::start_spark_tts_worker);
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

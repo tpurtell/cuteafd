@@ -1,7 +1,7 @@
 //! `cuteafd plan --layout` for GLM-5.4. It opens the same launch and gathers the same facts as the server.
 use super::ID;
 use crate::families::glm54::{
-    admission::{admit, gather, Cards, FactsRequest, TooSmall},
+    admission::{admit, gather, plan_transfer, Cards, FactsRequest, TooSmall},
     draft::{self, DraftHome, DraftRequest},
     launch::{self, Launch, LaunchRequest},
     placement::{spark_location, Glm54Inputs},
@@ -114,6 +114,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
 /// Solves the launch and writes what it decided into the report.
 fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options: &LayoutOptions, onboard: Onboard) -> Result<MemoryLayout> {
     let admitted = admit(launch, inputs, onboard, options.spark_reply_formats)?;
+    let admitted = plan_transfer(launch, inputs, admitted)?;
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));

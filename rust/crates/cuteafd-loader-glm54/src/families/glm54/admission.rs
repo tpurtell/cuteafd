@@ -249,3 +249,25 @@ pub fn admit(launch: &Launch, inputs: &Glm54Inputs, onboard: Onboard, replies: S
         _ => refusal.into(),
     })
 }
+
+// The FITQ receiver lives in the serving crate, which depends on this loader.
+// Install its metadata-only pricer at daemon startup. A loader-only caller
+// cannot safely substitute mount staging for a required push.
+type PushPlanner = fn(&Launch, &Glm54Inputs, &Admitted) -> Result<Admitted>;
+static PUSH_PLANNER: std::sync::OnceLock<PushPlanner> = std::sync::OnceLock::new();
+
+pub fn register_push_planner(planner: PushPlanner) {
+    PUSH_PLANNER.set(planner).expect("GLM-5.4 push planner already registered");
+}
+
+pub fn plan_transfer(launch: &Launch, inputs: &Glm54Inputs, prior: Admitted) -> Result<Admitted> {
+    use cuteafd_loader_placement::push_load::{namespace, required_namespace};
+    let snapshot = launch.view.snapshot();
+    if required_namespace(snapshot, namespace(snapshot))?.is_none() {
+        return Ok(prior);
+    }
+    ensure!(matches!(launch.shape.gpus, 1 | 2) && inputs.sparks > 0 && prior.placement.onboard_layers < inputs.routed.len(),
+        "GLM-5.4 SparkNest push requires one or two RTX devices and routed layers on Sparks");
+    let planner = PUSH_PLANNER.get().context("GLM-5.4 SparkNest push requires the daemon FITQ planner")?;
+    planner(launch, inputs, &prior)
+}
