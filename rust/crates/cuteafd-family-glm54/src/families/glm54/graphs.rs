@@ -91,9 +91,9 @@ pub struct Graphs<'a> {
     /// Sections that ran as a graph from before, as one recorded for them, and without one.
     #[cfg(test)]
     pub ran: std::cell::Cell<[usize; 3]>,
-    /// The mistake of a graph that outlives the width of its page table: every step takes that of the narrowest one.
+    /// The mistake of a graph that outlives the width of its page table: every step takes that of a table with so many columns.
     #[cfg(test)]
-    pub narrow: std::cell::Cell<bool>,
+    pub narrow: std::cell::Cell<Option<usize>>,
 }
 
 impl<'a> Graphs<'a> {
@@ -134,7 +134,7 @@ impl<'a> Graphs<'a> {
         if section.launches[n] <= 2 { return launches(); }
         let (bank, key) = (&self.banks[n], Self::key(section, shape));
         #[cfg(test)]
-        let key = Key { columns: if self.narrow.get() { key.columns.min(32) } else { key.columns }, ..key };
+        let key = Key { columns: key.columns.min(self.narrow.get().unwrap_or(usize::MAX)), ..key };
         stream.device.run(|| {
             let found = bank.graphs.borrow_mut().cached_launch(&key).map(|graph| graph.raw);
             #[cfg(test)]
