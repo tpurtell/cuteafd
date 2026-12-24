@@ -107,6 +107,7 @@ def main():
     for name in ('source', 'out', 'tokenizer', 'license'):
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--config', required=True)
+    parser.add_argument('--checkpoint-license', type=Path, help="the checkpoint's own license, forwarded to the reference packager")
     parser.add_argument('--seal', action='store_true')
     parser.add_argument('--identity-proof', type=Path, help='audited token-identity proof to a later manifest')
     parser.add_argument('--text-source-description', help='public hosted-text provenance, forwarded to the reference packager')
@@ -124,7 +125,8 @@ def main():
         expected = expected_source_pins(meta, args.source)
         packager.validate_source_pins(meta['source_pin'], expected)
     index = packager.package(args.source, args.out, args.config, args.tokenizer, args.license, args.identity_proof,
-                             expected_source_pins=expected, text_source_description=args.text_source_description)
+                             expected_source_pins=expected, text_source_description=args.text_source_description,
+                             checkpoint_license=args.checkpoint_license)
     config = args.out / args.config
     manifest = json.loads((config / 'manifest.json').read_text())
     for path in config.rglob('*'):

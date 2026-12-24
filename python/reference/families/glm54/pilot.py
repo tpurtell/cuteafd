@@ -4,11 +4,20 @@ Only measures; the arithmetic and its pins are in golden.py and model.py. The pi
 stay valid for the full run. The loop probe runs the first looped layer in both passes, the
 second one on the first one's real keys and selection, but starting from the embedding, so its
 state is never part of a golden.
+
+Run as a program, it checks the pilot against transformers' own untiled layers on the same
+weights: ``subset`` writes a text set with the tapped texts only, and ``compare`` gives the
+difference of two runs' taps for every layer both have.
 """
 from __future__ import annotations
 
+import argparse
 import json
+from pathlib import Path
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import layer_major
 from families.glm54 import model
@@ -153,3 +162,71 @@ def summarize(pilot, probe, family, lengths):
               "state_peak_gb_calculated": state_peak(family, lengths) / GB}
     print(json.dumps(result, indent=1), flush=True)
     return result
+
+
+def subset(windows, ids, path):
+    from fidelity_windows import load_set, set_hash
+    manifest = load_set(windows)
+    manifest["windows"] = [w for w in manifest["windows"] if w["id"] in ids]
+    manifest["quick_windows"] = [w["id"] for w in manifest["windows"]]
+    if set(ids) != set(manifest["quick_windows"]):
+        raise ValueError(f"unknown windows in {ids}")
+    layer_major.atomic_json(path, {**manifest, "set_sha256": set_hash(manifest)})
+
+
+def visible(ids):
+    """[rows, rows] mask. A short row is filled up with its own position here, with masked later ones in transformers."""
+    import numpy as np
+    mask = np.zeros((len(ids), len(ids)), dtype=bool)
+    np.put_along_axis(mask, ids.astype(np.int64), True, axis=1)
+    return np.tril(mask)
+
+
+def compare(tiled, official, config):
+    """Per text and layer: norm(a - b) / norm(b) over all rows and of the worst row, and rows with another selection."""
+    import numpy as np
+    result = {}
+    for path in sorted(official.glob("*/layer*.bin")):
+        name = str(path.relative_to(official).with_suffix(""))
+        a, b = (np.fromfile(root / path.relative_to(official), "<i4" if name.endswith("selection") else "<f4")
+                for root in (tiled, official))
+        if name.endswith("selection"):
+            # One row per token, each with at most index_topk positions; n * min(n, k) entries in all.
+            rows = round(len(b) ** 0.5) if len(b) <= config.index_topk ** 2 else len(b) // config.index_topk
+            a, b = (visible(v.reshape(rows, -1)) for v in (a, b))
+            result[name] = {"rows": rows, "rows_with_another_selection": int((a != b).any(-1).sum())}
+        else:
+            a, b = (v.reshape(-1, config.hidden_size).astype(np.float64) for v in (a, b))
+            difference, size = np.linalg.norm(a - b, axis=-1), np.linalg.norm(b, axis=-1)
+            result[name] = {"rows": len(b), "identical": bool((a == b).all()),
+                            "error": float(np.linalg.norm(difference) / np.linalg.norm(size)),
+                            "worst_row": float((difference / size).max())}
+    if not result:
+        raise ValueError(f"no taps in {official}")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    one = commands.add_parser("subset")
+    one.add_argument("windows", type=Path)
+    one.add_argument("out", type=Path)
+    one.add_argument("ids", nargs="+")
+    two = commands.add_parser("compare")
+    two.add_argument("snapshot", type=Path)
+    two.add_argument("tiled", type=Path, help="output folder of the pilot")
+    two.add_argument("official", type=Path, help="output folder of the same layers with --geometry official-full")
+    args = parser.parse_args()
+    if args.command == "subset":
+        subset(args.windows, args.ids, args.out)
+        return
+    config = model.load_official(args.snapshot)[1].text_config
+    result = compare(args.tiled / "taps", args.official / "taps", config)
+    layer_major.atomic_json(args.official / "comparison.json", result)
+    for name, row in result.items():
+        print(name, json.dumps(row), flush=True)
+
+
+if __name__ == "__main__":
+    main()
