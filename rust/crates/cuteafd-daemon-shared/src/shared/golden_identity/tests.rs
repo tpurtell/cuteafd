@@ -241,8 +241,8 @@ fn cases_the_prompts_cannot_cover_are_refused() {
         Cases { resume_at: vec![0], ..cases() }, Cases { waves: 0, ..cases() }] {
         assert!(bad.validate(true).is_err() && bad.validate(false).is_err(), "{bad:?}");
     }
-    // The shape checks' own needs do not stop a restore. A launch narrower than eight rows
-    // still decodes eight rows per step, so its tokens must fill that step.
+    // The shape checks' own needs do not stop a restore. The first step must
+    // be full, so a prompt needs as many decode tokens as the step has rows.
     for bad in [Cases { decode: 32, ..cases() }, Cases { prefill: 51, ..cases() }, Cases { prefill: 1390, ..cases() },
         Cases { decode: 4, decode_rows: 8, ..cases() }, Cases { decode: 64, decode_rows: 3, ..cases() }, Cases { decode: 128, decode_rows: 0, ..cases() }] {
         assert!(bad.validate(true).is_err() && bad.validate(false).is_ok(), "{bad:?}");
