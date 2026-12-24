@@ -228,8 +228,28 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let inventory = CoreInventory::for_decode(cfg, &headers, decode.core)?;
     inventory.check_decode_body(decode.core)?;
     let devices = [args.device, peer];
+    #[cfg(test)]
+    let draft_home = args.nextn_replay.map(|_| 0);
+    #[cfg(not(test))]
+    let draft_home = None;
     let (admitted, plans, workers) = if world == 0 {
-        let (admitted, plans) = admit_local(view, input, sms, &devices, &package, policy, process)?;
+        let local = |process: ProcessOwners| -> Result<_> {
+            #[cfg(test)]
+            if let Some(bytes) = args.nextn_replay {
+                let decode = args.fitq_decode;
+                use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
+                let mut process = process;
+                mtp::qualification::charge(args.native_lib.parent().context("missing kit")?, &mut process, cfg, bytes, decode)?;
+                let rtx = local_rtx(view, &input, &devices, &package, policy)?;
+                let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, sms, rtx, process)?;
+                ensure!(decode.for_a8_block(draft.a8_block())? == decode);
+                eprintln!("NextN admitted draft={} execution={bytes:?} embedding={}",
+                    draft.layout().bytes(), embedding_home(&admitted.placement));
+                return Ok((admitted, plans));
+            }
+            admit_local(view, input, sms, &devices, &package, policy, process)
+        };
+        let (admitted, plans) = local(process)?;
         (admitted, plans, None)
     } else {
         let bank = if installed {
@@ -252,7 +272,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     validate_exact(view, cfg, &plans)?;
     ensure!(
         workers.is_some() == !admitted.working.spark_layers.is_empty()
-            && admitted.solved.decisions.draft_home.is_none()
+            && admitted.solved.decisions.draft_home == draft_home
             && admitted.placement.layers.len() == cfg.layers
             && admitted.placement.tp2.is_some() == !admitted.working.rtx_layers.is_empty()
             && admitted.fitq2_workspace.is_some() == !admitted.working.rtx_layers.is_empty(),

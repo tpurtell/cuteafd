@@ -393,6 +393,18 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         request: Request,
     ) -> Result<Self> {
         let input = InputProjection::load(weights, target, cfg, programs, rows, request)?;
+        Self::from_input(weights, input, cfg, programs, package, rows, capacity)
+    }
+
+    pub(super) fn from_input(
+        weights: &'w DenseWeights<'a>,
+        input: InputProjection<'w, 'a>,
+        cfg: &GlmNextConfig,
+        programs: &'a Programs<'a>,
+        package: &Path,
+        rows: usize,
+        capacity: usize,
+    ) -> Result<Self> {
         ensure!(
             cfg.kv_cache == programs.mla_record() && !cfg.kv_cache.is_bms(),
             "MTP requires matching non-BMS MLA programs"
@@ -576,9 +588,12 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             device.id == stream.device.id && std::ptr::eq(device.library, stream.device.library),
             "MTP upload stream device mismatch"
         );
-        let experts = self
-            .bank
-            .execution_for(&self.package, self.input.rows, admitted.experts, self.input.routed_decode)?;
+        let experts = self.bank.execution_for(
+            &self.package,
+            self.input.rows,
+            admitted.experts,
+            self.input.routed_decode,
+        )?;
         let combine = FusedCombine::new(device.library, ExchangeDtype::Bf16)?;
         let input = self.input.bind(admitted.input)?;
         let buffers = self
@@ -729,23 +744,38 @@ impl MlaLane<'_, '_, '_> {
         }
         b.history.begin(keep, slots)?;
         let count = Scalar::I32(i32::try_from(rows)?);
-        // SAFETY: checked local BF16 table, active query extent and U32 ids.
-        // Input normalization consumes the gathered rows before absorption
-        // reuses query on this stream. Feedback is staged separately in latent.
-        let device = w.embedding.device;
+        let device = w.input_norm.device;
+        // SAFETY: input and query live on the producer. The TP2 target has
+        // already enabled peer reads and retains the table through the drain.
         device.run(|| unsafe {
-            device.library.cuda_embed_gather_bf16_async(
-                w.embedding.buffer.ptr,
-                w.head.shape[0],
-                w.hidden,
-                token_ids.ptr,
-                std::ptr::null(),
-                rows,
-                1,
-                std::ptr::null(),
-                embedding.ptr,
-                stream.raw,
-            )
+            match &w.embedding {
+                Embedding::Local(table) => device.library.cuda_embed_gather_bf16_async(
+                    table.buffer.ptr,
+                    w.head.shape[0],
+                    w.hidden,
+                    token_ids.ptr,
+                    std::ptr::null(),
+                    rows,
+                    1,
+                    std::ptr::null(),
+                    embedding.ptr,
+                    stream.raw,
+                ),
+                #[cfg(test)]
+                Embedding::Target(table) => table.gather(
+                    token_ids.ptr,
+                    std::ptr::null(),
+                    rows,
+                    1,
+                    std::ptr::null(),
+                    embedding.ptr,
+                    None,
+                    crate::shared::peer_split::RankDevice {
+                        device: device.id,
+                        stream: stream.raw,
+                    },
+                ),
+            }
         })?;
         // SAFETY: query and latent are disjoint from InputLane storage.
         // External inputs remain live by the caller's contract.
@@ -1169,4 +1199,55 @@ fn glmf_fitq2_mtp_causal_history() -> Result<()> {
     h.slots.push(2048);
     assert!(h.prepare(2049, &[2049, 2050, 2051]).is_err());
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn replay_bytes(
+    cfg: &GlmNextConfig,
+    kit: &Path,
+    input: usize,
+    experts: [usize; 2],
+) -> Result<MlaBytes> {
+    let rows = 64;
+    ensure!(cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8 && rows <= Storage::dense_limit(cfg)?);
+    let manifest: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(kit.join("PROGRAMS.json"))?)?;
+    let exports = manifest["programs"].as_array().context("missing exports")?;
+    let program = |name: &str| {
+        exports
+            .iter()
+            .find(|e| e["name"] == name)
+            .with_context(|| format!("missing {name}"))
+    };
+    let scratch = |name: &str| -> Result<usize> {
+        Ok(usize::try_from(
+            program(name)?["scratch_bytes_at_capacity"]["scratch"]
+                .as_u64()
+                .context("missing scratch")?,
+        )?)
+    };
+    let plan = AttentionReductionPlan::new(DECODE_ROWS, None, None)?;
+    let reduction =
+        attention_plan_scratch(&program("glmf_sparse_mla_decode_m64")?["geometry"], plan)?
+            .context("missing NextN reader")?;
+    let shared = SharedLayout::new(
+        rows,
+        cfg.moe_intermediate,
+        scratch(&format!("glmf_stage_swiglu_i{}_m64", cfg.moe_intermediate))?,
+    )?;
+    let storage = Storage::plan(
+        cfg,
+        rows,
+        rows,
+        scratch("glmf_stage_rank_norm_m64")?,
+        usize::try_from(reduction)?
+            .max(shared.bytes)
+            .max(router::replay_bytes(cfg, rows)?),
+    )?;
+    Ok(MlaBytes {
+        input,
+        records: storage.kv.bytes(),
+        writer: storage.work.bytes(),
+        experts,
+    })
 }

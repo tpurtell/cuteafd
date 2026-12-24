@@ -19,7 +19,7 @@ fn argmax(logits: &[f32]) -> u32 {
 /// BF16 mean of the four mHC streams of `rows` rows of a golden layer
 /// ([T, 4, hidden]): FP32 sum in stream order, then the division, as the
 /// engine's tap kernel.
-fn stream_mean(layer: &[u8], first: usize, rows: usize, hidden: usize) -> Vec<u8> {
+pub(super) fn stream_mean(layer: &[u8], first: usize, rows: usize, hidden: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(rows * hidden * 2);
     let value = |i: usize| f32::from_bits(u32::from(u16::from_le_bytes([layer[2 * i], layer[2 * i + 1]])) << 16);
     for r in first..first + rows {
