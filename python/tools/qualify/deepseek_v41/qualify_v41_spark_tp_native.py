@@ -1375,6 +1375,7 @@ def main():
     _load_native_dependencies()
     artifact = native_shard(options.spark_tp, options.tp_rank, options.layer)[1]
     lib = library(options.native_lib, artifact=artifact)
+    check(lib.cuteafd_set_expert_hidden(5120))
     run_checkpoint(options, torch, lib)
 
 

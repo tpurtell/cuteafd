@@ -29,6 +29,7 @@ def main():
     assert capacities and all(value in (1, 16, 80, 256, 1024, 4096) for value in capacities)
     assert torch.cuda.device_count() >= 2
     lib = library(args.native_lib, tp2=True)
+    check(lib.cuteafd_set_expert_hidden(5120))
     reduce = lib.cuteafd_reduce_tp2_experts_async
     reduce.argtypes = [P, P, P, C.c_uint32, C.c_uint32, P]
     torch.manual_seed(41152)

@@ -230,6 +230,8 @@ int main() {
     return 77;
   }
   check_cuda(cudaSetDevice(0), "cudaSetDevice");
+  require(cuteafd_set_expert_hidden(kHidden) == cudaSuccess,
+          "set expert hidden");
 
   const uint64_t full_weight_bytes = uint64_t(kFullIntermediate) * kHidden / 2;
   const uint64_t full_scale_bytes = full_weight_bytes / 16;

@@ -2744,6 +2744,8 @@ void test_cuda_graph_inflight_update_measurement() {
   }
   // A real V4.1 reduction kernel repeated to the census segment's node band.
   constexpr size_t count = 5120, bytes = count * sizeof(uint16_t);
+  require_cuda(static_cast<cudaError_t>(cuteafd_set_expert_hidden(count)),
+               "update cost set expert hidden");
   auto input = device_buffer(bytes), result = device_buffer(bytes);
   require_cuda(cudaMemset(input.ptr, 0, bytes), "update cost input");
   const uint16_t* planes[8] = {static_cast<const uint16_t*>(input.ptr)};
@@ -2799,6 +2801,8 @@ void test_cuda_graph_inflight_update_measurement() {
 
 void test_cuda_graph_source_transfer_rewrites_all_kernel_pointers() {
   constexpr size_t count = 5120, bytes = count * sizeof(uint16_t);
+  require_cuda(static_cast<cudaError_t>(cuteafd_set_expert_hidden(count)),
+               "transfer set expert hidden");
   auto old_input = device_buffer(bytes), old_output = device_buffer(bytes);
   auto new_input = device_buffer(bytes), new_output = device_buffer(bytes);
   std::vector<uint16_t> values(count, 0x3f80);
@@ -2860,6 +2864,8 @@ void test_cuda_graph_source_transfer_rewrites_all_kernel_pointers() {
 
 void test_cuda_graph_source_transfer_rewrites_d2d_memcpy_pointers() {
   constexpr size_t count = 5120, bytes = count * sizeof(uint16_t);
+  require_cuda(static_cast<cudaError_t>(cuteafd_set_expert_hidden(count)),
+               "d2d transfer set expert hidden");
   auto old_in = device_buffer(bytes), old_mid = device_buffer(bytes);
   auto old_staged = device_buffer(bytes), old_out = device_buffer(bytes);
   auto new_in = device_buffer(bytes), new_mid = device_buffer(bytes);
@@ -3114,6 +3120,8 @@ void dump_1d_memset_node_params() {
 
 void test_cuda_graph_source_transfer_rewrites_1d_memset_pointers() {
   constexpr size_t count = 5120, bytes = count * sizeof(uint16_t);
+  require_cuda(static_cast<cudaError_t>(cuteafd_set_expert_hidden(count)),
+               "memset transfer set expert hidden");
   auto old_in = device_buffer(bytes), old_mid = device_buffer(bytes), old_out = device_buffer(bytes);
   auto new_in = device_buffer(bytes), new_mid = device_buffer(bytes), new_out = device_buffer(bytes);
   auto ref_mid = device_buffer(bytes), ref_out = device_buffer(bytes);
@@ -3269,6 +3277,8 @@ void test_cuda_graph_source_transfer_rewrites_1d_memset_pointers() {
 
 void test_cuda_graph_source_transfer_rewrites_owned_event_record_nodes() {
   constexpr size_t count = 5120, bytes = count * sizeof(uint16_t);
+  require_cuda(static_cast<cudaError_t>(cuteafd_set_expert_hidden(count)),
+               "event transfer set expert hidden");
   auto old_in = device_buffer(bytes), old_mid = device_buffer(bytes), old_out = device_buffer(bytes);
   auto new_in = device_buffer(bytes), new_mid = device_buffer(bytes), new_out = device_buffer(bytes);
   std::vector<uint16_t> donor_vals(count, 0x3f80), target_vals(count);
@@ -3395,7 +3405,9 @@ void test_cuda_graph_source_transfer_rewrites_owned_event_record_nodes() {
 }
 
 void test_cuda_graph_programmatic_edges_and_diagnostic_recovery() {
-  constexpr size_t bytes = 5120 * sizeof(uint16_t);
+  constexpr size_t count = 5120, bytes = count * sizeof(uint16_t);
+  require_cuda(static_cast<cudaError_t>(cuteafd_set_expert_hidden(count)),
+               "programmatic set expert hidden");
   auto input = device_buffer(bytes);
   auto output = device_buffer(2 * bytes);
   require_cuda(cudaMemset(input.ptr, 0, bytes), "programmatic input");

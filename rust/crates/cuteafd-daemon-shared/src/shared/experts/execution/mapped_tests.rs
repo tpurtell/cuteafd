@@ -10,7 +10,12 @@ use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor,
 #[test]
 fn real_registered_output_matches_device_compaction_and_preserves_guards() -> Result<()> {
     let Some(path) = std::env::var_os("CUTEAFD_MAPPED_EXPERT_LIBRARY") else { return Ok(()); };
-    let lib = unsafe { NativeLibrary::load(std::path::Path::new(&path)) }?;
+    let lib = unsafe {
+        NativeLibrary::load_for_experts(
+            std::path::Path::new(&path),
+            cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+        )
+    }?;
     let snapshot = std::env::var_os("CUTEAFD_MAPPED_EXPERT_MODEL").context("missing model")?;
     let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&snapshot))?;
     let weights = ExpertWeights::load(&lib, &catalog, ExpertLayer::Backbone { layer: 0, rank: 0 }, 16 << 30)?;

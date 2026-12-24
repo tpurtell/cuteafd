@@ -603,7 +603,9 @@ fn worker(
     if args.rtx_gpus == 2 {
         // Probe before the distributed loader reserves either device's weights.
         // SAFETY: the configured native library is trusted and remains live for the probe.
-        let library = unsafe { NativeLibrary::load(&args.native_lib) }?;
+        let library = unsafe {
+            NativeLibrary::load_for_experts(&args.native_lib, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)
+        }?;
         let probe = if std::env::var("CUTEAFD_P2P_PROBE").is_ok_and(|v| v == "unavailable") {
             Err(anyhow::anyhow!("P2P probe forced unavailable"))
         } else {
@@ -618,7 +620,9 @@ fn worker(
         return distributed::worker(args, receive, ready, stats);
     }
     // SAFETY: the configured library remains owned by this worker until all CUDA work drains.
-    let lib = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
+    let lib = std::sync::Arc::new(unsafe {
+        NativeLibrary::load_for_experts(&args.native_lib, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?
+    });
     let (_, device_total) = lib.cuda_memory_info()?;
     admission::startup_phase(&lib, "v41/context", device_total)?;
     // Local expert waves need an exported AOT capacity; every other row

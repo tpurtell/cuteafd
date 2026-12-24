@@ -107,6 +107,8 @@ int main() {
     return 77;
   }
   check_cuda(cudaSetDevice(0), "cudaSetDevice");
+  require(cuteafd_set_expert_hidden(kHidden) == cudaSuccess,
+          "set expert hidden");
 
   // Accepted extents and exact byte model for TP3 (padded == 768, no padding).
   uint64_t sizes[4] = {};

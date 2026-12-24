@@ -1151,7 +1151,12 @@ mod tests {
     fn distributed_prefill_fixture(packed_check: bool) -> Result<()> {
         use crate::families::deepseek_v41::v41_native_serve::prefill_target::PrefillTarget;
         use crate::families::deepseek_v41::v41_experts::dspark::{DsparkChain, DsparkWeights};
-        let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let lib = unsafe {
+            NativeLibrary::load_for_experts(
+                std::env::var("CUTEAFD_NATIVE_LIB")?,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            )?
+        };
         let snapshot = std::env::var("CUTEAFD_SNAPSHOT")?;
         let packed_windows = if packed_check { Some(packed_reference_windows()?) } else { None };
         let unit_rows = if packed_check { 2048 } else { 16 };

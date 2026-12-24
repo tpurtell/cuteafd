@@ -87,6 +87,10 @@ class NativePackage:
         library = root / "libcuteafd_native.so"
         verify_library(library, document.get("native_library_sha256"))
         self.lib = C.CDLL(str(library))
+        set_hidden = self.lib.cuteafd_set_expert_hidden
+        set_hidden.argtypes, set_hidden.restype = [C.c_uint32], C.c_int32
+        if set_hidden(g.hidden) != 0:
+            raise RuntimeError(f"failed to set native expert hidden width {g.hidden}")
         prefix = "cuteafd_v41_nvfp4_" + ("" if role == "spark" else role + "_") + "expert_"
         ptr, i32 = C.c_void_p, C.c_int32
 

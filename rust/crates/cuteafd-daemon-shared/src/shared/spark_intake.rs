@@ -3320,7 +3320,9 @@ mod tests {
             return Ok(());
         };
         // SAFETY: the opt-in path names the built native library for this GPU.
-        let library = unsafe { NativeLibrary::load(path)? };
+        let library = unsafe {
+            NativeLibrary::load_for_experts(path, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?
+        };
         for ranks in [2, 3, 4, 6] {
             let intake = SparkIntake::new(&library, IntakeMode::Pinned, ranks, 4096, 10240)?;
             let stream = WarmStream::new(&library)?;
@@ -3394,7 +3396,12 @@ mod tests {
         use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor,
             ExpertProtocolV2RouteEntry, ExpertV2SourceKind, ExpertV2Dtype, TcpTransportConfig};
         // SAFETY: the opt-in path names the matching trusted native library.
-        let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_PLANE_UPLOAD_LIBRARY")?)? };
+        let library = unsafe {
+            NativeLibrary::load_for_experts(
+                std::env::var("CUTEAFD_PLANE_UPLOAD_LIBRARY")?,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            )?
+        };
         let peers = std::env::var("CUTEAFD_LIVE_ROCE_PEERS")?.split(',')
             .map(str::parse).collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?;
         ensure!(peers.len() == 4, "four peers required");

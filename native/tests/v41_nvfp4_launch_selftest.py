@@ -103,6 +103,9 @@ def main():
                  h * (n // 2), ceil_to(h, 128) * ceil_to(n // 16, 4)]
         scale_byte = 0x38  # E4M3 1.0
     else:
+        set_hidden = lib.cuteafd_set_expert_hidden
+        set_hidden.argtypes, set_hidden.restype = [C.c_uint32], C.c_int32
+        check(set_hidden(info.hidden_size) == 0, "set expert hidden failed")
         sizes_fn = lib.cuteafd_expert_packed_sizes
         sizes_fn.argtypes = [C.c_uint32, C.POINTER(C.c_uint64)]
         sizes_fn.restype = C.c_int32

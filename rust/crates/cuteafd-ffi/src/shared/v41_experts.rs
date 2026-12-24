@@ -355,11 +355,7 @@ impl V41ExpertPacker<'_> {
                 stream,
             )
         };
-        ensure!(
-            status == 0,
-            "V4.1 expert packing failed with CUDA status {status}"
-        );
-        Ok(())
+        crate::cuda_status_to_result("V4.1 expert packing", status)
     }
 }
 type BindScratchFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut *mut c_void) -> i32;
@@ -667,8 +663,7 @@ impl NativeLibrary {
         let pack = unsafe { self.lib.get::<PlaneFn>(b"cuteafd_pack_expert_plane_async")? };
         let status = unsafe { pack(source.ptr.cast(), source.bytes as u64,
             destination.ptr.cast(), destination.bytes as u64, intermediate, plane, stream) };
-        ensure!(status == 0, "V4.1 plane packing failed with CUDA status {status}");
-        Ok(())
+        crate::cuda_status_to_result("V4.1 plane packing", status)
     }
 
     /// Pack tile-aligned rows of one projection into its native plane.
@@ -681,8 +676,7 @@ impl NativeLibrary {
         let pack = unsafe { self.lib.get::<F>(b"cuteafd_pack_expert_window_async")? };
         let status = unsafe { pack(source.ptr.cast(), source.bytes as u64,
             destination.ptr.cast(), destination.bytes as u64, intermediate, projection, first, rows, stream) };
-        ensure!(status == 0, "expert window packing failed with CUDA status {status}");
-        Ok(())
+        crate::cuda_status_to_result("expert window packing", status)
     }
 
     /// Pack W1/W3/W2 payloads without allocating raw scale destinations.
@@ -694,8 +688,7 @@ impl NativeLibrary {
         type F = unsafe extern "C" fn(*const *const u8, *const *mut u8, u32, *mut c_void) -> i32;
         let pack = unsafe { self.lib.get::<F>(b"cuteafd_pack_expert_weights_async")? };
         let status = unsafe { pack(sources.as_ptr(), destinations.as_ptr(), intermediate, stream) };
-        ensure!(status == 0, "expert payload packing failed with CUDA status {status}");
-        Ok(())
+        crate::cuda_status_to_result("expert payload packing", status)
     }
 
     /// Recode scale rectangles without changing a checkpoint exponent.
@@ -725,10 +718,7 @@ impl NativeLibrary {
         let pack = unsafe { *self.lib.get::<PackFn>(b"cuteafd_pack_expert_async")? };
         let mut bytes = [0; 4];
         let status = unsafe { sizes(intermediate, bytes.as_mut_ptr()) };
-        ensure!(
-            status == 0,
-            "V4.1 packed sizes failed with CUDA status {status}"
-        );
+        crate::cuda_status_to_result("V4.1 packed sizes", status)?;
         Ok(V41ExpertPacker {
             _library: self,
             pack,
@@ -1387,7 +1377,7 @@ mod tests {
     #[test]
     #[ignore = "requires CUTEAFD_NATIVE_LIB and CUDA; reducer rank-count capability"]
     fn compact_reducer_reports_available_rank_counts() -> Result<()> {
-        let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let library = unsafe { NativeLibrary::load_for_experts(std::env::var("CUTEAFD_NATIVE_LIB")?, V41)? };
         library.cuda_set_device(0)?;
         let reducer = library.v41_compact_reducer()?;
         // A reducer handle always exposes the 4-plane entry point.
@@ -1422,7 +1412,7 @@ mod tests {
     #[ignore = "requires CUTEAFD_NATIVE_LIB and CUDA; nonzero deterministic BF16 route oracle"]
     fn bf16_route_reducers_match_exact_nonzero_oracle() -> Result<()> {
         let _ledger = crate::memory_ledger::test_guard();
-        let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let library = unsafe { NativeLibrary::load_for_experts(std::env::var("CUTEAFD_NATIVE_LIB")?, V41)? };
         library.cuda_set_device(0)?;
         let compact = library.v41_compact_reducer()?;
         let tp2 = library.v41_tp2_expert_reducer()?;
@@ -1482,7 +1472,7 @@ mod tests {
     #[ignore = "requires CUTEAFD_NATIVE_LIB and CUDA; local BF16 route/shared oracle"]
     fn local_bf16_routes_preserve_compact_boundary() -> Result<()> {
         let _ledger = crate::memory_ledger::test_guard();
-        let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let library = unsafe { NativeLibrary::load_for_experts(std::env::var("CUTEAFD_NATIVE_LIB")?, V41)? };
         library.cuda_set_device(0)?;
         let reducer = library.v41_local_expert_reducer()?;
         let capacity = 80usize;
@@ -1559,7 +1549,7 @@ mod tests {
     #[ignore = "requires CUTEAFD_NATIVE_LIB and CUDA; TP2/TP4 compact BF16 oracle"]
     fn compact_planes_sum_in_fp32_before_shared_and_final_rounding() -> Result<()> {
         let _ledger = crate::memory_ledger::test_guard();
-        let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let library = unsafe { NativeLibrary::load_for_experts(std::env::var("CUTEAFD_NATIVE_LIB")?, V41)? };
         library.cuda_set_device(0)?;
         let reducer = library.v41_compact_reducer()?;
         let capacity = 80usize;

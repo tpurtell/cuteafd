@@ -398,7 +398,9 @@ mod format_dispatch_tests {
     fn gpu_native_projection_windows_equal_mount_planes_in_any_order() -> anyhow::Result<()> {
         let path = std::env::var("CUTEAFD_NATIVE_LIB")?;
         // SAFETY: explicitly supplied architecture-matched library lives through the test.
-        let library = unsafe { cuteafd_ffi::NativeLibrary::load(path)? };
+        let library = unsafe {
+            cuteafd_ffi::NativeLibrary::load_for_experts(path, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?
+        };
         compare_native_windows(&library)
     }
 

@@ -1022,6 +1022,12 @@ pub fn set_expert_geometry(geometry: ExpertGeometry) -> Result<(), ExpertGeometr
     }
 }
 
+/// Explicitly selected process geometry, or `None` when none has been set yet.
+/// Unlike [`expert_geometry`], this never falls back to DeepSeek V4.1.
+pub fn selected_expert_geometry() -> Option<ExpertGeometry> {
+    GEOMETRY.get().copied()
+}
+
 /// Geometry used by legacy V4.1 callers that do not select one. A read must
 /// not prevent a subsequent startup from explicitly choosing its geometry.
 pub fn expert_geometry() -> ExpertGeometry {
@@ -1109,9 +1115,11 @@ mod tests {
     fn legacy_geometry_read_does_not_claim_the_process_slot() {
         use super::{expert_geometry_or_v41, ExpertGeometry};
         let selection = std::sync::OnceLock::new();
+        assert_eq!(selection.get().copied(), None);
         assert_eq!(expert_geometry_or_v41(&selection), ExpertGeometry::DEEPSEEK_V41);
-        assert!(selection.get().is_none());
+        assert_eq!(selection.get().copied(), None);
         selection.set(ExpertGeometry::INKLING2).unwrap();
+        assert_eq!(selection.get().copied(), Some(ExpertGeometry::INKLING2));
         assert_eq!(expert_geometry_or_v41(&selection), ExpertGeometry::INKLING2);
     }
 

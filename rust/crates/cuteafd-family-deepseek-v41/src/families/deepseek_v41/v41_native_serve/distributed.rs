@@ -29,7 +29,9 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let decode_rows = args.resolved_decode_rows();
     super::super::graph_policy::set_prefill_rows(args.prefill_batch_tokens)?;
     super::super::graph_policy::set_decode_rows(decode_rows)?;
-    let lib = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
+    let lib = std::sync::Arc::new(unsafe {
+        NativeLibrary::load_for_experts(&args.native_lib, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?
+    });
     lib.cuda_set_device(0)?;
     let devices = [Device { library: &lib, id: 0 }, Device { library: &lib, id: 1 }];
     for device in devices { device.run(|| lib.cuda_enable_peer(1 - device.id))?; }

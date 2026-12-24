@@ -46,7 +46,7 @@ impl NativeLibrary {
         let destroy = unsafe { *self.lib.get(b"cuteafd_exl3_wire_destroy")? };
         let mut context = std::ptr::null_mut();
         let status = unsafe { initialize(&mut context) };
-        ensure!(status == 0, "EXL3 wire initialization failed: {status}");
+        crate::cuda_status_to_result("EXL3 wire initialization", status)?;
         Ok(V41Exl3Wire { _library: self, context: NonNull::new(context).context("null EXL3 wire context")?,
             decode, live, destroy, _owner_thread: PhantomData })
     }

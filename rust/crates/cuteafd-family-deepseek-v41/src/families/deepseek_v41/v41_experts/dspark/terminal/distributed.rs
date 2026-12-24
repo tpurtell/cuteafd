@@ -240,7 +240,12 @@ mod tests {
         check_terminal_width(7)
     }
     fn check_terminal_width(width: usize) -> Result<()> {
-        let lib = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let lib = unsafe {
+            cuteafd_ffi::NativeLibrary::load_for_experts(
+                std::env::var("CUTEAFD_NATIVE_LIB")?,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            )?
+        };
         let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         lib.cuda_set_device(0)?;
         let devices = [Device { library: &lib, id: 0 }, Device { library: &lib, id: 1 }];

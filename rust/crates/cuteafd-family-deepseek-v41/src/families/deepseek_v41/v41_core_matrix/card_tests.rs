@@ -305,7 +305,9 @@ fn check_prefill_beside_experts(precision: v41_routes::Precision) -> Result<()> 
     const EXPERT_ROWS: usize = 1024;
     let path = std::env::var("CUTEAFD_NATIVE_LIBRARY").unwrap_or_else(|_| "/opt/cuteafd/lib/libcuteafd_native.so".to_owned());
     // SAFETY: as above.
-    let library = unsafe { NativeLibrary::load(std::path::Path::new(&path))? };
+    let library = unsafe {
+        NativeLibrary::load_for_experts(std::path::Path::new(&path), cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?
+    };
     let (programs, sms) = (open_programs(&library)?, library.sm_count()?);
     library.cuda_set_device(0)?;
     let card = Card { library: &library, device: Device { library: &library, id: 0 } };

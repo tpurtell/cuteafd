@@ -35,7 +35,12 @@ mod tests {
             cuteafd_core::V41_TARGET_CAPACITIES.contains(&u64::from(capacity)),
             "invalid fixture capacity"
         );
-        let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let lib = unsafe {
+            NativeLibrary::load_for_experts(
+                std::env::var("CUTEAFD_NATIVE_LIB")?,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            )?
+        };
         let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
         )?;
         lib.cuda_set_device(0)?;
@@ -217,7 +222,7 @@ mod tests {
         const CAPACITY: u32 = 256;
         let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
         // SAFETY: operator-selected trusted native library, retained through all owners.
-        let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let lib = unsafe { NativeLibrary::load_for_experts(std::env::var("CUTEAFD_NATIVE_LIB")?, geometry)? };
         let catalog = cuteafd_loader_placement::read_official_v41_catalog(Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         lib.cuda_set_device(0)?;
         let devices = [0, 1].map(|id| Device { library: &lib, id });
@@ -289,7 +294,12 @@ mod tests {
     #[test]
     #[ignore = "requires CUTEAFD_NATIVE_LIB and two CUDA devices"]
     fn opposite_lane_peer_reductions_preserve_results_and_device() -> Result<()> {
-        let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let lib = unsafe {
+            NativeLibrary::load_for_experts(
+                std::env::var("CUTEAFD_NATIVE_LIB")?,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            )?
+        };
         lib.cuda_set_device(0)?;
         let d0 = Device {
             library: &lib,

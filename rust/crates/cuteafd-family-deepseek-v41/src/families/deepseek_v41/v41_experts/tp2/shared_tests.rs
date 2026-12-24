@@ -288,7 +288,12 @@ fn inputs<'a>(
 #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT and two GPUs"]
 fn shared_native_v41_byte_exact() -> Result<()> {
     // SAFETY: operator-selected trusted native library, retained through all owners.
-    let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    let lib = unsafe {
+        NativeLibrary::load_for_experts(
+            std::env::var("CUTEAFD_NATIVE_LIB")?,
+            cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+        )?
+    };
     lib.cuda_set_device(0)?;
     let devices = [
         Device {

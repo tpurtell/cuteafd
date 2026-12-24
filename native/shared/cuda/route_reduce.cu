@@ -8,17 +8,17 @@
 #include <cstdint>
 
 namespace {
-std::atomic<uint32_t> expert_hidden_value{5120};
+std::atomic<uint32_t> expert_hidden_value{0};
 }
 
 extern "C" int32_t cuteafd_set_expert_hidden(uint32_t hidden) {
   CUTEAFD_WITH_HIDDEN(hidden, );
-  expert_hidden_value.store(hidden, std::memory_order_relaxed);
+  expert_hidden_value.store(hidden, std::memory_order_release);
   return cudaSuccess;
 }
 
 extern "C" uint32_t cuteafd_expert_hidden(void) {
-  return expert_hidden_value.load(std::memory_order_relaxed);
+  return expert_hidden_value.load(std::memory_order_acquire);
 }
 
 namespace {
@@ -147,11 +147,14 @@ __global__ void reduce_compact_eight(const __nv_bfloat16* p0,
 
 extern "C" int32_t cuteafd_compact_bf16_routes_async(const uint16_t* routes,
     uint16_t* output, uint32_t rows, void* stream) {
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
+  const uint64_t count = uint64_t(rows) * hidden;
   if (!rows || rows > 4096 || !valid_bf16_routes(routes, output, count))
     return cudaErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>(count / 256 < 4096 ? count / 256 : 4096);
-  CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), reduce_bf16_routes<kHidden, 1><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+  CUTEAFD_WITH_HIDDEN(hidden, reduce_bf16_routes<kHidden, 1><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(routes), nullptr,
       reinterpret_cast<__nv_bfloat16*>(output), count));
   return cudaGetLastError();
@@ -159,11 +162,14 @@ extern "C" int32_t cuteafd_compact_bf16_routes_async(const uint16_t* routes,
 
 extern "C" int32_t cuteafd_reduce_tp2_bf16_routes_async(const uint16_t* rank0,
     const uint16_t* rank1, uint16_t* output, uint32_t rows, void* stream) {
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
+  const uint64_t count = uint64_t(rows) * hidden;
   if (!rows || rows > 4096 || !valid_bf16_routes(rank0, output, count) ||
       !valid_bf16_routes(rank1, output, count)) return cudaErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>(count / 256 < 4096 ? count / 256 : 4096);
-  CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), reduce_bf16_routes<kHidden, 2><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+  CUTEAFD_WITH_HIDDEN(hidden, reduce_bf16_routes<kHidden, 2><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(rank0),
       reinterpret_cast<const __nv_bfloat16*>(rank1),
       reinterpret_cast<__nv_bfloat16*>(output), count));
@@ -172,27 +178,33 @@ extern "C" int32_t cuteafd_reduce_tp2_bf16_routes_async(const uint16_t* rank0,
 
 extern "C" int32_t cuteafd_compact_routes_bf16_async(const float* routes,
     uint16_t* output, uint32_t rows, void* stream) {
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
+  const uint64_t count = uint64_t(rows) * hidden;
   if (!rows || !routes || !output || reinterpret_cast<uintptr_t>(routes) % 4 ||
       reinterpret_cast<uintptr_t>(output) % 2 ||
       overlaps(routes, count * 6 * 4, output, count * 2))
     return cudaErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>(count / 256 < 4096 ? count / 256 : 4096);
-  CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), compact_routes<kHidden, 6><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+  CUTEAFD_WITH_HIDDEN(hidden, compact_routes<kHidden, 6><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       routes, reinterpret_cast<__nv_bfloat16*>(output), count));
   return cudaGetLastError();
 }
 
 extern "C" int32_t cuteafd_compact_tokens_bf16_async(const float* tokens,
     uint16_t* output, uint32_t rows, void* stream) {
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
+  const uint64_t count = uint64_t(rows) * hidden;
   if (!rows || rows > 4096 || !tokens || !output ||
       reinterpret_cast<uintptr_t>(tokens) % 4 || reinterpret_cast<uintptr_t>(output) % 2 ||
       reinterpret_cast<uintptr_t>(tokens) > UINTPTR_MAX - count * 4 ||
       reinterpret_cast<uintptr_t>(output) > UINTPTR_MAX - count * 2 ||
       overlaps(tokens, count * 4, output, count * 2)) return cudaErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>(count / 256 < 4096 ? count / 256 : 4096);
-  CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), compact_routes<kHidden, 1><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+  CUTEAFD_WITH_HIDDEN(hidden, compact_routes<kHidden, 1><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       tokens, reinterpret_cast<__nv_bfloat16*>(output), count));
   return cudaGetLastError();
 }
@@ -200,7 +212,10 @@ extern "C" int32_t cuteafd_compact_tokens_bf16_async(const float* tokens,
 extern "C" int32_t cuteafd_reduce_compact_bf16_async(
     const uint16_t* const planes[4], const uint16_t* shared, uint16_t* output,
     uint32_t rows, void* stream) {
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
+  const uint64_t count = uint64_t(rows) * hidden;
   if (!rows || !planes || !output || reinterpret_cast<uintptr_t>(output) % 2)
     return cudaErrorInvalidValue;
   for (int rank = 0; rank < 4; ++rank)
@@ -224,7 +239,10 @@ extern "C" int32_t cuteafd_reduce_compact_bf16_async(
 extern "C" int32_t cuteafd_reduce_tp2_compact_bf16_async(
     const uint16_t* const planes[2], const uint16_t* shared, uint16_t* output,
     uint32_t rows, void* stream) {
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
+  const uint64_t count = uint64_t(rows) * hidden;
   const uint64_t bytes = count * 2;
   if (!rows || rows > 4096 || !planes || !output ||
       reinterpret_cast<uintptr_t>(output) % 2 ||
@@ -252,9 +270,12 @@ extern "C" int32_t cuteafd_reduce_tp2_compact_bf16_async(
 extern "C" int32_t cuteafd_reduce_compact_bf16_eight_planes_async(
     const uint16_t* const planes[8], const uint16_t* shared, uint16_t* output,
     uint32_t rows, uint32_t ranks, void* stream) {
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   if (!planes || ranks < 1 || ranks > 8 || !output || !rows || rows > 4096)
     return cudaErrorInvalidValue;
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  const uint64_t count = uint64_t(rows) * hidden;
   const uint64_t bytes = count * 2;
   if (reinterpret_cast<uintptr_t>(output) % 2 ||
       reinterpret_cast<uintptr_t>(output) > UINTPTR_MAX - bytes)
@@ -337,10 +358,13 @@ extern "C" int32_t cuteafd_initialize_scratch_storage_async(void* storage,
 extern "C" int32_t cuteafd_reduce_routes_async(const float* const planes[4],
     const uint16_t* shared, uint16_t* output, uint32_t rows,
     uint32_t ranks, uint32_t topk, void* stream) {
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   if (!planes || !output || !rows ||
       !(((ranks == 1 || ranks == 2) && topk == 3) || (ranks == 4 && topk == 6)))
     return cudaErrorInvalidValue;
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  const uint64_t count = uint64_t(rows) * hidden;
   for (uint32_t rank = 0; rank < 4; ++rank) {
     if (rank >= ranks) {
       if (planes[rank]) return cudaErrorInvalidValue;
@@ -356,15 +380,15 @@ extern "C" int32_t cuteafd_reduce_routes_async(const float* const planes[4],
   const unsigned blocks = static_cast<unsigned>(count / 256 < 4096 ? count / 256 : 4096);
   auto cuda_stream = static_cast<cudaStream_t>(stream);
   if (ranks == 1)
-    CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), reduce_routes<kHidden, 1, 3><<<blocks, 256, 0, cuda_stream>>>(planes[0], nullptr,
+    CUTEAFD_WITH_HIDDEN(hidden, reduce_routes<kHidden, 1, 3><<<blocks, 256, 0, cuda_stream>>>(planes[0], nullptr,
         nullptr, nullptr, reinterpret_cast<const __nv_bfloat16*>(shared),
         reinterpret_cast<__nv_bfloat16*>(output), count));
   else if (ranks == 2)
-    CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), reduce_routes<kHidden, 2, 3><<<blocks, 256, 0, cuda_stream>>>(planes[0], planes[1],
+    CUTEAFD_WITH_HIDDEN(hidden, reduce_routes<kHidden, 2, 3><<<blocks, 256, 0, cuda_stream>>>(planes[0], planes[1],
         nullptr, nullptr, reinterpret_cast<const __nv_bfloat16*>(shared),
         reinterpret_cast<__nv_bfloat16*>(output), count));
   else
-    CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), reduce_routes<kHidden, 4, 6><<<blocks, 256, 0, cuda_stream>>>(planes[0], planes[1],
+    CUTEAFD_WITH_HIDDEN(hidden, reduce_routes<kHidden, 4, 6><<<blocks, 256, 0, cuda_stream>>>(planes[0], planes[1],
         planes[2], planes[3], reinterpret_cast<const __nv_bfloat16*>(shared),
         reinterpret_cast<__nv_bfloat16*>(output), count));
   return cudaGetLastError();
@@ -433,10 +457,13 @@ extern "C" int32_t cuteafd_add_tp2_shared_async(const uint16_t* a,
 extern "C" int32_t cuteafd_reduce_tp2_experts_async(const float* rank0,
     const float* rank1, uint16_t* output, uint32_t rows, uint32_t token_sums,
     void* stream) {
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   if (!rows || rows > 4096 || token_sums > 1 || !rank0 || !rank1 || !output ||
       reinterpret_cast<uintptr_t>(rank0) % 4 || reinterpret_cast<uintptr_t>(rank1) % 4 ||
       reinterpret_cast<uintptr_t>(output) % 2) return cudaErrorInvalidValue;
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  const uint64_t count = uint64_t(rows) * hidden;
   const uint64_t input_bytes = count * (token_sums ? 1 : 6) * 4;
   const uint64_t output_bytes = count * 2;
   if (reinterpret_cast<uintptr_t>(rank0) > UINTPTR_MAX - input_bytes ||
@@ -446,17 +473,17 @@ extern "C" int32_t cuteafd_reduce_tp2_experts_async(const float* rank0,
       overlaps(rank1, input_bytes, output, output_bytes)) return cudaErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>(count / 256 < 4096 ? count / 256 : 4096);
   if (token_sums)
-    CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), reduce_tp2<kHidden, 1><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(rank0, rank1,
+    CUTEAFD_WITH_HIDDEN(hidden, reduce_tp2<kHidden, 1><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(rank0, rank1,
         reinterpret_cast<__nv_bfloat16*>(output), count));
   else
-    CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), reduce_tp2<kHidden, 6><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(rank0, rank1,
+    CUTEAFD_WITH_HIDDEN(hidden, reduce_tp2<kHidden, 6><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(rank0, rank1,
         reinterpret_cast<__nv_bfloat16*>(output), count));
   return cudaGetLastError();
 }
 
 namespace {
 // FP32 per-token sum of one TP2 rank's six route planes (route order 0..5),
-// so only [rows, 5120] FP32 crosses GPUs instead of [rows, 6, 5120].
+// so only [rows, hidden] FP32 crosses GPUs instead of [rows, 6, hidden].
 template<uint64_t Hidden>
 __global__ void sum_tp2_routes(const float* routes, float* sums, uint64_t count) {
   for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -471,20 +498,26 @@ __global__ void sum_tp2_routes(const float* routes, float* sums, uint64_t count)
 }
 extern "C" int32_t cuteafd_sum_tp2_routes_async(const float* routes, float* sums,
     uint32_t rows, void* stream) {
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   if (!rows || rows > 4096 || !routes || !sums || reinterpret_cast<uintptr_t>(routes) % 4 ||
       reinterpret_cast<uintptr_t>(sums) % 4) return cudaErrorInvalidValue;
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  const uint64_t count = uint64_t(rows) * hidden;
   if (reinterpret_cast<uintptr_t>(routes) > UINTPTR_MAX - count * 24 ||
       reinterpret_cast<uintptr_t>(sums) > UINTPTR_MAX - count * 4 ||
       overlaps(routes, count * 24, sums, count * 4)) return cudaErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>(count / 256 < 4096 ? count / 256 : 4096);
-  CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), sum_tp2_routes<kHidden><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(routes, sums, count));
+  CUTEAFD_WITH_HIDDEN(hidden, sum_tp2_routes<kHidden><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(routes, sums, count));
   return cudaGetLastError();
 }
 
 extern "C" int32_t cuteafd_finish_local_bf16_routes_async(const uint16_t* routed,
     const uint16_t* shared, uint16_t* output, uint32_t rows, void* stream) {
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
+  const uint64_t count = uint64_t(rows) * hidden;
   const uint64_t output_bytes = count * 2;
   if (!rows || rows > 4096 || !valid_bf16_routes(routed, output, count) ||
       (shared && (reinterpret_cast<uintptr_t>(shared) % 2 ||
@@ -492,7 +525,7 @@ extern "C" int32_t cuteafd_finish_local_bf16_routes_async(const uint16_t* routed
         (shared != output && overlaps(shared, output_bytes, output, output_bytes)))))
     return cudaErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>(count / 256 < 4096 ? count / 256 : 4096);
-  CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), finish_local<kHidden, 6><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+  CUTEAFD_WITH_HIDDEN(hidden, finish_local<kHidden, 6><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(routed),
       reinterpret_cast<const __nv_bfloat16*>(shared), reinterpret_cast<__nv_bfloat16*>(output), count));
   return cudaGetLastError();
@@ -501,7 +534,10 @@ extern "C" int32_t cuteafd_finish_local_bf16_routes_async(const uint16_t* routed
 extern "C" int32_t cuteafd_finish_local_experts_async(const float* routed,
     const uint16_t* shared, uint16_t* output, uint32_t rows,
     uint32_t token_sums, void* stream) {
-  const uint64_t count = uint64_t(rows) * cuteafd_expert_hidden();
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
+  const uint64_t count = uint64_t(rows) * hidden;
   const uint64_t input_bytes = count * (token_sums ? 1 : 6) * 4;
   const uint64_t output_bytes = count * 2;
   if (!rows || rows > 4096 || token_sums > 1 || !routed || !output ||
@@ -515,10 +551,10 @@ extern "C" int32_t cuteafd_finish_local_experts_async(const float* routed,
     return cudaErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>(count / 256 < 4096 ? count / 256 : 4096);
   if (token_sums)
-    CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), finish_local<kHidden, 1><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(routed,
+    CUTEAFD_WITH_HIDDEN(hidden, finish_local<kHidden, 1><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(routed,
         reinterpret_cast<const __nv_bfloat16*>(shared), reinterpret_cast<__nv_bfloat16*>(output), count));
   else
-    CUTEAFD_WITH_HIDDEN(cuteafd_expert_hidden(), finish_local<kHidden, 6><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(routed,
+    CUTEAFD_WITH_HIDDEN(hidden, finish_local<kHidden, 6><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(routed,
         reinterpret_cast<const __nv_bfloat16*>(shared), reinterpret_cast<__nv_bfloat16*>(output), count));
   return cudaGetLastError();
 }
