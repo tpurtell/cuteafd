@@ -1,6 +1,6 @@
 use super::{testing::*, *};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::fitq2::{Kind, Manifest, Record};
+use cuteafd_loader_io::formats::fitq2::{slots::FITQ2_CODE_LADDER, Kind, Manifest, Record};
 use cuteafd_loader_placement::formats::fitq2::{fitq2_layer_codes, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, testing::{t, write_snapshot}};
@@ -192,7 +192,6 @@ fn what_a_package_holds_wrong_is_named() {
     };
     let gate = "loop_region_gate_1_1.weight";
     let expert = catalog::expert_tensor(9, 17, Operand::Gate);
-    let shared = catalog::layer_tensor(&cfg(), 9, Operand::Gate);
     let error = refusal(&|p| { p.records.remove(gate); });
     assert!(error.contains(&format!("lacks {gate} (1 tensors missing)")), "{error}");
     let error = refusal(&|p| { let extra = p.records[gate].clone(); p.records.insert("loop_region_gate_1_2.weight".into(), extra); });
@@ -207,8 +206,57 @@ fn what_a_package_holds_wrong_is_named() {
         let error = refusal(&|p| p.records.get_mut(name).unwrap().kind = kind.clone());
         assert!(error.contains(name) && error.contains("no program"), "{error}");
     }
-    let error = refusal(&|p| p.records.get_mut(&shared).unwrap().kind = linear(4));
-    assert!(error.contains(&shared) && error.contains("in fq4"), "{error}");
+}
+
+/// `down_proj` in BF16 runs on one card only, in the dense layers and in the shared expert. The drafter doesn't count.
+#[test]
+fn two_cards_need_an_encoded_down_matrix() {
+    for (layer, leaf) in [(1, Operand::Down), (40, Operand::Down), (40, Operand::Up), (78, Operand::Down)] {
+        let name = catalog::layer_tensor(&cfg(), layer, leaf);
+        let mut package = package().fitq2().unwrap().clone();
+        let record = package.records.get_mut(&name).unwrap();
+        *record = Record { shape: record.shape.clone(), ..package_record(catalog::FINAL_NORM) };
+        let catalog = Catalog::from_manifest(cfg(), &package).unwrap();
+        catalog.check_cards(1).unwrap();
+        let refused = catalog.check_cards(2).err().map(|error| error.to_string());
+        assert_eq!(refused.is_some(), leaf == Operand::Down && layer < 78, "{name}");
+        let Some(refused) = refused else { continue };
+        assert!(refused.starts_with(&name) && refused.contains("two cards in BF16"), "{refused}");
+        for ranks_error in [catalog.dense_slices(self::package(), 2, AttentionPlacement::Heads).err(),
+            catalog.dense_staging(self::package(), 0, 2, AttentionPlacement::Heads).err()] {
+            assert_eq!(ranks_error.unwrap().to_string(), refused);
+        }
+    }
+    assert!(Catalog::open(package()).unwrap().check_cards(3).is_err());
+}
+
+fn package_record(name: &str) -> Record { package().fitq2().unwrap().records[name].clone() }
+
+/// Dense matrices have programs in two codes. The experts take every code of the slot programs.
+#[test]
+fn dense_matrices_are_fq6_or_plain8() {
+    let layer = |operand| catalog::layer_tensor(&cfg(), 9, operand);
+    let dense = [layer(Operand::QB), layer(Operand::Down), catalog::HEAD.to_owned()];
+    let expert = catalog::expert_tensor(9, 17, Operand::Gate);
+    let expected = catalog::expected(&cfg());
+    let read = |name: &str, code: usize| {
+        let mut record = package().fitq2().unwrap().records[name].clone();
+        record.kind = Kind::Linear { marker: code as u32, sign_in: "in".into() };
+        catalog::stored(name, &record, expected[name].forms)
+    };
+    for (_, code) in FITQ2_CODE_LADDER { assert_eq!(read(&expert, code).unwrap(), Stored::Fitq { code }); }
+    for (code_name, code) in FITQ2_CODE_LADDER.into_iter().chain([("plain8", 8)]) {
+        for name in &dense {
+            match read(name, code) {
+                Ok(stored) => assert!(matches!(code_name, "fq6" | "plain8") && stored == Stored::Fitq { code }, "{name} {code_name}"),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(!matches!(code_name, "fq6" | "plain8"), "{error}");
+                    assert!(error.starts_with(name.as_str()) && error.contains(&format!("in {code_name}, only in fq6 and plain8")), "{error}");
+                }
+            }
+        }
+    }
 }
 
 /// Core matrices and the embedding may stay BF16, one by one.
