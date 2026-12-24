@@ -10,6 +10,9 @@ use cuteafd_ffi::{
 };
 use crate::shared::memory::row_window::{RowWindow, ScratchGuard};
 
+#[cfg(feature = "private-top512")]
+mod fused;
+
 #[cfg(test)]
 thread_local! {
     pub(super) static SKIP_ACQUIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -176,6 +179,9 @@ impl IndexSelectionOutput<'_> {
 /// Per slot: LayerStaging pinned uploads, graph/phase/bindings and optional
 /// diagnostic AsyncAudit (including its pinned per-layer snapshots).
 pub struct IndexSelectionStorage<'a> {
+    // Drop the binding after the storage drain but before its borrowed stream.
+    #[cfg(feature = "private-top512")]
+    fused: Rc<cuteafd_ffi::v41_selection::Binding<'a>>,
     guard: Rc<ScratchGuard<'a>>,
     retained_blocks: bool,
     stream: Rc<LoadStream<'a>>,
@@ -265,9 +271,14 @@ impl<'a> IndexSelectionWave<'a> {
     pub fn storage(library: &'a NativeLibrary, rows: usize, unit: usize, readers: &[i32]) -> Result<Rc<IndexSelectionStorage<'a>>> {
         Self::storage_bytes(rows, unit)?;
         let sizes = Self::sizes(unit)?;
+        let stream = Rc::new(LoadStream { library, raw: library.cuda_stream_create()? });
         Ok(Rc::new(IndexSelectionStorage {
+            #[cfg(feature = "private-top512")]
+            // SAFETY: every storage retains this writer until after binding drop.
+            // The library owns the module and stays ready through graph teardown.
+            fused: Rc::new(unsafe { library.v41_selector()?.bind(stream.raw)? }),
             guard: Rc::new(ScratchGuard::new(library, readers)?), retained_blocks: true,
-            stream: Rc::new(LoadStream { library, raw: library.cuda_stream_create()? }),
+            stream,
             buffers: sizes.into_iter().enumerate().map(|(i, bytes)| {
                 DeviceAllocation::new(library, match i {
                     9 => rows * 2048,
@@ -316,6 +327,8 @@ impl<'a> IndexSelectionWave<'a> {
             else { Ok(allocation.clone()) }
         }).collect::<Result<_>>()?;
         Ok(Rc::new(IndexSelectionStorage {
+            #[cfg(feature = "private-top512")]
+            fused: source.fused.clone(),
             guard: source.guard.clone(), retained_blocks: false,
             stream: source.stream.clone(), buffers, rows: source.rows, unit: source.unit,
             score: library.v41_index_scores()?, top: library.v41_index_topk()?,
@@ -469,6 +482,12 @@ impl<'a> IndexSelectionWave<'a> {
             // The retained ID windows and staged lengths are disjoint and ordered.
             return unsafe { self.storage.top.causal(self.b(1), self.b(9),
                 source.then(|| self.b(12)), rows, stream) };
+        }
+        #[cfg(feature = "private-top512")]
+        if !self.audit && self.async_audit.is_none() {
+            // SAFETY: same stream, live leases and scratch guard as the scored path.
+            return unsafe { self.enqueue_fused(&self.storage.fused, query, sources, groups, shared, rows,
+                tiles, width, use_candidates, stream) };
         }
         let passes = if follower { 1 } else { tiles };
         for tile in 0..passes {
