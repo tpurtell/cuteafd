@@ -66,6 +66,8 @@ docker_args=(
   -v "$hf_home:$hf_home:ro"
   -v "$hf_home:/root/.cache/huggingface:ro"
   -e HF_HOME="$hf_home"
+  # The NVIDIA base image otherwise enables TF32 in fresh PyTorch processes.
+  -e TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
   -e "CUTEAFD_EXPORT_IMAGE_ID=$(docker image inspect "$image" --format '{{.Id}}')"
 )
 # The host hub is usually a symlink into the shared store; mount its target too,

@@ -6,6 +6,8 @@ import argparse
 from pathlib import Path
 import time
 
+from reference_precision import configure_reference_precision
+
 from fidelity_media import media_families, official_media_adapter, require_media_flag
 from fidelity_windows import canonical, load_set, verify_snapshot
 
@@ -30,6 +32,7 @@ def main():
     identity = verify_snapshot(manifest, a.snapshot)
     window_features = family_features(a.family)
     import torch
+    precision = configure_reference_precision()
     torch.cuda.set_device(a.device)
     a.media_features_out = a.out
     started = time.monotonic()
@@ -37,7 +40,7 @@ def main():
     result = {"schema": "cuteafd.media.export/1", "set_sha256": manifest["set_sha256"],
         **({"family": a.family} if a.family != "mimo_v2" else {}),
         "checkpoint": manifest["checkpoint"], "snapshot_identity": {**identity, **media_identity},
-        "tower_dtype": a.tower_dtype, "feature_shapes": {key: list(value.shape) for key, value in features.items()},
+        "precision": precision, "tower_dtype": a.tower_dtype, "feature_shapes": {key: list(value.shape) for key, value in features.items()},
         "seconds": time.monotonic() - started, "scope": "tower only; not an LM prefix qualification"}
     (a.out / "export.json").write_bytes(canonical(result) + b"\n")
     print(f"{a.out}: {len(features)} feature arrays ({a.tower_dtype}), {result['seconds']:.3f}s")
