@@ -1926,7 +1926,7 @@ independent of `EXL3_PREFILL` and takes the same form:
 
 | Value | What runs |
 | --- | --- |
-| `auto` (default) | Qwen4 MoE uses INT8 for the dense core and routed experts when the launch supports it and the scratch fits. Muse-Glimmer FITQ 2.0 and Hy4-flash use INT8 for the dense core and 16 bits for experts. For these INT8 paths, a build with none of the required programs runs at 16 bits and logs the reason. A partial build is refused by name. Required programs include Qwen4 stacks and active expert capacities, and Muse-Glimmer `*_a8_decode_live` twins when bucketed graphs are active. Hy4-flash charges INT8 scratch without a memory fallback. Other families use 16 bits. |
+| `auto` (default) | Qwen4 MoE uses INT8 for the dense core and routed experts when the launch supports it and the scratch fits. Muse-Glimmer FITQ 2.0 and Hy4-flash use INT8 for the dense core. Hy4-flash experts use 16 bits. For these INT8 paths, a build with none of the required programs runs at 16 bits and logs the reason. If only some programs are present, startup fails and names the missing ones. Required programs include Qwen4 stacks and active expert capacities, and Muse-Glimmer `*_a8_decode_live` twins when bucketed graphs are active. Hy4-flash charges INT8 scratch without a memory fallback. Other families use 16 bits. |
 | `int8` | INT8 in the dense core (and in the routed experts on MoE models), or the launch is refused. It never falls back to 16 bits. |
 | `exact` | 16 bits. The launch is the same with or without INT8 decode programs in the package. |
 

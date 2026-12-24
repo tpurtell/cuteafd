@@ -208,10 +208,8 @@ impl DensePrograms {
             let markers = catalog.core.values().chain(catalog.decoded.values()).map(|matrix| matrix.bits);
             match dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers) {
                 Some(hint) => anyhow!("{error}. {hint}"),
-                None if absent == refusals.len() => {
-                    int8.missing(error.to_string());
-                    int8.decode("hy4f").unwrap_err()
-                }
+                None if absent == refusals.len() || (absent > 0 && int8.has_any()) =>
+                    int8.decode_refusal("hy4f", error.to_string()),
                 None => error,
             }
         })?;

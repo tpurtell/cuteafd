@@ -2446,6 +2446,7 @@ pub fn verify_program_bank_with_draft(
     };
     let rtx_layout = layout(&rtx_part0, false);
     let mut rtx_layouts = Vec::new();
+    let programs = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed);
     if topology.onboard_layers > 0 {
         ensure!(
             rtx_dir.is_dir(),
@@ -2453,7 +2454,6 @@ pub fn verify_program_bank_with_draft(
             rtx_dir.display()
         );
         rtx_layout.check_bank(&rtx_dir, &capacities, resolved_prefill.rtx_routed, &mut resolved_tile_order)?;
-        let programs = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed);
         if topology.decode.routed == Policy::Int8 {
             for cap in fitq_decode::ROUTED_CAPACITIES {
                 let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
@@ -2522,7 +2522,6 @@ pub fn verify_program_bank_with_draft(
     let dense_core_programs = core_charges.programs.clone();
 
     if topology.onboard_layers > 0 {
-        let programs = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed);
         // A slot package: every program this launch binds is the kernel its capacity needs.
         if catalog.routed.abi() == Fitq2RoutedAbi::Slots {
             for cap in programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), topology.bound_rows())? {
