@@ -129,7 +129,10 @@ impl<'e, 'a> Dsv4Prefix<'e, 'a> {
             .map(|rank| Ok(vec![crate::shared::prefix::Reader {
                 device: engine.on(rank, || engine.library.cuda_get_device())?, stream: engine.stream_of(rank) }]))
             .collect::<Result<_>>()?)?;
-        Ok(Self { engine, layers, rank_mark_bytes, mark_bytes, arenas, slots, copies })
+        if engine.context_kv() { crate::shared::prefix::PrefixCopies::pair([(&copies, 0, &[]), (&copies, 1, &[])])?; }
+        let built = Self { engine, layers, rank_mark_bytes, mark_bytes, arenas, slots, copies };
+        built.copies.check_layout(&built.layout())?;
+        Ok(built)
     }
 
     /// A head split's GPU1 mark must be byte-for-byte the prefix of GPU0's: GPU1's layers are GPU0's

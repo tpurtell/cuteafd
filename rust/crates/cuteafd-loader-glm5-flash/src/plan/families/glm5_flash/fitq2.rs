@@ -874,7 +874,8 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         .options
         .layout
         .as_ref()
-        .map_or(ctx.options.fitq_prefill, |l| l.fitq_prefill);
+        .map_or(ctx.options.fitq_prefill, |l| l.fitq_prefill)
+        .for_a8_block(ctx.view.fitq2().context("GLM Flash FITQ 2.0 manifest missing")?.a8)?;
     use crate::placement::families::glm5_flash::admission::fitq2::routed_arena;
 
     // The inventory reports one shard. Check every rank against admission
@@ -1600,6 +1601,35 @@ mod tests {
             .find(|p| p.stem.ends_with("mlp.shared_experts.gate_proj")).unwrap();
         gate.sign_in_record.push_str("-different");
         assert!(check_stack_signs(&draft.projections).unwrap_err().to_string().contains("sign_in"));
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_activation_blocks_limit_each_int8_prefill_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate_dense_checkpoint(dir.path())?;
+        let path = dir.path().join(cuteafd_loader_io::formats::fitq2::MANIFEST);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        for (block, allowed) in [(128.into(), true), (64.into(), false), (serde_json::Value::Null, false)] {
+            manifest["meta"]["a8_block_size"] = block;
+            std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+            let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            for request in ["auto", "exact", "int8", "core:int8", "core:exact,rtx:int8"] {
+                let opts = PlanOptions {
+                    fitq_prefill: request.parse().unwrap(),
+                    spark_budget_bytes: Some(1 << 30),
+                    inventory_host_memory: Some((16 << 30, 8 << 30)),
+                    ..Default::default()
+                };
+                let report = input.plan_spark_count(&opts, 2, Some(0));
+                if allowed || !request.contains("int8") {
+                    assert_eq!(report?.runtime, Some(RuntimeStatus::Planned));
+                } else {
+                    let error = report.err().context("accepted incompatible prefill")?;
+                    assert!(format!("{error:#}").contains("a8_block_size=128"), "{error:#}");
+                }
+            }
+        }
         Ok(())
     }
 

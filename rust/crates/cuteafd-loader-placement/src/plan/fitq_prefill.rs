@@ -125,6 +125,19 @@ impl Request {
     pub fn core(self) -> Self { self.modes().0.into() }
     /// The plain request of the routed experts, on the RTX lanes and the Sparks alike.
     pub fn routed(self) -> Self { self.modes().1.into() }
+    /// Apply a FITQ 2.0 package's activation contract before choosing dense or routed programs.
+    /// An explicit INT8 request on either part cannot be downgraded.
+    pub fn for_a8_block(self, block: cuteafd_loader_io::formats::fitq2::A8Block) -> anyhow::Result<Self> {
+        if let Err(why) = block.require_a8() {
+            anyhow::ensure!(self.core() != Self::Int8 && self.routed() != Self::Int8,
+                "{KEY}={self} refused: {why} (checkpoint declares {block:?})");
+            if self != Self::Exact {
+                tracing::warn!("{KEY}={self} resolved to 16-bit prefill: {why} (checkpoint declares {block:?})");
+            }
+            return Ok(Self::Exact);
+        }
+        Ok(self)
+    }
     /// What a FITQ dense core runs. No other core has int8 programs.
     pub fn fitq_core(self) -> Policy {
         if self.modes().0 == Mode::Exact { Policy::Exact } else { Policy::Int8 }
@@ -450,6 +463,26 @@ pub fn check_spark_replies(policy: Request, codebook: Option<cuteafd_loader_io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_blocks_apply_to_both_parts_before_program_selection() {
+        use cuteafd_loader_io::formats::fitq2::A8Block;
+        for value in ["auto", "exact", "core:exact", "rtx:exact", "int8", "core:int8", "rtx:int8", "core:exact,rtx:int8"] {
+            let request: Request = value.parse().unwrap();
+            for block in [A8Block::Default, A8Block::Block(128)] {
+                assert_eq!(request.for_a8_block(block).unwrap(), request);
+            }
+            for block in [A8Block::WholeToken, A8Block::Block(64)] {
+                let result = request.for_a8_block(block);
+                if value.contains("int8") {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("EXL3_PREFILL=") && error.contains("a8_block_size=128"), "{error}");
+                } else {
+                    assert_eq!(result.unwrap(), Request::Exact);
+                }
+            }
+        }
+    }
 
     #[test]
     fn auto_runs_int8_only_where_the_codebook_passed_and_the_package_has_it() {

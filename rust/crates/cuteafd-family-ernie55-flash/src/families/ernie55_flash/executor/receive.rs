@@ -798,6 +798,11 @@ mod tests {
             "seal_ranks(guard.owner)?;", "guard.owner.fence_section()?;", "guard.owner.ledger.fenced();",
             "guard.complete = true;"]);
         assert!(!seal.contains("drain()"), "a failed commit retires through the terminal sequence");
+        // Resident decode marks an engine step, inside the submission: its failure path may drain prefix copies (#1231).
+        let step = "let _step = crate::shared::prefix::copy_stream::engine_step();";
+        in_order(body(executor, "pub unsafe fn execute_resident_unit("), &["let mut submission = PairSubmission {", step, "execute_inner("]);
+        in_order(body(include_str!("dspark.rs"), "pub(super) unsafe fn verify_draft("),
+            &["let mut guard = super::PairSubmission {", step, "execute_resident_graphed("]);
         // An incomplete submission is terminal: abort, drain both ranks, quarantine on a failed drain.
         in_order(body(executor, "impl Drop for PairSubmission"), &["if !self.complete {", "self.owner.terminate();"]);
         in_order(body(executor, "fn terminate(&mut self)"), &["self.terminal = true;", "peer_split::terminal_sequence(",

@@ -658,6 +658,22 @@ fn every_view_is_filled_once() -> Result<()> {
 }
 
 #[test]
+fn dense_only_prefill_obeys_activation_blocks() -> Result<()> {
+    let programs = fixture::programs(|_| {});
+    for (block, expected) in [(128.into(), Policy::Int8), (64.into(), Policy::Exact), (Value::Null, Policy::Exact)] {
+        let package = package_with(|_| None, |m| m["meta"]["a8_block_size"] = block.clone());
+        assert_eq!(package.resolve(&programs, 1, "auto")?.modes.prefill, expected);
+        for mode in ["int8", "core:int8"] {
+            match package.resolve(&programs, 1, mode) {
+                Ok(dense) => assert_eq!((expected, dense.modes.prefill), (Policy::Int8, Policy::Int8)),
+                Err(error) => assert!(expected == Policy::Exact && error.to_string().contains("a8_block_size=128"), "{error:#}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_package_and_its_resolved_programs_belong_together() -> Result<()> {
     let package = package();
     let programs = fixture::programs(|_| {});

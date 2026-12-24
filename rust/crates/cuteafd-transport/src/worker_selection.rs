@@ -2590,7 +2590,7 @@ mod tests {
             peer,
             PeerSeal {
                 digest: selection.digest()?,
-                admission: None,
+                admission: installed.report,
                 worker_session_id: None,
                 endpoints: installed.endpoints,
             },
