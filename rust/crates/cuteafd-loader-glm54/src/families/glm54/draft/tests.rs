@@ -157,8 +157,9 @@ fn the_drafter_has_one_owner_for_every_byte() {
         let h = 6144u64;
         let weights = 5 * h * h + 5 * (2 * h * h + 2 * 768 * h + 3 * 12288 * h + 2 * 1536 * h) + 256 * h;
         let scales = if matrices == 1 { weights / 128 * 4 } else { 0 };
-        // BF16 in either case: three norms' worth of rows, the base kernels, the q and k norms, the two codebooks.
-        let plain = 2 * (2 * h + 5 * (2 * h + 2 * 4 * h + 2 * 64) + 2 * 154880 * 256);
+        // BF16 in either case: the norms, the base kernels and the two codebooks. The norms of q and k have 128
+        // bytes and take the smallest allocation.
+        let plain = 2 * (2 * h + 5 * (2 * h + 2 * 4 * h) + 2 * 154880 * 256) + 5 * 2 * 256;
         assert_eq!(drafter.weights.iter().map(|(_, bytes)| *bytes as u64).sum::<u64>(),
             weights * matrices + scales + plain);
         assert_eq!(drafter.layout.resident_weights().0, weights * matrices + scales + plain);

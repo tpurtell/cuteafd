@@ -1,0 +1,160 @@
+use super::*;
+use crate::families::glm54::{testing, GlmLoopConfig};
+use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5};
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
+use serde_json::Value;
+use std::sync::OnceLock;
+
+struct Package { _dir: tempfile::TempDir, view: CheckpointView, catalog: Catalog, plan: LayerPlan }
+
+fn package() -> &'static Package {
+    static PACKAGE: OnceLock<Package> = OnceLock::new();
+    PACKAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        testing::write(dir.path(), |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Catalog::open(&view).unwrap();
+        let plan = LayerPlan::new(&catalog.cfg);
+        Package { _dir: dir, view, catalog, plan }
+    })
+}
+
+fn launch(programs: &Path) -> RoutedRequest<'_> {
+    RoutedRequest { programs, cards: 1, sparks: 0, rows: 4096, decode_rows: 64, prefill: Request::Auto,
+        decode: fitq_decode::Request::AUTO }
+}
+
+fn open(launch: &RoutedRequest<'_>) -> Result<RoutedBank> {
+    RoutedBank::open(&package().view, &package().catalog, launch)
+}
+
+#[test]
+fn every_step_runs_int8_programs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let programs = testing::write_programs(dir.path(), package().catalog.routed_programs(&package().view)?, &[1, 2]);
+    let mut workspaces = Vec::new();
+    for cards in [1, 2] {
+        let bank = open(&RoutedRequest { cards, ..launch(&programs) })?;
+        assert!(bank.package.ends_with("exl3/exl3-glm-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq"),
+            "{}", bank.package.display());
+        let [scratch, replies] = bank.card_workspace()?;
+        assert_eq!(replies, 4096 * 6144 * 4);
+        workspaces.push(scratch);
+    }
+    assert!(workspaces[0] > workspaces[1], "half as wide experts need less scratch: {workspaces:?}");
+    for (rows, kernel) in [(1, SlotKernel::A8Decode), (64, SlotKernel::A8Decode), (256, SlotKernel::A8Prefill), (4096, SlotKernel::A8Prefill)] {
+        assert_eq!(PROGRAMS.slot_kernel(rows), kernel);
+    }
+    Ok(())
+}
+
+#[test]
+fn what_has_no_int8_program_is_refused_by_name() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let programs = testing::write_programs(dir.path(), package().catalog.routed_programs(&package().view)?, &[1]);
+    let refused = |change: &dyn Fn(&mut RoutedRequest<'_>)| {
+        let mut launch = launch(&programs);
+        change(&mut launch);
+        format!("{:#}", open(&launch).unwrap_err())
+    };
+    for (change, says) in [
+        (&(|l: &mut RoutedRequest<'_>| l.prefill = Request::Exact) as &dyn Fn(&mut RoutedRequest<'_>), "EXL3_PREFILL=exact asks for 16-bit"),
+        (&|l| l.decode = fitq_decode::Request::EXACT, "EXL3_DECODE=exact asks for 16-bit"),
+        (&|l| l.decode = fitq_decode::Request::CORE_INT8, "asks for 16-bit experts"),
+        (&|l| l.decode_rows = 65, "stop at 64"),
+        (&|l| l.cards = 3, "1 or 2 cards"),
+        (&|l| l.cards = 2, "rtx-tp2"),
+        (&|l| l.sparks = 1, "do not fit on 1 Spark"),
+        (&|l| l.sparks = 2, "no INT8 decode programs for them yet (#1105)"),
+        (&|l| l.sparks = 3, "3 Sparks can't share evenly"),
+        (&|l| l.sparks = 4, "no INT8 decode programs for them yet (#1105)"),
+        (&|l| l.sparks = 5, "[2, 4] Sparks, not on 5"),
+    ] {
+        let error = refused(change);
+        assert!(error.contains(says), "{says}: {error}");
+    }
+    // Neither asking for INT8 nor leaving it at auto takes a 16-bit program in place of a missing INT8 one.
+    let package = open(&launch(&programs))?.card_dir();
+    for export in ["m64-a8-decode", "m1024-a8"] {
+        let dir = package.join(export);
+        let kept = std::fs::read(dir.join("v41_exl3.json"))?;
+        let edit = |change: &dyn Fn(&mut Value)| {
+            let mut manifest: Value = serde_json::from_slice(&kept).unwrap();
+            change(&mut manifest);
+            std::fs::write(dir.join("v41_exl3.json"), manifest.to_string()).unwrap();
+        };
+        edit(&|manifest| { manifest["activations"] = "a16".into(); });
+        assert!(refused(&|_| {}).contains(export));
+        edit(&|manifest| { manifest["experts"] = 512.into(); });
+        assert!(refused(&|_| {}).contains("geometry mismatch"));
+        std::fs::remove_dir_all(&dir)?;
+        for request in [Request::Auto, Request::Int8] {
+            assert!(refused(&|l| l.prefill = request).contains(export));
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("v41_exl3.json"), &kept)?;
+    }
+    open(&launch(&programs))?;
+    Ok(())
+}
+
+#[test]
+fn codes_without_an_int8_decode_are_refused_by_name() {
+    let codes = |view: &CheckpointView| fitq2_layer_codes(view).unwrap().into_values().flatten().collect::<Vec<_>>();
+    check_codes(codes(&package().view)).unwrap();
+    for (code, name) in [(FITQ_Q3K5, "fq5"), (FITQ_Q3K5P5, "fq5p5")] {
+        let error = check_codes([4, code, 4, code]).unwrap_err().to_string();
+        assert!(error.contains(&format!("no program for {name};")), "{error}");
+    }
+}
+
+#[test]
+fn a_layer_takes_the_same_room_whether_it_runs_once_or_twice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let programs = testing::write_programs(dir.path(), package().catalog.routed_programs(&package().view)?, &[1, 2]);
+    // Half the experts at 4 bits, half at 3.5: three matrices of 6144 x 2048 each.
+    let tiles = 256 * 3 * 6144 * 2048 / 8 * 15 / 4;
+    for cards in [1, 2] {
+        let bank = RoutedBank { sparks: 4, ..open(&RoutedRequest { cards, ..launch(&programs) })? };
+        for (world, spark) in [(cards, false), (4, true)] {
+            let mut held = 0;
+            for rank in 0..world {
+                let layers = if spark { bank.spark_layers(&package().view, rank, &[3, 30])? }
+                    else { bank.card_layers(&package().view, rank, &[3, 30])? };
+                let [(3, once), (30, twice)] = &layers[..] else { panic!("the layers asked for, in order") };
+                assert_eq!(once.arena_regions, twice.arena_regions);
+                assert_eq!((once.local_intermediate, once.experts, once.spark), (2048 / world, 256, spark));
+                held += twice.matrix_bytes.tiles;
+            }
+            assert_eq!(held, tiles, "{world} ranks, Sparks {spark}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn looped_layers_go_to_the_card_first() {
+    let Package { catalog, plan, .. } = package();
+    let order = onboard_order(catalog, plan);
+    assert_eq!(order, (26..54).chain(3..26).chain(54..78).collect::<Vec<_>>());
+    // What the first n layers of an order take off the Sparks, in calls per step.
+    let saved = |order: &[usize], n: usize| order[..n].iter().map(|&layer| calls(plan, layer)).sum::<usize>();
+    let by_number = (3..78).collect::<Vec<_>>();
+    for n in 1..=75 {
+        // The first 51 layers by number are the prelude's and the whole loop.
+        let (first, plain) = (saved(&order, n), saved(&by_number, n));
+        assert!(if n < 51 { first > plain } else { first == plain }, "{n} layers: {first} and {plain} calls");
+    }
+    assert_eq!(saved(&order, 75), 103);
+}
+
+/// What a wrong turn does: a call that finds its buffer still in use by the call before it.
+#[test]
+fn calls_in_a_row_take_different_buffers() {
+    let Package { catalog, plan, .. } = package();
+    check_buffer_turns(catalog, plan).unwrap();
+    let mut odd = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+    odd.loops.layers = 27;
+    let error = check_buffer_turns(catalog, &LayerPlan::new(&odd)).unwrap_err().to_string();
+    assert!(error.contains("logical layers 52 and 53 call the experts of layers 52 and 26 in a row"), "{error}");
+}
