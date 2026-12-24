@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -150,6 +151,43 @@ def test_fitq_inventory_checks_tiers_and_int8_siblings(release):
     release.check_fitq_package(package, metadata, contract, ["tp1-rank0"], "expert")
     with pytest.raises(ValueError, match="wrong Qwen4 FITQ tiers"):
         release.check_fitq_package(package, metadata, contracts["qwen4moe:exl3-kfq34-fitq"], ["tp1-rank0"], "expert")
+
+
+@pytest.mark.parametrize("role", ("coordinator", "expert"))
+@pytest.mark.parametrize("item, complete", (("qwen4moe:exl3-kfq2fq3-fitq", True), ("qwen4moe:exl3-kfq2fq3-fitq", False),
+                                            ("glmf:exl3-k4q4k6-fitq", False)))
+def test_every_program_of_a_fitq_package_needs_all_its_files(release, tmp_path, item, complete, role):
+    """A complete release and a build for named configs check a package in different ways; the engine reads the same
+    files (#1257)."""
+    contract = release.qwen4_fitq_packages(ROOT)["qwen4moe:exl3-kfq2fq3-fitq"]
+    layout = "rtx-tp1" if role == "coordinator" else "tp1-rank0"
+    entry = dict(name="files", family="files", programs=[], experts=[item], spark_experts=[item], spark_count=1, dual=False,
+                 spark_layouts={item: ["tp1-rank0"]}, context_split=False, audio=False)
+    if complete:
+        entry["fitq_packages"] = {item: contract}
+    path = tmp_path / "lib/exl3" / ("exl3-" + item.replace(":exl3-", "-"))
+    variants, files = [], {}
+    for program, extra in (("m1", {}), ("m1024-a8", dict(schedule="a8")),
+                           *((f"m{rows}-a8-decode", dict(schedule="a8-decode", activations="a8")) for rows in (1, 16, 64))):
+        variants.append(dict(directory=f"{layout}/{program}", bits=contract["bits"], codebook="fitq", fitq_abi=1, **extra))
+        for name in ("v41_exl3.json", "trellis_lut.bin", "libcuteafd_exl3.so", "routes/v41_exl3_routes.json",
+                     "routes/libv41_exl3_routes.so"):
+            file = path / layout / program / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"x")
+            files[f"{layout}/{program}/{name}"] = dict(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
+    manifest = dict(schema="cuteafd.exl3-package.v1", role="spark" if role == "expert" else role, codebook="fitq", fitq_abi=1,
+                    geometry=item.split(":")[0], variants=variants, files=files)
+
+    def check(present):
+        (path / "manifest.json").write_text(json.dumps({**manifest, "files": present}))
+        release.check_inventory(tmp_path, role, [entry], symbols=set())
+
+    check(files)
+    assert len(files) == 25
+    for gone in files:
+        with pytest.raises(ValueError, match="entry files .*missing FITQ 2.0 program files .*" + re.escape(gone)):
+            check({name: record for name, record in files.items() if name != gone})
 
 
 def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):

@@ -142,7 +142,7 @@ def test_the_wanted_files_are_those_the_packager_ships(release):
     shipped = [name for node in ast.walk(build) if isinstance(node, (ast.Assign, ast.AugAssign))
                and ast.unparse(node.targets[0] if isinstance(node, ast.Assign) else node.target) == "runtime_files"
                for name in ast.literal_eval(node.value)]
-    assert sorted(shipped) == sorted(release.FITQ_SLOT_PROGRAM_FILES) == sorted(FILES)
+    assert sorted(shipped) == sorted(release.FITQ_PROGRAM_FILES) == sorted(FILES)
 
 
 def test_the_wanted_capacities_are_those_of_a_regular_build(release):

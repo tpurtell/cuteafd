@@ -915,6 +915,18 @@ def check_fitq_dense_int8_decode(needs, dense, programs, families=None):
     require(not problems, f'PROGRAMS.json lacks dense INT8 decode programs that its families need: {" | ".join(problems)}')
 
 
+# What package_exl3_aot.py ships for one FITQ 2.0 program; the engine reads all of it.
+FITQ_PROGRAM_FILES = ('v41_exl3.json', 'trellis_lut.bin', 'libcuteafd_exl3.so',
+                      'routes/v41_exl3_routes.json', 'routes/libv41_exl3_routes.so')
+
+
+def check_fitq_program_files(package, metadata):
+    """Every listed program is whole. The checks below only ask which programs a package lists."""
+    missing = [f"{v['directory']}/{file}" for v in metadata['variants'] for file in FITQ_PROGRAM_FILES
+               if f"{v['directory']}/{file}" not in metadata['files']]
+    require(not missing, f'{package}: missing FITQ 2.0 program files {missing}')
+
+
 def check_fitq_package(package, metadata, contract, layouts, role):
     variants = metadata['variants']
     require(metadata.get('geometry') == 'qwen4moe' and metadata.get('codebook') == 'fitq'
@@ -922,20 +934,14 @@ def check_fitq_package(package, metadata, contract, layouts, role):
             f'{package}: wrong Qwen4 FITQ tiers')
     if role == 'coordinator':
         shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
-                   and v.get('activations') == 'a8' and v.get('fitq_abi') == 1
-                   and v['directory'] + '/libcuteafd_exl3.so' in metadata['files']}
+                   and v.get('activations') == 'a8' and v.get('fitq_abi') == 1}
         wanted = {f'{layout}/m{capacity}-a8-decode' for layout in layouts for capacity in contract['a8']}
         require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
 
 
-# What package_exl3_aot.py ships for one slot program; the engine reads all of it.
-FITQ_SLOT_PROGRAM_FILES = ('v41_exl3.json', 'trellis_lut.bin', 'libcuteafd_exl3.so',
-                           'routes/v41_exl3_routes.json', 'routes/libv41_exl3_routes.so')
-
-
 def check_fitq_slot_package(package, metadata, contract, layouts, role):
-    """Every rank of the entry has every program of the slot package, whole and for this model: another geometry of the
-    same class has the same codes and program names."""
+    """Every rank of the entry has every program of the slot package, for this model: another geometry of the same class
+    has the same codes and program names."""
     require((metadata.get('geometry'), metadata.get('codebook')) == (contract['geometry'], 'fitq'),
             f'{package}: wrong FITQ 2.0 slot geometry or codebook')
     variants = {v['directory']: v for v in metadata['variants']}
@@ -945,9 +951,6 @@ def check_fitq_slot_package(package, metadata, contract, layouts, role):
     wrong = [name for name in wanted if (variants[name].get('fitq_abi'), variants[name].get('codebook'),
                                          variants[name].get('bits')) != (1, 'fitq', contract['bits'])]
     require(not wrong, f'{package}: wrong FITQ 2.0 slot ABI or codes {wrong}')
-    missing = [f'{name}/{file}' for name in wanted for file in FITQ_SLOT_PROGRAM_FILES
-               if f'{name}/{file}' not in metadata['files']]
-    require(not missing, f'{package}: missing FITQ 2.0 slot files {missing}')
 
 
 def check_default_fitq_routed_a8_decode(package, metadata, layouts):
@@ -961,8 +964,7 @@ def check_default_fitq_routed_a8_decode(package, metadata, layouts):
     if not bits or 1035 in bits or 10355 in bits or (slot and geometry not in FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES):
         return
     shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
-               and v.get('activations') == 'a8' and v.get('fitq_abi') == 1
-               and v['directory'] + '/libcuteafd_exl3.so' in metadata['files']}
+               and v.get('activations') == 'a8' and v.get('fitq_abi') == 1}
     wanted = {f'{layout}/m{capacity}-a8-decode' for layout in layouts
               for capacity in FITQ_ROUTED_A8_DECODE_CAPACITIES}
     require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
@@ -1096,6 +1098,7 @@ def check_inventory(root, role, wanted, symbols=None):
                         metadata = read_json(root / 'lib' / package / 'manifest.json')
                         require(metadata.get('fitq_abi') == 1,
                                 f'{package}: FITQ ABI mismatch')
+                        check_fitq_program_files(package, metadata)
                         if 'fitq_packages' in entry:
                             check_fitq_package(package, metadata, entry['fitq_packages'][item], layouts, role)
                         elif item in entry.get('fitq_slot_packages', {}):
