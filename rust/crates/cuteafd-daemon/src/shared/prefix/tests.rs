@@ -140,19 +140,19 @@ struct Cli {
                     let zero_ledger = zero.phase_ledger.as_ref().context("zero-cache physical ledger")?;
                     let zero_owned = |phase| zero_ledger.phases.iter().find(|row|
                         row.budget == host.id && row.phase == phase).unwrap().owned;
-                    if matches!(adapter.id(), "glm5_flash" | "glm54" | "muse_glimmer") {
+                    if matches!(adapter.id(), "glm5_flash" | "muse_glimmer") {
                         assert_eq!(owned(Phase::PostTargetKv), zero_owned(Phase::PostTargetKv),
                             "media cache must not exist before Warmup");
                         for phase in [Phase::Warmup, Phase::Ready, Phase::Growth] {
                             assert_eq!(owned(phase) - zero_owned(phase), runtime);
                         }
-                        if matches!(adapter.id(), "glm54" | "muse_glimmer") {
+                        if adapter.id() == "muse_glimmer" {
                             let host_items = report.host_ledger.as_ref().context("host media ledger")?.items.iter()
                                 .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>();
-                            assert_eq!(host_items, runtime, "{} host_ledger and phase_ledger must agree", adapter.id());
+                            assert_eq!(host_items, runtime, "muse_glimmer host_ledger and phase_ledger must agree");
                         }
                     } else {
-                        // `QwenEncoders::extend` prices `qwen.encoder.*.media` at `Lifetime::TARGET`
+                        // `QwenEncoders::extend` and `StillEncoder` (GLM-5.4) price the cache at `Lifetime::TARGET`
                         // (`PostTargetKv..Growth`), absent at `Phase::Load` and identical in `host_ledger`.
                         assert_eq!(owned(Phase::Load), zero_owned(Phase::Load),
                             "media cache must not exist during Load");
@@ -161,7 +161,7 @@ struct Cli {
                         }
                         let host_items = report.host_ledger.as_ref().context("host media ledger")?.items.iter()
                             .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>();
-                        assert_eq!(host_items, runtime, "qwen4_moe host_ledger and phase_ledger must agree");
+                        assert_eq!(host_items, runtime, "{} host_ledger and phase_ledger must agree", adapter.id());
                     }
                     owned(Phase::Ready) - zero_owned(Phase::Ready)
                 } else {
