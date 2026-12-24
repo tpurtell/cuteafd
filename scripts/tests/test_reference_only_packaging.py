@@ -168,6 +168,28 @@ def test_public_panel_preserves_tokens_and_generation_identity_not_deployment():
         packager.public_panel(source)
 
 
+def test_public_panel_drops_provider_request_ids_and_keeps_provider_and_model():
+    call = dict(function=dict(name='read', arguments='{}'), type='function')
+    generation = dict(text_source='api', provider='Some Host', response_model='z-ai/glm-5.4', raw_response_sha256='c' * 64)
+    source = dict(set_sha256='sealed', windows=[dict(tokens=[1, 2], roles=['ctx', 'gen'], score_from=1, provenance=dict(
+        generation=dict(generation, response_id='gen-123', tool_calls=[dict(call, id='chatcmpl-tool-1')])))])
+    public = packager.public_panel(source)
+    assert public['windows'][0]['provenance']['generation'] == dict(generation, tool_calls=[call])
+    assert source['windows'][0]['provenance']['generation']['response_id'] == 'gen-123'
+
+
+def test_checkpoint_license_ships_unchanged_and_is_named(tmp_path):
+    ours, theirs = tmp_path / 'ours', tmp_path / 'theirs'
+    ours.write_text('MIT License\n')
+    theirs.write_bytes('GLM-5.4 License\r\n\nCopyright 版权所有\n'.encode())
+    entries, terms = packager.copy_licences(tmp_path, ours)
+    assert [e['path'] for e in entries] == ['LICENSE'] and terms.endswith('its own upstream license')
+    entries, terms = packager.copy_licences(tmp_path, ours, theirs)
+    assert (tmp_path / 'CHECKPOINT_LICENSE').read_bytes() == theirs.read_bytes()
+    assert entries == [dict(path=n, sha256=packager.digest(p)) for n, p in (('LICENSE', ours), ('CHECKPOINT_LICENSE', theirs))]
+    assert 'the GLM-5.4 License, included unchanged as CHECKPOINT_LICENSE' in terms
+
+
 def test_public_panel_strips_engine_server_deployment_metadata_and_remote():
     engine_server = dict(
         build=dict(commit='b' * 40, dirty=False, remote='https://github.com/example/private-repo.git', version='0.1.0'),

@@ -461,6 +461,19 @@ def reject_local_endpoints(value):
                 raise ValueError('local network address in publication metadata')
 
 
+def copy_licences(destination, license_path, checkpoint_license=None):
+    """(manifest entries, the card's words on the checkpoint's terms). Both texts ship byte for byte."""
+    copies = {'LICENSE': license_path}
+    terms = 'the official checkpoint remains subject to its own upstream license'
+    if checkpoint_license is not None:
+        copies['CHECKPOINT_LICENSE'] = checkpoint_license
+        title = checkpoint_license.read_text(encoding='utf-8').strip().splitlines()[0].strip()
+        terms += f', the {title}, included unchanged as CHECKPOINT_LICENSE'
+    for name, path in copies.items():
+        shutil.copyfile(path, destination / name)
+    return [dict(path=name, sha256=digest(destination / name)) for name in copies], terms
+
+
 def public_panel(panel):
     public = copy.deepcopy(panel)
     # Keep immutable generation identity, not deployment arguments, git remotes, or local paths.
@@ -472,8 +485,13 @@ def public_panel(panel):
         if not isinstance(provenance, dict):
             continue
         generation = provenance.get('generation')
-        if isinstance(generation, dict) and 'engine_server' in generation:
-            generation['engine_server'] = _public_server(generation['engine_server'])
+        if isinstance(generation, dict):
+            if 'engine_server' in generation:
+                generation['engine_server'] = _public_server(generation['engine_server'])
+            # The provider's own request identifiers: no reader needs them. Its name and model stay.
+            generation.pop('response_id', None)
+            for call in generation.get('tool_calls') or []:
+                call.pop('id', None)
         win_server = provenance.get('server')
         if isinstance(win_server, dict) and any(k in win_server for k in ('settings', 'executor', 'snapshot', 'build')):
             provenance['server'] = _public_server(win_server)
@@ -714,7 +732,7 @@ def qwen_root_equivalence_note(lineage):
 
 
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,
-            text_source_description=None, text_source_provenance=None, root_equivalence=None):
+            text_source_description=None, text_source_provenance=None, root_equivalence=None, checkpoint_license=None):
     if out.exists() or not config or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.' for c in config) or config in ('.', '..'):
         raise ValueError('output must be fresh and config must be a safe component')
     read = lambda name: json.loads(contained(source, name).read_text())
@@ -857,7 +875,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     destination = out / config
     destination.mkdir(parents=True)
     (destination / 'windows.json').write_bytes(canonical(public) + b'\n')
-    shutil.copyfile(license_path, destination / 'LICENSE')
+    licences, checkpoint_terms = copy_licences(destination, license_path, checkpoint_license)
     entries = {e['id']: e for e in rows['windows']}
     sealed_rows = {e['path']: e for e in full_seal['files']}
     if set(entries) != {w['id'] for w in panel['windows']} or len(entries) != len(panel['windows']):
@@ -917,7 +935,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                     set_sha256=set_id, vocab=rows['vocab'], top_k=1024,
                     expect=expect, expect_provenance=expect_provenance,
                     windows_sha256=digest(destination / 'windows.json'), qualification_sha256=digest(destination / 'qualification.json'),
-                    files=files, licence_files=[dict(path='LICENSE', sha256=digest(destination / 'LICENSE'))],
+                    files=files, licence_files=licences,
                     packaging_source_commit=subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], text=True).strip(),
                     packaging_source_sha256=digest(Path(__file__)),
                     publication_status='REFERENCE',
@@ -1005,7 +1023,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                f'computed under `{equivalence["computed_rules_sha256"][:12]}`) has byte-identical tokens, roles and score geometry '
                f'in all {equivalence["windows"]} windows; audit proof sha256 `{equivalence["proof_sha256"]}`.\n' if equivalence else '') +
             'Public text and metadata pass credential/private-key/personal-data screening. Original public MIT notice is preserved verbatim.\n'
-            'Reference data is MIT licensed; the official checkpoint remains subject to its own upstream license.\n')
+            f'Reference data is MIT licensed; {checkpoint_terms}.\n')
     validate_public_text(card, scored_text=True)
     (destination / 'README.md').write_text(card)
     # This is an index entry, not a replacement for the shared live configs.json.
@@ -1019,6 +1037,7 @@ def main():
     for name in ('source', 'out', 'tokenizer', 'license'):
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--config', required=True)
+    parser.add_argument('--checkpoint-license', type=Path, help="the checkpoint's own license, shipped unchanged and named in the card")
     parser.add_argument('--identity-proof', type=Path, help='audited token-identity proof to a later manifest')
     parser.add_argument('--root-equivalence', type=Path,
                         help='exact reviewed Qwen4 non-MTP root-equivalence certificate (no digest override)')
@@ -1028,7 +1047,7 @@ def main():
     print(json.dumps(package(args.source, args.out, args.config, args.tokenizer, args.license,
                              args.identity_proof, text_source_description=args.text_source_description,
                              text_source_provenance=args.text_source_provenance,
-                             root_equivalence=args.root_equivalence), indent=2))
+                             root_equivalence=args.root_equivalence, checkpoint_license=args.checkpoint_license), indent=2))
     print('Staged only; no upload or engine qualification performed.')
 
 
