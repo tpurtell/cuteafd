@@ -2,7 +2,7 @@ use super::super::super::{native::allocate_native_scratch, weights::plain_parts}
 use crate::families::hy4_common::StepPhase;
 use super::*;
 use crate::shared::fitq2_staging::{stage_dense_projections, HostArenaSink};
-use cuteafd_ffi::dense_trellis::{fitq_a8_decode_scratch_bytes, package_a8_stack};
+use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes, package_a8_stack};
 use cuteafd_loader_placement::plan::fitq_prefill::Policy;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_hy4::families::hy4_flash::{fitq2::fixture, weight_layout::{target_arenas, CoordinatorWeights}};
@@ -78,10 +78,14 @@ impl Package {
     }
 
     fn resolve_modes(&self, programs: &Value, gpus: usize, prefill: &str, decode: &str) -> Result<DensePrograms> {
+        self.resolve_rows(programs, gpus, prefill, decode, ROWS)
+    }
+
+    fn resolve_rows(&self, programs: &Value, gpus: usize, prefill: &str, decode: &str, rows: DenseRows) -> Result<DensePrograms> {
         let path = self.dir.path().join("PROGRAMS.json");
         std::fs::write(&path, programs.to_string())?;
         let parsed = (prefill.parse().map_err(anyhow::Error::msg)?, decode.parse().map_err(anyhow::Error::msg)?);
-        Ok(resolve(&self.checkpoint, &path, gpus, ROWS, parsed.0, parsed.1, Default::default())?.unwrap())
+        Ok(resolve(&self.checkpoint, &path, gpus, rows, parsed.0, parsed.1, Default::default())?.unwrap())
     }
 
     /// [`Self::resolve`] with `stems` alone.
@@ -90,7 +94,11 @@ impl Package {
     }
 
     fn only_modes(&self, programs: &Value, gpus: usize, prefill: &str, decode: &str, stems: &[&str]) -> DensePrograms {
-        let mut dense = self.resolve_modes(programs, gpus, prefill, decode).unwrap();
+        self.only_rows(programs, gpus, prefill, decode, stems, ROWS)
+    }
+
+    fn only_rows(&self, programs: &Value, gpus: usize, prefill: &str, decode: &str, stems: &[&str], rows: DenseRows) -> DensePrograms {
+        let mut dense = self.resolve_rows(programs, gpus, prefill, decode, rows).unwrap();
         let int8 = dense.modes.decode.dense();
         dense.host_rows.clear();
         for card in &mut dense.cards {
@@ -103,7 +111,7 @@ impl Package {
                 let a8 = 4096 * key.input + 4096 * key.input / 128 * 4 + 4096 * 4
                     + 160 * if key.input >= 1024 { 4 } else { 2 } * 64 * 64 * 4;
                 let a8_decode = int8.then(|| fitq_a8_decode_scratch_bytes(64, key.input, fixture::int8_input_owner(key.input)).unwrap());
-                let one = key.scratch(ROWS, key.width == 8, (prefill != "exact").then_some(a8), a8_decode).unwrap();
+                let one = key.scratch(rows, key.width == 8, (prefill != "exact").then_some(a8), a8_decode).unwrap();
                 match &mut card.scratch {
                     Some(all) => all.merge(&one).unwrap(),
                     None => card.scratch = Some(one),
@@ -111,8 +119,8 @@ impl Package {
             }
             card.pairs.retain(|pair| stems.contains(&pair.stems[0].as_str()));
             for pair in &card.pairs {
-                let bytes = package_a8_stack(programs, &pair.key, 64).unwrap().unwrap().scratch;
-                card.scratch.as_mut().unwrap().cover_joined_a8_decode_stack(64, pair.key.output(), bytes).unwrap();
+                let bytes = package_a8_stack(programs, &pair.key, rows.decode).unwrap().unwrap().scratch;
+                card.scratch.as_mut().unwrap().cover_joined_a8_decode_stack(rows.decode, pair.key.output(), bytes).unwrap();
             }
         }
         dense
@@ -124,7 +132,7 @@ impl Package {
     }
 
     fn source<'c>(&'c self, dense: &'c DensePrograms) -> DenseSource<'c> {
-        DenseSource::of(&self.checkpoint, &self.cfg, Some(dense), dense.cards.len(), 2048, 64).unwrap().unwrap()
+        DenseSource::of(&self.checkpoint, &self.cfg, Some(dense), dense.cards.len(), dense.rows.prefill, dense.rows.decode).unwrap().unwrap()
     }
 }
 
@@ -433,6 +441,84 @@ fn int8_decode_converts_a_shared_input_once() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The converted rows lie where the program's compiled row capacity puts them. A pair compiled for another capacity than
+/// the latent projection before it converts the rows again.
+#[test]
+fn a_pair_of_another_row_capacity_converts_the_rows_again() -> Result<()> {
+    let stack_input = "dense_trellis_k6_trellis_input_hy4f_shared_gate_up_stack_a8_decode";
+    for capacity in [64, 32] {
+        // The shared expert's pairs get an input step of their own, for `capacity` rows. All other programs hold 64.
+        let manifest = fixture::build(&[], true, |out| {
+            let mut stacks = out["families"]["dense_trellis_k6"]["a8_decode_stacks"].take();
+            let mut programs = out["programs"].as_array().unwrap().clone();
+            let mut input = None;
+            for stack in stacks.as_array_mut().unwrap().iter_mut()
+                .filter(|stack| stack["stack"].as_str().unwrap().starts_with("shared_") && stack["codebook"] == "fitq_plain8") {
+                let name = |field: &str| format!("dense_trellis_k6_{}", stack[field].as_str().unwrap());
+                let (step, own) = (name("input_program"), [name("core_program"), name("output_program")]);
+                input.get_or_insert_with(|| {
+                    let mut copy = programs.iter().find(|program| program["name"] == step.as_str()).unwrap().clone();
+                    copy["name"] = stack_input.into();
+                    copy
+                });
+                stack["input_program"] = stack_input.strip_prefix("dense_trellis_k6_").unwrap().into();
+                for program in programs.iter_mut().filter(|program| own.iter().any(|name| program["name"] == name.as_str())) {
+                    limit(program, capacity);
+                }
+            }
+            let mut input = input.unwrap();
+            limit(&mut input, capacity);
+            programs.push(input);
+            out["programs"] = programs.into();
+            out["families"]["dense_trellis_k6"]["a8_decode_stacks"] = stacks;
+        });
+        let package = package_with(|_| None, |_| {});
+        for gpus in [1, 2] {
+            let (native, library) = installed(&manifest);
+            let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+            let rows = DenseRows { decode: 16, ..ROWS };
+            let dense = package.only_rows(&manifest, gpus, "auto", "core:int8", &[LATENT, GATE, UP], rows);
+            let device = Device { library: &library, id: 0 };
+            let layout = WeightArenaLayout::new("test", dense.cards[0].staging.native.iter().flat_map(|plan| plan.arena_regions()).collect::<Vec<_>>())?;
+            let arena = DeviceWeightArena::new(device, layout, ArenaTag::weights("hy4_flash/target"))?;
+            let (core, _) = package.source(&dense).finish(device, 0, &arena, &programs)?;
+            let layout = core.scratch_layout(2048)?.unwrap();
+            assert_eq!(Some(&layout), dense.cards[0].scratch.as_ref());
+            let scratch = allocate_native_scratch(device, Some(&layout), None)?;
+            let scratch = scratch.scratch.as_ref().unwrap();
+            let plane = |bytes| crate::shared::memory::device::Allocation::new(device, bytes,
+                crate::shared::memory::Tag::workspace("hy4_flash/transient-eye"));
+            let planes = [plane(16 * 3072 * 2)?, plane(16 * 1536 * 2)?, plane(16 * 1536 * 2)?];
+            let [input, gate, up] = [0, 1, 2].map(|at| planes[at].buffer);
+            native.record_program_launches(&library)?;
+            device.run(|| {
+                ensure!(core.launch_int8_pair([(GATE, gate), (UP, up)], 16, input, true, scratch, std::ptr::null_mut())?);
+                Ok(())
+            })?;
+            let launched: Vec<_> = native.program_launches(&library)?.iter()
+                .map(|launch| manifest["programs"][launch.index as usize]["name"].as_str().unwrap().to_owned()).collect();
+            let converts = launched.iter().filter(|name| *name == stack_input).count();
+            assert_eq!((launched.len(), converts), if capacity == 64 { (2, 0) } else { (3, 1) }, "{capacity} rows, {gpus} cards: {launched:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Restate an INT8 decode program of the fixture for up to `rows` rows.
+fn limit(program: &mut Value, rows: usize) {
+    let field = |name: &str| program["geometry"][name].as_u64().map(|value| value as usize);
+    let bytes = field("input_features").map(|k| {
+        let n = field("output_features").unwrap();
+        match program["geometry"]["counter_owner"].as_bool() {
+            Some(counters) => fitq_a8_decode_core_scratch_bytes(rows, k, n, counters),
+            None => fitq_a8_decode_scratch_bytes(rows, k, n),
+        }.unwrap()
+    });
+    if let Some(bytes) = bytes { program["scratch_bytes_at_capacity"] = json!({"scratch":bytes}); }
+    program["capacity_rows"] = rows.into();
+    for name in ["max_rows", "exact_row_cap"] { program["geometry"][name] = rows.into(); }
 }
 
 /// A small head and embedding with hand-computed rows: each card gets its half of the head, the first one the embedding.

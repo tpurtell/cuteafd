@@ -267,6 +267,17 @@ fn the_scratch_of_int8_decode_has_hand_computed_sizes() -> Result<()> {
     // 65 to 128 rows run as two launches; no more.
     let error = resolve_modes(view, &programs, 1, DenseRows { prefill: 2048, decode: 129 }, INT8).unwrap_err().to_string();
     assert!(error.contains("no usable INT8 decode program"), "{error}");
+    // Without a pair the widest single matrix decides.
+    let dir = tempfile::tempdir()?;
+    fixture::write_with(dir.path(), |name| (name.starts_with("model.layers.") && name.ends_with(".up_proj.weight")).then_some("fq6"), |_| {});
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    for (gpus, o_proj) in [(1, 16384), (2, 8192)] {
+        let int8 = resolve_modes(&view, &programs, gpus, ROWS, INT8)?;
+        for card in &int8.cards {
+            assert!(card.pairs.is_empty());
+            assert_eq!(extents(card)["a8_decode"], int8_decode_scratch(3072, 16384).max(int8_decode_scratch(o_proj, 3072)));
+        }
+    }
     Ok(())
 }
 
