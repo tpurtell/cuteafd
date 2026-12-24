@@ -191,6 +191,11 @@ against FP64, and if FP64 makes the same choice or its gap is within that error,
 | 82, 2,824 | 0 | 1.17e-5 and 1.92e-5 | 3.08e-5 | as stored | not by this rule: the gap in FP64 is larger than either error |
 | 98, 3,186 | 1.4e-6 | 3.30e-5 and 3.9e-6 | 2.77e-5 | as stored | yes |
 
+Layer 82 does not meet the rule, and the rule stays as it is: this row is an exception, one token of one row. The reason that the
+scores are used all the same is that between the two tokens FP64 chooses the stored one in all three rows. So there the
+stored selection, which is what a server is compared with, is right, and only the recalculation in FP32 went the other way. That
+is said of these three pairs, not of every token next to a cut: in FP64 the stored selection of these layers differs in 2, 1 and 1 rows.
+
 The first limits for this were a gap of about 1e-6, once absolute and once relative to the row's largest score. Both were too
 tight: the two tokens of layer 22 have scores of -143, where one FP32 step is already 1.5e-5.
 

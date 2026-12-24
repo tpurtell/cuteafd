@@ -323,7 +323,8 @@ def test_command_line(case, capsys, monkeypatch):
     assert run("compare", dump, reference, "--inputs", "same", "--json", folder / "out.json") == 0
     assert "EQUAL up to rounding" in capsys.readouterr().out and not json.loads((folder / "out.json").read_text())["faults"]
     assert run("compare", dump, reference, "--inputs", "quantized") == 0
-    assert "HARD CHECKS PASSED, the misses are not judged" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "NOT JUDGED" in out and "HARD CHECKS PASSED, the choice of the tokens is not judged" in out and "EQUAL" not in out
     with pytest.raises(SystemExit):
         run("compare", dump, reference)
     (dump / "layer-060.bin").unlink()

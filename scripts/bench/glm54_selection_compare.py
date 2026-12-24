@@ -257,7 +257,8 @@ def report(lines, faults, allowed) -> None:
         print(f"{line['layer']:5}  {line['part']:11}  {line['source']:7}  {line['matching']:8.2%}  {line['worst']:9.2%} ({line['worst_position']:6})"
               f"  {line['all']:17.3f}, {line['row']:.3f}      {line['farthest']:.2f} sd")
     if allowed is None:
-        print("The inputs of the indexers are quantized: the numbers above have no limit and decide nothing. The hard checks do.")
+        print("NOT JUDGED: whether the indexers have chosen the right tokens. Their inputs are quantized and nobody has measured what that may\n"
+              "change, so the numbers above have no limit. Lists that are swapped or shifted in both passes alike would pass here.")
     else:
         print(f"allowed for rounding: {allowed['all']:.3f} over all rows, {allowed['row']:.3f} in one row")
     unknown = [line["layer"] for line in lines if "matching" not in line]
@@ -267,7 +268,7 @@ def report(lines, faults, allowed) -> None:
     print(f"second pass: {sum(line.get('as_selected', False) for line in second)} of {len(SECOND)} layers have exactly the list of the first pass")
     for fault in faults:
         print("WRONG:", fault)
-    print("DIFFERENT" if faults else "HARD CHECKS PASSED, the misses are not judged" if allowed is None else "EQUAL up to rounding")
+    print("DIFFERENT" if faults else "HARD CHECKS PASSED, the choice of the tokens is not judged" if allowed is None else "EQUAL up to rounding")
 
 
 def main() -> int:
