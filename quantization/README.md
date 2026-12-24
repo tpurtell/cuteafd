@@ -19,6 +19,7 @@ Everything is in `quantization/mcq/`; tests are `quantization/tests/test_mcq_*.p
 | `adapters/` | Family adapters, the only family-specific code (`_template.py`, `glm5_flash.py` the worked example) |
 | `source.py`, `fork.py` | Streaming snapshot reads; the pinned GPTQModel fork import |
 | `panel_corpus.py`, `tekken.py` | The pinned calibration panels: render, prepare, load |
+| `panel_v5.py` | Panel v5 for one checkpoint: render every record whole, with the family's "off" effort in the header where no answer has reasoning; conversations with some reasoning keep the effort |
 | `calibrate.py`, `grouped.py`, `kda.py`, `ling3_ops.py` | The causal calibration pass, Hessians, smooth global expert priors, grouped routing eligibility, family block arithmetic |
 | `encode.py`, `predict.py`, `allocate.py` | Codebook encodes, mixed expert widths |
 | `probe.py`, `heldout.py`, `profiles.py` | The layer probe, held-out bars, memory admission |
