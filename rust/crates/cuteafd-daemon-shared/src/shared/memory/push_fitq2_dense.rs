@@ -964,7 +964,7 @@ pub(crate) fn prepare<'a, 'd, const N: usize>(
     Ok(ranks.into_iter().unzip())
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn land_receiver(
     root: &std::path::Path,
     device: Device<'_>,
@@ -1007,24 +1007,52 @@ fn land_receiver(
     receiver.done()
 }
 
-/// Deliver a production dense plan to the CPU fixture, including receiver-side transforms.
+/// Compare the committed dense views and a routed layer per RTX rank with mounted staging.
 #[cfg(feature = "test-support")]
-pub fn check_dense_landing<const N: usize>(
+pub fn check_group_landing<const N: usize>(
     view: &CheckpointView,
     layouts: [WeightArenaLayout; N],
     contract: DenseContract<'_>,
     budgets: [usize; N],
+    routed: &[cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging; N],
     mut mounted: impl FnMut(usize) -> Result<crate::shared::fitq2_staging::HostArenaSink>,
 ) -> Result<()> {
+    use super::push_fitq2::{RoutedPush, RtxSet};
+    use crate::shared::{
+        experts::{exl3::fitq2, rtx::{exl3::fitq2::target_tag, push::{CoordinatorExperts, tests::receive_fitq2}}},
+        fitq2_staging::{HostArenaSink, stage_routed_layer},
+    };
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
-    let device = Device { library: &library, id: 0 };
+    let devices = std::array::from_fn(|rank| Device { library: &library, id: rank as i32 });
     let mut outputs = std::array::from_fn(|_| None);
-    let (plans, receivers) = prepare(view, layouts.clone(), [device; N], Some(contract), budgets, &mut outputs)?;
+    let (plans, receivers) = prepare(view, layouts.clone(), devices, Some(contract), budgets, &mut outputs)?;
     let (root, _) = namespace(view.snapshot())?;
-    for (rank, (plan, receiver)) in plans.iter().zip(receivers).enumerate() {
-        let layout = &layouts[rank];
-        land_receiver(&root, device, layout, plan, receiver)?;
+    let sets = routed.iter().map(|layer| {
+        let layers = [layer];
+        let push = RoutedPush::new(&layers, 0)?;
+        RtxSet::new(view.snapshot(), vec![layer.clone()].into(), push.device_bytes(), push.tail_bytes(), push.pinned_bytes())
+    }).collect::<Result<Vec<_>>>()?;
+    let experts = CoordinatorExperts::fitq2_sets::<N>(vec![sets.try_into().unwrap()]).unwrap();
+    for (rank, (plan, receiver)) in plans.into_iter().zip(receivers).enumerate() {
+        let device = devices[rank];
+        let ready = receive_fitq2(device, &root, plan, receiver, &experts, N, rank)?;
+        let layer = &routed[rank];
+        let id = fitq2::parse_fitq2_layer_prefix(&layer.layer_prefix)?;
+        let residency = fitq2::residency_for_fitq2_layer(id, layer)?;
+        let weights = fitq2::load_fitq2_layers(
+            device, view, "fitq2", target_tag(), vec![(layer.clone(), residency)], 0,
+            ready.allocation_buffer().bytes, Some(ready),
+        )?;
+        let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
+        stage_routed_layer(view.snapshot(), layer, &mut oracle)?;
+        oracle.verify_complete()?;
+        for (name, _) in &layer.arena_regions {
+            let expected = oracle.view_bytes(name)?;
+            let mut data = vec![0; expected.len()];
+            library.copy_d2h_quiescent(&mut data, weights[0].buffer(name)?)?;
+            ensure!(data == expected, "routed mismatch on rank {rank}/{N} in {name}");
+        }
     }
     for (rank, output) in outputs.into_iter().enumerate() {
         let arena = output.context("no dense delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;

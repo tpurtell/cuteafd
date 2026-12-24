@@ -118,23 +118,29 @@ pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Va
 /// [`write_with`], with the tensors of another configuration. `config.json` stays the official one, and only [`open`]
 /// accepts such a package.
 pub fn write_as(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Value)) {
-    write_package_with(cfg, dir, keep, expert_code, &[], false, edit);
+    write_package_with(cfg, dir, keep, expert_code, &[], None, edit);
 }
 
 /// [`write`], with `code` for each expert's matrices.
 pub fn write_experts(dir: &Path, code: fn(usize) -> &'static str) {
-    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, &[], false, |_| {});
+    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, &[], None, |_| {});
 }
 
 /// [`write_experts`] with real codes in [`live::EXPERTS`] of `layers`. Everything else is a hole in the file and reads
 /// as zeros. [`live::reference`] belongs to [`live::code`].
 pub fn write_live(dir: &Path, layers: &[usize], code: fn(usize) -> &'static str) {
-    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, layers, false, |_| {});
+    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, layers, None, |_| {});
 }
 
 /// [`write_as`] with real codes in the encoded matrices of the core. The experts stay holes.
 pub fn write_core(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool) {
-    write_package_with(cfg, dir, keep, expert_code, &[], true, |_| {});
+    write_package_with(cfg, dir, keep, expert_code, &[], Some(|_| "fq6"), |_| {});
+}
+
+/// A mixed core with a plain8 output projection, plus all routed experts in one layer.
+pub fn write_group(cfg: &GlmLoopConfig, dir: &Path, layer: usize) {
+    write_package_with(cfg, dir, |_| false, expert_code, &[layer],
+        Some(|name| if name.ends_with(".0.self_attn.o_proj.weight") { "plain8" } else { "fq6" }), |_| {});
 }
 
 /// The seed of a core matrix of [`write_core`], another one for every name (FNV-1a).
@@ -176,7 +182,7 @@ pub fn decode_core(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool)
 }
 
 fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool, code: fn(usize) -> &'static str,
-    live: &[usize], core: bool, edit: impl Fn(&mut Value)) {
+    live: &[usize], core: Option<fn(&str) -> &'static str>, edit: impl Fn(&mut Value)) {
     let config = config();
     let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
     let mut signs = BTreeSet::new();
@@ -190,19 +196,19 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
             _ => (-1, "core"),
         };
         let filled = |expert: Option<usize>| layer >= 0 && live.contains(&(layer as usize)) && group == "experts"
-            && expert.is_none_or(|expert| live::EXPERTS.contains(&expert));
+            && (core.is_some() || expert.is_none_or(|expert| live::EXPERTS.contains(&expert)));
         let mut linear = |code| {
             let [n, k] = shape[..] else { unreachable!("{name}") };
             let sign = if layer < 0 { format!("head.in.{group}.k{k}") } else { format!("L{layer}.in.{group}.k{k}") };
             if signs.insert(sign.clone()) {
                 let (record, mut parts) = signs_record(k, 128, live::sign_seed(layer.max(0) as usize, k));
-                if !(filled(None) || core && group == "core") { parts[0].3.clear(); }
+                if !(filled(None) || core.is_some() && group == "core") { parts[0].3.clear(); }
                 records.push((sign.clone(), layer, (record, parts)));
             }
             match tensor.role {
                 Role::Expert { layer, expert, operand } if filled(Some(expert)) =>
                     linear_record(code, [n, k], [128, 128], &sign, live::seed(layer, expert, operand)),
-                Role::Layer { .. } if core => {
+                Role::Layer { .. } if core.is_some() => {
                     let (record, mut parts) = linear_record(code, [n, k], [128, 128], &sign, core_seed(&name));
                     let scales = parts.iter_mut().find(|part| part.0 == "s_row").unwrap();
                     scales.3 = scales.3.chunks_exact(4).flat_map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * core_scale(k)).to_le_bytes()).collect();
@@ -219,7 +225,7 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
                 vec![// A scale of 0 is refused.
                     PartSpec("scale", "F16", vec![shape[0]], 0x3c00u16.to_le_bytes().repeat(shape[0])), PartSpec("u8", "U8", shape.clone(), Vec::new())]),
             (Forms::Expert, Role::Expert { expert, .. }) => linear(code(expert)),
-            (Forms::Expert | Forms::Core, _) => linear("fq6"),
+            (Forms::Expert | Forms::Core, _) => linear(core.map_or("fq6", |select| select(&name))),
         };
         records.push((name, layer, record));
     }

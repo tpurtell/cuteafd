@@ -2,12 +2,15 @@ use super::*;
 use crate::shared::fitq2_staging::HostArenaSink;
 use cuteafd_loader_glm54::families::glm54::{launch::LaunchRequest, testing, Purpose};
 use cuteafd_loader_io::formats::fitq2::fixture::patterned_bytes;
+use cuteafd_loader_placement::formats::fitq2::DenseTileTransform::{
+    Fq6StagedOrder, Plain8LaneOrder,
+};
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill};
 use rustix::fs::{setxattr, XattrFlags};
 use std::{os::unix::fs::FileExt, path::Path};
 
 #[test]
-fn pushed_dense_matches_mounted() -> Result<()> {
+fn pushed_group_matches_mounted() -> Result<()> {
     let model = tempfile::tempdir()?;
     let installed = tempfile::tempdir()?;
     // Keep every layer and operand but shrink the matrices for the CPU fixture.
@@ -23,12 +26,12 @@ fn pushed_dense_matches_mounted() -> Result<()> {
         ..testing::small()
     };
     let root = model.path();
-    testing::write_core(&cfg, root, |_| false);
+    testing::write_group(&cfg, root, cfg.first_moe_layer);
     let view = CheckpointView::select(root, CoreView::Original)?;
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(root.join("model.safetensors"))?;
-    // write_core leaves exact tensors, embedding codes and the head sparse.
+    // write_group leaves exact tensors, embedding codes and the head sparse.
     for (name, record) in &view.fitq2().unwrap().records {
         for (field, part) in &record.parts {
             if field == "data" || field == "u8" || name == catalog::HEAD {
@@ -76,7 +79,7 @@ fn check<const N: usize>(view: &CheckpointView, catalog: &Catalog, programs: &Pa
             purpose: Purpose::Plan,
             programs,
             sms: &[188; N],
-            sparks: 0,
+            sparks: 2,
             decode_rows: 64,
             prefill_rows: 256,
             waves: 1,
@@ -88,11 +91,28 @@ fn check<const N: usize>(view: &CheckpointView, catalog: &Catalog, programs: &Pa
     )?;
     let group = Group::<N>::new(&launch)?;
     let budgets = group.demand()?.map(|d| d.staging.bytes().unwrap());
-    push_fitq2_dense::check_dense_landing(
+    let mut layers = Vec::new();
+    for rank in 0..N {
+        for transform in [Fq6StagedOrder, Plain8LaneOrder] {
+            assert!(
+                launch.dense.cards[rank]
+                    .staging
+                    .iter()
+                    .any(|p| p.tile_transform == transform),
+                "missing {transform:?} on rank {rank}/{N}"
+            );
+        }
+        let mut staged = launch
+            .bank
+            .card_layers(view, rank, &[catalog.cfg.first_moe_layer])?;
+        layers.push(staged.remove(0).1);
+    }
+    push_fitq2_dense::check_group_landing(
         view,
         group.layouts(),
         group.contract(&|view, rank, staging| group.selection(view, rank, staging)),
         budgets,
+        &layers.try_into().unwrap(),
         |rank| {
             let card = &launch.dense.cards[rank];
             let mut sink = HostArenaSink::new(card.arena.clone());
