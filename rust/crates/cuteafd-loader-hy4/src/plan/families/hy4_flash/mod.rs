@@ -15,6 +15,7 @@ use anyhow::{ensure, Context, Result};
 use crate::families::hy4_flash::fitq2::{code_name, routed, Catalog, Role};
 use crate::{families::hy4_flash::weight_layout::core_contract, families::hy4_flash::weight_layout::HEAD_STEM};
 use crate::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig, families::hy4_flash::Hy4VisionConfig};
+use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
@@ -276,19 +277,18 @@ impl Model {
         })
     }
 
-    /// The Spark and card programs of a FITQ 2.0 package's experts.
-    fn fitq2_experts(&self) -> Option<ExpertContract> {
-        let name = routed::package_name(self.fitq2.as_ref()?.routed?);
-        Some(ExpertContract {
-            package: name.replacen("exl3-hy4f-", "hy4f:exl3-", 1),
-            block: 128,
-            spark_worlds: routed::SPARK_WORLDS.to_vec(),
-            local: Ok("Hy4-flash RTX FITQ 2.0 experts (whole 1x or TP2 768+768)".into()),
-        })
-    }
-
     pub fn routed(&self) -> Vec<usize> {
         self.cfg.routed_layers()
+    }
+}
+
+/// The Spark and card programs of a FITQ 2.0 package's experts.
+fn fitq2_experts(programs: Fitq2RoutedPrograms) -> ExpertContract {
+    ExpertContract {
+        package: routed::package_name(programs).replacen("exl3-hy4f-", "hy4f:exl3-", 1),
+        block: 128,
+        spark_worlds: routed::SPARK_WORLDS.to_vec(),
+        local: Ok("Hy4-flash RTX FITQ 2.0 experts (whole 1x or TP2 768+768)".into()),
     }
 }
 

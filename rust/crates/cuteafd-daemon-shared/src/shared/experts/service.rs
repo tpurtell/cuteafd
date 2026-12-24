@@ -22,7 +22,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use cuteafd_transport::expert::{BackboneRequest, SparkWorld};
-use std::{path::PathBuf, sync::{mpsc, Arc}, thread};
+use std::{path::{Path, PathBuf}, sync::{mpsc, Arc}, thread};
 use cuteafd_core::memory_layout::ArenaTag;
 
 pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
@@ -172,6 +172,7 @@ impl Fitq2SparkSource {
     pub(super) fn open(
         view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         family: &str,
+        library: &Path,
     ) -> Result<Self> {
         use cuteafd_core::{ExpertActivation, ExpertGeometry};
         use cuteafd_loader_io::{
@@ -444,7 +445,9 @@ impl Fitq2SparkSource {
             "hy4_flash" => {
                 use cuteafd_loader_hy4::families::hy4_flash::fitq2::{routed, Catalog};
                 let catalog = Catalog::open(view)?;
-                let programs = catalog.routed_programs()?;
+                let root = library.parent().unwrap_or(Path::new("."));
+                let programs = routed::installed_programs(catalog.routed_programs()?,
+                    |name| Ok(root.join("exl3").join(name).is_dir()))?;
                 routed::check_spark_programs(programs)?;
                 Ok(Self {
                     family: "hy4_flash",
@@ -686,7 +689,7 @@ impl Experts {
     fn open(config: &NativeExpertServiceConfig, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         family: &str) -> Result<Self> {
         if view.fitq2().is_some() {
-            return Ok(Self::Fitq2(Fitq2SparkSource::open(view, family)?));
+            return Ok(Self::Fitq2(Fitq2SparkSource::open(view, family, &config.library)?));
         }
         let mut catalog = match family {
             "qwen4_moe" if cuteafd_loader_qwen4::families::qwen4::moe_fp8::Qwen4MoeFp8::publication(&view.config()?)?
@@ -3731,6 +3734,30 @@ mod fitq2_service_tests {
                     assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// A Spark takes the smallest class of its own build that decodes the package, as the coordinator does.
+    #[test]
+    fn a_hy4_flash_spark_takes_the_smallest_installed_class() -> Result<()> {
+        use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed};
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotPrograms};
+        use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+        let dir = tempfile::tempdir()?;
+        fixture::write_with(dir.path(), |name| {
+            let (_, tail) = name.split_once(".mlp.experts.")?;
+            Some(["fq3", "fq4", "fq4p5"][tail.split('.').next()?.parse::<usize>().ok()? % 3])
+        }, |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let config = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?;
+        // With none installed it is the class the codes need, whose package the load then finds missing.
+        for (class, installed) in [(SlotClass::H, false), (SlotClass::X, true), (SlotClass::H, true)] {
+            let programs = Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false });
+            let package = dir.path().join("exl3").join(routed::package_name(programs));
+            if installed { std::fs::create_dir_all(&package)?; }
+            let Experts::Fitq2(source) = Experts::open(&config, &view, "hy4_flash")? else { anyhow::bail!("not FITQ 2.0") };
+            assert_eq!((source.tiers.as_slice(), source.package_directory(&config)?), (class.menu(), package.join("tp1-rank0")));
         }
         Ok(())
     }

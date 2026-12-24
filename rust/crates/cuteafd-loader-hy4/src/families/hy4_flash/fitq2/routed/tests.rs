@@ -204,6 +204,40 @@ fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
     Ok(())
 }
 
+/// Of the installed classes the smallest that decodes every code runs, with the memory its own files record.
+#[test]
+fn the_smallest_installed_class_runs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let low = package(pair(["fq2", "fq1p5"]));
+    let of = |class, c6_decode| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode });
+    let open = |package: &Package| RoutedBank::open(&package.view, &package.catalog,
+        &RoutedRequest { sparks: 2, ..launch(&dir.path().join("PROGRAMS.json")) });
+    let mut scratch = None;
+    // From the widest class down, so each one is installed beside the wider ones. X has no C6 decode.
+    for (class, c6) in [(SlotClass::X, false), (SlotClass::H, true), (SlotClass::L, true)] {
+        write_programs(dir.path(), of(class, c6), &[1], &[2]);
+        let bank = open(&low)?;
+        assert_eq!((bank.routed, bank.programs.c6_decode), (of(class, c6), c6));
+        assert!(bank.card_dir().starts_with(dir.path().join("exl3").join(package_name(of(class, c6)))));
+        let recorded = bank.card_workspace()?[0];
+        assert_eq!(*scratch.get_or_insert(recorded), recorded, "{class:?}");
+        // This class alone gets larger buffers: the plan charges them, and the next class doesn't.
+        let path = bank.card_dir().join("m4096-a8/v41_exl3.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        for buffer in manifest["buffers"].as_object_mut().unwrap().values_mut() {
+            buffer["bytes"] = (buffer["bytes"].as_u64().unwrap() + (1 << 20)).into();
+        }
+        std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        assert!(open(&low)?.card_workspace()?[0] > recorded, "{class:?}");
+        // A package that needs X never takes a narrower class.
+        assert_eq!(open(mixed())?.routed, of(SlotClass::X, false));
+    }
+    std::fs::remove_dir_all(dir.path().join("exl3").join(package_name(of(SlotClass::X, false))))?;
+    let error = refusal(mixed(), launch(&dir.path().join("PROGRAMS.json")));
+    assert!(error.contains("no expert programs exl3-hy4f-k") && error.contains("q3k5p5"), "{error}");
+    Ok(())
+}
+
 /// What a launch cannot run is refused from files alone.
 #[test]
 fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions, SparkReplyFormat};
 use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q4K6};
+use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
 use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging};
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
@@ -65,7 +66,8 @@ pub struct RoutedBank {
 
 impl RoutedBank {
     pub fn open(view: &CheckpointView, catalog: &Catalog, launch: &RoutedRequest<'_>) -> Result<Self> {
-        let routed = catalog.routed_programs()?;
+        let routed = installed_programs(catalog.routed_programs()?,
+            |name| Ok(package_root_beside(launch.programs, name)?.is_dir()))?;
         let RoutedRequest { cards, sparks, rows, decode_rows, .. } = *launch;
         ensure!(matches!(cards, 1 | 2), "Hy4-flash FITQ 2.0 experts run on 1 or 2 cards, not on {cards}");
         ensure!(sparks == 0 || SPARK_WORLDS.contains(&sparks),
@@ -218,6 +220,20 @@ pub fn check_spark_programs(routed: Fitq2RoutedPrograms) -> Result<()> {
     ensure!(routed.pair() != Some([4, FITQ_Q4K6]),
         "a FITQ 2.0 package whose experts are all fq4 and fq6 has no Spark programs; it runs on RTX cards");
     Ok(())
+}
+
+/// `needed`, or on the slot layout the smallest class that is `installed` and decodes the same codes. With none of them,
+/// it is `needed` again, whose package the caller finds missing. The coordinator and every Spark choose this way.
+pub fn installed_programs(needed: Fitq2RoutedPrograms, installed: impl Fn(&str) -> Result<bool>)
+    -> Result<Fitq2RoutedPrograms> {
+    let Fitq2RoutedPrograms::Slots(slots) = needed else { return Ok(needed) };
+    for class in SlotClass::ALL.into_iter().filter(|class| *class >= slots.class) {
+        // C6 has no class X programs: the generic 16-bit decode runs there.
+        let found = Fitq2RoutedPrograms::Slots(SlotPrograms { class,
+            c6_decode: slots.c6_decode && SlotKernel::C6Decode.serves(class) });
+        if installed(&package_name(found))? { return Ok(found); }
+    }
+    Ok(needed)
 }
 
 /// The directory of the routed package that `routed` runs.
