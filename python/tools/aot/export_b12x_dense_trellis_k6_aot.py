@@ -1114,9 +1114,9 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
 
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
 FITQ_A8_DECODE_MAX_ROWS = 64
-# The dense families whose engine binds them; default stays qwen4moe alone until another ships by default.
-FITQ_A8_DECODE_DEFAULT_FAMILIES = ("qwen4moe",)
+# The dense families whose engine binds them; every family with dense INT8 decode programs ships by default (#1221).
 FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf")
+FITQ_A8_DECODE_DEFAULT_FAMILIES = FITQ_A8_DECODE_FAMILIES
 # Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
 # add "qwen4moe" once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views, and
 # "nemochonk" once NemoChonk bucketed decode graphs wire live-row step headers (part 2 of #1148).

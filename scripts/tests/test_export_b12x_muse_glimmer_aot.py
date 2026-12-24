@@ -262,12 +262,19 @@ def test_glimmer_live_work_and_prequant_a8_decode_export_on_sm120(monkeypatch, g
     work = [("dense_trellis_k6", *item) for item in dense_mod.programs(families=("glimmer",), input_dtype="bf16")]
     assert len(work) == 33  # 10 A16 + 10 A8 prefill + 5 inputs + 8 outputs
 
-    # Default add_fitq_a8_decode (a8_families=None) exports qwen4moe alone -> leaves glimmer-only untouched.
+    # Explicit narrowing to qwen4moe alone leaves glimmer-only untouched, while default
+    # add_fitq_a8_decode (a8_families=None) exports glimmer's 15 exact dense INT8 programs (#1221).
+    narrow_manifest = {"row_policies": dense_mod.row_policies(("glimmer",))}
+    before_narrow = list(work)
+    dense_mod.add_fitq_a8_decode(work, narrow_manifest, ("glimmer",), a8_families=("qwen4moe",))
+    assert work == before_narrow
+    assert not any("a8_decode_program" in p for p in narrow_manifest["row_policies"])
+
+    default_work = list(work)
     default_manifest = {"row_policies": dense_mod.row_policies(("glimmer",))}
-    before_default = list(work)
-    dense_mod.add_fitq_a8_decode(work, default_manifest, ("glimmer",))
-    assert work == before_default
-    assert not any("a8_decode_program" in p for p in default_manifest["row_policies"])
+    dense_mod.add_fitq_a8_decode(default_work, default_manifest, ("glimmer",))
+    assert len(default_work) == 33 + 15
+    assert all("a8_decode_program" in p for p in default_manifest["row_policies"])
 
     # Live twins run before opt-in add_fitq_a8_decode, matching export_b12x_dsv4_aot.py,
     # and export_b12x_dsv4_aot gates live_families to active engine consumers

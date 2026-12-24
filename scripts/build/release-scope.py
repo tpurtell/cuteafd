@@ -737,6 +737,50 @@ def check_ling_bank_symbols(root, kit, role):
             require(not missing, f'missing Ling {role} symbols in {directory / library}: {sorted(missing)}')
 
 
+FITQ_DENSE_A8_DECODE_INVENTORY = {
+    'qwen4_moe': ('qwen4moe', True, False),
+    'glm5_flash': ('glmf', True, False),
+    'nemochonk': ('nemochonk', True, False),
+    'muse_glimmer': ('glimmer', False, True),
+}
+FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
+FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
+
+
+def check_default_fitq_dense_a8_decode(family, dense, programs):
+    """Verify published coordinator PROGRAMS.json carries dense INT8 decode programs for every default FITQ 2.0 family."""
+    spec = FITQ_DENSE_A8_DECODE_INVENTORY.get(family)
+    if spec is None:
+        return
+    prefix, has_stacks, live_consumer = spec
+    require(dense.get('fitq_abi') == 1, 'PROGRAMS.json FITQ ABI mismatch')
+    names = {p.get('name') for p in programs if p.get('family') == 'dense_trellis_k6' and isinstance(p.get('name'), str)}
+    if has_stacks:
+        stacks = [stack for stack in dense.get('a8_decode_stacks', [])
+                  if stack['core_program'].startswith(f'trellis_{prefix}_')]
+        require(stacks and all('dense_trellis_k6_' + stack[key] in names for stack in stacks
+                               for key in ('input_program', 'core_program', 'output_program')),
+                f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
+    policies = [row for row in dense.get('row_policies', [])
+                if row.get('shape', '').startswith(prefix + '_')
+                and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
+                and str(row.get('codebook', '')).startswith('fitq_')]
+    if not has_stacks:
+        require(bool(policies), f'PROGRAMS.json missing {prefix} FITQ dense row_policies')
+    for row in policies:
+        in_prog, core_prog = row.get('a8_decode_input'), row.get('a8_decode_program')
+        require(bool(in_prog) and bool(core_prog)
+                and 'dense_trellis_k6_' + in_prog in names
+                and 'dense_trellis_k6_' + core_prog in names,
+                f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
+    if live_consumer and any(name.startswith(f'dense_trellis_k6_trellis_{prefix}_') and name.endswith('_live')
+                             for name in names):
+        for row in policies:
+            for key in ('a8_decode_input', 'a8_decode_program'):
+                require('dense_trellis_k6_' + row[key] + '_live' in names,
+                        f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode live twin')
+
+
 def check_fitq_package(package, metadata, contract, layouts, role):
     variants = metadata['variants']
     require(metadata.get('geometry') == 'qwen4moe' and metadata.get('codebook') == 'fitq'
@@ -748,6 +792,23 @@ def check_fitq_package(package, metadata, contract, layouts, role):
                    and v['directory'] + '/libcuteafd_exl3.so' in metadata['files']}
         wanted = {f'{layout}/m{capacity}-a8-decode' for layout in layouts for capacity in contract['a8']}
         require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
+
+
+def check_default_fitq_routed_a8_decode(package, metadata, layouts):
+    """Verify published coordinator FITQ EXL3 packages carry m1/m16/m64-a8-decode for default families."""
+    geometry = metadata.get('geometry')
+    if geometry not in FITQ_ROUTED_A8_DECODE_GEOMETRIES or metadata.get('codebook') != 'fitq':
+        return
+    variants = metadata.get('variants') or []
+    bits = tuple(variants[0].get('bits', ())) if variants else ()
+    if not bits or 1035 in bits or 10355 in bits or (geometry != 'qwen4moe' and len(bits) != 2):
+        return
+    shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
+               and v.get('activations') == 'a8' and v.get('fitq_abi') == 1
+               and v['directory'] + '/libcuteafd_exl3.so' in metadata['files']}
+    wanted = {f'{layout}/m{capacity}-a8-decode' for layout in layouts
+              for capacity in FITQ_ROUTED_A8_DECODE_CAPACITIES}
+    require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
 
 
 def check_inventory(root, role, wanted, symbols=None):
@@ -763,19 +824,16 @@ def check_inventory(root, role, wanted, symbols=None):
                 check_package(root, package, layouts, role, verified)
             if role == 'coordinator' and entry['programs']:
                 manifest = read_json(share / 'PROGRAMS.json')
+                dense = manifest.get('families', {}).get('dense_trellis_k6', {})
                 if (any(item.endswith('-fitq') for item in entry['experts'])
                         or (entry['family'] == 'muse_glimmer' and 'dense_trellis_k6' in entry['programs'])):
-                    dense = manifest.get('families', {}).get('dense_trellis_k6', {})
                     require(dense.get('fitq_abi') == 1,
                             'PROGRAMS.json FITQ ABI mismatch')
                 programs = manifest.get('programs', [])
-                if 'fitq_packages' in entry:
-                    names = {p['name'] for p in programs if p.get('family') == 'dense_trellis_k6'}
-                    stacks = [stack for stack in dense.get('a8_decode_stacks', [])
-                              if stack['core_program'].startswith('trellis_qwen4moe_')]
-                    require(stacks and all('dense_trellis_k6_' + stack[key] in names for stack in stacks
-                                           for key in ('input_program', 'core_program', 'output_program')),
-                            'PROGRAMS.json missing Qwen4 FITQ dense INT8 decode programs')
+                if 'dense_trellis_k6' in entry['programs'] and (
+                        entry['family'] in FITQ_DENSE_A8_DECODE_INVENTORY
+                        and (entry['family'] != 'qwen4_moe' or 'fitq_packages' in entry)):
+                    check_default_fitq_dense_a8_decode(entry['family'], dense, programs)
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
                 require(not missing, f'PROGRAMS.json missing program families {sorted(missing)}')
@@ -881,6 +939,8 @@ def check_inventory(root, role, wanted, symbols=None):
                                 f'{package}: FITQ ABI mismatch')
                         if 'fitq_packages' in entry:
                             check_fitq_package(package, metadata, entry['fitq_packages'][item], layouts, role)
+                        elif role == 'coordinator':
+                            check_default_fitq_routed_a8_decode(package, metadata, layouts)
                 elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item in (
                         'step5:bf16', 'nemochonk_nano:mxfp4', 'nemochonk_flash:mxfp4'):
                     suffix = '-bf16-weights' if item == 'step5:bf16' else '' if kind in ('fp8', 'mxfp4') else '-' + kind
