@@ -3,6 +3,14 @@
 # Generic commands, persistent WIP and serving wrappers must not source this.
 # No cleanup authority is inferred from a container name. New job generations
 # are emitted by the PeerSwarm launcher; legacy job ID/unit env alone is inert.
+
+# Environment of every container cuteafd-dev.sh and sparkinfer-suite start.
+# MKL 2021.1 in the amd64 dev image fills in its vector-math function pointers without
+# a lock: the first exp, log or cos from several PyTorch threads can jump to address 0
+# (#825, #1249). One MKL thread per call skips that code. PyTorch keeps its own threads
+# and the results keep their bits. Remove with #1107, which brings MKL 2021.4 into the image.
+CUTEAFD_CONTAINER_ENV=(-e MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1)
+
 peerswarm_ephemeral_prepare() {
   PEERSWARM_EPHEMERAL_ARGS=()
   [[ -n "${PEERSWARM_JOB_GEN:-}" ]] || return 0

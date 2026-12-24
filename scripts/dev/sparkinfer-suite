@@ -120,7 +120,7 @@ echo "$provenance" > "$out/state/provenance.txt"
 mv "$out/state/files.new" "$out/state/files.txt"
 cp "$repo_root/scripts/dev/sparkinfer-suite-runner.sh" "$out/state/runner.sh"
 case "$gpu" in all) gpus=all ;; *) gpus="device=$gpu" ;; esac
-args=(--rm --init --gpus "$gpus" -u "$(id -u):$(id -g)"
+args=(--rm --init --gpus "$gpus" -u "$(id -u):$(id -g)" "${CUTEAFD_CONTAINER_ENV[@]}"
   -e USER="$(id -un)" -e LOGNAME="$(id -un)" -e HOME=/tmp
   -e PYTHONPATH=/work:/workspace/cuteafd/third_party/transformers/src
   -e CUTEAFD_SOURCE_ROOT=/workspace/cuteafd

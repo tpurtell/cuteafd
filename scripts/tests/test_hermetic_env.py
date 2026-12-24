@@ -101,7 +101,8 @@ def test_minimal_env_keeps_test_settings(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_minimal_env_keeps_the_jobs_limits() -> None:
     """A child must not see GPUs, go online or use more threads because its environment is minimal."""
     limits = {"CUDA_VISIBLE_DEVICES": "", "NVIDIA_VISIBLE_DEVICES": "void", "HF_HUB_OFFLINE": "1",
-              "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+              "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+              "MKL_DOMAIN_NUM_THREADS": "MKL_DOMAIN_VML=1"}
     # A fresh process: the limits are inherited at start-up, not set by a test.
     code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import hermetic_env; "
             "print(json.dumps(hermetic_env.minimal_env()))")

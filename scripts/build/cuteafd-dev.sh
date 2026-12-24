@@ -61,6 +61,7 @@ python3 "$repo_root/scripts/build/verify-sparkinfer-source.py" \
 docker_args=(
   run --rm --init
   "${PEERSWARM_EPHEMERAL_ARGS[@]}"
+  "${CUTEAFD_CONTAINER_ENV[@]}"
   -v "$repo_root:/workspace/cuteafd"
   -v "$hf_home:$hf_home:ro"
   -v "$hf_home:/root/.cache/huggingface:ro"
