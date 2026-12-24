@@ -762,6 +762,7 @@ def check_ling_bank_symbols(root, kit, role):
 FITQ_DENSE_A8_DECODE_INVENTORY = {
     'qwen4_moe': ('qwen4moe', True, False),
     'glm5_flash': ('glmf', True, False),
+    'glm54': ('glm54', True, True),
     'nemochonk': ('nemochonk', True, False),
     'muse_glimmer': ('glimmer', False, True),
 }
