@@ -37,6 +37,15 @@ const ELSEWHERE: [&str; 4] = ["glm54.draft.", "glm54.spark", "glm54.mount", "glm
 #[derive(clap::Parser)]
 struct Options { #[command(flatten)] engine: EngineArgs }
 
+/// The options of a command line, checked as at the start of the server. A repeated option replaces the first one.
+pub(super) fn options(line: impl IntoIterator<Item = String>) -> Result<EngineArgs> {
+    let command = <Options as clap::CommandFactory>::command().args_override_self(true);
+    let matches = command.try_get_matches_from(std::iter::once("glm54".into()).chain(line))?;
+    let mut args = <Options as clap::FromArgMatches>::from_arg_matches(&matches)?.engine;
+    args.check()?;
+    Ok(args)
+}
+
 /// A package of the small model with an encoded core, its programs, and what the server plans for it with all experts on the
 /// cards.
 pub(super) struct Deployment {
@@ -55,20 +64,15 @@ impl Deployment {
     }
 
     fn replying(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool, options: &[&str], replies: SparkReplyFormats) -> Result<Self> {
-        use clap::Parser as _;
         let dir = tempfile::tempdir()?;
         let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
         for folder in [&model, &installed] { std::fs::create_dir(folder)?; }
-        let mut line = ["glm54", "--native-lib", "none", "--rtx-expert-layers", "all", "--max-context-tokens", "4096", "--pool-tokens", "16384",
+        let mut line = ["--native-lib", "none", "--rtx-expert-layers", "all", "--max-context-tokens", "4096", "--pool-tokens", "16384",
             "--max-sequences", "4", "--decode-rows", "64", "--prefill-rows", "256", "--prefill-waves", "1"].map(String::from).to_vec();
         line.extend(["--snapshot".into(), model.display().to_string(), "--manifest".into(), installed.join("PROGRAMS.json").display().to_string()]);
         line.extend(["--vision".into(), if vision == MediaMode::Off { "off" } else { "rtx" }.into()]);
         if gpus == 2 { line.extend(["--split-device".into(), "1".into()]); }
-        // A repeated option replaces the first one.
-        let command = <Options as clap::CommandFactory>::command().args_override_self(true);
-        let matches = command.try_get_matches_from(line.into_iter().chain(options.iter().map(|option| option.to_string())))?;
-        let mut args = <Options as clap::FromArgMatches>::from_arg_matches(&matches)?.engine;
-        args.check()?;
+        let args = self::options(line.into_iter().chain(options.iter().map(|option| option.to_string())))?;
         let cfg = testing::small().with_kv_cache(args.mla_kv_cache);
         testing::write_as(&cfg, &model, exact, |_| {});
         let view = CheckpointView::select(&model, CoreView::Original)?;

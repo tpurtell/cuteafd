@@ -8,7 +8,7 @@ use super::{
     step::StepShape,
     Catalog, ContextLayout, LayerPlan, StepLayout, StepPrograms,
 };
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
 use cuteafd_loader_placement::placement::{inventory::ProgramSet, SparkWorkingSet};
 use cuteafd_loader_placement::plan::{checkpoint::CheckpointView, fitq_decode, fitq_prefill::{self, Policy}};
