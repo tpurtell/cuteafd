@@ -4,6 +4,7 @@ use crate::shared::experts::rtx::exl3::glmf_fitq2::draft::DraftBank;
 pub(crate) mod decode;
 pub mod mtp;
 mod routed;
+pub mod runtime;
 use crate::shared::{
     dense_trellis::CoreWeights,
     fitq2_staging::{
@@ -33,6 +34,7 @@ use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{
 use cuteafd_loader_placement::plan::{
     checkpoint::CheckpointView,
     fitq_decode::RoutedPrograms,
+    fitq_prefill::Policy,
 };
 
 /// Resolve the same local package, TP width and row capacities as the RTX mount.
@@ -146,7 +148,7 @@ pub fn admit_split<'a>(
         sms,
         devices,
         rtx_package,
-        spark_packages,
+        SparkBank::Installed(spark_packages),
         policy,
         process,
         count > 0,
@@ -187,11 +189,17 @@ pub fn admit_auto<'a>(
         sms,
         devices,
         Some(rtx_package),
-        spark_packages,
+        SparkBank::Installed(spark_packages),
         policy,
         process,
         true,
     )
+}
+
+#[derive(Clone, Copy)]
+enum SparkBank<'a> {
+    Installed(&'a [&'a std::path::Path]),
+    Remote(cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms),
 }
 
 fn solve_split<'a>(
@@ -200,7 +208,7 @@ fn solve_split<'a>(
     sms: usize,
     devices: &[i32],
     rtx_package: Option<&std::path::Path>,
-    spark_packages: &[&std::path::Path],
+    bank: SparkBank<'_>,
     policy: RoutedPrograms,
     process: ProcessOwners,
     needs_rtx: bool,
@@ -209,14 +217,13 @@ fn solve_split<'a>(
     Vec<DenseRank<'a>>,
     Option<crate::shared::placement::SparkAdmission>,
 )> {
-    use crate::shared::placement::{Fitq2SparkRankInput, SparkAdmission};
+    use crate::shared::placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission};
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_workers;
     use cuteafd_loader_plan::plan::spark_executions::{SparkBackend, admit_family};
     use cuteafd_transport::worker_selection::ModelAdmission;
-    ensure!(
-        spark_packages.len() == input.spark_ranks,
-        "missing per-rank FITQ Spark package"
-    );
+    if let SparkBank::Installed(packages) = bank {
+        ensure!(packages.len() == input.spark_ranks, "missing per-rank FITQ Spark package");
+    }
     let (requests, int8_codes) = if !needs_rtx {
         ensure!(
             rtx_package.is_none(),
@@ -243,6 +250,31 @@ fn solve_split<'a>(
     let model = |link: cuteafd_loader_placement::placement::SparkEndpointOwners| {
         ModelAdmission::new(vec![link.endpoint], link.rings, executions.clone())
     };
+    // A coordinator-only build has no SM121 manifests. Price the same
+    // exporter recipe for each TP rank and check the worker's actual owners
+    // against that bound in the shared handshake.
+    let remote = match bank {
+        SparkBank::Installed(_) => None,
+        SparkBank::Remote(programs) => {
+            use cuteafd_loader_plan::plan::fitq_bank::{
+                OfflineRecipe, offline_capacity_manifest, spark_workspace_bound,
+            };
+            let width = geometry.intermediate as usize;
+            let world = input.spark_ranks;
+            ensure!(matches!(world, 1 | 2 | 4 | 8) && width % world == 0, "invalid GLM Flash FITQ Spark TP width");
+            let recipe = if programs.abi().is_paired() {
+                OfflineRecipe::SparkPair
+            } else {
+                OfflineRecipe::Slots { spark: true }
+            };
+            Some(spark_workspace_bound(geometry, &executions, |caps| {
+                Ok(caps.iter().map(|&cap| offline_capacity_manifest(
+                    geometry, recipe, width / world, geometry.experts as usize,
+                    cap, policy.prefill.routed_a8(cap),
+                )).collect())
+            })?)
+        }
+    };
     admit_workers(
         view,
         input,
@@ -256,6 +288,9 @@ fn solve_split<'a>(
         process,
         |link| {
             let model = model(link)?;
+            let SparkBank::Installed(spark_packages) = bank else {
+                return Ok(vec![remote.context("missing Spark workspace bound")?; link.ranks]);
+            };
             spark_packages
                 .iter()
                 .enumerate()
@@ -274,20 +309,29 @@ fn solve_split<'a>(
         },
         |working, link, ranks, caps| {
             let model = model(link)?;
-            let inputs = ranks
-                .iter()
-                .enumerate()
-                .map(|(rank, plans)| {
-                    Ok(Fitq2SparkRankInput {
-                        plans,
-                        package: spark_packages[rank],
-                        device_budget: usize::try_from(caps[rank])?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let admission = SparkAdmission::plan_fitq2(
-                view, geometry, working, link.ranks, model, policy.prefill, &inputs,
-            )?;
+            let admission = match bank {
+                SparkBank::Installed(spark_packages) => {
+                    let inputs = ranks.iter().enumerate().map(|(rank, plans)| {
+                        Ok(Fitq2SparkRankInput {
+                            plans, package: spark_packages[rank], device_budget: usize::try_from(caps[rank])?,
+                        })
+                    }).collect::<Result<Vec<_>>>()?;
+                    SparkAdmission::plan_fitq2(
+                        view, geometry, working, link.ranks, model, policy.prefill, &inputs,
+                    )?
+                }
+                SparkBank::Remote(_) => {
+                    let workspace_bound = remote.context("missing Spark workspace bound")?;
+                    let inputs = ranks.iter().enumerate().map(|(rank, plans)| {
+                        Ok(Fitq2RemoteSparkRankInput {
+                            plans, workspace_bound, device_budget: usize::try_from(caps[rank])?,
+                        })
+                    }).collect::<Result<Vec<_>>>()?;
+                    SparkAdmission::plan_fitq2_remote_workers(
+                        view, geometry, working, link.ranks, model, policy.prefill, &inputs,
+                    )?
+                }
+            };
             let (layers, assignments) = admission.admitted();
             ensure!(layers == working.spark_layers, "invalid FITQ Spark layers");
             let owners = admission
@@ -303,11 +347,113 @@ fn solve_split<'a>(
 /// Keys inside each layer match GlmfLayer::core. The exact map holds raw checkpoint
 /// views, matrices decoded to BF16 and any prepared attention views under their native arena keys.
 pub struct DenseWeights<'a> {
+    staged_embedding: Option<crate::shared::fitq2_staging::StagedView<'a>>,
     pub mtp_routed: Option<DraftBank<'a>>,
     pub head: Option<GlmfHead<'a>>,
     pub layers: BTreeMap<usize, BTreeMap<String, CoreWeights<'a>>>,
     pub exact: BTreeMap<String, Allocation<'a>>,
     pub stats: StagingStats,
+}
+
+/// Coordinator weights and local execution lanes. A selected Spark suffix
+/// still needs its worker handshake before the engine can run.
+pub struct TargetMount<'a> {
+    pub admitted: AdmittedGlmf,
+    pub routed: Vec<crate::shared::experts::rtx::exl3::Exl3Tp2<'a>>,
+    pub target: Vec<DenseWeights<'a>>,
+    pub workers: Option<crate::shared::placement::SparkAdmission>,
+}
+
+/// Mount only the winning target placement. Auto can select either endpoint
+/// of the split, including zero RTX lanes even when an RTX package was supplied.
+pub fn load_target<'a>(
+    view: &CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    devices: &[Device<'a>],
+    rtx_package: Option<&std::path::Path>,
+    spark_packages: &[&std::path::Path],
+    policy: impl Into<RoutedPrograms>,
+    process: ProcessOwners,
+) -> Result<TargetMount<'a>> {
+    use cuteafd_loader_placement::placement::Onboard;
+    let ordinals = devices.iter().map(|d| d.id).collect::<Vec<_>>();
+    let package = || rtx_package.context("missing RTX package");
+    let (admitted, plans, workers) = if input.spark_ranks == 0 {
+        ensure!(
+            spark_packages.is_empty(),
+            "unexpected Spark packages for local FITQ target"
+        );
+        let (admitted, plans) =
+            admit_local(view, input, sms, &ordinals, package()?, policy, process)?;
+        (admitted, plans, None)
+    } else if input.onboard == Onboard::Auto {
+        admit_auto(
+            view,
+            input,
+            sms,
+            &ordinals,
+            package()?,
+            spark_packages,
+            policy,
+            process,
+        )?
+    } else {
+        let (admitted, plans, workers) = admit_split(
+            view,
+            input,
+            sms,
+            &ordinals,
+            rtx_package,
+            spark_packages,
+            policy,
+            process,
+        )?;
+        (admitted, plans, Some(workers))
+    };
+    ensure!(
+        workers.is_some() == !admitted.working.spark_layers.is_empty()
+            && admitted.fitq2_workspace.is_some() == !admitted.working.rtx_layers.is_empty(),
+        "inconsistent FITQ execution owners"
+    );
+    let (routed, target) = mount_selected(view, &admitted, devices, rtx_package, &plans)?;
+    Ok(TargetMount { admitted, routed, target, workers })
+}
+
+fn mount_selected<'a>(
+    view: &CheckpointView,
+    admitted: &AdmittedGlmf,
+    devices: &[Device<'a>],
+    package: Option<&std::path::Path>,
+    plans: &[DenseRank<'_>],
+) -> Result<(Vec<crate::shared::experts::rtx::exl3::Exl3Tp2<'a>>, Vec<DenseWeights<'a>>)> {
+    let routed = if admitted.working.rtx_layers.is_empty() {
+        Vec::new()
+    } else {
+        load_routed(view, admitted, devices, package.context("missing RTX package")?)?
+    };
+    Ok((routed, mount_target(devices, plans)?))
+}
+
+fn mount_target<'a>(
+    devices: &[Device<'a>],
+    plans: &[DenseRank<'_>],
+) -> Result<Vec<DenseWeights<'a>>> {
+    use cuteafd_core::memory_layout::ArenaTag;
+    ensure!(
+        !devices.is_empty() && devices.len() == plans.len(),
+        "missing target rank"
+    );
+    let mut target = Vec::with_capacity(devices.len());
+    for (&device, plan) in devices.iter().zip(plans) {
+        let arena = DeviceWeightArena::new(
+            device,
+            plan.layout().clone(),
+            ArenaTag::weights("glmf/target"),
+        )?;
+        target.push(load_dense(plan, device, &arena)?);
+    }
+    Ok(target)
 }
 
 /// Weight-only mount. The target lanes retain their execution workspace. The
@@ -367,19 +513,7 @@ fn mount_dense_with_mtp<'a>(
     draft: &DenseRank<'_>,
 ) -> Result<(Vec<DenseWeights<'a>>, DenseWeights<'a>)> {
     use cuteafd_core::memory_layout::ArenaTag;
-    ensure!(
-        !devices.is_empty() && devices.len() == plans.len(),
-        "missing target rank"
-    );
-    let mut target = Vec::with_capacity(devices.len());
-    for (&device, plan) in devices.iter().zip(plans) {
-        let arena = DeviceWeightArena::new(
-            device,
-            plan.layout().clone(),
-            ArenaTag::weights("glmf/target"),
-        )?;
-        target.push(load_dense(plan, device, &arena)?);
-    }
+    let target = mount_target(devices, plans)?;
     // Only Rc-backed views escape load_dense. The last reader and its pinned
     // MLA window have gone away before the DraftLoad allocation.
     let arena = DeviceWeightArena::new(
@@ -433,6 +567,14 @@ fn load_dense<'a>(
         .mtp_routed()
         .map(|r| stage_routed_layer(plan.snapshot(), r, &mut sink))
         .transpose()?;
+    use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::EMBEDDING;
+    let staged_embedding = plan.layout().view(EMBEDDING).map(|view| {
+        let exact = plan.exact().iter().any(|t| t.record_name == EMBEDDING
+            && t.dtype == cuteafd_core::DType::Bf16 && t.part.byte_length == view.bytes() as u64);
+        let decoded = plan.decoded().iter().any(|d| d.record_name == EMBEDDING && d.bytes() == view.bytes());
+        ensure!(exact != decoded, "FITQ embedding must have exactly one BF16 landing");
+        sink.staged_view(arena, EMBEDDING)
+    }).transpose()?;
     let mut exact = sink.into_allocations()?;
     let mtp_routed = if let Some((r, staged)) = plan.mtp_routed().zip(routed) {
         ensure!(
@@ -449,7 +591,7 @@ fn load_dense<'a>(
         }
         // SAFETY: DenseRank::mtp checked every absolute NextN record. This
         // exact plan was staged above and into_allocations verified coverage.
-        Some(unsafe { DraftBank::mounted(r, arena, staged)? })
+        Some(unsafe { DraftBank::mounted(r, plan.a8_block(), arena, staged)? })
     } else {
         None
     };
@@ -479,6 +621,7 @@ fn load_dense<'a>(
         None => head.map(GlmfHead::K6),
     };
     Ok(DenseWeights {
+        staged_embedding,
         mtp_routed,
         head,
         layers,
@@ -744,6 +887,12 @@ mod tests {
         assert_eq!(rows.len(), VOCAB * 512);
         let views = [CheckpointView::select(dirs[0].path(), CoreView::Original)?,
             CheckpointView::select(dirs[1].path(), CoreView::Original)?];
+        for view in &views {
+            let headers = cuteafd_loader_placement::plan::Checkpoint::open_view(view)?;
+            let cfg = super::super::GlmNextConfig::from_hf(&headers.config)?;
+            let bytes = cuteafd_loader_glm5_flash::families::glm5_flash::resident::embedding_bytes(&headers, &cfg)?;
+            assert_eq!(bytes, rows.len() as u64);
+        }
         for ranks in 1..=2 {
             for home in 0..ranks {
                 for rank in 0..ranks {
@@ -751,8 +900,18 @@ mod tests {
                     let mount = |view| -> Result<BTreeMap<String, Vec<u8>>> {
                         let plan = DenseRank::prepared(view, rank, ranks, None, home)?.unwrap();
                         let arena = DeviceWeightArena::new(device, plan.layout().clone(), crate::shared::memory::TEST_ARENA)?;
-                        let mounted = load_dense(&plan, device, &arena)?;
+                        let mut mounted = load_dense(&plan, device, &arena)?;
                         assert_eq!(mounted.stats.peak_transient_bytes as u64, plan.peak_transient_bytes());
+                        assert_eq!(mounted.staged_embedding.is_some(), rank == home);
+                        if let Some(staged) = mounted.staged_embedding.take() {
+                            let table = crate::shared::token_io::TokenEmbedding::mounted_fitq2(view, [VOCAB, 256], staged)?;
+                            table.validate_residency(device.id, rows.len() as u64)?;
+                            for token in [0, 1023, 1024, VOCAB - 1] {
+                                let expected = &rows[token * 512..(token + 1) * 512];
+                                assert_eq!(table.host_rows(&[token as u32])?, expected);
+                                assert_eq!(table.checkpoint_rows(&[token as u32])?, expected);
+                            }
+                        }
                         mounted.exact.iter().map(|(name, view)| {
                             let mut bytes = vec![0; view.buffer.bytes];
                             library.copy_d2h_quiescent(&mut bytes, view.buffer)?;
@@ -1149,7 +1308,7 @@ mod tests {
         //    bytes (including `slot_sentinel`) + fail-closed checks.
         fixture.extent_only(&library)?;
         let geometry = ExpertGeometry::GLM5_FLASH;
-        let mount_native_mtp = |codes: &[&str]| -> Result<(tempfile::TempDir, DraftBank<'_>)> {
+        let mount_native_mtp = |codes: &[&str], abi| -> Result<(tempfile::TempDir, DraftBank<'_>)> {
             let dir = tempfile::tempdir_in(fixture.directory())?;
             let mut linears = Vec::with_capacity(288 * 3);
             for expert in 0..288 {
@@ -1192,7 +1351,7 @@ mod tests {
                 false,
                 false,
                 order,
-                Fitq2RoutedAbi::Slots,
+                abi,
             )?;
             let layout = plan.arena_layout("glmf/mtp/slot")?;
             let arena = DeviceWeightArena::new(
@@ -1204,7 +1363,7 @@ mod tests {
             let stats = stage_routed_layer(view.snapshot(), &plan, &mut sink)?;
             let _ = sink.into_allocations()?;
             // SAFETY: `plan` was just staged completely into `arena` and verified by `into_allocations`.
-            let bank = unsafe { DraftBank::mounted(&plan, &arena, stats)? };
+            let bank = unsafe { DraftBank::mounted(&plan, view.fitq2().unwrap().a8, &arena, stats)? };
             Ok((dir, bank))
         };
 
@@ -1259,7 +1418,19 @@ mod tests {
             false,
         )?;
 
-        let (_dir_l, bank_l) = mount_native_mtp(&["fq1p25", "fq1p75", "fq2"])?;
+        // Paired NextN routes use the requested decode ladder, independently
+        // of the target and of any A8 prefill exports.
+        let (_dir, paired) = mount_native_mtp(&["fq2", "fq3"], Fitq2RoutedAbi::Paired)?;
+        let exact = paired.requests(pkg_paired.path(), 64)?;
+        assert!(paired.requests_for(pkg_paired.path(), 64, Policy::Int8).is_err());
+        crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_decode(pkg_paired.path())?;
+        let int8 = paired.requests_for(pkg_paired.path(), 64, Policy::Int8)?;
+        assert_eq!(int8[1], exact[1]);
+        assert!(int8[0] < exact[0]); // m64 instead of m80
+        assert_eq!(paired.requests(pkg_paired.path(), 64)?, exact);
+        drop(paired);
+
+        let (_dir_l, bank_l) = mount_native_mtp(&["fq1p25", "fq1p75", "fq2"], Fitq2RoutedAbi::Slots)?;
         assert_eq!(bank_l.abi(), Fitq2RoutedAbi::Slots);
         let [scratch_l, out_l] = bank_l.requests(pkg_l.path(), 80)?;
         assert_eq!(out_l, 80 * 4096 * 4);
@@ -1282,7 +1453,7 @@ mod tests {
         assert!(bank_l.requests(pkg_l_no_c6.path(), 80).is_err());
         assert!(bank_l.requests(pkg_paired.path(), 80).is_err());
 
-        let (_dir_m, bank_m) = mount_native_mtp(&["fq1p25", "fq2p5", "fq3"])?;
+        let (_dir_m, bank_m) = mount_native_mtp(&["fq1p25", "fq2p5", "fq3"], Fitq2RoutedAbi::Slots)?;
         assert_eq!(bank_m.abi(), Fitq2RoutedAbi::Slots);
         let [scratch_m, out_m] = bank_m.requests(pkg_m.path(), 80)?;
         assert_eq!(out_m, 80 * 4096 * 4);
@@ -1301,7 +1472,7 @@ mod tests {
         //    refuses them by name, and 16 bits runs either way (#1193). fq6 and fq4 are the drafters of the published
         //    4bpw-auto and 4bpw-cal-v5 packages, whose class H menu comes from the target's experts.
         use crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_slot_a8_decode;
-        use cuteafd_loader_placement::plan::{fitq_decode::NoInt8, fitq_prefill::Policy};
+        use cuteafd_loader_placement::plan::fitq_decode::NoInt8;
         let package = |class, program| -> Result<tempfile::TempDir> {
             let dir = tempfile::tempdir()?;
             write_rtx_slot_package(dir.path(), geometry, 1, class, order, [12, 0], "fp32", &[1, 80, 128], true, false)?;
@@ -1316,17 +1487,14 @@ mod tests {
             (&["fq4", "fq4p5", "fq5"], vec![&h_with_x, &x], vec![(&h, "fq5")]),
             (&["fq4", "fq5", "fq5p5"], vec![&x], vec![]),
         ] {
-            let (_dir, bank) = mount_native_mtp(codes)?;
+            let (_dir, bank) = mount_native_mtp(codes, Fitq2RoutedAbi::Slots)?;
             assert_eq!(bank.abi(), Fitq2RoutedAbi::Slots);
             for package in runs {
                 for rows in [1, 16, 64] {
                     let [_, out] = bank.requests_for(package.path(), rows, Policy::Int8).with_context(|| format!("{codes:?}"))?;
                     assert_eq!(out, rows * 4096 * 4, "{codes:?}");
                 }
-                // In 16 bits, fq4 and fq6 alone take the C6 programs, which a class X package doesn't have.
-                if codes.len() > 1 || package.path() != x.path() {
-                    bank.requests(package.path(), 80).with_context(|| format!("{codes:?} in 16 bits"))?;
-                }
+                bank.requests(package.path(), 80).with_context(|| format!("{codes:?} in 16 bits"))?;
             }
             for (package, code) in refuses {
                 let error = bank.requests_for(package.path(), 64, Policy::Int8).unwrap_err();

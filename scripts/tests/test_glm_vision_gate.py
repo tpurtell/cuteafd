@@ -234,10 +234,16 @@ def test_generic_linear_blas_remains_outside_serving():
 
 
 def test_glmf_blas_owners_follow_resolved_head_not_checkpoint_dtype():
-    module = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/mod.rs").read_text()
-    runtime = module.split("let blas_head = args.resolved_target_head().blas_head(", 1)[1].split("let inputs = build_glmf_admission_inputs(", 1)[0]
-    assert '!self.native && (core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head"))' in runtime
-    assert "representation.head == head::GlmfHeadFormat::Bf16" in runtime
+    from daemon_sources import family_dir
+    glmf = family_dir(ROOT, "glm5_flash")
+    module = (glmf / "mod.rs").read_text()
+    runtime = module.split("let blas_head = if fitq2 {", 1)[1].split("let mut inputs = build_glmf_admission_inputs(", 1)[0]
+    assert "fitq2::runtime::blas_head(args, &self.view)" in runtime
+    fitq = (glmf / "fitq2/runtime.rs").read_text().split("fn blas_head(", 1)[1].split("}", 1)[0]
+    assert "fitq2::bf16_head(view)" in fitq
+    assert "args.resolved_target_head().blas_head(bf16)" in fitq
+    assert ('args.resolved_target_head().blas_head(!self.native && core.get_weight("lm_head").is_none() '
+            '&& !core.native.contains_key("lm_head") && representation.head == head::GlmfHeadFormat::Bf16)') in " ".join(runtime.split())
     layout = (ROOT / "rust/crates/cuteafd-loader-glm5-flash/src/plan/layout/glm5_flash.rs").read_text()
     assert layout.index("representation.head.resolve(") < layout.index("blas_head:")
     selection = layout.split("blas_head:", 1)[1].split("resident, workspace", 1)[0]
@@ -308,7 +314,7 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
         match.start() for match in re.finditer(r"self\.admit_candidate\(", opening)))
     # Attach the admitted cache before first-use capture can run.
     startup = opening.index("let result = with_startup_graphs(")
-    attach = opening.index("engine.configure_graph_cache(&admitted_graphs)?")
+    attach = opening.index("engine.configure_graph_cache(admitted_graphs)?")
     assert startup < attach < opening.index("|| body(&engine)")
     assert opening.index("engine.prepare_serving_workspaces()") < startup
     assert startup < opening.index("|| body(&engine)")

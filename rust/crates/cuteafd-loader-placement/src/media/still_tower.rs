@@ -49,7 +49,7 @@ impl StillTowerInventory {
         if checkpoint.model_type() == Some("glm_loop") {
             use cuteafd_loader_io::media::vision_contracts::glm::{glm54_scratch_bytes, GLM54};
             GLM54.validate(&checkpoint.config)?;
-            let regions = GLM54.resident_regions(checkpoint.tensors.iter().map(|tensor| &tensor.meta))?;
+            let regions = GLM54.resident_regions(checkpoint.tensors.iter().map(|tensor| (tensor.meta.name.as_str(), &tensor.meta)))?;
             return Ok(Self { kind: StillTowerKind::Glm54, arena: WeightArenaLayout::new("glm54/vision", regions)?,
                 scratch: glm54_scratch_bytes(max_output_rows)?, max_output_rows });
         }

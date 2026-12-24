@@ -62,7 +62,7 @@ pub struct GlmfLayer<'a> {
     pub attention_native: std::collections::BTreeMap<String, NativeAttentionWeights<'a>>,
     pub native: HashMap<String, DeviceAllocation<'a>>,
     pub native_projections: HashMap<&'static str, cuteafd_loader_placement::plan::exlr8::dense::requests::NativeProjection>,
-    operands: HashMap<&'static str, DeviceAllocation<'a>>,
+    pub(super) operands: HashMap<&'static str, DeviceAllocation<'a>>,
 }
 
 impl GlmfLayer<'_> {
