@@ -695,6 +695,92 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
         scopes(official)
 
 
+def test_release_requires_the_glm54_programs(tmp_path: Path, monkeypatch) -> None:
+    """A release entry of GLM-5.4 names its programs, and an image without one of them is refused."""
+    release = _load_module("release_scope_glm54", ROOT / "scripts/build/release-scope.py")
+    load = release.scopes_module
+
+    def with_model_type(repo):
+        """The launch family table learns glm_loop with the start command (#1210)."""
+        wip = load(repo)
+        wip.checkpoint_family.FAMILIES.setdefault("glm_loop", "glm54")
+        return wip
+
+    monkeypatch.setattr(release, "scopes_module", with_model_type)
+    snap = _glm54_snapshot(tmp_path / "snap", ("fq2", "fq3"))
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"entries": [
+        {"name": f"rtx{cards}", "family": "glm54",
+         "set": {"MODEL_ID": str(snap), "RTX_GPUS": cards, "SPARK_COUNT": 2 * cards}} for cards in (1, 2)]}))
+    derived, _ = release.derive(ROOT, matrix, "glm54", {})
+    assert {derived[f"CUTEAFD_RELEASE_{key}_AOT"] for key in ("GLM54", "CONTEXT_SPLIT")} == {"ON"}
+    assert derived["CUTEAFD_RELEASE_GLM_AOT"] == "OFF"
+    one, two = release.requirements(ROOT, matrix, "glm54")
+    assert one["programs"] == ["dense_trellis_k6", "glm54"] and not one["context_split"]
+    assert two["programs"] == ["dense_trellis_k6", "glm54", "glm54_tp2"] and two["context_split"]
+
+    cores = [f"trellis_glm54_{shape}_fitq_plain8_k8_a8_decode" for shape in "xy"]
+    stack = dict(input_program="in_a8_decode", core_program="trellis_glm54_stack_a8_decode", output_program="out")
+    dense = {"fitq_abi": 1, "a8_decode_stacks": [stack], "row_policies": [
+        {"shape": f"glm54_{shape}", "codebook": "fitq_plain8", "a8_decode_input": "in_a8_decode",
+         "a8_decode_program": core} for shape, core in zip("xy", cores)]}
+    decode = [*stack.values(), *cores, *(name + "_live" for name in ("in_a8_decode", *cores))]
+    programs = [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in decode]
+    programs += [{"family": "glm54", "name": "glm54_norm", "op": "norm"},
+                 {"family": "glm54", "name": "glm54_topk", "op": "scored_index_topk"},
+                 {"family": "glm54_tp2", "name": "glm54_tp2_values", "op": "attention_stage"}]
+    (tmp_path / "share").mkdir()
+
+    def check(entry, without=None):
+        kept = [program for program in programs if program["name"] != without]
+        assert len(kept) == len(programs) - (without is not None)
+        (tmp_path / "share/PROGRAMS.json").write_text(
+            json.dumps({"programs": kept, "families": {"dense_trellis_k6": dense}}))
+        # The expert packages have tests of their own.
+        release.check_inventory(tmp_path, "coordinator", [{**entry, "experts": []}], symbols=set())
+
+    check(one)
+    check(two)
+    check(one, "glm54_tp2_values")
+    with pytest.raises(ValueError, match="missing program families .'glm54_tp2'"):
+        check(two, "glm54_tp2_values")
+    with pytest.raises(ValueError, match="missing context-split programs"):
+        check(two, "glm54_topk")
+    for name in decode:
+        with pytest.raises(ValueError, match="glm54 FITQ dense"):
+            check(one, "dense_trellis_k6_" + name)
+    programs = [program for program in programs if program["family"] != "glm54"]
+    with pytest.raises(ValueError, match="missing program families .'glm54'"):
+        check(one)
+
+
+def test_an_explicit_release_switch_reaches_the_native_build() -> None:
+    """release-scope.py, then the container of build.sh, then CMake: no step drops a switch."""
+    release = _load_module("release_scope_switches", ROOT / "scripts/build/release-scope.py")
+    names = [f"CUTEAFD_RELEASE_{key}_AOT" for key in release.SWITCHES]
+    assert "CUTEAFD_RELEASE_GLM54_AOT" in names
+    container = (ROOT / "build.sh").read_text().split('docker run --rm --name "$coordinator_export_container"')[1]
+    container = container.split("build-release-artifacts.sh")[0]
+    flags = [line.strip().removesuffix("\\") for line in
+             (ROOT / "scripts/build/build-release-artifacts.sh").read_text().splitlines()
+             if "GLM54_AOT=" in line or "CUTEAFD_CONTEXT_SPLIT_AOT=" in line]
+    for value in ("ON", "OFF"):
+        derived, _ = release.derive(ROOT, ROOT / release.DEFAULT_MATRIX, "explicit", {name: value for name in names})
+        assert {derived[name] for name in names} == {value}
+    for name in names:
+        assert f'-e "{name}=' in container, name
+    for value in ("ON", "OFF"):
+        line, = [line.strip().removesuffix("\\") for line in container.splitlines() if "GLM54_AOT=" in line]
+        seen = subprocess.run(["bash", "-euc", f"set -- {line}; printf %s \"$2\""], text=True, capture_output=True,
+                              check=True, env={"PATH": os.environ["PATH"], "CUTEAFD_RELEASE_GLM54_AOT": value}).stdout
+        assert seen == f"CUTEAFD_RELEASE_GLM54_AOT={value}"
+        for role, wanted in (("coordinator", value), ("expert", "OFF")):
+            args = subprocess.run(["bash", "-euc", "printf '%s\n' " + " ".join(flags)], text=True, capture_output=True,
+                                  check=True, env={"PATH": os.environ["PATH"], "role": role,
+                                                   "CUTEAFD_RELEASE_DSV4_AOT": "OFF", **dict([seen.split("=")])}).stdout.splitlines()
+            assert args == [f"-DCUTEAFD_ENABLE_GLM54_AOT={wanted}", f"-DCUTEAFD_CONTEXT_SPLIT_AOT={wanted}"]
+
+
 def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) -> None:
     """slots.rs lists the codes with a routed kernel body. A code added there needs its scope entry here."""
     wip = _load_module("wip_aot_scopes_fitq2_slot_codes", SCRIPT)

@@ -18,7 +18,7 @@ import runpy
 import tarfile
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'ERGO')
+SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'ERGO')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
          'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
@@ -393,6 +393,8 @@ def requirements(repo, matrix, scope):
             programs = {'glm', 'dense_trellis_k6', 'glm_stage'}
             if dual:
                 programs |= {'glm2', 'glm2_stage'}
+        elif family == 'glm54':
+            programs = {'glm54', 'dense_trellis_k6'} | ({'glm54_tp2'} if dual else set())
         elif family == 'glm5_flash':
             programs = {'glmf', 'dense_trellis_k6', 'glmf_stage'}
             if dual:
@@ -470,7 +472,7 @@ def requirements(repo, matrix, scope):
                             nvfp4='nvfp4' in values.get('MODEL_ID', '').lower(),
                             audio=scopes.get('CUTEAFD_WIP_AUDIO_AOT') == 'ON',
                             exlr8=scopes.get('CUTEAFD_WIP_EXLR8_AOT') == 'ON',
-                            context_split=family in ('deepseek_v4', 'glm5', 'glm5_flash') and dual)
+                            context_split=family in ('deepseek_v4', 'glm5', 'glm54', 'glm5_flash') and dual)
         if 'nemochonk_flash:mxfp4' in spark_experts:
             # The Spark inventory checker runs over stdin without a checkout.
             entry_record['flash_reply_geometry'] = flash_reply_geometry(repo)
@@ -884,7 +886,7 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(scopes_module(Path(__file__).resolve().parents[2]).v41_exl3_dense_manifest_ok(manifest),
                             'PROGRAMS.json lacks the V4.1 EXL3 dense trellis programs and scope')
                 if entry['context_split']:
-                    context_families = set(entry['programs']) & {'dsv4f', 'dsv4p', 'glm', 'glmf'}
+                    context_families = set(entry['programs']) & {'dsv4f', 'dsv4p', 'glm', 'glm54', 'glmf'}
                     require(any(p.get('op') == 'scored_index_topk'
                                 for p in programs if p.get('family') in context_families),
                             'PROGRAMS.json missing context-split programs')
