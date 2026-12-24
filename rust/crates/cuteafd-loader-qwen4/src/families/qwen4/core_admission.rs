@@ -291,6 +291,8 @@ impl CoreCharges {
                 Some(layer) if layer < owners.len() => bodies[owners[layer]]
                     .push(CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)?),
                 Some(_) => {}
+                None if stem.starts_with("mtp.") => bodies[0]
+                    .push(CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)?),
                 None => {
                     ensure!(stem == "lm_head", "{stem}: not a Qwen4 MoE keep-list projection");
                     head = Some(CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)?);

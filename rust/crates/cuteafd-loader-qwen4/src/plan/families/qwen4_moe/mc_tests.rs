@@ -698,7 +698,7 @@ fn check_mc_fp8_compact_layout(codebook: &'static str) -> anyhow::Result<()> {
         // the selected stage programs (the daemon's pending code adds the same names).
         let shape = super::placement::build_shape(model.geometry(), opts.layout.as_ref().unwrap(), 0, 2048, 1);
         let compact = CompactCore::read(&model, &kit_handle.manifest()?, cuteafd_loader_placement::plan::fitq_prefill::CorePrecision::EXACT,
-            vec![188, 188], None)?.expect("fp8-compact split core");
+            vec![188, 188], None, false)?.expect("fp8-compact split core");
         let names = compact.programs(model.geometry(), &shape)?;
         assert_eq!((compact.program_family(), names.len()), ("native_attention", 13));
         for (rank, device) in layout.devices.iter().take(rtx).enumerate() {
@@ -886,7 +886,8 @@ pub(super) fn check_mc_native_mtp_compact(quant: &Quant, views: &[CoreView]) -> 
         .filter(|item| item.group == "weight arena" && item.category == Category::Drafter)
         .map(|item| item.bytes).sum::<u64>();
     let (codebook, bits) = (quant.codebook, quant.bits);
-    let dir = drafter_snapshot(codebook, bits);
+    let dir = tempfile::tempdir()?;
+    testing::write_qwen4_moe_mc_snapshot_inner(dir.path(), codebook, bits, Some(bits), testing::MtpCore::ExactFeedback);
     let mut workspace_bytes = None;
     for &view in views {
         let selected = CheckpointView::select(dir.path(), view)?;
@@ -1363,7 +1364,7 @@ fn mc_compact_views_charge_zero_serving_blas_with_and_without_dflash2() -> anyho
             parsed_drafter.config().block,
             16,
         )?;
-        let compact = CompactCore::read(&model, &kit_handle.manifest()?, CorePrecision::EXACT, vec![188], Some(draft_rows))?;
+        let compact = CompactCore::read(&model, &kit_handle.manifest()?, CorePrecision::EXACT, vec![188], Some(draft_rows), false)?;
         let shape = Shape {
             embedding_home: EmbeddingHome::Device(0),
             rtx: 1,

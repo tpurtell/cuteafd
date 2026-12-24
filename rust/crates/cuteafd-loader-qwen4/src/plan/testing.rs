@@ -183,9 +183,9 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
 }
 
 #[derive(Clone, Copy)]
-enum MtpCore { Native, ExactFeedback, AllTrellis }
+pub(crate) enum MtpCore { Native, ExactFeedback, AllTrellis }
 
-fn write_qwen4_moe_mc_snapshot_inner(
+pub(crate) fn write_qwen4_moe_mc_snapshot_inner(
     dir: &Path,
     codebook: &str,
     bits: usize,

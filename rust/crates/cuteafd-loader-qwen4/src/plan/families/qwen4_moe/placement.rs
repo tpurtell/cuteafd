@@ -369,7 +369,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let draft_rows = drafter_config.as_ref().map(|config|
             crate::placement::families::qwen4::moe_plan::draft_head_rows(config.config().block, shape.sequences))
             .transpose()?;
-        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.core_prefill(), rank_sms.clone(), draft_rows)?;
+        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.core_prefill(), rank_sms.clone(), draft_rows, shape.mtp)?;
         let code = arches.iter().enumerate().map(|(rank, arch)| {
             let selected = rank_programs(&model, &shape, &expert, &core, rank, drafter_config.as_ref(),
                 compact.as_ref())?;
@@ -391,7 +391,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     };
     let solve_recipe = |spark_engram: bool| -> anyhow::Result<_> {
         use crate::placement::families::qwen4::moe_plan::MoeDrafter;
-        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.core_prefill(), rank_sms.clone(), draft_rows)?;
+        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.core_prefill(), rank_sms.clone(), draft_rows, shape.mtp)?;
         let blas_head = if model.split_core().is_some() {
             cuteafd_loader_placement::placement::planner::serving::BlasHead::Native
         } else {

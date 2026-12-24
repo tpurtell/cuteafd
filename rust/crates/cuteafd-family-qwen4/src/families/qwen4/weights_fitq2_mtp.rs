@@ -310,20 +310,9 @@ pub fn mount<'a>(
                 trellis.remove(stem).map(SplitWeights::Trellis)
                     .with_context(|| format!("missing MTP projection {stem}"))
             };
-            let layer = loader.compact_layer_with("mtp.layers.0", Qwen4Attention::Full, false, &mut projection)?;
-            let feedback = if plan.split_feedback() {
-                MtpFeedback::Split([projection("mtp.fc_hidden")?, projection("mtp.fc_embedding")?])
-            } else {
-                MtpFeedback::Fused([loader.one("mtp.fc_hidden.weight")?, loader.one("mtp.fc_embedding.weight")?])
-            };
+            let weights = loader.compact_mtp(plan.split_feedback(), &mut projection)?;
             ensure!(trellis.is_empty(), "unused MTP trellis projections");
-            MtpWeights {
-                layer,
-                norm_hidden: loader.one("mtp.pre_fc_norm_hidden.weight")?,
-                norm_embed: loader.one("mtp.pre_fc_norm_embedding.weight")?,
-                feedback,
-                mixer: loader.hc("mtp.hyper_connection_mixer", false)?,
-            }
+            weights
         };
         loader.dense.release();
         weights.residency(cfg.hidden)?;
