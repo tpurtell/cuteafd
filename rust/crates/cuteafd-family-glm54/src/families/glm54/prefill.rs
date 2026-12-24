@@ -6,7 +6,7 @@ use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use std::ops::Range;
 
 /// Fewest rows of a unit, as for GLM-5.3.
-const MIN_ROWS: usize = 256;
+pub(super) const MIN_ROWS: usize = 256;
 
 /// Queues launches for the units of a call.
 pub trait Runner {

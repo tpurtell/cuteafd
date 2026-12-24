@@ -501,10 +501,10 @@ fn a_package_has_what_images_need() -> Result<()> {
 fn the_tower_starts_as_planned() -> Result<()> {
     let mut deployment = Deployment::new(1, MediaMode::Rtx(None))?;
     let folder = PathBuf::from(std::env::var("CUTEAFD_GLM54_SMALL")?).join("tower");
-    fill_tower(&deployment.model(), &folder.join("tower.safetensors"))?;
-    let (view, cfg) = package_for_images(&deployment.model())?;
+    fill_tower(&deployment.args.snapshot, &folder.join("tower.safetensors"))?;
+    let (view, cfg) = package_for_images(&deployment.args.snapshot)?;
     // The small model's vocabulary does not have the image tokens of the package's configuration.
-    deployment.inputs.cfg = cfg;
+    deployment.planned.inputs.cfg = cfg;
     let compared = |id: u8, h: u32, w: u32| -> Result<(Arc<PreparedImage>, Vec<u8>)> {
         let (tokens, mut image) = (h * w, Arc::unwrap_or_clone(picture(id, h, w)));
         let (rgb, rows) = (std::fs::read(folder.join(format!("{tokens}.rgb8")))?, std::fs::read(folder.join(format!("{tokens}.bf16")))?);
@@ -519,7 +519,7 @@ fn the_tower_starts_as_planned() -> Result<()> {
     // SAFETY: a library of our own build.
     let library = unsafe { NativeLibrary::load_for_experts(&path, routed::GEOMETRY)? };
     library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
-    let mut vision = start(&Options::default(), &view, &path, &library, &[0], &deployment.inputs, &deployment.admitted.solved)?;
+    let mut vision = start(&Options::default(), &view, &path, &library, &[0], &deployment.planned.inputs, &deployment.planned.admitted.solved)?;
     ensure!(vision.preparer.as_ref().is_some_and(|preparer| preparer.config().max_image_tokens == 8000));
     vision.push.commit()?;
     ensure!(vision.admission.encoder().available());

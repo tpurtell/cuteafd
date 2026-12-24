@@ -150,9 +150,7 @@ fn prepare_inner(facts: &DenseFacts<'_>, owners: &[u8], arenas: &[WeightArenaLay
             serving: if rank == 0 { facts.serving } else { None },
             host_prefix: if rank == 0 { facts.host_prefix } else { serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 } },
             ..facts.clone() };
-        let mut contract = local.prepare(&Request { context: (cfg.max_context as u64).into(),
-            pool: Pin::Auto, onboard: Pin::Auto, prefill: Pin::Auto, operation: Operation::Serving,
-            resident_weight_limit: None, spark_reply_formats: Default::default() })?;
+        let mut contract = local.rank_contract()?;
         // Full-context drafter page indices are signed. Both ranks must expose
         // the same domain when merging; target-only retains its unsigned extent.
         let maximum = if facts.drafter.is_some() { i32::MAX as u64 / PAGE_ROWS } else { u32::MAX as u64 / PAGE_ROWS };
@@ -210,8 +208,7 @@ fn prepare_inner(facts: &DenseFacts<'_>, owners: &[u8], arenas: &[WeightArenaLay
     transport.extend(layout.control_components("dense.hops", Lifetime::TARGET, result.maximum_pages));
     fixed_request_tails(&mut transport, result.maximum_pages, &[])?;
     result.components.extend(transport);
-    result.add_driver_page_tables();
-    Ok(result)
+    super::admission::finish(result)
 }
 
 #[cfg(test)]

@@ -47,6 +47,8 @@ family_kv_caches() {
     ernie55_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8 i4m i4m:i8' 'DRAFT_KV_CACHE fp8' ;;
     # NoPE records: no RoPE storage to name.
     glm5_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i4 i4m' 'DRAFT_KV_CACHE fp8 bf16' ;;
+    # BMS pages (i4m, i4m:i8) wait for their first run with the engine; the drafter's ring is windowed (no i4).
+    glm54) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     # Kimi's DRAFT_KV_CACHE names the block dSpark's GQA planes (fp8, bf16) or the MLA
     # DFlash2 drafters' windowed MLA records (also i8; no i4).
     kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
@@ -280,7 +282,7 @@ EOF
   # Kimi K3, Step-5 and Muse Spark (WIP slots only): the shared serve contract
   # and Spark workers, no media or family modes yet; Step-5 takes an opt-in
   # MTP depth, Muse a DFlash2 drafter and its partial-reply format.
-  if [[ "$1" == kimi_k3 || "$1" == step5 || "$1" == muse_spark || "$1" == minimax_m3 || "$1" == inkling2 || "$1" == inkling2_mini || "$1" == hy4_flash || "$1" == hy4 || "$1" == ernie55_flash || "$1" == ergo || "$1" == ling3 || "$1" == nemochonk ]]; then
+  if [[ "$1" == kimi_k3 || "$1" == step5 || "$1" == muse_spark || "$1" == minimax_m3 || "$1" == inkling2 || "$1" == inkling2_mini || "$1" == hy4_flash || "$1" == hy4 || "$1" == ernie55_flash || "$1" == ergo || "$1" == ling3 || "$1" == nemochonk || "$1" == glm54 ]]; then
     cat <<'EOF'
 ATTENTION_PLACEMENT
 SPARK_EXPERT_DOCKER_INFERENCE
@@ -334,6 +336,7 @@ EOF
     [[ "$1" != ergo ]] || printf '%s\n' ERGO_EXPERT_ACTIVATIONS ERGO_EXPERT_INPUT ERGO_SPARK_EXL3 SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATION_TRACE
     [[ "$1" != ling3 ]] || printf '%s\n' SPECULATOR_DEPTH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != nemochonk ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE SPECULATOR_DEPTH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATION_TRACE
+    [[ "$1" != glm54 ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 DRAFT_CONTEXT_SLOTS DRAFT_SEQUENCES SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_POINT_BOUNDARIES VISION_REPLICAS MEDIA_CACHE_BYTES
     _spark_slot_keys HOST LANE_A
     return
   fi
@@ -544,7 +547,7 @@ EOF
 family_prefill_mode() {
   case "$1" in
     step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|qwen4_moe|deepseek_v4|deepseek_v41|lfm3|muse_glimmer|ling3|nemochonk) echo units ;;
-    glm5|glm5_flash|mimo_v2|ernie55_flash|ergo) echo units-span ;;
+    glm5|glm5_flash|glm54|mimo_v2|ernie55_flash|ergo) echo units-span ;;
     *) echo legacy ;;
   esac
 }

@@ -1,0 +1,154 @@
+//! What a launch of GLM-5.4 can be told. The server and the golden check take the same options.
+use super::prefix;
+use crate::shared::{
+    prefill_packing::PackingMode,
+    prefix::{budget::HostBudget, PrefixArgs},
+    token_io::{EmbedPlacement, TokenIoArgs},
+    vision::still,
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{MlaKvLayout, WindowedPlaneKvLayout};
+use cuteafd_loader_glm54::{families::glm54::routed, plan::{GLM54, ID}};
+use cuteafd_loader_placement::{
+    placement::{attention, executor_modes, Onboard, OnboardSetting},
+    plan::{fitq_decode, fitq_prefill},
+    serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillPlan},
+};
+use cuteafd_loader_plan::{draft_representation, plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows, Family}};
+use std::{net::SocketAddr, path::PathBuf};
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct EngineArgs {
+    #[command(flatten)]
+    pub attention: crate::cli::CoreViewArgs,
+    /// Snapshot of a FITQ 2.0 package of GLM-5.4.
+    #[arg(long)]
+    pub snapshot: PathBuf,
+    #[arg(long, env = "CUTEAFD_NATIVE_LIB")]
+    pub native_lib: PathBuf,
+    /// The programs of the build; the experts' programs lie beside it.
+    #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
+    pub manifest: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    pub device: i32,
+    /// The second RTX card. Each card then holds every other page of the context.
+    #[arg(long)]
+    pub split_device: Option<i32>,
+    /// `auto` is `context` on two cards, the only placement there.
+    #[arg(long, env = "CUTEAFD_ATTENTION_PLACEMENT", default_value = "auto")]
+    pub attention_placement: String,
+    /// The 2 or 4 Sparks that hold the experts the cards have no room for (HOST:PORT,...).
+    #[arg(long, value_delimiter = ',')]
+    pub peers: Vec<SocketAddr>,
+    /// Served context: `auto` fits the pool, a number pins it.
+    #[arg(long = "max-context-tokens", default_value = "auto", value_parser = crate::shared::context::parse_tokens::<usize>)]
+    pub max_context: usize,
+    /// KV tokens shared by all requests (default: what the plan finds room for).
+    #[arg(long)]
+    pub pool_tokens: Option<u64>,
+    /// `MLA_KV_CACHE`: how the KV records are stored.
+    #[arg(long, default_value = "fp8", value_parser = MlaKvLayout::parse_with_bms)]
+    pub mla_kv_cache: MlaKvLayout,
+    /// `EXL3_PREFILL`. `auto` is INT8. Only the dense core can run at 16 bits (`core:exact`).
+    #[arg(long, env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    pub exl3_prefill: fitq_prefill::Request,
+    /// `EXL3_DECODE`. `auto` is INT8. Only the dense core can run at 16 bits (`core:exact,rtx:int8`).
+    #[arg(long, env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
+    pub exl3_decode: fitq_decode::Request,
+    /// Expert layers on the cards: `auto`, a number, or `all`.
+    #[arg(long, env = "RTX_EXPERT_LAYERS", default_value = "auto")]
+    pub rtx_expert_layers: OnboardSetting,
+    /// Requests that decode at once.
+    #[arg(long, default_value_t = 16)]
+    pub max_sequences: usize,
+    #[arg(long, default_value = "auto")]
+    pub decode_rows: DecodeRowsSetting,
+    #[arg(long)]
+    pub prefill_rows: Option<u64>,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub prefill_waves: Option<u8>,
+    #[arg(long)]
+    pub prefill_span_rows: Option<u64>,
+    #[arg(long, value_enum, default_value_t)]
+    pub prefill_packing: PackingMode,
+    /// Runs decode steps as CUDA graphs. Off until a run with real weights has shown what they gain.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub decode_graphs: bool,
+    /// Snapshot of the DFlash2 drafter.
+    #[arg(long)]
+    pub draft: Option<PathBuf>,
+    /// Requests that draft in one batch.
+    #[arg(long, default_value_t = draft_representation::DEFAULT_DRAFT_SEQUENCES)]
+    pub draft_sequences: usize,
+    #[arg(long)]
+    pub draft_context_slots: Option<usize>,
+    /// The drafter's matrices in FP8 (default), or as the checkpoint has them.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub draft_fp8: Option<bool>,
+    #[arg(long, default_value = "fp8")]
+    pub draft_kv_cache: WindowedPlaneKvLayout,
+    #[command(flatten)]
+    pub media: still::Options,
+    #[command(flatten)]
+    pub prefix: PrefixArgs,
+    #[command(flatten)]
+    pub draft_length: crate::shared::draft::length::DraftLength,
+    #[command(flatten)]
+    pub token_io: TokenIoArgs,
+}
+
+impl EngineArgs {
+    pub fn devices(&self) -> Vec<i32> { std::iter::once(self.device).chain(self.split_device).collect() }
+
+    /// Refuses what no package and no machine could make possible, and settles the options that depend on others.
+    pub fn check(&mut self) -> Result<()> {
+        let gpus = self.devices().len();
+        ensure!(self.device >= 0 && self.split_device.is_none_or(|second| second >= 0 && second != self.device),
+            "--split-device must name another card than --device");
+        cuteafd_core::concurrency::validate(ID, self.max_sequences as u64)?;
+        let requested = attention::parse(&self.attention_placement).map_err(anyhow::Error::msg)?;
+        let placed = executor_modes::GLM54.check_attention(requested, gpus, gpus == 2)?;
+        ensure!(gpus == 1 || placed == executor_modes::GLM54.attention, "GLM-5.4 on two cards splits the context \
+            (ATTENTION_PLACEMENT=context); it has no programs for {placed}");
+        routed::check_sparks(self.peers.len())?;
+        ensure!(!(self.mla_kv_cache.is_bms() && self.decode_graphs), "GLM-5.4 decodes without graphs with {} KV: DECODE_GRAPHS=off", self.mla_kv_cache);
+        ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
+            "GLM-5.4 keeps its embedding on the first card; use --embedding-placement gpu");
+        prefix::check_partial(&self.prefix)?;
+        self.resolved_decode_rows()?;
+        self.prefix.resolve_entries(self.max_sequences);
+        Ok(())
+    }
+
+    pub fn resolved_decode_rows(&self) -> Result<usize> {
+        let draft_length = match &self.draft {
+            Some(_) => self.draft_length.draft_length.map(u32::try_from).transpose()?,
+            None => Some(0),
+        };
+        Ok(resolve_decode_rows(ID, DecodeRowsRequest { requested: self.decode_rows.as_option(), concurrency: self.max_sequences as u64,
+            decode_lanes: 1, rtx_gpus: self.devices().len(), draft_length })?.try_into()?)
+    }
+
+    /// The expert layers asked for on the cards out of `experts`, and the Sparks that hold the rest.
+    pub fn onboard(&self, experts: usize) -> (Onboard, usize) {
+        let onboard = self.rtx_expert_layers.resolve(experts);
+        (onboard, if onboard == Onboard::Layers(experts) { 0 } else { self.peers.len() })
+    }
+
+    pub fn prefill(&self, sparks: usize) -> Result<PrefillPlan> {
+        Ok(prefill_shape(sparks, Family::prefill_limits(&GLM54), PrefillOverrides { unit_rows: self.prefill_rows,
+            waves: self.prefill_waves.map(u64::from), span_rows: self.prefill_span_rows, reserve_rows: None })?)
+    }
+
+    pub fn host_cache_bytes(&self) -> Option<u64> {
+        match self.prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) }
+    }
+
+    pub fn context_slots(&self) -> usize {
+        draft_representation::serving_draft_context_slots(self.draft_sequences, self.max_sequences, self.draft_context_slots)
+    }
+
+    pub fn mark_budget(&self) -> Result<u64> {
+        (self.prefix.prefix_cache_mark_mib as u64).checked_mul(1 << 20).context("--prefix-cache-mark-mib is too large")
+    }
+}

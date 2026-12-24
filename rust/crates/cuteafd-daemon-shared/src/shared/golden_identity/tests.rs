@@ -2,6 +2,8 @@
 //! fails the checks that exist to catch it, by name.
 use super::*;
 
+const PAGE_ROWS: usize = 64;
+
 /// Faults a real engine could have, one per test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
@@ -80,7 +82,7 @@ impl Runner for Host {
     }
     fn step(&mut self, s: &mut [(&mut Sequence, &[u32])], route: Route) -> Result<Rows> {
         ensure!(s.iter().map(|(_, tokens)| tokens.len()).sum::<usize>() <= self.limit, "over DECODE_ROWS");
-        if route == Route::Graph && self.fault != Fault::NoGraphs {
+        if route == Route::Served && self.fault != Fault::NoGraphs {
             let launches = self.touched.entry(s.iter().map(|(_, tokens)| tokens.len()).sum()).or_default();
             *launches += 1;
             self.replayed += u64::from(*launches > 2);
@@ -139,12 +141,12 @@ impl Runner for Host {
 
 fn cases() -> Cases {
     let prompt = |seed: u32| (0..1400u32).map(|i| (i * 2_654_435 + seed * 977) % 157_184).collect::<Vec<_>>();
-    Cases { prompts: (0..4).map(prompt).collect(), prefill: 1000, decode: 64, waves: 3, decode_rows: 64,
+    Cases { title: String::new(), graphs: true, page_rows: PAGE_ROWS, scored: 2 * PAGE_ROWS, cuts_must_match: true, prompts: (0..4).map(prompt).collect(), prefill: 1000, decode: 64, waves: 3, decode_rows: 64,
         resume_at: vec![1000, 1024], tiers: vec![Tier::Device, Tier::Host] }
 }
 
 fn run(fault: Fault) -> Result<(Report, usize)> {
-    let (mut host, mut report) = (Host::new(fault), Report::default());
+    let (mut host, mut report) = (Host::new(fault), Report::new("test"));
     shapes(&mut host, &cases(), &mut report)?;
     restores(&mut host, &cases(), cuteafd_core::MlaKvLayout::Fp8, &mut report)?;
     Ok((report, host.open))
@@ -241,8 +243,8 @@ fn cases_the_prompts_cannot_cover_are_refused() {
     }
     // The shape checks' own needs do not stop a restore. A launch narrower than eight rows
     // still decodes eight rows per step, so its tokens must fill that step.
-    for bad in [Cases { decode: 32, ..cases() }, Cases { prefill: 150, ..cases() }, Cases { prefill: 1390, ..cases() },
-        Cases { decode: 4, decode_rows: 4, ..cases() }, Cases { decode: 128, decode_rows: 256, ..cases() }] {
+    for bad in [Cases { decode: 32, ..cases() }, Cases { prefill: 51, ..cases() }, Cases { prefill: 1390, ..cases() },
+        Cases { decode: 4, decode_rows: 8, ..cases() }, Cases { decode: 64, decode_rows: 3, ..cases() }, Cases { decode: 128, decode_rows: 0, ..cases() }] {
         assert!(bad.validate(true).is_err() && bad.validate(false).is_ok(), "{bad:?}");
     }
 }
@@ -264,8 +266,22 @@ fn a_wide_launch_checks_its_128_row_steps() -> Result<()> {
     Ok(())
 }
 
-/// Both calls always have rows, the gated cut is on a page boundary and the reported one is not,
-/// at every prompt length the checks accept.
+/// No step is wider than the launch allows, which the host model refuses.
+#[test]
+fn a_narrow_launch_runs_no_wider_step() -> Result<()> {
+    let narrow = Cases { decode_rows: 4, ..cases() };
+    narrow.validate(true)?;
+    let (mut host, mut report) = (Host::new(Fault::None), Report::default());
+    host.limit = 4;
+    shapes(&mut host, &narrow, &mut report)?;
+    assert!(report.failed().is_empty(), "{:?}", report.failed());
+    let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
+    assert!(names.contains(&"decode at 4 rows per step equals one row per step") && !names.iter().any(|name| name.contains("at 8 rows")), "{names:?}");
+    Ok(())
+}
+
+/// Both calls always have rows. The gated cut is on a page boundary, and prompts of up to two pages have none; the
+/// reported one is not.
 #[test]
 fn both_cuts_split_every_accepted_prompt() {
     let mut accepted = 0;
@@ -273,9 +289,32 @@ fn both_cuts_split_every_accepted_prompt() {
         let cases = Cases { prefill, ..cases() };
         if cases.validate(true).is_err() { continue; }
         accepted += 1;
-        let [(aligned, gated), (off, reported)] = cases.cuts();
-        assert!(gated && !reported && aligned % PAGE_ROWS == 0 && off % PAGE_ROWS != 0, "{prefill}");
-        assert!(0 < aligned && aligned < prefill && 0 < off && off < prefill, "{prefill}: {aligned} {off}");
+        let cuts = cases.cuts();
+        assert!(cuts.iter().all(|&(cut, gated)| 0 < cut && cut < prefill && gated == (cut % PAGE_ROWS == 0)), "{prefill}: {cuts:?}");
+        assert_eq!(cuts.iter().map(|cut| cut.1).collect::<Vec<_>>(), if prefill < 2 * PAGE_ROWS { vec![false] } else { vec![true, false] });
     }
-    assert_eq!(accepted, 1300 - 179);
+    assert_eq!(accepted, 1300 - 51);
+}
+
+/// A launch without decode graphs has nothing to replay, and says so by leaving those checks out.
+#[test]
+fn a_launch_without_graphs_runs_the_other_checks() -> Result<()> {
+    let plain = |fault| -> Result<Report> {
+        let (mut host, mut report) = (Host::new(fault), Report::new("test"));
+        for prefill in [1000, 96] {
+            shapes(&mut host, &Cases { title: format!("{prefill} rows: "), graphs: false, prefill, ..cases() }, &mut report)?;
+        }
+        Ok(report)
+    };
+    let report = plain(Fault::NoGraphs)?;
+    assert!(report.failed().is_empty(), "{:?}", report.failed());
+    assert_eq!(report.outputs.len(), 8);
+    assert!(report.checks.iter().all(|check| !check.name.contains("graph")));
+    let mut unequal = Report::new("test");
+    shapes(&mut Host::new(Fault::Calls), &Cases { cuts_must_match: false, ..cases() }, &mut unequal)?;
+    assert!(unequal.failed().is_empty() && unequal.checks.iter().any(|check| !check.pass && check.name.contains("two calls")));
+    assert_eq!(plain(Fault::Eager)?.failed(), ["1000 rows: eager decode equals served decode",
+        "1000 rows: eager decode at 64 rows per step equals served decode", "96 rows: eager decode equals served decode",
+        "96 rows: eager decode at 64 rows per step equals served decode"]);
+    Ok(())
 }

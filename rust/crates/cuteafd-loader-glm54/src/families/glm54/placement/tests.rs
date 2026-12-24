@@ -1,5 +1,6 @@
 use super::*;
-use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, step::pinned_tables, testing, Catalog, Launch};
+use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, step::pinned_tables,
+    testing::{self, exported_scratch, INDEX_PREFILL_SCRATCH}, Catalog, Launch};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}, fitq_decode, fitq_prefill};
 use cuteafd_loader_plan::plan::MediaMode;
@@ -27,18 +28,10 @@ pub(crate) fn package(code: &'static str) -> &'static Package {
     let cell = match code { "fq4" => &FQ4, "fq3" => &FQ3, _ => unreachable!() };
     cell.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
-        let [model, programs, drafter] = ["model", "programs", "drafter"].map(|name| {
-            let path = dir.path().join(name);
-            std::fs::create_dir(&path).unwrap();
-            path
-        });
-        testing::write_experts(&model, match code { "fq4" => |_| "fq4", _ => |_| "fq3" });
-        testing::write_drafter(&drafter);
-        let view = CheckpointView::select(&model, CoreView::Original).unwrap();
+        let inputs = testing::write_planner_inputs(dir.path(), match code { "fq4" => |_| "fq4", _ => |_| "fq3" });
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         let catalog = Catalog::open(&view).unwrap();
-        let programs = testing::install(&programs, &catalog.cfg, catalog.routed_programs(&view).unwrap(),
-            exported_scratch);
-        Package { checkpoint: Checkpoint::open_view(&view).unwrap(), catalog, programs, drafter, _dir: dir }
+        Package { checkpoint: Checkpoint::open_view(&view).unwrap(), catalog, programs: inputs.programs, drafter: inputs.drafter, _dir: dir }
     })
 }
 
@@ -91,6 +84,10 @@ impl Case {
     fn gather(self) -> Glm54Inputs { self.gather_on(Cards::Planned(vec![CARD; self.gpus]), None) }
 
     fn gather_on(self, cards: Cards, pool_tokens: Option<u64>) -> Glm54Inputs {
+        self.gather_with(cards, pool_tokens, SparkReplyFormats::default()).unwrap()
+    }
+
+    fn gather_with(self, cards: Cards, pool_tokens: Option<u64>, replies: SparkReplyFormats) -> anyhow::Result<Glm54Inputs> {
         let package = package(self.code);
         let launch = self.launch().unwrap();
         gather(&FactsRequest {
@@ -111,28 +108,33 @@ impl Case {
             prefix_entries: 32,
             prefix_mark_budget: GIB,
             prefix_slots: Some(24),
-            replies: SparkReplyFormats::default(),
+            replies,
             decode_graphs: true,
             expert_usage: true,
             resident_weight_limit: None,
-        }).unwrap()
+        })
+    }
+}
+
+/// The worker refuses such a prefill request, so the plan must not accept it. Compressed decode replies are fine, and so is
+/// either where the cards hold every expert.
+#[test]
+fn a_compressed_prefill_reply_is_refused_before_the_start() {
+    use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, Nvfp4};
+    let gather = |sparks, prefill, decode| Case { sparks, ..CASE }.gather_with(Cards::Planned(vec![CARD]), None,
+        SparkReplyFormats { prefill, decode }).map(drop);
+    for format in [Fp8, Nvfp4] {
+        let error = format!("{:#}", gather(4, Some(format), None).unwrap_err());
+        assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains("EXL3_PREFILL=int8"), "{error}");
+        gather(4, None, Some(format)).unwrap();
+        gather(4, Some(Bf16), Some(format)).unwrap();
+        gather(0, Some(format), Some(format)).unwrap();
     }
 }
 
 fn admit(inputs: &Glm54Inputs) -> Result<Admitted, Refusal> {
     inputs.admit(inputs.request(Onboard::Auto, SparkReplyFormats::default()))
 }
-
-/// The scratch of the largest programs in the build of #1202, 2026-12-24. The most a launch binds is the indexer's.
-fn exported_scratch(name: &str) -> usize {
-    match name {
-        "glm54_index_topk_prefill_m4096" => INDEX_PREFILL_SCRATCH,
-        "glm54_scored_index_topk_decode_m64" => 257 << 20,
-        _ => 1 << 20,
-    }
-}
-
-const INDEX_PREFILL_SCRATCH: usize = 742_556_672;
 
 /// The size of every allocation of a solved launch by its name. Two of one name would be one byte charged twice.
 fn owners(solved: &ResolvedPlan) -> BTreeMap<&str, u64> {

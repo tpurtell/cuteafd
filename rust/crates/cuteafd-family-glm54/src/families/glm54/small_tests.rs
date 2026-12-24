@@ -198,6 +198,8 @@ impl Error {
         }
     }
     fn all(&self) -> f64 { (self.difference / self.norm).sqrt() }
+    /// Every value has a part in these sums, so one that is no finite number shows in them.
+    fn finite(&self) -> bool { self.all().is_finite() && self.worst.is_finite() }
 }
 
 #[test]
@@ -208,7 +210,7 @@ fn the_worst_row_is_never_forgotten() {
         let mut found = [1.0; 4];
         found[row] = f32::NAN;
         let error = of(&found);
-        assert!(error.worst.is_nan() && error.all().is_nan(), "row {row}");
+        assert!(error.worst.is_nan() && error.all().is_nan() && !error.finite(), "row {row}");
     }
 }
 
@@ -383,10 +385,11 @@ impl Model<'_> {
         self.engine.poison(poisoned())?;
         self.engine.record_graphs(&reserves)?;
         let run = self.whole(prompt)?;
-        let held = self.engine.graphs.as_ref().context("no graphs")?.held();
-        println!("graphs by card: {held:?}");
+        let graphs = self.engine.graphs.as_ref().context("no graphs")?;
+        let ([old, new, without], held) = (graphs.ran.take(), graphs.held());
+        println!("graphs by card: {held:?}, sections as graphs from before {old}, recorded {new}, without a graph {without}");
         // A stand-in's launches are no nodes, so it keeps no graph.
-        ensure!(rehearsal() || held.iter().all(|&held| held > 0), "no graph was made");
+        ensure!(rehearsal() || (old > 0 && held.iter().all(|&held| held > 0)), "no graph has run a second time");
         if !prompt.gives_bits() { return Ok(()); }
         for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "graphs give other states before layer {boundary}"); }
         ensure!(run.logits == plain.logits, "graphs give other logits");
@@ -436,10 +439,19 @@ impl Model<'_> {
         Ok(())
     }
 
-    /// The rows from `at` on: the prompt in units, and its last 64 rows in one step.
-    fn rest(&mut self, slot: usize, at: usize, prompt: &Prompt) -> Result<Run> {
+    /// The rows from `at` on: some as decode steps, which reject a part, then the prompt in units, and its last 64 rows in one step.
+    /// The steps of 17 and of 20 rows share the bucket of 32, and so its graphs.
+    fn rest(&mut self, slot: usize, mut at: usize, prompt: &Prompt) -> Result<Run> {
         let split = prompt.tokens.len() - DECODE;
+        let (hidden, vocab) = (self.engine.cfg.hidden * 2, self.engine.cfg.vocab_size * 4);
         let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
+        for (rows, keep) in [(1, 1), (17, 5), (64, 30), (20, 3), (1, 1)] {
+            let draft = (0..rows).map(|n| if n < keep { prompt.tokens[at + n] } else { 16 + (prompt.tokens[at + n] + 1) % 4000 }).collect::<Vec<_>>();
+            let (states, logits) = self.step(slot, at, &draft, keep, false, prompt)?;
+            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(&state[..keep * hidden]); }
+            run.logits.extend_from_slice(&logits[..keep * vocab]);
+            at += keep;
+        }
         for start in (at..split).step_by(prompt.unit) {
             let rows = start..split.min(start + prompt.unit);
             let (states, _) = self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
@@ -447,12 +459,44 @@ impl Model<'_> {
         }
         let (states, logits) = self.step(slot, split, &prompt.tokens[split..], DECODE, false, prompt)?;
         for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
-        run.logits = logits;
+        run.logits.extend(logits);
         Ok(run)
     }
 
+    /// Everything that a request of `len` rows in `slot` has stored for later ones, by place: of each history page the records, index
+    /// keys and scales of its rows, and of the looped layers the window rows.
+    fn stored(&self, prefix: &Prefix<'_>, slot: usize, len: usize) -> Result<Vec<(String, Vec<u8>)>> {
+        let cache = &self.engine.gpus[0].cache;
+        let (layout, mut out) = (&cache.layout, Vec::new());
+        let mut read = |what: String, buffer: Buffer| -> Result<()> {
+            let mut bytes = vec![0; buffer.bytes];
+            self.engine.lead().stream.copy_d2h(&mut bytes, buffer)?;
+            out.push((what, bytes));
+            Ok(())
+        };
+        for (n, page) in self.pages(slot).into_iter().take(len.div_ceil(PAGE)).enumerate() {
+            let (rows, places) = (PAGE.min(len - n * PAGE), prefix.page_segments(page));
+            ensure!(places.len() == layout.banks + layout.index_banks && layout.index_banks > 0, "a page of {} places", places.len());
+            for (bank, place) in places.into_iter().enumerate() {
+                // Each key has 128 bytes, and behind the 64 keys of a page are their scales.
+                let parts = if bank < layout.banks { vec![("records", 0, rows * place.bytes / PAGE)] }
+                    else { vec![("keys", 0, rows * 128), ("scales", PAGE * 128, rows * 4)] };
+                for (what, at, bytes) in parts {
+                    read(format!("{what} of page {n}, bank {bank}"), Buffer { ptr: (place.addr as usize + at) as *mut c_void, bytes, ..cache.records() })?;
+                }
+            }
+        }
+        let record = layout.page_bytes / PAGE;
+        for (bank, position) in layout.looped.clone().flat_map(|bank| (len.saturating_sub(127)..len).map(move |position| (bank, position))) {
+            let at = self.window.slot(slot, 0, position)?.context("a window row on another card")? as usize * record;
+            read(format!("window row {position}, bank {bank}"), view(cache.bank(bank)?, at, record)?)?;
+        }
+        Ok(out)
+    }
+
     /// A request that goes on from a snapshot at row `at` of another one gets the bits of a request that computed all rows.
-    /// Before it does, the other one runs on with other text, so that its window is overwritten.
+    /// Before it does, the other one runs on with other text, so that its window is overwritten. The request that computed all
+    /// rows does so without graphs, and all others with those that there are, so a graph that kept anything of a request shows.
     fn resumed(&mut self, prompt: &Prompt, at: usize) -> Result<()> {
         let failed = |error| anyhow::anyhow!("{error}");
         let shared = Rc::new(RefCell::new(self.engine.window_pool(4)?));
@@ -469,7 +513,13 @@ impl Model<'_> {
         std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
         prefix.capture(MarkSlot(0), &Placement { slot: source, pages: self.pages(source), len: at, ..Default::default() }, at).map_err(failed)?;
         std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+        prefix.drain().map_err(failed)?;
+        self.engine.drain()?;
+        let stored = self.stored(&prefix, source, at)?;
+        let graphs = self.engine.graphs.take();
         let plain = self.rest(cold, at, prompt)?;
+        self.engine.drain()?;
+        self.engine.graphs = graphs;
         let other = Prompt::text(prompt.tokens.iter().map(|token| 16 + (token + 1) % 4000).collect());
         self.rest(source, at, &Prompt { unit: prompt.unit, ..other })?;
 
@@ -478,6 +528,7 @@ impl Model<'_> {
             let (ids, page) = (cache.layout.window_ids(), cache.layout.page_bytes);
             view(cache.records(), cache.layout.bank(bank).start + ids.start * page, ids.len() * page)
         }).collect::<Result<Vec<_>>>()?;
+        let long = prompt.tokens.len() > self.engine.cfg.index_topk;
         let mut go_on = |prompt: &Prompt, fault: Option<Fault>| -> Result<Run> {
             self.window.release(warm)?;
             // Slot `warm` has held these very rows before. Nothing of them may be left, and no window page is needed any more.
@@ -496,10 +547,24 @@ impl Model<'_> {
             prefix.restore(Some(MarkSlot(0)), &mut placement, at).map_err(failed)?;
             std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
             ensure!((placement.len, self.window.len(warm)?) == (at, at), "restored to row {} and a window at {}", placement.len, self.window.len(warm)?);
+            prefix.drain().map_err(failed)?;
+            if fault.is_none() {
+                let copied = self.stored(&prefix, warm, at)?;
+                ensure!(copied.len() == stored.len(), "{} places instead of {}", copied.len(), stored.len());
+                if let Some(((what, _), _)) = copied.iter().zip(&stored).find(|(copied, stored)| copied != stored) { anyhow::bail!("other bytes after the restore: {what}"); }
+            }
+            if fault == Some(Fault::Keys) {
+                for page in self.pages(warm).into_iter().take(at.div_ceil(PAGE)) {
+                    for part in prefix.page_segments(page).into_iter().skip(cache.layout.banks) {
+                        poison(self.engine.lead().stream.device, Buffer { ptr: part.addr as *mut c_void, bytes: part.bytes, ..cache.records() }, poisoned())?;
+                    }
+                }
+            }
             if fault == Some(Fault::Window) {
-                prefix.drain().map_err(failed)?;
                 for &part in &window { poison(self.engine.lead().stream.device, part, poisoned())?; }
             }
+            // The steps right after the snapshot have recorded the graph of a narrow table; the last step has a wide one.
+            if let Some(graphs) = &self.engine.graphs { graphs.narrow.set(fault == Some(Fault::NarrowGraph)); }
             self.rest(warm, placement.len, prompt)
         };
         let same = |run: &Run| -> Result<()> {
@@ -507,14 +572,22 @@ impl Model<'_> {
             ensure!(run.logits == plain.logits, "other logits");
             Ok(())
         };
-        let run = go_on(prompt, None)?;
-        if prompt.gives_bits() { same(&run)?; }
+        // Twice: a graph may be recorded in the first run and is there from the start in the second.
+        for _ in 0..2 {
+            let run = go_on(prompt, None)?;
+            if prompt.gives_bits() { same(&run)?; }
+        }
         // Each of these must show, or the comparison above proves nothing.
         let flat = Prompt { rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(), features: prompt.media.features.clone(),
             ..Default::default() }, unit: prompt.unit, ..Prompt::text(prompt.tokens.clone()) };
-        for (what, prompt, fault) in [("the positions of text", &flat, None), ("no copy of the first page", prompt, Some(Fault::FirstPage)), ("no window", prompt, Some(Fault::Window))] {
+        // An indexer that may select every row there is reads no key that matters.
+        let keys = long.then_some(("no index keys", prompt, Some(Fault::Keys)));
+        let wide = (pages > 32 && at + 2 * DECODE <= 32 * PAGE).then_some(("a graph of a narrower page table", prompt, Some(Fault::NarrowGraph)));
+        let flat = (!prompt.media.indices.is_empty()).then_some(("the positions of text", &flat, None));
+        for (what, prompt, fault) in flat.into_iter().chain([("no copy of the first page", prompt, Some(Fault::FirstPage)), ("no window", prompt, Some(Fault::Window))]).chain(keys).chain(wide) {
             let run = go_on(prompt, fault).with_context(|| format!("with {what}"))?;
-            ensure!(!prompt.gives_bits() || same(&run).is_err(), "with {what} everything is the same");
+            ensure!(rehearsal() || same(&run).is_err(), "with {what} everything is the same");
+            println!("  with {what}: {}", if rehearsal() { "ran" } else { "noticed" });
         }
         Ok(())
     }
@@ -557,14 +630,14 @@ impl Model<'_> {
 
 /// What a request finds that goes on from a snapshot nobody has copied completely.
 #[derive(Clone, Copy, PartialEq)]
-enum Fault { FirstPage, Window }
+enum Fault { FirstPage, Window, Keys, NarrowGraph }
 
 /// The arena of the first prefill slot.
 fn frame_wave() -> usize { 1 }
 
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB, CUTEAFD_GLM54_PROGRAMS (PROGRAMS.json), CUTEAFD_GLM54_SMALL (glm54-mini), CUTEAFD_GLM54_OUT (a folder with 3 GB free) and one CUDA GPU"]
-fn a_small_model_matches_the_reference() -> Result<()> { matches_reference("", |reference| Ok(Prompt::text(reference.tokens()?))) }
+fn a_small_model_matches_the_reference() -> Result<()> { matches_reference("", |reference| Ok(Prompt { snapshots: vec![1000, 2100], ..Prompt::text(reference.tokens()?) })) }
 
 /// The small model on one card against the reference in the subfolder `part`, for the request that `prompt` reads from it.
 pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Result<Prompt>) -> Result<()> {
@@ -614,7 +687,13 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
 fn var(key: &str) -> Result<String> { std::env::var(key).with_context(|| format!("{key} is not set")) }
 
 /// Everything runs, but on a stand-in for the cards whose kernels compute nothing.
-fn rehearsal() -> bool { std::env::var_os("CUTEAFD_GLM54_REHEARSE").is_some() }
+fn rehearsal() -> bool {
+    match std::env::var_os("CUTEAFD_GLM54_REHEARSE") {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(value) => panic!("CUTEAFD_GLM54_REHEARSE={value:?}: only 1 rehearses, and without it the test needs a card"),
+    }
+}
 
 /// What memory holds that nobody has written: large numbers in every format. The stand-in's kernels write nothing, and a zero
 /// is an expert that exists.
@@ -737,7 +816,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
         errors.push(("logits".into(), scores));
         println!("{} (all rows, worst row):", if gpus == 1 { "6-bit core against its values" } else { "two cards against one" });
         for (name, error) in &errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
-        faults.extend(errors.into_iter().filter(|(_, error)| !(error.all() < LIMIT)).map(|(name, error)| format!("{kv} KV, {name}: error {}", error.all())));
+        faults.extend(errors.into_iter().filter(|(_, error)| !error.finite() || !(error.all() < LIMIT)).map(|(name, error)| format!("{kv} KV, {name}: error {}", error.all())));
     }
     conclude(faults)
 }
@@ -747,7 +826,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
 #[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
 fn every_encoded_matrix_matches_its_values() -> Result<()> {
     const ROWS: usize = 1024;
-    /// Rows the host multiplies.
+    /// Rows the host multiplies at the start of a launch, and as many at its end.
     const CHECKED: usize = 4;
     let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
@@ -785,23 +864,25 @@ fn every_encoded_matrix_matches_its_values() -> Result<()> {
                 let input = Allocation::new(device, bytes.len(), TEST)?;
                 let output = Allocation::new(device, ROWS * n * 2, TEST)?;
                 device.run(|| library.copy_h2d(input.buffer, bytes))?;
-                let x = from_bf16(&bytes[..CHECKED * k * 2]);
-                let wanted = x.chunks_exact(k).flat_map(|x| weight.chunks_exact(k).map(move |w| w.iter().zip(x).map(|(w, x)| f64::from(*w) * f64::from(*x)).sum::<f64>() as f32)).collect::<Vec<_>>();
+                let host = |from: usize| from_bf16(&bytes[from * k * 2..(from + CHECKED) * k * 2]).chunks_exact(k).flat_map(|x| weight.chunks_exact(k).map(move |w| w.iter().zip(x).map(|(w, x)| f64::from(*w) * f64::from(*x)).sum::<f64>() as f32)).collect::<Vec<_>>();
+                let start = host(0);
                 for (step, prefill, rows) in [("prefill", true, ROWS), ("decode", false, DECODE)] {
                     // The step before and an earlier engine have had the same results in this memory.
                     poison(device, output.buffer, poisoned())?;
-                    let result = || {
+                    let end = host(rows - CHECKED);
+                    let result = || [(0, &start), (rows - CHECKED, &end)].into_iter().map(|(from, wanted)| {
                         let (mut found, mut error) = (vec![0; CHECKED * n * 2], Error::default());
-                        engine.lead().stream.copy_d2h(&mut found, view(output.buffer, 0, CHECKED * n * 2)?)?;
-                        error.add(&from_bf16(&found), &wanted, n);
-                        Ok::<_, anyhow::Error>(error)
-                    };
-                    ensure!(!(result()?.all() < LIMIT), "{matrix:?}: the result is there before the launch");
+                        engine.lead().stream.copy_d2h(&mut found, view(output.buffer, from * n * 2, CHECKED * n * 2)?)?;
+                        error.add(&from_bf16(&found), wanted, n);
+                        Ok(error)
+                    }).collect::<Result<Vec<_>>>();
+                    ensure!(result()?.iter().all(|error| !(error.all() < LIMIT)), "{matrix:?}: the result is there before the launch");
                     engine.project(layer, matrix, prefill, rows, input.buffer, output.buffer, poisoned())?;
                     engine.drain()?;
-                    let error = result()?;
-                    println!("{form}, layer {layer} {matrix:?} [{n}, {k}], {what}, {step}: {:.5} {:.5}", error.all(), error.worst);
-                    if !(error.all() < LIMIT) { faults.push(format!("{form}, layer {layer} {matrix:?}, {what}, {step}: error {}", error.all())); }
+                    for (place, error) in ["first", "last"].into_iter().zip(result()?) {
+                        println!("{form}, layer {layer} {matrix:?} [{n}, {k}], {what}, {step}, {place} rows: {:.5} {:.5}", error.all(), error.worst);
+                        if !(error.all() < LIMIT) { faults.push(format!("{form}, layer {layer} {matrix:?}, {what}, {step}, {place} rows: error {}", error.all())); }
+                    }
                 }
             }
         }
@@ -898,14 +979,21 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
         }
         println!("  {name}: {:.5} {:.5}", error.all(), error.worst);
         // The input of the first layer is only copied.
+        if !error.finite() { faults.push(format!("{name}: values that are no numbers")); }
         if *boundary == 0 && !(error.worst == 0.0) { faults.push(format!("{name}: the embedded rows differ by {}", error.worst)); }
     }
     let mut scores = Error::default();
     scores.add(&f32s(&run.logits), &reference.states("logits", 0..DECODE)?, cfg.vocab_size);
     println!("  logits: {:.5} {:.5}", scores.all(), scores.worst);
+    if !scores.finite() { faults.push("logits: values that are no numbers".into()); }
     for &at in &prompt.snapshots {
+        let graphs = |model: &Model<'_>| model.engine.graphs.as_ref().map(|graphs| graphs.ran.take()).context("no graphs");
+        graphs(&model)?;
         model.resumed(prompt, at).with_context(|| format!("from a snapshot at row {at}"))?;
+        let [old, new, without] = graphs(&model)?;
         println!("from a snapshot at row {at}: {}", if prompt.gives_bits() { "the same bits" } else { "ran, nothing compared" });
+        println!("  sections as graphs from before {old}, recorded {new}, without a graph {without}");
+        ensure!(rehearsal() || old > 0, "no graph from before the snapshot has run after it");
     }
     Ok(faults)
 }

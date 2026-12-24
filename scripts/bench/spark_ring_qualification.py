@@ -38,8 +38,6 @@ CARDS = {
               "1e7748a55ba36be8d374a001b7bc7c4829f315e17120c3bfc257ac41cdf2da89"),
     FP8: ("qwen4-35b-a3b-fp8", 1, 19873, [2048, 256, 8, 512, 40],
           "503fcf5b4fc5c8bdd3556b196ccb1c569bea02e31cb968053c74645e390fb65f"),
-    "qwen4_moe": ("qwen4-mul1-k4", 1, 19873, [2048, 256, 8, 512, 40],
-                  "d54123bed2e510fe2ae73f636acd6306166e82eda1f27dac1bb3c8b6e60b86d3"),
 }
 
 # Bind each CheckpointIdentity above to its selected release before any WIP
@@ -50,7 +48,6 @@ PINS = {
     "mimo_v2": ("XiaomiMiMo/MiMo-V2.6-Flash-MOPD", "2479e2d0029eca9a34cc7e7f55a121925f81908e", "original"),
     "step5": ("wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4", "original"),
     FP8: ("Qwen/Qwen4-35B-A3B-FP8", "96ea0a8503cae69ab63ba4710bce595e50d2998e", "original"),
-    "qwen4_moe": ("wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC", "037120cc1c8e7da51d4e30f6d0073008990ee775", "k6-compact"),
 }
 
 
@@ -92,8 +89,7 @@ def expected_links(family, case, admission):
         require(1 <= rows <= 4096, "invalid endpoint rows")
         ingress = spec["ingress"]
         require(ingress in ("bf16", "fp8_k32"), "unknown ingress")
-        if family != "qwen4_moe":
-            require(rows == ([64, 2752] if count == 2 else [2752])[i], "wrong endpoint rows")
+        require(rows == ([64, 2752] if count == 2 else [2752])[i], "wrong endpoint rows")
         require(ingress == ("bf16" if engine_family(family) == "qwen4_moe" else "fp8_k32"), "wrong endpoint ingress")
         single = family == "mimo_v2" and i == 0
         expected = dict(capacity=rows, ingress=ingress)
@@ -148,10 +144,9 @@ def verify(lines, family, case):
 
 def card(family):
     name, world, port, _, _ = CARDS[family]
-    if engine_family(family) == "qwen4_moe":
-        variant = "fp8" if family == FP8 else "exl3-k4-mc-mul1"
+    if family == FP8:
         entry = dict(name=name, family=engine_family(family), gpus=[1], sparks=["ostrich"],
-                     config=f"examples/configs/qwen4-35b-a3b-{variant}-1rtx-1spark.config",
+                     config="examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config",
                      set=dict(ADDR="0.0.0.0:8773", EXPERT_PORT=str(port), COORDINATOR_GPUS="1",
                               SPARK_COUNT="1", SPARK_0_HOST="ostrich", SPARK_0_LANE_A="10.55.0.1"))
     else:
@@ -609,7 +604,7 @@ def read_log(path, family, case):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["stage", "build", "preflight", "launch", "verify", "compare", "owners"])
-    parser.add_argument("family", choices=CARDS, help="qualification profile (qwen4_moe selects EXL3)")
+    parser.add_argument("family", choices=CARDS, help="qualification profile")
     parser.add_argument("case", nargs="?", choices=FP8_CASES)
     parser.add_argument("path", type=Path, help="fresh run directory or coordinator log for verify")
     parser.add_argument("--instance", default="codex-rings856")

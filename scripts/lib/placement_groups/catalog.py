@@ -10,6 +10,7 @@ FAMILIES = {
     "v41": ("v41", "v41_dspark"),
     "glm": ("glm", "glm2", "glm_stage", "glm2_stage", "exlr8"),
     "glmf": ("glmf", "glmf2", "glmf_stage", "glmf2_stage", "exlr8_glmf"),
+    "glm54": ("glm54", "glm54_tp2"),
     "mimo": ("mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2"),
     "qwen": ("qwen4", "qwen42", "qwen35", "qwen38", "qwen4moe"),
     "step5": ("step5", "step52"),
@@ -71,8 +72,10 @@ def local_owner(name):
     return name.split("/")[2]
 
 
-def dense_recipe(dense, families):
-    """Use the native reducer with every contributor, including non-winning prefixes."""
+def dense_recipe(dense, families, a8_decode=()):
+    """Use the native reducer with every contributor, including non-winning prefixes.
+
+    `a8_decode`: the families whose core has INT8 decode programs (`--fitq-a8-decode-families`)."""
     families = list(families)
     if len(families) != len(set(families)) or not families:
         raise ValueError("invalid dense family order")
@@ -85,12 +88,15 @@ def dense_recipe(dense, families):
         actual = [p["codebook"] for p in policies if p["shape"] == name and p.get("bits", 6) == bits]
         if actual != list(dense._codebooks(name, bits, shared)):
             raise ValueError(f"incomplete shared codebooks for {name}")
+    decode = {"row_policies": policies}
+    if a8_decode:
+        dense.add_fitq_a8_decode([], decode, families, a8_families=a8_decode)
     # This catalog is built for SM120 alone (`normalizer.split`).
     v41 = dense.v41_program_names(families, dense.V41_ARCH) if hasattr(dense, "v41_program_names") else []
     mul1 = dense.mul1_program_names(families, dense.MUL1_DECODE_ARCH) if hasattr(dense, "mul1_program_names") else []
     return {
         "architectures": families,
-        "row_policies": policies,
+        **decode,
         **({"static_row_policies": static} if static else {}),
         **({"v41_programs": v41} if v41 else {}),
         **({"mul1_programs": mul1} if mul1 else {}),

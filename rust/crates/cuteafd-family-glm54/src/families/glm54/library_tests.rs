@@ -174,3 +174,52 @@ fn every_launch_fits_the_built_library() -> Result<()> {
     }
     Ok(())
 }
+
+/// From the server's command line to the plan and the list of programs, with the files of a build and packages of the real
+/// sizes that hold no weights. `CUTEAFD_GLM54_KEEP` names an empty folder that keeps the packages and the drafter.
+#[test]
+#[ignore = "needs CUTEAFD_GLM54_PROGRAMS, the PROGRAMS.json of a build"]
+fn the_command_line_finds_its_programs_in_the_build() -> Result<()> {
+    use super::{fixture_tests::options, startup::{open, Machine, Planned}};
+    use cuteafd_loader_glm54::families::glm54::admission::Cards;
+    const GIB: u64 = 1 << 30;
+    let programs = std::env::var("CUTEAFD_GLM54_PROGRAMS")?;
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&programs)?)?;
+    let there = manifest["programs"].as_array().context("programs")?.iter().filter_map(|entry| entry["name"].as_str()).collect::<BTreeSet<_>>();
+    let temporary = tempfile::tempdir()?;
+    let root = std::env::var_os("CUTEAFD_GLM54_KEEP").map_or(temporary.path().to_path_buf(), Into::into);
+    let folder = |name: &str| -> Result<String> {
+        std::fs::create_dir(root.join(name))?;
+        Ok(root.join(name).display().to_string())
+    };
+    let (four, three, drafter) = (folder("fq4")?, folder("fq3")?, folder("drafter")?);
+    testing::write_experts(four.as_ref(), |_| "fq4");
+    testing::write_experts(three.as_ref(), |_| "fq3");
+    testing::write_drafter(drafter.as_ref());
+    let line = |package: &str, gpus: usize, sparks: usize, more: &[&str]| {
+        let peers = (0..sparks).map(|n| format!("127.0.0.1:{}", 19441 + n)).collect::<Vec<_>>().join(",");
+        let mut line = ["--snapshot", package, "--native-lib", "none", "--manifest", &programs, "--draft", &drafter, "--peers", &peers].map(String::from).to_vec();
+        if gpus == 2 { line.extend(["--split-device", "1"].map(String::from)); }
+        line.extend(more.iter().map(|option| option.to_string()));
+        options(line)
+    };
+    for (package, gpus, sparks, more) in [(&three, 1, 2, &[][..]), (&four, 1, 4, &[]), (&three, 2, 2, &[]), (&four, 2, 4, &[]),
+        (&three, 1, 2, &["--vision", "off", "--prefix-point-boundaries", "2"]), (&three, 1, 2, &["--mla-kv-cache", "i8"]),
+        (&three, 1, 2, &["--exl3-prefill", "core:exact", "--exl3-decode", "core:exact,rtx:int8"])] {
+        let args = line(package, gpus, sparks, more)?;
+        let what = format!("{gpus} RTX + {sparks} Sparks, {}, {more:?}", args.snapshot.file_name().unwrap().display());
+        let view = CheckpointView::select(&args.snapshot, CoreView::Original)?;
+        // The 170 SMs of a 5090 have programs of their own.
+        for sms in [170, 188] {
+            let (launch, prefill) = open(&args, &view, &vec![sms; gpus]).with_context(|| format!("{what}, {sms} SMs"))?;
+            let missing = launch.program_set().names.into_iter().filter(|name| !there.contains(name.as_str())).collect::<Vec<_>>();
+            ensure!(missing.is_empty(), "{what}, {sms} SMs: the build lacks {missing:?}");
+            if sms == 170 { continue; }
+            let planned = Planned::solve(&args, launch, prefill, &vec![sms; gpus], Machine { cards: Cards::Planned(vec![95 * GIB; gpus]),
+                sparks: vec![115 * GIB; sparks], host: (256 * GIB, 240 * GIB) }, Default::default()).with_context(|| what.clone())?;
+            println!("{what}: {} programs, {} expert layers on the cards, {} KV tokens, {} snapshots, {:?}", planned.launch.program_set().names.len(),
+                planned.on_cards().len(), planned.admitted.placement.pool_tokens, planned.inputs.mark_slots, planned.sizes()?);
+        }
+    }
+    Ok(())
+}

@@ -126,10 +126,10 @@ pub fn write_experts(dir: &Path, code: fn(usize) -> &'static str) {
     write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, &[], false, |_| {});
 }
 
-/// [`write`] with codes of class H, and with real ones in [`live::EXPERTS`] of `layers`. Everything else is a hole in
-/// the file and reads as zeros.
-pub fn write_live(dir: &Path, layers: &[usize]) {
-    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, live::code, layers, false, |_| {});
+/// [`write_experts`] with real codes in [`live::EXPERTS`] of `layers`. Everything else is a hole in the file and reads
+/// as zeros. [`live::reference`] belongs to [`live::code`].
+pub fn write_live(dir: &Path, layers: &[usize], code: fn(usize) -> &'static str) {
+    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, |_| false, code, layers, false, |_| {});
 }
 
 /// [`write_as`] with real codes in the encoded matrices of the core. The experts stay holes.
@@ -369,6 +369,32 @@ pub fn write_drafter(dir: &Path) {
     file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
     file.write_all(header.as_bytes()).unwrap();
     file.set_len(8 + header.len() as u64 + end).unwrap();
+}
+
+/// Scratch of `glm54_index_topk_prefill_m4096`, the most that one launch binds.
+pub const INDEX_PREFILL_SCRATCH: usize = 742_556_672;
+
+/// The scratch of the largest programs in the build of #1202, 2026-12-24.
+pub fn exported_scratch(name: &str) -> usize {
+    match name {
+        "glm54_index_topk_prefill_m4096" => INDEX_PREFILL_SCRATCH,
+        "glm54_scored_index_topk_decode_m64" => 257 << 20,
+        _ => 1 << 20,
+    }
+}
+
+/// What a plan reads besides the package: its `PROGRAMS.json` and the drafter's snapshot.
+pub struct PlannerInputs { pub programs: PathBuf, pub drafter: PathBuf }
+
+/// All that a plan reads: into `dir` a package whose experts are all in `code`, and below it the programs and the drafter.
+pub fn write_planner_inputs(dir: &Path, code: fn(usize) -> &'static str) -> PlannerInputs {
+    write_experts(dir, code);
+    let [programs, drafter] = ["programs", "drafter"].map(|name| dir.join(name));
+    for folder in [&programs, &drafter] { std::fs::create_dir(folder).unwrap(); }
+    write_drafter(&drafter);
+    let view = CheckpointView::select(dir, cuteafd_loader_placement::plan::checkpoint::CoreView::Original).unwrap();
+    let catalog = catalog::Catalog::open(&view).unwrap();
+    PlannerInputs { programs: install(&programs, &catalog.cfg, catalog.routed_programs(&view).unwrap(), exported_scratch), drafter }
 }
 
 /// The matrices of a layer that a package may encode, but for the experts.

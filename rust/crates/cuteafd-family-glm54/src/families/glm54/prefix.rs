@@ -2,7 +2,7 @@
 //! belongs to one sequence and its old rows are overwritten, so a snapshot keeps a copy of it, and a hit ends only
 //! where a snapshot was taken.
 use super::{engine::Cache, owners::Owner, window::WindowPool};
-use crate::shared::{bms_kernels::copy_open_page, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixCopies, Reader}};
+use crate::shared::{bms_kernels::copy_open_page, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixArgs, PrefixCopies, Reader, Toggle}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
 use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixFamily, ReuseRule, TailCopy}};
@@ -10,6 +10,12 @@ use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout, GlmLoopConfig, MarkLayout};
 use cuteafd_loader_io::media::rope::RopePositions;
 use std::{cell::RefCell, rc::Rc};
+
+/// A window can't be cut back to an earlier end.
+pub fn check_partial(args: &PrefixArgs) -> Result<()> {
+    ensure!(args.prefix_partial == Toggle::Off, "--prefix-partial on: a GLM-5.4 request can only go on where a snapshot has its window; set it to off");
+    Ok(())
+}
 
 /// A request's place in the cache. Its window pages are in the [`WindowPool`], by slot.
 #[derive(Debug, Clone, Default)]
@@ -35,6 +41,18 @@ impl crate::shared::qwen::scheduler::Placement for Placement {
 fn window_copies(layout: &CacheLayout, mark_pages: usize, ids: &[u32]) -> Vec<(usize, usize, usize)> {
     layout.looped.clone().enumerate().flat_map(|(n, bank)| ids.iter().enumerate().map(move |(at, &id)|
         (layout.bank(bank).start + id as usize * layout.page_bytes, (n * mark_pages + at) * layout.page_bytes, layout.page_bytes))).collect()
+}
+
+/// The records of a window that a row at `len` reads, itself left out: GPU, offset in a bank, and bytes.
+fn window_rows(layout: &CacheLayout, window: &WindowPool, slot: usize, len: usize) -> Result<Vec<(usize, usize, usize)>> {
+    let (live, record) = (window.geometry().live(len, 0), layout.page_bytes / PAGE_ROWS);
+    let pages = window.pages(slot)?.filter_map(|page| {
+        let first = page.logical * PAGE_ROWS;
+        let (start, end) = (live.start.max(first), live.end.min(first + PAGE_ROWS));
+        (start < end).then(|| (page.rank, page.id as usize * layout.page_bytes + (start - first) * record, (end - start) * record))
+    }).collect::<Vec<_>>();
+    ensure!(pages.iter().map(|page| page.2).sum::<usize>() == live.len() * record, "GLM-5.4's window of slot {slot} lacks rows before {len}");
+    Ok(pages)
 }
 
 /// The two allocations of a [`Cache`].
@@ -146,6 +164,35 @@ impl<'a> Prefix<'a> {
             unsafe { copy_open_page(&self.copies, self.readers[gpu].device.library, gpu, open.segment(), open.slot(slot)?, saved, len, capture)?; }
         }
         Ok(())
+    }
+
+    /// What the committed rows of `placement` have left in the cache, by layer: the first cycle's records, the index
+    /// keys, and of the second cycle's window the rows that the next row reads. Each part is a GPU and a buffer on it.
+    pub(super) fn rows(&self, placement: &Placement) -> Result<Vec<(String, Vec<(usize, cuteafd_ffi::CuteafdDeviceBuffer)>)>> {
+        let layout = self.cache_layout();
+        let mut parts = Vec::new();
+        for (n, (region, _, _)) in page_places(layout, 0).enumerate() {
+            let mut buffers = Vec::new();
+            for (index, &page) in placement.pages[..placement.len.div_ceil(PAGE_ROWS)].iter().enumerate() {
+                let (gpu, page) = self.place(page);
+                let (_, at, _) = page_places(layout, page).nth(n).expect("every page has all places");
+                let base = match region { Region::Records => self.caches[gpu].records(), Region::Keys => self.caches[gpu].keys() };
+                for (from, bytes) in row_parts(layout, region, (placement.len - index * PAGE_ROWS).min(PAGE_ROWS)) {
+                    buffers.push((gpu, view(base, at + from, bytes)?));
+                }
+            }
+            parts.push((match region {
+                Region::Records => format!("cycle 1 layer {n} records"),
+                Region::Keys => format!("index {} keys", n - layout.banks),
+            }, buffers));
+        }
+        let window = self.window.borrow();
+        for bank in layout.looped.clone() {
+            let buffers = window_rows(layout, &window, placement.slot, placement.len)?.into_iter()
+                .map(|(gpu, at, bytes)| Ok((gpu, view(self.caches[gpu].records(), layout.bank(bank).start + at, bytes)?))).collect::<Result<_>>()?;
+            parts.push((format!("cycle 2 layer {bank} window"), buffers));
+        }
+        Ok(parts)
     }
 
     fn range(&self, gpu: usize, (region, offset, bytes): (Region, usize, usize)) -> DeviceRange {
@@ -279,6 +326,26 @@ mod tests {
                     if Some(n) != skip { records[to..to + bytes].copy_from_slice(&mark[from..from + bytes]); }
                 }
                 assert_eq!(right(&records), expected, "length {len}");
+            }
+        }
+    }
+
+    /// What the golden check reads of a window is what the next row reads, and nothing older.
+    #[test]
+    fn a_window_is_read_without_the_rows_that_have_left_it() {
+        let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+        for gpus in [1, 2] {
+            let layout = CacheLayout::new(&cfg, gpus, 3, 2, 128).unwrap();
+            let record = layout.page_bytes / PAGE_ROWS;
+            for len in [1, 64, 127, 128, 129, 200] {
+                let mut pool = WindowPool::new(WindowPages::new(&cfg, gpus), 2, layout.window_ids().start, layout.window_pages).unwrap();
+                pool.reserve(1, 0, len).unwrap();
+                pool.commit(1, len).unwrap();
+                let found = window_rows(&layout, &pool, 1, len).unwrap().into_iter()
+                    .flat_map(|(gpu, at, bytes)| (at..at + bytes).step_by(record).map(move |at| (gpu, at))).collect::<Vec<_>>();
+                let wanted = (len.saturating_sub(127)..len).map(|position| (0..gpus).find_map(|gpu|
+                    pool.slot(1, gpu, position).unwrap().map(|row| (gpu, row as usize * record))).unwrap()).collect::<Vec<_>>();
+                assert_eq!(found, wanted, "{gpus} GPUs, length {len}");
             }
         }
     }

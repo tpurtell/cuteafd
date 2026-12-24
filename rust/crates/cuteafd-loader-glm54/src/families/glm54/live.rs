@@ -20,9 +20,22 @@ pub fn code(expert: usize) -> &'static str {
     if expert % 2 == 0 { "fq4" } else { "fq4p5" }
 }
 
-/// The largest error of a row, relative to its length, that INT8 activations may cause. Every mistake in
-/// [`Mistake`] is at least ten times as large; the CPU tests check that.
+/// The one code of the package for one card and two Sparks, which class M serves. The host has no reader for it.
+pub fn three_bits(_: usize) -> &'static str { "fq3" }
+
+/// The same matrices as [`three_bits`] in every expert with weights. The others make it a package of class H.
+pub fn three_bits_in_class_h(expert: usize) -> &'static str {
+    if EXPERTS.contains(&expert) { "fq3" } else { "fq4" }
+}
+
+/// The largest error of a row, relative to its length, that INT8 activations may cause. Measured with SparkInfer
+/// 12dfcc9d on one RTX card and on 2 and 4 Sparks: at most 0.0123, and at least 0.72 with any [`Mistake`].
 pub const LIMIT: f64 = 0.05;
+
+/// What a compressed decode reply of the Sparks may add to the sum of the BF16 replies, as [`error`] measures it.
+/// Estimates until the first run.
+pub const FP8_REPLY_LIMIT: f64 = 0.05;
+pub const NVFP4_REPLY_LIMIT: f64 = 0.2;
 
 /// Seeds of the input signs a layer's matrices of `k` inputs share, and of one matrix.
 pub(super) fn sign_seed(layer: usize, k: usize) -> u32 { (2 * layer + usize::from(k == HIDDEN)) as u32 }
