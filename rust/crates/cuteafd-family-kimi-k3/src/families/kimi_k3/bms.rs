@@ -1,7 +1,7 @@
 //! Kimi ContextSplit BMS prefill. Only the checked private native role may
 //! bind this path. Public serving remains disabled.
 mod writer;
-pub use writer::{ContextWriter, WriterInputs};
+pub use writer::{ContextWriter, WriterInputs, WriterProjection};
 use super::device::SequenceRows;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS};
@@ -53,6 +53,7 @@ pub struct ParityPrograms<'a> {
     pub gather: cuteafd_ffi::programs::BoundProgram<'a>,
     commit: cuteafd_ffi::programs::BoundProgram<'a>,
     writer: cuteafd_ffi::programs::BoundProgram<'a>,
+    split: [cuteafd_ffi::programs::BoundProgram<'a>; 2],
 }
 
 impl ParityBinding<'_> {
@@ -73,7 +74,12 @@ impl<'a> ParityPrograms<'a> {
         let names = owner.names(family, cuteafd_core::MlaBmsNames::Kv { mixed: false });
         let seals = crate::shared::bms_kernels::bind_mla(device, programs, &names, owner, 4096)?;
         let writer = format!("{family}_mla_packed_rank_norm{}_m4096", format.program_suffix());
+        let split = |stride| programs.bound(
+            &cuteafd_ffi::KimiMlaSplit::rank_program_name(sparse, stride, format),
+            &crate::shared::bms_kernels::writer_pointers(&["q_a", "kv_a", "q_a_norm", "kv_a_norm",
+                "kv_slots", "q_resid", "kv_cache", "scratch"]));
         let programs = device.run(|| Ok(Self {
+            split: [split(576)?, split(640)?],
             device, format, sparse,
             writer: programs.bound(&writer, &crate::shared::bms_kernels::writer_pointers(
                 &["qkv", "q_norm", "kv_norm", "slots", "q_resid", "cache"]))?,

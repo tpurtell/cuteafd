@@ -222,7 +222,7 @@ impl<'a> Rank<'a> {
 }
 
 fn writer_inputs(b: impl Fn(&str) -> Buffer) -> WriterInputs {
-    WriterInputs { qkv: b("qkv"), q_norm: b("q_norm"), kv_norm: b("kv_norm"),
+    WriterInputs { projection: WriterProjection::Packed(b("qkv")), q_norm: b("q_norm"), kv_norm: b("kv_norm"),
         slots: b("slots"), q_resid: b("q_resid"), gathered: b("gathered"),
         staging_slots: b("stage_slots"), before: [b("before_logical"), b("before_physical")],
         after: [b("after_logical"), b("after_physical")] }
@@ -514,6 +514,8 @@ fn private_continuation_dispatches_absolute_capture_rows_on_each_owner() -> Resu
 fn private_unit_writer_checks_live_operands_before_dispatch() -> Result<()> {
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
+    // Match native projected-core descriptors. The lifetime fixture defaults to flags=1.
+    fixture.configure_device_flags(&library, 0)?;
     for &format in MlaKvLayout::BMS {
         let plan = UnitPlan::new(format, 129, None)?;
         let device = Device { library: &library, id: 0 };
@@ -527,8 +529,24 @@ fn private_unit_writer_checks_live_operands_before_dispatch() -> Result<()> {
         let slots = Allocation::bms(device, BmsOwner::StagingSlots, 129*4, BMS_EXTENTS[3].2)?;
         let inputs = writer_inputs(|name| if name == "stage_slots" { slots.buffer } else { buffers[name].buffer });
         validate(inputs)?;
+        let scratch = Allocation::new(device, 4096*2112*2, Tag::workspace("kimi-bms-qual/split"))?;
+        for kv_stride in [576, 640] {
+            let split = |stride, kv_a, scratch| WriterInputs {
+                projection: WriterProjection::Split { q_a: buffers["qkv"].buffer, kv_a,
+                    kv_stride: stride, scratch }, ..inputs
+            };
+            let kv = view(buffers["query"].buffer, 0, 129*kv_stride*2)?;
+            validate(split(kv_stride, kv, scratch.buffer))?;
+            assert!(validate(split(608, kv, scratch.buffer)).is_err());
+            assert!(validate(split(kv_stride, Buffer { flags: 1, ..kv }, scratch.buffer)).is_err());
+            assert!(validate(split(kv_stride, Buffer { bytes: kv.bytes-1, ..kv }, scratch.buffer)).is_err());
+            assert!(validate(split(kv_stride, kv, Buffer { bytes: scratch.buffer.bytes-1, ..scratch.buffer })).is_err());
+            assert!(validate(split(kv_stride, kv, Buffer { ptr: kv.ptr, ..scratch.buffer })).is_err());
+        }
         let mut short = inputs;
-        short.qkv.bytes -= 1;
+        let mut qkv = buffers["qkv"].buffer;
+        qkv.bytes -= 1;
+        short.projection = WriterProjection::Packed(qkv);
         assert!(validate(short).is_err());
         short = inputs;
         short.gathered.bytes = 129 * format.record_bytes();

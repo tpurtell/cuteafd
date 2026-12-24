@@ -1,4 +1,4 @@
-//! Native packed rank-norm writer and shared MLA seal dispatch for parity prefill.
+//! Native packed and split rank-norm writer and shared MLA seal dispatch for parity prefill.
 use super::*;
 use std::{cell::Cell, rc::Rc};
 use crate::shared::bms_kernels::SplitPageSync;
@@ -6,10 +6,26 @@ use crate::shared::{bms_kernels::{MlaSealLayer, ProgramSealer, RankSealer, stagi
     memory::device::{Event, Stream}, prefix::view};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Scalar};
 
+/// Direct producer views. Split KV rows retain their checkpoint stride.
+#[derive(Clone, Copy)]
+pub enum WriterProjection {
+    Packed(Buffer),
+    Split { q_a: Buffer, kv_a: Buffer, kv_stride: usize, scratch: Buffer },
+}
+
+impl WriterProjection {
+    fn stride(self) -> Option<usize> {
+        match self {
+            Self::Packed(_) => None,
+            Self::Split { kv_stride, .. } => Some(kv_stride),
+        }
+    }
+}
+
 /// One rank's lane-local views. Commit tables are [logical, physical].
 #[derive(Clone, Copy)]
 pub struct WriterInputs {
-    pub qkv: Buffer,
+    pub projection: WriterProjection,
     pub q_norm: Buffer,
     pub kv_norm: Buffer,
     pub slots: Buffer,
@@ -122,7 +138,17 @@ impl ContextUnit {
         ensure!(bank.bytes == self.pool_pages_per_rank.checked_mul(stride).context("Kimi BMS pool bytes")?
             && inputs.gathered.bytes % stride == 0, "Kimi BMS layer page geometry");
         let gathered = self.rows.end.div_ceil(PAGE).checked_mul(stride).context("Kimi BMS gathered extent")?;
-        for (buffer, bytes) in [(inputs.qkv, rows*2112*2), (inputs.q_norm, 1536*2), (inputs.kv_norm, 512*2),
+        match inputs.projection {
+            WriterProjection::Packed(qkv) => check(device, qkv, rows*2112*2)?,
+            WriterProjection::Split { q_a, kv_a, kv_stride, scratch } => {
+                cuteafd_ffi::KimiMlaRankBatch {
+                    rows, cache_pages: inputs.gathered.bytes / stride, q_a, kv_a, scratch,
+                    q_norm: inputs.q_norm, kv_norm: inputs.kv_norm, slots: inputs.slots,
+                    q_resid: inputs.q_resid, cache: inputs.gathered,
+                }.validate_bms(kv_stride, self.format)?;
+            }
+        }
+        for (buffer, bytes) in [(inputs.q_norm, 1536*2), (inputs.kv_norm, 512*2),
             (inputs.slots, rows*8), (inputs.q_resid, rows*1536*2), (inputs.gathered, gathered),
             (inputs.staging_slots, rows*4)] {
             check(device, buffer, bytes)?;
@@ -164,6 +190,8 @@ impl ContextUnit {
         published: &mut [Event<'a>; 2], mut attend: impl FnMut(usize) -> Result<()>) -> Result<()> {
         let validate = |r: usize| self.check_writer(r, writers[r], streams[r], layer, inputs[r]);
         let layers = [validate(0)?, validate(1)?];
+        ensure!(inputs[0].projection.stride() == inputs[1].projection.stride(),
+            "Kimi BMS producer layout differs between ranks");
         let banks = layers.map(|(_, target)| target.bank);
         let gathered = inputs.map(|input| input.gathered);
         ensure!(writers[0].programs.sparse == writers[1].programs.sparse, "Kimi BMS writer family differs between ranks");
@@ -179,12 +207,22 @@ impl ContextUnit {
             let (ordinal, target) = layers[r];
             let (w, i, stream) = (writers[r], inputs[r], streams[r]);
             let [stage, launch] = writer_scalars(w.staging, true)?;
-            let ptrs = [i.qkv.ptr, i.q_norm.ptr, i.kv_norm.ptr, i.slots.ptr, i.q_resid.ptr, i.gathered.ptr,
-                target.staging, i.staging_slots.ptr, w.launch.ptr];
-            // SAFETY: both ranks' extents checked above. Immutable slot and
-            // commit tables and gathered history are the caller's contract.
-            stream.device.run(|| unsafe { w.programs.writer.launch(&ptrs,
-                &[Scalar::I32(i32::try_from(self.rows.len())?), stage, launch], stream.raw) })?;
+            let scalars = [Scalar::I32(i32::try_from(self.rows.len())?), stage, launch];
+            // SAFETY: both ranks' extents and split strides checked above.
+            // Caller retains non-aliasing staging, metadata and projection
+            // buffers until completion, including the split pack scratch.
+            stream.device.run(|| unsafe {
+                match i.projection {
+                    WriterProjection::Packed(qkv) => w.programs.writer.launch(
+                        &[qkv.ptr, i.q_norm.ptr, i.kv_norm.ptr, i.slots.ptr, i.q_resid.ptr, i.gathered.ptr,
+                            target.staging, i.staging_slots.ptr, w.launch.ptr], &scalars, stream.raw),
+                    WriterProjection::Split { q_a, kv_a, kv_stride, scratch } =>
+                        w.programs.split[usize::from(kv_stride == 640)].launch(
+                            &[q_a.ptr, kv_a.ptr, i.q_norm.ptr, i.kv_norm.ptr, i.slots.ptr,
+                                i.q_resid.ptr, i.gathered.ptr, scratch.ptr, target.staging,
+                                i.staging_slots.ptr, w.launch.ptr], &scalars, stream.raw),
+                }
+            })?;
             unsafe { w.programs.commit(stream, i.gathered, target.bank, i.before[0], i.before[1],
                 &self.ranks[r].commit_before)?; }
             if !self.before.is_empty() {
