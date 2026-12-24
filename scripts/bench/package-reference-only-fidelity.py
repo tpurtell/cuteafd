@@ -68,7 +68,7 @@ def validate_source_pins(pins, expected=None):
                 raise ValueError('source pin identity differs: ' + path)
             return
         if not (re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', value)
-                or re.fullmatch(r'\d+\.\d+\.\d+', value)
+                or re.fullmatch(r'\d+\.\d+\.\d+(\.dev\d+)?', value)
                 or path.rsplit('.', 1)[-1] == 'checkpoint'
                 and re.fullmatch(r'[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*', value)):
             raise ValueError('invalid source pin leaf: ' + path)
@@ -336,6 +336,7 @@ ROOT_PRECISIONS = [
     (hy4_root, 'BF16 checkpoint (F32 computation; native Engram FP8 round-trip)'),
     (hy4_full_root, 'BF16 checkpoint (F32 computation)'),
     (ernie55_flash_root, 'BF16 checkpoint (F32 computation)'),
+    (lambda: golden_root('glm54'), 'BF16 checkpoint (F32 computation)'),
     (lambda: golden_root('mistral_large4'), 'official FP8 block-128 (no vendor BF16 master), computed in F32'),
     (ling3_root, LING3_PRECISION),
 ]

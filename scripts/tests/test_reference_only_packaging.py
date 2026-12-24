@@ -402,7 +402,8 @@ def test_source_pin_trees_accept_flat_and_nested_and_fail_closed():
                     dict(nested, unknown=['a' * 40]), dict(nested, unknown=7)):
         with pytest.raises(ValueError, match='source pin'):
             packager.validate_source_pins(changed, nested)
-    for value in ('arbitrary descriptive text', [], 1, None):
+    assert packager.validate_source_pins(dict(flat, transformers='5.28.0.dev0'))
+    for value in ('arbitrary descriptive text', '5.28.0.dev', '5.28.0.dev0+local', '5.28.0-dirty', [], 1, None):
         with pytest.raises(ValueError, match='source pin'):
             packager.validate_source_pins({'unknown': value})
 
@@ -526,7 +527,7 @@ def test_reference_role_metrics_without_generated_rows():
     assert 'n/a (no rows)' in packager.reference_role_note(metrics)
 
 
-@pytest.mark.parametrize('family,fragment', [('muse_spark', 'BF16'), ('mistral_large4', 'FP8')])
+@pytest.mark.parametrize('family,fragment', [('muse_spark', 'BF16'), ('glm54', 'BF16'), ('mistral_large4', 'FP8')])
 def test_family_golden_roots_map_to_their_precision(family, fragment):
     root = packager.golden_root(family)
     assert fragment in packager.reference_precision(dict(root_arithmetic=root), dict())
