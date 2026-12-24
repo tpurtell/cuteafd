@@ -4,15 +4,13 @@
 from [Qwen 3.8 Flash Next](qwen4.md), although both use the shared Qwen
 engine and scheduler.
 
-Release images serve it through `./run.sh` on one or two RTX, alone or with Sparks that hold the routed
-experts:
+The official `Qwen/Qwen4-35B-A3B-FP8` release uses a BF16 core and native FP8
+experts (W8A8). It runs on one or two RTX GPUs, alone or with Sparks that hold
+the routed experts. Without Sparks, DFlash2 drafts by default.
 
-- `Qwen/Qwen4-35B-A3B-FP8`, the official release: BF16 core, native FP8 experts (W8A8), DFlash2 drafts by
-  default without Sparks;
-- MUL1-K4 multi-core quant with four core views (`original`, `k8-compact`,
-  `k6-compact`, `fp8-compact`). (`wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC`
-  retired 2026-12-20, #1033, #1030, Ask #327: 2048-wide input rotation;
-  CuteAFD runs 128-wide FITQ input rotations only.)
+The [FITQ 2.0 K3-cal-v5 example](../../examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config)
+pins `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5` for qualification on
+one RTX with local experts. Use a build with the FITQ 2.0 programs.
 
 MCG K4 and MCG or MUL1 K2/K3 checkpoints need a `./wip.sh` build with the corresponding expert package.
 
@@ -106,14 +104,10 @@ adds is not known.
 
 The README shows quality and speed of the release cards.
 
-**Release card matrix (#327, #719, #735, #875, #1008):** 1× RTX and 2× RTX, both with zero Sparks,
-across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and `CORE_VIEW=k6-compact`
-multi-core EXL3 (`MUL1-K4-MC`; `FITQp-K4-MC` retired 2026-12-20, #1033). Both the
-4-view `1× RTX` multi-core comparison on `MUL1-K4-MC` (#1008) and the one-time v9
-RTX-vs-Spark expert quality comparison (`1× RTX` local vs `1× RTX + 1 Spark`,
-`RTX_EXPERT_LAYERS=0`, #735) are retired from the current matrix; all four
-`CORE_VIEW`s, `1× RTX + 1 Spark` serving support, starting configs, and
-archived v9.0.0 reports remain.
+The current cards cover official FP8 on one and two RTX GPUs with zero Sparks.
+The v9 MUL1 and FITQp cards are historical. MUL1 still supports all four core
+views and Spark experts. The retired FITQp checkpoint used 2048-wide input
+rotations, while the engine supports 128-wide FITQ input rotations.
 The [min](../../examples/configs/qwen4-35b-a3b-fp8-min.config) and
 [max](../../examples/configs/qwen4-35b-a3b-fp8-max.config) configurations
 are the release configurations for FP8. Their first release-smoke cards (dev
@@ -186,10 +180,7 @@ Routed experts are uniform K4 EXL3 (MUL1 or FITQ codebook); the BF16
 core serves at `CORE_VIEW=original`. The routed packages are
 `exl3-qwen4moe-k45-mul1` and `exl3-qwen4moe-k4q4k6-fitq`, and `exl3-qwen4moe-k45` for MCG
 (BF16-input RTX exports; FITQ adds the `m<capacity>-a8` prefill siblings that
-`EXL3_PREFILL=auto`, the default, selects). The min and max layouts use 1 RTX and 2 RTX respectively
-with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
-([MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config)).
+`EXL3_PREFILL=auto`, the default, selects).
 The `original` view keeps the MTP module in source BF16, its routed experts as two
 fused stacks (`mtp.layers.0.mlp.experts.gate_up_proj` and `down_proj`), which have
 no engine path: native MTP is refused by name, so use the default external
@@ -224,16 +215,9 @@ and 3 Sparks is refused by name. The `QwenMoe` contract prices every Spark
 rank's packed EXL3 weight arena over the routed suffix, arena driver overhead,
 load-phase mount/push staging, SM121 decode/prefill execution owners (including
 A8 siblings under `EXL3_PREFILL=auto`), and RDMA/exchange transport, reconciling
-1-to-1 against runtime `SparkAdmission`. The configs put every routed layer on the
-Sparks (`RTX_EXPERT_LAYERS=0`), since the experts fit one RTX and automatic
-onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k6-compact`, from the
-retired one-time v9 RTX-vs-Spark comparison; serving support remains:
-[MUL1-K4](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config)),
-1 RTX + 2 Sparks (`original`:
-[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-2spark.config))
-and 2 RTX + 4 Sparks (`original`:
-[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-2rtx-4spark.config)).
-Speculation is off there: native MTP has no EXL3 experts yet and the external
+1-to-1 against runtime `SparkAdmission`. The retired Spark comparisons set
+`RTX_EXPERT_LAYERS=0` to force all experts onto Sparks and disabled speculation.
+Native MTP has no EXL3 experts yet and the external
 DFlash2 drafter has not been measured with EXL3 experts on Sparks. 1 RTX + 1 Spark (TP1, width
 512) matches 1 RTX local 10/10 byte-exact on greedy C1 prompts and identically on
 standard-v2 generated-row fidelity (#691, measured on an MCG K4 quant). Multi-rank

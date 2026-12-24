@@ -103,8 +103,9 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
     to `auto` -> `exact` (16-bit decode with bucketed `*_live` decode graphs)
     with opt-in `EXL3_DECODE=int8` / `core:int8` (`#1111`/`#1147` prequant input step
     `trellis_input_k*_fitq_q4k6_a8_decode[_live]` + core
-    `trellis_glimmer_*_fitq_q4k6_a8_decode[_live]`, built opt-in by adding `glimmer`
-    to `CUTEAFD_FITQ_A8_DECODE` / `CUTEAFD_WIP_FITQ_A8_DECODE`,
+    `trellis_glimmer_*_fitq_q4k6_a8_decode[_live]`, exported by default on SM120
+    coordinator builds with `glimmer` in `CUTEAFD_FITQ_A8_DECODE` /
+    `CUTEAFD_WIP_FITQ_A8_DECODE` and `CUTEAFD_LIVE_ROW_FAMILIES`, `#1221`,
     `A8D_MAX_ROWS=64` per launch tiled in exact 64-row stripes up to
     `DECODE_ROWS=128` on bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs
     when `*_live` twins are exported, failing closed on `on` and dropping `auto`
