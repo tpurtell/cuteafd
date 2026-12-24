@@ -306,6 +306,49 @@ impl<'a> TokenEmbedding<'a> {
             row_fp8: None, host_landing }, result))
     }
 
+    /// Bind a committed BF16 device table. Keep the shard handle for explicit
+    /// host row lookups, without reading or uploading the table at startup.
+    pub fn committed_bf16(source: EmbedSource, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
+        let bytes = source.vocab.checked_mul(source.hidden).and_then(|n| n.checked_mul(2))
+            .context("embedding extent overflow")?;
+        ensure!(bytes > 0 && owner.buffer.bytes == bytes && !owner.buffer.ptr.is_null()
+            && owner.buffer.device_id == owner.device.id, "invalid committed embedding");
+        let file = std::fs::File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
+        Ok(Self { library: owner.device.library, vocab: source.vocab, hidden: source.hidden,
+            rows: TableRows::Shard { source, file }, table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)),
+            row_fp8: None, host_landing: None })
+    }
+
+    /// Bind an embedding already staged into a target arena. Keep checkpoint
+    /// rows for host gathers without uploading the device table a second time.
+    pub fn mounted_fitq2(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        [vocab, hidden]: [usize; 2], staged: crate::shared::fitq2_staging::StagedView<'a>) -> Result<Self> {
+        let (name, owner) = (staged.name.as_str(), staged.owner);
+        use cuteafd_loader_io::formats::fitq2::Kind;
+        let manifest = view.fitq2().context("missing FITQ embedding manifest")?;
+        let record = manifest.records.get(name).with_context(|| format!("missing {name}"))?;
+        ensure!(record.shape == [vocab, hidden] && vocab > 0 && hidden > 0
+            && vocab.checked_mul(hidden).and_then(|n| n.checked_mul(2)) == Some(owner.buffer.bytes),
+            "{name}: mounted FITQ embedding shape or extent mismatch");
+        let rows = match record.kind {
+            Kind::Exact => {
+                let meta = record.parts.get("data").context("missing FITQ embedding data")?;
+                let source = EmbedSource::new(view.snapshot(), &record.shard, meta, hidden)?;
+                ensure!(source.vocab == vocab, "{name}: embedding vocabulary mismatch");
+                TableRows::Shard { file: std::fs::File::open(&source.path)?, source }
+            }
+            Kind::Int8Row => {
+                let rows = Bf16Rows::open(view.snapshot(), manifest, name)?;
+                ensure!(rows.row_step() == 1 && rows.shape() == [vocab, hidden],
+                    "{name}: incompatible FITQ embedding rows");
+                TableRows::Decoded(rows)
+            }
+            _ => anyhow::bail!("{name}: unsupported FITQ embedding storage"),
+        };
+        Ok(Self { library: owner.device.library, vocab, hidden, rows,
+            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
+    }
+
     /// Decode a FITQ 2.0 `int8row` table to BF16 into `owner`, on the owner's device.
     pub fn decoded(rows: Bf16Rows, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("embedding");

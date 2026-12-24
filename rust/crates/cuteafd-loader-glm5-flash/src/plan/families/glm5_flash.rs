@@ -438,9 +438,28 @@ fn glm_flash_vision_shape(stem: &str) -> Option<Vec<usize>> {
         (tensor.strip_suffix(".weight") == Some(name)).then_some(shape))
 }
 
+/// Index the BF16 tower by logical name, retaining the physical shard and
+/// tensor key for the vision reader. FITQ role filters see only physical keys.
+pub fn glm_flash_vision_headers(checkpoint: &Checkpoint)
+    -> Result<std::collections::BTreeMap<&str, (&str, &cuteafd_loader_io::SafetensorsTensorMetadata)>, String> {
+    if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
+        return manifest.records.iter().filter(|(name, _)| name.starts_with("model.visual."))
+            .map(|(name, record)| {
+                if record.kind != cuteafd_loader_io::formats::fitq2::Kind::Exact {
+                    return Err(format!("{name} needs an exact BF16 tower tensor"));
+                }
+                let data = record.parts.get("data").ok_or_else(|| format!("{name} missing exact data"))?;
+                Ok((name.as_str(), (record.shard.as_str(), data)))
+            }).collect();
+    }
+    Ok(checkpoint.tensors.iter().filter(|t| t.meta.name.starts_with("model.visual."))
+        .map(|t| (t.meta.name.as_str(), (t.shard.as_str(), &t.meta))).collect())
+}
+
 pub fn glm_flash_vision_resident_weights(checkpoint: &Checkpoint) -> Result<u64, String> {
-    GLM_FLASH.validate(&checkpoint.config)
-        .and_then(|()| GLM_FLASH.resident_regions(checkpoint.tensors.iter().map(|t| &t.meta)))
+    GLM_FLASH.validate(&checkpoint.config).map_err(|error| error.to_string())?;
+    let tensors = glm_flash_vision_headers(checkpoint)?;
+    GLM_FLASH.resident_regions(tensors.iter().map(|(&name, &(_, meta))| (name, meta)))
         .map(|regions| regions.iter().map(|(_, bytes)| *bytes as u64).sum())
         .map_err(|error| error.to_string())
 }

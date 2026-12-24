@@ -251,7 +251,29 @@ fn extract_rtx_layer_ids(
     Ok(mapped_layers)
 }
 
+pub(crate) fn target_tag() -> cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> {
+    cuteafd_core::memory_layout::ArenaTag::experts("experts/rtx-onboard")
+}
+
 impl<'a> Exl3Tp2Weights<'a> {
+    /// Consume a committed TP2 target owner through the same checks as a mounted rank.
+    pub fn adopt_fitq2(
+        device: Device<'a>,
+        geometry: ExpertGeometry,
+        view: &CheckpointView,
+        preflight: &RtxRoutedPreflight,
+        layers: &[(usize, RoutedLayerStaging)],
+        owner: crate::shared::memory::weight_arena::ReadyArena<'a>,
+    ) -> Result<Self> {
+        ensure!(layers.iter().map(|(id, _)| *id).eq(preflight.layer_ids.iter().copied())
+            && owner.allocation_buffer().bytes == preflight.arena_bytes,
+            "FITQ committed layers or extent differ from preflight");
+        let plans = layers.iter().map(|(id, p)| (V41Exl3Layer::Backbone(*id), p.clone())).collect();
+        let shard = RtxShard::Tp2 { rank: u8::try_from(preflight.rank)? };
+        Self::load_fitq2_tagged(device, geometry, view, &preflight.package, shard, plans,
+            preflight.workspace, preflight.required_budget_bytes, target_tag(), Some(owner))
+    }
+
     /// Load a selected RTX rank (`Whole` or `Tp2 { rank }`) directly from preplanned
     /// `#1061` FITQ 2.0 [`RoutedLayerStaging`] descriptors into one admitted rank-wide
     /// `DeviceWeightArena` (zero legacy `Exl3Catalog`, zero repacking).
@@ -271,7 +293,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         budget: usize,
     ) -> Result<Self> {
         Self::load_fitq2_tagged(device, geometry, view, package, shard, plans, workspace, budget,
-            cuteafd_core::memory_layout::ArenaTag::experts("experts/rtx-onboard"))
+            target_tag(), None)
     }
 
     /// A separately retired, full-width draft stage. Keep the target loader's
@@ -289,7 +311,7 @@ impl<'a> Exl3Tp2Weights<'a> {
     ) -> Result<Self> {
         Self::load_fitq2_tagged(device, geometry, view, package, RtxShard::Whole,
             vec![(V41Exl3Layer::Dspark(stage), plan)], workspace, budget,
-            cuteafd_core::memory_layout::ArenaTag::drafter_weights("experts/rtx-draft"))
+            cuteafd_core::memory_layout::ArenaTag::drafter_weights("experts/rtx-draft"), None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -303,6 +325,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         workspace: RtxWorkspace,
         budget: usize,
         tag: cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
+        committed: Option<crate::shared::memory::weight_arena::ReadyArena<'a>>,
     ) -> Result<Self> {
         let RtxWorkspace { rows: max_rows, policy, requests } = workspace;
         check_activation_blocks(view, policy)?;
@@ -372,7 +395,7 @@ impl<'a> Exl3Tp2Weights<'a> {
             )?;
         }
         let weights = device.own(|| {
-            Ok(Rc::new(staging::mount_fitq2_layers_with_tag(
+            Ok(Rc::new(staging::load_fitq2_layers(
                 device,
                 view,
                 "fitq2",
@@ -380,6 +403,7 @@ impl<'a> Exl3Tp2Weights<'a> {
                 staged,
                 workspace_bytes,
                 budget,
+                committed,
             )?))
         })?;
         Ok(Self {
@@ -403,6 +427,26 @@ impl<'a> Exl3Tp2Weights<'a> {
 #[doc(hidden)]
 pub mod fixture {
     use super::*;
+    pub fn write_rtx_decode(root: &Path) -> Result<()> {
+        let base: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("m1/v41_exl3.json"))?)?;
+        for cap in [1u64, 16, 64] {
+            let mut doc = base.clone();
+            doc["capacity"] = cap.into();
+            for name in ["fc2", "output"] {
+                doc["buffers"][name]["bytes"] =
+                    (base["buffers"][name]["bytes"].as_u64().unwrap() * cap).into();
+            }
+            doc["activations"] = "a8".into();
+            doc["a8_decode"] = true.into();
+            doc.as_object_mut().unwrap().remove("route_block");
+            let dir = root.join(format!("m{cap}-a8-decode"));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
+        }
+        Ok(())
+    }
+
     pub fn write_rtx_package(
         root: &Path,
         geometry: ExpertGeometry,
@@ -986,22 +1030,7 @@ mod tests {
             let tmp = tempfile::tempdir()?;
             write_rtx_package(tmp.path(), geom, tp, bits, order, [12, 0], "fp32", false)?;
             assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, int8, order).is_err());
-            let base: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(tmp.path().join("m1/v41_exl3.json"))?)?;
-            for cap in [1u64, 16, 64] {
-                let mut doc = base.clone();
-                doc["capacity"] = cap.into();
-                for name in ["fc2", "output"] {
-                    doc["buffers"][name]["bytes"] =
-                        (base["buffers"][name]["bytes"].as_u64().unwrap() * cap).into();
-                }
-                doc["activations"] = "a8".into();
-                doc["a8_decode"] = true.into();
-                doc.as_object_mut().unwrap().remove("route_block");
-                let dir = tmp.path().join(format!("m{cap}-a8-decode"));
-                std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
-            }
+            fixture::write_rtx_decode(tmp.path())?;
             let exact_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, Policy::Exact, order)?;
             let int8_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, int8, order)?;
             assert_eq!(int8_64[1], exact_64[1]);

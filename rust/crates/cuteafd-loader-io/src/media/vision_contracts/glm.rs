@@ -76,11 +76,12 @@ impl GlmTower {
         tensors
     }
 
-    /// Resident bytes per tensor: BF16 matrices, vectors widened to FP32, then the rotary table.
-    pub fn resident_regions<'a>(&self, source: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>)
+    /// Resident bytes per tensor: BF16 matrices, vectors widened to FP32, then the rotary table. `source` holds the
+    /// tensors by their logical name, which a FITQ 2.0 manifest may store under another one.
+    pub fn resident_regions<'a>(&self, source: impl IntoIterator<Item = (&'a str, &'a SafetensorsTensorMetadata)>)
         -> Result<Vec<(String, usize)>> {
         let source: BTreeMap<_, _> = source.into_iter()
-            .filter_map(|meta| meta.name.strip_prefix("model.visual.").map(|name| (name, meta))).collect();
+            .filter_map(|(name, meta)| name.strip_prefix("model.visual.").map(|name| (name, meta))).collect();
         let expected = self.tensors();
         ensure!(source.len() == expected.len(), "GLM resident tower needs {} tensors, found {}", expected.len(), source.len());
         let mut regions = Vec::with_capacity(expected.len() + 1);

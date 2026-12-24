@@ -76,7 +76,7 @@ pub fn code_menu_mask(markers: &[usize]) -> Result<u32> {
 }
 
 /// A width class of the slot kernels (nested menus in width order).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SlotClass {
     /// fq0p5 ..= fq2p5 (tiles of 20 words or fewer).
     L,

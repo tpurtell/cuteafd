@@ -108,10 +108,16 @@ impl ScalePlan {
     }
     pub fn destination<'a>(&self, device: super::device::Device<'a>, layout: ArenaLayout,
         expected: super::weight_arena::ExpectedCoverage) -> Result<StagedArena<'a>> {
+        self.destination_tagged(device, layout, expected, ArenaTag::experts("experts/spark-native"))
+    }
+
+    pub(crate) fn destination_tagged<'a>(&self, device: super::device::Device<'a>, layout: ArenaLayout,
+        expected: super::weight_arena::ExpectedCoverage,
+        tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>) -> Result<StagedArena<'a>> {
         use crate::shared::experts::rtx::dense::{DenseArena, Job, RankLayout, Step};
         let base = self.base(&layout);
         let (resident_expected, staged_expected) = expected.split_at(base)?;
-        let resident = super::weight_arena::LoadingArena::new(device, layout, resident_expected, ArenaTag::experts("experts/spark-native"))?;
+        let resident = super::weight_arena::LoadingArena::new(device, layout, resident_expected, tag)?;
         let staged = if self.steps.is_empty() { None } else {
             let mut steps = Vec::new();
             for (_, template) in &self.steps {

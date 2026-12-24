@@ -85,6 +85,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
         native_spark_roles: NativeSparkRoles::None,
         bf16_ingress: false,
         ergo_replies: None,
+        fitq_slot_class: None,
         encoder,
         audio_encoder,
     };
@@ -128,6 +129,8 @@ pub struct NativeExpertServiceConfig {
     /// Ergo's per-phase reply wires, resolved once from the forwarded keys when the worker
     /// opens its checkpoint (`ErgoPartialPolicy::resolve`); `None` for every other family.
     ergo_replies: Option<cuteafd_loader_ergo::families::ergo::replies::ErgoPhases>,
+    /// The FITQ 2.0 slot class the coordinator chose; `None`: the one the checkpoint needs.
+    fitq_slot_class: Option<cuteafd_loader_io::formats::fitq2::slots::SlotClass>,
 }
 
 /// The native Spark TP role family a checkpoint's experts select.
@@ -496,6 +499,20 @@ impl Fitq2SparkSource {
         }
     }
 
+    /// Take the slot class the coordinator chose for every rank. This rank runs that one or none.
+    fn admit_slot_class(&self, config: &mut NativeExpertServiceConfig,
+        class: Option<cuteafd_loader_io::formats::fitq2::slots::SlotClass>) -> Result<()> {
+        config.fitq_slot_class = class;
+        let Some(class) = class else { return Ok(()) };
+        ensure!(self.abi == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots
+            && self.tiers.iter().all(|code| class.menu().contains(code)),
+            "FITQ 2.0 slot class {}, which the coordinator chose, does not decode this checkpoint", class.name());
+        let directory = self.package_directory(config)?;
+        ensure!(directory.is_dir(), "the coordinator runs the experts with FITQ 2.0 slot class {}, and this Spark's build \
+            has no such programs: {} is missing", class.name(), directory.display());
+        Ok(())
+    }
+
     /// Resolve this rank's local SM121 FITQ 2.0 package layout directory (`tp{world}-rank{rank}`).
     pub(super) fn package_directory(&self, config: &NativeExpertServiceConfig) -> Result<PathBuf> {
         if let Some(dir) = &config.exl3_aot_dir {
@@ -509,7 +526,7 @@ impl Fitq2SparkSource {
         })?;
         let pkg = crate::shared::experts::exl3::package_name_for(
             pkg_family,
-            &self.tiers,
+            config.fitq_slot_class.map_or(&self.tiers, |class| class.menu()),
             cuteafd_loader_io::Exl3Codebook::FitqF32,
         );
         let layout = format!("tp{}-rank{}", config.world, config.rank);
@@ -838,6 +855,7 @@ impl Experts {
                     config.world == world.topology().world_size() && config.rank < config.world,
                     "Spark worker rank/world differs from its declared topology"
                 );
+                source.admit_slot_class(config, selection.fitq_slot_class())?;
                 ensure!(
                     config.exlr8_manifest.is_none()
                         && config.exlr8_prefill_activations
@@ -1538,6 +1556,7 @@ mod tests {
             native_spark_roles: NativeSparkRoles::None,
             bf16_ingress: false,
             ergo_replies: None,
+            fitq_slot_class: None,
             encoder: None,
             audio_encoder: None,
         }
@@ -2934,6 +2953,7 @@ mod fitq2_service_tests {
             native_spark_roles: NativeSparkRoles::None,
             bf16_ingress: true,
             ergo_replies: None,
+            fitq_slot_class: None,
         })
     }
 
@@ -3758,6 +3778,75 @@ mod fitq2_service_tests {
                 assert!(src.validate_package_and_tile_order(&cfg, bad_n64.path()).is_err());
             }
         }
+        Ok(())
+    }
+
+    /// The coordinator chooses the slot class once. Builds that hold other classes make a Spark run that one or refuse,
+    /// never choose for itself.
+    #[test]
+    fn a_hy4_flash_spark_runs_the_coordinators_slot_class_or_refuses() -> Result<()> {
+        use cuteafd_core::SparkReplyFormat;
+        use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{self, RoutedBank, RoutedRequest}, Catalog};
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass::{self, H, L, X}, SlotPrograms};
+        use cuteafd_loader_placement::{formats::fitq2::Fitq2RoutedPrograms, plan::fitq_prefill::Request};
+        use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
+
+        let geometry = ExpertGeometry::HY4_FLASH;
+        let dir = tempfile::tempdir()?;
+        // These codes need class H.
+        fixture::write_with(dir.path(), |name| {
+            let (_, tail) = name.split_once(".mlp.experts.")?;
+            Some(["fq3", "fq4", "fq4p5"][tail.split('.').next()?.parse::<usize>().ok()? % 3])
+        }, |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Catalog::open(&view)?;
+        let of = |class| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false });
+        let build = |name: &str, classes: &[SlotClass], cards: &[usize], sparks: &[usize]| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            for &class in classes { fixture::write_programs(&root, of(class), cards, sparks); }
+            root
+        };
+        let executions = admit_family("hy4_flash", &SparkBackend::Exl3(Exl3RowPolicy::for_geometry(geometry)).exports(),
+            Some(64), 4096, 1)?;
+        let model = ModelAdmission::for_clients(geometry,
+            SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
+            cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, executions)?;
+        let admit = |spark: &std::path::Path, class: Option<SlotClass>| -> Result<PathBuf> {
+            let mut config = test_service_config(dir.path().to_path_buf(), spark.join("lib.so"), None, 2, 1)?;
+            config.capacity = 4096;
+            config.bf16_ingress = false;
+            let experts = Experts::open(&config, &view, "hy4_flash")?;
+            let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+            let identity = WorkerIdentity::from_view_programs(&view, geometry, config.spark_world()?, None, None)?;
+            let mut selection = WorkerSelection::new(identity, &[1, 13])?.with_model(model.clone())?.with_fitq_prefill(Policy::Int8);
+            if let Some(class) = class { selection = selection.with_fitq_slot_class(class); }
+            experts.admit_selection(&mut config, &selection)?;
+            source.package_directory(&config)
+        };
+        let sparks = [(build("spark-h", &[H], &[], &[2]), vec![H]), (build("spark-x", &[X], &[], &[2]), vec![X]),
+            (build("spark-hx", &[H, X], &[], &[2]), vec![H, X])];
+        for (name, installed, chosen) in [("h", &[H][..], H), ("x", &[X], X), ("hx", &[H, X], H)] {
+            let coordinator = build(name, installed, &[1], &[]);
+            let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &coordinator.join("PROGRAMS.json"), cards: 1,
+                sparks: 2, rows: 4096, decode_rows: 64, prefill: Request::Auto, decode: Policy::Exact,
+                prefill_reply: SparkReplyFormat::Bf16 })?;
+            assert_eq!((bank.routed, bank.sparks_installed), (of(chosen), false));
+            for (spark, holds) in &sparks {
+                let admitted = admit(spark, Some(chosen));
+                if holds.contains(&chosen) {
+                    assert_eq!(admitted?, spark.join("exl3").join(routed::package_name(of(chosen))).join("tp2-rank1"));
+                } else {
+                    let error = format!("{:#}", admitted.unwrap_err());
+                    assert!(error.contains(&format!("slot class {}", chosen.name())) && error.contains("tp2-rank1 is missing"), "{error}");
+                }
+            }
+        }
+        // A class that doesn't decode the checkpoint is refused even where it is installed.
+        let narrow = build("spark-l", &[L], &[], &[2]);
+        assert!(format!("{:#}", admit(&narrow, Some(L)).unwrap_err()).contains("slot class L, which the coordinator chose"));
+        // Without a choice it is the class the codes need.
+        assert_eq!(admit(&sparks[2].0, None)?, sparks[2].0.join("exl3").join(routed::package_name(of(H))).join("tp2-rank1"));
         Ok(())
     }
 
