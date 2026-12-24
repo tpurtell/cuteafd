@@ -9682,19 +9682,6 @@ mod tests {
         let pkg_dir = hub(home.path(), "local/Hy4-flash-FITQ", pkg_rev);
         let eng_dir = hub(home.path(), "local/Hy4-flash-EXL3-MC", eng_rev);
         package(&pkg_dir, Vit::Encoded);
-        let base_view = CheckpointView::select(&pkg_dir, CoreView::Original).unwrap();
-        std::fs::write(
-            pkg_dir.join("cuteafd.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema": "cuteafd-fitq-v1",
-                "family": "hy4_flash",
-                "base": { "weights_sha256": base_view.fitq2().unwrap().weights_sha256 },
-                "source": { "repo": "local/Hy4-flash-BF16", "revision": "0".repeat(40) },
-                "required_features": [],
-            }))
-            .unwrap(),
-        )
-        .unwrap();
         std::fs::write(pkg_dir.join("unused_decoy.bin"), b"decoy").unwrap();
         source(&eng_dir, &tower_shapes());
         std::fs::write(eng_dir.join("processor_config.json"), b"{}").unwrap();

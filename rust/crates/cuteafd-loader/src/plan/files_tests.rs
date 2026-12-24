@@ -1148,7 +1148,6 @@ fn fitq2_packages_include_manifest_cuteafd_json_reply_ref_and_negative_mutations
 
         let src_pkg = tempfile::tempdir()?;
         package(src_pkg.path(), Vit::Encoded);
-        write_valid_fitq2_addendum(src_pkg.path(), "hy4_flash");
         std::fs::write(src_pkg.path().join(DECOY_FILE), b"decoy")?;
 
         let src_eng = tempfile::tempdir()?;
