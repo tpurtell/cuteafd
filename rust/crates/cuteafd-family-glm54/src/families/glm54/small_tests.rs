@@ -190,20 +190,30 @@ impl Error {
     fn all(&self) -> f64 { (self.difference / self.norm).sqrt() }
 }
 
-/// How much of a mistake the engine makes: the part of its error that points where the mistake points. 1 if it makes the
-/// mistake, about 0 if it only rounds differently, however large either is.
-#[derive(Default, Clone, Copy)]
-struct Share { along: f64, size: f64 }
+/// How much of a mistake the engine makes: the part of a row's error that points where the mistake points, as the median of
+/// the rows. 1 if it makes the mistake, about 0 if it only rounds differently, however large either is. A sum over all rows
+/// would not do: the few rows in which rounding makes the router choose another expert would decide it.
+#[derive(Default, Clone)]
+struct Share(Vec<f64>);
 
 impl Share {
-    fn add(&mut self, found: &[f32], wanted: &[f32], mistaken: &[f32]) {
+    fn add(&mut self, found: &[f32], wanted: &[f32], mistaken: &[f32], row: usize) {
         assert!(found.len() == wanted.len() && found.len() == mistaken.len());
-        for ((&found, &wanted), &mistaken) in found.iter().zip(wanted).zip(mistaken) {
-            let (e, d) = (f64::from(found) - f64::from(wanted), f64::from(mistaken) - f64::from(wanted));
-            (self.along, self.size) = (self.along + e * d, self.size + d * d);
+        for ((found, wanted), mistaken) in found.chunks_exact(row).zip(wanted.chunks_exact(row)).zip(mistaken.chunks_exact(row)) {
+            let (along, size) = found.iter().zip(wanted).zip(mistaken).fold((0.0, 0.0), |(along, size), ((&found, &wanted), &mistaken)| {
+                let (e, d) = (f64::from(found) - f64::from(wanted), f64::from(mistaken) - f64::from(wanted));
+                (along + e * d, size + d * d)
+            });
+            // The mistake changes nothing in this row.
+            if size != 0.0 { self.0.push(along / size); }
         }
     }
-    fn value(&self) -> f64 { self.along / self.size }
+    /// NaN if the mistake changes no row at all.
+    fn value(&self) -> f64 {
+        let mut rows = self.0.clone();
+        rows.sort_by(f64::total_cmp);
+        rows.get(rows.len() / 2).copied().unwrap_or(f64::NAN)
+    }
 }
 
 /// Every layer alone against the reference, and against the reference with one planted mistake at a time.
@@ -245,7 +255,7 @@ impl Check {
         let wanted = self.reference.states(state, rows.clone())?;
         self.errors.entry(state.to_owned()).or_default().add(found, &wanted, hidden);
         for (mistake, states) in self.mistakes.iter().filter(|(_, states)| states.has(state)) {
-            self.shares.entry((mistake.clone(), state.to_owned())).or_default().add(found, &wanted, &states.states(state, rows.clone())?);
+            self.shares.entry((mistake.clone(), state.to_owned())).or_default().add(found, &wanted, &states.states(state, rows.clone())?, hidden);
         }
         Ok(())
     }
@@ -598,7 +608,7 @@ fn the_stand_in_reads_the_rows_of_the_experts() {
     assert_eq!(from_bf16(&to_bf16(&[1.0, 1.0 + 1.0 / 256.0, 1.0 + 3.0 / 256.0, -2.5])), [1.0, 1.0, 1.0 + 4.0 / 256.0, -2.5]);
 }
 
-/// A mistake far smaller than the rounding is still found, and rounding alone is no mistake.
+/// A mistake far smaller than the rounding is still found, and rounding alone is no mistake. Neither is one row that is far off.
 #[test]
 fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -618,7 +628,10 @@ fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
         let header = serde_json::json!({"hidden.03": {"dtype": "F32", "shape": [4, 2048], "data_offsets": [0, bytes.len()]}}).to_string();
         std::fs::write(dir.path().join(path), [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &bytes].concat())?;
     }
-    for (found, faults) in [(sum(&wanted, &rounding), 0), (sum(&mistaken, &rounding), 1), (values(4, 1.0), 1)] {
+    // One row lies ten times as far off as the mistake would put it.
+    let mut outlier = sum(&wanted, &rounding);
+    for (n, value) in outlier[..2048].iter_mut().enumerate() { *value += 10.0 * (mistaken[n] - wanted[n]); }
+    for (found, faults) in [(sum(&wanted, &rounding), 0), (outlier, 0), (sum(&mistaken, &rounding), 1), (values(4, 1.0), 1)] {
         let mut check = Check::open(dir.path())?;
         // In two parts, as units come.
         for rows in [0..1, 1..4] { check.add("hidden.03", rows.clone(), &found[rows.start * 2048..rows.end * 2048], 2048)?; }
