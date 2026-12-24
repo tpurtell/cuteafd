@@ -175,13 +175,12 @@ impl<'a> Group<'a> {
         std::array::from_fn(|rank| self.launch.dense.cards[rank].arena.clone())
     }
 
-    pub fn host_bytes(&self) -> Result<[usize; 2]> {
-        let [a, b] = push_fitq2_dense::host_demand(
+    pub fn demand(&self) -> Result<[push_fitq2_dense::DenseHostDemand; 2]> {
+        push_fitq2_dense::host_demand(
             &self.launch.view,
             &self.layouts(),
             Some(&self.contract(&|view, rank| self.selection(view, rank))),
-        )?;
-        Ok([a.staging.bytes()?, b.staging.bytes()?])
+        )
     }
 
     pub fn deliver<'d>(
@@ -252,13 +251,15 @@ fn group_prices_both_cards_from_the_selected_package() -> Result<()> {
         XattrFlags::empty(),
     )?;
     let group = Group::new(launch)?;
-    ensure!(group.host_bytes().is_err());
+    ensure!(group.demand().is_err());
     setxattr(
         launch.view.snapshot().join("model.safetensors"),
         "user.sparknest.hosts",
         br#"["test"]"#,
         XattrFlags::empty(),
     )?;
-    ensure!(group.host_bytes()?.iter().all(|&n| n > 0));
+    for rank in group.demand()? {
+        ensure!(rank.staging.bytes()? > 0);
+    }
     Ok(())
 }
