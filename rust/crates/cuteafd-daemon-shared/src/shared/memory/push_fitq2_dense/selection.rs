@@ -126,7 +126,12 @@ impl Recipe {
                 });
             }
         }
-        ensure!(selected.is_empty(), "unexpected FITQ exact selection");
+        ensure!(
+            selected.is_empty(),
+            "unexpected FITQ exact selection ({} extra keys, sample {:?})",
+            selected.len(),
+            selected.keys().take(4).collect::<Vec<_>>()
+        );
         Ok(())
     }
 
