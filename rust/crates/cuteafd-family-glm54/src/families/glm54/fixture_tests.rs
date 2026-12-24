@@ -242,12 +242,26 @@ fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
             }
             let check = |owners| owners::check(owners, solved, &ids);
             check(all.clone()).with_context(|| format!("{gpus} GPUs"))?;
+            if let [a, b] = ids[..] {
+                // Everything is there in its size, but on the wrong card.
+                let error = format!("{:#}", owners::check([engine.owners()?, prefix.planned_owners()].concat(), solved, &[b, a]).err().context("nobody notices swapped cards")?);
+                ensure!(error.contains("glm54.scratch.0") && error.contains("glm54.scratch.1"), "{error}");
+                let error = format!("{:#}", host.owners(&[b, a]).err().context("nobody notices the experts on swapped cards")?);
+                ensure!(error.contains("is on GPU"), "{error}");
+            }
             for n in 0..all.len() {
                 let (mut lost, mut short, mut renamed) = (all.clone(), all.clone(), all.clone());
                 let Owner { id, .. } = lost.remove(n);
                 short[n].bytes -= 1;
                 renamed[n].id += ".x";
-                for (what, owners) in [("missing", lost), ("short", short), ("renamed", renamed)] {
+                let mut wrong = vec![("missing", lost), ("short", short), ("renamed", renamed)];
+                // The other card has another allocation of the same size at the same place.
+                if let (Some(card), [a, b]) = (all[n].card, &ids[..]) {
+                    let mut moved = all.clone();
+                    moved[n].card = Some(a + b - card);
+                    wrong.push(("on the other card", moved));
+                }
+                for (what, owners) in wrong {
                     ensure!(check(owners).is_err(), "nobody notices that {id} is {what}");
                 }
             }

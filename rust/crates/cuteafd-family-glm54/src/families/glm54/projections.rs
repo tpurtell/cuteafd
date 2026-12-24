@@ -104,7 +104,7 @@ impl<'a> Projections<'a> {
     pub fn owners(&self, gpu: usize) -> Vec<Owner> {
         let scratch = self.scratch.iter().flat_map(|scratch| scratch._owners.values()).map(|owner| (format!("glm54.dense.{gpu}.scratch"), owner));
         scratch.chain(self.joined.iter().map(|owner| (format!("glm54.dense.{gpu}.joined"), owner)))
-            .map(|(id, owner)| Owner::device(id, gpu, owner.raw_buffer())).collect()
+            .map(|(id, owner)| Owner::device(id, owner.raw_buffer())).collect()
     }
 
     /// Fills what the launches keep between their steps. Nothing of it outlives a matrix but the address of the rotated rows,

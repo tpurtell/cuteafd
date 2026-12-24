@@ -245,21 +245,21 @@ impl<'a> Engine<'a> {
             let n = gpu.rank.gpu;
             let half = gpu.half.iter().flat_map(|half| [&half.context, &half.staging]);
             out.extend(std::iter::once(&gpu.step).chain(&gpu.waves).chain(half)
-                .map(|arena| Owner::device(arena.layout().id(), n, arena.allocation().raw_buffer())));
+                .map(|arena| Owner::device(arena.layout().id(), arena.allocation().raw_buffer())));
             out.extend([("kv", &*gpu.cache.records), ("index", &*gpu.cache.keys)]
-                .map(|(name, owner)| Owner::device(format!("glm54.cache.{n}.{name}"), n, owner.raw_buffer())));
-            out.push(Owner::device(format!("glm54.scratch.{n}"), n, gpu.scratch.raw_buffer()));
-            out.push(gpu.weights.owner(n)?);
+                .map(|(name, owner)| Owner::device(format!("glm54.cache.{n}.{name}"), owner.raw_buffer())));
+            out.push(Owner::device(format!("glm54.scratch.{n}"), gpu.scratch.raw_buffer()));
+            out.push(gpu.weights.owner()?);
             out.extend(gpu.projections.owners(n));
             for (id, table) in &gpu.uploaded {
                 let copy = gpu.stream.device.library.ordered_h2d_staging_buffer(*table, gpu.stream.raw)?.with_context(|| format!("no pinned copy {id}"))?;
-                out.push(Owner { id: id.clone(), gpu: None, address: copy.ptr as u64, bytes: copy.bytes as u64 });
+                out.push(Owner { id: id.clone(), card: None, address: copy.ptr as u64, bytes: copy.bytes as u64 });
             }
         }
         if let Some(Exchange { attention, halves }) = &self.exchange {
-            out.extend(attention.allocation_buffers().into_iter().enumerate().map(|(n, buffer)| Owner::device(format!("glm54.context_exchange.{n}"), n, buffer)));
+            out.extend(attention.allocation_buffers().into_iter().enumerate().map(|(n, buffer)| Owner::device(format!("glm54.context_exchange.{n}"), buffer)));
             out.extend(halves.allocation_buffers().into_iter().map(|(n, name, buffer)|
-                Owner::device(format!("glm54.peer.{n}.{}", name.trim_start_matches("peer.")), n, buffer)));
+                Owner::device(format!("glm54.peer.{n}.{}", name.trim_start_matches("peer.")), buffer)));
         }
         Ok(out)
     }

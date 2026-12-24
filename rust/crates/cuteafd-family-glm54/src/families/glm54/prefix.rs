@@ -125,7 +125,7 @@ impl<'a> Prefix<'a> {
 
     /// The snapshots. The caches are the engine's.
     pub fn planned_owners(&self) -> Vec<Owner> {
-        self.marks.iter().enumerate().map(|(gpu, marks)| Owner::device(format!("glm54.cache.{gpu}.marks"), gpu, marks.raw_buffer())).collect()
+        self.marks.iter().enumerate().map(|(gpu, marks)| Owner::device(format!("glm54.cache.{gpu}.marks"), marks.raw_buffer())).collect()
     }
 
     fn cache_layout(&self) -> &CacheLayout { &self.caches[0].layout }

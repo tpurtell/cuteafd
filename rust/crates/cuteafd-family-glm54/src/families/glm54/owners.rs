@@ -1,7 +1,7 @@
 //! Every allocation that the engine, its host side and the prefix cache really made, under its name in the memory plan, so
 //! that a start can compare plan and reality.
 use crate::shared::memory::receipts::Inventory;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader_glm54::families::glm54::placement::route_check;
@@ -17,18 +17,16 @@ const ELSEWHERE: [&str; 4] = ["glm54.draft.", "glm54.spark", "glm54.mount", "glm
 pub struct Owner {
     /// As the plan calls it.
     pub id: String,
-    /// None for pinned host memory.
-    pub gpu: Option<usize>,
+    /// The card that it is really on, as CUDA counts them. None for pinned host memory.
+    pub card: Option<i32>,
     pub address: u64,
     pub bytes: u64,
 }
 
 impl Owner {
-    pub fn device(id: impl Into<String>, gpu: usize, buffer: Buffer) -> Self {
-        Self { id: id.into(), gpu: Some(gpu), address: buffer.ptr as u64, bytes: buffer.bytes as u64 }
+    pub fn device(id: impl Into<String>, buffer: Buffer) -> Self {
+        Self { id: id.into(), card: Some(buffer.device_id), address: buffer.ptr as u64, bytes: buffer.bytes as u64 }
     }
-
-    fn location(&self) -> Location { self.gpu.map_or(Location::PINNED, |gpu| Location::coordinator(gpu as u8)) }
 }
 
 /// Stands for the address of several allocations that the plan counts as one: far above every real one.
@@ -44,7 +42,7 @@ pub fn experts(devices: &[i32], layers: usize, list: impl FnOnce(&mut Inventory<
         if allocation.view.is_some() || allocation.location == Location::HOST { continue; }
         let id = &allocation.id;
         let gpu = match allocation.location { Location { device: Device::Coordinator(gpu), domain: Domain::Device } => Some(usize::from(gpu)), _ => None };
-        let owner = |id: String| Owner { id, gpu, address, bytes: allocation.bytes };
+        let owner = |id: String| Owner { id, card: gpu.map(|gpu| devices[gpu]), address, bytes: allocation.bytes };
         if allocation.group == "weight arena" { out.push(owner(id.clone())); continue; }
         if let Some((_, check)) = id.split_once(".checks.") {
             // The slot, the layer, from the second call on its number, and the GPU.
@@ -58,6 +56,9 @@ pub fn experts(devices: &[i32], layers: usize, list: impl FnOnce(&mut Inventory<
             continue;
         }
         let Some(gpu) = gpu else { bail!("{id} is on no card") };
+        // The names below are made from the card, so a wrong one has to be found here.
+        let rank = id.split_once(".rank.").and_then(|(_, rest)| rest.split('.').next()).with_context(|| format!("{id} names no GPU"))?;
+        ensure!(rank == gpu.to_string(), "{id} is on GPU {gpu}");
         out.push(owner(match id.split_once(".peer.") {
             Some((_, name)) => format!("glm54.routes.{gpu}.{name}.{layers}"),
             None if id.ends_with(".output") => format!("glm54.experts.{gpu}.output.{layers}"),
@@ -67,7 +68,7 @@ pub fn experts(devices: &[i32], layers: usize, list: impl FnOnce(&mut Inventory<
             }
         }));
     }
-    out.extend(scratch.into_iter().map(|(gpu, bytes)| Owner { id: format!("glm54.experts.{gpu}.scratch.{layers}"), gpu: Some(gpu), address: SCATTERED, bytes }));
+    out.extend(scratch.into_iter().map(|(gpu, bytes)| Owner { id: format!("glm54.experts.{gpu}.scratch.{layers}"), card: Some(devices[gpu]), address: SCATTERED, bytes }));
     Ok(out)
 }
 
@@ -75,8 +76,9 @@ pub fn experts(devices: &[i32], layers: usize, list: impl FnOnce(&mut Inventory<
 /// nothing is missing or too much, and every size and place is the planned one. What is not listed here counts as planned.
 pub fn check(owners: Vec<Owner>, plan: &ResolvedPlan, devices: &[i32]) -> Result<()> {
     // The names of the experts' weights have the device in them, and the plan counts the cards from 0.
-    let plan = &CoordinatorDevices::new(devices)?.remap_plan_weight_arenas(plan)?;
-    let mut all = receipts(owners, plan)?;
+    let devices = CoordinatorDevices::new(devices)?;
+    let plan = &devices.remap_plan_weight_arenas(plan)?;
+    let mut all = receipts(owners, plan, devices)?;
     all.extend(others(plan));
     planner::reconcile(plan, Phase::Ready, &all).context("GLM-5.4's memory differs from its plan")
 }
@@ -101,13 +103,13 @@ fn others(plan: &ResolvedPlan) -> Vec<Receipt> {
 }
 
 /// `owners` as the shared comparison with `plan` takes them. Refuses an allocation that the plan does not know.
-fn receipts(owners: Vec<Owner>, plan: &ResolvedPlan) -> Result<Vec<Receipt>> {
+fn receipts(owners: Vec<Owner>, plan: &ResolvedPlan, devices: CoordinatorDevices<'_>) -> Result<Vec<Receipt>> {
     let planned = plan.facts.allocations.iter().map(|allocation| (allocation.id.as_str(), allocation)).collect::<BTreeMap<_, _>>();
     let unknown = owners.iter().filter(|owner| !planned.contains_key(owner.id.as_str())).map(|owner| owner.id.as_str()).collect::<Vec<_>>();
     if !unknown.is_empty() { bail!("GLM-5.4's memory plan has no {}", unknown.join(", ")); }
-    Ok(owners.into_iter().map(|owner| {
+    owners.into_iter().map(|owner| {
         let mut allocation = planned[owner.id.as_str()].clone();
-        (allocation.location, allocation.bytes) = (owner.location(), owner.bytes);
-        Receipt { allocation, address: owner.address }
-    }).collect())
+        (allocation.location, allocation.bytes) = (owner.card.map_or(Ok(Location::PINNED), |card| devices.location(card))?, owner.bytes);
+        Ok(Receipt { allocation, address: owner.address })
+    }).collect()
 }
