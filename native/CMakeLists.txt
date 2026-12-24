@@ -84,7 +84,7 @@ set(CUTEAFD_GENERIC_SPARK_COUNTS "" CACHE STRING
   "Opt-in generic EXL3/FP8/NVFP4 Spark TP counts (1..6, semicolon list); empty preserves packaged defaults")
 option(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT "Use experimental single-row FP32 vocabulary projection" OFF)
 option(CUTEAFD_HY4F_LIVE_CORE "Add live-row Hy4-Flash m80 route, core and sum programs" OFF)
-set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer" CACHE STRING
+set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f" CACHE STRING
   "Families whose FITQ INT8 decode programs SM120 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's dense core and routed experts, the dense core of glimmer, nemochonk and hy4f, and the dense core + paired routed experts of glmf, nemochonk_nano and nemochonk_flash; empty exports none")
 set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer hy4f)
 foreach(family IN LISTS CUTEAFD_FITQ_A8_DECODE)

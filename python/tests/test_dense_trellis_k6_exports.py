@@ -2244,7 +2244,7 @@ def test_hy4f_fitq_a8_decode_programs(monkeypatch, families):
     """INT8 decode of Hy4-flash: every matrix that also prefills in INT8, one input step per input width, and the
     pairs of gate and up. Other families keep their programs."""
     module = _stack_exporter(monkeypatch)
-    assert "hy4f" not in module["FITQ_A8_DECODE_DEFAULT_FAMILIES"] + module["FITQ_A8_DECODE_LIVE_CONSUMERS"]
+    assert "hy4f" in module["FITQ_A8_DECODE_DEFAULT_FAMILIES"] and "hy4f" not in module["FITQ_A8_DECODE_LIVE_CONSUMERS"]
     work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
     before = len(work)
     manifest = {"row_policies": module["row_policies"](families)}

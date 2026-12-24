@@ -1260,7 +1260,7 @@ release_known_key() {
   case "$1" in
     FAMILY) return 0 ;; # Optional build family when checkpoint metadata is not local.
     EXLR8_MANIFEST|EXLR8_PREFILL_ACTIVATIONS) return 0 ;; # Published native EXLR8 selection and opt-in prefill numerics.
-    EXL3_DECODE) return 0 ;; # Decode precision of FITQ 2.0 checkpoints: auto (default; int8 for Qwen4 MoE with every expert on RTX, exact elsewhere), int8, exact, or part:mode items (NemoChonk: opt-in core:int8, rtx:int8, or int8; GLM 5.3 Flash: core:int8, rtx:int8, or int8; Muse-Glimmer: opt-in int8/core:int8).
+    EXL3_DECODE) return 0 ;; # Decode precision of FITQ 2.0 checkpoints: auto (default; int8 for Qwen4 MoE with every expert on RTX, exact elsewhere), int8, exact, or part:mode items (NemoChonk: opt-in core:int8, rtx:int8, or int8; GLM 5.3 Flash: core:int8, rtx:int8, or int8; Hy4-flash: opt-in core:int8; Muse-Glimmer: opt-in int8/core:int8).
     EXL3_PREFILL) return 0 ;; # Int8 prefill of GLM Flash, Qwen4 MoE and V4.1 EXL3 checkpoints: auto (default), int8, exact, or part:mode items (core:int8,rtx:exact).
     ERGO_EXPERT_ACTIVATIONS) return 0 ;; # Ergo MXFP4 expert activations: a8 (default) or a4.
     ERGO_EXPERT_INPUT) return 0 ;; # Ergo Spark request rows: fp8 (default) or bf16 (EXL3 only).
