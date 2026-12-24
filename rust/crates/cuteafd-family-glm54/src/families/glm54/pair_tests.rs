@@ -531,20 +531,32 @@ fn wrong_order_between_the_gpus_is_noticed() {
     assert!(noticed(Some(Mistake::WholeTail), &prefill), "a page is read while its owner stores rows into it");
 }
 
-/// A restored request: GPU 1 is still writing the pages of the snapshot when GPU 0 starts to gather them.
+/// A restored request whose length ends inside of a page: the copies of its rows are queued on the owner's GPU, behind all that
+/// is queued there and in front of what comes next, as `PrefixCopies` orders them. The unit after them reads these rows on
+/// both GPUs. What makes GPU 0 wait is only that the GPUs meet at the start of a unit.
 #[test]
-fn a_unit_waits_for_what_the_other_gpu_had_queued() {
+fn a_unit_waits_for_a_restore_on_the_other_gpu() {
     let prefill = list(Phase::Prefill);
-    for (mistake, fine) in [(None, true), (Some(Mistake::NoMeeting), false)] {
-        let mut pair = Pair::new(1, 0, true);
-        pair.prefill(&prefill, 0, &(0..200).collect::<Vec<_>>()).unwrap();
-        // The pages come back from the host by a copy that is queued like any other work.
-        let records = std::mem::take(&mut pair.machine.gpus[1].banks);
-        pair.machine.gpus[1].restore = Some(records);
-        pair.machine.gpus[1].queue.push_back((0, Rc::default(), Step::Restore));
-        pair.machine.mistake = mistake;
-        let start = pair.texts[0].len();
-        let out = pair.prefill(&prefill, 0, &[1, 2, 3]);
-        assert_eq!(out.is_ok_and(|out| out == pair.models[0].out[start..]), fine, "{mistake:?}");
+    for (length, rows) in [(65, 1), (100, 1), (127, 1), (127, 3), (200, 3), (30, 1)] {
+        for ahead in 0..2 {
+            let restored = |mistake| {
+                let mut pair = Pair::new(1, ahead, true);
+                pair.prefill(&prefill, 0, &(0..length).collect::<Vec<_>>()).unwrap();
+                for gpu in &mut pair.machine.gpus {
+                    gpu.restore = Some(std::mem::take(&mut gpu.banks));
+                    gpu.queue.push_back((0, Rc::default(), Step::Restore));
+                }
+                pair.machine.mistake = mistake;
+                let start = pair.texts[0].len();
+                let out = pair.prefill(&prefill, 0, &(0..rows).collect::<Vec<_>>())?;
+                ensure!(out == pair.models[0].out[start..], "other rows");
+                Ok(())
+            };
+            restored(None).unwrap();
+            // GPU 1 has rows from the second page on. If it is ahead, all rows are right by chance, and only the order is wrong.
+            let error = restored(Some(Mistake::NoMeeting)).err().map(|error| format!("{error:#}"));
+            assert_eq!(error.is_some(), length > 64, "{length} rows, GPU {ahead} ahead: {error:?}");
+            assert!(ahead == 0 || error.is_none_or(|error| error.contains("GPU 1 may still be writing")), "{length} rows");
+        }
     }
 }
