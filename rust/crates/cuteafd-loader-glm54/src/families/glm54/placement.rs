@@ -123,7 +123,7 @@ pub struct Glm54Inputs {
     pub links: Vec<PreparedSparkLink>,
     pub expert_usage: Option<cuteafd_core::expert_usage::Geometry>,
     pub code: Vec<u64>,
-    pub graph_reserve: Vec<u64>,
+    pub graph_reserve: Vec<graph_reserve::Resolved>,
     pub host_prefix: serving::HostPrefixOwners,
     pub budgets: Vec<Budget>,
     pub resident_weight_limit: Option<ResidentWeights>,
@@ -407,7 +407,7 @@ impl Glm54Inputs {
         out.extend(weight_arena_components(&card.arena, location, Lifetime::RESIDENT, maximum, MemoryKind::Weights)?);
         out.extend(self.pool_owners(gpu, maximum)?);
 
-        out.extend(allowance(location, self.graph_reserve[gpu], Lifetime { first: Phase::Warmup, last: Phase::Growth },
+        out.extend(allowance(location, self.graph_reserve[gpu].bytes, Lifetime { first: Phase::Warmup, last: Phase::Growth },
             graph_reserve::source(&format!("glm54.graphs.{gpu}")), true, maximum));
         out.extend(physical_allowance(location, self.code[gpu], "GLM-5.4 program code".into(), true, maximum));
         let streams = 2 + cuteafd_loader_placement::push_load::COPY_STREAMS as u64;

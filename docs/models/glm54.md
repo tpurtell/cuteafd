@@ -79,7 +79,7 @@ used, and `TP2_DFLASH=on` is refused.
 | Setting | Limit |
 | --- | --- |
 | `DECODE_ROWS` | 64, the default |
-| `DECODE_GRAPHS` | `off`: there are none yet |
+| `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. What they gain is not measured yet |
 | `EMBEDDING` | `gpu` |
 | `EXPERT_USAGE`, `L2_PREFETCH` | not supported |
 | `PREFILL_PACKING` | one card only; two cards run each prompt on its own |

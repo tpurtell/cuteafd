@@ -155,7 +155,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
 
     let graph_reserve = (0..gpus).map(|gpu| Ok(if !request.decode_graphs { graph_reserve::disabled(gpu) } else {
         graph_reserve::current_working_set(gpu, graph_working_set(&launch.plan, gpus, gpu, shape.decode_rows))?
-    }.bytes)).collect::<Result<_>>()?;
+    })).collect::<Result<_>>()?;
     let vision = StillEncoder::planned(request.checkpoint, request.vision, request.vision_replicas, &budgets,
         request.media_cache_bytes.unwrap_or((8 << 30).min(host_total / 20))).context("the vision tower of GLM-5.4")?;
     let draft = request.draft.as_ref().map(|draft| Draft::new(LoopDrafter::open(cfg, &launch.plan, draft)?)).transpose()
