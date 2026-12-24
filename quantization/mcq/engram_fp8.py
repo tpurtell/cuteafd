@@ -1,16 +1,17 @@
-"""FP8 Engram tables of a Hy4-flash checkpoint, for a repository of their own.
+"""FP8 Engram tables for a Hy4-flash FITQ 2.0 package.
 
     python3 -m quantization.mcq.engram_fp8 write --source SNAPSHOT --output DIR
+    python3 -m quantization.mcq.engram_fp8 attach --tables DIR --package PACKAGE
     python3 -m quantization.mcq.engram_fp8 check --source SNAPSHOT --tables DIR [--blocks N]
 
-The engine reads Engram rows in FP8 only. A FITQ 2.0 package has its tables in BF16 and may have its vision tower
-encoded, so the engine takes both from a second repository (``ENGRAM_MODEL_ID``). ``write`` makes that repository:
-one ``engram-fp8-layer-*-part-00000.safetensors`` per table, ``model.safetensors`` with the lookup tables and the
-unencoded vision tower, and ``engram-fp8.json``, which names the source checkpoint; the engine refuses it for a package
-encoded from another one. Every row is decoded and compared with the source model's own expression.
+The engine reads Engram rows in FP8 only, and a FITQ 2.0 package has its tables in BF16. ``write`` converts the tables
+of the original checkpoint: one ``engram-fp8-layer-*-part-00000.safetensors`` per table and ``engram-fp8.json``, which
+names the checkpoint and the SHA256 of every BF16 table. Every row is decoded and compared with the source model's own
+expression. ``attach`` copies the tables into a finished package and declares them in its ``cuteafd.json``. It refuses
+a package made from another checkpoint, or whose own BF16 tables have another SHA256.
 
-``check`` converts blocks of each table again and compares their bytes with ``--tables``, a repository this module or
-the former MC pipeline wrote with one file per table.
+``check`` converts blocks of each table again and compares their bytes with ``--tables``: a directory ``write`` made,
+or a package with FP8 tables in one file each.
 """
 from __future__ import annotations
 
@@ -20,18 +21,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 
 import torch
 
+from . import fitq2, fitq2_verify
 from .mc_package import mc_manifest
 from .source import SnapshotSource
 
 SCHEMA = "cuteafd-engram-fp8-v1"
 MANIFEST = "engram-fp8.json"
 TENSOR = "model.layers.{}.engram_layer.multi_head_embedding.embedding.weight"
-LOOKUP = "model.layers.{}.engram_layer.lookup_table"
 WIDTH = 96
 ROW_BYTES = mc_manifest.ENGRAM_ROW_BYTES
 BLOCK_ROWS = 65_536
@@ -104,8 +104,9 @@ def _header(tensors, metadata):
 
 
 class _File:
-    """A file with its SHA256, complete only under its own name."""
-    def __init__(self, path):
+    """A file with its SHA256 (``expected``, if given), complete only under its own name."""
+    def __init__(self, path, expected=None):
+        self.expected = expected
         self.path, self.partial, self.digest = path, path.with_name(path.name + ".partial"), hashlib.sha256()
 
     def __enter__(self):
@@ -120,6 +121,9 @@ class _File:
         self.stream.flush()
         os.fsync(self.stream.fileno())
         self.stream.close()
+        if kind is None and self.expected not in (None, self.digest.hexdigest()):
+            self.partial.unlink()
+            raise ValueError(f"{self.path.name} has SHA256 {self.digest.hexdigest()}, declared is {self.expected}")
         if kind is None:
             self.partial.rename(self.path)
 
@@ -156,32 +160,53 @@ def write(snapshot, output, *, workers=8):
         raise ValueError("the source must be a Hugging Face cache snapshot, which names its repository and revision")
     inventory, layers = source.inventory(), table_layers(source.snapshot)
     tables = {layer: _table(inventory, layer, rows) for layer, rows in layers.items()}
-    kept = [inventory[LOOKUP.format(layer)] for layer in layers]
-    kept += [extent for name, extent in sorted(inventory.items()) if name.startswith("vit.")]
     output.mkdir(parents=True)
     with _pool(workers) as pool:
         entries = [_write_table(source, extent, layer, output, pool, workers) for layer, extent in tables.items()]
-    with _File(output / "model.safetensors") as out:
-        out.write(_header({extent.name: (extent.dtype, extent.shape, extent.nbytes) for extent in kept}, {"format": "pt"}))
-        for extent in kept:
-            fd = source.open_file(extent.file)
-            try:
-                for at in range(0, extent.nbytes, COPY_BYTES):
-                    out.write(source._exact(fd, min(COPY_BYTES, extent.nbytes - at), extent.offset + at, extent.file))
-            finally:
-                os.close(fd)
     engram = dict(layout=mc_manifest.ENGRAM_LAYOUT, row_bytes=ROW_BYTES, code_dtype="F8_E4M3", scale_dtype="F32",
                   recipe=f"{mc_manifest.ENGRAM_RECIPE}; reference={REFERENCE_REVISION}", layers=entries)
     mc_manifest.validate_engram_fp8(engram, strict=True)
-    index = dict(metadata=dict(total_size=sum(extent.nbytes for extent in kept)),
-                 weight_map={extent.name: "model.safetensors" for extent in kept})
-    (output / "model.safetensors.index.json").write_text(json.dumps(index, indent=1, sort_keys=True) + "\n")
-    for name in ("config.json", "LICENSE"):
-        shutil.copyfile(source.snapshot / name, output / name)
-    # Last: without it the directory is no source.
+    # Last: without it the tables are not complete.
     (output / MANIFEST).write_text(json.dumps(
         dict(schema=SCHEMA, source=dict(repo=source.repo, revision=source.revision), engram_fp8=engram), indent=1) + "\n")
     return engram
+
+
+def _declared(tables):
+    """``(source, engram_fp8)`` of a directory `write` made, an MC package or a FITQ 2.0 package."""
+    path = next((tables / name for name in (MANIFEST, mc_manifest.MANIFEST, fitq2.ADDENDUM) if (tables / name).is_file()), None)
+    if path is None:
+        raise ValueError(f"{tables} declares no FP8 Engram tables")
+    document = json.loads(path.read_text())
+    engram = document.get("engram_fp8")
+    if engram is None:
+        raise ValueError(f"{path} declares no FP8 Engram tables")
+    if path.name == fitq2.ADDENDUM:
+        engram = {key: value for key, value in engram.items() if key != "source"}
+    return document["source"], mc_manifest.validate_engram_fp8(engram)
+
+
+def attach(tables, package):
+    """Add the tables `write` made to a finished FITQ 2.0 package: the files beside the base (in no index), the entry
+    in ``cuteafd.json``. The base, its manifest and its signature do not change."""
+    tables, package = Path(tables), Path(package)
+    source, engram = _declared(tables)
+    document = json.loads((package / fitq2.ADDENDUM).read_text())
+    meta = json.loads((package / fitq2.MANIFEST).read_text())["meta"]
+    weight_map = json.loads((package / fitq2.INDEX).read_text())["weight_map"]
+    entry = dict(engram, source=source)
+    data = fitq2.extend_addendum(document, engram_fp8=entry)
+    check = fitq2_verify.Check()
+    fitq2_verify.engram_fp8(check, tables, entry, document["source"], meta["tensor_sha256"], weight_map)
+    check.done("engram_fp8")
+    for part in (part for layer in engram["layers"] for part in layer["parts"]):
+        with (tables / part["file"]).open("rb") as stored, _File(package / part["file"], part["sha256"]) as out:
+            while block := stored.read(COPY_BYTES):
+                out.write(block)
+    # Last: without it the package has no FP8 tables.
+    fitq2._write(package / fitq2.ADDENDUM, data)
+    fitq2.fsync_directory(package)
+    return entry
 
 
 def check(snapshot, tables, *, blocks=16, workers=8):
@@ -189,12 +214,10 @@ def check(snapshot, tables, *, blocks=16, workers=8):
     if blocks < 1:
         raise ValueError(f"check needs at least one block, not {blocks}")
     source, tables = SnapshotSource(snapshot), Path(tables)
-    path = tables / MANIFEST
-    manifest = json.loads((path if path.is_file() else tables / mc_manifest.MANIFEST).read_text())
+    made_from, engram = _declared(tables)
     origin = dict(repo=source.repo, revision=source.revision)
-    if manifest["source"] != origin:
-        raise ValueError(f"the tables were made from {manifest['source']}, not {origin}")
-    engram = mc_manifest.validate_engram_fp8(manifest["engram_fp8"])
+    if {key: made_from[key] for key in origin} != origin:
+        raise ValueError(f"the tables were made from {made_from}, not {origin}")
     inventory, layers = source.inventory(), table_layers(source.snapshot)
     if [mc_manifest.engram_layer(entry["tensor"]) for entry in engram["layers"]] != list(layers):
         raise ValueError("the tables' layers are not the config's")
@@ -227,21 +250,27 @@ def check(snapshot, tables, *, blocks=16, workers=8):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("write", "check"))
-    parser.add_argument("--source", type=Path, required=True, help="the original BF16 snapshot")
-    parser.add_argument("--output", type=Path, help="write: the new directory")
-    parser.add_argument("--tables", type=Path, help="check: the repository to compare")
-    parser.add_argument("--blocks", type=int, default=16, help=f"check: blocks of {BLOCK_ROWS} rows per table")
-    parser.add_argument("--workers", type=int, default=8)
-    args = parser.parse_args(argv)
-    if args.command == "write":
-        if args.output is None:
-            parser.error("write needs --output")
-        result = write(args.source, args.output, workers=args.workers)
+    commands = parser.add_subparsers(dest="command", required=True)
+    def command(name, *paths):
+        sub = commands.add_parser(name)
+        for path, text in paths:
+            sub.add_argument(f"--{path}", type=Path, required=True, help=text)
+        return sub
+    original = ("source", "the original BF16 snapshot")
+    write_args = command("write", original, ("output", "the new directory"))
+    command("attach", ("tables", "a directory write made"), ("package", "the FITQ 2.0 package"))
+    check_args = command("check", original, ("tables", "the directory or package to compare"))
+    check_args.add_argument("--blocks", type=int, default=16, help=f"blocks of {BLOCK_ROWS} rows per table")
+    for sub in (write_args, check_args):
+        sub.add_argument("--workers", type=int, default=8)
+    args = vars(parser.parse_args(argv))
+    name = args.pop("command")
+    if name == "attach":
+        result = attach(args["tables"], args["package"])
+    elif name == "write":
+        result = write(args["source"], args["output"], workers=args["workers"])
     else:
-        if args.tables is None:
-            parser.error("check needs --tables")
-        result = check(args.source, args.tables, blocks=args.blocks, workers=args.workers)
+        result = check(args["source"], args["tables"], blocks=args["blocks"], workers=args["workers"])
     print(json.dumps(result, indent=1), flush=True)
 
 

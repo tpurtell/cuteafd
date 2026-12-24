@@ -1,7 +1,8 @@
-//! The second checkpoint of a Hy4-flash FITQ 2.0 package.
+//! Where a Hy4-flash FITQ 2.0 package has its FP8 Engram tables from.
 //!
 //! The engine runs FP8 Engram tables and an unencoded vision tower only. A FITQ 2.0 package has its tables in
-//! BF16 and may have its tower encoded, so both come from the checkpoint `ENGRAM_MODEL_ID` and
+//! BF16. One that also stores them in FP8 (`engram_fp8` in its `cuteafd.json`) needs nothing else. For any other,
+//! which may have its tower encoded too, both come from the checkpoint `ENGRAM_MODEL_ID` and
 //! `ENGRAM_MODEL_REVISION` name, by default our EXL3 package. [`with_source`] checks that checkpoint and puts its
 //! shards into the view, with the small `lookup_table`s that belong to the tables. Another model of the family can
 //! have tables of the same size with the same hashes, so both must name the same original checkpoint, and the first
@@ -34,8 +35,8 @@ pub static SOURCE: EngramSource =
     EngramSource { purpose: PURPOSE, model: HY4_FLASH_ENGRAM, revision: HY4_FLASH_ENGRAM_REVISION };
 
 /// Why a deployment has no images: neither checkpoint has a tower the engine runs.
-pub const NO_TOWER: &str = "this deployment has no image input: the checkpoint's vision tower is encoded and the \
-    ENGRAM_MODEL_ID checkpoint has none; name one with an unencoded vision tower";
+pub const NO_TOWER: &str = "this deployment has no image input: the checkpoint's vision tower is encoded and no \
+    second checkpoint (ENGRAM_MODEL_ID) supplies an unencoded one";
 
 pub const SPARK_ENGRAM_UNSUPPORTED: &str = "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: \
     its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local";
@@ -63,9 +64,9 @@ pub fn is_hy4_flash(view: &CheckpointView) -> Result<bool> {
     Ok(view.config()?["model_type"] == "hy_v4_flash")
 }
 
-/// Whether `view` is a FITQ 2.0 package whose second checkpoint is still to be selected.
+/// Whether `view` is a FITQ 2.0 package without FP8 tables whose second checkpoint is still to be selected.
 pub fn needs_source(view: &CheckpointView) -> Result<bool> {
-    Ok(view.fitq2().is_some() && view.companion().is_none() && is_hy4_flash(view)?)
+    Ok(view.fitq2().is_some() && view.companion().is_none() && view.engram_fp8().is_none() && is_hy4_flash(view)?)
 }
 
 /// The checkpoint `view`'s vision tower comes from.
@@ -102,7 +103,7 @@ pub fn vision_mode(view: &CheckpointView, requested: MediaMode) -> Result<(Media
             Ok((requested, None))
         }
         Tower::Missing => {
-            ensure!(requested == MediaMode::Auto, "VISION: {NO_TOWER}, or use VISION=auto or off for text only");
+            ensure!(requested == MediaMode::Auto, "VISION: {NO_TOWER}; use VISION=auto or off for text only");
             Ok((MediaMode::Off, Some(NO_TOWER)))
         }
     }
@@ -118,10 +119,11 @@ pub fn vision_budgets(view: &CheckpointView, mut budgets: Vec<Budget>) -> Result
 }
 
 /// The view with its second checkpoint. `explicit` is the snapshot the launcher resolved; without one a FITQ 2.0
-/// package takes the pinned checkpoint of its own hub cache. Any other checkpoint takes none. `vision` is the
+/// package takes the pinned checkpoint of its own hub cache. A package with FP8 tables of its own, or any other
+/// checkpoint, takes none. `vision` is the
 /// policy the operator asked for: with `off` the second checkpoint's tower is neither taken nor checked.
 pub fn with_source(view: CheckpointView, explicit: Option<&Path>, vision: MediaMode) -> Result<CheckpointView> {
-    if !needs_source(&view)? { return without_engram_source(view, explicit); }
+    if !needs_source(&view)? { return with_own_tables(without_engram_source(view, explicit)?); }
     let config = view.config()?;
     let cfg = Hy4FlashConfig::from_hf(&config)?;
     let snapshot = SOURCE.select(view.snapshot(), explicit)?;
@@ -132,8 +134,8 @@ pub fn with_source(view: CheckpointView, explicit: Option<&Path>, vision: MediaM
     // An encoded tower leaves the view either way.
     let encoded_tower = tower(&view)? == Tower::Missing;
     let wants_tower = encoded_tower && vision != MediaMode::Off;
-    let (origin, engram) = EngramFp8Origin::read(&snapshot)?.with_context(|| format!("{PURPOSE}: {} has no FP8 Engram tables \
-        (engram-fp8-layer-*-part-*.safetensors declared in cuteafd-mc.json or engram-fp8.json)", source_label(&snapshot)))?;
+    let (origin, engram) = EngramFp8Origin::of_mc(&snapshot)?.with_context(|| format!("{PURPOSE}: {} has no FP8 Engram tables \
+        (engram-fp8-layer-*-part-*.safetensors declared in cuteafd-mc.json)", source_label(&snapshot)))?;
     check_origin(&view, &origin).with_context(unfit)?;
     let companion = Companion::open_with_engram_fp8(&snapshot, PURPOSE, Arc::new(engram.clone()),
         |name| lookup_table(name) || wants_tower && VisionContract::is_tensor(name))?;
@@ -146,6 +148,18 @@ pub fn with_source(view: CheckpointView, explicit: Option<&Path>, vision: MediaM
     };
     checked().with_context(unfit)?;
     view.with_companion(companion, |name| table(name) || lookup_table(name) || encoded_tower && VisionContract::is_tensor(name))
+}
+
+/// A FITQ 2.0 package's own FP8 tables stand in for its BF16 ones.
+fn with_own_tables(view: CheckpointView) -> Result<CheckpointView> {
+    if view.fitq2().is_none() || !view.replaced().is_empty() || !is_hy4_flash(&view)? { return Ok(view); }
+    let Some(engram) = view.engram_fp8() else { return Ok(view) };
+    let cfg = Hy4FlashConfig::from_hf(&view.config()?)?;
+    let tables = hy4_flash_engram_sources(view.snapshot(), &cfg, engram)?;
+    check_table_rows(&view, &tables, &cfg).with_context(|| format!("FP8 Engram tables of {}", view.snapshot().display()))?;
+    // An encoded tower leaves the view as a whole.
+    let encoded_tower = tower(&view)? == Tower::Missing;
+    view.without(|name| table(name) || encoded_tower && VisionContract::is_tensor(name))
 }
 
 /// A table row means the same n-gram in both checkpoints only when both hash alike.
@@ -164,11 +178,8 @@ fn check_geometry(cfg: &Hy4FlashConfig, source: &CheckpointView) -> Result<()> {
 /// The tables must be made from the checkpoint the package was encoded from. A package without `cuteafd.json` names
 /// none; then [`check_table_rows`] alone decides.
 fn check_origin(view: &CheckpointView, tables: &EngramFp8Origin) -> Result<()> {
-    let Some(own) = view.fitq2().and_then(|manifest| manifest.addendum.as_ref()).map(|addendum| &addendum["source"]) else {
-        return Ok(());
-    };
-    let own = EngramFp8Origin { repo: own["repo"].as_str().unwrap_or_default().into(),
-        revision: own["revision"].as_str().unwrap_or_default().into() };
+    let Some(addendum) = view.fitq2().and_then(|manifest| manifest.addendum.as_ref()) else { return Ok(()) };
+    let own = EngramFp8Origin::of_fitq(addendum)?;
     ensure!(own == *tables, "its Engram tables were made from {}@{}, but the package from {}@{}; name this model's FP8 tables in \
         ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION", tables.repo, tables.revision, own.repo, own.revision);
     Ok(())
@@ -223,7 +234,7 @@ fn check_table_rows(view: &CheckpointView, tables: &[EngramLayerSource], cfg: &H
         }
         let other = different_scales(&ours, &theirs);
         ensure!(other == 0, "{other} of the first {rows} rows of Engram layer {layer} differ from the package's own, so these \
-            tables belong to another model; name this model's FP8 tables in ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION");
+            tables belong to another model");
     }
     Ok(())
 }

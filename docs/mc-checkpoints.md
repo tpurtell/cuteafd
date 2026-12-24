@@ -125,22 +125,26 @@ Decode multiplies in F32 and casts to BF16. The exporter compares every row
 bitwise with the pinned stock BF16 lookup expression, including signed zero.
 All standard indexes use the original BF16 tables.
 
-### FP8 Engram tables in a repository of their own
+### FP8 Engram tables in a FITQ 2.0 package
 
-A Hy4-flash FITQ 2.0 package needs a second repository with FP8 tables ([`ENGRAM_MODEL_ID`](options.md)). That
-can be an MC package with `engram_fp8`, or one without a core, written by
-`python -m quantization.mcq.engram_fp8 write --source SNAPSHOT --output DIR`:
+A Hy4-flash FITQ 2.0 package has its Engram tables in BF16, which the engine does not run. It can carry the FP8 tables
+too, in the same files as above and in no index, so Morrow's tools and Transformers do not read them:
 
-- `engram-fp8-layer-NN-part-00000.safetensors`: the tables, as above
-- `engram-fp8.json`: `schema` (`cuteafd-engram-fp8-v1`), `source` (`repo` and 40-hex `revision` of the original
-  checkpoint) and the same `engram_fp8` object; any other top-level field is refused
-- `model.safetensors` and its index: the lookup tables and the unencoded BF16 vision tower (`vit.*`)
-- `config.json` and `LICENSE` of the original checkpoint
+```bash
+python -m quantization.mcq.engram_fp8 write --source SNAPSHOT --output DIR
+python -m quantization.mcq.engram_fp8 attach --tables DIR --package PACKAGE
+python -m quantization.mcq.engram_fp8 check --source SNAPSHOT --tables PACKAGE
+```
 
-The engine compares `source` with the one in the package's `cuteafd.json`. It also compares the scales, not the codes,
-of each table's first 1,024 rows with those of the package's own BF16 rows; for a package without `cuteafd.json` that
-comparison alone decides. `... engram_fp8 check --source SNAPSHOT --tables DIR` converts blocks of every table again and
-compares the bytes; it also reads the tables of an MC package. Each table must be in one file.
+`write` converts the tables of the original checkpoint. `attach` copies them into the finished package and adds
+`engram_fp8` to its `cuteafd.json`: the object above plus `source`, the original's `repo` and `revision`. Each layer's
+`sha256` is that of its BF16 table and must be the one in `fitq_manifest.json`. `check` converts blocks of every table
+again and compares the bytes; each table must be in one file. `verify-fitq2` checks the entry and the files' headers.
+
+The engine requires the same `source` as the package's own. It also compares the scales, not the codes, of each table's
+first 1,024 rows with those of the package's BF16 rows. The BF16 tables are then neither read nor charged. A package
+without FP8 tables takes them from an MC package of the same original ([`ENGRAM_MODEL_ID`](options.md)), with the same
+two checks; without a `cuteafd.json` the rows alone decide.
 
 ### Reply-reference sidecar
 

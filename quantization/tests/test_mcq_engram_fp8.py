@@ -1,4 +1,4 @@
-"""The FP8 Engram repository: its rows, files and origin, on small tables."""
+"""FP8 Engram tables: their rows, files and origin, on small tables. test_mcq_fitq2.py puts them into a package."""
 import hashlib
 import json
 
@@ -37,12 +37,8 @@ def snapshot(tmp_path, monkeypatch):
     sizes = {str(layer + 1): [[count - 3, 1], [2]] for layer, count in ROWS.items()}
     (path / "config.json").write_text(json.dumps(dict(model_type="hy_v4_flash", text_config=dict(
         engram_layer_ids=[2, 12], engram_layer_head_vocab_sizes=sizes))))
-    (path / "LICENSE").write_text("terms")
-    save_file({engram_fp8.TENSOR.format(1): rows(19, 1), "vit.b": torch.arange(6).to(torch.bfloat16).reshape(2, 3),
-               "model.norm.weight": torch.ones(3)}, path / "one.safetensors")
-    save_file({engram_fp8.TENSOR.format(11): rows(7, 2), "vit.a": torch.ones(5, dtype=torch.bfloat16),
-               **{engram_fp8.LOOKUP.format(layer): torch.arange(9, dtype=torch.int32) + layer for layer in ROWS}},
-              path / "two.safetensors")
+    save_file({engram_fp8.TENSOR.format(1): rows(19, 1), "model.norm.weight": torch.ones(3)}, path / "one.safetensors")
+    save_file({engram_fp8.TENSOR.format(11): rows(7, 2)}, path / "two.safetensors")
     return path
 
 
@@ -61,7 +57,7 @@ def test_rows_decode_to_the_source_models_values():
         engram_fp8.pack_rows(torch.full((1, 96), float("inf"), dtype=torch.bfloat16))
 
 
-def test_the_repository_has_the_tables_the_tower_and_its_origin(snapshot, tmp_path):
+def test_the_tables_name_their_origin(snapshot, tmp_path):
     out = tmp_path / "out"
     engram_fp8.write(snapshot, out, workers=2)
     source = {**tensors(snapshot / "one.safetensors")[0], **tensors(snapshot / "two.safetensors")[0]}
@@ -76,12 +72,8 @@ def test_the_repository_has_the_tables_the_tower_and_its_origin(snapshot, tmp_pa
         stored, metadata = tensors(out / part["file"])
         assert metadata["row_start"] == "0" and list(stored) == [part["tensor"]]
         assert torch.equal(engram_fp8.unpack_rows(stored[part["tensor"]]), source_model(table))
-    kept, _ = tensors(out / "model.safetensors")
-    names = {engram_fp8.LOOKUP.format(1), engram_fp8.LOOKUP.format(11), "vit.a", "vit.b"}
-    assert kept.keys() == names == json.loads((out / "model.safetensors.index.json").read_text())["weight_map"].keys()
-    assert all(torch.equal(kept[name], source[name]) for name in names)
-    assert (out / "config.json").read_bytes() == (snapshot / "config.json").read_bytes()
-    assert not list(out.glob("*.partial"))
+    assert {path.name for path in out.iterdir()} == {"engram-fp8.json", *(
+        f"engram-fp8-layer-{layer:02d}-part-00000.safetensors" for layer in ROWS)}
     result = engram_fp8.check(snapshot, out, blocks=5, workers=2)
     assert {layer: row["of"] for layer, row in result.items()} == ROWS
 

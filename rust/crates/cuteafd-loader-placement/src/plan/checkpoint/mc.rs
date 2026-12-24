@@ -6,8 +6,6 @@ use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fmt, path::Path, str::FromStr};
 
 pub const MC_MANIFEST: &str = "cuteafd-mc.json";
-/// Declares the FP8 Engram tables of a repository without a core.
-pub const ENGRAM_FP8_MANIFEST: &str = "engram-fp8.json";
 const KNOWN_FEATURES: &[&str] = &[super::routed::PMUL_FEATURE];
 pub const ENGRAM_FP8_LAYOUT: &str = "fp8_e4m3_f32scale_row_interleaved_v1";
 pub const ENGRAM_FP8_ROW_BYTES: usize = 100;
@@ -151,6 +149,20 @@ impl EngramFp8 {
         Ok(total)
     }
 
+    /// The tables a FITQ 2.0 package stores beside its own BF16 ones, declared in its `cuteafd.json` with the
+    /// checkpoint they were made from.
+    pub(super) fn from_fitq(extra: &serde_json::Value, weights: &BTreeMap<String, String>) -> Result<Option<Self>> {
+        let entry = &extra["engram_fp8"];
+        if entry.is_null() { return Ok(None); }
+        let (origin, own) = (EngramFp8Origin::of_fitq(entry)?, EngramFp8Origin::of_fitq(extra)?);
+        ensure!(origin == own, "cuteafd.json engram_fp8 was made from {}@{}, but the package from {}@{}",
+            origin.repo, origin.revision, own.repo, own.revision);
+        let engram: Self = serde_json::from_value(entry.clone()).context("cuteafd.json engram_fp8")?;
+        engram.validate()?;
+        engram.check_unlisted(weights)?;
+        Ok(Some(engram))
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(self.layout == ENGRAM_FP8_LAYOUT
             && self.row_bytes == ENGRAM_FP8_ROW_BYTES
@@ -186,7 +198,6 @@ impl EngramFp8 {
     }
 
     fn check_index(&self, weights: &BTreeMap<String, String>, core: &BTreeSet<&str>) -> Result<()> {
-        let shards: BTreeSet<&str> = weights.values().map(String::as_str).collect();
         for layer in &self.layers {
             parse_engram_layer(&layer.tensor)?;
             // Found through the index under any shard name; the table owns its shard.
@@ -195,41 +206,36 @@ impl EngramFp8 {
                     .all(|(name, other)| name == &layer.tensor || other != shard))
                 && !core.contains(layer.tensor.as_str()),
                 "BF16 Engram table missing from shared index");
-            for part in &layer.parts {
-                ensure!(!weights.contains_key(&part.tensor) && !shards.contains(part.file.as_str()),
-                    "FP8 Engram part leaked into standard index");
-            }
         }
+        self.check_unlisted(weights)
+    }
+
+    fn check_unlisted(&self, weights: &BTreeMap<String, String>) -> Result<()> {
+        let shards: BTreeSet<&str> = weights.values().map(String::as_str).collect();
+        ensure!(self.layers.iter().flat_map(|layer| &layer.parts)
+            .all(|part| !weights.contains_key(&part.tensor) && !shards.contains(part.file.as_str())),
+            "FP8 Engram part leaked into standard index");
         Ok(())
     }
 }
 
-/// FP8 Engram tables and the checkpoint they were made from.
+/// The checkpoint FP8 Engram tables were made from.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EngramFp8Origin {
     pub repo: String,
     pub revision: String,
 }
 
 impl EngramFp8Origin {
-    /// What `snapshot` declares, in `cuteafd-mc.json` or, without a core, in `engram-fp8.json`.
-    pub fn read(snapshot: &Path) -> Result<Option<(Self, EngramFp8)>> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Tables { schema: String, source: EngramFp8Origin, engram_fp8: EngramFp8 }
-        if let Some((manifest, _)) = Manifest::read(snapshot)? {
-            let origin = Self { repo: manifest.source.repo, revision: manifest.source.revision };
-            return Ok(manifest.engram_fp8.map(|engram| (origin, engram)));
-        }
-        let path = snapshot.join(ENGRAM_FP8_MANIFEST);
-        if !path.try_exists()? { return Ok(None); }
-        let tables: Tables = serde_json::from_slice(&metadata_bytes(&path)?).with_context(|| format!("decoding {ENGRAM_FP8_MANIFEST}"))?;
-        ensure!(tables.schema == "cuteafd-engram-fp8-v1", "unsupported {ENGRAM_FP8_MANIFEST} schema {}", tables.schema);
-        ensure!(safe_text(&tables.source.repo) && is_hex(&tables.source.revision, 40),
-            "{ENGRAM_FP8_MANIFEST} requires a pinned source repo and revision");
-        tables.engram_fp8.validate()?;
-        Ok(Some((tables.source, tables.engram_fp8)))
+    /// The original of the MC package `snapshot`, with the tables it declares.
+    pub fn of_mc(snapshot: &Path) -> Result<Option<(Self, EngramFp8)>> {
+        Ok(Manifest::read(snapshot)?.and_then(|(manifest, _)| manifest.engram_fp8.map(|engram|
+            (Self { repo: manifest.source.repo, revision: manifest.source.revision }, engram))))
+    }
+
+    /// The original of a FITQ 2.0 package, from its `cuteafd.json`.
+    pub fn of_fitq(extra: &serde_json::Value) -> Result<Self> {
+        serde_json::from_value(extra["source"].clone()).context("cuteafd.json source")
     }
 }
 

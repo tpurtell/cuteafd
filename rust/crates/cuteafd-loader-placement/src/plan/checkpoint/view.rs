@@ -91,7 +91,7 @@ fn check_references(value: &Value, quant_names: &[String], index: &str) -> Resul
 }
 
 /// `manifest` without the records `replaced` names and those nothing reads (the input signs of encoded matrices
-/// a companion stands in for), and the stored parts of both: name -> shard.
+/// that leave), and the stored parts of both: name -> shard.
 fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) -> (fitq2::Manifest, BTreeMap<String, String>) {
     let (mut records, mut parts) = (BTreeMap::new(), BTreeMap::new());
     for (name, record) in &manifest.records {
@@ -398,7 +398,9 @@ impl CheckpointView {
             };
             bind("nemochonk-mxfp8-core", b"e4m3-ue8m0-block1x32");
         }
-        let engram_fp8 = mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()).map(Arc::new);
+        let engram_fp8 = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
+            super::mc::EngramFp8::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?
+        } else { mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()) }.map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
         let reply_ref = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
             ReplyRef::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?.map(Arc::new)
@@ -410,11 +412,9 @@ impl CheckpointView {
             classification_headers: Arc::default() })
     }
 
-    /// Take `companion`'s tensors into the inventory in place of this checkpoint's own `replaced`
-    /// ones, which leave it: nothing opens or charges them. The fingerprint then names both sources.
-    pub fn with_companion(mut self, companion: super::Companion, replaced: impl Fn(&str) -> bool) -> Result<Self> {
-        ensure!(self.companion.is_none(), "a checkpoint view takes one companion");
-        let mut weights = self.weight_map.as_deref().context("a companion needs an indexed checkpoint")?.clone();
+    /// This checkpoint without its own `replaced` tensors: nothing opens or charges them.
+    pub fn without(mut self, replaced: impl Fn(&str) -> bool) -> Result<Self> {
+        let mut weights = self.weight_map.as_deref().context("the checkpoint has no index")?.clone();
         let taken: BTreeMap<String, String> = if let Some(manifest) = &self.fitq2 {
             // `replaced` names FITQ 2.0 records; the index lists their parts.
             let (kept, parts) = without_records(manifest, replaced);
@@ -424,7 +424,17 @@ impl CheckpointView {
             weights.iter().filter(|(name, _)| replaced(name)).map(|(name, shard)| (name.clone(), shard.clone())).collect()
         };
         weights.retain(|name, _| !taken.contains_key(name));
+        self.weight_map = Some(Arc::new(weights));
         self.replaced = Arc::new(taken);
+        Ok(self)
+    }
+
+    /// Take `companion`'s tensors into the inventory in place of this checkpoint's own `replaced`
+    /// ones, which leave it: nothing opens or charges them. The fingerprint then names both sources.
+    pub fn with_companion(mut self, companion: super::Companion, replaced: impl Fn(&str) -> bool) -> Result<Self> {
+        ensure!(self.companion.is_none(), "a checkpoint view takes one companion");
+        self = self.without(replaced)?;
+        let mut weights = self.weight_map.as_deref().context("a companion needs an indexed checkpoint")?.clone();
         if let Some(engram) = companion.engram_fp8() {
             ensure!(self.engram_fp8.is_none(), "{} has its own FP8 Engram tables", self.snapshot.display());
             self.engram_fp8 = Some(engram.clone());
@@ -446,7 +456,7 @@ impl CheckpointView {
     /// The second checkpoint this view's inventory also draws on.
     pub fn companion(&self) -> Option<&super::Companion> { self.companion.as_deref() }
 
-    /// This checkpoint's own tensors that [`Self::companion`] replaces: name -> shard.
+    /// This checkpoint's own tensors that left the inventory: name -> shard.
     pub fn replaced(&self) -> &BTreeMap<String, String> { &self.replaced }
 
     pub fn fitq2(&self) -> Option<&fitq2::Manifest> { self.fitq2.as_deref() }

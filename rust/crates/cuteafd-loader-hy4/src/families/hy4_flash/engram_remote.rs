@@ -127,7 +127,7 @@ pub fn hy4_flash_engram_sources(
     );
     ensure!(
         engram_fp8.layers.len() == cfg.engram_layers.len(),
-        "cuteafd-mc.json engram_fp8 declares {} layers, config expects {} ({:?})",
+        "engram_fp8 declares {} layers, config expects {} ({:?})",
         engram_fp8.layers.len(),
         cfg.engram_layers.len(),
         cfg.engram_layers
@@ -141,7 +141,7 @@ pub fn hy4_flash_engram_sources(
             .with_context(|| format!("Hy4-flash layer {layer} is not an Engram layer"))?;
         let entry = engram_fp8.layer(layer).with_context(|| {
             format!(
-                "cuteafd-mc.json engram_fp8 lacks layer {layer} (expected engram-fp8-layer-{layer:02}-part-*.safetensors)"
+                "engram_fp8 lacks layer {layer} (expected engram-fp8-layer-{layer:02}-part-*.safetensors)"
             )
         })?;
         let layer_rows = entry.total_rows()?;
@@ -189,10 +189,10 @@ pub fn hy4_flash_engram_sources(
 
     let declared = engram_fp8
         .total_bytes()
-        .context("invalid cuteafd-mc.json engram_fp8 byte total")?;
+        .context("invalid engram_fp8 byte total")?;
     ensure!(
         declared == total_bytes,
-        "cuteafd-mc.json engram_fp8 total bytes ({declared}) differs from validated shard total ({total_bytes})"
+        "engram_fp8 total bytes ({declared}) differs from validated shard total ({total_bytes})"
     );
     Ok(sources)
 }
@@ -210,7 +210,7 @@ pub fn prepare_hy4_flash_engram(
         .view
         .as_ref()
         .and_then(|v| v.engram_fp8())
-        .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json")?;
+        .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json")?;
     let column_map = build_hy4_flash_column_map(cfg, world)?;
     let sources = hy4_flash_engram_sources(&checkpoint.snapshot, cfg, engram_fp8)?;
     ensure!(
@@ -254,7 +254,7 @@ pub fn prepare_hy4_flash_engram_from_snapshot(
     let cfg = Hy4FlashConfig::from_hf(&view.config()?)?;
     let engram_fp8 = view
         .engram_fp8()
-        .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json")?;
+        .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json")?;
     let column_map = build_hy4_flash_column_map(&cfg, world)?;
     let sources = hy4_flash_engram_sources(snapshot, &cfg, engram_fp8)?;
     ensure!(

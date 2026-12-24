@@ -26,7 +26,7 @@ Everything is in `quantization/mcq/`; tests are `quantization/tests/test_mcq_*.p
 | `journal.py`, `supervise.py` | Identity, sealed-layer resume, restarts |
 | `writer.py`, `file_layout.py`, `mc_package.py`, `plain.py`, `naming.py` | Package files and layout, MC format records, plain packages, names |
 | `reply_ref.py` | The reply-reference sidecar (encode-side sums and the stand-alone pass) |
-| `engram_fp8.py` | A repository with a Hy4-flash checkpoint's FP8 Engram tables and vision tower ([format](../docs/mc-checkpoints.md#fp8-engram-tables-in-a-repository-of-their-own)) |
+| `engram_fp8.py` | FP8 Engram tables for a Hy4-flash FITQ 2.0 package ([format](../docs/mc-checkpoints.md#fp8-engram-tables-in-a-fitq-20-package)) |
 | `verify.py`, `fitq_reference.py` | Verification from the packed bytes |
 | `fitq2.py`, `fitq2_verify.py`, `width_map.py` | FITQ 2.0 packages (`codebook = "fitq2"`): the safetensors container plus `cuteafd.json`, written from the encoder's 2.0 records; `verify-fitq2`; external `qf-widthmap/1` per-module allocation (`width_map` / `--width-map`), `int8row` embeddings, and weight-only quantized vision linears. Named `<Model>-FITQ2-<bpw>bpw` for a mix of codes (`3bpw`, `2.75bpw`, `1.5bpw`) or `<Model>-FITQ2-K<width>` for one code (`K4`, `K1.25`, `K0.5`); never `-MC` or `-REFIT` |
 | `publish.py`, `hub_lfs.py`, `hub_requirements.py`, `postpublish_inputs.py`, `mc_postpublish.py`, `release.py` | HTTP LFS publication, SparkNest stage and import, the one-command release |
