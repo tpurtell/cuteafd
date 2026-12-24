@@ -30,6 +30,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         workspace: RtxWorkspace,
         budget: usize,
     ) -> Result<Self> {
+        super::fitq2::check_activation_blocks(view, workspace.policy)?;
         let geometry = ExpertGeometry::GLM5_FLASH;
         ensure!(
             geometry == expert_geometry(),
