@@ -38,8 +38,9 @@ configs, and archived reports stay in the
 
 ## FITQ 2.0 package
 
-`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw` (native FITQ 2.0 experts and core, #1155) is not published yet, and
-its speed and quality are not measured yet. Its starting configs are for qualification:
+[`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw`](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw) has
+native FITQ 2.0 experts and core (#1155). It needs CuteAFD newer than v9.0.0. Its speed is not measured yet.
+Tested layouts: 1 RTX PRO 6000 alone and with 2 Sparks. The others have not passed our tests yet. Starting configs:
 
 | Layout | Starting config |
 |---|---|
@@ -66,6 +67,32 @@ Two things have to be there before the first start:
 
 Prefill runs in INT8 on the RTX cards and in 16 bits on Sparks (`EXL3_PREFILL=auto`); `EXL3_PREFILL=exact`
 runs all of it in 16 bits. Decode always runs in 16 bits: `EXL3_DECODE` is not a key of this family.
+
+Prompts that arrive together may be prefilled in one unit, which can change the wording of an answer.
+`PREFILL_PACKING=exact` prefills each prompt alone; it needs a build with #1240, older builds refuse to start with it.
+
+### Quality
+
+Distance from the BF16 original on text that Hy4-flash wrote itself, next to `Hy4-flash-EXL3-K4-MC` on the same
+positions (lower KL is closer):
+
+| | Positions | FITQ2-4bpw: mean KL | EXL3-K4-MC: mean KL | FITQ2-4bpw: same first choice | EXL3-K4-MC: same first choice |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decode | 12,645 | 0.0070 | 0.0090 | 96.3% | 95.8% |
+| Prefill | 11,731 | 0.0070 | 0.0088 | 96.8% | 96.2% |
+
+On text that was only given to the model, both packages are much further from the original, by about the same
+amount: mean KL 0.30 in decode and 0.48 in prefill for FITQ2-4bpw, 0.31 and 0.48 for EXL3-K4-MC. This comes from
+given text in agent sessions and around structured output; on source files both stay at about 0.01.
+
+Conditions: Standard-v2 on one RTX PRO 6000, 35 windows for decode and 35 others for prefill, against the F32
+reference `hy4-flash-v1_20261118_own-text-bf16-f32`.
+
+- **FITQ2-4bpw:** encoded core matrices in INT8 in prefill and decode; experts in INT8 in prefill steps above 128
+  rows, otherwise in 16 bits; INT8 KV cache. INT8 decode of the core needs a build with #1192; older builds decode it
+  in 16 bits. A run with 16 bits throughout, prefill included, gave practically the same result: mean KL 0.0069 in
+  decode and 0.0071 in prefill.
+- **EXL3-K4-MC:** 8-bit core (`CORE_VIEW=k8-compact`) and FP8 KV cache, measured with v7.0.0-rc3.
 
 ## Vision
 
