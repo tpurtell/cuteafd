@@ -1,10 +1,10 @@
 //! The real engine, host side and prefix cache of a small GLM-5.4 on the CPU fixture, on one GPU and on two: every allocation,
 //! binding, launch and exchange is the real one, only the kernels compute nothing.
 use super::{
-    engine::{Engine, ExpertCall, StepHost},
+    engine::{self, Engine, ExpertCall, StepHost},
     host::{Call, Host, Job, Rows},
     owners::{self, Owner},
-    prefix::Prefix,
+    prefix::{Placement, Prefix},
     programs::{name, scalars, Rank, Route},
     schedule::{Op, Phase, Schedule, Shape, Table},
     tables::Span,
@@ -13,10 +13,12 @@ use crate::shared::{
     bms_seal::commit_seals,
     experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
     memory::{device::{Allocation, Device}, TEST},
+    prefix::view,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaBmsNames, MlaBmsProgram, MlaKvLayout, MlaSealOwner};
 use cuteafd_ffi::{programs::Scalar, native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_engine::prefix::{MarkSlot, PrefixFamily};
 use cuteafd_loader_glm54::families::glm54::{admission::{self, Cards, FactsRequest}, launch::LaunchRequest, placement::{Admitted, Glm54Inputs}, testing,
     GlmLoopConfig, Launch, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
@@ -313,17 +315,35 @@ fn bms_records_run_on_the_real_buffers() -> Result<()> {
                 }
             }
         }
-        let refused = step(&engine, &mut host, &window, at, 1, true).and_then(|()| step(&engine, &mut host, &window, at + 1, 64, true));
+        step(&engine, &mut host, &window, at, 1, true)?;
+        let refused = step(&engine, &mut host, &window, at + 1, 64, true);
+        window.borrow_mut().commit(0, at + 1)?;
         ensure!(refused.is_err_and(|error| format!("{error:#}").contains("past the end of a page")), "a step into the next page");
 
-        // Everything the engine allocates is in the plan.
-        let solved = &deployment.admitted.solved;
-        let planned = solved.facts.allocations.iter().filter(|owner| owner.id.starts_with("glm54.bms.")).map(|owner| (owner.id.as_str(), owner.bytes as u64)).collect::<BTreeMap<_, _>>();
-        let owners = engine.owners()?;
-        let own = owners.iter().filter(|owner| owner.id.starts_with("glm54.bms.")).map(|owner| (owner.id.as_str(), owner.bytes)).collect::<BTreeMap<_, _>>();
-        println!("planned {planned:#?}
-engine {own:#?}");
-        drop(prefix);
+        // Rows of an open page in every bank, by bytes that stand for their place.
+        let open = engine.gpus[0].cache.open.clone().context("no open pages")?;
+        let (len, row) = (at + 1, open.segment().bytes() / banks / 64);
+        let pattern = (0..open.segment().bytes()).map(|byte| (byte / row % 251) as u8 + 1).collect::<Vec<_>>();
+        let device = engine.gpus[0].stream.device;
+        device.run(|| library.copy_h2d(open.slot(0)?, &pattern))?;
+        engine::poison(device, open.slot(1)?, 0x5a)?;
+        let mut placement = Placement { pages: pages.clone(), len, ..Placement::default() };
+        let failed = |error: cuteafd_engine::prefix::BoxError| anyhow::anyhow!("{error}");
+        prefix.capture(MarkSlot(0), &placement, len).map_err(failed)?;
+        placement.slot = 1;
+        prefix.restore(Some(MarkSlot(0)), &mut placement, len).map_err(failed)?;
+        prefix.drain().map_err(failed)?;
+        let mut found = vec![0; pattern.len()];
+        engine.gpus[0].stream.copy_d2h(&mut found, open.slot(1)?)?;
+        for bank in 0..banks {
+            let first = bank * 64 * row;
+            ensure!(found[first..first + row] == pattern[first..first + row], "bank {bank} of the restored slot has another open row");
+        }
+
+        // Everything the engine allocates for them is in the plan, and nothing else is.
+        let planned = deployment.admitted.solved.facts.allocations.iter().map(|owner| (owner.id.clone(), owner.bytes as u64)).filter(|(id, _)| id.starts_with("glm54.bms.")).collect::<BTreeMap<_, _>>();
+        let own = engine.owners()?.into_iter().map(|owner| (owner.id, owner.bytes)).filter(|(id, _)| id.starts_with("glm54.bms.")).collect::<BTreeMap<_, _>>();
+        ensure!(planned == own, "planned {planned:#?}, allocated {own:#?}");
         Ok(())
     })?;
     for (cfg, gpus, what) in [(cfg(), 2, "on one GPU only")] {
@@ -337,6 +357,31 @@ engine {own:#?}");
     on_fixture(&deployment, true, |_, _, mut engine, _| {
         let error = engine.record_graphs(&[graph_reserve::current_envelope_bytes(0, GIB)?]).err().context("graphs are accepted")?;
         ensure!(format!("{error:#}").contains("DECODE_GRAPHS=off"), "{error:#}");
+/// Tests fill the memory between steps. What the engine writes only once stays as it is: a launch reads through an address in
+/// the scratch, and a wrong one stops the card.
+#[test]
+fn filling_the_memory_keeps_what_is_written_once() -> Result<()> {
+    let deployment = Deployment::new(1, MediaMode::Off)?;
+    on_fixture(&deployment, true, |_, _, engine, _| {
+        let gpu = engine.lead();
+        let read = |buffer: Buffer| {
+            let mut bytes = vec![0; buffer.bytes];
+            gpu.stream.copy_d2h(&mut bytes, buffer)?;
+            Ok::<_, anyhow::Error>(bytes)
+        };
+        let parts = gpu.projections.scratch_parts();
+        let table = parts["table"];
+        let address = read(table)?;
+        ensure!(address == (parts["rotated"].ptr as u64).to_le_bytes(), "the table has {address:?}");
+        engine.poison(0x5a)?;
+        ensure!(read(table)? == address, "the address of the rotated rows is gone");
+        for (name, buffer) in parts.into_iter().filter(|(name, _)| *name != "table") {
+            let first = view(buffer, 0, buffer.bytes.min(4096))?;
+            ensure!(read(first)?.iter().all(|&byte| byte == 0x5a), "{name} was not filled");
+        }
+        // The mistake of job #34727: the whole allocation.
+        super::engine::poison(gpu.stream.device, table, 0x5a)?;
+        ensure!(read(table)? != address);
         Ok(())
     })
 }

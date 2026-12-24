@@ -12,7 +12,7 @@ use std::{cell::RefCell, collections::HashSet, ffi::c_void, ops::Range};
 const SITE: &str = "glm54.decode";
 
 pub(super) const SITES: &Table = &[(SITE, Scope::Local,
-    "schedule.rs `Schedule::sections`: the launches of one GPU on its own stream between two joins with the host, the Sparks or the other \
+    "schedule.rs:583 `Schedule::sections`: the launches of one GPU on its own stream between two joins with the host, the Sparks or the other \
      GPU. Pushes, waits and sums of halves are outside, and at the start of a section every wait has its push queued.")];
 
 /// Launches of one GPU that a graph can hold.
