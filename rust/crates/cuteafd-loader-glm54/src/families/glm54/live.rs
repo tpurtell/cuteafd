@@ -80,6 +80,15 @@ impl Rows {
         out
     }
 
+    /// Rows whose sums are zero or tiny, down to the smallest BF16 values: weights of zero, or far below what a model has.
+    pub fn faint() -> Self {
+        let mut out = Self::new(16, 0);
+        for (weights, power) in out.weights.chunks_exact_mut(TOPK).zip([None, Some(118), Some(122), Some(126), Some(130), Some(132), Some(134), Some(138)].into_iter().cycle()) {
+            for weight in weights { *weight = power.map_or(0.0, |power| (f64::from(*weight) * 2f64.powi(-power)) as f32); }
+        }
+        out
+    }
+
     pub fn count(&self) -> usize { self.values.len() / HIDDEN }
 
     /// These rows again and again until there are `rows`.

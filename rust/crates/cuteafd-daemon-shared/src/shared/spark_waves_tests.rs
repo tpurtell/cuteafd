@@ -3076,6 +3076,58 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
     Ok(())
 }
 
+/// The card reads a block of zeros as zeros, and tiny blocks as their values: the bytes and values are written out by hand.
+#[test]
+#[ignore = "requires a CUDA GPU and CUTEAFD_PLANE_UPLOAD_LIBRARY of a build with expert_reply_reduce"]
+fn gpu_reads_zero_and_tiny_reply_blocks() -> Result<()> {
+    use crate::shared::{experts::reply::host, memory::{DeviceAllocation, TEST}};
+    use cuteafd_core::SparkReplyFormat::{Fp8, Nvfp4};
+    const HIDDEN: usize = 32;
+    let path = library_path()?;
+    // SAFETY: the opt-in path names the matching built native library.
+    let library = unsafe { NativeLibrary::load(&path)? };
+    let fused = std::rc::Rc::new(library.programs()?.bound("expert_reply_reduce",
+        &["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "shared", "out", "mode"])?);
+    let stream = crate::shared::spark_intake::WarmStream::new(&library)?;
+    let mut wrong = Vec::new();
+    for (format, word) in [(Fp8, 1u32), (Nvfp4, 2)] {
+        let edges = host::edges().into_iter().filter(|edge| edge.0 == format).collect::<Vec<_>>();
+        let (rows, wire) = (edges.len(), edges.iter().flat_map(|edge| edge.2.clone()).collect::<Vec<u8>>());
+        let read = edges.iter().flat_map(|edge| edge.3.clone()).collect::<Vec<u16>>();
+        let planes = [wire.clone(), vec![0; wire.len()]].iter().map(|bytes| {
+            let plane = DeviceAllocation::new(&library, 4096, TEST)?;
+            library.copy_h2d(plane.buffer, bytes)?;
+            Ok(plane)
+        }).collect::<Result<Vec<_>>>()?;
+        let output = DeviceAllocation::new(&library, rows * HIDDEN * 2, TEST)?;
+        let mut mode = HostAllocation::new(&library, 64, TEST)?;
+        mode.bytes_mut()[..4].copy_from_slice(&word.to_le_bytes());
+        for ranks in [1usize, 2] {
+            library.copy_h2d(output.buffer, &vec![0xa5; rows * HIDDEN * 2])?;
+            let mut pointers = [std::ptr::null::<u16>(); MAX_INTAKE_RANKS];
+            for (pointer, plane) in pointers.iter_mut().zip(&planes[..ranks]) { *pointer = plane.buffer.ptr.cast(); }
+            let reduction = ReplyReduction { planes: pointers, ranks: ranks as u32, hidden: HIDDEN, capacity: rows,
+                fused: Some(fused.clone()), mode: mode.buffer.ptr.cast() };
+            // SAFETY: planes, mode, output and stream live until the stream has drained; none of them overlap.
+            unsafe {
+                reduction.launch(&library, std::ptr::null(), output.buffer.ptr.cast(), rows, stream.raw())?;
+                library.cuda_stream_synchronize(stream.raw())?;
+            }
+            let mut out = vec![0; rows * HIDDEN * 2];
+            library.copy_d2h_quiescent(&mut out, output.buffer)?;
+            let got = out.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+            // A second Spark that sends zeros changes nothing but the sign of -0.
+            let want = read.iter().map(|&v| if ranks == 2 && v == 0x8000 { 0 } else { v }).collect::<Vec<_>>();
+            let differ = got.iter().zip(&want).enumerate().filter(|(_, (got, want))| got != want)
+                .map(|(at, (got, want))| format!("row {} column {}: {got:#06x} for {want:#06x}", at / HIDDEN, at % HIDDEN)).collect::<Vec<_>>();
+            println!("{format}, {ranks} ranks, {rows} rows: {} values differ {differ:?}", differ.len());
+            if !differ.is_empty() { wrong.push(format!("{format}, {ranks} ranks")); }
+        }
+    }
+    ensure!(wrong.is_empty(), "wrong: {}", wrong.join("; "));
+    Ok(())
+}
+
 /// The card's side of a compressed reply: the engine's own reduction of the replies that
 /// `glm54_spark_compressed_replies_lose_what_their_format_loses` kept, against the host, bit by bit. BF16 replies also go
 /// through the native reducer that runs when no format is set.
@@ -3110,6 +3162,8 @@ fn gpu_adds_the_replies_of_glm54_sparks() -> Result<()> {
             let want: Vec<f32> = read(format!("{layer}-reference"))?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
             let of = |format: SparkReplyFormat| (0..world).map(|rank| read(format!("{world}-{layer}-{format}-{rank}"))).collect::<Result<Vec<_>>>();
             let plain = host::sum(Bf16, &of(Bf16)?, HIDDEN);
+            // What follows compares with the BF16 replies, so a mistake in all three formats shows only here.
+            if error(&plain, &want) > LIMIT { wrong.push(format!("{world} Sparks, layer {layer}: the BF16 replies against the reference")); }
             for (format, word, program) in [(Bf16, 0u32, None), (Bf16, 0, Some(&fused)), (Fp8, 1, Some(&fused)), (Nvfp4, 2, Some(&fused))] {
                 let replies = of(format)?;
                 for (plane, reply) in planes.iter().zip(&replies) { library.copy_h2d(plane.buffer, reply)?; }
