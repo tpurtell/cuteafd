@@ -568,7 +568,7 @@ fn the_tower_starts_as_planned() -> Result<()> {
 #[test]
 #[ignore = "requires what small_tests::a_small_model_matches_the_reference does"]
 fn a_small_model_with_an_image_matches_the_reference() -> Result<()> {
-    small_tests::matches_reference("image", |reference| {
+    small_tests::matches_reference("image", &[cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8], |reference| {
         let tokens = reference.tokens()?;
         let i64s = |bytes: Vec<u8>| bytes.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
         let [first, end] = i64s(reference.rows("image_rows", 0..2)?)[..] else { anyhow::bail!("image_rows") };

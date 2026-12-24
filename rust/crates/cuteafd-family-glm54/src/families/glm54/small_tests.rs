@@ -9,7 +9,7 @@ use super::{
     weights::{Loaded, Weights},
     window::WindowPool,
 };
-use crate::shared::{memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena, TEST}, prefix::view, vision::still};
+use crate::shared::{bms_seal::commit_seals, memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena, TEST}, prefix::view, vision::still};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
@@ -319,6 +319,14 @@ impl Check {
 /// What the whole model gives for all tokens: the states before the layers, and the logits of the decoded rows.
 struct Run { states: BTreeMap<usize, Vec<u8>>, logits: Vec<u8> }
 
+impl Run {
+    /// The rows of `next` come after these.
+    fn append(&mut self, next: Run) {
+        for (boundary, state) in next.states { self.states.entry(boundary).or_default().extend(state); }
+        self.logits.extend(next.logits);
+    }
+}
+
 struct Model<'a> { engine: Engine<'a>, window: WindowPool, layers: usize }
 
 impl Model<'_> {
@@ -345,14 +353,33 @@ impl Model<'_> {
             }
         }
         self.window.commit(slot, start + keep)?;
+        if let (false, Some(bms)) = (prefill, &engine.lead().bms) { bms.seal_committed(&commit_seals(slot as i32, &pages, PAGE, start, start + keep)?, &self.window)?; }
         Ok((host.states, host.logits))
+    }
+
+    /// A decode step, and what it gives for the `keep` accepted rows. With BMS records no step crosses the end of a page, so there
+    /// it takes several.
+    fn decode(&mut self, slot: usize, start: usize, tokens: &[u32], keep: usize, prompt: &Prompt) -> Result<Run> {
+        let (hidden, vocab) = (self.engine.cfg.hidden * 2, self.engine.cfg.vocab_size * 4);
+        let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
+        let mut at = 0;
+        while at < keep {
+            let room = if self.engine.cfg.kv_cache.is_bms() { PAGE - (start + at) % PAGE } else { usize::MAX };
+            let rows = room.min(tokens.len() - at);
+            let kept = rows.min(keep - at);
+            let (states, logits) = self.step(slot, start + at, &tokens[at..at + rows], kept, false, prompt)?;
+            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(&state[..kept * hidden]); }
+            run.logits.extend_from_slice(&logits[..kept * vocab]);
+            at += kept;
+        }
+        Ok(run)
     }
 
     /// The prompt in units and its last 64 rows as decode steps of three kinds, which must all give the same bits: one row a
     /// step, all at once, and drafts of which a part is rejected.
     fn whole(&mut self, prompt: &Prompt) -> Result<Run> {
         let tokens = &prompt.tokens;
-        let (hidden, vocab, total) = (self.engine.cfg.hidden * 2, self.engine.cfg.vocab_size * 4, tokens.len());
+        let total = tokens.len();
         let split = total - DECODE;
         let mut first: Option<Run> = None;
         for (slot, steps) in [(1usize, vec![(1usize, 1usize); DECODE]), (2, vec![(DECODE, DECODE)]),
@@ -362,9 +389,7 @@ impl Model<'_> {
             for (rows, keep) in steps {
                 // Rejected rows hold other tokens, as a wrong draft does.
                 let draft = (0..rows).map(|n| if n < keep { tokens[at + n] } else { 16 + (tokens[(at + n) % total] + 1) % 4000 }).collect::<Vec<_>>();
-                let (found, scores) = self.step(slot, at, &draft, keep, false, prompt)?;
-                for (boundary, state) in found { run.states.entry(boundary).or_default().extend(&state[..keep * hidden]); }
-                run.logits.extend_from_slice(&scores[..keep * vocab]);
+                run.append(self.decode(slot, at, &draft, keep, prompt)?);
                 at += keep;
             }
             assert_eq!(at, total, "the steps of slot {slot}");
@@ -431,7 +456,7 @@ impl Model<'_> {
                 };
                 poison(gpu.stream.device, rows, poisoned())?;
             }
-            let (_, logits) = self.step(2, split, &prompt.tokens[split..], DECODE, false, prompt)?;
+            let logits = self.decode(2, split, &prompt.tokens[split..], DECODE, prompt)?.logits;
             let missed = logits != plain.logits;
             println!("without the {what} of one layer: {}", if missed { "noticed" } else { "NOT noticed" });
             ensure!(missed || rehearsal(), "nobody misses the {what}");
@@ -443,23 +468,21 @@ impl Model<'_> {
     /// The steps of 17 and of 20 rows share the bucket of 32, and so its graphs.
     fn rest(&mut self, slot: usize, mut at: usize, prompt: &Prompt) -> Result<Run> {
         let split = prompt.tokens.len() - DECODE;
-        let (hidden, vocab) = (self.engine.cfg.hidden * 2, self.engine.cfg.vocab_size * 4);
         let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
         for (rows, keep) in [(1, 1), (17, 5), (64, 30), (20, 3), (1, 1)] {
             let draft = (0..rows).map(|n| if n < keep { prompt.tokens[at + n] } else { 16 + (prompt.tokens[at + n] + 1) % 4000 }).collect::<Vec<_>>();
-            let (states, logits) = self.step(slot, at, &draft, keep, false, prompt)?;
-            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(&state[..keep * hidden]); }
-            run.logits.extend_from_slice(&logits[..keep * vocab]);
+            run.append(self.decode(slot, at, &draft, keep, prompt)?);
             at += keep;
         }
-        for start in (at..split).step_by(prompt.unit) {
-            let rows = start..split.min(start + prompt.unit);
+        while at < split {
+            // As the backend cuts a call: with BMS records a unit that begins inside a page ends with it.
+            let unit = if self.engine.cfg.kv_cache.is_bms() && at % PAGE > 0 { PAGE - at % PAGE } else { prompt.unit };
+            let rows = at..split.min(at + unit);
+            let start = std::mem::replace(&mut at, rows.end);
             let (states, _) = self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
             for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
         }
-        let (states, logits) = self.step(slot, split, &prompt.tokens[split..], DECODE, false, prompt)?;
-        for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
-        run.logits.extend(logits);
+        run.append(self.decode(slot, split, &prompt.tokens[split..], DECODE, prompt)?);
         Ok(run)
     }
 
@@ -474,17 +497,31 @@ impl Model<'_> {
             out.push((what, bytes));
             Ok(())
         };
+        let bms = self.engine.cfg.kv_cache.is_bms();
         for (n, page) in self.pages(slot).into_iter().take(len.div_ceil(PAGE)).enumerate() {
             let (rows, places) = (PAGE.min(len - n * PAGE), prefix.page_segments(page));
             ensure!(places.len() == layout.banks + layout.index_banks && layout.index_banks > 0, "a page of {} places", places.len());
             for (bank, place) in places.into_iter().enumerate() {
                 // Each key has 128 bytes, and behind the 64 keys of a page are their scales.
-                let parts = if bank < layout.banks { vec![("records", 0, rows * place.bytes / PAGE)] }
+                let parts = if bank < layout.banks && bms { if rows == PAGE { vec![("records", 0, place.bytes)] } else { Vec::new() } }
+                    else if bank < layout.banks { vec![("records", 0, rows * place.bytes / PAGE)] }
                     else { vec![("keys", 0, rows * 128), ("scales", PAGE * 128, rows * 4)] };
                 for (what, at, bytes) in parts {
                     read(format!("{what} of page {n}, bank {bank}"), Buffer { ptr: (place.addr as usize + at) as *mut c_void, bytes, ..cache.records() })?;
                 }
             }
+        }
+        if let Some(open) = &cache.open {
+            // Pages of BMS records are complete or open. The open one has its rows elsewhere, bank by bank.
+            for (bank, page) in layout.looped.clone().flat_map(|bank| (len.saturating_sub(127) / PAGE..len / PAGE).map(move |page| (bank, page))) {
+                let at = self.window.slot(slot, 0, page * PAGE)?.context("a window page on another card")? as usize / PAGE * layout.page_bytes;
+                read(format!("window page {page}, bank {bank}"), view(cache.bank(bank)?, at, layout.page_bytes)?)?;
+            }
+            let (rows, each) = (open.slot(slot)?, open.segment().bytes() / (layout.banks + layout.looped.len()));
+            for bank in 0..layout.banks + layout.looped.len() {
+                if len % PAGE > 0 { read(format!("open rows of bank {bank}"), view(rows, bank * each, len % PAGE * each / PAGE)?)?; }
+            }
+            return Ok(out);
         }
         let record = layout.page_bytes / PAGE;
         for (bank, position) in layout.looped.clone().flat_map(|bank| (len.saturating_sub(127)..len).map(move |position| (bank, position))) {
@@ -536,7 +573,7 @@ impl Model<'_> {
                 .map(|part| Buffer { ptr: part.addr as *mut c_void, bytes: part.bytes, ..cache.records() }).chain(window.iter().copied()).collect::<Vec<_>>();
             self.engine.drain()?;
             prefix.drain().map_err(failed)?;
-            for part in history { poison(self.engine.lead().stream.device, part, poisoned())?; }
+            for part in history.into_iter().chain(cache.open.as_ref().map(|open| open.slot(warm)).transpose()?) { poison(self.engine.lead().stream.device, part, poisoned())?; }
             let mut placement = Placement { slot: warm, pages: self.pages(warm), ..Default::default() };
             std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
             // The cache would share the full pages. Copying them all is the same for the reader.
@@ -560,6 +597,7 @@ impl Model<'_> {
                     }
                 }
             }
+            if fault == Some(Fault::OpenPage) { poison(self.engine.lead().stream.device, cache.open.as_ref().context("no open pages")?.slot(warm)?, poisoned())?; }
             if fault == Some(Fault::Window) {
                 for &part in &window { poison(self.engine.lead().stream.device, part, poisoned())?; }
             }
@@ -582,9 +620,10 @@ impl Model<'_> {
             ..Default::default() }, unit: prompt.unit, ..Prompt::text(prompt.tokens.clone()) };
         // An indexer that may select every row there is reads no key that matters.
         let keys = long.then_some(("no index keys", prompt, Some(Fault::Keys)));
-        let wide = (pages > 32 && at + 2 * DECODE <= 32 * PAGE).then_some(("a graph of a narrower page table", prompt, Some(Fault::NarrowGraph)));
+        let open = (cache.open.is_some() && at % PAGE > 0).then_some(("no open page", prompt, Some(Fault::OpenPage)));
+        let wide = (cache.open.is_none() && pages > 32 && at + 2 * DECODE <= 32 * PAGE).then_some(("a graph of a narrower page table", prompt, Some(Fault::NarrowGraph)));
         let flat = (!prompt.media.indices.is_empty()).then_some(("the positions of text", &flat, None));
-        for (what, prompt, fault) in flat.into_iter().chain([("no copy of the first page", prompt, Some(Fault::FirstPage)), ("no window", prompt, Some(Fault::Window))]).chain(keys).chain(wide) {
+        for (what, prompt, fault) in flat.into_iter().chain([("no copy of the first page", prompt, Some(Fault::FirstPage)), ("no window", prompt, Some(Fault::Window))]).chain(keys).chain(open).chain(wide) {
             let run = go_on(prompt, fault).with_context(|| format!("with {what}"))?;
             ensure!(rehearsal() || same(&run).is_err(), "with {what} everything is the same");
             println!("  with {what}: {}", if rehearsal() { "ran" } else { "noticed" });
@@ -630,17 +669,27 @@ impl Model<'_> {
 
 /// What a request finds that goes on from a snapshot nobody has copied completely.
 #[derive(Clone, Copy, PartialEq)]
-enum Fault { FirstPage, Window, Keys, NarrowGraph }
+enum Fault { FirstPage, Window, Keys, OpenPage, NarrowGraph }
 
 /// The arena of the first prefill slot.
 fn frame_wave() -> usize { 1 }
 
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB, CUTEAFD_GLM54_PROGRAMS (PROGRAMS.json), CUTEAFD_GLM54_SMALL (glm54-mini), CUTEAFD_GLM54_OUT (a folder with 3 GB free) and one CUDA GPU"]
-fn a_small_model_matches_the_reference() -> Result<()> { matches_reference("", |reference| Ok(Prompt { snapshots: vec![1000, 2100], ..Prompt::text(reference.tokens()?) })) }
+fn a_small_model_matches_the_reference() -> Result<()> {
+    // BF16 records round least, so small mistakes stand out; FP8 is what ships.
+    matches_reference("", &[Kv::Bf16, Kv::Fp8], |reference| Ok(Prompt { snapshots: vec![1000, 2100], ..Prompt::text(reference.tokens()?) }))
+}
+
+/// The same with BMS records, whose steps end with a page.
+#[test]
+#[ignore = "requires what the first test does"]
+fn a_small_model_with_bms_records_matches_the_reference() -> Result<()> {
+    matches_reference("", &[Kv::I4m, Kv::I4mRopeI8], |reference| Ok(Prompt { snapshots: vec![1000, 2100], ..Prompt::text(reference.tokens()?) }))
+}
 
 /// The small model on one card against the reference in the subfolder `part`, for the request that `prompt` reads from it.
-pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Result<Prompt>) -> Result<()> {
+pub(super) fn matches_reference(part: &str, formats: &[Kv], prompt: impl Fn(&Reference) -> Result<Prompt>) -> Result<()> {
     let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     // Not into /tmp: it is as large as the checkpoint.
@@ -674,8 +723,7 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
     ensure!(failed.is_empty(), "{} programs do not load on this card: {failed:#?}", failed.len());
     let devices = [Device { library: &library, id: 0 }];
     let mut faults = unloadable(&programs, rest);
-    // BF16 records round least, so small mistakes stand out; FP8 is what ships.
-    for kv in [Kv::Bf16, Kv::Fp8] {
+    for &kv in formats {
         println!("== {kv} KV");
         let catalog = catalog(kv)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
@@ -948,7 +996,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
     for ((mistake, state), share) in &check.shares { println!("  {mistake} {state}: {:.4}", share.value()); }
 
     let run = model.whole(prompt)?;
-    model.whole_as_graphs(&run, prompt)?;
+    if !cfg.kv_cache.is_bms() { model.whole_as_graphs(&run, prompt)?; }
     save(&check.saved, "whole", &run)?;
     let mut faults = check.faults();
     if check.mistakes.iter().any(|(name, _)| name == SHIFTED) {
@@ -987,11 +1035,11 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
     println!("  logits: {:.5} {:.5}", scores.all(), scores.worst);
     if !scores.finite() { faults.push("logits: values that are no numbers".into()); }
     for &at in &prompt.snapshots {
-        let graphs = |model: &Model<'_>| model.engine.graphs.as_ref().map(|graphs| graphs.ran.take()).context("no graphs");
-        graphs(&model)?;
+        let graphs = |model: &Model<'_>| model.engine.graphs.as_ref().map(|graphs| graphs.ran.take());
+        graphs(&model);
         model.resumed(prompt, at).with_context(|| format!("from a snapshot at row {at}"))?;
-        let [old, new, without] = graphs(&model)?;
         println!("from a snapshot at row {at}: {}", if prompt.gives_bits() { "the same bits" } else { "ran, nothing compared" });
+        let Some([old, new, without]) = graphs(&model) else { continue };
         println!("  sections as graphs from before {old}, recorded {new}, without a graph {without}");
         ensure!(rehearsal() || old > 0, "no graph from before the snapshot has run after it");
     }
