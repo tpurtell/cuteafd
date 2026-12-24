@@ -410,7 +410,9 @@ impl Model<'_> {
     /// nobody stores or copies there is what [`Engine::poison`] has left.
     fn misses_what_is_not_stored(&mut self, plain: &Run, prompt: &Prompt) -> Result<()> {
         let split = prompt.tokens.len() - DECODE;
-        for what in ["records", "window rows", "index keys"] {
+        // An indexer that may select every row there is reads no key that matters.
+        let keys = (prompt.tokens.len() > self.engine.cfg.index_topk).then_some("index keys");
+        for what in ["records", "window rows"].into_iter().chain(keys) {
             self.prefilled(2, split, prompt)?;
             self.engine.drain()?;
             for gpu in &self.engine.gpus {
@@ -713,10 +715,14 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let window = engine.window_pool(4)?;
             let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
             let run = model.whole(&prompt)?;
+            // Two runs are more than the stand-in's list of exchanges takes.
+            model.engine.drain()?;
+            if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
             model.whole_as_graphs(&run, &prompt)?;
+            model.engine.drain()?;
+            if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
             Ok(run)
         }).collect::<Result<Vec<_>>>()?.into_iter();
-        if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
         let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
         let folder = saved(if gpus == 1 { "encoded" } else { "pair" }, kv)?;
         save(&folder, "right", &one)?;
