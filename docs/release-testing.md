@@ -16,6 +16,32 @@ measurements: compare cells across releases only with matched-prompt runs
 on the prompt. A release regression is C1 more than 3% slower in every
 matched pair, or a median more than 5% slower.
 
+### INT8 decode and build scope
+
+Record the build and exported model set on speed cards and in kernel duels.
+Run published release cards on the release image. For dense FITQ INT8 decode,
+[the exporter](../python/tools/aot/export_b12x_dense_trellis_k6_aot.py)
+(`add_fitq_a8_decode`) shares an input step by input width and codebook.
+Only the widest output sharing that step gets the arrival counters needed
+for SparkInfer’s cross-CTA shared-memory route.
+
+On GLM-5.3 Flash TP2, the 8192 → 4096 sparse attention output projection
+gets counters in a Flash-only build. In the release set, NemoChonk Flash’s
+8192 → 5632 projection gets them and GLM Flash uses N16 at 1 and 16 rows.
+With no drafts, those rows correspond to C1 and C16.
+
+| Estimated time saved per step by the Flash-only route | C1 | C16 |
+|---|---:|---:|
+| K6 | +3.40 µs | +36.55 µs |
+| K8 | −8.65 µs | −24.13 µs |
+
+An RTX PRO 6000 microbenchmark (SparkInfer `11a3378358`, `_fitq_a8_decode.py`)
+gave bit-identical F32 outputs in all four cases. Estimates multiply the
+median paired input + GEMM time difference on one rank (20 pairs) by 11
+sparse layers. The ranks run concurrently. Even if the full K6 savings
+carry through, a 3% reduction requires a release step of at most 0.113 ms
+at C1 or 1.218 ms at C16. End-to-end step times were not measured here.
+
 ## Retired 5090 cards
 
 Current cards have no 5090 column. Older memory-capped PRO 6000 simulations
