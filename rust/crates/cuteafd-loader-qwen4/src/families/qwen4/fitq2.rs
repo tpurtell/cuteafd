@@ -2294,13 +2294,34 @@ pub fn resolve_decode(
     rank_sms: &[usize],
     external_draft: Option<Fitq2ExternalDraftBank<'_>>,
 ) -> Result<(Qwen4Fitq2Topology, ProgramBankVerification, Option<String>)> {
-    let ((topology, bank), why_exact) = decode.resolve(|decode| {
-        let topology = topology.clone().with_decode(catalog, decode)?;
-        let bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, rank_sms,
-            external_draft)?;
-        Ok((topology, bank))
-    })?;
+    let ((topology, bank, ()), why_exact) = resolve_decode_and(
+        catalog, topology, manifest_path, decode, prefill, spark_reply, rank_sms, external_draft,
+        |_, _| Ok(()),
+    )?;
     Ok((topology, bank, why_exact))
+}
+
+// Keep the draft inside the same auto-decode decision as the target. A
+// missing INT8 draft export must retry both banks together in exact mode.
+#[allow(clippy::too_many_arguments)]
+fn resolve_decode_and<T>(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    manifest_path: &Path,
+    decode: fitq_decode::Request,
+    prefill: Request,
+    spark_reply: SparkReplyFormat,
+    rank_sms: &[usize],
+    external_draft: Option<Fitq2ExternalDraftBank<'_>>,
+    bind: impl Fn(&Qwen4Fitq2Topology, &mut ProgramBankVerification) -> Result<T>,
+) -> Result<((Qwen4Fitq2Topology, ProgramBankVerification, T), Option<String>)> {
+    decode.resolve(|decode| {
+        let topology = topology.clone().with_decode(catalog, decode)?;
+        let mut bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, rank_sms,
+            external_draft)?;
+        let draft = bind(&topology, &mut bank)?;
+        Ok((topology, bank, draft))
+    })
 }
 
 /// Variant of [`verify_program_bank`] that also validates an optional external DFlash2 drafter's
@@ -2820,6 +2841,22 @@ pub mod test_fixture {
     /// snapshot (`config.json`, `fitq_manifest.json`, `model.safetensors.index.json`, and
     /// sparse 16 KiB-aligned safetensors shards) under `dir`.
     pub fn write_qwen4_fitq2_snapshot(dir: &Path, spec: &Qwen4Fitq2FixtureSpec) -> Result<()> {
+        write_qwen4_fitq2_snapshot_with_mtp(dir, spec, None)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MtpFixtureCore {
+        Bf16,
+        Fq6WithBf16Feedback,
+        Fq6,
+    }
+
+    /// Extend the same checkpoint with a whole draft and its independent expert allocation.
+    pub fn write_qwen4_fitq2_snapshot_with_mtp(
+        dir: &Path,
+        spec: &Qwen4Fitq2FixtureSpec,
+        draft: Option<(MtpFixtureCore, &[usize])>,
+    ) -> Result<()> {
         fs::create_dir_all(dir)?;
         let config = qwen4_moe_fitq2_config();
         let cfg = Qwen4MoeFp8::geometry(&config)
@@ -2983,6 +3020,7 @@ pub mod test_fixture {
         add_signs(&mut part_id, 0, "signs.value.4096", 4096, -1, &mut shards, &mut weight_map, &mut tensors);
         add_signs(&mut part_id, 0, "signs.inter.512", cfg.moe_intermediate, -1, &mut shards, &mut weight_map, &mut tensors);
 
+        let mut draft_dense = BTreeMap::new();
         // Real Qwen4 MoE exact coordinator tensors matching `plan_fitq2_exact_coordinator_arenas`
         // (1,799,231,232 B GPU-resident arena on 1x RTX for 40-layer Qwen4-35B-A3B).
         {
@@ -3039,10 +3077,35 @@ pub mod test_fixture {
                 );
             }
 
-            for layer in 0..cfg.layers {
+            if let Some((core, codes)) = draft {
+                ensure!(!codes.is_empty() && spec.core_code == "fq6", "expected draft codes and an fq6 target");
+                let layer = cfg.layers as i64;
+                for (name, shape) in super::super::core::mtp_expected(&cfg) {
+                    if core == MtpFixtureCore::Bf16
+                        || (core == MtpFixtureCore::Fq6WithBf16Feedback && name.starts_with("mtp.fc_"))
+                    {
+                        add_exact(0, name, shape, layer, "native");
+                    } else {
+                        draft_dense.insert(name, shape);
+                    }
+                }
+                for stem in ["mtp.pre_fc_norm_hidden", "mtp.pre_fc_norm_embedding",
+                    "mtp.hyper_connection_mixer.hc_norm", "mtp.hyper_connection_mixer.input_mix_weight_down",
+                    "mtp.hyper_connection_mixer.input_mix_weight_up"] {
+                    let shape = crate::plan::families::qwen4_moe::mtp_dense_shape(&cfg, stem).context("MTP shape")?;
+                    add_exact(0, format!("{stem}.weight"), shape, layer, "native");
+                }
+            }
+
+            let draft_attention = draft.map(|_| super::super::Qwen4Attention::Full);
+            for (layer, attention) in cfg.attention.iter().copied().chain(draft_attention).enumerate() {
                 let shard_idx = (layer / 10).min(total_shards - 1);
                 let l = layer as i64;
-                let p = format!("model.language_model.layers.{layer}");
+                let p = if layer == cfg.layers {
+                    "mtp.layers.0".into()
+                } else {
+                    format!("model.language_model.layers.{layer}")
+                };
                 for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
                     let sp = format!("{p}.{site}");
                     for (suffix, shape) in [
@@ -3054,7 +3117,7 @@ pub mod test_fixture {
                         add_exact(shard_idx, format!("{sp}.{suffix}"), shape, l, "native");
                     }
                 }
-                match cfg.attention[layer] {
+                match attention {
                     super::super::Qwen4Attention::Gdn => {
                         for (leaf, shape) in [
                             ("in_proj_b.weight", vec![cfg.gdn_value_heads, h]),
@@ -3123,14 +3186,14 @@ pub mod test_fixture {
             }
         }
 
-        // Dense core keep-list (all 261 projections: lm_head + 40 layers).
+        // Dense core keep-list (lm_head + 40 layers) and any fq6 draft projections.
         let (core_w, core_unit) = dense_spec(spec.core_code)?;
-        for (name, shape) in keep_list_expected(&cfg) {
+        for (name, shape) in keep_list_expected(&cfg).into_iter().chain(draft_dense) {
             let [n, k] = [shape[0], shape[1]];
             let stem = name.strip_suffix(".weight").unwrap_or(&name);
-            let layer = super::super::core_admission::stem_layer(stem)
-                .map(|l| l as i64)
-                .unwrap_or(-1);
+            let layer = if name.starts_with("mtp.") { cfg.layers as i64 } else {
+                super::super::core_admission::stem_layer(stem).map_or(-1, |l| l as i64)
+            };
             let shard_idx = if layer < 0 { 0 } else { (layer as usize / 10).min(total_shards - 1) };
             let sign_in = match k {
                 2048 if spec.own_sign == Some(stem) => "signs.own.2048",
@@ -3149,14 +3212,15 @@ pub mod test_fixture {
             }
         }
 
-        // Routed experts across all 40 layers x 256 experts.
-        for layer in 0..cfg.layers {
+        // Routed experts across the target layers and optional draft.
+        let target_layers = (0..cfg.layers).map(|layer| {
+            let codes = spec.layer_routed_codes.get(&layer).unwrap_or(&spec.routed_codes);
+            (format!("model.language_model.layers.{layer}"), codes.as_slice())
+        });
+        let draft_layer = draft.map(|(_, codes)| ("mtp.layers.0".into(), codes));
+        for (layer, (prefix, codes)) in target_layers.chain(draft_layer).enumerate() {
             let shard_idx = (layer / 10).min(total_shards - 1);
-            let routed_specs: Vec<(&'static str, usize, u32)> = spec
-                .layer_routed_codes
-                .get(&layer)
-                .unwrap_or(&spec.routed_codes)
-                .iter()
+            let routed_specs: Vec<(&'static str, usize, u32)> = codes.iter()
                 .map(|&c| code_spec(c))
                 .collect::<Result<_>>()?;
             for expert in 0..cfg.experts {
@@ -3168,7 +3232,7 @@ pub mod test_fixture {
                 let (cname, words, unit) = routed_specs[code_idx];
                 let (down_name, down_words, down_unit) =
                     routed_specs[(code_idx + spec.down_code_shift) % routed_specs.len()];
-                let base = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
+                let base = format!("{prefix}.mlp.experts.{expert}");
                 if spec.fused_gate_up {
                     add_packed(
                         &mut part_id,
@@ -3240,7 +3304,7 @@ pub mod test_fixture {
         }
 
         // Optional inactive MTP record (ignored for target arenas).
-        if spec.include_mtp {
+        if draft.is_none() && spec.include_mtp {
             let (cname, words, unit) = code_spec(spec.routed_codes[0])?;
             add_packed(
                 &mut part_id,
