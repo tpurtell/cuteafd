@@ -17,13 +17,22 @@ pub struct ServingFacts {
     pub device_sampling: bool,
 }
 
+const SELECTOR: Lifetime = Lifetime { first: Phase::Ready, last: Phase::Growth };
+const SAMPLER: Lifetime = Lifetime { first: Phase::Growth, last: Phase::Growth };
+
 impl ServingFacts {
     fn allocations(self, vocab: usize) -> Result<Vec<Allocation>, Refusal> {
         self.decode.validate_public(1).map_err(|error| Refusal::InvalidFact(error.to_string()))?;
-        serving::SelectorOwners {
+        let mut owners = serving::SelectorOwners {
             location: Location::coordinator(0), capacity: self.decode.rows(),
             vocab, device_sampling: self.device_sampling,
-        }.allocations("selector", serving::ServingOwners::LIFETIME)
+        }.allocations("selector", SELECTOR)?;
+        // The scheduler creates the greedy output and landing before Ready.
+        // Only the first sampled or masked device selection creates the wave.
+        for owner in &mut owners {
+            if owner.id.starts_with("selector.sampler.") { owner.lifetime = SAMPLER; }
+        }
+        Ok(owners)
     }
 }
 
@@ -211,6 +220,21 @@ impl Recipe for PreparedDense {
 
 impl Recipe for DenseFacts<'_> {
     fn prepare(&self, _request: &Request) -> Result<Contract, Refusal> {
+        finish(self.rank_contract()?)
+    }
+}
+
+// Pool once per GPU and phase after all rank and transport requests are known.
+pub(super) fn finish(mut contract: Contract) -> Result<Contract, Refusal> {
+    let tails = pooled_small_request_selections(&contract.components, &contract.variables,
+        contract.phase_order, contract.maximum_pages)?;
+    contract.components.extend(tails);
+    contract.add_driver_page_tables();
+    Ok(contract)
+}
+
+impl DenseFacts<'_> {
+    pub(super) fn rank_contract(&self) -> Result<Contract, Refusal> {
         // Full-context draft KV is one owner per ring; dense MTP and block
         // dSpark both index a 64-row page table.
         let token_capacity = if self.drafter.is_some() { i32::MAX as u64 } else { u32::MAX as u64 };
@@ -267,8 +291,9 @@ impl Recipe for DenseFacts<'_> {
         }
         contract.components.extend(serving::blas_components("sm_120", &blas, maximum, contract.phase_order)?);
         // Every view-less device owner the executor allocates as its own
-        // cudaMalloc prices its SM120 backing round-up here, once per lifetime
-        // group. Pool-shaped KV owners price their own round-up in `pool_curve`.
+        // cudaMalloc prices its SM120 backing round-up here, for large requests.
+        // Small requests share one block pool across overlapping lifetimes.
+        // Pool-shaped KV owners price their own round-up in `pool_curve`.
         // Weight arenas carry their own single `.tail` granulator already.
         let fixed = contract.components.iter().filter_map(|component| match &component.kind {
             ComponentKind::Allocation { template, deferred: false, .. }
@@ -279,7 +304,8 @@ impl Recipe for DenseFacts<'_> {
         }).collect::<Vec<_>>();
         for (id, lifetime) in [("dense.runtime.tail", Lifetime::TARGET),
             ("draft.runtime.tail", Lifetime { first: Phase::DraftLoad, last: Phase::Growth }),
-            ("serving.runtime.tail", serving::ServingOwners::LIFETIME)] {
+            ("serving.runtime.tail", serving::ServingOwners::LIFETIME),
+            ("selector.runtime.tail", SELECTOR), ("sampler.runtime.tail", SAMPLER)] {
             let backings = fixed.iter().filter(|(backing, owner, _)| *owner == lifetime
                     && !backing.starts_with("kv.") && !backing.starts_with("draft.kv"))
                 .map(|(backing, _, bytes)| GranularityBacking { backing: backing.clone(),
@@ -294,7 +320,7 @@ impl Recipe for DenseFacts<'_> {
             if !backings.is_empty() {
                 contract.components.push(allocation_granularity_component(AllocationGranularity {
                     id: id.into(), location: gpu, lifetime, backings,
-                    evidence: GranularityEvidence::Forecast }, maximum)?);
+                    evidence: GranularityEvidence::IndependentLarge }, maximum)?);
             }
         }
         // The retained driver stream slab exists once a second live stream
@@ -310,10 +336,6 @@ impl Recipe for DenseFacts<'_> {
                     source: format!("dense Qwen driver stream slabs ({peak} peak live streams, \
                         SM120 driver/runtime13020 LAZY, #1511 2026-11-08)") }) });
         }
-        // Last: every pinned backing (module staging, GDN staging, drafter
-        // landing and ordered uploads, host prefix chunks) maps into the
-        // coordinator context at one page table entry per 512 mapped bytes.
-        contract.add_driver_page_tables();
         Ok(contract)
     }
 }
