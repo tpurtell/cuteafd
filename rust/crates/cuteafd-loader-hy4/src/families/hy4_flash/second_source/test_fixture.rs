@@ -113,6 +113,14 @@ pub fn package(dir: &Path, vit: Vit) {
         shard.write_all(&ids).unwrap();
     }
     for (index, name) in tables.iter().enumerate() { write_own_rows(dir, name, ROWS[index], |row| row); }
+    encoded_from(dir, "synthetic/hy4-flash", &"a".repeat(40));
+}
+
+/// Name the original checkpoint of a package; [`package`] names the one [`source`] declares.
+pub fn encoded_from(dir: &Path, repo: &str, revision: &str) {
+    let weights = json_file(&dir.join("fitq_manifest.json"))["meta"]["weights_sha256"].clone();
+    std::fs::write(dir.join("cuteafd.json"), json!({"schema": "cuteafd-fitq-v1", "base": {"weights_sha256": weights},
+        "source": {"repo": repo, "revision": revision}}).to_string()).unwrap();
 }
 
 /// Fill the BF16 table `name` so that row `r` encodes to the scale that `source` writes for row `like(r)`.
@@ -132,6 +140,25 @@ pub fn write_own_rows(dir: &Path, name: &str, rows: usize, like: impl Fn(usize) 
 pub fn source(dir: &Path, tower: &[(String, Vec<usize>)]) -> Vec<Vec<u8>> {
     std::fs::create_dir_all(dir).unwrap();
     write_hy4_fp8_engram_source(dir, &config(), 2, tower).unwrap().1
+}
+
+/// [`source`] without a core: `engram-fp8.json` declares its tables.
+pub fn tables_only(dir: &Path, tower: &[(String, Vec<usize>)]) -> Vec<Vec<u8>> {
+    let tables = source(dir, tower);
+    let (mc, mut index) = (json_file(&dir.join("cuteafd-mc.json")), json_file(&dir.join("model.safetensors.index.json")));
+    index["weight_map"].as_object_mut().unwrap().retain(|name, _| lookup_table(name) || name.starts_with("vit."));
+    let kept = index["weight_map"].as_object().unwrap().values().map(|shard| shard.as_str().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if name != "config.json" && !name.starts_with("engram-fp8-layer-") && !kept.contains(&name) {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+    std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
+    std::fs::write(dir.join("engram-fp8.json"), json!({"schema": "cuteafd-engram-fp8-v1", "source": mc["source"],
+        "engram_fp8": mc["engram_fp8"]}).to_string()).unwrap();
+    tables
 }
 
 pub fn select(dir: &Path) -> CheckpointView { CheckpointView::select(dir, CoreView::Original).unwrap() }

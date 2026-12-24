@@ -9,7 +9,8 @@ support, `VISION=auto` admits the tower whenever the KV pool still meets
 
 A FITQ 2.0 package stores its Engram tables in BF16 and may store its vision tower encoded; the
 engine runs neither. Both come from a second checkpoint, by default the one above
-(`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be downloaded too. Its FP8 tables are
+(`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be downloaded too. It must be made from the same original
+checkpoint and revision as the package; any other is refused by name. Its FP8 tables are
 61.5 GiB of page cache, as when that checkpoint is served itself. `ENGRAM_PLACEMENT=spark` is
 refused. How to start such a package: [FITQ 2.0 package](#fitq-20-package).
 

@@ -4,7 +4,8 @@
 //! BF16 and may have its tower encoded, so both come from the checkpoint `ENGRAM_MODEL_ID` and
 //! `ENGRAM_MODEL_REVISION` name, by default our EXL3 package. [`with_source`] checks that checkpoint and puts its
 //! shards into the view, with the small `lookup_table`s that belong to the tables. Another model of the family can
-//! have tables of the same size with the same hashes, so the package's own BF16 rows decide whose tables they are.
+//! have tables of the same size with the same hashes, so both must name the same original checkpoint, and the first
+//! FP8 rows must be the package's own BF16 rows, encoded.
 //! What they stand in for leaves the view, so nothing reads or charges its data (the FITQ 2.0 reader still checks
 //! every shard header).
 use std::fs::File;
@@ -19,7 +20,7 @@ use cuteafd_loader_io::formats::fitq2::{Kind, Record};
 use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
 use cuteafd_loader_io::SafetensorsTensorMetadata;
 use cuteafd_loader_placement::plan::checkpoint::companion::{source_label, without_engram_source};
-use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, Companion, CoreView, EngramSource};
+use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, Companion, CoreView, EngramFp8Origin, EngramSource};
 use cuteafd_loader_placement::placement::planner::{Budget, Device};
 use cuteafd_loader_plan::plan::MediaMode;
 
@@ -131,12 +132,13 @@ pub fn with_source(view: CheckpointView, explicit: Option<&Path>, vision: MediaM
     // An encoded tower leaves the view either way.
     let encoded_tower = tower(&view)? == Tower::Missing;
     let wants_tower = encoded_tower && vision != MediaMode::Off;
-    let engram = source.engram_fp8().with_context(|| format!("{PURPOSE}: {} has no FP8 Engram tables \
-        (engram-fp8-layer-*-part-*.safetensors declared in cuteafd-mc.json)", source_label(&snapshot)))?;
+    let (origin, engram) = EngramFp8Origin::read(&snapshot)?.with_context(|| format!("{PURPOSE}: {} has no FP8 Engram tables \
+        (engram-fp8-layer-*-part-*.safetensors declared in cuteafd-mc.json or engram-fp8.json)", source_label(&snapshot)))?;
+    check_origin(&view, &origin).with_context(unfit)?;
     let companion = Companion::open_with_engram_fp8(&snapshot, PURPOSE, Arc::new(engram.clone()),
         |name| lookup_table(name) || wants_tower && VisionContract::is_tensor(name))?;
     let checked = || -> Result<()> {
-        let tables = hy4_flash_engram_sources(&snapshot, &cfg, engram)?;
+        let tables = hy4_flash_engram_sources(&snapshot, &cfg, &engram)?;
         check_lookup_tables(&view, &source, &cfg)?;
         check_table_rows(&view, &tables, &cfg)?;
         if companion.tensors().keys().any(|name| VisionContract::is_tensor(name)) { check_tower(&config, &source)?; }
@@ -156,6 +158,19 @@ fn check_geometry(cfg: &Hy4FlashConfig, source: &CheckpointView) -> Result<()> {
         c.engram_pad_id, c.engram_seed, c.engram_lookup_table_size, c.masked_engram_tokens());
     ensure!(cfg.engram_vocab_sizes == other.engram_vocab_sizes && shape(cfg) == shape(&other),
         "its Engram geometry is another model's: {:?} instead of {:?}, or other rows per head", shape(&other), shape(cfg));
+    Ok(())
+}
+
+/// The tables must be made from the checkpoint the package was encoded from. A package without `cuteafd.json` names
+/// none; then [`check_table_rows`] alone decides.
+fn check_origin(view: &CheckpointView, tables: &EngramFp8Origin) -> Result<()> {
+    let Some(own) = view.fitq2().and_then(|manifest| manifest.addendum.as_ref()).map(|addendum| &addendum["source"]) else {
+        return Ok(());
+    };
+    let own = EngramFp8Origin { repo: own["repo"].as_str().unwrap_or_default().into(),
+        revision: own["revision"].as_str().unwrap_or_default().into() };
+    ensure!(own == *tables, "its Engram tables were made from {}@{}, but the package from {}@{}; name this model's FP8 tables in \
+        ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION", tables.repo, tables.revision, own.repo, own.revision);
     Ok(())
 }
 

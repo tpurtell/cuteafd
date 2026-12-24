@@ -125,6 +125,22 @@ Decode multiplies in F32 and casts to BF16. The exporter compares every row
 bitwise with the pinned stock BF16 lookup expression, including signed zero.
 All standard indexes use the original BF16 tables.
 
+### FP8 Engram tables in a repository of their own
+
+A Hy4-flash FITQ 2.0 package needs a second repository with FP8 tables ([`ENGRAM_MODEL_ID`](options.md)). That
+can be an MC package with `engram_fp8`, or one without a core, written by
+`python -m quantization.mcq.engram_fp8 write --source SNAPSHOT --output DIR`:
+
+- `engram-fp8-layer-NN-part-00000.safetensors`: the tables, as above
+- `engram-fp8.json`: `schema` (`cuteafd-engram-fp8-v1`), `source` (`repo` and 40-hex `revision` of the original
+  checkpoint) and the same `engram_fp8` object; any other top-level field is refused
+- `model.safetensors` and its index: the lookup tables and the unencoded BF16 vision tower (`vit.*`)
+- `config.json` and `LICENSE` of the original checkpoint
+
+The engine compares `source` with the one in the package's `cuteafd.json`, and the first 1,024 rows of each table
+with the package's own BF16 rows. `... engram_fp8 check --source SNAPSHOT --tables DIR` converts blocks of every table
+again and compares the bytes; it also reads the tables of an MC package.
+
 ### Reply-reference sidecar
 
 The optional top-level `reply_ref` object names one more file of the package,

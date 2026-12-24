@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fmt, path::Path, str::FromStr};
 
 pub const MC_MANIFEST: &str = "cuteafd-mc.json";
+/// Declares the FP8 Engram tables of a repository without a core.
+pub const ENGRAM_FP8_MANIFEST: &str = "engram-fp8.json";
 const KNOWN_FEATURES: &[&str] = &[super::routed::PMUL_FEATURE];
 pub const ENGRAM_FP8_LAYOUT: &str = "fp8_e4m3_f32scale_row_interleaved_v1";
 pub const ENGRAM_FP8_ROW_BYTES: usize = 100;
@@ -199,6 +201,35 @@ impl EngramFp8 {
             }
         }
         Ok(())
+    }
+}
+
+/// FP8 Engram tables and the checkpoint they were made from.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngramFp8Origin {
+    pub repo: String,
+    pub revision: String,
+}
+
+impl EngramFp8Origin {
+    /// What `snapshot` declares, in `cuteafd-mc.json` or, without a core, in `engram-fp8.json`.
+    pub fn read(snapshot: &Path) -> Result<Option<(Self, EngramFp8)>> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Tables { schema: String, source: EngramFp8Origin, engram_fp8: EngramFp8 }
+        if let Some((manifest, _)) = Manifest::read(snapshot)? {
+            let origin = Self { repo: manifest.source.repo, revision: manifest.source.revision };
+            return Ok(manifest.engram_fp8.map(|engram| (origin, engram)));
+        }
+        let path = snapshot.join(ENGRAM_FP8_MANIFEST);
+        if !path.try_exists()? { return Ok(None); }
+        let tables: Tables = serde_json::from_slice(&metadata_bytes(&path)?).with_context(|| format!("decoding {ENGRAM_FP8_MANIFEST}"))?;
+        ensure!(tables.schema == "cuteafd-engram-fp8-v1", "unsupported {ENGRAM_FP8_MANIFEST} schema {}", tables.schema);
+        ensure!(safe_text(&tables.source.repo) && is_hex(&tables.source.revision, 40),
+            "{ENGRAM_FP8_MANIFEST} requires a pinned source repo and revision");
+        tables.engram_fp8.validate()?;
+        Ok(Some((tables.source, tables.engram_fp8)))
     }
 }
 
