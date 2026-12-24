@@ -106,6 +106,14 @@ impl<'a> RoutedPush<'a> {
         Ok(view.offset() + at)
     }
 
+    fn check_pinned(&self, admitted_pinned: usize) -> Result<()> {
+        ensure!(
+            self.pinned <= admitted_pinned,
+            "FITQ pinned scratch exceeds admission"
+        );
+        Ok(())
+    }
+
     /// Check the actual completed footprint independently from the transport
     /// plan. No header, guard, descriptor, rotation or padding may arrive.
     fn verify_delivery(
@@ -113,12 +121,7 @@ impl<'a> RoutedPush<'a> {
         expected: &ExpectedCoverage,
         device_bytes: usize,
         tail_bytes: usize,
-        admitted_pinned: usize,
     ) -> Result<()> {
-        ensure!(
-            self.pinned <= admitted_pinned,
-            "FITQ pinned scratch exceeds admission"
-        );
         ensure!(
             device_bytes == self.device_bytes() && tail_bytes == self.tail_bytes(),
             "FITQ rank extent mismatch"
@@ -164,11 +167,11 @@ impl<'a> RoutedPush<'a> {
         owner: DeliveredArena<'d>,
         admitted_pinned: usize,
     ) -> Result<ReadyArena<'d>> {
+        self.check_pinned(admitted_pinned)?;
         self.verify_delivery(
             owner.footprint(),
             owner.region(0)?.bytes,
             owner.validation().len(),
-            admitted_pinned,
         )?;
         owner.initialize(|arena| {
             let device = arena.device();
@@ -254,7 +257,10 @@ fn real_fitq2_push_initialize() -> Result<()> {
     use cuteafd_loader_placement::{
         formats::fitq2::{ExpertTileOrder, fitq2_routed_abi, plan_routed_layer_staging_abi},
         plan::checkpoint::{CheckpointView, CoreView},
-        push_load::{builder::test_helpers::land, namespace},
+        push_load::{
+            builder::{CheckedPlan, test_helpers::land},
+            namespace,
+        },
     };
     let fixture = Fixture::build()?;
     let library = fixture.load()?;
@@ -304,31 +310,51 @@ fn real_fitq2_push_initialize() -> Result<()> {
         let mut builder = Builder::new(&mount, vec![(bytes + plan.tail_bytes()) as u64]);
         plan.append(&mut builder, &snapshot)?;
         let checked = builder.finish()?;
-        let layout = ArenaLayout::new([bytes], bytes)?
-            .with_validation(plan.tail_bytes(), plan.tail_bytes())?;
-        let mut loading = LoadingArena::new(
-            device,
-            layout,
-            ExpectedCoverage::from_plan(&checked, 0)?,
-            super::TEST_ARENA,
-        )?;
         let mut image = land(&checked, &mount).pop().unwrap();
-        device.run(|| library.copy_h2d(loading.destination(0, bytes)?, &image[..bytes]))?;
-        for entry in checked.plan.entries.iter().rev() {
-            let pattern = &checked.plan.patterns[entry.pattern as usize];
-            for (_, dst) in pattern.runs() {
-                let at = entry.dst_base + dst;
-                if at < bytes as u64 {
-                    loading.copied(at, pattern.run as u64)?;
-                } else {
-                    loading.copy_validation(
-                        at,
-                        &image[at as usize..at as usize + pattern.run as usize],
-                    )?;
+        let deliver = |checked: &CheckedPlan| -> Result<DeliveredArena<'_>> {
+            let layout = ArenaLayout::new([bytes], bytes)?
+                .with_validation(plan.tail_bytes(), plan.tail_bytes())?;
+            let mut loading = LoadingArena::new(
+                device,
+                layout,
+                ExpectedCoverage::from_plan(checked, 0)?,
+                super::TEST_ARENA,
+            )?;
+            device.run(|| library.copy_h2d(loading.destination(0, bytes)?, &image[..bytes]))?;
+            for entry in checked.plan.entries.iter().rev() {
+                let pattern = &checked.plan.patterns[entry.pattern as usize];
+                for (_, dst) in pattern.runs() {
+                    let at = entry.dst_base + dst;
+                    if at < bytes as u64 {
+                        loading.copied(at, pattern.run as u64)?;
+                    } else {
+                        loading.copy_validation(
+                            at,
+                            &image[at as usize..at as usize + pattern.run as usize],
+                        )?;
+                    }
                 }
             }
-        }
-        let ready = plan.initialize(loading.done()?, plan.pinned_bytes())?;
+            loading.done()
+        };
+        let Err(err) = plan.initialize(deliver(&checked)?, plan.pinned_bytes() - 1) else {
+            anyhow::bail!("initialized without admitted pinned staging")
+        };
+        assert_eq!(err.to_string(), "FITQ pinned scratch exceeds admission");
+
+        // A matrix-only builder can complete its entire transport footprint,
+        // but its empty sign tail must never pass semantic initialization.
+        let mut incomplete = Builder::new(&mount, vec![(bytes + plan.tail_bytes()) as u64]);
+        incomplete.fitq2_routed_matrices(&snapshot, &layers, plan.destination)?;
+        let Err(err) = plan.initialize(deliver(&incomplete.finish()?)?, plan.pinned_bytes()) else {
+            anyhow::bail!("initialized a rank with no delivered signs")
+        };
+        assert!(
+            err.to_string()
+                .contains("fragment outside checked footprint")
+        );
+
+        let ready = plan.initialize(deliver(&checked)?, plan.pinned_bytes())?;
         library.copy_d2h_quiescent(&mut image[..bytes], ready.region(0)?.buffer())?;
         let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
         stage_routed_layer(&snapshot, &layer, &mut oracle)?;
@@ -411,6 +437,9 @@ mod tests {
                 (&p.tiles_buffer, p.tiles_offset, p.tiles_bytes),
                 (&p.srow_buffer, p.srow_offset, p.row_scales_bytes),
             ] {
+                if len == 0 {
+                    continue;
+                }
                 spans.push((plan.offset(&layer, name, offset, len)? as u64, len as u64));
             }
         }
@@ -418,26 +447,25 @@ mod tests {
         spans.push((device as u64, tail as u64));
         spans.sort_unstable();
         let expected = ExpectedCoverage::spans(&spans);
-        plan.verify_delivery(&expected, device, tail, pinned)?;
-        for (d, t, p, reason) in [
-            (device - 1, tail, pinned, "FITQ rank extent mismatch"),
-            (device, tail - 1, pinned, "FITQ rank extent mismatch"),
-            (
-                device,
-                tail,
-                pinned - 1,
-                "FITQ pinned scratch exceeds admission",
-            ),
-        ] {
-            let err = plan.verify_delivery(&expected, d, t, p).unwrap_err();
-            assert_eq!(err.to_string(), reason);
+        plan.check_pinned(pinned)?;
+        assert_eq!(
+            plan.check_pinned(pinned - 1).unwrap_err().to_string(),
+            "FITQ pinned scratch exceeds admission"
+        );
+        plan.verify_delivery(&expected, device, tail)?;
+        for (d, t) in [(device - 1, tail), (device, tail - 1)] {
+            let err = plan.verify_delivery(&expected, d, t).unwrap_err();
+            assert_eq!(err.to_string(), "FITQ rank extent mismatch");
         }
 
         for index in [0, spans.len() - 1] {
             let mut missing = spans.clone();
-            missing[index].1 -= 1;
+            missing[index].1 = missing[index]
+                .1
+                .checked_sub(1)
+                .context("cannot truncate an empty FITQ span")?;
             let err = plan
-                .verify_delivery(&ExpectedCoverage::spans(&missing), device, tail, pinned)
+                .verify_delivery(&ExpectedCoverage::spans(&missing), device, tail)
                 .unwrap_err();
             assert!(
                 err.to_string()
@@ -448,7 +476,7 @@ mod tests {
         spans.push((plan.offset(&layer, "descriptor_map", 0, 1)? as u64, 1));
         spans.sort_unstable();
         let err = plan
-            .verify_delivery(&ExpectedCoverage::spans(&spans), device, tail, pinned)
+            .verify_delivery(&ExpectedCoverage::spans(&spans), device, tail)
             .unwrap_err();
         assert_eq!(err.to_string(), "unexpected FITQ delivered bytes");
         Ok(())
