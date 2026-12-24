@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import socketserver
 import subprocess
 import sys
@@ -309,6 +310,7 @@ def test_family_registry_matches_repo_family_keys_sh():
         "step5",
         "glm5",
         "glm5_flash",
+        "glm54",
         "mistral_large4",
         "kimi_k3",
         "kimi_k31",
@@ -337,6 +339,21 @@ def test_family_registry_matches_repo_family_keys_sh():
     assert mod.resolve_family_spec("qwen3_8").default_baseline == "i8"
     assert mod.resolve_family_spec("qwen4_moe").default_baseline == "fp8"
     assert mod.resolve_family_spec("glm5_flash").supported_bms == ("i4m",)
+    glm54_spec = mod.resolve_family_spec("glm54")
+    assert glm54_spec.kv_key == "MLA_KV_CACHE"
+    assert glm54_spec.golden_kv_flag == "--mla-kv-cache"
+    assert glm54_spec.default_baseline == "fp8"
+    assert glm54_spec.default_bms == "i4m"
+    assert glm54_spec.supported_bms == ("i4m", "i4m:i8")
+    assert glm54_spec.draft_key == "DRAFT_KV_CACHE"
+    assert glm54_spec.swa_key is None
+    assert glm54_spec.default_g8_speculator == "dflash2"
+    assert glm54_spec.golden_family == "glm54"
+    assert glm54_spec.reuse_rule == "exact"
+    assert glm54_spec.bms_max_rtx_gpus == 1
+    assert glm54_spec.bms_require_decode_graphs_off is True
+    assert glm54_spec.bms_max_prefill_waves == 1
+    assert glm54_spec.allowed_spark_counts == (2, 4)
     assert mod.resolve_family_spec("ernie55_flash").kv_key == "MLA_KV_CACHE"
     assert mod.resolve_family_spec("ernie55_flash").default_baseline == "i8"
     assert mod.resolve_family_spec("kimi_k31").kv_key == "MLA_KV_CACHE"
@@ -348,6 +365,10 @@ def test_family_registry_matches_repo_family_keys_sh():
         mod.parse_bms_formats("i4m:i8", mod.resolve_family_spec("qwen4_moe"))
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i8:i4m", mod.resolve_family_spec("glm5"))
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i8:i4m", mod.resolve_family_spec("glm54"))
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i4mr", mod.resolve_family_spec("glm54"))
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i8:i4mr", mod.resolve_family_spec("qwen4_moe"))
     with pytest.raises(ValueError, match="unsupported"):
@@ -391,7 +412,7 @@ def test_every_family_emitted_launch_keys_are_accepted_by_family_keys_sh(tmp_pat
     """Every --set KEY emitted across G8-G11 for every registered family must exist in _family_allowed_keys."""
     mod = load_module()
     monkeypatch.setattr(mod, "git_provenance", lambda _root=ROOT: ("0" * 40, False))
-    cfg = write_sample_config(tmp_path, model_id="org/All-Families-Test", spark_count=1, rtx_gpus=1)
+    cfg = write_sample_config(tmp_path, model_id="org/All-Families-Test", spark_count=2, rtx_gpus=1)
     queried = _batch_query_family_keys_sh(
         [(n, s.canonical_family, s.checkpoint_family) for n, s in mod.FAMILY_REGISTRY.items()]
     )
@@ -959,8 +980,9 @@ def test_dry_run_cli_smoke_qwen4_moe_and_qwen3_8(
 
 
 class MockServeState:
-    def __init__(self, *, api_key: str) -> None:
+    def __init__(self, *, api_key: str, model_id: str = "org/Muse-Spark-Test") -> None:
         self.api_key = api_key
+        self.model_id = model_id
         self.active_kv_format = "fp8"
         self.active_is_bms = False
         self.active_speculator = "off"
@@ -1019,7 +1041,7 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
                 self._send_json({"ok": True})
                 return
             if self.path == "/v1/models":
-                self._send_json({"data": [{"id": "org/Muse-Spark-Test"}]})
+                self._send_json({"data": [{"id": state.model_id}]})
                 return
             if self.path == "/v1/memory":
                 with state.lock:
@@ -5797,3 +5819,684 @@ def test_mini_g9_console_preflight_is_local_and_pinned_read_requires_auth(tmp_pa
     client = mod.ServeHttpClient("http://unused.invalid", console_secret_file=str(secret))
     assert client.preflight_mini_g9_console_secret() is None
     assert client._console_cookie is None
+
+
+# ---------------------------------------------------------------------------
+# GLM-5.4 BMS (i4m / i4m:i8) qualification contract & stand-in rehearsal (#1273)
+# ---------------------------------------------------------------------------
+
+
+def _write_glm54_config(
+    tmp_path: Path,
+    *,
+    name: str = "glm54-bms.config",
+    model_id: str = "wrldsuksgo2mars/GLM-5.4-FITQ2-K3",
+    port: int = 8000,
+    rtx_gpus: str = "1",
+    coordinator_gpus: str | None = "0",
+    spark_count: int = 2,
+    spark_host_count: int | None = None,
+    api_key_file: Path | None = None,
+    instance: str = "glm54-bms-qual",
+    extra_lines: list[str] | None = None,
+) -> Path:
+    if api_key_file is None:
+        api_key_file = tmp_path / "glm54-api.key"
+        api_key_file.write_text("glm54-test-key\n", encoding="utf-8")
+    host_total = spark_count if spark_host_count is None else spark_host_count
+    lines = [
+        f"MODEL_ID={model_id}",
+        "MODEL_REVISION=0123456789abcdef0123456789abcdef01234567",
+        "FAMILY=glm54",
+        "SPECULATOR=auto",
+        "VISION=auto",
+        "AUDIO=off",
+        "POOL_TOKENS=auto",
+        "HOST_CACHE_BYTES=auto",
+        "EXPERT_BACKEND=spark",
+        f"RTX_GPUS={rtx_gpus}",
+        f"SPARK_COUNT={spark_count}",
+        f"ADDR=127.0.0.1:{port}",
+        "EXPERT_PORT=19441",
+        f"INSTANCE={instance}",
+        f"API_KEY_FILE={api_key_file}",
+    ]
+    if coordinator_gpus is not None:
+        lines.append(f"COORDINATOR_GPUS={coordinator_gpus}")
+    for i in range(host_total):
+        lines.append(f"SPARK_{i}_HOST=spark-{i}")
+        lines.append(f"SPARK_{i}_LANE_A=192.0.2.{i + 1}")
+    if extra_lines:
+        lines.extend(extra_lines)
+    cfg = tmp_path / name
+    cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return cfg
+
+
+def _extract_sets(cmd: list[str]) -> list[str]:
+    return [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--set" and i + 1 < len(cmd)]
+
+
+@pytest.mark.parametrize(
+    "spark_count,model_id",
+    [
+        (2, "wrldsuksgo2mars/GLM-5.4-FITQ2-K3"),
+        (4, "wrldsuksgo2mars/GLM-5.4-FITQ2-K4"),
+    ],
+)
+def test_glm54_cli_dry_run_and_launch_wiring(
+    tmp_path: Path, monkeypatch, capsys, spark_count: int, model_id: str
+):
+    """GLM-5.4 CLI dry-run emits exact MLA_KV_CACHE, DECODE_GRAPHS=off, PREFILL_WAVES=1,
+    dflash2 G8 speculator, locks, and refusal checks for both 2-Spark and 4-Spark 1-RTX layouts."""
+    mod = load_module(launch_report=None)
+    monkeypatch.setattr(mod, "git_provenance", lambda _root=ROOT: ("0" * 40, False))
+    cfg = _write_glm54_config(tmp_path, model_id=model_id, spark_count=spark_count)
+    out_dir = tmp_path / f"dry-{spark_count}"
+    rc = mod.main(
+        [
+            "--family",
+            "glm54",
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-glm54-bms",
+            "--bms-format",
+            "i4m,i4m:i8",
+            "--host-role",
+            "formal-sm120",
+            "--stages",
+            "all",
+            "--nonce-seed",
+            "glm54-dry-1273",
+            "--output-dir",
+            str(out_dir),
+            "--dry-run",
+        ],
+        repo_root=ROOT,
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["family"] == "glm54"
+    assert plan["baseline_format"] == "fp8"
+    assert plan["bms_formats"] == ["i4m", "i4m:i8"]
+    assert plan["required_locks"] == ["sparks", "gpu0"]
+    assert plan["lease_command"][:5] == ["peerswarm", "resource", "exec", "--locks", "sparks,gpu0"]
+    assert plan["topology"]["spark_count"] == spark_count
+    assert plan["family_spec"]["golden_family"] == "glm54"
+    assert plan["family_spec"]["golden_kv_flag"] == "--mla-kv-cache"
+    assert plan["family_spec"]["reuse_rule"] == "exact"
+
+    # G8: decode + dflash2 spec arms for both i4m and i4m:i8, all enforcing DECODE_GRAPHS=off + PREFILL_WAVES=1.
+    g8_arms = plan["g8_arms"]
+    assert [(a["kv_format"], a["speculator"]) for a in g8_arms] == [
+        ("i4m", "off"),
+        ("i4m", "dflash2"),
+        ("i4m:i8", "off"),
+        ("i4m:i8", "dflash2"),
+    ]
+    for arm in g8_arms:
+        sets = _extract_sets(arm["launch_command"])
+        assert f"MLA_KV_CACHE={arm['kv_format']}" in sets
+        assert "DECODE_GRAPHS=off" in sets
+        assert "PREFILL_WAVES=1" in sets
+        assert "DECODE_ROWS=64" in sets
+        assert f"SPECULATOR={arm['speculator']}" in sets
+        assert arm["launch_env"]["CUTEAFD_BENCH_NONCE_SEED"] == "glm54-dry-1273-g8-p0"
+
+    # G8 fail-closed refusal suite covers rotated i4mr, draft i4m, DECODE_ROWS=128, DECODE_GRAPHS=on, PREFILL_WAVES=2.
+    refusals = {c["case_id"]: c for c in plan["g8_refusal_checks"]}
+    assert set(refusals) == {
+        "refuse_rotated_i4mr",
+        "refuse_draft_i4m",
+        "refuse_decode_rows_gt_64",
+        "refuse_decode_graphs_on_with_bms",
+        "refuse_multi_wave_prefill_with_bms",
+    }
+    assert "MLA_KV_CACHE=i4mr" in _extract_sets(refusals["refuse_rotated_i4mr"]["command"])
+    assert "DRAFT_KV_CACHE=i4m" in _extract_sets(refusals["refuse_draft_i4m"]["command"])
+    assert {"MLA_KV_CACHE=i4m", "DECODE_GRAPHS=off", "PREFILL_WAVES=1", "SPECULATOR=off", "DECODE_ROWS=128"} <= set(
+        _extract_sets(refusals["refuse_decode_rows_gt_64"]["command"])
+    )
+    assert {"MLA_KV_CACHE=i4m", "PREFILL_WAVES=1", "DECODE_GRAPHS=on"} <= set(
+        _extract_sets(refusals["refuse_decode_graphs_on_with_bms"]["command"])
+    )
+    assert {"MLA_KV_CACHE=i4m", "DECODE_GRAPHS=off", "PREFILL_WAVES=2"} <= set(
+        _extract_sets(refusals["refuse_multi_wave_prefill_with_bms"]["command"])
+    )
+
+    # G9: chunk1-ref and hostcache arms both pin DECODE_GRAPHS=off and PREFILL_WAVES=1 (matching waves).
+    assert len(plan["g9_arms"]) == 4
+    for arm in plan["g9_arms"]:
+        sets = _extract_sets(arm["launch_command"])
+        assert f"MLA_KV_CACHE={arm['kv_format']}" in sets
+        assert "DECODE_GRAPHS=off" in sets
+        assert "PREFILL_WAVES=1" in sets
+
+    # G10: baseline fp8 keeps its default prefill waves; BMS arms pin DECODE_GRAPHS=off and PREFILL_WAVES=1.
+    g10_base = next(a for a in plan["g10_arms"] if a["role"] == "baseline")
+    base_sets = _extract_sets(g10_base["launch_command"])
+    assert "MLA_KV_CACHE=fp8" in base_sets
+    assert not any(s.startswith("PREFILL_WAVES=") for s in base_sets)
+    for arm in (a for a in plan["g10_arms"] if a["role"] != "baseline"):
+        sets = _extract_sets(arm["launch_command"])
+        assert f"MLA_KV_CACHE={arm['kv_format']}" in sets
+        assert "DECODE_GRAPHS=off" in sets
+        assert sets.count("PREFILL_WAVES=1") == 1
+
+    # G11: baseline fp8 vs BMS i4m & i4m:i8.
+    g11_base = next(a for a in plan["g11_arms"] if a["role"] == "baseline")
+    assert "MLA_KV_CACHE=fp8" in _extract_sets(g11_base["launch_command"])
+    assert not any(s.startswith("PREFILL_WAVES=") for s in _extract_sets(g11_base["launch_command"]))
+    for arm in (a for a in plan["g11_arms"] if a["role"] == "candidate"):
+        sets = _extract_sets(arm["launch_command"])
+        assert f"MLA_KV_CACHE={arm['kv_format']}" in sets
+        assert "DECODE_GRAPHS=off" in sets
+        assert "PREFILL_WAVES=1" in sets
+
+    # G10 --golden-reference exact must not emit duplicate PREFILL_WAVES=1 on BMS arms,
+    # and --golden-command receives --mla-kv-cache + glm54.
+    args_exact = mod.build_parser().parse_args(
+        [
+            "--family", "glm54", "--config", str(cfg), "--wip", "agy-glm54-bms",
+            "--bms-format", "i4m", "--baseline-format", "i8",
+            "--stages", "g10-fidelity-memory", "--golden-reference", "exact",
+            "--nonce-seed", "glm54-exact", "--output-dir", str(tmp_path / f"exact-{spark_count}"),
+        ]
+    )
+    plan_exact = mod.build_bms_qual_plan(args_exact, session_id="glm54-exact", env={}, repo_root=ROOT)
+    assert plan_exact.baseline_format == "i8"
+    n1_exact = next(a for a in plan_exact.g10_arms if a.role == "golden_n1_ref")
+    assert _extract_sets(n1_exact.launch_command).count("PREFILL_WAVES=1") == 1
+
+    args_gcmd = mod.build_parser().parse_args(
+        [
+            "--family", "glm54", "--config", str(cfg), "--wip", "agy-glm54-bms",
+            "--bms-format", "i4m:i8", "--stages", "g10-fidelity-memory",
+            "--golden-prompt-lens", "64,128",
+            "--golden-command", "scripts/bench/golden-run.py --family {family} {kv_flag} {bms_format} --len {prompt_len}",
+            "--nonce-seed", "glm54-gcmd", "--output-dir", str(tmp_path / f"gcmd-{spark_count}"),
+        ]
+    )
+    plan_gcmd = mod.build_bms_qual_plan(args_gcmd, session_id="glm54-gcmd", env={}, repo_root=ROOT)
+    assert plan_gcmd.g10_golden_checks[0].command == [
+        "scripts/bench/golden-run.py", "--family", "glm54", "--mla-kv-cache", "i4m:i8", "--len", "64",
+    ]
+
+
+@pytest.mark.parametrize(
+    "case_name,cfg_kwargs,extra_cli,match",
+    [
+        (
+            "two_rtx_i4m",
+            {"rtx_gpus": "2", "coordinator_gpus": "0,1", "spark_count": 4},
+            ["--bms-format", "i4m"],
+            r"require 1\.\.=1 RTX GPU",
+        ),
+        (
+            "two_rtx_i4m_i8",
+            {"rtx_gpus": "2", "coordinator_gpus": "0,1", "spark_count": 4},
+            ["--bms-format", "i4m:i8"],
+            r"require 1\.\.=1 RTX GPU",
+        ),
+        (
+            "auto_rtx_ambiguous",
+            {"rtx_gpus": "auto", "coordinator_gpus": None, "spark_count": 2},
+            ["--bms-format", "i4m"],
+            r"require 1\.\.=1 RTX GPU",
+        ),
+        (
+            "rtx1_two_coordinator_gpus",
+            {"rtx_gpus": "1", "coordinator_gpus": "0,1", "spark_count": 2},
+            ["--bms-format", "i4m"],
+            r"require 1\.\.=1 RTX GPU",
+        ),
+        (
+            "decode_graphs_on",
+            {"extra_lines": ["DECODE_GRAPHS=on"]},
+            ["--bms-format", "i4m"],
+            r"DECODE_GRAPHS='on' is unsupported.*DECODE_GRAPHS=off",
+        ),
+        (
+            "decode_graphs_invalid",
+            {"extra_lines": ["DECODE_GRAPHS=true"]},
+            ["--bms-format", "i4m:i8"],
+            r"DECODE_GRAPHS='true' is unsupported.*DECODE_GRAPHS=off",
+        ),
+        (
+            "prefill_waves_2",
+            {"extra_lines": ["PREFILL_WAVES=2"]},
+            ["--bms-format", "i4m"],
+            r"PREFILL_WAVES='2' is unsupported.*PREFILL_WAVES=1",
+        ),
+        (
+            "prefill_waves_3",
+            {"extra_lines": ["PREFILL_WAVES=3"]},
+            ["--bms-format", "i4m:i8"],
+            r"PREFILL_WAVES='3' is unsupported.*PREFILL_WAVES=1",
+        ),
+        (
+            "prefill_waves_0",
+            {"extra_lines": ["PREFILL_WAVES=0"]},
+            ["--bms-format", "i4m"],
+            r"PREFILL_WAVES='0' is unsupported.*PREFILL_WAVES=1",
+        ),
+        (
+            "prefill_waves_non_numeric",
+            {"extra_lines": ["PREFILL_WAVES=many"]},
+            ["--bms-format", "i4m"],
+            r"PREFILL_WAVES='many' is unsupported.*PREFILL_WAVES=1",
+        ),
+        (
+            "zero_sparks",
+            {"spark_count": 0},
+            ["--bms-format", "i4m"],
+            r"SPARK_COUNT='0' is unsupported for glm54",
+        ),
+        (
+            "one_spark",
+            {"spark_count": 1},
+            ["--bms-format", "i4m"],
+            r"SPARK_COUNT='1' is unsupported for glm54",
+        ),
+        (
+            "three_sparks",
+            {"spark_count": 3},
+            ["--bms-format", "i4m"],
+            r"SPARK_COUNT='3' is unsupported for glm54",
+        ),
+        (
+            "five_sparks",
+            {"spark_count": 5},
+            ["--bms-format", "i4m"],
+            r"SPARK_COUNT='5' is unsupported for glm54",
+        ),
+        (
+            "spark_count_host_mismatch",
+            {"spark_count": 4, "spark_host_count": 2},
+            ["--bms-format", "i4m"],
+            r"SPARK_COUNT=4 on glm54 does not match resolved Spark host count 2",
+        ),
+        (
+            "hosts_override_three_sparks",
+            {"spark_count": 4},
+            ["--bms-format", "i4m", "--hosts", "spark-0,spark-1,spark-2"],
+            r"glm54 requires \[2, 4\] Spark hosts \(resolved 3",
+        ),
+        (
+            "unsupported_bms_gqa_format",
+            {},
+            ["--bms-format", "i8:i4m"],
+            r"BMS format 'i8:i4m' is unsupported for glm54",
+        ),
+        (
+            "unsupported_bms_rotated",
+            {},
+            ["--bms-format", "i4mr"],
+            r"BMS format 'i4mr' is unsupported for glm54",
+        ),
+        (
+            "unsupported_bms_fp8",
+            {},
+            ["--bms-format", "fp8"],
+            r"BMS format 'fp8' is unsupported for glm54",
+        ),
+        (
+            "unsupported_baseline_i4m",
+            {},
+            ["--baseline-format", "i4m"],
+            r"baseline format 'i4m' is unsupported for glm54",
+        ),
+        (
+            "unsupported_baseline_gqa_split",
+            {},
+            ["--baseline-format", "i8:i4"],
+            r"baseline format 'i8:i4' is unsupported for glm54",
+        ),
+    ],
+)
+def test_glm54_refuses_unsupported_configs_and_formats(
+    tmp_path: Path, capsys, case_name: str, cfg_kwargs: dict[str, Any], extra_cli: list[str], match: str
+):
+    """GLM-5.4 fails closed before launch on 2 RTX, DECODE_GRAPHS!=off, PREFILL_WAVES>1,
+    unsupported Spark counts, and unsupported KV formats."""
+    mod = load_module(launch_report=None)
+    cfg = _write_glm54_config(tmp_path, name=f"{case_name}.config", **cfg_kwargs)
+    argv = [
+        "--family",
+        "glm54",
+        "--config",
+        str(cfg),
+        "--wip",
+        "agy-glm54-refuse",
+        "--stages",
+        "g8-invariance",
+        "--nonce-seed",
+        f"refuse-{case_name}",
+        "--output-dir",
+        str(tmp_path / f"out-{case_name}"),
+        *extra_cli,
+    ]
+    args = mod.build_parser().parse_args(argv)
+    with pytest.raises(ValueError, match=match):
+        mod.build_bms_qual_plan(args, session_id=f"sess-{case_name}", env={}, repo_root=ROOT)
+
+    rc = mod.main([*argv, "--dry-run"], repo_root=ROOT)
+    assert rc == 2
+    assert re.search(match, capsys.readouterr().err)
+
+
+def test_glm54_accepts_explicit_valid_bms_settings_and_hosts_override(tmp_path: Path, monkeypatch):
+    """Explicit DECODE_GRAPHS=off, PREFILL_WAVES=1/auto, and valid 2-Spark --hosts override succeed."""
+    mod = load_module(launch_report=None)
+    monkeypatch.setattr(mod, "git_provenance", lambda _root=ROOT: ("0" * 40, False))
+    for waves_line in ("PREFILL_WAVES=1", "PREFILL_WAVES=auto"):
+        cfg = _write_glm54_config(
+            tmp_path,
+            name=f"valid-{waves_line}.config",
+            spark_count=4,
+            extra_lines=["DECODE_GRAPHS=off", waves_line],
+        )
+        args = mod.build_parser().parse_args(
+            [
+                "--family", "glm54", "--config", str(cfg), "--wip", "agy-glm54-ok",
+                "--bms-format", "i4m:i8", "--hosts", "spark-0,spark-1",
+                "--stages", "g8-invariance", "--nonce-seed", "ok-seed",
+                "--output-dir", str(tmp_path / f"ok-{waves_line}"),
+            ]
+        )
+        plan = mod.build_bms_qual_plan(args, session_id="ok-sess", env={}, repo_root=ROOT)
+        assert plan.topology.spark_count == 2
+        assert plan.bms_formats == ["i4m:i8"]
+
+
+@pytest.mark.parametrize("primary_bms", ["i4m", "i4m:i8"])
+def test_glm54_g8_refusal_pattern_matching(tmp_path: Path, primary_bms: str):
+    """GLM-5.4 G8 refusal checks match exact Rust/launcher messages, reject rc=0 and parser errors,
+    and do not leak GLM-5.4-specific DECODE_ROWS patterns to other MLA families."""
+    mod = load_module(launch_report=None)
+    spec = mod.resolve_family_spec("glm54")
+    checks = {
+        c.case_id: c
+        for c in mod._build_g8_refusal_checks(
+            repo_root=ROOT,
+            config_path=str(tmp_path / "glm54.config"),
+            wip_slot="agy-glm54",
+            spec=spec,
+            primary_bms=primary_bms,
+            nonce_seed="glm54-ref-seed",
+            live_fail_closed=False,
+        )
+    }
+
+    exact_messages = {
+        "refuse_rotated_i4mr": [
+            "MLA_KV_CACHE=i4mr is not a glm54 KV cache format",
+        ],
+        "refuse_draft_i4m": [
+            "DRAFT_KV_CACHE=i4m is not a glm54 KV cache format",
+        ],
+        "refuse_decode_rows_gt_64": [
+            "Error: GLM-5.4 with 1 card(s) and 2 Spark(s): DECODE_ROWS is 128, and the INT8 decode kernels of GLM-5.4's experts stop at 64",
+            f"Error: {primary_bms} pages take at most 64 decode rows, not 128",
+            f"Error: GLM-5.4 decodes up to 64 rows a step with {primary_bms} KV, not 128",
+        ],
+        "refuse_decode_graphs_on_with_bms": [
+            f"Error: GLM-5.4 with 1 card(s) and 2 Spark(s): GLM-5.4 decodes without graphs with {primary_bms} KV: DECODE_GRAPHS=off",
+        ],
+        "refuse_multi_wave_prefill_with_bms": [
+            f"Error: GLM-5.4 with 1 card(s) and 2 Spark(s): GLM-5.4 prefills one unit at a time with {primary_bms} KV, not 2 (#1252); set PREFILL_WAVES=1 or leave it out",
+            f"Error: GLM-5.4 prefills one unit at a time with {primary_bms} KV: PREFILL_WAVES=1, not 2",
+        ],
+    }
+
+    for case_id, messages in exact_messages.items():
+        patterns = checks[case_id].expected_error_patterns
+        for msg in messages:
+            assert mod.evaluate_fail_closed_output(1, msg, patterns)["passed"] is True, (case_id, msg)
+            assert mod.evaluate_fail_closed_output(0, msg, patterns)["passed"] is False, (case_id, msg)
+            assert (
+                mod.evaluate_fail_closed_output(2, f"unknown configuration key: {msg}", patterns)["passed"] is False
+            ), (case_id, msg)
+
+    # GLM-5.4 DECODE_ROWS refusal messages must not pass on unrelated MLA families.
+    glm5_checks = {
+        c.case_id: c
+        for c in mod._build_g8_refusal_checks(
+            repo_root=ROOT,
+            config_path=str(tmp_path / "glm5.config"),
+            wip_slot="agy-glm5",
+            spec=mod.resolve_family_spec("glm5"),
+            primary_bms="i4m",
+            nonce_seed="glm5-ref-seed",
+            live_fail_closed=False,
+        )
+    }
+    for msg in exact_messages["refuse_decode_rows_gt_64"]:
+        assert (
+            mod.evaluate_fail_closed_output(2, msg, glm5_checks["refuse_decode_rows_gt_64"].expected_error_patterns)[
+                "passed"
+            ]
+            is False
+        )
+
+
+def test_glm54_end_to_end_standin_rehearsal_four_stages(tmp_path: Path, monkeypatch):
+    """Full 4-stage mocked stand-in rehearsal for GLM-5.4 across baseline fp8 and BMS i4m + i4m:i8,
+    exercising CLI main(), lease check, launcher/refusal orchestration, report/artifact emission,
+    SHA256SUMS sealing, zero API-key leak, and clean exit."""
+    mod = load_module(launch_report=(16, 300))
+    secret_key = "SUPER_SECRET_GLM54_API_KEY_DO_NOT_LEAK_1273"
+    key_file = tmp_path / "glm54-api.key"
+    key_file.write_text(secret_key + "\n", encoding="utf-8")
+    model_id = "wrldsuksgo2mars/GLM-5.4-FITQ2-K3"
+
+    state = MockServeState(api_key=secret_key, model_id=model_id)
+    srv, port = start_mock_server(state)
+    launched_arms: list[list[str]] = []
+    dry_run_refusals: list[list[str]] = []
+    monkeypatch.setenv("PEERSWARM_LOCKS_HELD", "sparks,gpu0")
+    monkeypatch.setenv("CUTEAFD_CACHE_ROOT", str(tmp_path / "cache"))
+
+    try:
+        cfg = _write_glm54_config(
+            tmp_path,
+            model_id=model_id,
+            port=port,
+            rtx_gpus="1",
+            coordinator_gpus="0",
+            spark_count=2,
+            api_key_file=key_file,
+        )
+        out_dir = tmp_path / "glm54-rehearsal-out"
+
+        def fake_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            sets = _extract_sets(cmd_list)
+            set_map = dict(s.split("=", 1) for s in sets if "=" in s)
+            if cmd_list[0].endswith("run.sh"):
+                if "--dry-run" in cmd_list:
+                    dry_run_refusals.append(sets)
+                    if set_map.get("MLA_KV_CACHE") == "i4mr":
+                        return subprocess.CompletedProcess(
+                            cmd_list, 2, "", "MLA_KV_CACHE=i4mr is not a glm54 KV cache format\n"
+                        )
+                    if set_map.get("DRAFT_KV_CACHE") == "i4m":
+                        return subprocess.CompletedProcess(
+                            cmd_list, 2, "", "DRAFT_KV_CACHE=i4m is not a glm54 KV cache format\n"
+                        )
+                    if set_map.get("DECODE_ROWS") == "128":
+                        return subprocess.CompletedProcess(
+                            cmd_list,
+                            1,
+                            "",
+                            "GLM-5.4 with 1 card(s) and 2 Spark(s): DECODE_ROWS is 128, "
+                            "and the INT8 decode kernels of GLM-5.4's experts stop at 64\n",
+                        )
+                    if set_map.get("DECODE_GRAPHS") == "on":
+                        kv = set_map["MLA_KV_CACHE"]
+                        return subprocess.CompletedProcess(
+                            cmd_list,
+                            1,
+                            "",
+                            f"GLM-5.4 with 1 card(s) and 2 Spark(s): GLM-5.4 decodes without graphs with {kv} KV: DECODE_GRAPHS=off\n",
+                        )
+                    if set_map.get("PREFILL_WAVES") == "2":
+                        kv = set_map["MLA_KV_CACHE"]
+                        return subprocess.CompletedProcess(
+                            cmd_list,
+                            1,
+                            "",
+                            f"GLM-5.4 with 1 card(s) and 2 Spark(s): GLM-5.4 prefills one unit at a time with {kv} KV, "
+                            "not 2 (#1252); set PREFILL_WAVES=1 or leave it out\n",
+                        )
+                    return subprocess.CompletedProcess(cmd_list, 1, "", f"unexpected dry-run sets: {sets}\n")
+
+                launched_arms.append(sets)
+                kv = set_map["MLA_KV_CACHE"]
+                is_bms = kv in ("i4m", "i4m:i8")
+                if is_bms:
+                    assert set_map.get("DECODE_GRAPHS") == "off", sets
+                    assert set_map.get("PREFILL_WAVES") == "1", sets
+                with state.lock:
+                    state.active_is_bms = is_bms
+                    state.active_kv_format = kv
+                    state.active_speculator = set_map.get("SPECULATOR", "off")
+                return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+
+            if cmd_list[0].endswith("stop.sh"):
+                return subprocess.CompletedProcess(cmd_list, 0, "stopped\n", "")
+
+            if cmd_list[0] == "cuteafd" and cmd_list[1:4] == ["bench", "fidelity", "run"]:
+                joined = " ".join(cmd_list)
+                assert secret_key not in joined
+                assert "--api-key-file" in cmd_list
+                arm_name = cmd_list[cmd_list.index("--arm") + 1]
+                out_path = Path(cmd_list[cmd_list.index("--out") + 1])
+                if "i4m_i8" in arm_name:
+                    kv_fmt, top1, kl = "i4m:i8", 0.985, 0.012
+                elif "i4m" in arm_name:
+                    kv_fmt, top1, kl = "i4m", 0.987, 0.010
+                else:
+                    kv_fmt, top1, kl = "fp8", 0.991, 0.006
+                fid = make_fidelity_verdict_payload(
+                    passed=True,
+                    gen_top1=top1,
+                    gen_kl=kl,
+                    include_prefill=True,
+                    kv_format=kv_fmt,
+                    kv_setting_name="mla-kv-cache",
+                    model_id=model_id,
+                    model_revision="0123456789abcdef0123456789abcdef01234567",
+                    tier="standard-v2",
+                )
+                out_path.write_text(json.dumps(fid, indent=2), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+            if cmd_list[0] == "nvidia-smi":
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    0,
+                    "0, GPU-00000000-0000-0000-0000-000000000000, Mock RTX PRO 6000, 0000:01:00.0, Enabled, 600.0, P0\n",
+                    "",
+                )
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        rc = mod.main(
+            [
+                "--family",
+                "glm54",
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-glm54-rehearsal",
+                "--bms-format",
+                "i4m,i4m:i8",
+                "--cuteafd-bin",
+                "cuteafd",
+                "--host-role",
+                "formal-sm120",
+                "--stages",
+                "all",
+                "--batch-widths",
+                "1,4,16,64",
+                "--g8-prompts",
+                "2",
+                "--g9-prefix-chars",
+                "512",
+                "--g9-eviction-fillers",
+                "2",
+                "--golden-prompt-lens",
+                "64,65,128,8192",
+                "--g11-prompts",
+                "2",
+                "--max-tokens",
+                "16",
+                "--nonce-seed",
+                "glm54-rehearsal-1273",
+                "--output-dir",
+                str(out_dir),
+            ],
+            repo_root=ROOT,
+            run_subprocess=fake_run,
+        )
+        assert rc == 0
+        assert len(dry_run_refusals) == 5
+        assert len(launched_arms) >= 16
+
+        results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+        assert results["family"] == "glm54"
+        assert results["overall_verdict"] == "PASS"
+        assert results["teardown_ok"] is True
+        assert results["interrupted"] is False
+
+        g8 = results["stages"]["g8-invariance"]
+        assert g8["verdict"] == "PASS"
+        assert g8["spec_decode_parity"] == "PASS"
+        assert {c["bms_format"] for c in g8["spec_checks"]} == {"i4m", "i4m:i8"}
+        assert {c["case_id"] for c in g8["fail_closed_checks"] if c["passed"]} == {
+            "refuse_rotated_i4mr",
+            "refuse_draft_i4m",
+            "refuse_decode_rows_gt_64",
+            "refuse_decode_graphs_on_with_bms",
+            "refuse_multi_wave_prefill_with_bms",
+        }
+
+        g9 = results["stages"]["g9-prefix-host"]
+        assert g9["verdict"] == "PASS"
+        assert g9["reuse_rule"] == "exact"
+        assert {c["bms_format"] for c in g9["comparisons"] if c["verdict"] == "PASS"} == {"i4m", "i4m:i8"}
+
+        g10 = results["stages"]["g10-fidelity-memory"]
+        assert g10["verdict"] == "PASS"
+        assert {c["bms_format"] for c in g10["comparisons"] if c["verdict"] == "PASS"} == {"i4m", "i4m:i8"}
+        assert len(g10["golden_boundaries"]) == 8
+
+        g11 = results["stages"]["g11-matched-ab"]
+        assert g11["verdict"] == "PASS"
+        assert {c["bms_format"] for c in g11["comparisons"] if c["verdict"] == "PASS"} == {"i4m", "i4m:i8"}
+        assert all(c["ratios"]["kv_capacity_headroom_ratio"] == 2.0 for c in g11["comparisons"])
+
+        sealed = verify_sha256sums(out_dir)
+        for required_name in (
+            "manifest.json",
+            "g8-invariance.json",
+            "g9-prefix-host.json",
+            "g10-fidelity-memory.json",
+            "g11-matched-ab.json",
+            "results.json",
+            "REPORT.md",
+        ):
+            assert required_name in sealed
+
+        for artifact in out_dir.iterdir():
+            if artifact.is_file():
+                assert secret_key not in artifact.read_text(encoding="utf-8"), f"API key leaked in {artifact.name}"
+
+        report_text = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+        assert "`glm54`" in report_text
+        assert "`fp8` vs `i4m, i4m:i8`" in report_text
+        assert "`MLA_KV_CACHE`" in report_text
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -211,6 +211,15 @@ class FamilyKvSpec:
     # when the stats are absent are the host_cache-derived checks recorded as not measured; every
     # other G9 check (exactness, prefix-hit tokens, prefix page/mark conservation, memory) stays.
     host_cache_stats_exempt: str | None = None
+    # Optional family BMS serving constraints (enforced at plan time, wired into BMS arm launches,
+    # and covered by G8 fail-closed checks; e.g. GLM-5.4 #1206/#1239/#1252: 1 RTX,
+    # DECODE_GRAPHS=off, PREFILL_WAVES=1, and valid Spark worlds 2 or 4).
+    bms_max_rtx_gpus: int | None = None
+    bms_require_decode_graphs_off: bool = False
+    bms_decode_graphs_refusal_patterns: tuple[str, ...] = ()
+    bms_max_prefill_waves: int | None = None
+    bms_prefill_waves_refusal_patterns: tuple[str, ...] = ()
+    allowed_spark_counts: tuple[int, ...] = ()
 
 
 # Data-driven family registry matching `scripts/lib/family-keys.sh` and `docs/options.md`.
@@ -511,6 +520,42 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
             "its BMS engine decodes at most 64 rows a step",
         ),
         host_cache_stats_exempt="GLM Flash publishes no host_cache stats yet: item #494",
+    ),
+    "glm54": FamilyKvSpec(
+        family="glm54",
+        canonical_family="glm54",
+        checkpoint_family="glm54",
+        attention_kind="mla",
+        kv_key="MLA_KV_CACHE",
+        golden_kv_flag="--mla-kv-cache",
+        default_baseline="fp8",
+        allowed_baselines=("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"),
+        default_bms="i4m",
+        supported_bms=("i4m", "i4m:i8"),
+        rotated_refusal_formats=("i4mr",),
+        draft_key="DRAFT_KV_CACHE",
+        default_g8_speculator="dflash2",
+        reuse_rule="exact",
+        golden_family="glm54",
+        decode_rows_refusal_patterns=(
+            # GLM-5.4 INT8 routed experts stop at 64 decode rows (routed.rs check_request) before
+            # StepPrograms / bms::check, so placement refuses with this message first.
+            "DECODE_ROWS is 128, and the INT8 decode kernels of GLM-5.4's experts stop at 64",
+            # StepPrograms::resolve_with (programs.rs) and bms::check (bms.rs) BMS row limits.
+            "{bms_format} pages take at most 64 decode rows, not 128",
+            "GLM-5.4 decodes up to 64 rows a step with {bms_format} KV, not 128",
+        ),
+        bms_max_rtx_gpus=1,
+        bms_require_decode_graphs_off=True,
+        bms_decode_graphs_refusal_patterns=(
+            "GLM-5.4 decodes without graphs with {bms_format} KV: DECODE_GRAPHS=off",
+        ),
+        bms_max_prefill_waves=1,
+        bms_prefill_waves_refusal_patterns=(
+            "GLM-5.4 prefills one unit at a time with {bms_format} KV, not {waves}",
+            "GLM-5.4 prefills one unit at a time with {bms_format} KV: PREFILL_WAVES=1, not {waves}",
+        ),
+        allowed_spark_counts=(2, 4),
     ),
     "kimi_k3": FamilyKvSpec(
         family="kimi_k3",
@@ -1667,8 +1712,65 @@ def evaluate_fail_closed_output(
     }
 
 
+def validate_family_bms_constraints(
+    spec: FamilyKvSpec,
+    config: Mapping[str, str],
+    topology: ClusterTopology,
+    bms_formats: Sequence[str],
+    *,
+    hosts_override: str | None = None,
+) -> None:
+    """Enforces family-specific BMS serving topology and option constraints before launching."""
+    if spec.bms_max_rtx_gpus is not None:
+        rtx_ok = topology.rtx_gpus.isdigit() and 1 <= int(topology.rtx_gpus) <= spec.bms_max_rtx_gpus
+        if not rtx_ok or not (1 <= len(topology.coordinator_gpus) <= spec.bms_max_rtx_gpus):
+            raise ValueError(
+                f"BMS formats {list(bms_formats)} on {spec.family} require 1..={spec.bms_max_rtx_gpus} RTX GPU "
+                f"(got RTX_GPUS={topology.rtx_gpus!r}, COORDINATOR_GPUS={topology.coordinator_gpus}); "
+                f"set RTX_GPUS={spec.bms_max_rtx_gpus} and pin coordinator GPUs accordingly"
+            )
+
+    if spec.bms_require_decode_graphs_off:
+        raw_graphs = config.get("DECODE_GRAPHS", "").strip()
+        if raw_graphs and raw_graphs.lower() != "off":
+            raise ValueError(
+                f"DECODE_GRAPHS={raw_graphs!r} is unsupported for BMS formats {list(bms_formats)} "
+                f"on {spec.family}; set DECODE_GRAPHS=off or leave it unset"
+            )
+
+    if spec.bms_max_prefill_waves is not None:
+        raw_waves = config.get("PREFILL_WAVES", "").strip()
+        if raw_waves and raw_waves.lower() != "auto":
+            if not raw_waves.isdigit() or not (1 <= int(raw_waves) <= spec.bms_max_prefill_waves):
+                raise ValueError(
+                    f"PREFILL_WAVES={raw_waves!r} is unsupported for BMS formats {list(bms_formats)} "
+                    f"on {spec.family} (max {spec.bms_max_prefill_waves}); "
+                    f"set PREFILL_WAVES={spec.bms_max_prefill_waves} or leave it unset"
+                )
+
+    if spec.allowed_spark_counts:
+        if hosts_override is None:
+            raw_sparks = config.get("SPARK_COUNT", "").strip()
+            if raw_sparks and raw_sparks.lower() != "auto":
+                if not raw_sparks.isdigit() or int(raw_sparks) not in spec.allowed_spark_counts:
+                    raise ValueError(
+                        f"SPARK_COUNT={raw_sparks!r} is unsupported for {spec.family}; "
+                        f"allowed Spark counts: {list(spec.allowed_spark_counts)}"
+                    )
+                if int(raw_sparks) != topology.spark_count:
+                    raise ValueError(
+                        f"SPARK_COUNT={raw_sparks} on {spec.family} does not match resolved Spark host count "
+                        f"{topology.spark_count}"
+                    )
+        if topology.spark_count not in spec.allowed_spark_counts:
+            raise ValueError(
+                f"{spec.family} requires {list(spec.allowed_spark_counts)} Spark hosts "
+                f"(resolved {topology.spark_count} from config/overrides)"
+            )
+
+
 def _kv_launch_pairs(spec: FamilyKvSpec, kv_format: str) -> list[tuple[str, str]]:
-    """Builds exact family launcher KV key=value overrides (handling hy4_flash SWA pairing)."""
+    """Builds exact family launcher KV key=value overrides (handling BMS constraints & hy4_flash SWA pairing)."""
     pairs: list[tuple[str, str]] = [(spec.kv_key, kv_format)]
     if spec.canonical_family == "hy4_flash" and spec.swa_key:
         if kv_format in ("fp8", "bf16"):
@@ -1676,6 +1778,11 @@ def _kv_launch_pairs(spec: FamilyKvSpec, kv_format: str) -> list[tuple[str, str]
         else:
             # Integer/BMS MLA pairs with SWA_KV_CACHE=i8 on hy4_flash.
             pairs.append((spec.swa_key, "i8"))
+    if kv_format in spec.supported_bms or kv_format in spec.candidate_rotated_bms:
+        if spec.bms_require_decode_graphs_off:
+            pairs.append(("DECODE_GRAPHS", "off"))
+        if spec.bms_max_prefill_waves is not None:
+            pairs.append(("PREFILL_WAVES", str(spec.bms_max_prefill_waves)))
     return pairs
 
 
@@ -1801,6 +1908,10 @@ def _build_g8_refusal_checks(
 
     # 5. RFC C5 / BmsError::DecodeRows: `DECODE_ROWS > 64` refused with BMS.
     decode_rows_cmd = [*base_runtime, "--set", f"{spec.kv_key}={primary_bms}"]
+    if spec.bms_require_decode_graphs_off:
+        decode_rows_cmd += ["--set", "DECODE_GRAPHS=off"]
+    if spec.bms_max_prefill_waves is not None:
+        decode_rows_cmd += ["--set", f"PREFILL_WAVES={spec.bms_max_prefill_waves}"]
     if not spec.decode_rows_refusal_keeps_speculator:
         decode_rows_cmd += ["--set", "SPECULATOR=off"]
     decode_rows_cmd += ["--set", "DECODE_ROWS=128"]
@@ -1817,11 +1928,54 @@ def _build_g8_refusal_checks(
                 # The shared plan refusal (cuteafd-loader plan::Error) of a family whose decode
                 # exports stop at 64 rows, for every KV format before any BMS check (Step-5, Hy4-flash).
                 f"unsupported --decode-rows=128 for {spec.canonical_family} (supported up to {KV_BMS_SEAL_ROWS})",
-                *spec.decode_rows_refusal_patterns,
+                *(pat.format(bms_format=primary_bms) for pat in spec.decode_rows_refusal_patterns),
             ],
             live_launch=live_fail_closed,
         )
     )
+
+    # 6. BMS decode-graph refusal (e.g. GLM-5.4 #1206: DECODE_GRAPHS=on refused with i4m / i4m:i8).
+    if spec.bms_require_decode_graphs_off:
+        graphs_cmd = [*base_runtime, "--set", f"{spec.kv_key}={primary_bms}"]
+        if spec.bms_max_prefill_waves is not None:
+            graphs_cmd += ["--set", f"PREFILL_WAVES={spec.bms_max_prefill_waves}"]
+        graphs_cmd += ["--set", "DECODE_GRAPHS=on"]
+        checks.append(
+            FailClosedCheckSpec(
+                case_id="refuse_decode_graphs_on_with_bms",
+                description=f"DECODE_GRAPHS=on with {spec.kv_key}={primary_bms} fails closed on {spec.family}",
+                command=graphs_cmd,
+                env=env_runtime,
+                expected_error_patterns=[
+                    pat.format(bms_format=primary_bms) for pat in spec.bms_decode_graphs_refusal_patterns
+                ],
+                live_launch=live_fail_closed,
+            )
+        )
+
+    # 7. BMS multi-wave prefill refusal (e.g. GLM-5.4 #1252: PREFILL_WAVES>1 refused with i4m / i4m:i8).
+    if spec.bms_max_prefill_waves is not None:
+        bad_waves = spec.bms_max_prefill_waves + 1
+        waves_cmd = [*base_runtime, "--set", f"{spec.kv_key}={primary_bms}"]
+        if spec.bms_require_decode_graphs_off:
+            waves_cmd += ["--set", "DECODE_GRAPHS=off"]
+        waves_cmd += ["--set", f"PREFILL_WAVES={bad_waves}"]
+        checks.append(
+            FailClosedCheckSpec(
+                case_id="refuse_multi_wave_prefill_with_bms",
+                description=(
+                    f"PREFILL_WAVES={bad_waves} with {spec.kv_key}={primary_bms} fails closed on "
+                    f"{spec.family} (#1252)"
+                ),
+                command=waves_cmd,
+                env=env_runtime,
+                expected_error_patterns=[
+                    pat.format(bms_format=primary_bms, waves=bad_waves)
+                    for pat in spec.bms_prefill_waves_refusal_patterns
+                ],
+                live_launch=live_fail_closed,
+            )
+        )
 
     return checks
 
@@ -2049,6 +2203,7 @@ def build_bms_qual_plan(
             f"BMS format 'i4mr' on {spec.family} is publicly supported on no-Spark 1x RTX only; "
             "pass --allow-rotated-bms for private multi-GPU/Spark qualification"
         )
+    validate_family_bms_constraints(spec, config, topology, bms_formats, hosts_override=args.hosts)
     if "g10-fidelity-memory" in stages:
         require_g10_api_key(
             baseline_format=baseline_format,
@@ -2363,7 +2518,7 @@ def build_bms_qual_plan(
                         ("PREFIX_CACHE_ENTRIES", "0"),
                         ("PREFILL_PACKING", "exact"),
                     ]
-                    if spec.supports_prefill_waves:
+                    if spec.supports_prefill_waves and not any(k == "PREFILL_WAVES" for k, _ in n1_pairs):
                         n1_pairs.append(("PREFILL_WAVES", "1"))
                     n1_label = "G10 N=1 packing-sensitivity probe (separate cold launch)"
                 n1_cmd, n1_stop, n1_env, n1_fb = _make_launch_and_stop(
@@ -7836,7 +7991,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--family",
         required=True,
-        help="Target BMS B5 model family (e.g. qwen4_moe, qwen3_8, lfm3, muse_spark, glm5, kimi_k3, hy4, ernie55_flash)",
+        help="Target BMS B5 model family (e.g. qwen4_moe, qwen3_8, lfm3, muse_spark, glm5, glm54, kimi_k3, hy4, ernie55_flash)",
     )
     parser.add_argument(
         "--config",
