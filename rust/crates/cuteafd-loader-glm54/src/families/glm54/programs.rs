@@ -58,12 +58,11 @@ fn required(cfg: &GlmLoopConfig, gpus: usize, decode_rows: usize) -> Vec<Name> {
     for width in [cfg.dense_intermediate, cfg.moe_intermediate * cfg.shared_experts] {
         add(format!("{share}_stage_swiglu_i{}", width / gpus));
     }
-    let mut decode = vec![64];
-    if decode_rows > 64 {
-        decode.push(128);
-        add("glm54_router_scores_m128".into());
-    }
-    for (mode, capacity) in decode.iter().map(|&rows| ("decode", rows)).chain([("prefill", PREFILL_CAPACITY)]) {
+    // One size for every decode step of a deployment: plain and speculative decoding must give the same bits, so a step's
+    // rows choose no program.
+    let decode = if decode_rows > 64 { 128 } else { 64 };
+    if decode == 128 { add("glm54_router_scores_m128".into()); }
+    for (mode, capacity) in [("decode", decode), ("prefill", PREFILL_CAPACITY)] {
         // On two cards a decode step's queries go to both, so each card writes its heads into the combined rows.
         let combined = if gpus == 2 && mode == "decode" { "_context" } else { "" };
         add(format!("{share}_stage_rank_pack{kv}_m{capacity}"));
@@ -85,11 +84,9 @@ fn required(cfg: &GlmLoopConfig, gpus: usize, decode_rows: usize) -> Vec<Name> {
         for name in ["norm_head_split", "loop_boundary_head_split", "dsa_candidate_merge", "lse_combine2",
             "paged_staging_gather_index"] { add(format!("glm54_{name}")); }
         add(format!("glm54_paged_staging_gather_kv{kv}"));
-        for &capacity in &decode {
-            for bank in ["", "_loop"] {
-                for head in [0, cfg.heads / 2] {
-                    names.push(Name::Partial { stem: format!("glm54{bank}_sparse_mla_partial_h{head}"), kv, capacity });
-                }
+        for bank in ["", "_loop"] {
+            for head in [0, cfg.heads / 2] {
+                names.push(Name::Partial { stem: format!("glm54{bank}_sparse_mla_partial_h{head}"), kv, capacity: decode });
             }
         }
     }
@@ -182,6 +179,8 @@ mod tests {
             assert_eq!(found.scratch, 9 << 20, "{largest}");
             assert!(found.names.contains(largest) && !found.names.contains("glm_sparse_mla_decode_m64"));
             assert_eq!(found.splits, (gpus == 2).then_some(12));
+            // Every decode step runs in the one size of the deployment.
+            assert!(!found.names.iter().any(|name| name.ends_with(if rows == 64 { "_m128" } else { "_m64" })), "{:?}", found.names);
         }
     }
 
