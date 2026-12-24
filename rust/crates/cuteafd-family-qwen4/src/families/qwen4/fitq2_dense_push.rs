@@ -15,10 +15,13 @@ use crate::shared::{
 };
 
 /// Independently admitted host staging on one coordinator rank.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct RankHostBudget {
+    /// Dense and exact tables plus their peak shared staging scratch, in bytes.
     pub dense_and_exact: usize,
+    /// Host bytes for validating routed signs before initialization.
     pub routed_tail: usize,
+    /// Peak pinned scratch for routed signs, descriptors and tile transforms, in bytes.
     pub routed_pinned: usize,
 }
 
@@ -186,35 +189,18 @@ impl<'v> DenseAdmission<'v> {
             &opened.topology,
             &opened.bank,
         )?;
-        let layers: Vec<_> = (0..opened.topology.onboard_layers).collect();
-        let policy = opened.topology.routed_programs(
-            opened.catalog.routed,
-            opened.bank.resolved_prefill.rtx_routed,
-        );
-        let (sets, targets) = if layers.is_empty() {
+        let (sets, targets) = if opened.topology.onboard_layers == 0 {
             ensure!(preflight.is_empty(), "unexpected RTX routed preflight");
             (Vec::new(), None)
         } else {
             let [left, right] = preflight else {
                 bail!("expected two FITQ RTX preflights")
             };
-            let rank_set = |rank: usize, plan: &RtxRoutedPreflight| {
-                plan.verify_mount(rank, opened.topology.bound_rows(), policy, &layers)?;
-                let staged = &opened.staging.rtx_routed[rank];
-                ensure!(
-                    staged.iter().map(|(id, _)| *id).eq(layers.iter().copied()),
-                    "FITQ RTX layer coverage changed"
-                );
-                RtxSet::new(
-                    opened.view.snapshot(),
-                    staged.iter().map(|(_, p)| p.clone()).collect(),
-                    plan.arena_bytes,
-                    admitted_host[rank].routed_tail,
-                    admitted_host[rank].routed_pinned,
-                )
-            };
             (
-                vec![[rank_set(0, left)?, rank_set(1, right)?]],
+                vec![[
+                    rank_set(opened, 0, left, admitted_host[0])?,
+                    rank_set(opened, 1, right, admitted_host[1])?,
+                ]],
                 Some([
                     (left, opened.staging.rtx_routed[0].as_slice()),
                     (right, opened.staging.rtx_routed[1].as_slice()),
@@ -239,6 +225,32 @@ impl<'v> DenseAdmission<'v> {
         left.checked_add(right)
             .context("Qwen4 FITQ dense host overflow")
     }
+}
+
+fn rank_set(
+    opened: &OpenedFitq2,
+    rank: usize,
+    plan: &RtxRoutedPreflight,
+    host: RankHostBudget,
+) -> Result<RtxSet> {
+    let layers: Vec<_> = (0..opened.topology.onboard_layers).collect();
+    let policy = opened.topology.routed_programs(
+        opened.catalog.routed,
+        opened.bank.resolved_prefill.rtx_routed,
+    );
+    plan.verify_mount(rank, opened.topology.bound_rows(), policy, &layers)?;
+    let staged = &opened.staging.rtx_routed[rank];
+    ensure!(
+        staged.iter().map(|(id, _)| *id).eq(layers.iter().copied()),
+        "FITQ RTX layer coverage changed"
+    );
+    RtxSet::new(
+        opened.view.snapshot(),
+        staged.iter().map(|(_, p)| p.clone()).collect(),
+        plan.arena_bytes,
+        host.routed_tail,
+        host.routed_pinned,
+    )
 }
 
 impl Binding<'_> {
@@ -519,5 +531,155 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
     let mut mounted = topology;
     mounted.mount_mode = MountMode::DirectMount;
     assert!(DenseAdmission::plan(&view, &catalog, &mounted, None).is_err());
+    // Exercise the onboarded prefix with generated program metadata for this package.
+    use cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::install_fitq2_program_bank;
+    cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::QWEN4_MOE)
+        .map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;
+    let pair = catalog
+        .routed
+        .bits()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected K3 pair"))?;
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    let manifest = install_fitq2_program_bank(dir.path(), pair, true, false, 1, true)?;
+    let topology = Qwen4Fitq2Topology::new(
+        2,
+        2,
+        1,
+        catalog.geometry.layers,
+        2048,
+        1,
+        64,
+        MountMode::PushGroup,
+    )?;
+    let bank = verify_program_bank(
+        &catalog,
+        &topology,
+        &manifest,
+        Request::Auto,
+        SparkReplyFormat::Bf16,
+        &[188, 188],
+    )?;
+    let staging = Qwen4Fitq2StagingPlan::build(
+        &view,
+        &catalog,
+        &topology,
+        None,
+        bank.resolved_prefill,
+        bank.tile_order,
+    )?;
+    let plans = super::super::fitq2_startup::preflight_fitq2_rtx_routed(
+        &view,
+        &catalog,
+        &topology,
+        &bank,
+        &staging,
+        &manifest,
+        &[0, 1],
+        &[usize::MAX; 2],
+    )?;
+    let opened = OpenedFitq2 {
+        view,
+        catalog,
+        topology,
+        bank,
+        staging,
+        spark_reply: SparkReplyFormat::Bf16,
+    };
+    check_routed_binding(&library, opened, &plans)?;
+    assert_eq!(fixture.mapped_bytes(&library)?, 0);
+    Ok(())
+}
+
+/// Exercise binding and ownership on the real package's virtual extents.
+/// The shared real_fitq2_push_initialize test verifies the delivered payload.
+#[cfg(test)]
+fn check_routed_binding(
+    library: &NativeLibrary,
+    mut opened: OpenedFitq2,
+    plans: &[RtxRoutedPreflight],
+) -> Result<()> {
+    use crate::shared::memory::{
+        push_fitq2::RoutedPush,
+        weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena},
+    };
+    use cuteafd_loader_placement::formats::fitq2::rank_arena_layout;
+    let devices = [0, 1].map(|id| Device { library, id });
+    for (rank, plan) in plans.iter().enumerate() {
+        let refs = [&opened.staging.rtx_routed[rank][0].1];
+        let push = RoutedPush::new(&refs, 0)?;
+        let host = RankHostBudget {
+            dense_and_exact: 0,
+            routed_tail: push.tail_bytes(),
+            routed_pinned: push.pinned_bytes(),
+        };
+        rank_set(&opened, rank, plan, host)?;
+        let mut wrong = plan.clone();
+        wrong.workspace.rows += 1;
+        assert!(
+            rank_set(&opened, rank, &wrong, host)
+                .unwrap_err()
+                .to_string()
+                .contains("preflight")
+        );
+        opened.staging.rtx_routed[rank][0].0 = 1;
+        assert!(
+            rank_set(&opened, rank, plan, host)
+                .unwrap_err()
+                .to_string()
+                .contains("layer coverage")
+        );
+        opened.staging.rtx_routed[rank][0].0 = 0;
+    }
+    let targets = [0, 1].map(|rank| (&plans[rank], opened.staging.rtx_routed[rank].as_slice()));
+    for extra in [true, false] {
+        let dense = DenseAdmission::plan(&opened.view, &opened.catalog, &opened.topology, None)?;
+        let mut ranks = Vec::new();
+        for (rank, device) in devices.into_iter().enumerate() {
+            let tag = ArenaTag::weights("fitq2/coordinator");
+            let layout = rank_arena_layout(device.id, "fitq2", &[&targets[rank].1[0].1])?;
+            let owner = || {
+                let bytes = layout.bytes();
+                LoadingArena::new(
+                    device,
+                    ArenaLayout::new([bytes], bytes)?.with_weights(layout.clone())?,
+                    ExpectedCoverage::spans(&[]),
+                    ArenaTag::experts("experts/rtx-onboard"),
+                )?
+                .done()?
+                .initialize(|_| Ok(()))
+            };
+            let mut routed = vec![owner()?];
+            if rank == 1 && extra {
+                routed.push(owner()?);
+            }
+            ranks.push(CoordinatorWeights {
+                core: DeviceWeightArena::new(device, dense.layouts[rank].clone(), tag)?,
+                exact: Some(DeviceWeightArena::new(
+                    device,
+                    dense.exact[rank].layout().clone(),
+                    tag,
+                )?),
+                routed,
+            });
+        }
+        let result = dense.binding.bind(devices, ranks, Some(targets));
+        if extra {
+            assert!(
+                result
+                    .err()
+                    .context("accepted extra routed owner")?
+                    .to_string()
+                    .contains("extra committed")
+            );
+        } else {
+            let pair = result?.routed.context("missing routed target pair")?;
+            for (rank, weights) in pair.iter().enumerate() {
+                assert_eq!(weights.device().id, devices[rank].id);
+                assert_eq!(weights.layers(), &[0]);
+                assert_eq!(weights.max_rows(), plans[rank].workspace.rows);
+            }
+        }
+    }
     Ok(())
 }
