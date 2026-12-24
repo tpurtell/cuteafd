@@ -754,6 +754,11 @@ impl std::ops::DerefMut for LaneLayout {
 }
 
 impl LaneLayout {
+    pub(super) fn with_bms_lead_unit(mut self) -> Result<Self> {
+        self.base = self.base.with_bms_lead_unit()?;
+        Ok(self)
+    }
+
     pub fn new(cfg: &KimiK3Config, rows: usize, unit: usize, max_context: usize,
         scratch: NativeScratch) -> Result<Self> {
         Self::for_ranks(cfg, rows, unit, max_context, scratch, 2)
@@ -5193,7 +5198,7 @@ mod tests {
             operands: BTreeMap::from([("delta", Allocation::new(device, 16, crate::shared::memory::TEST)?)]),
             arena: Some(Allocation::new(device, 32, crate::shared::memory::TEST)?),
             layout: LaneLayout { base: cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout {
-                rows: 1, unit: 1, decode_rows: 64, max_context: 64, operands: BTreeMap::from([("delta", 16)]),
+                rows: 1, unit: 1, decode_rows: 64, banks: 1, max_context: 64, operands: BTreeMap::from([("delta", 16)]),
                 arena_offsets: BTreeMap::new(), arena_bytes: 32 }, core: None }, window: None, metadata_bank: 0, core: None };
         assert!(!fixture.events()?.contains('d'));
         drop(lane);

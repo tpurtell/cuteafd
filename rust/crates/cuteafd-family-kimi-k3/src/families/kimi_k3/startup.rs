@@ -529,10 +529,11 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         Ok(())
     })?;
     memory.sample("modules-shared-peer-reducer")?;
-    let lane_layouts: [_; RANKS] = native.iter().enumerate().map(|(rank, native)|
-        native.lane_layout(full, rank, rows, unit, options.max_context,
-            if RANKS == 2 && matches!(options.attention, Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads | cuteafd_loader_placement::placement::AttentionPlacement::Context)) { 48 } else { 96 }))
-        .collect::<Result<Vec<_>>>()?
+    let lane_layouts: [_; RANKS] = native.iter().enumerate().map(|(rank, native)| {
+        let layout = native.lane_layout(full, rank, rows, unit, options.max_context,
+            if RANKS == 2 && matches!(options.attention, Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads | cuteafd_loader_placement::placement::AttentionPlacement::Context)) { 48 } else { 96 })?;
+        if bms.is_some() { layout.with_bms_lead_unit() } else { Ok(layout) }
+    }).collect::<Result<Vec<_>>>()?
         .try_into().map_err(|_| anyhow::anyhow!("Kimi lane physical rank inventory"))?;
     let context_layout = (options.attention == Some(cuteafd_loader_placement::placement::AttentionPlacement::Context))
         .then(|| -> Result<_> {

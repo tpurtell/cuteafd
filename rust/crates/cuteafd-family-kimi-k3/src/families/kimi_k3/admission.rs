@@ -1135,7 +1135,8 @@ pub(super) fn admit_with_prefill<'a, const RANKS: usize>(mut inputs: Inputs<'_, 
     let bms_prefill = bindings.map(|bindings| -> Result<_> {
         ensure!(RANKS == 2 && lanes == 1 && cache_format.is_bms() && context.is_some()
             && placement_mode == AttentionPlacement::Context && skip_routed_experts && !graph_reserve
-            && draft.is_none() && decode_rows == 64 && legacy_marks > 0,
+            && draft.is_none() && decode_rows == 64 && legacy_marks > 0
+            && lane_layouts[0].iter().all(|lane| lane.metadata_banks() == lane.rows.div_ceil(unit_rows) + 1),
             "Kimi BMS private admission requires singleton eager TP2 Context prefill");
         let layers = modes.iter().enumerate().filter_map(|(i, mode)|
             (*mode == LayerMode::ContextSplit).then_some(i)).collect::<Vec<_>>();

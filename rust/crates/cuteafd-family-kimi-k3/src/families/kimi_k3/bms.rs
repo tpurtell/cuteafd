@@ -462,6 +462,42 @@ mod tests {
     }
 
     #[test]
+    fn resumed_prefill_sizes_all_metadata_banks_for_the_unaligned_lead() -> Result<()> {
+        use cuteafd_loader_kimi_k3::families::kimi_k3::{allocation::*, config::{KimiDsaConfig, KimiK3Config}};
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
+        let mut pool = RefPagePool::parity(128, PAGE, 0);
+        let pages = pool.alloc_for(0..128)?;
+        for (rows, unit, start, span, expected) in [(256, 256, 63, 2, 2), (4096, 2048, 1, 2112, 3)] {
+            let seq = SequenceRows { slot: 0, start, rows: span, pages: &pages };
+            for dsa in [None, Some(KimiDsaConfig { heads: 32, head_dim: 128, topk: 2048 })] {
+                cfg.dsa = dsa;
+                let scratch = NativeScratch { kda: 4096, mla: [512, 0, 1024] };
+                let mut lane = NativeLaneLayout::new(&cfg, rows, unit, 8192, scratch)?;
+                if dsa.is_some() { lane = lane.with_dsa(&cfg, DsaScratch { producer: 1024, selector: 1024 })?; }
+                assert_eq!(lane.metadata_banks(), expected - 1);
+                let extended = lane.clone().with_bms_lead_unit()?.with_served_context(4096)?;
+                assert_eq!(extended.metadata_banks(), expected);
+                assert_eq!(extended.arena_bytes, lane.arena_bytes);
+                for name in ATTENTION_METADATA.into_iter().chain(DSA_METADATA.into_iter().filter(|_| dsa.is_some())) {
+                    let (_, stride) = extended.metadata_extent(name, 0)?;
+                    assert_eq!(extended.metadata_extent(name, expected-1)?, ((expected-1)*stride, stride));
+                    assert_eq!(extended.operands[name], stride*expected);
+                }
+                for &format in MlaKvLayout::BMS {
+                    let owner = |rank| KimiBmsOwners::new(format, rank, vec![3], 2, 1, 64, unit,
+                        extended.metadata_banks(), true)?.context("BMS owner");
+                    let owners = [owner(0)?, owner(1)?];
+                    let plans = ContextUnit::plan_call(format, owners.each_ref(), &seq, &pool, rows/unit, 2)?;
+                    assert_eq!(plans.len(), expected);
+                    assert_eq!(plans[0].1.rows, start..PAGE);
+                    assert_eq!(plans.last().unwrap().1.rows.end, start + span);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn resumed_call_preflights_all_parity_units_before_dispatch() -> Result<()> {
         let mut pool = RefPagePool::parity(8, PAGE, 0);
         pool.alloc_for(0..8)?;

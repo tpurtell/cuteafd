@@ -257,13 +257,12 @@ impl Rank<'_> {
             (owner.buffer("DSA merged indices")?, owner.metadata("DSA merged lengths", lane.lane.metadata_bank)?,
                 lane.buffer("DSA query offsets")?, b.rows, 2048, 16)
         } else { (b.page_table, b.lengths, b.query_offsets, 1, b.page_table_width, 1) };
-        let scratch = reader.spec().scratch["scratch"] as usize;
+        let scratch = usize::try_from(*reader.spec().scratch.get("scratch")
+            .context("Kimi BMS H48 reader missing scratch extent")?)?;
         let operands = [(b.query,b.rows*48*576*2),(b.cache,b.cache_pages*self.plan.layout.page_bytes(64,64)),
             (table,requests*width*4),(lengths,requests*4),(offsets,(requests+1)*4),
             (b.attention,b.rows*48*512*2),(b.lse,b.rows*48*4),(b.attention_scratch,scratch)];
-        ensure!(operands.iter().all(|(buf, bytes)| buf.device_id == stream.device.id && !buf.ptr.is_null()
-            && buf.bytes >= *bytes && buf.flags == 0 && buf.ptr as usize % 16 == 0),
-            "Kimi BMS H48 reader exceeds admitted operands");
+        cuteafd_ffi::KimiBmsDenseContract::validate_gathered_reader(&operands, stream.device.id)?;
         // SAFETY: canonical candidate validates reader geometry. Gathered
         // pages and selected indices are published on this exact stream.
         stream.device.run(|| unsafe { reader.launch(&operands.map(|(buf,_)|buf.ptr),
