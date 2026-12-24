@@ -31,7 +31,7 @@ impl Package {
 
 /// Bytes of the regions whose names `select` picks.
 fn sum(arena: &WeightArenaLayout, select: impl Fn(&str) -> bool) -> usize {
-    arena.views().filter(|(name, _)| select(name)).map(|(_, view)| view.bytes()).sum()
+    arena.views().iter().filter(|(name, _)| select(name)).map(|(_, view)| view.bytes()).sum()
 }
 
 #[test]
