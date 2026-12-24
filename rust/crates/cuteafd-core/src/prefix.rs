@@ -174,8 +174,12 @@ impl HostCacheGeometry {
     /// Whether the host prefix tier is active for `explicit` (`None` = `auto`, `Some(0)` = off)
     /// on a host with `host_total` bytes of RAM under `chunk`.
     ///
-    /// Matches `self.resolve(explicit, context, concurrency, host_total, chunk).is_ok_and(|q| q > 0)`
-    /// for every valid `context >= 1` and `concurrency`, without needing a solved `context` first.
+    /// For every valid quota input (`None`, `Some(0)`, or `Some(bytes >= min_bytes)`), `context >= 1`,
+    /// and non-overflowing `concurrency`, matches
+    /// `self.resolve(explicit, context, concurrency, host_total, chunk).is_ok_and(|q| q > 0)` without
+    /// needing a solved `context` first. Callers still validate explicit non-zero quotas via
+    /// [`Self::validate_quota`] or [`Self::resolve`], which fail closed when `0 < bytes < min_bytes`
+    /// (whereas this predicate returns `true` for any `Some(nonzero)`).
     pub fn host_tier_active(self, explicit: Option<u64>, host_total: u64, chunk: u64) -> bool {
         match explicit {
             Some(0) => false,

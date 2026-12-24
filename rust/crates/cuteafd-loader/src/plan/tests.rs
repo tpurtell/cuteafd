@@ -8634,7 +8634,7 @@ fn glm_flash_fitq_spark_census_prices_the_exported_prefill_modes() -> anyhow::Re
 /// `HOST_CACHE_BYTES` too small to store one conversation (reporting the exact smallest usable
 /// size and `0` to turn it off), accept `0` (off), and accept the reported minimum size.
 /// (`lfm3`, `inkling2`, and `inkling2_mini` are verified by their crate-local plan tests, so
-/// together all 23 serving families in `family_registry::registry()` are covered.)
+/// together all 24 serving families in `family_registry::registry()` are covered.)
 #[test]
 fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_minimum() {
     const MIB: u64 = 1 << 20;
@@ -8763,6 +8763,15 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
             Case {
                 family: "glm5_flash", label: "glm5_flash", dir, gpus: 1, ranks: 4,
                 manifest: None, base_options: None, expected_min_bytes: 512 * MIB,
+            }
+        }),
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut options = glm54_plan_options(dir.path(), |_| "fq4");
+            options.vision = MediaMode::Off;
+            Case {
+                family: "glm54", label: "glm54", dir, gpus: 1, ranks: 4,
+                manifest: None, base_options: Some(options), expected_min_bytes: 512 * MIB,
             }
         }),
         Box::new(|| {
