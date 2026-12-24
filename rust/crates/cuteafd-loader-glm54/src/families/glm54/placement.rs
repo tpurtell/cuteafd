@@ -138,7 +138,7 @@ pub struct Glm54Inputs {
     pub contexts: Vec<ContextLayout>,
     /// Snapshots of the window that a card keeps.
     pub mark_slots: usize,
-    pub mount: cuteafd_loader_placement::shared::dense_read::MountLoad,
+    pub weight_load: Vec<Allocation>,
     pub draft: Option<Draft>,
     pub vision: Option<StillEncoder>,
     /// The physical layers with experts, in the order they go to the cards.
@@ -552,7 +552,7 @@ impl Recipe for Glm54Inputs {
         if let Some(geometry) = &self.expert_usage {
             components.extend(cuteafd_loader_placement::placement::expert_usage::components(geometry, &[0], maximum)?);
         }
-        components.extend(self.mount.allocations("glm54.mount").into_iter().map(|owner| {
+        components.extend(self.weight_load.iter().cloned().map(|owner| {
             let bytes = ByteCurve::fixed(owner.bytes, maximum);
             Component::allocation(owner, bytes, false, maximum)
         }));

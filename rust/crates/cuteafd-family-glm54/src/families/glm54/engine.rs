@@ -207,6 +207,14 @@ pub struct Part<'a, 'p> {
 impl<'a> Engine<'a> {
     /// The engine of `launch`, with `pages` pages of every bank on each GPU. Loads the dense weights.
     pub fn open(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, taps: &[usize]) -> Result<Self> {
+        Self::open_with(programs, devices, launch, pages, taps, |gpu, device, card| {
+            let arena = DeviceWeightArena::new(device, card.arena.clone(), ArenaTag::weights("glm54/weights"))?;
+            Weights::load(device, &launch.catalog, &launch.view, card, &arena, gpu, launch.shape.gpus, launch.shape.context)
+        })
+    }
+
+    pub(super) fn open_with(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, taps: &[usize],
+        mut load: impl FnMut(usize, Device<'a>, &DenseCard) -> Result<Weights<'a>>) -> Result<Self> {
         let (cfg, shape, gpus) = (&launch.catalog.cfg, &launch.shape, launch.shape.gpus);
         bms::check(cfg, gpus, shape.waves, shape.decode_rows)?;
         ensure!(devices.len() == gpus, "GLM-5.4 was planned for {gpus} GPUs, not {}", devices.len());
@@ -214,8 +222,7 @@ impl<'a> Engine<'a> {
         let sms = devices.iter().map(|device| device.run(|| device.library.sm_count())).collect::<Result<Vec<_>>>()?;
         ensure!(sms.iter().all(|&sm| sm == sms[0]), "GLM-5.4 runs on two GPUs of the same kind, not with {sms:?} SMs");
         let parts = devices.iter().zip(&launch.dense.cards).enumerate().map(|(gpu, (&device, card))| {
-            let arena = DeviceWeightArena::new(device, card.arena.clone(), ArenaTag::weights("glm54/weights"))?;
-            Ok(Part { device, weights: Weights::load(device, &launch.catalog, &launch.view, card, &arena, gpu, gpus, shape.context)?, card,
+            Ok(Part { device, weights: load(gpu, device, card)?, card,
                 step: launch.step_layout(gpu)?, pair: launch.context_layout(gpu)? })
         }).collect::<Result<_>>()?;
         let plan = Plan { precision: launch.precision, cache: CacheLayout::new(cfg, gpus, pages, shape.sequences, shape.most_rows())?,
