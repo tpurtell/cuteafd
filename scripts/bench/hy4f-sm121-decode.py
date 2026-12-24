@@ -7,6 +7,7 @@ weights and the pinned benchmark's inputs, not generated-row fidelity.
 """
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -19,11 +20,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python/tools/aot"))
-from export_b12x_exl3_aot import mul1_decode_override
-from package_exl3_aot import default_decode_schedule, shard_profiles
-
-import torch
-from b12x.integration.cuteafd._common import exportable_compilation
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+import spark_timing  # noqa: E402
 
 PROFILE = "tp3-width512"
 ROWS = (1, 2, 4, 8, 16, 32, 63, 64)
@@ -53,7 +51,10 @@ def audit(bench, program):
         return hashes
 
 
-def compile_pair(bench, props):
+def compile_pair(bench, props, mul1_decode_override):
+    import torch
+    from package_exl3_aot import default_decode_schedule, shard_profiles
+
     spec = bench.FAMILIES["hy4f"]
     profile = next(p for p in shard_profiles("hy4f", "spark") if p[0] == PROFILE)
     if profile[1:5] != (WIDTH, spec.num_experts, spec.top_k, "bf16"):
@@ -91,6 +92,13 @@ def main():
     mode.add_argument("--offline", action="store_true", help="CPU checkpoint and SM121 cubin checks only")
     parser.add_argument("--hub", type=Path, default=Path(os.getenv("HF_HOME", "~/.cache/huggingface")).expanduser() / "hub")
     args = parser.parse_args()
+    if args.device:
+        cores = spark_timing.pin_process()
+    # The exporter verifies and selects the pinned SparkInfer before b12x loads.
+    from export_b12x_exl3_aot import mul1_decode_override
+    import torch
+    from b12x.integration.cuteafd._common import exportable_compilation
+
     if args.offline:
         from b12x._lib.aot_target import describe_target
         props = describe_target(121)
@@ -100,6 +108,13 @@ def main():
             raise RuntimeError("Expected one SM121 device")
         props = torch.cuda.get_device_properties(0)
         device = torch.device("cuda", 0)
+        # One process shares the real layer between all graphs. Match the
+        # #1069 repeat's single-worker allocator limit and check unified RAM.
+        limit = int(0.20 * props.total_memory)
+        memory = spark_timing.check_memory(os.uname().nodename, spark_timing.available_bytes(), [limit])
+        torch.cuda.set_per_process_memory_fraction(limit / props.total_memory)
+        print(json.dumps(dict(cores=cores, memory=memory, base_limit_percent=spark_timing.BASE_LIMIT_PERCENT)),
+              flush=True)
     sys.path.insert(0, str(ROOT / "third_party/sparkinfer/benchmarks"))
     import bench_k4_mul1_crossfamily as bench
     spec = bench.FAMILIES["hy4f"]
@@ -108,7 +123,7 @@ def main():
                    experts=raw["num_experts"], offline=args.offline,
                    pin=json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())["revision"])
     with exportable_compilation():
-        arms = compile_pair(bench, props)
+        arms = compile_pair(bench, props, mul1_decode_override)
         receipt["cubins"] = [
             dict(core=audit(bench, launch.compiled), sum=audit(bench, launch.topk_sum.compiled))
             for launch in arms
@@ -144,29 +159,33 @@ def relative_error(actual, reference):
     return error
 
 
-def time_pair(graphs, flush):
-    samples = [[], []]
-    for r in range(5):
-        for arm in (r % 2, 1 - r % 2):
-            graph = graphs[arm]
-            graph.replay()
-            torch.cuda.synchronize()
-            events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+def time_pair(graphs, flush, cuda):
+    # Two independent samples of the very same base graph, under separate
+    # labels. Each label occupies each position equally often.
+    arms = dict(base=graphs[0], candidate=graphs[1], base_check=graphs[0])
+    samples = {name: [] for name in arms}
+    for order in itertools.permutations(arms):
+        for name in order:
+            graph = arms[name]
+            events = [(cuda.Event(enable_timing=True), cuda.Event(enable_timing=True))
                       for _ in range(16)]
+            graph.replay()  # untimed warm-up on the same stream, no idle gap
             for i, (start, stop) in enumerate(events):
                 flush.fill_(i)
                 start.record()
                 graph.replay()
                 stop.record()
-            torch.cuda.synchronize()
-            samples[arm].append(statistics.median(a.elapsed_time(b) * 1000 for a, b in events))
-    return [statistics.median(values) for values in samples]
+            cuda.synchronize()
+            samples[name].append(statistics.median(a.elapsed_time(b) * 1000 for a, b in events))
+    return {name: statistics.median(values) for name, values in samples.items()}
 
 
 def compare(bench, pair, x, weights, ids, oracle):
+    import torch
+
     print(json.dumps(bench.query_gpu_telemetry()), flush=True)
     flush = torch.empty(96 * 1024 * 1024, dtype=torch.uint8, device=x.device)
-    speeds = []
+    results = []
     previous = None
     for m in ROWS:
         inputs = x[:m], weights[:m], ids[:m]
@@ -190,16 +209,29 @@ def compare(bench, pair, x, weights, ids, oracle):
             graph.replay()
         if not torch.equal(bits, torch.stack(outputs).view(torch.int16)):
             raise RuntimeError(f"Graph replay drift at {m} rows")
-        baseline, candidate = time_pair(graphs, flush)
+        times = time_pair(graphs, flush, torch.cuda)
         if not torch.equal(bits, torch.stack(outputs).view(torch.int16)):
             raise RuntimeError(f"Timed graph drift at {m} rows")
-        if not all(math.isfinite(t) and t > 0 for t in (baseline, candidate)):
+        if not all(math.isfinite(t) and t > 0 for t in times.values()):
             raise RuntimeError("Invalid CUDA event timing")
-        speeds.append(baseline / candidate)
-        print(json.dumps(dict(rows=m, relative_l2=relative, baseline_us=baseline,
-                              candidate_us=candidate, speedup=speeds[-1])), flush=True)
+        results.append(dict(rows=m, relative_l2=relative, baseline_us=times["base"],
+                            base_check_us=times["base_check"], candidate_us=times["candidate"]))
+    report(results, bench.query_gpu_telemetry())
+
+
+def report(results, end):
+    check = spark_timing.check_bases(sum(r["baseline_us"] for r in results),
+                                    sum(r["base_check_us"] for r in results))
+    print(json.dumps(dict(base_check=check)), flush=True)
+    if not check["valid"]:
+        print(json.dumps(dict(screen="inconclusive", end=end)), flush=True)
+        raise SystemExit(1)
+    speeds = []
+    for result in results:
+        speeds.append(result["baseline_us"] / result["candidate_us"])
+        print(json.dumps(dict(result, speedup=speeds[-1])), flush=True)
     gm = statistics.geometric_mean(speeds)
-    print(json.dumps(dict(geomean=gm, minimum=min(speeds), end=bench.query_gpu_telemetry(),
+    print(json.dumps(dict(geomean=gm, minimum=min(speeds), end=end,
                           screen="advance" if gm >= 1.10 and min(speeds) >= .97 else "hold")))
 
 
