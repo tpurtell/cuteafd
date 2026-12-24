@@ -336,7 +336,6 @@ ROOT_PRECISIONS = [
     (hy4_root, 'BF16 checkpoint (F32 computation; native Engram FP8 round-trip)'),
     (hy4_full_root, 'BF16 checkpoint (F32 computation)'),
     (ernie55_flash_root, 'BF16 checkpoint (F32 computation)'),
-    (lambda: golden_root('glm54'), 'BF16 checkpoint (F32 computation)'),
     (lambda: golden_root('mistral_large4'), 'official FP8 block-128 (no vendor BF16 master), computed in F32'),
     (ling3_root, LING3_PRECISION),
 ]
@@ -347,6 +346,11 @@ def reference_precision(meta, panel):
         if meta.get('root_arithmetic') != golden_root('nemochonk'):
             raise ValueError('invalid NemoChonk Flash root arithmetic')
         return 'official BF16 core and MXFP4 routed experts (F32 computation)'
+    # Its golden module imports Torch, so it stays out of ROOT_PRECISIONS, which every family walks through.
+    if panel.get('family') == 'glm54':
+        if meta.get('root_arithmetic') != golden_root('glm54'):
+            raise ValueError('invalid GLM-5.4 root arithmetic')
+        return 'BF16 checkpoint (F32 computation)'
     if panel.get('family') == 'qwen4_moe':
         if meta.get('geometry') == NATIVE_QWEN4_GEOMETRY:
             from families.qwen4_moe.native_contract import ROOT_ARITHMETIC

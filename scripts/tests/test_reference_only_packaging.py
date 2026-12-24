@@ -3,6 +3,8 @@ import importlib.util
 import json
 import re
 from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -550,10 +552,33 @@ def test_reference_role_metrics_without_generated_rows():
     assert 'n/a (no rows)' in packager.reference_role_note(metrics)
 
 
-@pytest.mark.parametrize('family,fragment', [('muse_spark', 'BF16'), ('glm54', 'BF16'), ('mistral_large4', 'FP8')])
+@pytest.mark.parametrize('family,fragment', [('muse_spark', 'BF16'), ('mistral_large4', 'FP8')])
 def test_family_golden_roots_map_to_their_precision(family, fragment):
     root = packager.golden_root(family)
     assert fragment in packager.reference_precision(dict(root_arithmetic=root), dict())
+
+
+def test_glm54_root_is_looked_up_for_its_own_family_only():
+    root = packager.golden_root('glm54')
+    assert packager.reference_precision(dict(root_arithmetic=root), dict(family='glm54')) == 'BF16 checkpoint (F32 computation)'
+    with pytest.raises(ValueError, match='invalid GLM-5.4 root arithmetic'):
+        packager.reference_precision(dict(root_arithmetic=dict(root, source='other')), dict(family='glm54'))
+
+
+def test_every_listed_root_is_found_without_torch():
+    """Matching by arithmetic walks through the whole list, so no entry may need Torch."""
+    script = """
+import importlib.util, sys
+sys.modules['torch'] = None
+spec = importlib.util.spec_from_file_location('packager', sys.argv[1])
+packager = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(packager)
+for root, label in packager.ROOT_PRECISIONS:
+    assert packager.reference_precision(dict(root_arithmetic=root()), {}) == label
+print(len(packager.ROOT_PRECISIONS))
+"""
+    done = subprocess.run([sys.executable, '-c', script, packager.__file__], capture_output=True, text=True)
+    assert done.returncode == 0 and int(done.stdout) >= 12, done.stderr[-2000:]
 
 
 def test_ling3_root_maps_to_official_fp8_f32():
