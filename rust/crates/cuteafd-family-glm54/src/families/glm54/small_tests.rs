@@ -528,6 +528,7 @@ impl Model<'_> {
             let (ids, page) = (cache.layout.window_ids(), cache.layout.page_bytes);
             view(cache.records(), cache.layout.bank(bank).start + ids.start * page, ids.len() * page)
         }).collect::<Result<Vec<_>>>()?;
+        let long = prompt.tokens.len() > self.engine.cfg.index_topk;
         let mut go_on = |prompt: &Prompt, fault: Option<Fault>| -> Result<Run> {
             self.window.release(warm)?;
             // Slot `warm` has held these very rows before. Nothing of them may be left, and no window page is needed any more.
@@ -580,7 +581,7 @@ impl Model<'_> {
         let flat = Prompt { rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(), features: prompt.media.features.clone(),
             ..Default::default() }, unit: prompt.unit, ..Prompt::text(prompt.tokens.clone()) };
         // An indexer that may select every row there is reads no key that matters.
-        let keys = (prompt.tokens.len() > self.engine.cfg.index_topk).then_some(("no index keys", prompt, Some(Fault::Keys)));
+        let keys = long.then_some(("no index keys", prompt, Some(Fault::Keys)));
         let wide = (pages > 32 && at + 2 * DECODE <= 32 * PAGE).then_some(("a graph of a narrower page table", prompt, Some(Fault::NarrowGraph)));
         let flat = (!prompt.media.indices.is_empty()).then_some(("the positions of text", &flat, None));
         for (what, prompt, fault) in flat.into_iter().chain([("no copy of the first page", prompt, Some(Fault::FirstPage)), ("no window", prompt, Some(Fault::Window))]).chain(keys).chain(wide) {
