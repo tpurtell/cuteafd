@@ -88,6 +88,12 @@ pub struct Graphs<'a> {
     pub sections: Vec<Section>,
     banks: Vec<Bank<'a>>,
     cycles: RefCell<EventCycles<'a>>,
+    /// Sections that ran as a graph from before, as one recorded for them, and without one.
+    #[cfg(test)]
+    pub ran: std::cell::Cell<[usize; 3]>,
+    /// The mistake of a graph that outlives the width of its page table: every step takes that of the narrowest one.
+    #[cfg(test)]
+    pub narrow: std::cell::Cell<bool>,
 }
 
 impl<'a> Graphs<'a> {
@@ -96,7 +102,11 @@ impl<'a> Graphs<'a> {
         let banks = streams.clone().zip(reserves).map(|(stream, &reserve)| stream.device.run(|| Bank::new(stream, reserve))).collect::<Result<Vec<_>>>()?;
         let owners = streams.clone().map(|stream| (stream.device.id, stream.raw)).collect::<Vec<_>>();
         let library = streams.clone().next().context("graphs without a GPU")?.device.library;
-        Ok(Self { sections: sections(list), banks, cycles: RefCell::new(EventCycles::new(library, &owners)?) })
+        Ok(Self { sections: sections(list), banks, cycles: RefCell::new(EventCycles::new(library, &owners)?),
+            #[cfg(test)]
+            ran: Default::default(),
+            #[cfg(test)]
+            narrow: Default::default() })
     }
 
     /// One decode step, whose launches `step` queues. Graphs that the cache gives up are freed in front of it, once the steps
@@ -123,9 +133,20 @@ impl<'a> Graphs<'a> {
     pub fn run(&self, n: usize, stream: &Stream<'a>, section: &Section, shape: &Shape, mut launches: impl FnMut() -> Result<()>) -> Result<()> {
         if section.launches[n] <= 2 { return launches(); }
         let (bank, key) = (&self.banks[n], Self::key(section, shape));
+        #[cfg(test)]
+        let key = Key { columns: if self.narrow.get() { key.columns.min(32) } else { key.columns }, ..key };
         stream.device.run(|| {
             let found = bank.graphs.borrow_mut().cached_launch(&key).map(|graph| graph.raw);
-            let Some(raw) = found.map_or_else(|| bank.record(stream, key, &mut launches), |raw| Ok(Some(raw)))? else { return launches() };
+            #[cfg(test)]
+            let old = found.is_some();
+            let made = found.map_or_else(|| bank.record(stream, key, &mut launches), |raw| Ok(Some(raw)))?;
+            #[cfg(test)]
+            {
+                let mut ran = self.ran.get();
+                ran[if old { 0 } else if made.is_some() { 1 } else { 2 }] += 1;
+                self.ran.set(ran);
+            }
+            let Some(raw) = made else { return launches() };
             // SAFETY: as for the recording; the bank or the driver keeps the graph until its launch has passed.
             unsafe { decode_graph::launch(stream.device.library, raw, stream.raw, bank.graphs.borrow().launch_tally()) }
         })
