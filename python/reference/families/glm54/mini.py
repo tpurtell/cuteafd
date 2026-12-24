@@ -13,6 +13,9 @@ is its own step from the reference's raw.NN, so keys are hidden.NN, and raw.NN f
 before a blend) and
 bf16.json (the official layers in BF16, the size of a normal error). Run again on the same --out, it only computes what is missing.
 
+--image writes the same files into --out/image for a text with one image that is not square, on
+the same checkpoint: official T, H, W positions, and random rows in place of the tower's.
+
 Small mistakes are no larger than that normal error, so a limit on the size cannot find them.
 Their direction can: with e = engine - reference and d = mistake - reference for one layer fed
 from the reference, share = <e, d> / <d, d> is near 1 if the engine makes the mistake and near 0
@@ -126,19 +129,23 @@ class Run:
     ``source`` is the run it starts from; with ``single`` every layer and every damp blend does.
     """
 
-    def __init__(self, family, tokens, *, first=0, stop=None, source=None, single=False, reads=None, bf16=False,
-                 fp8=False, tiled=True):
+    def __init__(self, family, tokens, *, picture=None, first=0, stop=None, source=None, single=False, reads=None,
+                 bf16=False, fp8=False, tiled=True):
         import torch
         self.single = single
         self.family, self.steps, self.bf16, self.fp8 = family, family.steps, bf16, fp8
-        self.logits = None
+        self.logits, self.picture = None, picture
         self.step = None
         self.hidden, self.raw, self.beta, self.routes, self.selection, self.inputs = {}, {}, {}, {}, {}, []
         carry = {}
         geometry = family.geometry if tiled and not bf16 else family.official_geometry
         with torch.inference_mode():
             if source is None:
-                hidden = self.cast(family.embed(tokens))
+                hidden = family.embed(tokens)
+                if picture:
+                    hidden[0, picture["start"]:picture["start"] + len(picture["rows"])] = picture["rows"].float()
+                    carry = {"positions": picture["positions"]}
+                hidden = self.cast(hidden)
                 family.release_outer()
                 self.hidden[0] = hidden[0].float()
             for index in range(first, stop or family.layers):
@@ -194,6 +201,10 @@ class Run:
         import torch
         result = {"tokens": torch.tensor(tokens), "logits": self.logits}
         result |= self.states()
+        if self.picture:
+            start, rows = self.picture["start"], self.picture["rows"]
+            result |= {"positions": self.picture["positions"][:, 0], "image_embeddings": rows,
+                       "image_rows": torch.tensor([start, start + len(rows)])}
         result |= {f"beta.{i}": v for i, v in self.beta.items()}
         for i, (ids, weights) in self.routes.items():
             result |= {f"routes.{i:02d}": ids, f"route_weights.{i:02d}": weights}
@@ -331,7 +342,43 @@ def flips(result, wanted):
     return {"logical layer": counts, "row error of hidden.NN: median, 99%, worst": rows}
 
 
-def compare(out, family, tokens, wanted):
+def image_text(family, count, grid, seed=0):
+    """Random text around one image of ``grid`` merged rows and columns, with its official positions."""
+    import numpy as np
+    import torch
+    generator = np.random.default_rng(seed)
+    height, width = grid
+    size, start = height * width, count // 4
+    tokens = generator.integers(16, family.config.vocab_size, count)
+    tokens[start - 1], tokens[start + size] = SPECIAL["image_start_token_id"], SPECIAL["image_end_token_id"]
+    tokens[start:start + size] = SPECIAL["image_token_id"]
+    merge = family.full_config.vision_config.spatial_merge_size
+    window = {"tokens": tokens.tolist(), "media": [{"start": start, "len": size, "grid": [1, height * merge, width * merge]}]}
+    rows = torch.randn(size, family.config.hidden_size, generator=torch.Generator().manual_seed(seed)).to(torch.bfloat16)
+    return window["tokens"], {"start": start, "rows": rows, "positions": family.initial_carry(window)["positions"]}
+
+
+def image_mistakes(family, picture):
+    """name -> (context manager, change of the state a layer reads), as in ``mistakes``."""
+    import torch
+    right = picture["positions"]
+    row = torch.arange(right.shape[-1])[None]
+    after = right.clone()
+    end = picture["start"] + len(picture["rows"])
+    after[..., end:] = row[..., end:]
+    pairs = len(family.rotary.mrope_axes)
+
+    def positions(wrong):
+        return nullcontext, lambda _step, carry: {**carry, "positions": wrong}
+    return {
+        "row numbers instead of positions": positions(row.expand(3, 1, -1).clone()),
+        "height and width swapped": positions(right[[0, 2, 1]]),
+        "text after the image counts on by rows": positions(after),
+        "axes strictly by turns": (lambda: replaced(family.rotary, "mrope_axes", torch.arange(pairs) % 3), None),
+    }
+
+
+def compare(out, family, tokens, wanted, planted, whole, single, picture=None):
     """Errors of every mistake and of the BF16 model, whole and layer by layer; each is written at once."""
     import torch
     from safetensors.torch import load_file, save_file
@@ -340,18 +387,18 @@ def compare(out, family, tokens, wanted):
                for name in ("mistakes", "mistakes_single", "bf16", "shares")}
     (out / "single").mkdir(exist_ok=True)
     saved = {}
-    start, layers = family.config.loop_prelude_layers, family.config.loop_layers
+    options = {"picture": picture}
 
-    def both(name, context=nullcontext, whole=None, single=None, **options):
+    def both(name, context=nullcontext, whole=None, single=None, **changes):
         file = out / "single" / (re.sub("[^a-z0-9]+", "-", name) + ".safetensors")
-        if single:
+        if single is not None:
             saved[name] = file
         for target, layerwise in (("mistakes", False), ("mistakes_single", True)):
             if name in results[target]:
                 continue
             with context():
                 result = run(family, tokens, single=layerwise, source=wanted,
-                             **((single if layerwise else whole) or {}), **options)
+                             **((single if layerwise else whole) or {}), **options, **changes)
             results[target][name] = result.errors(wanted)
             if name == "bf16":
                 results["bf16"]["layer by layer" if layerwise else "whole"] = flips(result, wanted)
@@ -359,7 +406,7 @@ def compare(out, family, tokens, wanted):
                     for mistake, path in saved.items():
                         results["shares"][mistake] = {k: share(result.states()[k], v, reference[k])
                                                       for k, v in load_file(path).items()}
-            elif layerwise and single:
+            elif layerwise and single is not None:
                 changed = {k: v for k, v in result.states().items() if not torch.equal(v, reference[k])}
                 save_file({k: v.contiguous().clone() for k, v in changed.items()}, file)
             for kind, value in results.items():
@@ -367,19 +414,18 @@ def compare(out, family, tokens, wanted):
             print(f"{target}: {name}", {k: "%.1e/%.1e" % tuple(v) for k, v in results[target][name].items()}, flush=True)
     fp8 = "experts' input in FP8"
     if fp8 not in results["mistakes"]:
-        rounded = run(family, tokens, fp8=True)
+        rounded = run(family, tokens, fp8=True, **options)
         save_file(rounded.tensors(tokens), out / "reference_fp8_experts.safetensors")
         results["mistakes"][fp8] = rounded.errors(wanted)
-        results["mistakes_single"][fp8] = run(family, tokens, fp8=True, source=wanted, single=True).errors(wanted)
-    last = start + 2 * layers
+        results["mistakes_single"][fp8] = run(family, tokens, fp8=True, source=wanted, single=True,
+                                                 **options).errors(wanted)
+    last = max(wanted.raw)
     for target in ("mistakes", "mistakes_single"):
         results[target]["second blend's input taken for its output"] = {
             ("hidden." if target.endswith("single") else "") + f"{last:02d}": relative(wanted.raw[last], wanted.hidden[last])}
     both("untiled F32", tiled=False)
-    # No mistake reaches further back than the first blend; layer by layer none reaches the coda.
-    first = start + layers - 1
-    for name, (context, reads) in mistakes(family).items():
-        both(name, context, whole={"first": first}, single={"first": first, "stop": last}, reads=reads)
+    for name, (context, reads) in planted.items():
+        both(name, context, whole=whole, single=single, reads=reads)
     # Last, because BF16 products are slow on a CPU: more than 20 minutes a pass at the release's widths.
     both("bf16", bf16=True)
 
@@ -397,7 +443,7 @@ def positions(ids):
     return torch.zeros(count, count, dtype=torch.bool).scatter_(1, ids.long(), True).tril()
 
 
-def build(out, text, tokens):
+def build(out, text, tokens, image=None):
     from safetensors.torch import save_file
     from transformers.models.glm_loop import modeling_glm_loop
     layer_major.DEVICE = "cpu"
@@ -406,10 +452,20 @@ def build(out, text, tokens):
             write_checkpoint(out / "checkpoint", text)
         family = Family(out / "checkpoint", "cpu")
         family.configure()
-        wanted = run(family, tokens)
+        if image:
+            out = out / "image"
+            out.mkdir(exist_ok=True)
+            tokens, picture = image_text(family, len(tokens), image)
+            planted, whole, single = image_mistakes(family, picture), {}, {}
+        else:
+            picture, planted = None, mistakes(family)
+            # None reaches further back than the first blend; layer by layer none reaches the coda.
+            first, last = (i for i, step in enumerate(family.steps) if step.last)
+            whole, single = {"first": first}, {"first": first, "stop": last + 1}
+        wanted = run(family, tokens, picture=picture)
         save_file(wanted.tensors(tokens), out / "reference.safetensors")
         print("reference.safetensors written", flush=True)
-        compare(out, family, tokens, wanted)
+        compare(out, family, tokens, wanted, planted, whole, single, picture)
     return family
 
 
@@ -418,8 +474,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--tokens", type=int, default=2300)
+    parser.add_argument("--image", type=int, nargs=2, metavar=("ROWS", "COLUMNS"), help="merged image tokens, not square")
     args = parser.parse_args()
-    build(args.out, TEXT, np.random.default_rng(0).integers(16, TEXT["vocab_size"], args.tokens).tolist())
+    build(args.out, TEXT, np.random.default_rng(0).integers(16, TEXT["vocab_size"], args.tokens).tolist(), args.image)
 
 
 if __name__ == "__main__":

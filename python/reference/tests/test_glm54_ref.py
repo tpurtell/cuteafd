@@ -893,3 +893,39 @@ def test_mini_model(official, tmp_path, monkeypatch):
     assert len(started) == 2 and started[1]["bf16"] and started[1]["single"]
     for name, value in complete.items():
         assert json.loads((tmp_path / f"mini/{name}.json").read_bytes()) == json.loads(value), name
+    check_mini_image(mini, official, whole, tmp_path / "mini", text)
+
+
+def check_mini_image(mini, official, whole, out, text):
+    """The image text against the official text model with the same rows and positions."""
+    import torch
+    from safetensors.torch import load_file
+    mini.build(out, text, [0] * 200, image=(5, 8))
+    result = load_file(out / "image/reference.safetensors")
+    start, end = result["image_rows"].tolist()
+    positions = result["positions"]
+    assert (start, end) == (50, 90) and positions.shape == (3, 200)
+    assert positions[:, start - 1].tolist() == [49] * 3 and positions[:, start].tolist() == [50] * 3
+    assert positions[:, start + 11].tolist() == [50, 51, 53]  # second row, fourth column
+    assert positions[:, end].tolist() == [58] * 3             # after the longer side
+    assert torch.equal(result["hidden.00"][start:end], result["image_embeddings"].float())
+    entries, handles = [], []
+    model = whole.model.language_model
+    for module in [*model.layers, model.norm]:
+        handles.append(module.register_forward_pre_hook(lambda _m, args: entries.append(args[0][0].clone())))
+    with torch.inference_mode():
+        model(inputs_embeds=result["hidden.00"][None], position_ids=positions[:, None], use_cache=False)
+    for handle in handles:
+        handle.remove()
+    assert len(entries) == 14
+    for index, want in enumerate(entries):
+        assert error(result[f"hidden.{index:02d}"], want) < 2e-5
+    single, shares = (json.loads((out / f"image/{n}.json").read_bytes()) for n in ("mistakes_single", "shares"))
+    assert len(shares) == 4
+    # Wrong axes for the last pairs only touch the slowest rotations: in a short text that is
+    # smaller than the rounding, and no comparison of states can find it.
+    hidden = shares.pop("axes strictly by turns")
+    assert 0 < single["axes strictly by turns"]["hidden.01"][0] < 1e-2 and hidden
+    for name, layers in shares.items():
+        assert single[name]["hidden.01"][0] > 1e-3 and single[name]["hidden.13"][0] > 1e-4, (name, single[name])
+        assert all(abs(x) < 0.5 for x in layers.values()), (name, layers)
