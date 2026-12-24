@@ -988,7 +988,7 @@ def test_a_build_of_all_families_has_the_int8_decode_programs_of_each(monkeypatc
         return matrices, {stack["core_program"] for stack in manifest["a8_decode_stacks"]}
 
     # The order of `CUTEAFD_DENSE_TRELLIS_FAMILIES`, and the reverse.
-    order = ("glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
+    order = ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
     assert set(order) == set(module["FITQ_A8_DECODE_FAMILIES"])
     alone = {family: decode((family,)) for family in order}
     for families in (order, order[::-1]):

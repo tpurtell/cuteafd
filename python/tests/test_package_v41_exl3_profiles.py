@@ -2776,7 +2776,7 @@ class PackageProfileTests(unittest.TestCase):
             for geometry in ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f'):
                 for cls, bits in package.FITQ_SLOT_CLASSES.items():
                     with self.subTest(role=role, geometry=geometry, cls=cls):
-                        allowed = cls != 'X' and (geometry == 'qwen4moe' or role == 'spark' and geometry != 'hy4f')
+                        allowed = cls != 'X' and (geometry in ('qwen4moe', 'glmf') or role == 'spark' and geometry != 'hy4f')
                         self.assertEqual(package.supports_a8_decode(geometry, role, bits), allowed)
 
     def test_spark_int8_decode_adds_native_bf16_siblings_to_every_layout(self):

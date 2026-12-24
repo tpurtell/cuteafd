@@ -884,10 +884,13 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
                 f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
     # Only the bucketed decode graphs of Muse-Glimmer and GLM-5.4 run live twins of them.
     if prefix in ('glimmer', 'glm54') and any(name.startswith(f'dense_trellis_k6_trellis_{prefix}_') and name.endswith('_live') for name in names):
-        for row in policies:
-            for key in ('a8_decode_input', 'a8_decode_program'):
-                require('dense_trellis_k6_' + row[key] + '_live' in names,
-                        f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode live twin')
+        # By size: a matrix that several families share has the name of the first one in the build.
+        sizes = {tuple(matrix) for matrix in matrices}
+        twins = {row.get(key) for row in dense.get('row_policies', []) for key in ('a8_decode_input', 'a8_decode_program')
+                 if (row['input_features'], row['output_features'], row['sharded_side'], row.get('bits', 6), row['codebook']) in sizes}
+        twins |= {stack[key] for stack in stacks for key in ('input_program', 'core_program', 'output_program')}
+        absent = sorted(name for name in twins if f'dense_trellis_k6_{name}_live' not in names)
+        require(not absent, f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode live twin of {absent}')
 
 
 def check_fitq_dense_int8_decode(needs, dense, programs, families=None):

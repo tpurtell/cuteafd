@@ -80,7 +80,7 @@ def test_every_fitq_a8_decode_family_is_in_exporter_and_cmake_defaults(monkeypat
     # 3. The release check runs without a checkout, so it repeats the exporter's lists.
     release = _load_module("fitq_a8_defaults_release_lists", RELEASE_SCOPE)
     assert release.FITQ_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_A8_DECODE_GEOMETRIES
-    assert release.FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES
+    assert release.FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES["coordinator"]
     assert release.FITQ_ROUTED_A8_DECODE_CAPACITIES == fitq_aot.FITQ_A8_DECODE_CAPACITIES
 
 
@@ -289,11 +289,11 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     needs = release.fitq_dense_int8_decode(ROOT)
     assert sys.modules.get("_pinned_sparkinfer") is before.get("_pinned_sparkinfer")
     dense = _load_module("fitq_a8_release_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
-    families = ("glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
+    families = ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
     assert set(needs) == set(families) == set(dense.FITQ_A8_DECODE_FAMILIES)
     assert needs == dense.fitq_a8_decode_needs(), "the pinned SparkInfer has every code of the table"
     assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
-        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (72, 8), "glimmer": (10, 0)}
+        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (72, 8), "glimmer": (10, 0), "glm54": (24, 8)}
     entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
                  context_split=False, audio=False, fitq_dense_int8_decode=needs)
     (tmp_path / "share").mkdir()
@@ -348,7 +348,7 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
     """All families: each program that the engine takes from a PROGRAMS.json for INT8 decode, removed one at a time."""
     release = _load_module("fitq_a8_decode_release_removal", RELEASE_SCOPE)
     dense = _load_module("fitq_a8_removal_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
-    needs, families = release.fitq_dense_int8_decode(ROOT), ("glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
+    needs, families = release.fitq_dense_int8_decode(ROOT), ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
     alone = {name: family for family, name in release.FITQ_DENSE_A8_DECODE_INVENTORY.items()}
     assert set(alone) == set(families)
     # The engine finds the programs of a matrix and of a stack in the header, and the companions by fixed names.
@@ -379,20 +379,23 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
     with pytest.raises(ValueError, match=r"need: qwen4moe \(1\): qwen4moe_shared_act_joined$"):
         release.check_fitq_dense_int8_decode(
             needs, header, [p for p in programs if not p["name"].endswith("qwen4moe_shared_act_joined")])
-    # Bucketed decode graphs run live twins of the same programs, today for Muse-Glimmer alone.
-    assert dense.FITQ_A8_DECODE_LIVE_CONSUMERS == ("glimmer",)
-    with monkeypatch.context() as patch:
-        patch.setattr(dense, "_probed", lambda name: True)
-        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(families)}, families,
-                                 live_families=dense.FITQ_A8_DECODE_LIVE_CONSUMERS)
-    live = ["dense_trellis_k6_" + item[1] for item in work if item[1].endswith("_live")]
-    assert len(live) == 15
-    programs += [{"family": "dense_trellis_k6", "name": name} for name in live]
-    release.check_default_fitq_dense_a8_decode("muse_glimmer", needs, header, programs)
-    for name in live:
-        with pytest.raises(ValueError, match="missing glimmer FITQ dense INT8 decode live twin"):
-            release.check_default_fitq_dense_a8_decode(
-                "muse_glimmer", needs, header, [p for p in programs if p["name"] != name])
+    # Bucketed decode graphs run live twins of the same programs: Muse-Glimmer's and GLM-5.4's. GLM-5.4 shares matrices with
+    # GLM 5.x, so in a build of both they have that family's name.
+    assert dense.FITQ_A8_DECODE_LIVE_CONSUMERS == ("glimmer", "glm54")
+    monkeypatch.setattr(dense, "_probed", lambda name: True)
+    shared = ("glm", *families)
+    for built, consumer, count in ((families, "glimmer", 15), (families, "glm54", 52), (shared, "glm54", 52)):
+        header, programs = _build_of(dense, built, monkeypatch)
+        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(built)}, built, live_families=(consumer,))
+        live = ["dense_trellis_k6_" + item[1] for item in work if item[1].endswith("_live")]
+        assert len(live) == count, (consumer, len(live))
+        assert any(name.startswith("dense_trellis_k6_trellis_glm_") for name in live) == (built is shared)
+        programs += [{"family": "dense_trellis_k6", "name": name} for name in live]
+        release.check_default_fitq_dense_a8_decode(alone[consumer], needs, header, programs)
+        for name in live:
+            with pytest.raises(ValueError, match=f"missing {consumer} FITQ dense INT8 decode live twin"):
+                release.check_default_fitq_dense_a8_decode(
+                    alone[consumer], needs, header, [p for p in programs if p["name"] != name])
 
 
 FITQ_CONFIGS = sorted(path.stem for path in (ROOT / "examples/configs").glob("*fitq*.config"))
