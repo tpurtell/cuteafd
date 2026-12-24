@@ -13,7 +13,7 @@ use crate::shared::{memory::{device::{Allocation, Device}, weight_arena::DeviceW
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
+use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, routed, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
@@ -191,12 +191,24 @@ impl Error {
             let (d, n) = found.iter().zip(wanted).fold((0.0, 0.0), |(d, n), (&a, &b)|
                 (d + (f64::from(a) - f64::from(b)).powi(2), n + f64::from(b).powi(2)));
             (self.difference, self.norm) = (self.difference + d, self.norm + n);
-            // NaN counts as the worst.
+            // NaN counts as the worst, whatever comes after it.
             let error = (d / n).sqrt();
-            if !(error <= self.worst) { self.worst = error; }
+            if !self.worst.is_nan() && !(error <= self.worst) { self.worst = error; }
         }
     }
     fn all(&self) -> f64 { (self.difference / self.norm).sqrt() }
+}
+
+#[test]
+fn the_worst_row_is_never_forgotten() {
+    let of = |found: &[f32]| { let mut error = Error::default(); error.add(found, &[1.0; 4], 1); error };
+    assert_eq!(of(&[1.0, 1.5, 1.25, 1.0]).worst, 0.5);
+    for row in 0..4 {
+        let mut found = [1.0; 4];
+        found[row] = f32::NAN;
+        let error = of(&found);
+        assert!(error.worst.is_nan() && error.all().is_nan(), "row {row}");
+    }
 }
 
 /// How much of a mistake the engine makes: the part of a row's error that points where the mistake points, as the median of
@@ -380,7 +392,9 @@ impl Model<'_> {
     /// nobody stores or copies there is what [`Engine::poison`] has left.
     fn misses_what_is_not_stored(&mut self, plain: &Run, prompt: &Prompt) -> Result<()> {
         let split = prompt.tokens.len() - DECODE;
-        for what in ["records", "window rows", "index keys"] {
+        // An indexer that may select every row there is reads no key that matters.
+        let keys = (prompt.tokens.len() > self.engine.cfg.index_topk).then_some("index keys");
+        for what in ["records", "window rows"].into_iter().chain(keys) {
             self.prefilled(2, split, prompt)?;
             self.engine.drain()?;
             for gpu in &self.engine.gpus {
@@ -591,8 +605,8 @@ fn poisoned() -> u8 { if rehearsal() { 0 } else { 0x5a } }
 /// The library with its cards, or the stand-in for a rehearsal.
 fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrary)> {
     if !rehearsal() {
-        // SAFETY: a library of our own build.
-        let library = unsafe { NativeLibrary::load(var("CUTEAFD_NATIVE_LIB")?)? };
+        // SAFETY: a library of our own build. Without the geometry its helpers would take other rows than ours.
+        let library = unsafe { NativeLibrary::load_for_experts(var("CUTEAFD_NATIVE_LIB")?, routed::GEOMETRY)? };
         library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
         return Ok((None, library));
     }

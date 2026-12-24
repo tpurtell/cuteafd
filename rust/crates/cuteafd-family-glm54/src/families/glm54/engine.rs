@@ -122,7 +122,7 @@ pub struct Gpu<'a> {
     rank: Rank,
     pub cache: Cache<'a>,
     pub weights: Weights<'a>,
-    projections: Projections<'a>,
+    pub(super) projections: Projections<'a>,
     decode: Bound<'a>,
     prefill: Bound<'a>,
     step: DeviceArena<'a, arena_class::ReadWrite>,

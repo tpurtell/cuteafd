@@ -14,7 +14,7 @@ use super::{
 use crate::shared::{
     experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
     memory::{device::{Allocation, Device}, TEST},
-    prefix::budget::HostBudget,
+    prefix::{budget::HostBudget, view},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{spark_reply::SparkReplyFormats, MlaKvLayout, SparkReplyFormat};
@@ -280,6 +280,35 @@ fn steps_and_units_run_on_the_real_buffers() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Tests fill the memory between steps. What the engine writes only once stays as it is: a launch reads through an address in
+/// the scratch, and a wrong one stops the card.
+#[test]
+fn filling_the_memory_keeps_what_is_written_once() -> Result<()> {
+    let deployment = Deployment::new(1, MediaMode::Off)?;
+    on_fixture(&deployment, true, |_, _, engine, _| {
+        let gpu = engine.lead();
+        let read = |buffer: Buffer| {
+            let mut bytes = vec![0; buffer.bytes];
+            gpu.stream.copy_d2h(&mut bytes, buffer)?;
+            Ok::<_, anyhow::Error>(bytes)
+        };
+        let parts = gpu.projections.scratch_parts();
+        let table = parts["table"];
+        let address = read(table)?;
+        ensure!(address == (parts["rotated"].ptr as u64).to_le_bytes(), "the table has {address:?}");
+        engine.poison(0x5a)?;
+        ensure!(read(table)? == address, "the address of the rotated rows is gone");
+        for (name, buffer) in parts.into_iter().filter(|(name, _)| *name != "table") {
+            let first = view(buffer, 0, buffer.bytes.min(4096))?;
+            ensure!(read(first)?.iter().all(|&byte| byte == 0x5a), "{name} was not filled");
+        }
+        // The mistake of job #34727: the whole allocation.
+        super::engine::poison(gpu.stream.device, table, 0x5a)?;
+        ensure!(read(table)? != address);
+        Ok(())
+    })
 }
 
 /// One card runs an `o_proj` in BF16 beside encoded matrices. Two cards split its inputs, and no program does that in BF16: the
