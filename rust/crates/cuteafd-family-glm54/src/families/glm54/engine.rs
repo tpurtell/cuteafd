@@ -495,6 +495,16 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// One matrix alone, on GPU 0.
+    #[cfg(test)]
+    pub(super) fn project(&self, layer: usize, matrix: super::schedule::Matrix, prefill: bool, rows: usize, input: Buffer, output: Buffer) -> Result<()> {
+        let gpu = self.lead();
+        let route = if prefill { Route::Prefill } else { self.decode_route };
+        // SAFETY: the caller drains the stream before it frees or reads them.
+        gpu.stream.device.run(|| unsafe { gpu.projections.launch(&gpu.weights, matrix_shape(&self.cfg, layer, matrix, 1), layer, matrix, route, rows,
+            input, None, output, gpu.stream.raw) })
+    }
+
     /// The whole buffer behind an operand on GPU `n`.
     pub fn buffer(&self, n: usize, wave: usize, buf: Buf) -> Result<Buffer> {
         let gpu = &self.gpus[n];
