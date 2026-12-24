@@ -626,13 +626,13 @@ def check_package(root, package, layouts, role, verified=None, *, flash_geometry
     path = root / 'lib' / package
     manifest = read_json(path / 'manifest.json')
     require(manifest.get('role') == ('spark' if role == 'expert' else role), f'{package}: wrong role')
+    int8_only = package.endswith('-fitq') and package.split('-')[1] in FITQ_INT8_ONLY_GEOMETRIES
+    smallest = '/m1-a8-decode' if int8_only else '/m1'  # of an EXL3 package for a Spark
     if package.startswith('exl3/'):
         require(manifest.get('schema') == 'cuteafd.exl3-package.v1', f'{package}: invalid EXL3 schema')
         variants = {v['directory'] for v in manifest.get('variants', [])}
         present = {directory.split('/')[0] for directory in variants}
         if role == 'expert':
-            int8_only = package.endswith('-fitq') and package.split('-')[1] in FITQ_INT8_ONLY_GEOMETRIES
-            smallest = '/m1-a8-decode' if int8_only else '/m1'
             missing = sorted(layout + smallest for layout in layouts if layout + smallest not in variants)
             require(not missing, f'{package}: missing m1 variants {missing}')
     else:
@@ -669,7 +669,7 @@ def check_package(root, package, layouts, role, verified=None, *, flash_geometry
         require(file.stat().st_size == record['bytes'] and hashlib.sha256(file.read_bytes()).hexdigest() == record['sha256'],
                 f'{package}: file hash mismatch {name}')
     for layout in layouts:
-        prefix = layout + ('/m1/' if package.startswith('exl3/') and role == 'expert' else '/')
+        prefix = layout + (smallest if package.startswith('exl3/') and role == 'expert' else '') + '/'
         require(any(name.startswith(prefix) and name.endswith('.so') for name in files),
                 f'{package}: missing library for {layout}')
     if verified is not None:
