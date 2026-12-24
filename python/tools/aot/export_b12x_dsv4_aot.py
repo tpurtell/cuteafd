@@ -4842,9 +4842,9 @@ def parse_args(argv=None):
                              "glimmer/glimmer2 (Muse-Glimmer full/TP2 D128 attention), "
                              "nemochonk_nano, nemochonk_flash, nemochonk_flash2 (64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs)")
     parser.add_argument("--fitq-a8-decode", action="store_true",
-                        help="add the opt-in INT8 decode cores of the FITQ dense projections (SM120)")
+                        help="add the INT8 decode cores of the FITQ dense projections (SM120)")
     parser.add_argument("--fitq-a8-decode-families",
-                        help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe; takes qwen4moe,glimmer,nemochonk,glmf)")
+                        help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe,glimmer,nemochonk,glmf)")
     parser.add_argument("--fitq-dense-codes",
                         help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f and glmf get: "
                              "fq4,fq4p5,fq5,fq5p5 (default: none)")

@@ -962,7 +962,7 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
         assert op == base_op and params == {**base_params, "live_rows": True}
 
 
-def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks_of_qwen4_moe(monkeypatch):
+def test_fitq_int8_decode_adds_input_steps_cores_and_stacks_for_selected_and_default_families(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
     caps.require_fitq_a8_decode = lambda: None
@@ -978,7 +978,8 @@ def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks_of_qwen4_moe(mo
     work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
     manifest = {"row_policies": module["row_policies"](families)}
     exact_work, exact_policies = list(work), json.loads(json.dumps(manifest["row_policies"]))
-    module["add_fitq_a8_decode"](work, manifest, families)
+    # Explicit narrowing to a8_families=("qwen4moe",) exports Qwen4 MoE alone in a combined build.
+    module["add_fitq_a8_decode"](work, manifest, families, a8_families=("qwen4moe",))
     added = work[len(exact_work):]
     assert work[:len(exact_work)] == exact_work
     stacks = manifest["a8_decode_stacks"]
@@ -997,8 +998,8 @@ def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks_of_qwen4_moe(mo
         assert stacked[s["core_program"]][3] == params == stacked[s["core_program"]][4]()
         assert stacked[s["output_program"]][3] == dict(widths=tuple(s["output_widths"]), max_rows=64)
     without = {"row_policies": module["row_policies"](("glmf",))}
-    module["add_fitq_a8_decode"]([], without, ("glmf",))
-    assert without["a8_decode_stacks"] == [], "other families stack nothing"
+    module["add_fitq_a8_decode"]([], without, ("glmf",), a8_families=("qwen4moe",))
+    assert without["a8_decode_stacks"] == [], "excluded families stack nothing"
     added = [item for item in added if item[1] not in stacked and item[1] not in own_steps]
     assert [{k: v for k, v in p.items() if not k.startswith("a8_decode_")} for p in manifest["row_policies"]] == exact_policies
     named = {p["a8_decode_program"]: p for p in manifest["row_policies"] if "a8_decode_program" in p}
@@ -1013,8 +1014,15 @@ def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks_of_qwen4_moe(mo
     without = dict(row_policies=module["row_policies"](("glmf",)))
     glmf = [("dense_trellis_k6", *item) for item in module["programs"](families=("glmf",), input_dtype="bf16")]
     before = list(glmf)
-    module["add_fitq_a8_decode"](glmf, without, ("glmf",))
-    assert glmf == before and not any("a8_decode_program" in p for p in without["row_policies"]), "no other family has them"
+    module["add_fitq_a8_decode"](glmf, without, ("glmf",), a8_families=("qwen4moe",))
+    assert glmf == before and not any("a8_decode_program" in p for p in without["row_policies"]), "excluded family untouched"
+    # Default (a8_families=None) exports every FITQ 2.0 family in FITQ_A8_DECODE_FAMILIES (#1221), including glmf.
+    glmf_default_manifest = dict(row_policies=module["row_policies"](("glmf",)))
+    glmf_default_work = [("dense_trellis_k6", *item) for item in module["programs"](families=("glmf",), input_dtype="bf16")]
+    glmf_before = len(glmf_default_work)
+    module["add_fitq_a8_decode"](glmf_default_work, glmf_default_manifest, ("glmf",))
+    assert len(glmf_default_work) > glmf_before
+    assert len(glmf_default_manifest["a8_decode_stacks"]) == 12
     readers = {stem: [p for p in named.values() if p["a8_decode_input"] == stem] for stem in inputs}
     assert sum(map(len, readers.values())) == len(named), "every core names an exported input step"
     for stem, (_, _, _, params, compile_program) in inputs.items():
@@ -1034,12 +1042,12 @@ def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks_of_qwen4_moe(mo
     assert {stem for stem, abi in bound.items() if abi == 1} == {item[1] for item in cores} | {s["core_program"] for s in stacks}, \
         "cores read the checkpoint's row scales"
 
-    # Opt-in `glimmer` family token adds Muse-Glimmer's 10 #1111 prequant cores + 5 input steps
-    # (K in {2048, 4096, 6656, 9984, 19968}; K=6656 owner N=19968) without altering default Qwen4 MoE-only exports.
+    # Default (a8_families=None) on glimmer adds Muse-Glimmer's 10 #1111 prequant cores + 5 input steps
+    # (K in {2048, 4096, 6656, 9984, 19968}; K=6656 owner N=19968).
     glimmer_work = [("dense_trellis_k6", *item) for item in module["programs"](families=("glimmer",), input_dtype="bf16")]
     glimmer_manifest = {"row_policies": module["row_policies"](("glimmer",))}
     glimmer_exact = list(glimmer_work)
-    module["add_fitq_a8_decode"](glimmer_work, glimmer_manifest, ("glimmer",), a8_families=("glimmer",))
+    module["add_fitq_a8_decode"](glimmer_work, glimmer_manifest, ("glimmer",))
     g_added = glimmer_work[len(glimmer_exact):]
     g_inputs = {item[1]: item for item in g_added if item[2] == "trellis_input_fitq_a8_decode"}
     g_cores = [item for item in g_added if item[2] == "trellis_linear_fitq_a8_decode_prequant"]
@@ -2186,7 +2194,8 @@ def test_fitq_a8_decode_stack_geometries_match_native_compiler(monkeypatch):
 @pytest.mark.parametrize("families", [("glmf",), ("hy4f", "glmf", "qwen4moe", "nemochonk")])
 def test_glmf_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch, families):
     module = _stack_exporter(monkeypatch)
-    assert module["FITQ_A8_DECODE_DEFAULT_FAMILIES"] == ("qwen4moe",)
+    assert module["FITQ_A8_DECODE_DEFAULT_FAMILIES"] == module["FITQ_A8_DECODE_FAMILIES"]
+    assert "glmf" in module["FITQ_A8_DECODE_DEFAULT_FAMILIES"]
     assert "glmf" not in module["FITQ_A8_DECODE_LIVE_CONSUMERS"]
     work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
     before = len(work)
@@ -2280,17 +2289,24 @@ def test_nemochonk_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch):
     plain = _stack_exporter(monkeypatch)
     assert "nemochonk" in plain["FITQ_A8_DECODE_FAMILIES"]
     assert "nemochonk" not in plain["FITQ_A8_DECODE_LIVE_CONSUMERS"]
-    assert plain["FITQ_A8_DECODE_DEFAULT_FAMILIES"] == ("qwen4moe",)
+    assert plain["FITQ_A8_DECODE_DEFAULT_FAMILIES"] == plain["FITQ_A8_DECODE_FAMILIES"]
 
-    # 1. Default (qwen4moe alone) leaves a nemochonk-only export untouched.
+    # 1. Explicit narrowing to qwen4moe leaves a nemochonk-only export untouched,
+    #    while default (a8_families=None) exports NemoChonk's 122 exact-row INT8 programs (#1221).
     base_progs = plain["programs"](families=("nemochonk",), input_dtype="bf16")
+    work_narrow = [("dense_trellis_k6", *item) for item in base_progs]
+    manifest_narrow = {"row_policies": plain["row_policies"](("nemochonk",))}
+    before = list(work_narrow)
+    plain["add_fitq_a8_decode"](work_narrow, manifest_narrow, ("nemochonk",), a8_families=("qwen4moe",))
+    assert work_narrow == before
+    assert manifest_narrow["a8_decode_stacks"] == []
+    assert not any("a8_decode_program" in p for p in manifest_narrow["row_policies"])
+
     work_default = [("dense_trellis_k6", *item) for item in base_progs]
     manifest_default = {"row_policies": plain["row_policies"](("nemochonk",))}
-    before = list(work_default)
     plain["add_fitq_a8_decode"](work_default, manifest_default, ("nemochonk",))
-    assert work_default == before
-    assert manifest_default["a8_decode_stacks"] == []
-    assert not any("a8_decode_program" in p for p in manifest_default["row_policies"])
+    assert len(work_default) - len(base_progs) == 122
+    assert len(manifest_default["a8_decode_stacks"]) == 8
 
     # 2. Standalone NemoChonk via export_b12x_dsv4_aot's FITQ_A8_DECODE_LIVE_CONSUMERS filter
     #    exports ONLY the 122 active exact-row INT8 programs (zero unused *_live twins).

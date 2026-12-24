@@ -329,6 +329,7 @@ fn serving_selector_and_sampler_owners_keep_their_domains() {
             let mut ask = request();
             ask.pool = Pin::Exact(262144);
             let plan = admit(ask, budgets(), input.clone()).unwrap();
+            assert!(assert_pooled_small_rounding(&plan, Location::coordinator(0)) >= rows as u64 * 12);
             let selector: Vec<_> = plan.facts.allocations.iter()
                 .filter(|owner| owner.id.starts_with("selector")).collect();
             assert_eq!(selector.len(), if device_sampling { 24 } else { 2 });
@@ -347,7 +348,18 @@ fn serving_selector_and_sampler_owners_keep_their_domains() {
                     assert_eq!(observed.location, if owner.pinned { Location::PINNED } else { Location::coordinator(0) });
                 }
             }
-            assert!(selector.iter().all(|owner| owner.lifetime == Lifetime { first: Phase::Warmup, last: Phase::Growth }));
+            for owner in &selector {
+                let first = if owner.id.starts_with("selector.sampler.") { Phase::Growth } else { Phase::Ready };
+                assert_eq!(owner.lifetime, Lifetime { first, last: Phase::Growth });
+            }
+            for location in [Location::coordinator(0), Location::PINNED] {
+                for phase in [Phase::Ready, Phase::Growth] {
+                    let items = plan.items_at(location, phase).unwrap();
+                    assert_eq!(items.iter().any(|item| item.group == "target sampler"),
+                        device_sampling && phase == Phase::Growth);
+                    assert!(items.iter().any(|item| item.group == "token selector"));
+                }
+            }
             let ready = plan.items(Location::coordinator(0)).unwrap();
             assert!(ready.iter().any(|item| item.group == "token selector"));
             let pinned: u64 = selector.iter().filter(|owner| owner.location == Location::PINNED)
@@ -488,6 +500,7 @@ fn solved_allowances_are_the_only_estimates_in_the_ready_ledger() {
     let calibrated = plan.facts.allowances.iter().filter(|allowance| !allowance.assumed).collect::<Vec<_>>();
     assert!(!calibrated.is_empty());
     assert!(calibrated.iter().all(|allowance| allowance.source.starts_with("BLAS device initialization")
+        || allowance.source.starts_with(SUB_MIB_POOL_GROUP)
         || cuteafd_loader_placement::placement::graph_reserve::is_source(&allowance.source)));
     // Exact items are physical owners; BLAS residency and graph capacity are allowances.
     let exact: u64 = ready.iter().filter(|item| item.basis == cuteafd_core::memory_layout::Basis::Exact)

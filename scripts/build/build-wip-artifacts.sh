@@ -89,8 +89,9 @@ done
 # native expert path does not require the EXL3 package.
 hy4f_live_core="${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}"
 case "$hy4f_live_core" in ON|OFF) ;; *) echo "CUTEAFD_WIP_HY4F_LIVE_CORE must be ON or OFF" >&2; exit 2 ;; esac
-# Families with FITQ INT8 decode programs in this build; empty for none.
-fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe}"
+# Families with FITQ INT8 decode programs in this build (default: every supported FITQ 2.0 family); empty for none.
+fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer}"
+fitq_a8_decode="${fitq_a8_decode//,/;}"
 # FITQ codes besides fq6 and plain8 with dense core programs in this build; empty for none.
 fitq_dense_codes="${CUTEAFD_WIP_FITQ_DENSE_CODES:-}"
 exl3_aot="${CUTEAFD_WIP_EXL3_AOT:-ON}"
@@ -357,6 +358,9 @@ wip_native_key() {
       fi
     fi
   fi
+  local default_fitq_a8_decode="qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer"
+  local effective_fitq_a8_decode="${fitq_a8_decode-$default_fitq_a8_decode}"
+  effective_fitq_a8_decode="${effective_fitq_a8_decode//,/;}"
   {
     printf 'schema 3\nrole %s\narch %s %s\n' "$role" "$cuda_arch" "$(uname -m)"
     # The dev image (wip.sh passes its ID) fixes CUDA, CuTe-DSL, Triton and torch.
@@ -370,7 +374,7 @@ wip_native_key() {
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
-    [[ "${fitq_a8_decode-qwen4moe}" == qwen4moe ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$fitq_a8_decode")"
+    [[ "$(_wip_sorted_tokens "$effective_fitq_a8_decode")" == "$(_wip_sorted_tokens "$default_fitq_a8_decode")" ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$effective_fitq_a8_decode")"
     [[ -z "${fitq_dense_codes:-}" || "$role" != coordinator ]] || printf 'fitq-dense-codes %s\n' "$(_wip_sorted_tokens "$fitq_dense_codes")"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
     if [[ "$exlr8_aot" == ON ]]; then

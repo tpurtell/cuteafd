@@ -64,10 +64,9 @@ Decode and agentic-session workloads are unchanged.
   `Amazon-FMR/Ergo-dspark` drafting and compressed Spark prefill replies by
   default; full quality results are on the
   [Ergo page](docs/models/ergo.md#what-has-been-measured).
-- **Qwen4-35B-A3B:** `Qwen/Qwen4-35B-A3B-FP8` and multi-core EXL3 MUL1 K4
-  (across all four core views) run on
-  one or two RTX, alone or with Sparks for the routed experts. Without Sparks,
-  it drafts with `RadixArk/Qwen4-35B-A3B-Dflash2` by default.
+- **Qwen4-35B-A3B:** The official FP8 checkpoint runs on one or two RTX
+  GPUs, alone or with Sparks. The [FITQ 2.0 K3-cal-v5 example](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config)
+  targets one RTX with local experts.
 - **FITQ codebook and INT8 prefill:** FITQ is a third EXL3 codebook next to
   MCG and MUL1 (128-wide input rotations only; the wide-rotation
   `GLM-5.3-Flash-FITQp-K4-MC` and `Qwen4-35B-A3B-FITQp-K4-MC` checkpoints
@@ -207,11 +206,6 @@ concurrency point is that limit.
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>Qwen/Qwen4-35B-A3B-FP8</sub><br><sub>fp8-block128x128/f32</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 1× RTX PRO 6000 @ gpu-powerd 435 W (425–600)"></a><br><sub>1× RTX</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
-</tr>
-<tr>
-<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</sub><br><sub>exl3-k4</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 425 W"></a><br><sub>1× RTX</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/mistral_large4.md"><b>Mistral Large 4</b></a><br><sub>wrldsuksgo2mars/Mistral-Large-4-EXL3-K4</sub><br><sub>exl3-k4</sub></td>
