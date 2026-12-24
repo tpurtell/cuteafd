@@ -182,6 +182,9 @@ QWEN4_MOE_OFFLINE_PACKAGES = {
 HY4F_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw', '86dbf10a130d7004b45ba6b7ab56125b7e42da5a'):
         'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq',
+    # Not published yet: the class that Hy4-flash's codes need, until its own are known.
+    ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw', None):
+        'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq',
 }
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
 # (Hy4-flash: SPARK_WORLDS in hy4_flash/fitq2/routed.rs).

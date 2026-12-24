@@ -116,12 +116,14 @@ def test_placement_job_specs_match_what_the_exporters_derive():
             assert has_p3c_flag == expects_p3c, (kind, name, extra)
 
 
-@pytest.mark.parametrize('size, sparks', [('min', 0), ('max', 0), ('1rtx-1spark', 1)])
-def test_hy4_flash_fitq2_selects_its_slot_class_without_the_package(tmp_path, monkeypatch, size, sparks):
+@pytest.mark.parametrize('model, size, sparks', [('hy4-flash', 'min', 0), ('hy4-flash', 'max', 0),
+                                                 ('hy4-flash', '1rtx-1spark', 1), ('hy4.1-flash', 'min', 0),
+                                                 ('hy4.1-flash', 'max', 0)])
+def test_hy4_flash_fitq2_selects_its_slot_class_without_the_package(tmp_path, monkeypatch, model, size, sparks):
     """#1187: the job list must not depend on whether the published package is installed on the host."""
     publisher = _publisher()
     scope = publisher.load('placement_scope', ROOT / 'scripts/build/release-scope.py')
-    config = f'examples/configs/hy4-flash-fitq2-4bpw-{size}.config'
+    config = f'examples/configs/{model}-fitq2-4bpw-{size}.config'
     assert config in publisher.live_configs()
     installed = None
     if scope.scopes_module(ROOT).checkpoint_snapshot(scope.scopes_module(ROOT).read_config(ROOT / config)) is not None:

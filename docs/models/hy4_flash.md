@@ -8,11 +8,13 @@ support, `VISION=auto` admits the tower whenever the KV pool still meets
 `KV_MIN_TOKENS`.
 
 A FITQ 2.0 package stores its Engram tables in BF16 and may store its vision tower encoded; the
-engine runs neither. Both come from a second checkpoint, by default the one above
+engine runs neither. A package that also carries [FP8 tables](../mc-checkpoints.md#fp8-engram-tables-in-a-fitq-20-package)
+needs no other checkpoint; if its tower is encoded, it serves text only. For a package without them,
+both come from a second checkpoint, by default the one above
 (`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be downloaded too. It must be made from the same original
-checkpoint and revision as the package; any other is refused by name. Its FP8 tables are
-61.5 GiB of page cache, as when that checkpoint is served itself. `ENGRAM_PLACEMENT=spark` is
-refused. How to start such a package: [FITQ 2.0 package](#fitq-20-package).
+checkpoint and revision as the package; any other is refused by name, and so is `ENGRAM_PLACEMENT=spark` with it.
+The FP8 tables are 61.5 GiB of page cache either way. How to start such a package:
+[FITQ 2.0 package](#fitq-20-package).
 
 On two RTX GPUs, `ATTENTION_PLACEMENT=auto` (default) resolves to mixed
 placement through the family resolver: ContextSplit (`context`) on the 12
@@ -54,8 +56,8 @@ unless `RTX_EXPERT_LAYERS` moves layers to them.
 
 Two things have to be there before the first start:
 
-1. The second checkpoint with the FP8 Engram tables and the vision tower. The launcher names the exact
-   revision and the download command if it is missing.
+1. For a package without FP8 Engram tables, the second checkpoint with them and the vision tower. The launcher
+   names the exact revision and the download command if it is missing.
 2. A build newer than v9.0.0. Regular builds of `dev` have the package's expert programs. Until the next
    release, build a slot; `wip.sh` reads the package's codes and chooses the programs itself. Leave out
    `--role coordinator` for a layout with Sparks:
@@ -93,6 +95,25 @@ reference `hy4-flash-v1_20261118_own-text-bf16-f32`.
   in 16 bits. A run with 16 bits throughout, prefill included, gave practically the same result: mean KL 0.0069 in
   decode and 0.0071 in prefill.
 - **EXL3-K4-MC:** 8-bit core (`CORE_VIEW=k8-compact`) and FP8 KV cache, measured with v7.0.0-rc3.
+
+## Hy4.1-flash
+
+Hy4.1-flash runs in the same family: the body has the same shapes as Hy4-flash. The engine tells the two apart by
+their config, never by their name. What differs:
+
+- **Drafter (DFly2.1):** seven draft tokens a step instead of five. Each token's logits are corrected with the token
+  drafted before it. `DRAFT_LENGTH` can shorten the draft.
+- **Engram tables:** other contents in the same shapes. The package carries its own FP8 tables and an unencoded vision
+  tower, so it needs no second checkpoint. Tables of Hy4-flash are refused.
+- **Reasoning effort:** the chat template knows `no_think` and `high`, not `max`.
+
+`wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw` is not published yet, and its speed and quality are not measured yet. Build
+and start it as described [above](#fitq-20-package), without the second checkpoint, with one of these configs:
+
+| Layout | Starting config |
+|---|---|
+| 1 RTX PRO 6000, no Sparks | [Min](../../examples/configs/hy4.1-flash-fitq2-4bpw-min.config) |
+| 2 RTX PRO 6000, no Sparks | [Max](../../examples/configs/hy4.1-flash-fitq2-4bpw-max.config) |
 
 ## Vision
 
