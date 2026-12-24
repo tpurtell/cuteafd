@@ -15,6 +15,8 @@ const DECLARATIONS: &[(&str, &str)] = &[
     ("families/glm5/prefix.rs", "OpenPageRows::of(self.bms(), self.bms_marks.is_some())"),
     // The open page's BF16 staging rides with the KDA state in the mark.
     ("families/glm5_flash/prefix.rs", "OpenPageRows::of(self.engine.bms_pages(), true)"),
+    // Marks carry the slot's staging in every bank, those of the loop's second pass included (prefix.rs, `move_window`).
+    ("families/glm54/prefix.rs", "OpenPageRows::of(self.open_at.is_some(), true)"),
     // Positional marks keep the slot's staged rows.
     ("families/hy4/cache.rs", "OpenPageRows::of(self.ranks[0].bms.is_some(), true)"),
     // The mark's BMS segment copies the staging slot (cache.rs, bms_marks).

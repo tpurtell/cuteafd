@@ -28,7 +28,7 @@ use crate::shared::{
     vision::glm54::Glm54Images,
 };
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::{memory_layout::MemoryKind, spark_reply::SparkReplyFormats, MlaBmsNames, MlaBmsProgram, MlaKvLayout, MlaSealOwner, SparkReplyFormat};
+use cuteafd_core::{memory_layout::MemoryKind, spark_reply::SparkReplyFormats, KV_BMS_WRITER_POINTERS, MlaBmsNames, MlaBmsProgram, MlaKvLayout, MlaSealOwner, SparkReplyFormat};
 use cuteafd_ffi::{expert_usage::UsageStorage, programs::{Programs, Scalar}, native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_api::openai::probe::{Probe, ProbeSpec};
 use cuteafd_engine::prefix::{MarkSlot, PrefixFamily, RefPagePool};
@@ -506,7 +506,7 @@ fn steps_and_units_run_on_the_real_buffers() -> Result<()> {
 }
 
 /// BMS records: the seal programs run in every bank as pages fill up, in prefill and after a commit, from and into memory of
-/// the plan; a snapshot takes the open page along.
+/// the plan; a snapshot takes the open page along, with the rows of both passes.
 #[test]
 fn bms_records_run_on_the_real_buffers() -> Result<()> {
     let with = |gpus, options: &[&str]| Deployment::with(gpus, MediaMode::Off, |_| false, &[&["--mla-kv-cache", "i4m"], options].concat());
@@ -517,6 +517,10 @@ fn bms_records_run_on_the_real_buffers() -> Result<()> {
         let entries = deployment.manifest["programs"].as_array().context("programs")?;
         let banks = engine.gpus[0].cache.layout.banks + engine.gpus[0].cache.layout.looped.len();
         let pages = (0..128).collect::<Vec<u32>>();
+        let open = engine.gpus[0].cache.open.clone().context("no open pages")?;
+        // Of the first request. The first pass has its banks in front, the second pass those behind them, and a snapshot takes `segment`.
+        let staged = (0..banks).map(|bank| Ok(open.bank(bank)?.ptr as u64)).collect::<Result<BTreeSet<_>>>()?;
+        ensure!(open.segment().layers == banks && staged.len() == banks, "a snapshot has the open rows of {} banks, not of {banks}", open.segment().layers);
         let mut at = 0;
         // Rows, and the seals per bank: pages that are complete go in one launch, the call's last one in another.
         for (rows, decode, wanted) in [(192, false, 2), (5, false, 0), (59, false, 1), (1, true, 0), (62, true, 0), (1, true, 1), (64, true, 1)] {
@@ -527,6 +531,13 @@ fn bms_records_run_on_the_real_buffers() -> Result<()> {
             let launches = fixture.program_launches(library)?;
             let seals = launches.iter().filter(|launch| entries[launch.index as usize]["name"].as_str().is_some_and(|name| name.contains("_bms_seal"))).count();
             ensure!(seals == wanted * banks, "{seals} seals in {banks} banks after {rows} rows up to {at}");
+            // The writers of both passes put the open rows where a snapshot takes them from, each into a bank of its own.
+            let written = launches.iter().filter_map(|launch| {
+                let entry = &entries[launch.index as usize];
+                entry["name"].as_str()?.contains("_rank_pack").then_some(())?;
+                Some(launch.ptrs[entry["pointers"].as_array()?.iter().position(|pointer| pointer["name"] == KV_BMS_WRITER_POINTERS[0])?])
+            }).map(|address| address as u64).collect::<Vec<_>>();
+            ensure!(written.len() == banks && written.iter().copied().collect::<BTreeSet<_>>() == staged, "open rows are written to {written:x?}, not to {staged:x?}");
             for launch in &launches {
                 let entry = &entries[launch.index as usize];
                 for (pointer, &address) in entry["pointers"].as_array().context("pointers")?.iter().zip(&launch.ptrs) {
@@ -534,30 +545,40 @@ fn bms_records_run_on_the_real_buffers() -> Result<()> {
                 }
             }
         }
-        step(&engine, &mut host, &window, at, 1, true)?;
-        let refused = step(&engine, &mut host, &window, at + 1, 64, true);
-        window.borrow_mut().commit(0, at + 1)?;
+        const OPEN: usize = 40;
+        step(&engine, &mut host, &window, at, OPEN, true)?;
+        let refused = step(&engine, &mut host, &window, at + OPEN, 64, true);
+        window.borrow_mut().commit(0, at + OPEN)?;
         ensure!(refused.is_err_and(|error| format!("{error:#}").contains("past the end of a page")), "a step into the next page");
 
         // Rows of an open page in every bank, by bytes that stand for their place.
-        let open = engine.gpus[0].cache.open.clone().context("no open pages")?;
-        let (len, row) = (at + 1, open.segment().bytes() / banks / 64);
+        let (len, row) = (at + OPEN, open.segment().bytes() / banks / 64);
         let pattern = (0..open.segment().bytes()).map(|byte| (byte / row % 251) as u8 + 1).collect::<Vec<_>>();
         let device = engine.gpus[0].stream.device;
         device.run(|| library.copy_h2d(open.slot(0)?, &pattern))?;
-        engine::poison(device, open.slot(1)?, 0x5a)?;
         let mut placement = Placement { pages: pages.clone(), len, ..Placement::default() };
         let failed = |error: cuteafd_engine::prefix::BoxError| anyhow::anyhow!("{error}");
         prefix.capture(MarkSlot(0), &placement, len).map_err(failed)?;
         placement.slot = 1;
-        prefix.restore(Some(MarkSlot(0)), &mut placement, len).map_err(failed)?;
-        prefix.drain().map_err(failed)?;
-        let mut found = vec![0; pattern.len()];
-        engine.gpus[0].stream.copy_d2h(&mut found, open.slot(1)?)?;
-        for bank in 0..banks {
-            let first = bank * 64 * row;
-            ensure!(found[first..first + row] == pattern[first..first + row], "bank {bank} of the restored slot has another open row");
-        }
+        // The banks in which another request finds other rows than the first one had. Behind the open rows it finds zeros.
+        let mut other_rows = || -> Result<Vec<usize>> {
+            engine::poison(device, open.slot(1)?, 0x5a)?;
+            prefix.restore(Some(MarkSlot(0)), &mut placement, len).map_err(failed)?;
+            prefix.drain().map_err(failed)?;
+            let mut found = vec![0; pattern.len()];
+            engine.gpus[0].stream.copy_d2h(&mut found, open.slot(1)?)?;
+            Ok((0..banks).filter(|bank| {
+                let (at, rows) = (bank * 64 * row, OPEN * row);
+                found[at..at + rows] != pattern[at..at + rows] || found[at + rows..at + 64 * row].iter().any(|&byte| byte != 0)
+            }).collect())
+        };
+        ensure!(other_rows()?.is_empty(), "other open rows in banks {:?}", other_rows()?);
+        // The last open row of the second pass's first layer is another one in the snapshot.
+        let histories = engine.gpus[0].cache.layout.banks;
+        let mark = prefix.mark_segments(MarkSlot(0)).pop().context("no snapshot")?;
+        let changed = mark.addr + mark.bytes as u64 - (open.segment().bytes() - (histories * 64 + OPEN - 1) * row) as u64;
+        engine::poison(device, Buffer { ptr: changed as *mut c_void, bytes: row, device_id: 0, flags: 0 }, 0x5a)?;
+        ensure!(other_rows()? == [histories], "a changed row of the second pass shows in banks {:?}", other_rows()?);
 
         // Everything the engine allocates for them is in the plan, and nothing else is.
         let planned = deployment.planned.admitted.solved.facts.allocations.iter().map(|owner| (owner.id.clone(), owner.bytes as u64)).filter(|(id, _)| id.starts_with("glm54.bms.")).collect::<BTreeMap<_, _>>();
