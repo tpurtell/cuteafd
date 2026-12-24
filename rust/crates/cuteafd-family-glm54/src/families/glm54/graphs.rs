@@ -53,7 +53,7 @@ impl<'a> Bank<'a> {
     fn new(stream: &Stream<'a>, reserve: Resolved) -> Result<Self> {
         let device = stream.device;
         let mut graphs = GraphBank::with_family("glm54");
-        graphs.attach_device(device.library, device.id, reserve.bytes, Site { name: SITE, cycle: Cycle::Decode, preference: Preference::Adaptive,
+        graphs.attach_device(device.library, device.id, reserve.bytes, Site { name: "glm54.decode", cycle: Cycle::Decode, preference: Preference::Adaptive,
             bootstrap: 2 << 20, basis: Basis::Bytes, spans_devices: decode_graph::sites::spans(SITES, SITE, false) })?;
         decode_graph::device::set_reserve_policy(device.id, reserve)?;
         Ok(Self { device: device.id, graphs: RefCell::new(graphs), refused: RefCell::default() })
