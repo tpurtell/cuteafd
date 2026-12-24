@@ -191,12 +191,24 @@ impl Error {
             let (d, n) = found.iter().zip(wanted).fold((0.0, 0.0), |(d, n), (&a, &b)|
                 (d + (f64::from(a) - f64::from(b)).powi(2), n + f64::from(b).powi(2)));
             (self.difference, self.norm) = (self.difference + d, self.norm + n);
-            // NaN counts as the worst.
+            // NaN counts as the worst, whatever comes after it.
             let error = (d / n).sqrt();
-            if !(error <= self.worst) { self.worst = error; }
+            if !self.worst.is_nan() && !(error <= self.worst) { self.worst = error; }
         }
     }
     fn all(&self) -> f64 { (self.difference / self.norm).sqrt() }
+}
+
+#[test]
+fn the_worst_row_is_never_forgotten() {
+    let of = |found: &[f32]| { let mut error = Error::default(); error.add(found, &[1.0; 4], 1); error };
+    assert_eq!(of(&[1.0, 1.5, 1.25, 1.0]).worst, 0.5);
+    for row in 0..4 {
+        let mut found = [1.0; 4];
+        found[row] = f32::NAN;
+        let error = of(&found);
+        assert!(error.worst.is_nan() && error.all().is_nan(), "row {row}");
+    }
 }
 
 /// How much of a mistake the engine makes: the part of a row's error that points where the mistake points, as the median of
