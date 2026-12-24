@@ -40,9 +40,13 @@ pub struct GoldenArgs {
     pub native_lib: Option<PathBuf>,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// `EXL3_PREFILL`: what the dense core of a FITQ 2.0 package prefills with (`auto`: INT8). Decode runs at 16 bits.
+    /// `EXL3_PREFILL`: what the dense core of a FITQ 2.0 package prefills with (`auto`: INT8).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    /// `EXL3_DECODE`: what decode and verify steps of a FITQ 2.0 package run in (`auto`: 16 bits; `core:int8`: INT8 in the
+    /// dense core).
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
+    pub exl3_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Directory containing `tokens.bin` (and optional `logits.bin` reference export).
     #[arg(long)]
     pub golden: Option<PathBuf>,
@@ -304,7 +308,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             decode_lanes: 1, rtx_gpus: devices.len(), draft_length: None,
         })? as usize;
     let fitq2 = super::fitq2::dense::resolve(&checkpoint, &args.manifest, devices.len(),
-        DenseRows { prefill: unit, decode: decode_rows }, args.exl3_prefill)?;
+        DenseRows { prefill: unit, decode: decode_rows }, args.exl3_prefill, args.exl3_decode, args.decode_graph_buckets.into())?;
     let target_prefill = if let Some(precision) = qualification {
         use cuteafd_loader_hy4::{families::hy4_flash::weight_layout, placement::families::hy4_flash::layer_modes};
         let model = hy4_plan::Model::open(&checkpoint)?;

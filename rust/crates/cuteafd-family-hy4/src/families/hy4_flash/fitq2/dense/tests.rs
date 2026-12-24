@@ -2,6 +2,8 @@ use super::super::super::{native::allocate_native_scratch, weights::plain_parts}
 use crate::families::hy4_common::StepPhase;
 use super::*;
 use crate::shared::fitq2_staging::{stage_dense_projections, HostArenaSink};
+use cuteafd_ffi::dense_trellis::{fitq_a8_decode_scratch_bytes, package_a8_stack};
+use cuteafd_loader_placement::plan::fitq_prefill::Policy;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_hy4::families::hy4_flash::{fitq2::fixture, weight_layout::{target_arenas, CoordinatorWeights}};
 use cuteafd_loader_io::formats::fitq2::fixture::{open_package, payload_scale, payload_word, write_package, PartSpec, EVERY_FORM};
@@ -38,15 +40,22 @@ fn package() -> Package {
     package_in(USUAL)
 }
 
-fn package_in(codes: Codes) -> Package {
+/// The full-size package with holes for all bytes.
+fn package_with(code: impl Fn(&str) -> Option<&'static str>, edit: impl Fn(&mut Value)) -> Package {
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_with(dir.path(), |name| codes.iter().find(|(stem, ..)| name.strip_suffix(".weight") == Some(*stem)).map(|code| code.1), |_| {});
+    fixture::write_with(dir.path(), code, edit);
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
     let cfg = Hy4FlashConfig::from_hf(&fixture::config()).unwrap();
+    Package { dir, checkpoint, cfg }
+}
+
+fn package_in(codes: Codes) -> Package {
+    let Package { dir, checkpoint, cfg } = package_with(|name| codes.iter()
+        .find(|(stem, ..)| name.strip_suffix(".weight") == Some(*stem)).map(|code| code.1), |_| {});
     let manifest = checkpoint.view.as_ref().unwrap().fitq2().unwrap();
     for (seed, stem) in [Q_B, O_PROJ, SHARED_DOWN, KV_B, KEY_PROJ].into_iter().enumerate() {
         let record = &manifest.records[&format!("{stem}.weight")];
-        let signs = &manifest.records[&format!("in.{stem}")];
+        let signs = &manifest.records[&fixture::sign_record(stem)];
         for (index, (record, field, part)) in record.parts.iter().map(|(field, part)| (record, field, part))
             .chain(signs.parts.iter().map(|(field, part)| (signs, field, part))).enumerate() {
             let words = part.byte_length as usize / 4;
@@ -65,14 +74,24 @@ impl Package {
     }
 
     fn resolve(&self, programs: &Value, gpus: usize, prefill: &str) -> Result<DensePrograms> {
+        self.resolve_modes(programs, gpus, prefill, "exact")
+    }
+
+    fn resolve_modes(&self, programs: &Value, gpus: usize, prefill: &str, decode: &str) -> Result<DensePrograms> {
         let path = self.dir.path().join("PROGRAMS.json");
         std::fs::write(&path, programs.to_string())?;
-        Ok(resolve(&self.checkpoint, &path, gpus, ROWS, prefill.parse().map_err(anyhow::Error::msg)?)?.unwrap())
+        let parsed = (prefill.parse().map_err(anyhow::Error::msg)?, decode.parse().map_err(anyhow::Error::msg)?);
+        Ok(resolve(&self.checkpoint, &path, gpus, ROWS, parsed.0, parsed.1, Default::default())?.unwrap())
     }
 
     /// [`Self::resolve`] with `stems` alone.
     fn only(&self, programs: &Value, gpus: usize, prefill: &str, stems: &[&str]) -> DensePrograms {
-        let mut dense = self.resolve(programs, gpus, prefill).unwrap();
+        self.only_modes(programs, gpus, prefill, "exact", stems)
+    }
+
+    fn only_modes(&self, programs: &Value, gpus: usize, prefill: &str, decode: &str, stems: &[&str]) -> DensePrograms {
+        let mut dense = self.resolve_modes(programs, gpus, prefill, decode).unwrap();
+        let int8 = dense.modes.decode.dense();
         dense.host_rows.clear();
         for card in &mut dense.cards {
             card.staging.native.retain(|source| stems.contains(&source.stem.as_str()));
@@ -83,11 +102,17 @@ impl Package {
                 // The scratch the invented INT8 programs of the fixture state.
                 let a8 = 4096 * key.input + 4096 * key.input / 128 * 4 + 4096 * 4
                     + 160 * if key.input >= 1024 { 4 } else { 2 } * 64 * 64 * 4;
-                let one = key.scratch(ROWS, key.width == 8, (prefill != "exact").then_some(a8)).unwrap();
+                let a8_decode = int8.then(|| fitq_a8_decode_scratch_bytes(64, key.input, fixture::int8_input_owner(key.input)).unwrap());
+                let one = key.scratch(ROWS, key.width == 8, (prefill != "exact").then_some(a8), a8_decode).unwrap();
                 match &mut card.scratch {
                     Some(all) => all.merge(&one).unwrap(),
                     None => card.scratch = Some(one),
                 }
+            }
+            card.pairs.retain(|pair| stems.contains(&pair.stems[0].as_str()));
+            for pair in &card.pairs {
+                let bytes = package_a8_stack(programs, &pair.key, 64).unwrap().unwrap().scratch;
+                card.scratch.as_mut().unwrap().cover_joined_a8_decode_stack(64, pair.key.output(), bytes).unwrap();
             }
         }
         dense
@@ -297,6 +322,119 @@ fn launches(native: &Fixture, library: &NativeLibrary, manifest: &Value, device:
     Ok(())
 }
 
+const LATENT: &str = "model.layers.1.mlp.routed_expert_down_proj";
+const GATE: &str = "model.layers.1.mlp.shared_experts.gate_proj";
+const UP: &str = "model.layers.1.mlp.shared_experts.up_proj";
+
+/// One decode step's launches of a core in INT8, on both card counts: each matrix runs its INT8 program, and the three
+/// matrices that read the shared expert's rows convert them once. A core at 16 bits binds none of these programs.
+#[test]
+fn int8_decode_converts_a_shared_input_once() -> Result<()> {
+    let manifest = fixture::build(&[], true, |_| {});
+    // Up in another code, and up with other input signs.
+    for case in ["whole", "code", "signs"] {
+        let package = package_with(|name| (case == "code" && name == format!("{UP}.weight")).then_some("fq6"), |root| if case == "signs" { root["tensors"][format!("{UP}.weight")]["sign_in"] = "in.model.layers.1.self_attn.linear_gate".into(); });
+        for gpus in [1, 2] {
+            for decode in ["core:int8", "exact"] {
+                let int8 = decode != "exact";
+                let (native, library) = installed(&manifest);
+                let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+                let stems = [LATENT, GATE, UP, O_PROJ];
+                let dense = package.only_modes(&manifest, gpus, "auto", decode, &stems);
+                assert_eq!(dense.cards[0].pairs.len(), usize::from(int8 && case == "whole"));
+                let device = Device { library: &library, id: 0 };
+                let layout = WeightArenaLayout::new("test", dense.cards[0].staging.native.iter().flat_map(|plan| plan.arena_regions()).collect::<Vec<_>>())?;
+                let arena = DeviceWeightArena::new(device, layout, ArenaTag::weights("hy4_flash/target"))?;
+                let (core, _) = package.source(&dense).finish(device, 0, &arena, &programs)?;
+                assert_eq!(core.int8_decode.is_some(), int8);
+                for (stem, linear) in &core.linears {
+                    let Hy4NativeLinear::Trellis { projection, .. } = linear else { panic!("{stem}") };
+                    assert_eq!((projection.has_a8_decode(), projection.has_a8()), (int8, true), "{stem}");
+                }
+                let layout = core.scratch_layout(2048)?.unwrap();
+                assert_eq!(Some(&layout), dense.cards[0].scratch.as_ref());
+                let scratch = allocate_native_scratch(device, Some(&layout), None)?;
+                let scratch = scratch.scratch.as_ref().unwrap();
+                let plane = |bytes| crate::shared::memory::device::Allocation::new(device, bytes,
+                    crate::shared::memory::Tag::workspace("hy4_flash/transient-eye"));
+                let planes = [plane(128 * 16384 * 2)?, plane(128 * 3072 * 4)?, plane(128 * 1536 * 2)?, plane(128 * 1536 * 2)?];
+                let [input, output, gate, up] = [0, 1, 2, 3].map(|at| planes[at].buffer);
+                let names = |run: &dyn Fn() -> Result<()>| -> Result<Vec<(String, u64)>> {
+                    native.record_program_launches(&library)?;
+                    device.run(run)?;
+                    Ok(native.program_launches(&library)?.iter().map(|launch| {
+                        let program = &manifest["programs"][launch.index as usize];
+                        // Every program reads its own matrices' records.
+                        for (at, field) in program["pointers"].as_array().unwrap().iter().enumerate() {
+                            let (stem, view) = match field["name"].as_str().unwrap() {
+                                "payload_0" => (GATE, "trellis"), "payload_1" => (UP, "trellis"),
+                                "svh_0" => (GATE, "svh"), "svh_1" => (UP, "svh"), _ => continue,
+                            };
+                            let view = format!("{stem}.{view}");
+                            let bytes = arena.layout().view(&view).unwrap().bytes();
+                            assert_eq!(launch.ptrs[at], arena.view(&view, bytes).unwrap().buffer.ptr as usize, "{view}");
+                        }
+                        (program["name"].as_str().unwrap().replace("dense_trellis_k6_trellis_", ""), launch.scalars[0])
+                    }).collect())
+                };
+                let (tp2, n) = if gpus == 2 { ("_tp2", 768) } else { ("", 1536) };
+                let latent = |rows| names(&|| core.linears[LATENT].launch(rows, StepPhase::Decode, input, output, scratch, std::ptr::null_mut()));
+                let pair = |rows, held| names(&|| {
+                    let done = core.launch_int8_pair([(GATE, gate), (UP, up)], rows, input, held, scratch, std::ptr::null_mut())?;
+                    ensure!(done == int8, "launched {done}");
+                    Ok(())
+                });
+                let label = format!("{case}, {gpus} cards, {decode}");
+                if !int8 {
+                    assert!(latent(64)?.iter().all(|(name, _)| !name.ends_with("_a8_decode")), "{label}");
+                    assert_eq!(pair(64, false)?, []);
+                    continue;
+                }
+                let steps = |names: &[&str], rows: u64| names.iter().map(|name| (name.to_string(), rows)).collect::<Vec<_>>();
+                let convert = "input_k3072_fitq_plain8_a8_decode";
+                let gate_core = format!("hy4f_shared_gate_up{tp2}_fitq_plain8_k8_a8_decode");
+                let up_core = if case == "code" { format!("hy4f_shared_gate_up{tp2}_fitq_q4k6_a8_decode") } else { gate_core.clone() };
+                let stack = (format!("hy4f_shared_gate_up_stack{tp2}_fitq_plain8_k8_a8_decode"), format!("output_hy4f_shared_gate_up_stack{tp2}"));
+                let end = format!("output_n{n}_bf16");
+                let up_convert = if case == "code" { "input_k3072_fitq_q4k6_a8_decode" } else { convert };
+                for rows in [1, 16, 64] {
+                    let at = rows as u64;
+                    assert_eq!(latent(rows)?, steps(&[convert, "hy4f_shared_gate_up_fitq_plain8_k8_a8_decode", "output_n1536_bf16"], at), "{label}");
+                    // After the latent projection only a matrix with other signs converts the rows again.
+                    let want = match case {
+                        "whole" => steps(&[&stack.0, &stack.1], at),
+                        "code" => steps(&[&gate_core, &end, &up_core, &end], at),
+                        _ => steps(&[&gate_core, &end, convert, &up_core, &end], at),
+                    };
+                    assert_eq!(pair(rows, true)?, want, "{label}, {rows} rows");
+                    let alone = pair(rows, false)?;
+                    assert_eq!((&alone[0], &alone[1..]), (&(convert.to_owned(), at), &want[..]), "{label}, {rows} rows");
+                }
+                // Two launches of 64 rows leave the second one's rows behind: nothing is shared.
+                let want: Vec<_> = if case == "whole" { steps(&[convert, &stack.0, &stack.1, convert, &stack.0, &stack.1], 64) } else {
+                    [(convert, &gate_core), (up_convert, &up_core)].into_iter().flat_map(|(convert, core)|
+                        steps(&[convert, core, convert, core], 64).into_iter().chain([(end.clone(), 128)])).collect()
+                };
+                assert_eq!(pair(128, true)?, want, "{label}");
+                // Split inputs end in this card's F32 sum.
+                let o_proj = names(&|| if gpus == 2 { core.linears[O_PROJ].partial(16, StepPhase::Decode, input, output, scratch, std::ptr::null_mut()) }
+                    else { core.linears[O_PROJ].launch(16, StepPhase::Decode, input, output, scratch, std::ptr::null_mut()) })?;
+                let k = 8192 / gpus;
+                let mut want = steps(&[&format!("input_k{k}_fitq_q4k6_a8_decode"), &format!("hy4f_o_dsa{tp2}_fitq_q4k6_a8_decode")], 16);
+                if gpus == 1 { want.push(("output_n3072_bf16".into(), 16)); }
+                assert_eq!(o_proj, want, "{label}");
+                // Prefill keeps its own program, and no bucketed graph may contain an INT8 launch.
+                assert_eq!(names(&|| core.linears[LATENT].launch(64, StepPhase::Prefill, input, output, scratch, std::ptr::null_mut()))?[0].0,
+                    "hy4f_shared_gate_up_fitq_plain8_k8_a8");
+                let header = cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(Buffer { bytes: 16, ..up })?;
+                let live = core.linears[LATENT].launch_live(64, input, output, scratch, Some(header), std::ptr::null_mut()).unwrap_err();
+                assert!(live.to_string().contains("exact rows"), "{live}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A small head and embedding with hand-computed rows: each card gets its half of the head, the first one the embedding.
 #[test]
 fn head_and_embedding_are_the_decoded_rows() -> Result<()> {
@@ -327,9 +465,10 @@ fn head_and_embedding_are_the_decoded_rows() -> Result<()> {
     let head_row = |r: usize| words(&[[0x3db5, 0x3e35, 0x3eb5, 0x3f35, 0x3fb5, 0x4035, 0x40b5, 0x4135][r / 32] | (r as u16 % 2) << 15; 128]);
     let table = [[0x0000, 0x0000, 0x42fe], [0x3f00, 0xbf00, 0x427e], [0x3f00, 0xbf00, 0x41fe], [0x3ec0, 0xbec0, 0x417e]];
     for gpus in [1, 2] {
-        let card = DenseCard { staging: Default::default(), scratch: None, load_bytes: 0 };
+        let card = DenseCard { staging: Default::default(), scratch: None, load_bytes: 0, pairs: Vec::new() };
         let dense = DensePrograms { core: BTreeMap::new(), host_rows: BTreeSet::from(["lm_head.weight".to_owned(), EMBEDDING.to_owned()]),
-            cards: vec![card; gpus], rows: ROWS, prefill: Policy::Int8, programs: BTreeSet::new() };
+            cards: vec![card; gpus], rows: ROWS,
+            modes: DenseModes { prefill: Policy::Int8, decode: Policy::Exact }, programs: BTreeSet::new() };
         let source = DenseSource { snapshot: dir.path(), manifest: &manifest, cfg: &cfg, dense: &dense };
         for rank in 0..gpus {
             let device = Device { library: &library, id: rank as i32 };
@@ -408,9 +547,9 @@ fn every_view_is_filled_once() -> Result<()> {
 fn a_package_and_its_resolved_programs_belong_together() -> Result<()> {
     let package = package();
     let programs = fixture::programs(|_| {});
-    assert_eq!(package.resolve(&programs, 1, "auto")?.prefill, Policy::Int8);
-    assert_eq!(package.resolve(&programs, 1, "core:int8")?.prefill, Policy::Int8);
-    assert_eq!(package.resolve(&programs, 1, "exact")?.prefill, Policy::Exact);
+    assert_eq!(package.resolve(&programs, 1, "auto")?.modes.prefill, Policy::Int8);
+    assert_eq!(package.resolve(&programs, 1, "core:int8")?.modes.prefill, Policy::Int8);
+    assert_eq!(package.resolve(&programs, 1, "exact")?.modes.prefill, Policy::Exact);
     let dense = package.resolve(&programs, 2, "auto")?;
     let of = |checkpoint: &Checkpoint, dense: Option<&DensePrograms>, gpus, rows, decode|
         DenseSource::of(checkpoint, &package.cfg, dense, gpus, rows, decode).map(|source| source.is_some()).map_err(|error| error.to_string());

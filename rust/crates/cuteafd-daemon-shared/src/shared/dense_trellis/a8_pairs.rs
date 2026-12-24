@@ -5,7 +5,7 @@ use crate::shared::prefix::view;
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer,
-    dense_trellis::{A8Stack, A8StackBuffers, A8StackKey, FITQ_A8_DECODE_MAX_ROWS as STRIPE},
+    dense_trellis::{A8Stack, A8StackBuffers, A8StackKey, FITQ_A8_DECODE_MAX_ROWS as STRIPE, InputStep},
     programs::Programs,
 };
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
@@ -24,6 +24,11 @@ pub struct Stack<'a> {
 pub struct Stacks<'a> {
     programs: BTreeMap<A8StackKey, Stack<'a>>,
     groups: BTreeMap<[usize; 2], A8StackKey>,
+}
+
+impl Stack<'_> {
+    /// [`A8Stack::reuses_input`].
+    pub fn reuses_input(&self) -> bool { self.programs.reuses_input() }
 }
 
 impl<'a> Stacks<'a> {
@@ -79,7 +84,6 @@ impl<'a> Stacks<'a> {
     }
 }
 
-/// The pair's rows go to the BF16 rotation plane, which is idle during INT8 decode, and from there to the two outputs.
 pub fn launch(
     stack: &Stack<'_>,
     matrices: &[(&CoreWeights<'_>, Buffer); 2],
@@ -88,6 +92,21 @@ pub fn launch(
     scratch: &ProjectionScratch<'_>,
     stream: *mut c_void,
 ) -> Result<()> {
+    launch_from(stack, matrices, rows, input, InputStep::Rotate, scratch, stream)
+}
+
+/// The pair's rows go to the BF16 rotation plane, which is idle during INT8 decode, and from there to the two outputs.
+/// [`InputStep::Reuse`] is that of [`A8Stack::launch_from`]; only a launch of one stripe leaves its INT8 rows behind.
+pub fn launch_from(
+    stack: &Stack<'_>,
+    matrices: &[(&CoreWeights<'_>, Buffer); 2],
+    rows: usize,
+    input: Buffer,
+    step: InputStep,
+    scratch: &ProjectionScratch<'_>,
+    stream: *mut c_void,
+) -> Result<()> {
+    ensure!(matches!(step, InputStep::Rotate) || rows <= STRIPE, "INT8 stack rows outlive one stripe only");
     let stack = &stack.programs;
     let key = stack.key();
     let pitch = key.output() * 2;
@@ -117,7 +136,7 @@ pub fn launch(
     let first = matrices[0].0;
     for start in (0..rows).step_by(STRIPE) {
         let count = (rows - start).min(STRIPE);
-        stack.launch(
+        stack.launch_from(
             count,
             A8StackBuffers {
                 input: view(input, start * input_pitch, count * input_pitch)?,
@@ -128,6 +147,7 @@ pub fn launch(
                 accumulator: scratch.buffers["accumulator"],
                 output: view(joined, start * pitch, count * pitch)?,
             },
+            step,
             stream,
         )?;
     }

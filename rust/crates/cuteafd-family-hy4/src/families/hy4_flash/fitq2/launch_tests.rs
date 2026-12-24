@@ -8,16 +8,16 @@ use cuteafd_loader_hy4::families::hy4_flash::fitq2::{dense::DenseRows, fixture::
 use cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_arenas;
 use cuteafd_loader_hy4::placement::families::hy4_flash::layer_modes;
 use cuteafd_loader_placement::{placement::{AttentionPlacement, SparkWorkingSet}, plan::{checkpoint::{Checkpoint, CheckpointView, CoreView},
-    fitq_prefill::Request}};
+    fitq_decode, fitq_prefill::Request}};
 use cuteafd_loader_plan::plan::{layout::LayoutOptions, spark_executions::SparkBackend, spec::DraftOwnership, testing::SimulatedHost,
     ExpertPlacement, MediaMode, PlanInput, PlanOptions, PlanReport};
 use cuteafd_transport::worker_selection::WorkerIdentity;
 use std::sync::Arc;
 
-fn plan(installed: &Installed, [gpus, sparks]: [usize; 2]) -> Result<PlanReport> {
+fn plan(installed: &Installed, [gpus, sparks]: [usize; 2], decode: fitq_decode::Request) -> Result<PlanReport> {
     let mut host = SimulatedHost::raptor();
     host.gpu_count = gpus;
-    let layout = LayoutOptions { workspace_manifest: Some(installed.programs.clone()), tp2_dflash: gpus == 2, ..host.layout() };
+    let layout = LayoutOptions { workspace_manifest: Some(installed.programs.clone()), tp2_dflash: gpus == 2, fitq_decode: decode, ..host.layout() };
     Ok(PlanInput::open_view_with_families(&installed.view, cuteafd_loader_hy4::FAMILIES)?.plan(&PlanOptions {
         coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::from_spark_ranks(sparks),
         draft_ownership: Some(DraftOwnership::BundledDfly2), decode_rows: Some(64), vision: MediaMode::Auto, layout: Some(layout),
@@ -50,9 +50,11 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
     let alone = CheckpointView::select(installed.view.snapshot(), CoreView::Original)?;
     assert!(installed.view.companion().is_some() && alone.fingerprint() != installed.view.fingerprint());
     let worker = |sparks| WorkerIdentity::from_view(&alone, ExpertGeometry::HY4_FLASH, spark_topology::world(sparks)?, None);
-    for [gpus, sparks] in [[1, 0], [1, 1], [1, 2], [1, 4], [2, 0], [2, 2]] {
-        let at = format!("{gpus} RTX, {sparks} Sparks");
-        let report = plan(&installed, [gpus, sparks])?;
+    let layouts = [[1, 0], [1, 1], [1, 2], [1, 4], [2, 0], [2, 2]].map(|layout| (layout, fitq_decode::Request::AUTO));
+    let int8 = [[1, 0], [1, 2], [2, 0]].map(|layout| (layout, fitq_decode::Request::CORE_INT8));
+    for ([gpus, sparks], decode) in layouts.into_iter().chain(int8) {
+        let at = format!("{gpus} RTX, {sparks} Sparks, decode {decode}");
+        let report = plan(&installed, [gpus, sparks], decode)?;
         assert!(report.fits && report.executable(), "{at}: {:?}", report.hints);
         let memory = report.memory_layout.as_ref().context("no memory layout")?;
         let (cards, spark_devices) = memory.devices.split_at(gpus);
@@ -62,7 +64,7 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
         let rows = DenseRows { prefill: unit, decode: 64 };
         // As `serve-hy4f` opens it.
         let launch = Launch::open(&checkpoint, catalog.clone(), &LaunchRequest { programs: &installed.programs, gpus, attention,
-            sparks, rows, prefill: Request::Auto, prefill_reply: cuteafd_core::spark_reply::requested().prefill(false) })?;
+            sparks, rows, prefill: Request::Auto, decode, buckets: Default::default(), prefill_reply: cuteafd_core::spark_reply::requested().prefill(false) })?;
 
         let routed = catalog.cfg.routed_layers();
         let devices: Vec<i32> = (0..gpus as i32).collect();
