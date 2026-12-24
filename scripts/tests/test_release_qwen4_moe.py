@@ -455,4 +455,45 @@ def test_dense_glimmer_fitq_requires_abi_without_experts(release, tmp_path):
         release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
     manifest["families"]["dense_trellis_k6"]["fitq_abi"] = 1
     path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="missing glimmer FITQ dense row_policies"):
+        release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
+    manifest["families"]["dense_trellis_k6"]["row_policies"] = [{
+        "shape": "glimmer_q", "codebook": "fitq_q4k6",
+        "a8_decode_input": "trellis_input_k6656_fitq_q4k6_a8_decode",
+        "a8_decode_program": "trellis_glimmer_q_fitq_q4k6_a8_decode",
+    }]
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="missing glimmer FITQ dense INT8 decode programs"):
+        release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
+    manifest["programs"].extend([
+        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_input_k6656_fitq_q4k6_a8_decode"},
+        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode"},
+    ])
+    path.write_text(json.dumps(manifest))
     release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
+    # When live twins are exported for glimmer, a8_decode *_live twins are also required.
+    manifest["programs"].append(
+        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_live"}
+    )
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="missing glimmer FITQ dense INT8 decode live twin"):
+        release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
+    manifest["programs"].extend([
+        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_input_k6656_fitq_q4k6_a8_decode_live"},
+        {"family": "dense_trellis_k6", "name": "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live"},
+    ])
+    path.write_text(json.dumps(manifest))
+    release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
+
+
+def test_cal_v5_offline_placement_matches_release_registry(release, tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    config = "examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config"
+    family, _, scopes = release.entry_scopes(ROOT, {"config": config, "set": {}})
+    assert family == "qwen4_moe"
+    package = scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]
+    assert package == "qwen4moe:exl3-kfq2fq3-fitq"
+    assert package in release.qwen4_fitq_packages(ROOT)
+    with pytest.raises(ValueError, match="config.json is missing"):
+        release.entry_scopes(ROOT, {"config": config, "set": {"MODEL_REVISION": "a" * 40}})

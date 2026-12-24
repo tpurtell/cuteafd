@@ -89,6 +89,7 @@ mod readiness_tests {
             ("ergo", "serve.rs"),
             ("glm5", "serve.rs"),
             ("glm5_flash", "serve.rs"),
+            ("glm54", "serve.rs"),
             ("kimi_k3", "serve.rs"),
             ("mimo_v2", "serve.rs"),
             ("muse_glimmer", "serve.rs"),

@@ -4,15 +4,16 @@ use super::{
     host::{Call, Host, Job, Rows},
     owners::Owner,
     prefill::{self, Runner},
-    prefix::{Placement, Prefix},
+    prefix::{self, Placement, Prefix},
     tables::Span,
     window::WindowPool,
 };
 use crate::shared::{
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
-    prefix::{HostCopyEngine, PrefixArgs, Toggle},
+    prefix::{HostCopyEngine, PrefixArgs},
     probe::{ProbeRef, ScoreLogits, ScoringRows},
+    serve::GLM_MESSAGE_STARTS,
     qwen::{scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified}, Encoder},
     spark_waves,
     speculation::dflash::{ContextRow, DraftSeq as DflashSeq, TAP_ROWS},
@@ -175,6 +176,13 @@ impl<'a, M> Backend<'a, M> {
             profile: RefCell::default(), failed: Cell::new(false) }
     }
 
+    pub(super) fn sizes(&self) -> Sizes { self.sizes }
+
+    /// A buffer of GPU `gpu`, once every step that is queued there has run.
+    pub(super) fn read(&self, gpu: usize, buffer: cuteafd_ffi::CuteafdDeviceBuffer, out: &mut [u8]) -> Result<()> {
+        Ok(self.engine.gpus[gpu].stream.copy_d2h(out, buffer)?)
+    }
+
     /// Stops the Sparks, waits for the GPUs and gives the link back. Nothing runs afterwards.
     fn terminate(&self) {
         if self.failed.replace(true) { return; }
@@ -209,6 +217,16 @@ impl<'a, M> Backend<'a, M> {
 
     /// Prefills one sequence, or several in one unit, and advances them.
     fn prefill(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool) -> Result<()> {
+        self.prefill_within(sequences, logit_rows, taps, pool, &self.sizes.prefill)
+    }
+
+    /// Prefills the next rows of a sequence as one unit with nothing else in flight.
+    pub(super) fn prefill_alone(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool) -> Result<()> {
+        self.prefill_within(&mut [(placement, tokens)], 0, Vec::new(), pool, &prefill::Limits { waves: 1, ..self.sizes.prefill })
+    }
+
+    fn prefill_within(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool,
+        limits: &prefill::Limits) -> Result<()> {
         for (placement, tokens) in sequences.iter() { check_append(placement, tokens.len(), pool)?; }
         self.guarded(|host| {
             let mut first = 0;
@@ -222,7 +240,7 @@ impl<'a, M> Backend<'a, M> {
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
             if let Some(pair) = host.pair() { pair.start_checks(false)?; }
             prefill::run(&mut Units { engine: &self.engine, host, rows: &rows }, &self.engine.lists.prefill,
-                &mut self.window.borrow_mut(), &spans, &self.sizes.prefill, logit_rows)?;
+                &mut self.window.borrow_mut(), &spans, limits, logit_rows)?;
             host.pair().map_or(Ok(()), |pair| pair.finish_span())
         })?;
         for (placement, tokens) in sequences { placement.len += tokens.len(); }
@@ -291,11 +309,12 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
             prefill_rows: self.sizes.prefill.rows * self.sizes.prefill.waves, decode_rows: self.sizes.decode_rows }
     }
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> { selector.reserve_sampler() }
+    fn message_starts(&self) -> &[&str] { &GLM_MESSAGE_STARTS }
     fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
 
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Prefix<'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        ensure!(args.prefix_partial == Toggle::Off, "--prefix-partial on: a GLM-5.4 request can only go on where a snapshot has its window");
+        prefix::check_partial(args)?;
         let family = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
             self.window.clone(), self.sizes.marks)?;
         let layout = family.layout();

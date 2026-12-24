@@ -54,11 +54,11 @@ def test_dense_union_and_package_owners():
     dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")
     assert dsv4.dense_family_scopes(",".join(families), None)[0] == tuple(families)
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 14 and len(dense.shapes_for(families)) == 370
+    assert len(families) == 15 and len(dense.shapes_for(families)) == 370
     assert len(recipe["static_row_policies"]) == 20
     assert {p["codebook"] for p in recipe["static_row_policies"]} == {"mul1"}
     assert set(catalog.FAMILIES["ergo"]) <= set(PROGRAM_GEOMETRIES)
-    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 90
+    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 116
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     assert dense.output_dtype(5632, 262144, 1) == "f32"
     assert dense.output_dtype(3072, 262144, 1) == "f32"
@@ -66,18 +66,38 @@ def test_dense_union_and_package_owners():
     assert widened["fitq_q4k6"]["a8_program"] == "trellis_glm_q_b_tp2_fitq_q4k6_a8"
     assert widened["fitq_plain8"]["fused_program"] == "trellis_glm_q_b_tp2_fitq_plain8_k8_fused"
     assert widened["fitq_plain8"]["a8_program"] == "trellis_glm_q_b_tp2_fitq_plain8_k8_a8"
-    assert not dense.shared_codebooks([f for f in families if f != "qwen4moe"]).get(("glm_q_b_tp2", 8))
+    assert not dense.shared_codebooks([f for f in families if f not in ("qwen4moe", "glm54")]).get(("glm_q_b_tp2", 8))
     # NemoChonk widens shared hy4f_* geometries (e.g. 3072x4096) with MCG + FITQ codebooks.
     nemo_shared = {p["codebook"] for p in recipe["row_policies"] if p["shape"] == "hy4f_gate_dsa_tp2" and p.get("bits", 6) == 6}
     assert {"mul1", "mcg", "fitq_q4k6"} <= nemo_shared
     assert not dense.shared_codebooks([f for f in families if f != "nemochonk"]).get(("hy4f_gate_dsa_tp2", 6))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
-    packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k4q4k6-fitq")}
-    assert len(assigned) == 30 + len(packages)
+    packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k4q4k6-fitq", "kfq2fq3-fitq")}
+    # GLM-5.4's experts: slot classes M (3 bits) and H (4 bits).
+    slots = {name for name in assigned if name.startswith("exl3/exl3-glm-kfq0p5")}
+    assert len(slots) == 2 and {assigned[name] for name in slots} == {"glm"}
+    assert len(assigned) == 30 + len(packages) + len(slots)
     assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys(packages, "qwen")
     assert assigned["fp8/fp8-nemochonk_nano"] == "nemochonk"
     assert assigned["exl3/exl3-v41-k2p53-mul1"] == "v41"
     assert assigned["exl3/exl3-v41_dspark-k34-mul1"] == "v41"
+
+
+def test_dense_recipe_lists_glm54_int8_decode_alone():
+    pytest.importorskip("cutlass")
+    from scripts.lib.placement_groups import declarations
+
+    args = JOBS["all"][0][2]
+    assert declarations.a8_decode_families(args) == ("glm54",)
+    assert declarations.a8_decode_families(["--geometry", "glm54"]) == ()
+    dense, families = _dense()
+    plain, decode = catalog.dense_recipe(dense, families), catalog.dense_recipe(dense, families, ("glm54",))
+    assert "a8_decode_stacks" not in plain
+    assert {row["stack"] for row in decode["a8_decode_stacks"]} == {
+        "dense_gate_up_stack", "dense_gate_up_stack_tp2", "shared_gate_up_stack", "shared_gate_up_stack_tp2"}
+    added = [new for old, new in zip(plain["row_policies"], decode["row_policies"], strict=True) if new != old]
+    keys = {(item[1], item[2], item[3]) for item in dense.shapes_for(["glm54"])}
+    assert added and all((row["input_features"], row["output_features"], row["sharded_side"]) in keys for row in added)
 
 
 def _archive(root, digest):
@@ -1762,7 +1782,7 @@ def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch)
         actual = []
         for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(
                 package, args["--geometry"], args):
-            assert options.pop("compile_only") is True
+            assert "slot_class" in options or options.pop("compile_only") is True
             actual.append((f"{profile}/m{rows}{suffix}", json.dumps(
                 [width, experts, rows, topk, dtype, list(bits), options], sort_keys=True)))
         assert actual == baseline, name

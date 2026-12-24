@@ -1,4 +1,5 @@
-//! The mounted experts on real cards, with this build's real programs. Run alone: the geometry is one per process.
+//! The mounted experts on real cards, with this build's real programs. Run without other tests: the geometry is one per
+//! process.
 use super::*;
 use crate::shared::{experts::rtx::{ExpertInput, Routes, RtxExpertLayer},
     memory::{device::{Allocation, Stream}, TEST}};
@@ -34,6 +35,43 @@ impl Card<'_> {
     }
 }
 
+/// The number of cards, the programs and the native library that the environment names.
+fn setup() -> Result<(usize, std::path::PathBuf, NativeLibrary)> {
+    let cards = std::env::var("CUTEAFD_CARDS").context("set CUTEAFD_CARDS")?.parse()?;
+    let programs = std::env::var_os("CUTEAFD_PROGRAMS").context("set CUTEAFD_PROGRAMS")?.into();
+    if let Err(set) = cuteafd_core::set_expert_geometry(GEOMETRY) {
+        ensure!(set == GEOMETRY, "the process has geometry {set:?}; run these tests without others");
+    }
+    // SAFETY: these opt-in tests load only the operator's own native library.
+    let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB").context("set CUTEAFD_NATIVE_LIB")?)? };
+    Ok((cards, programs, library))
+}
+
+/// The experts of `layers` of the package in `dir`, mounted with exactly the bytes the planner counts.
+fn mount<'a>(library: &'a NativeLibrary, programs: &std::path::Path, cards: usize, dir: &std::path::Path, layers: &[usize],
+    class: &str) -> Result<Vec<Card<'a>>> {
+    let view = CheckpointView::select(dir, CoreView::Original)?;
+    let catalog = Catalog::open(&view)?;
+    let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs, cards, sparks: 0, rows: 4096, decode_rows: 64,
+        prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
+    ensure!(matches!(bank.routed, cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(slots) if slots.class.name() == class), "{:?} is not class {class}", bank.routed);
+    println!("class {class}: {}", bank.package.display());
+    let ids: Vec<i32> = (0..cards as i32).collect();
+    let devices: Vec<Device<'_>> = ids.iter().map(|&id| Device { library, id }).collect();
+    let checked = check_cards(&view, &bank, layers, &ids, &vec![usize::MAX; cards])?;
+    let budget: Vec<usize> = checked.iter().map(|card| card.check.required_budget_bytes).collect();
+    let mounted = mount_cards(&devices, &view, &bank, check_cards(&view, &bank, layers, &ids, &budget)?)?;
+    mounted.into_iter().zip(devices).map(|(experts, device)| {
+        let plane = |bytes| Allocation::new(device, 4096 * bytes, TEST);
+        Ok(Card { experts: experts.context("a card without experts")?, stream: Stream::new(device)?,
+            wire: plane(HIDDEN * 33 / 32)?, ids: plane(32)?, weights: plane(32)? })
+    }).collect()
+}
+
+fn sum(halves: &[Vec<f32>]) -> Vec<f32> {
+    (0..halves[0].len()).map(|at| halves.iter().map(|half| half[at]).sum()).collect()
+}
+
 /// The records of the really built packages pass every check that comes before the first allocation, on one card and on
 /// two, and the scratch in them is that of the recipe which plans without a build. Needs no card.
 #[test]
@@ -41,7 +79,7 @@ impl Card<'_> {
 fn the_built_programs_pass_the_checks_before_a_mount() -> Result<()> {
     let programs = std::path::PathBuf::from(std::env::var_os("CUTEAFD_PROGRAMS").context("set CUTEAFD_PROGRAMS")?);
     let dir = tempfile::tempdir()?;
-    testing::write_live(dir.path(), &[]);
+    testing::write_live(dir.path(), &[], live::code);
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let catalog = Catalog::open(&view)?;
     let recipe = tempfile::tempdir()?;
@@ -67,35 +105,14 @@ fn the_built_programs_pass_the_checks_before_a_mount() -> Result<()> {
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAMS of a build with GLM-5.4's expert programs, and CUTEAFD_CARDS (1 or 2) RTX cards"]
 fn cards_run_the_experts_of_a_looped_layer() -> Result<()> {
-    let cards: usize = std::env::var("CUTEAFD_CARDS").context("set CUTEAFD_CARDS")?.parse()?;
-    let programs = std::path::PathBuf::from(std::env::var_os("CUTEAFD_PROGRAMS").context("set CUTEAFD_PROGRAMS")?);
-    cuteafd_core::set_expert_geometry(GEOMETRY).map_err(|set| anyhow::anyhow!("the process has geometry {set:?}; run this test alone"))?;
+    let (cards, programs, library) = setup()?;
     let dir = tempfile::tempdir()?;
     // The first and the last looped layer, and the one after the loop.
     let layers = [26, 53, 54];
-    testing::write_live(dir.path(), &layers);
-    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let catalog = Catalog::open(&view)?;
-    let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards, sparks: 0, rows: 4096,
-        decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
-    // SAFETY: this opt-in test loads only the operator's own native library.
-    let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB").context("set CUTEAFD_NATIVE_LIB")?)? };
-    let ids: Vec<i32> = (0..cards as i32).collect();
-    let devices: Vec<Device<'_>> = ids.iter().map(|&id| Device { library: &library, id }).collect();
-    let checked = check_cards(&view, &bank, &layers, &ids, &vec![usize::MAX; cards])?;
-    // Mounted with exactly the bytes the planner counts.
-    let budget: Vec<usize> = checked.iter().map(|card| card.check.required_budget_bytes).collect();
-    let mounted = mount_cards(&devices, &view, &bank, check_cards(&view, &bank, &layers, &ids, &budget)?)?;
-    let mut mounted = mounted.into_iter().zip(&devices).map(|(experts, &device)| {
-        let plane = |bytes| Allocation::new(device, 4096 * bytes, TEST);
-        Ok(Card { experts: experts.context("a card without experts")?, stream: Stream::new(device)?,
-            wire: plane(HIDDEN * 33 / 32)?, ids: plane(32)?, weights: plane(32)? })
-    }).collect::<Result<Vec<_>>>()?;
+    testing::write_live(dir.path(), &layers, live::code);
+    let mut mounted = mount(&library, &programs, cards, dir.path(), &layers, "H")?;
     let mut call = |phase, layer, rows: &Rows| -> Result<Vec<Vec<f32>>> {
         mounted.iter_mut().map(|card| card.call(&library, phase, layer, rows)).collect()
-    };
-    let sum = |halves: &[Vec<f32>]| -> Vec<f32> {
-        (0..halves[0].len()).map(|at| halves.iter().map(|half| half[at]).sum()).collect()
     };
 
     let started = std::time::Instant::now();
@@ -151,5 +168,35 @@ fn cards_run_the_experts_of_a_looped_layer() -> Result<()> {
     println!("{:4.0?} second cycle of layer 26, errors with its own rows and with the first cycle's: {errors:.5?}", started.elapsed());
     ensure!(largest.max(errors[0]) <= LIMIT, "a row is {:.5} of its length away from the reference, more than {LIMIT}", largest.max(errors[0]));
     ensure!(smallest.min(errors[1]) > LIMIT, "a mistake gives an error of only {:.5}, within {LIMIT}", smallest.min(errors[1]));
+    Ok(())
+}
+
+/// The package with 3 bits everywhere runs the programs of class M. The host can't decode it, so the same matrices in a
+/// package of class H are the reference; [`cards_run_the_experts_of_a_looped_layer`] compares that class with the host.
+#[test]
+#[ignore = "requires CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAMS of a build with GLM-5.4's expert programs, and CUTEAFD_CARDS (1 or 2) RTX cards"]
+fn the_three_bit_package_gives_what_class_h_gives() -> Result<()> {
+    let (cards, programs, library) = setup()?;
+    let (layers, rows) = ([26, 53], Rows::new(16, 0));
+    let calls = [(UsagePhase::Decode, 64usize), (UsagePhase::Decode, 17), (UsagePhase::Prefill, 256), (UsagePhase::Prefill, 4096)];
+    let run = |code, class| -> Result<Vec<Vec<f32>>> {
+        let dir = tempfile::tempdir()?;
+        testing::write_live(dir.path(), &layers, code);
+        let mut mounted = mount(&library, &programs, cards, dir.path(), &layers, class)?;
+        let mut out = Vec::new();
+        for layer in layers {
+            for (phase, count) in calls {
+                let rows = rows.repeated(count);
+                out.push(sum(&mounted.iter_mut().map(|card| card.call(&library, phase, layer, &rows)).collect::<Result<Vec<_>>>()?));
+            }
+        }
+        Ok(out)
+    };
+    let (got, want) = (run(live::three_bits, "M")?, run(live::three_bits_in_class_h, "H")?);
+    let errors: Vec<f64> = got.iter().zip(&want).map(|(got, want)| error(got, want)).collect();
+    let other = error(&got[0], &want[calls.len()]);
+    println!("class M against class H, layers {layers:?} at 64 and 17 decode, 256 and 4096 prefill rows: {errors:.5?}, \
+        equal bits {:?}; against the other layer {other:.5}", got.iter().zip(&want).map(|(a, b)| a == b).collect::<Vec<_>>());
+    ensure!(errors.iter().all(|&error| error <= LIMIT) && other > LIMIT, "class M differs from class H, or two layers don't");
     Ok(())
 }

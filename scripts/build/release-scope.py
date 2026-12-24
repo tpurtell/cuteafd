@@ -18,7 +18,7 @@ import runpy
 import tarfile
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'ERGO')
+SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'ERGO')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
          'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
@@ -174,6 +174,16 @@ def _scoped_hf_environ(environ):
 BUILT_ON_REQUEST = {'wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw': 'hy4_flash'}
 
 
+# Offline release and placement inventories may lack the retired v9 snapshot
+# and the v10 calibration snapshot. Use only the recorded immutable revisions.
+QWEN4_MOE_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', '037120cc1c8e7da51d4e30f6d0073008990ee775'):
+        'qwen4moe:exl3-k45-mul1',
+    ('wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5', '20df8664d80b3b835c69abedce838dc501358ecf'):
+        'qwen4moe:exl3-kfq2fq3-fitq',
+}
+
+
 def entry_scopes(repo, entry, environ=None):
     wip = scopes_module(repo)
     if 'fitq_packages' in entry:
@@ -192,6 +202,18 @@ def entry_scopes(repo, entry, environ=None):
     if 'name' not in entry and values.get('MODEL_ID') in BUILT_ON_REQUEST:
         return BUILT_ON_REQUEST[values['MODEL_ID']], values, wip.family_scopes([], wip.read_config)
     with _scoped_hf_environ(environ):
+        package = QWEN4_MOE_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
+        if package and wip.checkpoint_snapshot(values) is None:
+            require(values.get('FAMILY', 'qwen4_moe') == 'qwen4_moe', 'conflicting pinned Qwen4 family')
+            scopes = wip.family_scopes([], wip.read_config)
+            scopes['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
+            scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
+            count = int(values.get('SPARK_COUNT', '0'))
+            if count:
+                require(count in (1, 2, 4), 'Qwen4 MoE expert packages require Spark TP 1, 2 or 4')
+                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe={count}'
+                scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
+            return 'qwen4_moe', values, scopes
         # The pinned local Nano qualification profiles also feed offline placement
         # inventories. Only this exact checkpoint can supply a missing config.
         if ((values.get('MODEL_ID'), values.get('MODEL_REVISION')) ==
@@ -371,6 +393,8 @@ def requirements(repo, matrix, scope):
             programs = {'glm', 'dense_trellis_k6', 'glm_stage'}
             if dual:
                 programs |= {'glm2', 'glm2_stage'}
+        elif family == 'glm54':
+            programs = {'glm54', 'dense_trellis_k6'} | ({'glm54_tp2'} if dual else set())
         elif family == 'glm5_flash':
             programs = {'glmf', 'dense_trellis_k6', 'glmf_stage'}
             if dual:
@@ -448,7 +472,7 @@ def requirements(repo, matrix, scope):
                             nvfp4='nvfp4' in values.get('MODEL_ID', '').lower(),
                             audio=scopes.get('CUTEAFD_WIP_AUDIO_AOT') == 'ON',
                             exlr8=scopes.get('CUTEAFD_WIP_EXLR8_AOT') == 'ON',
-                            context_split=family in ('deepseek_v4', 'glm5', 'glm5_flash') and dual)
+                            context_split=family in ('deepseek_v4', 'glm5', 'glm54', 'glm5_flash') and dual)
         if 'nemochonk_flash:mxfp4' in spark_experts:
             # The Spark inventory checker runs over stdin without a checkout.
             entry_record['flash_reply_geometry'] = flash_reply_geometry(repo)
@@ -737,6 +761,51 @@ def check_ling_bank_symbols(root, kit, role):
             require(not missing, f'missing Ling {role} symbols in {directory / library}: {sorted(missing)}')
 
 
+FITQ_DENSE_A8_DECODE_INVENTORY = {
+    'qwen4_moe': ('qwen4moe', True, False),
+    'glm5_flash': ('glmf', True, False),
+    'glm54': ('glm54', True, True),
+    'nemochonk': ('nemochonk', True, False),
+    'muse_glimmer': ('glimmer', False, True),
+}
+FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
+FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
+
+
+def check_default_fitq_dense_a8_decode(family, dense, programs):
+    """Verify published coordinator PROGRAMS.json carries dense INT8 decode programs for every default FITQ 2.0 family."""
+    spec = FITQ_DENSE_A8_DECODE_INVENTORY.get(family)
+    if spec is None:
+        return
+    prefix, has_stacks, live_consumer = spec
+    require(dense.get('fitq_abi') == 1, 'PROGRAMS.json FITQ ABI mismatch')
+    names = {p.get('name') for p in programs if p.get('family') == 'dense_trellis_k6' and isinstance(p.get('name'), str)}
+    if has_stacks:
+        stacks = [stack for stack in dense.get('a8_decode_stacks', [])
+                  if stack['core_program'].startswith(f'trellis_{prefix}_')]
+        require(stacks and all('dense_trellis_k6_' + stack[key] in names for stack in stacks
+                               for key in ('input_program', 'core_program', 'output_program')),
+                f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
+    policies = [row for row in dense.get('row_policies', [])
+                if row.get('shape', '').startswith(prefix + '_')
+                and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
+                and str(row.get('codebook', '')).startswith('fitq_')]
+    if not has_stacks:
+        require(bool(policies), f'PROGRAMS.json missing {prefix} FITQ dense row_policies')
+    for row in policies:
+        in_prog, core_prog = row.get('a8_decode_input'), row.get('a8_decode_program')
+        require(bool(in_prog) and bool(core_prog)
+                and 'dense_trellis_k6_' + in_prog in names
+                and 'dense_trellis_k6_' + core_prog in names,
+                f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
+    if live_consumer and any(name.startswith(f'dense_trellis_k6_trellis_{prefix}_') and name.endswith('_live')
+                             for name in names):
+        for row in policies:
+            for key in ('a8_decode_input', 'a8_decode_program'):
+                require('dense_trellis_k6_' + row[key] + '_live' in names,
+                        f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode live twin')
+
+
 def check_fitq_package(package, metadata, contract, layouts, role):
     variants = metadata['variants']
     require(metadata.get('geometry') == 'qwen4moe' and metadata.get('codebook') == 'fitq'
@@ -748,6 +817,23 @@ def check_fitq_package(package, metadata, contract, layouts, role):
                    and v['directory'] + '/libcuteafd_exl3.so' in metadata['files']}
         wanted = {f'{layout}/m{capacity}-a8-decode' for layout in layouts for capacity in contract['a8']}
         require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
+
+
+def check_default_fitq_routed_a8_decode(package, metadata, layouts):
+    """Verify published coordinator FITQ EXL3 packages carry m1/m16/m64-a8-decode for default families."""
+    geometry = metadata.get('geometry')
+    if geometry not in FITQ_ROUTED_A8_DECODE_GEOMETRIES or metadata.get('codebook') != 'fitq':
+        return
+    variants = metadata.get('variants') or []
+    bits = tuple(variants[0].get('bits', ())) if variants else ()
+    if not bits or 1035 in bits or 10355 in bits or (geometry != 'qwen4moe' and len(bits) != 2):
+        return
+    shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
+               and v.get('activations') == 'a8' and v.get('fitq_abi') == 1
+               and v['directory'] + '/libcuteafd_exl3.so' in metadata['files']}
+    wanted = {f'{layout}/m{capacity}-a8-decode' for layout in layouts
+              for capacity in FITQ_ROUTED_A8_DECODE_CAPACITIES}
+    require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
 
 
 def check_inventory(root, role, wanted, symbols=None):
@@ -763,19 +849,16 @@ def check_inventory(root, role, wanted, symbols=None):
                 check_package(root, package, layouts, role, verified)
             if role == 'coordinator' and entry['programs']:
                 manifest = read_json(share / 'PROGRAMS.json')
+                dense = manifest.get('families', {}).get('dense_trellis_k6', {})
                 if (any(item.endswith('-fitq') for item in entry['experts'])
                         or (entry['family'] == 'muse_glimmer' and 'dense_trellis_k6' in entry['programs'])):
-                    dense = manifest.get('families', {}).get('dense_trellis_k6', {})
                     require(dense.get('fitq_abi') == 1,
                             'PROGRAMS.json FITQ ABI mismatch')
                 programs = manifest.get('programs', [])
-                if 'fitq_packages' in entry:
-                    names = {p['name'] for p in programs if p.get('family') == 'dense_trellis_k6'}
-                    stacks = [stack for stack in dense.get('a8_decode_stacks', [])
-                              if stack['core_program'].startswith('trellis_qwen4moe_')]
-                    require(stacks and all('dense_trellis_k6_' + stack[key] in names for stack in stacks
-                                           for key in ('input_program', 'core_program', 'output_program')),
-                            'PROGRAMS.json missing Qwen4 FITQ dense INT8 decode programs')
+                if 'dense_trellis_k6' in entry['programs'] and (
+                        entry['family'] in FITQ_DENSE_A8_DECODE_INVENTORY
+                        and (entry['family'] != 'qwen4_moe' or 'fitq_packages' in entry)):
+                    check_default_fitq_dense_a8_decode(entry['family'], dense, programs)
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
                 require(not missing, f'PROGRAMS.json missing program families {sorted(missing)}')
@@ -803,7 +886,7 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(scopes_module(Path(__file__).resolve().parents[2]).v41_exl3_dense_manifest_ok(manifest),
                             'PROGRAMS.json lacks the V4.1 EXL3 dense trellis programs and scope')
                 if entry['context_split']:
-                    context_families = set(entry['programs']) & {'dsv4f', 'dsv4p', 'glm', 'glmf'}
+                    context_families = set(entry['programs']) & {'dsv4f', 'dsv4p', 'glm', 'glm54', 'glmf'}
                     require(any(p.get('op') == 'scored_index_topk'
                                 for p in programs if p.get('family') in context_families),
                             'PROGRAMS.json missing context-split programs')
@@ -881,6 +964,8 @@ def check_inventory(root, role, wanted, symbols=None):
                                 f'{package}: FITQ ABI mismatch')
                         if 'fitq_packages' in entry:
                             check_fitq_package(package, metadata, entry['fitq_packages'][item], layouts, role)
+                        elif role == 'coordinator':
+                            check_default_fitq_routed_a8_decode(package, metadata, layouts)
                 elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item in (
                         'step5:bf16', 'nemochonk_nano:mxfp4', 'nemochonk_flash:mxfp4'):
                     suffix = '-bf16-weights' if item == 'step5:bf16' else '' if kind in ('fp8', 'mxfp4') else '-' + kind

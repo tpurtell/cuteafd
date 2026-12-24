@@ -27,6 +27,7 @@ pub mod fp8_load_quant;
 pub mod fp8_quant;
 pub mod gpu_turn;
 pub mod golden_scores;
+pub mod golden_identity;
 pub mod golden_kv;
 pub mod host_cache_stats;
 pub mod host_heap;

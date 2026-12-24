@@ -608,7 +608,7 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
             resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some(args.kv.ernie_draft.label()), None, "", "")));
         }
     }
-    if family == "glm5" {
+    if matches!(family, "glm5" | "glm54") {
         if args.draft_fp8.is_none() {
             args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
                 Some("off") => Some(false), Some("on") => Some(true), None | Some("") | Some("auto") => None,
@@ -619,7 +619,7 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     }
     // The records this plan sizes, as for GLM Flash below: the launcher gives serve these values
     // and no others. FP8 ones are left out, so an FP8 plan is unchanged.
-    if matches!(family, "glm5" | "mistral_large4") && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
+    if matches!(family, "glm5" | "glm54" | "mistral_large4") && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
     // Without a drafter there is no ring, so its record is checked but not named.
@@ -1050,7 +1050,7 @@ const DRAFT_KV_CACHE: &str = "DRAFT_KV_CACHE";
 /// docs/options.md list the same keys and values.
 fn kv_cache_keys(family: &str) -> &'static [&'static str] {
     match family {
-        "glm5" | "glm5_flash" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
+        "glm5" | "glm5_flash" | "glm54" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
         "hy4" | "ling3" => &[MLA_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
@@ -1193,6 +1193,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             // GLM Flash records are NoPE: a RoPE component names a part they do not store.
             "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve_with_bms))
                 .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm_flash()?,
+            "glm54" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
             // The six ERNIE MLA-DSA layers share this record. HCA has no format key.
             "ernie55_flash" => kv.ernie_mla = cuteafd_loader_ernie55_flash::families::ernie55_flash::KvFormats::resolve(&set)?.mla,
             // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default) and their opt-in K1
@@ -1333,7 +1334,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 resolve_draft_kv_config(args, family, cfg)?;
             }
         }
-        "muse_spark" | "muse_glimmer" => {
+        "muse_spark" | "muse_glimmer" | "glm54" => {
             args.kv.windowed_draft = draft_choice.map(str::parse).transpose()?;
             if args.kv.windowed_draft != Some(cuteafd_core::WindowedPlaneKvLayout::I8) {
                 resolve_draft_kv_config(args, family, cfg)?;
@@ -1444,6 +1445,12 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         }
     }
     resolve_kv_config(args, family, cfg)?;
+    if family == "glm54" {
+        // Other families default to on.
+        if !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
+        let configured = get("DECODE_GRAPHS").filter(|_| !args.explicit_settings.contains("decode_graphs"));
+        cuteafd_loader_glm54::families::glm54::launch::check_decode_graphs(configured.unwrap_or(&args.decode_graphs) == "on")?;
+    }
     if family == "nemochonk"
         && !args.explicit_settings.contains("host_cache_bytes")
         && get("HOST_CACHE_BYTES").is_none()
@@ -1457,7 +1464,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
             "Inkling SPECULATOR_FP8 must be auto or off (checkpoint-native drafter)");
     }
     let glm = matches!(family, "glm5" | "mistral_large4");
-    if glm || family == "muse_glimmer" {
+    if glm || matches!(family, "muse_glimmer" | "glm54") {
         anyhow::ensure!(get("PREFILL_BATCH_TOKENS").is_none(), "unused configuration key: PREFILL_BATCH_TOKENS");
         if let Some(value) = get("MEDIA_CACHE_BYTES").filter(|_| args.media_cache_bytes.is_none()) {
             args.media_cache_bytes = Some(crate::shared::prefix::parse_bytes(value).map_err(anyhow::Error::msg)?);
@@ -1468,13 +1475,13 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         else {
             let value = match family {
                 "step5" | "deepseek_v41" => get("PREFILL_BATCH_TOKENS"),
-                "mimo_v2" | "kimi_k3" | "muse_glimmer" | "muse_spark" | "minimax_m3" | "glm5" | "mistral_large4" => get("PREFILL_ROWS"),
+                "mimo_v2" | "kimi_k3" | "muse_glimmer" | "muse_spark" | "minimax_m3" | "glm5" | "glm54" | "mistral_large4" => get("PREFILL_ROWS"),
                 _ => get("PREFILL_ROWS").or_else(|| get("PREFILL_BATCH_TOKENS")),
             };
             if let Some(value) = value { args.prefill_rows = value.parse().context("family prefill rows")?; }
         }
     }
-    if glm && !args.explicit_settings.contains("prefill_span_rows") {
+    if (glm || family == "glm54") && !args.explicit_settings.contains("prefill_span_rows") {
         if let Some(value) = get("PREFILL_SPAN_ROWS") { args.prefill_span_rows = value.parse().context("PREFILL_SPAN_ROWS")?; }
     }
     let has_declared_mtp = cuteafd_loader::plan::family_registry::by_id(family)
@@ -1927,6 +1934,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             let resolved = file_args(args.clone(), &snapshot)?;
             layout.muse_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("Muse Spark DFlash2 planning requires its checkpoint")?);
+        }
+        if family == "glm54" && args.speculator != "off" {
+            layout.glm5_drafter_snapshot = file_args(args.clone(), &snapshot)?.drafter_snapshot;
         }
         if family == "muse_glimmer" && args.speculator != "off" {
             let resolved = file_args(args.clone(), &snapshot)?;
@@ -2476,7 +2486,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
                     snapshot,
                     args.attention.core_view,
                 )?) => "dfly2",
-        "glm5" | "glm5_flash" | "muse_spark" | "muse_glimmer" => "dflash2",
+        "glm5" | "glm5_flash" | "glm54" | "muse_spark" | "muse_glimmer" => "dflash2",
         "qwen3_5" if serde_json::from_slice::<serde_json::Value>(&std::fs::read(snapshot.join("config.json"))?)
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
         "mimo_v2" if matches!(checkpoint_model_id(args, cfg), "XiaomiMiMo/MiMo-V2.6-Flash-MOPD" | "XiaomiMiMo/MiMo-V2.6-Pro-MOPD") => "dflash2",
@@ -2545,7 +2555,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
     let enabled = match (family, args.speculator.as_str()) {
-        (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "muse_glimmer" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
+        (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "muse_glimmer" | "inkling2_mini", "dflash2") | ("glm5" | "glm54", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
         | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash" | "ergo", "dspark") => true,
         (_, "mtp") if declared_mtp.is_some() => true,
@@ -2651,6 +2661,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                 ("muse_glimmer", "dflash2") => Some(crate::families::muse_glimmer::draft::DEFAULT_DRAFTER_MODEL),
                 ("inkling2_mini", "dflash2") => Some(cuteafd_loader_inkling2::families::inkling2_mini::dflash::MODEL),
                 ("glm5_flash", "dflash2") => Some("incoai/GLM-5.3-Flash-DFlash2"),
+                ("glm54", "dflash2") => Some(cuteafd_loader_glm54::families::glm54::draft::MODEL),
                 ("glm5_flash", "dspark") => Some("RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"),
                 ("qwen4_moe", "dflash2") => Some(cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID),
                 ("ergo", "dspark") => Some(cuteafd_loader_ergo::families::ergo::DSPARK_MODEL),
@@ -2676,6 +2687,9 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                     }
                     if family == "qwen4_moe" && model == cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID {
                         return Some(cuteafd_loader_qwen4::families::qwen4::draft_prefix::REVISION);
+                    }
+                    if family == "glm54" && model == cuteafd_loader_glm54::families::glm54::draft::MODEL {
+                        return Some(cuteafd_loader_glm54::families::glm54::draft::REVISION);
                     }
                     if family == "ergo" && model == cuteafd_loader_ergo::families::ergo::DSPARK_MODEL {
                         return Some(cuteafd_loader_ergo::families::ergo::DSPARK_REVISION);

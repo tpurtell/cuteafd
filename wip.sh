@@ -85,7 +85,7 @@ CUTEAFD_WIP_EXPORT_LINEINFO=ON keeps Triton/CuTe DSL source line info for
 source-level profiling (SASS-level profiling needs neither).
 CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinator
 namespaces that export zero-waste *_live decode programs for bucketed decode
-graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo,inkling2,glimmer)
+graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,glm54,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo,inkling2,glimmer)
 and empty exports none.
 CUTEAFD_WIP_FITQ_DENSE_CODES="fq5p5;fq5" adds the dense core programs of these FITQ
 codes (fq4, fq4p5, fq5, fq5p5) to a Hy4-flash or GLM Flash coordinator, for a package
@@ -513,9 +513,10 @@ wip_print_build_key_inputs() {
   printf 'host-isa coordinator %s spark grace\n' "$host_isa"
   printf 'spark-tp-roles %s\nbf16 %s\naudio %s\n' "$wip_spark_tp_roles" "$bf16_families" "$audio_aot"
   printf 'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=%s\n' "$wip_coordinator_expert_families"
-  for key in EXL3_AOT NVFP4_AOT DSV4_MAX_CONTEXT DSV4_AOT GLM_AOT CONTEXT_SPLIT_AOT MIMO_AOT MIMO_GEOMETRIES \
+  for key in EXL3_AOT NVFP4_AOT DSV4_MAX_CONTEXT DSV4_AOT GLM_AOT GLM54_AOT CONTEXT_SPLIT_AOT MIMO_AOT MIMO_GEOMETRIES \
     GLMF_AOT GLMF_WIDE_DECODE_ROWS QWEN4_AOT QWEN_DENSE_AOT STEP5_AOT KIMIK3_AOT ML4_AOT MINIMAX_AOT INKLING2_AOT INKLING2_MINI_AOT HY4F_AOT HY4_AOT ERNIE55F_AOT LFM3_AOT LING3_AOT ERGO_AOT QWEN4_MOE_AOT NEMOCHONK_AOT MUSE_GLIMMER_AOT EXPERT_FAMILIES GENERIC_SPARK_COUNTS \
     VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do
+    [[ "$key" != GLM54_AOT || "${CUTEAFD_WIP_GLM54_AOT:-OFF}" != OFF ]] || continue
     [[ "$key" != KIMIK3_AOT || "${CUTEAFD_WIP_KIMIK3_AOT:-OFF}" != OFF ]] || continue
     [[ "$key" != ML4_AOT || "${CUTEAFD_WIP_ML4_AOT:-OFF}" != OFF ]] || continue
     [[ "$key" != INKLING2_AOT || "${CUTEAFD_WIP_INKLING2_AOT:-OFF}" != OFF ]] || continue
@@ -539,7 +540,8 @@ wip_print_build_key_inputs() {
   [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_EXLR8_AOT=%s\nCUTEAFD_WIP_EXLR8_FAMILIES=%s\n' "$CUTEAFD_WIP_EXLR8_AOT" "$CUTEAFD_WIP_EXLR8_FAMILIES"
   [[ -z "${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" ]] || printf 'CUTEAFD_WIP_LING3_SPARK_WORLDS=%s\n' "$CUTEAFD_WIP_LING3_SPARK_WORLDS"
   [[ "${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_HY4F_LIVE_CORE=%s\n' "$CUTEAFD_WIP_HY4F_LIVE_CORE"
-  [[ "${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe}" == qwen4moe ]] || printf 'CUTEAFD_WIP_FITQ_A8_DECODE=%s\n' "$CUTEAFD_WIP_FITQ_A8_DECODE"
+  local default_fitq_a8_decode="qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;glm54"
+  [[ "${CUTEAFD_WIP_FITQ_A8_DECODE-$default_fitq_a8_decode}" == "$default_fitq_a8_decode" ]] || printf 'CUTEAFD_WIP_FITQ_A8_DECODE=%s\n' "$CUTEAFD_WIP_FITQ_A8_DECODE"
   [[ -z "${CUTEAFD_WIP_FITQ_DENSE_CODES:-}" ]] || printf 'CUTEAFD_WIP_FITQ_DENSE_CODES=%s\n' "$CUTEAFD_WIP_FITQ_DENSE_CODES"
   # The immutable slot identifies the pair. Toggling BMS requires a fresh
   # slot even though the Spark role can reuse its ordinary native cache.
@@ -685,7 +687,7 @@ if ((dry_run)); then
   echo "  Audio AOT: $audio_aot"
   echo "  FP8 BF16-input siblings: ${bf16_families:-<none>}"
   echo "  EXLR8 AOT: ${CUTEAFD_WIP_EXLR8_AOT:-OFF}"
-  echo "  Live-row families: ${CUTEAFD_WIP_LIVE_ROW_FAMILIES-<default glmf,minimax,dsv4,glm,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo,inkling2,glimmer>}"
+  echo "  Live-row families: ${CUTEAFD_WIP_LIVE_ROW_FAMILIES-<default glmf,minimax,dsv4,glm,glm54,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo,inkling2,glimmer>}"
   cuteafd_build_cache_docker_args "${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" /wip/home "$wip_toolchain_hash" dry >/dev/null
   echo "  Spark cache plan (host HOME template; states/admission and uid rechecked on each Spark, no SSH):"
   cuteafd_build_cache_docker_args "${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" /wip/home "$wip_toolchain_hash" dry aarch64 >/dev/null
@@ -2578,6 +2580,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_DSV4_MAX_CONTEXT=${CUTEAFD_WIP_DSV4_MAX_CONTEXT:-1048576}" \
     -e "CUTEAFD_WIP_DSV4_AOT=${CUTEAFD_WIP_DSV4_AOT:-OFF}" \
     -e "CUTEAFD_WIP_GLM_AOT=${CUTEAFD_WIP_GLM_AOT:-OFF}" \
+    -e "CUTEAFD_WIP_GLM54_AOT=${CUTEAFD_WIP_GLM54_AOT:-OFF}" \
     -e "CUTEAFD_WIP_CONTEXT_SPLIT_AOT=${CUTEAFD_WIP_CONTEXT_SPLIT_AOT:-ON}" \
     -e "CUTEAFD_WIP_MIMO_AOT=${CUTEAFD_WIP_MIMO_AOT:-OFF}" \
     -e "CUTEAFD_WIP_MIMO_GEOMETRIES=${CUTEAFD_WIP_MIMO_GEOMETRIES:-mimo}" \
@@ -2593,7 +2596,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_INKLING2_AOT=${CUTEAFD_WIP_INKLING2_AOT:-OFF}" \
     -e "CUTEAFD_WIP_INKLING2_MINI_AOT=${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF}" \
     -e "CUTEAFD_WIP_HY4F_LIVE_CORE=${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" \
-    -e "CUTEAFD_WIP_FITQ_A8_DECODE=${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe}" \
+    -e "CUTEAFD_WIP_FITQ_A8_DECODE=${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;glm54}" \
     -e "CUTEAFD_WIP_FITQ_DENSE_CODES=${CUTEAFD_WIP_FITQ_DENSE_CODES:-}" \
     -e "CUTEAFD_WIP_HY4F_AOT=${CUTEAFD_WIP_HY4F_AOT:-OFF}" \
     -e "CUTEAFD_WIP_HY4_AOT=${CUTEAFD_WIP_HY4_AOT:-OFF}" \

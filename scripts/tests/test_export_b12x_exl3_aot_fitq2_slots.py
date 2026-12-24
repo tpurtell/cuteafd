@@ -273,17 +273,17 @@ def test_menus_are_read_from_the_pinned_tables(tmp_path: Path, monkeypatch: pyte
         pytest.skip("the pinned SparkInfer tree predates the slot kernels of all four paths")
     menus = caps.routed_fitq2_slot_menus(pinned)
     from _fitq_aot import FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_CLASSES
-    # The INT8 decode's menu names the class, and the generic 16-bit decode's names X; every other program has fq5 in
-    # class H.
+    # The decode menus name the class; every other program has fq5 in class H. The pin also decodes class X in INT8 on
+    # RTX; the engine and the exporter don't offer it yet (#1193).
     int8, generic = menus["a8_decode", None], menus["a16_decode", "generic"]
-    assert tuple(int8) == FITQ_SLOT_A8_DECODE_CLASSES
+    assert tuple(name for name in int8 if name != "X") == FITQ_SLOT_A8_DECODE_CLASSES
     assert {name: tuple((int8.get(name) or generic[name])[0]) for name in generic} == FITQ_SLOT_CLASSES
     for kernel, classes in menus.items():
         narrow = kernel[0] == "a8_decode" or kernel[1] == "c6"
-        assert list(classes) == ["L", "M", "H"] + ([] if narrow else ["X"])
+        assert list(classes) == ["L", "M", "H"] + ([] if kernel[1] == "c6" else ["X"])
         assert all(mask.bit_count() == len(set(menu)) for menu, mask in classes.values())
         assert (1035 in classes["H"][0]) != narrow and 10355 not in classes["H"][0]
-        assert narrow or tuple(classes["X"][0]) == FITQ_SLOT_CLASSES["X"]
+        assert "X" not in classes or tuple(classes["X"][0]) == FITQ_SLOT_CLASSES["X"]
 
 
 def _paired_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:

@@ -3,55 +3,81 @@
 use super::{
     engine::{Engine, ExpertCall, StepHost},
     host::{Call, Host, Job, Rows},
+    options::EngineArgs,
     owners::{self, Owner},
     prefix::Prefix,
     programs::{name, scalars, Rank, Route},
     schedule::{Op, Phase, Schedule, Shape, Table},
+    startup::{open_catalog, Machine, Planned},
     tables::Span,
 };
 use crate::shared::{
     experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
     memory::{device::{Allocation, Device}, TEST},
+    prefix::budget::HostBudget,
     prefix::view,
 };
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::{spark_reply::SparkReplyFormats, MlaKvLayout, SparkReplyFormat};
 use cuteafd_ffi::{native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader_glm54::families::glm54::{admission::{self, Cards, FactsRequest}, launch::LaunchRequest, placement::{Admitted, Glm54Inputs}, testing,
-    GlmLoopConfig, Launch, LayerPlan};
+use cuteafd_loader_glm54::families::glm54::{admission::Cards, placement::Glm54Inputs, testing, GlmLoopConfig, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_placement::{
-    placement::{graph_reserve, planner::{reconcile, Phase as PlanPhase, Receipt}, Onboard},
-    plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}, fitq_decode, fitq_prefill},
+    placement::{graph_reserve, planner::{reconcile, Phase as PlanPhase, Receipt}},
+    plan::checkpoint::{CheckpointView, CoreView},
 };
 use cuteafd_loader_plan::plan::MediaMode;
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, rc::Rc};
 
 const GIB: u64 = 1 << 30;
 const SPLITS: usize = 12;
 /// What others than the engine, its host side and the prefix cache allocate and report.
 const ELSEWHERE: [&str; 4] = ["glm54.draft.", "glm54.spark", "glm54.mount", "glm54.graphs"];
 
-/// A package of the small model with an encoded core, its programs, and the memory plan of a launch with all experts on the cards.
+#[derive(clap::Parser)]
+struct Line { #[command(flatten)] engine: EngineArgs }
+
+/// The options of a command line, checked as at the start of the server. A repeated option replaces the first one.
+pub(super) fn options(line: impl IntoIterator<Item = String>) -> Result<EngineArgs> {
+    let command = <Line as clap::CommandFactory>::command().args_override_self(true);
+    let matches = command.try_get_matches_from(std::iter::once("glm54".into()).chain(line))?;
+    let mut args = <Line as clap::FromArgMatches>::from_arg_matches(&matches)?.engine;
+    args.check()?;
+    Ok(args)
+}
+
+/// A package of the small model with an encoded core, its programs, and what the server plans for it with all experts on the
+/// cards.
 pub(super) struct Deployment {
-    dir: tempfile::TempDir,
-    pub(super) launch: Launch,
-    pub(super) inputs: Glm54Inputs,
-    pub(super) admitted: Admitted,
+    _dir: tempfile::TempDir,
+    pub(super) args: EngineArgs,
+    pub(super) planned: Planned,
     pub(super) manifest: Value,
 }
 
 impl Deployment {
-    pub(super) fn new(gpus: usize, vision: MediaMode) -> Result<Self> { Self::with(gpus, vision, |_| false) }
+    pub(super) fn new(gpus: usize, vision: MediaMode) -> Result<Self> { Self::with(gpus, vision, |_| false, &[]) }
 
-    /// The matrices that `exact` names are in BF16.
-    fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool) -> Result<Self> {
+    /// The matrices that `exact` names are in BF16. `options` come after those that every deployment here has.
+    fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool, options: &[&str]) -> Result<Self> {
+        Self::replying(gpus, vision, exact, options, SparkReplyFormats::default())
+    }
+
+    fn replying(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool, options: &[&str], replies: SparkReplyFormats) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let cfg = testing::small();
         let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
         for folder in [&model, &installed] { std::fs::create_dir(folder)?; }
+        let mut line = ["--native-lib", "none", "--rtx-expert-layers", "all", "--max-context-tokens", "8192", "--pool-tokens", "16384",
+            "--max-sequences", "4", "--decode-rows", "64", "--prefill-rows", "256", "--prefill-waves", "1"].map(String::from).to_vec();
+        line.extend(["--snapshot".into(), model.display().to_string(), "--manifest".into(), installed.join("PROGRAMS.json").display().to_string()]);
+        line.extend(["--vision".into(), if vision == MediaMode::Off { "off" } else { "rtx" }.into()]);
+        if gpus == 2 { line.extend(["--split-device".into(), "1".into()]); }
+        let args = self::options(line.into_iter().chain(options.iter().map(|option| option.to_string())))?;
+        let cfg = testing::small().with_kv_cache(args.mla_kv_cache);
         testing::write_as(&cfg, &model, exact, |_| {});
         let view = CheckpointView::select(&model, CoreView::Original)?;
+        // The small model has no config of its own, so its catalog comes from here.
         let catalog = testing::open(cfg.clone(), &view)?;
         let path = testing::install(&installed, &cfg, catalog.routed_programs(&view)?, |_| 1 << 20);
         let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -60,23 +86,12 @@ impl Deployment {
         }
         for gpus in [1, 2] { for phase in [Phase::Decode, Phase::Prefill] { operands(&cfg, &mut manifest, gpus, phase)?; } }
         std::fs::write(&path, manifest.to_string())?;
-        let request = LaunchRequest { programs: &path, sms: &[1, 1][..gpus], sparks: 0, decode_rows: 64, prefill_rows: 256, waves: 1, context: 8192,
-            sequences: 4, prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO };
-        let launch = Launch::open(&view, Arc::new(catalog), &request)?;
-        let checkpoint = Checkpoint::open_view(&view)?;
-        let inputs = admission::gather(&FactsRequest { checkpoint: &checkpoint, launch: &launch, cards: Cards::Planned(vec![95 * GIB; gpus]),
-            sparks: Vec::new(), explicit_context: false, pool_tokens: Some(16384), target_pool_tokens: None, draft: None, vision,
-            vision_replicas: 1, media_cache_bytes: None, host: (256 * GIB, 240 * GIB), host_cache_bytes: None, prefix_entries: 32,
-            prefix_mark_budget: GIB, prefix_slots: Some(3), replies: Default::default(), decode_graphs: false, expert_usage: false,
-            resident_weight_limit: None })?;
-        let admitted = inputs.admit(inputs.request(Onboard::Auto, Default::default()))?;
-        Ok(Self { dir, launch, inputs, admitted, manifest })
+        let sms = &[1, 1][..gpus];
+        let (launch, prefill) = open_catalog(&args, &view, testing::open(testing::small(), &view)?, sms)?;
+        let planned = Planned::solve(&args, launch, prefill, sms, Machine { cards: Cards::Planned(vec![95 * GIB; gpus]),
+            sparks: vec![115 * GIB; args.peers.len()], host: (256 * GIB, 240 * GIB) }, replies)?;
+        Ok(Self { _dir: dir, args, planned, manifest })
     }
-
-    /// The folder of the package.
-    pub(super) fn model(&self) -> std::path::PathBuf { self.dir.path().join("model") }
-
-    fn pages(&self) -> usize { (self.admitted.placement.pool_tokens / self.inputs.page_rows()) as usize }
 }
 
 /// Gives the programs of a launch list the operands that the list has for them. That they are the right ones is checked
@@ -144,7 +159,7 @@ impl RtxExpertLayer for Stub<'_> {
 
 /// Builds the engine and the host side of `deployment` on the fixture and hands them to `run`.
 fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
-    let (launch, inputs) = (&deployment.launch, &deployment.inputs);
+    let (launch, inputs) = (&deployment.planned.launch, &deployment.planned.inputs);
     let gpus = launch.shape.gpus;
     let fixture = Fixture::build_with_live_rows()?;
     let library = fixture.load()?;
@@ -155,7 +170,7 @@ fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fi
     fixture.accept_program_launches(&library)?;
     let devices = (0..gpus as i32).map(|id| Device { library: &library, id }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_value(deployment.manifest.clone()))?;
-    let engine = Engine::open(&programs, &devices, launch, deployment.pages(), &[])?;
+    let engine = deployment.planned.engine(&programs, &devices)?;
     let onboard = inputs.routed.iter().copied().collect::<BTreeSet<_>>();
     let halves = if gpus == 2 { Some([Stub::half(devices[0], 0, inputs)?, Stub::half(devices[1], 1, inputs)?]) } else { None };
     let host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], onboard, halves, calls)?;
@@ -196,11 +211,11 @@ fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::wi
 fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
     for (gpus, vision) in [(1, MediaMode::Off), (1, MediaMode::Rtx(None)), (2, MediaMode::Rtx(None))] {
         let deployment = Deployment::new(gpus, vision)?;
-        let solved = &deployment.admitted.solved;
+        let solved = &deployment.planned.admitted.solved;
         on_fixture(&deployment, true, |_, _, engine, mut host| {
             let window = Rc::new(RefCell::new(engine.window_pool(4)?));
             let prefix = Prefix::new(&engine.cfg, engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(), window.clone(),
-                deployment.inputs.mark_slots)?;
+                deployment.planned.inputs.mark_slots)?;
             // The first step brings the memory of the route check.
             step(&engine, &mut host, &window, 0, 5, true)?;
             let ids = (0..gpus as i32).collect::<Vec<_>>();
@@ -307,12 +322,12 @@ fn filling_the_memory_keeps_what_is_written_once() -> Result<()> {
 #[test]
 fn an_output_projection_in_bf16_runs_on_one_card() -> Result<()> {
     let exact: fn(&str) -> bool = |name| name.ends_with("self_attn.o_proj.weight");
-    on_fixture(&Deployment::with(1, MediaMode::Off, exact)?, true, |_, _, engine, mut host| {
+    on_fixture(&Deployment::with(1, MediaMode::Off, exact, &[])?, true, |_, _, engine, mut host| {
         let window = RefCell::new(engine.window_pool(4)?);
         step(&engine, &mut host, &window, 0, 65, false)?;
         step(&engine, &mut host, &window, 65, 3, true)
     })?;
-    let error = format!("{:#}", Deployment::with(2, MediaMode::Off, exact).err().context("two cards take it")?);
+    let error = format!("{:#}", Deployment::with(2, MediaMode::Off, exact, &[]).err().context("two cards take it")?);
     ensure!(error.contains("o_proj.weight") && error.contains("two cards in BF16"), "{error}");
     Ok(())
 }
@@ -328,6 +343,109 @@ fn the_route_check_needs_the_calls_of_the_looped_layers() -> Result<()> {
         println!("{error:#}");
         Ok(())
     })
+}
+
+/// What the options ask for is what the plan sizes, what the engine is built with and what its steps launch. Each of these
+/// options differs from what a launch without it runs.
+#[test]
+fn the_engine_runs_what_was_planned() -> Result<()> {
+    for (gpus, exact) in [1, 2].into_iter().flat_map(|gpus| ["prefill", "decode", "none"].map(|exact| (gpus, exact))) {
+        let what = format!("{gpus} GPUs, core at 16 bits in {exact}");
+        let (prefill, decode) = (if exact == "prefill" { "core:exact" } else { "int8" }, if exact == "decode" { "core:exact,rtx:int8" } else { "int8" });
+        let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &["--mla-kv-cache", "i8", "--exl3-prefill", prefill, "--exl3-decode", decode,
+            "--prefill-rows", "128", "--prefill-waves", "2", "--max-sequences", "3", "--pool-tokens", "12288", "--max-context-tokens", "3072",
+            "--host-cache-bytes", "1073741824"])?;
+        let planned = &deployment.planned;
+        let sizes = planned.sizes()?;
+        ensure!(planned.admitted.placement.pool_tokens == 12288, "{what}: {} tokens planned", planned.admitted.placement.pool_tokens);
+        ensure!((sizes.slots, sizes.decode_rows, sizes.context) == (3, 64, 3072), "{what}: {sizes:?}");
+        ensure!((sizes.prefill.rows, sizes.prefill.waves, sizes.prefill.logit_rows) == (128, 2, 64), "{what}: {sizes:?}");
+        ensure!(sizes.marks == planned.inputs.mark_slots && sizes.marks > 0, "{what}: {sizes:?}");
+        ensure!(planned.prefix(&deployment.args.prefix).host_cache_bytes == HostBudget::Bytes(planned.inputs.host_prefix.quota_bytes));
+        let runs = planned.launch.activations().map(|(phase, runs)| (phase, runs.core.is_int8(), runs.routed.is_int8()));
+        ensure!(runs == [("prefill", exact != "prefill", true), ("decode", exact != "decode", true)], "{what}: {runs:?}");
+        on_fixture(&deployment, true, |fixture, library, engine, mut host| {
+            ensure!(engine.cfg.kv_cache == MlaKvLayout::I8, "{what}: {} KV", engine.cfg.kv_cache);
+            for gpu in &engine.gpus {
+                let pages = gpu.cache.layout.history_pages;
+                ensure!(pages as u64 == 12288 / planned.inputs.page_rows(), "{what}: {pages} pages");
+            }
+            fixture.record_program_launches(library)?;
+            let window = RefCell::new(engine.window_pool(sizes.slots)?);
+            let entries = deployment.manifest["programs"].as_array().context("programs")?;
+            let mut seen = 0;
+            for (decode, core) in [(false, runs[0].1), (true, runs[1].1)] {
+                step(&engine, &mut host, &window, if decode { 128 } else { 0 }, if decode { 3 } else { 128 }, decode).with_context(|| what.clone())?;
+                let launches = fixture.program_launches(library)?;
+                let names = launches[seen..].iter().filter_map(|launch| entries[launch.index as usize]["name"].as_str()).collect::<BTreeSet<_>>();
+                seen = launches.len();
+                // Only the matrices of the layers have INT8 programs; the head has none.
+                let head = format!("_n{}", engine.cfg.vocab_size);
+                let matrices = names.iter().filter(|name| name.starts_with("dense_trellis_k6_trellis_glm_") && !name.contains(&head)).collect::<Vec<_>>();
+                ensure!(!matrices.is_empty(), "{what}: no matrices in {names:?}");
+                let suffix = if decode { "_a8_decode" } else { "_a8" };
+                for name in matrices { ensure!(name.ends_with(suffix) == core && name.contains("_a8") == core, "{what}, decode {decode}: {name}"); }
+                let attention = names.iter().filter(|name| name.contains("sparse_mla")).collect::<Vec<_>>();
+                ensure!(!attention.is_empty() && attention.iter().all(|name| name.contains("_kvi8")), "{what}: {attention:?}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The start with Sparks up to the first connection. Set-ups that GLM-5.4 can't run stop it, each with what to change.
+#[test]
+fn a_start_with_sparks_is_planned_or_refused_by_name() -> Result<()> {
+    let start = |peers: usize, options: &[&str], prefill, decode| {
+        let peers = (0..peers).map(|n| format!("127.0.0.1:{}", 19441 + n)).collect::<Vec<_>>().join(",");
+        let options = [&["--peers", &peers, "--rtx-expert-layers", "0"], options].concat();
+        Deployment::replying(1, MediaMode::Off, |_| false, &options, SparkReplyFormats { prefill, decode })
+    };
+    for peers in [2, 4] {
+        for decode in [None, Some(SparkReplyFormat::Fp8), Some(SparkReplyFormat::Nvfp4)] {
+            let planned = start(peers, &[], None, decode).with_context(|| format!("{peers} Sparks, {decode:?}"))?.planned;
+            ensure!(planned.on_cards().is_empty() && planned.on_sparks() == (1..9).collect::<Vec<_>>(), "{:?}", planned.on_sparks());
+            ensure!(planned.inputs.sparks == peers && planned.inputs.links.len() == 1);
+        }
+    }
+    let refused = |peers, options: &[&str], prefill, wanted: &[&str]| -> Result<()> {
+        let error = format!("{:#}", start(peers, options, prefill, None).err().with_context(|| format!("{peers} Sparks with {options:?} are planned"))?);
+        ensure!(wanted.iter().all(|wanted| error.contains(wanted)), "{error}");
+        Ok(())
+    };
+    refused(4, &[], Some(SparkReplyFormat::Fp8), &["SPARK_PREFILL_REPLY_FORMAT", "EXL3_PREFILL=int8"])?;
+    refused(3, &[], None, &["3 Sparks"])?;
+    refused(4, &["--exl3-prefill", "exact"], None, &["16-bit experts"])?;
+    refused(4, &["--exl3-decode", "exact"], None, &["16-bit experts"])?;
+    refused(4, &["--mla-kv-cache", "i4m"], None, &["i4m", "MLA_KV_CACHE=fp8"])?;
+    refused(4, &["--decode-graphs", "true"], None, &["DECODE_GRAPHS=off"])?;
+    refused(4, &["--prefix-partial", "on"], None, &["--prefix-partial"])?;
+    refused(4, &["--attention-placement", "context"], None, &["two coordinator GPUs"])?;
+    refused(4, &["--embedding-placement", "host"], None, &["--embedding-placement gpu"])?;
+    refused(4, &["--decode-rows", "128"], None, &["64"])
+}
+
+/// Every option that the start settles is in the server's report with the value of the plan, activations included.
+#[test]
+fn the_report_has_the_values_of_the_plan() -> Result<()> {
+    use crate::shared::bench_seam::assert_resolved_args_seam;
+    let deployment = Deployment::with(1, MediaMode::Off, |_| false, &["--exl3-prefill", "core:exact"])?;
+    let report = || -> Result<()> {
+        deployment.args.clone().check()?;
+        deployment.planned.publish(&deployment.args);
+        Ok(())
+    };
+    assert_resolved_args_seam::<super::serve::ServeArgs, _>("glm54", &[], report)?;
+    let ((), facts) = cuteafd_bench::context::capture_resolved(|| report().unwrap());
+    let mut context = cuteafd_bench::context::ServerContext::default();
+    facts.apply(&mut context);
+    for (name, value) in [("exl3-prefill", "core:exact,rtx:int8"), ("exl3-decode", "int8"), ("mla-kv-cache", "fp8"), ("pool-tokens", "16384"),
+        ("max-context-tokens", "8192"), ("decode-rows", "64"), ("prefill-rows", "256"), ("rtx-expert-layers", "8"), ("decode-graphs", "false")] {
+        let found = context.settings.iter().find(|setting| setting.name == name).and_then(|setting| setting.value.as_deref());
+        ensure!(found == Some(value), "{name}: {found:?}, not {value}");
+    }
+    Ok(())
 }
 
 /// The memory of graphs is counted by GPU number for the whole process, so only one test at a time has any.

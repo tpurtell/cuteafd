@@ -1283,6 +1283,9 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         shutil.copytree(checkpoint_source, staged, dirs_exist_ok=True, copy_function=os.link)
     if family_config.get("model_type") == "glm_moe_dsa" and not (hf / "hub/models--incoai--GLM-5.3-DFlash2").exists():
         _snapshot(hf, "incoai/GLM-5.3-DFlash2", {"architectures": ["DFlash2DraftModel"]})
+    if family_config.get("model_type") == "glm_loop":
+        _snapshot(hf, "Inferact/GLM-5.4-DFlash2", {"architectures": ["DFlash2DraftModel"]},
+                  "428b793910c9be5b32fe2113d88fd7c65943a44d")
     if family_config.get("model_type") == "inkling2_loop" and not (
             hf / "hub/models--incoai--Inkling-2-Mini-DFlash2").exists():
         _snapshot(hf, "incoai/Inkling-2-Mini-DFlash2", {"architectures": ["DFlash2DraftModel"]},
@@ -1634,9 +1637,9 @@ if "--resolve-settings-only" in args:
             sys.exit(0)
         family = {"glm_moe_dsa": "glm5", "glm5_next": "glm5_flash", "mistral_large4": "mistral_large4",
                   "kimi_k3": "kimi_k3", "kimi_k31": "kimi_k3", "hy_v4_vl": "hy4",
-                  "hy_v4_flash": "hy4_flash"}[checkpoint.get("model_type", "")]
+                  "hy_v4_flash": "hy4_flash", "glm_loop": "glm54"}[checkpoint.get("model_type", "")]
         glm = ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8")
-        served = {"glm5": glm, "mistral_large4": glm,
+        served = {"glm5": glm, "mistral_large4": glm, "glm54": glm,
                   "glm5_flash": ("fp8", "bf16", "i8", "i4"),
                   "kimi_k3": ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"),
                   "hy4_flash": ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"),
@@ -7257,3 +7260,66 @@ def test_spark_hosts_without_numbered_spark_host_keys_updates_available_sparks(t
     assert len(worker_lines) == 2, result.stderr
     assert any("ostrich" in line for line in worker_lines), worker_lines
     assert any("dodo" in line for line in worker_lines), worker_lines
+
+
+def _glm54_config() -> dict:
+    fixtures = json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/launch-families.json").read_text())
+    return next(case["config"] for case in fixtures if case["config"].get("model_type") == "glm_loop")
+
+
+def _glm54_launch(tmp_path, keys, **kwargs):
+    result = _family_launch_result(tmp_path, _glm54_config(), "test/glm54-fitq2", keys,
+                                   extra_args=("--wip", "glm54-test"), **kwargs)
+    lines = result.stderr.splitlines()
+    return (result, next((line for line in lines if "serve-glm54 --snapshot" in line), ""),
+            next((line for line in lines if "cuteafd plan" in line and "--deployment" in line), ""))
+
+
+@pytest.mark.parametrize("gpus,sparks", [(1, 2), (2, 4)])
+def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, gpus, sparks):
+    result, serve, plan = _glm54_launch(tmp_path, f"RTX_GPUS={gpus}\nSPARK_COUNT={sparks}\nVISION=off\n",
+                                        extra_env={"STUB_PLAN_EXL3_DECODE": "int8|auto: int8, which this launch can run"})
+    assert result.returncode == 0, result.stderr
+    assert "--speculator dflash2" in plan and f"--spark-ranks {sparks}" in plan and f"--rtx {gpus}" in plan
+    assert _kv_flag(plan, "--mla-kv-cache") == "fp8" and "--mla-kv-cache" not in serve, "FP8 is the server's own default"
+    assert _kv_flag(serve, "--draft-kv-cache") == _kv_flag(plan, "--draft-kv-cache") == "fp8"
+    assert "GLM-5.4-DFlash2" in _kv_flag(serve, "--draft")
+    assert "CUTEAFD_EXL3_DECODE=int8" in serve.replace("\\", ""), "the server gets what the plan made of auto"
+    assert _kv_flag(serve, "--prefix-point-boundaries") == "2"
+    assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
+    assert "--decode-rows" not in serve, "64 rows are the default of both"
+    assert _kv_flag(serve, "--peers").count(",") == sparks - 1
+    assert "--decode-graphs true" not in serve and "--expert-usage" not in plan
+    assert sum("cuteafd expertd-native" in line for line in result.stderr.splitlines()) == sparks
+
+
+def test_glm54_settings_reach_the_plan_and_the_server_unchanged(tmp_path):
+    result, serve, plan = _glm54_launch(tmp_path, (
+        "RTX_GPUS=1\nSPARK_COUNT=4\nMLA_KV_CACHE=i4:i8\nDRAFT_KV_CACHE=i8\nPREFILL_ROWS=1024\nPREFILL_WAVES=2\n"
+        "PREFIX_CACHE_MARK_MIB=256\nPREFIX_POINT_BOUNDARIES=1\nRTX_EXPERT_LAYERS=6\nDECODE_ROWS=32\nCONCURRENCY=8\n"
+        "EXL3_PREFILL=int8\nMAX_CONTEXT_TOKENS=131072\nVISION=off\n"))
+    assert result.returncode == 0, result.stderr
+    for flag, value in {"--mla-kv-cache": "i4:i8", "--draft-kv-cache": "i8", "--prefill-rows": "1024",
+                        "--prefill-waves": "2", "--prefix-cache-mark-mib": "256"}.items():
+        assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
+    assert _kv_flag(serve, "--prefix-point-boundaries") == "1" and _kv_flag(serve, "--rtx-expert-layers") == "6"
+    assert _kv_flag(serve, "--decode-rows") == "32" and _kv_flag(serve, "--max-sequences") == "8"
+    assert _kv_flag(plan, "--exl3-prefill") == "int8" and "CUTEAFD_EXL3_PREFILL=int8" in serve.replace("\\", "")
+
+
+def test_glm54_serves_images_where_the_plan_says(tmp_path):
+    planned = {"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+               "encoder": {"kind": {"kind": "rtx", "gpu": 1}}}
+    result, serve, plan = _glm54_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=4\n", encoder_plan=planned)
+    assert result.returncode == 0, result.stderr
+    assert _kv_flag(plan, "--vision") == "auto" and _kv_flag(serve, "--vision") == "rtx:1"
+
+
+@pytest.mark.parametrize("keys,message", [
+    ("MLA_KV_CACHE=i4m\n", "MLA_KV_CACHE"),
+    ("SPECULATOR=mtp\n", "SPECULATOR=mtp"),
+    ("SPECULATOR=dspark\n", "SPECULATOR=dspark"),
+])
+def test_glm54_refuses_what_it_cannot_serve_by_name(tmp_path, keys, message):
+    result, serve, _ = _glm54_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=2\n" + keys)
+    assert result.returncode != 0 and message in result.stderr and not serve, result.stderr

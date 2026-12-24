@@ -26,7 +26,7 @@ fn the_live_package_holds_the_codes_of_the_reference() -> anyhow::Result<()> {
     use cuteafd_loader_io::formats::fitq2::fixture::{linear_record, signs_record};
     use std::os::unix::fs::FileExt;
     let dir = tempfile::tempdir()?;
-    testing::write_live(dir.path(), &[26]);
+    testing::write_live(dir.path(), &[26], live::code);
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     Catalog::open(&view)?.routed_programs(&view)?;
     let file = std::fs::File::open(dir.path().join("model.safetensors"))?;

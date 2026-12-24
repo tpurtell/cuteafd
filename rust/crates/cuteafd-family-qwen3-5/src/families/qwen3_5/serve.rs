@@ -1030,6 +1030,8 @@ mod tests {
                         assert_eq!(base.decisions, live.decisions);
                         let other = |plan: &planner::ResolvedPlan| {
                             let mut owners = plan.facts.clone();
+                            // The pooled remainder also varies with selector width.
+                            owners.allowances.retain(|a| !a.source.starts_with(planner::SUB_MIB_POOL_GROUP));
                             owners.allocations.retain(|a| !selector(&a.id));
                             owners.driver_page_tables.retain(|a| !selector(&a.backing));
                             for tail in &mut owners.allocation_granularity {

@@ -574,7 +574,7 @@ audio_aot="${{CUTEAFD_WIP_AUDIO_AOT:-OFF}}"
 v41_nvfp4_aot=OFF
 [[ "$nvfp4_aot" != ON || "$v41_aot" != ON ]] || v41_nvfp4_aot=ON
 exlr8_aot="${{CUTEAFD_WIP_EXLR8_AOT:-OFF}}"
-live_row_families="${{CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo}}"
+live_row_families="${{CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,glm54,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo}}"
 live_row_families="${{live_row_families//,/;}}"
 lfm3_aot="${{CUTEAFD_WIP_LFM3_AOT:-OFF}}"
 ergo_aot="${{CUTEAFD_WIP_ERGO_AOT:-OFF}}"
