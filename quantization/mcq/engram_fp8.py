@@ -10,7 +10,7 @@ unencoded vision tower, and ``engram-fp8.json``, which names the source checkpoi
 encoded from another one. Every row is decoded and compared with the source model's own expression.
 
 ``check`` converts blocks of each table again and compares their bytes with ``--tables``, a repository this module or
-the former MC pipeline wrote.
+the former MC pipeline wrote with one file per table.
 """
 from __future__ import annotations
 
@@ -186,6 +186,8 @@ def write(snapshot, output, *, workers=8):
 
 def check(snapshot, tables, *, blocks=16, workers=8):
     """Compare each table's first, last and evenly spaced blocks with what `write` makes of the source."""
+    if blocks < 1:
+        raise ValueError(f"check needs at least one block, not {blocks}")
     source, tables = SnapshotSource(snapshot), Path(tables)
     path = tables / MANIFEST
     manifest = json.loads((path if path.is_file() else tables / mc_manifest.MANIFEST).read_text())
@@ -196,6 +198,9 @@ def check(snapshot, tables, *, blocks=16, workers=8):
     inventory, layers = source.inventory(), table_layers(source.snapshot)
     if [mc_manifest.engram_layer(entry["tensor"]) for entry in engram["layers"]] != list(layers):
         raise ValueError("the tables' layers are not the config's")
+    for entry in engram["layers"]:
+        if len(entry["parts"]) != 1:
+            raise ValueError(f"check compares tables stored in one file each; {entry['tensor']} has {len(entry['parts'])}")
     result = {}
     for (layer, rows), entry in zip(layers.items(), engram["layers"]):
         extent, (part,) = _table(inventory, layer, rows), entry["parts"]

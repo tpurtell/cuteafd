@@ -97,6 +97,16 @@ def test_check_finds_other_bytes_and_another_origin(snapshot, tmp_path):
             engram_fp8.check(snapshot, out, blocks=5)
     path.write_bytes(good)
     manifest = json.loads((out / "engram-fp8.json").read_text())
+    for blocks in (0, -1):
+        with pytest.raises(ValueError, match="at least one block"):
+            engram_fp8.check(snapshot, out, blocks=blocks)
+    two = json.loads(json.dumps(manifest))
+    entry = two["engram_fp8"]["layers"][1]
+    tensor, file = engram_fp8.mc_manifest.engram_part_names(entry["tensor"], 11, 1)
+    entry["parts"].append(dict(entry["parts"][0], tensor=tensor, file=file))
+    (out / "engram-fp8.json").write_text(json.dumps(two))
+    with pytest.raises(ValueError, match="one file each; .*layers.11.* has 2"):
+        engram_fp8.check(snapshot, out)
     manifest["source"]["repo"] = "some/Hy4.1-model"
     (out / "engram-fp8.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="made from .*Hy4.1-model"):

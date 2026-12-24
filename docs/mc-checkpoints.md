@@ -137,9 +137,10 @@ can be an MC package with `engram_fp8`, or one without a core, written by
 - `model.safetensors` and its index: the lookup tables and the unencoded BF16 vision tower (`vit.*`)
 - `config.json` and `LICENSE` of the original checkpoint
 
-The engine compares `source` with the one in the package's `cuteafd.json`, and the first 1,024 rows of each table
-with the package's own BF16 rows. `... engram_fp8 check --source SNAPSHOT --tables DIR` converts blocks of every table
-again and compares the bytes; it also reads the tables of an MC package.
+The engine compares `source` with the one in the package's `cuteafd.json`. It also compares the scales, not the codes,
+of each table's first 1,024 rows with those of the package's own BF16 rows; for a package without `cuteafd.json` that
+comparison alone decides. `... engram_fp8 check --source SNAPSHOT --tables DIR` converts blocks of every table again and
+compares the bytes; it also reads the tables of an MC package. Each table must be in one file.
 
 ### Reply-reference sidecar
 
