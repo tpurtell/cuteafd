@@ -291,7 +291,11 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
                         None => plan.layout.clone(),
                     },
                 };
-                plan.scales.destination(device, layout, expected)
+                if plan.fitq2.is_some() {
+                    plan.scales.destination_tagged(device, layout, expected, super::exl3::fitq2::target_tag())
+                } else {
+                    plan.scales.destination(device, layout, expected)
+                }
             })
         }).collect::<Result<Vec<_>>>()?;
         let arena = if arena.is_empty() { None } else { Some(Sets::new(arena)?) };

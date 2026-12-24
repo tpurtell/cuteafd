@@ -404,6 +404,7 @@ fn real_fitq2_push_initialize() -> Result<()> {
     let view = CheckpointView::select(&snapshot, CoreView::Original)?;
     for (rank, spark, order) in [
         (0, false, ExpertTileOrder::InputMajor),
+        (1, false, ExpertTileOrder::InputMajor),
         (1, true, ExpertTileOrder::N64Major),
     ] {
         let layer = plan_routed_layer_staging_abi(
@@ -450,10 +451,12 @@ fn real_fitq2_push_initialize() -> Result<()> {
             coordinator.append_split(&mut shifted, None, 2, base, host)?;
             let group = shifted.finish()?;
             let mut image = land(&group, &mount).pop().unwrap();
-            let mut loading = coordinator.scales.destination(
+            use crate::shared::experts::{exl3::fitq2, rtx::exl3::fitq2::target_tag};
+            let mut loading = coordinator.scales.destination_tagged(
                 device,
                 set.named_layout(device.id)?,
                 ExpectedCoverage::from_plan(&local, 2)?,
+                target_tag(),
             )?;
             for entry in group.plan.entries.iter().rev() {
                 let pattern = &group.plan.patterns[entry.pattern as usize];
@@ -473,17 +476,32 @@ fn real_fitq2_push_initialize() -> Result<()> {
                 }
             }
             let ready = set.initialize(loading.done()?)?;
-            library.copy_d2h_quiescent(&mut image[..bytes], ready.region(0)?.buffer())?;
+            let base = ready.region(0)?.buffer().ptr;
+            let id = fitq2::parse_fitq2_layer_prefix(prefix)?;
+            let residency = fitq2::residency_for_fitq2_layer(id, &layer)?;
+            let weights = fitq2::load_fitq2_layers(
+                device,
+                &view,
+                "fitq2",
+                target_tag(),
+                vec![(layer.clone(), residency)],
+                0,
+                bytes,
+                Some(ready),
+            )?;
+            assert_eq!(weights[0].resident_bytes(), bytes);
+            assert_eq!(weights[0].layout.rank, rank);
             let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
             stage_routed_layer(&snapshot, &layer, &mut oracle)?;
             oracle.verify_complete()?;
             for (name, _) in &layer.arena_regions {
                 let expected = oracle.view_bytes(name)?;
                 let offset = plan.offset(&layer, name, 0, expected.len())?;
-                ensure!(
-                    &image[offset..offset + expected.len()] == expected,
-                    "coordinator {name} differs from mount"
-                );
+                let bound = weights[0].buffer(name)?;
+                assert_eq!(bound.ptr, base.wrapping_byte_add(offset));
+                let actual = &mut image[offset..offset + expected.len()];
+                library.copy_d2h_quiescent(actual, bound)?;
+                ensure!(actual == expected, "coordinator {name} differs from mount");
             }
         }
         let mut image = land(&checked, &mount).pop().unwrap();
