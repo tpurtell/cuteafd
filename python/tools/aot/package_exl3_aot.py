@@ -562,10 +562,14 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     # Older packages record no capacities, so they keep the previous behaviour.
     requested_capacities = manifest.get('requested_capacities') or sorted(
         {v['capacity'] for v in manifest['variants']})
+    names = [f'm{capacity}' for capacity in requested_capacities]
+    if package_codebook == 'fitq' and manifest['geometry'] in FITQ_SLOT_ONLY_GEOMETRIES:
+        names = [f'm{capacity}-a8' for capacity in requested_capacities if capacity > 128] + [
+            f'm{capacity}-{A8_DECODE_SCHEDULE}' for capacity in FITQ_A8_DECODE_CAPACITIES]
     for layout in manifest.get('requested_layouts') or []:
-        for capacity in requested_capacities:
-            if not any(v['directory'] == f'{layout}/m{capacity}' for v in manifest['variants']):
-                raise ValueError(f'EXL3 package is missing requested layout {layout}/m{capacity}')
+        for name in names:
+            if not any(v['directory'] == f'{layout}/{name}' for v in manifest['variants']):
+                raise ValueError(f'EXL3 package is missing requested layout {layout}/{name}')
     return manifest
 
 
@@ -1451,7 +1455,10 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
     Every capacity has a 16-bit program: the generic decode kernel up to 128 rows, the warp-specialized prefill kernel
     above. Gated experts also have INT8 prefill programs. INT8 decode is selected independently for the
     coordinator and Spark packages (#1057, #1105). All decode programs of a layout use one
-    tile, so that all of them reduce alike."""
+    tile, so that all of them reduce alike.
+
+    A geometry in FITQ_SLOT_ONLY_GEOMETRIES runs INT8 only: it always has INT8 decode, and no 16-bit program."""
+    int8_only = geometry in FITQ_SLOT_ONLY_GEOMETRIES
     hidden = GEOMETRIES[geometry][0]
     ungated = activation(geometry) in UNGATED_ACTIVATIONS
     shared = dict(slot_class=slot_class, hidden=hidden, swiglu_limit=swiglu_limit(geometry))
@@ -1475,9 +1482,11 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         if not ungated:
             exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
                                              **({'shared_fc1_rotation': True} if role == 'spark' else {})}))
-    if a8_decode and fitq_slot_a8_decode(geometry, slot_class, role=role):
+    if (a8_decode or int8_only) and fitq_slot_a8_decode(geometry, slot_class, role=role):
         exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
                     for capacity in FITQ_A8_DECODE_CAPACITIES]
+    if int8_only:
+        exports = [export for export in exports if export[2]['path'].startswith('a8_')]
     return exports
 
 
@@ -2434,7 +2443,8 @@ def build(args: argparse.Namespace) -> None:
         _sparkinfer_capabilities_module().require_routed_fitq2_slots()
     # Loopback compiles Spark layouts for SM120 and cannot carry native INT8 decode.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
-    a8_decode = getattr(args, 'fitq_a8_decode', False)
+    a8_decode = getattr(args, 'fitq_a8_decode', False) or (
+        slot_class is not None and geometry in FITQ_SLOT_ONLY_GEOMETRIES)
     if a8_decode:
         if (getattr(args, 'loopback', False) or codebook != 'fitq'
                 or not supports_a8_decode(geometry, args.role, args.bits)):

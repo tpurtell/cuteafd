@@ -41,7 +41,8 @@ FITQ_SLOT_CLASSES = {"L": _SLOT_L, "M": _SLOT_M, "H": (*_SLOT_M, 4, 10345, 1046)
                      "X": (*_SLOT_M, 4, 10345, 1035, 10355, 1046)}
 # The geometries with packages of a class: only those whose loader binds slot layers. X, which is H and fq5p5, serves
 # GLM Flash and Hy4-flash.
-# The experts of glm (GLM-5.4) run in INT8 only, so it has no class X, and no pair packages.
+# The experts of glm (GLM-5.4) run in INT8 only, so it has no class X and no pair packages, and its slot packages hold
+# no 16-bit program.
 _SLOT_GEOMETRIES = ("glmf", "qwen4moe", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm")
 FITQ_SLOT_CLASS_GEOMETRIES = {"L": _SLOT_GEOMETRIES, "M": _SLOT_GEOMETRIES, "H": _SLOT_GEOMETRIES,
                               "X": ("glmf", "hy4f")}

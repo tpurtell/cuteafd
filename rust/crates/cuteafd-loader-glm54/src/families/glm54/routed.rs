@@ -165,10 +165,10 @@ pub fn check_sparks(sparks: usize) -> Result<()> {
 
 /// Refuses 16-bit experts, and decode steps wider than the INT8 decode kernels.
 fn check_request(prefill: Request, decode: fitq_decode::Request, decode_rows: usize) -> Result<()> {
-    ensure!(prefill.routed() != Request::Exact, "{}={prefill} asks for 16-bit experts, and GLM-5.4's experts run in INT8 \
-        only; leave the expert part at auto", fitq_prefill::KEY);
-    ensure!(decode.routed != fitq_prefill::Mode::Exact, "{}={decode} asks for 16-bit experts, and GLM-5.4's experts run \
-        in INT8 only; leave the expert part at auto", fitq_decode::KEY);
+    ensure!(prefill.routed() != Request::Exact, "{}={prefill} asks for 16-bit experts. INT8 is the only choice for \
+        GLM-5.4's experts: set their part to int8, or leave it at auto", fitq_prefill::KEY);
+    ensure!(decode.routed != fitq_prefill::Mode::Exact, "{}={decode} asks for 16-bit experts. INT8 is the only choice \
+        for GLM-5.4's experts: set their part to int8, or leave it at auto", fitq_decode::KEY);
     ensure!(decode_rows <= fitq_decode::MAX_ROWS as usize, "DECODE_ROWS is {decode_rows}, and the INT8 decode kernels of \
         GLM-5.4's experts stop at {}", fitq_decode::MAX_ROWS);
     Ok(())

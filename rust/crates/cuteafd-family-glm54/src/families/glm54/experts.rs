@@ -1,5 +1,5 @@
-//! The routed experts on the cards, and the admission of the Sparks that hold the rest. [`RoutedBank`] decides which programs run; everything here is checked against it
-//! before a byte is allocated. Experts are held once per physical layer, whichever cycle calls them.
+//! The routed experts on the cards, and the admission of the Sparks that hold the rest. [`RoutedBank`] decides which
+//! programs run; everything here is checked against it before a byte is allocated. Experts are held once per physical layer, whichever cycle calls them.
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_glm54::families::glm54::{routed::{calls, RoutedBank, GEOMETRY, PROGRAMS}, LayerPlan};
 use cuteafd_loader_placement::{
@@ -99,5 +99,7 @@ pub fn calls_per_layer(plan: &LayerPlan) -> impl Fn(usize) -> usize + '_ {
     move |layer| calls(plan, layer)
 }
 
+#[cfg(test)]
+mod card_tests;
 #[cfg(test)]
 mod tests;
