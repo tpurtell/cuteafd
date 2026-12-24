@@ -178,7 +178,9 @@ fn resolve_view(view: &CheckpointView, programs: &serde_json::Value, gpus: usize
 fn the_whole_core_may_have_any_dense_code() -> Result<()> {
     // Code, codebook, width key, bytes of 16 x 16 values.
     for (code, book, width, tile) in [("fq5p5", "fitq_q3k5p5", 10355, 176), ("fq5", "fitq_q3k5", 1035, 160),
-        ("fq4p5", "fitq_q3k4p5", 10345, 144), ("fq4", "fitq_t4", 4, 128)] {
+        ("fq4p5", "fitq_q3k4p5", 10345, 144), ("fq4", "fitq_t4", 4, 128),
+        ("fq3p5", "fitq_q2k3p5", 10235, 112), ("fq3", "fitq_fq3", 2030, 96),
+        ("fq2p5", "fitq_q3k2p5", 10325, 80), ("fq2", "fitq_fq2", 2020, 64)] {
         let (_dir, view) = coded(|_| Some(code));
         let programs = fixture::programs_with(&[code], |_| {});
         for gpus in [1, 2] {

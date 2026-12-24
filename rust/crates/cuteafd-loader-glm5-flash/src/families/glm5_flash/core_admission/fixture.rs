@@ -474,13 +474,17 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
 
 /// The codes a build adds with `CUTEAFD_FITQ_DENSE_CODES`: code, marker, bytes of 16 x 16 values.
 #[cfg(test)]
-const EXTRA_CODES: [(&str, usize, usize); 4] = {
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5};
+const EXTRA_CODES: [(&str, usize, usize); 8] = {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5};
     [
         ("fq5p5", FITQ_Q3K5P5, 176),
         ("fq5", FITQ_Q3K5, 160),
         ("fq4p5", FITQ_Q3K4P5, 144),
         ("fq4", 4, 128),
+        ("fq3p5", FITQ_Q2K3P5, 112),
+        ("fq3", FITQ_FQ3, 96),
+        ("fq2p5", FITQ_Q3K2P5, 80),
+        ("fq2", FITQ_FQ2, 64),
     ]
 };
 
