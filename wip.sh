@@ -1628,10 +1628,13 @@ recreate_local=1 recreate_remote=1
 remove_wip_containers() {
   ((recreate_local == 0)) || docker rm -f "$coordinator_container" >/dev/null 2>&1 || true
   local host
+  local -a pids=()
   ((recreate_remote == 0)) || for host in "${wip_container_hosts[@]}"; do
     ssh -o BatchMode=yes "$host" "docker rm -f '$spark_container' >/dev/null 2>&1 || true" &
+    pids+=("$!")
   done
-  wait
+  # Only the removals: a bare wait would also wait for the holder of the build seed's lease, which lives as long as this script.
+  ((${#pids[@]} == 0)) || wait "${pids[@]}" || true
 }
 
 # Refuse root-owned trees before removing containers: normal builds never repair
