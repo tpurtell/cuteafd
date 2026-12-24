@@ -964,6 +964,86 @@ pub(crate) fn prepare<'a, 'd, const N: usize>(
     Ok(ranks.into_iter().unzip())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn land_receiver(
+    root: &std::path::Path,
+    device: Device<'_>,
+    layout: &WeightArenaLayout,
+    plan: &DensePlan,
+    mut receiver: Receiver<'_, '_>,
+) -> Result<()> {
+    use cuteafd_loader_placement::push_load::builder::test_helpers::land;
+    let mut builder = Builder::new(root, vec![plan.base + plan.host_bytes]);
+    (plan.append)(&mut builder, 0, plan.base)?;
+    let checked = builder.finish()?;
+    let recipe = &receiver.recipe;
+    assert_eq!(
+        plan.host_staging.table_bytes,
+        recipe.tail
+            + recipe.heap_bytes()
+            + ExpectedCoverage::from_plan(&checked, 0)?.heap_bytes()
+    );
+    let image = land(&checked, root).pop().unwrap();
+    device.run(|| {
+        device.library.copy_h2d(
+            receiver.destination(0, layout.bytes())?,
+            &image[..layout.bytes()],
+        )
+    })?;
+    for entry in checked.plan.entries.iter().rev() {
+        let pattern = &checked.plan.patterns[entry.pattern as usize];
+        for (_, dst) in pattern.runs().into_iter().rev() {
+            let at = entry.dst_base + dst;
+            if at < plan.base {
+                receiver.copied(at, pattern.run as u64)?;
+            } else {
+                receiver.copy_validation(
+                    at - plan.base + layout.bytes() as u64,
+                    &image[at as usize..at as usize + pattern.run as usize],
+                )?;
+            }
+        }
+    }
+    receiver.done()
+}
+
+/// Deliver a production dense plan to the CPU fixture, including receiver-side transforms.
+#[cfg(feature = "test-support")]
+pub fn check_dense_landing<const N: usize>(
+    view: &CheckpointView,
+    layouts: [WeightArenaLayout; N],
+    contract: DenseContract<'_>,
+    budgets: [usize; N],
+    mut mounted: impl FnMut(usize, &[Projection]) -> Result<crate::shared::fitq2_staging::HostArenaSink>,
+) -> Result<()> {
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let device = Device { library: &library, id: 0 };
+    let mut outputs = std::array::from_fn(|_| None);
+    let (plans, receivers) = prepare(view, layouts.clone(), [device; N], Some(contract), budgets, &mut outputs)?;
+    let (root, _) = namespace(view.snapshot())?;
+    let mut oracles = Vec::new();
+    for (rank, (plan, receiver)) in plans.iter().zip(receivers).enumerate() {
+        let layout = &layouts[rank];
+        let projections = receiver.recipe.projections.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+        let oracle = mounted(rank, &projections)?;
+        oracle.verify_complete()?;
+        land_receiver(&root, device, layout, plan, receiver)?;
+        // Check below once all receivers have released their mutable borrows.
+        oracles.push(oracle);
+    }
+    for (rank, output) in outputs.into_iter().enumerate() {
+        let arena = output.context("no dense delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+        let oracle = &oracles[rank];
+        for (name, target) in layouts[rank].views() {
+            let mut data = vec![0; target.bytes()];
+            library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
+            ensure!(data == oracle.view_bytes(name)?, "dense mismatch on rank {rank}/{N} in {name}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires SparkNest Qwen4 FITQ checkpoint"]
 fn real_spark_fitq2_dense() -> Result<()> {
@@ -1119,39 +1199,8 @@ fn real_spark_fitq2_dense() -> Result<()> {
             budgets,
             &mut outputs,
         )?;
-        for (plan, mut receiver) in plans.iter().zip(receivers) {
-            let mut builder = Builder::new(&root, vec![plan.base + plan.host_bytes]);
-            (plan.append)(&mut builder, 0, plan.base)?;
-            let checked = builder.finish()?;
-            let recipe = &receiver.recipe;
-            assert_eq!(
-                plan.host_staging.table_bytes,
-                recipe.tail
-                    + recipe.heap_bytes()
-                    + ExpectedCoverage::from_plan(&checked, 0)?.heap_bytes()
-            );
-            let image = land(&checked, &root).pop().unwrap();
-            device.run(|| {
-                library.copy_h2d(
-                    receiver.destination(0, layout.bytes())?,
-                    &image[..layout.bytes()],
-                )
-            })?;
-            for entry in checked.plan.entries.iter().rev() {
-                let pattern = &checked.plan.patterns[entry.pattern as usize];
-                for (_, dst) in pattern.runs().into_iter().rev() {
-                    let at = entry.dst_base + dst;
-                    if at < plan.base {
-                        receiver.copied(at, pattern.run as u64)?;
-                    } else {
-                        receiver.copy_validation(
-                            at - plan.base + layout.bytes() as u64,
-                            &image[at as usize..at as usize + pattern.run as usize],
-                        )?;
-                    }
-                }
-            }
-            receiver.done()?;
+        for (plan, receiver) in plans.iter().zip(receivers) {
+            land_receiver(&root, device, &layout, plan, receiver)?;
         }
 
         // Re-deliver both ranks with a separate exact arena and an outer
