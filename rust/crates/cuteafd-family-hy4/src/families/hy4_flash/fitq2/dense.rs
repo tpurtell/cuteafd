@@ -15,7 +15,7 @@ use cuteafd_loader_hy4::{
     families::hy4_flash::{
         fitq2::{
             dense::{DenseCard, DenseModes, DensePair, DensePrograms, DenseRows, ProgramKey},
-            launch::decode_modes,
+            launch::dense_programs,
             Catalog, DecodedMatrix, EMBEDDING,
         },
         Hy4FlashConfig,
@@ -47,14 +47,15 @@ pub(in crate::families::hy4_flash) fn resolve(
         return Ok(None);
     };
     prefill.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
-    let decode = decode_modes(checkpoint, decode, rows.decode, buckets)?.decode;
     let catalog = Catalog::open(view)?;
     let bytes = std::fs::read(programs).with_context(|| format!("reading {}", programs.display()))?;
     let programs = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", programs.display()))?;
     // The engine splits every layer over two cards, whatever the attention placement.
     let modes = layer_modes(&catalog.cfg, gpus, AttentionPlacement::Heads);
-    DensePrograms::resolve(&catalog, manifest, &programs, &modes, gpus, rows,
-        DenseModes { prefill: prefill.fitq_core(), decode: decode.core }).map(Some)
+    let (dense, resolved) = dense_programs(checkpoint, decode, buckets, rows, |decode| DensePrograms::resolve(&catalog, manifest,
+        &programs, &modes, gpus, rows, DenseModes { prefill: prefill.fitq_core(), decode }))?;
+    resolved.log(decode);
+    Ok(Some(dense))
 }
 
 /// Where the encoded matrices of a package come from. They fill their arena views after the plain tensors.

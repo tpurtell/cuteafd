@@ -55,8 +55,8 @@ pub struct ServeArgs {
     /// `EXL3_PREFILL`: what a FITQ 2.0 package prefills with on the cards (`auto`: INT8). Sparks run at 16 bits.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    /// `EXL3_DECODE`: what decode and verify steps of a FITQ 2.0 package run in (`auto`: 16 bits; `core:int8`: INT8 in the
-    /// dense core).
+    /// `EXL3_DECODE`: what decode and verify steps of a FITQ 2.0 package run in (`auto`: INT8 in the
+    /// dense core where the build has its programs, else 16 bits).
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub exl3_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     #[arg(long, default_value_t = 0)]
@@ -674,6 +674,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     prefill_reply: replies.prefill(false),
                 })
             }).transpose()?;
+            if let Some(launch) = &launch { launch.decode.log(worker_args.exl3_decode); }
             let experts = match (&launch, &catalog) {
                 (Some(launch), _) => Experts::Fitq2(launch),
                 (None, Some(catalog)) => Experts::Exl3(catalog),

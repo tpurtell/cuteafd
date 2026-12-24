@@ -86,10 +86,11 @@ fn every_layout_has_a_plan_that_starts() -> Result<()> {
     Ok(())
 }
 
-/// `EXL3_DECODE`: `core:int8` is planned with its own scratch, `auto` stays at 16 bits, and what can't run is refused by
-/// name.
+/// `EXL3_DECODE`: `auto` decodes the core in INT8, planned with its own scratch, and takes 16 bits only where the launch or
+/// the whole build has no INT8 decode. What is asked by name and can't run is refused, and so is a build with a part of the
+/// programs.
 #[test]
-fn int8_decode_of_the_core_is_planned_on_request() -> Result<()> {
+fn the_core_decodes_in_int8_where_it_has_the_programs() -> Result<()> {
     use cuteafd_loader_placement::plan::{fitq_decode::{Decision, Decode}, fitq_prefill::Policy};
     let view = &installed().view;
     let ask = |value: &'static str| move |_: &mut PlanOptions, options: &mut LayoutOptions| options.fitq_decode = value.parse().unwrap();
@@ -99,15 +100,15 @@ fn int8_decode_of_the_core_is_planned_on_request() -> Result<()> {
             .filter(|item| item.group.contains("native compact-core scratch")).map(|item| item.bytes).sum::<u64>()).collect::<Vec<_>>();
         let [auto, exact, int8] = ["auto", "exact", "core:int8"].map(|value| plan(view, layout, ask(value)));
         let (auto, exact, int8) = (auto?, exact?, int8?);
-        for (report, decode) in [(&auto, Decode::EXACT), (&exact, Decode::EXACT), (&int8, core)] {
+        for (report, decode) in [(&auto, core), (&exact, Decode::EXACT), (&int8, core)] {
             assert!(report.fits && report.executable(), "{layout:?}: {:?}", report.hints);
             assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{layout:?}");
         }
-        assert_eq!(scratch(&auto), scratch(&exact));
+        assert_eq!(scratch(&auto), scratch(&int8));
         let launch = Launch::open(&Checkpoint::open_view(view)?, Arc::new(Catalog::open(view)?), &LaunchRequest {
             programs: &installed().programs, gpus: layout[0], attention: AttentionPlacement::Heads, sparks: layout[1],
             rows: DenseRows { prefill: int8.prefill_unit_rows.context("no unit")? as usize, decode: 64 }, prefill: Request::Auto,
-            decode: core.into(), buckets: Default::default(), prefill_reply: SparkReplyFormat::Bf16 })?;
+            decode: "auto".parse().unwrap(), buckets: Default::default(), prefill_reply: SparkReplyFormat::Bf16 })?;
         assert_eq!(launch.decode.decode, core);
         let bound: Vec<_> = launch.dense.cards.iter().map(|card| card.scratch.as_ref().unwrap().packed_bytes().unwrap() as u64).collect();
         assert_eq!(scratch(&int8), bound, "{layout:?}");
@@ -126,7 +127,13 @@ fn int8_decode_of_the_core_is_planned_on_request() -> Result<()> {
     let error = why(buckets("core:int8"));
     assert!(error.contains("DECODE_GRAPH_BUCKETS=on needs live-row decode programs"), "{error}");
     assert!(buckets("exact")?.executable());
-    // A build without the programs: refused, never 16 bits instead.
+    // Where INT8 can't run, auto takes 16 bits and says why; what is asked by name is refused.
+    let exact = |report: PlanReport, says: &str| {
+        let decision = report.exl3_decode.clone().unwrap();
+        let why = decision.why_exact.unwrap_or_default();
+        assert!(report.executable() && decision.decode == Decode::EXACT && why.contains(says), "{why}");
+    };
+    exact(buckets("auto")?, "DECODE_GRAPH_BUCKETS=on needs live-row decode programs");
     let dir = tempfile::tempdir()?;
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&installed().programs)?)?;
     let dense = &mut manifest["families"]["dense_trellis_k6"];
@@ -137,13 +144,25 @@ fn int8_decode_of_the_core_is_planned_on_request() -> Result<()> {
     manifest["programs"].as_array_mut().unwrap().retain(|program| !program["name"].as_str().unwrap().contains("_a8_decode"));
     std::fs::write(dir.path().join("PROGRAMS.json"), manifest.to_string())?;
     std::os::unix::fs::symlink(installed().programs.with_file_name("exl3"), dir.path().join("exl3"))?;
-    let other = |value: &'static str| plan(view, [1, 0], |plan, options| {
+    let with = |value: &'static str, file: &str| plan(view, [1, 0], |plan, options| {
         ask(value)(plan, options);
-        options.workspace_manifest = Some(dir.path().join("PROGRAMS.json"));
+        options.workspace_manifest = Some(dir.path().join(file));
     });
+    let other = |value| with(value, "PROGRAMS.json");
     let error = why(other("core:int8"));
     assert!(error.contains("INT8 decode program for") && error.contains("CUTEAFD_FITQ_A8_DECODE"), "{error}");
-    assert!(other("auto")?.executable());
+    exact(other("auto")?, "CUTEAFD_FITQ_A8_DECODE");
+    // One matrix without INT8 programs in a build that has the others.
+    let mut part: serde_json::Value = serde_json::from_slice(&std::fs::read(&installed().programs)?)?;
+    for policy in part["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+        if policy["shape"] == "hy4f_gate_swa" { policy.as_object_mut().unwrap().retain(|key, _| !key.starts_with("a8_decode")); }
+    }
+    std::fs::write(dir.path().join("PART.json"), part.to_string())?;
+    for value in ["auto", "core:int8"] {
+        let error = why(with(value, "PART.json"));
+        assert!(error.contains("linear_gate.weight: no INT8 decode program for") && error.contains("only some of the INT8 decode programs"), "{value}: {error}");
+    }
+    assert!(with("exact", "PART.json")?.executable());
     Ok(())
 }
 

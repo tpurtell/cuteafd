@@ -175,6 +175,24 @@ pub struct Decision {
     pub why_exact: Option<String>,
 }
 
+/// The reason for 16 bits from the plan, for a server that gets the plan's answer instead of `auto`.
+pub const WHY_ENV: &str = "CUTEAFD_EXL3_DECODE_WHY";
+
+impl Decision {
+    /// The server's start line: what decode runs in and, as a warning, why an `auto` part runs at 16 bits.
+    pub fn log(&self, requested: Request) {
+        match self.why_16_bits(std::env::var(WHY_ENV).ok()) {
+            Some(why) => tracing::warn!(%requested, decode = %self.decode, "EXL3 decode: {KEY}=auto runs at 16 bits, because {why}"),
+            None => tracing::info!(%requested, decode = %self.decode, "EXL3 decode"),
+        }
+    }
+
+    /// The server's own reason, or the one of the plan (`planned`) if the server was started with 16 bits.
+    fn why_16_bits(&self, planned: Option<String>) -> Option<String> {
+        self.why_exact.clone().or(planned.filter(|why| !self.decode.int8() && !why.is_empty()))
+    }
+}
+
 fn serialize_shown<S: serde::Serializer>(decode: &Decode, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(decode)
 }
@@ -345,6 +363,23 @@ mod tests {
     const INT8: Request = Request { core: Mode::Int8, routed: Mode::Int8 };
     const CORE: Request = Request { core: Mode::Int8, routed: Mode::Exact };
     const ROUTED: Request = Request { core: Mode::Exact, routed: Mode::Int8 };
+
+    /// The launcher gives the server the plan's answer, so the plan's reason for 16 bits comes with it.
+    #[test]
+    fn a_server_at_16_bits_has_the_reason_of_the_plan() {
+        let int8 = Decode { core: Policy::Int8, routed: Policy::Exact };
+        let decision = |decode, why: Option<&str>| Decision { decode, why_exact: why.map(Into::into) };
+        for (decision, planned, want) in [
+            (decision(Decode::EXACT, None), Some("no program"), Some("no program")),
+            (decision(Decode::EXACT, Some("its own")), Some("no program"), Some("its own")),
+            (decision(Decode::EXACT, Some("its own")), None, Some("its own")),
+            (decision(Decode::EXACT, None), None, None),
+            (decision(Decode::EXACT, None), Some(""), None),
+            (decision(int8, None), Some("no program"), None),
+        ] {
+            assert_eq!(decision.why_16_bits(planned.map(Into::into)).as_deref(), want, "{decision:?} {planned:?}");
+        }
+    }
 
     #[test]
     fn the_key_takes_the_prefill_form_and_defaults_to_auto() {
