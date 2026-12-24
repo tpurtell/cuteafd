@@ -1920,6 +1920,7 @@ impl<'a> SparkLink<'a> {
     fn with_egress_waves(library: &'a NativeLibrary, mut transport: SparkExperts,
         row_bytes: usize, preference: IntakePreference, enable_egress: bool, prefill: bool, waves: usize, wave_rows: u32,
         timing: bool) -> Result<Self> {
+        check_reply_width(library.expert_hidden()?, cuteafd_core::expert_geometry(), row_bytes)?;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("spark-intake");
         let ranks = transport.world_size();
         let capacity = transport.capacity();
@@ -2233,9 +2234,69 @@ impl Drop for SparkLink<'_> {
     }
 }
 
+/// Refuses a link whose native reducer would work in another width than the model's replies. The native width is one
+/// setting for the whole process, taken from the geometry when the library is loaded: without it the reducer would leave
+/// out or misplace values and report no error. `row_bytes` is what the family derives from its own model.
+fn check_reply_width(native: u32, geometry: cuteafd_core::ExpertGeometry, row_bytes: usize) -> Result<()> {
+    let fix = "set the model's expert geometry before the native library is loaded (NativeLibrary::load_for_experts)";
+    ensure!(native == geometry.hidden,
+        "the native reply reducer is set to hidden size {native}, but this process runs experts of {}: {fix}", geometry.hidden);
+    // Partial replies carry a mix of experts per row, and the coordinator adds them with its own program.
+    ensure!(geometry.partial_replies() || geometry.reply_row_bytes() == Some(row_bytes),
+        "the model's Spark replies have {row_bytes} bytes per row, but the native reply reducer is set to hidden size {native} \
+         ({} bytes per row): {fix}", geometry.reply_row_bytes().unwrap_or(0));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies_of_another_width_than_the_native_reducer_are_refused() {
+        use cuteafd_core::ExpertGeometry as G;
+        let all = [G::DEEPSEEK_V41, G::DEEPSEEK_V4_FLASH, G::DEEPSEEK_V4_PRO, G::GLM5, G::MIMO_V2_FLASH, G::MIMO_V26_PRO,
+            G::GLM5_FLASH, G::QWEN4, G::QWEN4_MOE, G::KIMI_K3, G::MISTRAL_LARGE4, G::MINIMAX_M3, G::INKLING2, G::INKLING2_MINI,
+            G::STEP5, G::MUSE_SPARK, G::HY4_FLASH, G::HY4, G::ERNIE55_FLASH, G::ERGO, G::NEMOCHONK_NANO, G::NEMOCHONK_FLASH];
+        let unset = G::DEEPSEEK_V41;
+        for model in all {
+            let bytes = model.reply_row_bytes().unwrap();
+            check_reply_width(model.hidden, model, bytes).unwrap();
+            if model.hidden == unset.hidden { continue; }
+            // Nobody set the geometry: native library and process agree with each other, but not with the model.
+            let error = check_reply_width(unset.hidden, unset, bytes).unwrap_err().to_string();
+            assert!(error.contains(&format!("{bytes} bytes per row")) && error.contains("hidden size 5120"), "{error}");
+            // The library was loaded before the geometry was set.
+            let error = check_reply_width(unset.hidden, model, bytes).unwrap_err().to_string();
+            assert!(error.contains("hidden size 5120") && error.contains(&format!("experts of {}", model.hidden)), "{error}");
+        }
+    }
+
+    /// Through the constructor that every family's link uses, on the CPU stand-in for the native library.
+    #[test]
+    fn a_link_of_another_width_is_not_built() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let own = cuteafd_core::expert_geometry().reply_row_bytes().unwrap();
+        assert_eq!(library.expert_hidden()?, cuteafd_core::expert_geometry().hidden);
+        let build = |row_bytes: usize, waves: Option<usize>| -> String {
+            let world = cuteafd_transport::expert::SparkWorld::canonical(2).unwrap();
+            let peers = ["127.0.0.1:9".parse().unwrap(), "127.0.0.2:9".parse().unwrap()];
+            let config = cuteafd_transport::TcpTransportConfig::default();
+            let link = match waves {
+                None => SparkLink::new(&library, world, &peers, 64, config, row_bytes),
+                Some(waves) => SparkLink::new_waves(&library, world, &peers, 64, config, row_bytes, waves, 64),
+            };
+            link.err().map_or_else(String::new, |error| format!("{error:#}"))
+        };
+        for waves in [None, Some(2)] {
+            let refused = build(own + 2048, waves);
+            assert!(refused.contains(&format!("{} bytes per row", own + 2048)), "{refused}");
+            let other = build(own, waves);
+            assert!(!other.contains("bytes per row"), "the right width was refused: {other}");
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]

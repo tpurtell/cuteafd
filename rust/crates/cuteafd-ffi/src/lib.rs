@@ -2607,6 +2607,13 @@ fn sync_expert_hidden(lib: &Library, hidden: u32) -> Result<()> {
 }
 
 impl NativeLibrary {
+    /// The hidden size the native expert helpers and reply reducers work in: one setting for the whole
+    /// process, 5120 unless a load set another one.
+    pub fn expert_hidden(&self) -> Result<u32> {
+        // SAFETY: the export takes no arguments and reads one integer.
+        Ok(unsafe { self.lib.get::<unsafe extern "C" fn() -> u32>(b"cuteafd_expert_hidden")?() })
+    }
+
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Self> {
         // SAFETY: the caller supplies a trusted native artifact.
         unsafe { Self::load_with_hidden(path, cuteafd_core::expert_geometry().hidden) }
