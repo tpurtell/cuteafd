@@ -524,7 +524,7 @@ impl<'a> Hy4Prefix<'a> {
                 ranks[0].pages,
                 ranks[1].pages
             );
-            PrefixCopies::pair([(&ranks[0].copies, 0), (&ranks[1].copies, 0)])?;
+            PrefixCopies::pair([(&ranks[0].copies, 0, &ranks[0].readers), (&ranks[1].copies, 0, &ranks[1].readers)])?;
         }
         let built = Self { ranks, parity };
         let layout = cuteafd_engine::prefix::PrefixFamily::layout(&built);
@@ -1225,6 +1225,15 @@ mod tests {
             cache.release(&family, &src.units)?;
             cache.release(&family, &p1.units)?;
         }
+
+        // Either card's cache may outlive the other and the prefix: it still drains against live readers, and the pairing
+        // keeps nothing beyond it (#1231).
+        let gone = Rc::downgrade(&rank1.readers[0]);
+        drop((cache, family, rank1));
+        assert!(gone.upgrade().is_some());
+        rank0.drain()?;
+        drop(rank0);
+        assert!(gone.upgrade().is_none());
         Ok(())
     }
 }

@@ -123,7 +123,7 @@ impl<'a> KimiPrefix<'a> {
         ensure!(page_bytes > 0, "Kimi prefix has no resident MLA pages");
         let copies = PrefixCopies::new(kda[0].stream.device.library, kda.iter().map(|bank| bank.readers().iter()
             .map(|reader| Reader { device: reader.device.id, stream: reader.raw }).collect()).collect())?;
-        if parity { PrefixCopies::pair([(&copies, 0), (&copies, 1)])?; }
+        if parity { PrefixCopies::pair([(&copies, 0, &[]), (&copies, 1, &[])])?; }
         let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(mla[0].format().is_bms(), kda[0].marks() > 0),
             page_rows: MLA_PAGE_ROWS, pages: mla[0].pages(), page_bytes,
             mark_bytes, draft_bytes: 0,

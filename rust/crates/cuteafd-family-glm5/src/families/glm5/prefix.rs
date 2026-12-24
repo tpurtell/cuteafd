@@ -177,7 +177,7 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
                 Ok(std::iter::once(Reader { device, stream: engine.stream_of(rank) })
                     .chain(draft_reader.filter(|reader| reader.device == device)).collect())
             }).collect::<Result<_>>()?)?;
-        if engine.context_kv() { PrefixCopies::pair([(&copies, 0), (&copies, 1)])?; }
+        if engine.context_kv() { PrefixCopies::pair([(&copies, 0, &[]), (&copies, 1, &[])])?; }
         let draft_marks = match engine.drafter.as_ref().filter(|d| d.mla_windows_only()) {
             Some(drafter) if mark_slots > 0 => {
                 let windows = drafter.mla_window_segments(0)?.iter().map(|w| w.bytes).sum::<usize>();
