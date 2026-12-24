@@ -3,6 +3,7 @@ import ctypes
 import importlib.util
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -27,6 +28,47 @@ def test_glm_pointer_count_abi_matches_rust():
     assert gate.Spec.norm1_bias.offset == 224
     assert ctypes.sizeof(gate.Spec) == 272
     assert gate.Spec.perception.offset == 256
+
+
+def test_glm_reference_run_always_has_an_image_for_the_controls():
+    gate = load_gate()
+    height, width = gate.GRIDS[gate.CONTROL_TOKENS]
+    assert height != width
+    for tower in gate.TOWERS.values():
+        for requested in (None, [16], [16, 187], [1024]):
+            sizes = gate.image_sizes(SimpleNamespace(tokens=requested, native_only=False, save_native=None), tower)
+            assert sizes.count(gate.CONTROL_TOKENS) == 1 and set(requested or ()) <= set(sizes)
+            # The half on the card saves what the comparison will ask for.
+            assert gate.image_sizes(SimpleNamespace(tokens=requested, native_only=True, save_native=Path("kept")), tower) == sizes
+        assert gate.image_sizes(SimpleNamespace(tokens=[16], native_only=True, save_native=None), tower) == [16]
+
+
+def test_glm_comparison_needs_every_stage_on_every_side():
+    gate = load_gate()
+    full = dict.fromkeys(gate.STAGES)
+    gate.require_stages(native=full, reference=dict(full))
+    for side in ("native", "reference"):
+        for missing in gate.STAGES:
+            sides = dict(native=dict(full), reference=dict(full))
+            del sides[side][missing]
+            with pytest.raises(ValueError, match=side):
+                gate.require_stages(**sides)
+    with pytest.raises(ValueError, match="native"):
+        gate.require_stages(native={26: None}, reference=full)
+    with pytest.raises(ValueError, match="native"):
+        gate.require_stages(native={**full, 3: None}, reference=full)
+
+
+def test_glm_saved_native_stages_come_back_unchanged(tmp_path):
+    gate = load_gate()
+    stages = {stage: np.random.default_rng(stage).standard_normal((3, 4), np.float32) for stage in gate.STAGES}
+    gate.save_native(tmp_path / "native", 16, stages)
+    loaded = gate.load_native(tmp_path / "native", 16)
+    gate.require_stages(native=loaded)
+    gate.require_saved(tmp_path / "native", [16])
+    with pytest.raises(SystemExit, match=r"no native stages for \[187\] image tokens"):
+        gate.require_saved(tmp_path / "native", [16, 187])
+    assert all(np.array_equal(loaded[stage], value) and loaded[stage].dtype == np.float32 for stage, value in stages.items())
 
 
 def test_glm_patch_order_duplicates_temporal_axis_and_keeps_merge_units():
@@ -63,7 +105,7 @@ def test_glm_qualifier_uses_snapshot_normalization_not_fixed_defaults(tmp_path):
 
 def test_glm_shapes_and_calibrated_floor_keep_strict_failure():
     gate = load_gate()
-    for count in (256, 1024, 4096):
+    for count in gate.GRIDS:
         gh, gw, rgb = gate.fixture(count)
         assert gh * gw == count * 4
         assert rgb.shape == (gh * 14, gw * 14, 3)
@@ -72,6 +114,30 @@ def test_glm_shapes_and_calibrated_floor_keep_strict_failure():
     measured = gate.common.calibrated_metrics(native, floor)
     assert measured["pass"] and not measured["strict_pass"]
     assert not gate.common.calibrated_metrics(dict(native, mean_cosine=0.99949), floor)["pass"]
+
+
+@pytest.mark.parametrize("model_type,width,limit,tokens,reserved", [
+    ("glm5_next", 4096, 10.0, 4096, 0), ("glm_loop", 6144, None, 8000, 1)])
+def test_glm_towers_share_one_packing(model_type, width, limit, tokens, reserved):
+    gate = load_gate()
+    vision = dict(depth=24, hidden_size=1024, intermediate_size=4096, num_heads=16, out_hidden_size=width,
+        patch_size=14, temporal_patch_size=2, spatial_merge_size=2, projection_intermediate_size=10240,
+        in_channels=3, rms_norm_eps=1e-5, attention_bias=True, hidden_act="silu")
+    if limit is not None:
+        vision["swiglu_limit"] = limit
+    config = dict(model_type=model_type, text_config=dict(hidden_size=width), vision_config=vision)
+    # Zero-filled views: shapes and names are what packing checks.
+    tensors = {name: np.broadcast_to(np.uint16(0), shape) for name, shape in gate.shapes(width).items()}
+    assert len(tensors) == 347
+    spec, blob = gate.pack_spec(config, tensors)
+    assert (spec.output_width, spec.merger_width, spec.max_tokens, spec.geometry_reserved) == (width, width, tokens, reserved)
+    assert spec.weight_bytes == len(blob)
+    assert max(gate.GRIDS) >= tokens and gate.GRIDS[tokens][0] * gate.GRIDS[tokens][1] == tokens * 4
+    other = "glm_loop" if model_type == "glm5_next" else "glm5_next"
+    with pytest.raises(ValueError):
+        gate.pack_spec(dict(config, model_type=other), tensors)
+    with pytest.raises(ValueError):
+        gate.pack_spec(config, dict(tensors, extra=tensors["downsample.bias"]))
 
 
 def test_glm_bf16_relative_floor_preserves_strict_merger_miss():
@@ -102,8 +168,8 @@ def test_glm_g1_reads_actual_nested_processor(tmp_path):
     spec = importlib.util.spec_from_file_location("preprocess_goldens_glm", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    config = module.glm_processor_config()
-    changed = dict(config, min_image_tokens=32, max_image_tokens=1024)
+    (tmp_path / "processor_config.json").write_text(json.dumps({"image_processor": {}}))
+    changed = dict(module.glm_processor_config(tmp_path), min_image_tokens=32, max_image_tokens=1024)
     (tmp_path / "processor_config.json").write_text(json.dumps({"image_processor": changed,
         "video_processor": {"patch_size": 99}}))
     assert module.glm_processor_config(tmp_path) == changed
