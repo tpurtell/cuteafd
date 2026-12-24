@@ -11,7 +11,7 @@ fn the_reference_of_the_card_tests_tells_mistakes_from_rounding() -> anyhow::Res
     assert!(right.iter().all(|v| v.abs() < 60_000.0));
     assert_eq!(error(&right, &right), 0.0);
     check("itself", &right, &right)?;
-    for mistake in [Mistake::OtherLayer, Mistake::GateForUp, Mistake::ShiftedWeights, Mistake::HalfTheColumns, Mistake::FirstHalfTwice] {
+    for mistake in Mistake::ALL {
         let wrong = reference(dir.path(), 26, &rows, Some(mistake))?;
         assert!(error(&wrong, &right) > 10.0 * LIMIT, "{mistake:?}: {}", error(&wrong, &right));
         assert!(check("", &wrong, &right).is_err());
