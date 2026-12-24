@@ -241,10 +241,12 @@ fn a_lookup_of_something_absent_is_an_error() {
     assert!(catalog.layer(3, Operand::IndexK).is_err()); // takes the selection of layer 2
 }
 
-/// `down_proj` in BF16 runs on one card only, in the dense layers and in the shared expert. The drafter doesn't count.
+/// `o_proj` and `down_proj` in BF16 run on one card only, whichever of the two is encoded, in the dense layers and with the
+/// shared expert. The drafter doesn't count.
 #[test]
-fn two_cards_need_an_encoded_down_matrix() {
-    for (layer, leaf) in [(1, Operand::Down), (40, Operand::Down), (40, Operand::Up), (78, Operand::Down)] {
+fn two_cards_need_encoded_matrices_where_they_split_the_inputs() {
+    for (layer, leaf) in [(1, Operand::Down), (40, Operand::Down), (40, Operand::Up), (78, Operand::Down), (1, Operand::O), (40, Operand::O),
+        (40, Operand::QB), (78, Operand::O)] {
         let name = catalog::layer_tensor(&cfg(), layer, leaf);
         let mut package = package().fitq2().unwrap().clone();
         let record = package.records.get_mut(&name).unwrap();
@@ -252,7 +254,7 @@ fn two_cards_need_an_encoded_down_matrix() {
         let catalog = Catalog::from_manifest(cfg(), &package).unwrap();
         catalog.check_cards(1).unwrap();
         let refused = catalog.check_cards(2).err().map(|error| error.to_string());
-        assert_eq!(refused.is_some(), leaf == Operand::Down && layer < 78, "{name}");
+        assert_eq!(refused.is_some(), matches!(leaf, Operand::Down | Operand::O) && layer < 78, "{name}");
         let Some(refused) = refused else { continue };
         assert!(refused.starts_with(&name) && refused.contains("two cards in BF16"), "{refused}");
         for ranks_error in [catalog.dense_slices(self::package(), 2, AttentionPlacement::Heads).err(),

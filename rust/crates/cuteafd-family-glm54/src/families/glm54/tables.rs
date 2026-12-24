@@ -162,7 +162,7 @@ impl StepTables {
     }
 }
 
-/// A copy from the staging buffer into a GPU's own pages, in bytes from the start of either bank.
+/// A copy between the staging buffer and a GPU's own pages, in bytes from the start of either bank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Block {
     pub from: usize,
@@ -179,19 +179,23 @@ pub struct Gathered {
     /// By owner: all history pages of the sequence, so that every unit of a call has the same list. Page `n` of GPU `g`'s
     /// list goes to place `2 * n + g`.
     pub history: [Vec<i32>; 2],
-    /// How many of them have rows in front of the unit, and how many in front of its end.
+    /// How many of them lie in front of the unit as a whole, and how many have rows in front of its end.
     before: [usize; 2],
     within: [usize; 2],
     /// By owner: the window pages in front of the unit that it still reads. They go to every other place, too.
     pub window: [Vec<i32>; 2],
     window_places: [usize; 2],
+    /// If the unit begins inside of a page: that page's owner, and its rows in front of the unit, in the history and in the
+    /// window. The owner stores the unit's own rows behind them while the other GPU may still be gathering, so nobody
+    /// gathers more of it.
+    tail: Option<(usize, [Store; 2])>,
     /// By GPU: rows of the unit on its history pages.
     pub store_history: [Vec<Store>; 2],
     /// The same for its window pages, but only of those that a later row can read.
     pub store_window: [Vec<Store>; 2],
 }
 
-/// Rows `first..first + rows` of page `from` of the staging buffer belong on page `to`.
+/// Rows `first..first + rows` of page `from` belong on page `to`; one of the two is a place in the staging buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Store {
     pub from: usize,
@@ -208,21 +212,26 @@ impl Store {
     }
 }
 
+/// What is copied of a page: its records, or its index keys and their scales. The last are the window's records.
+/// Of each the size of a page, where the rows begin in it, and the size of a row.
+fn planes(cache: &CacheLayout) -> [(usize, usize, usize); 4] {
+    let (record, scale) = (cache.page_bytes / PAGE_ROWS, 4);
+    let scales = cache.index_page_bytes - PAGE_ROWS * scale;
+    [(cache.page_bytes, 0, record), (cache.index_page_bytes, 0, scales / PAGE_ROWS), (cache.index_page_bytes, scales, scale),
+        (cache.page_bytes, 0, record)]
+}
+
 impl Gathered {
-    /// The history pages of `owner` that a layer gathers. The second cycle (`second`) also reads what the first one has
-    /// written for the unit itself.
+    /// The history pages of `owner` that a layer gathers as a whole. The second cycle (`second`) also reads what the first one
+    /// has written for the unit itself, and stores nothing there.
     pub fn pages(&self, owner: usize, second: bool) -> usize { if second { self.within[owner] } else { self.before[owner] } }
 
     /// The copies of [`Op::Store`](super::schedule::Op::Store) on GPU `gpu`, as the program takes them: for the records, the
     /// index keys, their scales and the window's records each `limit` sources, targets and sizes. With it their numbers.
     pub fn store_table(&self, gpu: usize, cache: &CacheLayout, limit: usize) -> Result<(Vec<u64>, [usize; 4])> {
-        let (record, scale) = (cache.page_bytes / PAGE_ROWS, 4);
-        let scales = cache.index_page_bytes - PAGE_ROWS * scale;
-        let planes = [(&self.store_history, cache.page_bytes, 0, record), (&self.store_history, cache.index_page_bytes, 0, scales / PAGE_ROWS),
-            (&self.store_history, cache.index_page_bytes, scales, scale), (&self.store_window, cache.page_bytes, 0, record)];
-        let (mut table, mut counts) = (vec![0; 3 * limit * planes.len()], [0; 4]);
-        for (n, (stores, page, base, row)) in planes.into_iter().enumerate() {
-            let stores = &stores[gpu];
+        let (mut table, mut counts) = (vec![0; 3 * limit * 4], [0; 4]);
+        for (n, (page, base, row)) in planes(cache).into_iter().enumerate() {
+            let stores = if n == 3 { &self.store_window[gpu] } else { &self.store_history[gpu] };
             ensure!(stores.len() <= limit, "GLM-5.4 stores {} pages of a unit, with room for {limit}", stores.len());
             counts[n] = stores.len();
             for (at, block) in stores.iter().map(|store| store.block(page, base, row)).enumerate() {
@@ -230,6 +239,13 @@ impl Gathered {
             }
         }
         Ok((table, counts))
+    }
+
+    /// The part of plane `plane` (as in [`Self::store_table`]) that is gathered of the page in which the unit begins, and
+    /// whose page it is. None if the unit begins with a page.
+    pub fn tail(&self, plane: usize, cache: &CacheLayout) -> Option<(usize, Block)> {
+        let (page, base, row) = planes(cache)[plane];
+        self.tail.map(|(owner, stores)| (owner, stores[usize::from(plane == 3)].block(page, base, row)))
     }
 
     /// The place of the first of `owner`'s window pages.
@@ -263,7 +279,7 @@ impl Gathered {
         let tables = tables.checked()?;
 
         let mut out = Self { tables, history: Default::default(), before: [0; 2], within: [0; 2], window: Default::default(),
-            window_places: [0, 1].map(|owner| staging_pages + (owner + first_page) % 2), store_history: Default::default(),
+            window_places: [0, 1].map(|owner| staging_pages + (owner + first_page) % 2), tail: None, store_history: Default::default(),
             store_window: Default::default() };
         let rows_on = |logical: usize| {
             let first = start.max(logical * PAGE_ROWS) - logical * PAGE_ROWS;
@@ -277,7 +293,7 @@ impl Gathered {
             if logical >= count { continue; }
             out.within[owner] += 1;
             // The unit may go on in the middle of a page.
-            if logical * PAGE_ROWS < start { out.before[owner] += 1; }
+            if (logical + 1) * PAGE_ROWS <= start { out.before[owner] += 1; }
             if (logical + 1) * PAGE_ROWS > start {
                 let (first, rows) = rows_on(logical);
                 out.store_history[owner].push(Store { from: logical, to: page / 2, first, rows });
@@ -286,12 +302,17 @@ impl Gathered {
         let later = geometry.live_pages(end, 0);
         for page in window.pages(span.slot)? {
             out.tables.window_table[page.logical % columns] = place(page.logical) as i32;
-            if page.logical * PAGE_ROWS < start { out.window[page.rank].push(i32::try_from(page.id)?); }
+            if (page.logical + 1) * PAGE_ROWS <= start { out.window[page.rank].push(i32::try_from(page.id)?); }
+            if start % PAGE_ROWS > 0 && page.logical == start / PAGE_ROWS {
+                let part = |from: usize, to: usize| Store { from, to, first: 0, rows: start % PAGE_ROWS };
+                out.tail = Some((page.rank, [part(span.pages[page.logical] as usize / 2, page.logical), part(page.id as usize, place(page.logical))]));
+            }
             if (page.logical + 1) * PAGE_ROWS > start && later.contains(&page.logical) {
                 let (first, rows) = rows_on(page.logical);
                 out.store_window[page.rank].push(Store { from: place(page.logical), to: page.id as usize, first, rows });
             }
         }
+        ensure!(out.tail.is_some() == (start % PAGE_ROWS > 0), "GLM-5.4 unit from row {start}: its first page is not in the window");
         Ok(out)
     }
 }

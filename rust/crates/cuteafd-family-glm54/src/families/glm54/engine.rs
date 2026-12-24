@@ -463,6 +463,16 @@ impl<'a> Engine<'a> {
                             half.staging_pages * gpu.cache.layout.page_bytes)?;
                     }
                 }
+                // Of the page in which the unit begins only the rows in front of it: its owner may already be storing the others.
+                let parts = if second { 3..4 } else if keys.is_some() { 0..3 } else { 0..1 };
+                for plane in parts {
+                    let Some((owner, block)) = unit.tail(plane, &gpu.cache.layout) else { break };
+                    let other = &self.gpus[owner].cache;
+                    let (pool, staging) = if let (1 | 2, Some(keys)) = (plane, keys) { (other.index_bank(keys)?, "index") } else { (other.bank(bank)?, "kv") };
+                    let (from, to) = (view(pool, block.from, block.bytes)?, view(named(&half.staging, staging)?, block.to, block.bytes)?);
+                    // SAFETY: as for the whole pages. No other launch writes these rows of the page.
+                    unsafe { library.copy_d2d_2d_async(to, block.bytes, from, block.bytes, block.bytes, 1, stream)?; }
+                }
                 Ok(())
             }
             Op::Store { bank, keys, second } => {
@@ -651,6 +661,7 @@ fn bytes<T: Copy>(values: &[T]) -> &[u8] {
 mod tests {
     use super::*;
     use crate::families::glm54::memory::row_bytes;
+    use cuteafd_core::MlaKvLayout as Kv;
     use cuteafd_loader_glm54::families::glm54::{testing, StepShape};
 
     /// The planner's buffers are as long as the rows and tables that the engine puts into them.
@@ -748,6 +759,48 @@ mod tests {
                     let staged = pair.staging.view("kv").unwrap().bytes() as u64;
                     assert!((0..counts[3]).all(|n| table[9 * limit + n] + table[11 * limit + n] <= staged
                         && table[10 * limit + n] >= (layout.first_window_page() * cache.page_bytes) as u64));
+                }
+            }
+        }
+    }
+
+    /// The other GPU may still be gathering when the owner of a page stores the unit's rows into it. So no byte is in both, in
+    /// any format, and all bytes of the rows in front of the unit are gathered.
+    #[test]
+    fn what_a_layer_gathers_is_not_what_it_stores() {
+        let hf = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+        for kv_cache in [Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8] {
+            let cfg = GlmLoopConfig { kv_cache, ..hf.clone() };
+            let cache = CacheLayout::new(&cfg, 2, 32, 1, 256).unwrap();
+            let layout = Layout { history_pages: 32, context: 1 << 12, topk: cfg.index_topk, decode_rows: 64 };
+            let (page, keys) = (cache.page_bytes, cache.index_page_bytes);
+            for start in [1, 63, 64, 65, 127, 200, 250, 1000] {
+                for rows in [1, 3, 64, 190] {
+                    let mut pool = WindowPool::new(WindowPages::new(&cfg, 2), 1, layout.first_window_page(), cache.window_pages).unwrap();
+                    for at in (0..start).step_by(256) { pool.reserve(0, at, 256.min(start - at)).unwrap(); }
+                    pool.reserve(0, start, rows).unwrap();
+                    let (pages, rope) = ((0..64).collect::<Vec<_>>(), Default::default());
+                    let unit = Gathered::new(&layout, &pool, &Span { slot: 0, pages: &pages, start, rows, rope: &rope }, 64).unwrap();
+                    for owner in 0..2 {
+                        let (table, counts) = unit.store_table(owner, &cache, 4).unwrap();
+                        let stored = |planes: &[usize]| planes.iter().flat_map(|plane| (0..counts[*plane]).map(|n| {
+                            let part = |part| table[(3 * plane + part) * 4 + n] as usize;
+                            part(1)..part(1) + part(2)
+                        }).collect::<Vec<_>>()).collect::<Vec<_>>();
+                        let gathered = |list: &[i32], bytes: usize, planes: &[usize]| list.iter().map(|&id| id as usize * bytes..(id as usize + 1) * bytes)
+                            .chain(planes.iter().filter_map(|&plane| unit.tail(plane, &cache)).filter(|&(of, _)| of == owner)
+                                .map(|(_, block)| block.from..block.from + block.bytes)).collect::<Vec<_>>();
+                        let history = &unit.history[owner][..unit.pages(owner, false)];
+                        let front = |from: usize| (from..start).filter(|row| row / 64 % 2 == owner).count();
+                        // The window's pages begin with the one that row `start - 127` is on.
+                        let window = start.saturating_sub(127) / 64 * 64;
+                        for (gathered, stored, bytes) in [(gathered(history, page, &[0]), stored(&[0]), front(0) * page / 64),
+                            (gathered(history, keys, &[1, 2]), stored(&[1, 2]), front(0) * keys / 64),
+                            (gathered(&unit.window[owner], page, &[3]), stored(&[3]), front(window) * page / 64)] {
+                            assert_eq!(gathered.iter().map(Range::len).sum::<usize>(), bytes, "{kv_cache:?}, rows {start}..{}, GPU {owner}", start + rows);
+                            for g in &gathered { for s in &stored { assert!(g.end <= s.start || s.end <= g.start, "{kv_cache:?}, rows {start}..: {g:?} and {s:?}"); } }
+                        }
+                    }
                 }
             }
         }

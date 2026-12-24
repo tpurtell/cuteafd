@@ -41,12 +41,15 @@ pub(super) struct Deployment {
 }
 
 impl Deployment {
-    pub(super) fn new(gpus: usize, vision: MediaMode) -> Result<Self> {
+    pub(super) fn new(gpus: usize, vision: MediaMode) -> Result<Self> { Self::with(gpus, vision, |_| false) }
+
+    /// The matrices that `exact` names are in BF16.
+    fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let cfg = testing::small();
         let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
         for folder in [&model, &installed] { std::fs::create_dir(folder)?; }
-        testing::write_as(&cfg, &model, |_| false, |_| {});
+        testing::write_as(&cfg, &model, exact, |_| {});
         let view = CheckpointView::select(&model, CoreView::Original)?;
         let catalog = testing::open(cfg.clone(), &view)?;
         let path = testing::install(&installed, &cfg, catalog.routed_programs(&view)?, |_| 1 << 20);
@@ -258,6 +261,21 @@ fn steps_and_units_run_on_the_real_buffers() -> Result<()> {
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+/// One card runs an `o_proj` in BF16 beside encoded matrices. Two cards split its inputs, and no program does that in BF16: the
+/// launch is refused before anything is planned.
+#[test]
+fn an_output_projection_in_bf16_runs_on_one_card() -> Result<()> {
+    let exact: fn(&str) -> bool = |name| name.ends_with("self_attn.o_proj.weight");
+    on_fixture(&Deployment::with(1, MediaMode::Off, exact)?, true, |_, _, engine, mut host| {
+        let window = RefCell::new(engine.window_pool(4)?);
+        step(&engine, &mut host, &window, 0, 65, false)?;
+        step(&engine, &mut host, &window, 65, 3, true)
+    })?;
+    let error = format!("{:#}", Deployment::with(2, MediaMode::Off, exact).err().context("two cards take it")?);
+    ensure!(error.contains("o_proj.weight") && error.contains("two cards in BF16"), "{error}");
     Ok(())
 }
 
