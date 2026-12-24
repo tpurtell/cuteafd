@@ -897,6 +897,7 @@ pub struct MountedFitq2Core<'a> {
 }
 
 struct ExactStreamUploader<'a> {
+    committed: bool,
     snapshot: &'a Path,
     files: HashMap<String, File>,
     raw_buf: Vec<u8>,
@@ -905,8 +906,9 @@ struct ExactStreamUploader<'a> {
 }
 
 impl<'a> ExactStreamUploader<'a> {
-    fn new(snapshot: &'a Path) -> Self {
+    fn new(snapshot: &'a Path, committed: bool) -> Self {
         Self {
+            committed,
             snapshot,
             files: HashMap::new(),
             raw_buf: Vec::new(),
@@ -926,7 +928,7 @@ impl<'a> ExactStreamUploader<'a> {
             self.files.insert(part.shard.clone(), file);
         }
         let file = self.files.get_mut(&part.shard).expect("opened exact shard");
-        file.seek(SeekFrom::Start(part.byte_offset + rel_offset))
+        file.seek(SeekFrom::Start(part.byte_offset.checked_add(rel_offset).context("exact read offset overflow")?))
             .with_context(|| format!("seeking {} in {}", part.tensor_name, part.shard))?;
         file.read_exact(&mut self.raw_buf[..len])
             .with_context(|| format!("reading {} from {}", part.tensor_name, part.shard))?;
@@ -972,6 +974,7 @@ impl<'a> ExactStreamUploader<'a> {
         let (part, raw_len) = exact.bf16_exact(name, expected_shape)?;
         let extent = resident::native_operand_bytes(raw_len);
         let alloc = arena.view(name, extent)?;
+        if self.committed { return Ok(alloc); }
         if extent > raw_len {
             device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
         }
@@ -990,6 +993,7 @@ impl<'a> ExactStreamUploader<'a> {
         let extent = resident::native_operand_bytes(raw_len);
         let view_name = fitq2_exact_view_key(specs);
         let alloc = arena.view(&view_name, extent)?;
+        if self.committed { return Ok(alloc); }
         if extent > raw_len {
             device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
         }
@@ -1013,6 +1017,7 @@ impl<'a> ExactStreamUploader<'a> {
         let (dtype, part, raw_len, f32_len) = exact.f32_exact(name, expected_shape)?;
         let extent = resident::native_operand_bytes(f32_len);
         let alloc = arena.view(name, extent)?;
+        if self.committed { return Ok(alloc); }
         if extent > f32_len {
             device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
         }
@@ -1061,6 +1066,10 @@ impl<'a> ExactStreamUploader<'a> {
         p: &str,
     ) -> Result<Allocation<'b>> {
         let alloc = arena.view(&format!("{p}.ple.scale"), 256)?;
+        if self.committed {
+            exact.ple_scale_exact(p)?.context("missing committed PLE scale")?;
+            return Ok(alloc);
+        }
         let mut initial = [0u8; 256];
         let scalar = match exact.ple_scale_exact(p)? {
             None => 1.0f32,
@@ -1101,11 +1110,55 @@ pub fn mount_fitq2_core_and_exact<'a>(
     embed_source: EmbedSource,
 ) -> Result<MountedFitq2Core<'a>> {
     plan.validate_rank_vectors()?;
+    ensure!(devices.len() == plan.topology.rtx_ranks, "FITQ device count mismatch");
+    assemble_core(library, devices, arenas, view, cfg, &plan.rtx_dense, owners,
+        CoreSource::Mount(embed_source))
+}
+
+enum CoreSource {
+    Mount(EmbedSource),
+    Committed(EmbedSource),
+}
+
+impl CoreSource {
+    fn with_embedding<'a, T>(
+        self,
+        library: &'a NativeLibrary,
+        arenas: &Qwen4Fitq2CoreArenas<'a>,
+        assemble: impl FnOnce() -> Result<T>,
+    ) -> Result<(TokenEmbedding<'a>, T)> {
+        match self {
+            Self::Mount(source) => TokenEmbedding::load_with(
+                library, source, EmbedPlacement::Gpu, assemble,
+                |name, bytes| arenas.exact[0].view(name, bytes),
+            ),
+            Self::Committed(source) => {
+                let owner = arenas.exact[0].view("embedding.table", arenas.embedding_bytes)?;
+                Ok((TokenEmbedding::committed_bf16(source, owner)?, assemble()?))
+            }
+        }
+    }
+}
+
+// All typed views retain their backing allocations independently of the
+// arena containers. Only the mounted path may populate those allocations.
+fn assemble_core<'a>(
+    library: &'a NativeLibrary,
+    devices: &[Device<'a>],
+    arenas: &Qwen4Fitq2CoreArenas<'a>,
+    view: &CheckpointView,
+    cfg: &Qwen4Config,
+    dense: &[Vec<DenseProjectionStaging>],
+    owners: &[usize],
+    source: CoreSource,
+) -> Result<MountedFitq2Core<'a>> {
+    let committed = matches!(source, CoreSource::Committed(_));
     ensure!(
-        devices.len() == plan.topology.rtx_ranks
+        !devices.is_empty() && dense.len() == devices.len()
             && arenas.dense.len() == devices.len()
             && arenas.exact.len() == devices.len()
-            && owners.len() == cfg.layers,
+            && owners.len() == cfg.layers
+            && owners.iter().all(|&rank| rank < devices.len()),
         "Qwen4 FITQ 2.0 core mount rank/owner mismatch"
     );
     let exact = Fitq2ExactIndex::from_view(view, cfg.layers)?;
@@ -1115,25 +1168,35 @@ pub fn mount_fitq2_core_and_exact<'a>(
     let _entry = devices[0].enter()?;
 
     let (embedding, (model_weights, dense_peak_transient_bytes, exact_peak_transient_bytes)) =
-        TokenEmbedding::load_with(
+        source.with_embedding(
             library,
-            embed_source,
-            EmbedPlacement::Gpu,
+            arenas,
             || {
                 let _scope = cuteafd_ffi::memory_ledger::scope("weights");
                 let mut dense_by_rank: Vec<BTreeMap<String, CoreWeights<'a>>> =
                     Vec::with_capacity(devices.len());
                 let mut dense_peak = 0usize;
                 for (rank, &device) in devices.iter().enumerate() {
+                    if committed {
+                        let arena = &arenas.dense[rank];
+                        let mut allocations = arena.layout().views().iter()
+                            .map(|(name, region)| Ok((name.clone(), arena.view(name, region.bytes())?)))
+                            .collect::<Result<BTreeMap<_, _>>>()?;
+                        dense_by_rank.push(crate::shared::fitq2_staging::take_dense_weights(
+                            &dense[rank], &mut allocations,
+                        )?);
+                        ensure!(allocations.is_empty(), "unclaimed FITQ dense views on rank {rank}");
+                        continue;
+                    }
                     let (staged, stats) = device.run(|| {
                         stage_dense_projections_to_device_arena(
                             device,
                             view.snapshot(),
                             &arenas.dense[rank],
-                            &plan.rtx_dense[rank],
+                            &dense[rank],
                         )
                     })?;
-                    let bound = dense_batch_peak_transient_bytes(&plan.rtx_dense[rank])?;
+                    let bound = dense_batch_peak_transient_bytes(&dense[rank])?;
                     ensure!(
                         stats.peak_transient_bytes as u64 <= bound,
                         "Qwen4 FITQ 2.0 RTX rank {rank} dense staging peak ({}) exceeded bound ({bound})",
@@ -1143,7 +1206,7 @@ pub fn mount_fitq2_core_and_exact<'a>(
                     dense_by_rank.push(staged);
                 }
 
-                let mut uploader = ExactStreamUploader::new(view.snapshot());
+                let mut uploader = ExactStreamUploader::new(view.snapshot(), committed);
                 let mixer = devices[0].run(|| -> Result<[Allocation<'a>; 3]> {
                     let mp = format!("{PREFIX}hyper_connection_mixer");
                     Ok([
@@ -1464,7 +1527,6 @@ pub fn mount_fitq2_core_and_exact<'a>(
                 let exact_peak = uploader.peak_transient_bytes;
                 Ok((model_weights, dense_peak, exact_peak))
             },
-            |name, bytes| arenas.exact[0].view(name, bytes),
         )?;
 
     embedding.validate_residency(devices[0].id, u64::try_from(arenas.embedding_bytes)?)?;

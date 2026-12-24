@@ -8,14 +8,31 @@ use cuteafd_loader_qwen4::{
     families::qwen4::core, placement::families::qwen4::moe_plan::MountMode,
 };
 
-pub struct DenseAdmission {
+use crate::shared::memory::{push_fitq2_exact::CoordinatorWeights, weight_arena::ReadyArena};
+
+pub struct DeliveredCore<'d> {
+    pub core: MountedFitq2Core<'d>,
+    pub routed: [Vec<ReadyArena<'d>>; 2],
+}
+
+struct Binding<'v> {
+    view: &'v CheckpointView,
+    cfg: &'v Qwen4Config,
+    owners: Vec<usize>,
+    dense: Vec<Vec<DenseProjectionStaging>>,
+    embedding: EmbedSource,
+    embedding_bytes: usize,
+}
+
+pub struct DenseAdmission<'v> {
+    binding: Binding<'v>,
     expected: BTreeMap<String, Vec<usize>>,
     pub layouts: [WeightArenaLayout; 2],
     pub exact: [PackedPlan; 2],
     pub host: [DenseHostDemand; 2],
 }
 
-impl DenseAdmission {
+impl<'v> DenseAdmission<'v> {
     pub fn contract(&self) -> DenseContract<'_> {
         Self::contract_for(&self.expected)
     }
@@ -29,8 +46,8 @@ impl DenseAdmission {
     }
 
     pub fn plan(
-        view: &CheckpointView,
-        catalog: &Qwen4Fitq2Catalog,
+        view: &'v CheckpointView,
+        catalog: &'v Qwen4Fitq2Catalog,
         topology: &Qwen4Fitq2Topology,
         split_cut: Option<usize>,
     ) -> Result<Self> {
@@ -53,7 +70,7 @@ impl DenseAdmission {
             push_fitq2_dense::host_demand(view, &layouts, Some(&Self::contract_for(&expected)))?;
         let owners = topology.layer_owners(split_cut)?;
         let spec = catalog.exact_coordinator_spec();
-        let (layouts_exact, _) = spec.arenas(&owners, 2, true)?;
+        let (layouts_exact, embedding_bytes) = spec.arenas(&owners, 2, true)?;
         let [left, right] = layouts_exact
             .try_into()
             .map_err(|_| anyhow::anyhow!("missing TP2 exact layout"))?;
@@ -75,7 +92,31 @@ impl DenseAdmission {
                 }
             })
         };
+        let cfg = &catalog.geometry;
+        let name = format!("{PREFIX}embed_tokens.weight");
+        let index = Fitq2ExactIndex::from_view(view, cfg.layers)?;
+        let (part, bytes) = index.bf16_exact(&name, &[cfg.vocab_size, cfg.hidden])?;
+        ensure!(
+            bytes == embedding_bytes,
+            "FITQ embedding admission mismatch"
+        );
+        let embedding = EmbedSource {
+            path: view.snapshot().join(&part.shard),
+            offset: part.byte_offset,
+            vocab: cfg.vocab_size,
+            hidden: cfg.hidden,
+            snapshot: Some(view.snapshot().to_owned()),
+            tensor_name: name,
+        };
         Ok(Self {
+            binding: Binding {
+                view,
+                cfg,
+                owners,
+                dense,
+                embedding,
+                embedding_bytes,
+            },
             exact: [packed(left)?, packed(right)?],
             expected,
             layouts,
@@ -98,8 +139,9 @@ impl DenseAdmission {
         admitted_host: [usize; 2],
         sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; 2]>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
-    ) -> Result<Vec<crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
-        admission.load_fitq2_core_routed(
+    ) -> Result<DeliveredCore<'d>> {
+        let count = sets.len();
+        let ranks = admission.load_fitq2_core_routed(
             peers,
             devices,
             self.layouts,
@@ -108,13 +150,66 @@ impl DenseAdmission {
             admitted_host,
             sets,
             tile_order,
-        )
+        )?;
+        self.binding.bind(devices, ranks, count)
     }
 
     pub fn concurrent_host_bytes(&self) -> Result<usize> {
         let [left, right] = self.host_bytes()?;
         left.checked_add(right)
             .context("Qwen4 FITQ dense host overflow")
+    }
+}
+
+impl Binding<'_> {
+    fn bind<'d>(
+        self,
+        devices: [Device<'d>; 2],
+        ranks: Vec<CoordinatorWeights<'d>>,
+        count: usize,
+    ) -> Result<DeliveredCore<'d>> {
+        ensure!(ranks.len() == 2, "expected two committed FITQ ranks");
+        let (layouts, bytes) =
+            plan_fitq2_exact_coordinator_arenas(self.view, self.cfg, &self.owners, 2, true)?;
+        ensure!(bytes == self.embedding_bytes, "FITQ embedding size changed");
+        let mut arenas = Qwen4Fitq2CoreArenas {
+            dense: Vec::new(),
+            exact: Vec::new(),
+            embedding_bytes: bytes,
+        };
+        let mut routed = [Vec::new(), Vec::new()];
+        for (rank, weights) in ranks.into_iter().enumerate() {
+            let device = devices[rank];
+            let exact = weights
+                .exact
+                .context("missing committed FITQ exact arena")?;
+            let layout = dense_staging_arena_layout(
+                format!("qwen4moe:fitq2.core.rtx{rank}.weights"),
+                &self.dense[rank],
+            )?;
+            verify_device_arena_matches_layout("dense", device, &weights.core, &layout)?;
+            verify_device_arena_matches_layout("exact", device, &exact, &layouts[rank])?;
+            ensure!(
+                weights.routed.len() == count
+                    && weights.routed.iter().all(|set| set.device().id == device.id
+                        && std::ptr::eq(set.device().library, device.library)),
+                "wrong FITQ routed owners for rank {rank}"
+            );
+            arenas.dense.push(weights.core);
+            arenas.exact.push(exact);
+            routed[rank] = weights.routed;
+        }
+        let core = assemble_core(
+            devices[0].library,
+            &devices,
+            &arenas,
+            self.view,
+            self.cfg,
+            &self.dense,
+            &self.owners,
+            CoreSource::Committed(self.embedding),
+        )?;
+        Ok(DeliveredCore { core, routed })
     }
 }
 
@@ -135,6 +230,18 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
         64,
         MountMode::PushGroup,
     )?;
+    // Use only virtual extents for the real package. This checks binding
+    // and owner lifetime, not payload delivery or numerical parity.
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.extent_only(&library)?;
+    let devices = [0, 1].map(|id| Device {
+        library: &library,
+        id,
+    });
+    for device in devices {
+        fixture.configure_memory(&library, device.id, 64 << 30)?;
+    }
     for cut in [None, Some(catalog.geometry.layers / 3)] {
         let plan = DenseAdmission::plan(&view, &catalog, &topology, cut)?;
         let total = plan.concurrent_host_bytes()?;
@@ -211,6 +318,33 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
             assert_eq!(host.staging.staging_bytes, scratch[rank]);
             assert!(host.staging.table_bytes > host.tail);
         }
+        let mut ranks = Vec::new();
+        let tag = ArenaTag::weights("fitq2/coordinator");
+        for (rank, device) in devices.into_iter().enumerate() {
+            ranks.push(CoordinatorWeights {
+                core: DeviceWeightArena::new(device, plan.layouts[rank].clone(), tag)?,
+                exact: Some(DeviceWeightArena::new(device, mounted[rank].clone(), tag)?),
+                routed: Vec::new(),
+            });
+        }
+        let admitted = fixture.mapped_bytes(&library)?;
+        assert!(admitted > 0);
+        let delivered = plan.binding.bind(devices, ranks, 0)?;
+        assert_eq!(delivered.core.dense_peak_transient_bytes, 0);
+        assert_eq!(delivered.core.exact_peak_transient_bytes, 0);
+        assert_eq!(
+            delivered.core.model_weights.layers.len(),
+            catalog.geometry.layers
+        );
+        super::super::weights::arena::probe(
+            &library,
+            &[0, 1],
+            &delivered.core.model_weights,
+            &delivered.core.embedding,
+        )?;
+        assert_eq!(fixture.mapped_bytes(&library)?, admitted);
+        drop(delivered);
+        assert_eq!(fixture.mapped_bytes(&library)?, 0);
     }
     let mut mounted = topology;
     mounted.mount_mode = MountMode::DirectMount;
