@@ -52,6 +52,58 @@ pub fn block_causal(config: &serde_json::Value) -> std::result::Result<bool, Dfl
     }
 }
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("DFlash2 Speculators config: {0}")]
+pub struct SpeculatorsDflashError(String);
+
+/// `config` with the layer fields at the root and the drafter's own under `dflash_config`, which is what the readers
+/// of GQA DFlash2 drafters take. Drafters trained with vLLM's Speculators library store the layer fields under
+/// `transformer_layer_config` and the drafter's own at the root, under other names.
+///
+/// Their `aux_hidden_state_layer_ids` name the state before a target layer, and the number of target layers names the
+/// one before the final norm. `target_layer_ids` name the state after a layer, so each is one less.
+pub fn flat_config(config: &serde_json::Value)
+    -> std::result::Result<std::borrow::Cow<'_, serde_json::Value>, SpeculatorsDflashError> {
+    use serde_json::Value;
+    if config["speculators_model_type"] != "dflash2" { return Ok(std::borrow::Cow::Borrowed(config)); }
+    let fail = |why: String| Err(SpeculatorsDflashError(why));
+    let Some(layer) = config["transformer_layer_config"].as_object() else {
+        return fail("transformer_layer_config is missing".into());
+    };
+    let layer_field = |name: &str| layer.get(name).unwrap_or(&Value::Null);
+    if config["target_hidden_size"].as_u64().is_some_and(|hidden| Some(hidden) != layer_field("hidden_size").as_u64()) {
+        return fail(format!("target_hidden_size {} is not the drafter's hidden_size {}", config["target_hidden_size"],
+            layer_field("hidden_size")));
+    }
+    // What the kernels compute, and no other value.
+    for (name, value, only) in [
+        ("sample_from_anchor", &config["sample_from_anchor"], Value::Bool(false)),
+        ("draft_vocab_size", &config["draft_vocab_size"], layer_field("vocab_size").clone()),
+        ("hidden_act", layer_field("hidden_act"), "silu".into()),
+        ("attention_bias", layer_field("attention_bias"), Value::Bool(false)),
+        ("use_sliding_window", layer_field("use_sliding_window"), Value::Bool(true)),
+    ] {
+        if *value != only { return fail(format!("{name} is {value}, and the kernels take only {only}")); }
+    }
+    let Some(non_causal) = config["sliding_window_non_causal"].as_bool() else {
+        return fail("sliding_window_non_causal must be true or false".into());
+    };
+    let Some(taps) = config["aux_hidden_state_layer_ids"].as_array()
+        .and_then(|ids| ids.iter().map(|id| id.as_u64()?.checked_sub(1)).collect::<Option<Vec<_>>>())
+    else {
+        return fail(format!("aux_hidden_state_layer_ids {} must be layer numbers from 1", config["aux_hidden_state_layer_ids"]));
+    };
+    let mut flat = layer.clone();
+    let mut own = serde_json::Map::new();
+    for name in ["block_size", "conv_group_size", "conv_kernel_size", "mask_token_id", "selector_rank", "selector_top_k"] {
+        own.insert(name.into(), config[name].clone());
+    }
+    own.insert("target_layer_ids".into(), taps.into());
+    flat.insert("dflash_config".into(), own.into());
+    flat.insert("is_causal".into(), (!non_causal).into());
+    Ok(std::borrow::Cow::Owned(flat.into()))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MlaDflashConfig {
     pub hidden_stream: crate::draft_representation::DraftHiddenStream,
@@ -1790,6 +1842,60 @@ impl MlaDflashConfig {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `Inferact/GLM-5.4-DFlash2` @ 428b7939, the fields that are read.
+    fn speculators() -> serde_json::Value {
+        json!({"architectures": ["DFlash2DraftModel"], "speculators_model_type": "dflash2",
+            "aux_hidden_state_layer_ids": [82, 88, 94, 100, 106], "block_size": 8, "conv_group_size": 16,
+            "conv_kernel_size": 2, "draft_vocab_size": 154880, "mask_token_id": 154856, "sample_from_anchor": false,
+            "selector_rank": 256, "selector_top_k": 16, "sliding_window_non_causal": true, "target_hidden_size": null,
+            "transformer_layer_config": {"attention_bias": false, "head_dim": 64, "hidden_act": "silu",
+                "hidden_size": 6144, "intermediate_size": 12288, "layer_types": vec!["sliding_attention"; 5],
+                "num_attention_heads": 96, "num_hidden_layers": 5, "num_key_value_heads": 12, "rms_norm_eps": 1e-5,
+                "rope_parameters": {"rope_theta": 8e6, "rope_type": "default"}, "sliding_window": 2048,
+                "use_sliding_window": true, "vocab_size": 154880}})
+    }
+
+    #[test]
+    fn a_speculators_drafter_reads_like_any_other() {
+        use crate::{draft_physical::GlmDflashConfig, draft_representation::draft_geometry};
+        let config = speculators();
+        let read = GlmDflashConfig::from_value(&config).unwrap();
+        // The states before layers 82, 88, 94 and 100, and the one before the final norm of 106 layers.
+        assert_eq!(read.taps, [81, 87, 93, 99, 105]);
+        assert_eq!((read.block, read.drafts(), read.mask_token, read.window), (8, 7, 154856, 2048));
+        assert_eq!((read.hidden, read.intermediate, read.layers, read.heads, read.kv_heads, read.head_dim),
+            (6144, 12288, 5, 96, 12, 64));
+        assert_eq!((read.theta, read.eps, read.causal), (8e6, 1e-5, false));
+        let (geometry, block) = draft_geometry(&config).unwrap();
+        assert_eq!((geometry, block), (read.geometry(), 8));
+        // The same drafter in the flat layout reads the same.
+        let flat = flat_config(&config).unwrap().into_owned();
+        assert!(matches!(flat_config(&flat).unwrap(), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(format!("{:?}", GlmDflashConfig::from_value(&flat).unwrap()), format!("{read:?}"));
+        // Causal blocks are declared by the same flag, whatever the layer types say.
+        let mut causal = config.clone();
+        causal["sliding_window_non_causal"] = false.into();
+        assert!(GlmDflashConfig::from_value(&causal).unwrap().causal);
+    }
+
+    #[test]
+    fn a_speculators_drafter_the_kernels_do_not_compute_is_refused() {
+        for (field, value) in [("sample_from_anchor", json!(true)), ("draft_vocab_size", json!(32000)),
+            ("sliding_window_non_causal", json!(null)), ("aux_hidden_state_layer_ids", json!([0, 8])),
+            ("target_hidden_size", json!(4096)), ("transformer_layer_config", json!(null))] {
+            let mut config = speculators();
+            config[field] = value;
+            let error = flat_config(&config).unwrap_err().to_string();
+            assert!(error.contains(field), "{field}: {error}");
+        }
+        for (field, value) in [("attention_bias", json!(true)), ("hidden_act", json!("gelu")), ("use_sliding_window", json!(false))] {
+            let mut config = speculators();
+            config["transformer_layer_config"][field] = value;
+            let error = flat_config(&config).unwrap_err().to_string();
+            assert!(error.contains(field), "{field}: {error}");
+        }
+    }
 
     #[test]
     fn block_causality_follows_explicit_flags_then_sliding_layers() {
