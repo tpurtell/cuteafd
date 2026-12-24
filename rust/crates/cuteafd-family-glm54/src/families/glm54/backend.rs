@@ -32,13 +32,13 @@ pub trait Media {
 }
 
 /// The rows of a prefill call.
-struct Rowset<'r> {
-    tokens: Vec<u32>,
+pub(super) struct Rowset<'r> {
+    pub(super) tokens: Vec<u32>,
     /// By sequence: its rows in the call, the position of the first one, and its images.
-    parts: Vec<(Range<usize>, usize, Option<&'r RequestMedia>)>,
+    pub(super) parts: Vec<(Range<usize>, usize, Option<&'r RequestMedia>)>,
     /// A single sequence wants the logits of its last rows; of several, each gets its last one.
-    logit_rows: usize,
-    taps: Vec<Rows>,
+    pub(super) logit_rows: usize,
+    pub(super) taps: Vec<Rows>,
 }
 
 /// The part of `wanted` that lies in `unit`, counted from the unit's first row.
@@ -48,7 +48,7 @@ fn within(wanted: Rows, unit: &Range<usize>) -> Option<Rows> {
 }
 
 impl Rowset<'_> {
-    fn job(&self, unit: &Unit, decode: bool) -> Result<Job> {
+    pub(super) fn job(&self, unit: &Unit, decode: bool) -> Result<Job> {
         let mut media = MediaChunk::default();
         for (rows, start, images) in &self.parts {
             let (first, end) = (rows.start.max(unit.rows.start), rows.end.min(unit.rows.end));
