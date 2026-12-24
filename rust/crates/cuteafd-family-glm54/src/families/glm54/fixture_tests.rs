@@ -257,6 +257,13 @@ fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
             }
             let check = |owners| owners::check(owners, solved, &ids);
             check(all.clone()).with_context(|| format!("{gpus} GPUs"))?;
+            if let [group, ..] = &loading[..] {
+                // A load buffer that is still in use when the server is ready isn't passed over.
+                let mut held = solved.clone();
+                held.facts.sequential[0].members[0].lifetime.last = cuteafd_loader_placement::placement::planner::Phase::Ready;
+                let error = format!("{:#}", owners::check(all.clone(), &held, &ids).err().context("nobody notices a load buffer that stays")?);
+                ensure!(error.contains(&group.id), "{error}");
+            }
             if let [a, b] = ids[..] {
                 // Everything is there in its size, but on the wrong card.
                 let error = format!("{:#}", owners::check([engine.owners()?, prefix.planned_owners()].concat(), solved, &[b, a]).err().context("nobody notices swapped cards")?);
