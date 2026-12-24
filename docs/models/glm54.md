@@ -126,7 +126,7 @@ the server.
 | `DECODE_ROWS` | 64, the default |
 | `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. What they gain is not measured yet |
 | `EMBEDDING` | `gpu` |
-| `L2_PREFETCH` | not supported |
+| `L2_PREFETCH` | omit this key. The launcher rejects even `off` |
 | `PREFILL_PACKING` | one card only; two cards run each prompt on its own |
 
 ## Check of a launch

@@ -7284,6 +7284,7 @@ def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, 
     assert "--speculator dflash2" in plan and f"--spark-ranks {sparks}" in plan and f"--rtx {gpus}" in plan
     assert _kv_flag(plan, "--mla-kv-cache") == "fp8" and "--mla-kv-cache" not in serve, "FP8 is the server's own default"
     assert _kv_flag(serve, "--draft-kv-cache") == _kv_flag(plan, "--draft-kv-cache") == "fp8"
+    assert "--l2-prefetch" not in serve and "--l2-prefetch" not in plan
     assert "GLM-5.4-DFlash2" in _kv_flag(serve, "--draft")
     assert "CUTEAFD_EXL3_DECODE=int8" in serve.replace("\\", ""), "the server gets what the plan made of auto"
     assert _kv_flag(serve, "--prefix-point-boundaries") == "2"
@@ -7359,3 +7360,10 @@ def test_glm54_block_records_leave_graphs_and_waves_to_their_defaults(tmp_path, 
 def test_glm54_refuses_what_it_cannot_serve_by_name(tmp_path, keys, message):
     result, serve, _ = _glm54_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=2\n" + keys)
     assert result.returncode != 0 and message in result.stderr and not serve, result.stderr
+
+
+@pytest.mark.parametrize("value", ["off", "auto", "64"])
+def test_glm54_rejects_explicit_l2_prefetch_before_deployment(tmp_path, value):
+    result, serve, plan = _glm54_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=2\nL2_PREFETCH={value}\n")
+    assert result.returncode != 0 and "unused configuration key: L2_PREFETCH" in result.stderr, result.stderr
+    assert not plan and not serve and "cuteafd expertd-native" not in result.stderr
