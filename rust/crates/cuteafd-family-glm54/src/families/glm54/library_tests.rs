@@ -119,7 +119,13 @@ fn every_launch_fits_the_built_library() -> Result<()> {
         let attached = library.programs()?.with_manifest_for_sms(&path, sms)?;
         for (kv, decode_rows) in plain.iter().flat_map(|&kv| [(kv, 64), (kv, 128)]) {
             for gpus in [1, 2] {
-                let resolved = StepPrograms::resolve(&of(kv)?, &manifest, &vec![sms as u32; gpus], decode_rows)?;
+                let resolved = StepPrograms::resolve(&of(kv)?, &manifest, &vec![sms as u32; gpus], decode_rows);
+                if kv.is_bms() && gpus == 2 {
+                    let refusal = format!("{:#}", resolved.err().with_context(|| format!("{kv} on two cards is not refused (#1239)"))?);
+                    ensure!(refusal.contains(&format!("does not run {kv} KV on two RTX cards")), "{refusal}");
+                    continue;
+                }
+                let resolved = resolved?;
                 println!("{kv}, {gpus} x {sms} SMs, {decode_rows} decode rows: {} programs, {} bytes of scratch, splits {:?}",
                     resolved.names.len(), resolved.scratch, resolved.splits);
                 for name in &resolved.names { attached.spec_for_sms(name, sms)?; }

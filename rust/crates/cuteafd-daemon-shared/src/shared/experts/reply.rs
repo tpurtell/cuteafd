@@ -225,7 +225,7 @@ fn admit_producers(requested: cuteafd_core::spark_reply::SparkReplyFormats, kind
 /// Combined replies on the host, for the tests of the programs that write them (a Spark) and add them (the card).
 #[cfg(test)]
 pub(crate) mod host {
-    use crate::shared::fp8_quant::{e4m3, e4m3_value, pow2_scale};
+    use crate::shared::fp8_quant::{e4m3, e4m3_value};
     use cuteafd_core::SparkReplyFormat::{self, Bf16, Fp8, Nvfp4};
 
     const GRID: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -236,16 +236,24 @@ pub(crate) mod host {
         ((bits + 0x7fff + (bits >> 16 & 1)) >> 16) as u16
     }
 
-    fn widen(bits: u16) -> f32 { f32::from_bits(u32::from(bits) << 16) }
+    pub fn widen(bits: u16) -> f32 { f32::from_bits(u32::from(bits) << 16) }
+
+    /// The value of an FP8 reply's scale byte. Zero is 2^-127, not zero.
+    fn scale(code: u8) -> f32 { if code == 0 { f32::from_bits(1 << 22) } else { f32::from_bits(u32::from(code) << 23) } }
+
+    /// The scale byte of a block: the smallest power of two that brings its largest value to 448, and 2^-127 at least.
+    /// Unlike the scale of a weight (`pow2_scale`), it goes below 2^-126, and a block of zeros has byte 0.
+    fn scale_code(amax: f32) -> u8 {
+        assert!(amax.is_finite());
+        (0..=254u8).find(|&code| f64::from(amax) <= 448.0 * f64::from(scale(code))).unwrap()
+    }
 
     /// `rows` of `hidden` values, each rounded to BF16 as `expert_reply_reduce` does.
     pub fn decode(format: SparkReplyFormat, wire: &[u8], hidden: usize) -> Vec<f32> {
         wire.chunks_exact(format.row_bytes(hidden).unwrap()).flat_map(|row| (0..hidden).map(move |at| match format {
             Bf16 => widen(u16::from_le_bytes([row[2 * at], row[2 * at + 1]])),
             Fp8 => {
-                let code = row[hidden + at / 32];
-                let scale = if code == 0 { 2f32.powi(-127) } else { f32::from_bits(u32::from(code) << 23) };
-                widen(bf16(e4m3_value(row[at]) * scale))
+                widen(bf16(e4m3_value(row[at]) * scale(row[hidden + at / 32])))
             }
             Nvfp4 => {
                 let code = row[at / 2] >> (at % 2 * 4) & 15;
@@ -256,15 +264,17 @@ pub(crate) mod host {
         })).collect()
     }
 
-    /// What `format` keeps of `values`, with the scales `expert_reply_quantize` takes.
+    /// The bytes the Sparks' programs write for `values`. A block of zeros is all zero bytes, whatever its signs were.
     pub fn encode(format: SparkReplyFormat, values: &[f32], hidden: usize) -> Vec<u8> {
         let amax = |block: &[f32]| block.iter().fold(0f32, |most, v| most.max(v.abs()));
         values.chunks_exact(hidden).flat_map(|row| match format {
             Bf16 => row.iter().flat_map(|&v| bf16(v).to_le_bytes()).collect::<Vec<u8>>(),
             Fp8 => {
-                let scales: Vec<f32> = row.chunks_exact(32).map(|block| pow2_scale(amax(block))).collect();
-                row.iter().enumerate().map(|(at, &v)| e4m3(v / scales[at / 32]))
-                    .chain(scales.iter().map(|scale| (scale.to_bits() >> 23) as u8)).collect()
+                let values = row.chunks_exact(32).flat_map(|block| {
+                    let most = amax(block);
+                    block.iter().map(move |&v| if most == 0.0 { 0 } else { e4m3(v / scale(scale_code(most))) })
+                });
+                values.chain(row.chunks_exact(32).map(|block| scale_code(amax(block)))).collect()
             }
             Nvfp4 => {
                 let scales: Vec<u8> = row.chunks_exact(16).map(|block| match amax(block) {
@@ -291,6 +301,49 @@ pub(crate) mod host {
         let mut sum = ranks.next().unwrap();
         for rank in ranks { for (sum, v) in sum.iter_mut().zip(rank) { *sum += v; } }
         sum
+    }
+
+    /// Zero and tiny blocks, written out by hand from the programs' source: rows of 32 BF16 values, the bytes a Spark
+    /// sends for them, and the BF16 values the card has to read. What isn't listed is zero.
+    pub fn edges() -> Vec<(SparkReplyFormat, Vec<u16>, Vec<u8>, Vec<u16>)> {
+        let row = |head: &[u16]| [head, &vec![0; 32 - head.len()]].concat();
+        let fp8 = |head: &[u8], scale: u8| [head, &vec![0; 32 - head.len()], &[scale]].concat();
+        // Two values per byte and a scale per 16 values.
+        let nvfp4 = |first: u8, second: u8, scales: [u8; 2]| [&[first][..], &[0; 7], &[second], &[0; 7], &scales].concat();
+        vec![
+            (Fp8, row(&[0x8000, 0, 0x8000]), fp8(&[], 0), row(&[])),
+            // 448 x 2^-127 is the largest block with scale byte 0; then 2^-127, -2^-127, -0, 2^-133 and -2^-133.
+            (Fp8, row(&[0x0460, 0x0040, 0x8040, 0x8000, 0x0001, 0x8001]), fp8(&[0x7e, 0x38, 0xb8, 0x80, 0x08, 0x88], 0),
+                row(&[0x0460, 0x0040, 0x8040, 0x8000, 0x0001, 0x8001])),
+            // The next larger BF16 value needs scale byte 1, and is rounded to 224 x 2^-126.
+            (Fp8, row(&[0x0461, 0x0040, 0x8040, 0x8000, 0x0001]), fp8(&[0x76, 0x30, 0xb0, 0x80, 0x04], 1),
+                row(&[0x0460, 0x0040, 0x8040, 0x8000, 0x0001])),
+            // The smallest BF16 value there is, alone.
+            (Fp8, row(&[0x8001]), fp8(&[0x88], 0), row(&[0x8001])),
+            (Nvfp4, row(&[0x8000, 0, 0x8000]), nvfp4(0, 0, [0, 0]), row(&[])),
+            // 2^-20 and its negative are too small for the smallest scale, 2^-9; 6 x 2^-9 and 2^-9 in the second block aren't.
+            (Nvfp4, [&[0x3580, 0xb580][..], &[0; 14], &[0x3c40, 0x3b00], &[0; 14]].concat(), nvfp4(0x80, 0x27, [1, 1]),
+                [&[0, 0x8000][..], &[0; 14], &[0x3c40, 0x3b00], &[0; 14]].concat()),
+        ]
+    }
+
+    #[test]
+    fn zero_and_tiny_blocks_have_the_bytes_of_the_programs() {
+        use cuteafd_core::reply_ref::ReferenceFormat;
+        for (at, (format, values, wire, read)) in edges().into_iter().enumerate() {
+            let values: Vec<f32> = values.into_iter().map(widen).collect();
+            assert_eq!(encode(format, &values, 32), wire, "{format}, row {at}");
+            assert_eq!(decode(format, &wire, 32).into_iter().map(bf16).collect::<Vec<_>>(), read, "{format}, row {at}");
+            if format == Fp8 {
+                // The server's own codec, for Ergo's partial replies. Its rows have at least 1024 values: the rest are zeros.
+                let long = [&wire[..32], &[0; 992], &wire[32..], &[0; 31]].concat();
+                let (mut record, mut back) = (vec![0xa5; 1056], vec![f32::NAN; 1024]);
+                ReferenceFormat::Fp8.encode(&[values, vec![0.0; 992]].concat(), &mut record);
+                ReferenceFormat::Fp8.decode(&long, &mut back);
+                assert_eq!(record, long, "row {at}");
+                assert_eq!(back.into_iter().map(bf16).collect::<Vec<_>>(), [read, vec![0; 992]].concat(), "row {at}");
+            }
+        }
     }
 
     #[test]

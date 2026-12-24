@@ -32,8 +32,10 @@ pub fn three_bits_in_class_h(expert: usize) -> &'static str {
 /// 12dfcc9d on one RTX card and on 2 and 4 Sparks: at most 0.0123, and at least 0.72 with any [`Mistake`].
 pub const LIMIT: f64 = 0.05;
 
-/// What a compressed decode reply of the Sparks may add to the sum of the BF16 replies, as [`error`] measures it.
-/// Estimates until the first run.
+/// What a compressed decode reply of the Sparks may add to the sum of the BF16 replies, as [`error`] measures it. Measured
+/// with SparkInfer f2bd84d1 on 2 and 4 Sparks: `fp8` adds at most 0.0274, and a reader's mistake at least 0.45; `nvfp4`
+/// adds at most 0.146, and a mistake at least 0.28. A third of the 0.146 comes from values above 2688, where the scale of
+/// `nvfp4` ends.
 pub const FP8_REPLY_LIMIT: f64 = 0.05;
 pub const NVFP4_REPLY_LIMIT: f64 = 0.2;
 
@@ -74,6 +76,15 @@ impl Rows {
                 out.ids.push(expert as u32);
                 out.weights.push((1 + (row + slot * 3) % 8) as f32 / 36.0);
             }
+        }
+        out
+    }
+
+    /// Rows whose sums are zero or tiny, down to the smallest BF16 values: weights of zero, or far below what a model has.
+    pub fn faint() -> Self {
+        let mut out = Self::new(16, 0);
+        for (weights, power) in out.weights.chunks_exact_mut(TOPK).zip([None, Some(118), Some(122), Some(126), Some(130), Some(132), Some(134), Some(138)].into_iter().cycle()) {
+            for weight in weights { *weight = power.map_or(0.0, |power| (f64::from(*weight) * 2f64.powi(-power)) as f32); }
         }
         out
     }
