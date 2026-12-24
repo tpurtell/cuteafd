@@ -925,13 +925,20 @@ FITQ_PROGRAM_FILES = ('v41_exl3.json', 'trellis_lut.bin', 'libcuteafd_exl3.so',
                       'routes/v41_exl3_routes.json', 'routes/libv41_exl3_routes.so')
 
 
-def check_fitq_program_files(package, metadata, layouts):
-    """Every rank has a 16-bit program of each capacity, and every listed program is whole. The checks below ask for
-    the INT8 programs and the codes."""
+# Their experts run in INT8 only (FITQ_SLOT_ONLY_GEOMETRIES of the packager): their packages have no 16-bit program.
+FITQ_INT8_ONLY_GEOMETRIES = ('glm',)
+
+
+def check_fitq_program_files(package, geometry, metadata, layouts):
+    """Every rank has a 16-bit program of each capacity, or for an INT8-only `geometry` every INT8 program, and every
+    listed program is whole. The checks below ask for the other INT8 programs and the codes."""
     listed = {v['directory'] for v in metadata['variants']}
-    missing = [f'{layout}/m{capacity}' for layout in layouts for capacity in EXL3_CAPACITIES
-               if f'{layout}/m{capacity}' not in listed]
-    require(not missing, f'{package}: missing 16-bit FITQ 2.0 programs {missing}')
+    kind, programs = '16-bit', [f'm{capacity}' for capacity in EXL3_CAPACITIES]
+    if geometry in FITQ_INT8_ONLY_GEOMETRIES:
+        kind, programs = 'INT8', [*(f'm{capacity}-a8' for capacity in EXL3_CAPACITIES if capacity > 128),
+                                  *(f'm{capacity}-a8-decode' for capacity in FITQ_ROUTED_A8_DECODE_CAPACITIES)]
+    missing = [f'{layout}/{program}' for layout in layouts for program in programs if f'{layout}/{program}' not in listed]
+    require(not missing, f'{package}: missing {kind} FITQ 2.0 programs {missing}')
     missing = [f"{v['directory']}/{file}" for v in metadata['variants'] for file in FITQ_PROGRAM_FILES
                if f"{v['directory']}/{file}" not in metadata['files']]
     require(not missing, f'{package}: missing FITQ 2.0 program files {missing}')
@@ -1108,7 +1115,7 @@ def check_inventory(root, role, wanted, symbols=None):
                         metadata = read_json(root / 'lib' / package / 'manifest.json')
                         require(metadata.get('fitq_abi') == 1,
                                 f'{package}: FITQ ABI mismatch')
-                        check_fitq_program_files(package, metadata, layouts)
+                        check_fitq_program_files(package, family, metadata, layouts)
                         if 'fitq_packages' in entry:
                             check_fitq_package(package, metadata, entry['fitq_packages'][item], layouts, role)
                         elif item in entry.get('fitq_slot_packages', {}):

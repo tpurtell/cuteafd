@@ -195,6 +195,45 @@ def test_a_fitq_package_needs_every_16_bit_program_and_all_files_of_each_program
                   [variant for variant in variants if variant["directory"] != gone])
 
 
+@pytest.mark.parametrize("role", ("coordinator", "expert"))
+def test_an_int8_only_package_needs_every_int8_program_and_no_16_bit_one(release, tmp_path, role):
+    """GLM-5.4's experts have no 16-bit programs, so the check above would refuse a whole package and pass a partial one."""
+    packager, registry = release.expert_packager(ROOT), release.scopes_module(ROOT)._load_fitq_aot_registry()
+    assert release.FITQ_INT8_ONLY_GEOMETRIES == registry.FITQ_SLOT_ONLY_GEOMETRIES == ("glm",)
+    name, menu = next(iter(registry.fitq_slot_classes("glm").items()))
+    item = f"glm:exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"
+    layout = "rtx-tp1" if role == "coordinator" else "tp1-rank0"
+    exports = packager["slot_exports"]("glm", "spark" if role == "expert" else role, 128, name, release.EXL3_CAPACITIES)
+    programs = [f"m{capacity}-{schedule}" for capacity, schedule, _ in exports]
+    assert len(programs) == 8 and all("-a8" in program for program in programs)
+    entry = dict(name="files", family="files", programs=[], experts=[item], spark_experts=[item], spark_count=1, dual=False,
+                 spark_layouts={item: ["tp1-rank0"]}, context_split=False, audio=False)
+    path = tmp_path / "lib/exl3" / ("exl3-" + item.replace(":exl3-", "-"))
+
+    def check(programs, files=release.FITQ_PROGRAM_FILES, geometry="glm"):
+        variants, records = [], {}
+        for program in programs:
+            variants.append(dict(directory=f"{layout}/{program}", bits=list(menu), codebook="fitq", fitq_abi=1,
+                                 schedule="a8-decode" if program.endswith("decode") else "a8", activations="a8"))
+            for file in files:
+                target = path / layout / program / file
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"x")
+                records[f"{layout}/{program}/{file}"] = dict(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
+        (path / "manifest.json").write_text(json.dumps(dict(
+            schema="cuteafd.exl3-package.v1", role="spark" if role == "expert" else role, codebook="fitq", fitq_abi=1,
+            geometry=geometry, variants=variants, files=records)))
+        release.check_inventory(tmp_path, role, [entry], symbols=set())
+
+    check(programs)
+    for gone in programs:
+        with pytest.raises(ValueError, match=rf"entry files .*missing INT8 FITQ 2.0 programs \['{layout}/{gone}'\]"):
+            check([program for program in programs if program != gone])
+    for gone in release.FITQ_PROGRAM_FILES:
+        with pytest.raises(ValueError, match="entry files .*missing FITQ 2.0 program files .*" + re.escape(gone)):
+            check(programs, [file for file in release.FITQ_PROGRAM_FILES if file != gone])
+
+
 def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):
     changed, wanted = _added(release, *grown[:2])
     package = "qwen4moe:exl3-k45-mul1"

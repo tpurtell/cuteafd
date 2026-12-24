@@ -108,10 +108,10 @@ fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: Dens
     let mut names = validate_package_geometry_bits(programs, k, n, side, width, book, rows, TrellisDType::Bf16)?;
     let fused = names.len() == 4;
     let prefill = precision.prefill.dense().then(|| validate_package_a8(programs, k, n, side, width, book, rows)?
-        .with_context(|| format!("no INT8 prefill program; {}=exact prefills in 16 bits", fitq_prefill::KEY))).transpose()?;
+        .with_context(|| format!("no INT8 prefill program; {}=core:exact prefills the dense core in 16 bits", fitq_prefill::KEY))).transpose()?;
     let decode = precision.decode.dense().then(||
         validate_package_a8_decode_striped(programs, k, n, side, width, book, shape.decode_rows)?
-            .with_context(|| format!("no INT8 decode program; {}=exact decodes in 16 bits", fitq_decode::KEY))).transpose()?;
+            .with_context(|| format!("no INT8 decode program; {}=core:exact,rtx:int8 decodes the dense core in 16 bits", fitq_decode::KEY))).transpose()?;
     let layout = match (&prefill, &decode) {
         (Some(prefill), Some(decode)) => ProjectionScratchLayout::for_a8_prefill_a8_decode(k, n, shape.decode_rows, rows,
             fused, book, width, prefill.scratch, decode.scratch)?,
@@ -193,8 +193,14 @@ impl DenseCore {
                 let stacks = stacks(&staging)?;
                 for stack in stacks.values().collect::<BTreeSet<_>>() {
                     let rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
-                    // Without a stacked program the two matrices run one after the other.
-                    let (Some(bundle), Some(live)) = (package_a8_stack(programs, stack, rows)?, package_a8_stack_live(programs, stack, rows)?) else { continue };
+                    // Without them the two matrices could only run one after the other, and nobody would notice.
+                    let (Some(bundle), Some(live)) = (package_a8_stack(programs, stack, rows)?, package_a8_stack_live(programs, stack, rows)?) else {
+                        for (stem, _) in stacks.iter().filter(|(_, key)| *key == stack) {
+                            refused.insert(format!("{stem} and up_proj"), format!("({} K{} N{:?}): no INT8 decode program for both in one \
+                                launch; {}=core:exact,rtx:int8 decodes the dense core in 16 bits", stack.codebook(), stack.input(), stack.widths(), fitq_decode::KEY));
+                        }
+                        continue;
+                    };
                     scratch.cover_a8_decode_stack(rows, stack.output(), bundle.scratch)?;
                     joined_bytes = joined_bytes.max(shape.decode_rows * stack.output() * 2);
                     out.programs.extend(bundle.programs.into_iter().chain(live.programs));
