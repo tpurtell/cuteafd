@@ -88,6 +88,37 @@
       "config": "examples/configs/v41-flash-1214-exl3-max.config"
     },
     {
+      "name": "hy4-flash-fitq2-export-min",
+      "family": "hy4_flash",
+      "config": "examples/configs/hy4-flash-fitq2-4bpw-min.config"
+    },
+    {
+      "name": "hy4-flash-fitq2-export-max",
+      "family": "hy4_flash",
+      "config": "examples/configs/hy4-flash-fitq2-4bpw-max.config"
+    },
+    {
+      "name": "hy4-flash-fitq2-export-1rtx-1spark",
+      "family": "hy4_flash",
+      "config": "examples/configs/hy4-flash-fitq2-4bpw-1rtx-1spark.config"
+    },
+    {
+      "name": "hy4-flash-fitq2-export-1rtx-2spark",
+      "family": "hy4_flash",
+      "config": "examples/configs/hy4-flash-fitq2-4bpw-1rtx-1spark.config",
+      "set": {
+        "SPARK_COUNT": "2"
+      }
+    },
+    {
+      "name": "hy4-flash-fitq2-export-1rtx-4spark",
+      "family": "hy4_flash",
+      "config": "examples/configs/hy4-flash-fitq2-4bpw-1rtx-1spark.config",
+      "set": {
+        "SPARK_COUNT": "4"
+      }
+    },
+    {
       "name": "v41-flash-1214-export-min",
       "family": "deepseek_v41",
       "config": "examples/configs/v41-flash-1214-min.config"

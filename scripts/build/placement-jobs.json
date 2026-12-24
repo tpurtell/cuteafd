@@ -177,6 +177,22 @@
    ]
   ],
   [
+   "exl3/exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "hy4f",
+    "--bits",
+    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1035,10355,1046",
+    "--capacities",
+    "1,16,80,128,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator",
+    "--codebook",
+    "fitq"
+   ]
+  ],
+  [
    "exl3/exl3-inkling2-k45",
    "package_exl3_aot.py",
    [
