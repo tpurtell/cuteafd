@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 from collections import OrderedDict
+from contextlib import contextmanager
 import copy
 import hashlib
 import json
@@ -1079,6 +1080,326 @@ def test_a_tie_in_a_real_layer(official, snapshot, tmp_path, monkeypatch, one_th
     monkeypatch.setattr(shape_invariant, "fixed_index_topk", last_equal)
     result = fails([0, 1, 5], "both versions break ties in the same wrong order")
     assert all(row["tipped"]["w0"] == [] and row["stable_selection"] is False for row in (result[0], result[1], result[3]))
+
+
+def test_why_a_proof_failed(official, snapshot, tmp_path, monkeypatch, one_thread, capsys):
+    """route_check: a planted near-tie is proven as one, and a clear gap, a wrong layer or other inputs are not."""
+    import torch
+    from families.glm54 import golden, route_check
+    monkeypatch.setattr(golden.model, "check_gate_epsilon", lambda _: None)
+    family = golden.Family(snapshot, "cpu")
+    family.configure()
+    tokens, layer, plain, load = random_tokens(96, 7), 7, route_check.run, golden.Family.load_layer
+    assert family.steps[layer].cycle == 1
+    noise = torch.from_numpy(np.random.default_rng(3).standard_normal((1, 96, 48)).astype("f4"))
+    plan, seen = {"noise": 3e-6}, {}
+
+    def run(family, module, index, hidden, carry, arm, chosen=None):
+        bias = getattr(getattr(module[0].mlp, "gate", None), "e_score_correction_bias", None)
+        lift = plan.get("other_router", 0) if arm == "official" and index == layer else 0
+        if lift:
+            bias[plan["expert"]] += lift
+        output, carry, choices, ids = plain(family, module, index, hidden, carry, arm, chosen)
+        if lift:
+            bias[plan["expert"]] -= lift
+        if index == layer:
+            seen.setdefault(arm, choices.made["experts"])
+        if arm != "ours" and index == layer - 1:
+            output = output * (1 + plan["noise"] * noise)
+        if arm != "ours" and index == layer + 1:
+            output = output * (1 + plan.get("wrong_layer", 0) * noise)
+        if arm != "ours" and index == 3 and plan.get("other_state"):
+            carry = {**carry, "kv3": carry["kv3"] * (1 + plan["other_state"])}
+        return output, carry, choices, ids
+
+    def load_layer(self, index):
+        module = load(self, index)
+        if index == layer and "bias" in plan:
+            module[0].mlp.gate.e_score_correction_bias[plan["expert"]] += plan["bias"]
+        return module
+    monkeypatch.setattr(route_check, "run", run)
+    monkeypatch.setattr(golden.Family, "load_layer", load_layer)
+
+    def result(**changes):
+        plan.update(changes)
+        with torch.inference_mode():
+            *layers, last = route_check.check(golden.Family(snapshot, "cpu"), tokens)
+        for name in changes:
+            if name not in ("expert", "bias"):
+                plan.pop(name)
+        plan.setdefault("noise", 3e-6)
+        return [row["layer"] for row in layers], last["result"]
+    # Move one expert so that the noise decides between it and the last chosen one, in one token.
+    layers, last = result()
+    assert last["first"] is None and not last["verdict"]["proven"]
+    (ours, chosen, _), (theirs, _, _) = seen["ours"], seen["official"]
+    low = ours.masked_fill(~chosen, torch.inf).argmin(-1, keepdim=True)
+    high = ours.masked_fill(chosen, -torch.inf).argmax(-1, keepdim=True)
+    gaps = [(s.gather(1, low) - s.gather(1, high)).double()[:, 0] for s in (ours, theirs)]
+    row = int((gaps[0] - gaps[1]).abs().argmax())
+    assert (gaps[0] - gaps[1])[row].abs() > 1e-6
+    plan["expert"], plan["bias"] = int(high[row]), float(gaps[0][row] + gaps[1][row]) / 2
+    layers, last = result()
+    first = last["first"]
+    assert last["verdict"] == {"proven": True, "rules": dict.fromkeys(last["verdict"]["rules"], True)}, last["verdict"]
+    assert (first["layer"], first["cycle"], [e["row"] for e in first["entries"]]) == (layer, 1, [row])
+    (entry,) = first["entries"]
+    (pair,) = entry["each_pair"]
+    assert 0 < pair["gap"] <= pair["moved_by_input"] < 1e-4 and entry["input_error"] < 1e-5
+    assert entry["first_pass"]["layer"] == 3 and first["state_read"].keys() == {f"topk{family.steps[layer].selector}", "kv3"}
+    assert layers[layer]["official"]["experts"]["tokens"] == layers[layer]["forced"]["experts"]["tokens"] == 1
+    assert layers[layer]["forced_wishes"]["all"] == 1 and layers[layer]["forced_wishes"]["no_close_call"] == 0
+    # The experts are really forced: the free version is off by a whole expert in that token, the forced one is not.
+    assert layers[layer]["official"]["worst_at"] == row and layers[layer]["official"]["worst_token"] > 1e-3
+    assert layers[layer]["forced"]["worst_token"] < 1e-4
+    forced = last["compared_with_ours"]
+    assert forced["forced"]["kl"] < 1e-8 < forced["official"]["kl"]
+
+    def broken(rule, **changes):
+        found = result(**changes)[1]["verdict"]
+        assert not found["proven"] and [k for k, v in found["rules"].items() if not v] == rule, found
+    broken(["forced agrees to the logits"], wrong_layer=.05)
+    broken(["same state read"], other_state=2e-5)
+    broken(["inputs agree", "gap within what the input moved"], noise=3e-5)  # which also moves the scores too far
+    tie = plan.pop("bias")
+    # The official router alone prefers another expert: a clear gap, with inputs that agree.
+    broken(["gap within what the input moved"], other_router=.2)
+    plan["bias"] = tie
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    with pytest.raises(ValueError, match="does not compute in F32"):
+        result()
+
+
+def test_a_tie_in_the_prefix_proof(official, snapshot, tmp_path, monkeypatch, one_thread):
+    """A router tie that rounding tips fails the free check; with our experts it passes, and no fault passes with it."""
+    import torch
+    import layer_major
+    from families.glm54 import forced_routes, golden, replies
+    runner_on_cpu(monkeypatch)
+    monkeypatch.setattr(fidelity_windows, "collect_runtime_platform", lambda: {})
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    windows = tmp_path / "windows.json"
+    windows.write_text(json.dumps(panel([700])))
+    layer, plan, seen, folders = 7, {}, {}, []
+    noise = torch.from_numpy(np.random.default_rng(3).standard_normal((1, 512, 48)).astype("f4"))
+    step_forward, load = golden.model.step_forward, golden.Family.load_layer
+    tiled = [False]
+
+    @contextmanager
+    def geometry(self, inner=golden.Family.geometry):
+        with inner(self):
+            tiled[0] = True
+            try:
+                yield
+            finally:
+                tiled[0] = False
+
+    def step(reference, config, at, module, rotary, hidden, carry):
+        gate = getattr(module[0].mlp, "gate", None)
+        index = at.physical + 4 * bool(at.cycle or at.physical >= 6)
+        lift = plan.get("other_router", 0) if index == layer and not tiled[0] else 0
+        if lift:
+            gate.e_score_correction_bias[plan["expert"]] += lift
+        output, written = step_forward(reference, config, at, module, rotary, hidden, carry)
+        if lift:
+            gate.e_score_correction_bias[plan["expert"]] -= lift
+        if not tiled[0]:
+            strength = {layer - 1: plan.get("noise", 0), layer + 1: plan.get("wrong_layer", 0)}.get(index, 0)
+            output = output * (1 + strength * noise)
+            if index == 11 and plan.get("other_token"):  # the last layer that selects
+                name = f"topk{at.selector}"
+                ids = written[name].clone()
+                missing = next(i for i in range(512) if i not in ids[0, -1])
+                ids[0, -1, 0] = missing
+                written = {**written, name: ids}
+        return output, written
+
+    def load_layer(self, index):
+        module = load(self, index)
+        if index == layer and "bias" in plan:
+            module[0].mlp.gate.e_score_correction_bias[plan["expert"]] += plan["bias"]
+            module[0].mlp.experts.down_proj[plan["expert"]] *= 20  # so that the choice matters in the logits
+        return module
+
+    class Spy(forced_routes.ForcedRoutes):
+        def adapted_short(self, module, index, found, output):
+            if index == layer:
+                seen["ours"], seen["wishes"] = found["choices"].made["experts"], self.wishes.made["experts"]
+            super().adapted_short(module, index, found, output)
+    monkeypatch.setattr(golden.Family, "geometry", geometry)
+    monkeypatch.setattr(golden.Family, "load_layer", load_layer)
+    monkeypatch.setattr(golden.model, "step_forward", step)
+    monkeypatch.setattr(forced_routes, "ForcedRoutes", Spy)
+
+    def proof(run=None, **changes):
+        plan.update(changes)
+        folders.append(tmp_path / f"run{len(folders)}")
+        error = None
+        try:
+            (run or replies.recording(layer_major.run))(
+                SimpleNamespace(snapshot=snapshot, windows=windows, out=folders[-1], prefix_only=True), golden.Family(snapshot, "cpu"))
+        except ValueError as caught:
+            error = str(caught)
+        for name in changes:
+            plan.pop(name)
+        (path,) = folders[-1].glob("prefix-gate-*/official-forward.json")
+        assert (folders[-1] / "qualified-gate.json").exists() is (error is None)
+        assert layer_major.official_check is check
+        return json.loads(path.read_bytes()), error, path.parent
+    check = layer_major.official_check
+    # Without a tie nothing changes: the runner alone writes the same file.
+    plain, error, folder = proof(layer_major.run)
+    assert error is None and plain["passed"] and "free_run" not in plain
+    assert proof()[:2] == (plain, None)
+    plain, error, _ = proof(wrong_layer=.05)
+    assert not plain["passed"] and "forced_routes" not in plain and "official-geometry numerical check failed" in error
+    # Put one token's last two candidates so close that the noise decides between them.
+    plan["noise"] = 3e-6
+    assert proof()[1] is None
+    (ours, chosen, _), (theirs, _, _) = seen["ours"], seen["wishes"]
+    low = ours.masked_fill(~chosen, torch.inf).argmin(-1, keepdim=True)
+    high = ours.masked_fill(chosen, -torch.inf).argmax(-1, keepdim=True)
+    gaps = [(s.gather(1, low) - s.gather(1, high)).double()[:, 0] for s in (ours, theirs)]
+    row = int((gaps[0] - gaps[1]).abs().argmax())
+    plan["expert"], plan["bias"] = int(high[row]), float(gaps[0][row] + gaps[1][row]) / 2
+    free, error, _ = proof(layer_major.run)
+    assert not free["passed"] and "official-geometry numerical check failed" in error  # what #35402 ran into
+    found, error, folder = proof()
+    assert error is None and found["passed"] and found["kl"] < 1e-8 and found["limits"] == free["limits"]
+    routes = {item["layer"]: item["natural_routing"] for item in found["layers"]}
+    assert len(routes) == 13 and [i for i, r in routes.items() if r["selection_flip_tokens"]] == [layer]
+    (flip,) = routes[layer]["flips"]
+    (pair,) = flip["each_pair"]
+    assert flip["row"] == row and flip["proven"] and 0 < pair["gap"] <= pair["moved_by_input"] < 1e-5
+    assert found["forced_routes"]["exchanged"] == 1 and found["forced_routes"]["published_scoring"] == "unforced fixed-M128"
+    (listed,) = found["forced_routes"]["exchanges"]
+    assert listed == {"layer": layer, "token": row, "what": "experts", "proven": True, **pair}
+    assert (pair["ours"], pair["official"]) == (flip["lost"][0][0], flip["gained"][0][0])
+    # Proven or not, only so many.
+    with monkeypatch.context() as patch:
+        patch.setattr(forced_routes, "EXCHANGED", 0)
+        many, error, _ = proof()
+        assert error == "1 exchanged comparisons in the short text, more than 0" and not many["passed"]
+        assert many["forced_routes"]["exchanges"] == [listed]
+    # The free run stands beside it, with its numbers, its verdict and its changed choices.
+    kept = found["free_run"]
+    assert not kept["passed"] and all(kept[k] == free[k] for k in ("kl", "top1", "relative_logit_l2"))
+    assert kept["layers"][layer]["choices"]["experts"]["tokens"] == 1
+    assert json.loads((folder / "official-forward-free.json").read_bytes()) == kept
+    # A fault beside the tie, or a choice no rounding explains.
+    found, error, _ = proof(wrong_layer=.05)
+    assert "official-geometry numerical check failed" in error and not found["passed"]
+    bias = plan.pop("bias")
+    for change in ({"other_router": .2}, {"other_token": True}):
+        found, error, _ = proof(**change)
+        assert "not a proven tie" in error or "numerical check failed" in error, change
+        assert not found["passed"], change
+        flips = [f for item in found["layers"] for f in item.get("natural_routing", {"flips": []})["flips"]]
+        assert flips and not any(f["proven"] for f in flips), change
+        assert {f["what"] for f in flips} == {"experts" if "other_router" in change else "selection"}
+    plan["bias"] = bias
+    plan["noise"] = 3e-5
+    found, error, _ = proof()
+    assert error is not None and not found["passed"]
+
+
+def test_what_counts_as_a_tie():
+    """Every condition of the rule is needed, for every pair by itself."""
+    import torch
+    from families.glm54 import forced_routes
+    state = {"kv32": {"agrees": True}, "topk30": {"agrees": True}}
+    codes = [(code, data) for code in ("ours", "official") for data in ("ours", "official")]
+
+    def judge(gaps, *, state=state, inputs=5e-7, error=2e-6, base=0.25, **changes):
+        """``gaps``: per pair (lost k, gained k + 4) the gap in our code, ours with the other input, and the official ones."""
+        choices = {}
+        for at, key in enumerate(codes):
+            scores = torch.zeros(1, 8, dtype=torch.float64)
+            for k, gap in enumerate(gaps):
+                scores[0, k], scores[0, k + 4] = base + gap[at], base
+            choices[key] = SimpleNamespace(made={changes.get("what", "experts"): (scores, None, None)})
+        mine, theirs = (choices[key, key].made[changes.get("what", "experts")][0][0] for key in ("ours", "official"))
+        entry = {"row": 0, "what": "experts", "pairs": len(gaps), "ours_follows": True, "theirs_follows": True,
+                 "lost_as_gained": True, "largest_score": 7.5,
+                 "score_difference": max(abs(gap[0] - gap[3]) for gap in gaps),
+                 "lost": [[k, mine[k].item(), theirs[k].item()] for k in range(len(gaps))],
+                 "gained": [[k + 4, mine[k + 4].item(), theirs[k + 4].item()] for k in range(len(gaps))], **changes}
+        return forced_routes.proven(forced_routes.gaps_apart(entry, choices, torch.tensor([error])), inputs, state)
+    step = 4.76837158203125e-07
+    # Token 452 in logical layer 60 (#35421): the input moved it by one F32 step; then the same by the other code.
+    assert judge([(0.0, -step, 0.0, -step)]) and judge([(0.0, 0.0, -step, -step)])
+    assert judge([(step, 0.0, 0.0, -step)])  # one step from each
+    good = [(0.0, -step, 0.0, -step)]
+    for change in ({"what": "selection"}, {"pairs": 3}, {"ours_follows": False}, {"theirs_follows": False},
+                   {"lost_as_gained": False}, {"score_difference": 2e-5}, {"error": 2e-5}, {"inputs": 2e-5},
+                   {"state": {**state, "kv32": {"agrees": False}}}):
+        assert not judge(good, **change), change
+    # Review #4582: large movements that cancel out between the two versions.
+    assert not judge([(5e-7, .1, -.1, -5e-7)]) and not judge([(5e-7, -.1, -.1, -5e-7)])
+    assert not judge([(0.0, 2e-5, 2e-5, -step)]) and not judge([(0.0, math.nan, 0.0, -step)])
+    # A gap wider than what either moved it.
+    assert not judge([(8e-7, 1e-7, 1e-7, -6e-7)])
+    # Two exchanges in one token: one that moved a lot does not explain the other, which has a gap of its own.
+    assert judge([good[0], good[0]])
+    alone = (3e-6, 5e-7, 5e-7, -2e-6)
+    assert not judge([(0.0, -5e-6, 0.0, -5e-6), alone]) and not judge([alone]) and judge([(0.0, -5e-6, 0.0, -5e-6)])
+
+
+def test_two_experts_swapped_in_one_token(tmp_path, capsys):
+    """They count as four comparisons in the file, the limit and the output, and as two swapped choices."""
+    from families.glm54 import forced_routes, route_check
+    pairs = [{"ours": a, "official": b, "gap": 5e-7, "moved_by_input": 5e-7, "moved_by_code": 0.0} for a in (1, 2) for b in (3, 4)]
+
+    def judge(tokens):
+        def check(out, _logits, layers, _comparison):
+            result = {"passed": True, "layers": layers}
+            (out / "official-forward.json").write_text(json.dumps(result))
+            return result
+        routes = forced_routes.ForcedRoutes(None)
+        flips = [{"row": row, "what": "experts", "proven": True, "pairs": 2, "each_pair": pairs} for row in range(tokens)]
+        routes.layers, routes.free = [{"layer": 60, "natural_routing": {"passed": True, "flips": flips}}], [{"choices": {}}]
+        routes.exchanged, routes.check = len(flips), check
+        return routes.judge(tmp_path, {}, [{"layer": 60}])["forced_routes"]
+    found = judge(2)
+    assert (found["exchanged"], found["swapped_choices"], len(found["exchanges"])) == (8, 4, 8)
+    assert "comparisons" in found["exchanged_unit"]
+    assert "4 swapped choices, 8 comparisons, all proven ties: True" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="12 exchanged comparisons in the short text, more than 10"):
+        judge(3)
+    # The diagnosis refuses movements that only cancel out, as the proof does.
+    fine = {"input_all_rows": 5e-7, "state_read": {}, "entries": [{
+        "input_error": 1e-6, "ours_follows": True, "theirs_follows": True, "lost_as_gained": True, "each_pair": pairs[:1]}]}
+    passed = {"top1": 1.0, "kl": 0.0, "relative_logit_l2": 0.0}
+    assert route_check.verdict(fine, [], passed)["proven"]
+    fine["entries"][0]["each_pair"] = [{**pairs[0], "moved_by_input": .1, "moved_by_code": .1}]
+    assert not route_check.verdict(fine, [], passed)["proven"]
+
+
+def test_route_check_repeats_the_proof(official, snapshot, tmp_path, monkeypatch, one_thread, capsys):
+    """From a proof's own files it reaches the proof's bits in both versions, over the top-k limit too."""
+    from families.glm54 import golden, route_check
+    runner_on_cpu(monkeypatch)
+    monkeypatch.setattr(golden.model, "verify_snapshot_pins", lambda _: None)
+    monkeypatch.setattr(golden.model, "check_gate_epsilon", lambda _: None)
+    (tmp_path / "windows.json").write_text(json.dumps(panel([700])))
+    common = ["x", "--snapshot", str(snapshot), "--device", "cpu"]
+    monkeypatch.setattr(sys, "argv", [*common, "--windows", str(tmp_path / "windows.json"), "--out", str(tmp_path / "full"),
+                                      "--prefix-only"])
+    golden.main()
+    (proof,) = (p.parent for p in (tmp_path / "full").glob("prefix-gate-*/input.json"))
+    monkeypatch.setattr(sys, "argv", [*common, "--proof", str(proof), "--out", str(tmp_path / "check")])
+    route_check.main()
+    found = json.loads((tmp_path / "check/result.json").read_bytes())
+    assert found["same_bits_as_the_failed_proof"] == {"ours": True, "official": True} and found["tokens"] == 512
+    stored = json.loads((proof / "official-forward.json").read_bytes())
+    assert found["compared_with_ours"]["official"]["kl"] == pytest.approx(stored["kl"], rel=1e-3, abs=1e-15)
+    layers = json.loads((tmp_path / "check/layers.json").read_bytes())["layers"]
+    assert len(layers) == 13 and all("selection" in row["official"] for row in layers if family_selects(row))
+    assert "NOT PROVEN" in capsys.readouterr().out
+
+
+def family_selects(row):
+    return not row["cycle"] and TEXT["indexer_types"][row["physical"]] == "full"
 
 
 def check_taps(family, whole, root, manifest):
