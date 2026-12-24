@@ -74,6 +74,7 @@ impl RoutedBank {
         let RoutedRequest { cards, sparks, rows, decode_rows, .. } = *launch;
         ensure!(matches!(cards, 1 | 2), "GLM-5.4's experts run on 1 or 2 cards, not on {cards}");
         check_sparks(sparks)?;
+        check_buffer_turns(catalog, &LayerPlan::new(&catalog.cfg))?;
         ensure!((1..=rows).contains(&decode_rows), "{decode_rows} decode rows do not fit expert batches of {rows} rows");
         check_request(launch.prefill, launch.decode, decode_rows)?;
         check_codes(fitq2_layer_codes(view)?.into_values().flatten())?;

@@ -2,9 +2,17 @@ use super::*;
 use crate::families::glm54::schedule::{Op, Schedule};
 use crate::shared::prefill_pipeline::{prefill_schedule, Step, Unit};
 use cuteafd_loader_glm54::families::glm54::{routed::{onboard_order, RoutedRequest}, testing, Catalog};
+use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
+use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill::Request};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+fn class(routed: Fitq2RoutedPrograms) -> SlotClass {
+    let Fitq2RoutedPrograms::Slots(slots) = routed else { panic!("GLM-5.4 has slot programs only") };
+    slots.class
+}
 
 struct Package { dir: tempfile::TempDir, view: CheckpointView, catalog: Catalog, plan: LayerPlan }
 
@@ -23,10 +31,11 @@ fn package() -> &'static Package {
 #[test]
 fn cards_hold_a_looped_layer_once_and_bind_the_planned_bytes() -> Result<()> {
     let Package { dir, view, catalog, plan } = package();
-    let programs = testing::write_programs(dir.path(), catalog.routed_programs(view)?, &[1, 2], &[2, 4]);
+    let programs = testing::write_programs(dir.path(), catalog.routed_programs(view)?, &[1, 2], &[]);
     for cards in [1usize, 2] {
         let bank = RoutedBank::open(view, catalog, &RoutedRequest { programs: &programs, cards, sparks: 0, rows: 4096,
             decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
+        write_slot_programs(&bank.card_dir(), GEOMETRY, cards, class(bank.routed), bank.tile_order, PROGRAMS, false, 4096)?;
         let devices: Vec<i32> = (0..cards as i32).collect();
         let check = |layers: &[usize], budget: usize| check_cards(view, &bank, layers, &devices, &vec![budget; cards]);
         let workspace: usize = bank.card_workspace()?.iter().sum();
@@ -136,13 +145,18 @@ fn sparks_are_admitted_with_int8_decode_within_their_budget() -> Result<()> {
     use cuteafd_loader_glm54::families::glm54::routed::spark_executions;
     let Package { view, catalog, .. } = package();
     let build = tempfile::tempdir()?;
-    let programs = testing::write_programs(build.path(), catalog.routed_programs(view)?, &[1], &[]);
+    // This build has the first package's Spark programs, and none for four Sparks.
+    let programs = testing::write_programs(build.path(), catalog.routed_programs(view)?, &[1], &[2]);
     let model = |rows: usize, decode_rows: usize| ModelAdmission::for_clients(GEOMETRY, SparkEndpoint { ring_depth: None,
         capacity: rows as u32, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
         cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, spark_executions(rows, decode_rows, 1)?);
     for sparks in [2usize, 4] {
         let bank = RoutedBank::open(view, catalog, &RoutedRequest { programs: &programs, cards: 1, sparks, rows: 4096,
             decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
+        assert_eq!(bank.sparks_installed, sparks == 2);
+        for rank in (0..sparks).filter(|_| bank.sparks_installed) {
+            write_slot_programs(&bank.spark_dir(rank), GEOMETRY, sparks, class(bank.routed), bank.tile_order, PROGRAMS, true, 4096)?;
+        }
         // The looped layers are on the card, so the Sparks hold two separate ranges.
         let working = SparkWorkingSet { rtx_layers: vec![26, 53], spark_layers: vec![3, 25, 54, 77], spark_ranks: sparks,
             ..Default::default() };
