@@ -44,6 +44,32 @@ fn a_plan_reports_every_device_and_the_host() {
     }
 }
 
+/// The counters of the routes are the shared ones, on the first card and on the host, and only there if they are asked for.
+#[test]
+fn a_plan_has_the_counters_of_the_routes_or_nothing_of_them() {
+    let geometry = cuteafd_core::expert_usage::Geometry { layers: 78, experts: 256, topk: 8, routed_layers: (3..78).collect() };
+    let (table, history) = (geometry.table_bytes().unwrap() as u64, geometry.host_bytes(1).unwrap() as u64);
+    for (gpus, sparks) in [(1, 4), (2, 2)] {
+        // The pool is given, so that the rest of the memory is the same.
+        let report = |expert_usage| plan(gpus, sparks, |options| {
+            let layout = options.layout.as_mut().unwrap();
+            (layout.expert_usage, layout.context_tokens, layout.pool_tokens) = (expert_usage, 262_144, Some(524_288));
+        });
+        let bytes = |report: &PlanReport, group: &str| {
+            let sum = |items: &[cuteafd_core::memory_layout::Item]| items.iter().filter(|item| item.group.contains(group)).map(|item| item.bytes).sum::<u64>();
+            report.memory_layout.as_ref().unwrap().devices.iter().map(|device| sum(&device.items)).chain([sum(&report.host_ledger.as_ref().unwrap().items)]).collect::<Vec<_>>()
+        };
+        let (on, off) = (report(true), report(false));
+        let mut wanted = vec![0; gpus + sparks + 1];
+        assert_eq!(bytes(&off, "expert usage"), wanted);
+        (wanted[0], wanted[gpus + sparks]) = (2 * table, table + history);
+        assert_eq!(bytes(&on, "expert usage"), wanted);
+        // Nothing else moves.
+        assert_eq!(on.solver_placement.as_ref().unwrap().pool_tokens, off.solver_placement.as_ref().unwrap().pool_tokens);
+        assert_eq!(on.solver_placement.as_ref().unwrap().onboard_layers, off.solver_placement.as_ref().unwrap().onboard_layers);
+    }
+}
+
 /// The launcher hands the server this decision in place of `auto`.
 #[test]
 fn a_plan_names_the_activations_of_decode() {

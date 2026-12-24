@@ -30,7 +30,7 @@ use cuteafd_api::openai::media::MediaPreparer;
 use cuteafd_bench::context::{set_resolved_with_default, ResolvedSettings};
 use cuteafd_core::{memory_policy::MemoryPolicy, spark_reply::{self, SparkReplyFormats}, SparkEndpoint, SparkIngress};
 use cuteafd_engine::media::MediaAdmission;
-use cuteafd_ffi::NativeLibrary;
+use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, NativeLibrary};
 use cuteafd_loader_glm54::{families::glm54::{
     admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, draft::{DraftHome, DraftRequest}, launch::{self, LaunchRequest}, placement::{Admitted, Draft, Glm54Inputs},
     programs::Purpose, routed, Catalog, Launch}, plan::ID};
@@ -96,7 +96,8 @@ impl Planned {
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, draft, vision: args.media.vision,
             vision_replicas: args.media.vision_replicas, media_cache_bytes: args.media.media_cache_bytes, host: machine.host,
             host_cache_bytes: args.host_cache_bytes(), prefix_entries: args.prefix.prefix_cache_entries as u64,
-            prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs, expert_usage: false,
+            prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs,
+            expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
             resident_weight_limit: Some(budget::resident_weight_limit()) })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let admitted = admission::admit(&launch, &inputs, onboard, replies).map_err(|error| match error.downcast::<TooSmall>() {
@@ -140,6 +141,12 @@ impl Planned {
     /// The engine as planned, on `devices`. Loads the dense weights.
     pub fn engine<'a>(&self, programs: &'a cuteafd_ffi::programs::Programs<'a>, devices: &[Device<'a>]) -> Result<Engine<'a>> {
         Engine::open(programs, devices, &self.launch, self.pages()?, self.taps())
+    }
+
+    /// The counters of the routes, if the plan has room for them. Card 0 routes for both.
+    pub fn usage<'a>(&self, args: &EngineArgs, library: &'a NativeLibrary) -> Result<Option<ExpertUsage<'a>>> {
+        self.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(library, geometry, &[UsageDevice { logical: 0, cuda: args.device }],
+            args.expert_usage_reader.clone())).transpose()
     }
 
     /// Says what this launch runs, and records it for the server's reports.
@@ -271,6 +278,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let link = remote.then(|| planned.link(args, &library, devices[0])).transpose()?;
     let sizes = planned.sizes()?;
     let mut host = Host::new(&programs, &engine, &planned.launch.dense.cards[0], sizes.prefill.logit_rows, mounted, link)?;
+    host.usage = planned.usage(args, &library)?;
     if let Some(draft) = &planned.inputs.draft {
         let drafter = Drafter::start(&library, &programs, &draft.drafter, &engine, &host, |load| push::load_alone(&draft.drafter.snapshot, &devices, load))?;
         host.drafter = Some(drafter);

@@ -2,6 +2,7 @@
 //! The kernels run at their real widths; the experts are a stand-in that both sides compute.
 use super::{
     engine::{poison, Engine, Frame, ExpertCall, Part, Plan, StepHost},
+    host::count_routes,
     memory::row_bytes,
     prefix::{Placement, Prefix},
     schedule::{Buf, Op},
@@ -11,8 +12,8 @@ use super::{
 };
 use crate::shared::{memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena, TEST}, prefix::view, vision::still};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, test_support::CudaStreamGate, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_core::{expert_usage::{Geometry, Reader}, memory_layout::ArenaTag, MlaKvLayout as Kv};
+use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice, UsagePhase, UsageStorage}, native_library_lifetime_fixture::Fixture, programs::Programs, test_support::CudaStreamGate, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, routed, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
@@ -108,6 +109,8 @@ struct Host<'e, 'a> {
     logits: Vec<u8>,
     /// Two cards: the first boundary at which they have another residual stream.
     differs: Option<String>,
+    /// The server's counters, and the phase they count.
+    usage: Option<(&'e ExpertUsage<'a>, UsagePhase)>,
 }
 
 /// Both cards have the same bits in the first `rows` rows of `buf`; or how many values differ, by how much, and where.
@@ -164,7 +167,9 @@ impl StepHost for Host<'_, '_> {
         lead.weights.embedding()?.embed(&self.tokens, lead.wave_buffer(wave, "ids")?, 1, hidden, stream)?;
         still::inject(&lead.stream, &self.media, lead.wave_buffer(wave, "delta")?, lead.wave_buffer(wave, "select")?, hidden, rows, self.engine.cfg.hidden)
     }
-    fn send(&mut self, _: ExpertCall, _: *mut c_void) -> Result<()> { Ok(()) }
+    fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
+        self.usage.filter(|_| call.gpu == 0).map_or(Ok(()), |(usage, phase)| count_routes(usage, &call, phase, stream))
+    }
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
         let cfg = &self.engine.cfg;
         let (h, k, rows) = (cfg.hidden, cfg.topk, call.rows);
@@ -382,9 +387,11 @@ struct Model<'a> {
     layers: usize,
     /// In a rehearsal with two cards: the stand-in has a list of their exchanges, which a long test would fill.
     exchanges: Option<(&'a Fixture, &'a NativeLibrary)>,
+    /// The server's counters, and what they have to be by phase, physical layer and expert. After the engine, which drains.
+    usage: Option<(ExpertUsage<'a>, Vec<u64>)>,
 }
 
-impl Model<'_> {
+impl<'a> Model<'a> {
     /// The comparison of two cards after every step notices one changed value on card 1.
     fn sees_another_value(&self) -> Result<()> {
         let gpu = &self.engine.gpus[1];
@@ -420,7 +427,8 @@ impl Model<'_> {
         let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans)? };
         let wave = if prefill { frame_wave() } else { 0 };
         let new = || Ok::<_, anyhow::Error>(Host { engine, wave, tokens: tokens.clone(), media: prompt.features(start..start + keep), states: BTreeMap::new(),
-            routes: BTreeMap::new(), logits: Vec::new(), differs: None });
+            routes: BTreeMap::new(), logits: Vec::new(), differs: None,
+            usage: self.usage.as_ref().map(|(usage, _)| (usage, if prefill { UsagePhase::Prefill } else { UsagePhase::Decode })) });
         let mut host = new()?;
         engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut host)?;
         if engine.gpus.len() == 2 {
@@ -433,7 +441,40 @@ impl Model<'_> {
             }
         }
         for &(slot, start, _, keep) in parts { self.window.commit(slot, start + keep)?; }
-        Ok((host.states, host.logits))
+        let Host { states, logits, routes, .. } = host;
+        if let Some((_, wanted)) = &mut self.usage {
+            let cfg = &engine.cfg;
+            for (logical, ids) in routes {
+                let layer = usize::from(!prefill) * cfg.layers + engine.lists.decode.layers[logical].physical;
+                for id in ids { wanted[layer * cfg.experts + id as usize] += 1; }
+            }
+        }
+        Ok((states, logits))
+    }
+
+    /// Counts the routes from now on, as the server does.
+    fn count(&mut self, library: &'a NativeLibrary) -> Result<()> {
+        let cfg = &self.engine.cfg;
+        let geometry = Geometry { layers: cfg.layers, experts: cfg.experts, topk: cfg.topk, routed_layers: (0..cfg.layers).filter(|&layer| cfg.is_moe(layer)).collect() };
+        let usage = ExpertUsage::new(library, geometry, &[UsageDevice { logical: 0, cuda: self.engine.lead().stream.device.id }], Reader::default())?;
+        self.usage = Some((usage, vec![0; 2 * cfg.layers * cfg.experts]));
+        Ok(())
+    }
+
+    /// The counters hold what the router chose.
+    fn counted(&self) -> Result<()> {
+        let (usage, wanted) = self.usage.as_ref().context("nothing counts")?;
+        let UsageStorage::Device(buffer) = usage.allocation_receipts()[0].storage else { anyhow::bail!("the counters are on the host") };
+        let mut found = vec![0; buffer.bytes];
+        self.engine.lead().stream.copy_d2h(&mut found, buffer)?;
+        let found = found.chunks_exact(8).map(|word| u64::from_ne_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
+        let used = wanted.iter().filter(|&&count| count > 0).count();
+        println!("{} routes to {used} pairs of phase, layer and expert", wanted.iter().sum::<u64>());
+        // A stand-in for the card always chooses the same expert.
+        ensure!(rehearsal() || used > 1000, "the routes are all alike");
+        let wrong = found.iter().zip(wanted).filter(|(found, wanted)| found != wanted).count();
+        ensure!(wrong == 0, "{wrong} of {} counters are wrong", wanted.len());
+        Ok(())
     }
 
     /// The prompt in units and its last 64 rows as decode steps of three kinds, which must all give the same bits: one row a
@@ -840,7 +881,7 @@ impl Model<'_> {
         }
         let list = engine.list(&frame);
         let mut host = Host { engine, wave: frame_wave(), tokens: tokens.to_vec(), media: prompt.features(rows.clone()), states: BTreeMap::new(), routes: BTreeMap::new(),
-            logits: Vec::new(), differs: None };
+            logits: Vec::new(), differs: None, usage: None };
         engine.run(&frame, list.entry.clone(), &mut host)?;
         let hidden = engine.cfg.hidden;
         // A blend comes at the start of the layer after it, so such a layer takes the state before the blend.
@@ -952,6 +993,7 @@ fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrar
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;
     fixture.configure_device_flags(&library, 0)?;
     fixture.peer_ordering_model(&library)?;
+    fixture.immediate_copies(&library)?;
     fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
     fixture.accept_program_launches(&library)?;
     Ok((Some(fixture), library))
@@ -1031,7 +1073,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, view)?;
             let engine = engine(&devices[..*gpus], &programs, &manifest, &catalog, view, core, &shape(*gpus), precision)?;
             let window = engine.window_pool(4)?;
-            let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)) };
+            let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)), usage: None };
             let run = model.whole(&prompt)?;
             if *gpus == 2 { model.sees_another_value()?; }
             model.whole_as_graphs(&run, &prompt)?;
@@ -1076,6 +1118,23 @@ fn graphs_follow_the_page_table() -> Result<()> {
     on_cards(1, &[Kv::Fp8, Kv::Bf16], |model, prompt| model.graphs_follow_the_page_table(&prompt.repeated(4400)))
 }
 
+/// The server's counters of the routes hold what the router of a card chose for every row of both passes: in units, in decode
+/// steps of any size and with rejected drafts, then with decode steps as graphs.
+#[test]
+#[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
+fn the_counters_hold_the_routes_of_a_card() -> Result<()> {
+    on_cards(1, &[Kv::Fp8], |model, prompt| {
+        model.count(model.engine.lead().stream.device.library)?;
+        for graphs in [false, true] {
+            if graphs { model.record_graphs()?; }
+            model.prefilled(1, 1000, prompt)?;
+            model.rest(1, 1000, prompt, false)?;
+            model.counted()?;
+        }
+        Ok(())
+    })
+}
+
 /// The small model with the 6-bit core, once with each of `formats`, and a request with snapshots at rows 1,000 and 2,100.
 fn on_cards(gpus: usize, formats: &[Kv], run: impl Fn(&mut Model<'_>, &Prompt) -> Result<()>) -> Result<()> {
     let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
@@ -1098,7 +1157,7 @@ fn on_cards(gpus: usize, formats: &[Kv], run: impl Fn(&mut Model<'_>, &Prompt) -
         let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, &view)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &view, &core, &shape, precision)?;
         let window = engine.window_pool(4)?;
-        let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)) };
+        let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: fixture.as_ref().map(|fixture| (fixture, &library)), usage: None };
         run(&mut model, &prompt).with_context(|| format!("{kv} KV"))?;
         model.finish()?;
         println!("  {:.0?}", started.elapsed());
@@ -1215,7 +1274,7 @@ const SHIFTED: &str = "window-shifted-by-one-without-the-row-itself";
 fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
     let window = engine.window_pool(4)?;
-    let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: None };
+    let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window, exchanges: None, usage: None };
     assert_eq!(model.layers, 13);
 
     let mut check = Check::open(folder, saved)?;

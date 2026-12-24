@@ -2541,7 +2541,7 @@ case "$(get EXPERT_USAGE on)" in
   on|off) ;;
   *) release_die "EXPERT_USAGE must be on or off" ;;
 esac
-if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 ]]; then
+if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $family == glm54 ]]; then
   case "$(get EXPERT_USAGE on)" in
     on) family_args+=(--expert-usage) ;;
     off) family_args+=(--expert-usage=false) ;;
@@ -3560,7 +3560,7 @@ audio_encoder_hash=""
     fi
   done
   plan_draft_args+=(--host-cache-bytes "$plan_host_cache")
-  if [[ "$family" != ernie55_flash && "$family" != glm54 ]]; then
+  if [[ "$family" != ernie55_flash ]]; then
     case "$(get EXPERT_USAGE on)" in
       on) plan_draft_args+=(--expert-usage) ;;
       off) plan_draft_args+=(--expert-usage=false) ;;

@@ -66,7 +66,7 @@ impl Rowset<'_> {
             true => within(Rows { first: self.tokens.len() - self.logit_rows, rows: self.logit_rows, to: 0 }, &unit.rows).into_iter().collect(),
             false => unit.segments.iter().enumerate().map(|(to, segment)| Rows { first: segment.rows.end - 1, rows: 1, to }).collect(),
         };
-        Ok(Job { decode, tokens: self.tokens[unit.rows.clone()].to_vec(), media, heads, sent: None,
+        Ok(Job { decode, warm_up: false, tokens: self.tokens[unit.rows.clone()].to_vec(), media, heads, sent: None,
             taps: self.taps.iter().filter_map(|&tap| within(tap, &unit.rows)).collect(),
             origins: unit.reply_origins()?.map(Arc::new) })
     }
@@ -312,6 +312,7 @@ impl<'a, M> Backend<'a, M> {
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
             let list = &self.engine.lists.decode;
             let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
+            job.warm_up = check;
             if let Some(pair) = host.pair() { pair.begin_checks(&[rows], check)?; }
             let frame = self.engine.begin_decode(&self.window.borrow(), &spans)?;
             self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
