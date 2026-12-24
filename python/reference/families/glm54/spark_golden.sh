@@ -12,8 +12,12 @@
 #   pilot     times the first 8 logical layers (3 dense, 5 MoE); golden with the same OUT continues after them
 #   cross-check the pilot's layers through transformers' own untiled code, --taps texts only, into OUT-official,
 #             and their difference from the pilot's values
+#   check-layers single layers on the same inputs, looped ones included: tiles against the untiled code, planted
+#             mistakes, bits that must not change, and the reply sizes of the pilot's layers; into OUT-layers
 #   loop-probe the first looped layer in both passes, into OUT-loop-probe; after a pilot, the full run's estimate
-#   golden    prefix qualification, then the panel
+#   layers    the panel's layers and their reply sizes (replies.py), without the prefix qualification; continues a pilot
+#   prefix    the prefix qualification alone; it cannot be resumed
+#   golden    prefix qualification if it is still missing, then the panel
 #
 # --source holds transformers-253bd4a7 (the pinned PR checkout) and hub2-<arch> (its huggingface-hub).
 set -euo pipefail
@@ -83,8 +87,15 @@ case "$MODE" in
       python3 "$p" subset /windows.json /tmp/subset.json ${taps//,/ }
       "$@" --windows /tmp/subset.json --out "$o-official"
       python3 "$p" compare "$snap" "$o" "$o-official"' _ "$P" "$O" "$SNAP" "$TAPS" "${CMD[@]}") ;;
+  check-layers)
+    panel
+    O="/out/$(basename "$OUT")"
+    CMD=(python3 python/reference/families/glm54/check_layers.py --snapshot "$SNAP" --windows /windows.json --pilot "$O"
+      --out "$O-layers" --gpu-memory-gib 76) ;;
   loop-probe) TAPS=""; panel --loop-probe ;;
-  golden) panel ;;
+  layers|prefix|golden)
+    GOLDEN[1]=python/reference/families/glm54/replies.py
+    case "$MODE" in layers) panel --pilot-layers 106 ;; prefix) panel --prefix-only ;; golden) panel ;; esac ;;
   *) echo "unknown mode: $MODE" >&2; exit 2 ;;
 esac
 if (( DRY )); then printf '%q ' "${ARGS[@]}" "$IMAGE" "${CMD[@]}"; echo; exit 0; fi

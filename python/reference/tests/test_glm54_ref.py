@@ -13,6 +13,7 @@ model tests skip; with the variable set a wrong source fails.
 from __future__ import annotations
 
 import ast
+from collections import OrderedDict
 import copy
 import hashlib
 import json
@@ -715,6 +716,164 @@ def test_pilot_and_loop_probe(official, snapshot, tmp_path, monkeypatch, capsys)
     assert sorted(set(ran)) == [4, 5]
     # The calculated peak of the state is the most the runner ever has on disk.
     assert pilot.state_peak(family, [300, 90]) >= sum(family.state_bytes(n) for n in (300, 90)) / 2
+
+
+def runner_on_cpu(monkeypatch):
+    import layer_major
+    monkeypatch.setattr(layer_major, "verify_snapshot", lambda manifest, path: {"snapshot_revision": Path(path).name})
+    monkeypatch.setattr(layer_major, "HEADROOM", 0)
+    monkeypatch.setattr(layer_major, "DEVICE", "cpu")
+
+
+def test_reply_sizes(family, snapshot, tmp_path, monkeypatch):
+    """The recorder changes no bit, and finds what the official experts give with one slice of the inner width."""
+    import torch
+    import layer_major
+    from families.glm54 import replies
+    runner_on_cpu(monkeypatch)
+    monkeypatch.setattr(replies, "SAMPLE", 1)
+    monkeypatch.setattr(replies, "LIMIT", 0.05)
+    (tmp_path / "windows.json").write_text(json.dumps(panel([300, 90])))
+    forward, wanted = family.forward, {}
+
+    def slices_of(experts, args):
+        width = experts.down_proj.shape[-1]
+        for sparks in (1, 2, 4):
+            for rank in range(sparks):
+                part = copy.copy(experts)
+                part._forward_pre_hooks, part._forward_hooks = OrderedDict(), OrderedDict()
+                down = torch.zeros_like(experts.down_proj)
+                at = slice(rank * width // sparks, (rank + 1) * width // sparks)
+                down[..., at] = experts.down_proj[..., at]
+                part._parameters = {**experts._parameters, "down_proj": torch.nn.Parameter(down, requires_grad=False)}
+                wanted.setdefault((current[0], sparks, rank), []).append(part(*args))
+    current = []
+
+    def watched(module, index, hidden, carry):
+        current[:] = [index]
+        experts = getattr(module[0].mlp, "experts", None)
+        handle = experts.register_forward_pre_hook(slices_of) if experts is not None else None
+        try:
+            return forward(module, index, hidden, carry)
+        finally:
+            if handle is not None:
+                handle.remove()
+    states = []
+    for name, run in (("plain", layer_major.run), ("recorded", replies.recording(layer_major.run))):
+        if name == "recorded":
+            family.forward = watched
+        run(SimpleNamespace(snapshot=snapshot, windows=tmp_path / "windows.json", out=tmp_path / name, pilot_layers=13), family)
+        states.append(json.loads((tmp_path / f"{name}-layer-state/latest.json").read_bytes())["windows"])
+    assert states[0] == states[1] and not (tmp_path / "plain/replies").exists()  # with every tensor's SHA-256
+    files = sorted((tmp_path / "recorded/replies").iterdir())
+    assert [path.name for path in files] == [f"layer{i:03d}.json" for i in range(1, 13)]
+    shares = []
+    for path in files:
+        found = json.loads(path.read_bytes())
+        assert (found["texts"], found["rows"]) == (2, 390) and found["physical"] == family.steps[found["logical"]].physical
+        for sparks in (1, 2, 4):
+            for rank, row in enumerate(found["sparks"][str(sparks)]):
+                size = torch.cat(wanted[found["logical"], sparks, rank]).abs()
+                assert row["max"] == pytest.approx(size.max().item(), rel=1e-5)
+                assert row["share_above"] == pytest.approx((size > 0.05).double().mean().item(), abs=2 / size.numel())
+                over = (size > 0.05).any(-1).double().mean().item()
+                assert row["share_of_rows_above"] == pytest.approx(over, abs=1 / 390)
+                ascending = size.flatten().sort().values
+                assert row["p999"] == pytest.approx(ascending[math.ceil(0.999 * len(ascending)) - 1].item(), rel=5e-3)
+                shares.append(row["share_above"])
+    assert 0 < min(shares) < max(shares) < 1
+    # The texts of the prefix check are left out.
+    seen = []
+    probe = SimpleNamespace(out=tmp_path / "probe", _prefix_probe=True)
+    replies.recording(lambda a, f: seen.append(f.observe(None, 3)))(probe, family)
+    assert seen[0].__enter__() is None and not (tmp_path / "probe").exists()
+
+
+def test_single_layers(official, snapshot, tmp_path, monkeypatch, one_thread):
+    """The check before the long run passes on the tiny model, and not with a changed value or a wrong tile."""
+    from families.glm54 import check_layers, golden, replies
+    runner_on_cpu(monkeypatch)
+    monkeypatch.setattr(golden.model, "verify_snapshot_pins", lambda _: None)
+    monkeypatch.setattr(golden.model, "check_gate_epsilon", lambda _: None)
+    monkeypatch.setattr(check_layers, "CUTS", ((64, 96), (192, None)))  # multiples of 32 for the CPU
+    (tmp_path / "windows.json").write_text(json.dumps(panel([320, 96])))
+    common = ["x", "--snapshot", str(snapshot), "--windows", str(tmp_path / "windows.json"), "--device", "cpu"]
+    pilot = tmp_path / "golden"
+    monkeypatch.setattr(sys, "argv", [*common, "--out", str(pilot), "--taps", "w0", "w1", "--pilot-layers", "2"])
+    golden.main()
+    monkeypatch.setattr(sys, "argv", [*common, "--pilot", str(pilot), "--out", str(tmp_path / "layers")])
+    check_layers.main()
+    rows = json.loads((tmp_path / "layers/layers.json").read_bytes())["layers"]
+    assert [row["logical"] for row in rows] == [0, 1, 2, 5, 6, 9] and all(row["passed"] for row in rows)
+    assert [sorted(row["mistakes"]) for row in rows[-3:]] == [
+        ["blend left out", "every row sees the next one"], ["selection lacks the row before", "window one row too short"],
+        ["blend left out", "selection lacks the row before", "window one row too short"]]
+    assert all(row["same_bits_as_the_pilot"] for row in rows[:2])
+    assert sorted(p.name for p in (tmp_path / "layers").glob("layer0*")) == [f"layer{i:03d}.json" for i in (1, 2, 5, 6, 9)]
+
+    def fails(which, reason):
+        with pytest.raises(SystemExit, match="NOT PASSED"):
+            check_layers.main()
+        result = json.loads((tmp_path / "layers/layers.json").read_bytes())["layers"]
+        assert [row["logical"] for row in result if not row["passed"]] == which, reason
+        return result
+    path = pilot / "taps/w0/layer001.hidden.bin"
+    kept = path.read_bytes()
+    values = np.frombuffer(kept, "<f4").copy()
+    values[-1] = np.nextafter(values[-1], np.inf)
+    path.write_bytes(values.tobytes())
+    fails([1], "a value of the pilot differs in its last bit")
+    path.write_bytes(kept)
+    # Tiles that depend on the text's length, and a recorder that changes the result.
+    with monkeypatch.context() as patch:
+        forward = golden.model.step_forward
+
+        def step(*args):
+            return forward(*args[:-2], args[-2] * (1 + 1e-6 * (args[-2].shape[1] == 96)), args[-1])
+        patch.setattr(golden.model, "step_forward", step)
+        result = fails([0, 1, 2, 5, 6, 9], "a longer text changes earlier rows")
+        assert not any(row["same_bits_as_a_longer_text"] for row in result)
+    with monkeypatch.context() as patch:
+        end = replies.Replies.end
+        patch.setattr(replies.Replies, "end", lambda self, e, a, whole: (end(self, e, a, whole), whole.mul_(1 + 1e-6))[0])
+        result = fails([1, 2, 5, 6, 9], "the recorder changes the output")
+        assert not any(row["same_bits_beside_the_recorder"] for row in result[1:])
+    with monkeypatch.context() as patch:
+        tiles = golden.model.causal_tiles
+        patch.setattr(golden.model, "causal_tiles", lambda official: tiles(
+            lambda *args, **options: (official(*args, **options)[0] * 1.01, None)))
+        result = fails([0, 1, 2, 5, 6, 9], "tiles that compute something else")
+        assert all(row["same_bits_as_a_longer_text"] and row["tiled"]["w0"][0] > 1e-4 for row in result)
+    with monkeypatch.context() as patch:
+        patch.setattr(check_layers, "gate_left_out", lambda _: ("nothing", golden.model, "damp_blend", golden.model.damp_blend))
+        fails([5, 9], "a planted mistake that does not show")
+
+
+def test_tipped_choices():
+    """Two forwards that rank two experts the other way round, and select one other position."""
+    torch = pytest.importorskip("torch")
+    from families.glm54 import check_layers
+
+    class Gate(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.e_score_correction_bias = torch.zeros(4)
+
+        def forward(self, logits):
+            return logits, None, logits.topk(2, dim=-1).indices
+    gate = Gate()
+    module = [SimpleNamespace(mlp=SimpleNamespace(gate=gate))]
+    logits = torch.tensor([[3.0, 2, 1, 0], [3, 1, 1.00001, 0], [0, 1, 2, 3]])
+    with check_layers.Choices(module) as a:
+        gate(logits)
+    with check_layers.Choices(module) as b:
+        gate(logits + torch.tensor([[0.0] * 4, [0, 2e-5, 0, 0], [0] * 4]))
+    mine, theirs = torch.tensor([[[0, 0], [0, 1], [0, 1]]]), torch.tensor([[[0, 2], [0, 1], [0, 2]]])
+    rows, tipped = a.tipped(b, mine, theirs)
+    assert rows.tolist() == [False, True, True] and tipped["selection"] == [{"row": 2, "positions": 1}]
+    (expert,) = tipped["experts"]
+    assert expert["row"] == 1 and 0 < expert["margin"] < expert["score_difference"] < 1e-5
+    assert not gate._forward_hooks
 
 
 def check_taps(family, whole, root, manifest):
