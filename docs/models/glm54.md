@@ -2,9 +2,9 @@
 
 `zai-org/GLM-5.4` (`model_type` `glm_loop`, family `glm54`, `cuteafd serve-glm54`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-24: not served on hardware yet.** Launch planning, the start and the engine's bookkeeping are tested
-without a card. The kernels have card tests, and the engine has been compared with the reference on one RTX PRO 6000
-with a small model of random weights. No package of the full model exists yet, so there are no speed or quality
+**Status, 2026-12-24: started and answered on hardware, but only with a package whose weights are all zero.** That shows
+loading, memory and connections, not right answers. The engine has been compared with the reference on one RTX PRO 6000
+with a small model of random weights. No package with the real weights exists yet, so there are no speed or quality
 numbers. [What has run on hardware](#what-has-run-on-hardware) says exactly how far each part is.
 
 ## The model
@@ -67,6 +67,12 @@ is refused.
   the last two messages (`PREFIX_POINT_BOUNDARIES=2`, the default of `run.sh`). The first of those two is the end of a
   shared system prompt, so another question behind it doesn't compute it again.
 - A snapshot takes 3.5 MB on one card with FP8 KV. `PREFIX_CACHE_MARK_MIB` limits those on the cards.
+- The host cache is on: `HOST_CACHE_BYTES=auto` takes a quarter of the host's memory, or of the container's limit, and at
+  most 32 GiB. The smallest size is 512 MiB, and `0` turns it off; then snapshots stay on the cards only. With it, every
+  stored conversation gets the window of the second pass from there, also if all its pages are still on the card.
+- With one card, four Sparks, 4 bits and images, the coordinator needs this much host memory by its plan, beside the 8 GiB
+  that stay free: 13.6 GiB in a container of 40 GiB, where `auto` is 10 GiB and holds three conversations of 50,000
+  tokens; 36.8 GiB with `HOST_CACHE_BYTES=32GiB`, which fits a container of 64 GiB. No server has started with 64 yet.
 
 ## Drafter
 
@@ -79,7 +85,7 @@ used, and `TP2_DFLASH=on` is refused.
 | Setting | Limit |
 | --- | --- |
 | `DECODE_ROWS` | 64, the default |
-| `DECODE_GRAPHS` | `off`: there are none yet |
+| `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. What they gain is not measured yet |
 | `EMBEDDING` | `gpu` |
 | `EXPERT_USAGE`, `L2_PREFETCH` | not supported |
 | `PREFILL_PACKING` | one card only; two cards run each prompt on its own |
@@ -106,5 +112,10 @@ As of 2026-12-24:
 | Engine against the reference, small model, BF16 matrices and stand-in experts | one RTX PRO 6000 |
 | Decode attention on an RTX 5090 (170 SMs, 24 programs of its own) | never |
 | Core in 16 bits | 36 of its programs never |
-| Two RTX cards, compressed replies of the Sparks | not yet |
-| The server with a package of the full model | not yet |
+| Small model going on from a snapshot on the cards, decode steps as CUDA graphs, FP8 and BF16 KV | one and two RTX PRO 6000: the same bits as without |
+| Small model going on from the host cache | one and two RTX PRO 6000: the same bits, and missing parts are noticed. One card in every KV format, two cards in `fp8` and `i4:i8` |
+| Compressed replies of the Sparks | not yet |
+| The server on one RTX PRO 6000 and two Sparks, 3-bit package of the full size, all weights zero, images off | loads, answers prompts of up to 12,013 tokens and four requests at once; every device within 0.7 GiB of its plan |
+| The server on one RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, 40 GiB container with 10 GiB of host cache | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from the host cache; the card within 0.1 GiB of its plan, the Sparks within 0.6 GiB by their free memory |
+| The server on two cards | not yet |
+| The server with the real weights | not yet |

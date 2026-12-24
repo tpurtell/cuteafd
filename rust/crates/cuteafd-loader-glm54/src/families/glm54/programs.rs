@@ -9,6 +9,10 @@ use cuteafd_core::coordinator_programs::select_card_plans;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A decode step runs in a row bucket, eagerly or in a graph: its programs take the bucket and read the rows that count from
+/// the card. They are the plain programs' twins.
+pub const LIVE: &str = "_live";
+
 /// Row capacity of the prefill programs.
 pub const PREFILL_CAPACITY: usize = 4096;
 
@@ -23,7 +27,7 @@ impl std::fmt::Display for Name {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Exact(name) => f.write_str(name),
-            Self::Partial { stem, kv, capacity } => write!(f, "{stem}_s<splits>{kv}_m{capacity}"),
+            Self::Partial { stem, kv, capacity } => write!(f, "{stem}_s<splits>{kv}_m{capacity}{LIVE}"),
         }
     }
 }
@@ -32,7 +36,7 @@ impl Name {
     /// The split count of `name` if it is this partial.
     fn splits(&self, name: &str) -> Option<usize> {
         let Self::Partial { stem, kv, capacity } = self else { return None };
-        name.strip_prefix(stem.as_str())?.strip_prefix("_s")?.strip_suffix(&format!("{kv}_m{capacity}"))?.parse().ok()
+        name.strip_prefix(stem.as_str())?.strip_prefix("_s")?.strip_suffix(&format!("{kv}_m{capacity}{LIVE}"))?.parse().ok()
     }
 }
 
@@ -54,34 +58,40 @@ fn required(cfg: &GlmLoopConfig, gpus: usize, decode_rows: usize) -> Vec<Name> {
     let kv = cfg.kv_cache.fp8_base_program_suffix(true);
     let mut names = Vec::new();
     let mut add = |name: String| names.push(Name::Exact(name));
-    for name in ["mrope_rows", "loop_boundary", "loop_indices", "norm", "router_scores", "expert_input_quant"] { add(format!("glm54_{name}")); }
-    for width in [cfg.dense_intermediate, cfg.moe_intermediate * cfg.shared_experts] {
-        add(format!("{share}_stage_swiglu_i{}", width / gpus));
+    // Prefill and decode.
+    for live in ["", LIVE] {
+        for name in ["mrope_rows", "loop_boundary", "loop_indices", "norm", "expert_input_quant"] { add(format!("glm54_{name}{live}")); }
+        for width in [cfg.dense_intermediate, cfg.moe_intermediate * cfg.shared_experts] {
+            add(format!("{share}_stage_swiglu_i{}{live}", width / gpus));
+        }
     }
     // One size for every decode step of a deployment: plain and speculative decoding must give the same bits, so a step's
     // rows choose no program.
     let decode = if decode_rows > 64 { 128 } else { 64 };
-    if decode == 128 { add("glm54_router_scores_m128".into()); }
+    add("glm54_router_scores".into());
+    add(format!("glm54_router_scores{}{LIVE}", if decode == 128 { "_m128" } else { "" }));
     for (mode, capacity) in [("decode", decode), ("prefill", PREFILL_CAPACITY)] {
+        let live = if mode == "decode" { LIVE } else { "" };
         // On two cards a decode step's queries go to both, so each card writes its heads into the combined rows.
         let combined = if gpus == 2 && mode == "decode" { "_context" } else { "" };
-        add(format!("{share}_stage_rank_pack{kv}_m{capacity}"));
-        for stage in ["query_rope", "absorb_bf16"] { add(format!("{share}_stage_{stage}{combined}_m{capacity}")); }
-        add(format!("{share}_stage_values_bf16_m{capacity}"));
-        add(format!("glm54_stage_index_post_m{capacity}"));
+        add(format!("{share}_stage_rank_pack{kv}_m{capacity}{live}"));
+        for stage in ["query_rope", "absorb_bf16"] { add(format!("{share}_stage_{stage}{combined}_m{capacity}{live}")); }
+        add(format!("{share}_stage_values_bf16_m{capacity}{live}"));
+        add(format!("glm54_stage_index_post_m{capacity}{live}"));
         if gpus == 1 || mode == "prefill" {
             // Two cards gather a unit's history on both, and then each runs its heads over all of it.
-            add(format!("glm54_index_topk_{mode}_m{capacity}"));
-            for bank in ["", "_loop"] { add(format!("{share}{bank}_sparse_mla_{mode}{kv}_m{capacity}")); }
+            add(format!("glm54_index_topk_{mode}_m{capacity}{live}"));
+            for bank in ["", "_loop"] { add(format!("{share}{bank}_sparse_mla_{mode}{kv}_m{capacity}{live}")); }
         } else {
-            add(format!("glm54_scored_index_topk_decode_m{capacity}"));
+            add(format!("glm54_scored_index_topk_decode_m{capacity}{live}"));
         }
     }
     if let Some(owner) = cuteafd_core::MlaSealOwner::new(cfg.kv_cache, true) {
         for name in owner.names("glm54", cuteafd_core::MlaBmsNames::Kv { mixed: false }) { add(name); }
     }
     if gpus == 2 {
-        for name in ["dsa_candidate_merge", "lse_combine2", "paged_staging_gather_index"] { add(format!("glm54_{name}")); }
+        for name in ["dsa_candidate_merge", "lse_combine2"] { add(format!("glm54_{name}{LIVE}")); }
+        add("glm54_paged_staging_gather_index".into());
         add(format!("glm54_paged_staging_gather_kv{kv}"));
         for bank in ["", "_loop"] {
             for head in [0, cfg.heads / 2] {
@@ -170,8 +180,8 @@ mod tests {
     #[test]
     fn the_largest_scratch_of_the_programs_that_run_counts() {
         let cfg = cfg();
-        for (gpus, rows, largest) in [(1, 64, "glm54_loop_sparse_mla_decode_m64"), (1, 128, "glm54_sparse_mla_decode_m128"),
-            (2, 64, "glm54_loop_sparse_mla_partial_h32_s12_m64"), (2, 128, "glm54_tp2_loop_sparse_mla_prefill_m4096")] {
+        for (gpus, rows, largest) in [(1, 64, "glm54_loop_sparse_mla_decode_m64_live"), (1, 128, "glm54_sparse_mla_decode_m128_live"),
+            (2, 64, "glm54_loop_sparse_mla_partial_h32_s12_m64_live"), (2, 128, "glm54_tp2_loop_sparse_mla_prefill_m4096")] {
             let mut programs = manifest(&cfg, gpus, rows, |name| if name == largest { 9 << 20 } else { 1 << 20 });
             // A program that this launch does not run does not count.
             programs["programs"].as_array_mut().unwrap()
@@ -181,7 +191,7 @@ mod tests {
             assert!(found.names.contains(largest) && !found.names.contains("glm_sparse_mla_decode_m64"));
             assert_eq!(found.splits, (gpus == 2).then_some(12));
             // Every decode step runs in the one size of the deployment.
-            assert!(!found.names.iter().any(|name| name.ends_with(if rows == 64 { "_m128" } else { "_m64" })), "{:?}", found.names);
+            assert!(!found.names.iter().any(|name| name.ends_with(if rows == 64 { "_m128_live" } else { "_m64_live" })), "{:?}", found.names);
         }
     }
 
@@ -191,8 +201,8 @@ mod tests {
         for (record, tag) in [(Fp8, ""), (Bf16, "_kvbf16"), (I8, "_kvi8"), (I4m, "_kvi4m")] {
             let cfg = cfg().with_kv_cache(record);
             let names: Vec<_> = required(&cfg, 2, 64).iter().map(Name::to_string).collect();
-            for name in ["glm54_tp2_stage_rank_pack@_m64", "glm54_tp2_loop_sparse_mla_prefill@_m4096",
-                "glm54_loop_sparse_mla_partial_h32_s<splits>@_m64", "glm54_paged_staging_gather_kv@"] {
+            for name in ["glm54_tp2_stage_rank_pack@_m64_live", "glm54_tp2_loop_sparse_mla_prefill@_m4096",
+                "glm54_loop_sparse_mla_partial_h32_s<splits>@_m64_live", "glm54_paged_staging_gather_kv@"] {
                 assert!(names.contains(&name.replace('@', tag)), "{record}: {name} not in {names:?}");
             }
             assert_eq!(names.iter().any(|name| name.contains("_bms_")), record == I4m);
@@ -218,11 +228,11 @@ mod tests {
             assert!(StepPrograms::resolve(&cfg, &full, &vec![188; gpus], 128).unwrap_err().to_string().contains("_m128"));
         }
         let mut both = manifest(&cfg, 2, 64, |_| 0);
-        both["programs"].as_array_mut().unwrap().push(serde_json::json!({"name": "glm54_sparse_mla_partial_h0_s17_m64"}));
+        both["programs"].as_array_mut().unwrap().push(serde_json::json!({"name": "glm54_sparse_mla_partial_h0_s17_m64_live"}));
         assert!(StepPrograms::resolve(&cfg, &both, &[188; 2], 64).unwrap_err().to_string().contains("more than one split count"));
         let mut mixed = manifest(&cfg, 2, 64, |_| 0);
         for program in mixed["programs"].as_array_mut().unwrap() {
-            if program["name"] == "glm54_loop_sparse_mla_partial_h0_s12_m64" { program["name"] = "glm54_loop_sparse_mla_partial_h0_s17_m64".into(); }
+            if program["name"] == "glm54_loop_sparse_mla_partial_h0_s12_m64_live" { program["name"] = "glm54_loop_sparse_mla_partial_h0_s17_m64_live".into(); }
         }
         assert!(StepPrograms::resolve(&cfg, &mixed, &[188; 2], 64).unwrap_err().to_string().contains("in 17"));
     }

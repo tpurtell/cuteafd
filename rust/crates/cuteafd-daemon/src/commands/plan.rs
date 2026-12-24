@@ -1445,12 +1445,8 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         }
     }
     resolve_kv_config(args, family, cfg)?;
-    if family == "glm54" {
-        // Other families default to on.
-        if !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
-        let configured = get("DECODE_GRAPHS").filter(|_| !args.explicit_settings.contains("decode_graphs"));
-        cuteafd_loader_glm54::families::glm54::launch::check_decode_graphs(configured.unwrap_or(&args.decode_graphs) == "on")?;
-    }
+    // Other families default to on. GLM-5.4 does not before a run with real weights has shown the gain.
+    if family == "glm54" && !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
     if family == "nemochonk"
         && !args.explicit_settings.contains("host_cache_bytes")
         && get("HOST_CACHE_BYTES").is_none()

@@ -52,6 +52,7 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
         schedule(&backend, &engine.snapshot, receive, stats, engine.max_sequences, drafts, engine.draft_length, eos, args.decode_share, &prefix,
             args.loop_abort.config(), engine.token_io.token_select, &mut media, preparer.as_deref(), || {
                 backend.require_live()?;
+                backend.check_memory()?;
                 check_usage()?;
                 memory_report::reconcile::capture("ready");
                 RuntimeInventory::measure(backend.library(), &engine.devices(), InventoryPhase::PostLoad, |_| Ok(()))?.record("glm54-serving-loaded", &[]);

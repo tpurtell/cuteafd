@@ -19,6 +19,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for input in [
         "rust/crates/cuteafd-ffi/tests/fixtures/native_library_lifetime.c",
+        "rust/crates/cuteafd-ffi/tests/fixtures/native_library_live_rows.c",
         "rust/crates/cuteafd-ffi/tests/fixtures/native_library_kernels.cc",
         "rust/crates/cuteafd-ffi/tests/fixtures/native_library_kernels_fixture.c",
         "native/families/deepseek_v41/include/cuteafd_v41_live_rows.h",
@@ -56,13 +57,15 @@ fn main() {
     let repo_canon = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
     let out_remap = format!("-ffile-prefix-map={}={}", out_canon.display(), "OUT_DIR");
     let repo_remap = format!("-ffile-prefix-map={}={}", repo_canon.display(), "REPO_ROOT");
-    run(compiler("cc")
-        .current_dir(&fixtures)
-        .args(["-c", "-fPIC", "-O0", "-Wall", "-Wextra", "-Werror", "-frandom-seed=cuteafd-ffi-fixture"])
-        .arg(&out_remap)
-        .arg(&repo_remap)
-        .arg("native_library_lifetime.c")
-        .arg("-I").arg(&out).arg("-o").arg(out.join("fixture.o")));
+    for (source, object) in [("native_library_lifetime.c", "fixture.o"), ("native_library_live_rows.c", "live_rows.o")] {
+        run(compiler("cc")
+            .current_dir(&fixtures)
+            .args(["-c", "-fPIC", "-O0", "-Wall", "-Wextra", "-Werror", "-frandom-seed=cuteafd-ffi-fixture"])
+            .arg(&out_remap)
+            .arg(&repo_remap)
+            .arg(source)
+            .arg("-I").arg(&out).arg("-o").arg(out.join(object)));
+    }
     run(compiler("c++")
         .current_dir(&fixtures)
         .args(["-std=c++17", "-c", "-fPIC", "-O1", "-Wall", "-Wextra", "-Werror", "-frandom-seed=cuteafd-ffi-kernels"])
@@ -70,9 +73,12 @@ fn main() {
         .arg(&repo_remap)
         .arg("native_library_kernels.cc")
         .arg("-o").arg(out.join("kernels.o")));
-    run(compiler("c++").args(["-shared", "-fPIC", "-Wl,--build-id=none"])
-        .arg(out.join("fixture.o")).arg(out.join("kernels.o"))
-        .arg("-o").arg(out.join("liblifetime_fixture.so")));
+    for (module, objects) in [("liblifetime_fixture.so", &["fixture.o", "kernels.o"][..]),
+        ("liblifetime_fixture_live.so", &["fixture.o", "kernels.o", "live_rows.o"])] {
+        run(compiler("c++").args(["-shared", "-fPIC", "-Wl,--build-id=none"])
+            .args(objects.iter().map(|object| out.join(object)))
+            .arg("-o").arg(out.join(module)));
+    }
     run(compiler("cc")
         .args(["-shared", "-fPIC", "-O0", "-Wall", "-Wextra", "-Werror"])
         .arg(fixtures.join("native_library_kernels_fixture.c"))

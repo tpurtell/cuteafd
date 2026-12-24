@@ -2,8 +2,8 @@
 use super::schedule::{Buf, Heads, Kernel, Op, Schedule, Shape, Value};
 use crate::shared::launch_grid::Fp8QuantizeGrid;
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
-use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, GlmLoopConfig};
+use cuteafd_ffi::{programs::{BoundProgram, Programs, Scalar}, LIVE_ROWS_POINTER};
+use cuteafd_loader_glm54::families::glm54::{programs::LIVE, window::PAGE_ROWS, GlmLoopConfig};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 
@@ -23,6 +23,8 @@ impl Route {
     }
 
     fn capacity(self) -> usize { match self { Self::Decode { capacity } => capacity, Self::Prefill => 4096 } }
+    /// Decode runs the twins that read from the card how many rows of the bucket count.
+    fn twin(self) -> &'static str { match self { Self::Decode { .. } => LIVE, Self::Prefill => "" } }
     fn mode(self) -> &'static str { match self { Self::Decode { .. } => "decode", Self::Prefill => "prefill" } }
 }
 
@@ -53,7 +55,7 @@ pub fn name(cfg: &GlmLoopConfig, kernel: Kernel, route: Route, rank: Rank) -> St
         let first = if (heads == Heads::Own) == (rank.gpu == 0) { 0 } else { cfg.heads / 2 };
         format!("{family}_sparse_mla_partial_h{first}_s{}{kv}_m{m}", rank.splits)
     };
-    match kernel {
+    let name: String = match kernel {
         Kernel::RopeRows => "glm54_mrope_rows".into(),
         Kernel::Norm => "glm54_norm".into(),
         Kernel::LoopBoundary => "glm54_loop_boundary".into(),
@@ -76,7 +78,8 @@ pub fn name(cfg: &GlmLoopConfig, kernel: Kernel, route: Route, rank: Rank) -> St
         Kernel::RouterScores if m == 128 => "glm54_router_scores_m128".into(),
         Kernel::RouterScores => "glm54_router_scores".into(),
         Kernel::ExpertInput => "glm54_expert_input_quant".into(),
-    }
+    };
+    name + route.twin()
 }
 
 /// The scalars of one launch. `plan_rows` belongs to the decode attention alone; its prefill export has none.
@@ -116,7 +119,8 @@ impl<'a> Bound<'a> {
             // The one launch of GPU 0 alone runs a program that both have.
             if bound.contains_key(kernel) { continue; }
             let name = name(cfg, *kernel, route, rank);
-            let operands = pointers.iter().map(|&(operand, _)| operand).collect::<Vec<_>>();
+            let live = (route != Route::Prefill).then_some(LIVE_ROWS_POINTER);
+            let operands = pointers.iter().map(|&(operand, _)| operand).chain(live).collect::<Vec<_>>();
             // Refuses a manifest whose operands have another order.
             bound.insert(*kernel, programs.bound(&name, &operands).with_context(|| format!("binding {name}"))?);
         }
@@ -148,14 +152,17 @@ impl<'a> Bound<'a> {
 
     /// # Safety
     /// `address` gives live memory of the extents the program documents for `shape.rows` rows, on the device the
-    /// programs were bound on, and it stays valid until `stream` has passed this launch.
-    pub unsafe fn launch(&self, op: &Op, shape: &Shape, address: impl Fn(Buf) -> Result<*mut c_void>,
+    /// programs were bound on, and it stays valid until `stream` has passed this launch. `live` is there for decode and
+    /// lies there too.
+    pub unsafe fn launch(&self, op: &Op, shape: &Shape, address: impl Fn(Buf) -> Result<*mut c_void>, live: Option<*const u32>,
         stream: *mut c_void) -> Result<()> {
         let Op::Program { kernel, pointers, scalars: values } = op else { anyhow::bail!("{op:?} is no program") };
         let program = self.programs.get(kernel).with_context(|| format!("GLM-5.4 {kernel:?} is not bound"))?;
         ensure!((1..=self.route.capacity()).contains(&shape.rows), "{} takes up to {} rows, not {}",
             program.spec().name, self.route.capacity(), shape.rows);
-        let pointers = pointers.iter().map(|&(_, buf)| address(buf)).collect::<Result<Vec<_>>>()?;
+        ensure!(live.is_some() == (self.route != Route::Prefill), "{}: only decode counts its rows on the card", program.spec().name);
+        let live = live.map(|rows| Ok(rows.cast_mut().cast()));
+        let pointers = pointers.iter().map(|&(_, buf)| address(buf)).chain(live).collect::<Result<Vec<_>>>()?;
         let scalars = scalars(values, shape, self.route, self.rank, self.quantize.blocks(shape.rows, self.hidden))?;
         // SAFETY: the caller's contract.
         unsafe { program.launch(&pointers, &scalars, stream) }
@@ -198,8 +205,8 @@ mod tests {
     fn both_routes_name_every_program_once() {
         let cfg = cfg();
         let schedule = Schedule::new(&cfg, &LayerPlan::new(&cfg), &[]);
-        for (route, attention) in [(Route::decode(64).unwrap(), "glm54_loop_sparse_mla_decode_m64"),
-            (Route::decode(128).unwrap(), "glm54_loop_sparse_mla_decode_m128"), (Route::Prefill, "glm54_loop_sparse_mla_prefill_m4096")] {
+        for (route, attention) in [(Route::decode(64).unwrap(), "glm54_loop_sparse_mla_decode_m64_live"),
+            (Route::decode(128).unwrap(), "glm54_loop_sparse_mla_decode_m128_live"), (Route::Prefill, "glm54_loop_sparse_mla_prefill_m4096")] {
             let names = schedule.ops.iter().filter_map(|op| match op { Op::Program { kernel, .. } => Some((*kernel, name(&cfg, *kernel, route, Rank::ONE))), _ => None })
                 .collect::<BTreeMap<_, _>>();
             assert_eq!(names[&Kernel::LoopAttention], attention);

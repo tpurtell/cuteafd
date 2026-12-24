@@ -704,9 +704,48 @@ fn expert_calls_and_prefetches_go_by_logical_layer() {
 }
 
 #[test]
-fn sections_hold_every_launch_between_host_joins() {
+fn sections_hold_every_launch_between_joins() {
     let schedule = schedule();
     let sections = schedule.sections();
-    assert!(sections.iter().all(|range| schedule.ops[range.clone()].iter().all(|op| !op.joins_host())));
-    assert_eq!(sections.iter().map(|range| range.len()).sum::<usize>(), schedule.ops.iter().filter(|op| !op.joins_host()).count());
+    assert!(sections.iter().all(|range| schedule.ops[range.clone()].iter().all(|op| !op.joins())));
+    assert_eq!(sections.iter().map(|range| range.len()).sum::<usize>(), schedule.ops.iter().filter(|op| !op.joins()).count());
+}
+
+/// A decode graph holds the distance between the page tables of two rows. With the distance of the narrowest table, 64 pages, in a
+/// step with one of 128, every second row reads its pages where no page is, and its results are others.
+#[test]
+fn rows_past_the_narrowest_page_table_need_the_wider_one() -> Result<()> {
+    let layout = Layout { history_pages: 130, context: 8192, topk: TOPK, decode_rows: 64 };
+    let geometry = WindowPages::new(&cfg(), 1);
+    let mut pool = WindowPool::new(geometry, 1, layout.first_window_page(), geometry.pool_pages(1, 64))?;
+    let start = 64 * PAGE_ROWS - 4;
+    pool.restore(0, start)?;
+    pool.reserve(0, start, 8)?;
+    let (pages, rope) = ((0..130).collect::<Vec<u32>>(), RopePositions::default());
+    let tables = |stride: Option<usize>| -> Result<StepTables> {
+        let mut tables = StepTables::decode(&layout, &pool, &[Span { slot: 0, pages: &pages, start, rows: 8, rope: &rope }], 8, 0)?;
+        ensure!(tables.sequences[0].history.stride == 128 && StepTables::stride(&layout, 1, start.div_ceil(PAGE_ROWS)) == 64);
+        if let Some(stride) = stride { tables.sequences[0].history.stride = stride; }
+        Ok(tables)
+    };
+    let schedule = schedule();
+    let step = |stride: Option<usize>| -> Result<Planes> {
+        // Every place has a value, also those that no row has written, as memory does.
+        let mut banks = Banks::default();
+        let places = (layout.first_window_page() + geometry.pool_pages(1, 64)) * PAGE_ROWS;
+        for (bank, slot) in (0..106).flat_map(|bank| (0..places as i64).map(move |slot| (bank, slot))) {
+            banks.records.insert((bank, slot), mix(("a record", bank, slot)));
+            banks.keys.insert((bank, slot), mix(("a key", bank, slot)));
+        }
+        let (tables, mut planes) = (tables(stride)?, Planes::default());
+        for op in &schedule.ops { planes.launch(&mut banks, op, &tables, &[5, 6, 7, 8, 9, 10, 11, 12])?; }
+        Ok(planes)
+    };
+    let (right, wrong) = (step(None)?, step(Some(64))?);
+    let again = step(Some(128))?;
+    ensure!((0..8).all(|row| right.row(row) == again.row(row)));
+    // Rows 0, 2, 4 ... find the first 64 pages of another row of the same sequence, which are the same ones.
+    let same = (0..8).map(|row| right.row(row) == wrong.row(row)).collect::<Vec<_>>();
+    ensure!(same[0] && [1, 3, 5, 7].iter().all(|&row| !same[row]), "the same results by row: {same:?}");
+    Ok(())
 }

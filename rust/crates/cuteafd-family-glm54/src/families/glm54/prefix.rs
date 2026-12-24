@@ -118,6 +118,10 @@ impl<'a> Prefix<'a> {
             identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(split), _readers: readers })
     }
 
+    /// The stream of each GPU's copies, which a test can hold up.
+    #[cfg(test)]
+    pub(super) fn copy_streams(&self) -> Result<Vec<*mut std::ffi::c_void>> { (0..self.caches.len()).map(|gpu| self.copies.ordered(gpu, Ok)).collect() }
+
     /// What the host tier copies from and to.
     pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.caches.iter().flat_map(|cache| cache.owners()).chain(self.marks.iter().cloned()).collect()
@@ -125,7 +129,7 @@ impl<'a> Prefix<'a> {
 
     /// The snapshots. The caches are the engine's.
     pub fn planned_owners(&self) -> Vec<Owner> {
-        self.marks.iter().enumerate().map(|(gpu, marks)| Owner::device(format!("glm54.cache.{gpu}.marks"), gpu, marks.raw_buffer())).collect()
+        self.marks.iter().enumerate().map(|(gpu, marks)| Owner::device(format!("glm54.cache.{gpu}.marks"), marks.raw_buffer())).collect()
     }
 
     fn cache_layout(&self) -> &CacheLayout { &self.caches[0].layout }

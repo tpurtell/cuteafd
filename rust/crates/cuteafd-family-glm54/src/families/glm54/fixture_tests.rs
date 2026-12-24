@@ -1,6 +1,7 @@
 //! The real engine, host side and prefix cache of a small GLM-5.4 on the CPU fixture, on one GPU and on two: every allocation,
 //! binding, launch and exchange is the real one, only the kernels compute nothing.
 use super::{
+    backend::{Backend, Memory},
     engine::{Engine, ExpertCall, StepHost},
     host::{Call, Host, Job, Rows},
     options::EngineArgs,
@@ -13,26 +14,23 @@ use super::{
 };
 use crate::shared::{
     experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
-    memory::{device::{Allocation, Device}, TEST},
+    memory::{device::{Allocation, Device, WeightArenaBacking}, TEST},
     prefix::{budget::HostBudget, view},
+    qwen::scheduler::Backend as _,
+    token_io::TokenSelector,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{spark_reply::SparkReplyFormats, MlaKvLayout, SparkReplyFormat};
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_core::{memory_layout::MemoryKind, spark_reply::SparkReplyFormats, MlaKvLayout, SparkReplyFormat};
+use cuteafd_ffi::{native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{admission::Cards, placement::Glm54Inputs, testing, GlmLoopConfig, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_loader_placement::{
-    placement::planner::{reconcile, Phase as PlanPhase, Receipt},
-    plan::checkpoint::{CheckpointView, CoreView},
-};
+use cuteafd_loader_placement::{placement::graph_reserve, plan::checkpoint::{CheckpointView, CoreView}};
 use cuteafd_loader_plan::plan::MediaMode;
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::BTreeSet, ffi::c_void, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, rc::Rc};
 
 const GIB: u64 = 1 << 30;
 const SPLITS: usize = 12;
-/// What others than the engine, its host side and the prefix cache allocate and report.
-const ELSEWHERE: [&str; 4] = ["glm54.draft.", "glm54.spark", "glm54.mount", "glm54.graphs"];
 
 #[derive(clap::Parser)]
 struct Line { #[command(flatten)] engine: EngineArgs }
@@ -67,7 +65,7 @@ impl Deployment {
         let dir = tempfile::tempdir()?;
         let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
         for folder in [&model, &installed] { std::fs::create_dir(folder)?; }
-        let mut line = ["--native-lib", "none", "--rtx-expert-layers", "all", "--max-context-tokens", "4096", "--pool-tokens", "16384",
+        let mut line = ["--native-lib", "none", "--rtx-expert-layers", "all", "--max-context-tokens", "8192", "--pool-tokens", "16384",
             "--max-sequences", "4", "--decode-rows", "64", "--prefill-rows", "256", "--prefill-waves", "1"].map(String::from).to_vec();
         line.extend(["--snapshot".into(), model.display().to_string(), "--manifest".into(), installed.join("PROGRAMS.json").display().to_string()]);
         line.extend(["--vision".into(), if vision == MediaMode::Off { "off" } else { "rtx" }.into()]);
@@ -117,33 +115,51 @@ fn operands(cfg: &GlmLoopConfig, manifest: &mut Value, gpus: usize, phase: Phase
         entry["pointers"] = pointers.iter().map(|name| json!({"name": name})).collect();
         entry["scalars"] = vec![json!({"type": "int32"}); *scalars].into();
         entry["capacity_rows"] = 4096.into();
+        // A decode step's rows are counted on the card.
+        if entry["name"].as_str().is_some_and(|name| name.ends_with("_live")) {
+            entry["pointers"].as_array_mut().context("pointers")?.push(json!({"name": "live_rows_ptr"}));
+            entry["geometry"]["live_rows"] = true.into();
+        }
     }
     Ok(())
 }
 
-/// Half of the experts of `layers`, or all of them, without anything in them.
-struct Stub<'a> { rank: u8, layers: Vec<usize>, output: Allocation<'a>, scratch: Allocation<'a> }
+/// Half of the experts of `layers`, or all of them, without anything in them. Like the real ones it has one allocation for all
+/// weights and several for its scratch.
+struct Stub<'a> { rank: u8, layers: Vec<usize>, weights: (String, Buffer), output: Allocation<'a>, scratch: Vec<Allocation<'a>> }
 
 impl<'a> Stub<'a> {
-    fn half(device: Device<'a>, rank: u8, inputs: &Glm54Inputs) -> Result<Box<dyn RtxExpertLayer + 'a>> {
+    fn new(device: Device<'a>, rank: u8, inputs: &Glm54Inputs) -> Result<Self> {
         let [scratch, output] = inputs.card_experts.workspace;
         let mut layers = inputs.routed.clone();
         layers.sort_unstable();
-        Ok(Box::new(Self { rank, layers, output: Allocation::new(device, output as usize, TEST)?, scratch: Allocation::new(device, scratch as usize, TEST)? }))
+        let arena = inputs.card_experts.arenas[usize::from(rank)].last().context("no layers")?;
+        let id = arena.id().replace(&format!(".gpu.{rank}."), &format!(".gpu.{}.", device.id));
+        let weights = (id, Buffer { ptr: (1usize << 56) as *mut c_void, bytes: arena.bytes(), device_id: device.id, flags: 0 });
+        let scratch = [scratch as usize - 4096 - 64, 4096, 64].into_iter().map(|bytes| Allocation::new(device, bytes, TEST)).collect::<Result<_>>()?;
+        Ok(Self { rank, layers, weights, output: Allocation::new(device, output as usize, TEST)?, scratch })
     }
 }
 
 impl RtxExpertLayer for Stub<'_> {
     fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>, name: &str) -> Result<()> {
-        inventory.device(&format!("{name}.output"), self.output.buffer)?;
-        inventory.backed_device(&format!("{name}.execution.0.shared.scratch"), self.scratch.buffer, self.scratch.buffer)
+        let (id, buffer) = &self.weights;
+        for (n, layer) in self.layers.iter().enumerate() {
+            inventory.weight_view(&format!("{name}.weight.{layer}.0"), view(*buffer, n * 64, 64)?, WeightArenaBacking { id, buffer: *buffer, kind: MemoryKind::Experts })?;
+        }
+        // Every program has buffers of its own, and all of them share one.
+        for (n, own) in self.scratch[1..].iter().enumerate() {
+            inventory.device(&format!("{name}.execution.{n}.storage.0"), own.buffer)?;
+            inventory.backed_device(&format!("{name}.execution.{n}.shared.scratch"), self.scratch[0].buffer, self.scratch[0].buffer)?;
+        }
+        inventory.device(&format!("{name}.output"), self.output.buffer)
     }
     fn shard(&self) -> RtxShard { RtxShard::Tp2 { rank: self.rank } }
     fn partial(&self) -> PartialDtype { PartialDtype::F32 }
     fn uses_fp8_input(&self) -> bool { true }
     fn layers(&self) -> &[usize] { &self.layers }
     fn device(&self) -> i32 { self.output.device.id }
-    fn workspace_bytes(&self) -> usize { self.output.buffer.bytes + self.scratch.buffer.bytes }
+    fn workspace_bytes(&self) -> usize { self.output.buffer.bytes + self.scratch.iter().map(|part| part.buffer.bytes).sum::<usize>() }
     fn output(&self) -> *mut c_void { self.output.buffer.ptr }
     unsafe fn enqueue(&mut self, _: usize, _: usize, input: ExpertInput, _: Routes, _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> {
         ensure!(matches!(input, ExpertInput::Fp8K32(_)), "the experts read the FP8 rows");
@@ -155,18 +171,19 @@ impl RtxExpertLayer for Stub<'_> {
 fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
     let (launch, inputs) = (&deployment.planned.launch, &deployment.planned.inputs);
     let gpus = launch.shape.gpus;
-    let fixture = Fixture::build_for_tests()?;
+    let fixture = Fixture::build_with_live_rows()?;
     let library = fixture.load()?;
-    for id in 0..gpus { fixture.configure_memory(&library, id as i32, 96 << 30)?; }
+    let ids = deployment.args.devices();
+    for &id in &ids { fixture.configure_memory(&library, id, 96 << 30)?; }
     fixture.configure_device_flags(&library, 0)?;
     fixture.peer_ordering_model(&library)?;
     fixture.register_programs(&library, deployment.manifest["programs"].as_array().context("programs")?)?;
     fixture.accept_program_launches(&library)?;
-    let devices = (0..gpus as i32).map(|id| Device { library: &library, id }).collect::<Vec<_>>();
+    let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_value(deployment.manifest.clone()))?;
     let engine = deployment.planned.engine(&programs, &devices)?;
     let onboard = inputs.routed.iter().copied().collect::<BTreeSet<_>>();
-    let halves = if gpus == 2 { Some([Stub::half(devices[0], 0, inputs)?, Stub::half(devices[1], 1, inputs)?]) } else { None };
+    let halves = if gpus == 2 { Some([Box::new(Stub::new(devices[0], 0, inputs)?) as Box<dyn RtxExpertLayer>, Box::new(Stub::new(devices[1], 1, inputs)?)]) } else { None };
     let host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], onboard, halves, calls)?;
     run(&fixture, &library, engine, host)
 }
@@ -184,11 +201,11 @@ impl StepHost for WithoutExperts<'_, '_> {
 
 /// One step over `rows` rows of slot 0 from `start` on, with its route check on two GPUs.
 fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::window::WindowPool>, start: usize, rows: usize, decode: bool) -> Result<()> {
-    let pages = (0..64).collect::<Vec<u32>>();
+    let pages = (0..128).collect::<Vec<u32>>();
     let rope = RopePositions::default();
     window.borrow_mut().reserve(0, start, rows)?;
     let spans = [Span { slot: 0, pages: &pages, start, rows, rope: &rope }];
-    let frame = if decode { engine.begin_decode(&window.borrow(), &spans, rows)? } else { engine.begin_prefill(0, &window.borrow(), &spans)? };
+    let frame = if decode { engine.begin_decode(&window.borrow(), &spans)? } else { engine.begin_prefill(0, &window.borrow(), &spans)? };
     let mut job = Job { decode, tokens: vec![9; rows], heads: vec![Rows { first: rows - 1, rows: 1, to: 0 }], ..Job::default() };
     if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
     let all = 0..engine.list(&frame).ops.len();
@@ -203,46 +220,88 @@ fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::wi
 /// another size or a name that the plan doesn't know.
 #[test]
 fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
-    for (gpus, vision) in [(1, MediaMode::Off), (1, MediaMode::Rtx(None)), (2, MediaMode::Rtx(None))] {
-        let deployment = Deployment::new(gpus, vision)?;
+    let sparks = ["--peers", "127.0.0.1:19441,127.0.0.1:19442", "--rtx-expert-layers", "0"];
+    let swapped = ["--device", "1", "--split-device", "0"];
+    for (gpus, vision, options) in [(1, MediaMode::Off, &[][..]), (1, MediaMode::Off, &sparks), (1, MediaMode::Rtx(None), &[]), (2, MediaMode::Rtx(None), &[]),
+        (2, MediaMode::Off, &swapped)] {
+        let deployment = Deployment::with(gpus, vision, |_| false, options)?;
         let solved = &deployment.planned.admitted.solved;
-        on_fixture(&deployment, true, |_, _, engine, mut host| {
+        on_fixture(&deployment, true, |_, library, engine, mut host| {
             let window = Rc::new(RefCell::new(engine.window_pool(4)?));
             let prefix = Prefix::new(&engine.cfg, engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(), window.clone(),
                 deployment.planned.inputs.mark_slots)?;
             // The first step brings the memory of the route check.
             step(&engine, &mut host, &window, 0, 5, true)?;
-            let ids = (0..gpus as i32).collect::<Vec<_>>();
-            let own = || Ok::<_, anyhow::Error>([engine.owners()?, host.owners(&ids)?, prefix.planned_owners()].concat());
-            let mut elsewhere = ELSEWHERE.to_vec();
-            // The experts of one GPU have a loader and a check of their own.
-            if gpus == 1 { elsewhere.push("glm54.experts."); }
-            let live = solved.facts.allocations.iter().filter(|owner| owner.lifetime.contains(PlanPhase::Ready, solved.facts.phase_order));
-            let mut others = live.clone().filter(|owner| owner.view.is_none()).filter(|owner| !owner.id.starts_with("glm54.") || elsewhere.iter().any(|name| owner.id.starts_with(name)))
-                .enumerate().map(|(n, owner)| Receipt { allocation: owner.clone(), address: (n as u64 + 1) << 48 }).collect::<Vec<_>>();
-            // The tower's tensors lie inside of its allocation.
-            for owner in live {
-                let Some(view) = &owner.view else { continue };
-                let Some(address) = others.iter().find(|other| other.allocation.id == view.backing).map(|other| other.address + view.offset) else { continue };
-                others.push(Receipt { allocation: owner.clone(), address });
+            let ids = deployment.args.devices();
+            let mut all = [engine.owners()?, host.owners(&ids)?, prefix.planned_owners()].concat();
+            // The host side has no experts here if there is one GPU.
+            let on_cards = deployment.planned.on_cards().len();
+            if gpus == 1 && on_cards > 0 {
+                let experts = Stub::new(Device { library, id: ids[0] }, 0, &deployment.planned.inputs)?;
+                all.extend(owners::experts(&ids, on_cards, |inventory| experts.allocation_receipts(inventory, "rank.0"))?);
             }
-            ensure!(others.iter().any(|other| other.allocation.id.starts_with("glm54/vision.")) == (vision != MediaMode::Off), "{vision:?} and the tower");
-            println!("{gpus} GPUs, reported elsewhere: {:?}", others.iter().map(|other| other.allocation.id.as_str()).collect::<Vec<_>>());
-            let check = |own: Vec<Owner>| -> Result<()> {
-                let receipts = [owners::receipts(own, solved)?, others.clone()].concat();
-                Ok(reconcile(solved, PlanPhase::Ready, &receipts)?)
-            };
-            let all = own()?;
+            let check = |owners| owners::check(owners, solved, &ids);
             check(all.clone()).with_context(|| format!("{gpus} GPUs"))?;
+            if let [a, b] = ids[..] {
+                // Everything is there in its size, but on the wrong card.
+                let error = format!("{:#}", owners::check([engine.owners()?, prefix.planned_owners()].concat(), solved, &[b, a]).err().context("nobody notices swapped cards")?);
+                ensure!(error.contains("glm54.scratch.0") && error.contains("glm54.scratch.1"), "{error}");
+                let error = format!("{:#}", host.owners(&[b, a]).err().context("nobody notices the experts on swapped cards")?);
+                ensure!(error.contains("is on GPU"), "{error}");
+            }
             for n in 0..all.len() {
                 let (mut lost, mut short, mut renamed) = (all.clone(), all.clone(), all.clone());
                 let Owner { id, .. } = lost.remove(n);
                 short[n].bytes -= 1;
                 renamed[n].id += ".x";
-                for (what, owners) in [("missing", lost), ("short", short), ("renamed", renamed)] {
+                let mut wrong = vec![("missing", lost), ("short", short), ("renamed", renamed)];
+                // The other card has another allocation of the same size at the same place.
+                if let (Some(card), [a, b]) = (all[n].card, &ids[..]) {
+                    let mut moved = all.clone();
+                    moved[n].card = Some(a + b - card);
+                    wrong.push(("on the other card", moved));
+                }
+                for (what, owners) in wrong {
                     ensure!(check(owners).is_err(), "nobody notices that {id} is {what}");
                 }
             }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A server's comparison knows the prefix cache, the token selector and the route check of every unit in flight. Its decode
+/// steps run as graphs only if it was asked for them, and the golden check can still run them without.
+#[test]
+fn a_server_compares_its_memory_with_the_plan() -> Result<()> {
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    for graphs in [false, true] {
+        let options = ["--prefill-rows", "128", "--prefill-waves", "3", "--decode-graphs", if graphs { "true" } else { "false" }];
+        let deployment = Deployment::with(2, MediaMode::Off, |_| false, &options)?;
+        let (args, planned) = (&deployment.args, &deployment.planned);
+        let reserves = &planned.inputs.graph_reserve;
+        ensure!(reserves.len() == 2 && reserves.iter().all(|reserve| (reserve.bytes > 0) == graphs), "graphs {graphs}: {reserves:?}");
+        on_fixture(&deployment, true, |fixture, library, mut engine, host| {
+            fixture.trace_program_launches(library)?;
+            fixture.configure_capture_nodes(library, 3)?;
+            if args.decode_graphs { engine.record_graphs(reserves)?; }
+            let sizes = planned.sizes()?;
+            let window = engine.window_pool(sizes.slots)?;
+            let memory = Memory { plan: planned.admitted.solved.clone(), devices: args.devices() };
+            let backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
+            let error = format!("{:#}", backend.check_memory().err().context("nobody misses the prefix cache")?);
+            ensure!(error.contains("glm54.cache.0.marks") && !error.contains("routes"), "{error}");
+            let _cache = backend.prefix_cache(&planned.prefix(&args.prefix), 1)?;
+            let before = backend.replayed();
+            backend.eagerly(|| backend.check_memory())?;
+            ensure!(backend.replayed() == before, "a graph ran in an eager step");
+            backend.check_memory()?;
+            ensure!((backend.replayed() > before) == graphs, "graphs {graphs}: {} ran", backend.replayed() - before);
+            let mut selector = TokenSelector::new(library, args.token_io.token_select, planned.launch.catalog.cfg.vocab_size, sizes.decode_rows)?;
+            backend.selector_ready(&mut selector)?;
+            let mut small = TokenSelector::new(library, args.token_io.token_select, planned.launch.catalog.cfg.vocab_size, sizes.decode_rows / 2)?;
+            ensure!(backend.selector_ready(&mut small).is_err(), "a selector of another size passes");
             Ok(())
         })?;
     }
@@ -377,7 +436,7 @@ fn the_engine_runs_what_was_planned() -> Result<()> {
                 let head = format!("_n{}", engine.cfg.vocab_size);
                 let matrices = names.iter().filter(|name| name.starts_with("dense_trellis_k6_trellis_glm_") && !name.contains(&head)).collect::<Vec<_>>();
                 ensure!(!matrices.is_empty(), "{what}: no matrices in {names:?}");
-                let suffix = if decode { "_a8_decode" } else { "_a8" };
+                let suffix = if decode { "_a8_decode_live" } else { "_a8" };
                 for name in matrices { ensure!(name.ends_with(suffix) == core && name.contains("_a8") == core, "{what}, decode {decode}: {name}"); }
                 let attention = names.iter().filter(|name| name.contains("sparse_mla")).collect::<Vec<_>>();
                 ensure!(!attention.is_empty() && attention.iter().all(|name| name.contains("_kvi8")), "{what}: {attention:?}");
@@ -413,8 +472,8 @@ fn a_start_with_sparks_is_planned_or_refused_by_name() -> Result<()> {
     refused(4, &["--exl3-prefill", "exact"], None, &["16-bit experts"])?;
     refused(4, &["--exl3-decode", "exact"], None, &["16-bit experts"])?;
     refused(4, &["--mla-kv-cache", "i4m"], None, &["i4m", "MLA_KV_CACHE=fp8"])?;
-    refused(4, &["--decode-graphs", "true"], None, &["DECODE_GRAPHS=off"])?;
     refused(4, &["--prefix-partial", "on"], None, &["--prefix-partial"])?;
+    refused(4, &["--host-cache-bytes", "511MiB"], None, &["511 MiB", "HOST_CACHE_BYTES to at least 512 MiB"])?;
     refused(4, &["--attention-placement", "context"], None, &["two coordinator GPUs"])?;
     refused(4, &["--embedding-placement", "host"], None, &["--embedding-placement gpu"])?;
     refused(4, &["--decode-rows", "128"], None, &["64"])
@@ -435,9 +494,122 @@ fn the_report_has_the_values_of_the_plan() -> Result<()> {
     let mut context = cuteafd_bench::context::ServerContext::default();
     facts.apply(&mut context);
     for (name, value) in [("exl3-prefill", "core:exact,rtx:int8"), ("exl3-decode", "int8"), ("mla-kv-cache", "fp8"), ("pool-tokens", "16384"),
-        ("max-context-tokens", "4096"), ("decode-rows", "64"), ("prefill-rows", "256"), ("rtx-expert-layers", "8"), ("decode-graphs", "false")] {
+        ("max-context-tokens", "8192"), ("decode-rows", "64"), ("prefill-rows", "256"), ("rtx-expert-layers", "8"), ("decode-graphs", "false")] {
         let found = context.settings.iter().find(|setting| setting.name == name).and_then(|setting| setting.value.as_deref());
         ensure!(found == Some(value), "{name}: {found:?}, not {value}");
     }
     Ok(())
+}
+
+/// The memory of graphs is counted by GPU number for the whole process, so only one test at a time has any.
+static GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Launches by GPU, and how many graphs were recorded.
+type Launched = ([Vec<RecordedProgramLaunch>; 2], usize);
+
+/// The program launches of a run, with each graph as what was recorded for it.
+struct Trace<'f, 'a> { fixture: &'f Fixture, library: &'a NativeLibrary, graphs: BTreeMap<i32, Vec<RecordedProgramLaunch>> }
+
+impl Trace<'_, '_> {
+    /// What `run` launches on each GPU, and how many graphs it records.
+    fn of(&mut self, run: impl FnOnce() -> Result<()>) -> Result<Launched> {
+        let (events, replays) = (self.fixture.events()?.len(), self.fixture.graph_launches(self.library)?.len());
+        self.fixture.record_program_launches(self.library)?;
+        run()?;
+        let mut launches = self.fixture.program_launches(self.library)?.into_iter();
+        let mut replays = self.fixture.graph_launches(self.library)?.split_off(replays).into_iter();
+        let (mut out, mut open, mut recorded) = ([Vec::new(), Vec::new()], None, 0);
+        for event in self.fixture.events()?[events..].chars() {
+            match event {
+                '[' => open = Some(Vec::new()),
+                ']' => {
+                    recorded += 1;
+                    self.graphs.insert(self.graphs.len() as i32 + 1, open.take().context("a graph ends without a start")?);
+                }
+                'k' => {
+                    let launch = launches.next().context("more events than launches")?;
+                    match &mut open { Some(graph) => graph.push(launch), None => out[launch.device as usize].push(launch) }
+                }
+                '!' => for launch in &self.graphs[&replays.next().context("more events than graphs")?] { out[launch.device as usize].push(launch.clone()); },
+                _ => {}
+            }
+        }
+        ensure!(launches.next().is_none() && replays.next().is_none(), "launches without an event");
+        Ok((out, recorded))
+    }
+}
+
+/// What every one of `steps`, one after the other in a sequence, launches.
+fn arm<'a>(engine: &Engine<'a>, host: &mut Host<'a>, trace: &mut Trace<'_, 'a>, steps: &[(usize, bool)]) -> Result<Vec<Launched>> {
+    let window = RefCell::new(engine.window_pool(4)?);
+    let mut at = 0;
+    steps.iter().map(|&(rows, decode)| {
+        let done = trace.of(|| step(engine, host, &window, at, rows, decode)).with_context(|| format!("{rows} rows from {at}"));
+        at += rows;
+        done
+    }).collect()
+}
+
+/// With graphs a step launches what it launches without: the same programs with the same operands in the same order, whichever
+/// step the graph was recorded in. A graph that forgets the width of the page table is noticed.
+#[test]
+fn graphs_launch_what_eager_steps_do() -> Result<()> {
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    let _lazy = crate::shared::decode_graph::testing::prewarm_off_on_this_thread();
+    for gpus in [1, 2] {
+        let deployment = Deployment::new(gpus, MediaMode::Off)?;
+        on_fixture(&deployment, true, |fixture, library, mut engine, mut host| {
+            fixture.trace_program_launches(library)?;
+            fixture.configure_capture_nodes(library, 3)?;
+            let mut trace = Trace { fixture, library, graphs: BTreeMap::new() };
+            // Buckets of 1, 8 and 64 rows with a table of 64 pages, then with one of 128.
+            let steps = [(1, true), (5, true), (7, true), (1, true), (64, true), (60, true)].into_iter().chain([(256, false); 16])
+                .chain([(6, true), (1, true), (8, true)]).collect::<Vec<_>>();
+            let eager = arm(&engine, &mut host, &mut trace, &steps)?;
+            ensure!(eager.iter().all(|(launches, recorded)| *recorded == 0 && launches[..gpus].iter().all(|launches| !launches.is_empty())));
+            let reserves = (0..gpus).map(|gpu| graph_reserve::current_envelope_bytes(gpu, GIB)).collect::<Result<Vec<_>, _>>()?;
+            engine.record_graphs(&reserves)?;
+            let graphs = arm(&engine, &mut host, &mut trace, &steps)?;
+            let recorded = graphs.iter().map(|(_, recorded)| *recorded).collect::<Vec<_>>();
+            println!("{gpus} GPUs, graphs recorded by step: {recorded:?}");
+            for (n, (graph, eager)) in graphs.iter().zip(&eager).enumerate() { ensure!(graph.0 == eager.0, "{gpus} GPUs: step {n} launches something else"); }
+            // Bucket 8 again, bucket 1 again, bucket 64 again; with the wider table only the sections that read it.
+            ensure!(recorded[0] > 0 && recorded[1] == recorded[0] && recorded[2..4] == [0, 0] && recorded[4] == recorded[0] && recorded[5] == 0, "{recorded:?}");
+            ensure!(recorded[22] > 0 && recorded[22] < recorded[1] && recorded[23] == recorded[22] && recorded[24] == 0, "{recorded:?}");
+            ensure!(engine.graphs.as_ref().context("no graphs")?.held().iter().sum::<usize>() == recorded.iter().sum::<usize>());
+
+            let graphs = engine.graphs.as_mut().context("no graphs")?;
+            graphs.clear();
+            for section in &mut graphs.sections { section.reads_table = false; }
+            let wrong = arm(&engine, &mut host, &mut trace, &steps)?;
+            let faults = wrong.iter().zip(&eager).enumerate().filter(|(_, (wrong, eager))| wrong.0 != eager.0).map(|(n, _)| n).collect::<Vec<_>>();
+            ensure!(faults == [22, 23, 24], "steps {faults:?} notice a graph for another page table");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The graphs that are made in advance run nothing, and are all that short sequences need.
+#[test]
+fn graphs_can_be_made_in_advance() -> Result<()> {
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    let deployment = Deployment::new(2, MediaMode::Off)?;
+    on_fixture(&deployment, true, |fixture, library, mut engine, mut host| {
+        fixture.trace_program_launches(library)?;
+        fixture.configure_capture_nodes(library, 3)?;
+        let reserves = (0..2).map(|gpu| graph_reserve::current_envelope_bytes(gpu, GIB)).collect::<Result<Vec<_>, _>>()?;
+        engine.record_graphs(&reserves)?;
+        ensure!(fixture.graph_launches(library)?.is_empty(), "a graph ran");
+        let held = engine.graphs.as_ref().context("no graphs")?.held();
+        let window = RefCell::new(engine.window_pool(4)?);
+        let mut at = 0;
+        for rows in [1, 3, 8, 16, 17, 48, 64] {
+            step(&engine, &mut host, &window, at, rows, true)?;
+            at += rows;
+        }
+        ensure!(held.iter().all(|&held| held > 0) && engine.graphs.as_ref().context("no graphs")?.held() == held, "{held:?}");
+        ensure!(!fixture.graph_launches(library)?.is_empty(), "no graph ran");
+        Ok(())
+    })
 }

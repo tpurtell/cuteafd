@@ -2,6 +2,7 @@
 use super::{
     engine::{Engine, Frame},
     host::{Call, Host, Job, Rows},
+    owners::{self, Owner},
     prefill::{self, Runner},
     prefix::{self, Placement, Prefix},
     tables::Span,
@@ -11,6 +12,7 @@ use crate::shared::{
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
     prefix::{HostCopyEngine, PrefixArgs},
+    memory_report::ready,
     probe::{ProbeRef, ScoreLogits, ScoringRows},
     serve::GLM_MESSAGE_STARTS,
     qwen::{scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified}, Encoder},
@@ -24,6 +26,7 @@ use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use cuteafd_loader_io::media::rope::RopePositions;
+use cuteafd_loader_placement::placement::planner::ResolvedPlan;
 use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 /// The tower's side of a request.
@@ -128,12 +131,21 @@ pub struct Sizes {
     pub marks: usize,
 }
 
+/// The memory plan of a launch, and its cards.
+pub struct Memory {
+    pub plan: ResolvedPlan,
+    pub devices: Vec<i32>,
+}
+
 pub struct Backend<'a, M> {
     host: RefCell<Host<'a>>,
     engine: Engine<'a>,
     window: Rc<RefCell<WindowPool>>,
     media: M,
     sizes: Sizes,
+    memory: Memory,
+    /// The snapshots of the prefix cache.
+    marks: RefCell<Vec<Owner>>,
     packing: PackingMode,
     profile: RefCell<[f64; 2]>,
     failed: Cell<bool>,
@@ -170,10 +182,22 @@ fn reserve(window: &mut WindowPool, sequences: &[(usize, usize, usize)]) -> Resu
 }
 
 impl<'a, M> Backend<'a, M> {
-    pub fn new(engine: Engine<'a>, host: Host<'a>, window: WindowPool, media: M, sizes: Sizes, packing: PackingMode) -> Self {
-        Self { host: RefCell::new(host), engine, window: Rc::new(RefCell::new(window)), media, sizes, packing,
+    pub fn new(engine: Engine<'a>, host: Host<'a>, window: WindowPool, media: M, sizes: Sizes, memory: Memory, packing: PackingMode) -> Self {
+        Self { host: RefCell::new(host), engine, window: Rc::new(RefCell::new(window)), media, sizes, memory, marks: RefCell::default(), packing,
             profile: RefCell::default(), failed: Cell::new(false) }
     }
+
+    /// Runs `steps` without graphs.
+    pub(super) fn eagerly<T>(&self, steps: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some(graphs) = &self.engine.graphs else { return steps() };
+        graphs.paused.set(true);
+        let done = steps();
+        graphs.paused.set(false);
+        done
+    }
+
+    /// How many graphs ran again.
+    pub(super) fn replayed(&self) -> u64 { self.engine.graphs.as_ref().map_or(0, |graphs| graphs.ran.get()[0] as u64) }
 
     pub(super) fn sizes(&self) -> Sizes { self.sizes }
 
@@ -246,8 +270,32 @@ impl<'a, M> Backend<'a, M> {
         Ok(())
     }
 
+    /// Runs one row through all layers, before any request does, with the check that both GPUs route alike. Afterwards everything
+    /// that steps allocate is there, and [`Self::owners`] complete.
+    fn first_step(&self) -> Result<()> {
+        let mut pool = RefPagePool::new(self.engine.layout.history_pages * self.engine.gpus.len(), PAGE_ROWS);
+        let mut placement = Placement { pages: pool.alloc(1).context("no page for a first step")?, ..Default::default() };
+        self.step(&[(&mut placement, &[0])], &pool, true)?;
+        self.guarded(|_| self.engine.drain())?;
+        self.window.borrow_mut().release(placement.slot)
+    }
+
+    /// Everything allocated for the engine, the head, the experts on the cards and the snapshots of the prefix cache.
+    fn owners(&self) -> Result<Vec<Owner>> {
+        Ok([self.engine.owners()?, self.host.borrow().owners(&self.memory.devices)?, self.marks.borrow().clone()].concat())
+    }
+
+    /// Runs a first step and compares the memory in use with the plan. For a server whose prefix cache is there and that has
+    /// no request yet.
+    pub fn check_memory(&self) -> Result<()> {
+        self.first_step().context("GLM-5.4's first step")?;
+        owners::check(self.owners()?, &self.memory.plan, &self.memory.devices)
+    }
+
     /// Runs a decode step over the next rows of every sequence. The sequences advance when their rows are accepted.
-    fn decode(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool) -> Result<DeviceLogits> {
+    fn decode(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool) -> Result<DeviceLogits> { self.step(sequences, pool, false) }
+
+    fn step(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool, check: bool) -> Result<DeviceLogits> {
         for (placement, tokens) in sequences { check_append(placement, tokens.len(), pool)?; }
         reserve(&mut self.window.borrow_mut(), &sequences.iter().map(|(p, tokens)| (p.slot, p.len, tokens.len())).collect::<Vec<_>>())?;
         self.guarded(|host| {
@@ -264,8 +312,8 @@ impl<'a, M> Backend<'a, M> {
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
             let list = &self.engine.lists.decode;
             let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
-            if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
-            let frame = self.engine.begin_decode(&self.window.borrow(), &spans, rows)?;
+            if let Some(pair) = host.pair() { pair.begin_checks(&[rows], check)?; }
+            let frame = self.engine.begin_decode(&self.window.borrow(), &spans)?;
             self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
             if let Some(pair) = host.pair() { pair.finish_checks()?; }
             self.logits(rows)
@@ -292,7 +340,10 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         scheduler::Geometry { family: "glm54", vocab_size: self.engine.cfg.vocab_size, max_context: self.sizes.context, slots: self.sizes.slots,
             prefill_rows: self.sizes.prefill.rows * self.sizes.prefill.waves, decode_rows: self.sizes.decode_rows }
     }
-    fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> { selector.reserve_sampler() }
+    fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
+        let planned = self.memory.plan.facts.allocations.iter().filter(|allocation| allocation.id.starts_with("selector.")).cloned().collect::<Vec<_>>();
+        ready::selector_ready(selector, &self.memory.devices, &planned)
+    }
     fn message_starts(&self) -> &[&str] { &GLM_MESSAGE_STARTS }
     fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
@@ -301,6 +352,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         prefix::check_partial(args)?;
         let family = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
             self.window.clone(), self.sizes.marks)?;
+        self.marks.replace(family.planned_owners());
         let layout = family.layout();
         let host = args.resolve_host_config(layout, self.sizes.context, lanes)?
             .map(|config| HostCopyEngine::registered_owned(self.library(), family.owners()).map(|copy| (config, copy))).transpose()?;
@@ -407,7 +459,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         }
         Ok(Some(logits))
     }
-    fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+    fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { self.engine.bucket(rows) }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         let contexts = contexts.to_vec();
         crate::shared::speculation_trace::Deferred::new(move ||

@@ -16,12 +16,6 @@ use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::path::Path;
 use std::sync::Arc;
 
-/// GLM-5.4 has no decode graphs yet: it launches every step's programs one by one.
-pub fn check_decode_graphs(on: bool) -> Result<()> {
-    ensure!(!on, "GLM-5.4 has no decode graphs yet; set DECODE_GRAPHS=off");
-    Ok(())
-}
-
 /// The context that a launch is built for: all positions of the model, or as many as `requested`; 0 asks for none in particular.
 pub fn context(longest: usize, requested: usize) -> Result<usize> {
     ensure!(requested <= longest, "GLM-5.4 has {longest} positions, not {requested}; set MAX_CONTEXT_TOKENS to auto or to no more than that");

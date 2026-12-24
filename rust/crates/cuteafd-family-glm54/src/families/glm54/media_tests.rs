@@ -58,7 +58,7 @@ fn request(media: &[Arc<PreparedImage>]) -> NativeRequest {
         usage: None, probe: None }
 }
 
-fn images() -> Glm54Images {
+pub(super) fn images() -> Glm54Images {
     let mut config = testing::config();
     config["vision_config"]["out_hidden_size"] = HIDDEN.into();
     Glm54Images::from_config(&config, 154880).unwrap()
