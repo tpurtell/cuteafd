@@ -9,7 +9,7 @@ use crate::families::glm54::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
-use cuteafd_loader_placement::placement::{executor_modes::GLM54, Onboard, ResidentWeights};
+use cuteafd_loader_placement::placement::{executor_modes::GLM54, planner::Refusal, Onboard, ResidentWeights};
 use cuteafd_loader_plan::plan::layout::{
     planner_host_memory, resolve_prefill, unsupported_prefill, HostMemorySample, LayoutOptions,
 };
@@ -32,7 +32,7 @@ pub(super) fn layout(catalog: &Catalog, input: &PlanInput, report: &mut PlanRepo
         Ok(memory) => memory,
         Err(error) => {
             let what = format!("GLM-5.4 with {} card(s) and {sparks} Spark(s): {error:#}", options.rtx_bytes.len());
-            let how = error.downcast_ref::<TooSmall>().map_or("GLM-5.4 runs on 1 or 2 cards with 2 or 4 Sparks.", |error| error.remedy);
+            let how = error.downcast_ref::<TooSmall>().map_or("GLM-5.4 runs on 1 or 2 cards with 2 or 4 Sparks.", |error| &error.remedy).to_owned();
             report.refuse_placement(what.clone(), how);
             empty(what)
         }
@@ -42,25 +42,38 @@ pub(super) fn layout(catalog: &Catalog, input: &PlanInput, report: &mut PlanRepo
 /// The experts of the smaller package.
 const SMALL_PACKAGE_BITS: f64 = 3.0;
 
-/// A layout that lacks memory, with what helps.
+/// A refusal for lack of memory, with what each device lacks and what helps.
 #[derive(Debug)]
 struct TooSmall {
     shortfall: Shortfall,
-    remedy: &'static str,
+    refusal: Refusal,
+    remedy: String,
 }
 
 impl std::fmt::Display for TooSmall {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.shortfall.fmt(f) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} ({})", self.shortfall, self.refusal) }
 }
 
 impl std::error::Error for TooSmall {}
 
-fn remedy(gpus: usize, sparks: usize, expert_bits: f64) -> &'static str {
-    match (gpus, sparks) {
+/// Whether more memory could change the answer.
+fn lacks_memory(refusal: &Refusal) -> bool {
+    matches!(refusal, Refusal::Capacity { .. } | Refusal::PoolExceedsMemoryBound { .. } | Refusal::FullContextShortfall { .. }
+        | Refusal::ResidentWeightLimit { .. })
+}
+
+fn remedy(gpus: usize, sparks: usize, onboard: Onboard, expert_bits: f64) -> String {
+    let layout = match (gpus, sparks) {
         (_, 0) => "The cards alone can't hold GLM-5.4's experts: add 4 Sparks, or 2 with a second RTX card or the package with 3-bit experts.",
         (1, 2) if expert_bits > SMALL_PACKAGE_BITS => "Use the GLM-5.4 package with 3-bit experts, 4 Sparks or a second RTX card.",
         (1, 2) => "Use 4 Sparks or a second RTX card, or lower MAX_CONTEXT, POOL_TOKENS or concurrency.",
         _ => "Lower MAX_CONTEXT, POOL_TOKENS, PREFILL_ROWS or concurrency.",
+    };
+    match onboard {
+        Onboard::Auto => layout.into(),
+        // All of them on the cards means a launch without Sparks, whatever number the user gives.
+        Onboard::Layers(_) if sparks == 0 => format!("RTX_EXPERT_LAYERS keeps the experts on the cards and Sparks out of the launch: set it to auto. {layout}"),
+        Onboard::Layers(held) => format!("RTX_EXPERT_LAYERS keeps {held} expert layers on the cards: set it to auto. {layout}"),
     }
 }
 
@@ -141,10 +154,15 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
     let request = inputs.request(onboard, options.spark_reply_formats);
     let admitted = match inputs.admit(request.clone()) {
         Ok(admitted) => admitted,
-        Err(error) => return Err(match inputs.shortfall(request)? {
-            Some(shortfall) => TooSmall { shortfall, remedy: remedy(inputs.shape.gpus, inputs.sparks, launch.expert_bits()?) }.into(),
-            None => error.into(),
+        Err(refusal) if lacks_memory(&refusal) => return Err(match inputs.shortfall(request) {
+            Ok(Some(shortfall)) => {
+                let remedy = remedy(inputs.shape.gpus, inputs.sparks, onboard, launch.expert_bits()?);
+                TooSmall { shortfall, refusal, remedy }.into()
+            }
+            // What each device lacks is only an explanation: without it the refusal stands as it is.
+            _ => refusal.into(),
         }),
+        Err(refusal) => return Err(refusal.into()),
     };
     let placed = admitted.placement;
     let held = placed.onboard_layers;

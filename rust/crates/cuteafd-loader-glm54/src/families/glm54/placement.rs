@@ -248,18 +248,22 @@ impl Glm54Inputs {
         for budget in &mut wide.budgets {
             budget.physical_bytes += ROOM;
             budget.logical_bytes += ROOM;
+            // A measured device has as much more free; what was in use on it stays the same.
+            if let Baseline::Sampled { free, .. } = &mut budget.baseline { *free += ROOM; }
         }
         // Left to itself, the launch would go without the tower.
         wide.vision = wide.vision.filter(|vision| vision.candidates.iter().all(|home| home.kind != EncoderKind::Off));
-        let smallest = PoolFacts { requested: Some(self.pool.floor()), ..self.pool_facts.clone() };
+        let mut smallest = PoolFacts { requested: Some(self.pool.floor()), ..self.pool_facts.clone() };
+        for card in &mut smallest.memory { card.available_bytes += ROOM; }
         wide.pool = cuteafd_loader_placement::placement::prepare_pool(smallest).map_err(invalid)?;
         let missing = |held: usize| {
             // The limit on a card's weights is a wish of the user, not memory that is missing.
             let solved = wide.admit(Request { onboard: Pin::Exact(held as u64), resident_weight_limit: None, ..request.clone() })?.solved;
             let mut missing = Vec::new();
-            for budget in &self.budgets {
+            // The solved budgets, because the solver moves what was in use on a card from its budget to the plan's owners.
+            for budget in &solved.budgets {
                 let needed = solved.phases.iter().filter(|phase| phase.budget == budget.id).map(|phase| phase.owned + phase.opaque).max();
-                let bytes = needed.unwrap_or(0).saturating_sub(budget.available()?);
+                let bytes = (needed.unwrap_or(0) + ROOM).saturating_sub(budget.available()?);
                 if bytes > 0 { missing.push((budget.id.clone(), bytes)); }
             }
             Ok::<_, Refusal>(missing)
