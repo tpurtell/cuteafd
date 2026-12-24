@@ -68,7 +68,7 @@ impl Deployment {
     pub(super) fn new(gpus: usize, vision: MediaMode) -> Result<Self> { Self::with(gpus, vision, |_| false, &[]) }
 
     /// The matrices that `exact` names are in BF16. `options` come after those that every deployment here has.
-    fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool, options: &[&str]) -> Result<Self> {
+    pub(super) fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool, options: &[&str]) -> Result<Self> {
         Self::replying(gpus, vision, exact, options, SparkReplyFormats::default())
     }
 
@@ -175,7 +175,7 @@ impl RtxExpertLayer for Stub<'_> {
 }
 
 /// Builds the engine and the host side of `deployment` on the fixture and hands them to `run`.
-fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
+pub(super) fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
     let (launch, inputs) = (&deployment.planned.launch, &deployment.planned.inputs);
     let gpus = launch.shape.gpus;
     let fixture = Fixture::build_with_live_rows()?;

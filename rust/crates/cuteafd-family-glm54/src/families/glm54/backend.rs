@@ -22,7 +22,7 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
-use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool}};
+use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixFamily, RefPagePool}};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use cuteafd_loader_io::media::rope::RopePositions;
@@ -335,13 +335,8 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         prefix::check_partial(args)?;
         let family = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
             self.window.clone(), self.sizes.marks)?;
-        let layout = family.layout();
-        let host = args.resolve_host_config(layout, self.sizes.context, lanes)?
-            .map(|config| HostCopyEngine::registered_owned(self.library(), family.owners()).map(|copy| (config, copy))).transpose()?;
-        let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
-        let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: self.sizes.marks, keep_logits: true,
-            min_tokens: args.prefix_cache_min_tokens };
-        let cache = PrefixCache::new(layout, config, host)?;
+        let (layout, cache) = (family.layout(), family.cache(args, self.sizes.context, lanes)?);
+        let host_bytes = cache.host_config().map_or(0, |config| config.bytes);
         let capacity = (layout.pages * layout.page_rows) as u64;
         cuteafd_bench::context::set_kv(capacity, Some(capacity), layout.pages as u64, &family.record_format().to_string(), host_bytes);
         Ok((family, cache))

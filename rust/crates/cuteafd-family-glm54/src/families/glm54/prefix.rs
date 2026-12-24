@@ -2,10 +2,10 @@
 //! belongs to one sequence and its old rows are overwritten, so a snapshot keeps a copy of it, and a hit ends only
 //! where a snapshot was taken.
 use super::{engine::Cache, owners::Owner, window::WindowPool};
-use crate::shared::{bms_kernels::copy_open_page, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixArgs, PrefixCopies, Reader, Toggle}};
+use crate::shared::{bms_kernels::copy_open_page, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{BmsPageLayout, KvRecords, KvSplit, PrefixIdentity};
-use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixFamily, ReuseRule, TailCopy}};
+use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, TailCopy}};
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout, GlmLoopConfig, MarkLayout};
 use cuteafd_loader_io::media::rope::RopePositions;
@@ -130,6 +130,15 @@ impl<'a> Prefix<'a> {
         let split = if caches.len() == 1 { KvSplit::Whole } else { KvSplit::Tokens { ranks: caches.len() } };
         Ok(Self { copies, caches, marks, window, mark_pages, mark_bytes, slots, open_at: open.map(|(at, _)| at), bms,
             identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(split), readers })
+    }
+
+    /// The prefix cache over these, with the part in main memory that `args` ask for. It has to go before this does.
+    pub fn cache(&self, args: &PrefixArgs, context: usize, lanes: usize) -> Result<PrefixCache<HostCopyEngine<'a>, ()>> {
+        let (layout, library) = (self.layout(), self.readers[0].device.library);
+        let host = args.resolve_host_config(layout, context, lanes)?
+            .map(|config| HostCopyEngine::registered_owned(library, self.owners()).map(|copy| (config, copy))).transpose()?;
+        let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: self.slots, keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
+        Ok(PrefixCache::new(layout, config, host)?)
     }
 
     /// The stream of each GPU's copies, which a test can hold up.
