@@ -96,8 +96,12 @@ pub struct Prefix<'a> {
 }
 
 impl<'a> Prefix<'a> {
-    /// `slots` snapshots over the cache of every GPU and its stream, the only one that reads or writes it. What the other
-    /// GPU reads, it has read before this one ends the same step.
+    /// `slots` snapshots over the cache of every GPU and its stream, the only one of that GPU that reads or writes it.
+    ///
+    /// The other GPU reads history pages too, when a prefill unit gathers them, and the copies wait for this GPU's stream
+    /// alone, without `PrefixCopies::pair` (#1231). The schedule orders the rest: `Op::Share` lets the two GPUs meet before
+    /// the first `Op::Gather` of a unit, so a restore has landed, and an `Op::Join` follows every gather in its layer, so a
+    /// later copy finds it done. Without either of the two, the copies need `pair`.
     pub fn new(cfg: &GlmLoopConfig, gpus: Vec<(Cache<'a>, Rc<Stream<'a>>)>, window: Rc<RefCell<WindowPool>>, slots: usize) -> Result<Self> {
         let (caches, readers): (Vec<_>, Vec<_>) = gpus.into_iter().unzip();
         let library = readers.first().context("GLM-5.4's prefix cache needs the engine's stream")?.device.library;
@@ -284,6 +288,28 @@ mod tests {
             let at = layout.bank(bank).start + pool.slot(slot, 0, position).unwrap().unwrap() as usize * record;
             (bank, position, at..at + record)
         }).collect()
+    }
+
+    /// What `Prefix::new` relies on instead of `PrefixCopies::pair`.
+    #[test]
+    fn the_gpus_meet_before_the_first_gather_and_after_every_one() {
+        use crate::families::glm54::schedule::{Op, Phase, Schedule};
+        let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+        let plan = cuteafd_loader_glm54::families::glm54::LayerPlan::new(&cfg);
+        let ops = Schedule::pair(&cfg, &plan, &[], Phase::Prefill);
+        let ordered = |ops: &Schedule| {
+            let gathers = |range: std::ops::Range<usize>| range.filter(|&at| matches!(ops.ops[at], Op::Gather { .. })).collect::<Vec<_>>();
+            assert_eq!(gathers(0..ops.ops.len()).len(), ops.layers.len());
+            let met = ops.ops.iter().position(|op| matches!(op, Op::Share)).is_some_and(|at| at < gathers(0..ops.ops.len())[0]);
+            met && ops.layers.iter().all(|layer| gathers(layer.front.clone()).iter()
+                .all(|&at| ops.ops[at..layer.front.end].iter().any(|op| matches!(op, Op::Join { .. }))))
+        };
+        assert!(ordered(&ops));
+        for lost in [|op: &Op| matches!(op, Op::Share), |op: &Op| matches!(op, Op::Join { .. })] {
+            let mut ops = ops.clone();
+            for op in ops.ops.iter_mut().filter(|op| lost(op)) { *op = Op::Embed; }
+            assert!(!ordered(&ops));
+        }
     }
 
     /// Through a snapshot into another slot, with the source overwritten in between.
