@@ -282,7 +282,7 @@ impl Family for Qwen {
 /// routed tensors, the PLE table and projections, hyper-connections, MTP and vision.
 pub(super) fn classify(name: &str) -> Option<TensorRole> {
     use Component::*;
-    if name == "lm_head.weight" {
+    if name.starts_with("lm_head.") {
         return Some(TensorRole::new(LmHead));
     }
     if name.starts_with("mtp.") {
@@ -295,10 +295,11 @@ pub(super) fn classify(name: &str) -> Option<TensorRole> {
         return Some(TensorRole::new(Vision));
     }
     let name = name.strip_prefix("model.language_model.")?;
-    match name {
-        "embed_tokens.weight" => return Some(TensorRole::new(Embedding)),
-        "norm.weight" => return Some(TensorRole::new(Norm)),
-        _ => {}
+    if name.starts_with("embed_tokens.") {
+        return Some(TensorRole::new(Embedding));
+    }
+    if name == "norm.weight" {
+        return Some(TensorRole::new(Norm));
     }
     if name.starts_with("hyper_connection_mixer.") {
         return Some(TensorRole::new(HyperConnection));

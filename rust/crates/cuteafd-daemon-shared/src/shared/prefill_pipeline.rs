@@ -571,6 +571,7 @@ macro_rules! drive_prefill_units {
 /// drains before storage is released (the executor holds no owners).
 pub fn run_prefill_units<H: PrefillHooks>(hooks: &mut H, units: &[Unit], waves: usize)
     -> anyhow::Result<()> {
+    let _step = crate::shared::prefix::copy_stream::engine_step();
     drive_prefill_units!(hooks, units, waves)
 }
 

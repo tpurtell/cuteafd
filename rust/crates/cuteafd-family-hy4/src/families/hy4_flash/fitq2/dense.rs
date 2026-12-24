@@ -46,6 +46,7 @@ pub(in crate::families::hy4_flash) fn resolve(
         decode.check_checkpoint(&checkpoint.snapshot, "hy4_flash", None)?;
         return Ok(None);
     };
+    let prefill = prefill.for_a8_block(manifest.a8)?;
     prefill.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
     let catalog = Catalog::open(view)?;
     let bytes = std::fs::read(programs).with_context(|| format!("reading {}", programs.display()))?;

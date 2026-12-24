@@ -1,9 +1,13 @@
 //! Index-derived role requirements. File inventories never infer missing headers.
 use super::{family, Component, ExpertPlacement};
-use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, index_name};
+use cuteafd_loader_placement::plan::checkpoint::{
+    companion::hub_source, index_name, mc::MC_MANIFEST, plain_config_name, Checkpoint,
+    CheckpointView,
+};
 use anyhow::{ensure, Context, Result};
+use cuteafd_loader_io::formats::fitq2;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,14 +51,22 @@ impl ReadRole {
 
 pub fn required_tensors_for_family(family: &dyn family::Family, checkpoint: &Checkpoint, role: ReadRole) -> Result<BTreeSet<String>> {
     let model = family.open(checkpoint)?;
+    // Standalone drafter checkpoints (DFlash2, DSpark) have only `Component::Speculator`
+    // tensors; every tensor belongs to the model when opened directly.
+    if matches!(family.id(), "dflash2" | "dspark") {
+        return Ok(match role {
+            ReadRole::Coordinator { .. } | ReadRole::Drafter | ReadRole::ExternalDrafter => {
+                checkpoint.tensor_names()
+                    .filter(|name| family.classify(model.spec(), name).is_some())
+                    .map(str::to_owned)
+                    .collect()
+            }
+            _ => BTreeSet::new(),
+        });
+    }
     let ownership = match role {
         ReadRole::Coordinator { speculator: true, .. } | ReadRole::Drafter =>
-            super::spec::DraftOwnership::selected(family.id(),
-                match family.id() {
-                    "deepseek_v4" | "deepseek_v41" | "ernie55_flash" => "dspark",
-                    "hy4" | "hy4_flash" => "dfly2",
-                    _ => "mtp",
-                }),
+            super::spec::DraftOwnership::checkpoint_native(family.id()),
         _ => super::spec::DraftOwnership::None,
     };
     Ok(checkpoint.tensor_names().filter(|name| {
@@ -126,9 +138,27 @@ pub fn manifest_roles_view_with_families(families: &[&'static dyn family::Family
     let snapshot = view.snapshot();
     ensure!(!roles.is_empty(), "a file inventory needs at least one role");
     let inventory = Checkpoint::inventory_view(view)?;
-    let mut tensors = BTreeSet::new();
-    for role in roles { tensors.extend(required_tensors_with_families(families, &inventory, *role)?); }
-    let mut files: BTreeSet<String> = tensors.iter().filter_map(|name| inventory.weight_map.get(name).cloned()).collect();
+    let family = families.iter().copied().find(|f| f.detect(&inventory))
+        .context("checkpoint family is not supported")?;
+    let mut files: BTreeSet<String> = view.open_required_files().into_iter().collect();
+    // `fitq2::Manifest::read` validates every shard in `meta.shards` during view selection,
+    // so `view.open_required_files()` already covers all FITQ 2.0 shards without requiring
+    // a companion checkpoint to be attached before listing primary package files.
+    if view.fitq2().is_none() {
+        let mut tensors = BTreeSet::new();
+        for role in roles { tensors.extend(required_tensors_for_family(family, &inventory, *role)?); }
+        files.extend(tensors.iter().filter_map(|name| inventory.weight_map.get(name).cloned()));
+    }
+    let coordinator = roles.iter().any(|r| matches!(r, ReadRole::Coordinator { .. }));
+    let spark = roles.iter().any(|r| matches!(r, ReadRole::Spark { .. }));
+    if coordinator {
+        files.extend(view.primary_engram_fp8_files());
+    }
+    if coordinator || spark {
+        if let Some(reply_ref) = view.reply_ref_file() {
+            files.insert(reply_ref.to_owned());
+        }
+    }
     if roles.contains(&ReadRole::Audio) && snapshot.join("audio_tokenizer").is_dir() {
         collect_directory(snapshot, &snapshot.join("audio_tokenizer"), &mut files)?;
     }
@@ -170,14 +200,21 @@ pub fn manifest_standalone(snapshot: &Path, role: &str) -> Result<FileManifest> 
 }
 
 pub fn include_directory(manifest: &mut FileManifest, snapshot: &Path, directory: &str) -> Result<()> {
-    let mut files = manifest.files.iter().map(|f| f.path.clone()).collect();
+    let mut files = BTreeSet::new();
     collect_directory(snapshot, &snapshot.join(directory), &mut files)?;
+    include_files(manifest, snapshot, files);
+    Ok(())
+}
+
+/// Add snapshot-relative paths to `manifest` and recompute its own file byte total.
+pub fn include_files(manifest: &mut FileManifest, snapshot: &Path, extra: impl IntoIterator<Item = String>) {
+    let mut files: BTreeSet<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
+    files.extend(extra);
     manifest.files = files.into_iter().map(|path| {
         let bytes = std::fs::metadata(snapshot.join(&path)).ok().filter(|m| m.is_file()).map(|m| m.len());
         RequiredFile { path, bytes }
     }).collect();
     manifest.total_bytes = manifest.files.iter().try_fold(0u64, |total, file| total.checked_add(file.bytes?));
-    Ok(())
 }
 
 pub fn collect_directory(root: &Path, directory: &Path, files: &mut BTreeSet<String>) -> Result<()> {
@@ -197,25 +234,36 @@ pub fn manifest_from_files(snapshot: &Path, role: String, files: BTreeSet<String
 
 pub fn manifest_from_files_view(snapshot: &Path, role: String, mut files: BTreeSet<String>,
     view: Option<&CheckpointView>) -> Result<FileManifest> {
-    // Named inputs opened by checkpoint, tokenizer, template and processor
+    // Named inputs opened by checkpoint, tokenizer, template, chat-encoding and processor
     // loaders. Weight shards remain role-filtered by the checkpoint index.
     for name in ["config.json", "params.json", "model.safetensors.index.json",
         "consolidated.safetensors.index.json", "generation_config.json",
         "quantize_config.json", "quantization_config.json", "hf_quant_config.json",
+        MC_MANIFEST, fitq2::MANIFEST, fitq2::ADDENDUM,
         "tokenizer.json", "tokenizer_config.json", "tekken.json", "special_tokens_map.json", "added_tokens.json",
-        "tokenizer.model", "spiece.model", "merges.txt", "vocab.txt", "vocab.json",
-        "chat_template.jinja", "preprocessor_config.json", "processor_config.json",
-        "chat_template.json", "inference/config.json"] {
-        let active = view.is_none_or(|view| !matches!(name, "config.json" | "params.json"
-            | "model.safetensors.index.json" | "consolidated.safetensors.index.json"
-            | "quantize_config.json" | "quantization_config.json" | "hf_quant_config.json")
-            || name == view.config_name() || name == view.index_name() || view.quant_names().iter().any(|q| q == name));
+        "tokenizer.model", "spiece.model", "tiktoken.model", "merges.txt", "vocab.txt", "vocab.json",
+        "tokenization_kimi.py", "tokenization_qwen4.py",
+        "encoding_qwen4.py", "encoding_ernie.py", "decoding_ernie.py", "encoding/encoding.py",
+        "chat_template.jinja", "chat_template.json",
+        "preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json",
+        "processing_qwen4.py", "mask_embedding.pt", "inference/config.json", "README.md"] {
+        let view_filtered = matches!(name,
+            "model.safetensors.index.json" | "consolidated.safetensors.index.json"
+            | "quantize_config.json" | "quantization_config.json" | "hf_quant_config.json"
+            | MC_MANIFEST | fitq2::MANIFEST | fitq2::ADDENDUM);
+        let active = view.is_none_or(|view| !view_filtered
+            || view.metadata_files().iter().any(|m| m == name));
         if active && snapshot.join(name).is_file() { files.insert(name.into()); }
     }
-    // A checkpoint-declared index (config.json transformers_weights) is opened instead.
+    // Every metadata file opened by `CheckpointView::select*` (including selected MC views,
+    // `cuteafd-mc.json`, `fitq_manifest.json`, `cuteafd.json`, and native EXLR8 v4 manifests).
     if let Some(view) = view {
+        files.extend(view.metadata_files().iter().cloned());
         files.insert(view.config_name().into());
         files.extend(view.quant_names().iter().cloned());
+    } else {
+        let plain = plain_config_name(snapshot);
+        if snapshot.join(plain).is_file() { files.insert(plain.into()); }
     }
     let index = match view { Some(view) => view.index_name().to_owned(), None => index_name(snapshot)? };
     if snapshot.join(&index).is_file() { files.insert(index); }
@@ -224,11 +272,11 @@ pub fn manifest_from_files_view(snapshot: &Path, role: String, mut files: BTreeS
         RequiredFile { path, bytes }
     }).collect();
     let total_bytes = files.iter().try_fold(0u64, |total, file| total.checked_add(file.bytes?));
-    let cache_repo = snapshot.parent().filter(|p| p.file_name().is_some_and(|n| n == "snapshots"))
-        .and_then(|p| p.parent());
-    let repo_id = cache_repo.and_then(|p| p.file_name()).and_then(|n| n.to_str())
-        .and_then(|name| name.strip_prefix("models--")).map(|name| name.replace("--", "/"));
-    let revision = cache_repo.and_then(|_| snapshot.file_name()).and_then(|n| n.to_str()).map(str::to_owned);
+    let resolved = std::path::absolute(snapshot).unwrap_or_else(|_| snapshot.to_path_buf());
+    let (repo_id, revision) = match hub_source(&resolved) {
+        Some((repo, rev)) => (Some(repo), Some(rev)),
+        None => (None, None),
+    };
     Ok(FileManifest { role, snapshot: snapshot.display().to_string(), repo_id, revision, files, total_bytes,
         additional_snapshots: Vec::new() })
 }
@@ -236,7 +284,6 @@ pub fn manifest_from_files_view(snapshot: &Path, role: String, mut files: BTreeS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{plan::testing::mimo_flash_config, plan::testing::mimo_flash_tensors, plan::testing::write_safetensors};
 
     #[test]
     fn directory_additions_preserve_selected_bundle_and_auxiliary_snapshots() -> Result<()> {

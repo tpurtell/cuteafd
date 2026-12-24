@@ -180,10 +180,11 @@ impl Family for GlmFlash {
         }
         if let Some(role) = native_mtp_role(spec.layers.len(), name) { return Some(role); }
         let name = strip_model_prefix(name)?;
-        match name {
-            "embed_tokens.weight" => return Some(TensorRole::new(Embedding)),
-            "norm.weight" => return Some(TensorRole::new(Norm)),
-            _ => {}
+        if name.starts_with("embed_tokens.") {
+            return Some(TensorRole::new(Embedding));
+        }
+        if name == "norm.weight" {
+            return Some(TensorRole::new(Norm));
         }
         let (layer, rest) = indexed(name, "layers.")?;
         if let Some((expert, _)) = indexed(rest, "mlp.experts.") {

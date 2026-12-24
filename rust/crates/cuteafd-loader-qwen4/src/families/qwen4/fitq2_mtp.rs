@@ -358,17 +358,23 @@ impl MtpNative {
         order.record(self.routed.tile_order, manifest)?;
         layout.check_bank(&package, &topology.bound_capacities()?, Policy::Exact, &mut order)?;
         let mut manifests = Vec::new();
+        // The target has already passed verification, so missing draft
+        // exports alongside its INT8 experts make the build partial.
+        let mut int8 = cuteafd_loader_placement::plan::fitq_programs::Int8Programs::default();
+        if topology.decode.routed == Policy::Int8 && topology.onboard_layers > 0 { int8.found(); }
         for cap in policy.capacities(Exl3RowPolicy::for_geometry(geometry), rows)? {
             let export = policy.export(cap);
             let path = package.join(&export).join("v41_exl3.json");
             if policy.a8_decode(cap) && !path.try_exists()? {
-                return Err(cuteafd_loader_placement::plan::fitq_decode::NoInt8(
-                    format!("missing FITQ MTP routed int8 decode program {}", path.display())).into());
+                int8.missing(format!("missing FITQ MTP routed int8 decode program {}", path.display()));
+                continue;
             }
             let value = layout.check_installed(&package, &export, cap, policy.slot_kernel(cap), &mut order)?;
             policy.check_export(cap, &value).with_context(|| path.display().to_string())?;
+            if policy.a8_decode(cap) { int8.found(); }
             manifests.push(value);
         }
+        int8.decode("qwen4moe")?;
         let scratch = exl3_workspace_bytes_with_align(&manifests, false, Exl3Epilogue::Sum,
             Exl3WorkspaceAlign::for_rtx_geometry(geometry))?;
         let output = exl3_rtx_output_bytes(rows as u64, self.geometry.hidden as u64)?;

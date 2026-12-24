@@ -23,6 +23,7 @@ pub struct CheckpointView {
     config_name: String,
     index_name: String,
     quant_names: Vec<String>,
+    metadata_files: Vec<String>,
     fingerprint: String,
     metadata_digests: BTreeMap<String, [u8; 32]>,
     config: Arc<Value>,
@@ -102,7 +103,7 @@ fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) 
                 layer: record.layer, role: record.role.clone(), shard: record.shard.clone(), parts: record.parts.clone() });
         }
     }
-    (fitq2::Manifest { records, a8: manifest.a8, weights_sha256: manifest.weights_sha256.clone(),
+    (fitq2::Manifest { records, shards: manifest.shards.clone(), a8: manifest.a8, weights_sha256: manifest.weights_sha256.clone(),
         addendum: manifest.addendum.clone() }, parts)
 }
 
@@ -316,6 +317,7 @@ impl CheckpointView {
         hash.update(mode.name());
         if mode == CoreView::Fp8Compact { hash.update(recipe.as_bytes()); }
         let mut metadata_digests = BTreeMap::new();
+        let mut metadata_files = Vec::new();
         let mut bind = |name: &str, bytes: &[u8]| {
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name);
@@ -323,10 +325,14 @@ impl CheckpointView {
             hash.update(bytes);
             metadata_digests.insert(name.to_owned(), Sha256::digest(bytes).into());
         };
-        if let Some((_, bytes)) = &mc { bind(MC_MANIFEST, bytes); }
+        if let Some((_, bytes)) = &mc {
+            bind(MC_MANIFEST, bytes);
+            metadata_files.push(MC_MANIFEST.to_owned());
+        }
         if let Some(v4) = &exlr8_v4_manifest {
             bind("exlr8-v4-manifest-name", v4.name.as_bytes());
             bind("exlr8-v4-manifest-sha256", v4.sha256.as_bytes());
+            metadata_files.push(format!("manifests/exlr8-manifest-{}.json", v4.name));
         }
         let mut quantize_config = None;
         for name in std::iter::once(config_name.as_str()).chain(quant_names.iter().map(String::as_str)) {
@@ -341,6 +347,7 @@ impl CheckpointView {
             }
             check_references(&value, &allowed_quant, &index_name)?;
             bind(name, &bytes);
+            metadata_files.push(name.to_owned());
             if name != config_name && quantize_config.is_none() { quantize_config = Some(Arc::new(value)); }
         }
         let mut fitq2 = None;
@@ -349,9 +356,14 @@ impl CheckpointView {
             let index = metadata_bytes(&snapshot.join(fitq2::INDEX))?;
             bind(fitq2::MANIFEST, &manifest);
             bind(fitq2::INDEX, &index);
+            metadata_files.push(fitq2::MANIFEST.to_owned());
+            metadata_files.push(fitq2::INDEX.to_owned());
             let path = snapshot.join(fitq2::ADDENDUM);
             let extra = path.try_exists()?.then(|| metadata_bytes(&path)).transpose()?;
-            if let Some(bytes) = &extra { bind(fitq2::ADDENDUM, bytes); }
+            if let Some(bytes) = &extra {
+                bind(fitq2::ADDENDUM, bytes);
+                metadata_files.push(fitq2::ADDENDUM.to_owned());
+            }
             let parsed = fitq2::Manifest::read(snapshot, super::header_policy::fitq2_forms(&config), &manifest, &index, extra.as_deref())?;
             let weights = parsed.records.values().flat_map(|r| r.parts.values()
                 .map(|part| (part.name.clone(), r.shard.clone()))).collect();
@@ -371,6 +383,7 @@ impl CheckpointView {
             }
             super::routed::check_index(hybrid_codec, &index.weight_map)?;
             bind(&index_name, &bytes);
+            metadata_files.push(index_name.clone());
             Some(Arc::new(index.weight_map))
         } else {
             ensure!(mc.is_none(), "MC view requires selected index {index_name}");
@@ -394,10 +407,13 @@ impl CheckpointView {
                     .with_context(|| format!("reading {single_name} headers for CORE_VIEW=fp8-compact"))?;
                 let discovered = discover_qscale_fp8_weights(headers.iter().map(|m| m.name.as_str()))?;
                 bind(single_name, discovered.join("\n").as_bytes());
+                metadata_files.push(single_name.to_owned());
                 discovered
             };
             bind("nemochonk-mxfp8-core", b"e4m3-ue8m0-block1x32");
         }
+        metadata_files.sort();
+        metadata_files.dedup();
         let engram_fp8 = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
             super::mc::EngramFp8::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?
         } else { mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()) }.map(Arc::new);
@@ -406,7 +422,7 @@ impl CheckpointView {
             ReplyRef::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?.map(Arc::new)
         } else { mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new) };
         Ok(Self { snapshot: snapshot.into(), fitq2, hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
-            quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
+            quant_names, metadata_files, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             reply_ref, metadata_digests, companion: None, replaced: Arc::default(),
             classification_headers: Arc::default() })
@@ -550,6 +566,51 @@ impl CheckpointView {
     pub fn config_name(&self) -> &str { &self.config_name }
     pub fn index_name(&self) -> &str { &self.index_name }
     pub fn quant_names(&self) -> &[String] { &self.quant_names }
+    /// Every snapshot-relative metadata file opened and bound during view selection
+    /// (e.g. `cuteafd-mc.json`, `fitq_manifest.json`, `cuteafd.json`, selected config/index/quantize
+    /// files, and native EXLR8 v4 manifests).
+    pub fn metadata_files(&self) -> &[String] { &self.metadata_files }
+    /// Every snapshot-relative file unconditionally opened by [`CheckpointView::select_with_manifest`]
+    /// and [`super::identity::CheckpointIdentity::from_view`] for any role on this view.
+    pub fn open_required_files(&self) -> Vec<String> {
+        let mut files = self.metadata_files.clone();
+        if let Some(fitq2) = &self.fitq2 {
+            // `fitq2::Manifest::read` opens and verifies every shard header in `meta.shards`.
+            files.extend(fitq2.shards.iter().cloned());
+        }
+        if self.is_native_exlr8_v4() {
+            files.extend(crate::plan::exlr8::v4::dense_shard_paths());
+            files.extend(crate::plan::exlr8::pmul1x::required_files(
+                crate::plan::exlr8::pmul1x::Pmul1xSourceLayout::NativeExlr8V4,
+            ));
+        } else if self.hybrid_codec == Some(super::Exlr8Codec::Pmul1xF16K1p5) {
+            files.extend(crate::plan::exlr8::pmul1x::required_files(
+                crate::plan::exlr8::pmul1x::Pmul1xSourceLayout::McHybrid,
+            ));
+        }
+        files.sort();
+        files.dedup();
+        files
+    }
+    /// Snapshot-relative FP8 Engram part shards (`engram-fp8-layer-*-part-*.safetensors`)
+    /// owned directly by this snapshot (not supplied by a companion checkpoint).
+    pub fn primary_engram_fp8_files(&self) -> Vec<String> {
+        if self.engram_fp8_snapshot() != self.snapshot {
+            return Vec::new();
+        }
+        let mut files: Vec<String> = self.engram_fp8.iter()
+            .flat_map(|engram| &engram.layers)
+            .flat_map(|layer| &layer.parts)
+            .map(|part| part.file.clone())
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+    /// Optional `reply_ref` sidecar filename declared on this view (`reply-ref-00001-of-00001.safetensors`).
+    pub fn reply_ref_file(&self) -> Option<&str> {
+        self.reply_ref.as_deref().map(|rr| rr.file.as_str())
+    }
     pub fn fingerprint(&self) -> &str { &self.fingerprint }
     pub fn metadata_sha256(&self, name: &str) -> Result<String> {
         let digest = self.metadata_digests.get(name).context("metadata was not selected")?;
@@ -606,6 +667,7 @@ mod tests {
             config_name: "config.json".into(),
             index_name: "model.safetensors.index.json".into(),
             quant_names: Vec::new(),
+            metadata_files: Vec::new(),
             fingerprint: String::new(),
             metadata_digests: BTreeMap::new(),
             config: Arc::new(Value::Null),

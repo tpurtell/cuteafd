@@ -1,3 +1,4 @@
+use cuteafd_loader_placement::plan::fitq_decode;
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
 
