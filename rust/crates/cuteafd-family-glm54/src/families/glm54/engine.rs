@@ -370,7 +370,7 @@ impl<'a> Engine<'a> {
 
     /// Queues the launches `ops` of a step or unit, on both GPUs. A whole decode step runs as graphs, if there are any.
     pub fn run(&self, frame: &Frame, ops: Range<usize>, host: &mut dyn StepHost) -> Result<()> {
-        let Some(graphs) = self.graphs.as_ref().filter(|_| frame.route != Route::Prefill && ops == (0..self.lists.decode.ops.len()))
+        let Some(graphs) = self.graphs.as_ref().filter(|graphs| !graphs.paused.get() && frame.route != Route::Prefill && ops == (0..self.lists.decode.ops.len()))
             else { return self.eager(frame, ops, host) };
         graphs.cycle(|| {
             let mut at = ops.start;

@@ -257,26 +257,41 @@ fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
     Ok(())
 }
 
-/// A server's comparison knows the prefix cache, the token selector and the route check of every unit in flight.
+/// A server's comparison knows the prefix cache, the token selector and the route check of every unit in flight. Its decode
+/// steps run as graphs only if it was asked for them, and the golden check can still run them without.
 #[test]
 fn a_server_compares_its_memory_with_the_plan() -> Result<()> {
-    let deployment = Deployment::with(2, MediaMode::Off, |_| false, &["--prefill-rows", "128", "--prefill-waves", "3"])?;
-    let (args, planned) = (&deployment.args, &deployment.planned);
-    on_fixture(&deployment, true, |_, library, engine, host| {
-        let sizes = planned.sizes()?;
-        let window = engine.window_pool(sizes.slots)?;
-        let memory = Memory { plan: planned.admitted.solved.clone(), devices: vec![0, 1] };
-        let backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
-        let error = format!("{:#}", backend.check_memory().err().context("nobody misses the prefix cache")?);
-        ensure!(error.contains("glm54.cache.0.marks") && !error.contains("routes"), "{error}");
-        let _cache = backend.prefix_cache(&planned.prefix(&args.prefix), 1)?;
-        backend.check_memory()?;
-        let mut selector = TokenSelector::new(library, args.token_io.token_select, planned.launch.catalog.cfg.vocab_size, sizes.decode_rows)?;
-        backend.selector_ready(&mut selector)?;
-        let mut small = TokenSelector::new(library, args.token_io.token_select, planned.launch.catalog.cfg.vocab_size, sizes.decode_rows / 2)?;
-        ensure!(backend.selector_ready(&mut small).is_err(), "a selector of another size passes");
-        Ok(())
-    })
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    for graphs in [false, true] {
+        let options = ["--prefill-rows", "128", "--prefill-waves", "3", "--decode-graphs", if graphs { "true" } else { "false" }];
+        let deployment = Deployment::with(2, MediaMode::Off, |_| false, &options)?;
+        let (args, planned) = (&deployment.args, &deployment.planned);
+        let reserves = &planned.inputs.graph_reserve;
+        ensure!(reserves.len() == 2 && reserves.iter().all(|reserve| (reserve.bytes > 0) == graphs), "graphs {graphs}: {reserves:?}");
+        on_fixture(&deployment, true, |fixture, library, mut engine, host| {
+            fixture.trace_program_launches(library)?;
+            fixture.configure_capture_nodes(library, 3)?;
+            if args.decode_graphs { engine.record_graphs(reserves)?; }
+            let sizes = planned.sizes()?;
+            let window = engine.window_pool(sizes.slots)?;
+            let memory = Memory { plan: planned.admitted.solved.clone(), devices: args.devices() };
+            let backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
+            let error = format!("{:#}", backend.check_memory().err().context("nobody misses the prefix cache")?);
+            ensure!(error.contains("glm54.cache.0.marks") && !error.contains("routes"), "{error}");
+            let _cache = backend.prefix_cache(&planned.prefix(&args.prefix), 1)?;
+            let before = backend.replayed();
+            backend.eagerly(|| backend.check_memory())?;
+            ensure!(backend.replayed() == before, "a graph ran in an eager step");
+            backend.check_memory()?;
+            ensure!((backend.replayed() > before) == graphs, "graphs {graphs}: {} ran", backend.replayed() - before);
+            let mut selector = TokenSelector::new(library, args.token_io.token_select, planned.launch.catalog.cfg.vocab_size, sizes.decode_rows)?;
+            backend.selector_ready(&mut selector)?;
+            let mut small = TokenSelector::new(library, args.token_io.token_select, planned.launch.catalog.cfg.vocab_size, sizes.decode_rows / 2)?;
+            ensure!(backend.selector_ready(&mut small).is_err(), "a selector of another size passes");
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// Decode steps and prefill units run through on the real exchanges, and every operand lies on its GPU inside of an
@@ -443,7 +458,6 @@ fn a_start_with_sparks_is_planned_or_refused_by_name() -> Result<()> {
     refused(4, &["--exl3-prefill", "exact"], None, &["16-bit experts"])?;
     refused(4, &["--exl3-decode", "exact"], None, &["16-bit experts"])?;
     refused(4, &["--mla-kv-cache", "i4m"], None, &["i4m", "MLA_KV_CACHE=fp8"])?;
-    refused(4, &["--decode-graphs", "true"], None, &["DECODE_GRAPHS=off"])?;
     refused(4, &["--prefix-partial", "on"], None, &["--prefix-partial"])?;
     refused(4, &["--attention-placement", "context"], None, &["two coordinator GPUs"])?;
     refused(4, &["--embedding-placement", "host"], None, &["--embedding-placement gpu"])?;

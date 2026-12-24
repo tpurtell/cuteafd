@@ -264,7 +264,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let Vision { images, admission: media, preparer, push: tower } = media::start(&args.media, &view, &args.native_lib, &library, &ids, &planned.inputs, solved)?;
     let health = media.encoder().health_handle();
     // The cards load while the Sparks do.
-    let (engine, mounted) = load_while_admitting(pending, || {
+    let (mut engine, mounted) = load_while_admitting(pending, || {
         // A tower on a Spark or none at all brings no weights.
         if matches!(media.encoder(), Encoder::Local(_)) { push::load_alone_with_media(view.snapshot(), &devices, tower, || Ok(()))?; }
         let engine = planned.engine(&programs, &devices)?;
@@ -282,6 +282,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         report::publish(report::admitted(report::Kind::Dflash2, placed, lead, &ids, solved)?);
     }
     memory_report::release_load_staging(&library)?;
+    if args.decode_graphs { engine.record_graphs(&planned.inputs.graph_reserve)?; }
     let window = engine.window_pool(sizes.slots)?;
     let backend = Backend::new(engine, host, window, images, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
     library.cuda_set_device(ids[0])?;

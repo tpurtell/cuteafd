@@ -187,6 +187,18 @@ impl<'a, M> Backend<'a, M> {
             profile: RefCell::default(), failed: Cell::new(false) }
     }
 
+    /// Runs `steps` without graphs.
+    pub(super) fn eagerly<T>(&self, steps: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some(graphs) = &self.engine.graphs else { return steps() };
+        graphs.paused.set(true);
+        let done = steps();
+        graphs.paused.set(false);
+        done
+    }
+
+    /// How many graphs ran again.
+    pub(super) fn replayed(&self) -> u64 { self.engine.graphs.as_ref().map_or(0, |graphs| graphs.replayed.get()) }
+
     pub(super) fn sizes(&self) -> Sizes { self.sizes }
 
     /// A buffer of GPU `gpu`, once every step that is queued there has run.

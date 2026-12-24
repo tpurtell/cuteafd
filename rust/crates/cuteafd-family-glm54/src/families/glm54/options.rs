@@ -8,7 +8,7 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, WindowedPlaneKvLayout};
-use cuteafd_loader_glm54::{families::glm54::{launch, routed}, plan::{GLM54, ID}};
+use cuteafd_loader_glm54::{families::glm54::routed, plan::{GLM54, ID}};
 use cuteafd_loader_placement::{
     placement::{attention, executor_modes, Onboard, OnboardSetting},
     plan::{fitq_decode, fitq_prefill},
@@ -71,7 +71,7 @@ pub struct EngineArgs {
     pub prefill_span_rows: Option<u64>,
     #[arg(long, value_enum, default_value_t)]
     pub prefill_packing: PackingMode,
-    /// GLM-5.4 has no decode graphs yet.
+    /// Run decode steps as CUDA graphs. Off until a card has shown what they gain.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
     /// Snapshot of the DFlash2 drafter.
@@ -112,7 +112,6 @@ impl EngineArgs {
             (ATTENTION_PLACEMENT=context); it has no programs for {placed}");
         routed::check_sparks(self.peers.len())?;
         ensure!(!self.mla_kv_cache.is_bms(), "GLM-5.4 does not run {} KV yet; set MLA_KV_CACHE=fp8", self.mla_kv_cache);
-        launch::check_decode_graphs(self.decode_graphs)?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "GLM-5.4 keeps its embedding on the first card; use --embedding-placement gpu");
         prefix::check_partial(&self.prefix)?;

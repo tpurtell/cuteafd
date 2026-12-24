@@ -7,7 +7,7 @@ use crate::shared::{decode_graph::{self, device::{Basis, Cycle, EventCycles, Pre
     memory::device::Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::placement::graph_reserve::Resolved;
-use std::{cell::RefCell, collections::HashSet, ffi::c_void, ops::Range};
+use std::{cell::{Cell, RefCell}, collections::HashSet, ffi::c_void, ops::Range};
 
 const SITE: &str = "glm54.decode";
 
@@ -88,6 +88,10 @@ pub struct Graphs<'a> {
     pub sections: Vec<Section>,
     banks: Vec<Bank<'a>>,
     cycles: RefCell<EventCycles<'a>>,
+    /// Launches of a graph that was there already.
+    pub replayed: Cell<u64>,
+    /// Decode steps run without graphs for now, so that the golden check can compare both.
+    pub paused: Cell<bool>,
 }
 
 impl<'a> Graphs<'a> {
@@ -96,7 +100,7 @@ impl<'a> Graphs<'a> {
         let banks = streams.clone().zip(reserves).map(|(stream, &reserve)| stream.device.run(|| Bank::new(stream, reserve))).collect::<Result<Vec<_>>>()?;
         let owners = streams.clone().map(|stream| (stream.device.id, stream.raw)).collect::<Vec<_>>();
         let library = streams.clone().next().context("graphs without a GPU")?.device.library;
-        Ok(Self { sections: sections(list), banks, cycles: RefCell::new(EventCycles::new(library, &owners)?) })
+        Ok(Self { sections: sections(list), banks, cycles: RefCell::new(EventCycles::new(library, &owners)?), replayed: Cell::default(), paused: Cell::default() })
     }
 
     /// One decode step, whose launches `step` queues. Graphs that the cache gives up are freed in front of it, once the steps
@@ -125,6 +129,7 @@ impl<'a> Graphs<'a> {
         let (bank, key) = (&self.banks[n], Self::key(section, shape));
         stream.device.run(|| {
             let found = bank.graphs.borrow_mut().cached_launch(&key).map(|graph| graph.raw);
+            self.replayed.set(self.replayed.get() + u64::from(found.is_some()));
             let Some(raw) = found.map_or_else(|| bank.record(stream, key, &mut launches), |raw| Ok(Some(raw)))? else { return launches() };
             // SAFETY: as for the recording; the bank or the driver keeps the graph until its launch has passed.
             unsafe { decode_graph::launch(stream.device.library, raw, stream.raw, bank.graphs.borrow().launch_tally()) }

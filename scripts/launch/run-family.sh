@@ -2777,7 +2777,7 @@ fi
 # Coordinator decode/verify graphs: one typed engine flag, default on. The plan
 # below admits the same setting.
 decode_graphs_default=on
-[[ "$family" != glm54 ]] || decode_graphs_default=off # It has none yet; the plan refuses on.
+[[ "$family" != glm54 ]] || decode_graphs_default=off # Until a card has shown what they gain.
 if [[ "$family" == ernie55_flash ]]; then
   if [[ ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 && "$ranks" != 2 ) ||
         ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && ( "$ranks" != 0 || ( "$speculator" == dspark && "$tp2_dflash" != on ) ) ) ]]; then
