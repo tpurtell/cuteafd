@@ -1185,6 +1185,19 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         // Partial exact bank (a): strip a8_decode_* from one required row policy -> auto & int8 refuse
         // naming the missing program; exact still succeeds.
         let target_shape = if ranks == 1 { "glimmer_q" } else { "glimmer_q_tp2" };
+        let mut partial_prefill = with_both.clone();
+        let row = partial_prefill["families"]["dense_trellis_k6"]["row_policies"]
+            .as_array_mut().unwrap().iter_mut().find(|p| p["shape"] == target_shape).unwrap();
+        let removed = row.as_object_mut().unwrap().remove("a8_program").unwrap();
+        let prefill = |req| fitq_prefill_policy_with_manifest(
+            &ck.source, req, 64, Some(&weights.dense), Some(&partial_prefill), 4096,
+        );
+        for req in [Request::Auto, Request::Int8] {
+            let err = prefill(req).unwrap_err().to_string();
+            assert!(err.contains(removed.as_str().unwrap()) && err.contains("only some"), "{err}");
+        }
+        assert_eq!(prefill(Request::Exact)?, Policy::Exact);
+
         let expected_prog = format!("trellis_{target_shape}_fitq_q4k6_a8_decode");
         let mut partial_policy = with_both.clone();
         for p in partial_policy["families"]["dense_trellis_k6"]["row_policies"]

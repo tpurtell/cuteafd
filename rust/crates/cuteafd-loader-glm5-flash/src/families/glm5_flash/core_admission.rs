@@ -204,6 +204,8 @@ impl CoreCharges {
         }
         let mut fused_keys = BTreeSet::new();
         let mut a8_bytes = BTreeMap::new();
+        let mut prefill_keys = BTreeSet::new();
+        let mut prefill_programs = cuteafd_loader_placement::plan::fitq_programs::Int8Programs::default();
         let mut decode_bytes = BTreeMap::new();
         const NEED_INT8: &str = "GLM Flash INT8 decode requires CUTEAFD_FITQ_A8_DECODE=glmf; set EXL3_DECODE=exact";
         let mut mul1_fused_head = false;
@@ -256,14 +258,18 @@ impl CoreCharges {
             }
             // FITQ A8 prefill: a separate typed bundle, never part of the exact chain's names.
             if fitq_prefill.dense() && !is_head && weight.codebook.is_fitq() {
-                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(manifest, weight.shape[1], weight.shape[0],
-                    side, weight.width(), book, unit.max(decode_rows))?
-                    .with_context(|| format!("int8 prefill: the package has no FITQ A8 prefill program for {} \
-                        ({book} K{} N{} side {side}); use placement inputs exported with the A8 ABI or set EXL3_PREFILL=exact",
-                        weight.stem, weight.shape[1], weight.shape[0]))?;
-                a8_bytes.insert((weight.shape[1], weight.shape[0], side, weight.width(), book), bundle.scratch);
-                programs.extend(bundle.programs);
+                let key = (weight.shape[1], weight.shape[0], side, weight.width(), book);
+                if prefill_keys.insert(key) {
+                    if let Some(bundle) = prefill_programs.dense_prefill(manifest, key, unit.max(decode_rows))? {
+                        a8_bytes.insert(key, bundle.scratch);
+                        programs.extend(bundle.programs);
+                    }
+                }
             }
+        }
+        if !prefill_keys.is_empty() {
+            ensure!(prefill_programs.prefill()?, "int8 prefill: the package has no FITQ A8 prefill programs for \
+                GLM Flash; use placement inputs exported with the A8 ABI or set EXL3_PREFILL=exact");
         }
         let entries = manifest["programs"].as_array().context("Flash K6 manifest programs")?;
         let lookup = |name: &str| -> Result<usize> {
