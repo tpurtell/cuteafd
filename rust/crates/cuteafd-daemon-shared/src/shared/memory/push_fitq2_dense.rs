@@ -503,6 +503,10 @@ impl Recipe {
         Ok(())
     }
 
+    /// Compute demand before a host budget exists. Use the exact tail size as
+    /// the layout capacity here. This does not authorize allocation.
+    /// Receiver preparation must check the full staging cost, including the
+    /// tail in table_bytes, against the independently admitted rank budget.
     fn price(
         &self,
         weights: &WeightArenaLayout,
