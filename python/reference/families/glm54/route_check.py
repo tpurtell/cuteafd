@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import layer_major
 from families.glm54 import model
 from families.glm54.check_layers import allowed, bits, tipped
-from families.glm54.forced_routes import INPUT, changed, execute, gaps_apart, overall, row_errors, state_read
+from families.glm54.forced_routes import INPUT, changed, execute, explained, gaps_apart, overall, row_errors, state_read
 from families.glm54.golden import Family
 
 LIMITS = {"top1": .99, "kl": 1e-4, "relative_logit_l2": .01}  # those of layer_major.official_check
@@ -92,7 +92,7 @@ def verdict(first, layers, forced):
         "each choice follows its scores": all(e["ours_follows"] and e["theirs_follows"] and e["lost_as_gained"]
                                               for e in first["entries"]),
         "gap within what the input moved": all(
-            None not in (pair["gap"], pair["moved_by_input"]) and pair["gap"] <= pair["moved_by_input"]
+            explained(pair) and pair["gap"] <= pair["moved_by_input"]
             for e in first["entries"] for pair in e["each_pair"]),
         "forced agrees to the logits": (forced["top1"] >= LIMITS["top1"] and forced["kl"] <= LIMITS["kl"]
                                         and forced["relative_logit_l2"] <= LIMITS["relative_logit_l2"]),

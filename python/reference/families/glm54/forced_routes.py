@@ -25,7 +25,8 @@ from families.glm54 import model
 from families.glm54.check_layers import PAIRS, SCORES, TIPPED, Choices, a_topk, allowed, bits, shorter, stable_topk, tipped
 
 INPUT = 1e-5  # relative difference of a layer's inputs, over all rows and of the token itself, at a tie
-EXCHANGED = 10  # exchanged choices in the whole short text; more are no proof, however well each is explained
+EXCHANGED = 10  # comparisons of one expert lost with one gained, in the whole short text: a token with two swapped
+#                 experts counts four. More are no proof, however well each is explained
 COMPARISON = ("official untiled eager attention, linears, indexer and head with the expert ids of the fixed geometry, "
               "their weights from its own scores, versus fixed-M128 linears and 128-row causal tiles; same checkpoint "
               "weights and family arithmetic. Every expert choice it would have made otherwise is a proven rounding "
@@ -294,20 +295,22 @@ class ForcedRoutes:
         result = self.check(out, {**logits, "official_short": self.logits}, self.layers, COMPARISON)
         exchanges = [{"layer": layer["layer"], "token": flip["row"], "what": flip["what"], "proven": flip["proven"], **pair}
                      for layer in self.layers for flip in layer["natural_routing"]["flips"] for pair in flip["each_pair"]]
+        swapped = sum(flip["pairs"] for layer in self.layers for flip in layer["natural_routing"]["flips"])
         ties, few = all(layer["natural_routing"]["passed"] for layer in self.layers), len(exchanges) <= EXCHANGED
         result.update(
             passed=result["passed"] and ties and few, free_run=free,
             forced_routes={"schema": "cuteafd.reference.forced-routes/1", "forced_ids_only": True, "exchanged": len(exchanges),
+                           "exchanged_unit": "comparisons of one expert lost with one gained", "swapped_choices": swapped,
                            "exchanges": exchanges, "published_scoring": "unforced fixed-M128",
                            "limits": {"exchanged_max": EXCHANGED, "score_moved_max": SCORES, "input_relative_max": INPUT, "experts_exchanged_max": PAIRS,
                                       "share_of_tokens_max": TIPPED},
                            "source_sha256": {name: model.sha256(Path(__file__).with_name(name))
                                              for name in ("forced_routes.py", "check_layers.py", "replies.py")}})
         layer_major.atomic_json(path, result)
-        print(f"forced routes: {self.exchanged} exchanged choices, all proven ties: {ties}", *(json.dumps(e) for e in exchanges),
+        print(f"forced routes: {swapped} swapped choices, {len(exchanges)} comparisons, all proven ties: {ties}", *(json.dumps(e) for e in exchanges),
               sep="\n", flush=True)
         if not ties:
             raise ValueError("an exchanged expert choice is not a proven tie")
         if not few:
-            raise ValueError(f"{len(exchanges)} exchanged choices in the short text, more than {EXCHANGED}")
+            raise ValueError(f"{len(exchanges)} exchanged comparisons in the short text, more than {EXCHANGED}")
         return result

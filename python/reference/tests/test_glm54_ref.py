@@ -1159,8 +1159,8 @@ def test_why_a_proof_failed(official, snapshot, tmp_path, monkeypatch, one_threa
         found = result(**changes)[1]["verdict"]
         assert not found["proven"] and [k for k, v in found["rules"].items() if not v] == rule, found
     broken(["forced agrees to the logits"], wrong_layer=.05)
-    broken(["same state read"], other_state=2e-4)
-    broken(["inputs agree"], noise=3e-5)
+    broken(["same state read"], other_state=2e-5)
+    broken(["inputs agree", "gap within what the input moved"], noise=3e-5)  # which also moves the scores too far
     tie = plan.pop("bias")
     # The official router alone prefers another expert: a clear gap, with inputs that agree.
     broken(["gap within what the input moved"], other_router=.2)
@@ -1279,7 +1279,7 @@ def test_a_tie_in_the_prefix_proof(official, snapshot, tmp_path, monkeypatch, on
     with monkeypatch.context() as patch:
         patch.setattr(forced_routes, "EXCHANGED", 0)
         many, error, _ = proof()
-        assert error == "1 exchanged choices in the short text, more than 0" and not many["passed"]
+        assert error == "1 exchanged comparisons in the short text, more than 0" and not many["passed"]
         assert many["forced_routes"]["exchanges"] == [listed]
     # The free run stands beside it, with its numbers, its verdict and its changed choices.
     kept = found["free_run"]
@@ -1343,6 +1343,36 @@ def test_what_counts_as_a_tie():
     assert judge([good[0], good[0]])
     alone = (3e-6, 5e-7, 5e-7, -2e-6)
     assert not judge([(0.0, -5e-6, 0.0, -5e-6), alone]) and not judge([alone]) and judge([(0.0, -5e-6, 0.0, -5e-6)])
+
+
+def test_two_experts_swapped_in_one_token(tmp_path, capsys):
+    """They count as four comparisons in the file, the limit and the output, and as two swapped choices."""
+    from families.glm54 import forced_routes, route_check
+    pairs = [{"ours": a, "official": b, "gap": 5e-7, "moved_by_input": 5e-7, "moved_by_code": 0.0} for a in (1, 2) for b in (3, 4)]
+
+    def judge(tokens):
+        def check(out, _logits, layers, _comparison):
+            result = {"passed": True, "layers": layers}
+            (out / "official-forward.json").write_text(json.dumps(result))
+            return result
+        routes = forced_routes.ForcedRoutes(None)
+        flips = [{"row": row, "what": "experts", "proven": True, "pairs": 2, "each_pair": pairs} for row in range(tokens)]
+        routes.layers, routes.free = [{"layer": 60, "natural_routing": {"passed": True, "flips": flips}}], [{"choices": {}}]
+        routes.exchanged, routes.check = len(flips), check
+        return routes.judge(tmp_path, {}, [{"layer": 60}])["forced_routes"]
+    found = judge(2)
+    assert (found["exchanged"], found["swapped_choices"], len(found["exchanges"])) == (8, 4, 8)
+    assert "comparisons" in found["exchanged_unit"]
+    assert "4 swapped choices, 8 comparisons, all proven ties: True" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="12 exchanged comparisons in the short text, more than 10"):
+        judge(3)
+    # The diagnosis refuses movements that only cancel out, as the proof does.
+    fine = {"input_all_rows": 5e-7, "state_read": {}, "entries": [{
+        "input_error": 1e-6, "ours_follows": True, "theirs_follows": True, "lost_as_gained": True, "each_pair": pairs[:1]}]}
+    passed = {"top1": 1.0, "kl": 0.0, "relative_logit_l2": 0.0}
+    assert route_check.verdict(fine, [], passed)["proven"]
+    fine["entries"][0]["each_pair"] = [{**pairs[0], "moved_by_input": .1, "moved_by_code": .1}]
+    assert not route_check.verdict(fine, [], passed)["proven"]
 
 
 def test_route_check_repeats_the_proof(official, snapshot, tmp_path, monkeypatch, one_thread, capsys):
