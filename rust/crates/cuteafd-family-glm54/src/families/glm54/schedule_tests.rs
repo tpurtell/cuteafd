@@ -2,8 +2,8 @@
 //! plane holds one number per row, a record one number per slot. Every operand a launch reads goes into what it
 //! writes, so a wrong operand, order or slot changes the logits, and reading what nobody wrote is an error.
 use super::*;
-use crate::families::glm54::{tables::{Layout, Span, StepTables}, window::WindowPool};
-use crate::shared::prefill_pipeline::{prefill_schedule, FfnRoute, Step, Unit};
+use crate::families::glm54::{prefill::{self, Limits, Runner}, tables::{Layout, Span, StepTables}, window::WindowPool};
+use crate::shared::prefill_pipeline::{FfnRoute, Unit};
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_glm54::families::glm54::{testing, window::PAGE_ROWS, WindowPages};
 use cuteafd_loader_io::media::rope::{ImageSpan, RopePositions};
@@ -429,63 +429,110 @@ fn speculation_keeps_exactly_the_plain_rows() {
     }
 }
 
-/// Units of one prompt in flight, layer by layer in the shared executor's order; then a packed unit; then decode.
+/// The units of a prefill call on the machine.
+struct Units<'h> {
+    ops: &'h [Op],
+    banks: &'h mut Banks,
+    /// The call's tokens.
+    tokens: Vec<u64>,
+    /// Experts on Sparks, so units overlap.
+    sparks: bool,
+    /// Launches until the call breaks off.
+    left: usize,
+    out: Vec<Out>,
+    most: usize,
+    flying: usize,
+}
+
+impl Runner for Units<'_> {
+    type Frame = (StepTables, Planes);
+    fn route(&self, _: usize) -> FfnRoute { if self.sparks { FfnRoute::Spark } else { FfnRoute::Local } }
+    fn begin(&mut self, _: &Unit, tables: StepTables) -> Result<Self::Frame> {
+        self.flying += 1;
+        self.most = self.most.max(self.flying);
+        Ok((tables, Planes::default()))
+    }
+    fn run(&mut self, unit: &Unit, (tables, planes): &mut Self::Frame, ops: std::ops::Range<usize>) -> Result<()> {
+        for op in &self.ops[ops] {
+            self.left = self.left.checked_sub(1).context("broken off")?;
+            planes.launch(self.banks, op, tables, &self.tokens[unit.rows.clone()])?;
+        }
+        planes.overwritten();
+        Ok(())
+    }
+    fn finish(&mut self, unit: &Unit, (_, planes): Self::Frame) -> Result<()> {
+        self.flying -= 1;
+        assert_eq!(self.out.len(), unit.rows.start, "units end in order");
+        self.out.extend((0..unit.rows.len()).map(|row| planes.row(row)));
+        Ok(())
+    }
+}
+
+impl Host {
+    /// Prefills `parts` = (slot, tokens) in units of 128 rows and breaks off after `launches`. Gives what every row
+    /// got, and the most units in flight.
+    fn prefill(&mut self, schedule: &Schedule, parts: &[(usize, Vec<u64>)], sparks: bool, launches: usize) -> Result<(Vec<Out>, usize)> {
+        let pages = parts.iter().map(|&(slot, _)| self.pages(slot)).collect::<Vec<_>>();
+        let spans = parts.iter().zip(&pages).map(|((slot, tokens), pages)| Span { slot: *slot, pages, start: self.texts[*slot].len(),
+            rows: tokens.len(), rope: &self.rope[*slot] }).collect::<Vec<_>>();
+        let mut units = Units { ops: &schedule.ops, banks: &mut self.banks, sparks, left: launches, out: Vec::new(), most: 0, flying: 0,
+            tokens: parts.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect() };
+        prefill::run(&mut units, schedule, &self.layout, &mut self.pool, &spans, &Limits { rows: 128, waves: 2, logit_rows: 128 }, 1)?;
+        let out = (units.out, units.most);
+        for (slot, tokens) in parts { self.commit(*slot, tokens)?; }
+        Ok(out)
+    }
+}
+
+/// Long prompts in several units, with the experts on the card and on Sparks, and short ones in one unit; then a
+/// decode step that goes on with all of them.
 #[test]
 fn prefill_units_are_the_model() {
     let schedule = schedule();
-    let mut host = Host::new(3, 128);
-    let routes = schedule.layers.iter().map(|l| if l.routed { FfnRoute::Spark } else { FfnRoute::Local }).collect::<Vec<_>>();
-    host.pool.reserve(0, 0, 37).unwrap();
-    host.pool.commit(0, 0).unwrap();
-    let text = (0..3 * 128u64).map(|p| p * 3).collect::<Vec<_>>();
-    let units = (0..3).map(|index| Unit { index, sequence: 0, segments: Vec::new(), layers: 0..106,
-        rows: index * 128..(index + 1) * 128, slot: index % 2, barrier: false }).collect::<Vec<_>>();
-    let mut open = BTreeMap::new();
-    for step in prefill_schedule(&routes, &units, 2).unwrap() {
-        let run = |unit: usize, ops: &[Op], open: &mut BTreeMap<usize, (StepTables, Planes)>, banks: &mut Banks| {
-            let (tables, planes) = open.get_mut(&unit).unwrap();
-            for op in ops { planes.launch(banks, op, tables, &text[unit * 128..][..128]).unwrap(); }
-            planes.overwritten();
-        };
-        match step {
-            Step::Begin { unit } => {
-                host.pool.reserve(0, unit * 128, 128).unwrap();
-                let pages = host.pages(0);
-                let span = Span { slot: 0, pages: &pages, start: unit * 128, rows: 128, rope: &host.rope[0] };
-                open.insert(unit, (StepTables::prefill(&host.layout, &host.pool, &[span]).unwrap(), Planes::default()));
-                run(unit, &schedule.ops[schedule.entry.clone()], &mut open, &mut host.banks);
-            }
-            Step::Attention { layer, unit } => run(unit, &schedule.ops[schedule.layers[layer].front.clone()], &mut open, &mut host.banks),
-            Step::Send { layer, unit } => {
-                let shared = schedule.layers[layer].shared.clone();
-                run(unit, &schedule.ops[shared.start - 1..shared.end], &mut open, &mut host.banks);
-            }
-            Step::Land { layer, unit } => {
-                let land = schedule.layers[layer].shared.end;
-                run(unit, &schedule.ops[land..land + 1], &mut open, &mut host.banks);
-            }
-            Step::End { unit } => run(unit, &schedule.ops[schedule.exit.clone()], &mut open, &mut host.banks),
-            Step::Local { .. } | Step::Commit { .. } => {}
+    for sparks in [false, true] {
+        let mut host = Host::new(3, 128);
+        // The second call starts inside a page.
+        for tokens in [(0..345u64).collect::<Vec<_>>(), (0..300u64).map(|p| p * 3).collect()] {
+            let start = host.texts[0].len();
+            let (out, most) = host.prefill(&schedule, &[(0, tokens)], sparks, usize::MAX).unwrap();
+            assert_eq!(most, 2, "two units in flight");
+            assert_eq!(out, host.models[0].out[start..]);
+        }
+        // Slot 1 has the image.
+        let (out, _) = host.prefill(&schedule, &[(1, (0..90).collect()), (2, vec![5; 33])], sparks, usize::MAX).unwrap();
+        assert_eq!(out, [&host.models[1].out[..], &host.models[2].out[..]].concat());
+        let next = (0..3).map(|slot| (slot, vec![77 + slot as u64])).collect::<Vec<_>>();
+        let planes = host.step(&schedule.ops, &next, 4).unwrap();
+        for (slot, tokens) in &next {
+            host.commit(*slot, tokens).unwrap();
+            assert_eq!(planes.row(*slot), *host.models[*slot].out.last().unwrap());
         }
     }
-    host.commit(0, &text).unwrap();
-    for (p, expected) in host.models[0].out.iter().enumerate() { assert_eq!(open[&(p / 128)].1.row(p % 128), *expected, "row {p}"); }
+}
 
-    let parts = [(1, (0..90u64).collect::<Vec<_>>()), (2, vec![5; 33])];
-    for (slot, tokens) in &parts { host.pool.reserve(*slot, 0, tokens.len()).unwrap(); }
-    let tables = host.spans(&[(1, 90), (2, 33)], |spans| StepTables::prefill(&host.layout, &host.pool, spans)).unwrap();
-    let (mut planes, tokens) = (Planes::default(), [&parts[0].1[..], &parts[1].1[..]].concat());
-    for op in &schedule.ops { planes.launch(&mut host.banks, op, &tables, &tokens).unwrap(); }
-    for (n, (slot, tokens)) in parts.iter().enumerate() {
-        host.commit(*slot, tokens).unwrap();
-        for (row, expected) in tables.sequence_rows(n).zip(&host.models[*slot].out) { assert_eq!(planes.row(row), *expected); }
+/// A prefill call breaks off with units in flight. Its slot takes a new request, and the other request goes on.
+#[test]
+fn a_prefill_call_may_stop_after_any_launch() {
+    let schedule = schedule();
+    let mut host = Host::new(2, 128);
+    let free = host.pool.free();
+    host.prefill(&schedule, &[(1, (0..150).collect())], true, usize::MAX).unwrap();
+    let held = host.pool.free();
+    let all = 3 * schedule.ops.len();
+    for stop in (0..all).step_by(211).chain([all - 1]) {
+        assert!(host.prefill(&schedule, &[(0, (0..300).collect())], true, stop).is_err(), "stop {stop}");
+        host.clear(0);
+        assert_eq!(host.pool.free(), held, "stop {stop} loses pages");
+        let (out, _) = host.prefill(&schedule, &[(0, vec![stop as u64; 70])], true, usize::MAX).unwrap();
+        assert_eq!(out, host.models[0].out, "stop {stop}");
+        let token = vec![stop as u64];
+        let planes = host.step(&schedule.ops, &[(1, token.clone())], 4).unwrap();
+        host.commit(1, &token).unwrap();
+        assert_eq!(planes.row(0), *host.models[1].out.last().unwrap(), "stop {stop}");
+        host.clear(0);
     }
-    let next = (0..3).map(|slot| (slot, vec![77 + slot as u64])).collect::<Vec<_>>();
-    let planes = host.step(&schedule.ops, &next, 4).unwrap();
-    for (slot, tokens) in &next {
-        host.commit(*slot, tokens).unwrap();
-        assert_eq!(planes.row(*slot), *host.models[*slot].out.last().unwrap());
-    }
+    host.clear(1);
+    assert_eq!(host.pool.free(), free);
 }
 
 /// A step stops after any launch. One request is cancelled and its slot taken by another; the other one goes on.

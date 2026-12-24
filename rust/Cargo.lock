@@ -1138,27 +1138,16 @@ name = "cuteafd-family-glm54"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
- "base64 0.22.1",
- "clap",
- "cuteafd-api",
- "cuteafd-bench",
  "cuteafd-core",
  "cuteafd-daemon-shared",
  "cuteafd-engine",
  "cuteafd-ffi",
- "cuteafd-hostcache",
  "cuteafd-loader-glm54",
  "cuteafd-loader-io",
  "cuteafd-loader-placement",
  "cuteafd-loader-plan",
  "cuteafd-transport",
- "serde",
- "serde_json",
- "sha2",
  "tempfile",
- "tokio",
- "tower",
  "tracing",
 ]
 

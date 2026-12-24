@@ -10,29 +10,18 @@ anyhow.workspace = true
 cuteafd-core = { path = "../cuteafd-core" }
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
-cuteafd-hostcache = { path = "../cuteafd-hostcache" }
-cuteafd-engine = { path = "../cuteafd-engine" }
-serde_json.workspace = true
-cuteafd-api = { path = "../cuteafd-api" }
-cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
 cuteafd-loader-glm54 = { path = "../cuteafd-loader-glm54" }
 cuteafd-loader-io = { path = "../cuteafd-loader-io" }
-clap.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-cuteafd-bench = { path = "../cuteafd-bench" }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
 cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
 cuteafd-transport = { path = "../cuteafd-transport" }
-serde.workspace = true
-sha2.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
-base64 = "=0.22.1"
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared", features = ["test-support"] }
-tower.workspace = true
+cuteafd-engine = { path = "../cuteafd-engine" }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
-cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
 cuteafd-loader-glm54 = { path = "../cuteafd-loader-glm54", features = ["test-support"] }
+cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
 tempfile.workspace = true
