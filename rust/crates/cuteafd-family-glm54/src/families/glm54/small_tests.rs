@@ -281,10 +281,10 @@ impl Check {
         Ok(())
     }
 
-    /// What the engine gets wrong. `shares`: whether they judge as well.
-    fn faults(&self, shares: bool) -> Vec<String> {
+    /// What the engine gets wrong.
+    fn faults(&self) -> Vec<String> {
         let size = self.errors.iter().filter(|(_, error)| !(error.all() < LIMIT)).map(|(state, error)| format!("{state}: error {}", error.all()));
-        let made = self.shares.iter().filter(|(_, share)| shares && !(share.value() < 0.5))
+        let made = self.shares.iter().filter(|(_, share)| !(share.value() < 0.5))
             .map(|((mistake, state), share)| format!("{state}: {mistake}, share {}", share.value()));
         size.chain(made).collect()
     }
@@ -437,7 +437,7 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
         println!("== {kv} KV");
         let catalog = catalog(kv)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
-        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?, kv == Kv::Bf16)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
+        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
     }
     conclude(faults)
 }
@@ -660,7 +660,7 @@ const SHIFTED: &str = "window-shifted-by-one-without-the-row-itself";
 
 /// Runs every layer alone and the whole model, and returns what the engine gets wrong. `shares`: whether those of the planted
 /// mistakes judge, or are only printed.
-fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, shares: bool) -> Result<Vec<String>> {
+fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
     let window = engine.window_pool(4)?;
     let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
@@ -681,7 +681,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, s
 
     let run = model.whole(prompt)?;
     save(&check.saved, "whole", &run)?;
-    let mut faults = check.faults(shares);
+    let mut faults = check.faults();
     if check.mistakes.iter().any(|(name, _)| name == SHIFTED) {
         // The same once more, but the engine makes this mistake.
         let folder_of_it = check.saved.join("shifted");
@@ -696,7 +696,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, s
         println!("share of the shifted window, without and with it:");
         for (key, share) in &planted.shares {
             println!("  {}: {:.4} {:.4}", key.1, check.shares[key].value(), share.value());
-            if shares && !(share.value() >= 0.5) { faults.push(format!("{}: the shifted window is not noticed, share {}", key.1, share.value())); }
+            if !(share.value() >= 0.5) { faults.push(format!("{}: the shifted window is not noticed, share {}", key.1, share.value())); }
         }
     }
     println!("the whole model (all rows, worst row):");
@@ -757,7 +757,7 @@ fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
         let mut check = Check::open(dir.path(), tempfile::tempdir_in(dir.path())?.keep())?;
         // In two parts, as units come.
         for rows in [0..1, 1..4] { check.add("hidden.03", rows.clone(), &found[rows.start * 2048..rows.end * 2048], 2048)?; }
-        let found = check.faults(true);
+        let found = check.faults();
         ensure!(found.len() >= faults && (faults > 0 || found.is_empty()), "{found:?} instead of {faults}");
     }
     Ok(())
