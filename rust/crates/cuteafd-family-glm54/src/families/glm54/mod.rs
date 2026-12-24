@@ -5,6 +5,7 @@ pub mod draft;
 pub mod engine;
 pub mod experts;
 pub mod golden;
+pub mod graphs;
 pub mod host;
 pub mod media;
 pub mod memory;

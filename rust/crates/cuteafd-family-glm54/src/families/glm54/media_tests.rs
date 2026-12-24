@@ -27,7 +27,7 @@ use cuteafd_engine::{
 };
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader_glm54::families::glm54::{testing, window::PAGE_ROWS, GlmLoopConfig, LayerPlan, WindowPages};
+use cuteafd_loader_glm54::families::glm54::{routed, testing, window::PAGE_ROWS, GlmLoopConfig, LayerPlan, WindowPages};
 use cuteafd_loader_io::media::{rope::{ImageSpan, RopePositions}, EncoderId, ImageFamily, ImageGrid, PreparedImage, PreprocessId, ProcessorConfig};
 use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
 use cuteafd_loader_plan::plan::MediaMode;
@@ -428,17 +428,38 @@ fn fill_tower(dir: &Path, tower: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The largest distance of a row from the reference's, relative to the reference's row. Both are BF16.
-fn worst_row(rows: &[u8], reference: &[u8]) -> f64 {
+/// The largest distance of a row from the reference's, relative to the reference's row. Both are BF16. A distance that is not
+/// finite is an error, and so is a reference row of zeros, which nothing can be relative to.
+fn worst_row(rows: &[u8], reference: &[u8]) -> Result<f64> {
     let value = |b: &[u8]| f64::from(f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16));
-    rows.chunks_exact(ROW).zip(reference.chunks_exact(ROW)).map(|(row, wanted)| {
+    let mut worst = 0.0f64;
+    for (n, (row, wanted)) in rows.chunks_exact(ROW).zip(reference.chunks_exact(ROW)).enumerate() {
         let (mut error, mut size) = (0.0, 0.0);
         for (a, b) in row.chunks_exact(2).zip(wanted.chunks_exact(2)) {
             error += (value(a) - value(b)).powi(2);
             size += value(b).powi(2);
         }
-        (error / size).sqrt()
-    }).fold(0.0, |worst, row| if row <= worst { worst } else { row })
+        ensure!(size != 0.0, "row {n} of the reference is zero");
+        let distance = (error / size).sqrt();
+        ensure!(distance.is_finite(), "row {n} is {distance} off");
+        worst = worst.max(distance);
+    }
+    Ok(worst)
+}
+
+#[test]
+fn the_worst_row_is_never_forgotten() -> Result<()> {
+    let rows = |values: [f32; 3]| values.iter().flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes().repeat(ROW / 2)).collect::<Vec<_>>();
+    let reference = rows([1.0, 2.0, 4.0]);
+    ensure!(worst_row(&reference, &reference)? == 0.0);
+    // The largest first, then smaller ones.
+    ensure!(worst_row(&rows([1.5, 2.5, 4.0]), &reference)? == 0.5);
+    for value in [f32::NAN, f32::INFINITY] {
+        ensure!(worst_row(&rows([1.5, value, 4.0]), &reference).is_err() && worst_row(&reference, &rows([1.0, value, 4.0])).is_err(), "{value} passes");
+    }
+    // Zeros against zeros after a large distance, and a value against zeros.
+    ensure!(worst_row(&rows([1.5, 0.0, 4.0]), &rows([1.0, 0.0, 4.0])).is_err() && worst_row(&reference, &rows([1.0, 0.0, 4.0])).is_err());
+    Ok(())
 }
 
 /// Completes the package in `dir` with the processor's file of zai-org/GLM-5.4-BF16 at a546af7b, whose `config.json` it already
@@ -496,7 +517,7 @@ fn the_tower_starts_as_planned() -> Result<()> {
     let pictures = [large, picture(2, 5, 9), picture(3, 9, 5), small];
     let path = PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
     // SAFETY: a library of our own build.
-    let library = unsafe { NativeLibrary::load(&path)? };
+    let library = unsafe { NativeLibrary::load_for_experts(&path, routed::GEOMETRY)? };
     library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
     let mut vision = start(&Options::default(), &view, &path, &library, &[0], &deployment.planned.inputs, &deployment.planned.admitted.solved)?;
     ensure!(vision.preparer.as_ref().is_some_and(|preparer| preparer.config().max_image_tokens == 8000));
@@ -529,14 +550,14 @@ fn the_tower_starts_as_planned() -> Result<()> {
     }
     ensure!(rows[1] != rows[2]);
     for (rows, wanted) in [(rows[0], &large_rows), (rows[3], &small_rows)] {
-        let (count, worst) = (rows.len() / ROW, worst_row(rows, wanted));
+        let (count, worst) = (rows.len() / ROW, worst_row(rows, wanted)?);
         println!("{count} rows: the worst is {worst:.6} off, the same bits: {}", rows == &wanted[..]);
         ensure!(worst < 0.01, "a row of the image with {count} tokens is {worst} off");
         // One row late, and one row missing.
-        ensure!(worst_row(&rows[ROW..], wanted) > 0.1, "the rows of the image with {count} tokens hardly differ");
+        ensure!(worst_row(&rows[ROW..], wanted)? > 0.1, "the rows of the image with {count} tokens hardly differ");
         let mut missing = rows.to_vec();
         missing[(count - 1) * ROW..].fill(0);
-        ensure!(worst_row(&missing, wanted) > 0.1);
+        ensure!(worst_row(&missing, wanted)? > 0.1);
     }
     println!("RESULT the tower started as planned and encoded 8000, 45, 45 and 187 rows");
     Ok(())

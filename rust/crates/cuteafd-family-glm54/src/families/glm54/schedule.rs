@@ -260,9 +260,15 @@ pub enum Op {
 }
 
 impl Op {
-    /// The host or the Sparks take part, so no graph can hold it.
-    pub fn joins_host(&self) -> bool {
-        matches!(self, Self::SendExperts { .. } | Self::LandExperts { .. } | Self::Embed | Self::Tap { .. } | Self::Head)
+    /// The host, the Sparks or the other GPU take part, so no graph can hold it.
+    pub fn joins(&self) -> bool {
+        matches!(self, Self::SendExperts { .. } | Self::LandExperts { .. } | Self::Embed | Self::Tap { .. } | Self::Head | Self::Share
+            | Self::Push { .. } | Self::Wait { .. } | Self::Join { .. } | Self::Gather { .. } | Self::Store { .. })
+    }
+
+    /// The width of the page table is part of the launch.
+    pub fn reads_table(&self) -> bool {
+        matches!(self, Self::Program { scalars, .. } if scalars.iter().any(|value| matches!(value, Value::TableWidth | Value::TableStride)))
     }
 
     /// Only GPU 0 has the embedding, the last norm, the head and the drafter's states.
@@ -573,12 +579,12 @@ impl Schedule {
         out
     }
 
-    /// The runs of launches between two joins of the host, in order: what a graph can hold.
+    /// The runs of launches between two joins, in order: what a graph can hold.
     pub fn sections(&self) -> Vec<Range<usize>> {
         let mut out = Vec::new();
         let mut start = 0;
         for (at, op) in self.ops.iter().enumerate() {
-            if !op.joins_host() { continue; }
+            if !op.joins() { continue; }
             if start < at { out.push(start..at); }
             start = at + 1;
         }

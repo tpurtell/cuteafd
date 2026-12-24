@@ -2,7 +2,7 @@
 use super::{schedule::{Shape, Table}, window::WindowPool};
 use crate::shared::peer_split::context::shard_rows;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout};
+use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout, WindowPages};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
 use std::ops::Range;
@@ -98,8 +98,7 @@ impl StepTables {
         ensure!((1..=bucket).contains(&out.live) && bucket <= layout.decode_rows,
             "GLM-5.4 decode step of {} rows in a bucket of {bucket}", out.live);
         let needed = spans.iter().map(|span| (span.start + span.rows).div_ceil(PAGE_ROWS)).max().unwrap_or(1);
-        // A GPU's own pages stand side by side.
-        let stride = decode_page_stride(needed, layout.history_pages * ranks, layout.context.div_ceil(PAGE_ROWS)).div_ceil(ranks);
+        let stride = Self::stride(layout, ranks, needed);
         // The same for every step of a deployment, so it is no part of a graph's key.
         let columns = window.geometry().table_width(layout.decode_rows);
         out.page_table = vec![layout.padding_page(); bucket * stride];
@@ -115,16 +114,28 @@ impl StepTables {
                 row += 1;
             }
         }
-        out.rows = bucket;
+        let live = out.live;
         out.positions.resize(bucket, 0);
         out.rope_positions.resize(3 * bucket, 0);
         out.history_slots.resize(bucket, layout.padding_slot());
         out.window_slots.resize(bucket, layout.padding_slot());
         out.cache_lengths.resize(bucket, 0);
         out.topk_lengths.resize(bucket, 0);
-        out.sequences = vec![Shape { first: 0, rows: bucket, history: Table { offset: 0, width: stride, stride },
-            window: Table { offset: 0, width: columns, stride: columns } }];
-        out.checked()
+        let extents = Self::extents(layout, &window.geometry(), bucket, stride);
+        Self { rows: extents.rows, live, sequences: extents.sequences, ..out }.checked()
+    }
+
+    /// The extents of a decode step whose page table has `stride` columns, without any contents: what a graph depends on.
+    pub fn extents(layout: &Layout, window: &WindowPages, bucket: usize, stride: usize) -> Self {
+        let columns = window.table_width(layout.decode_rows);
+        Self { rows: bucket, sequences: vec![Shape { first: 0, rows: bucket, history: Table { offset: 0, width: stride, stride },
+            window: Table { offset: 0, width: columns, stride: columns } }], ..Self::default() }
+    }
+
+    /// Columns of the page table of a decode step whose longest sequence has `pages` pages with its new rows.
+    pub fn stride(layout: &Layout, ranks: usize, pages: usize) -> usize {
+        // A GPU's own pages stand side by side.
+        decode_page_stride(pages, layout.history_pages * ranks, layout.context.div_ceil(PAGE_ROWS)).div_ceil(ranks)
     }
 
     /// A prefill unit on one GPU: rows of one sequence, or of several short prompts one after the other.

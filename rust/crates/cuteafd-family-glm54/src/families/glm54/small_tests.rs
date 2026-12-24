@@ -13,9 +13,10 @@ use crate::shared::{memory::{device::{Allocation, Device}, weight_arena::DeviceW
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
+use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, routed, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
+use cuteafd_loader_placement::placement::graph_reserve;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
 use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc};
@@ -191,12 +192,24 @@ impl Error {
             let (d, n) = found.iter().zip(wanted).fold((0.0, 0.0), |(d, n), (&a, &b)|
                 (d + (f64::from(a) - f64::from(b)).powi(2), n + f64::from(b).powi(2)));
             (self.difference, self.norm) = (self.difference + d, self.norm + n);
-            // NaN counts as the worst.
+            // NaN counts as the worst, whatever comes after it.
             let error = (d / n).sqrt();
-            if !(error <= self.worst) { self.worst = error; }
+            if !self.worst.is_nan() && !(error <= self.worst) { self.worst = error; }
         }
     }
     fn all(&self) -> f64 { (self.difference / self.norm).sqrt() }
+}
+
+#[test]
+fn the_worst_row_is_never_forgotten() {
+    let of = |found: &[f32]| { let mut error = Error::default(); error.add(found, &[1.0; 4], 1); error };
+    assert_eq!(of(&[1.0, 1.5, 1.25, 1.0]).worst, 0.5);
+    for row in 0..4 {
+        let mut found = [1.0; 4];
+        found[row] = f32::NAN;
+        let error = of(&found);
+        assert!(error.worst.is_nan() && error.all().is_nan(), "row {row}");
+    }
 }
 
 /// How much of a mistake the engine makes: the part of a row's error that points where the mistake points, as the median of
@@ -319,7 +332,7 @@ impl Model<'_> {
         self.window.reserve(slot, start, tokens.len())?;
         let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
-        let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans, tokens.len())? };
+        let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans)? };
         let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(start..start + keep), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
         engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut host)?;
         if engine.gpus.len() == 2 {
@@ -361,6 +374,23 @@ impl Model<'_> {
         let plain = first.context("no run")?;
         self.misses_what_is_not_stored(&plain, prompt)?;
         Ok(plain)
+    }
+
+    /// The same with decode steps as graphs, which must give the bits of `plain`.
+    fn whole_as_graphs(&mut self, plain: &Run, prompt: &Prompt) -> Result<()> {
+        let reserves = (0..self.engine.gpus.len()).map(|gpu| graph_reserve::current_envelope_bytes(gpu, 1 << 30)).collect::<Result<Vec<_>, _>>()?;
+        // The stand-in reads how many rows count while it records; a card does not.
+        self.engine.poison(poisoned())?;
+        self.engine.record_graphs(&reserves)?;
+        let run = self.whole(prompt)?;
+        let held = self.engine.graphs.as_ref().context("no graphs")?.held();
+        println!("graphs by card: {held:?}");
+        // A stand-in's launches are no nodes, so it keeps no graph.
+        ensure!(rehearsal() || held.iter().all(|&held| held > 0), "no graph was made");
+        if !prompt.gives_bits() { return Ok(()); }
+        for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "graphs give other states before layer {boundary}"); }
+        ensure!(run.logits == plain.logits, "graphs give other logits");
+        Ok(())
     }
 
     /// The first `split` rows in units, in a slot and work buffers without anything of an earlier run.
@@ -591,12 +621,12 @@ fn poisoned() -> u8 { if rehearsal() { 0 } else { 0x5a } }
 /// The library with its cards, or the stand-in for a rehearsal.
 fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrary)> {
     if !rehearsal() {
-        // SAFETY: a library of our own build.
-        let library = unsafe { NativeLibrary::load(var("CUTEAFD_NATIVE_LIB")?)? };
+        // SAFETY: a library of our own build. Without the geometry its helpers would take other rows than ours.
+        let library = unsafe { NativeLibrary::load_for_experts(var("CUTEAFD_NATIVE_LIB")?, routed::GEOMETRY)? };
         library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
         return Ok((None, library));
     }
-    let fixture = Fixture::build_in(&std::env::current_dir()?.join("native-fixtures"))?;
+    let fixture = Fixture::build_with_live_rows_in(&std::env::current_dir()?.join("native-fixtures"))?;
     let library = fixture.load()?;
     for id in 0..gpus { fixture.configure_memory(&library, id as i32, 95 << 30)?; }
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;
@@ -681,7 +711,10 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, view)?;
             let engine = engine(&devices[..*gpus], &programs, &manifest, &catalog, view, core, &shape(*gpus), precision)?;
             let window = engine.window_pool(4)?;
-            Model { layers: engine.lists.decode.layers.len(), engine, window }.whole(&prompt)
+            let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
+            let run = model.whole(&prompt)?;
+            model.whole_as_graphs(&run, &prompt)?;
+            Ok(run)
         }).collect::<Result<Vec<_>>>()?.into_iter();
         if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
         let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
@@ -828,6 +861,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
     for ((mistake, state), share) in &check.shares { println!("  {mistake} {state}: {:.4}", share.value()); }
 
     let run = model.whole(prompt)?;
+    model.whole_as_graphs(&run, prompt)?;
     save(&check.saved, "whole", &run)?;
     let mut faults = check.faults();
     if check.mistakes.iter().any(|(name, _)| name == SHIFTED) {

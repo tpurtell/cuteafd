@@ -9,6 +9,8 @@ static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 // Cargo rebuilds this artifact when any fixture source/header changes. Embedding
 // it keeps relocated test binaries independent of the build machine's OUT_DIR.
 static MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liblifetime_fixture.so"));
+/// The same with the native calls that take a live row count.
+static LIVE_MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liblifetime_fixture_live.so"));
 static KERNELS_MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libcuteafd_kernels.so"));
 
 pub struct Fixture {
@@ -57,10 +59,17 @@ impl Fixture {
     /// Hermetic CPU fixture beside this test executable, inside its asserted
     /// NVMe Cargo target. No task-specific path or shared mutable DSO is used.
     pub fn build_for_tests() -> Result<Self> {
+        Self::build_in(&Self::test_root()?)
+    }
+
+    /// [`Self::build_for_tests`] with the native calls of row buckets, which other fixtures lack on purpose.
+    pub fn build_with_live_rows() -> Result<Self> { Self::build_with_live_rows_in(&Self::test_root()?) }
+
+    pub fn build_with_live_rows_in(root: &std::path::Path) -> Result<Self> { Self::build_at(root.to_path_buf(), LIVE_MODULE) }
+
+    fn test_root() -> Result<PathBuf> {
         let executable = std::env::current_exe()?;
-        let root = executable.parent().context("test executable has no parent")?
-            .join("native-fixtures");
-        Self::build_in(&root)
+        Ok(executable.parent().context("test executable has no parent")?.join("native-fixtures"))
     }
 
     pub fn build() -> Result<Self> {
@@ -68,15 +77,15 @@ impl Fixture {
             std::env::var_os("CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR")
                 .context("set CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR under the CuteAFD builds root")?,
         );
-        Self::build_at(root)
+        Self::build_at(root, MODULE)
     }
 
     /// Instantiate a private DSO from the artifact compiled before tests run.
     pub fn build_in(root: &std::path::Path) -> Result<Self> {
-        Self::build_at(root.to_path_buf())
+        Self::build_at(root.to_path_buf(), MODULE)
     }
 
-    fn build_at(root: PathBuf) -> Result<Self> {
+    fn build_at(root: PathBuf, library: &[u8]) -> Result<Self> {
         let allowed_roots = cuteafd_core::paths::allowed_build_roots();
         anyhow::ensure!(
             !allowed_roots.is_empty(),
@@ -143,7 +152,7 @@ impl Fixture {
         let kernels_module = directory.join("libcuteafd_kernels.so");
         // A different inode per instance is essential: dlopen shares mutable
         // fake-device globals when callers reuse a pathname or a hard link.
-        fs::write(&module, MODULE)?;
+        fs::write(&module, library)?;
         fs::write(&kernels_module, KERNELS_MODULE)?;
         let events = directory.join("events");
         fs::write(&events, [])?;

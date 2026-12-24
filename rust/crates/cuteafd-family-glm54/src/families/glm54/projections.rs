@@ -1,13 +1,21 @@
 //! Runs a matrix of the launch list in the form the package stores it.
-use super::{owners::Owner, programs::Route, schedule::{Matrix, Op, Schedule}, weights::{matrix, matrix_shape, Loaded, Weights}};
-use crate::shared::{dense_trellis::{codebook, retain_partial, CoreWeights, Projection, ProjectionLayout, ProjectionScratch},
+use super::{owners::Owner, schedule::{Matrix, Op, Schedule}, weights::{matrix, matrix_shape, Loaded, Weights}};
+use crate::shared::{dense_trellis::{codebook, retain_partial, retain_partial_live, CoreWeights, Projection, ProjectionLayout, ProjectionScratch},
     memory::{device::{Allocation, Device}, Tag}, prefix::view};
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_ffi::{dense_trellis::{A8Stack, A8StackBuffers, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS}, draft_projection::DraftProjections, programs::Programs, Bf16F32Add, CuteafdDeviceBuffer as Buffer,
+use cuteafd_ffi::{dense_trellis::{A8Stack, A8StackBuffers, A8StackKey, TrellisDType, TrellisRoute, FITQ_A8_DECODE_MAX_ROWS}, DecodeStepHeaderDeviceRef as Header, draft_projection::DraftProjections, programs::Programs, Bf16F32Add, CuteafdDeviceBuffer as Buffer,
     F32Bf16Narrow};
 use cuteafd_loader_glm54::families::glm54::{dense::{DenseCard, DensePrecision}, GlmLoopConfig};
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void};
+
+/// The rows of a decode step that count, as the card has them: of the whole step, and of its rows from 64 on. A step runs in a
+/// row bucket, and everything it launches gets the bucket's rows and these. A prefill unit has none; all its rows count.
+#[derive(Debug, Clone, Copy)]
+pub struct Live {
+    pub all: Header,
+    pub rest: Header,
+}
 
 /// Inputs, outputs, 2 if the inputs are split between two GPUs, width and codebook.
 type Key = (usize, usize, usize, usize, String);
@@ -32,9 +40,11 @@ pub struct Projections<'a> {
 }
 
 impl<'a> Projections<'a> {
-    /// `rows` is the larger of the decode rows and a prefill unit. The programs are loaded on `device`.
+    /// `rows` is the larger of the decode rows and a prefill unit, `buckets` the rows that decode steps run with. The programs are
+    /// loaded on `device`.
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, cfg: &GlmLoopConfig, schedule: &Schedule, weights: &Weights<'a>,
-        gpus: usize, card: &DenseCard, precision: DensePrecision, rows: usize) -> Result<Self> {
+        gpus: usize, card: &DenseCard, precision: DensePrecision, rows: usize, buckets: &[usize]) -> Result<Self> {
+        let twins = |what: &str, missing: Vec<String>| { ensure!(missing.is_empty(), "GLM-5.4 cannot decode {what}; missing: {}", missing.join(", ")); Ok(()) };
         let mut exact = BTreeSet::new();
         let mut encoded = BTreeMap::new();
         let used = schedule.ops.iter().flat_map(|op| match *op {
@@ -54,12 +64,20 @@ impl<'a> Projections<'a> {
             let projection = device.run(|| {
                 let mut projection = Projection::load_geometry_bits_base_only(programs, k, n, key.2, key.3, &key.4, rows, TrellisDType::Bf16)?;
                 if precision.prefill.dense() { projection.program.bind_a8(programs)?; }
-                if precision.decode.dense() { projection.bind_a8_decode(programs)?; }
+                if precision.decode.dense() {
+                    projection.bind_a8_decode(programs)?;
+                    let route = if key.2 == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
+                    twins("this matrix", projection.bind_a8_decode_live(programs, route, buckets, true))?;
+                }
                 Ok(projection)
             }).with_context(|| format!("GLM-5.4 matrix {matrix:?} of layer {layer}"))?;
             encoded.insert(key, projection);
         }
-        let bf16 = device.run(|| Ok(DraftProjections::load_base_only(programs, &Vec::from_iter(exact), rows)?))?;
+        let bf16 = device.run(|| {
+            let mut bf16 = DraftProjections::load_base_only(programs, &Vec::from_iter(exact), rows)?;
+            twins("its BF16 matrices", bf16.bind_live(programs))?;
+            Ok(bf16)
+        })?;
         let scratch = card.scratch.as_ref().map(|layout| ProjectionLayout { extents: layout.extents.clone(), rows: layout.rows }
             .allocate_packed(device, Tag::workspace("glm54/dense"))).transpose()?;
         ensure!(scratch.is_some() || encoded.is_empty(), "GLM-5.4's plan has no scratch for its encoded matrices");
@@ -71,7 +89,11 @@ impl<'a> Projections<'a> {
         for key in stacked.values() {
             if stacks.contains_key(key) { continue; }
             let decode = card.scratch.as_ref().context("GLM-5.4's plan has no scratch for its stacked matrices")?.rows.min(FITQ_A8_DECODE_MAX_ROWS);
-            stacks.insert(key.clone(), device.run(|| Ok(A8Stack::load(programs, key.clone(), decode)?)).context("GLM-5.4's gate and up in one launch")?);
+            stacks.insert(key.clone(), device.run(|| {
+                let mut stack = A8Stack::load(programs, key.clone(), decode)?;
+                twins("gate and up in one launch", stack.bind_live(programs, &buckets.iter().map(|&rows| rows.min(decode)).collect::<Vec<_>>()))?;
+                Ok(stack)
+            }).context("GLM-5.4's gate and up in one launch")?);
         }
         let joined = (!stacks.is_empty()).then(|| Allocation::new(device, card.joined_bytes, Tag::workspace("glm54/joined"))).transpose()?;
         let halves = (gpus == 2).then(|| device.run(|| Ok((device.library.f32_bf16_narrow()?, device.library.bf16_f32_add()?)))).transpose()?;
@@ -85,26 +107,30 @@ impl<'a> Projections<'a> {
             .map(|(id, owner)| Owner::device(id, gpu, owner.raw_buffer())).collect()
     }
 
-    /// Fills what the launches keep between their steps. Nothing of it outlives a matrix.
+    /// Fills what the launches keep between their steps. Nothing of it outlives a matrix but the address of the rotated rows,
+    /// which is written once, when the scratch is made.
     #[cfg(test)]
     pub(super) fn poison(&self, device: Device<'_>, value: u8) -> Result<()> {
-        let scratch = self.scratch.iter().flat_map(|scratch| scratch._owners.values());
-        scratch.map(|owner| owner.buffer).chain(self.joined.iter().map(|owner| owner.buffer))
-            .try_for_each(|buffer| super::engine::poison(device, buffer, value))
+        let scratch = self.scratch.iter().flat_map(|scratch| &scratch.buffers).filter(|(name, _)| **name != "table").map(|(_, buffer)| *buffer);
+        scratch.chain(self.joined.iter().map(|owner| owner.buffer)).try_for_each(|buffer| super::engine::poison(device, buffer, value))
     }
+
+    /// The named parts of the scratch.
+    #[cfg(test)]
+    pub(super) fn scratch_parts(&self) -> BTreeMap<&'static str, Buffer> { self.scratch.iter().flat_map(|scratch| scratch.buffers.clone()).collect() }
 
     /// `gate` and `up` of `layer`: two products of the same input, in one launch if the build has one for decode.
     ///
     /// # Safety
     /// As for [`Self::launch`], for both outputs.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn launch_pair(&self, weights: &Weights<'a>, shape: [usize; 2], layer: usize, matrices: [Matrix; 2], route: Route,
+    pub unsafe fn launch_pair(&self, weights: &Weights<'a>, shape: [usize; 2], layer: usize, matrices: [Matrix; 2], live: Option<Live>,
         rows: usize, input: Buffer, outputs: [Buffer; 2], stream: *mut c_void) -> Result<()> {
-        let stack = self.stacked.get(&layer).filter(|_| matches!(route, Route::Decode { .. })).and_then(|key| self.stacks.get(key));
-        let (Some(stack), Some(joined)) = (stack, &self.joined) else {
+        let stack = self.stacked.get(&layer).and_then(|key| self.stacks.get(key));
+        let (Some(stack), Some(joined), Some(counts)) = (stack, &self.joined, live) else {
             // SAFETY: the caller's contract.
             return matrices.into_iter().zip(outputs).try_for_each(|(matrix, output)| unsafe {
-                self.launch(weights, shape, layer, matrix, route, rows, input, None, output, stream)
+                self.launch(weights, shape, layer, matrix, live, rows, input, None, output, stream)
             });
         };
         let mut parts = Vec::new();
@@ -119,9 +145,10 @@ impl<'a> Projections<'a> {
         // The programs take 64 rows at a time.
         for start in (0..rows).step_by(FITQ_A8_DECODE_MAX_ROWS) {
             let count = FITQ_A8_DECODE_MAX_ROWS.min(rows - start);
-            stack.launch(count, A8StackBuffers { input: view(input, start * from, count * from)?, suh: parts[0].suh.buffer, payloads: &payloads,
+            let counts = if start == 0 { counts.all } else { counts.rest };
+            stack.launch_live(count, A8StackBuffers { input: view(input, start * from, count * from)?, suh: parts[0].suh.buffer, payloads: &payloads,
                 svhs: &svhs, scratch: of("a8_decode")?, accumulator: of("accumulator")?,
-                output: view(joined.buffer, start * 2 * width, count * 2 * width)? }, stream)?;
+                output: view(joined.buffer, start * 2 * width, count * 2 * width)? }, Some(counts), stream)?;
         }
         for (n, output) in outputs.into_iter().enumerate() {
             let source = view(joined.buffer, n * width, (rows - 1) * 2 * width + width)?;
@@ -136,15 +163,19 @@ impl<'a> Projections<'a> {
         Ok((found, self.scratch.as_ref().context("no scratch")?))
     }
 
+    /// The count for the programs of an encoded matrix. Decode in 16 bits has no such programs: it calculates the whole bucket,
+    /// of whose other rows nothing is stored or read.
+    fn counted(&self, live: Option<Live>) -> Option<Header> { live.filter(|_| self.precision.decode.dense()).map(|live| live.all) }
+
     /// The product before its output transform, into `sum` (FP32).
     #[allow(clippy::too_many_arguments)]
-    fn core(&self, weight: &CoreWeights<'_>, shape: [usize; 2], route: Route, rows: usize, input: Buffer, sum: Buffer,
+    fn core(&self, weight: &CoreWeights<'_>, shape: [usize; 2], live: Option<Live>, rows: usize, input: Buffer, sum: Buffer,
         stream: *mut c_void) -> Result<()> {
         let (projection, scratch) = self.of(shape, weight)?;
         let input = Buffer { bytes: rows * shape[0] * 2, ..input };
-        match route {
-            Route::Prefill if self.precision.prefill.dense() => projection.core_a8_into(rows, input, weight, scratch, sum, stream),
-            Route::Decode { .. } if self.precision.decode.dense() => projection.core_a8_decode_into(rows, input, weight, scratch, sum, stream),
+        match (live, self.counted(live)) {
+            (None, _) if self.precision.prefill.dense() => projection.core_a8_into(rows, input, weight, scratch, sum, stream),
+            (_, Some(count)) => projection.core_a8_decode_into_live(rows, input, weight, scratch, sum, Some(count), stream),
             _ => projection.core_into(rows, input, weight, scratch, sum, stream),
         }
     }
@@ -155,14 +186,19 @@ impl<'a> Projections<'a> {
     /// # Safety
     /// As for [`Self::launch`].
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn half(&self, weights: &Weights<'a>, shape: [usize; 2], layer: usize, matrix: Matrix, route: Route,
+    pub unsafe fn half(&self, weights: &Weights<'a>, shape: [usize; 2], layer: usize, matrix: Matrix, live: Option<Live>,
         rows: usize, input: Buffer, sum: Buffer, output: Buffer, stream: *mut c_void) -> Result<()> {
         let Loaded::Encoded(weight) = weights.matrix(layer, matrix)? else { bail!("layer {layer} {matrix:?}: two GPUs only share it encoded") };
         let count = rows * shape[1];
         ensure!(input.bytes >= rows * shape[0] * 2 && output.bytes >= count * 2, "layer {layer} {matrix:?}: {rows} rows do not fit");
-        self.core(weight, shape, route, rows, input, sum, stream)?;
+        self.core(weight, shape, live, rows, input, sum, stream)?;
         let (narrow, _) = self.halves.as_ref().context("a half on one GPU")?;
-        retain_partial(narrow, Buffer { bytes: count * 4, ..sum }, Buffer { bytes: count * 2, ..output }, count, stream)
+        let (from, to) = (Buffer { bytes: count * 4, ..sum }, Buffer { bytes: count * 2, ..output });
+        match live {
+            // SAFETY: the caller's contract; the count lies on the same device.
+            Some(live) => unsafe { retain_partial_live(narrow, from, to, rows, shape[1], live.all.live_rows_ptr(), stream) },
+            None => retain_partial(narrow, from, to, count, stream),
+        }
     }
 
     /// `output` from the [`Self::half`]s of GPU 0 and GPU 1, which are added up in `sum` (FP32).
@@ -186,29 +222,31 @@ impl<'a> Projections<'a> {
     /// # Safety
     /// The buffers and the weights live on the device of `stream` until it has passed this launch, and nothing else
     /// uses `output` or the shared scratch meanwhile.
-    pub unsafe fn launch(&self, weights: &Weights<'a>, shape: [usize; 2], layer: usize, matrix: Matrix, route: Route,
+    pub unsafe fn launch(&self, weights: &Weights<'a>, shape: [usize; 2], layer: usize, matrix: Matrix, live: Option<Live>,
         rows: usize, input: Buffer, sum: Option<Buffer>, output: Buffer, stream: *mut c_void) -> Result<()> {
         let [k, n] = shape;
         ensure!(input.bytes >= rows * k * 2 && output.bytes >= rows * n * 2, "layer {layer} {matrix:?}: {rows} rows do not fit");
         let output = Buffer { bytes: rows * n * 2, ..output };
         match weights.matrix(layer, matrix)? {
             // SAFETY: the caller's contract; the extents were checked.
-            Loaded::Bf16(weight) => unsafe { Ok(self.bf16.launch_checked(input.ptr, weight.ptr, output, rows, k, n, stream)?) },
+            Loaded::Bf16(weight) => unsafe {
+                let count = live.map_or(std::ptr::null(), |live| live.all.live_rows_ptr());
+                Ok(self.bf16.launch_live(input.ptr, weight.ptr, output, rows, k, n, count, stream)?)
+            },
             Loaded::Encoded(weight) => {
                 let (projection, scratch) = self.of(shape, weight).with_context(|| format!("layer {layer} {matrix:?}"))?;
                 if weight.side == TrellisSide::Input {
                     // A GPU's part of the shared expert, complete in itself.
                     let sum = sum.context("a split matrix on one GPU")?;
-                    self.core(weight, shape, route, rows, input, sum, stream)?;
-                    return Ok(projection.program.output(rows, sum, weight.svh.buffer, output, stream)?);
+                    self.core(weight, shape, live, rows, input, sum, stream)?;
+                    return Ok(projection.program.output_live(rows, sum, weight.svh.buffer, output, self.counted(live), stream)?);
                 }
                 let input = Buffer { bytes: rows * k * 2, ..input };
-                match route {
-                    Route::Prefill if self.precision.prefill.dense() => projection.local_a8(rows, input, weight, scratch, output, stream),
-                    Route::Prefill => projection.local_prefill(rows, input, weight, scratch, output, stream),
-                    Route::Decode { .. } if self.precision.decode.dense() =>
-                        projection.local_a8_decode(rows, input, weight, scratch, output, stream),
-                    Route::Decode { .. } => projection.local(rows, input, weight, scratch, output, stream),
+                match (live, self.counted(live)) {
+                    (None, _) if self.precision.prefill.dense() => projection.local_a8(rows, input, weight, scratch, output, stream),
+                    (None, _) => projection.local_prefill(rows, input, weight, scratch, output, stream),
+                    (_, Some(count)) => projection.local_a8_decode_live(rows, input, weight, scratch, output, Some(count), stream),
+                    (_, None) => projection.local(rows, input, weight, scratch, output, stream),
                 }
             }
         }

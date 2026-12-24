@@ -15,19 +15,20 @@ use crate::shared::{
     experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
     memory::{device::{Allocation, Device}, TEST},
     prefix::budget::HostBudget,
+    prefix::view,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{spark_reply::SparkReplyFormats, MlaKvLayout, SparkReplyFormat};
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_ffi::{native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{admission::Cards, placement::Glm54Inputs, testing, GlmLoopConfig, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_placement::{
-    placement::planner::{reconcile, Phase as PlanPhase, Receipt},
+    placement::{graph_reserve, planner::{reconcile, Phase as PlanPhase, Receipt}},
     plan::checkpoint::{CheckpointView, CoreView},
 };
 use cuteafd_loader_plan::plan::MediaMode;
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::BTreeSet, ffi::c_void, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, rc::Rc};
 
 const GIB: u64 = 1 << 30;
 const SPLITS: usize = 12;
@@ -67,7 +68,7 @@ impl Deployment {
         let dir = tempfile::tempdir()?;
         let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
         for folder in [&model, &installed] { std::fs::create_dir(folder)?; }
-        let mut line = ["--native-lib", "none", "--rtx-expert-layers", "all", "--max-context-tokens", "4096", "--pool-tokens", "16384",
+        let mut line = ["--native-lib", "none", "--rtx-expert-layers", "all", "--max-context-tokens", "8192", "--pool-tokens", "16384",
             "--max-sequences", "4", "--decode-rows", "64", "--prefill-rows", "256", "--prefill-waves", "1"].map(String::from).to_vec();
         line.extend(["--snapshot".into(), model.display().to_string(), "--manifest".into(), installed.join("PROGRAMS.json").display().to_string()]);
         line.extend(["--vision".into(), if vision == MediaMode::Off { "off" } else { "rtx" }.into()]);
@@ -117,6 +118,11 @@ fn operands(cfg: &GlmLoopConfig, manifest: &mut Value, gpus: usize, phase: Phase
         entry["pointers"] = pointers.iter().map(|name| json!({"name": name})).collect();
         entry["scalars"] = vec![json!({"type": "int32"}); *scalars].into();
         entry["capacity_rows"] = 4096.into();
+        // A decode step's rows are counted on the card.
+        if entry["name"].as_str().is_some_and(|name| name.ends_with("_live")) {
+            entry["pointers"].as_array_mut().context("pointers")?.push(json!({"name": "live_rows_ptr"}));
+            entry["geometry"]["live_rows"] = true.into();
+        }
     }
     Ok(())
 }
@@ -155,7 +161,7 @@ impl RtxExpertLayer for Stub<'_> {
 fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
     let (launch, inputs) = (&deployment.planned.launch, &deployment.planned.inputs);
     let gpus = launch.shape.gpus;
-    let fixture = Fixture::build_for_tests()?;
+    let fixture = Fixture::build_with_live_rows()?;
     let library = fixture.load()?;
     for id in 0..gpus { fixture.configure_memory(&library, id as i32, 96 << 30)?; }
     fixture.configure_device_flags(&library, 0)?;
@@ -184,11 +190,11 @@ impl StepHost for WithoutExperts<'_, '_> {
 
 /// One step over `rows` rows of slot 0 from `start` on, with its route check on two GPUs.
 fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::window::WindowPool>, start: usize, rows: usize, decode: bool) -> Result<()> {
-    let pages = (0..64).collect::<Vec<u32>>();
+    let pages = (0..128).collect::<Vec<u32>>();
     let rope = RopePositions::default();
     window.borrow_mut().reserve(0, start, rows)?;
     let spans = [Span { slot: 0, pages: &pages, start, rows, rope: &rope }];
-    let frame = if decode { engine.begin_decode(&window.borrow(), &spans, rows)? } else { engine.begin_prefill(0, &window.borrow(), &spans)? };
+    let frame = if decode { engine.begin_decode(&window.borrow(), &spans)? } else { engine.begin_prefill(0, &window.borrow(), &spans)? };
     let mut job = Job { decode, tokens: vec![9; rows], heads: vec![Rows { first: rows - 1, rows: 1, to: 0 }], ..Job::default() };
     if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
     let all = 0..engine.list(&frame).ops.len();
@@ -280,6 +286,35 @@ fn steps_and_units_run_on_the_real_buffers() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Tests fill the memory between steps. What the engine writes only once stays as it is: a launch reads through an address in
+/// the scratch, and a wrong one stops the card.
+#[test]
+fn filling_the_memory_keeps_what_is_written_once() -> Result<()> {
+    let deployment = Deployment::new(1, MediaMode::Off)?;
+    on_fixture(&deployment, true, |_, _, engine, _| {
+        let gpu = engine.lead();
+        let read = |buffer: Buffer| {
+            let mut bytes = vec![0; buffer.bytes];
+            gpu.stream.copy_d2h(&mut bytes, buffer)?;
+            Ok::<_, anyhow::Error>(bytes)
+        };
+        let parts = gpu.projections.scratch_parts();
+        let table = parts["table"];
+        let address = read(table)?;
+        ensure!(address == (parts["rotated"].ptr as u64).to_le_bytes(), "the table has {address:?}");
+        engine.poison(0x5a)?;
+        ensure!(read(table)? == address, "the address of the rotated rows is gone");
+        for (name, buffer) in parts.into_iter().filter(|(name, _)| *name != "table") {
+            let first = view(buffer, 0, buffer.bytes.min(4096))?;
+            ensure!(read(first)?.iter().all(|&byte| byte == 0x5a), "{name} was not filled");
+        }
+        // The mistake of job #34727: the whole allocation.
+        super::engine::poison(gpu.stream.device, table, 0x5a)?;
+        ensure!(read(table)? != address);
+        Ok(())
+    })
 }
 
 /// One card runs an `o_proj` in BF16 beside encoded matrices. Two cards split its inputs, and no program does that in BF16: the
@@ -406,9 +441,122 @@ fn the_report_has_the_values_of_the_plan() -> Result<()> {
     let mut context = cuteafd_bench::context::ServerContext::default();
     facts.apply(&mut context);
     for (name, value) in [("exl3-prefill", "core:exact,rtx:int8"), ("exl3-decode", "int8"), ("mla-kv-cache", "fp8"), ("pool-tokens", "16384"),
-        ("max-context-tokens", "4096"), ("decode-rows", "64"), ("prefill-rows", "256"), ("rtx-expert-layers", "8"), ("decode-graphs", "false")] {
+        ("max-context-tokens", "8192"), ("decode-rows", "64"), ("prefill-rows", "256"), ("rtx-expert-layers", "8"), ("decode-graphs", "false")] {
         let found = context.settings.iter().find(|setting| setting.name == name).and_then(|setting| setting.value.as_deref());
         ensure!(found == Some(value), "{name}: {found:?}, not {value}");
     }
     Ok(())
+}
+
+/// The memory of graphs is counted by GPU number for the whole process, so only one test at a time has any.
+static GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Launches by GPU, and how many graphs were recorded.
+type Launched = ([Vec<RecordedProgramLaunch>; 2], usize);
+
+/// The program launches of a run, with each graph as what was recorded for it.
+struct Trace<'f, 'a> { fixture: &'f Fixture, library: &'a NativeLibrary, graphs: BTreeMap<i32, Vec<RecordedProgramLaunch>> }
+
+impl Trace<'_, '_> {
+    /// What `run` launches on each GPU, and how many graphs it records.
+    fn of(&mut self, run: impl FnOnce() -> Result<()>) -> Result<Launched> {
+        let (events, replays) = (self.fixture.events()?.len(), self.fixture.graph_launches(self.library)?.len());
+        self.fixture.record_program_launches(self.library)?;
+        run()?;
+        let mut launches = self.fixture.program_launches(self.library)?.into_iter();
+        let mut replays = self.fixture.graph_launches(self.library)?.split_off(replays).into_iter();
+        let (mut out, mut open, mut recorded) = ([Vec::new(), Vec::new()], None, 0);
+        for event in self.fixture.events()?[events..].chars() {
+            match event {
+                '[' => open = Some(Vec::new()),
+                ']' => {
+                    recorded += 1;
+                    self.graphs.insert(self.graphs.len() as i32 + 1, open.take().context("a graph ends without a start")?);
+                }
+                'k' => {
+                    let launch = launches.next().context("more events than launches")?;
+                    match &mut open { Some(graph) => graph.push(launch), None => out[launch.device as usize].push(launch) }
+                }
+                '!' => for launch in &self.graphs[&replays.next().context("more events than graphs")?] { out[launch.device as usize].push(launch.clone()); },
+                _ => {}
+            }
+        }
+        ensure!(launches.next().is_none() && replays.next().is_none(), "launches without an event");
+        Ok((out, recorded))
+    }
+}
+
+/// What every one of `steps`, one after the other in a sequence, launches.
+fn arm<'a>(engine: &Engine<'a>, host: &mut Host<'a>, trace: &mut Trace<'_, 'a>, steps: &[(usize, bool)]) -> Result<Vec<Launched>> {
+    let window = RefCell::new(engine.window_pool(4)?);
+    let mut at = 0;
+    steps.iter().map(|&(rows, decode)| {
+        let done = trace.of(|| step(engine, host, &window, at, rows, decode)).with_context(|| format!("{rows} rows from {at}"));
+        at += rows;
+        done
+    }).collect()
+}
+
+/// With graphs a step launches what it launches without: the same programs with the same operands in the same order, whichever
+/// step the graph was recorded in. A graph that forgets the width of the page table is noticed.
+#[test]
+fn graphs_launch_what_eager_steps_do() -> Result<()> {
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    let _lazy = crate::shared::decode_graph::testing::prewarm_off_on_this_thread();
+    for gpus in [1, 2] {
+        let deployment = Deployment::new(gpus, MediaMode::Off)?;
+        on_fixture(&deployment, true, |fixture, library, mut engine, mut host| {
+            fixture.trace_program_launches(library)?;
+            fixture.configure_capture_nodes(library, 3)?;
+            let mut trace = Trace { fixture, library, graphs: BTreeMap::new() };
+            // Buckets of 1, 8 and 64 rows with a table of 64 pages, then with one of 128.
+            let steps = [(1, true), (5, true), (7, true), (1, true), (64, true), (60, true)].into_iter().chain([(256, false); 16])
+                .chain([(6, true), (1, true), (8, true)]).collect::<Vec<_>>();
+            let eager = arm(&engine, &mut host, &mut trace, &steps)?;
+            ensure!(eager.iter().all(|(launches, recorded)| *recorded == 0 && launches[..gpus].iter().all(|launches| !launches.is_empty())));
+            let reserves = (0..gpus).map(|gpu| graph_reserve::current_envelope_bytes(gpu, GIB)).collect::<Result<Vec<_>, _>>()?;
+            engine.record_graphs(&reserves)?;
+            let graphs = arm(&engine, &mut host, &mut trace, &steps)?;
+            let recorded = graphs.iter().map(|(_, recorded)| *recorded).collect::<Vec<_>>();
+            println!("{gpus} GPUs, graphs recorded by step: {recorded:?}");
+            for (n, (graph, eager)) in graphs.iter().zip(&eager).enumerate() { ensure!(graph.0 == eager.0, "{gpus} GPUs: step {n} launches something else"); }
+            // Bucket 8 again, bucket 1 again, bucket 64 again; with the wider table only the sections that read it.
+            ensure!(recorded[0] > 0 && recorded[1] == recorded[0] && recorded[2..4] == [0, 0] && recorded[4] == recorded[0] && recorded[5] == 0, "{recorded:?}");
+            ensure!(recorded[22] > 0 && recorded[22] < recorded[1] && recorded[23] == recorded[22] && recorded[24] == 0, "{recorded:?}");
+            ensure!(engine.graphs.as_ref().context("no graphs")?.held().iter().sum::<usize>() == recorded.iter().sum::<usize>());
+
+            let graphs = engine.graphs.as_mut().context("no graphs")?;
+            graphs.clear();
+            for section in &mut graphs.sections { section.reads_table = false; }
+            let wrong = arm(&engine, &mut host, &mut trace, &steps)?;
+            let faults = wrong.iter().zip(&eager).enumerate().filter(|(_, (wrong, eager))| wrong.0 != eager.0).map(|(n, _)| n).collect::<Vec<_>>();
+            ensure!(faults == [22, 23, 24], "steps {faults:?} notice a graph for another page table");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The graphs that are made in advance run nothing, and are all that short sequences need.
+#[test]
+fn graphs_can_be_made_in_advance() -> Result<()> {
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    let deployment = Deployment::new(2, MediaMode::Off)?;
+    on_fixture(&deployment, true, |fixture, library, mut engine, mut host| {
+        fixture.trace_program_launches(library)?;
+        fixture.configure_capture_nodes(library, 3)?;
+        let reserves = (0..2).map(|gpu| graph_reserve::current_envelope_bytes(gpu, GIB)).collect::<Result<Vec<_>, _>>()?;
+        engine.record_graphs(&reserves)?;
+        ensure!(fixture.graph_launches(library)?.is_empty(), "a graph ran");
+        let held = engine.graphs.as_ref().context("no graphs")?.held();
+        let window = RefCell::new(engine.window_pool(4)?);
+        let mut at = 0;
+        for rows in [1, 3, 8, 16, 17, 48, 64] {
+            step(&engine, &mut host, &window, at, rows, true)?;
+            at += rows;
+        }
+        ensure!(held.iter().all(|&held| held > 0) && engine.graphs.as_ref().context("no graphs")?.held() == held, "{held:?}");
+        ensure!(!fixture.graph_launches(library)?.is_empty(), "no graph ran");
+        Ok(())
+    })
 }
