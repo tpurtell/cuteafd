@@ -1,6 +1,8 @@
-//! Dense keep-list only. Packed exact operands have a separate mounted arena.
+//! Dense keep-list and separate mounted exact arenas.
 use super::*;
-use crate::shared::memory::push_fitq2_dense::{self, DenseContract, DenseHostDemand};
+use crate::shared::memory::push_fitq2_dense::{
+    self, DenseContract, DenseHostDemand, ExactOperand, PackedPlan,
+};
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_qwen4::{
     families::qwen4::core, placement::families::qwen4::moe_plan::MountMode,
@@ -9,6 +11,7 @@ use cuteafd_loader_qwen4::{
 pub struct DenseAdmission {
     expected: BTreeMap<String, Vec<usize>>,
     pub layouts: [WeightArenaLayout; 2],
+    pub exact: [PackedPlan; 2],
     pub host: [DenseHostDemand; 2],
 }
 
@@ -48,7 +51,32 @@ impl DenseAdmission {
         let expected = core::expected(&catalog.geometry);
         let host =
             push_fitq2_dense::host_demand(view, &layouts, Some(&Self::contract_for(&expected)))?;
+        let owners = topology.layer_owners(split_cut)?;
+        let spec = catalog.exact_coordinator_spec();
+        let (layouts_exact, _) = spec.arenas(&owners, 2, true)?;
+        let [left, right] = layouts_exact
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("missing TP2 exact layout"))?;
+        let packed = |layout| {
+            PackedPlan::new(view, layout, resident::native_operand_bytes(0), |name| {
+                ExactOperand {
+                    records: if name == "embedding.table" {
+                        vec![format!("{PREFIX}embed_tokens.weight")]
+                    } else if let Some(layer) = name.strip_suffix(".ple.scale") {
+                        // Only deliver a physical scalar. A missing scale requires
+                        // the mounted unit initializer and must fail closed here.
+                        vec![format!(
+                            "{layer}.ple.ple_embedding.ngram_embedding.weight_scale"
+                        )]
+                    } else {
+                        name.split('+').map(str::to_owned).collect()
+                    },
+                    f32: spec.f32_operands.contains(name) || name.ends_with(".ple.scale"),
+                }
+            })
+        };
         Ok(Self {
+            exact: [packed(left)?, packed(right)?],
             expected,
             layouts,
             host,
@@ -56,7 +84,18 @@ impl DenseAdmission {
     }
 
     pub fn host_bytes(&self) -> Result<[usize; 2]> {
-        Ok([self.host[0].staging.bytes()?, self.host[1].staging.bytes()?])
+        // Both plans survive receive. Done initializes one arena at a time,
+        // releasing its pinned scratch before the next allocation.
+        let rank_bytes = |rank: usize| {
+            let dense = self.host[rank].staging;
+            let exact = self.exact[rank].staging();
+            dense
+                .table_bytes
+                .checked_add(exact.table_bytes)
+                .and_then(|tables| tables.checked_add(dense.staging_bytes.max(exact.staging_bytes)))
+                .context("Qwen4 FITQ coordinator host overflow")
+        };
+        Ok([rank_bytes(0)?, rank_bytes(1)?])
     }
 
     pub fn concurrent_host_bytes(&self) -> Result<usize> {
@@ -122,7 +161,39 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
             assert!(plan.layouts[owner].view(&name).is_some(), "{name}");
             assert!(plan.layouts[1 - owner].view(&name).is_none(), "{name}");
         }
+        let mounted =
+            plan_fitq2_exact_coordinator_arenas(&view, &catalog.geometry, &owners, 2, true)?.0;
         for (rank, host) in plan.host.iter().enumerate() {
+            let exact = plan.exact[rank].staging();
+            let layout = plan.exact[rank].layout();
+            assert_eq!(layout, &mounted[rank]);
+            assert_eq!(layout.view("embedding.table").is_some(), rank == 0);
+            assert!(
+                layout
+                    .views()
+                    .keys()
+                    .any(|key| key.contains("in_proj_b.weight+"))
+            );
+            for &layer in &catalog.geometry.ple_layers {
+                assert_eq!(
+                    layout
+                        .view(&format!("{PREFIX}layers.{layer}.ple.scale"))
+                        .is_some(),
+                    owners[layer] == rank
+                );
+            }
+            assert_eq!(
+                exact.staging_bytes,
+                4 * catalog.geometry.gdn_conv_width() * catalog.geometry.conv_kernel
+            );
+            assert!(exact.table_bytes > 0);
+            eprintln!("rank {rank} exact {} {exact:?}", layout.bytes());
+            assert_eq!(
+                bytes[rank],
+                host.staging.table_bytes
+                    + exact.table_bytes
+                    + scratch[rank].max(exact.staging_bytes)
+            );
             assert_eq!(host.tail, tails[rank]);
             assert_eq!(host.staging.staging_bytes, scratch[rank]);
             assert!(host.staging.table_bytes > host.tail);

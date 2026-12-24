@@ -88,7 +88,12 @@ impl Matrix {
     }
 }
 
+#[path = "push_fitq2_dense/packed.rs"]
+mod packed;
+pub use packed::{ExactOperand, PackedPlan};
+
 struct Recipe {
+    fixes: Vec<packed::Fix>,
     matrices: Vec<Matrix>,
     decoder_bytes: usize,
     snapshot: PathBuf,
@@ -322,6 +327,7 @@ impl Recipe {
         }
         let exact = exact_views(view, layout, |name| encoded.contains(name))?;
         Ok(Self {
+            fixes: Vec::new(),
             matrices,
             decoder_bytes,
             snapshot: view.snapshot().to_owned(),
@@ -340,6 +346,7 @@ impl Recipe {
             p.shard.capacity() + p.tensor_name.capacity()
         }
         size_of::<Self>()
+            + self.fixes.capacity() * size_of::<packed::Fix>()
             + self.matrices.capacity() * size_of::<Matrix>()
             + self
                 .matrices
@@ -536,8 +543,18 @@ impl Recipe {
                 "incomplete BF16 matrix"
             );
         }
+        for (r, at) in &self.exact {
+            ensure!(
+                coverage.contains(*at as u64, r.bytes() as u64),
+                "missing FITQ payload {}",
+                r.name
+            );
+        }
+        for fix in &self.fixes {
+            fix.check(&coverage)?;
+        }
         for (name, target) in weights.views() {
-            if self.exact.iter().any(|(r, _)| &r.name == name) || name.ends_with(".trellis") {
+            if name.ends_with(".trellis") {
                 ensure!(
                     coverage.contains(target.offset() as u64, target.bytes() as u64),
                     "missing FITQ payload {name}"
@@ -648,6 +665,15 @@ impl PushDestination for Receiver<'_, '_> {
                 device.run(|| device.library.copy_host_buffer_h2d(dst, window, len))
             };
             let scratch = scratch.bytes_mut();
+            for fix in &recipe.fixes {
+                let src = arena.buffer(fix.start..fix.start + fix.raw)?;
+                if let Err(err) = stream.copy_d2h(&mut scratch[..fix.raw], src) {
+                    stream.drain_or_abort("FITQ packed readback");
+                    return Err(err);
+                }
+                fix.expand(&mut scratch[..fix.extent]);
+                upload(fix.start, fix.extent)?;
+            }
             for e in &recipe.matrices {
                 let scales = &arena.validation()[e.tail..];
                 for (rows, at, len, size) in e.blocks() {

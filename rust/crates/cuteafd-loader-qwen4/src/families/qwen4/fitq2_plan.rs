@@ -346,6 +346,8 @@ pub struct Qwen4Fitq2ExactCoordinatorSpec {
     /// Exact checkpoint record names mounted into coordinator GPU exact arenas (excludes
     /// host-mapped PLE shards, unmounted `model.visual.*`, and CPU `NgramHasher` tables).
     pub mounted_records: BTreeSet<String>,
+    /// Exact operands consumed as F32 even when stored as BF16.
+    pub f32_operands: BTreeSet<String>,
 }
 
 impl Qwen4Fitq2ExactCoordinatorSpec {
@@ -358,6 +360,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
         let hc = cfg.hc_width();
         let hc_lowrank = cfg.hc_lowrank;
         let mut mounted_records = BTreeSet::new();
+        let mut f32_operands = BTreeSet::new();
 
         let embedding_bytes = if require_embedding {
             let emb_name = format!("{FITQ2_EXACT_PREFIX}embed_tokens.weight");
@@ -435,6 +438,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
                         conv.clone(),
                         exact.f32_operand_bytes(&conv, &[cfg.gdn_conv_width(), 1, cfg.conv_kernel])?,
                     ));
+                    f32_operands.insert(conv.clone());
                     mounted_records.insert(conv);
                     for leaf in ["A_log", "dt_bias"] {
                         let name = a(leaf);
@@ -442,6 +446,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
                             name.clone(),
                             exact.f32_operand_bytes(&name, &[cfg.gdn_value_heads])?,
                         ));
+                        f32_operands.insert(name.clone());
                         mounted_records.insert(name);
                     }
                     let norm = a("norm.weight");
@@ -508,6 +513,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
                     conv.clone(),
                     exact.f32_operand_bytes(&conv, &[hc, 1, cfg.ple_conv])?,
                 ));
+                f32_operands.insert(conv.clone());
                 mounted_records.insert(conv);
                 if exact.ple_scale_exact(&p)?.is_some() {
                     mounted_records.insert(format!("{p}.ple.ple_embedding.ngram_embedding.weight_scale"));
@@ -522,6 +528,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
             rank0_regions,
             layer_regions,
             mounted_records,
+            f32_operands,
         })
     }
 
