@@ -240,7 +240,7 @@ pub const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
     },
     DerivedArguments {
         family: Some("hy4_flash"),
-        names: &["dfly2", "tp2-dflash"],
+        names: &["dfly2", "tp2-dflash", "exl3-prefill", "exl3-decode"],
     },
     DerivedArguments {
         family: Some("hy4"),
