@@ -114,7 +114,8 @@ impl StepShape {
         add("hidden", hidden);
         add("input", hidden);
         add("delta", hidden);
-        add("shared", hidden);
+        // Two cards keep their halves of the shared expert in FP32 until the routed experts' halves are there.
+        add("shared", if self.gpus == 2 { cfg.hidden * 4 } else { hidden });
         // The state a cycle starts from and its gate, read again when the cycle ends.
         add("cycle_input", hidden);
         add("beta", 2);
@@ -158,9 +159,7 @@ impl StepShape {
         add("router_logits", cfg.experts * 4);
         if self.gpus == 2 {
             // Each card runs half of the inputs of `o_proj` and `down_proj`, and they add the halves up in FP32.
-            add("o_partial", cfg.hidden * 2);
-            add("down_partial", cfg.hidden * 2);
-            add("reduction", cfg.hidden * 4);
+            for name in ["o_partial", "down_partial", "reduction"] { add(name, cfg.hidden * 4); }
         }
         if self.lead() { out.push(("logits".to_owned(), self.logit_rows() * cfg.vocab_size * 4)); }
         out
