@@ -6,9 +6,9 @@ use super::{
     weights::{matrix_shape, region},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::MlaKvLayout as Kv;
+use cuteafd_core::{MlaKvLayout as Kv, KV_BMS_MLA_CHANNELS};
 use cuteafd_ffi::{LIVE_ROWS_POINTER, draft_projection::validate_package_geometry, programs::Scalar, NativeLibrary};
-use cuteafd_loader_glm54::families::glm54::{programs::{StepPrograms, LIVE}, testing, CacheLayout, Catalog, DenseCore, DensePrecision, GlmLoopConfig,
+use cuteafd_loader_glm54::families::glm54::{programs::{StepPrograms, LIVE}, window::PAGE_ROWS, testing, CacheLayout, Catalog, DenseCore, DensePrecision, GlmLoopConfig,
     LayerPlan, StepShape};
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
@@ -38,6 +38,10 @@ fn extent(pointer: &Value) -> Result<(bool, Option<usize>)> {
 fn provided(cfg: &GlmLoopConfig, shapes: &BTreeMap<String, usize>, layout: &CacheLayout, buf: Buf, gpus: usize) -> Option<(usize, bool)> {
     let shared = matches!(buf, Buf::Stage | Buf::Gate | Buf::Up | Buf::Activated);
     Some((match buf {
+        // One request's open page of a bank, one row, one number.
+        Buf::OpenRows(_) => PAGE_ROWS * KV_BMS_MLA_CHANNELS * 2,
+        Buf::LaunchRows => KV_BMS_MLA_CHANNELS * 2,
+        Buf::OpenSlots => 4,
         Buf::Records(_) | Buf::StagedRecords => layout.page_bytes,
         Buf::IndexKeys(_) | Buf::StagedKeys => layout.index_page_bytes,
         Buf::CosSin => cfg.qk_rope_head_dim * 4,
@@ -81,7 +85,7 @@ fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rank: Rank, 
         if wanted != found { out.insert(format!("{name} takes {found:?}, the engine gives {wanted:?}")); continue }
         let given = scalars(values, &shape, route, rank, 1)?;
         let kinds = entry["scalars"].as_array().context("scalars")?;
-        if given.len() != kinds.len() || !given.iter().zip(kinds).all(|(scalar, kind)| matches!(scalar, Scalar::I32(_)) && kind["type"] == "int32") {
+        if given.len() != kinds.len() || !given.iter().zip(kinds).all(|(scalar, kind)| kind["type"] == match scalar { Scalar::I32(_) => "int32", Scalar::I64(_) => "int64", _ => "none" }) {
             out.insert(format!("{name} takes {kinds:?}, the engine gives {given:?}"));
         }
         for (pointer, &(operand, buf)) in operands.iter().zip(pointers) {
@@ -107,8 +111,7 @@ fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rank: Rank, 
 #[ignore = "needs CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB with GLM-5.4's programs, and CUTEAFD_GLM54_PROGRAMS, its PROGRAMS.json"]
 fn every_launch_fits_the_built_library() -> Result<()> {
     let of = |kv_cache| Ok::<_, anyhow::Error>(GlmLoopConfig { kv_cache, ..GlmLoopConfig::from_hf(&testing::config())? });
-    // BMS records come with their own launches; until then the engine refuses them.
-    let plain = [Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8];
+    let (plain, bms) = ([Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8], [Kv::I4m, Kv::I4mRopeI8]);
     let cfg = of(Kv::Fp8)?;
     let path = std::path::PathBuf::from(std::env::var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -117,7 +120,7 @@ fn every_launch_fits_the_built_library() -> Result<()> {
     let mut found = Vec::new();
     for sms in [170, 188] {
         let attached = library.programs()?.with_manifest_for_sms(&path, sms)?;
-        for (kv, decode_rows) in plain.iter().flat_map(|&kv| [(kv, 64), (kv, 128)]) {
+        for (kv, decode_rows) in plain.iter().flat_map(|&kv| [(kv, 64), (kv, 128)]).chain(bms.map(|kv| (kv, 64))) {
             for gpus in [1, 2] {
                 let resolved = StepPrograms::resolve(&of(kv)?, &manifest, &vec![sms as u32; gpus], decode_rows);
                 if kv.is_bms() && gpus == 2 {
@@ -140,6 +143,9 @@ fn every_launch_fits_the_built_library() -> Result<()> {
                 found.extend(differences(&of(kv)?, &manifest, route, rank, rows)?.into_iter().map(|found| format!("{} GPUs: {found}", rank.gpus)));
             }
         }
+    }
+    for kv in bms {
+        for (route, rows) in [(Route::decode(64)?, 64), (Route::Prefill, 2048)] { found.extend(differences(&of(kv)?, &manifest, route, Rank::ONE, rows)?); }
     }
     println!("prefill units of 4096 rows: {:#?}", differences(&cfg, &manifest, Route::Prefill, Rank::ONE, 4096)?);
     assert!(found.is_empty(), "{found:#?}");

@@ -142,6 +142,8 @@ fn keys(buf: Buf) -> usize { match buf { Buf::IndexKeys(bank) => bank, Buf::Stag
 struct Banks {
     records: HashMap<(usize, i64), u64>,
     keys: HashMap<(usize, i64), u64>,
+    /// Only with BMS records.
+    open: Option<bms::Open>,
 }
 
 impl Planes {
@@ -192,6 +194,7 @@ impl Planes {
             }
             &Op::Tap { boundary } => { self.taps.insert(boundary, self.get(Buf::Hidden)?.clone()); return Ok(()); }
             Op::Head => { self.logits = self.get(Buf::Input)?.iter().map(|&x| mix(("head", x))).collect(); return Ok(()); }
+            &Op::Seal { bank, second, after } => return banks.seal_unit(bank, second, after),
             other => anyhow::bail!("{other:?} takes two GPUs"),
         };
         let at = |name: &str| pointers.iter().find(|(n, _)| *n == name).map(|&(_, buf)| buf)
@@ -232,6 +235,7 @@ impl Planes {
                 for (row, &slot) in slots("slots")?.iter().enumerate() {
                     banks.records.insert((bank, slot), mix(("record", self.ranks[1][row], kv, angle[row])));
                 }
+                if banks.open.is_some() { banks.write_open(bank, at("staging")?, slots("slots")?)?; }
                 let out = self.ranks[0].iter().map(|&x| mix(("q_resid", x, q))).collect();
                 self.rows.insert(at("q_resid")?, out);
             }
@@ -306,6 +310,7 @@ impl Planes {
                 for row in 0..tables.rows {
                     let mut sum = 0u64;
                     for &slot in lists[row][..lengths[row] as usize].iter().filter(|&&slot| slot >= 0) {
+                        if let Some(open) = &banks.open { open.check(bank, slot)?; }
                         let record = banks.records.get(&(bank, slot)).with_context(|| format!("record {slot} of bank {bank} nobody wrote"))?;
                         sum = sum.wrapping_add(mix(("read", q[row], record)));
                     }
@@ -390,6 +395,7 @@ impl Host {
         let sizes = parts.iter().map(|(slot, tokens)| (*slot, tokens.len())).collect::<Vec<_>>();
         let tables = self.spans(&sizes, |spans| StepTables::decode(&self.layout, &self.pool, spans, bucket, 0))?;
         let tokens = parts.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect::<Vec<_>>();
+        if self.banks.open.is_some() { self.begin_open(&sizes)?; }
         let mut planes = Planes::default();
         for op in ops { planes.launch(&mut self.banks, op, &tables, &tokens)?; }
         Ok(planes)
@@ -397,6 +403,13 @@ impl Host {
 
     /// Keeps `tokens` for a slot; the model runs along.
     fn commit(&mut self, slot: usize, tokens: &[u64]) -> Result<()> {
+        let before = self.texts[slot].len();
+        self.keep(slot, tokens)?;
+        if self.banks.open.is_some() { self.seal_committed(slot, before)?; }
+        Ok(())
+    }
+
+    fn keep(&mut self, slot: usize, tokens: &[u64]) -> Result<()> {
         for &token in tokens {
             let p = self.texts[slot].len();
             self.models[slot].row(token, if slot == 1 { at_image(p) } else { [p as i32; 3] });
@@ -419,6 +432,8 @@ impl Random {
     }
 }
 
+#[path = "bms_tests.rs"]
+mod bms;
 #[path = "pair_tests.rs"]
 mod pair;
 
@@ -480,7 +495,8 @@ struct Units<'h> {
 impl Runner for Units<'_> {
     type Frame = (StepTables, Planes);
     fn route(&self, _: usize) -> FfnRoute { if self.sparks { FfnRoute::Spark } else { FfnRoute::Local } }
-    fn begin(&mut self, _: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self::Frame> {
+    fn begin(&mut self, _: &Unit, window: &WindowPool, spans: &[Span<'_>], ends: &[usize]) -> Result<Self::Frame> {
+        if let Some(open) = &mut self.banks.open { open.begin_unit(window, spans, ends)?; }
         self.flying += 1;
         self.most = self.most.max(self.flying);
         Ok((StepTables::prefill(&self.layout, window, spans)?, Planes::default()))
@@ -508,11 +524,12 @@ impl Host {
         let pages = parts.iter().map(|&(slot, _)| self.pages(slot)).collect::<Vec<_>>();
         let spans = parts.iter().zip(&pages).map(|((slot, tokens), pages)| Span { slot: *slot, pages, start: self.texts[*slot].len(),
             rows: tokens.len(), rope: &self.rope[*slot] }).collect::<Vec<_>>();
+        let limits = Limits { rows: 128, waves: if self.banks.open.is_some() { 1 } else { 2 }, logit_rows: 128 };
         let mut units = Units { ops: &schedule.ops, layout: self.layout, banks: &mut self.banks, sparks, left: launches, out: Vec::new(), most: 0, flying: 0,
             tokens: parts.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect() };
-        prefill::run(&mut units, schedule, &mut self.pool, &spans, &Limits { rows: 128, waves: 2, logit_rows: 128 }, 1)?;
+        prefill::run(&mut units, schedule, &mut self.pool, &spans, &limits, 1)?;
         let out = (units.out, units.most);
-        for (slot, tokens) in parts { self.commit(*slot, tokens)?; }
+        for (slot, tokens) in parts { self.keep(*slot, tokens)?; }
         Ok(out)
     }
 }

@@ -65,6 +65,9 @@ enum Cards<'a> {
     One { experts: Exl3Lane<'a>, combine: FusedCombine<'a> },
     /// A half of every expert on each GPU.
     Two(Pair<'a>),
+    /// Of one GPU, whose real ones need the programs of a build. They add nothing.
+    #[cfg(test)]
+    Nothing,
 }
 
 /// The experts of two GPUs. `lanes` prefill units may be in flight.
@@ -126,7 +129,7 @@ impl<'a> Host<'a> {
         Ok(Self { experts, onboard, spark, head, drafter: None, usage: None, requests: 0 })
     }
 
-    /// With stand-ins for the halves of two GPUs, which add up on the host, or with no experts at all. `calls` is off for a
+    /// With stand-ins for the halves of two GPUs, which add up on the host, or with experts of one GPU that do nothing. `calls` is off for a
     /// pair that nobody told of the looped layers.
     #[cfg(test)]
     pub(super) fn on_fixture(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, onboard: BTreeSet<usize>,
@@ -143,8 +146,8 @@ impl<'a> Host<'a> {
             pair.check_routes_every(1);
             prime(engine, &pair)?;
             Ok::<_, anyhow::Error>(Cards::Two(pair))
-        }).transpose()?;
-        Self::with(programs, engine, card, engine.layout.decode_rows, cards, onboard, None)
+        }).transpose()?.unwrap_or(Cards::Nothing);
+        Self::with(programs, engine, card, engine.layout.decode_rows, Some(cards), onboard, None)
     }
 
     /// Everything allocated for the LM head, the experts on the cards and the counters of the routes. The Sparks' link and the
@@ -157,6 +160,8 @@ impl<'a> Host<'a> {
             out.extend(expert_owners(devices, self.onboard.len(), |inventory| match cards {
                 Cards::One { experts, .. } => experts.allocation_receipts(inventory, "rank.0"),
                 Cards::Two(pair) => pair.allocation_receipts(inventory, "pair"),
+                #[cfg(test)]
+                Cards::Nothing => Ok(()),
             })?);
         }
         out.extend(self.usage.iter().flat_map(ExpertUsage::allocation_receipts).map(|counters| match counters.storage {
@@ -301,6 +306,8 @@ impl StepHost for Call<'_, '_> {
                         experts.enqueue_phase(self.job.phase(), call.physical, rows, input, routes, stream, &mut || ())?;
                         combine.partial(experts.output().cast(), call.shared.ptr.cast(), call.out.ptr, rows, hidden, stream)
                     }
+                    #[cfg(test)]
+                    Cards::Nothing => Ok(()),
                     Cards::Two(pair) => {
                         let shared = SharedHalf::Bf16(call.shared.ptr.cast());
                         if self.job.decode {

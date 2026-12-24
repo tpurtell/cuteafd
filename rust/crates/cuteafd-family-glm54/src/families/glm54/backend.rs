@@ -9,6 +9,7 @@ use super::{
     window::WindowPool,
 };
 use crate::shared::{
+    bms_seal::{BmsPageSealer, BmsSeal, SealSite},
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -23,7 +24,7 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
-use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool}};
+use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixFamily, RefPagePool}};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use cuteafd_loader_io::media::rope::RopePositions;
@@ -84,9 +85,9 @@ impl Runner for Units<'_, '_> {
     fn route(&self, logical: usize) -> FfnRoute {
         if self.host.on_card(self.engine.lists.prefill.layers[logical].physical) { FfnRoute::Local } else { FfnRoute::Spark }
     }
-    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self::Frame> {
+    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>], ends: &[usize]) -> Result<Self::Frame> {
         if let Some(pair) = self.host.pair() { pair.begin_unit(unit.slot, unit.index, unit.rows.len())?; }
-        Ok((self.engine.begin_prefill(unit.slot, window, spans)?, self.rows.job(unit, false)?))
+        Ok((self.engine.begin_prefill(unit.slot, window, spans, ends)?, self.rows.job(unit, false)?))
     }
     fn run(&mut self, _: &Unit, (frame, job): &mut Self::Frame, ops: Range<usize>) -> Result<()> {
         self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })
@@ -201,6 +202,10 @@ impl<'a, M> Backend<'a, M> {
     pub(super) fn replayed(&self) -> u64 { self.engine.graphs.as_ref().map_or(0, |graphs| graphs.ran.get()[0] as u64) }
 
     pub(super) fn sizes(&self) -> Sizes { self.sizes }
+
+    /// How many pages of BMS records commits have completed since the last time.
+    #[cfg(test)]
+    pub(super) fn sealed(&self) -> usize { self.engine.lead().bms.as_ref().map_or(0, |bms| bms.committed.take()) }
 
     /// A buffer of GPU `gpu`, once every step that is queued there has run.
     pub(super) fn read(&self, gpu: usize, buffer: cuteafd_ffi::CuteafdDeviceBuffer, out: &mut [u8]) -> Result<()> {
@@ -345,6 +350,19 @@ impl<'a, M> Backend<'a, M> {
     }
 }
 
+impl<'a, M: Media> Backend<'a, M> {
+    /// Prefills `tokens` and hands over the logits of all of them, in parts, each with the number of its first row.
+    pub(super) fn prefill_scored(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool,
+        mut each: impl FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
+        use scheduler::Backend as _;
+        for rows in prefill::scored_calls(placement.len, tokens.len(), self.sizes.prefill.logit_rows, self.engine.lists.prefill.seals()) {
+            let first = rows.start;
+            each(first, self.prefill_device(placement, &tokens[rows.clone()], rows.len(), pool)?.context("no logits to score")?)?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     type Placement = Placement;
     type Draft = DraftState;
@@ -371,13 +389,8 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         let family = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
             self.window.clone(), self.sizes.marks)?;
         self.marks.replace(family.planned_owners());
-        let layout = family.layout();
-        let host = args.resolve_host_config(layout, self.sizes.context, lanes)?
-            .map(|config| HostCopyEngine::registered_owned(self.library(), family.owners()).map(|copy| (config, copy))).transpose()?;
-        let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
-        let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: self.sizes.marks, keep_logits: true,
-            min_tokens: args.prefix_cache_min_tokens };
-        let cache = PrefixCache::new(layout, config, host)?;
+        let (layout, cache) = (family.layout(), family.cache(args, self.sizes.context, lanes)?);
+        let host_bytes = cache.host_config().map_or(0, |config| config.bytes);
         let capacity = (layout.pages * layout.page_rows) as u64;
         cuteafd_bench::context::set_kv(capacity, Some(capacity), layout.pages as u64, &family.record_format().to_string(), host_bytes);
         Ok((family, cache))
@@ -453,11 +466,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         if logit_rows <= 1 { return Ok(self.prefill_device(placement, tokens, logit_rows, pool)?.map(ScoreLogits::Device)); }
         let from = tokens.len().checked_sub(logit_rows).context("more scored rows than tokens")?;
         self.prefill_device(placement, &tokens[..from], 0, pool)?;
-        let width = self.sizes.prefill.logit_rows;
-        for (n, part) in tokens[from..].chunks(width).enumerate() {
-            let logits = self.prefill_device(placement, part, part.len(), pool)?.context("no logits to score")?;
-            ScoringRows { consumer: probe, position }.record(self.library(), n * width, &logits)?;
-        }
+        self.prefill_scored(placement, &tokens[from..], pool, |first, logits| ScoringRows { consumer: probe, position }.record(self.library(), first, &logits))?;
         Ok(Some(ScoreLogits::Recorded))
     }
 
@@ -473,6 +482,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         }
         Ok(Some(logits))
     }
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { self.engine.lead().bms.is_some().then_some(self) }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { self.engine.bucket(rows) }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         let contexts = contexts.to_vec();
@@ -543,6 +553,14 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     }
 }
 
+/// The scheduler seals what a round has accepted, before the rows of the next one.
+impl<M> BmsPageSealer for Backend<'_, M> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        ensure!(site == SealSite::Commit, "GLM-5.4's prefill seals its own pages");
+        self.guarded(|_| self.engine.lead().bms.as_ref().context("GLM-5.4 has no BMS records")?.seal_committed(seals, &self.window.borrow()))
+    }
+}
+
 #[cfg(test)]
 mod drafter_tests;
 
@@ -558,7 +576,7 @@ mod tests {
     fn jobs(set: &Rowset<'_>) -> Vec<(Range<usize>, Job)> {
         let rope = RopePositions::default();
         let spans = set.parts.iter().enumerate().map(|(slot, (rows, start, _))| Span { slot, pages: &[], start: *start, rows: rows.len(), rope: &rope }).collect::<Vec<_>>();
-        units(&spans, &LIMITS, set.logit_rows, 106).unwrap().into_iter().map(|unit| (unit.rows.clone(), set.job(&unit, false).unwrap())).collect()
+        units(&spans, &LIMITS, set.logit_rows, 106, false).unwrap().into_iter().map(|unit| (unit.rows.clone(), set.job(&unit, false).unwrap())).collect()
     }
 
     /// Whatever the units, every wanted row is copied once to its place.
