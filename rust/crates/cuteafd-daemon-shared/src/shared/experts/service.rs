@@ -637,7 +637,7 @@ impl Fitq2SparkSource {
     )> {
         let programs = config.fitq_programs.context("FITQ 2.0 Spark worker requires coordinator-sealed FITQ routed program policy")?;
         let layers = config.resident_layers(self.geometry.layers as usize)?;
-        self.stage_rank(&layers, config.world, config.rank, config.device_budget, programs.staging_policy(), tile_order)
+        self.stage_rank(&layers, config.world, config.rank, config.device_budget, programs, tile_order)
     }
 
     fn stage_rank(
@@ -646,7 +646,7 @@ impl Fitq2SparkSource {
         world: usize,
         rank: usize,
         admitted: usize,
-        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     ) -> Result<(
         Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
@@ -656,7 +656,7 @@ impl Fitq2SparkSource {
         ensure!(rank < world, "FITQ Spark rank outside world");
         let ep_rank = rank / routed_tp;
         let tp_rank = rank % routed_tp;
-        let a8 = prefill.routed();
+        let a8 = programs.staging_policy().routed();
         ensure!(
             !layers.is_empty(),
             "FITQ 2.0 Spark worker has no selected layers to stage"

@@ -29,7 +29,7 @@ use crate::shared::memory::push_exl3::{CoordinatorRanks, validate_offer};
 use cuteafd_loader_placement::{
     formats::fitq2::ExpertTileOrder,
     placement::SparkAssignment,
-    plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
+    plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms},
     push_load::{PushGroup, builder::CheckedPlan, namespace, proto::RankSpec},
 };
 
@@ -150,8 +150,7 @@ pub(super) fn load<'d>(
         .collect::<Vec<_>>();
     let rank = &prepared.rank_plan;
     let (delivery, credentials) = push::plan_offer(&config.snapshot, stream, |root, host| {
-        // This selection seals only prefill. Qwen4 rejects routed INT8 decode
-        // with Spark layers, so prefill fully determines its weight layout.
+        // Only Qwen4 currently connects this delivery path at startup.
         ensure!(
             source.qwen4_catalog.is_some(),
             "FITQ Spark push requires Qwen4 MoE with exact routed decode"
@@ -345,13 +344,13 @@ fn real_spark_fitq2_delivery() -> Result<()> {
 }
 
 /// Coordinator's independent inputs from admission and the selected Spark package.
-/// Worker offers cannot choose the layer set, prefill policy or tile order.
+/// Worker offers cannot choose the layer set, routed programs or tile order.
 pub struct Fitq2SparkGroup<'a> {
     pub view: &'a CheckpointView,
     pub family: &'a str,
     pub layers: &'a [usize],
     pub assignments: &'a [SparkAssignment],
-    pub prefill: Policy,
+    pub programs: RoutedPrograms,
     pub tile_order: ExpertTileOrder,
 }
 
@@ -389,7 +388,7 @@ impl Fitq2SparkGroup<'_> {
                 world,
                 rank,
                 usize::try_from(assignment.resident_bytes)?,
-                self.prefill,
+                self.programs,
                 self.tile_order,
             )?;
             let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
@@ -453,9 +452,27 @@ fn checked_shards(builder: Builder, root: &Path) -> Result<CheckedPlan> {
     Ok(checked)
 }
 
+#[cfg(test)]
+use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+
 #[test]
 #[ignore = "requires SparkNest Qwen4 FITQ checkpoint"]
 fn real_spark_fitq2_group() -> Result<()> {
+    check_spark_group(Policy::Exact.into())
+}
+
+#[test]
+#[ignore = "requires SparkNest Qwen4 FITQ checkpoint"]
+fn real_spark_fitq2_group_int8_decode() -> Result<()> {
+    // Exercise the shared group planner independently of family launch eligibility.
+    check_spark_group(RoutedPrograms {
+        decode: Policy::Int8,
+        ..Policy::Exact.into()
+    })
+}
+
+#[cfg(test)]
+fn check_spark_group(programs: RoutedPrograms) -> Result<()> {
     use cuteafd_loader_placement::plan::checkpoint::CoreView;
     let snapshot = std::path::PathBuf::from(
         std::env::var_os("FITQ_QWEN4_SNAPSHOT").context("missing snapshot")?,
@@ -477,7 +494,7 @@ fn real_spark_fitq2_group() -> Result<()> {
             rank,
         )?;
         cfg.selected_layers = Some(selected.to_vec());
-        cfg.fitq_programs = Some(Policy::Exact.into());
+        cfg.fitq_programs = Some(programs);
         let (staged, rp) = source.plan_rank_staging(&cfg, tile_order)?;
         let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
         let delivery = plan(&cfg, &source, &layers, &rp, &root, 0)?;
@@ -500,7 +517,7 @@ fn real_spark_fitq2_group() -> Result<()> {
         family: "qwen4_moe",
         layers: &selected,
         assignments: &assignments,
-        prefill: Policy::Exact,
+        programs,
         tile_order,
     };
     let checked = group.checked(&offers, None)?;
@@ -537,7 +554,7 @@ fn real_spark_fitq2_group() -> Result<()> {
     mixed_tp2(&group, &offers)?;
     assert!(group.checked(&offers[..7], None).is_err());
     let (mut staged, rp) =
-        source.stage_rank(&selected, 8, 7, usize::MAX, Policy::Exact, tile_order)?;
+        source.stage_rank(&selected, 8, 7, usize::MAX, group.programs, tile_order)?;
     staged[0].1.projections[0].weights_part.byte_offset += 1;
     let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
     let changed = push_placement(&rp, &layers)?;

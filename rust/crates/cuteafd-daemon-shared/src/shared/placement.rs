@@ -1066,7 +1066,7 @@ impl SparkAdmission {
         let family = cuteafd_loader::plan::family_registry::detect(&inventory)
             .context("unknown FITQ push family")?.id();
         // The ranks stage for both paths: INT8 decode needs the INT8 form beside a 16-bit prefill too.
-        let prefill = self.selection.fitq_programs().context("missing FITQ Spark program policy")?.staging_policy();
+        let programs = self.selection.fitq_programs().context("missing FITQ Spark program policy")?;
         let experts = CoordinatorExperts::fitq2_sets(sets);
         let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, 2, experts)?;
         let mut core = [None, None];
@@ -1081,7 +1081,7 @@ impl SparkAdmission {
         };
         self.push_snapshot = Some(snapshot.to_owned());
         self.selection = self.selection.with_push_weights();
-        let pending = self.start_group(peers, Some((streams, ranks)), Some((family, prefill, tile_order)))?;
+        let pending = self.start_group(peers, Some((streams, ranks)), Some((family, programs, tile_order)))?;
         let received = load_while_admitting(Some(pending), || {
             let (received, ()) = match dense {
                 Arenas::Packed(pair) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(pair)), || ()),
@@ -1105,7 +1105,7 @@ impl SparkAdmission {
 
     fn start_group(mut self, peers: &[SocketAddr],
         coordinator: Option<(Vec<std::net::TcpStream>, super::memory::push_exl3::CoordinatorRanks)>,
-        fitq: Option<(&'static str, cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        fitq: Option<(&'static str, RoutedPrograms,
             cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)>)
         -> Result<PendingSparkAdmission> {
         ensure!(coordinator.is_none() || self.pushes(),
@@ -1144,9 +1144,9 @@ impl SparkAdmission {
                 let mut pending = pending;
                 if let Some(snapshot) = snapshot {
                     if let Err(err) = pending.push_weights(streams, |offers| {
-                        if let Some((family, prefill, tile_order)) = fitq {
+                        if let Some((family, programs, tile_order)) = fitq {
                             return super::experts::service::Fitq2SparkGroup {
-                                view: &view, family, layers: &layers, assignments: &assignments, prefill, tile_order,
+                                view: &view, family, layers: &layers, assignments: &assignments, programs, tile_order,
                             }.prepare(offers, ranks.as_ref(), &cuteafd_loader_placement::push_load::PushClient::default());
                         }
                         if let Some(layers) = qwen4moe.clone() {
