@@ -8,7 +8,8 @@ all compute every chosen expert, each on its own adjacent N-th of the inner widt
 
 NVFP4 replies stop at LIMIT, so each rank's sum has its largest size, its 99.9th percentile
 (from every SAMPLE-th row, to BF16 precision), and the share of values, and of rows with any
-value, above LIMIT. The texts of the prefix check are not recorded.
+value, above LIMIT. The texts of the prefix check are not recorded; its official-geometry check
+allows for router ties (forced_routes.py).
 
 A run may be split over several starts (layers, prefix proof, logits). Before and after each one,
 everything so far must belong together: ``same_runtime`` and ``recorded_layers``.
@@ -185,6 +186,8 @@ def recorded_layers(out, family, manifest):
 
 
 def recording(run):
+    from families.glm54.forced_routes import ForcedRoutes  # which itself needs check_layers, and that this module
+
     def recorded(a, family, **options):
         def observe(_module, _index):
             return nullcontext(None)
@@ -199,7 +202,8 @@ def recording(run):
         previous = family.observe, layer_major.run
         family.observe, layer_major.run = observe, recorded
         try:
-            result = run(a, family, **options)
+            with nullcontext() if panel else ForcedRoutes(family).installed():
+                result = run(a, family, **options)
         finally:
             family.observe, layer_major.run = previous
         if panel:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 from collections import OrderedDict
+from contextlib import contextmanager
 import copy
 import hashlib
 import json
@@ -1166,6 +1167,146 @@ def test_why_a_proof_failed(official, snapshot, tmp_path, monkeypatch, one_threa
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
     with pytest.raises(ValueError, match="does not compute in F32"):
         result()
+
+
+def test_a_tie_in_the_prefix_proof(official, snapshot, tmp_path, monkeypatch, one_thread):
+    """A router tie that rounding tips fails the free check; with our experts it passes, and no fault passes with it."""
+    import torch
+    import layer_major
+    from families.glm54 import forced_routes, golden, replies
+    runner_on_cpu(monkeypatch)
+    monkeypatch.setattr(fidelity_windows, "collect_runtime_platform", lambda: {})
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    windows = tmp_path / "windows.json"
+    windows.write_text(json.dumps(panel([700])))
+    layer, plan, seen, folders = 7, {}, {}, []
+    noise = torch.from_numpy(np.random.default_rng(3).standard_normal((1, 512, 48)).astype("f4"))
+    step_forward, load = golden.model.step_forward, golden.Family.load_layer
+    tiled = [False]
+
+    @contextmanager
+    def geometry(self, inner=golden.Family.geometry):
+        with inner(self):
+            tiled[0] = True
+            try:
+                yield
+            finally:
+                tiled[0] = False
+
+    def step(reference, config, at, module, rotary, hidden, carry):
+        gate = getattr(module[0].mlp, "gate", None)
+        index = at.physical + 4 * bool(at.cycle or at.physical >= 6)
+        lift = plan.get("other_router", 0) if index == layer and not tiled[0] else 0
+        if lift:
+            gate.e_score_correction_bias[plan["expert"]] += lift
+        output, written = step_forward(reference, config, at, module, rotary, hidden, carry)
+        if lift:
+            gate.e_score_correction_bias[plan["expert"]] -= lift
+        if not tiled[0]:
+            strength = {layer - 1: plan.get("noise", 0), layer + 1: plan.get("wrong_layer", 0)}.get(index, 0)
+            output = output * (1 + strength * noise)
+            if index == 11 and plan.get("other_token"):  # the last layer that selects
+                name = f"topk{at.selector}"
+                ids = written[name].clone()
+                missing = next(i for i in range(512) if i not in ids[0, -1])
+                ids[0, -1, 0] = missing
+                written = {**written, name: ids}
+        return output, written
+
+    def load_layer(self, index):
+        module = load(self, index)
+        if index == layer and "bias" in plan:
+            module[0].mlp.gate.e_score_correction_bias[plan["expert"]] += plan["bias"]
+            module[0].mlp.experts.down_proj[plan["expert"]] *= 20  # so that the choice matters in the logits
+        return module
+
+    class Spy(forced_routes.ForcedRoutes):
+        def adapted_short(self, module, index, found, output):
+            if index == layer:
+                seen["ours"], seen["wishes"] = found["choices"].made["experts"], self.wishes.made["experts"]
+            super().adapted_short(module, index, found, output)
+    monkeypatch.setattr(golden.Family, "geometry", geometry)
+    monkeypatch.setattr(golden.Family, "load_layer", load_layer)
+    monkeypatch.setattr(golden.model, "step_forward", step)
+    monkeypatch.setattr(forced_routes, "ForcedRoutes", Spy)
+
+    def proof(run=None, **changes):
+        plan.update(changes)
+        folders.append(tmp_path / f"run{len(folders)}")
+        error = None
+        try:
+            (run or replies.recording(layer_major.run))(
+                SimpleNamespace(snapshot=snapshot, windows=windows, out=folders[-1], prefix_only=True), golden.Family(snapshot, "cpu"))
+        except ValueError as caught:
+            error = str(caught)
+        for name in changes:
+            plan.pop(name)
+        (path,) = folders[-1].glob("prefix-gate-*/official-forward.json")
+        assert (folders[-1] / "qualified-gate.json").exists() is (error is None)
+        assert layer_major.official_check is check
+        return json.loads(path.read_bytes()), error, path.parent
+    check = layer_major.official_check
+    # Without a tie nothing changes: the runner alone writes the same file.
+    plain, error, folder = proof(layer_major.run)
+    assert error is None and plain["passed"] and "free_run" not in plain
+    assert proof()[:2] == (plain, None)
+    plain, error, _ = proof(wrong_layer=.05)
+    assert not plain["passed"] and "forced_routes" not in plain and "official-geometry numerical check failed" in error
+    # Put one token's last two candidates so close that the noise decides between them.
+    plan["noise"] = 3e-6
+    assert proof()[1] is None
+    (ours, chosen, _), (theirs, _, _) = seen["ours"], seen["wishes"]
+    low = ours.masked_fill(~chosen, torch.inf).argmin(-1, keepdim=True)
+    high = ours.masked_fill(chosen, -torch.inf).argmax(-1, keepdim=True)
+    gaps = [(s.gather(1, low) - s.gather(1, high)).double()[:, 0] for s in (ours, theirs)]
+    row = int((gaps[0] - gaps[1]).abs().argmax())
+    plan["expert"], plan["bias"] = int(high[row]), float(gaps[0][row] + gaps[1][row]) / 2
+    free, error, _ = proof(layer_major.run)
+    assert not free["passed"] and "official-geometry numerical check failed" in error  # what #35402 ran into
+    found, error, folder = proof()
+    assert error is None and found["passed"] and found["kl"] < 1e-8 and found["limits"] == free["limits"]
+    routes = {item["layer"]: item["natural_routing"] for item in found["layers"]}
+    assert len(routes) == 13 and [i for i, r in routes.items() if r["selection_flip_tokens"]] == [layer]
+    (flip,) = routes[layer]["flips"]
+    assert flip["row"] == row and flip["proven"] and 0 < flip["gap"] <= flip["moved_by_input"] < 1e-4
+    assert found["forced_routes"]["exchanged"] == 1 and found["forced_routes"]["published_scoring"] == "unforced fixed-M128"
+    # The free run stands beside it, with its numbers, its verdict and its changed choices.
+    kept = found["free_run"]
+    assert not kept["passed"] and all(kept[k] == free[k] for k in ("kl", "top1", "relative_logit_l2"))
+    assert kept["layers"][layer]["choices"]["experts"]["tokens"] == 1
+    assert json.loads((folder / "official-forward-free.json").read_bytes()) == kept
+    # A fault beside the tie, or a choice no rounding explains.
+    found, error, _ = proof(wrong_layer=.05)
+    assert "official-geometry numerical check failed" in error and not found["passed"]
+    bias = plan.pop("bias")
+    for change in ({"other_router": .2}, {"other_token": True}):
+        found, error, _ = proof(**change)
+        assert "not a proven tie" in error or "numerical check failed" in error, change
+        assert not found["passed"], change
+        flips = [f for item in found["layers"] for f in item.get("natural_routing", {"flips": []})["flips"]]
+        assert flips and not any(f["proven"] for f in flips), change
+        assert {f["what"] for f in flips} == {"experts" if "other_router" in change else "selection"}
+    plan["bias"] = bias
+    plan["noise"] = 3e-5
+    found, error, _ = proof()
+    assert error is not None and not found["passed"]
+
+
+def test_what_counts_as_a_tie():
+    """Every condition of the rule is needed."""
+    from families.glm54 import forced_routes
+    entry = {"what": "experts", "pairs": 1, "ours_follows": True, "theirs_follows": True, "lost_as_gained": True,
+             "score_difference": 5e-7, "largest_score": 7.5, "input_error": 2e-6, "gap": 5e-7, "moved_by_input": 5e-7,
+             "moved_by_code": 0.0}
+    state = {"kv32": {"agrees": True}, "topk30": {"agrees": True}}
+    assert forced_routes.proven(entry, 5e-7, state)
+    assert forced_routes.proven({**entry, "moved_by_input": 0.0, "moved_by_code": 5e-7}, 5e-7, state)
+    for change in ({"what": "selection"}, {"pairs": 3}, {"ours_follows": False}, {"theirs_follows": False},
+                   {"lost_as_gained": False}, {"score_difference": 2e-5}, {"input_error": 2e-5}, {"gap": 6e-7},
+                   {"moved_by_input": 4e-7}):
+        assert not forced_routes.proven({**entry, **change}, 5e-7, state), change
+    assert not forced_routes.proven(entry, 2e-5, state)
+    assert not forced_routes.proven(entry, 5e-7, {**state, "kv32": {"agrees": False}})
 
 
 def test_route_check_repeats_the_proof(official, snapshot, tmp_path, monkeypatch, one_thread, capsys):
