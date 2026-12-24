@@ -236,7 +236,7 @@ impl<'a, M> Backend<'a, M> {
                 taps: vec![Rows { first: 0, rows, to: 0 }] };
             let spans = sequences.iter().map(|(placement, tokens)| Span { slot: placement.slot, pages: &placement.pages,
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
-            let tables = StepTables::decode(&self.engine.layout, &self.window.borrow(), &spans, rows)?;
+            let tables = StepTables::decode(&self.engine.layout, &self.window.borrow(), &spans, rows, 0)?;
             let mut job = set.job(&Unit::single(0..rows, self.engine.schedule.layers.len()), true)?;
             let frame = self.engine.begin_decode(tables)?;
             self.engine.run(&frame, 0..self.engine.schedule.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;

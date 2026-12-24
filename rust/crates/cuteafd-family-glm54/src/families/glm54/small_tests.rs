@@ -219,7 +219,7 @@ impl Model<'_> {
         let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &rope }];
         let engine = &self.engine;
         let frame = if prefill { engine.begin_prefill(0, StepTables::prefill(&engine.layout, &self.window, &spans)?)? }
-            else { engine.begin_decode(StepTables::decode(&engine.layout, &self.window, &spans, tokens.len())?)? };
+            else { engine.begin_decode(StepTables::decode(&engine.layout, &self.window, &spans, tokens.len(), 0)?)? };
         let mut host = Host { engine, tokens: tokens.to_vec(), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
         engine.run(&frame, 0..engine.schedule.ops.len(), &mut host)?;
         self.window.commit(slot, start + keep)?;
@@ -281,6 +281,8 @@ fn a_small_model_matches_the_reference() -> Result<()> {
     let library = unsafe { NativeLibrary::load(var("CUTEAFD_NATIVE_LIB")?)? };
     library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
     let programs = library.programs()?.with_manifest(&manifest_path)?;
+    let failed = unloadable(&programs, programs.names().map(str::to_owned).collect());
+    ensure!(failed.is_empty(), "{} programs do not load on this card: {failed:#?}", failed.len());
     let device = Device { library: &library, id: 0 };
     let mut faults = Vec::new();
     // BF16 records round least, so small mistakes stand out; FP8 is what ships.
@@ -292,6 +294,20 @@ fn a_small_model_matches_the_reference() -> Result<()> {
     }
     assert!(faults.is_empty(), "{faults:#?}");
     Ok(())
+}
+
+/// The programs of `names` that this card does not load, and why.
+fn unloadable(programs: &Programs<'_>, names: Vec<String>) -> Vec<String> {
+    let total = names.len();
+    let failed = names.into_iter().filter_map(|name| {
+        let load = || {
+            let spec = programs.spec(&name)?;
+            programs.bound(&name, &spec.pointers.iter().map(String::as_str).collect::<Vec<_>>()).map(drop)
+        };
+        load().err().map(|error| format!("{name}: {error:#}"))
+    }).collect::<Vec<_>>();
+    println!("{} of {total} programs load", total - failed.len());
+    failed
 }
 
 #[allow(clippy::too_many_arguments)]

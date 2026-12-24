@@ -359,7 +359,7 @@ impl Host {
     fn step(&mut self, ops: &[Op], parts: &[(usize, Vec<u64>)], bucket: usize) -> Result<Planes> {
         for (slot, tokens) in parts { self.pool.reserve(*slot, self.texts[*slot].len(), tokens.len())?; }
         let sizes = parts.iter().map(|(slot, tokens)| (*slot, tokens.len())).collect::<Vec<_>>();
-        let tables = self.spans(&sizes, |spans| StepTables::decode(&self.layout, &self.pool, spans, bucket))?;
+        let tables = self.spans(&sizes, |spans| StepTables::decode(&self.layout, &self.pool, spans, bucket, 0))?;
         let tokens = parts.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect::<Vec<_>>();
         let mut planes = Planes::default();
         for op in ops { planes.launch(&mut self.banks, op, &tables, &tokens)?; }
