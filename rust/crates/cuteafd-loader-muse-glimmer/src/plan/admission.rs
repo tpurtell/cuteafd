@@ -202,7 +202,8 @@ const TP2_BUCKETED_BF16_WORKING_SET: graph_reserve::WorkingSet = graph_reserve::
 ///   scaled proportionally at D128 to `28 MiB` / `92 MiB`).
 /// - TP1 single-graph: `2 MiB` BF16 (1 slab; old `4 MiB` reserve fits cleanly),
 ///   `8 MiB` FITQ2 @ D64 / `16 MiB` @ D128.
-/// - TP2: retain the tested 104 MiB BF16 D64 bucketed override floor. Both ranks
+/// - TP2: BF16 D64 bucketed defaults to 192 MiB under the measured working-set policy.
+///   Keep the tested 104 MiB minimum for explicit overrides because both ranks
 ///   reached W1 at capture 721 of 728, so a hard stop at W1 would truncate prewarm.
 ///   Other estimates are provisional (`16 MiB` single-graph,
 ///   `158 MiB` FITQ2 floor bucketed @ D64).
