@@ -614,29 +614,39 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
     let layout = WeightArenaLayout::new("exact", names.clone())?;
     let layouts = [layout.clone(), layout.clone()];
     names[0].1 += 1;
-    assert!(
-        exact_lands(
-            view,
-            &[layout.clone(), WeightArenaLayout::new("bad", names)?]
-        )
-        .is_err()
-    );
-    let encoded = view
+    let wrong_size = format!("{}: FITQ exact view differs from record", names[0].0);
+    let err = exact_lands(
+        view,
+        &[layout.clone(), WeightArenaLayout::new("bad", names)?],
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), wrong_size);
+
+    use cuteafd_loader_io::formats::{
+        exl3_contract::{mtp, routed},
+        fitq2::Kind,
+    };
+    let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
+    let (encoded, _) = view
         .fitq2()
         .unwrap()
         .records
-        .keys()
-        .find(|name| !records.iter().any(|r| &r.record_name == *name))
-        .unwrap();
-    assert!(
-        exact_lands(
-            view,
-            &[
-                WeightArenaLayout::new("encoded", [(encoded.clone(), 1)])?,
-                layout.clone()
-            ]
-        )
-        .is_err()
+        .iter()
+        .find(|(name, record)| {
+            matches!(record.kind, Kind::Linear { .. }) && !mtp(name, count) && !routed(name)
+        })
+        .context("missing encoded FITQ backbone projection")?;
+    let err = exact_lands(
+        view,
+        &[
+            WeightArenaLayout::new("encoded", [(encoded.clone(), 1)])?,
+            layout.clone(),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("{encoded}: expected active FITQ exact weight")
     );
     let lands = exact_lands(view, &layouts)?;
     let mut backing = vec![0u8; layout.view_bytes()];
@@ -681,6 +691,7 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
                 let mixed = group.checked(offers, Some(&ranks))?;
                 let first = sparks.len();
                 assert_eq!(mixed.arenas.len(), first + 2);
+                let mut files = std::collections::HashMap::new();
                 for rank in first..first + 2 {
                     assert_eq!(mixed.arenas[rank], offers[rank].arena_bytes);
                     let entries = mixed
@@ -702,8 +713,15 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
                         let mut expected = vec![0u8; target.bytes()];
                         mounted.read_exact_at(&record.part, 0, &mut expected)?;
                         let pushed = &mut backing[*at..*at + target.bytes()];
-                        std::fs::File::open(root.join(&mixed.plan.files[entry.file as usize]))?
-                            .read_exact_at(pushed, entry.src_base)?;
+                        let file = match files.entry(entry.file) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(std::fs::File::open(
+                                    root.join(&mixed.plan.files[entry.file as usize]),
+                                )?)
+                            }
+                        };
+                        file.read_exact_at(pushed, entry.src_base)?;
                         assert_eq!(pushed, expected.as_slice());
                         assert_eq!(
                             mixed.plan.patterns[entry.pattern as usize].run as usize,
