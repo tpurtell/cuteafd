@@ -431,6 +431,26 @@ impl Fitq2StagingScratch {
     }
 }
 
+fn checked_part_offset(part: &PhysicalPart, rel_offset: u64, len: usize) -> Result<u64> {
+    let end = rel_offset
+        .checked_add(len as u64)
+        .context("FITQ 2.0 source read offset overflow")?;
+    ensure!(
+        end <= part.byte_length,
+        "{}: read [{rel_offset}..{end}) exceeds part length {}",
+        part.tensor_name,
+        part.byte_length
+    );
+    part.byte_offset.checked_add(end).context("FITQ 2.0 absolute read end overflow")?;
+    Ok(part.byte_offset + rel_offset)
+}
+
+/// Bounded reads of an admitted manifest part. Implementations must fill the
+/// requested range exactly or fail without trying another source.
+pub trait Fitq2PartReader {
+    fn read_exact_at(&mut self, part: &PhysicalPart, rel_offset: u64, dst: &mut [u8]) -> Result<()>;
+}
+
 /// Physical-part shard reader for FITQ 2.0 snapshots (never matches HF suffixes).
 pub struct Fitq2SourceReader {
     snapshot: PathBuf,
@@ -451,15 +471,7 @@ impl Fitq2SourceReader {
         rel_offset: u64,
         dst: &mut [u8],
     ) -> Result<()> {
-        let end = rel_offset
-            .checked_add(dst.len() as u64)
-            .context("FITQ 2.0 source read offset overflow")?;
-        ensure!(
-            end <= part.byte_length,
-            "{}: read [{rel_offset}..{end}) exceeds part length {}",
-            part.tensor_name,
-            part.byte_length
-        );
+        let offset = checked_part_offset(part, rel_offset, dst.len())?;
         if !self.files.contains_key(&part.shard) {
             let path = self.snapshot.join(&part.shard);
             let file = File::open(&path)
@@ -467,7 +479,7 @@ impl Fitq2SourceReader {
             self.files.insert(part.shard.clone(), file);
         }
         let file = self.files.get_mut(&part.shard).expect("inserted shard");
-        file.seek(SeekFrom::Start(part.byte_offset + rel_offset))
+        file.seek(SeekFrom::Start(offset))
             .with_context(|| format!("seeking {} in {}", part.tensor_name, part.shard))?;
         file.read_exact(dst)
             .with_context(|| format!("reading {} from {}", part.tensor_name, part.shard))?;
@@ -482,6 +494,12 @@ impl Fitq2SourceReader {
     }
 }
 
+impl Fitq2PartReader for Fitq2SourceReader {
+    fn read_exact_at(&mut self, part: &PhysicalPart, rel_offset: u64, dst: &mut [u8]) -> Result<()> {
+        Fitq2SourceReader::read_exact_at(self, part, rel_offset, dst)
+    }
+}
+
 /// Stream one dense FITQ 2.0 projection into `sink` using only bounded transient buffers.
 ///
 /// - Shared `sign_in` records are unpacked once per logical record identity via `sign_cache`.
@@ -489,7 +507,7 @@ impl Fitq2SourceReader {
 ///   `plain8` row-major bytes re-tile directly into Option-C lane order.
 /// - FP32 `s_row` appends directly after the tiles (values not scanned; negative allowed).
 pub fn stage_dense_projection(
-    reader: &mut Fitq2SourceReader,
+    reader: &mut impl Fitq2PartReader,
     plan: &DenseProjectionStaging,
     sign_cache: &mut SignUnpackCache,
     sink: &mut dyn Fitq2ArenaSink,
@@ -499,7 +517,7 @@ pub fn stage_dense_projection(
 }
 
 fn stage_dense_projection_inner(
-    reader: &mut Fitq2SourceReader,
+    reader: &mut impl Fitq2PartReader,
     plan: &DenseProjectionStaging,
     sign_cache: &mut SignUnpackCache,
     mut remaining_sign_uses: Option<&mut BTreeMap<&str, usize>>,
@@ -755,6 +773,14 @@ pub fn stage_dense_projections(
     sink: &mut dyn Fitq2ArenaSink,
 ) -> Result<StagingStats> {
     let mut reader = Fitq2SourceReader::new(snapshot);
+    stage_dense_projections_from(&mut reader, plans, sink)
+}
+
+pub fn stage_dense_projections_from(
+    reader: &mut impl Fitq2PartReader,
+    plans: &[DenseProjectionStaging],
+    sink: &mut dyn Fitq2ArenaSink,
+) -> Result<StagingStats> {
     let mut sign_cache = SignUnpackCache::new();
     let mut scratch = Fitq2StagingScratch::new();
     let mut remaining_sign_uses = BTreeMap::<&str, usize>::new();
@@ -765,7 +791,7 @@ pub fn stage_dense_projections(
     }
     for plan in plans {
         stage_dense_projection_inner(
-            &mut reader,
+            reader,
             plan,
             &mut sign_cache,
             Some(&mut remaining_sign_uses),
@@ -913,8 +939,16 @@ pub fn stage_routed_layer(
     plan: &RoutedLayerStaging,
     sink: &mut dyn Fitq2ArenaSink,
 ) -> Result<StagingStats> {
-    plan.verify_accounting()?;
     let mut reader = Fitq2SourceReader::new(snapshot);
+    stage_routed_layer_from(&mut reader, plan, sink)
+}
+
+pub fn stage_routed_layer_from(
+    reader: &mut impl Fitq2PartReader,
+    plan: &RoutedLayerStaging,
+    sink: &mut dyn Fitq2ArenaSink,
+) -> Result<StagingStats> {
+    plan.verify_accounting()?;
     let mut sign_cache = SignUnpackCache::new();
     let mut scratch = Fitq2StagingScratch::new();
 
@@ -1157,6 +1191,14 @@ pub fn stage_exact_tensors(
     sink: &mut dyn Fitq2ArenaSink,
 ) -> Result<usize> {
     let mut reader = Fitq2SourceReader::new(snapshot);
+    stage_exact_tensors_from(&mut reader, tensors, sink)
+}
+
+pub fn stage_exact_tensors_from(
+    reader: &mut impl Fitq2PartReader,
+    tensors: &[ExactTensorStaging],
+    sink: &mut dyn Fitq2ArenaSink,
+) -> Result<usize> {
     let mut scratch = Fitq2StagingScratch::new();
     for tensor in tensors {
         let total = usize::try_from(tensor.part.byte_length)?;
@@ -1222,6 +1264,19 @@ mod tests {
         }
     }
 
+    struct FixtureReader<'a>(&'a BTreeMap<String, Vec<u8>>);
+
+    impl Fitq2PartReader for FixtureReader<'_> {
+        fn read_exact_at(&mut self, part: &PhysicalPart, offset: u64, dst: &mut [u8]) -> Result<()> {
+            checked_part_offset(part, offset, dst.len())?;
+            let raw = self.0.get(&part.tensor_name).context("missing fixture part")?;
+            ensure!(raw.len() as u64 == part.byte_length, "fixture length mismatch");
+            let start = usize::try_from(offset)?;
+            dst.copy_from_slice(&raw[start..start + dst.len()]);
+            Ok(())
+        }
+    }
+
     #[test]
     fn dense_and_routed_end_to_end_streaming_single_and_sharded_with_double_staging_guard()
     -> Result<()> {
@@ -1265,6 +1320,7 @@ mod tests {
             let (_root, raw_parts) =
                 generate_custom_checkpoint(d, shards, 3, Some(Some(128)), &signs, &linears, &exacts);
 
+            let mut source = FixtureReader(&raw_parts);
             let view = CheckpointView::select(d, CoreView::Original)?;
             let expected = BTreeMap::from([
                 ("model.layers.0.self_attn.q_proj.weight".into(), vec![256, 256]),
@@ -1285,6 +1341,10 @@ mod tests {
                     let arena_layout = dense_staging_arena_layout("dense", &plans)?;
                     let mut sink = HostArenaSink::new(arena_layout);
                     let stats = stage_dense_projections(d, &plans, &mut sink)?;
+                    let mut alternate = HostArenaSink::new(sink.layout().clone());
+                    assert_eq!(stage_dense_projections_from(&mut source, &plans, &mut alternate)?, stats);
+                    alternate.verify_complete()?;
+                    assert_eq!(alternate.backing(), sink.backing());
                     sink.verify_complete()?;
                     // All 3 dense projections share `L0.in.attn`: unpacked ONCE, 2 cache hits!
                     assert_eq!(stats.unique_sign_unpacks, 1);
@@ -1382,6 +1442,10 @@ mod tests {
                     let arena_layout = layer_plan.arena_layout(format!("routed/{prefix}"))?;
                     let mut sink = HostArenaSink::new(arena_layout);
                     let stats = stage_routed_layer(d, layer_plan, &mut sink)?;
+                    let mut alternate = HostArenaSink::new(sink.layout().clone());
+                    assert_eq!(stage_routed_layer_from(&mut source, layer_plan, &mut alternate)?, stats);
+                    alternate.verify_complete()?;
+                    assert_eq!(alternate.backing(), sink.backing());
                     sink.verify_complete()?;
                     // Transient host scratch stays strictly bounded to one projection (+1 row).
                     assert!(
@@ -1513,7 +1577,21 @@ mod tests {
             )?;
             let mut exact_sink = HostArenaSink::new(exact_layout);
             let exact_peak = stage_exact_tensors(d, &exacts, &mut exact_sink)?;
+            let mut alternate = HostArenaSink::new(exact_sink.layout().clone());
+            assert_eq!(stage_exact_tensors_from(&mut source, &exacts, &mut alternate)?, exact_peak);
+            alternate.verify_complete()?;
+            assert_eq!(alternate.backing(), exact_sink.backing());
             exact_sink.verify_complete()?;
+            let mut file = Fitq2SourceReader::new(d);
+            let part = &exacts[0].part;
+            let mut dst = [0xa5; 4];
+            assert!(file.read_exact_at(part, part.byte_length - 3, &mut dst).is_err());
+            assert!(file.read_exact_at(part, u64::MAX, &mut dst).is_err());
+            let mut invalid = part.clone();
+            invalid.byte_offset = u64::MAX;
+            assert!(file.read_exact_at(&invalid, 0, &mut dst).is_err());
+            assert!(file.files.is_empty());
+            assert_eq!(dst, [0xa5; 4]);
             let exact_acc = resident_accounting(&exacts, &[], &[])?;
             assert!(exact_peak > 0);
             assert_eq!(exact_peak as u64, exact_acc.peak_transient_staging_bytes);

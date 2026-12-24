@@ -218,6 +218,28 @@ def test_default_families_mode_exports_hy4_and_hy4f_integer_records(exporter, mo
                 for prefix in ("mla_rank_norm_pack", "draft_attention", "draft_gather")} <= set(names(solo))
 
 
+def test_hy41_flash_logit_correction_ships_once_with_either_layout(exporter, monkeypatch, tmp_path):
+    monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
+    monkeypatch.setattr(exporter, "kimi_hy4_kv_kernels", lambda: True)
+    props = types.SimpleNamespace(major=12, minor=0)
+    for geometry in ("hy4f", "hy4f2", "hy4f,hy4f2"):
+        _, work = exporter.build_worklist(exporter.parse_args(["--output-dir", str(tmp_path), "--geometry", geometry]), props)
+        named = [(family, stem) for family, stem, *_ in work]
+        assert named.count(("hy4f", "draft_slot_scale")) == named.count(("draft_bf16", "k128_n120832_f32")) == 1, geometry
+
+
+def test_draft_attention_layout_follows_the_launched_rows():
+    """Hy4.1-flash drafts seven rows a request with Hy4-flash's attention, exported for six: the splits do not depend
+    on the exported limits, and the scratch is a fixed size per launched row."""
+    from b12x.integration.cuteafd.hy4_mla import Hy4MlaGeometry, hy4_attention_layout
+    for heads in (32, 16):
+        for _, kv_cache in [("", "bf16"), ("", "fp8"), ("", "i4m:bf16"), ("", "i4m:i8"), *INT.values()]:
+            g = Hy4MlaGeometry(heads=heads, window_size=None, kv_cache=kv_cache)
+            six, seven = (hy4_attention_layout(g, rows * 64, max_context=2048 + rows, mode="decode") for rows in (6, 7))
+            assert [six[key] for key in ("num_splits", "chunks_per_split")] == [seven[key] for key in ("num_splits", "chunks_per_split")]
+            assert (six["scratch_bytes"], seven["scratch_bytes"]) == tuple(rows * 64 * heads * 16 * 1028 for rows in (6, 7))
+
+
 def test_kimi_hy4_records_fail_closed_without_the_k2_kernels(exporter, monkeypatch, tmp_path):
     monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
     monkeypatch.setattr(exporter, "kimi_hy4_kv_kernels", lambda: False)
