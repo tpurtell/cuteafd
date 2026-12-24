@@ -1097,11 +1097,17 @@ fn nemochonk_reference_sources(provenance: &Value, manifest: &Value) -> bool {
 
 pub(crate) const GLM54_ROOT: &str = "zai-org/GLM-5.4-BF16";
 const GLM54_ROOT_REVISION: &str = "a546af7b525aac32187222e5fcff6a67ed960a08";
-/// The official modeling the reference runs: huggingface/transformers#52355 at one commit.
-const GLM54_SOURCES: [(&str, &str); 3] = [
+/// What the reference pins: the checkpoint's index, and the official modeling with all it imports for its arithmetic,
+/// huggingface/transformers#52355 at one commit.
+const GLM54_SOURCES: [(&str, &str); 8] = [
+    ("index_sha256", "a5bf1d80e3bd13d0d3009512c8757010d05adf0cd8573247d2d38d59c5d49b15"),
     ("transformers_revision", "253bd4a79290501c0b8872347e2ce5a15a237566"),
     ("modeling_glm_loop_sha256", "2d5160fcabc47d26b7e97d932111cf12a40b8d9313cbbb87d2f096cf7063b413"),
     ("configuration_glm_loop_sha256", "fd5b9aae0e58d90fd347cfbc15c729f95091c8c93171c1cafdc3942b5aecc5b2"),
+    ("masking_utils_sha256", "02b57054f1090f847466869d7e7d4d73b2a43ed7ac36c4d97dd4bc52ac70bce3"),
+    ("modeling_rope_utils_sha256", "5b3fbc516d1448db9d8b4bc0539377e07729b4c9c2fd58a1a7dde2a54284bcca"),
+    ("activations_sha256", "898ec4040e653ba829a6d7503b165b41355eca51eace036ac22c2e5e8f40e09b"),
+    ("latent_attention_sha256", "55c08f929cd85a5f82eff2a0395d2fc87691eef2bccfe8a45e6585b1b4ebd4fb"),
 ];
 
 fn glm54_reference_sources(provenance: &Value, manifest: &Value) -> bool {
@@ -1110,7 +1116,7 @@ fn glm54_reference_sources(provenance: &Value, manifest: &Value) -> bool {
         && manifest["root_checkpoint"]["revision"] == GLM54_ROOT_REVISION
         && source["checkpoint"] == GLM54_ROOT && source["revision"] == GLM54_ROOT_REVISION
         && GLM54_SOURCES.iter().all(|(key, pin)| source[*key] == *pin)
-        && ["index_sha256", "cast_ledger_sha256", "reference_adapter_sha256", "golden_sha256", "layer_major_sha256",
+        && ["cast_ledger_sha256", "reference_adapter_sha256", "golden_sha256", "layer_major_sha256",
             "shape_invariant_sha256", "checkpoint_reader_sha256", "fixed_geometry_sha256"]
             .iter().all(|key| source[*key].as_str().is_some_and(cuteafd_api::openai::probe::sha256_hex))
 }
@@ -3635,16 +3641,24 @@ mod tests {
         // What families/glm54/golden.py records.
         let mut source = json!({"checkpoint": GLM54_ROOT, "revision": GLM54_ROOT_REVISION});
         for (key, pin) in GLM54_SOURCES { source[key] = json!(pin); }
-        for key in ["index", "cast_ledger", "reference_adapter", "golden", "layer_major", "shape_invariant",
+        for key in ["cast_ledger", "reference_adapter", "golden", "layer_major", "shape_invariant",
             "checkpoint_reader", "fixed_geometry"] {
             source[format!("{key}_sha256")] = json!("d".repeat(64));
         }
         qualification["reference_provenance"]["source_pin"] = source.clone();
         assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
-        for key in source.as_object().unwrap().keys() {
+        let refused = |key: &str, change: &dyn Fn(&mut serde_json::Map<String, Value>)| {
             let mut changed = qualification.clone();
-            changed["reference_provenance"]["source_pin"][key] = json!("0".repeat(63));
+            change(changed["reference_provenance"]["source_pin"].as_object_mut().unwrap());
             assert!(qualification_label(&changed, &manifest).is_err(), "{key}");
+        };
+        for key in source.as_object().unwrap().keys() {
+            refused(key, &|pins| { pins.remove(key); });
+            refused(key, &|pins| { pins.insert(key.clone(), json!("0".repeat(63))); });
+        }
+        // Another file's hash is as well-formed as the pinned one.
+        for (key, pin) in GLM54_SOURCES {
+            refused(key, &|pins| { pins.insert(key.into(), json!("d".repeat(pin.len()))); });
         }
         let mut other = manifest.clone();
         other["root_checkpoint"]["id"] = json!("zai-org/GLM-5.3-BF16");
