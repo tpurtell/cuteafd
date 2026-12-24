@@ -11,6 +11,7 @@ import argparse
 from contextlib import ExitStack, nullcontext
 import hashlib
 import importlib.util
+import itertools
 import json
 from pathlib import Path
 import shutil
@@ -2793,11 +2794,13 @@ class PackageProfileTests(unittest.TestCase):
                         Path(root), role, menu, geometry=geometry, capacities=capacities, codebook='fitq',
                         fitq_a8_decode=a8_decode)
                     self.assertFalse(pairs, 'no pair program')
-                    names = [f'm{c}' for c in capacities]
-                    c6 = role == 'coordinator' and gated and slot_class != 'X'
+                    # GLM-5.4's experts run in INT8 only, whatever the build asks for. All others keep the 16-bit programs.
+                    int8_only = geometry == 'glm'
+                    names = [] if int8_only else [f'm{c}' for c in capacities]
+                    c6 = role == 'coordinator' and gated and slot_class != 'X' and not int8_only
                     names += [f'm{c}-c6' for c in (1, 16, 80)] if c6 else []
                     names += [f'm{c}-a8' for c in prefill] if gated else []
-                    names += [f'm{c}-a8-decode' for c in (1, 16, 64)] if a8_decode else []
+                    names += [f'm{c}-a8-decode' for c in (1, 16, 64)] if a8_decode or int8_only else []
                     found = {}
                     for v in manifest['variants']:
                         layout, name = v['directory'].split('/')
@@ -2904,6 +2907,42 @@ class PackageProfileTests(unittest.TestCase):
             (out / 'manifest.json').write_text(json.dumps(signed))
             with self.assertRaisesRegex(ValueError, 'does not hold the programs of its capacities'):
                 package.verify(out)
+
+    def test_only_glm_leaves_the_16_bit_slot_programs_out(self):
+        capacities = (1, 16, 64, 80, 128, 256, 1024, 2752, 4096)
+        self.assertEqual(package.FITQ_SLOT_ONLY_GEOMETRIES, ('glm',))
+        for geometry in sorted({g for names in package.FITQ_SLOT_CLASS_GEOMETRIES.values() for g in names}):
+            for role, width, slot_class, a8_decode in itertools.product(
+                    ('coordinator', 'spark'), (2048, 1024, 512), package.fitq_slot_classes(geometry), (False, True)):
+                exports = package.slot_exports(geometry, role, width, slot_class, capacities, a8_decode=a8_decode)
+                wide = {c for c, schedule, options in exports if schedule is None}
+                with self.subTest(geometry=geometry, role=role, slot_class=slot_class, a8_decode=a8_decode):
+                    if geometry != 'glm':
+                        self.assertEqual(wide, set(capacities))
+                        continue
+                    self.assertFalse(wide)
+                    self.assertTrue(all(options['path'] in ('a8_prefill', 'a8_decode') for *_, options in exports))
+                    # Nothing of the INT8 programs changes for it: they are what a build with both would hold.
+                    with patch.object(package, 'FITQ_SLOT_ONLY_GEOMETRIES', ()):
+                        both = package.slot_exports(geometry, role, width, slot_class, capacities, a8_decode=True)
+                    self.assertEqual(exports, [e for e in both if e[2]['path'].startswith('a8_')])
+
+    def test_an_int8_only_package_must_hold_every_requested_layout(self):
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(Path(root), 'spark', package.FITQ_SLOT_CLASSES['M'], geometry='glm',
+                                                     capacities=(1, 16, 128, 256), codebook='fitq',
+                                                     require=('tp2-rank0', 'tp2-rank1'))
+            self.assertEqual({v['directory'].split('/')[1] for v in manifest['variants']},
+                             {'m1-a8-decode', 'm16-a8-decode', 'm64-a8-decode', 'm256-a8'})
+            with patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps}):
+                package.verify(out)
+                # A whole layout is gone, in a package that is signed correctly otherwise.
+                shutil.rmtree(out / 'tp2-rank1')
+                manifest['variants'] = [v for v in manifest['variants'] if not v['directory'].startswith('tp2-rank1/')]
+                manifest['files'] = {k: v for k, v in manifest['files'].items() if not k.startswith('tp2-rank1/')}
+                (out / 'manifest.json').write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, 'missing requested layout tp2-rank1/m256-a8'):
+                    package.verify(out)
 
     def test_slot_packages_are_named_by_class_and_refused_where_nothing_loads_them(self):
         menus = package.FITQ_SLOT_CLASSES

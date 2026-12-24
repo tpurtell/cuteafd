@@ -1,0 +1,883 @@
+"""GLM-5.4 F32 reference adapter against the official Transformers model, on CPU.
+
+A tiny random model is written with the real checkpoint's tensor names in BF16. The
+official ``GlmLoopForConditionalGeneration`` loads it in F32 through its own weight
+conversion and runs whole; the adapter streams the same files layer by layer through
+``layer_major``. Both sides must agree after every logical layer.
+
+Needs the pinned Transformers source (families/glm54/model.py SOURCE_PINS), which the
+third_party pin does not contain yet. CUTEAFD_GLM54_REFERENCE_PATH names it explicitly,
+with its newer huggingface-hub: <checkout>/src:<site directory>. Without the source the
+model tests skip; with the variable set a wrong source fails.
+"""
+from __future__ import annotations
+
+import ast
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+REF = ROOT / "python/reference"
+EXPLICIT = [p for p in os.environ.get("CUTEAFD_GLM54_REFERENCE_PATH", "").split(os.pathsep) if p]
+sys.path[:0] = [*EXPLICIT, str(REF)]
+
+import fidelity_windows
+from families.glm54 import model as glm
+
+# 16 indexer heads: with 2, every fourth row over the limit ties at a score of exactly 0 (all heads cut
+# by the relu), and the official topk leaves the order of ties open. The release has 32.
+TEXT = dict(
+    hidden_size=48, intermediate_size=32, moe_intermediate_size=16, vocab_size=128, pad_token_id=0, eos_token_id=2,
+    num_hidden_layers=9, num_attention_heads=2, num_key_value_heads=2, q_lora_rank=32, kv_lora_rank=16,
+    qk_nope_head_dim=16, qk_rope_head_dim=16, v_head_dim=16, index_head_dim=32, index_n_heads=16, index_topk=128,
+    n_routed_experts=8, num_experts_per_tok=2, first_k_dense_replace=1, loop_prelude_layers=2, loop_layers=4,
+    loop_coda_layers=3, loop_swa_window=24, num_nextn_predict_layers=1,
+    indexer_types=["full", "full", "shared", "full", "shared", "full", "shared", "full", "shared"],
+    rope_parameters={"rope_type": "default", "rope_theta": 10000, "mrope_section": [2, 3, 3]})
+VISION = dict(depth=2, hidden_size=48, intermediate_size=32, projection_intermediate_size=64, out_hidden_size=48,
+              num_heads=2, image_size=28, patch_size=14, spatial_merge_size=2)
+IMAGE, BEGIN, END = 7, 5, 6
+
+
+# --- pure Python ------------------------------------------------------------------
+
+
+def real_like():
+    kinds = ["full" if i < 3 or i % 4 == 2 else "shared" for i in range(78)]
+    return SimpleNamespace(indexer_types=kinds, loop_prelude_layers=26, loop_layers=28, loop_cycles=2,
+                           loop_coda_layers=24, num_hidden_layers=78, effective_num_hidden_layers=106)
+
+
+def test_plan_of_the_release():
+    steps = glm.plan(real_like())
+    assert [s.physical for s in steps] == [*range(26), *range(26, 54), *range(26, 54), *range(54, 78)]
+    assert [i for i, s in enumerate(steps) if s.first] == [26, 54]
+    assert [i for i, s in enumerate(steps) if s.last] == [53, 81]
+    assert [i for i, s in enumerate(steps) if s.selects] == [0, 1, 2, *range(6, 54, 4), *range(82, 106, 4)]
+    # The second pass reads the first pass's keys and selection for the same physical layer.
+    assert steps[54].reads() == ["topk26", "kv26"] and steps[81].reads() == ["topk50", "kv53", "anchor1"]
+    held = glm.live_after(steps, 53)
+    assert sorted(held) == sorted([f"kv{i}" for i in range(26, 54)] + [f"topk{i}" for i in range(26, 54, 4)])
+    # Nothing outlives its last reader, and everything read was kept.
+    assert glm.live_after(steps, 81) == [] and glm.live_after(steps, 105) == []
+    for index, step in enumerate(steps[1:], 1):
+        assert set(step.reads()) <= set(glm.live_after(steps, index - 1)) | set(step.writes())
+
+
+def test_layer_state_drops_unreferenced_files_and_loads_only_what_is_read(tmp_path):
+    torch = pytest.importorskip("torch")
+    import layer_major
+    binding = {"state_bytes_per_layer": 0}
+    state = layer_major.LayerState(tmp_path, binding)
+    rows = torch.arange(4.0)
+    for layer, values, reuse in ((0, {"hidden": rows, "kv": rows + 1}, ()), (1, {"hidden": rows + 2, "kv": None}, ("kv",)),
+                                 (2, {"hidden": rows + 3, "kv": None}, ("kv",))):
+        pending = state.begin(layer)
+        state.save(pending, "w", values, reuse=reuse)
+        state.commit(pending)
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.glob("*/*")) == ["layer001/w.kv.bin", "layer003/w.hidden.bin"]
+    # A crash after the commit and before its cleanup: the resume deletes what is left over.
+    (tmp_path / "layer002").mkdir()
+    for stale in ("layer002/w.hidden.bin", "layer001/w.hidden.bin"):
+        (tmp_path / stale).write_bytes(b"old")
+    resumed = layer_major.LayerState(tmp_path, binding)
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.glob("*/*")) == ["layer001/w.kv.bin", "layer003/w.hidden.bin"]
+    assert set(resumed.load("w", "cpu", names={"hidden"})) == {"hidden"}
+    assert torch.equal(resumed.load("w", "cpu")["kv"], rows + 1)
+    # Damaged state is refused before anything is deleted.
+    (tmp_path / "layer002").mkdir()
+    (tmp_path / "layer003/w.hidden.bin").write_bytes(b"bad")
+    with pytest.raises(ValueError, match="differs"):
+        layer_major.LayerState(tmp_path, binding)
+    assert (tmp_path / "layer002").exists()
+
+
+def test_abort_while_writing_the_first_state(tmp_path, monkeypatch):
+    """The leftovers must not cost the restart its headroom; files the run cannot have written stay."""
+    torch = pytest.importorskip("torch")
+    import layer_major
+    binding = {"state_bytes_per_layer": 4000, "windows": {"a": "", "b.1": ""}}
+    root = tmp_path / "state"
+    disk = layer_major.HEADROOM + 6000
+
+    def usage(path):
+        return SimpleNamespace(free=disk - sum(p.stat().st_size for p in Path(path).rglob("*") if p.is_file()))
+    monkeypatch.setattr(layer_major.shutil, "disk_usage", usage)
+    sync, calls = os.fsync, []
+
+    def die(descriptor):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        sync(descriptor)
+    state = layer_major.LayerState(root, binding)
+    pending = state.begin(-1)
+    monkeypatch.setattr(layer_major.os, "fsync", die)
+    state.save(pending, "a", {"hidden": torch.ones(500)})
+    with pytest.raises(KeyboardInterrupt):
+        state.save(pending, "b.1", {"hidden": torch.ones(500)})
+    monkeypatch.setattr(layer_major.os, "fsync", sync)
+    assert sorted(p.name for p in root.glob("*/*")) == ["a.hidden.bin", "b.1.hidden.bin"]
+    assert not (root / "latest.json").exists()
+    with pytest.raises(ValueError, match="headroom"):
+        state.begin(-1)  # what a restart met before: the leftovers are in the way
+    for foreign in ("layer000/other.hidden.bin", "layer000/notes.txt", "layer050/a.hidden.bin"):
+        (root / foreign).parent.mkdir(exist_ok=True)
+        (root / foreign).write_bytes(b"x")
+    restarted = layer_major.LayerState(root, binding)
+    assert sorted(str(p.relative_to(root)) for p in root.glob("*/*")) == [
+        "layer000/notes.txt", "layer000/other.hidden.bin", "layer050/a.hidden.bin"]
+    pending = restarted.begin(-1)
+    restarted.save(pending, "a", {"hidden": torch.ones(500)})
+    restarted.commit(pending)
+    assert torch.equal(layer_major.LayerState(root, binding).load("a", "cpu")["hidden"], torch.ones(500))
+
+
+# --- against the official model ---------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def official():
+    pytest.importorskip("torch")
+    try:
+        glm.source_identity()
+        from transformers.models.glm_loop import modeling_glm_loop
+    except (ImportError, ValueError) as error:
+        if EXPLICIT:
+            raise
+        pytest.skip(f"pinned GLM-5.4 Transformers source not on the path: {error}")
+    return modeling_glm_loop
+
+
+def test_ledger_lists_every_cast_of_the_text_path(official):
+    source = Path(official.__file__).read_text()
+    ledger = json.loads(glm.CAST_LEDGER.read_bytes())
+    listed = {(row["line"], row["expression"]) for row in ledger["casts"] + ledger["vision_casts"]}
+    assert all(row["original"] and row["reference"] for row in ledger["casts"] + ledger["vision_casts"])
+    names = {"float", "half", "bfloat16", "double", "to", "type", "type_as", "softmax", "finfo", "rms_norm"}
+    found = {(n.lineno, " ".join(ast.get_source_segment(source, n).split())) for n in ast.walk(ast.parse(source))
+             if isinstance(n, ast.Call) and n.lineno < 1610
+             and ((isinstance(n.func, ast.Attribute) and n.func.attr in names)
+                  or any(k.arg == "dtype" for k in n.keywords))}
+    assert found <= listed, sorted(found - listed)
+
+
+def write_checkpoint(folder, official, seed=0):
+    """Random weights under the release's names and dtypes, plus an MTP layer the reference must ignore."""
+    import torch
+    from safetensors.torch import save_file
+    from transformers.models.glm_loop.configuration_glm_loop import GlmLoopConfig
+    config = GlmLoopConfig(text_config=dict(TEXT), vision_config=dict(VISION), image_token_id=IMAGE,
+                           image_start_token_id=BEGIN, image_end_token_id=END, video_token_id=8,
+                           video_start_token_id=3, video_end_token_id=4)
+    raw = config.to_dict()
+    raw["model_type"] = "glm_loop"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text(json.dumps(raw))
+    generator = torch.Generator().manual_seed(seed)
+
+    def draw(shape, scale):
+        return (torch.randn(shape, generator=generator) * scale).to(torch.bfloat16)
+    text = config.text_config
+    contract = glm.outer_contract(text)
+    for step in glm.plan(text):
+        contract.update(glm.layer_contract(official, text, step))
+    tensors = {}
+    for name, (shape, dtype) in contract.items():
+        if name.endswith(("norm.weight", "layernorm.weight")):
+            tensors[name] = (1 + draw(shape, 0.2).float()).to(torch.bfloat16)
+        elif dtype == "F32":
+            tensors[name] = torch.randn(shape, generator=generator) * 0.1
+        elif name.startswith("loop_region_gate"):
+            tensors[name] = draw(shape, 0.15 if name.endswith("weight") else 0.5)
+        elif name == glm.EMBED:
+            tensors[name] = draw(shape, 1.0)
+        else:
+            tensors[name] = draw(shape, 1.5 * shape[-1] ** -0.5)
+    tensors[f"{glm.PREFIX}layers.{text.num_hidden_layers}.eh_proj.weight"] = draw([4, 8], 1.0)
+    config.vision_config._attn_implementation = "sdpa"
+    for name, value in official.GlmLoopVisionModel(config.vision_config).named_parameters():
+        tensors["model.visual." + name] = draw(value.shape, 0.1 if value.ndim > 1 else 1.0)
+    names = sorted(tensors)
+    shards = {"model-00001-of-00002.safetensors": names[::2], "model-00002-of-00002.safetensors": names[1::2]}
+    for shard, members in shards.items():
+        save_file({n: tensors[n].contiguous() for n in members}, folder / shard)
+    index = {n: shard for shard, members in shards.items() for n in members}
+    (folder / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": index}))
+    return folder
+
+
+@pytest.fixture(scope="module")
+def snapshot(official, tmp_path_factory):
+    return write_checkpoint(tmp_path_factory.mktemp("glm54") / "tiny", official)
+
+
+@pytest.fixture(scope="module")
+def whole(official, snapshot):
+    """The official model, loaded by Transformers' own conversion, whole and in F32."""
+    import torch
+    network, report = official.GlmLoopForConditionalGeneration.from_pretrained(
+        snapshot, dtype=torch.float32, attn_implementation="eager", experts_implementation="eager",
+        output_loading_info=True)
+    assert not report["missing_keys"] and not report["mismatched_keys"]
+    assert {p.dtype for p in network.parameters()} == {torch.float32}
+    return network.eval()
+
+
+def random_tokens(count, seed):
+    return np.random.default_rng(seed).integers(10, 128, count).tolist()
+
+
+def run_whole(network, tokens, **inputs):
+    """Every logical layer's output, blended where a cycle ends, and the logits, from one official forward."""
+    import torch
+    text = network.model.language_model
+    raw, entries, handles = [], [], []
+    for layer in text.layers:
+        handles.append(layer.register_forward_pre_hook(lambda _m, args: entries.append(args[0])))
+        handles.append(layer.register_forward_hook(lambda _m, _a, output: raw.append(output[0])))
+    handles.append(text.norm.register_forward_pre_hook(lambda _m, args: entries.append(args[0])))
+    try:
+        with torch.inference_mode():
+            logits = network(input_ids=torch.tensor([tokens]), use_cache=False, **inputs).logits[0]
+    finally:
+        for handle in handles:
+            handle.remove()
+    # The input of layer i + 1 is layer i's output after any damp blend.
+    return [e.clone() for e in entries[1:]], raw, logits
+
+
+@pytest.fixture
+def family(official, snapshot, monkeypatch):
+    import layer_major
+    from families.glm54.golden import Family
+    monkeypatch.setattr(layer_major, "DEVICE", "cpu")
+    return Family(snapshot, "cpu")
+
+
+def run_adapter(family, windows, *, tiled, change=None):
+    """The golden runner's per-layer loop without its files: outputs per window and logical layer."""
+    import torch
+    family.configure()
+    outputs = {w["id"]: [] for w in windows}
+    logits = {}
+    with torch.inference_mode():
+        state = {w["id"]: (family.embed(w["tokens"]) if "hidden" not in w else w["hidden"], family.initial_carry(w))
+                 for w in windows}
+        family.release_outer()
+        for index in range(family.layers):
+            module = family.load_layer(index)
+            for w in windows:
+                hidden, carry = state[w["id"]]
+                reads = {k: v for k, v in carry.items() if k in family.carry_reads(index)}
+                if change is not None:
+                    reads = change(index, reads, carry)
+                with family.geometry() if tiled else family.official_geometry():
+                    hidden, out, reuse = family.forward(module, index, hidden, reads)
+                state[w["id"]] = hidden, {n: carry[n] if n in reuse else v for n, v in out.items()}
+                outputs[w["id"]].append(hidden)
+        family.load_final()
+        for w in windows:
+            logits[w["id"]] = (family.final if tiled else family.official_final)(state[w["id"]][0][0])
+        family.release_final()
+    return outputs, logits
+
+
+DEVICES = ["cpu", "cuda"]
+
+
+@pytest.fixture
+def one_thread():
+    """torch's CPU kernels split work by thread, and sigmoid and silu round the last partial vector differently."""
+    import torch
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(threads)
+
+
+def need(device):
+    import torch
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    if device == "cuda":  # a container's limit does not cover the card's memory on a Spark
+        torch.cuda.set_per_process_memory_fraction(min(1.0, 16 * 2 ** 30 / torch.cuda.get_device_properties(0).total_memory))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("change", [None, "linears without fixed rows"])
+def test_layers_do_not_depend_on_what_follows(official, snapshot, monkeypatch, one_thread, device, change):
+    """A longer text leaves the earlier rows bit-identical in all layers, with a top-k limit that cuts."""
+    import torch
+    import layer_major
+    from families.glm54.golden import Family
+    need(device)
+    monkeypatch.setattr(layer_major, "DEVICE", device)
+    monkeypatch.setattr(glm, "SPAN", 256)
+    family = Family(snapshot, device)
+    if change:
+        import shape_invariant
+        monkeypatch.setattr(shape_invariant, "linear", shape_invariant._linear)
+    same = []
+    for short, long in ((96, 128), (288, 320), (512, 704), (704, 1216)):  # multiples of 32 for the CPU
+        tokens = random_tokens(long, 9)
+        outputs, _ = run_adapter(family, [{"id": "long", "tokens": tokens}, {"id": "short", "tokens": tokens[:short]}],
+                                 tiled=True)
+        same += [torch.equal(a[:, :short], b) for a, b in zip(outputs["long"], outputs["short"])]
+    print(f"{device}, {change}: {sum(same)}/{len(same)} layer outputs bit-identical")
+    assert all(same) is (change is None)
+
+
+def selections(official, device, lengths, tiled):
+    """One release-sized indexer over texts of several lengths: raw scores and selections.
+
+    Tokens repeat a few prototypes with a relative noise of 1e-6 and share one position, so
+    the cutoff falls among scores a few rounding steps apart.
+    """
+    import torch
+    import shape_invariant
+    config = SimpleNamespace(hidden_size=6144, index_n_heads=32, index_head_dim=128, qk_rope_head_dim=64,
+                             index_topk=2048, q_lora_rank=2048)
+    generator = torch.Generator().manual_seed(1)
+    with torch.device("meta"):
+        indexer = official.GlmLoopIndexer(config, 0)
+    for name, value in list(indexer.named_parameters()):
+        data = torch.randn(value.shape, generator=generator) * value.shape[-1] ** -0.5
+        glm.set_tensor(indexer, name, (data + 1 if name == "k_norm.weight" else data).to(device))
+    longest = max(lengths)
+    pick = torch.randint(0, 5, (longest,), generator=generator)
+
+    def draw(width):
+        rows = torch.randn(5, width, generator=generator)[pick]
+        return (rows * (1 + 1e-6 * torch.randn(rows.shape, generator=generator)))[None].to(device)
+    hidden, query = draw(6144), draw(2048)
+    angles = torch.randn(1, 1, 64, generator=generator).expand(1, longest, 64).to(device)
+    captured, original = [], shape_invariant.fixed_index_topk
+
+    def topk(scores, slots):
+        captured.append(scores)
+        return original(scores, slots)
+    results = {}
+    shape_invariant.fixed_index_topk = topk
+    try:
+        with torch.inference_mode():
+            for length in lengths:
+                captured.clear()
+                mask = torch.full((1, length, length), torch.finfo(torch.float32).min, device=device).triu(1)
+                with (glm.geometry if tiled else glm.official_geometry)(official):
+                    ids = indexer(hidden[:, :length], query[:, :length],
+                                  (angles[:, :length].cos(), angles[:, :length].sin()), mask)[0]
+                scores = torch.full((length, length), torch.finfo(torch.float32).min)
+                row = 0
+                for tile in captured:
+                    count, width = min(tile.shape[1], length - row), min(tile.shape[2], length)
+                    scores[row:row + count, :width] = tile[0, :count, :width].cpu()
+                    row += count
+                chosen = torch.zeros(length, length, dtype=torch.bool)
+                chosen.scatter_(1, ids.long().cpu(), True)
+                results[length] = scores.tril(), chosen.tril()
+    finally:
+        shape_invariant.fixed_index_topk = original
+    return results
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("change", [None, "linears without fixed rows", "whole text at once"])
+def test_selection_does_not_depend_on_what_follows(official, monkeypatch, one_thread, device, change):
+    """2,048 of up to 4,200 tokens: the shared rows' scores and selections are identical bit for bit."""
+    import torch
+    need(device)
+    if change == "linears without fixed rows":
+        if device == "cpu":
+            pytest.skip("the CPU product of these widths does not depend on the row count")
+        import shape_invariant
+        monkeypatch.setattr(shape_invariant, "linear", shape_invariant._linear)
+    lengths = (2250, 3000, 3333, 4200)
+    results = selections(official, device, lengths, tiled=change != "whole text at once")
+    scores, chosen = results[lengths[-1]]
+    assert (chosen.sum(-1) == torch.arange(1, 4201).clamp_max(2048)).all()
+    differing = {"scores": 0, "rows": 0}
+    for length in lengths[:-1]:
+        own_scores, own = results[length]
+        differing["scores"] += (own_scores != scores[:length, :length]).sum().item()
+        differing["rows"] += (own != chosen[:length, :length]).any(-1).sum().item()
+    print(f"{device}, {change}: {differing['scores']} scores and {differing['rows']} rows' selections differ")
+    assert (differing == {"scores": 0, "rows": 0}) is (change is None)
+
+
+def error(a, b):
+    return ((a - b).abs().max() / b.abs().max()).item()
+
+
+# Window 24, top-k 128: below the window, between both, a whole tile, and beyond the top-k limit.
+LENGTHS = [9, 24, 25, 100, 128, 129, 300, 517]
+
+
+@pytest.mark.parametrize("tiled", [False, True])
+def test_every_logical_layer_matches_the_official_model(family, whole, tiled, monkeypatch):
+    """Several texts at once, each compared with its own whole-model forward: bit for bit without tiles."""
+    import torch
+    monkeypatch.setattr(glm, "SPAN", 256)  # 300 and 517 tokens cross it
+    windows = [{"id": f"w{n}", "tokens": random_tokens(n, n)} for n in LENGTHS]
+    outputs, logits = run_adapter(family, windows, tiled=tiled)
+    assert family.layers == 13 == whole.config.text_config.effective_num_hidden_layers
+    for w in windows:
+        expected, _, expected_logits = run_whole(whole, w["tokens"])
+        assert len(expected) == len(outputs[w["id"]]) == 13
+        for index, (got, want) in enumerate(zip(outputs[w["id"]], expected)):
+            assert got.dtype == torch.float32
+            same = error(got, want) < 2e-5 if tiled else torch.equal(got, want)
+            assert same, (w["id"], index, error(got, want))
+        assert (error(logits[w["id"]], expected_logits) < 2e-5 if tiled
+                else torch.equal(logits[w["id"]], expected_logits))
+
+
+def test_the_long_texts_really_use_the_limits(family, whole):
+    """Guard for the test above: selection, window and damp gates all change the tiny model's output."""
+    config = whole.config.text_config
+    tokens = random_tokens(300, 300)
+    base, raw, _ = run_whole(whole, tokens)
+    assert error(base[5], raw[5]) > 1e-2 and error(base[9], raw[9]) > 1e-2  # blended, not the raw layer output
+    for name, value in (("index_topk", 300), ("loop_swa_window", 300)):
+        previous = getattr(config, name)
+        modules = [m for m in whole.modules() if hasattr(m, name)]
+        setattr(config, name, value)
+        for m in modules:
+            setattr(m, name, value)
+        try:
+            changed, _, _ = run_whole(whole, tokens)
+        finally:
+            setattr(config, name, previous)
+            for m in modules:
+                setattr(m, name, previous)
+        assert error(changed[-1], base[-1]) > 1e-3, name
+
+
+def mistakes(family):
+    def rename(prefix, choose):
+        def change(index, reads, carry):
+            if family.steps[index].cycle != 1:
+                return reads
+            return {k: carry[choose(k)] if k.startswith(prefix) else v for k, v in reads.items()}
+        return change
+    other = {"kv2": "kv3", "kv3": "kv2", "kv4": "kv5", "kv5": "kv4", "topk1": "topk3", "topk3": "topk5", "topk5": "topk5"}
+
+    def shifted(index, reads, carry):
+        return {k: v.roll(1, dims=2) if k.startswith("kv") else v for k, v in reads.items()}
+    # Only names still held may be swapped in; the first second-pass layer sees all of them.
+    return {"keys of another layer": lambda i, r, c: rename("kv", other.get)(i, r, c) if i == 6 else r,
+            "selection of another layer": lambda i, r, c: rename("topk", other.get)(i, r, c) if i == 6 else r,
+            "keys one position off": shifted}
+
+
+@pytest.mark.parametrize("name", ["keys of another layer", "selection of another layer", "keys one position off"])
+def test_wrong_first_pass_state_is_caught(family, whole, name):
+    tokens = random_tokens(300, 300)
+    expected, _, _ = run_whole(whole, tokens)
+    outputs, _ = run_adapter(family, [{"id": "w", "tokens": tokens}], tiled=True, change=mistakes(family)[name])
+    errors = [error(a, b) for a, b in zip(outputs["w"], expected)]
+    assert max(errors[:6]) < 2e-5 and errors[6] > 1e-3, errors
+
+
+@pytest.mark.parametrize("name", ["no gate", "gates swapped", "no gate in the first pass", "second pass selects anew",
+                                  "window without the row itself", "window one longer", "window as a second softmax"])
+def test_wrong_loop_is_caught(family, whole, official, monkeypatch, name):
+    import torch
+    first_wrong = 6
+    if name in ("no gate", "no gate in the first pass"):
+        original = glm.damp_blend
+        calls = []
+
+        def blend(gate, anchor, hidden):
+            calls.append(1)
+            return hidden if name == "no gate" or len(calls) == 1 else original(gate, anchor, hidden)
+        monkeypatch.setattr(glm, "damp_blend", blend)
+        first_wrong = 5
+    elif name == "gates swapped":
+        original = glm.gate_names
+        monkeypatch.setattr(glm, "gate_names", lambda cycle: original(1 - cycle))
+        first_wrong = 5
+    elif name == "second pass selects anew":
+        # Layer 3 has an indexer; let the second pass use it instead of the first pass's list.
+        original = official.GlmLoopAttention.forward
+
+        def forward(self, hidden_states, position_embeddings, attention_mask, **kwargs):
+            if kwargs.get("loop_prefix_key_values") is not None and self.indexer is not None:
+                q = self.q_a_layernorm(self.q_a_proj(hidden_states))
+                kwargs["prev_topk_indices"] = self.indexer(hidden_states, q, position_embeddings, attention_mask[:, 0])
+            return original(self, hidden_states, position_embeddings, attention_mask, **kwargs)
+        monkeypatch.setattr(official.GlmLoopAttention, "forward", forward)
+        first_wrong = 7
+    elif name.startswith("window") and name != "window as a second softmax":
+        original = official.create_sliding_window_causal_mask
+
+        def mask(**kwargs):
+            value = original(**kwargs)
+            length = value.shape[-1]
+            rows = torch.arange(length)
+            floor = torch.finfo(value.dtype).min
+            if name == "window without the row itself":
+                value[..., rows, rows] = floor
+            else:
+                value[..., rows[24:], rows[24:] - 24] = 0
+            return value
+        monkeypatch.setattr(official, "create_sliding_window_causal_mask", mask)
+    else:
+        original = official.eager_attention_forward
+
+        def attention(module, query, key, value, attention_mask, scaling, **kwargs):
+            length = key.shape[-2] // 2
+            if attention_mask.shape[-1] == attention_mask.shape[-2]:
+                return original(module, query, key, value, attention_mask, scaling, **kwargs)
+            halves = [original(module, query, key[..., s, :], value[..., s, :], attention_mask[..., s], scaling, **kwargs)[0]
+                      for s in (slice(0, length), slice(length, None))]
+            return (halves[0] + halves[1]) / 2, None
+        monkeypatch.setattr(official, "eager_attention_forward", attention)
+    tokens = random_tokens(300, 300)
+    outputs, _ = run_adapter(family, [{"id": "w", "tokens": tokens}], tiled=name != "window as a second softmax")
+    monkeypatch.undo()
+    expected, _, _ = run_whole(whole, tokens)
+    errors = [error(a, b) for a, b in zip(outputs["w"], expected)]
+    assert max(errors[:first_wrong]) < 2e-5 and errors[first_wrong] > 1e-4, errors
+
+
+# --- images: three different position axes ----------------------------------------
+
+
+def image_window():
+    """Two images, 2x5 and 3x2 merged tokens, so T, H and W all differ."""
+    tokens, media = random_tokens(20, 1), []
+    for h, w in ((2, 5), (3, 2)):
+        tokens += [BEGIN]
+        media.append({"start": len(tokens), "len": h * w, "kind": "image", "grid": [1, 2 * h, 2 * w]})
+        tokens += [IMAGE] * (h * w) + [END] + random_tokens(30, h)
+    return {"id": "image", "tokens": tokens, "media": media}
+
+
+def image_inputs(window):
+    import torch
+    kinds = torch.zeros(1, len(window["tokens"]), dtype=torch.int32)
+    for span in window["media"]:
+        kinds[0, span["start"]:span["start"] + span["len"]] = 1
+    grids = torch.tensor([s["grid"] for s in window["media"]])
+    patches = int(grids.prod(-1).sum())
+    pixels = torch.randn(patches, 3 * 2 * 14 * 14, generator=torch.Generator().manual_seed(3))
+    return dict(pixel_values=pixels, image_grid_thw=grids, mm_token_type_ids=kinds)
+
+
+@pytest.fixture
+def pictures(family, whole, snapshot, monkeypatch):
+    """The image window with the adapter's own tower rows already in its embedding."""
+    import torch
+    import glm54_media
+    from glm_flash_media import official_tower_arithmetic
+    monkeypatch.setattr(torch.nn.Module, "cuda", lambda self: self)
+    window = image_window()
+    inputs = image_inputs(window)
+    tower = glm54_media.load_tower(snapshot, "fp32")
+    with torch.inference_mode(), official_tower_arithmetic():
+        rows = tower(inputs["pixel_values"], inputs["image_grid_thw"]).pooler_output
+        hidden = family.embed(window["tokens"])
+        offset = 0
+        for span in window["media"]:
+            hidden[0, span["start"]:span["start"] + span["len"]] = rows[offset:offset + span["len"]]
+            offset += span["len"]
+    return {**window, "hidden": hidden}, inputs
+
+
+def test_images_match_the_official_model(family, whole, pictures):
+    window, inputs = pictures
+    expected, _, logits = run_whole(whole, window["tokens"], **inputs)
+    positions = family.initial_carry(window)["positions"]
+    assert not (positions[1] == positions[2]).all() and not (positions[0] == positions[1]).all()
+    for tiled in (False, True):
+        outputs, got = run_adapter(family, [window], tiled=tiled)
+        assert max(error(a, b) for a, b in zip(outputs["image"], expected)) < 2e-5
+        assert error(got["image"], logits) < 2e-5
+
+
+@pytest.mark.parametrize("order", [(0, 2, 1), (1, 0, 2), (2, 1, 0), "text positions", "plain modulo"])
+def test_wrong_position_axes_are_caught(family, whole, pictures, order):
+    import torch
+    window, inputs = pictures
+    expected, _, _ = run_whole(whole, window["tokens"], **inputs)
+    if order == "plain modulo":  # the axis table without exhausted sections
+        family.rotary.mrope_axes = torch.arange(8) % 3
+        carry = family.initial_carry(window)
+    elif order == "text positions":
+        carry = {}
+    else:
+        carry = {"positions": family.initial_carry(window)["positions"][list(order)]}
+    family.initial_carry = lambda _: carry
+    outputs, _ = run_adapter(family, [window], tiled=True)
+    assert error(outputs["image"][0], expected[0]) > 1e-4
+
+
+# --- the runner -------------------------------------------------------------------
+
+
+def panel(lengths):
+    windows = []
+    for i, n in enumerate(lengths):
+        start = n - 40
+        windows.append({"id": f"w{i}", "tokens": random_tokens(n, 50 + i), "roles": ["ctx"] * start + ["gen"] * 40,
+                        "score_from": start, "bucket": fidelity_windows.bucket(start)})
+    manifest = {"schema": fidelity_windows.SET_SCHEMA, "family": "glm54", "checkpoint": glm.CHECKPOINT,
+                "windows": windows, "quick_windows": ["w0"]}
+    manifest["set_sha256"] = fidelity_windows.set_hash(manifest)
+    return manifest
+
+
+def test_pilot_and_loop_probe(official, snapshot, tmp_path, monkeypatch, capsys):
+    """Command line to estimate; the pilot's state is then taken over by the full run's own family."""
+    import torch
+    import layer_major
+    from families.glm54 import golden, pilot
+    monkeypatch.setattr(layer_major, "verify_snapshot", lambda manifest, path: {"snapshot_revision": Path(path).name})
+    monkeypatch.setattr(layer_major, "HEADROOM", 0)
+    monkeypatch.setattr(layer_major, "DEVICE", "cpu")
+    monkeypatch.setattr(golden.model, "verify_snapshot_pins", lambda _: None)
+    monkeypatch.setattr(golden.model, "check_gate_epsilon", lambda _: None)
+    manifest = panel([300, 90])
+    (tmp_path / "windows.json").write_text(json.dumps(manifest))
+    out = tmp_path / "golden"
+    common = ["golden.py", "--snapshot", str(snapshot), "--windows", str(tmp_path / "windows.json"), "--out", str(out),
+              "--device", "cpu"]
+    monkeypatch.setattr(sys, "argv", [*common, "--taps", "w1", "--pilot-layers", "4"])
+    golden.main()
+    rows = json.loads((out / "pilot.json").read_bytes())["layers"]
+    assert [r["kind"] for r in rows] == ["dense", "experts, own selection", "experts", "experts, own selection"]
+    for row in rows:
+        assert min(row[k] for k in ("read", "convert", "compute", "state")) > 0
+        assert row["seconds"] == pytest.approx(sum(row[k] for k in ("read", "convert", "compute", "state")))
+    before = (tmp_path / "golden-layer-state/latest.json").read_bytes()
+    monkeypatch.setattr(sys, "argv", [*common, "--loop-probe"])
+    golden.main()
+    probe = json.loads((tmp_path / "golden-loop-probe/pilot.json").read_bytes())["layers"]
+    assert [(r["logical"], r["physical"], r["kind"]) for r in probe] == [
+        (1, 1, "experts, own selection"), (2, 2, "experts"), (6, 2, "second pass")]
+    result = json.loads((tmp_path / "golden-loop-probe/estimate.json").read_bytes())
+    mean = {}
+    for row in rows + probe:
+        mean.setdefault(row["kind"], []).append(row["seconds"])
+    mean = {k: sum(v) / len(v) for k, v in mean.items()}
+    # 13 layers: 1 dense, 4 with their own selection (1, 3, 5, 11), 4 in the second pass, 4 others.
+    assert result["panel_hours"] * 3600 == pytest.approx(
+        mean["dense"] + 4 * mean["experts, own selection"] + 4 * mean["second pass"] + 4 * mean["experts"])
+    # The probe leaves the pilot's state alone, and the full run accepts it.
+    assert (tmp_path / "golden-layer-state/latest.json").read_bytes() == before
+    family = golden.Family(snapshot, "cpu")
+    family.taps = ["w1"]
+    ran = []
+    forward = family.forward
+    family.forward = lambda module, index, *rest: (ran.append(index), forward(module, index, *rest))[1]
+    layer_major.run(SimpleNamespace(snapshot=snapshot, windows=tmp_path / "windows.json", out=out, pilot_layers=6), family)
+    assert sorted(set(ran)) == [4, 5]
+    # The calculated peak of the state is the most the runner ever has on disk.
+    assert pilot.state_peak(family, [300, 90]) >= sum(family.state_bytes(n) for n in (300, 90)) / 2
+
+
+def check_taps(family, whole, root, manifest):
+    """Every kept value of two texts, one past the top-k limit, against the official whole-model forward."""
+    import torch
+    family.finish_taps(root, manifest)
+    index = json.loads((root / "index.json").read_bytes())
+    assert sorted(p.name for p in root.iterdir()) == ["index.json", "w1", "w2"]
+
+    def read(wid, layer, name):
+        entry = index["files"][f"{wid}/layer{layer:03d}.{name}.bin"]
+        return torch.from_numpy(np.fromfile(root / wid / f"layer{layer:03d}.{name}.bin", entry["dtype"]).reshape(entry["shape"]))
+    for window in manifest["windows"][1:]:
+        wid, length = window["id"], len(window["tokens"])
+        assert np.fromfile(root / wid / "tokens.bin", "<u4").tolist() == window["tokens"]
+        picked, handles = [], []
+        for layer in whole.model.language_model.layers:
+            if layer.self_attn.indexer is not None:
+                handles.append(layer.self_attn.indexer.register_forward_hook(lambda _m, _a, out: picked.append(out[0])))
+        blended, raw, _ = run_whole(whole, window["tokens"])
+        for handle in handles:
+            handle.remove()
+        for layer in range(13):
+            assert error(read(wid, layer, "hidden"), blended[layer][0]) < 2e-5
+        for layer in (5, 9):
+            assert error(read(wid, layer, "unblended"), raw[layer][0]) < 2e-5
+            assert error(read(wid, layer, "unblended"), blended[layer][0]) > 1e-3
+        layers = [i for i, step in enumerate(family.steps) if step.selects]
+        assert layers == [0, 1, 3, 5, 11] and len(picked) == len(layers)
+        for layer, official_ids in zip(layers, picked):
+            own, theirs = (torch.zeros(length, length, dtype=torch.bool).scatter_(1, ids.long(), True).tril()
+                           for ids in (read(wid, layer, "selection"), official_ids))
+            assert torch.equal(own, theirs)
+    (root / "w1" / "layer005.unblended.bin").write_bytes(b"")
+    with pytest.raises(ValueError, match="incomplete tap"):
+        family.finish_taps(root, manifest)
+
+
+def test_runner_end_to_end_with_an_interruption_in_the_second_pass(family, whole, snapshot, tmp_path, monkeypatch):
+    """Pilot, prefix gate, official arm, panel, a crash at logical layer 8 and a resume give the official logits."""
+    import torch
+    import layer_major
+    monkeypatch.setattr(layer_major, "verify_snapshot", lambda manifest, path: {"snapshot_revision": Path(path).name})
+    monkeypatch.setattr(layer_major, "HEADROOM", 0)
+    monkeypatch.setattr(fidelity_windows, "collect_runtime_platform", lambda: {})
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    manifest = panel([680, 90, 300])
+    windows = tmp_path / "windows.json"
+    windows.write_text(json.dumps(manifest))
+    args = SimpleNamespace(snapshot=snapshot, windows=windows, out=tmp_path / "golden", exits=[5, 9])
+    family.taps = ["w1", "w2"]
+    forward, seen = family.forward, []
+
+    def count(module, index, hidden, carry):
+        seen.append(index)
+        return forward(module, index, hidden, carry)
+    family.forward = count
+    pilot = layer_major.run(SimpleNamespace(**vars(args), pilot_layers=6), family)
+    assert [row["layer"] for row in pilot] == list(range(6)) == sorted(set(seen))
+    seen.clear()
+
+    def crash(module, index, hidden, carry):
+        full_panel = (args.out / "qualified-gate.json").exists()
+        seen.append((full_panel, index))
+        if full_panel and index == 8 and hidden.shape[1] == 90:
+            raise KeyboardInterrupt
+        return forward(module, index, hidden, carry)
+    family.forward = crash
+    with pytest.raises(KeyboardInterrupt):
+        layer_major.run(args, family)
+    # The panel took over the pilot's layers; only the prefix gate computed them for its own texts.
+    assert {index for full_panel, index in seen if full_panel} == {6, 7, 8}
+    state = json.loads((tmp_path / "golden-layer-state/latest.json").read_bytes())
+    assert state["layer"] == 7 and set(state["windows"]["w0"]) == {
+        "hidden", "anchor1", "kv4", "kv5", "topk3", "topk5"}
+    seen.clear()
+
+    def resumed(module, index, hidden, carry):
+        seen.append(index)
+        return forward(module, index, hidden, carry)
+    family.forward = resumed
+    layer_major.run(args, family)
+    assert sorted(set(seen)) == [8, 9, 10, 11, 12]  # nothing before the interrupted layer runs again
+    check_taps(family, whole, args.out / "taps", manifest)
+    family.taps = ["w1"]
+    with pytest.raises(ValueError, match="resume source"):
+        layer_major.run(args, family)
+    meta = json.loads((args.out / "meta.json").read_bytes())
+    assert meta["prefix_qualification"]["passed"] and meta["official_forward"]["passed"]
+    for window, entry in zip(manifest["windows"], meta["windows"], strict=True):
+        blended, _, logits = run_whole(whole, window["tokens"])
+        got = np.fromfile(args.out / entry["path"] / "logits.bin", dtype="<f4").reshape(40, 128)
+        want = logits[window["score_from"] - 1:-1]
+        assert error(torch.from_numpy(got), want) < 2e-5
+        for layer in args.exits:
+            exit_rows = np.fromfile(args.out / "exits" / window["id"] / f"layer{layer:02d}.bin", dtype="<i2")
+            exit_rows = torch.from_numpy(exit_rows).view(torch.bfloat16).reshape(-1, 48).float()
+            assert error(exit_rows, blended[layer][0]) < 2 ** -7
+
+
+def test_headers_and_checkpoint_inventory(family, official, snapshot, tmp_path):
+    assert glm.check_all(family.checkpoint, official, family.config) > 0
+    index = copy.deepcopy(family.checkpoint.index)
+    family.checkpoint.index["model.language_model.layers.3.self_attn.extra.weight"] = next(iter(index.values()))
+    with pytest.raises(ValueError, match="inventory"):
+        glm.check_all(family.checkpoint, official, family.config)
+    with pytest.raises(ValueError, match="revision"):
+        glm.verify_snapshot_pins(snapshot)
+
+
+def test_tower_headers(family, monkeypatch):
+    import glm54_media
+    monkeypatch.setattr(glm54_media, "snapshot_identity", lambda _: {})
+    monkeypatch.setattr(glm54_media, "image_processor_config", lambda _: {})
+    assert glm54_media.check_headers(family.checkpoint) > 0
+    name = next(n for n in family.checkpoint.index if n.startswith("model.visual."))
+    entry = dict(family.checkpoint.descriptor(name))
+    read = family.checkpoint.descriptor
+    family.checkpoint.descriptor = lambda n: {**entry, "dtype": "F16"} if n == name else read(n)
+    with pytest.raises(ValueError, match="dtype"):
+        glm54_media.check_headers(family.checkpoint)
+    family.checkpoint.descriptor = read
+    shard = family.checkpoint.index.pop(name)
+    with pytest.raises(ValueError, match="tower inventory"):
+        glm54_media.check_headers(family.checkpoint)
+    family.checkpoint.index[name] = shard
+
+
+def test_release_headers_match_the_adapter(official):
+    """The real checkpoint's names, shapes and dtypes, from the header dump beside the plan."""
+    plan = Path("/plan/hf-GLM-5.4-BF16")
+    if not plan.is_dir():
+        pytest.skip("GLM-5.4 header dump not mounted")
+    from families.glm54.golden import Family
+    assert hashlib.sha256((plan / "config.json").read_bytes()).hexdigest() == glm.SNAPSHOT_PINS["config.json"]
+    family = Family(plan, "cpu")
+    headers = {name: entry for shard in json.loads((plan / "headers.json").read_bytes()).values()
+               for name, entry in shard.items()}
+    family.checkpoint.descriptor = headers.__getitem__
+    assert glm.check_all(family.checkpoint, official, family.config) == 3 + 4 + 3 * 12 + 75 * (11 + 3 * 256 + 3) + 21 * 5
+    assert family.layers == 106
+
+
+def test_gate_epsilon():
+    pytest.importorskip("torch")
+    glm.check_gate_epsilon("cpu")
+
+
+def test_mini_model(official, tmp_path, monkeypatch):
+    """The engine comparison's builder at the tiny widths: right against the whole official model, mistakes visible."""
+    import torch
+    import layer_major
+    from safetensors.torch import load_file
+    from families.glm54 import mini
+    monkeypatch.setattr(layer_major, "DEVICE", "cpu")
+    text = {**TEXT, "num_nextn_predict_layers": 0, "hidden_size": 64}  # the wire has blocks of 32
+    family = mini.build(tmp_path / "mini", text, random_tokens(300, 4))
+    result = load_file(tmp_path / "mini/reference.safetensors")
+    initialize = official.GlmLoopPreTrainedModel._init_weights
+    monkeypatch.setattr(official.GlmLoopPreTrainedModel, "_init_weights",  # it wants the real experts' weights
+                        lambda self, module: hasattr(module, "fp8") or initialize(self, module))
+    with mini.stand_in(official):
+        whole = official.GlmLoopForConditionalGeneration.from_pretrained(
+            tmp_path / "mini/checkpoint", dtype=torch.float32, attn_implementation="eager",
+            experts_implementation="eager").eval()
+    for index, layer in enumerate(whole.model.language_model.layers):
+        if hasattr(layer.mlp, "experts"):
+            layer.mlp.experts.physical = index  # nine modules, four of them run twice
+    blended, raw, logits = run_whole(whole, result["tokens"].tolist())
+    for index in range(13):
+        assert error(result[f"hidden.{index + 1:02d}"], blended[index][0]) < 2e-5
+    assert error(result["raw.06"], raw[5][0]) < 2e-5 and error(result["raw.10"], raw[9][0]) < 2e-5
+    assert error(result["logits"], logits[-64:]) < 2e-5
+    assert result["topk.03"][5].tolist() == [0, 1, 2, 3, 4, 5] + [-1] * 122 and (result["topk.03"][200] >= 0).all()
+    assert (result["routes.01"].diff(dim=-1) > 0).all() and "routes.00" not in result
+    accumulated, single = (json.loads((tmp_path / f"mini/{n}.json").read_bytes()) for n in ("mistakes", "mistakes_single"))
+    assert max(v[0] for v in accumulated["untiled F32"].values()) < 2e-5
+    for normal in ("bf16", "experts' input in FP8"):
+        assert 1e-4 < single[normal]["hidden.13"][0] < 0.1
+    for name in mini.mistakes(family):
+        first = 10 if "second gate" in name else 6 if "gates" in name else 8 if "anew" in name else 7
+        errors = accumulated[name]
+        assert min(errors) == "06" and all(errors[f"{i:02d}"][0] < 2e-5 for i in range(6, first)), (name, errors)
+        assert errors[f"{first:02d}"][0] > 1e-4, (name, errors)
+        # Layer by layer a mistake shows where it happens: inside layers, or in a blend, never both.
+        inside = {f"hidden.{i:02d}" for i in range(first, 10)} | {"raw.10"}
+        where = {"second gate left out": {"hidden.10"}, "gates swapped": {"hidden.06", "hidden.10"},
+                 "second pass selects anew": {"hidden.08", "raw.10"}}.get(name, inside)
+        assert {k for k, v in single[name].items() if v[0] > 1e-4} == where, (name, single[name])
+        assert all(v[0] == 0 for k, v in single[name].items() if k not in where), (name, single[name])
+        saved = load_file(tmp_path / "mini/single" / ("-".join(re.findall("[a-z0-9]+", name)) + ".safetensors"))
+        assert set(saved) == where
+    # The BF16 run makes none of the mistakes, though its errors are as large as some of them.
+    shares = json.loads((tmp_path / "mini/shares.json").read_bytes())
+    print({k: {n: round(x, 3) for n, x in v.items()} for k, v in shares.items()})
+    assert set(shares) == set(mini.mistakes(family)) and all(abs(x) < 0.5 for v in shares.values() for x in v.values())
+    assert len(list((tmp_path / "mini/single").iterdir())) == len(shares)

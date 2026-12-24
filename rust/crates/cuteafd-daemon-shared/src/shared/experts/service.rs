@@ -3831,13 +3831,19 @@ mod fitq2_service_tests {
     /// planned. The looped layers may be on the cards, so the selection can have a hole.
     #[test]
     fn a_glm54_spark_stages_what_the_coordinator_planned() -> Result<()> {
+        // Two codes per layer, and the 3-bit package with one code everywhere.
+        for code in [cuteafd_loader_glm54::families::glm54::testing::expert_code, |_| "fq3"] { glm54_spark_stages(code)?; }
+        Ok(())
+    }
+
+    fn glm54_spark_stages(code: fn(usize) -> &'static str) -> Result<()> {
         use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
         use cuteafd_loader_glm54::families::glm54::{routed::{self, RoutedBank, RoutedRequest}, testing, Catalog};
         use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
         use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::Request};
 
         let dir = tempfile::tempdir()?;
-        testing::write(dir.path(), |_| {});
+        testing::write_experts(dir.path(), code);
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Catalog::open(&view)?;
         let routed_programs = catalog.routed_programs(&view)?;
@@ -3881,6 +3887,125 @@ mod fitq2_service_tests {
                 let experts = Experts::open(&test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?,
                     &view, "glm54")?;
                 assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Every rank of a GLM-5.4 world, one after the other on one Spark, through the worker's own loading and execution:
+    /// the sum of the ranks' replies comes as close to the reference as INT8 allows, a decoded row has the same bits at
+    /// every row count, and a second call of a looped layer gives the bits of the first.
+    #[test]
+    #[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB of a build with GLM-5.4's Spark expert programs beside it, and CUTEAFD_SPARK_WORLD (2 or 4)"]
+    fn glm54_spark_ranks_add_up_to_the_reference() -> Result<()> {
+        use crate::shared::{experts::{execution::HostExpertExchange, exl3::execution::Exl3Epilogue}, memory::{HostAllocation, TEST}};
+        use cuteafd_core::ExecutionOwner;
+        use cuteafd_loader_glm54::families::glm54::{live::{self, Rows}, routed, testing};
+        use cuteafd_transport::{expert::{BackboneRequest, SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
+            ExpertProtocolV2Request, ExpertProtocolV2RequestView, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
+            ExpertV2Dtype, ExpertV2SourceKind, ProtocolV2RequestDevicePayload, EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN};
+
+        const HIDDEN: usize = routed::GEOMETRY.hidden as usize;
+        let world: usize = std::env::var("CUTEAFD_SPARK_WORLD").context("set CUTEAFD_SPARK_WORLD")?.parse()?;
+        let native = PathBuf::from(std::env::var_os("CUTEAFD_NATIVE_LIB").context("set CUTEAFD_NATIVE_LIB")?);
+        cuteafd_core::set_expert_geometry(routed::GEOMETRY)
+            .map_err(|set| anyhow::anyhow!("the process has geometry {set:?}; run this test alone"))?;
+        // SAFETY: this opt-in test loads only the operator's own native library.
+        let library = unsafe { NativeLibrary::load(&native)? };
+        library.cuda_set_device(0)?;
+        let dir = tempfile::tempdir()?;
+        let layers = [26, 53, 54];
+        testing::write_live(dir.path(), &layers);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let model = ModelAdmission::for_clients(routed::GEOMETRY,
+            SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
+            cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, routed::spark_executions(4096, 64, 1)?)?;
+
+        let base = Rows::new(16, 0);
+        // Layer, rows, decode. Layer 26 comes back at the end, as in the second cycle.
+        let calls = [(26, 64, true), (26, 1, true), (26, 7, true), (26, 17, true), (26, 33, true), (53, 64, true), (54, 64, true),
+            (26, 256, false), (26, 4096, false), (53, 1000, false), (26, 64, true)];
+        let mut sums: Vec<Vec<f32>> = calls.iter().map(|&(_, rows, _)| vec![0.0; rows * HIDDEN]).collect();
+        for rank in 0..world {
+            let mut config = test_service_config(dir.path().to_path_buf(), native.clone(), None, world, rank)?;
+            config.capacity = 4096;
+            config.bf16_ingress = false;
+            let experts = Experts::open(&config, &view, "glm54")?;
+            let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+            let identity = WorkerIdentity::from_view_programs(&view, routed::GEOMETRY,
+                crate::shared::spark_topology::world(world)?, None, None)?;
+            experts.admit_selection(&mut config, &WorkerSelection::new(identity, &layers)?.with_model(model.clone())?
+                .with_fitq_programs(routed::PROGRAMS)?)?;
+            let mut modules = super::modules::WarmModules::load_fitq2(&library, source, &config, None)?;
+            let prepared = modules.take_fitq2_plan()?;
+            let (weights, budget) = super::backend::load_fitq2(&library, source, &config, prepared, None)?;
+            let executor = SparkWorld::canonical(world)?.topology().executor_id(rank)?;
+            let mut replies = Vec::new();
+            for decode in [false, true] {
+                let extent = model.executions.owners().find(|extent| decode == matches!(extent.owner, ExecutionOwner::Decode(0))
+                    && (decode || extent.owner == ExecutionOwner::Prefill)).context("no such execution")?;
+                let mut config = config.clone();
+                config.capacity = extent.capacity;
+                let mut execution = weights.execution(&library, &config, extent.compiled, extent, budget, &mut modules,
+                    Exl3Epilogue::Sum, None)?;
+                execution.defer(usize::from(extent.buffered_units), extent.staging_rows as usize, extent.owner)?;
+                execution.prepare_waves(extent)?;
+                let super::backend::Execution::Exl3(worker) = &mut execution else { anyhow::bail!("not the EXL3 worker") };
+                let mut exchange = HostExpertExchange::new(extent.capacity)?;
+                for (index, &(layer, count, _)) in calls.iter().enumerate().filter(|(_, call)| call.2 == decode) {
+                    let rows = base.repeated(count);
+                    let kind = if decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
+                    let mut request = ExpertProtocolV2Request::new(900 + index as u64, 17, layer as u32, HIDDEN as u32,
+                        ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+                        (0..count as u32).map(|row| ExpertProtocolV2RowDescriptor { row_id: u64::from(row), source_kind: kind,
+                            source_request_id: 1, token_position: u64::from(row), route_offset: row * 8, route_count: 8 }).collect(),
+                        rows.ids.iter().zip(&rows.weights).enumerate().map(|(at, (&expert_id, &gate_weight))|
+                            ExpertProtocolV2RouteEntry { row_index: (at / 8) as u32, expert_id, gate_weight }).collect(),
+                        rows.wire)?;
+                    request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+                    let encoded = request.encode()?;
+                    let mut frame = HostAllocation::new(&library, encoded.len(), TEST)?;
+                    frame.bytes_mut().copy_from_slice(&encoded);
+                    let (start, bytes) = (EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN, count * HIDDEN * 2);
+                    let mut reply = HostAllocation::new(&library, start + bytes + 64, TEST)?;
+                    reply.bytes_mut().fill(0xa5);
+                    let payload = ExpertProtocolV2RequestView::parse(frame.bytes())?;
+                    let mapped = ProtocolV2RequestDevicePayload { hidden_payload: cuteafd_ffi::CuteafdDeviceBuffer {
+                            ptr: payload.hidden_payload().as_ptr().cast_mut().cast(), bytes: payload.hidden_payload().len(),
+                            ..library.cuda_host_buffer_device_alias(frame.buffer)? },
+                        execution_lane: 0, response_slot: Some(library.cuda_host_buffer_device_alias(reply.buffer)?) };
+                    worker.bind_layer(layers.iter().position(|&resident| resident == layer).context("layer")?)?;
+                    let request = BackboneRequest::parse(frame.bytes(), extent.capacity)?;
+                    // SAFETY: the frame and the reply outlive the drain below.
+                    let served = unsafe { worker.execute_mapped_payload(&request, executor, &mut exchange, mapped)? };
+                    worker.flush_staged()?;
+                    worker.synchronize()?;
+                    worker.complete()?;
+                    ensure!(served.is_some(), "rank {rank}: call {index} wasn't served into its reply");
+                    let reply = reply.bytes();
+                    ensure!(reply[..start].iter().chain(&reply[start + bytes..]).all(|&b| b == 0xa5), "rank {rank}: call {index} wrote past its reply");
+                    replies.push((index, reply[start..start + bytes].to_vec()));
+                }
+            }
+            replies.sort_unstable_by_key(|&(index, _)| index);
+            // The bits of a decoded row, at every row count and in the second cycle.
+            for &(index, ref reply) in &replies {
+                if calls[index].0 == 26 && calls[index].2 {
+                    ensure!(replies[0].1.starts_with(reply), "rank {rank}: {} decode rows, call {index}, give other bits", calls[index].1);
+                }
+                for (sum, half) in sums[index].iter_mut().zip(reply.chunks_exact(2)) {
+                    *sum += f32::from_bits(u32::from(u16::from_le_bytes([half[0], half[1]])) << 16);
+                }
+            }
+            drop(weights);
+            println!("rank {rank} of {world} served {} calls", replies.len());
+        }
+        let work = tempfile::tempdir()?;
+        for layer in layers {
+            let want = live::reference(work.path(), layer, &base, None)?;
+            for (&(_, rows, decode), sum) in calls.iter().zip(&sums).filter(|(call, _)| call.0 == layer) {
+                let error = live::check(&format!("layer {layer}, {rows} rows, decode {decode}"), sum, &want)?;
+                println!("layer {layer}, {rows} rows, decode {decode}: largest error {error:.4}");
             }
         }
         Ok(())

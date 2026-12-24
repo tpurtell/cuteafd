@@ -71,6 +71,16 @@ fn what_has_no_int8_program_is_refused_by_name() -> Result<()> {
         let error = refused(change);
         assert!(error.contains(says), "{says}: {error}");
     }
+    // Asked for 16 bits, a build without any expert programs still names INT8, and no missing program.
+    for change in [&(|l: &mut RoutedRequest<'_>| l.prefill = Request::Exact) as &dyn Fn(&mut RoutedRequest<'_>),
+        &|l| l.decode = fitq_decode::Request::EXACT] {
+        let nowhere = dir.path().join("nowhere/PROGRAMS.json");
+        let mut launch = launch(&nowhere);
+        assert!(format!("{:#}", open(&launch).unwrap_err()).contains("nowhere"));
+        change(&mut launch);
+        let error = format!("{:#}", open(&launch).unwrap_err());
+        assert!(error.contains("INT8 is the only choice") && !error.contains("nowhere") && !error.contains("missing"), "{error}");
+    }
     // Neither asking for INT8 nor leaving it at auto takes a 16-bit program in place of a missing INT8 one.
     let package = open(&launch(&programs))?.card_dir();
     for export in ["m64-a8-decode", "m1024-a8"] {
@@ -185,5 +195,32 @@ fn sparks_run_the_same_int8_programs_for_both_calls_of_a_layer() -> Result<()> {
     open(&RoutedRequest { sparks: 2, ..launch(&installed) })?;
     std::fs::remove_dir_all(package.join("tp2-rank1"))?;
     assert!(refused(2).contains("tp2-rank1"));
+    Ok(())
+}
+
+/// The package for one card and two Sparks has 3 bits everywhere: one code, class M.
+#[test]
+fn a_package_with_one_expert_code_opens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    testing::write_experts(dir.path(), |_| "fq3");
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let catalog = Catalog::open(&view)?;
+    let routed = catalog.routed_programs(&view)?;
+    assert!(matches!(routed, Fitq2RoutedPrograms::Slots(slots) if slots.class.name() == "M"));
+    let programs = testing::write_programs(dir.path(), routed, &[1], &[2]);
+    let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { sparks: 2, ..launch(&programs) })?;
+    assert!(bank.sparks_installed);
+    // The package of the 4-bit experts has class H, so its programs are others.
+    let wider = package().catalog.routed_programs(&package().view)?;
+    assert_ne!(package_name(routed), package_name(wider));
+    for (world, spark) in [(1, false), (2, true)] {
+        let mut held = 0u64;
+        for rank in 0..world {
+            let layers = if spark { bank.spark_layers(&view, rank, &[3, 77])? } else { bank.card_layers(&view, rank, &[3, 77])? };
+            held += layers.iter().map(|(_, layer)| layer.matrix_bytes.tiles).sum::<u64>();
+        }
+        assert_eq!(held, 2 * 256 * 3 * 6144 * 2048 / 8 * 3, "Sparks {spark}");
+    }
+    bank.spark_workspace(1, &spark_executions(4096, 64, 1)?)?;
     Ok(())
 }
