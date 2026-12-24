@@ -415,10 +415,6 @@ def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, 
         monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
         matrix = tmp_path / "matrix.json"
         matrix.write_text(json.dumps({"entries": [{"name": config, "config": f"examples/configs/{config}.config"}]}))
-        if config.startswith("hy4-flash"):  # Its codes come from the package.
-            snapshots = _load_module("fitq_a8_snapshots", ROOT / "scripts/tests/test_wip_aot_scopes.py")
-            snapshots._write_fitq2_snapshot(snapshots._install_hf_cached_snapshot(
-                tmp_path / "hf", "wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw", "a" * 40), family="hy4_flash", routed_codes=("fq2p5", "fq3"))
     entries = [entry for entry in release.requirements(ROOT, matrix, config)
                if entry["family"] in release.FITQ_DENSE_A8_DECODE_INVENTORY]
     found = {entry["family"] for entry in entries}

@@ -204,8 +204,13 @@ def export_jobs(ernie55f_target=False):
             codebook_args = ["--codebook", codebook] if codebook else []
             if codebook == "fitq":
                 registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
-                pair = {tag: pair for pair, tag in registry.FITQ_NATIVE_TAGS.items()}[bits]
+                # A slot package (#1053) names every code of its class; its exporter always adds the INT8 prefill.
+                pair = {tag: codes for codes, tag in (*registry.FITQ_NATIVE_TAGS.items(),
+                        *((menu, registry.FITQ_SLOT_TAGS[menu]) for menu in registry.fitq_slot_classes(family).values()))}[bits]
                 tiers = list(map(str, pair))
+                slot_class = registry.fitq_slot_class(codebook, pair)
+                if slot_class and registry.fitq_slot_a8_decode(family, slot_class):
+                    codebook_args.append("--fitq-a8-decode")
                 # Match the native Qwen4 MoE FITQ 2.0 coordinator's routed programs.
                 if family == "qwen4moe" and pair in registry.FITQ_Q_BITS:
                     codebook_args.append("--fitq-q-a8")

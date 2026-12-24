@@ -1784,8 +1784,6 @@ if [[ "$family" == hy4_flash ]]; then
     [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
       release_die "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
     engram_source_select "$model" "$HY4_FLASH_ENGRAM_MODEL" "$HY4_FLASH_ENGRAM_MODEL_REVISION"
-    # Release images have no FITQ 2.0 programs for Hy4-flash.
-    build_hint="$model needs expert programs that release images do not have: build a slot that has them (./wip.sh --slot SLOT --config CONFIG, which reads the checkpoint's codes), then start with ./run.sh --config CONFIG --wip SLOT"
   else
     engram_source_refuse "$model"
   fi
@@ -3859,24 +3857,7 @@ audio_encoder_hash=""
       "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
       --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
   }
-  if [[ -z "${build_hint:-}" ]]; then
-    plan_json="$(deployment_plan)"
-  else
-    # An image from before the package format fails with a message about something else. Its error stays
-    # as it is, and so does the exit status; only such an image gets the hint.
-    plan_errors="$(mktemp "$plan_config_dir/plan-errors.XXXXXX")"
-    plan_json="$({ deployment_plan 2>&1 >&3 3>&- | tee "$plan_errors" >&2; exit "${PIPESTATUS[0]}"; } 3>&1)" || {
-      plan_status=$?
-      ! grep -qE "takes no separate Engram tables; unset ENGRAM_MODEL_ID|unexpected argument '--engram-snapshot'" "$plan_errors" ||
-        echo "cuteafd release: $build_hint" >&2
-      rm -f "$plan_errors"
-      exit "$plan_status"
-    }
-    rm -f "$plan_errors"
-  fi
-  if [[ -n "${build_hint:-}" ]] && jq -e 'any(.report.hints[]?; tostring | contains("no expert programs"))' <<<"$plan_json" >/dev/null; then
-    echo "cuteafd release: $build_hint" >&2
-  fi
+  plan_json="$(deployment_plan)"
   release_validate_deployment "$plan_json" "$checkpoint_family" ||
     { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }
   RELEASE_RECLAIM_ARGS=()

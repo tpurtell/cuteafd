@@ -155,6 +155,11 @@ def _setup(request, sms, output):
             )
             if "--fitq-a8-decode" in args:
                 from b12x.moe._shared.kernels.w4a16 import fitq2_routed_a8_decode
+            if args[args.index("--bits") + 1].count(",") > 1:  # a slot package (#1053)
+                from b12x.moe._shared.kernels.w4a16 import (
+                    fitq2_routed, fitq2_routed_a8_decode, fitq2_slots, fitq2_slots_a16_decode, fitq2_slots_c6_decode,
+                    fitq2_slots_ws_a16_host, fitq2_slots_ws_a8_host,
+                )
         for kernel in (mixed_trellis, mixed_trellis4):
             Path(kernel.__file__).resolve(strict=True)
     if exporter == "package_fp8_moe_aot.py":

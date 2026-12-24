@@ -75,7 +75,9 @@ def test_dense_union_and_package_owners():
     assert not dense.shared_codebooks([f for f in families if f != "nemochonk"]).get(("hy4f_gate_dsa_tp2", 6))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
     packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k4q4k6-fitq", "kfq2fq3-fitq")}
-    assert len(assigned) == 30 + len(packages)
+    slots = [name for name in assigned if name.startswith("exl3/exl3-hy4f-") and name.endswith("-fitq")]
+    assert [assigned[name] for name in slots] == ["hy4"]  # slot class X (#1187)
+    assert len(assigned) == 30 + len(packages) + len(slots)
     assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys(packages, "qwen")
     assert assigned["fp8/fp8-nemochonk_nano"] == "nemochonk"
     assert assigned["exl3/exl3-v41-k2p53-mul1"] == "v41"
@@ -1893,7 +1895,10 @@ def test_grouped_package_options_reject_invalid_arguments(args):
         package_options({"exporter": "package_exl3_aot.py", "args": args})
 
 
-@pytest.mark.parametrize("geometry,bits", [("qwen4moe", "10345,1035"), ("hy4f", "2020,2030")])
+HY4F_SLOT_X_BITS = "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1035,10355,1046"
+
+
+@pytest.mark.parametrize("geometry,bits", [("qwen4moe", "10345,1035"), ("hy4f", "2020,2030"), ("hy4f", HY4F_SLOT_X_BITS)])
 def test_fitq_int8_decode_rejects_unsupported_pairs_before_export(tmp_path, monkeypatch, geometry, bits):
     from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
     from scripts.tests.test_compare_sm_exports import _recorded_exl3
@@ -1909,6 +1914,35 @@ def test_fitq_int8_decode_rejects_unsupported_pairs_before_export(tmp_path, monk
         _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
 
 
+def test_group_worker_loads_the_slot_kernels_before_it_seals_its_sources():
+    """#1187: the slot kernels import each other only when they compile; the worker names all of them up front."""
+    kernels = ROOT / "third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16"
+    siblings = {path.stem for path in kernels.glob("*.py")}
+
+    def imports(tree, deferred):
+        functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        inside = {id(node) for function in functions for node in ast.walk(function)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and (id(node) in inside) == deferred:
+                names = [node.module.split(".")[0]] if node.module else [alias.name for alias in node.names]
+                yield from (name for name in names if name in siblings)
+
+    trees = {name: ast.parse((kernels / f"{name}.py").read_text()) for name in siblings}
+    compiler = ast.parse((ROOT / "scripts/lib/placement_groups/compiler.py").read_text())
+    setup, = (node for node in compiler.body if isinstance(node, ast.FunctionDef) and node.name == "_setup")
+    loaded = {alias.name for node in ast.walk(setup) if isinstance(node, ast.ImportFrom)
+              and node.module == "b12x.moe._shared.kernels.w4a16" for alias in node.names}
+    pending = list(loaded)
+    while pending:  # what those modules import at their top is loaded with them
+        for name in imports(trees[pending.pop()], deferred=False):
+            if name not in loaded:
+                loaded.add(name)
+                pending.append(name)
+    slots = {name for name in loaded if name.startswith("fitq2_slots")}
+    assert {"fitq2_slots", "fitq2_slots_a16_decode", "fitq2_slots_ws_a16_host", "fitq2_slots_ws_a8_host"} <= slots
+    assert {name for slot in slots for name in imports(trees[slot], deferred=True)} <= loaded
+
+
 def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch):
     from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
     from scripts.tests.test_compare_sm_exports import _recorded_exl3
@@ -1922,7 +1956,7 @@ def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch)
         actual = []
         for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(
                 package, args["--geometry"], args):
-            assert options.pop("compile_only") is True
+            assert options.pop("compile_only", None) is (None if "slot_class" in options else True)
             actual.append((f"{profile}/m{rows}{suffix}", json.dumps(
                 [width, experts, rows, topk, dtype, list(bits), options], sort_keys=True)))
         assert actual == baseline, name
