@@ -826,8 +826,9 @@ fn fitq2_dense_staging_geometries_match_glimmer_exports_for_tp1_and_tp2() -> Res
 #[test]
 fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -> Result<()> {
     use crate::plan::admission::{
-        dense_scratch_layout, fitq_decode_policy, fitq_decode_policy_with_manifest,
-        fitq_prefill_policy, fitq_prefill_policy_with_manifest,
+        dense_scratch_layout, fitq_decode_decision, fitq_decode_decision_with_manifest,
+        fitq_decode_policy, fitq_decode_policy_with_manifest, fitq_prefill_policy,
+        fitq_prefill_policy_with_manifest,
     };
     use cuteafd_loader_placement::{
         formats::trellis_core::ROTATED_ALIGN,
@@ -901,10 +902,34 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
     )
     .is_err());
 
+    // Offline (manifest=None) decode policy: FITQ2-K6 auto selects Int8 up to 128 rows
+    // (falling back cleanly to Exact above 128); explicit exact forces Exact; explicit int8 /
+    // core:int8 select Int8 up to 128 and fail closed above 128; BF16 stays Exact with no
+    // planner decision and refuses explicit int8.
     assert_eq!(
-        fitq_decode_policy(&ck.source, fitq_decode::Request::AUTO, 64)?,
-        fitq_decode::Policy::Exact
+        fitq_decode_decision(&ck.source, fitq_decode::Request::AUTO, 64)?,
+        (
+            fitq_decode::Policy::Int8,
+            Some(fitq_decode::Decision {
+                decode: fitq_decode::Decode {
+                    core: fitq_decode::Policy::Int8,
+                    routed: fitq_decode::Policy::Int8,
+                },
+                why_exact: None,
+            })
+        )
     );
+    assert_eq!(
+        fitq_decode_policy(&ck.source, fitq_decode::Request::AUTO, 128)?,
+        fitq_decode::Policy::Int8
+    );
+    let (auto_129_pol, auto_129_dec) =
+        fitq_decode_decision(&ck.source, fitq_decode::Request::AUTO, 129)?;
+    assert_eq!(auto_129_pol, fitq_decode::Policy::Exact);
+    assert!(auto_129_dec
+        .as_ref()
+        .and_then(|d| d.why_exact.as_deref())
+        .is_some_and(|why| why.contains("129") && why.contains("128")));
     assert_eq!(
         fitq_decode_policy(&ck.source, fitq_decode::Request::EXACT, 64)?,
         fitq_decode::Policy::Exact
@@ -928,12 +953,12 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
     assert!(fitq_decode_policy(&ck.source, fitq_decode::Request::INT8, 129).is_err());
     assert!(fitq_decode_policy(&bf16_source, fitq_decode::Request::INT8, 64).is_err());
     assert_eq!(
-        fitq_decode_policy(&bf16_source, fitq_decode::Request::AUTO, 64)?,
-        fitq_decode::Policy::Exact
+        fitq_decode_decision(&bf16_source, fitq_decode::Request::AUTO, 64)?,
+        (fitq_decode::Policy::Exact, None)
     );
     assert_eq!(
-        fitq_decode_policy(&bf16_source, fitq_decode::Request::EXACT, 64)?,
-        fitq_decode::Policy::Exact
+        fitq_decode_decision(&bf16_source, fitq_decode::Request::EXACT, 64)?,
+        (fitq_decode::Policy::Exact, None)
     );
 
     let with_both = glimmer_manifest(true, true, 1, true);
@@ -998,8 +1023,76 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         )
         .is_err());
 
-        // Manifest-aware decode resolution: default Exact stays Exact even without a8_decode;
-        // opt-in Int8/CoreInt8 select Int8 when present and fail closed when absent.
+        // Manifest-aware decode resolution:
+        // - Complete INT8 bank: auto/core:auto/int8/core:int8 select Int8; exact forces Exact.
+        // - Empty INT8 bank (a8_only): auto falls back cleanly to Exact with explicit reason;
+        //   int8/core:int8 fail closed; exact stays Exact.
+        // - Partial INT8 bank: auto and int8 BOTH fail closed naming the missing program; exact works.
+        assert_eq!(
+            fitq_decode_decision_with_manifest(
+                &ck.source,
+                fitq_decode::Request::AUTO,
+                64,
+                Some(&weights.dense),
+                Some(&with_both),
+            )?,
+            (
+                fitq_decode::Policy::Int8,
+                Some(fitq_decode::Decision {
+                    decode: fitq_decode::Decode {
+                        core: fitq_decode::Policy::Int8,
+                        routed: fitq_decode::Policy::Int8,
+                    },
+                    why_exact: None,
+                })
+            )
+        );
+        assert_eq!(
+            fitq_decode_decision_with_manifest(
+                &ck.source,
+                fitq_decode::Request {
+                    core: Mode::Auto,
+                    routed: Mode::Exact,
+                },
+                64,
+                Some(&weights.dense),
+                Some(&with_both),
+            )?,
+            (
+                fitq_decode::Policy::Int8,
+                Some(fitq_decode::Decision {
+                    decode: fitq_decode::Decode {
+                        core: fitq_decode::Policy::Int8,
+                        routed: fitq_decode::Policy::Exact,
+                    },
+                    why_exact: None,
+                })
+            )
+        );
+        assert_eq!(
+            fitq_decode_decision_with_manifest(
+                &ck.source,
+                fitq_decode::Request {
+                    core: Mode::Exact,
+                    routed: Mode::Auto,
+                },
+                64,
+                Some(&weights.dense),
+                Some(&with_both),
+            )?
+            .0,
+            fitq_decode::Policy::Exact
+        );
+        assert_eq!(
+            fitq_decode_policy_with_manifest(
+                &ck.source,
+                fitq_decode::Request::EXACT,
+                64,
+                Some(&weights.dense),
+                Some(&with_both),
+            )?,
+            fitq_decode::Policy::Exact
+        );
         assert_eq!(
             fitq_decode_policy_with_manifest(
                 &ck.source,
@@ -1010,6 +1103,18 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
             )?,
             fitq_decode::Policy::Exact
         );
+        let (absent_pol, absent_dec) = fitq_decode_decision_with_manifest(
+            &ck.source,
+            fitq_decode::Request::AUTO,
+            64,
+            Some(&weights.dense),
+            Some(&with_a8_only),
+        )?;
+        assert_eq!(absent_pol, fitq_decode::Policy::Exact);
+        assert!(absent_dec
+            .as_ref()
+            .and_then(|d| d.why_exact.as_deref())
+            .is_some_and(|w| w.contains("no FITQ INT8 decode programs")));
         assert_eq!(
             fitq_decode_policy_with_manifest(
                 &ck.source,
@@ -1028,6 +1133,103 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
             Some(&with_a8_only),
         )
         .is_err());
+
+        // Partial exact bank (a): strip a8_decode_* from one required row policy -> auto & int8 refuse
+        // naming the missing program; exact still succeeds.
+        let target_shape = if ranks == 1 { "glimmer_q" } else { "glimmer_q_tp2" };
+        let expected_prog = format!("trellis_{target_shape}_fitq_q4k6_a8_decode");
+        let mut partial_policy = with_both.clone();
+        for p in partial_policy["families"]["dense_trellis_k6"]["row_policies"]
+            .as_array_mut()
+            .unwrap()
+        {
+            if p["shape"] == target_shape {
+                p.as_object_mut()
+                    .unwrap()
+                    .retain(|k, _| !k.starts_with("a8_decode"));
+            }
+        }
+        for req in [fitq_decode::Request::AUTO, fitq_decode::Request::INT8] {
+            let err = fitq_decode_decision_with_manifest(
+                &ck.source,
+                req,
+                64,
+                Some(&weights.dense),
+                Some(&partial_policy),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(&expected_prog) && err.contains("partial A8 decode"),
+                "ranks={ranks} req={req}: {err}"
+            );
+        }
+        assert_eq!(
+            fitq_decode_policy_with_manifest(
+                &ck.source,
+                fitq_decode::Request::EXACT,
+                64,
+                Some(&weights.dense),
+                Some(&partial_policy),
+            )?,
+            fitq_decode::Policy::Exact
+        );
+
+        // Partial exact bank (b): complete row_policies, but drop one core or input entry from programs[].
+        for drop_name in [
+            format!("dense_trellis_k6_{expected_prog}"),
+            "dense_trellis_k6_trellis_input_k6656_fitq_q4k6_a8_decode".to_owned(),
+        ] {
+            let mut missing_prog = with_both.clone();
+            missing_prog["programs"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|p| p["name"].as_str() != Some(drop_name.as_str()));
+            for req in [fitq_decode::Request::AUTO, fitq_decode::Request::INT8] {
+                let err = format!(
+                    "{:#}",
+                    fitq_decode_decision_with_manifest(
+                        &ck.source,
+                        req,
+                        64,
+                        Some(&weights.dense),
+                        Some(&missing_prog),
+                    )
+                    .unwrap_err()
+                );
+                assert!(
+                    err.contains(&drop_name),
+                    "ranks={ranks} req={req} drop={drop_name}: {err}"
+                );
+            }
+            assert_eq!(
+                fitq_decode_policy_with_manifest(
+                    &ck.source,
+                    fitq_decode::Request::EXACT,
+                    64,
+                    Some(&weights.dense),
+                    Some(&missing_prog),
+                )?,
+                fitq_decode::Policy::Exact
+            );
+        }
+
+        // Stray a8_decode program in programs[] while 0/5 row_policies declare a8_decode -> fail closed.
+        let mut stray = with_a8_only.clone();
+        stray["programs"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": format!("dense_trellis_k6_{expected_prog}"),
+            "capacity_rows": 64, "pointers": [], "scalars": [], "scratch_bytes_at_capacity": {}, "geometry": {}
+        }));
+        let stray_err = fitq_decode_decision_with_manifest(
+            &ck.source,
+            fitq_decode::Request::AUTO,
+            64,
+            Some(&weights.dense),
+            Some(&stray),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stray_err.contains(&expected_prog), "ranks={ranks}: {stray_err}");
 
         let decode_width = 64usize;
         let capacity = 4096usize;
@@ -1254,15 +1456,25 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
                 .map(|i| i.bytes)
                 .sum()
         };
-        // Default (EXL3_PREFILL=auto, EXL3_DECODE=exact) on full manifest resolves to
-        // (Int8 prefill, Exact decode).
+        // Default (EXL3_PREFILL=auto, EXL3_DECODE=auto) on full manifest resolves to
+        // (Int8 prefill, Int8 decode), matching explicit EXL3_DECODE=int8 byte-for-byte.
         opts.fitq_prefill = Request::Auto;
-        opts.fitq_decode = fitq_decode::Request::EXACT;
+        opts.fitq_decode = fitq_decode::Request::AUTO;
         opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
-        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::EXACT;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
         let auto_report = input.plan(&opts)?;
         assert!(auto_report.executable(), "{:?}", auto_report.hints);
-        assert_eq!(fitq_bytes(&auto_report), i8_pre_exact_dec.bytes()? as u64);
+        assert_eq!(fitq_bytes(&auto_report), expected_both_bytes as u64);
+        assert_eq!(
+            auto_report.exl3_decode,
+            Some(fitq_decode::Decision {
+                decode: fitq_decode::Decode {
+                    core: fitq_decode::Policy::Int8,
+                    routed: fitq_decode::Policy::Int8,
+                },
+                why_exact: None,
+            })
+        );
         assert_eq!(
             auto_report
                 .fitq2
@@ -1275,7 +1487,7 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
             0
         );
 
-        // Opt-in EXL3_DECODE=int8 + EXL3_PREFILL=auto resolves to (Int8 prefill, Int8 decode).
+        // Explicit EXL3_DECODE=int8 + EXL3_PREFILL=auto matches auto byte-for-byte.
         opts.fitq_prefill = Request::Auto;
         opts.fitq_decode = fitq_decode::Request::INT8;
         opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
@@ -1283,6 +1495,10 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         let both_report = input.plan(&opts)?;
         assert!(both_report.executable(), "{:?}", both_report.hints);
         assert_eq!(fitq_bytes(&both_report), expected_both_bytes as u64);
+        assert_eq!(
+            both_report.memory_layout.as_ref().unwrap().pool_tokens,
+            auto_report.memory_layout.as_ref().unwrap().pool_tokens
+        );
 
         // Explicit Exact prefill + Exact decode.
         opts.fitq_prefill = Request::Exact;
@@ -1292,6 +1508,13 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         let exact_report = input.plan(&opts)?;
         assert!(exact_report.executable(), "{:?}", exact_report.hints);
         assert_eq!(fitq_bytes(&exact_report), exact.bytes()? as u64);
+        assert_eq!(
+            exact_report.exl3_decode,
+            Some(fitq_decode::Decision {
+                decode: fitq_decode::Decode::EXACT,
+                why_exact: None,
+            })
+        );
 
         // Explicit Int8 prefill + Exact decode.
         opts.fitq_prefill = Request::Int8;
@@ -1306,22 +1529,65 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
                 >= exact_report.memory_layout.as_ref().unwrap().pool_tokens
         );
 
-        // Default on a8-only manifest resolves cleanly to (Int8 prefill, Exact decode),
-        // while explicit EXL3_DECODE=int8 refuses at planning time.
+        // Empty INT8 decode bank (a8_only manifest): EXL3_DECODE=auto cleanly falls back to
+        // (Int8 prefill, Exact decode) with an explicit reason and note (NOT refused), while
+        // explicit EXL3_DECODE=int8 refuses at planning time.
         opts.layout.as_mut().unwrap().workspace_manifest = Some(a8_only_path.clone());
         opts.fitq_prefill = Request::Auto;
-        opts.fitq_decode = fitq_decode::Request::EXACT;
+        opts.fitq_decode = fitq_decode::Request::AUTO;
         opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
-        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::EXACT;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
         let a8_only_auto = input.plan(&opts)?;
         assert!(a8_only_auto.executable(), "{:?}", a8_only_auto.hints);
         assert_eq!(fitq_bytes(&a8_only_auto), i8_pre_exact_dec.bytes()? as u64);
+        assert_eq!(
+            a8_only_auto.exl3_decode.as_ref().map(|d| d.decode),
+            Some(fitq_decode::Decode::EXACT)
+        );
+        assert!(a8_only_auto
+            .exl3_decode
+            .as_ref()
+            .and_then(|d| d.why_exact.as_deref())
+            .is_some_and(|w| w.contains("no FITQ INT8 decode programs")));
+        assert!(a8_only_auto
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .notes
+            .iter()
+            .any(|n| n.contains("EXL3_DECODE=auto resolved to 16-bit decode")));
 
         opts.fitq_decode = fitq_decode::Request::INT8;
         opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::INT8;
         assert!(
             !input.plan(&opts)?.executable(),
             "expected refusal when A8 decode programs are absent"
+        );
+
+        // Partial exact INT8 decode manifest refuses EXL3_DECODE=auto at planning time naming
+        // the missing program, while EXL3_DECODE=exact still admits cleanly.
+        let partial_path = dir.path().join(format!("PROGRAMS_partial_r{ranks}.json"));
+        std::fs::write(&partial_path, serde_json::to_vec(&partial_policy)?)?;
+        opts.layout.as_mut().unwrap().workspace_manifest = Some(partial_path);
+        opts.fitq_prefill = Request::Auto;
+        opts.fitq_decode = fitq_decode::Request::AUTO;
+        opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
+        let refused_partial_auto = input.plan(&opts)?;
+        assert!(
+            !refused_partial_auto.executable(),
+            "expected refusal for auto on partial A8 decode manifest"
+        );
+        let partial_err = format!(
+            "{:?} {:?}",
+            refused_partial_auto.config_error, refused_partial_auto.hints
+        );
+        assert!(partial_err.contains(&expected_prog), "{partial_err}");
+        opts.fitq_decode = fitq_decode::Request::EXACT;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::EXACT;
+        assert!(
+            input.plan(&opts)?.executable(),
+            "EXL3_DECODE=exact must still admit on partial A8 decode manifest"
         );
 
         // Manifest lacking A8 prefill programs refuses EXL3_PREFILL=auto and int8 at planning time,
@@ -1635,6 +1901,16 @@ fn drafter_contract_validates_nvfp4_bf16_softcap_and_manifest() -> Result<()> {
                 .unwrap()
                 .other_bytes,
             0
+        );
+        assert_eq!(
+            report.exl3_decode,
+            Some(cuteafd_loader_placement::plan::fitq_decode::Decision {
+                decode: cuteafd_loader_placement::plan::fitq_decode::Decode {
+                    core: cuteafd_loader_placement::plan::fitq_decode::Policy::Int8,
+                    routed: cuteafd_loader_placement::plan::fitq_decode::Policy::Int8,
+                },
+                why_exact: None,
+            })
         );
     }
 
@@ -2185,80 +2461,163 @@ fn stage_b_attention_and_bms_workspace_admission_matches_tp1_tp2_and_zero_other_
     assert!(!input.plan(&opts)?.executable(), "exact-only manifest must fail closed when buckets=on");
 
     // 1. Pre-#1147 manifest (exact A16 *_live + exact a8_decode, NO *_a8_decode_live):
-    //    EXL3_DECODE=exact/auto passes when buckets=on; EXL3_DECODE=int8 fails closed under
-    //    buckets=on and drops cleanly to single fixed-width graph under buckets=auto.
+    //    EXL3_DECODE=exact passes when buckets=on; EXL3_DECODE=auto and int8 BOTH fail closed
+    //    under buckets=on (naming the missing *_a8_decode_live twin), pass under buckets=off, and
+    //    drop cleanly to single fixed-width graph under buckets=auto.
+    //    By contrast, a genuine no-INT8 manifest (0/5 exact a8_decode, A16 *_live present) lets
+    //    EXL3_DECODE=auto fall back cleanly to 16-bit with buckets=on.
+    let no_int8_live = dir.path().join("no_int8_live_PROGRAMS.json");
+    let no_int8_m = glimmer_manifest_with_a8_decode_live(true, false, false, 1, true);
+    std::fs::write(&no_int8_live, serde_json::to_vec(&no_int8_m)?)?;
+    opts.layout.as_mut().unwrap().workspace_manifest = Some(no_int8_live);
+    opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
+    let no_int8_auto = input.plan(&opts)?;
+    assert!(
+        no_int8_auto.executable(),
+        "EXL3_DECODE=auto on no-INT8 manifest must fall back cleanly to 16-bit with buckets=on: {:?}",
+        no_int8_auto.hints
+    );
+    assert_eq!(
+        no_int8_auto.exl3_decode.as_ref().map(|d| d.decode),
+        Some(cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT)
+    );
+
     let pre1147_live = dir.path().join("pre1147_live_PROGRAMS.json");
     let pre1147_m = glimmer_manifest_with_a8_decode_live(true, true, false, 1, true);
     std::fs::write(&pre1147_live, serde_json::to_vec(&pre1147_m)?)?;
     opts.layout.as_mut().unwrap().workspace_manifest = Some(pre1147_live.clone());
     opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
-    assert!(input.plan(&opts)?.executable(), "full A16 live manifest passes when buckets=on");
+    let pre1147_auto_on = input.plan(&opts)?;
+    assert!(
+        !pre1147_auto_on.executable(),
+        "DECODE_GRAPH_BUCKETS=on + EXL3_DECODE=auto must fail closed when exact a8_decode exists without *_a8_decode_live"
+    );
+    let pre1147_auto_err = format!("{:?} {:?}", pre1147_auto_on.config_error, pre1147_auto_on.hints);
+    assert!(pre1147_auto_err.contains("_a8_decode_live"), "{pre1147_auto_err}");
+    opts.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::EXACT;
+    opts.layout.as_mut().unwrap().fitq_decode =
+        cuteafd_loader_placement::plan::fitq_decode::Request::EXACT;
+    assert!(
+        input.plan(&opts)?.executable(),
+        "EXL3_DECODE=exact on full A16 live manifest passes when buckets=on"
+    );
 
     let fitq_dir = tempfile::tempdir()?;
     fixture(fitq_dir.path())?;
     let fitq_input = BudgetedPlanInput::open_with_families(fitq_dir.path(), crate::FAMILIES)?;
-    let mut fitq_opts = SimCluster::zero_spark(1).context(32768).plan_options();
-    fitq_opts.layout.as_mut().unwrap().workspace_manifest = Some(pre1147_live);
-    fitq_opts.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
-    fitq_opts.layout.as_mut().unwrap().fitq_decode =
-        cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
-    fitq_opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
-    assert!(
-        !fitq_input.plan(&fitq_opts)?.executable(),
-        "DECODE_GRAPH_BUCKETS=on + EXL3_DECODE=int8 must fail closed when manifest lacks *_a8_decode_live twins"
-    );
-    fitq_opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Auto;
-    let i8_auto_pre1147 = fitq_input.plan(&fitq_opts)?;
-    assert!(
-        i8_auto_pre1147.executable(),
-        "DECODE_GRAPH_BUCKETS=auto + EXL3_DECODE=int8 must drop cleanly to exact-row graph without *_a8_decode_live: {:?}",
-        i8_auto_pre1147.hints
-    );
+    for req in [
+        cuteafd_loader_placement::plan::fitq_decode::Request::AUTO,
+        cuteafd_loader_placement::plan::fitq_decode::Request::INT8,
+    ] {
+        let mut fitq_opts = SimCluster::zero_spark(1).context(32768).plan_options();
+        fitq_opts.layout.as_mut().unwrap().workspace_manifest = Some(pre1147_live.clone());
+        fitq_opts.fitq_decode = req;
+        fitq_opts.layout.as_mut().unwrap().fitq_decode = req;
+        fitq_opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
+        assert!(
+            !fitq_input.plan(&fitq_opts)?.executable(),
+            "DECODE_GRAPH_BUCKETS=on + EXL3_DECODE={req} must fail closed when manifest lacks *_a8_decode_live twins"
+        );
+        fitq_opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Auto;
+        let i8_auto_pre1147 = fitq_input.plan(&fitq_opts)?;
+        assert!(
+            i8_auto_pre1147.executable(),
+            "DECODE_GRAPH_BUCKETS=auto + EXL3_DECODE={req} must drop cleanly to exact-row graph without *_a8_decode_live: {:?}",
+            i8_auto_pre1147.hints
+        );
+        fitq_opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Off;
+        assert!(
+            fitq_input.plan(&fitq_opts)?.executable(),
+            "DECODE_GRAPH_BUCKETS=off + EXL3_DECODE={req} must pass without *_a8_decode_live"
+        );
+    }
 
     // 2. #1147 manifest WITH complete *_a8_decode_live twins:
-    //    EXL3_DECODE=int8 + DECODE_GRAPH_BUCKETS=on AND auto both pass across TP1 & TP2 and D64/D128.
+    //    EXL3_DECODE=auto and int8 + DECODE_GRAPH_BUCKETS=on, auto, and off all pass across TP1 & TP2 and D64/D128.
     let full_live = dir.path().join("full_live_1147_PROGRAMS.json");
     let full_m = glimmer_manifest_with_a8_decode_live(true, true, true, 1, true);
     std::fs::write(&full_live, serde_json::to_vec(&full_m)?)?;
-    for world in [1usize, 2] {
-        for decode_rows in [64u32, 128] {
-            for mode in [BucketsMode::On, BucketsMode::Auto] {
-                let mut o = SimCluster::zero_spark(world).context(32768).plan_options();
-                o.decode_rows = Some(decode_rows);
-                o.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
-                let lay = o.layout.as_mut().unwrap();
-                lay.workspace_manifest = Some(full_live.clone());
-                lay.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
-                lay.decode_graph_buckets = mode;
-                let report = fitq_input.plan(&o)?;
-                assert!(
-                    report.executable(),
-                    "world={world} d={decode_rows} mode={mode:?} must accept EXL3_DECODE=int8 with #1147 *_live twins: {:?}",
-                    report.hints
-                );
+    for req in [
+        cuteafd_loader_placement::plan::fitq_decode::Request::AUTO,
+        cuteafd_loader_placement::plan::fitq_decode::Request::INT8,
+    ] {
+        for world in [1usize, 2] {
+            for decode_rows in [64u32, 128] {
+                for mode in [BucketsMode::On, BucketsMode::Auto, BucketsMode::Off] {
+                    let mut o = SimCluster::zero_spark(world).context(32768).plan_options();
+                    o.decode_rows = Some(decode_rows);
+                    o.fitq_decode = req;
+                    let lay = o.layout.as_mut().unwrap();
+                    lay.workspace_manifest = Some(full_live.clone());
+                    lay.fitq_decode = req;
+                    lay.decode_graph_buckets = mode;
+                    let report = fitq_input.plan(&o)?;
+                    assert!(
+                        report.executable(),
+                        "req={req} world={world} d={decode_rows} mode={mode:?} must accept INT8 with #1147 *_live twins: {:?}",
+                        report.hints
+                    );
+                    assert_eq!(
+                        report.exl3_decode.as_ref().map(|d| d.decode),
+                        Some(cuteafd_loader_placement::plan::fitq_decode::Decode {
+                            core: cuteafd_loader_placement::plan::fitq_decode::Policy::Int8,
+                            routed: cuteafd_loader_placement::plan::fitq_decode::Policy::Int8,
+                        }),
+                        "req={req} world={world} d={decode_rows} mode={mode:?}"
+                    );
+                }
             }
         }
     }
 
-    // 3. Partial *_a8_decode_live manifest (drop one core twin) fails closed under BOTH on and auto.
-    let partial_live = dir.path().join("partial_live_1147_PROGRAMS.json");
-    let mut partial_m = full_m.clone();
-    partial_m["programs"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|p| p["name"].as_str() != Some("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live"));
-    std::fs::write(&partial_live, serde_json::to_vec(&partial_m)?)?;
-    for mode in [BucketsMode::On, BucketsMode::Auto] {
-        let mut o = SimCluster::zero_spark(1).context(32768).plan_options();
-        o.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
-        let lay = o.layout.as_mut().unwrap();
-        lay.workspace_manifest = Some(partial_live.clone());
-        lay.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
-        lay.decode_graph_buckets = mode;
-        assert!(
-            !fitq_input.plan(&o)?.executable(),
-            "partial *_a8_decode_live manifest must fail closed under {mode:?}"
-        );
+    // 3. Partial *_a8_decode_live manifest (drop one core twin, one input twin, or one output twin)
+    //    fails closed under BOTH on and auto for BOTH EXL3_DECODE=auto and int8 naming the missing twin,
+    //    while buckets=off and EXL3_DECODE=exact still succeed.
+    for (tag, drop_name) in [
+        ("core_live", "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live"),
+        ("input_live", "dense_trellis_k6_trellis_input_k6656_fitq_q4k6_a8_decode_live"),
+        ("output_live", "dense_trellis_k6_trellis_output_n4096_bf16_live"),
+    ] {
+        let partial_live = dir.path().join(format!("partial_live_{tag}_PROGRAMS.json"));
+        let mut partial_m = full_m.clone();
+        partial_m["programs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|p| p["name"].as_str() != Some(drop_name));
+        std::fs::write(&partial_live, serde_json::to_vec(&partial_m)?)?;
+        for req in [
+            cuteafd_loader_placement::plan::fitq_decode::Request::AUTO,
+            cuteafd_loader_placement::plan::fitq_decode::Request::INT8,
+        ] {
+            for mode in [BucketsMode::On, BucketsMode::Auto] {
+                let mut o = SimCluster::zero_spark(1).context(32768).plan_options();
+                o.fitq_decode = req;
+                let lay = o.layout.as_mut().unwrap();
+                lay.workspace_manifest = Some(partial_live.clone());
+                lay.fitq_decode = req;
+                lay.decode_graph_buckets = mode;
+                let report = fitq_input.plan(&o)?;
+                assert!(
+                    !report.executable(),
+                    "partial {tag} manifest must fail closed under req={req} mode={mode:?}"
+                );
+                let err_text = format!("{:?} {:?}", report.config_error, report.hints);
+                assert!(
+                    err_text.contains(drop_name),
+                    "partial {tag} req={req} mode={mode:?} must name {drop_name}: {err_text}"
+                );
+            }
+            let mut o_off = SimCluster::zero_spark(1).context(32768).plan_options();
+            o_off.fitq_decode = req;
+            let lay = o_off.layout.as_mut().unwrap();
+            lay.workspace_manifest = Some(partial_live.clone());
+            lay.fitq_decode = req;
+            lay.decode_graph_buckets = BucketsMode::Off;
+            assert!(
+                fitq_input.plan(&o_off)?.executable(),
+                "partial {tag} must still admit under buckets=off req={req}"
+            );
+        }
     }
 
     // 4. Shared input-only *_a8_decode_live twins (e.g. CUTEAFD_LIVE_ROW_FAMILIES=qwen4moe without

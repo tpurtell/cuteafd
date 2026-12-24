@@ -33,11 +33,14 @@ matched-power C1–C16 cards (BF16 C1 `2.95×` / C16 **`0.86×`**; matched locke
 tracked in `#1113`). Defaults on Muse-Glimmer are
 **`GQA_KV_CACHE=i8` / `SWA_KV_CACHE=i8`**, **`DECODE_GRAPH_BUCKETS=auto`
 (resolving `on` on 1× RTX TP1 and `off` on 2× RTX TP2 until `#1086` passes, or
-`off` when opt-in `EXL3_DECODE=int8` runs against a package lacking `#1147`
-`*_a8_decode_live` twins)**, **`SPECULATOR=dflash2`**
+`off` when `EXL3_DECODE=auto`/`int8` runs against a package carrying exact INT8
+decode without `#1147` `*_a8_decode_live` twins)**, **`SPECULATOR=dflash2`**
 (native `W4A16_NVFP4` assistant), **`EXL3_PREFILL=auto` (`int8` on FITQ2-K6)**,
-and **`EXL3_DECODE=auto` (`exact` default; opt-in `int8`/`core:int8` via
-`#1111`/`#1147` prequant input-step + core with `*_live` bucketed graphs)**. **Gate C
+and **`EXL3_DECODE=auto` (`int8` default on FITQ2-K6 when INT8 decode programs
+are installed via `#1111`/`#1147`/`#1148`/`#1221` prequant input-step + core
+with `*_live` bucketed graphs; cleanly falls back to 16-bit with a log line
+when none are installed; refuses partial builds naming the missing program(s);
+`EXL3_DECODE=exact` forces 16-bit)**. **Gate C
 end-to-end 50-layer vision-tower FP32 yardstick parity did not pass** and
 remains open under `#1078` (moving-video group 1 `1.2032` and landscape still
 `1.4357` vs the `1.10` limit; see
@@ -99,18 +102,24 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
     Text weight arena is `22.613 GiB` on 1× RTX TP1 (verified live on RTX PRO
     6000) and `12.564 GiB/GPU` planner-estimated on 2× RTX TP2 (TP2 live
     hardware verification pending). `EXL3_PREFILL` defaults to `auto` (fused
-    H128+INT8 `trellis_glimmer_*_fitq_q4k6_a8`), while `EXL3_DECODE` defaults
-    to `auto` -> `exact` (16-bit decode with bucketed `*_live` decode graphs)
-    with opt-in `EXL3_DECODE=int8` / `core:int8` (`#1111`/`#1147` prequant input step
+    H128+INT8 `trellis_glimmer_*_fitq_q4k6_a8`), and `EXL3_DECODE` defaults to
+    `auto` -> `int8` (`#1111`/`#1147`/`#1148` prequant input step
     `trellis_input_k*_fitq_q4k6_a8_decode[_live]` + core
     `trellis_glimmer_*_fitq_q4k6_a8_decode[_live]`, exported by default on SM120
     coordinator builds with `glimmer` in `CUTEAFD_FITQ_A8_DECODE` /
     `CUTEAFD_WIP_FITQ_A8_DECODE` and `CUTEAFD_LIVE_ROW_FAMILIES`, `#1221`,
     `A8D_MAX_ROWS=64` per launch tiled in exact 64-row stripes up to
     `DECODE_ROWS=128` on bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs
-    when `*_live` twins are exported, failing closed on `on` and dropping `auto`
-    to single-graph mode on older packages lacking `*_live` twins; bucketed
-    INT8 decode with these kernels has not run on hardware yet).
+    when `*_live` twins are exported; cleanly falls back to 16-bit with a log
+    line when no INT8 decode programs are installed, refuses partial builds
+    naming the missing program(s), fails closed on `DECODE_GRAPH_BUCKETS=on`
+    or drops `auto` to single-graph mode on older packages carrying exact INT8
+    decode without `*_live` twins; pass `EXL3_DECODE=exact` to force 16-bit
+    decode). Wave 124 live 1× RTX PRO 6000 qualification (`#1148`) passed both
+    strict 22,882-row M5 F32 `verdict()` (`98.31%` Top-1, `0.003371` KL,
+    `spec_lossless_set` PASS, `other_bytes=0`) and locked 425 W matched A/B
+    (`+9.21%` C1 code, `+6.94%` prose, `+10.80%` json, `+8.50%` C8, `+4.75%`
+    pure decode, `-6..-10 MiB` graph VRAM).
   - Optional vision arena (on the selected RTX — `rtx:0` by default, or `rtx:1`
     on TP2): `3.580 GiB` weights + `0.923 GiB` scratch (`4.503 GiB` total,
     verified live on 1× RTX PRO 6000).
@@ -143,11 +152,14 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
   (default) or `exact`, `EXL3_PREFILL=auto` (resolves to `int8` fused H128+INT8
   prefill on FITQ2-K6 and refuses packages lacking Glimmer A8 prefill programs;
   pass `EXL3_PREFILL=exact` or `core:exact` for exact A16 prefill),
-  `EXL3_DECODE=auto` (`exact` default on Muse-Glimmer; opt in via
-  `EXL3_DECODE=int8` or `core:int8` on FITQ2-K6 for dense `#1111`/`#1147` prequant
-  input+core INT8 decode up to 128 rows on bucketed `DECODE_GRAPH_BUCKETS=auto|on`
-  or exact-row decode graphs; BF16, missing packages, and `DECODE_GRAPH_BUCKETS=on`
-  without `*_a8_decode_live` twins fail closed), `GPU_GRAPH_RESERVE` (overrides per-rank
+  `EXL3_DECODE=auto` (`int8` default on Muse-Glimmer FITQ2-K6 when INT8 decode
+  programs are installed, for dense `#1111`/`#1147` prequant input+core INT8
+  decode up to 128 rows on bucketed `DECODE_GRAPH_BUCKETS=auto|on` or exact-row
+  decode graphs; cleanly falls back to 16-bit with a log line when no INT8
+  decode programs are installed, refuses partial/broken builds naming the
+  missing program(s), and `EXL3_DECODE=exact` forces 16-bit decode; BF16
+  checkpoints, explicit `int8`/`core:int8` on missing packages, and
+  `DECODE_GRAPH_BUCKETS=on` without `*_a8_decode_live` twins fail closed), `GPU_GRAPH_RESERVE` (overrides per-rank
   graph reserve with plan-time validation against the measured `14 MiB` BF16 /
   `46 MiB` FITQ2 multi-rung and `2 MiB` / `8 MiB` single-graph minimums at D64:
   `auto` drops cleanly to single-graph mode with a plan note when the explicit
@@ -165,12 +177,11 @@ the default for both BF16 and FITQ2-K6:
 - **BF16 (`4bc2b405`)**: shipping `i8`/`i8` (`98.689%` Top-1, `0.002289` KL)
   passes strict paired non-inferiority vs BF16 `bf16`/`bf16` (`98.820%` Top-1,
   `0.001521` KL; `ΔTop-1 = -0.131 pp`, `ΔKL = +0.000768`).
-- **FITQ2-K6 (`dddc184f`)**: shipping `EXL3_DECODE=exact` + `i8`/`i8`
-  (`98.265%` Top-1, `0.003223` KL) passes strict M5 fidelity (paired
-  `i8`/`i8` vs `bf16`/`bf16` was measured on the `EXL3_DECODE=int8` control
-  pair: `98.309%` / `0.003371` vs `98.357%` / `0.002850`, `ΔTop-1 = -0.048 pp`,
-  `ΔKL = +0.000521`; shipping `exact` + `i8`/`i8` improves KL by `-0.000148`
-  vs `int8` + `i8`/`i8`).
+- **FITQ2-K6 (`dddc184f`)**: default `EXL3_DECODE=auto -> int8` + `i8`/`i8`
+  (`98.309%` Top-1, `0.003371` KL) passes strict M5 fidelity and paired
+  non-inferiority vs `int8` + `bf16`/`bf16` (`98.357%` / `0.002850`,
+  `ΔTop-1 = -0.048 pp`, `ΔKL = +0.000521`); `EXL3_DECODE=exact` + `i8`/`i8`
+  (`98.265%` Top-1, `0.003223` KL) remains the 16-bit fallback.
 - Across both checkpoints, `i8`/`i8` expands the admitted KV pool **`1.90×`**
   vs `bf16`/`bf16` (`9.89M` tokens @ C16 on FITQ2-K6, `5.54M` @ C16 on BF16).
 
@@ -382,27 +393,29 @@ override, `reserve_overridden = false`):
 |---|---:|---:|---:|---|---|
 | BF16 (`4bc2b405`), `bf16/bf16` KV (Stage A baseline) | 98.820% | 0.001521 | 99.774% | PASS | BF16 `bf16/bf16` baseline |
 | BF16 (`4bc2b405`), **`i8/i8` KV** (Stage B shipping default) | 98.689% | 0.002289 | 99.707% | PASS | vs BF16 `bf16/bf16`: `ΔTop-1 = -0.131 pp`, `ΔKL = +0.000768` (paired NI PASS) |
-| FITQ2-K6 (`dddc184f`), `EXL3_PREFILL=int8`, `EXL3_DECODE=exact`, **`i8/i8` KV** (Stage B shipping default) | 98.265% | 0.003223 | 99.586% | PASS | Shipping default (`ΔKL = -0.000148` vs `int8` dec + `i8/i8`; vs `int8` dec + `bf16/bf16`: `ΔTop-1 = -0.092 pp`, `ΔKL = +0.000373`) |
-| FITQ2-K6 (`dddc184f`), `EXL3_PREFILL=int8`, `EXL3_DECODE=int8`, `i8/i8` KV (opt-in) | 98.309% | 0.003371 | 99.605% | PASS | vs FITQ2 `int8` dec + `bf16/bf16`: `ΔTop-1 = -0.048 pp`, `ΔKL = +0.000521` (paired NI PASS) |
+| FITQ2-K6 (`dddc184f`), `EXL3_PREFILL=int8`, `EXL3_DECODE=exact`, `i8/i8` KV (16-bit control/fallback) | 98.265% | 0.003223 | 99.586% | PASS | 16-bit control (`ΔKL = -0.000148` vs `int8` dec + `i8/i8`; vs `int8` dec + `bf16/bf16`: `ΔTop-1 = -0.092 pp`, `ΔKL = +0.000373`) |
+| FITQ2-K6 (`dddc184f`), `EXL3_PREFILL=int8`, `EXL3_DECODE=int8`, **`i8/i8` KV** (default under `auto`, `#1148`) | 98.309% | 0.003371 | 99.605% | PASS | Shipping default (`#1148` Wave 124 `#1221` build + `spec_lossless_set` PASS + `other_bytes=0`; vs FITQ2 `int8` dec + `bf16/bf16`: `ΔTop-1 = -0.048 pp`, `ΔKL = +0.000521`, paired NI PASS) |
 | FITQ2-K6 (`dddc184f`), `EXL3_PREFILL=int8`, `EXL3_DECODE=int8`, `bf16/bf16` KV | 98.357% | 0.002850 | 99.596% | PASS | FITQ2 `int8` dec `bf16/bf16` control |
 
 ### Stage B 1× RTX PRO 6000 target throughput (`SPECULATOR=off`, bucketed graphs, `i8/i8` KV, floating 600 W default)
 
 | Arm (1× RTX PRO 6000, `SPECULATOR=off`, `i8/i8` KV) | C1 | C4 | C8 | C16 | C32 | C64 | 8K Prefill | 64K Prefill | Pool (C16) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| FITQ2-K6 `exact` dec / `int8` pre (shipping default, clean 600 W) | 55.09 | 220.88 | 436.78 | 865.86 | — | — | 5,929.3 (bench 8K) | — | 9.89M |
-| FITQ2-K6 `int8` dec / `int8` pre (opt-in; C4/C16 saw 425 W power-cap windows) | 54.69 | 213.86 | 433.89 | 836.57 | 1,274.13 | 1,930.35 | 4,666.2 (`3.10×` Stage A FITQ2 `bf16/bf16`) | 3,310.9 (`7.54×` Stage A FITQ2 `bf16/bf16`) | 9.89M |
+| FITQ2-K6 `exact` dec / `int8` pre (16-bit control, clean 600 W) | 55.09 | 220.88 | 436.78 | 865.86 | — | — | 5,929.3 (bench 8K) | — | 9.89M |
+| FITQ2-K6 `int8` dec / `int8` pre (early floating-600 W sweep; C4/C16 saw 425 W power-cap windows) | 54.69 | 213.86 | 433.89 | 836.57 | 1,274.13 | 1,930.35 | 4,666.2 (`3.10×` Stage A FITQ2 `bf16/bf16`) | 3,310.9 (`7.54×` Stage A FITQ2 `bf16/bf16`) | 9.89M |
 | BF16 (shipping default, clean 600 W) | 24.57 | 97.89 | 195.38 | 388.33 | 739.80 | 1,412.98 | 3,751.4 (`2.65×` Stage A BF16 `bf16/bf16`) | 2,832.7 (`5.42×` Stage A BF16 `bf16/bf16`) | 5.54M |
 
-> `EXL3_DECODE` defaults to `exact` on Muse-Glimmer FITQ2-K6 (matching `#1057`)
-> with lower KL (`0.003223` vs `0.003371`) and clean 600 W C1–C16 throughput
-> (`55.09 / 220.88 / 436.78 / 865.86 tok/s`). Because the earlier
-> `EXL3_DECODE=int8` sweep saw 425 W power-cap windows at C4/C16, no matched
-> clean 600 W `exact`-vs-`int8` speed ratio is claimed here; `EXL3_DECODE=int8`
-> (or `core:int8`) remains wired and opt-in for high-concurrency C32/C64
-> serving. Note also that the `5,929.3 tok/s` figure on the shipping row is
-> single-request `cuteafd bench` 8K prefill, while the `4,666.2` / `3,751.4`
-> figures are multi-prompt matched 8K sweeps against Stage A `bf16/bf16`.
+> Wave 124 `#1148` live qualification on the default `#1221` SM120 build with
+> bucketed `*_a8_decode_live` graphs and DFlash-2 passed both Scope #1 strict
+> 22,882-row M5 F32 `verdict()` (`98.31%` Top-1, `0.003371` KL,
+> `spec_lossless_set` PASS, `other_bytes=0`) and Scope #2 locked 425 W matched
+> A/B (`+9.21%` C1 code, `+6.94%` prose, `+10.80%` json, `+8.50%` C8, `+4.75%`
+> pure decode, `-6..-10 MiB` graph VRAM), flipping `EXL3_DECODE=auto` to `int8`
+> by default on Muse-Glimmer FITQ2-K6 while keeping `EXL3_DECODE=exact` as the
+> 16-bit oracle/fallback. Note that the historical floating-600 W table above
+> predates the locked 425 W matched A/B (`5,929.3 tok/s` is single-request
+> `cuteafd bench` 8K prefill, while `4,666.2` / `3,751.4` are multi-prompt
+> matched 8K sweeps against Stage A `bf16/bf16`).
 
 ### Combined Stage B + DFlash-2 live 1× RTX PRO 6000 qualification (`#1085` + `#1098`, pre-Wave-117)
 
