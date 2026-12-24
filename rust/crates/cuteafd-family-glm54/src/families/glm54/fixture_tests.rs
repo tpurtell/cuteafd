@@ -42,7 +42,7 @@ use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, rc::Rc}
 const GIB: u64 = 1 << 30;
 const SPLITS: usize = 12;
 /// The drafter of the small model, with its matrices in FP8. Its folder is in the one of the [`Deployment`].
-const DRAFT: [&str; 2] = ["--draft", "drafter"];
+pub(super) const DRAFT: [&str; 2] = ["--draft", "drafter"];
 
 #[derive(clap::Parser)]
 struct Line { #[command(flatten)] engine: EngineArgs }
@@ -201,7 +201,7 @@ pub(super) fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a>
 }
 
 /// As [`on_fixture`], with the programs for what else is loaded, and with the `taps` of a drafter.
-fn with_programs(deployment: &Deployment, calls: bool, taps: &[usize],
+pub(super) fn with_programs(deployment: &Deployment, calls: bool, taps: &[usize],
     run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, &'a Programs<'a>, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
     let (launch, inputs) = (&deployment.planned.launch, &deployment.planned.inputs);
     let gpus = launch.shape.gpus;

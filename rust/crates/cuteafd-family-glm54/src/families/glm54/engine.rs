@@ -14,7 +14,7 @@ use super::{
 use crate::shared::{
     launch_grid::Fp8QuantizeGrid,
     memory::{device::{Allocation, Device, Stream}, weight_arena::{DeviceArena, DeviceWeightArena}, Tag},
-    peer_split::{context::ContextExchange, terminal_sequence, PeerExchange, RankDevice, TerminalOwner, TerminalState, DIRECT},
+    peer_split::{context::ContextExchange, terminal_sequence, PeerExchange, RankDevice, TerminalOwner, DIRECT},
     prefix::view,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -294,12 +294,10 @@ impl<'a> Engine<'a> {
 
     /// Waits for all work, for good. On two GPUs one may wait for what the other never got to send, here or in one of
     /// `others`; this releases it, and nothing can be exchanged afterwards. `quiesce` does the same for the Sparks.
-    pub fn stop(&self, others: &[&PeerExchange<'_>], quiesce: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub fn stop(&self, others: &[&dyn TerminalOwner], quiesce: impl FnOnce() -> Result<()>) -> Result<()> {
         self.lead().stream.device.run(|| {
-            let mut owners: Vec<&dyn TerminalOwner> = Vec::new();
-            for exchange in self.exchange.iter().map(|exchange| &exchange.halves).chain(others.iter().copied()) {
-                if exchange.terminal_state() == TerminalState::Active { owners.push(exchange); }
-            }
+            let halves = self.exchange.iter().map(|exchange| &exchange.halves as &dyn TerminalOwner);
+            let owners = halves.chain(others.iter().copied()).collect::<Vec<_>>();
             terminal_sequence(&owners, quiesce, || self.drain())
         })
     }
