@@ -799,9 +799,11 @@ impl Model<'_> {
 
     /// A request goes on from a snapshot at row `at` that a server's prefix cache has in main memory, with the bits of a request that
     /// computed all rows. All memory of the cards that isn't still a snapshot's is overwritten in between. `waits`: also with copies
-    /// that are held up on every card.
-    fn comes_back(&mut self, prompt: &Prompt, at: usize, waits: bool) -> Result<()> {
-        let (gpus, long) = (self.engine.gpus.len(), prompt.tokens.len() > self.engine.cfg.index_topk);
+    /// that are held up on every card. `faults`: also with parts that are missing in main memory.
+    fn comes_back(&mut self, prompt: &Prompt, at: usize, waits: bool, faults: bool) -> Result<()> {
+        let gpus = self.engine.gpus.len();
+        // An indexer that may select every row there is reads no key that matters, and a full page has no open rows.
+        ensure!(!faults || at > self.engine.cfg.index_topk && at % PAGE > 0, "a snapshot at row {at} doesn't need all of its parts");
         self.finish()?;
         self.engine.poison(poisoned())?;
         self.window.release(2)?;
@@ -811,13 +813,10 @@ impl Model<'_> {
         for from in [From::All, From::Window] {
             trips.push((from, Trip::Served));
             if waits { trips.extend([(from, Trip::Slow), (from, Trip::TooSlow)]); }
+            if !faults { continue; }
             trips.extend((0..gpus).map(|gpu| (from, Trip::Loses(Lost::Window(gpu)))));
-            if self.engine.cfg.kv_cache.is_bms() && at % PAGE > 0 { trips.push((from, Trip::Loses(Lost::OpenPage))); }
-        }
-        for gpu in 0..gpus {
-            trips.push((From::All, Trip::Loses(Lost::Page(gpu))));
-            // An indexer that may select every row there is reads no key that matters.
-            if long { trips.push((From::All, Trip::Loses(Lost::Keys(gpu)))); }
+            if self.engine.cfg.kv_cache.is_bms() { trips.push((from, Trip::Loses(Lost::OpenPage))); }
+            if from == From::All { trips.extend((0..gpus).flat_map(|gpu| [Lost::Page(gpu), Lost::Keys(gpu)]).map(|lost| (from, Trip::Loses(lost)))); }
         }
         if waits { trips.push((From::All, Trip::NobodyWaits)); }
         for (from, trip) in trips {
@@ -838,7 +837,7 @@ impl Model<'_> {
         let caches = self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect();
         // With main memory the server has two places for snapshots on the cards.
         let prefix = Prefix::new(&self.engine.cfg, caches, window.clone(), 2)?;
-        let mut cache = prefix.cache(&served_prefix()?, 8192, 4)?;
+        let mut cache = prefix.cache(&served_prefix()?, 4096, 4)?;
         let lead = self.engine.lead().cache.clone();
         let open = lead.open.as_ref().map_or(0, |open| open.segment().bytes());
         let run = match trip {
@@ -1107,13 +1106,13 @@ enum Trip {
     Loses(Lost),
 }
 
-/// The settings of a server that sets none, with 1 GiB of main memory for snapshots.
+/// The settings of a server that sets none, with the least main memory for snapshots.
 fn served_prefix() -> Result<PrefixArgs> {
     #[derive(clap::Parser)]
     struct Line { #[command(flatten)] prefix: PrefixArgs }
     let mut args = <Line as clap::Parser>::try_parse_from(["glm54"])?.prefix;
     args.resolve_entries(4);
-    args.host_cache_bytes = HostBudget::Bytes(1 << 30);
+    args.host_cache_bytes = HostBudget::Bytes(512 << 20);
     Ok(args)
 }
 
@@ -1317,7 +1316,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
 #[test]
 #[ignore = "requires what the first test does, CUTEAFD_GLM54_WORK and two CUDA GPUs"]
 fn two_cards_go_on_from_a_snapshot() -> Result<()> {
-    on_cards(2, &[Kv::Fp8, Kv::Bf16], |model, prompt| {
+    on_cards(2, 8192, &[Kv::Fp8, Kv::Bf16], |model, prompt| {
         model.record_graphs()?;
         // One format is enough for the graphs of another page table. Both cards wait for this test.
         if model.engine.cfg.kv_cache == Kv::Fp8 { model.graphs_follow_the_page_table(&prompt.repeated(4400))?; }
@@ -1329,7 +1328,7 @@ fn two_cards_go_on_from_a_snapshot() -> Result<()> {
 #[test]
 #[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
 fn graphs_follow_the_page_table() -> Result<()> {
-    on_cards(1, &[Kv::Fp8, Kv::Bf16], |model, prompt| model.graphs_follow_the_page_table(&prompt.repeated(4400)))
+    on_cards(1, 8192, &[Kv::Fp8, Kv::Bf16], |model, prompt| model.graphs_follow_the_page_table(&prompt.repeated(4400)))
 }
 
 /// A request that goes on from a snapshot in main memory, through the prefix cache of the server, in every KV format that it takes:
@@ -1337,35 +1336,38 @@ fn graphs_follow_the_page_table() -> Result<()> {
 #[test]
 #[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
 fn a_snapshot_comes_back_from_main_memory() -> Result<()> {
-    on_cards(1, &[Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8, Kv::I4m, Kv::I4mRopeI8], comes_back)
+    on_cards(1, 4096, &[Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8, Kv::I4m, Kv::I4mRopeI8], comes_back)
 }
 
 /// The same on two cards, which take no BMS records.
 #[test]
 #[ignore = "requires what the test on one card does, and two CUDA GPUs"]
 fn two_cards_get_a_snapshot_back_from_main_memory() -> Result<()> {
-    on_cards(2, &[Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8], comes_back)
+    on_cards(2, 4096, &[Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8], comes_back)
 }
 
-/// Every format has the same copies to wait for, so one is enough for that.
+/// Every format has the same copies to wait for, and all but those with open pages have the same parts, so not each of them makes all
+/// mistakes.
 fn comes_back(model: &mut Model<'_>, prompt: &Prompt) -> Result<()> {
-    let waits = model.engine.cfg.kv_cache == Kv::Fp8;
-    for &at in &prompt.snapshots {
+    let kv = model.engine.cfg.kv_cache;
+    for (at, waits, faults) in [(1000, kv == Kv::Fp8, false), (2100, false, matches!(kv, Kv::Fp8 | Kv::I4m))] {
         println!("from a snapshot at row {at}");
-        model.comes_back(prompt, at, waits).with_context(|| format!("from a snapshot at row {at}"))?;
+        let prompt = Prompt { unit: prompt.unit, ..Prompt::text(prompt.tokens[..at + 200].to_vec()) };
+        model.comes_back(&prompt, at, waits, faults).with_context(|| format!("from a snapshot at row {at}"))?;
     }
     Ok(())
 }
 
-/// The small model with the 6-bit core, once with each of `formats`, and a request with snapshots at rows 1,000 and 2,100.
-fn on_cards(gpus: usize, formats: &[Kv], run: impl Fn(&mut Model<'_>, &Prompt) -> Result<()>) -> Result<()> {
+/// The small model with the 6-bit core for `context` rows, once with each of `formats`, and a request with snapshots at rows 1,000
+/// and 2,100.
+fn on_cards(gpus: usize, context: usize, formats: &[Kv], run: impl Fn(&mut Model<'_>, &Prompt) -> Result<()>) -> Result<()> {
     let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     let [encoded, _] = packages(&cfg, &folder)?;
     let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
     let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
-    let shape = StepShape { gpus, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 8192, sequences: 4 };
+    let shape = StepShape { gpus, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context, sequences: 4 };
     let view = CheckpointView::select(&encoded, CoreView::Original)?;
     let core = DenseCore::resolve(&testing::open(cfg.clone(), &view)?, &view, &manifest, &shape, precision)?;
     // On two cards the page in which a snapshot ends is on card 1, then on card 0.
