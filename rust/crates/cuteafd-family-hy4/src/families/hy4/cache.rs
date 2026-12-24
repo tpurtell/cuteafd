@@ -524,8 +524,12 @@ impl<'a> Hy4Prefix<'a> {
                 ranks[0].pages,
                 ranks[1].pages
             );
+            PrefixCopies::pair([(&ranks[0].copies, 0), (&ranks[1].copies, 0)])?;
         }
-        Ok(Self { ranks, parity })
+        let built = Self { ranks, parity };
+        let layout = cuteafd_engine::prefix::PrefixFamily::layout(&built);
+        for rank in &built.ranks { rank.copies.check_layout(&layout)?; }
+        Ok(built)
     }
 
     pub fn snapshot_owners(&self) -> Vec<Rc<dyn SnapshotOwner + 'a>> {
@@ -1197,7 +1201,17 @@ mod tests {
 
             let mut ext = tokens.clone();
             ext.push(9999);
-            let restored = cache.admit(&family, &ext, len + 64, false, |units| Hy4Placement::new(units, 1))?;
+            // Both GPUs gather this page, wherever it lives: an earlier gather must be over before the copy, and the
+            // next prefill's first gather must see it (#1231). Without a host cache nothing else drains here.
+            let owner = [&rank0, &rank1][(len / PAGE_ROWS) & 1];
+            let mut restored = None;
+            let missing = crate::shared::peer_split::order::recorded::unfenced(&fixture, &library,
+                &[&rank0.readers[0], &rank1.readers[0]], owner.copies.streams(0).0, || {
+                    restored = Some(cache.admit(&family, &ext, len + 64, false, |units| Hy4Placement::new(units, 1))?);
+                    Ok(())
+                })?;
+            assert!(missing.is_empty(), "tail page of {len} rows on GPU {}: {missing:?}", owner.device.id);
+            let restored = restored.expect("restored");
             assert_eq!(restored.resume, len);
             let p1 = restored.placement;
             let tail = len / PAGE_ROWS;

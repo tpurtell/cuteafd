@@ -198,6 +198,15 @@ pub trait GatheredKernels {
     fn output(&mut self) -> Result<()>;
 }
 
+/// Runs one gathered prefill unit: both owners' history in, then produce, attention, commit and output.
+///
+/// Nothing makes `commit` wait for the other GPU's `gather` of the page both
+/// touch when a unit starts inside it. That is safe for records whose scales lie
+/// inside each row: the commit writes only the unit's rows, and the gathering GPU
+/// overwrites its staged copy of those rows in `produce`, before any read. A
+/// format that rewrites other bytes of a page (BMS block headers) must order the
+/// two itself, as Hy4's seam page does. Rows before the unit's start are not
+/// covered by this: a restore's copy of them is ordered by `PrefixCopies::pair`.
 pub fn gathered_prefill_with(kernels: &mut impl GatheredKernels) -> Result<()> {
     for owner in 0..2 { kernels.gather(owner)?; }
     kernels.produce()?;
@@ -987,6 +996,47 @@ mod tests {
             let empty = geometry.unit(0, &[], 0, 0, 0, 1).unwrap();
             assert!(empty.tables.iter().all(Vec::is_empty));
             assert_eq!(empty.commit.counts, [0]);
+        }
+    }
+
+    /// A unit that starts inside a page gathers that page whole while the page's owner may already be committing the
+    /// unit's rows into it. Those are the only bytes the two share: rows from the unit's start to its end, in every
+    /// plane (records with their scales inside, index keys, index scales). The gathered copy of exactly those rows is
+    /// overwritten by the reader's own producer before anything reads it, so what the race leaves in them is lost.
+    #[test]
+    fn a_boundary_page_gather_shares_only_the_units_own_rows_with_the_commit() {
+        const RECORD: usize = 656;
+        let pages: Vec<u32> = vec![4, 9, 0, 3, 6, 11, 2];
+        // (row bytes, base in the unit, unit bytes, pool): one page's records, then its index keys and key scales.
+        let planes = [(RECORD, 0, 64 * RECORD, 0), (128, 0, 64 * 132, 1), (4, 64 * 128, 64 * 132, 1)];
+        for start in 0..200usize {
+            for rows in [1usize, 7, 63, 64, 65, 200] {
+                let end = start + rows;
+                let gathered = GatheredPrefill { page_rows: 64, row_bytes: RECORD, extent: 448 }
+                    .unit(0, &pages, start, start, rows, 8).unwrap().history_pages;
+                let mut shared = std::collections::BTreeSet::new();
+                for owner in 0..2 {
+                    let commits = planes.map(|(row_bytes, base, unit_bytes, _)| CommitPlane { first: start, rows,
+                        rows_per_unit: 64, row_bytes, base, unit_bytes });
+                    let blocks = commit_blocks(owner, &pages, &commits, 8).unwrap();
+                    for (plane, &(row_bytes, base, unit_bytes, _)) in planes.iter().enumerate() {
+                        for block in 0..blocks.counts[plane] {
+                            let at = |part: usize| blocks.table[(plane * 3 + part) * 8 + block] as usize;
+                            let (to, bytes) = (at(1), at(2));
+                            let (local, inside) = (to / unit_bytes, to % unit_bytes);
+                            let page = pages.iter().enumerate().position(|(j, &id)| j % 2 == owner && id as usize / 2 == local).unwrap();
+                            assert_eq!(((inside - base) % row_bytes, bytes % row_bytes), (0, 0), "whole rows only");
+                            let first = page * 64 + (inside - base) / row_bytes;
+                            assert!(first >= start && first + bytes / row_bytes <= end, "rows {first}.. outside {start}..{end}");
+                            if page < gathered { shared.extend((first..first + bytes / row_bytes).map(|row| (plane, row))); }
+                        }
+                    }
+                }
+                let boundary = start..end.min(start.next_multiple_of(64));
+                let expected: std::collections::BTreeSet<_> = (0..planes.len())
+                    .flat_map(|plane| boundary.clone().map(move |row| (plane, row))).collect();
+                assert_eq!(shared, expected, "start {start}, {rows} rows");
+            }
         }
     }
 

@@ -26,6 +26,21 @@
 //!
 //! The reader list must name every stream that touches the rank's prefix
 //! storage; a stream missing from it is not ordered and would race.
+//!
+//! Page-split KV (`PageOwners::Parity`) has readers on the other GPU too: a
+//! prefill unit gathers both GPUs' pages by P2P. [`PrefixCopies::pair`] puts
+//! the other GPU's readers inside the fence too, on both sides (#1231). After
+//! the copies: nothing else orders a restore's tail copy on GPU 1 before GPU
+//! 0's gather of that page in a unit's first gathered layer, and the committed
+//! rows it would miss are never rewritten. Before them: a copy must not fill a
+//! reused page that the other GPU still gathers from. The attention exchange
+//! after each gather orders that already, but in family code, so the fence
+//! does not depend on it.
+//!
+//! A paired fence must run between engine steps, where every peer wait queued
+//! on either GPU already has its push queued: with an open wait, each GPU would
+//! wait for the other. [`engine_step`] marks a step, and a paired owner refuses
+//! to queue inside one.
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use std::cell::RefCell;
@@ -39,12 +54,31 @@ pub struct Reader {
     pub stream: *mut c_void,
 }
 
+thread_local! { static ENGINE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// The calling thread queues an engine step until this is dropped.
+#[must_use]
+pub struct EngineStep(std::marker::PhantomData<*const ()>);
+
+/// Marks the start of an engine step on this thread; steps may nest. The shared
+/// submission and prefill runners call it, for every family.
+pub fn engine_step() -> EngineStep {
+    ENGINE_STEPS.set(ENGINE_STEPS.get() + 1);
+    EngineStep(std::marker::PhantomData)
+}
+impl Drop for EngineStep {
+    fn drop(&mut self) { ENGINE_STEPS.set(ENGINE_STEPS.get() - 1); }
+}
+
 struct Rank {
     device: i32,
     stream: *mut c_void,
     readers: Vec<*mut c_void>,
     produced: Vec<*mut c_void>,
     landed: *mut c_void,
+    /// The other GPU's readers of this rank's pages, each with its `produced`
+    /// event on that GPU ([`PrefixCopies::pair`]).
+    peers: Vec<(Reader, *mut c_void)>,
 }
 
 /// One copy stream and its join events per rank (see the module docs).
@@ -67,7 +101,7 @@ impl<'a> PrefixCopies<'a> {
                     "prefix copy readers of one rank must be live streams of one device");
                 library.cuda_set_device(device)?;
                 let mut rank = Rank { device, stream: std::ptr::null_mut(), readers: Vec::new(),
-                    produced: Vec::new(), landed: std::ptr::null_mut() };
+                    produced: Vec::new(), landed: std::ptr::null_mut(), peers: Vec::new() };
                 rank.stream = library.cuda_stream_create()?;
                 // Pushed before the rest so a later failure still destroys it.
                 copies.ranks.push(RefCell::new(rank));
@@ -87,6 +121,50 @@ impl<'a> PrefixCopies<'a> {
 
     pub fn ranks(&self) -> usize { self.ranks.len() }
 
+    /// Fences each GPU's copies against the other GPU's readers as well, for KV
+    /// whose pages the two GPUs share out by parity (see the module docs):
+    /// `owners` names each GPU's copies, as two ranks of one owner or one rank
+    /// of two. Pairing again changes nothing. Every reader stream of either
+    /// owner must live for as long as both owners queue copies.
+    pub fn pair(owners: [(&Self, usize); 2]) -> Result<()> {
+        let [first, second] = owners.map(|(copies, rank)| copies.ranks.get(rank).context("prefix copy rank out of range"));
+        let (first, second) = (first?, second?);
+        ensure!(!std::ptr::eq(first, second) && first.try_borrow()?.device != second.try_borrow()?.device,
+            "paired prefix copies need two GPUs");
+        let library = owners[0].0.library;
+        let previous = library.cuda_get_device()?;
+        let paired = [(first, second), (second, first)].into_iter().try_for_each(|(own, other)| -> Result<()> {
+            let (mut own, other) = (own.try_borrow_mut()?, other.try_borrow()?);
+            library.cuda_set_device(other.device)?;
+            for &stream in &other.readers {
+                if own.peers.iter().any(|(peer, _)| peer.stream == stream) { continue; }
+                let produced = library.cuda_event_create_ordering()?;
+                own.peers.push((Reader { device: other.device, stream }, produced));
+            }
+            Ok(())
+        });
+        library.cuda_set_device(previous)?;
+        paired
+    }
+
+    /// Refuses a family whose `layout` shares its pages out over two GPUs while
+    /// these copies are not [`Self::pair`]ed. Every page-split family checks it at
+    /// the end of its construction: the cache builds the page pool from the same
+    /// layout, so no launch starts serving split pages without the pairing.
+    pub fn check_layout(&self, layout: &cuteafd_engine::prefix::FamilyLayout) -> Result<()> {
+        ensure!(layout.page_owners == cuteafd_engine::prefix::PageOwners::Uniform
+            || self.ranks.iter().all(|rank| !rank.borrow().peers.is_empty()),
+            "page-split KV needs prefix copies paired over both GPUs");
+        Ok(())
+    }
+
+    /// Rank `rank`'s copy stream and its fenced readers on both GPUs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn streams(&self, rank: usize) -> (*mut c_void, Vec<*mut c_void>) {
+        let rank = self.ranks[rank].borrow();
+        (rank.stream, rank.readers.iter().copied().chain(rank.peers.iter().map(|(peer, _)| peer.stream)).collect())
+    }
+
     /// Stream/event driver storage is measured separately at startup, not invented as buffers.
     pub fn allocation_receipts(&self,
         inventory: &mut crate::shared::memory::receipts::Inventory<'_>, name: &str) -> Result<()> {
@@ -95,16 +173,20 @@ impl<'a> PrefixCopies<'a> {
             let rank = rank.try_borrow()?;
             inventory.host(&format!("{name}.rank.{index}.readers"), &rank.readers)?;
             inventory.host(&format!("{name}.rank.{index}.events"), &rank.produced)?;
+            inventory.host(&format!("{name}.rank.{index}.peers"), &rank.peers)?;
         }
         Ok(())
     }
 
     /// Runs `copies` on rank `rank`'s copy stream (the argument), fenced
-    /// against every reader on both sides; `copies` runs with the rank's
+    /// against every reader on both sides (the other GPU's too when
+    /// [`Self::pair`]ed); `copies` runs with the rank's
     /// device current. Even when `copies` fails part way, the `landed` join is
     /// still queued, so whatever it queued stays ordered before every reader.
     pub fn ordered<T>(&self, rank: usize, copies: impl FnOnce(*mut c_void) -> Result<T>) -> Result<T> {
         let state = self.ranks.get(rank).context("prefix copy rank out of range")?.borrow();
+        ensure!(state.peers.is_empty() || ENGINE_STEPS.get() == 0,
+            "prefix copies for two GPUs inside an engine step: a queued peer wait may lack its push, and the GPUs would wait for each other");
         let library = self.library;
         let previous = library.cuda_get_device()?;
         library.cuda_set_device(state.device)?;
@@ -118,6 +200,15 @@ impl<'a> PrefixCopies<'a> {
                     library.cuda_stream_wait_event(state.stream, event)?;
                 }
             }
+            for &(peer, event) in &state.peers {
+                // SAFETY: as above; `pair` created the event on the reader's device.
+                unsafe {
+                    library.cuda_set_device(peer.device)?;
+                    library.cuda_event_record(event, peer.stream)?;
+                    library.cuda_set_device(state.device)?;
+                    library.cuda_stream_wait_event(state.stream, event)?;
+                }
+            }
             let result = copies(state.stream);
             // SAFETY: as above; the landed join orders every reader after
             // whatever the copies queued, including a partial failure's.
@@ -125,6 +216,10 @@ impl<'a> PrefixCopies<'a> {
                 library.cuda_event_record(state.landed, state.stream)?;
                 for &reader in &state.readers {
                     library.cuda_stream_wait_event(reader, state.landed)?;
+                }
+                for (peer, _) in &state.peers {
+                    library.cuda_set_device(peer.device)?;
+                    library.cuda_stream_wait_event(peer.stream, state.landed)?;
                 }
             }
             result
@@ -207,7 +302,8 @@ impl Drop for PrefixCopies<'_> {
                 // SAFETY: as above, drained just now.
                 unsafe { let _ = self.library.cuda_stream_destroy(rank.stream); }
             }
-            for &event in rank.produced.iter().chain((!rank.landed.is_null()).then_some(&rank.landed)) {
+            for &event in rank.produced.iter().chain((!rank.landed.is_null()).then_some(&rank.landed))
+                .chain(rank.peers.iter().map(|(_, event)| event)) {
                 // SAFETY: created by this owner; every wait on it was queued on a
                 // stream that drained or is drained by its own owner before reuse.
                 unsafe { let _ = self.library.cuda_event_destroy(event); }
@@ -278,6 +374,88 @@ mod tests {
             fn drain(&self) -> Result<(), BoxError> { self.copies.drain() }";
         assert!(drain_body(source).contains("engine.synchronize()"));
         assert!(!drain_body(source).contains("copies.drain()"));
+    }
+
+    /// After [`super::PrefixCopies::pair`], a copy on either GPU runs after the earlier work and before the later work of
+    /// every reader of both. An unpaired owner is fenced against its own GPU's readers only.
+    #[test]
+    fn paired_copies_are_fenced_against_both_gpus_readers() -> anyhow::Result<()> {
+        use super::{PrefixCopies, Reader};
+        use crate::shared::memory::device::{Device, Stream};
+        use crate::shared::peer_split::order::recorded::unfenced;
+        use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners, ReuseRule};
+        let layout = |page_owners| FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 2,
+            page_bytes: 64, mark_bytes: 0, draft_bytes: 0, draft_page_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners };
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_ordering_model(&library)?;
+        let streams = [0, 0, 1].into_iter().map(|id| Stream::new(Device { library: &library, id })).collect::<anyhow::Result<Vec<_>>>()?;
+        let of = |device| streams.iter().filter(|s| s.device.id == device)
+            .map(|s| Reader { device, stream: s.raw }).collect::<Vec<_>>();
+        let whole = PrefixCopies::new(&library, vec![of(0), of(1)])?;
+        let halves = [PrefixCopies::new(&library, vec![of(0)])?, PrefixCopies::new(&library, vec![of(1)])?];
+        assert!(PrefixCopies::pair([(&whole, 0), (&whole, 0)]).is_err());
+        assert!(PrefixCopies::pair([(&whole, 0), (&halves[0], 0)]).is_err(), "both on GPU 0");
+        assert!(PrefixCopies::pair([(&whole, 0), (&whole, 2)]).is_err());
+        for owners in [[(&whole, 0), (&whole, 1)], [(&halves[0], 0), (&halves[1], 0)]] {
+            for paired in [false, true, true] {
+                if paired { PrefixCopies::pair(owners)?; }
+                for (copies, _) in owners {
+                    copies.check_layout(&layout(PageOwners::Uniform))?;
+                    assert_eq!(copies.check_layout(&layout(PageOwners::Parity)).is_ok(), paired);
+                }
+                assert!(owners.iter().all(|&(copies, rank)| copies.streams(rank).1.len() == if paired { 3 } else {
+                    copies.ranks[rank].borrow().readers.len() }));
+                for (device, (copies, rank)) in owners.into_iter().enumerate() {
+                    for reader in &streams {
+                        let missing = unfenced(&fixture, &library, &[reader], copies.streams(rank).0,
+                            || copies.ordered(rank, |_| Ok(())))?;
+                        let fenced = paired || reader.device.id == device as i32;
+                        assert_eq!(missing.len(), if fenced { 0 } else { 2 }, "GPU {device}'s copy: {missing:?}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A paired owner queues nothing inside an engine step, under either shared runner, and works again after it, also in
+    /// a failed step's teardown. An unpaired owner is not restricted.
+    #[test]
+    fn paired_copies_refuse_to_queue_inside_an_engine_step() -> anyhow::Result<()> {
+        use super::{PrefixCopies, Reader};
+        use crate::shared::experts::rtx::pair::submit;
+        use crate::shared::memory::device::{Device, Stream};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_ordering_model(&library)?;
+        let streams = [0, 1].into_iter().map(|id| Stream::new(Device { library: &library, id })).collect::<anyhow::Result<Vec<_>>>()?;
+        let readers = || streams.iter().map(|s| vec![Reader { device: s.device.id, stream: s.raw }]).collect::<Vec<_>>();
+        let (paired, single) = (PrefixCopies::new(&library, readers())?, PrefixCopies::new(&library, readers())?);
+        PrefixCopies::pair([(&paired, 0), (&paired, 1)])?;
+        let queue = |copies: &PrefixCopies<'_>| copies.ordered(1, |_| Ok(()));
+        let refused = |result: anyhow::Result<()>| assert!(result.unwrap_err().to_string().contains("inside an engine step"));
+        submit(|| queue(&paired), || Ok(()), || { refused(queue(&paired)); queue(&single) })?;
+        queue(&paired)?;
+        let events = fixture.events()?;
+        let failed: anyhow::Result<()> = submit(|| Ok(()), || queue(&paired), || { refused(paired.drain()); anyhow::bail!("a failed step") });
+        assert!(failed.unwrap_err().to_string().contains("queued streams drained"));
+        assert!(fixture.events()?.len() > events.len(), "the teardown's copies were queued");
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _step = super::engine_step(); panic!("a step panicked") }));
+        assert!(unwound.is_err());
+        queue(&paired)
+    }
+
+    /// Every family that shares its KV pages out by parity pairs its two GPUs' prefix copies, and checks its
+    /// layout for it when it is built.
+    #[test]
+    fn every_page_split_family_pairs_its_prefix_copies() {
+        for (family, file) in [("deepseek_v4", "prefix.rs"), ("glm5", "prefix.rs"), ("glm5_flash", "prefix.rs"),
+            ("kimi_k3", "prefix.rs"), ("hy4", "cache.rs"), ("hy4_flash", "cache.rs"), ("ernie55_flash", "cache.rs")] {
+            let source = crate::shared::source_paths::read_family_source(family, file);
+            assert!(source.contains("PageOwners::Parity") && source.contains("PrefixCopies::pair("), "{family}");
+            assert_eq!(source.matches(".check_layout(&").count(), 1, "{family}");
+        }
     }
 
     /// Every `PrefixFamily` implementation drains its copy stream (with the

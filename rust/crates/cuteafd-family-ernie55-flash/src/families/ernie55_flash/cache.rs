@@ -510,6 +510,10 @@ mod tests {
         let layout = family.layout();
         assert_eq!(layout.host_geometry(), TargetCacheGeometry::host_geometry(&config,2,true,formats)?);
         assert_eq!(layout.page_owners, if context { PageOwners::Parity } else { PageOwners::Uniform });
+        // Each rank's one reader stream, and the other GPU's for split pages, before and after the copies (#1231).
+        let before = fixture.events()?.len();
+        family.drain_ranks()?;
+        assert_eq!(fixture.events()?[before..].matches('W').count(), if context { 8 } else { 4 });
         let copy = CudaCopyEngine::registered_retained(&library,vec![],family.snapshot_owners())?;
         // Use a fixed, small-enough fixture chunk covering each real slab.
         // Production quota/chunk resolution remains the shared Config path.
@@ -1318,6 +1322,11 @@ impl<'a> TargetPrefix<'a> {
         }
         ensure!(matches!(ranks.len(), 1 | 2) && ranks.iter().all(|r| r.geometry.kv.formats == ranks[0].geometry.kv.formats),
             "ERNIE prefix requires matching rank formats");
+        if layout.page_owners == PageOwners::Parity {
+            ensure!(ranks.len() == 2, "ERNIE page-split prefix requires two ranks");
+            PrefixCopies::pair([(&ranks[0].copies, 0), (&ranks[1].copies, 0)])?;
+        }
+        for rank in &ranks { rank.copies.check_layout(&layout)?; }
         Ok(Self { ranks, layout, spark, draft })
     }
 
