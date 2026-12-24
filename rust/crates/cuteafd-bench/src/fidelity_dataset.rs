@@ -3775,7 +3775,14 @@ mod tests {
                 .filter(|role| *role == "gen").count();
             assert_eq!(generated, expected);
         }
-        for field in ["source_pin/modeling_glm_loop_sha256", "source_pin/shape_invariant_sha256", "snapshot_identity/checkpoint"] {
+        for (key, pin) in GLM54_SOURCES {
+            let mut other = qualification.clone();
+            let value = &mut other["reference_provenance"]["source_pin"][key];
+            assert_eq!(*value, pin, "{key}");
+            *value = json!(pin.chars().rev().collect::<String>());
+            assert!(qualification_label(&other, &manifest).is_err(), "{key}");
+        }
+        for field in ["source_pin/shape_invariant_sha256", "snapshot_identity/checkpoint"] {
             let mut broken = qualification.clone();
             *broken.pointer_mut(&format!("/reference_provenance/{field}")).unwrap() = Value::Null;
             assert!(qualification_label(&broken, &manifest).is_err(), "{field}");
