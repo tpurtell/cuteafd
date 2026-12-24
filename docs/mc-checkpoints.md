@@ -143,9 +143,8 @@ original's `repo` and `revision`. Each layer's `sha256` is that of its BF16 tabl
 file.
 
 `attach` is an offline step for one writer. Replacing `cuteafd.json` commits it; until then the package has no FP8
-tables, even if some files are in place. If it is killed before that, or the fsync after it fails, remove
-`.engram-fp8.partial` if it is there and run `attach` again: files with the declared SHA-256 are kept, any other
-content is refused.
+tables. After an interruption, run it again: files in place with the declared SHA-256 are kept, any other content is
+refused. A killed run can leave its `.engram-fp8.*` folder in the package; delete it.
 
 The engine requires the same `source` as the package's own. It also compares the scales, not the codes, of each table's
 first 1,024 rows with those of the package's BF16 rows. The BF16 tables are then neither read nor charged. A package

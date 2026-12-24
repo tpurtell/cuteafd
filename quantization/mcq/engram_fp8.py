@@ -21,8 +21,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
+import tempfile
 
 import torch
 
@@ -193,9 +193,9 @@ def attach(tables, package):
     entry in ``cuteafd.json``. Every file is read whole and must have its declared SHA256. The base, its manifest and
     its signature do not change.
 
-    An offline step for one writer. Replacing ``cuteafd.json`` commits it: until then the package has no FP8 tables,
-    even if some files are in place. Killed before that, or if the fsync after it fails: remove ``.engram-fp8.partial``
-    if it is there, and run it again. Files in place with the declared SHA256 are kept."""
+    An offline step for one writer. Replacing ``cuteafd.json`` commits it: until then the package has no FP8 tables.
+    After an interruption, run it again: files in place with the declared SHA256 are kept. A killed run can leave its
+    ``.engram-fp8.*`` folder, which nothing uses again."""
     tables, package = Path(tables), Path(package)
     source, engram = _declared(tables)
     document = json.loads((package / fitq2.ADDENDUM).read_text())
@@ -208,11 +208,7 @@ def attach(tables, package):
     check = fitq2_verify.Check()
     fitq2_verify.engram_fp8(check, tables, entry, document["source"], meta["tensor_sha256"], weight_map)
     check.done("engram_fp8")
-    staged = package / ".engram-fp8.partial"
-    if staged.exists():
-        raise ValueError(f"{staged} is there: another attach is running or was killed. If none is running, remove it")
-    staged.mkdir()
-    try:
+    with tempfile.TemporaryDirectory(prefix=".engram-fp8.", dir=package) as staged:
         for part in (part for layer in engram["layers"] for part in layer["parts"]):
             path = package / part["file"]
             if path.exists():
@@ -220,12 +216,10 @@ def attach(tables, package):
                     if hashlib.file_digest(file, "sha256").hexdigest() != part["sha256"]:
                         raise ValueError(f"{path} is there with other content")
                 continue
-            with (tables / path.name).open("rb") as stored, _File(staged / path.name, part["sha256"]) as out:
+            with (tables / path.name).open("rb") as stored, _File(Path(staged) / path.name, part["sha256"]) as out:
                 while block := stored.read(COPY_BYTES):
                     out.write(block)
             out.path.rename(path)
-    finally:
-        shutil.rmtree(staged)
     fitq2.fsync_directory(package)
     # Last: without it the package has no FP8 tables.
     fitq2._write(package / fitq2.ADDENDUM, data)

@@ -697,11 +697,6 @@ def test_fp8_engram_tables_join_a_finished_package(tmp_path):
     with pytest.raises(ValueError, match=f"{second} is there with other content"):
         engram_fp8.attach(store, fresh)
     (fresh / second).unlink()
-    staged = fresh / ".engram-fp8.partial"
-    staged.mkdir()
-    with pytest.raises(ValueError, match="another attach is running or was killed"):
-        engram_fp8.attach(store, fresh)
-    staged.rmdir()
     engram_fp8.attach(store, fresh)
     assert {f.name for f in fresh.iterdir()} == was | added
     assert fitq2_verify.verify(fresh)["addendum"]["engram_fp8"] == dict(layers=2, parts=2)
