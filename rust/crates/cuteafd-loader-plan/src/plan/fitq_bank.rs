@@ -203,6 +203,15 @@ impl RoutedLayout {
         Ok(())
     }
 
+    /// Check that a rank layout holds the one program of every capacity that a launch of `programs` binds.
+    pub fn check_programs(&self, dir: &Path, capacities: &[u32], programs: RoutedPrograms, order: &mut TileOrder) -> Result<()> {
+        ensure_no_segments_program(dir)?;
+        for &capacity in capacities {
+            self.check_installed(dir, &programs.export(capacity), capacity, programs.slot_kernel(capacity), order)?;
+        }
+        Ok(())
+    }
+
     /// Check one installed export.
     pub fn check_installed(&self, dir: &Path, export: &str, capacity: u32, kernel: SlotKernel, order: &mut TileOrder)
         -> Result<Value> {

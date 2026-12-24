@@ -269,10 +269,10 @@ impl SlotClass {
     }
 
     /// The families with packages of this class (`FITQ_SLOT_CLASS_GEOMETRIES` of
-    /// `python/tools/lib/_fitq_aot.py`).
+    /// `python/tools/lib/_fitq_aot.py`). GLM-5.4's experts run in INT8 only, so it has none of class X.
     pub const fn families(self) -> &'static [&'static str] {
         match self {
-            Self::L | Self::M | Self::H => &["glm5_flash", "qwen4_moe", "nemochonk", "hy4_flash"],
+            Self::L | Self::M | Self::H => &["glm5_flash", "qwen4_moe", "nemochonk", "hy4_flash", "glm54"],
             Self::X => &["glm5_flash", "hy4_flash"],
         }
     }
@@ -440,7 +440,7 @@ mod tests {
         }
         // One name per class: X's INT8 decode menu would be H's.
         assert_eq!(SlotClass::ALL.map(SlotClass::menu).into_iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
-        for family in ["glm5_flash", "hy4_flash", "qwen4_moe", "nemochonk"] {
+        for family in ["glm5_flash", "hy4_flash", "glm54", "qwen4_moe", "nemochonk"] {
             assert!(SlotClass::H.check_family(family).is_ok());
             let checked = SlotClass::X.check_family(family);
             assert_eq!(checked.is_ok(), ["glm5_flash", "hy4_flash"].contains(&family), "{family}");
