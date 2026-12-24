@@ -21,6 +21,8 @@ pub struct RankHostBudget {
     pub dense_and_exact: usize,
     /// Host bytes for validating routed signs before initialization.
     pub routed_tail: usize,
+    /// Heap retained by the checked routed destination footprint.
+    pub routed_coverage: usize,
     /// Peak pinned scratch for routed signs, descriptors and tile transforms, in bytes.
     pub routed_pinned: usize,
 }
@@ -30,6 +32,19 @@ pub struct RankHostBudget {
 pub struct StartupPush<'v> {
     dense: DenseAdmission<'v>,
     budgets: [RankHostBudget; 2],
+}
+
+pub fn validate_qualification(topology: &Qwen4Fitq2Topology, draft: bool) -> Result<()> {
+    ensure!(
+        matches!(topology.mount_mode, MountMode::PushGroup),
+        "FITQ push qualification requires SparkNest"
+    );
+    ensure!(
+        topology.rtx_ranks == 2 && topology.has_spark_layers(),
+        "FITQ push qualification requires TP2 with active Sparks"
+    );
+    ensure!(!draft, "FITQ push does not yet deliver draft weights");
+    Ok(())
 }
 
 impl<'v> StartupPush<'v> {
@@ -53,15 +68,33 @@ impl<'v> StartupPush<'v> {
                 "FITQ RTX routed staging count differs from topology"
             );
             let refs = layers.iter().map(|(_, layer)| layer).collect::<Vec<_>>();
-            let (routed_tail, routed_pinned) = if refs.is_empty() {
-                (0, 0)
+            let (routed_tail, routed_pinned, routed_coverage) = if refs.is_empty() {
+                (0, 0, 0)
             } else {
                 let routed = RoutedPush::new(&refs, 0)?;
-                (routed.tail_bytes(), routed.pinned_bytes())
+                // The coordinator checks each set independently at offset zero.
+                // Rank numbering does not change the destination footprint.
+                use crate::shared::memory::weight_arena::ExpectedCoverage;
+                use cuteafd_loader_placement::push_load::{builder::Builder, namespace};
+                let snapshot = opened.view.snapshot();
+                let (root, _) = namespace(snapshot)?;
+                let extent = routed
+                    .device_bytes()
+                    .checked_add(routed.tail_bytes())
+                    .context("FITQ routed extent overflow")?;
+                let mut builder = Builder::new(&root, vec![u64::try_from(extent)?]);
+                routed.append(&mut builder, snapshot)?;
+                let coverage = ExpectedCoverage::from_plan(&builder.finish()?, 0)?;
+                (
+                    routed.tail_bytes(),
+                    routed.pinned_bytes(),
+                    coverage.heap_bytes(),
+                )
             };
             Ok(RankHostBudget {
                 dense_and_exact: bytes[rank],
                 routed_tail,
+                routed_coverage,
                 routed_pinned,
             })
         };
@@ -79,8 +112,14 @@ impl<'v> StartupPush<'v> {
         let bytes = self
             .budgets
             .iter()
-            .flat_map(|b| [ring, b.dense_and_exact, b.routed_tail, b.routed_pinned])
-            .try_fold(0usize, usize::checked_add)
+            // consume() completes dense/exact initialization and drops the
+            // ring before set.initialize() takes its routed pinned scratch.
+            .try_fold(0usize, |sum, b| {
+                let receive = ring.checked_add(b.dense_and_exact)?;
+                sum.checked_add(b.routed_coverage)?
+                    .checked_add(b.routed_tail)?
+                    .checked_add(receive.max(b.routed_pinned))
+            })
             .context("FITQ TP2 host staging overflow")?;
         Ok(u64::try_from(bytes)?)
     }
@@ -727,10 +766,13 @@ fn check_routed_binding(
         let startup = StartupPush::plan(&opened)?;
         let mut expected =
             startup.dense.concurrent_host_bytes()? + 2 * DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
-        for layers in &opened.staging.rtx_routed {
+        for (rank, layers) in opened.staging.rtx_routed.iter().enumerate() {
             let refs = layers.iter().map(|(_, layer)| layer).collect::<Vec<_>>();
             let routed = RoutedPush::new(&refs, 0)?;
-            expected += routed.tail_bytes() + routed.pinned_bytes();
+            let budget = startup.budgets[rank];
+            assert!(budget.routed_coverage > 0);
+            assert!(budget.routed_pinned < DEFAULT_SLOTS * DEFAULT_SLOT_BYTES);
+            expected += routed.tail_bytes() + budget.routed_coverage;
         }
         assert_eq!(startup.staging_bytes()?, expected as u64);
     }
@@ -740,6 +782,7 @@ fn check_routed_binding(
         let host = RankHostBudget {
             dense_and_exact: 0,
             routed_tail: push.tail_bytes(),
+            routed_coverage: 0,
             routed_pinned: push.pinned_bytes(),
         };
         rank_set(&opened, rank, plan, host)?;

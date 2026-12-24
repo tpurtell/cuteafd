@@ -464,6 +464,12 @@ pub enum CoordinatorExperts {
 }
 
 impl CoordinatorExperts {
+    /// All-Spark routing still joins both dense ranks, without expert owners.
+    pub(crate) fn fitq2_sets(sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; 2]>) -> Option<Self> {
+        (!sets.is_empty()).then(|| Self::Sets(sets.into_iter()
+            .map(|pair| Self::Fitq2(Box::new(pair))).collect()))
+    }
+
     fn validate_ranks(&self, gpus: usize) -> Result<()> {
         match self {
             Self::Sets(sets) => {

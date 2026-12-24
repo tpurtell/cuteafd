@@ -1067,9 +1067,8 @@ impl SparkAdmission {
             .context("unknown FITQ push family")?.id();
         // The ranks stage for both paths: INT8 decode needs the INT8 form beside a 16-bit prefill too.
         let prefill = self.selection.fitq_programs().context("missing FITQ Spark program policy")?.staging_policy();
-        let experts = CoordinatorExperts::Sets(sets.into_iter()
-            .map(|pair| CoordinatorExperts::Fitq2(Box::new(pair))).collect());
-        let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, 2, Some(experts))?;
+        let experts = CoordinatorExperts::fitq2_sets(sets);
+        let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, 2, experts)?;
         let mut core = [None, None];
         let mut exact = [None, None];
         let has_exact = packed.is_some();
@@ -1802,6 +1801,25 @@ pub fn load_while_admitting<T>(pending: Option<PendingSparkAdmission>,
 pub mod fitq2_fixture {
     use super::*;
     use std::path::Path;
+    /// Marks `root` a SparkNest namespace with every file a hosted shard, so a
+    /// populated Spark admission opens a push group.
+    pub fn mark_namespace(root: &Path) -> Result<()> {
+        let mark = |path: &Path, name: &std::ffi::CStr, value: &[u8]| -> Result<()> {
+            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+            // SAFETY: both strings are NUL-terminated and live across the call; the
+            // value pointer and length describe one live buffer.
+            let status = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+            ensure!(status == 0, "setxattr: {}", std::io::Error::last_os_error());
+            Ok(())
+        };
+        mark(root, c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
+        for entry in std::fs::read_dir(root)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "safetensors") { mark(&path, c"user.sparknest.hosts", b"coordinator")?; }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn write_spark_fitq2_package(
         root: &Path,
@@ -2507,24 +2525,7 @@ mod tests {
         check_reports(&plan)
     }
 
-    /// Marks `root` a SparkNest namespace with every file a hosted shard, so a
-    /// populated Spark admission opens a push group.
-    fn mark_namespace(root: &Path) -> Result<()> {
-        let mark = |path: &Path, name: &std::ffi::CStr, value: &[u8]| -> Result<()> {
-            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-            // SAFETY: both strings are NUL-terminated and live across the call; the
-            // value pointer and length describe one live buffer.
-            let status = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
-            ensure!(status == 0, "setxattr: {}", std::io::Error::last_os_error());
-            Ok(())
-        };
-        mark(root, c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
-        for entry in std::fs::read_dir(root)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "safetensors") { mark(&path, c"user.sparknest.hosts", b"coordinator")?; }
-        }
-        Ok(())
-    }
+    use super::fitq2_fixture::mark_namespace;
 
     /// Every Spark push format accepts coordinator ranks after its Spark prefix.
     #[test]

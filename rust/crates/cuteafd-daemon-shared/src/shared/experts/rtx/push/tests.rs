@@ -1535,3 +1535,9 @@ fn selected_view_group_rejects_cross_mode_expert_catalog() -> Result<()> {
 fn fixture_credentials(rank: usize) -> Result<Credentials> {
     Ok(Credentials { group: 7, token: 11, rank: u32::try_from(rank)? })
 }
+
+#[test]
+fn fitq2_all_spark_routing_omits_coordinator_expert_sets() {
+    assert!(CoordinatorExperts::fitq2_sets(Vec::new()).is_none());
+    assert!(CoordinatorExperts::Sets(Vec::new()).validate_ranks(2).is_err());
+}

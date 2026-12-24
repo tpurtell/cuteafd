@@ -3423,6 +3423,29 @@ pub(super) mod tests {
                 "{label}: pinned logits overrun must fail"
             );
 
+            if *expected_rtx == 2 && *expected_sparks > 0 {
+                use super::super::fitq2_weights::dense_push::{StartupPush, validate_qualification};
+                assert!(validate_qualification(&live.topology, false).is_err());
+                crate::shared::placement::fitq2_fixture::mark_namespace(snap_dir.path())?;
+                let pushed = prepare_fitq2_execution_gate(
+                    &args, &cfg, live.view.clone(), MountMode::PushGroup, &[188, 188],
+                )?;
+                assert_eq!(pushed.topology.onboard_layers, 0);
+                validate_qualification(&pushed.topology, false)?;
+                assert!(validate_qualification(&pushed.topology, true).is_err());
+                let push = StartupPush::plan(&pushed)?;
+                let assess = |available| assess_fitq2_host(
+                    &args, &cfg, &checkpoint, &pushed, pool_tokens, max_context,
+                    HostMemory { total: ample_host.total, available }, None, Some(&push),
+                );
+                let host = assess(ample_host.available)?;
+                assert_eq!(host.load_staging_peak_bytes, push.staging_bytes()?);
+                let exact = ample_host.reserve() + host.peak_required_bytes;
+                assess(exact)?;
+                let err = assess(exact - 1).unwrap_err();
+                assert!(format!("{err:#}").contains("coordinator host admission refused launch"));
+            }
+
             // Host budget boundary: reserve + peak succeeds; reserve + peak - 1 fails closed!
             let reserve_bytes = ample_host.reserve();
             let exact_avail = reserve_bytes + admitted.peak_required_bytes;

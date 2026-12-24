@@ -3113,6 +3113,9 @@ impl Opened {
             args, &self.cfg, &fitq2.view, mount_mode, draft,
         )?;
         let topology = topology.with_decode(&catalog, fitq2.topology.decode)?;
+        if QUALIFY_TP2_PUSH {
+            fitq2_weights::dense_push::validate_qualification(&topology, draft.is_some() || args.draft.is_some())?;
+        }
         let mut device_ids = vec![args.device];
         if let Some(peer) = args.split_device {
             device_ids.push(peer);
@@ -3442,8 +3445,6 @@ impl Opened {
         // Private hardware qualification only. Keep public startup unchanged
         // until transport parity and measured host peaks are verified (#1224).
         let startup_push = if QUALIFY_TP2_PUSH {
-            ensure!(matches!(mount_mode, MountMode::PushGroup), "FITQ push qualification requires SparkNest");
-            ensure!(host_draft.is_none(), "FITQ push does not yet deliver draft weights");
             Some(fitq2_weights::dense_push::StartupPush::plan(&live_fitq2)?)
         } else {
             None
@@ -3642,6 +3643,8 @@ impl Opened {
         tracing::info!(
             layers = self.cfg.layers,
             elapsed_ms = started.elapsed().as_millis() as u64,
+            push = QUALIFY_TP2_PUSH,
+            admitted_host_staging_bytes = admitted_host.load_staging_peak_bytes,
             dense_peak_bytes = mounted.dense_peak_transient_bytes,
             exact_peak_bytes = mounted.exact_peak_transient_bytes,
             "Qwen4 MoE native FITQ 2.0 dense core and exact weights resident"
