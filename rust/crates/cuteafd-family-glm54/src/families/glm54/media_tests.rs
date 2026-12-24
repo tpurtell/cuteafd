@@ -28,7 +28,7 @@ use cuteafd_engine::{
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_glm54::families::glm54::{testing, window::PAGE_ROWS, GlmLoopConfig, LayerPlan, WindowPages};
-use cuteafd_loader_io::media::{rope::{ImageSpan, RopePositions}, EncoderId, ImageGrid, PreparedImage, PreprocessId};
+use cuteafd_loader_io::media::{rope::{ImageSpan, RopePositions}, EncoderId, ImageFamily, ImageGrid, PreparedImage, PreprocessId, ProcessorConfig};
 use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
 use cuteafd_loader_plan::plan::MediaMode;
 use std::{collections::{BTreeMap, HashMap}, ops::Range, sync::Arc};
@@ -400,7 +400,14 @@ fn fill_tower(dir: &std::path::Path) -> Result<()> {
 fn the_tower_starts_as_planned() -> Result<()> {
     let deployment = Deployment::new(1, MediaMode::Rtx(None))?;
     fill_tower(&deployment.model())?;
+    // The file of the official checkpoint. The package's writer has only the tensors.
+    std::fs::write(deployment.model().join("processor_config.json"), include_str!("../../../../cuteafd-loader-glm54/tests/a546af7b-processor_config.json"))?;
     let view = CheckpointView::select(&deployment.model(), CoreView::Original)?;
+    // What the start reads from the package, before a card is needed.
+    let processor = ProcessorConfig::from_snapshot(view.snapshot(), ImageFamily::Glm54)?;
+    ensure!(processor.max_image_tokens == 8000);
+    crate::shared::vision::TowerSpec::from_snapshot(view.snapshot(), processor.max_image_tokens)?;
+    Glm54Images::from_config(&view.config()?, 154880)?;
     let path = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
     // SAFETY: a library of our own build.
     let library = unsafe { NativeLibrary::load(&path)? };
