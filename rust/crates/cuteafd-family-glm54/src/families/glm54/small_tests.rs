@@ -384,7 +384,7 @@ impl Model<'_> {
         ensure!(run.logits == plain.logits, "other logits");
         // The same with the positions of text, to know that a mistake would show.
         let mistaken = go_on(&Prompt { tokens: prompt.tokens.clone(), rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(),
-            features: prompt.media.features.clone() }, unit: prompt.unit, snapshots: Vec::new() })?;
+            features: prompt.media.features.clone(), ..Default::default() }, unit: prompt.unit, snapshots: Vec::new() })?;
         ensure!(rehearsal() || mistaken.logits != plain.logits, "the positions change nothing");
         Ok(())
     }
