@@ -569,6 +569,22 @@ def opt_in_jobs(scope="all"):
                    ["--tp", "1,2", "--census-profile"]))
     result.append(("nemochonk-dense-trellis", "export_b12x_dsv4_aot.py",
                    ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "nemochonk"]))
+    result.append(("glm54", "export_b12x_dsv4_aot.py",
+                   ["--geometry", "glm54,glm54_tp2", "--decode-rows", "64", "--prefill-rows", "4096",
+                    "--max-context", "1048576", "--context-split", "on", "--live-rows", "glm54"]))
+    result.append(("glm54-dense-trellis", "export_b12x_dsv4_aot.py",
+                   ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "glm54",
+                    "--fitq-a8-decode", "--fitq-a8-decode-families", "glm54"]))
+    result.append(("vision-tower-glm54", "export_b12x_vision_aot.py",
+                   ["--capability", "120", "--group", "tower", "--tower", "glm54"]))
+    # GLM-5.4's experts have GLM 5.3's shapes: slot class M holds the 3-bit package, H the 4-bit one.
+    slots = load_file("comparison_fitq", ROOT / "python/tools/lib/_fitq_aot.py").FITQ_SLOT_CLASSES
+    for name in ("M", "H"):
+        args = ["--geometry", "glm", "--capacities", EXL3_CAPACITIES,
+                "--bits", ",".join(map(str, slots[name])), "--codebook", "fitq"]
+        result.append((f"exl3-glm54-{name}", "package_exl3_aot.py", args))
+        result.append((f"exl3-glm54-{name}-spark", "package_exl3_aot.py",
+                       [*args, "--role", "spark", "--source-package-layouts"]))
     return result
 
 
