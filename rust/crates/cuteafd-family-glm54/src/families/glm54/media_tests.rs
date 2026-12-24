@@ -288,6 +288,43 @@ fn conversation_runs(images: impl Media) -> Result<()> {
 #[test]
 fn a_conversation_with_two_images_reads_the_rows_of_the_reference() { conversation_runs(images()).unwrap(); }
 
+/// The next request of a conversation has one image more than the text that is cached. It goes on behind the first request, only
+/// the new image goes through the tower, and the positions count both images.
+fn one_image_more(images: impl Media) -> Result<()> {
+    let (pictures, tokens) = conversation();
+    // Up to the text in front of the second image, whose placeholder is not expanded yet.
+    let first = &tokens[..100 + 3 + 43];
+    let mut server = Server::new(images);
+    let cold = server.serve(&pictures[..1], first.to_vec(), &[])?;
+    check(&cold, &pictures[..1], first).context("one image")?;
+    let end = cold.tokens.len();
+    ensure!(end == SECOND.start - 1 && cold.captured == [true]);
+    let next = server.serve(&pictures, tokens.clone(), &[])?;
+    check(&next, &pictures, &tokens).context("one image more")?;
+    ensure!((next.resume, next.encoded) == (end, 1), "went on at {} with {} images", next.resume, next.encoded);
+    Ok(())
+}
+
+#[test]
+fn a_later_request_may_have_one_image_more_than_the_cache() { one_image_more(images()).unwrap(); }
+
+/// Every request gets the positions of the first one.
+struct FirstPositions(Glm54Images, std::cell::RefCell<Option<RopePositions>>);
+impl Media for FirstPositions {
+    fn prepare(&self, job: NativeRequest, tokens: Vec<u32>, context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> { self.0.prepare(job, tokens, context) }
+    fn rope(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<RopePositions> {
+        let now = self.0.rope(tokens, job, media)?;
+        Ok(self.1.borrow_mut().get_or_insert(now).clone())
+    }
+}
+
+#[test]
+fn positions_of_the_first_request_are_noticed_in_the_next() {
+    let error = format!("{:#}", one_image_more(FirstPositions(images(), None.into())).unwrap_err());
+    // The first column of the second image is still right.
+    assert!(error.contains("one image more: row 192 is at"), "{error}");
+}
+
 /// A client that leaves while an image is read: the next request reads all of that image again.
 #[test]
 fn a_request_that_stopped_inside_an_image_starts_before_it() {
