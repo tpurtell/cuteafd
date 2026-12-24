@@ -902,12 +902,17 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
     )
     .is_err());
 
-    // Offline (manifest=None) decode policy: FITQ2-K6 auto selects Int8 up to 128 rows
-    // (falling back cleanly to Exact above 128); explicit exact forces Exact; explicit int8 /
-    // core:int8 select Int8 up to 128 and fail closed above 128; BF16 stays Exact with no
-    // planner decision and refuses explicit int8.
+    // Offline (manifest=None) decode policy: FITQ2-K6 auto prices Int8 up to 128 rows without
+    // publishing a resolved Decision (so manifest-less plans never rewrite auto -> explicit int8
+    // for launchers), and falls back cleanly to Exact with a reason above 128; explicit exact
+    // forces Exact; explicit int8 / core:int8 select Int8 with a Decision up to 128 and fail
+    // closed above 128; BF16 stays Exact with no planner decision and refuses explicit int8.
     assert_eq!(
         fitq_decode_decision(&ck.source, fitq_decode::Request::AUTO, 64)?,
+        (fitq_decode::Policy::Int8, None)
+    );
+    assert_eq!(
+        fitq_decode_decision(&ck.source, fitq_decode::Request::INT8, 64)?,
         (
             fitq_decode::Policy::Int8,
             Some(fitq_decode::Decision {
@@ -2680,6 +2685,259 @@ fn stage_b_attention_and_bms_workspace_admission_matches_tp1_tp2_and_zero_other_
             err_text.contains("_a8_decode_live") && err_text.contains("DECODE_GRAPH_BUCKETS=off"),
             "world={world} explicit on error must name missing program and DECODE_GRAPH_BUCKETS=off: {err_text}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn default_installed_manifest_drives_exl3_decode_auto_when_workspace_manifest_is_none() -> Result<()> {
+    use crate::plan::admission::{
+        dense_scratch_layout, resolve_manifest_path, with_default_manifest_for_tests,
+    };
+    use cuteafd_loader_placement::{
+        plan::{
+            fitq_decode::{Decode, Policy as DecodePolicy, Request as DecodeRequest},
+            fitq_prefill::Policy as PrefillPolicy,
+        },
+        serving_capacity::decode_graph_buckets::BucketsMode,
+    };
+    use cuteafd_loader_plan::plan::testing::{BudgetedPlanInput, SimCluster};
+
+    let dir = tempfile::tempdir()?;
+    fixture(dir.path())?;
+    let ck = Checkpoint::open(dir.path())?;
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+
+    let complete_path = dir.path().join("installed_complete.json");
+    let no_int8_path = dir.path().join("installed_no_int8.json");
+    let partial_exact_path = dir.path().join("installed_partial_exact.json");
+    let partial_live_path = dir.path().join("installed_partial_live.json");
+    let absent_path = dir.path().join("absent_PROGRAMS.json");
+
+    let complete = glimmer_manifest_with_a8_decode_live(true, true, true, 1, true);
+    let no_int8 = glimmer_manifest_with_a8_decode_live(true, false, false, 1, true);
+    let mut partial_exact = complete.clone();
+    for p in partial_exact["families"]["dense_trellis_k6"]["row_policies"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if p["shape"] == "glimmer_q" || p["shape"] == "glimmer_q_tp2" {
+            p.as_object_mut()
+                .unwrap()
+                .retain(|k, _| !k.starts_with("a8_decode"));
+        }
+    }
+    let mut partial_live = complete.clone();
+    partial_live["programs"].as_array_mut().unwrap().retain(|p| {
+        !matches!(
+            p["name"].as_str(),
+            Some("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live")
+                | Some("dense_trellis_k6_trellis_glimmer_q_tp2_fitq_q4k6_a8_decode_live")
+        )
+    });
+
+    std::fs::write(&complete_path, serde_json::to_vec(&complete)?)?;
+    std::fs::write(&no_int8_path, serde_json::to_vec(&no_int8)?)?;
+    std::fs::write(&partial_exact_path, serde_json::to_vec(&partial_exact)?)?;
+    std::fs::write(&partial_live_path, serde_json::to_vec(&partial_live)?)?;
+
+    // resolve_manifest_path precedence: explicit always wins; absent default yields None.
+    assert_eq!(
+        resolve_manifest_path(Some(&no_int8_path), &complete_path),
+        Some(no_int8_path.as_path())
+    );
+    assert_eq!(
+        resolve_manifest_path(None, &complete_path),
+        Some(complete_path.as_path())
+    );
+    assert_eq!(resolve_manifest_path(None, &absent_path), None);
+
+    let fitq_bytes = |report: &cuteafd_loader_plan::plan::PlanReport| -> u64 {
+        report.memory_layout.as_ref().unwrap().devices[0]
+            .items
+            .iter()
+            .filter(|i| i.group == "FITQ projection")
+            .map(|i| i.bytes)
+            .sum()
+    };
+
+    for world in [1usize, 2] {
+        let weights = ck.weights(0, world)?;
+        let expected_int8 = dense_scratch_layout(
+            &weights.dense,
+            64,
+            4096,
+            PrefillPolicy::Int8,
+            DecodePolicy::Int8,
+            Some(&complete),
+        )?
+        .unwrap()
+        .bytes()? as u64;
+        let expected_exact = dense_scratch_layout(
+            &weights.dense,
+            64,
+            4096,
+            PrefillPolicy::Int8,
+            DecodePolicy::Exact,
+            Some(&no_int8),
+        )?
+        .unwrap()
+        .bytes()? as u64;
+        let expected_shape = if world == 1 { "glimmer_q" } else { "glimmer_q_tp2" };
+
+        let plan_no_workspace_manifest = |decode: DecodeRequest, buckets: BucketsMode| {
+            let mut opts = SimCluster::zero_spark(world).plan_options();
+            opts.decode_rows = Some(64);
+            opts.fitq_decode = decode;
+            let lay = opts.layout.as_mut().unwrap();
+            lay.workspace_manifest = None;
+            lay.fitq_decode = decode;
+            lay.decode_graph_buckets = buckets;
+            input.plan(&opts)
+        };
+
+        // 1. Complete image manifest + workspace_manifest=None -> auto selects Int8 and publishes Decision.
+        with_default_manifest_for_tests(&complete_path, || -> Result<()> {
+            let report = plan_no_workspace_manifest(DecodeRequest::AUTO, BucketsMode::Auto)?;
+            assert!(report.executable(), "world={world}: {:?}", report.hints);
+            assert_eq!(fitq_bytes(&report), expected_int8, "world={world}");
+            assert_eq!(
+                report.exl3_decode,
+                Some(cuteafd_loader_placement::plan::fitq_decode::Decision {
+                    decode: Decode {
+                        core: DecodePolicy::Int8,
+                        routed: DecodePolicy::Int8,
+                    },
+                    why_exact: None,
+                }),
+                "world={world}"
+            );
+            assert_eq!(
+                report
+                    .fitq2
+                    .as_ref()
+                    .unwrap()
+                    .resident_accounting
+                    .as_ref()
+                    .unwrap()
+                    .other_bytes,
+                0
+            );
+            Ok(())
+        })?;
+
+        // 2. INT8-less image manifest + workspace_manifest=None -> auto falls back to Exact with why_exact,
+        //    so run-family.sh passes CUTEAFD_EXL3_DECODE=exact instead of refusing; explicit int8 still refuses.
+        with_default_manifest_for_tests(&no_int8_path, || -> Result<()> {
+            let report = plan_no_workspace_manifest(DecodeRequest::AUTO, BucketsMode::Auto)?;
+            assert!(report.executable(), "world={world}: {:?}", report.hints);
+            assert_eq!(fitq_bytes(&report), expected_exact, "world={world}");
+            let decision = report
+                .exl3_decode
+                .as_ref()
+                .expect("INT8-less image manifest must publish exact decision with reason");
+            assert_eq!(decision.decode, Decode::EXACT, "world={world}");
+            assert!(
+                decision
+                    .why_exact
+                    .as_deref()
+                    .is_some_and(|w| w.contains("no FITQ INT8 decode programs")),
+                "world={world}: {:?}",
+                decision.why_exact
+            );
+            assert!(
+                !plan_no_workspace_manifest(DecodeRequest::INT8, BucketsMode::Auto)?.executable(),
+                "world={world}: explicit int8 must refuse INT8-less image manifest"
+            );
+            Ok(())
+        })?;
+
+        // 3. Partial exact image manifest + workspace_manifest=None -> auto refuses fail-closed naming the
+        //    missing program; explicit exact still admits cleanly.
+        with_default_manifest_for_tests(&partial_exact_path, || -> Result<()> {
+            let refused = plan_no_workspace_manifest(DecodeRequest::AUTO, BucketsMode::Auto)?;
+            assert!(!refused.executable(), "world={world}: partial exact image manifest must fail closed");
+            let err_text = format!("{:?} {:?}", refused.config_error, refused.hints);
+            let want = format!("trellis_{expected_shape}_fitq_q4k6_a8_decode");
+            assert!(err_text.contains(&want), "world={world}: expected {want} in {err_text}");
+
+            let exact = plan_no_workspace_manifest(DecodeRequest::EXACT, BucketsMode::Auto)?;
+            assert!(exact.executable(), "world={world}: exact must admit on partial image manifest");
+            assert_eq!(exact.exl3_decode.as_ref().map(|d| d.decode), Some(Decode::EXACT));
+            Ok(())
+        })?;
+
+        // 4. Partial live image manifest + workspace_manifest=None -> auto refuses fail-closed
+        //    under both buckets=auto and buckets=on, naming the missing *_a8_decode_live twin.
+        with_default_manifest_for_tests(&partial_live_path, || -> Result<()> {
+            let want = format!("trellis_{expected_shape}_fitq_q4k6_a8_decode_live");
+            for buckets in [BucketsMode::Auto, BucketsMode::On] {
+                let refused = plan_no_workspace_manifest(DecodeRequest::AUTO, buckets)?;
+                assert!(
+                    !refused.executable(),
+                    "world={world} buckets={buckets:?}: partial live image manifest must fail closed"
+                );
+                let err_text = format!("{:?} {:?}", refused.config_error, refused.hints);
+                assert!(
+                    err_text.contains(&want),
+                    "world={world} buckets={buckets:?}: expected {want} in {err_text}"
+                );
+            }
+            Ok(())
+        })?;
+
+        // 4b. Explicit workspace_manifest always overrides the default installed image manifest.
+        with_default_manifest_for_tests(&complete_path, || -> Result<()> {
+            let mut opts = SimCluster::zero_spark(world).plan_options();
+            opts.decode_rows = Some(64);
+            opts.fitq_decode = DecodeRequest::AUTO;
+            let lay = opts.layout.as_mut().unwrap();
+            lay.workspace_manifest = Some(no_int8_path.clone());
+            lay.fitq_decode = DecodeRequest::AUTO;
+            let report = input.plan(&opts)?;
+            assert!(report.executable(), "world={world}: {:?}", report.hints);
+            assert_eq!(fitq_bytes(&report), expected_exact, "world={world}");
+            assert_eq!(
+                report.exl3_decode.as_ref().map(|d| d.decode),
+                Some(Decode::EXACT),
+                "world={world}: explicit workspace_manifest must override default installed manifest"
+            );
+            Ok(())
+        })?;
+
+        // 5. No manifest anywhere (workspace_manifest=None and default installed manifest absent) ->
+        //    offline forecast sizes default SM120 INT8 scratch cleanly, AND leaves report.exl3_decode=None
+        //    for auto so launchers never rewrite auto -> explicit int8 without inspecting a manifest.
+        //    Explicit exact and int8 still publish their Decision.
+        with_default_manifest_for_tests(&absent_path, || -> Result<()> {
+            let auto_report = plan_no_workspace_manifest(DecodeRequest::AUTO, BucketsMode::Auto)?;
+            assert!(auto_report.executable(), "world={world}: {:?}", auto_report.hints);
+            assert_eq!(fitq_bytes(&auto_report), expected_int8, "world={world}");
+            assert_eq!(
+                auto_report.exl3_decode, None,
+                "world={world}: manifest-less auto plan must not publish an unverified exl3_decode override"
+            );
+
+            let exact_report = plan_no_workspace_manifest(DecodeRequest::EXACT, BucketsMode::Auto)?;
+            assert!(exact_report.executable(), "world={world}: {:?}", exact_report.hints);
+            assert_eq!(fitq_bytes(&exact_report), expected_exact, "world={world}");
+            assert_eq!(
+                exact_report.exl3_decode.as_ref().map(|d| d.decode),
+                Some(Decode::EXACT)
+            );
+
+            let int8_report = plan_no_workspace_manifest(DecodeRequest::INT8, BucketsMode::Auto)?;
+            assert!(int8_report.executable(), "world={world}: {:?}", int8_report.hints);
+            assert_eq!(fitq_bytes(&int8_report), expected_int8, "world={world}");
+            assert_eq!(
+                int8_report.exl3_decode.as_ref().map(|d| d.decode),
+                Some(Decode {
+                    core: DecodePolicy::Int8,
+                    routed: DecodePolicy::Int8,
+                })
+            );
+            Ok(())
+        })?;
     }
     Ok(())
 }

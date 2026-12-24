@@ -25,6 +25,53 @@ use cuteafd_loader_plan::plan::{
     ExpertPlacement, MediaMode, PlanInput, PlanReport, SolvedPhaseLedger,
 };
 
+/// Default installed coordinator program manifest inspected when `opts.workspace_manifest`
+/// is `None` (matches `serve-muse-glimmer --manifest` and `run-family.sh` container layouts).
+pub const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
+
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static DEFAULT_MANIFEST_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `path` as the fallback installed manifest path inspected when
+/// `LayoutOptions::workspace_manifest` is `None` (thread-local, test-only).
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_default_manifest_for_tests<R>(
+    path: &std::path::Path,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<std::path::PathBuf>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEFAULT_MANIFEST_OVERRIDE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous =
+        DEFAULT_MANIFEST_OVERRIDE.with(|slot| slot.borrow_mut().replace(path.to_path_buf()));
+    let _reset = Reset(previous);
+    f()
+}
+
+fn default_installed_manifest_path() -> std::path::PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(path) = DEFAULT_MANIFEST_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return path;
+    }
+    std::path::PathBuf::from(INSTALLED_MANIFEST)
+}
+
+/// Select the program manifest path for planning: an explicit `workspace_manifest` always wins
+/// (failing closed if unreadable), otherwise use `default_manifest` (normally
+/// [`INSTALLED_MANIFEST`]) when it exists on disk.
+pub fn resolve_manifest_path<'a>(
+    explicit: Option<&'a std::path::Path>,
+    default_manifest: &'a std::path::Path,
+) -> Option<&'a std::path::Path> {
+    explicit.or_else(|| default_manifest.is_file().then_some(default_manifest))
+}
+
 /// Compiled row capacity of exported `trellis_glimmer_*_fitq_q4k6_a8` kernels.
 pub const FITQ_A8_COMPILED_ROWS: usize = 4096;
 
@@ -957,9 +1004,11 @@ fn glimmer_resolved_decode(
 }
 
 /// Resolve Muse-Glimmer's dense FITQ2-K6 decode policy and planner decision from `EXL3_DECODE`
-/// without a manifest (offline planning / `--check-headers`). On FITQ2-K6, `auto` selects
-/// `Policy::Int8` for `DECODE_ROWS <= 128` (and falls back cleanly to `Policy::Exact` above 128);
-/// BF16 checkpoints stay `Policy::Exact` with `decision = None` and refuse explicit `int8`.
+/// without a manifest (offline planning / `--check-headers`). On FITQ2-K6, `auto` prices
+/// `Policy::Int8` for `DECODE_ROWS <= 128` with `decision = None` (so manifest-less plans never
+/// rewrite `auto` to explicit `int8`), and falls back cleanly to `Policy::Exact` with a reason
+/// above 128; BF16 checkpoints stay `Policy::Exact` with `decision = None` and refuse explicit
+/// `int8`.
 pub fn fitq_decode_decision(
     source: &Checkpoint,
     request: fitq_decode::Request,
@@ -985,11 +1034,15 @@ pub fn fitq_decode_policy(
 /// - On FITQ2-K6 checkpoints:
 ///   - `exact` / `core:exact` forces `Policy::Exact` cleanly (oracle/fallback).
 ///   - `auto` / `core:auto` selects `Policy::Int8` when all required Glimmer INT8 decode programs
-///     are present (or offline when `manifest` is `None`) and `DECODE_ROWS` is in `1..=128`;
-///     cleanly falls back to `Policy::Exact` with an explicit `why_exact` reason when **none** of
-///     Glimmer's required INT8 decode programs are installed (e.g., pre-`#1221` builds or non-INT8
-///     placement inputs) or `DECODE_ROWS > 128`; and **refuses fail-closed** naming the missing
-///     program(s) when only **some** INT8 decode programs are present or any entry is malformed.
+///     are present in `manifest` and `DECODE_ROWS` is in `1..=128`; cleanly falls back to
+///     `Policy::Exact` with an explicit `why_exact` reason when **none** of Glimmer's required
+///     INT8 decode programs are installed (e.g., pre-`#1221` builds or non-INT8 placement inputs)
+///     or `DECODE_ROWS > 128`; and **refuses fail-closed** naming the missing program(s) when only
+///     **some** INT8 decode programs are present or any entry is malformed.
+///   - When `manifest` is `None` (no explicit `--workspace-manifest` and no installed image
+///     manifest on disk), offline planning prices default SM120 `Policy::Int8` scratch for
+///     `DECODE_ROWS <= 128`, but returns `decision = None` for `auto` core requests so launchers
+///     never rewrite `EXL3_DECODE=auto` to explicit `int8` without having verified a manifest.
 ///   - Explicit `int8` / `core:int8` requires all Glimmer INT8 decode programs and `DECODE_ROWS`
 ///     in `1..=128`, refusing fail-closed if any or all are missing.
 pub fn fitq_decode_decision_with_manifest(
@@ -1044,35 +1097,40 @@ pub fn fitq_decode_decision_with_manifest(
             fitq_decode::STRIPED_MAX_ROWS
         );
     }
-    let availability = match (manifest, dense) {
+    match (manifest, dense) {
         (Some(manifest), Some(dense)) if !dense.is_empty() => {
-            inspect_dense_a8_decode_manifest(manifest, dense, decode_rows as usize)?
+            match inspect_dense_a8_decode_manifest(manifest, dense, decode_rows as usize)? {
+                A8DecodeAvailability::Complete => Ok((
+                    fitq_decode::Policy::Int8,
+                    Some(fitq_decode::Decision {
+                        decode: glimmer_resolved_decode(request, fitq_decode::Policy::Int8),
+                        why_exact: None,
+                    }),
+                )),
+                A8DecodeAvailability::Absent if is_auto => Ok((
+                    fitq_decode::Policy::Exact,
+                    Some(fitq_decode::Decision {
+                        decode: fitq_decode::Decode::EXACT,
+                        why_exact: Some(
+                            "the package has no FITQ INT8 decode programs for Muse-Glimmer \
+                             (rebuild with CUTEAFD_FITQ_A8_DECODE including glimmer)"
+                                .to_owned(),
+                        ),
+                    }),
+                )),
+                A8DecodeAvailability::Absent => anyhow::bail!(
+                    "int8 decode: the package has no FITQ A8 decode programs for Muse-Glimmer; \
+                     rebuild with CUTEAFD_FITQ_A8_DECODE including glimmer or set EXL3_DECODE=exact"
+                ),
+            }
         }
-        _ => A8DecodeAvailability::Complete,
-    };
-    match availability {
-        A8DecodeAvailability::Complete => Ok((
+        _ => Ok((
             fitq_decode::Policy::Int8,
-            Some(fitq_decode::Decision {
+            (!is_auto).then(|| fitq_decode::Decision {
                 decode: glimmer_resolved_decode(request, fitq_decode::Policy::Int8),
                 why_exact: None,
             }),
         )),
-        A8DecodeAvailability::Absent if is_auto => Ok((
-            fitq_decode::Policy::Exact,
-            Some(fitq_decode::Decision {
-                decode: fitq_decode::Decode::EXACT,
-                why_exact: Some(
-                    "the package has no FITQ INT8 decode programs for Muse-Glimmer \
-                     (rebuild with CUTEAFD_FITQ_A8_DECODE including glimmer)"
-                        .to_owned(),
-                ),
-            }),
-        )),
-        A8DecodeAvailability::Absent => anyhow::bail!(
-            "int8 decode: the package has no FITQ A8 decode programs for Muse-Glimmer; \
-             rebuild with CUTEAFD_FITQ_A8_DECODE including glimmer or set EXL3_DECODE=exact"
-        ),
     }
 }
 
@@ -1477,9 +1535,8 @@ pub fn solve_with_sms(
         slots <= rows,
         "Glimmer needs at least one decode row per active sequence"
     );
-    let manifest_json = opts
-        .workspace_manifest
-        .as_deref()
+    let default_manifest = default_installed_manifest_path();
+    let manifest_json = resolve_manifest_path(opts.workspace_manifest.as_deref(), &default_manifest)
         .map(|path| -> Result<serde_json::Value> {
             let bytes = std::fs::read(path).with_context(|| {
                 format!("read Glimmer workspace manifest {}", path.display())
