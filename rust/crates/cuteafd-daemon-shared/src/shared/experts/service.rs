@@ -9,6 +9,7 @@ pub(super) mod routes;
 mod exlr8;
 mod pmul1x;
 pub mod push;
+mod push_fitq2;
 mod push_fp8;
 mod push_native;
 mod push_exlr8;
@@ -2868,7 +2869,7 @@ mod fitq2_service_tests {
     };
     use cuteafd_transport::worker_selection::{ModelAdmission, WorkerIdentity, WorkerSelection};
 
-    fn test_service_config(
+    pub(super) fn test_service_config(
         snapshot: PathBuf,
         library: PathBuf,
         exl3_aot_dir: Option<PathBuf>,
