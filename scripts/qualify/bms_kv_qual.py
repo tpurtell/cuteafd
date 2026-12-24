@@ -1935,47 +1935,52 @@ def _build_g8_refusal_checks(
     )
 
     # 6. BMS decode-graph refusal (e.g. GLM-5.4 #1206: DECODE_GRAPHS=on refused with i4m / i4m:i8).
+    selected_bms = list(dict.fromkeys(bms_formats or (primary_bms,)))
     if spec.bms_require_decode_graphs_off:
-        graphs_cmd = [*base_runtime, "--set", f"{spec.kv_key}={primary_bms}"]
-        if spec.bms_max_prefill_waves is not None:
-            graphs_cmd += ["--set", f"PREFILL_WAVES={spec.bms_max_prefill_waves}"]
-        graphs_cmd += ["--set", "DECODE_GRAPHS=on"]
-        checks.append(
-            FailClosedCheckSpec(
-                case_id="refuse_decode_graphs_on_with_bms",
-                description=f"DECODE_GRAPHS=on with {spec.kv_key}={primary_bms} fails closed on {spec.family}",
-                command=graphs_cmd,
-                env=env_runtime,
-                expected_error_patterns=[
-                    pat.format(bms_format=primary_bms) for pat in spec.bms_decode_graphs_refusal_patterns
-                ],
-                live_launch=live_fail_closed,
+        for bms_fmt in selected_bms:
+            safe_id = bms_fmt.replace(":", "_")
+            graphs_cmd = [*base_runtime, "--set", f"{spec.kv_key}={bms_fmt}"]
+            if spec.bms_max_prefill_waves is not None:
+                graphs_cmd += ["--set", f"PREFILL_WAVES={spec.bms_max_prefill_waves}"]
+            graphs_cmd += ["--set", "DECODE_GRAPHS=on"]
+            checks.append(
+                FailClosedCheckSpec(
+                    case_id=f"refuse_decode_graphs_on_with_bms_{safe_id}",
+                    description=f"DECODE_GRAPHS=on with {spec.kv_key}={bms_fmt} fails closed on {spec.family}",
+                    command=graphs_cmd,
+                    env=env_runtime,
+                    expected_error_patterns=[
+                        pat.format(bms_format=bms_fmt) for pat in spec.bms_decode_graphs_refusal_patterns
+                    ],
+                    live_launch=live_fail_closed,
+                )
             )
-        )
 
     # 7. BMS multi-wave prefill refusal (e.g. GLM-5.4 #1252: PREFILL_WAVES>1 refused with i4m / i4m:i8).
     if spec.bms_max_prefill_waves is not None:
         bad_waves = spec.bms_max_prefill_waves + 1
-        waves_cmd = [*base_runtime, "--set", f"{spec.kv_key}={primary_bms}"]
-        if spec.bms_require_decode_graphs_off:
-            waves_cmd += ["--set", "DECODE_GRAPHS=off"]
-        waves_cmd += ["--set", f"PREFILL_WAVES={bad_waves}"]
-        checks.append(
-            FailClosedCheckSpec(
-                case_id="refuse_multi_wave_prefill_with_bms",
-                description=(
-                    f"PREFILL_WAVES={bad_waves} with {spec.kv_key}={primary_bms} fails closed on "
-                    f"{spec.family} (#1252)"
-                ),
-                command=waves_cmd,
-                env=env_runtime,
-                expected_error_patterns=[
-                    pat.format(bms_format=primary_bms, waves=bad_waves)
-                    for pat in spec.bms_prefill_waves_refusal_patterns
-                ],
-                live_launch=live_fail_closed,
+        for bms_fmt in selected_bms:
+            safe_id = bms_fmt.replace(":", "_")
+            waves_cmd = [*base_runtime, "--set", f"{spec.kv_key}={bms_fmt}"]
+            if spec.bms_require_decode_graphs_off:
+                waves_cmd += ["--set", "DECODE_GRAPHS=off"]
+            waves_cmd += ["--set", f"PREFILL_WAVES={bad_waves}"]
+            checks.append(
+                FailClosedCheckSpec(
+                    case_id=f"refuse_multi_wave_prefill_with_bms_{safe_id}",
+                    description=(
+                        f"PREFILL_WAVES={bad_waves} with {spec.kv_key}={bms_fmt} fails closed on "
+                        f"{spec.family} (#1252)"
+                    ),
+                    command=waves_cmd,
+                    env=env_runtime,
+                    expected_error_patterns=[
+                        pat.format(bms_format=bms_fmt, waves=bad_waves)
+                        for pat in spec.bms_prefill_waves_refusal_patterns
+                    ],
+                    live_launch=live_fail_closed,
+                )
             )
-        )
 
     return checks
 

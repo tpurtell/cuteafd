@@ -5944,26 +5944,30 @@ def test_glm54_cli_dry_run_and_launch_wiring(
         assert f"SPECULATOR={arm['speculator']}" in sets
         assert arm["launch_env"]["CUTEAFD_BENCH_NONCE_SEED"] == "glm54-dry-1273-g8-p0"
 
-    # G8 fail-closed refusal suite covers rotated i4mr, draft i4m, DECODE_ROWS=128, DECODE_GRAPHS=on, PREFILL_WAVES=2.
+    # G8 fail-closed refusal suite covers rotated i4mr, draft i4m, DECODE_ROWS=128, and per-format
+    # DECODE_GRAPHS=on + PREFILL_WAVES=2 checks for EVERY selected BMS format (i4m and i4m:i8).
     refusals = {c["case_id"]: c for c in plan["g8_refusal_checks"]}
     assert set(refusals) == {
         "refuse_rotated_i4mr",
         "refuse_draft_i4m",
         "refuse_decode_rows_gt_64",
-        "refuse_decode_graphs_on_with_bms",
-        "refuse_multi_wave_prefill_with_bms",
+        "refuse_decode_graphs_on_with_bms_i4m",
+        "refuse_decode_graphs_on_with_bms_i4m_i8",
+        "refuse_multi_wave_prefill_with_bms_i4m",
+        "refuse_multi_wave_prefill_with_bms_i4m_i8",
     }
     assert "MLA_KV_CACHE=i4mr" in _extract_sets(refusals["refuse_rotated_i4mr"]["command"])
     assert "DRAFT_KV_CACHE=i4m" in _extract_sets(refusals["refuse_draft_i4m"]["command"])
     assert {"MLA_KV_CACHE=i4m", "DECODE_GRAPHS=off", "PREFILL_WAVES=1", "SPECULATOR=off", "DECODE_ROWS=128"} <= set(
         _extract_sets(refusals["refuse_decode_rows_gt_64"]["command"])
     )
-    assert {"MLA_KV_CACHE=i4m", "PREFILL_WAVES=1", "DECODE_GRAPHS=on"} <= set(
-        _extract_sets(refusals["refuse_decode_graphs_on_with_bms"]["command"])
-    )
-    assert {"MLA_KV_CACHE=i4m", "DECODE_GRAPHS=off", "PREFILL_WAVES=2"} <= set(
-        _extract_sets(refusals["refuse_multi_wave_prefill_with_bms"]["command"])
-    )
+    for fmt, safe_id in (("i4m", "i4m"), ("i4m:i8", "i4m_i8")):
+        g_chk = refusals[f"refuse_decode_graphs_on_with_bms_{safe_id}"]
+        assert {f"MLA_KV_CACHE={fmt}", "PREFILL_WAVES=1", "DECODE_GRAPHS=on"} <= set(_extract_sets(g_chk["command"]))
+        assert any(f"with {fmt} KV: DECODE_GRAPHS=off" in pat for pat in g_chk["expected_error_patterns"])
+        w_chk = refusals[f"refuse_multi_wave_prefill_with_bms_{safe_id}"]
+        assert {f"MLA_KV_CACHE={fmt}", "DECODE_GRAPHS=off", "PREFILL_WAVES=2"} <= set(_extract_sets(w_chk["command"]))
+        assert any(f"with {fmt} KV" in pat for pat in w_chk["expected_error_patterns"])
 
     # G9: chunk1-ref and hostcache arms both pin DECODE_GRAPHS=off and PREFILL_WAVES=1 (matching waves).
     assert len(plan["g9_arms"]) == 4
@@ -6229,6 +6233,7 @@ def test_glm54_g8_refusal_pattern_matching(tmp_path: Path, primary_bms: str):
         )
     }
 
+    safe_id = primary_bms.replace(":", "_")
     exact_messages = {
         "refuse_rotated_i4mr": [
             "MLA_KV_CACHE=i4mr is not a glm54 KV cache format",
@@ -6241,10 +6246,10 @@ def test_glm54_g8_refusal_pattern_matching(tmp_path: Path, primary_bms: str):
             f"Error: {primary_bms} pages take at most 64 decode rows, not 128",
             f"Error: GLM-5.4 decodes up to 64 rows a step with {primary_bms} KV, not 128",
         ],
-        "refuse_decode_graphs_on_with_bms": [
+        f"refuse_decode_graphs_on_with_bms_{safe_id}": [
             f"Error: GLM-5.4 with 1 card(s) and 2 Spark(s): GLM-5.4 decodes without graphs with {primary_bms} KV: DECODE_GRAPHS=off",
         ],
-        "refuse_multi_wave_prefill_with_bms": [
+        f"refuse_multi_wave_prefill_with_bms_{safe_id}": [
             f"Error: GLM-5.4 with 1 card(s) and 2 Spark(s): GLM-5.4 prefills one unit at a time with {primary_bms} KV, not 2 (#1252); set PREFILL_WAVES=1 or leave it out",
             f"Error: GLM-5.4 prefills one unit at a time with {primary_bms} KV: PREFILL_WAVES=1, not 2",
         ],
@@ -6258,6 +6263,44 @@ def test_glm54_g8_refusal_pattern_matching(tmp_path: Path, primary_bms: str):
             assert (
                 mod.evaluate_fail_closed_output(2, f"unknown configuration key: {msg}", patterns)["passed"] is False
             ), (case_id, msg)
+
+    # Two-format invocation (including deduplication) emits distinct per-format graph/wave checks
+    # whose expected patterns bind strictly to their own format.
+    dual_checks = mod._build_g8_refusal_checks(
+        repo_root=ROOT,
+        config_path=str(tmp_path / "glm54.config"),
+        wip_slot="agy-glm54",
+        spec=spec,
+        primary_bms="i4m",
+        nonce_seed="glm54-dual-ref-seed",
+        live_fail_closed=False,
+        bms_formats=("i4m", "i4m:i8", "i4m"),
+    )
+    dual_ids = [c.case_id for c in dual_checks]
+    assert len(dual_ids) == len(set(dual_ids))
+    dual_map = {c.case_id: c for c in dual_checks}
+    assert {
+        "refuse_decode_graphs_on_with_bms_i4m",
+        "refuse_decode_graphs_on_with_bms_i4m_i8",
+        "refuse_multi_wave_prefill_with_bms_i4m",
+        "refuse_multi_wave_prefill_with_bms_i4m_i8",
+    } <= set(dual_map)
+    assert (
+        mod.evaluate_fail_closed_output(
+            1,
+            "GLM-5.4 decodes without graphs with i4m KV: DECODE_GRAPHS=off",
+            dual_map["refuse_decode_graphs_on_with_bms_i4m_i8"].expected_error_patterns,
+        )["passed"]
+        is False
+    )
+    assert (
+        mod.evaluate_fail_closed_output(
+            1,
+            "GLM-5.4 prefills one unit at a time with i4m KV, not 2 (#1252)",
+            dual_map["refuse_multi_wave_prefill_with_bms_i4m_i8"].expected_error_patterns,
+        )["passed"]
+        is False
+    )
 
     # GLM-5.4 DECODE_ROWS refusal messages must not pass on unrelated MLA families.
     glm5_checks = {
@@ -6441,8 +6484,17 @@ def test_glm54_end_to_end_standin_rehearsal_four_stages(tmp_path: Path, monkeypa
             run_subprocess=fake_run,
         )
         assert rc == 0
-        assert len(dry_run_refusals) == 5
+        assert len(dry_run_refusals) == 7
         assert len(launched_arms) >= 16
+
+        # Confirm both i4m and i4m:i8 actually exercised DECODE_GRAPHS=on and PREFILL_WAVES=2 probes.
+        refusal_maps = [dict(s.split("=", 1) for s in sets if "=" in s) for sets in dry_run_refusals]
+        assert {
+            m["MLA_KV_CACHE"] for m in refusal_maps if m.get("DECODE_GRAPHS") == "on"
+        } == {"i4m", "i4m:i8"}
+        assert {
+            m["MLA_KV_CACHE"] for m in refusal_maps if m.get("PREFILL_WAVES") == "2"
+        } == {"i4m", "i4m:i8"}
 
         results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
         assert results["family"] == "glm54"
@@ -6458,8 +6510,10 @@ def test_glm54_end_to_end_standin_rehearsal_four_stages(tmp_path: Path, monkeypa
             "refuse_rotated_i4mr",
             "refuse_draft_i4m",
             "refuse_decode_rows_gt_64",
-            "refuse_decode_graphs_on_with_bms",
-            "refuse_multi_wave_prefill_with_bms",
+            "refuse_decode_graphs_on_with_bms_i4m",
+            "refuse_decode_graphs_on_with_bms_i4m_i8",
+            "refuse_multi_wave_prefill_with_bms_i4m",
+            "refuse_multi_wave_prefill_with_bms_i4m_i8",
         }
 
         g9 = results["stages"]["g9-prefix-host"]
@@ -6497,6 +6551,46 @@ def test_glm54_end_to_end_standin_rehearsal_four_stages(tmp_path: Path, monkeypa
         assert "`glm54`" in report_text
         assert "`fp8` vs `i4m, i4m:i8`" in report_text
         assert "`MLA_KV_CACHE`" in report_text
+
+        # Second-format regression guard: if i4m:i8 unexpectedly accepts DECODE_GRAPHS=on or
+        # PREFILL_WAVES=2 in a two-format G8 run, G8 must fail closed.
+        for leak_key, leak_val, expected_failed_id in (
+            ("DECODE_GRAPHS", "on", "refuse_decode_graphs_on_with_bms_i4m_i8"),
+            ("PREFILL_WAVES", "2", "refuse_multi_wave_prefill_with_bms_i4m_i8"),
+        ):
+            def leaky_run(cmd, *, _lk=leak_key, _lv=leak_val, **kwargs):
+                cmd_list = [str(x) for x in cmd]
+                sets = _extract_sets(cmd_list)
+                set_map = dict(s.split("=", 1) for s in sets if "=" in s)
+                if (
+                    cmd_list[0].endswith("run.sh")
+                    and "--dry-run" in cmd_list
+                    and set_map.get("MLA_KV_CACHE") == "i4m:i8"
+                    and set_map.get(_lk) == _lv
+                ):
+                    return subprocess.CompletedProcess(cmd_list, 0, "accepted unexpectedly\n", "")
+                return fake_run(cmd, **kwargs)
+
+            leak_dir = tmp_path / f"glm54-leak-{leak_key.lower()}"
+            rc_leak = mod.main(
+                [
+                    "--family", "glm54", "--config", str(cfg), "--wip", "agy-glm54-leak",
+                    "--bms-format", "i4m,i4m:i8", "--stages", "g8-invariance",
+                    "--batch-widths", "1,4", "--g8-prompts", "1", "--max-tokens", "8",
+                    "--nonce-seed", f"glm54-leak-{leak_key.lower()}",
+                    "--output-dir", str(leak_dir),
+                ],
+                repo_root=ROOT,
+                run_subprocess=leaky_run,
+            )
+            assert rc_leak == 1
+            leak_res = json.loads((leak_dir / "results.json").read_text(encoding="utf-8"))
+            assert leak_res["overall_verdict"] == "FAIL"
+            g8_leak = leak_res["stages"]["g8-invariance"]
+            assert g8_leak["verdict"] == "FAIL"
+            assert g8_leak["refusals_ok"] is False
+            failed_ids = {c["case_id"] for c in g8_leak["fail_closed_checks"] if not c["passed"]}
+            assert failed_ids == {expected_failed_id}
     finally:
         srv.shutdown()
         srv.server_close()
