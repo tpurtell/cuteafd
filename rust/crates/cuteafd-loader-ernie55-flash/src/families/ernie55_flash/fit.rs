@@ -330,6 +330,7 @@ impl HostQuota {
 
     pub fn mapping_bytes(self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64) -> Result<u64> {
         let bytes = self.bytes(geometry, context)?;
+        if bytes == 0 { return Ok(0); }
         let chunk = geometry.chunk_bytes().min(bytes);
         ensure!(chunk > 0, "ERNIE retained host quota resolves to zero");
         // SlabPool allocates quota/chunk independent Portable|Mapped chunks.
@@ -339,6 +340,7 @@ impl HostQuota {
 }
 
 fn whole_chunk_payload(geometry: cuteafd_core::prefix::HostCacheGeometry, bytes: u64) -> Result<u64> {
+    if bytes == 0 { return Ok(0); }
     let chunk = geometry.chunk_bytes().min(bytes);
     ensure!(chunk > 0, "empty retained host quota");
     Ok(bytes / chunk * chunk)
@@ -851,12 +853,28 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         let host_total = if opts.host_cache_bytes.is_none() {
             cuteafd_loader_plan::plan::layout::planner_host_memory(opts.host_memory, cuteafd_loader_plan::plan::layout::HostMemorySample::Raw)?.0
         } else { 0 };
-        request.host_quota = Some(HostQuota { explicit: opts.host_cache_bytes, host_total,
-            concurrency: opts.resolved_concurrency("ernie55_flash") });
+        let geometry = super::execution::TargetCacheGeometry::host_geometry_with_draft_world(
+            cfg, request.gpu_bytes.len(), request.draft_world(), request.formats)?;
+        let concurrency = opts.resolved_concurrency("ernie55_flash");
         if let Some(bytes) = opts.host_cache_bytes {
-            let geometry = super::execution::TargetCacheGeometry::host_geometry_with_draft_world(
-                cfg, request.gpu_bytes.len(), request.draft_world(), request.formats)?;
             super::execution::TargetCacheGeometry::validate_host_quota(geometry, bytes, geometry.unit_rows)?;
+            request.host_quota = Some(HostQuota { explicit: Some(bytes), host_total, concurrency });
+        } else {
+            let quota = geometry.resolve(None, 1, concurrency, host_total, geometry.chunk_bytes())
+                .context("ERNIE retained host quota geometry")?;
+            if quota == 0 {
+                request.host_cache_enabled = false;
+                let mark_bytes = super::execution::TargetCacheGeometry::budget_mark_bytes(
+                    cfg, request.gpu_bytes.len(), request.drafter, request.formats);
+                let marks = cuteafd_core::prefix::mark_slots_with_host(concurrency,
+                    opts.prefix_entries("ernie55_flash"), mark_bytes, opts.mimo_prefix_mark_bytes, false);
+                if let Some(explicit) = opts.prefix_slots {
+                    ensure!(explicit == marks, "ERNIE explicit prefix slots {explicit} differ from the serving mark rule ({marks})");
+                }
+                request.prefix_mark_slots = usize::try_from(marks)?;
+            } else {
+                request.host_quota = Some(HostQuota { explicit: None, host_total, concurrency });
+            }
         }
     }
     Ok(request)
@@ -1487,10 +1505,11 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::Plan
     let served_context = request.pool.context.served(pool_tokens);
     let host_cache_bytes = request.host_quota.map(|quota| quota.bytes(host_geometry, served_context))
         .transpose()?.unwrap_or(0);
+    let host_cache_enabled = request.host_cache_enabled && host_cache_bytes > 0;
     let measured_host_mapping = if host_cache_bytes == 0 { None } else {
         request.host_mapping.measured(whole_chunk_payload(host_geometry, host_cache_bytes)?).cloned()
     };
-    Ok(Fit { measured_host_mapping, graph_reserve: request.graph_reserve.clone(), host_cache_enabled: request.host_cache_enabled, host_cache_bytes, host_geometry, served_context, target_pinned,
+    Ok(Fit { measured_host_mapping, graph_reserve: request.graph_reserve.clone(), host_cache_enabled, host_cache_bytes, host_geometry, served_context, target_pinned,
         spark, spark_pinned, selector, programs, target_ranks, draft_ranks, deferred_ranks, transport, resident_experts, devices, physical_backings, pool_tokens, onboarded, notes })
 }
 
@@ -1504,6 +1523,10 @@ fn retained_host_mapping_counts_only_allocated_chunks() -> Result<()> {
     assert_eq!(small.mapping_bytes(geometry, 131072)?, 2 << 20);
     let too_small = HostQuota { explicit: Some((128 << 20) + 1), ..q };
     assert!(too_small.mapping_bytes(geometry, 131072).is_err());
+    // Auto on a small host (25% cap 256 MiB < 512 MiB min) cleanly disables the host tier.
+    let small_auto = HostQuota { explicit: None, host_total: 1 << 30, concurrency: 16 };
+    assert_eq!(small_auto.payload(geometry, 131072)?, 0);
+    assert_eq!(small_auto.mapping_bytes(geometry, 131072)?, 0);
     assert_eq!(independent_tail([1 << 20, (1 << 20) + 1, 2 << 20])?, (1 << 20) - 1);
     Ok(())
 }

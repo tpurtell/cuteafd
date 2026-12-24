@@ -1379,6 +1379,44 @@ fn inkling2_plan_and_gather_refuse_undersized_host_cache_and_accept_zero_and_min
         }
         let at_min = run(Some(min_bytes), draft_ownership)?;
         assert!(at_min.fits && at_min.placement_supported, "{draft_ownership:?} min: {:?}", at_min.hints);
+        // Auto on a 1 GiB host cleanly disables the host tier instead of failing as undersized.
+        let small_auto = cuteafd_loader_plan::plan::testing::plan_with_families(
+            dir.path(),
+            &PlanOptions {
+                placement: plan::ExpertPlacement::from_spark_ranks(4),
+                attention_placement: Some(AttentionPlacement::Heads),
+                draft_ownership: Some(draft_ownership),
+                vision: plan::MediaMode::Off,
+                audio: plan::MediaMode::Off,
+                layout: Some(plan::layout::LayoutOptions {
+                    host_memory: Some((1 << 30, 900 << 20)),
+                    rtx_bytes: vec![96 << 30],
+                    mimo_prefix_entries: 8,
+                    inkling_dspark: draft_ownership == cuteafd_loader_plan::plan::spec::DraftOwnership::BundledDspark,
+                    host_cache_bytes: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            crate::FAMILIES,
+        );
+        match small_auto {
+            Ok(report) => {
+                assert_eq!(report.host_budget_bytes, 0);
+                assert!(
+                    report.hints.iter().all(|h| !h.what.contains("can store nothing") && !h.what.contains("resolves to zero")),
+                    "{draft_ownership:?} small auto: {:?}",
+                    report.hints
+                );
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                assert!(
+                    !msg.contains("can store nothing") && !msg.contains("resolves to zero"),
+                    "{draft_ownership:?} small auto err: {msg}"
+                );
+            }
+        }
     }
     Ok(())
 }

@@ -594,26 +594,25 @@ pub fn prefix_budget(
         "NemoChonk host prefix placement supports auto or local only"
     );
     let slot_bytes = host_geom.mark_bytes;
-    let host = request.entries > 0 && request.host_bytes != Some(0);
+    let host_prefix = if request.entries > 0 && request.host_bytes != Some(0) {
+        let chunk = host_geom.chunk_bytes();
+        let quota = host_geom
+            .resolve(request.host_bytes, request.context, request.slots, total, chunk)
+            .context("NemoChonk host prefix cache refused")?;
+        (quota > 0).then_some((quota, chunk))
+    } else {
+        None
+    };
     let marks = cuteafd_core::prefix::mark_slots_with_host(
         request.slots,
         request.entries,
         slot_bytes,
         request.mark_budget,
-        host,
+        host_prefix.is_some(),
     );
     ensure!(
         request.entries == 0 || marks > 0,
         "NemoChonk prefix retention requires at least one {slot_bytes}-byte GDP mark"
     );
-    let host_prefix = if host {
-        let chunk = host_geom.chunk_bytes();
-        let quota = host_geom
-            .resolve(request.host_bytes, request.context, request.slots, total, chunk)
-            .context("NemoChonk host prefix cache refused")?;
-        Some((quota, chunk))
-    } else {
-        None
-    };
     Ok(PrefixBudget { marks, host_prefix })
 }

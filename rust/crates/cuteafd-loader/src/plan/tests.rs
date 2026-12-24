@@ -8833,7 +8833,7 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
         }),
     ];
 
-    let plan_refusal_message = |result: Result<PlanReport, cuteafd_loader_plan::plan::PlanError>| -> Option<String> {
+    let plan_refusal_message = |result: &Result<PlanReport, cuteafd_loader_plan::plan::PlanError>| -> Option<String> {
         match result {
             Err(error) => Some(format!("{error:#}")),
             Ok(report) if !report.fits || !report.placement_supported => Some(
@@ -8917,7 +8917,8 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
                         let expected_size_text = cuteafd_core::prefix::format_host_cache_bytes(bad_bytes);
                         let mut bad = options.clone();
                         bad.layout.as_mut().unwrap().host_cache_bytes = Some(bad_bytes);
-                        let msg = plan_refusal_message(input.plan(&bad))
+                        let bad_result = input.plan(&bad);
+                        let msg = plan_refusal_message(&bad_result)
                             .unwrap_or_else(|| panic!("{label} must refuse HOST_CACHE_BYTES={bad_bytes}"));
                         assert!(
                             msg.contains(&expected_size_text)
@@ -8937,6 +8938,30 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
                         "{label} HOST_CACHE_BYTES={min_bytes} refused: {:?}",
                         min_report.hints
                     );
+
+                    // 4. Auto (`None`) on a 1 GiB host (25% cap = 256 MiB < min) cleanly disables
+                    //    the host tier (`0`) rather than refusing as an undersized host quota.
+                    let mut small_auto = options.clone();
+                    {
+                        let small_layout = small_auto.layout.as_mut().unwrap();
+                        small_layout.host_cache_bytes = None;
+                        small_layout.host_memory = Some((1 << 30, 900 << 20));
+                    }
+                    let small_result = input.plan(&small_auto);
+                    if let Some(msg) = plan_refusal_message(&small_result) {
+                        assert!(
+                            !msg.contains("can store nothing")
+                                && !msg.contains("resolves to zero")
+                                && !msg.contains("resolved to zero"),
+                            "{label} small-host Auto must disable host tier instead of refusing host quota: {msg}"
+                        );
+                    }
+                    if let Ok(report) = small_result {
+                        assert_eq!(
+                            report.host_budget_bytes, 0,
+                            "{label} small-host Auto must disable host tier (host_budget_bytes == 0)"
+                        );
+                    }
                 }
             });
         }

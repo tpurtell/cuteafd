@@ -544,13 +544,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             None => pages,
         }
     };
-    let prefix_mark_slots = match bms_marks {
-        Some(_) if request.prefix_entries > 0 => request.prefix_slots.unwrap_or_else(|| {
-            cuteafd_core::prefix::mark_slots_with_host(request.sequences, request.prefix_entries,
-                host_geometry.mark_bytes, request.prefix_mark_budget, request.host_cache_bytes != Some(0))
-        }),
-        _ => 0,
-    } as usize;
     let host_chunk_bytes = host_geometry.chunk_bytes();
     let host_quota = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
         0u64
@@ -569,6 +562,13 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             )
         })?
     };
+    let prefix_mark_slots = match bms_marks {
+        Some(_) if request.prefix_entries > 0 => request.prefix_slots.unwrap_or_else(|| {
+            cuteafd_core::prefix::mark_slots_with_host(request.sequences, request.prefix_entries,
+                host_geometry.mark_bytes, request.prefix_mark_budget, host_quota > 0)
+        }),
+        _ => 0,
+    } as usize;
     let host_prefix = cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
         quota_bytes: host_quota,
         chunk_bytes: host_chunk_bytes.min(host_quota.max(1)),

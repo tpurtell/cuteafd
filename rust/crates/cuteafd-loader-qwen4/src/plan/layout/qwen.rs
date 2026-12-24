@@ -543,7 +543,9 @@ fn host_prefix(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
             ),
             other => anyhow::Error::new(other),
         })?;
-    anyhow::ensure!(bytes > 0, "host prefix quota resolves to zero; use a positive quota or explicitly disable host retention");
+    if bytes == 0 {
+        return Ok((0, 0));
+    }
     Ok((bytes, chunk.min(bytes)))
 }
 

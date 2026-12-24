@@ -686,5 +686,21 @@ fn inkling2_mini_plan_and_gather_refuse_undersized_host_cache_and_accept_zero_an
     }
     let at_min = run(Some(512 << 20))?;
     assert!(at_min.fits && at_min.placement_supported, "{:?}", at_min.hints);
+    // Auto on a 1 GiB host cleanly disables the host tier instead of failing as undersized.
+    let mut small_opts = PlanOptions::default();
+    small_opts.placement = ExpertPlacement::Local;
+    small_opts.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+    let mut small_layout = cuteafd_loader_plan::plan::layout::LayoutOptions::default();
+    small_layout.host_memory = Some((1 << 30, 900 << 20));
+    small_layout.mimo_prefix_entries = 8;
+    small_layout.host_cache_bytes = None;
+    small_opts.layout = Some(small_layout);
+    let small_auto = input.plan(&small_opts)?;
+    assert_eq!(small_auto.host_budget_bytes, 0);
+    assert!(
+        small_auto.hints.iter().all(|h| !h.what.contains("can store nothing") && !h.what.contains("resolves to zero")),
+        "{:?}",
+        small_auto.hints
+    );
     Ok(())
 }

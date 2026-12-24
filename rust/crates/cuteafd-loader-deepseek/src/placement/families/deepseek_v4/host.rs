@@ -152,8 +152,7 @@ pub fn prefix_owners(inputs: &V4Inputs, host: &V4Host, partitioned: bool)
             other => Refusal::InvalidFact(other.to_string()),
         })?;
     if quota == 0 {
-        return Err(Refusal::InvalidFact("host prefix quota resolves to zero; use a positive quota or \
-            explicitly disable host retention".into()));
+        return Ok(off);
     }
     Ok(HostPrefix { owners: HostPrefixOwners { quota_bytes: quota, chunk_bytes: chunk.min(quota) },
         geometry: Some(geometry) })

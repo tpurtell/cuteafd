@@ -165,9 +165,6 @@ impl HostInput {
         let prefix_bytes = if self.prefix_entries == 0 { 0 } else {
             geometry.resolve(self.prefix_bytes, context, slots, self.total, geometry.chunk_bytes())
                 .map_err(|error| invalid(&error.to_string()))? };
-        if self.prefix_entries > 0 && self.prefix_bytes != Some(0) && prefix_bytes == 0 {
-            return Err(invalid("host prefix quota resolves to zero; disable explicitly or provide a positive quota"));
-        }
         Ok(HostAdmission { prefix_bytes, prefix_chunk: geometry.chunk_bytes().min(prefix_bytes),
             media_bytes: self.media_bytes.unwrap_or((8 << 30).min(self.total / 20)) })
     }
@@ -1793,6 +1790,13 @@ mod contract_tests {
         input.prefix_entries = 20;
         input.prefix_bytes = None;
         input.total = 1;
+        let tiny = input.quotas(&cfg, 1 << 20, 16).unwrap();
+        assert_eq!((tiny.prefix_bytes, tiny.prefix_chunk), (0, 0));
+        // 1 GiB host -> 25% cap (256 MiB) < 768 MiB min -> Auto disables cleanly; explicit 256 MiB still refuses.
+        input.total = 1 << 30;
+        let small = input.quotas(&cfg, 1 << 20, 16).unwrap();
+        assert_eq!((small.prefix_bytes, small.prefix_chunk), (0, 0));
+        input.prefix_bytes = Some(256 << 20);
         assert!(input.quotas(&cfg, 1 << 20, 16).is_err());
     }
 

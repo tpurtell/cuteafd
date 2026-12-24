@@ -236,6 +236,17 @@ impl PrefixArgs {
                 let memory = memory()?;
                 let required = budget::retained_bytes(layout, concurrency, max_context, chunk)?;
                 let bytes = budget::resolve_bytes(layout, None, concurrency, max_context, chunk, memory)?;
+                if bytes == 0 {
+                    let min_bytes = layout.host_geometry().min_bytes(chunk).unwrap_or(0);
+                    tracing::warn!(
+                        required_bytes = required,
+                        available_bytes = memory.available,
+                        total_bytes = memory.total,
+                        min_bytes,
+                        "automatic retained-prefix host cap is below minimum usable size; disabling host tier and retaining prefixes on device"
+                    );
+                    return Ok(None);
+                }
                 tracing::info!(required_bytes = required, resolved_bytes = bytes, available_bytes = memory.available,
                     total_bytes = memory.total, headroom_bytes = self.host_cache_headroom_bytes,
                     "automatic retained-prefix host budget (does not add active KV capacity)");
@@ -470,6 +481,36 @@ mod tests {
         let cli0 = Cli::parse_from(["serve", "--host-cache-bytes", "0"]);
         assert!(cli0.prefix.resolve_host_config(two_class, 32768, 1).unwrap().is_none());
         assert!(cli0.prefix.resolve_host_config(three_class, 32768, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_host_cache_disables_cleanly_on_small_host_while_explicit_still_refuses() {
+        let two_class = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+            page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
+            mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
+        let three_class = FamilyLayout { draft_page_bytes: 32768, ..two_class };
+        let cli_auto = Cli::parse_from(["serve"]);
+        let mem_1g = budget::HostMemory { total: 1 << 30, available: 900 << 20 };
+        let mem_2g = budget::HostMemory { total: 2 << 30, available: 1800 << 20 };
+        let mem_3g = budget::HostMemory { total: 3 << 30, available: 2700 << 20 };
+
+        // 1 GiB host -> 25% cap is 256 MiB < 512 MiB min -> Auto disables host tier cleanly.
+        assert!(cli_auto.prefix.resolve_host_config_with(two_class, 32768, 4, || Ok(mem_1g)).unwrap().is_none());
+        // 2 GiB host -> 25% cap is 512 MiB == min for 2-class, but < 768 MiB min for 3-class.
+        assert_eq!(
+            cli_auto.prefix.resolve_host_config_with(two_class, 32768, 4, || Ok(mem_2g)).unwrap().unwrap().bytes,
+            512 << 20
+        );
+        assert!(cli_auto.prefix.resolve_host_config_with(three_class, 32768, 4, || Ok(mem_2g)).unwrap().is_none());
+        assert_eq!(
+            cli_auto.prefix.resolve_host_config_with(three_class, 32768, 4, || Ok(mem_3g)).unwrap().unwrap().bytes,
+            768 << 20
+        );
+        // Explicit undersized quota still fails closed on small hosts.
+        let cli_256 = Cli::parse_from(["serve", "--host-cache-bytes", "256MiB"]);
+        let err = cli_256.prefix.resolve_host_config_with(two_class, 32768, 4, || Ok(mem_1g)).unwrap_err();
+        assert!(format!("{err:#}").contains("HOST_CACHE_BYTES to at least 512 MiB"), "{err:#}");
     }
 
     /// Review #1298 I4: `--host-cache-placement spark` MUST fail closed in local-only `PrefixArgs`

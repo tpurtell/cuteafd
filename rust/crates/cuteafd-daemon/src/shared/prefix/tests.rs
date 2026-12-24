@@ -188,6 +188,8 @@ struct Cli {
 
         const MIB: u64 = 1 << 20;
         let memory = budget::HostMemory { total: 256 << 30, available: 200 << 30 };
+        let small_memory = budget::HostMemory { total: 1 << 30, available: 900 << 20 };
+        let cli_auto = Cli::parse_from(["serve"]);
 
         // 1. Shared geometry-to-serve parity across every slab-class combination that families produce.
         let geometries = [
@@ -252,6 +254,18 @@ struct Cli {
             let cfg_for = cli_min.prefix.host_config_for(layout, 32768, expected_min)?;
             assert_eq!((cfg_resolve.bytes, cfg_resolve.chunk_bytes), (expected_min, chunk), "{name}");
             assert_eq!((cfg_for.bytes, cfg_for.chunk_bytes), (expected_min, chunk), "{name}");
+
+            // Auto on a 1 GiB host (25% cap = 256 MiB < min) disables the host tier cleanly in both plan and serve.
+            assert_eq!(geom.resolve(None, 32768, 4, small_memory.total, chunk).unwrap(), 0, "{name}: small-host auto plan");
+            assert!(
+                cli_auto.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(small_memory))?.is_none(),
+                "{name}: small-host auto serve"
+            );
+            // Auto on a normal host agrees on a positive usable quota in both plan and serve.
+            let auto_plan = geom.resolve(None, 32768, 4, memory.total, chunk).unwrap();
+            assert!(auto_plan >= expected_min, "{name}: auto_plan={auto_plan} < {expected_min}");
+            let auto_serve = cli_auto.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(memory))?.expect("auto enabled");
+            assert_eq!(auto_serve.bytes, auto_plan, "{name}: normal-host auto plan vs serve");
         }
 
         // 2. Real family startup-vs-plan parity checks for distinct admission implementations.
@@ -293,6 +307,14 @@ struct Cli {
                 512 * MIB
             );
             assert_eq!(cli511.prefix.host_config_for_placement(v41_layout, 32768, 512 * MIB, true)?.bytes, 512 * MIB);
+            // Auto on a 1 GiB host cleanly disables the host tier in both plan and serve.
+            assert_eq!(
+                cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::resolve_v41_host_cache_quota(
+                    &v41_cfg, 1, true, None, true, 32768, 4, small_memory.total, chunk,
+                )?,
+                0
+            );
+            assert!(cli_auto.prefix.resolve_host_config_with(v41_layout, 32768, 4, || Ok(small_memory))?.is_none());
         }
 
         // 2b. NemoChonk (`prefix_budget` shared by plan & serve vs `host_config_for`, 512 MiB target-only / 768 MiB with MTP).
@@ -322,6 +344,17 @@ struct Cli {
                 })?;
                 assert_eq!(ok_budget.host_prefix, Some((min_mib * MIB, 256 * MIB)));
                 assert_eq!(cli.prefix.host_config_for(layout, 32768, min_mib * MIB)?.bytes, min_mib * MIB);
+                // Auto on a 1 GiB host disables the host tier and restores host-off device mark slots.
+                let small_auto = prefix_budget(geom, small_memory.total, PrefixRequest {
+                    entries: 8, slots: 4, context: 32768, mark_budget: 2 << 30,
+                    host_bytes: None, placement: cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+                })?;
+                let host_off = prefix_budget(geom, small_memory.total, PrefixRequest {
+                    entries: 8, slots: 4, context: 32768, mark_budget: 2 << 30,
+                    host_bytes: Some(0), placement: cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+                })?;
+                assert_eq!(small_auto, host_off);
+                assert!(cli_auto.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(small_memory))?.is_none());
             }
         }
 
@@ -345,6 +378,13 @@ struct Cli {
                 assert!(format!("{plan_err:#}").contains(&format!("HOST_CACHE_BYTES to at least {min_mib} MiB")));
                 TargetCacheGeometry::validate_host_quota(geom, min_mib * MIB, geom.unit_rows)?;
                 assert_eq!(cli.prefix.host_config_for(layout, 32768, min_mib * MIB)?.bytes, min_mib * MIB);
+                // Auto on a 1 GiB host disables the host tier cleanly in both plan and serve.
+                let small_quota = cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::HostQuota {
+                    explicit: None, host_total: small_memory.total, concurrency: 4,
+                };
+                assert_eq!(small_quota.payload(geom, 32768)?, 0);
+                assert_eq!(small_quota.mapping_bytes(geom, 32768)?, 0);
+                assert!(cli_auto.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(small_memory))?.is_none());
             }
         }
 
@@ -378,6 +418,11 @@ struct Cli {
             assert_eq!(ok_input.quotas(&cfg, 32768, 16)?.prefix_bytes, min);
             let cli_min = Cli::parse_from(["serve", "--host-cache-bytes", &min.to_string()]);
             assert_eq!(cli_min.prefix.resolve_host_config_with(layout, 32768, 16, || Ok(memory))?.unwrap().bytes, min);
+            // Auto on a 1 GiB host disables cleanly in both plan and serve.
+            let small_input = HostInput { total: small_memory.total, available: small_memory.available, prefix_bytes: None, ..input };
+            let small_admitted = small_input.quotas(&cfg, 32768, 16)?;
+            assert_eq!((small_admitted.prefix_bytes, small_admitted.prefix_chunk), (0, 0));
+            assert!(cli_auto.prefix.resolve_host_config_with(layout, 32768, 16, || Ok(small_memory))?.is_none());
         }
 
         // 2e. Qwen4 (`qwen4::host::prefix_quota` vs `PrefixArgs::resolve_host_config_with`).
@@ -402,6 +447,9 @@ struct Cli {
             assert_eq!(host::prefix_quota(geom, Some(min), 32768, 4, memory.total)?.0, min);
             let cli_min = Cli::parse_from(["serve", "--host-cache-bytes", &min.to_string()]);
             assert_eq!(cli_min.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(memory))?.unwrap().bytes, min);
+            // Auto on a 1 GiB host disables cleanly in both plan and serve.
+            assert_eq!(host::prefix_quota(geom, None, 32768, 4, small_memory.total)?, (0, 0));
+            assert!(cli_auto.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(small_memory))?.is_none());
         }
 
         Ok(())

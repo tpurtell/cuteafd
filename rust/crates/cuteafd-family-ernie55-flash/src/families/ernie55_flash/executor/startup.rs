@@ -37,6 +37,9 @@ fn admitting_fit(
     let Some(prefix) = prefix.filter(|_| request.host_cache_enabled) else { return Ok((solve(request)?, None)); };
     request.host_mapping = fit::HostMapping::for_staging();
     let mut selected = solve(request)?;
+    if selected.host_cache_bytes == 0 {
+        return Ok((selected, None));
+    }
     let mut staged = StagedChunks::new(library.clone(), devices)?;
     let mut costs = Vec::new();
     let mut inspected = std::collections::BTreeSet::new();
@@ -410,10 +413,16 @@ pub fn serving_cache<'a>(
     use crate::shared::prefix::HostCopyEngine;
     let layout = family.layout();
     let admitted = fit.target_ranks.first().context("missing ERNIE cache rank")?.cache;
+    let explicit_nonzero = matches!(
+        args.host_cache_bytes,
+        crate::shared::prefix::HostBudget::Bytes(bytes) if bytes > 0
+    );
     ensure!(fit.target_ranks.len() == family.rank_count() && fit.target_ranks.iter().all(|r|
         r.cache.pages == layout.pages && r.cache.marks == admitted.marks)
         && layout.host_geometry() == fit.host_geometry
-        && fit.host_cache_enabled == (args.prefix_cache_entries > 0 && args.host_cache_bytes.enabled()),
+        && fit.host_cache_enabled == (fit.host_cache_bytes > 0)
+        && (!fit.host_cache_enabled || (args.prefix_cache_entries > 0 && args.host_cache_bytes.enabled()))
+        && (!explicit_nonzero || args.prefix_cache_entries == 0 || fit.host_cache_enabled),
         "ERNIE scheduler cache differs from allocating fit");
     ensure!(slabs.is_some() == fit.measured_host_mapping.is_some(), "missing or unexpected live prefix slabs");
     let host = if fit.host_cache_enabled {
@@ -582,12 +591,13 @@ pub fn prepare_eager_request(cfg: &Ernie55FlashConfig, view: cuteafd_loader_plac
     ensure!(fit::serving_topology(request.gpu_bytes.len(), request.spark_bytes.len()),
         "ERNIE serving requires 1 RTX + 1–8 Sparks or 2 RTX + 0–8 Sparks");
     prefix.resolve_entries(max_sequences);
+    let host_cache_enabled = prefix.host_cache_bytes.enabled() && request.host_quota.is_some();
     request.for_eager_serving(cfg, view, fit::EagerServing {
         concurrency: max_sequences as u64,
         prefix_entries: prefix.prefix_cache_entries as u64,
         prefix_mark_budget: (prefix.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
         explicit_mark_slots: None,
-        host_cache_enabled: prefix.host_cache_bytes.enabled(),
+        host_cache_enabled,
         decode_graphs,
         device_sampling: matches!(select, SelectPlacement::Device),
     })

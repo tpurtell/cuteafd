@@ -278,11 +278,6 @@ impl HostInput {
                 )
                 .map_err(|error| invalid(&error.to_string()))?
         };
-        if self.prefix_entries > 0 && self.prefix_bytes != Some(0) && prefix_bytes == 0 {
-            return Err(invalid(
-                "host prefix quota resolves to zero; disable explicitly or provide a positive quota",
-            ));
-        }
         Ok(HostAdmission {
             prefix_bytes,
             prefix_chunk: geometry.chunk_bytes().min(prefix_bytes),

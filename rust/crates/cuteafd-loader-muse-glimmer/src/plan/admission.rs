@@ -1641,13 +1641,6 @@ pub fn solve_with_sms(
     };
     let entries = opts.prefix_entries(ID);
     let enabled = entries > 0 && opts.host_cache_bytes != Some(0);
-    let marks = cuteafd_core::prefix::mark_slots_with_host(
-        slots,
-        entries,
-        host.mark_bytes,
-        opts.mimo_prefix_mark_bytes,
-        enabled,
-    );
     let host_prefix = if enabled {
         let chunk = host.chunk_bytes();
         let quota = host
@@ -1659,11 +1652,17 @@ pub fn solve_with_sms(
                 chunk,
             )
             .context("Glimmer host prefix quota")?;
-        ensure!(quota > 0, "Glimmer host prefix quota resolved to zero");
-        Some((quota, chunk.min(quota)))
+        (quota > 0).then(|| (quota, chunk.min(quota)))
     } else {
         None
     };
+    let marks = cuteafd_core::prefix::mark_slots_with_host(
+        slots,
+        entries,
+        host.mark_bytes,
+        opts.mimo_prefix_mark_bytes,
+        host_prefix.is_some(),
+    );
     let mut pool_facts =
         placement::PoolFacts::new(context, opts.pool_tokens.filter(|n| *n > 0), PAGE_ROWS);
     pool_facts.encoding_limit = Some(u32::MAX as u64);

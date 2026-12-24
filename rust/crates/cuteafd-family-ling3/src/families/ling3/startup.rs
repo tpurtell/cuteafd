@@ -131,7 +131,6 @@ impl PrefixOwners {
         let slots = resolved.concurrency as u64;
         let mark_bytes = cache::prefix_mark_bytes(cfg, ranks, resolved.kda_state, resolved.record)?;
         let rule = prefix.mark_rule(resolved.concurrency);
-        let marks = mark_slots_with_host(slots, rule.entries as u64, mark_bytes, rule.budget_bytes, rule.host);
         let page_bytes = (0..ranks).map(|gpu| cache::MlaPages::new(cfg, gpu, ranks, resolved.record).page_bytes()).sum();
         let geometry = HostCacheGeometry { unit_rows: cache::PAGE_ROWS, page_bytes,
             mark_bytes, draft_bytes: 0,
@@ -141,9 +140,9 @@ impl PrefixOwners {
             let chunk = geometry.chunk_bytes();
             let quota = geometry.resolve(explicit, resolved.context as u64, slots, host_total, chunk)
                 .context("Ling host prefix quota")?;
-            ensure!(quota > 0, "Ling host prefix quota resolves to zero");
-            Some((quota, chunk.min(quota)))
+            (quota > 0).then(|| (quota, chunk.min(quota)))
         };
+        let marks = mark_slots_with_host(slots, rule.entries as u64, mark_bytes, rule.budget_bytes, host.is_some());
         Ok(Self { marks, host })
     }
 }

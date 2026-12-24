@@ -151,15 +151,14 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let (total, free) = cuteafd_loader_plan::plan::layout::recipe_host_memory(opts)?;
     let entries = opts.prefix_entries("ling3");
     let host_tier = opts.host_cache_bytes != Some(0);
-    let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots, entries,
-        mark_bytes, opts.mimo_prefix_mark_bytes, host_tier));
     let host_prefix = if entries == 0 || !host_tier { None } else {
         let chunk = host_geom.chunk_bytes();
         let quota = host_geom.resolve(opts.host_cache_bytes, context, slots, total, chunk)
             .context("Ling host prefix quota")?;
-        ensure!(quota > 0, "Ling host prefix quota resolves to zero");
-        Some((quota, chunk.min(quota)))
+        (quota > 0).then(|| (quota, chunk.min(quota)))
     };
+    let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots, entries,
+        mark_bytes, opts.mimo_prefix_mark_bytes, host_prefix.is_some()));
 
     let mut budgets: Vec<p::Budget> = opts.rtx_bytes.iter().enumerate()
         .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes)).collect();

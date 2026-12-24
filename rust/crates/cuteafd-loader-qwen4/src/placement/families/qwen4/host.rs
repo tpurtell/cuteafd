@@ -455,8 +455,7 @@ pub fn prefix_quota(geometry: cuteafd_core::prefix::HostCacheGeometry, explicit:
             other => Refusal::InvalidFact(other.to_string()),
         })?;
     if bytes == 0 {
-        return Err(Refusal::InvalidFact(
-            "host prefix quota resolves to zero; use a positive quota or explicitly disable host retention".into()));
+        return Ok((0, 0));
     }
     Ok((bytes, chunk.min(bytes)))
 }

@@ -2078,7 +2078,9 @@ pub fn charge_host(report: &mut PlanReport, options: &LayoutOptions, input: &sup
                     ),
                     other => anyhow::Error::new(other),
                 })?;
-            ensure!(bytes > 0, "host prefix quota resolves to zero; use a positive quota or explicitly disable host retention");
+            if bytes == 0 {
+                return Ok::<_, anyhow::Error>(0);
+            }
             if let Some(f) = input.family() {
                 f.validate_host_quota(geometry, bytes, geometry.unit_rows.min(context))?;
             }

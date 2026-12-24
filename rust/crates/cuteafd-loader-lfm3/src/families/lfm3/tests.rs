@@ -1080,5 +1080,31 @@ fn lfm3_plan_refuses_undersized_host_cache_and_accepts_zero_and_minimum() -> Res
     // Exact minimum (512 MiB) succeeds.
     let at_min = run(Some(512 << 20))?;
     assert!(at_min.fits && at_min.placement_supported, "{:?}", at_min.hints);
+    // Auto on a 1 GiB host (cap 256 MiB < 512 MiB min) cleanly disables the host tier.
+    let small_auto = input.plan(&PlanOptions {
+        placement: ExpertPlacement::Local,
+        decode_rows: Some(64),
+        layout: Some(LayoutOptions {
+            rtx_bytes: vec![32 << 30],
+            host_memory: Some((1 << 30, 900 << 20)),
+            host_cache_bytes: None,
+            concurrency: 4,
+            mimo_prefix_entries: 8,
+            pool_tokens: Some(32768),
+            context_tokens: 8192,
+            workspace_manifest: Some(manifest_path),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    assert_eq!(small_auto.host_budget_bytes, 0);
+    assert!(
+        small_auto
+            .hints
+            .iter()
+            .all(|h| !h.what.contains("can store nothing") && !h.what.contains("resolves to zero")),
+        "{:?}",
+        small_auto.hints
+    );
     Ok(())
 }
