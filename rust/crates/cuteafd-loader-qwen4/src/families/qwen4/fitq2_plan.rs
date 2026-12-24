@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     families::qwen4::{
-        core::expected as keep_list_expected,
+        core::{expected as keep_list_expected, COMPACT_CORE_WIDTHS},
         core_admission::stem_layer,
         decode_capacity,
         draft_prefix::ParsedDrafter,
@@ -346,6 +346,8 @@ pub struct Qwen4Fitq2ExactCoordinatorSpec {
     /// Exact checkpoint record names mounted into coordinator GPU exact arenas (excludes
     /// host-mapped PLE shards, unmounted `model.visual.*`, and CPU `NgramHasher` tables).
     pub mounted_records: BTreeSet<String>,
+    /// Exact operands consumed as F32 even when stored as BF16.
+    pub f32_operands: BTreeSet<String>,
 }
 
 impl Qwen4Fitq2ExactCoordinatorSpec {
@@ -358,6 +360,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
         let hc = cfg.hc_width();
         let hc_lowrank = cfg.hc_lowrank;
         let mut mounted_records = BTreeSet::new();
+        let mut f32_operands = BTreeSet::new();
 
         let embedding_bytes = if require_embedding {
             let emb_name = format!("{FITQ2_EXACT_PREFIX}embed_tokens.weight");
@@ -435,6 +438,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
                         conv.clone(),
                         exact.f32_operand_bytes(&conv, &[cfg.gdn_conv_width(), 1, cfg.conv_kernel])?,
                     ));
+                    f32_operands.insert(conv.clone());
                     mounted_records.insert(conv);
                     for leaf in ["A_log", "dt_bias"] {
                         let name = a(leaf);
@@ -442,6 +446,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
                             name.clone(),
                             exact.f32_operand_bytes(&name, &[cfg.gdn_value_heads])?,
                         ));
+                        f32_operands.insert(name.clone());
                         mounted_records.insert(name);
                     }
                     let norm = a("norm.weight");
@@ -508,6 +513,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
                     conv.clone(),
                     exact.f32_operand_bytes(&conv, &[hc, 1, cfg.ple_conv])?,
                 ));
+                f32_operands.insert(conv.clone());
                 mounted_records.insert(conv);
                 if exact.ple_scale_exact(&p)?.is_some() {
                     mounted_records.insert(format!("{p}.ple.ple_embedding.ngram_embedding.weight_scale"));
@@ -522,6 +528,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
             rank0_regions,
             layer_regions,
             mounted_records,
+            f32_operands,
         })
     }
 
@@ -1402,6 +1409,39 @@ fn build_routed_layer_staging_from_indexed(
 }
 
 impl Qwen4Fitq2StagingPlan {
+    /// Whole-layer keep-list placement shared by mounted staging and push admission.
+    pub fn dense_by_owner(
+        view: &CheckpointView,
+        catalog: &Qwen4Fitq2Catalog,
+        topology: &Qwen4Fitq2Topology,
+        split_cut: Option<usize>,
+    ) -> Result<(Vec<DenseProjectionStaging>, Vec<Vec<DenseProjectionStaging>>)> {
+        ensure!(FITQ2_RTX_WORLDS.contains(&topology.rtx_ranks)
+            && topology.total_layers == catalog.geometry.layers, "invalid FITQ dense topology");
+        let owners = topology.layer_owners(split_cut)?;
+        let expected_dense = keep_list_expected(&catalog.geometry);
+        let all_dense =
+            plan_dense_staging(view, &expected_dense, COMPACT_CORE_WIDTHS, 0, 1, |_| Some(CoreSplit::Whole))?;
+        ensure!(
+            all_dense.len() == catalog.core_projections.len(),
+            "FITQ 2.0 dense staging projection count ({}) differs from catalog ({})",
+            all_dense.len(),
+            catalog.core_projections.len()
+        );
+        let mut rtx_dense: Vec<Vec<DenseProjectionStaging>> = vec![Vec::new(); topology.rtx_ranks];
+        for proj in &all_dense {
+            let owner = match stem_layer(&proj.stem) {
+                Some(layer) => owners[layer],
+                None => {
+                    ensure!(proj.stem == "lm_head", "unexpected non-layer dense stem {}", proj.stem);
+                    0
+                }
+            };
+            rtx_dense[owner].push(proj.clone());
+        }
+        Ok((all_dense, rtx_dense))
+    }
+
     /// Build the complete `#1061` staging plan (exact, dense, routed, and `ResidentAccounting`)
     /// for `catalog` and `topology`.
     pub fn build(
@@ -1452,26 +1492,7 @@ impl Qwen4Fitq2StagingPlan {
 
         // 2. Dense keep-list projections via `#1061` `plan_dense_staging` (`CoreSplit::Whole`),
         //    partitioned by owning RTX rank.
-        let expected_dense = keep_list_expected(&catalog.geometry);
-        let all_dense =
-            plan_dense_staging(view, &expected_dense, &[6, 8], 0, 1, |_| Some(CoreSplit::Whole))?;
-        ensure!(
-            all_dense.len() == catalog.core_projections.len(),
-            "FITQ 2.0 dense staging projection count ({}) differs from catalog ({})",
-            all_dense.len(),
-            catalog.core_projections.len()
-        );
-        let mut rtx_dense: Vec<Vec<DenseProjectionStaging>> = vec![Vec::new(); topology.rtx_ranks];
-        for proj in &all_dense {
-            let owner = match stem_layer(&proj.stem) {
-                Some(layer) => owners[layer],
-                None => {
-                    ensure!(proj.stem == "lm_head", "unexpected non-layer dense stem {}", proj.stem);
-                    0
-                }
-            };
-            rtx_dense[owner].push(proj.clone());
-        }
+        let (all_dense, rtx_dense) = Self::dense_by_owner(view, catalog, topology, split_cut)?;
 
         // 3. Index routed records once and build per-rank `#1061` `RoutedLayerStaging` descriptors.
         let routed_index = index_routed_records(manifest, catalog.geometry.layers)?;
