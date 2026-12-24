@@ -19,10 +19,10 @@ fn a_package_takes_fp8_tables_and_an_unencoded_tower_from_the_pinned_checkpoint(
     let tables = source(&pinned, &tower_shapes());
     let alone = select(&dir);
     assert!(needs_source(&alone).unwrap());
-    // Everything the source stands in for could be gone: nothing below opens it.
-    for shard in [TABLE_SHARD, TOWER_SHARD] { std::fs::remove_file(dir.join(shard)).unwrap(); }
-
+    std::fs::remove_file(dir.join(TOWER_SHARD)).unwrap();
     let view = with_source(alone.clone(), None, MediaMode::Auto).unwrap();
+    // The package's own tables only prove whose the FP8 tables are: nothing below opens them.
+    std::fs::remove_file(dir.join(TABLE_SHARD)).unwrap();
     assert!(!needs_source(&view).unwrap());
     let companion = view.companion().unwrap();
     assert_eq!(companion.label(), "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@cc72179113573d751ed3245e3e58d3640694378d");
@@ -173,6 +173,72 @@ fn an_unfit_source_is_refused_by_name_before_the_start() {
     for (write, expected) in cases {
         let error = refusal(&*write);
         assert!(error.contains(expected), "{expected}: {error}");
+    }
+}
+
+/// Hy4-flash and Hy4.1-flash have tables of the same sizes, hashes and lookup tables; only the rows differ.
+#[test]
+fn tables_of_another_training_are_refused_by_name() {
+    let other = tempfile::tempdir().unwrap();
+    source(other.path(), &tower_shapes());
+    let table = |layer: usize| format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight");
+    let start = |dir: &Path| with_source(select(dir), Some(other.path()), MediaMode::Auto);
+    let dir = tempfile::tempdir().unwrap();
+    package(dir.path(), Vit::Encoded);
+    start(dir.path()).unwrap();
+    // One other row, in the last table.
+    write_own_rows(dir.path(), &table(31), ROWS[3], |row| if row == 1023 { row + 1 } else { row });
+    let error = format!("{:#}", start(dir.path()).unwrap_err());
+    assert!(error.contains("1 of the first 1024 rows of Engram layer 31 differ from the package's own, so these tables belong to \
+        another model; name this model's FP8 tables in ENGRAM_MODEL_ID"), "{error}");
+}
+
+/// Five parts put layer 1's first 1,024 rows into three files.
+#[test]
+fn compared_rows_are_read_across_the_parts() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    package(dir.path(), Vit::Encoded);
+    write_hy4_fp8_engram_source(other.path(), &config(), 5, &tower_shapes()).unwrap();
+    let start = || with_source(select(dir.path()), Some(other.path()), MediaMode::Auto);
+    start().unwrap();
+    let table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+    let per_part = ROWS[0].div_ceil(5);
+    for (changed, differ) in [(per_part - 1, 1), (per_part, 1), (2 * per_part + 7, 1), (1023, 1), (1024, 0)] {
+        write_own_rows(dir.path(), table, ROWS[0], |row| if row == changed { row + 1 } else { row });
+        let error = start().err().map(|error| format!("{error:#}"));
+        assert_eq!(error.is_some(), differ == 1, "row {changed}: {error:?}");
+        assert!(error.is_none_or(|error| error.contains("1 of the first 1024 rows of Engram layer 1 differ")), "row {changed}");
+    }
+}
+
+/// Real rows: a Hy4-flash package takes Hy4-flash's FP8 tables, and Hy4.1-flash's own rows do not fit them.
+#[test]
+#[ignore = "reads downloaded checkpoints under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn real_tables_fit_their_own_model_only() {
+    let hub = Path::new(&std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").unwrap()).join("hub");
+    let snapshot = |model: &str| std::fs::read_dir(hub.join(model).join("snapshots")).unwrap().next().unwrap().unwrap().path();
+    let tables = snapshot("models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC");
+    with_source(select(&snapshot("models--wrldsuksgo2mars--Hy4-flash-FITQ2-4bpw")), Some(&tables), MediaMode::Auto).unwrap();
+
+    let source = select(&tables);
+    let cfg = Hy4FlashConfig::from_hf(&source.config().unwrap()).unwrap();
+    let fp8 = hy4_flash_engram_sources(&tables, &cfg, source.engram_fp8().unwrap()).unwrap();
+    for (model, fits) in [("models--tencent--Hy4-flash", true), ("models--tencent--Hy4.1-flash", false)] {
+        let original = Checkpoint::open_view(&select(&snapshot(model))).unwrap();
+        for (layer, table) in cfg.engram_layers.iter().zip(&fp8) {
+            let EngramLayerSource::SinglePlane { parts, .. } = table else { panic!("layout") };
+            let name = format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight");
+            let own = original.tensors.iter().find(|tensor| tensor.meta.name == name).unwrap();
+            let read = |path: &Path, offset, bytes| {
+                let mut out = vec![0; bytes];
+                File::open(path).unwrap().read_exact_at(&mut out, offset).unwrap();
+                out
+            };
+            let other = different_scales(&read(&original.snapshot.join(&own.shard), own.meta.byte_offset, 1024 * 192),
+                &read(&parts[0].path, parts[0].offset, 1024 * 100));
+            println!("{model} layer {layer}: {other} of 1024 scales differ");
+            assert_eq!(other == 0, fits, "{model} layer {layer}");
+        }
     }
 }
 

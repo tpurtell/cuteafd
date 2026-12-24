@@ -96,6 +96,15 @@ pub struct Hy4FlashConfig {
     pub eos: Vec<u32>,
 }
 
+/// How a draft step uses the token drafted before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DflyCorrection {
+    /// Corrects the step's hidden row, then runs the LM head on it (Hy4-flash).
+    Hidden,
+    /// Adds a low-rank term to the logits of one LM head pass over all rows (Hy4.1-flash).
+    Logit,
+}
+
 /// Bundled 5-layer DFly2 drafter config (`dfly_*` top-level fields).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hy4DflyConfig {
@@ -104,10 +113,25 @@ pub struct Hy4DflyConfig {
     pub target_index_layers: Vec<usize>,
     pub target_index_topk: usize,
     pub mask_token_id: u32,
-    pub enable_hidden_correction: bool,
-    pub mtp_fusion: String,
+    pub correction: DflyCorrection,
+    /// Leading block rows that receive the target's hidden state, each through its own gate.
+    pub fused_rows: usize,
+    /// Whether the bonus token's own row predicts the first draft.
+    pub sample_from_anchor: bool,
     pub num_speculative_tokens: usize,
 }
+
+/// Every `dfly_*` key of the two releases. `dfly_enable_lm_head_fp32` and the confidence head only affect values this
+/// engine does not read: its draft logits are F32 and acceptance is learned from the verifier.
+const DFLY_KEYS: &[&str] = &[
+    "dfly_num_hidden_layers", "dfly_target_kv_layers", "dfly_target_index_layer", "dfly_target_index_topk",
+    "dfly_mask_token_id", "dfly_context_local_window", "dfly_mtp_fusion", "dfly_use_mtp_fuse012",
+    "dfly_enable_hidden_correction", "dfly_hidden_correction_intermediate_size", "dfly_enable_logit_correction",
+    "dfly_logit_correction_rank", "dfly_logit_correction_intermediate_size", "dfly_logit_correction_num_slots",
+    "dfly_sample_from_anchor", "dfly_block_size", "dfly_attn_causal", "dfly_attn_post_proj_norm", "dfly_mlp_type",
+    "dfly_intermediate_size", "dfly_rms_norm_eps", "dfly_enable_ihc", "dfly_has_own_lm_head",
+    "dfly_enable_lm_head_fp32", "dfly_enable_confidence_head", "dfly_confidence_head_with_lc",
+];
 
 /// Bundled 27-layer ViT vision config (`vision_config`).
 #[derive(Debug, Clone, PartialEq)]
@@ -308,8 +332,6 @@ impl Hy4FlashConfig {
             .context("Hy4-flash config lacks engram_seed")?;
         let engram_fp8_embedding = v["engram_fp8_embedding"].as_bool()
             .context("Hy4-flash config lacks engram_fp8_embedding")?;
-        ensure!(engram_fp8_embedding,
-            "Hy4-flash requires text_config.engram_fp8_embedding=true (both engram_fp8 and BF16 fallback apply FP8 QDQ)");
         let engram_lookup_table_size = v.get("engram_lookup_table_size")
             .and_then(Value::as_u64)
             .map(|n| n as usize)
@@ -461,32 +483,85 @@ impl Hy4DflyConfig {
         root["dfly_num_hidden_layers"].as_u64() == Some(5)
     }
 
-    /// The block contains the uncached bonus token followed by mask slots.
+    /// The bonus token's row and the mask rows. With `sample_from_anchor` the bonus token's row drafts too.
     pub fn block_rows(&self) -> usize {
-        self.num_speculative_tokens + 1
+        self.num_speculative_tokens + usize::from(!self.sample_from_anchor)
     }
 
-    pub fn validate_serving(&self, root: &Value, text: &Hy4FlashConfig) -> Result<()> {
+    pub fn validate_serving(&self, text: &Hy4FlashConfig) -> Result<()> {
         let unique = self.target_kv_layers.iter().copied().collect::<std::collections::BTreeSet<_>>();
         ensure!(self.layers == 5 && unique.len() == self.layers
             && self.target_kv_layers == self.target_index_layers
             && unique.iter().all(|&layer| text.sparse_layer.get(layer) == Some(&true)),
             "Hy4 DFly2 requires five distinct paired sparse KV and indexer taps");
-        ensure!(self.target_index_topk == text.indexer_candidate_topk
-            && self.enable_hidden_correction && self.mtp_fusion == "slot0"
-            && root.get("dfly_context_local_window").is_none_or(|w| w.is_null() || w.as_u64() == Some(0)),
-            "Hy4 DFly2 requires shared full recall, slot0 fusion and hidden correction");
-        ensure!((1..=5).contains(&self.num_speculative_tokens),
-            "Hy4 DFly2 supports 1 to 5 speculative tokens in config, found {}", self.num_speculative_tokens);
+        ensure!(self.target_index_topk == text.indexer_candidate_topk, "Hy4 DFly2 requires the target's full recall");
+        ensure!((2..=super::draft::MAX_BLOCK).contains(&self.block_rows()),
+            "Hy4 DFly2 supports draft blocks of 2 to {} rows, found {}", super::draft::MAX_BLOCK, self.block_rows());
         Ok(())
     }
 
+    /// The bundled drafter. A `dfly_*` key or value outside the two releases is refused by name.
     pub fn from_hf(root: &Value, text: &Hy4FlashConfig) -> Result<Option<Self>> {
-        let Some(layers) = root.get("dfly_num_hidden_layers").and_then(Value::as_u64) else {
+        for key in root.as_object().into_iter().flat_map(|config| config.keys()) {
+            ensure!(!key.starts_with("dfly_") || DFLY_KEYS.contains(&key.as_str()), "unknown Hy4-flash drafter setting {key}");
+        }
+        let given = |key: &str| root.get(key).filter(|value| !value.is_null());
+        let Some(count) = given("dfly_num_hidden_layers") else {
+            // No drafter, unless other settings describe one.
+            if let Some(key) = DFLY_KEYS.iter().find(|key| given(key).is_some()) {
+                bail!("Hy4-flash has {key} but no dfly_num_hidden_layers");
+            }
             return Ok(None);
         };
-        let layers = usize::try_from(layers)?;
-        ensure!(layers > 0 && layers <= 16, "invalid Hy4-flash dfly_num_hidden_layers {layers}");
+        let layers = count.as_u64().filter(|count| (1..=16).contains(count))
+            .with_context(|| format!("invalid Hy4-flash dfly_num_hidden_layers {count}"))? as usize;
+        let flag = |key: &str, default: bool| given(key).map_or(Ok(default), |value| value.as_bool()
+            .with_context(|| format!("Hy4-flash {key} must be true or false, found {value}")));
+        // Settings with one supported value; a config that omits the key means that value.
+        let fixed = |key: &str, expected: Value| -> Result<()> {
+            let found = given(key).unwrap_or(&expected);
+            ensure!(*found == expected, "unsupported Hy4-flash {key}={found}, expected {expected}");
+            Ok(())
+        };
+        fixed("dfly_context_local_window", 0.into())?;
+        fixed("dfly_attn_causal", true.into())?;
+        fixed("dfly_attn_post_proj_norm", true.into())?;
+        fixed("dfly_mlp_type", "dense".into())?;
+        fixed("dfly_intermediate_size", super::draft::MLP_WIDTH.into())?;
+        fixed("dfly_rms_norm_eps", text.rms_norm_eps.into())?;
+        fixed("dfly_enable_ihc", false.into())?;
+        fixed("dfly_has_own_lm_head", false.into())?;
+
+        let logit = flag("dfly_enable_logit_correction", false)?;
+        ensure!(flag("dfly_enable_hidden_correction", !logit)? != logit,
+            "Hy4-flash needs exactly one of dfly_enable_hidden_correction and dfly_enable_logit_correction");
+        let fuse012 = flag("dfly_use_mtp_fuse012", false)?;
+        let fused_rows = match given("dfly_mtp_fusion").map(|value| value.as_str()) {
+            None => if fuse012 { 3 } else { 1 },
+            Some(Some("slot0")) => 1,
+            Some(Some("fuse012")) => 3,
+            Some(_) => bail!("unsupported Hy4-flash dfly_mtp_fusion={}, expected slot0 or fuse012", root["dfly_mtp_fusion"]),
+        };
+        ensure!(given("dfly_use_mtp_fuse012").is_none() || fuse012 == (fused_rows == 3),
+            "Hy4-flash dfly_use_mtp_fuse012={fuse012} contradicts dfly_mtp_fusion={}", root["dfly_mtp_fusion"]);
+
+        // `dfly_block_size` counts what the target verifies: the bonus token and every draft.
+        let (key, tokens) = match given("dfly_block_size") {
+            Some(size) => ("dfly_block_size", size.as_u64().and_then(|size| size.checked_sub(1))),
+            None => ("speculative_config.num_speculative_tokens", root["speculative_config"]["num_speculative_tokens"].as_u64()),
+        };
+        let num_speculative_tokens = tokens.filter(|&n| n > 0).with_context(|| format!(
+            "Hy4-flash gives no draft length: {key} is missing or invalid"))? as usize;
+        if logit {
+            fixed("dfly_logit_correction_rank", super::draft::LOGIT_RANK.into())?;
+            fixed("dfly_logit_correction_intermediate_size", text.hidden.into())?;
+            let slots = int(root, "dfly_logit_correction_num_slots")?;
+            ensure!(slots == super::draft::LOGIT_SLOTS && slots >= num_speculative_tokens,
+                "unsupported Hy4-flash dfly_logit_correction_num_slots={slots} for {num_speculative_tokens} drafts");
+        } else {
+            fixed("dfly_hidden_correction_intermediate_size", text.hidden.into())?;
+        }
+
         let parse_layers = |key: &str| -> Result<Vec<usize>> {
             let arr = root[key].as_array().with_context(|| format!("Hy4-flash lacks {key}"))?;
             ensure!(arr.len() == layers, "Hy4-flash {key} length mismatch");
@@ -496,27 +571,15 @@ impl Hy4DflyConfig {
                 Ok(id as usize)
             }).collect()
         };
-        let target_kv_layers = parse_layers("dfly_target_kv_layers")?;
-        let target_index_layers = parse_layers("dfly_target_index_layer")?;
-        let target_index_topk = int(root, "dfly_target_index_topk")?;
-        let mask_token_id = token_id(root, "dfly_mask_token_id", text.vocab_size)?;
-        let enable_hidden_correction = root["dfly_enable_hidden_correction"].as_bool()
-            .context("Hy4-flash lacks dfly_enable_hidden_correction")?;
-        let mtp_fusion = root["dfly_mtp_fusion"].as_str()
-            .context("Hy4-flash lacks dfly_mtp_fusion")?.to_owned();
-        let num_speculative_tokens = root.get("speculative_config")
-            .and_then(|s| s.get("num_speculative_tokens"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(layers);
         Ok(Some(Self {
             layers,
-            target_kv_layers,
-            target_index_layers,
-            target_index_topk,
-            mask_token_id,
-            enable_hidden_correction,
-            mtp_fusion,
+            target_kv_layers: parse_layers("dfly_target_kv_layers")?,
+            target_index_layers: parse_layers("dfly_target_index_layer")?,
+            target_index_topk: int(root, "dfly_target_index_topk")?,
+            mask_token_id: token_id(root, "dfly_mask_token_id", text.vocab_size)?,
+            correction: if logit { DflyCorrection::Logit } else { DflyCorrection::Hidden },
+            fused_rows,
+            sample_from_anchor: flag("dfly_sample_from_anchor", false)?,
             num_speculative_tokens,
         }))
     }

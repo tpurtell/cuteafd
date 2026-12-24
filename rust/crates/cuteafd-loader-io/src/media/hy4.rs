@@ -22,6 +22,10 @@ pub(super) fn processor_config(snapshot: &Path, family: ImageFamily) -> Result<P
         .map_err(|e| error(e.to_string()))?;
     let raw = &document["image_processor"];
     let expected = ProcessorConfig::for_family(family);
+    // Hy4.1-flash names the resize that SGLang does for every release: straight to the grid, with no padding.
+    if !matches!(raw["resize_mode"].as_str(), Some("stretch")) && !raw["resize_mode"].is_null() {
+        return Err(error(format!("Hy4 image resize_mode {} is not supported, only stretch", raw["resize_mode"])));
+    }
     let ok = raw["image_processor_type"] == "HYV4VLImageProcessor"
         && raw["patch_size"] == 16 && raw["merge_size"] == 2 && raw["temporal_patch_size"] == 1
         && raw["spatial_patch_size"] == 1

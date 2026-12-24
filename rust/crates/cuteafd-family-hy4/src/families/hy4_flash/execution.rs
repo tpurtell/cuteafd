@@ -2902,6 +2902,16 @@ impl<'a> Hy4Engine<'a> {
         result
     }
 
+    /// The most tokens one proposal drafts.
+    pub(super) fn draft_length(&self) -> usize { self.draft.as_ref().map_or(0, |draft| draft.cfg.num_speculative_tokens) }
+
+    pub(super) fn dump_draft(&self, dir: &std::path::Path, member: super::draft::Member, drafts: &[u32]) -> Result<()> {
+        ensure!(!self.context_split, "DFly2 inputs are written for one GPU");
+        let r0 = &self.ranks[0];
+        self.draft.as_ref().context("no drafter")?.dump_inputs(dir, member, drafts, r0.stream.as_ref(),
+            |layer| r0.cache.dsa_kv_layer(self.dsa_index_of[&layer]))
+    }
+
     pub(super) fn accept_draft(&self, slot: usize, row: usize, pos: usize) -> Result<()> {
         if let Some(draft) = &self.draft {
             let streams: Vec<&Stream<'a>> = self.ranks.iter().map(|r| r.stream.as_ref()).collect();

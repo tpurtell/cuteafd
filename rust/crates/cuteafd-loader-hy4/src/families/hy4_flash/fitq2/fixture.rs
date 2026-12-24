@@ -52,7 +52,7 @@ pub fn config() -> Value {
         "image_end_token_id":120119, "vision_start_token_id":120118,
         "dfly_num_hidden_layers":5, "dfly_target_kv_layers":[25,29,33,37,41], "dfly_target_index_layer":[25,29,33,37,41],
         "dfly_target_index_topk":2048, "dfly_mask_token_id":120009, "dfly_enable_hidden_correction":true,
-        "dfly_mtp_fusion":"slot0",
+        "dfly_mtp_fusion":"slot0", "speculative_config":{"method":"dfly", "num_speculative_tokens":5},
         "vision_config":vision, "text_config":text
     })
 }
@@ -451,6 +451,11 @@ pub fn package_with_source(dir: &Path, code: impl Fn(&str) -> Option<&'static st
         let part = &record.parts["data"];
         assert_eq!(part.byte_length, ids.len() as u64, "{name}");
         std::fs::File::options().write(true).open(package.join(&record.shard)).unwrap().write_all_at(&ids, part.byte_offset).unwrap();
+    }
+    // And the tables must be the package's own.
+    for (name, record) in view.fitq2().unwrap().records.iter().filter(|(name, _)| name.ends_with(".multi_head_embedding.embedding.weight")) {
+        let rows = record.parts["data"].shape[0].min(1024);
+        second_source::test_fixture::write_own_rows(&package, name, rows as usize, |row| row);
     }
     let config = config();
     let shapes = if tower { VisionContract::from_config(&config).unwrap().tensor_shapes() } else { Default::default() };
