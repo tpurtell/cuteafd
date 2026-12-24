@@ -2535,10 +2535,11 @@ def _recorded_exl3(monkeypatch, package, extra, output, compute):
     monkeypatch.setitem(sys.modules, "package_exl3_aot", package)
     monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
     monkeypatch.setattr(compare_sm, "recorded_construction",
-                        lambda fn, target, width, experts, rows, bits, mode, topk, dtype, **options: recorded.append(
+                        lambda fn, target, width, experts, rows, bits, routing, topk, dtype, **options: recorded.append(
                             (str(target.relative_to(output)), json.dumps(
                                 [width, experts, rows, topk, dtype, list(bits),
-                                 {k: v for k, v in options.items() if k != "compile_only"}], sort_keys=True))))
+                                 {k: v for k, v in options.items() if k != "compile_only"}
+                                 | ({"routing": routing} if routing != "auto" else {})], sort_keys=True))))
     compare_sm._export_exl3(extra, output, compute)
     return recorded
 
@@ -2575,6 +2576,7 @@ def _shipped_exl3(monkeypatch, package, extra, output):
         package.build(SimpleNamespace(
             geometry=value("--geometry"), role=value("--role"), codebook=value("--codebook"), bits=bits,
             capacities=value("--capacities"), fitq_q_a8="--fitq-q-a8" in extra,
+            fitq_a8_decode="--fitq-a8-decode" in extra,
             qualify_mul1_a8="--qualify-mul1-a8" in extra,
             output=output / "package", build_dir=output / "build"))
     return [json.dumps([width, experts, rows, topk, dtype, bits, options], sort_keys=True)
@@ -2591,7 +2593,7 @@ def _placement_extra(job):
     return extra
 
 
-@pytest.mark.parametrize("pair", ["k4q4k6-fitq"])
+@pytest.mark.parametrize("pair", ["k4q4k6-fitq", "kfq2fq3-fitq"])
 def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, tmp_path, pair):
     # The placement worker compiles what package_exl3_aot.py ships, each variant once and at its own
     # target: 9 A16 capacities and the INT8 prefill siblings above 128 rows, on 1 and 2 RTX (#830, #875).
@@ -2600,14 +2602,19 @@ def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, t
     capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
     targets = [f"{profile}/m{rows}{suffix}" for profile in ("rtx-tp1", "rtx-tp2") for rows in capacities
                for suffix in ("", "-a8") if not suffix or rows > 128]
-    assert len(targets) == 28 and sorted(target for target, _ in recorded) == sorted(targets)
+    if pair == "kfq2fq3-fitq":
+        targets.extend(f"{profile}/m{rows}-a8-decode" for profile in ("rtx-tp1", "rtx-tp2") for rows in (1, 16, 64))
+    assert sorted(target for target, _ in recorded) == sorted(targets)
     for target, construction in recorded:
         profile, name = target.split("/")
         width, _, rows, *_, options = json.loads(construction)
         assert width == {"rtx-tp1": 512, "rtx-tp2": 256}[profile]
+        if options.get("a8_decode"):
+            assert name == f"m{rows}-a8-decode" and options["activations"] == "a8"
+            continue
         assert name == f"m{rows}" + ("-a8" if options.get("activations") == "a8" else "")
         if rows == 16:
-            assert "tile" not in options, (target, options)
+            assert ("tile" in options) == (pair == "kfq2fq3-fitq"), (target, options)
     shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 

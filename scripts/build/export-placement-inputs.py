@@ -203,6 +203,11 @@ def export_jobs(ernie55f_target=False):
                 registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
                 pair = {tag: pair for pair, tag in registry.FITQ_NATIVE_TAGS.items()}[bits]
                 tiers = list(map(str, pair))
+                # Match the native Qwen4 MoE FITQ 2.0 coordinator's routed programs.
+                if family == "qwen4moe" and pair in registry.FITQ_Q_BITS:
+                    codebook_args.append("--fitq-q-a8")
+                    if pair in registry.FITQ_A8_DECODE_PAIRS:
+                        codebook_args.append("--fitq-a8-decode")
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [
                 "--geometry", family, "--bits", ",".join(tiers), "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,

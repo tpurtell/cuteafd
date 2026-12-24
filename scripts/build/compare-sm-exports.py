@@ -897,6 +897,10 @@ def _export_exl3(extra, output, compute=None):
     q_a8 = "--fitq-q-a8" in extra
     if q_a8 and not fitq_q:
         raise ValueError("--fitq-q-a8 requires a FITQ Q pair")
+    a8_decode = "--fitq-a8-decode" in extra
+    if a8_decode and (role != "coordinator" or compact or codebook != "fitq"
+                      or geometry not in package.FITQ_A8_DECODE_GEOMETRIES or bits not in package.FITQ_A8_DECODE_PAIRS):
+        raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair")
     if compact:
         if len(bits) != 2:
             raise ValueError("compact companions require two-tier Spark exports")
@@ -994,10 +998,13 @@ def _export_exl3(extra, output, compute=None):
             # package_exl3_aot.py exports them; a baseline package that predates them has no selector.
             a8 = getattr(package, "fitq_ws_a8_export", None)
             if q_a8 and role == "coordinator" and rows > 128:
-                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
+                activation = options.get("activation")
+                routing = "packed" if activation in getattr(package, "UNGATED_ACTIVATIONS", ()) else "auto"
+                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, routing, topk,
                        dtype, compile_only=True, hidden=options["hidden"], codebook=codebook,
                        swiglu_limit=package.swiglu_limit(geometry), warp_specialized=True, route_block=64,
-                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True, fitq_q_geometry=geometry)
+                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True, fitq_q_geometry=geometry,
+                       **({"activation": activation} if activation else {}))
             elif (not fitq_q or q_a8) and a8 is not None and a8(role, profile, codebook, compact, default_options):
                 a8_options = getattr(package, "fitq_ws_a8_options",
                                      lambda _role, options: {**options, "activations": "a8"})
@@ -1016,6 +1023,12 @@ def _export_exl3(extra, output, compute=None):
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto",
                                       topk, dtype, **package.mul1_a8_options(
                                           default_options, geometry=geometry, role=role, width=width, capacity=rows))
+        if a8_decode:
+            options = package.a8_decode_options(geometry, width, bits)
+            routing = options.pop("routing")
+            for rows in package.FITQ_A8_DECODE_CAPACITIES:
+                recorded_construction(export, output / profile / f"m{rows}-a8-decode", width, experts, rows,
+                                      bits, routing, topk, dtype, compile_only=True, **options)
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(
