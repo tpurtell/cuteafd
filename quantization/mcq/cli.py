@@ -820,11 +820,17 @@ def _embed_width_map_owners(adapter, resolved, read_plan, *, plans=None):
 
 def _admit_memory(adapter, read_plan, profile, workers, device, budgets, *, plans=None, resolved=None):
     """Fail closed before anything is allocated: named memory owners, from geometry. Budgets are injectable."""
+    import torch
     from . import source as sourcing
     budgets = _budgets(profile, device) if budgets is None else budgets
     working = adapter.working_set(workers)
-    # Host owners: the prefetch RAM window, adapter host buffers, and any deferred exact tensors held until seal.
+    # Host owners: the prefetch RAM window, adapter host buffers, PyTorch's pinned staging cache retention,
+    # and any deferred exact tensors held until seal.
     host = dict(working.get("host") or {}, **(dict(prefetch=sourcing.default_ram_window(read_plan)) if read_plan else {}))
+    if host.get("record_staging", 0) > 0 and torch.device(device).type == "cuda":
+        # RecordStore staging buffers grow by powers of two (64 MiB..1 GiB) with pin_memory=True on CUDA;
+        # PyTorch's CachingHostAllocator retains freed smaller buckets across the process (~2x live total).
+        host["pinned_staging_cache"] = host["record_staging"]
     deferred = sum(plan.deferred_exact_bytes() for plan in (plans or ()) if hasattr(plan, "deferred_exact_bytes"))
     if deferred:
         host["deferred_exact"] = deferred
@@ -880,12 +886,29 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
         if sum(owners.values()) > free:
             raise sourcing.InsufficientDisk(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
     spare = {row["pool"]: row["available"] - row["required"] for row in memory["pools"]}
-    in_memory = 0 < working.get("attention", 0) <= spare.pop("host RAM", 0)
+    in_memory = _attention_in_memory(memory, working)
+    spare.pop("host RAM", None)
     room, boundary = max(0, min(spare.values()) - UNPLANNED_BYTES), BOUNDARY_RECORDS * _record_bytes(adapter, working)
     beside = room >= boundary
     journal.event("admission", memory=memory, disk=disk, attention_in_memory=in_memory, boundary=boundary,
                   beside_encode=beside)
     return room - boundary * beside, in_memory, beside
+
+
+# Host RAM headroom reserved above base owners + attention store before enabling optional in-memory attention
+# memfd, covering Python/PyTorch/CUDA host runtime overhead and allocator fragmentation.
+ATTENTION_RAM_HEADROOM = 4 << 30
+
+
+def _attention_in_memory(memory, working) -> bool:
+    """Whether ``working['attention']`` fits cleanly in host RAM above base owners and runtime headroom."""
+    attention = working.get("attention", 0)
+    if attention <= 0:
+        return False
+    host_pool = next((row for row in memory["pools"] if row["pool"] == "host RAM"), None)
+    if host_pool is None:
+        return False
+    return host_pool["required"] + attention + ATTENTION_RAM_HEADROOM <= host_pool["available"]
 
 
 FITQ2_RECEIPT = "verify-fitq2.json"      # under a package's receipts: the run's verify-fitq2 report

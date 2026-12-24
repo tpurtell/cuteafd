@@ -1568,17 +1568,41 @@ def test_real_753b_geometry_working_set_and_plan(tmp_path):
     with pytest.raises(MemoryError, match="GPU memory share"):
         cli._admit_memory(ad_v5, rp_v5, profiles.profile("rtx"), 4, "cuda:0", maxq_budgets, plans=[plan])
 
-    # workers=2 admits cleanly on REAL maxq (94 GiB RAM / 76.5 GiB VRAM cap) with >= 10 GiB VRAM & >= 50 GiB host RAM headroom!
+    # workers=2 admits cleanly on REAL maxq (94 GiB RAM / 76.5 GiB VRAM cap) with >= 10 GiB VRAM & >= 42 GiB host RAM headroom,
+    # and automatically keeps attention_in_memory=False (counting PyTorch's pinned staging cache retention)!
     admitted_v5 = cli._admit_memory(ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0", maxq_budgets, plans=[plan])
     pools = {row["pool"]: row for row in admitted_v5["pools"]}
-    assert pools["GPU memory share"]["required"] < 67 * (1 << 30)  # ~65.63 GiB <= 76.5 GiB cap!
-    assert pools["host RAM"]["required"] < 36 * (1 << 30)          # ~33.3 GiB <= 84.0 GiB available!
     ws_v5_2 = ad_v5.working_set(workers=2)
-    assert ws_v5_2["host"]["output_sum"] < 23 * (1 << 30)          # ~21.7 GiB!
+    assert pools["GPU memory share"]["required"] < 67 * (1 << 30)  # ~65.98 GiB <= 76.5 GiB cap!
+    assert pools["host RAM"]["owners"]["record_staging"] == ws_v5_2["host"]["record_staging"]
+    assert pools["host RAM"]["owners"]["pinned_staging_cache"] == ws_v5_2["host"]["record_staging"]
+    assert pools["host RAM"]["required"] < 43 * (1 << 30)          # ~41.06 GiB <= 84.0 GiB available!
+    assert cli._attention_in_memory(admitted_v5, ws_v5_2) is False
+    # Even raw spare (without extra headroom) cannot fit 43.37 GiB attention at 94 GiB once pinned cache is counted!
+    assert ws_v5_2["attention"] > pools["host RAM"]["available"] - pools["host RAM"]["required"]
+    assert ws_v5_2["host"]["output_sum"] < 23 * (1 << 30)          # ~21.78 GiB!
     prefetch_disk = sourcing.default_disk_window(rp_v5)
     assert prefetch_disk < 22 * (1 << 30)                          # replay copies stay 1 layer (~20.3 GiB MTP), NOT 4x!
     peak_nvme = plan.total_bytes + sum(ws_v5_2["disk"].values()) + prefetch_disk
     assert peak_nvme < 700 * (1 << 30)                             # ~634 GiB << 2.5 TB NVMe free!
+
+    # Under --memory 72g (container_remaining=72 GiB), base admits cleanly (~30.9 GiB spare) and attention_in_memory stays False;
+    # under --memory 40g, base + pinned staging cache (~41.1 GiB) fails closed; on a 128 GiB host, attention_in_memory turns True.
+    adm_72g = cli._admit_memory(
+        ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0",
+        dict(maxq_budgets, container_remaining=72 << 30), plans=[plan],
+    )
+    assert cli._attention_in_memory(adm_72g, ws_v5_2) is False
+    with pytest.raises(MemoryError, match="host RAM"):
+        cli._admit_memory(
+            ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0",
+            dict(maxq_budgets, container_remaining=40 << 30), plans=[plan],
+        )
+    adm_128g = cli._admit_memory(
+        ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0",
+        dict(maxq_budgets, mem_available=120 << 30, container_remaining=None), plans=[plan],
+    )
+    assert cli._attention_in_memory(adm_128g, ws_v5_2) is True
 
     # C. Multi-package real-maxq admission: two simultaneous expert widths in ONE single pass!
     #    Case 1: [[4], [3]] (K4 + K3 plain packages)
@@ -1591,12 +1615,18 @@ def test_real_753b_geometry_working_set_and_plan(tmp_path):
     ladder_325 = allocate.Ladder((3, 3.5), 3.25, mats_v5, codec_f2)
     plan_325 = fitq2.Plan.from_adapter(ad_v5, core_code="fq6", mix=ladder_325)
 
-    # Case 1: [4, 3] two-package admission on real maxq (workers=2)
+    # Case 1: [4, 3] two-package admission on real maxq (workers=2) — 94 GiB AND --memory 72g
     adm_43 = cli._admit_memory(ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0", maxq_budgets, plans=[plan, plan_k3])
     pools_43 = {row["pool"]: row for row in adm_43["pools"]}
     nvme_43 = plan.total_bytes + plan_k3.total_bytes + sum(ws_v5_2["disk"].values()) + prefetch_disk
     assert pools_43["GPU memory share"]["required"] < 67 * (1 << 30)
-    assert pools_43["host RAM"]["required"] < 36 * (1 << 30)
+    assert pools_43["host RAM"]["required"] < 43 * (1 << 30)
+    assert cli._attention_in_memory(adm_43, ws_v5_2) is False
+    adm_43_72g = cli._admit_memory(
+        ad_v5, rp_v5, profiles.profile("rtx"), 2, "cuda:0",
+        dict(maxq_budgets, container_remaining=72 << 30), plans=[plan, plan_k3],
+    )
+    assert cli._attention_in_memory(adm_43_72g, ws_v5_2) is False
     assert nvme_43 < 1000 * (1 << 30)  # ~910 GiB << ~2.5 TB free on maxq!
 
     # Case 2: [4, 3.25] mixed Ladder two-package admission on real maxq (workers=2)
@@ -1606,7 +1636,8 @@ def test_real_753b_geometry_working_set_and_plan(tmp_path):
     prefetch_disk_mix = sourcing.default_disk_window(rp_v5_mix)
     nvme_4325 = plan.total_bytes + plan_325.total_bytes + sum(ws_v5_2["disk"].values()) + prefetch_disk_mix
     assert pools_4325["GPU memory share"]["required"] < 67 * (1 << 30)
-    assert pools_4325["host RAM"]["required"] < 36 * (1 << 30)
+    assert pools_4325["host RAM"]["required"] < 43 * (1 << 30)
+    assert cli._attention_in_memory(adm_4325, ws_v5_2) is False
     assert prefetch_disk_mix < 22 * (1 << 30)
     assert nvme_4325 < 1000 * (1 << 30)  # ~931 GiB << ~2.5 TB free on maxq!
 
@@ -1934,15 +1965,21 @@ def test_admit_resume_disk_deduction_multipkg_deferred_record_staging_and_heldou
     rp = [g for u in ad4.units() for g in calibrate.read_plan(ad4, u)]
     rtx = profiles.profile("rtx")
 
-    # 1. Direct _admit_memory check for record_staging.
+    # 1. Direct _admit_memory check for record_staging + pinned_staging_cache on CUDA (and absent on CPU).
     ws = ad4.working_set(1)
     assert ws["host"]["record_staging"] > 0
     generous = dict(mem_available=64 << 30, container_remaining=None, device_free=64 << 30, device_cap=64 << 30)
     adm1 = cli._admit_memory(ad4, rp, rtx, 1, "cuda:0", generous, plans=[plan4])
     host1 = next(row for row in adm1["pools"] if row["pool"] == "host RAM")
     assert host1["owners"]["record_staging"] == ws["host"]["record_staging"]
+    assert host1["owners"]["pinned_staging_cache"] == ws["host"]["record_staging"]
+    adm1_cpu = cli._admit_memory(ad4, rp, profiles.profile("gb10"), 1, "cpu",
+                                 dict(mem_available=64 << 30, container_remaining=None), plans=[plan4])
+    unified1_cpu = next(row for row in adm1_cpu["pools"] if row["pool"] == "unified RAM")
+    assert unified1_cpu["owners"]["record_staging"] == ws["host"]["record_staging"]
+    assert "pinned_staging_cache" not in unified1_cpu["owners"]
     req1 = host1["required"]
-    assert req1 > ws["host"]["record_staging"]
+    assert req1 > 2 * ws["host"]["record_staging"]
     # Exact budget passes; 1 byte short (which would pass if record_staging were omitted) fails closed!
     cli._admit_memory(ad4, rp, rtx, 1, "cuda:0", dict(generous, mem_available=profiles.OS_RESERVE_BYTES + req1),
                       plans=[plan4])
