@@ -23,3 +23,10 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
         return match is not None and (int(match[1]), int(match[2]), "f32" if match[3] else "bf16") in shapes
 
     _shared.append_live_twins(work, core_bf16)
+    if "glm54" in ctx.dense_families:
+        import export_b12x_dense_trellis_k6_aot as dense
+
+        outputs = {(n, "bf16") for _, k, n, side in dense.GLM54_SHAPES if dense.output_dtype(k, n, side) == "bf16"}
+        # The exporter adds the input and core steps' twins; the output step is shared with every other codebook.
+        _shared.append_live_twins(work, lambda entry: entry[0] == "dense_trellis_k6" and entry[2] == "trellis_output"
+                                  and (entry[3]["features"], entry[3]["output_dtype"]) in outputs)

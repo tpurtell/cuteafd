@@ -140,6 +140,14 @@ def test_the_build_has_every_core_program_without_glm53(exporter):
         for stack in ("dense_gate_up_stack", "shared_gate_up_stack"):
             for cards in ("", "_tp2"):
                 assert {f"glm54_{stack}{cards}_{code}_a8_decode{live}" for live in ("", "_live")} <= core
+    # A live INT8 chain ends in the output step's twin. Only the LM head, which runs outside the graphs, has none.
+    params = {f"{family}_{suffix}": values for family, suffix, _, values, _ in work}
+    outputs = {name for name in params if re.fullmatch(r"dense_trellis_k6_trellis_output_n\d+_(bf16|f32)", name)}
+    assert {name for name in outputs if f"{name}_live" not in params} == {"dense_trellis_k6_trellis_output_n154880_f32"}
+    assert {int(re.search(r"_n(\d+)_bf16", name)[1]) for name in outputs if name.endswith("bf16")} == {
+        1024, 2048, 6144, 8192, 12288, 16384}
+    for name in outputs - {"dense_trellis_k6_trellis_output_n154880_f32"}:
+        assert params[f"{name}_live"] == {**params[name], "live_rows": True}
 
 
 def test_one_card_builds_leave_out_the_two_card_programs(exporter):
