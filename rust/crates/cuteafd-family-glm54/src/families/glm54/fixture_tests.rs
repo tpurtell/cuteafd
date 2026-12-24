@@ -357,6 +357,10 @@ fn bms_records_run_on_the_real_buffers() -> Result<()> {
     on_fixture(&deployment, true, |_, _, mut engine, _| {
         let error = engine.record_graphs(&[graph_reserve::current_envelope_bytes(0, GIB)?]).err().context("graphs are accepted")?;
         ensure!(format!("{error:#}").contains("DECODE_GRAPHS=off"), "{error:#}");
+        Ok(())
+    })
+}
+
 /// Tests fill the memory between steps. What the engine writes only once stays as it is: a launch reads through an address in
 /// the scratch, and a wrong one stops the card.
 #[test]
