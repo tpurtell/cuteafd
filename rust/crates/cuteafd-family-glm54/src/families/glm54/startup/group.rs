@@ -16,6 +16,38 @@ struct Transfer {
     cards: Vec<experts::CardExperts>,
 }
 
+// Each card has exactly one committed set for all its physical layers,
+// or none when the entire routed bank lives on Sparks.
+fn routed_target<'a>(
+    rank: usize,
+    layers: &[usize],
+    cards: &'a [experts::CardExperts],
+    owners: usize,
+) -> Result<Option<&'a experts::CardExperts>> {
+    ensure!(
+        rank < 2
+            && cards.len() == if layers.is_empty() { 0 } else { 2 }
+            && owners == usize::from(!layers.is_empty()),
+        "GLM-5.4 rank {rank} received {owners} routed arenas for {} physical layers and {} checked cards",
+        layers.len(),
+        cards.len()
+    );
+    let card = cards.get(rank);
+    if let Some(card) = card {
+        ensure!(
+            card.check.rank == rank
+                && card.check.layer_ids == layers
+                && card
+                    .layers
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .eq(layers.iter().copied()),
+            "GLM-5.4 routed rank {rank} differs from the admitted layer set"
+        );
+    }
+    Ok(card)
+}
+
 impl Planned {
     // Replay the solver with both concurrent receivers in place of the mount reader.
     // A different placement would invalidate the physical layers just preflighted.
@@ -136,12 +168,20 @@ impl Planned {
             self.pages()?,
             self.taps(),
             |rank, device, _| {
-                let mut delivered = ranks.next().context("missing GLM-5.4 rank")?;
-                mounted.push(if let Some(card) = cards.get(rank) {
+                let delivered = ranks.next().context("missing GLM-5.4 rank")?;
+                let target =
+                    routed_target(rank, &working.rtx_layers, &cards, delivered.routed.len())?;
+                mounted.push(if let Some(card) = target {
                     let owner = delivered
                         .routed
-                        .pop()
+                        .into_iter()
+                        .next()
                         .context("missing GLM-5.4 routed arena")?;
+                    ensure!(
+                        owner.device().id == device.id
+                            && std::ptr::eq(owner.device().library, device.library),
+                        "GLM-5.4 routed arena for rank {rank} belongs to another device"
+                    );
                     Some(
                         Exl3Tp2Weights::adopt_fitq2(
                             device,
@@ -203,6 +243,18 @@ fn group_charges_both_receivers_during_load() -> Result<()> {
     let prior = planned.admitted.clone();
     let transfer = planned.admit_transfer([0, 1])?;
     assert_eq!(transfer.sets.len(), 1);
+    let layers = planned.on_cards();
+    for rank in 0..2 {
+        assert!(routed_target(rank, &[], &[], 0)?.is_none());
+        assert!(routed_target(rank, &[], &[], 1).is_err());
+        assert!(routed_target(rank, &layers, &transfer.cards, 1)?.is_some());
+        assert!(routed_target(rank, &layers, &transfer.cards, 0).is_err());
+        assert!(routed_target(rank, &layers, &transfer.cards, 2).is_err());
+        assert!(routed_target(rank, &layers, &transfer.cards[..1], 1).is_err());
+        assert!(routed_target(rank, &layers[1..], &transfer.cards, 1).is_err());
+    }
+    let swapped = [transfer.cards[1].clone(), transfer.cards[0].clone()];
+    assert!(routed_target(0, &layers, &swapped, 1).is_err());
     let load = &planned.inputs.weight_load;
     for rank in 0..2 {
         let bytes = |name| {
