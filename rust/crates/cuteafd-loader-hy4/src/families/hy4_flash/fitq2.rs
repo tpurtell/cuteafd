@@ -14,7 +14,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_io::formats::exl3_storage::{fitq_dense_code, Exl3Codebook};
-use cuteafd_loader_io::formats::fitq2::{slots::{code_kind, SlotPrograms, SLOT_COUNT}, Kind, Manifest, Record};
+use cuteafd_loader_io::formats::fitq2::{slots::{SlotPrograms, SLOT_COUNT}, Kind, Manifest, Record};
 use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
 use cuteafd_loader_placement::formats::fitq2::{
     dense_slice, fitq2_routed_programs_of, fitq2_routed_tiers, plan_dense_projection, plan_routed_layer_staging_abi,
@@ -24,7 +24,7 @@ use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit,
 use cuteafd_loader_placement::placement::LayerMode;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 
-use cuteafd_loader_plan::plan::{spec::Component, ComponentPlan, Owner, Rejection, Status};
+use cuteafd_loader_plan::plan::{fitq2::{self, code_name}, spec::Component, ComponentPlan};
 
 use super::weight_layout::{core_contract, core_split, HEAD_STEM, HEAD_WEIGHT};
 use super::{draft, Hy4DflyConfig, Hy4FlashConfig};
@@ -165,13 +165,6 @@ fn decoded_view(cfg: &Hy4FlashConfig, stem: &str) -> Option<(String, usize)> {
 fn runs_encoded(stem: &str) -> bool {
     stem != HEAD_STEM && !stem.ends_with(".self_attn.kv_b_proj")
         && core_contract(stem).is_some_and(|contract| !contract.padded_outputs)
-}
-
-pub fn code_name(marker: u32) -> String {
-    match marker {
-        8 => "plain8".into(),
-        _ => code_kind(marker as usize).map_or_else(|| format!("code {marker}"), str::to_owned),
-    }
 }
 
 fn projection(stem: &str, record: &Record, marker: u32) -> Result<CoreProjection> {
@@ -417,59 +410,19 @@ impl Catalog {
 
     /// The package by component, for `cuteafd plan`.
     pub fn components(&self, manifest: &Manifest) -> Result<Vec<ComponentPlan>> {
-        const SHOWN: usize = 3;
         let component = |name: &str| classify(self.cfg.layers, name).map(|role| role.component)
             .with_context(|| format!("{name}: belongs to no part of Hy4-flash"));
-        let mut out = BTreeMap::<Component, ComponentPlan>::new();
-        let mut signs = BTreeSet::new();
-        for (name, record) in &manifest.records {
-            let (Kind::Exact | Kind::Linear { .. } | Kind::InputRotated { .. } | Kind::Int8Row | Kind::Unused) = record.kind
-                else { continue };
+        // A refusal of a whole layer names its experts, not a record.
+        let refused = self.refusals.iter().map(|refusal| Ok(fitq2::Refused {
+            component: if self.roles.contains_key(&refusal.tensor) { component(&refusal.tensor)? } else { Component::RoutedExpert },
+            tensor: &refusal.tensor,
+            reason: &refusal.reason,
+        })).collect::<Result<Vec<_>>>()?;
+        fitq2::components(manifest, |name, record| match self.roles[name] {
             // The signs of unused matrices are unused records of their own, under any name.
-            let component = match self.roles[name] {
-                Role::Unused if record.kind == Kind::Unused => Component::Vision,
-                _ => component(name)?,
-            };
-            let plan = out.entry(component).or_insert_with(|| ComponentPlan {
-                component,
-                owner: match component {
-                    Component::MappedTable => Owner::HostMapped,
-                    Component::RoutedExpert => Owner::SparkSliced,
-                    _ => Owner::Rtx,
-                },
-                tensors: 0, bytes: 0, formats: BTreeMap::new(), rejected: 0, rejections: Vec::new(),
-                status: if component == Component::MappedTable { Status::Unused } else { Status::Planned },
-            });
-            let mut add = |record: &Record| {
-                plan.tensors += record.parts.len();
-                plan.bytes += record.parts.values().map(|part| part.byte_length).sum::<u64>();
-            };
-            add(record);
-            let format = match &record.kind {
-                Kind::Linear { marker, sign_in } | Kind::InputRotated { marker, sign_in } => {
-                    if signs.insert(sign_in) { add(&manifest.records[sign_in]); }
-                    format!("FITQ {}", code_name(*marker))
-                }
-                Kind::Int8Row => "int8row".into(),
-                Kind::Unused => {
-                    plan.status = Status::Unused;
-                    "FITQ (not used)".into()
-                }
-                Kind::Exact | Kind::Signs => format!("{:?}", record.parts["data"].dtype).to_uppercase(),
-            };
-            *plan.formats.entry(format).or_default() += 1;
-        }
-        for refusal in &self.refusals {
-            // A refusal of a whole layer names its experts, not a record.
-            let part = if self.roles.contains_key(&refusal.tensor) { component(&refusal.tensor)? } else { Component::RoutedExpert };
-            let plan = out.get_mut(&part).context("a refused tensor without a component")?;
-            plan.status = Status::MissingKernel;
-            plan.rejected += 1;
-            if plan.rejections.len() < SHOWN {
-                plan.rejections.push(Rejection { tensor: refusal.tensor.clone(), reason: refusal.reason.clone() });
-            }
-        }
-        Ok(out.into_values().collect())
+            Role::Unused if record.kind == Kind::Unused => Ok(Component::Vision),
+            _ => component(name),
+        }, |component| component == Component::MappedTable, refused)
     }
 
     /// What one card stages of the encoded dense matrices, for the same `modes` as

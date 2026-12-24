@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 
-use crate::families::hy4_flash::fitq2::{code_name, routed, Catalog, Role};
+use crate::families::hy4_flash::fitq2::{routed, Catalog, Role};
+use cuteafd_loader_plan::plan::fitq2::code_name;
 use crate::{families::hy4_flash::weight_layout::core_contract, families::hy4_flash::weight_layout::HEAD_STEM};
 use crate::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig, families::hy4_flash::Hy4VisionConfig};
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;

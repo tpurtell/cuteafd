@@ -424,29 +424,7 @@ impl GlmFlash {
 }
 
 pub fn glm_flash_vision_tensors() -> Vec<(String, Vec<usize>)> {
-    let mut tensors = vec![
-        ("patch_embed.proj.weight".into(), vec![1024, 3, 2, 14, 14]),
-        ("patch_embed.proj.bias".into(), vec![1024]),
-    ];
-    for layer in 0..24 {
-        for (name, shape) in [
-            ("attn.qkv.weight", vec![3072, 1024]), ("attn.qkv.bias", vec![3072]),
-            ("attn.proj.weight", vec![1024, 1024]), ("attn.proj.bias", vec![1024]),
-            ("mlp.gate_proj.weight", vec![4096, 1024]), ("mlp.gate_proj.bias", vec![4096]),
-            ("mlp.up_proj.weight", vec![4096, 1024]), ("mlp.up_proj.bias", vec![4096]),
-            ("mlp.down_proj.weight", vec![1024, 4096]), ("mlp.down_proj.bias", vec![1024]),
-            ("norm1.weight", vec![1024]), ("norm2.weight", vec![1024]),
-            ("attn.q_norm.weight", vec![64]), ("attn.k_norm.weight", vec![64]),
-        ] { tensors.push((format!("blocks.{layer}.{name}"), shape)); }
-    }
-    for (name, shape) in [
-        ("post_layernorm.weight", vec![1024]), ("downsample.weight", vec![4096, 1024, 2, 2]),
-        ("downsample.bias", vec![4096]), ("merger.proj.weight", vec![4096, 4096]),
-        ("merger.post_projection_norm.weight", vec![4096]), ("merger.post_projection_norm.bias", vec![4096]),
-        ("merger.gate_proj.weight", vec![10240, 4096]), ("merger.up_proj.weight", vec![10240, 4096]),
-        ("merger.down_proj.weight", vec![4096, 10240]),
-    ] { tensors.push((name.into(), shape)); }
-    tensors
+    cuteafd_loader_io::media::vision_contracts::glm::tensors(4096)
 }
 
 fn glm_flash_vision_shape(stem: &str) -> Option<Vec<usize>> {
