@@ -6,7 +6,7 @@ and the last looped layer in both passes, which start from the pilot's last stat
 
 * our fixed-row tiles against transformers' own untiled code, and against that code with a mistake;
 * rows in which the two chose another expert or another selected position. Such a row jumps
-  however small the rounding is, so it is judged by its choice: a close call, see ``close``.
+  however small the rounding is, so it is judged by its choice, see ``tipped`` and ``allowed``.
   All other rows are judged by their error;
 * bit for bit: the rows a shorter text shares with a longer one, and the output beside replies.py.
 
@@ -85,7 +85,8 @@ class Choices:
 
         def keep(gate, _args, output):
             scores = output[0].float().sigmoid() + gate.e_score_correction_bias
-            self.made["experts"] = scores, torch.zeros_like(scores, dtype=torch.bool).scatter_(1, output[2], True)
+            self.made["experts"] = (scores, torch.zeros_like(scores, dtype=torch.bool).scatter_(1, output[2], True),
+                                    gate.top_k)
 
         def topk(scores, slots):
             tiles.append(scores[0])
@@ -100,44 +101,77 @@ class Choices:
         if self.handle is not None:
             self.handle.remove()
 
-    def selected(self, ids):
+    def selected(self, ids, slots):
         """Adds the layer's own selection, [1, rows, slots], to the scores of its tiles."""
         import torch
         import torch.nn.functional as F
         rows = ids.shape[1]
         scores = torch.cat([F.pad(tile[:, :rows], (0, max(0, rows - tile.shape[1]))) for tile in self.tiles])[:rows]
         chosen = torch.zeros((rows, rows), dtype=torch.bool, device=ids.device).scatter_(1, ids[0].long(), True)
-        self.made["selection"] = scores.masked_fill(~torch.ones_like(chosen).tril(), -torch.inf), chosen.tril()
+        self.made["selection"] = scores.masked_fill(~torch.ones_like(chosen).tril(), -torch.inf), chosen.tril(), slots
         self.tiles.clear()
 
 
+def stable_topk(scores, slots):
+    """What a stable descending sort chooses: of equal scores the lower position. -inf is never chosen."""
+    import torch
+    order = scores.argsort(dim=-1, descending=True, stable=True)[..., :slots]
+    return torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, order, True) & scores.isfinite()
+
+
+def a_topk(scores, chosen, slots):
+    """Whether a choice is one of the possible top-k of its scores, whichever way equal ones are ordered."""
+    import torch
+    seen = scores.isfinite()
+    last = scores.masked_fill(~chosen, torch.inf).amin(-1)
+    first = scores.masked_fill(chosen | ~seen, -torch.inf).amax(-1)
+    return (chosen.sum(-1) == seen.sum(-1).clamp_max(slots)) & ~(chosen & ~seen).any(-1) & (last >= first), last == first
+
+
 def tipped(mine, theirs):
-    """(mask of the rows that chose differently, one entry for each and what it chose)."""
+    """(mask of the rows that chose differently, one entry for each and what it chose).
+
+    The two may differ only because rounding moved scores across the cutoff, so each choice must
+    follow from its own scores. Ours must be the stable top-k: equal scores leave nothing open.
+    So must transformers' selection of tokens: it calls ``topk``, which leaves the order of equal
+    scores open (modeling_glm_loop.py:260), but both arms run it with the stable order. The
+    router's ``topk(sorted=False)`` (:528) runs as it is, so theirs may be any valid top-k.
+    """
     import torch
     rows, entries = None, []
-    for what, (scores, chosen) in mine.made.items():
-        others, other = theirs.made[what]
+    for what, (scores, chosen, slots) in mine.made.items():
+        others, other, _ = theirs.made[what]
         different = (chosen != other).any(-1)
         rows = different if rows is None else rows | different
         for row in different.nonzero()[:, 0].tolist():
-            a, b, picked = scores[row].double(), others[row].double(), chosen[row]
+            a, b, picked, taken = scores[row], others[row], chosen[row], other[row]
             seen = a.isfinite()
-            lost, gained = picked & ~other[row], other[row] & ~picked
-            last, first = a[picked].min(), a[seen & ~picked].max()
-            difference = (a - b)[seen].abs().max()
-            exchanged = a[lost | gained]
+            ours, tie = a_topk(a, picked, slots)
+            valid, their_tie = a_topk(b, taken, slots)
+            lost, gained = picked & ~taken, taken & ~picked
+            exact, exchanged = a.double(), a.double()[lost | gained]
+            rejected = exact[seen & ~picked]
+            last = exact[picked].min()
+            first = rejected.max() if len(rejected) else last  # chosen too many; ours_follows is false then
+            difference = (exact - b.double())[seen].abs().max()
             entries.append({
                 "row": row, "what": what, "pairs": int(max(lost.sum(), gained.sum())), "gap": (last - first).item(),
-                "score_difference": difference.item(), "largest_score": a[seen].abs().max().item(),
+                "score_difference": difference.item(), "largest_score": exact[seen].abs().max().item(),
+                "tie": bool(tie | their_tie), "same_scores": torch.equal(a[seen], b[seen]),
+                "lost_as_gained": bool(lost.sum() == gained.sum()),
+                "ours_follows": bool(ours) and torch.equal(picked, stable_topk(a, slots)),
+                "theirs_follows": bool(valid) and (what == "experts" or torch.equal(taken, stable_topk(b, slots))),
                 # Both sides of the cutoff, and every exchanged candidate, lie within what rounding moved.
-                "close": bool(0 <= last - first <= 2 * difference and (exchanged <= last + 2 * difference).all()
+                "close": bool(difference > 0 and 0 <= last - first <= 2 * difference
+                              and (exchanged <= last + 2 * difference).all()
                               and (exchanged >= first - 2 * difference).all())})
     return rows, entries
 
 
 def allowed(entry):
     scale = entry["largest_score"] if entry["what"] == "selection" else 1.0
-    return entry["close"] and entry["score_difference"] < SCORES * scale and entry["pairs"] <= PAIRS
+    return (entry["ours_follows"] and entry["theirs_follows"] and entry["lost_as_gained"] and not entry["same_scores"]
+            and entry["close"] and entry["score_difference"] < SCORES * scale and entry["pairs"] <= PAIRS)
 
 
 def shorter(carry, rows, family):
@@ -191,12 +225,15 @@ def check(family, taps, texts, layers, out):
         step = family.steps[index]
         family.check_layer(index)
         module = family.load_layer(index)
+        experts = hasattr(module[0].mlp, "experts")
         row = {"logical": index, "physical": step.physical, "cycle": step.cycle,
                "tiled": {}, "tipped": {}, "other_rows": {}, "mistakes": {},
                "same_bits_as_a_longer_text": True, "same_bits_beside_the_recorder": True}
         plants = [plant(family) for plant in (*([next_row_visible] if step.selects else ()),
                                               *([window_too_short] if step.cycle else ()),
                                               *([gate_left_out] if step.last else ()))]
+
+        cuts, recorded, matched = [], [], []
 
         def run(hidden, carry, geometry=family.geometry, observer=lambda *_: nullcontext()):
             with geometry(), observer(module, index):
@@ -211,12 +248,19 @@ def check(family, taps, texts, layers, out):
                 with Choices(module) as choices:
                     output, made = run(hidden, carry, geometry)
                 if step.selects:
-                    choices.selected(made[f"topk{step.selector}"])
+                    choices.selected(made[f"topk{step.selector}"], limit)
                 return choices, output, made
             mine, tiled, written = choosing(hidden, carry, family.geometry)
             theirs, official, _ = choosing(hidden, carry, family.official_geometry)
             row["tiled"][wid] = relative(tiled, official)
             rows, row["tipped"][wid] = tipped(mine, theirs)
+            # Also where both agree: our selection is the stable top-k in every row. The router's ties are only counted.
+            if step.selects:
+                scores, chosen, slots = mine.made["selection"]
+                stable = torch.equal(chosen, stable_topk(scores, slots))
+                row["stable_selection"] = row.get("stable_selection", True) and stable
+            if "experts" in mine.made:
+                row.setdefault("router_ties", {})[wid] = int(a_topk(*mine.made["experts"])[1].sum())
             row["other_rows"][wid] = relative(tiled, official, rows)
             if index < layers:
                 there, output, made = choosing(*apart[wid], family.official_geometry)
@@ -240,9 +284,12 @@ def check(family, taps, texts, layers, out):
                 if rows < longer <= lengths[wid]:
                     a, b = (run(hidden[:, :n], shorter(carry, n, family))[0] for n in (rows, longer))
                     row["same_bits_as_a_longer_text"] &= bits(a, b[:, :rows])
-            if hasattr(module[0].mlp, "experts"):
+                    cuts.append((wid, rows, longer))
+            if experts:
                 row["same_bits_beside_the_recorder"] &= bits(tiled, run(hidden, carry, observer=recorder.observe)[0])
+                recorded = sorted([*recorded, wid])
             if index < layers:
+                matched = sorted([*matched, wid])
                 # The pilot's own values: the same bits again, and the next layer's input.
                 row["same_bits_as_the_pilot"] = row.get("same_bits_as_the_pilot", True) and bits(
                     tiled, tap(taps, wid, index, "hidden", width, family.device))
@@ -254,15 +301,41 @@ def check(family, taps, texts, layers, out):
         del module
         if family.device.type == "cuda":
             torch.cuda.empty_cache()
+        # What a verdict needs to have looked at; an empty comparison is no pass.
+        row["compared"] = {"texts": sorted(row["tiled"]), "cuts": sorted(cuts), "recorder": recorded, "pilot": matched,
+                           "complete": bool(texts) and set(row["tiled"]) == set(texts)
+                           and {cut for _, cut, _ in cuts} == {rows for rows, _ in CUTS}
+                           and recorded == (sorted(texts) if experts else [])
+                           and matched == (sorted(texts) if index < layers else [])
+                           and len(row["mistakes"]) == len(plants) + (not step.selects)
+                           and all(set(found) == set(texts) for found in row["mistakes"].values())}
         entries = [entry for found in row["tipped"].values() for entry in found]
         # The worst row's error, and rows choosing differently only as few close calls.
-        row["passed"] = (all(v[1] < ERROR for v in row["other_rows"].values())
-                         and all(allowed(entry) for entry in entries)
+        row["passed"] = (row["compared"]["complete"] and all(v[1] < ERROR for v in row["other_rows"].values())
+                         and row.get("stable_selection", not step.selects) and all(allowed(entry) for entry in entries)
                          and len({(wid, e["row"]) for wid, found in row["tipped"].items() for e in found})
                          <= TIPPED * sum(lengths.values())
                          and all(v[0] > 10 * ERROR for wids in row["mistakes"].values() for v in wids.values())
                          and all(v for k, v in row.items() if k.startswith("same_bits")))
         yield row
+
+
+def expected_texts(family, taps, windows, names, layers):
+    """The named texts' tokens; the pilot must have kept these and no others, complete in every layer."""
+    texts = {w["id"]: w["tokens"] for w in windows if w["id"] in names}
+    kept = sorted(path.name for path in taps.iterdir() if path.is_dir()) if taps.exists() else []
+    if not layers or not (sorted(set(names)) == sorted(texts) == kept):
+        raise ValueError(f"texts expected {sorted(names)}, in the set {sorted(texts)}, "
+                         f"kept by the pilot {kept}, layers {layers}")
+    for wid, tokens in texts.items():
+        for index in range(layers):
+            size = (taps / wid / f"layer{index:03d}.hidden.bin").stat().st_size
+            if size != 4 * len(tokens) * family.config.hidden_size:
+                raise ValueError(f"the pilot's layer {index} of {wid} does not have the text's {len(tokens)} rows")
+    for rows, longer in CUTS:
+        if not any(len(tokens) >= (longer or rows + 1) for tokens in texts.values()):
+            raise ValueError(f"no text is long enough to compare its first {rows} rows")
+    return texts
 
 
 def main():
@@ -271,6 +344,7 @@ def main():
     parser.add_argument("--windows", type=Path, required=True)
     parser.add_argument("--pilot", type=Path, required=True, help="output folder of the finished pilot")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--texts", nargs="+", required=True, help="exactly the texts the pilot must have kept")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--gpu-memory-gib", type=float, default=76)
     args = parser.parse_args()
@@ -284,9 +358,8 @@ def main():
     layer_major.DEVICE = args.device
     family.configure()
     taps = args.pilot / "taps"
-    kept = sorted(path.name for path in taps.iterdir() if path.is_dir())
-    texts = {w["id"]: w["tokens"] for w in load_set(args.windows)["windows"] if w["id"] in kept}
     layers = len(json.loads((args.pilot / "pilot.json").read_bytes())["layers"])
+    texts = expected_texts(family, taps, load_set(args.windows)["windows"], args.texts, layers)
     args.out.mkdir(parents=True, exist_ok=True)
     rows, lengths = [], {name: len(tokens) for name, tokens in texts.items()}
     with torch.inference_mode():
@@ -294,7 +367,7 @@ def main():
             rows.append(row)
             layer_major.atomic_json(args.out / "layers.json", {"texts": lengths, "layers": rows})
             print(json.dumps(row), flush=True)
-    if not all(row["passed"] for row in rows):
+    if len(rows) != layers + 4 or not all(row["passed"] for row in rows):
         raise SystemExit("NOT PASSED")
     print(f"ALL {len(rows)} LAYERS PASSED", flush=True)
 

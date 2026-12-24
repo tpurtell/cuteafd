@@ -765,7 +765,7 @@ def test_reply_sizes(family, snapshot, tmp_path, monkeypatch):
         run(SimpleNamespace(snapshot=snapshot, windows=tmp_path / "windows.json", out=tmp_path / name, pilot_layers=13), family)
         states.append(json.loads((tmp_path / f"{name}-layer-state/latest.json").read_bytes())["windows"])
     assert states[0] == states[1] and not (tmp_path / "plain/replies").exists()  # with every tensor's SHA-256
-    files = sorted((tmp_path / "recorded/replies").iterdir())
+    files = sorted((tmp_path / "recorded/replies").glob("layer*.json"))
     assert [path.name for path in files] == [f"layer{i:03d}.json" for i in range(1, 13)]
     shares = []
     for path in files:
@@ -789,9 +789,72 @@ def test_reply_sizes(family, snapshot, tmp_path, monkeypatch):
     assert seen[0].__enter__() is None and not (tmp_path / "probe").exists()
 
 
-def test_single_layers(official, snapshot, tmp_path, monkeypatch, one_thread):
-    """The check before the long run passes on the tiny model, and not with a changed value or a wrong tile."""
-    from families.glm54 import check_layers, golden, replies
+def test_split_run(family, snapshot, tmp_path, monkeypatch):
+    """Layers, prefix proof and logits in separate starts: only on one runtime, and with every layer's replies."""
+    import torch
+    import layer_major
+    from families.glm54 import replies
+    runner_on_cpu(monkeypatch)
+    monkeypatch.setattr(fidelity_windows, "collect_runtime_platform", lambda: {})
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    manifest = panel([680, 90])
+    windows = tmp_path / "windows.json"
+    windows.write_text(json.dumps(manifest))
+    modes = {"layers": {"pilot_layers": 13}, "prefix": {"prefix_only": True}, "golden": {}}
+
+    def start(mode, image, out, run=replies.recording(layer_major.run)):
+        monkeypatch.setenv("CUTEAFD_REFERENCE_IMAGE_SHA256", image)
+        run(SimpleNamespace(snapshot=snapshot, windows=windows, out=tmp_path / out, **modes[mode]), family)
+
+    def refused(mode, image, out, reason):
+        with pytest.raises(ValueError, match=reason):
+            start(mode, image, out)
+    # Review #4467: layers on A, the proof on B, logits on A. The runner alone takes that proof over.
+    start("layers", "A", "mixed")
+    refused("prefix", "B", "mixed", "mixed runtimes, image_sha256")
+    start("prefix", "B", "mixed", layer_major.run)
+    refused("golden", "A", "mixed", "mixed runtimes, image_sha256")
+    # The proof first, then layers elsewhere.
+    start("prefix", "B", "early")
+    refused("layers", "A", "early", "mixed runtimes, image_sha256")
+    # One image throughout gives a reference the evaluation accepts, with the replies of all layers.
+    start("layers", "A", "whole")
+    start("prefix", "A", "whole")
+    out = tmp_path / "whole"
+    gate = tmp_path / "whole" / (json.loads((out / "qualified-gate.json").read_bytes())["gate"] + "-layer-state/latest.json")
+    kept = gate.read_bytes()
+    for name, other in (("torch", "9.9"), ("transformers", "9.9"), ("compute_capability", [12, 0]), ("arithmetic", {})):
+        proof = json.loads(kept)
+        assert proof["binding"][name] != other
+        proof["binding"][name] = other
+        gate.write_text(json.dumps(proof))
+        refused("golden", "A", "whole", f"mixed runtimes, {name}")
+    gate.write_text(json.dumps({**json.loads(kept), "layer": 11}))
+    refused("golden", "A", "whole", "lacks the state of its last layer")
+    gate.write_bytes(kept)
+    for index in (1, 12):
+        path = out / f"replies/layer{index:03d}.json"
+        record = path.read_bytes()
+        path.unlink()
+        refused("golden", "A", "whole", f"logical layer {index} is committed without")
+        path.write_text(json.dumps({**json.loads(record), "rows": 769}))
+        refused("golden", "A", "whole", f"logical layer {index} is committed without")
+        path.write_bytes(record)
+    start("golden", "A", "whole")
+    meta = json.loads((out / "meta.json").read_bytes())
+    assert fidelity_windows.validate_reference(meta, manifest) == 128
+    index = json.loads((out / "replies/index.json").read_bytes())
+    assert index["layers"] == list(range(1, 13)) and set(index["runtimes"]) == {
+        "this process", "the panel's layers", "the prefix proof"}
+    # A pilot without the recorder cannot be continued: its layers would have no replies.
+    modes["layers"] = {"pilot_layers": 3}
+    start("layers", "A", "pilot", layer_major.run)
+    refused("layers", "A", "pilot", "logical layer 1 is committed without")
+
+
+def pilot_and_check(snapshot, tmp_path, monkeypatch):
+    """A pilot of two layers, and the command line of the check on it. Returns the pilot's folder and ``fails``."""
+    from families.glm54 import check_layers, golden
     runner_on_cpu(monkeypatch)
     monkeypatch.setattr(golden.model, "verify_snapshot_pins", lambda _: None)
     monkeypatch.setattr(golden.model, "check_gate_epsilon", lambda _: None)
@@ -801,7 +864,21 @@ def test_single_layers(official, snapshot, tmp_path, monkeypatch, one_thread):
     pilot = tmp_path / "golden"
     monkeypatch.setattr(sys, "argv", [*common, "--out", str(pilot), "--taps", "w0", "w1", "--pilot-layers", "2"])
     golden.main()
-    monkeypatch.setattr(sys, "argv", [*common, "--pilot", str(pilot), "--out", str(tmp_path / "layers")])
+    monkeypatch.setattr(sys, "argv", [*common, "--pilot", str(pilot), "--out", str(tmp_path / "layers"), "--texts", "w0", "w1"])
+
+    def fails(which, reason):
+        with pytest.raises(SystemExit, match="NOT PASSED"):
+            check_layers.main()
+        result = json.loads((tmp_path / "layers/layers.json").read_bytes())["layers"]
+        assert [row["logical"] for row in result if not row["passed"]] == which, reason
+        return result
+    return pilot, fails
+
+
+def test_single_layers(official, snapshot, tmp_path, monkeypatch, one_thread):
+    """The check before the long run passes on the tiny model, and not with a changed value or a wrong tile."""
+    from families.glm54 import check_layers, golden, replies
+    pilot, fails = pilot_and_check(snapshot, tmp_path, monkeypatch)
     check_layers.main()
     rows = json.loads((tmp_path / "layers/layers.json").read_bytes())["layers"]
     assert [row["logical"] for row in rows] == [0, 1, 2, 5, 6, 9] and all(row["passed"] for row in rows)
@@ -810,13 +887,8 @@ def test_single_layers(official, snapshot, tmp_path, monkeypatch, one_thread):
         ["blend left out", "selection lacks the row before", "window one row too short"]]
     assert all(row["same_bits_as_the_pilot"] for row in rows[:2])
     assert sorted(p.name for p in (tmp_path / "layers").glob("layer0*")) == [f"layer{i:03d}.json" for i in (1, 2, 5, 6, 9)]
-
-    def fails(which, reason):
-        with pytest.raises(SystemExit, match="NOT PASSED"):
-            check_layers.main()
-        result = json.loads((tmp_path / "layers/layers.json").read_bytes())["layers"]
-        assert [row["logical"] for row in result if not row["passed"]] == which, reason
-        return result
+    assert [(len(row["compared"]["cuts"]), row["compared"]["recorder"], row["compared"]["pilot"]) for row in rows] == [
+        (3, [], ["w0", "w1"]), (3, ["w0", "w1"], ["w0", "w1"]), *[(3, ["w0", "w1"], [])] * 4]
     path = pilot / "taps/w0/layer001.hidden.bin"
     kept = path.read_bytes()
     values = np.frombuffer(kept, "<f4").copy()
@@ -865,6 +937,27 @@ def test_single_layers(official, snapshot, tmp_path, monkeypatch, one_thread):
     with monkeypatch.context() as patch:
         patch.setattr(check_layers, "gate_left_out", lambda _: ("nothing", golden.model, "damp_blend", golden.model.damp_blend))
         fails([5, 9], "a planted mistake that does not show")
+    # Nothing compared is not a pass: other texts than expected, none, an incomplete one, a cut no text reaches.
+    command = list(sys.argv)
+    for names in (["w0"], ["w0", "w1", "w2"], ["w7"]):
+        monkeypatch.setattr(sys, "argv", [*command[:command.index("--texts") + 1], *names])
+        with pytest.raises(ValueError, match="texts expected"):
+            check_layers.main()
+    monkeypatch.setattr(sys, "argv", command)
+    with monkeypatch.context() as patch:
+        patch.setattr(check_layers, "CUTS", ((64, 96), (320, None)))
+        with pytest.raises(ValueError, match="no text is long enough"):
+            check_layers.main()
+    with monkeypatch.context() as patch:
+        patch.setattr(check_layers, "expected_texts", lambda *_: {})
+        fails([0, 1, 2, 5, 6, 9], "no text at all")
+    path.write_bytes(kept[:-4])
+    with pytest.raises(ValueError, match="does not have the text's 320 rows"):
+        check_layers.main()
+    path.write_bytes(kept)
+    (pilot / "taps/w1").rename(pilot / "taps/w3")
+    with pytest.raises(ValueError, match="texts expected"):
+        check_layers.main()
 
 
 def test_tipped_choices():
@@ -875,7 +968,7 @@ def test_tipped_choices():
     def made(scores, slots=2):
         scores = torch.tensor(scores)
         chosen = torch.zeros_like(scores, dtype=torch.bool).scatter_(1, scores.topk(slots, dim=-1).indices, True)
-        return SimpleNamespace(made={"experts": (scores, chosen)})
+        return SimpleNamespace(made={"experts": (scores, chosen, slots)})
     base = [[0.9, 0.5, 0.500001, 0.1], [0.9, 0.5, 0.500001, 0.1], [0.4, 0.3, 0.2, 0.1]]
     near = [[0.9, 0.500002, 0.500001, 0.1], base[1], base[2]]
     rows, (entry,) = check_layers.tipped(made(base), made(near))
@@ -895,9 +988,77 @@ def test_tipped_choices():
     _, (entry,) = check_layers.tipped(made(base), wrong)
     assert entry["pairs"] == 2 and entry["gap"] <= 2 * entry["score_difference"] and not entry["close"]
     # Only the indexer's scores are judged relative to their size.
-    moved = {"close": True, "pairs": 1, "score_difference": 1e-3, "largest_score": 500.0}
+    moved = {"close": True, "pairs": 1, "score_difference": 1e-3, "largest_score": 500.0, "same_scores": False,
+             "ours_follows": True, "theirs_follows": True, "lost_as_gained": True}
     assert check_layers.allowed({**moved, "what": "selection"}) and not check_layers.allowed({**moved, "what": "experts"})
     assert not check_layers.allowed({**moved, "what": "selection", "pairs": 3})
+
+
+def test_ties_are_no_close_calls():
+    """Equal scores: gap and difference are 0, yet the choice is not open. Found in review #4467."""
+    torch = pytest.importorskip("torch")
+    from families.glm54 import check_layers
+
+    def one(scores, chosen):
+        return torch.tensor([scores]), torch.tensor([[i in chosen for i in range(len(scores))]]), 2
+
+    def entry(what, mine, theirs):
+        _, (found,) = check_layers.tipped(SimpleNamespace(made={what: one(*mine)}), SimpleNamespace(made={what: one(*theirs)}))
+        return found
+    tie, close = [0.9, 0.5, 0.5], [0.9, 0.5, 0.500001]
+    for what in ("experts", "selection"):
+        # The same scores and another choice: never allowed, whoever left the stable order.
+        for mine, theirs in (((0, 2), (0, 1)), ((0, 1), (0, 2))):
+            found = entry(what, (tie, mine), (tie, theirs))
+            assert found["tie"] and found["same_scores"] and found["gap"] == found["score_difference"] == 0
+            assert found["ours_follows"] is (mine == (0, 1)) and not check_layers.allowed(found)
+        # A tie only in ours: the stable order decides, and then it is a close call like any other.
+        assert check_layers.allowed(entry(what, (tie, (0, 1)), (close, (0, 2))))
+        found = entry(what, ([0.9, 0.5, 0.5, 0.5], (0, 3)), ([0.9, 0.500001, 0.5, 0.5], (0, 1)))
+        assert found["close"] and not found["ours_follows"] and not check_layers.allowed(found)
+        # Not the best two of its own scores, however close; and one more lost than gained.
+        found = entry(what, (close, (0, 1)), (tie, (0, 2)))
+        assert not found["ours_follows"] and not check_layers.allowed(found)
+        found = entry(what, (close, (0, 1, 2)), (tie, (0, 1)))
+        assert not found["lost_as_gained"] and not found["ours_follows"] and not check_layers.allowed(found)
+    # A tie only in theirs: open for the router's own topk, not for the selection, which runs in the stable order.
+    for what, open_order in (("experts", True), ("selection", False)):
+        found = entry(what, ([0.9, 0.500001, 0.5], (0, 1)), (tie, (0, 2)))
+        assert found["tie"] and found["theirs_follows"] is open_order and check_layers.allowed(found) is open_order
+
+
+def test_a_tie_in_a_real_layer(official, snapshot, tmp_path, monkeypatch, one_thread):
+    """All indexer scores equal: passes in the stable order, and not if our tiles take the next equal position."""
+    import torch
+    from families.glm54 import check_layers, golden
+    load = golden.Family.load_layer
+
+    def without_scores(self, index):
+        module = load(self, index)
+        if module[0].self_attn.indexer is not None:
+            for value in module[0].self_attn.indexer.weights_proj.parameters():
+                value.data = torch.zeros_like(value)
+        return module
+    monkeypatch.setattr(golden.Family, "load_layer", without_scores)
+    fails = pilot_and_check(snapshot, tmp_path, monkeypatch)[1]
+    check_layers.main()
+    monkeypatch.setattr(check_layers, "CUTS", ())
+    indexer = golden.model.tiled_indexer
+
+    def next_equal(official):
+        def changed(*args, **options):
+            ids = indexer(official)(*args, **options).clone()
+            if ids.shape[1] > ids.shape[2]:
+                assert ids[0, -1].tolist() == list(range(ids.shape[2]))
+                ids[0, -1, -1] += 1
+            return ids
+        return changed
+    monkeypatch.setattr(golden.model, "tiled_indexer", next_equal)
+    result = fails([0, 1, 5], "another one of two equal positions")
+    for row in (result[0], result[1], result[3]):
+        (found,) = row["tipped"]["w0"]
+        assert found["tie"] and found["same_scores"] and found["gap"] == 0 and not found["ours_follows"]
+        assert row["stable_selection"] is False
 
 
 def check_taps(family, whole, root, manifest):

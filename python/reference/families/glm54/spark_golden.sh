@@ -15,7 +15,7 @@
 #   check-layers single layers on the same inputs, looped ones included: tiles against the untiled code, planted
 #             mistakes, bits that must not change, and the reply sizes of the pilot's layers; into OUT-layers
 #   loop-probe the first looped layer in both passes, into OUT-loop-probe; after a pilot, the full run's estimate
-#   layers    the panel's layers and their reply sizes (replies.py), without the prefix qualification; continues a pilot
+#   layers    the panel's layers and their reply sizes (replies.py), without the prefix qualification
 #   prefix    the prefix qualification alone; it cannot be resumed
 #   golden    prefix qualification if it is still missing, then the panel
 #
@@ -43,13 +43,15 @@ HUB="$SOURCE/hub2-$(uname -m)"
 (( LEASE > 120 )) || { echo "--lease must exceed 120 s" >&2; exit 2; }
 
 NAME="claude-glm54-1211-$MODE"
+# Runs by its ID, so a tag moved in between cannot start another image than the one recorded.
+IMAGE_ID="$(docker image inspect "$IMAGE" --format '{{.Id}}')"
 # 16 GB for the host side; CUDA memory does not count here, golden.py caps it through torch.
 ARGS=(docker run --rm --init --name "$NAME" --memory 16g --memory-swap 16g --user "$(id -u):$(id -g)"
   -e HOME=/tmp -e USER=runner -e LOGNAME=runner -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1
   -e HF_HUB_OFFLINE=1 -e USE_HUB_KERNELS=0 -e PYTHONPATH=/tf/src:/hub2:/src/python/reference
   -e CUTEAFD_GLM54_REFERENCE_PATH=/tf/src:/hub2
   -e CUTEAFD_REFERENCE_HARNESS_COMMIT="$(git -C "$REPO" rev-parse HEAD)"
-  -e CUTEAFD_REFERENCE_IMAGE="$IMAGE" -e CUTEAFD_REFERENCE_IMAGE_SHA256="$(docker image inspect "$IMAGE" --format '{{.Id}}')"
+  -e CUTEAFD_REFERENCE_IMAGE="$IMAGE" -e CUTEAFD_REFERENCE_IMAGE_SHA256="$IMAGE_ID"
   -e "CUTEAFD_REFERENCE_DEPENDENCY_INSTALL=transformers PR 52355 at 253bd4a7, huggingface-hub 2.8.0"
   -v "$REPO:/src:ro" -v "$SOURCE/transformers-253bd4a7:/tf:ro" -v "$HUB:/hub2:ro" --workdir /src --entrypoint "")
 TESTS=(python3 -m pytest -q -p no:cacheprovider --basetemp=/tmp/pt -rs python/reference/tests/test_glm54_ref.py)
@@ -88,23 +90,24 @@ case "$MODE" in
       "$@" --windows /tmp/subset.json --out "$o-official"
       python3 "$p" compare "$snap" "$o" "$o-official"' _ "$P" "$O" "$SNAP" "$TAPS" "${CMD[@]}") ;;
   check-layers)
+    [[ -n "$TAPS" ]] || { echo "check-layers needs the pilot's --taps" >&2; exit 2; }
     panel
     O="/out/$(basename "$OUT")"
     CMD=(python3 python/reference/families/glm54/check_layers.py --snapshot "$SNAP" --windows /windows.json --pilot "$O"
-      --out "$O-layers" --gpu-memory-gib 76) ;;
+      --out "$O-layers" --texts ${TAPS//,/ } --gpu-memory-gib 76) ;;
   loop-probe) TAPS=""; panel --loop-probe ;;
   layers|prefix|golden)
     GOLDEN[1]=python/reference/families/glm54/replies.py
     case "$MODE" in layers) panel --pilot-layers 106 ;; prefix) panel --prefix-only ;; golden) panel ;; esac ;;
   *) echo "unknown mode: $MODE" >&2; exit 2 ;;
 esac
-if (( DRY )); then printf '%q ' "${ARGS[@]}" "$IMAGE" "${CMD[@]}"; echo; exit 0; fi
+if (( DRY )); then printf '%q ' "${ARGS[@]}" "$IMAGE_ID" "${CMD[@]}"; echo; exit 0; fi
 
 echo "$MODE on $(hostname), commit $(git -C "$REPO" rev-parse HEAD), $(date -Is)"
 stop() { docker stop -t 10 "$NAME" >/dev/null 2>&1 || true; }
 trap stop EXIT
 trap 'exit 143' INT TERM
-"${ARGS[@]}" "$IMAGE" "${CMD[@]}" &
+"${ARGS[@]}" "$IMAGE_ID" "${CMD[@]}" &
 RUN=$!
 # Two minutes of the lease stay free for stopping.
 ( sleep "$((LEASE - 120))"; touch "/tmp/$NAME-$$.late"; docker stop -t 10 "$NAME" >/dev/null 2>&1 ) &
