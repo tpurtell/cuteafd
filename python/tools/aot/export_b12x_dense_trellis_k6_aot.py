@@ -1168,8 +1168,9 @@ def _a8_decode_stack_core(family, stem, book, bits):
 
 def _a8_decode_keys(families, extra):
     """The geometries and codebooks that INT8 decode of `families` runs: every FITQ matrix that runs in INT8, and
-    each fq6 one also in the `extra` (codebook, bits)."""
-    keys = {(_key(item), book) for item in shapes_for(families) if _runs_a8(item[0])
+    each fq6 one also in the `extra` (codebook, bits). Family by family: `shapes_for` of several keeps only the first
+    one of an equal geometry, which may have no FITQ code (Hy4-flash's draft and NemoChonk's attention)."""
+    keys = {(_key(item), book) for family in families for item in shapes_for((family,)) if _runs_a8(item[0])
             for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
     for item in shapes_for(tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)):
         if (_key(item), "fitq_q4k6") in keys:
