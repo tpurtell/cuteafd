@@ -208,7 +208,8 @@ impl Share {
             if size != 0.0 { self.0.push(along / size); }
         }
     }
-    /// NaN if the mistake changes no row at all.
+    /// NaN if the mistake changes no row at all. Of two middle rows the larger one counts, so a mistake in exactly half of the
+    /// rows is one.
     fn value(&self) -> f64 {
         let mut rows = self.0.clone();
         rows.sort_by(f64::total_cmp);
@@ -280,10 +281,10 @@ impl Check {
         Ok(())
     }
 
-    /// What the engine gets wrong.
-    fn faults(&self) -> Vec<String> {
+    /// What the engine gets wrong. `shares`: whether they judge as well.
+    fn faults(&self, shares: bool) -> Vec<String> {
         let size = self.errors.iter().filter(|(_, error)| !(error.all() < LIMIT)).map(|(state, error)| format!("{state}: error {}", error.all()));
-        let made = self.shares.iter().filter(|(_, share)| !(share.value() < 0.5))
+        let made = self.shares.iter().filter(|(_, share)| shares && !(share.value() < 0.5))
             .map(|((mistake, state), share)| format!("{state}: {mistake}, share {}", share.value()));
         size.chain(made).collect()
     }
@@ -354,12 +355,19 @@ impl Model<'_> {
     }
 
     /// One card only: the same rows, with every logical layer started from the reference's state. Errors by boundary.
-    fn layers_alone(&mut self, slot: usize, rows: Range<usize>, prompt: &Prompt, check: &mut Check) -> Result<()> {
+    /// `shifted` plants a mistake: the window of a row is that of the row before.
+    fn layers_alone(&mut self, slot: usize, rows: Range<usize>, prompt: &Prompt, check: &mut Check, shifted: bool) -> Result<()> {
         let (pages, start, tokens) = (self.pages(slot), rows.start, &prompt.tokens[rows.clone()]);
         self.window.reserve(slot, start, tokens.len())?;
         let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
         let frame = engine.begin_prefill(0, &self.window, &spans)?;
+        if shifted {
+            // Only the window reads them. A unit starts with a page, so the row before its first window is on a page that it has.
+            ensure!(rows.start.is_multiple_of(PAGE), "a unit from row {} on", rows.start);
+            let positions = rows.clone().flat_map(|row| (row.saturating_sub(1) as i64).to_le_bytes()).collect::<Vec<_>>();
+            engine.lead().write(frame_wave(), Buf::Positions, &positions)?;
+        }
         let list = engine.list(&frame);
         let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(rows.clone()), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
         engine.run(&frame, list.entry.clone(), &mut host)?;
@@ -429,7 +437,7 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
         println!("== {kv} KV");
         let catalog = catalog(kv)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
-        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
+        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?, kv == Kv::Bf16)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
     }
     conclude(faults)
 }
@@ -580,8 +588,12 @@ fn engine<'a>(devices: &[Device<'a>], programs: &'a Programs<'a>, manifest: &Val
     Engine::new(programs, cfg.clone(), parts, plan, &(0..=13).collect::<Vec<_>>())
 }
 
-/// Runs every layer alone and the whole model, and returns what the engine gets wrong.
-fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
+/// The planted mistake that [`Model::layers_alone`] can make.
+const SHIFTED: &str = "window-shifted-by-one-without-the-row-itself";
+
+/// Runs every layer alone and the whole model, and returns what the engine gets wrong. `shares`: whether those of the planted
+/// mistakes judge, or are only printed.
+fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, shares: bool) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
     let window = engine.window_pool(4)?;
     let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
@@ -593,7 +605,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
 
     // Each layer from the reference's state.
     for start in (0..total).step_by(UNIT) {
-        model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut check)?;
+        model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut check, false)?;
     }
     println!("each layer alone (all rows, worst row):");
     for (name, error) in &check.errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
@@ -602,8 +614,25 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -
 
     let run = model.whole(prompt)?;
     save(&check.saved, "whole", &run)?;
+    let mut faults = check.faults(shares);
+    if check.mistakes.iter().any(|(name, _)| name == SHIFTED) {
+        // The same once more, but the engine makes this mistake.
+        let folder_of_it = check.saved.join("shifted");
+        std::fs::create_dir_all(&folder_of_it)?;
+        let mut planted = Check::open(folder, folder_of_it)?;
+        planted.mistakes.retain(|(name, _)| name == SHIFTED);
+        model.engine.drain()?;
+        model.window.release(0)?;
+        for start in (0..total).step_by(UNIT) {
+            model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut planted, true)?;
+        }
+        println!("share of the shifted window, without and with it:");
+        for (key, share) in &planted.shares {
+            println!("  {}: {:.4} {:.4}", key.1, check.shares[key].value(), share.value());
+            if shares && !(share.value() >= 0.5) { faults.push(format!("{}: the shifted window is not noticed, share {}", key.1, share.value())); }
+        }
+    }
     println!("the whole model (all rows, worst row):");
-    let mut faults = check.faults();
     for (boundary, state) in &run.states {
         let (name, mut error) = (format!("hidden.{boundary:02}"), Error::default());
         // In parts, as the states of all rows are large.
@@ -655,11 +684,14 @@ fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
     // One row lies ten times as far off as the mistake would put it.
     let mut outlier = sum(&wanted, &rounding);
     for (n, value) in outlier[..2048].iter_mut().enumerate() { *value += 10.0 * (mistaken[n] - wanted[n]); }
-    for (found, faults) in [(sum(&wanted, &rounding), 0), (outlier, 0), (sum(&mistaken, &rounding), 1), (values(4, 1.0), 1)] {
+    // Exactly half of the rows with the mistake.
+    let half = [&sum(&mistaken, &rounding)[..4096], &sum(&wanted, &rounding)[4096..]].concat();
+    for (found, faults) in [(sum(&wanted, &rounding), 0), (outlier, 0), (half, 1), (sum(&mistaken, &rounding), 1), (values(4, 1.0), 1)] {
         let mut check = Check::open(dir.path(), tempfile::tempdir_in(dir.path())?.keep())?;
         // In two parts, as units come.
         for rows in [0..1, 1..4] { check.add("hidden.03", rows.clone(), &found[rows.start * 2048..rows.end * 2048], 2048)?; }
-        ensure!(check.faults().len() >= faults && (faults > 0 || check.faults().is_empty()), "{:?} instead of {faults}", check.faults());
+        let found = check.faults(true);
+        ensure!(found.len() >= faults && (faults > 0 || found.is_empty()), "{found:?} instead of {faults}");
     }
     Ok(())
 }
