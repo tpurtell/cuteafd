@@ -1,6 +1,8 @@
 pub mod catalog;
 pub mod config;
+pub mod draft;
 pub mod layers;
+pub mod routed;
 pub mod window;
 pub use catalog::{Catalog, Operand, Role, Stored, Tensor};
 pub use config::{GlmLoopConfig, GlmLoopVisionConfig, LoopConfig, MediaTokens};

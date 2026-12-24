@@ -269,7 +269,7 @@ impl Request {
         check.and_then(|()| match self {
             Self::Parts { core: Mode::Int8, .. } if !dense_int8(family, codebook) => Err(anyhow::anyhow!(
                 "{KEY}={self} needs an int8 dense core, and CuteAFD has one only for the FITQ and MUL1 checkpoints of \
-                 glm5_flash and qwen4_moe and the FITQ checkpoints of muse_glimmer and hy4_flash, not for this {} checkpoint of {family}; \
+                 glm5_flash and qwen4_moe and the FITQ checkpoints of muse_glimmer, hy4_flash and glm54, not for this {} checkpoint of {family}; \
                  leave the core part at auto or set it to exact",
                 codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()))),
             _ => Ok(()),
@@ -283,12 +283,12 @@ fn dense_only_int8(family: &str) -> bool {
 }
 
 /// Whether `family` runs a dense core of a checkpoint in `codebook` with int8 prefill: FITQ's core and MUL1's dense
-/// core of GLM 5.3 Flash and Qwen4 MoE, and FITQ's of Muse-Glimmer (FITQ2-K6) and Hy4-flash.
+/// core of GLM 5.3 Flash and Qwen4 MoE, and FITQ's of Muse-Glimmer (FITQ2-K6), Hy4-flash and GLM-5.4.
 pub fn dense_int8(family: &str, codebook: Option<cuteafd_loader_io::Exl3Codebook>) -> bool {
     use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
     match family {
         "glm5_flash" | "qwen4_moe" => codebook.is_some_and(|book| matches!(book, FitqF32 | Mul1)),
-        "muse_glimmer" | "hy4_flash" => codebook.is_some_and(|book| book == FitqF32),
+        "muse_glimmer" | "hy4_flash" | "glm54" => codebook.is_some_and(|book| book == FitqF32),
         _ => false,
     }
 }
@@ -301,7 +301,7 @@ pub const V41_INT8_SPARKS: [usize; 3] = [2, 3, 6];
 /// The codebook whose experts `family` can prefill in int8. `None`: it has no int8 prefill path.
 pub fn int8_codebook(family: &str) -> Option<cuteafd_loader_io::Exl3Codebook> {
     match family {
-        "glm5_flash" | "hy4_flash" | "qwen4_moe" => Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+        "glm5_flash" | "glm54" | "hy4_flash" | "qwen4_moe" => Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
         "deepseek_v41" => Some(cuteafd_loader_io::Exl3Codebook::Mul1),
         _ => None,
     }
@@ -562,10 +562,10 @@ mod tests {
         use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
         use Mode as M;
         let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
-        for family in ["glm5_flash", "qwen4_moe", "hy4_flash", "deepseek_v41", "kimi_k3"] {
+        for family in ["glm5_flash", "qwen4_moe", "hy4_flash", "glm54", "deepseek_v41", "kimi_k3"] {
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 let dense = matches!(family, "glm5_flash" | "qwen4_moe") && matches!(codebook, Some(FitqF32 | Mul1))
-                    || family == "hy4_flash" && codebook == Some(FitqF32);
+                    || matches!(family, "hy4_flash" | "glm54") && codebook == Some(FitqF32);
                 assert_eq!(dense_int8(family, codebook), dense, "{family} {codebook:?}");
                 for routed in [M::Auto, M::Exact] {
                     let asked = Request::Parts { core: M::Int8, routed }.check_checkpoint(snapshot, family, codebook);
@@ -604,8 +604,8 @@ mod tests {
         assert_eq!([json!({"quant_method": "exl3", "codebook": "fitq"}), json!({"quant_method": "exl3", "codebook": "mul1"}),
             json!({"quant_method": "exl3"}), json!({"quant_method": "fp8"}), json!(null)].map(declared),
             [None, Some(Mul1), Some(Mcg), None, None]);
-        for family in ["glm5_flash", "qwen4_moe", "qwen4", "kimi_k3", "hy4", "inkling2", "deepseek_v41", "lfm3", "unknown"] {
-            let has = match family { "glm5_flash" | "qwen4_moe" => Some(FitqF32), "deepseek_v41" => Some(Mul1), _ => None };
+        for family in ["glm5_flash", "glm54", "qwen4_moe", "qwen4", "kimi_k3", "hy4", "inkling2", "deepseek_v41", "lfm3", "unknown"] {
+            let has = match family { "glm5_flash" | "glm54" | "qwen4_moe" => Some(FitqF32), "deepseek_v41" => Some(Mul1), _ => None };
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 for request in [Request::Auto, Request::Exact] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
                 let asked = Request::Int8.check_checkpoint(snapshot, family, codebook);

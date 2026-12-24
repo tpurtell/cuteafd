@@ -800,6 +800,28 @@ pub mod fixture {
         doc
     }
 
+    /// Write the exports `programs` run for steps of up to `rows` rows into `root`, for one card or Spark of `world`.
+    pub fn write_slot_programs(
+        root: &Path,
+        geometry: ExpertGeometry,
+        world: usize,
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        tile_order: ExpertTileOrder,
+        programs: RoutedPrograms,
+        spark: bool,
+        rows: usize,
+    ) -> Result<()> {
+        let (compute, output) = if spark { ([12, 1], "bf16") } else { ([12, 0], "fp32") };
+        for capacity in programs.capacities(Exl3RowPolicy::for_geometry(geometry), rows)? {
+            let doc = slot_export_manifest(geometry, world, 1, class, programs.slot_kernel(capacity), tile_order,
+                compute, output, capacity);
+            let dir = root.join(programs.export(capacity));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
+        }
+        Ok(())
+    }
+
     /// Write a full FITQ 2.0 slot package (`m<c>`, optional `m<c>-c6`, optional `m<c>-a8`)
     /// using SparkInfer `f59acd76fc8f`-exact buffer sizes.
     #[allow(clippy::too_many_arguments)]

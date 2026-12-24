@@ -87,6 +87,34 @@ impl RouteIdentity {
     }
 }
 
+/// The host copies of one layer's routes on one slot. A model may call a layer more than once per step, with the same
+/// weights and other routes, so every call has its own pair of copies.
+#[derive(Debug)]
+pub struct LayerRoutes<T> {
+    /// By call, then by rank.
+    calls: Vec<[T; 2]>,
+    /// Calls each rank has queued for the live unit.
+    queued: [usize; 2],
+}
+
+impl<T> LayerRoutes<T> {
+    pub fn new(calls: Vec<[T; 2]>) -> Self { Self { calls, queued: [0; 2] } }
+
+    pub fn calls(&self) -> &[[T; 2]] { &self.calls }
+
+    /// A new unit starts at the first call again.
+    pub fn restart(&mut self) { self.queued = [0; 2]; }
+
+    /// The copy that `rank`'s next call of the layer fills.
+    pub fn next(&mut self, rank: usize) -> anyhow::Result<&T> {
+        let call = self.queued[rank];
+        anyhow::ensure!(call < self.calls.len(),
+            "rank {rank} calls the layer more often than the {} times its route diagnostics cover", self.calls.len());
+        self.queued[rank] += 1;
+        Ok(&self.calls[call][rank])
+    }
+}
+
 /// Retained diagnostic buffers for live prefill slots. Allocate max-row buffers
 /// for every slot before any peer waits are queued; begin/finish never replace
 /// those pinned allocations. The `finish` callback drains both producer streams,
@@ -269,6 +297,30 @@ mod tests {
         let error = pair.run().unwrap_err().to_string();
         assert!(error.contains("unit 5, slot 1, layer 3, row 2"), "{error}");
         assert_eq!(pair.verified, (0..5).collect::<Vec<_>>());
+    }
+
+    /// Two calls of layer 30 in one unit: ranks that disagree in either one are caught.
+    #[test]
+    fn every_call_of_a_layer_keeps_its_own_routes() {
+        let compare = |wrong: Option<usize>| {
+            let mut layer = LayerRoutes::new((0..2).map(|_| [0, 1].map(|_| std::cell::RefCell::new(vec![0u8; 16]))).collect());
+            // An earlier unit used the slot.
+            for rank in [0, 1] { layer.next(rank).unwrap(); }
+            layer.restart();
+            for call in 0..2 {
+                for rank in [0, 1] {
+                    let mut routes = vec![call as u8 + 1; 16];
+                    if wrong == Some(call) && rank == 1 { routes[0] ^= 1; }
+                    *layer.next(rank).unwrap().borrow_mut() = routes;
+                }
+            }
+            assert!(layer.next(0).unwrap_err().to_string().contains("more often than the 2 times"));
+            let checks: Vec<_> = layer.calls().iter()
+                .map(|ranks| check(30, 1, ranks[0].borrow().clone(), ranks[1].borrow().clone())).collect();
+            RouteIdentity::check(&checks)
+        };
+        assert_eq!(compare(None), RouteIdentity { layers_checked: 2, rows_checked: 2, first_mismatch: None });
+        for call in 0..2 { assert_eq!(compare(Some(call)).first_mismatch, Some((30, 0)), "call {call}"); }
     }
 
     #[test]

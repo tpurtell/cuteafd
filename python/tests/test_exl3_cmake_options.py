@@ -480,6 +480,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                       ('121', ','.join(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))))),
             ('hy4f', (('120', 'rtx-tp1,rtx-tp2'),
                       ('121', ','.join(f'tp{w}-rank{r}' for w in (1, 2, 3, 4, 6) for r in range(w))))),
+            ('glm', (('120', 'rtx-tp1,rtx-tp2'),
+                     ('121', ','.join(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))))),
         ):
             for architecture, layouts in arch_layouts:
                 for slot_class, menu in package.fitq_slot_classes(geometry).items():
@@ -498,15 +500,18 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertIn(f'--require-layout {layouts}', command)
                             self.assertNotIn('--fitq-q-a8', command)
                             self.assertEqual('--fitq-a8-decode' in command,
-                                             a8_decode and (geometry == 'qwen4moe' or (architecture == '121'
-                                                 and geometry != 'hy4f' and slot_class != 'X')))
+                                             geometry == 'glm' or a8_decode and (geometry == 'qwen4moe' or (
+                                                 architecture == '121' and geometry != 'hy4f' and slot_class != 'X')))
                             self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (
-            ('glm', package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']], 'Native FITQ pairs require'),
+            ('kimik3', package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']], 'Native FITQ pairs require'),
             ('glmf', 'fq1fq1p5', 'expected a native FITQ tier tag'),
             # A class is a package only for the geometries that have it.
             ('qwen4moe', package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['X']], 'expected a native FITQ tier tag of qwen4moe'),
+            # GLM-5.4's experts run in INT8 only, which class X has no decode for, and it has no pair programs.
+            ('glm', package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['X']], 'expected a native FITQ tier tag of glm'),
+            ('glm', 'fq2fq3', 'expected a native FITQ tier tag of glm'),
         ):
             result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={family}:exl3-k{tag}-fitq')
             self.assertNotEqual(result.returncode, 0)

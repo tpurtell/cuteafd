@@ -1,4 +1,4 @@
-//! GLM 5.3 / Mistral Large 4's single drafter copy on its admitted GPU home.
+//! The single DFlash drafter copy of GLM 5.3, GLM-5.4 and Mistral Large 4 on its admitted GPU home.
 //! GPU0 keeps the embedding and target head; a GPU1 home runs the same common
 //! executor through the shared device-driven bridge (`shared::draft::remote_dflash`).
 //! Every GPU-touching call runs on the drafter's own device; metadata reads

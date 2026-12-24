@@ -22,12 +22,14 @@ tokio.workspace = true
 tracing.workspace = true
 cuteafd-bench = { path = "../cuteafd-bench" }
 cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
+cuteafd-transport = { path = "../cuteafd-transport" }
 serde.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 base64 = "=0.22.1"
+cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared", features = ["test-support"] }
 tower.workspace = true
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }

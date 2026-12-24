@@ -456,9 +456,25 @@ impl Fitq2SparkSource {
                     qwen4_catalog: None,
                 })
             }
+            "glm54" => {
+                use cuteafd_loader_glm54::families::glm54::{catalog::routed_prefix, routed, Catalog};
+                let catalog = Catalog::open(view)?;
+                let programs = catalog.routed_programs(view)?.for_family("glm54")?;
+                Ok(Self {
+                    family: "glm54",
+                    view: view.clone(),
+                    geometry: routed::GEOMETRY,
+                    layer_prefixes: (0..catalog.cfg.layers).filter(|&layer| catalog.cfg.is_moe(layer))
+                        .map(|layer| (layer, routed_prefix(layer))).collect(),
+                    tiers: programs.bits().to_vec(),
+                    abi: programs.abi(),
+                    supported_worlds: routed::SPARK_WORLDS.to_vec(),
+                    qwen4_catalog: None,
+                })
+            }
             other => anyhow::bail!(
                 "native FITQ 2.0 Spark expert worker does not support family {other:?} \
-                 (supported: glm5_flash, hy4_flash, qwen4_moe, nemochonk)"
+                 (supported: glm5_flash, glm54, hy4_flash, qwen4_moe, nemochonk)"
             ),
         }
     }
@@ -3806,6 +3822,65 @@ mod fitq2_service_tests {
                         &view, "hy4_flash")?;
                     assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// A GLM-5.4 Spark opens its own copy of the package and derives the layers, programs and sizes the coordinator
+    /// planned. The looped layers may be on the cards, so the selection can have a hole.
+    #[test]
+    fn a_glm54_spark_stages_what_the_coordinator_planned() -> Result<()> {
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
+        use cuteafd_loader_glm54::families::glm54::{routed::{self, RoutedBank, RoutedRequest}, testing, Catalog};
+        use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::Request};
+
+        let dir = tempfile::tempdir()?;
+        testing::write(dir.path(), |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Catalog::open(&view)?;
+        let routed_programs = catalog.routed_programs(&view)?;
+        let Fitq2RoutedPrograms::Slots(slots) = routed_programs else { anyhow::bail!("expected slot programs") };
+        let programs = testing::write_programs(dir.path(), routed_programs, &[1], &routed::SPARK_WORLDS);
+        let model = ModelAdmission::for_clients(routed::GEOMETRY,
+            SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
+            cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, routed::spark_executions(4096, 64, 1)?)?;
+        let layers = [3, 25, 54, 77];
+        for world in routed::SPARK_WORLDS {
+            let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards: 1, sparks: world,
+                rows: 4096, decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
+            for rank in 0..world {
+                write_slot_programs(&bank.spark_dir(rank), routed::GEOMETRY, world, slots.class, bank.tile_order,
+                    routed::PROGRAMS, true, 4096)?;
+                let mut config = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, world, rank)?;
+                config.capacity = 4096;
+                config.bf16_ingress = false;
+                let experts = Experts::open(&config, &view, "glm54")?;
+                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+                let select = |layers: &[usize]| -> Result<WorkerSelection> {
+                    let identity = WorkerIdentity::from_view_programs(&view, routed::GEOMETRY,
+                        crate::shared::spark_topology::world(world)?, None, None)?;
+                    WorkerSelection::new(identity, layers)?.with_model(model.clone())?.with_fitq_programs(routed::PROGRAMS)
+                };
+                experts.admit_selection(&mut config, &select(&layers)?)?;
+                assert_eq!(config.fitq_programs, Some(routed::PROGRAMS));
+                let directory = source.package_directory(&config)?;
+                assert_eq!(directory, bank.spark_dir(rank));
+                let order = source.validate_package_and_tile_order(&config, &directory)?;
+                assert_eq!(order, bank.tile_order);
+                let (staged, _) = source.plan_rank_staging(&config, order)?;
+                assert_eq!(staged, bank.spark_layers(&view, rank, &layers)?, "{world} Sparks, rank {rank}");
+                let quoted = crate::shared::placement::SparkAdmission::fitq2_tp_workspace(&model, routed::GEOMETRY, world,
+                    rank, &directory, routed::PROGRAMS, order)?;
+                assert_eq!(bank.spark_workspace(rank, &model.executions)?, quoted);
+                // Layer 2 is dense, and layer 80 is a logical number.
+                for wrong in [2, 80] { assert!(select(&[wrong]).and_then(|s| experts.admit_selection(&mut config, &s)).is_err()); }
+            }
+            for unsupported in [1, 3, 8] {
+                let experts = Experts::open(&test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?,
+                    &view, "glm54")?;
+                assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
             }
         }
         Ok(())

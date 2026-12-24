@@ -185,7 +185,7 @@ impl GlmDraftCapacity {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlmDraftGeometry {
     pub hidden: u64,
     pub intermediate: u64,
@@ -260,6 +260,8 @@ pub struct GlmDraftRuntimeLayout {
 pub enum GlmDraftStorageError {
     #[error(transparent)]
     Topk(#[from] crate::formats::dflash::DflashTopkVocabError),
+    #[error(transparent)]
+    Speculators(#[from] crate::formats::dflash::SpeculatorsDflashError),
     #[error("unsupported GLM DFlash storage: {0}")]
     Unsupported(&'static str),
     #[error("GLM DFlash storage byte count overflow")]
@@ -515,6 +517,7 @@ pub fn flash_draft_capacity(config: &serde_json::Value, context_slots: Option<us
 pub fn draft_geometry(config: &serde_json::Value) -> Result<(GlmDraftGeometry, u64), GlmDraftStorageError> {
     let int = |value: &serde_json::Value, name: &str| value[name].as_u64()
         .ok_or(GlmDraftStorageError::Unsupported("missing draft geometry"));
+    let config = &*crate::formats::dflash::flat_config(config)?;
     let d = &config["dflash_config"];
     crate::formats::dflash::validate_topk_vocab(int(config, "vocab_size")?)?;
     Ok((GlmDraftGeometry {

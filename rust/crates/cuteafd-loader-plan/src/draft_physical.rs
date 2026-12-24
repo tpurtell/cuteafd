@@ -105,10 +105,11 @@ impl GlmDflashConfig {
     }
 
     pub fn from_value(value: &serde_json::Value) -> Result<Self> {
-        let raw: RawConfig = serde_json::from_value(value.clone())
+        let value = crate::formats::dflash::flat_config(value)?;
+        let causal = crate::formats::dflash::block_causal(&value)?;
+        let raw: RawConfig = serde_json::from_value(value.into_owned())
             .context("parsing the DFlash2 config.json")?;
         let d = &raw.dflash_config;
-        let causal = crate::formats::dflash::block_causal(value)?;
         ensure!(matches!(raw.head_dim, 128 | 64) && raw.num_key_value_heads > 0
             && raw.num_attention_heads % raw.num_key_value_heads == 0
             && (raw.num_attention_heads / raw.num_key_value_heads).checked_mul(d.block_size).is_some_and(|rows| rows <= 64),

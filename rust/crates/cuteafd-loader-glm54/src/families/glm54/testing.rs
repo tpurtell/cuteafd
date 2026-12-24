@@ -1,9 +1,12 @@
 //! A GLM-5.4 FITQ 2.0 package in full size: real names, shapes and headers, no data.
-use super::{catalog::{self, Forms, Operand, Role}, GlmLoopConfig};
+use super::{catalog::{self, Forms, Operand, Role}, routed, GlmLoopConfig};
+use cuteafd_core::Exl3RowPolicy;
 use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, signs_record, write_package, PartSpec}, MANIFEST};
+use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `config.json` of zai-org/GLM-5.4-BF16.
 pub fn official_config() -> Value {
@@ -15,6 +18,11 @@ pub fn config() -> Value {
     config["quantization_config"] = json!({"quant_method": "fitq", "version": "2.0", "tile_order": "input_major",
         "manifest": MANIFEST});
     config
+}
+
+/// `config.json` of Inferact/GLM-5.4-DFlash2.
+pub fn drafter_config() -> Value {
+    serde_json::from_str(include_str!("../../../tests/428b7939-dflash2-config.json")).unwrap()
 }
 
 /// The code of a routed expert's matrices: about 4 bits, in two codes per layer.
@@ -73,3 +81,38 @@ pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Va
 
 /// The matrices of a layer that a package may encode, but for the experts.
 pub const CORE: [Operand; 6] = [Operand::QA, Operand::QB, Operand::O, Operand::Gate, Operand::Up, Operand::Down];
+
+/// Install the INT8 programs of `routed` for each number of `cards` and for every rank of `sparks` beside an empty
+/// `PROGRAMS.json`, and return the path of that file. The records are complete; the buffers are those of the
+/// exporter's recipe.
+pub fn write_programs(dir: &Path, routed: Fitq2RoutedPrograms, cards: &[usize], sparks: &[usize]) -> PathBuf {
+    let Fitq2RoutedPrograms::Slots(slots) = routed else { panic!("GLM-5.4 has slot programs only") };
+    let programs = dir.join("PROGRAMS.json");
+    std::fs::write(&programs, b"{\"programs\":[]}").unwrap();
+    let layouts = cards.iter().map(|&cards| (format!("rtx-tp{cards}"), cards, false))
+        .chain(sparks.iter().flat_map(|&world| (0..world).map(move |rank| (format!("tp{world}-rank{rank}"), world, true))));
+    for (layout, world, spark) in layouts {
+        let layout = dir.join("exl3").join(routed::package_name(routed)).join(layout);
+        for capacity in routed::PROGRAMS.capacities(Exl3RowPolicy::Nearest, 4096).unwrap() {
+            let (kernel, prefill) = (routed::PROGRAMS.slot_kernel(capacity), capacity > 128);
+            let mut manifest = offline_capacity_manifest(routed::GEOMETRY, OfflineRecipe::Slots { spark },
+                2048 / world, 256, capacity, prefill);
+            for (key, value) in json!({
+                "intermediate":2048 / world, "experts":256, "top_k":8, "swiglu_limit":null, "compute":[12, u8::from(spark)],
+                "sms":if spark { 48 } else { 188 }, "output_dtype":if spark { "bf16" } else { "fp32" }, "codebook":"fitq", "fitq_abi":1, "fitq2_routed_layout":"option_c_input_major",
+                "bits":routed.bits(), "decode_capacity":!prefill, "direct":false, "activations":"a8",
+                "native_info_version":cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
+                "fitq2_slots":{"abi_version":1, "slot_count":4, "slot_class":slots.class.name(), "menu":kernel.menu(slots.class),
+                    "fitq_code_menu":kernel.menu_mask(slots.class), "tile_order":"input_major", "path":kernel.path()},
+            }).as_object().unwrap() {
+                manifest[key] = value.clone();
+            }
+            if prefill { manifest["fitq_ws_a8"] = json!({"shared_fc1_rotation":spark}); }
+            else { manifest["a8_decode"] = true.into(); }
+            let dir = layout.join(routed::PROGRAMS.export(capacity));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }
+    }
+    programs
+}
