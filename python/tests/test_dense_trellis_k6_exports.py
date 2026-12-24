@@ -2317,6 +2317,54 @@ include("{ROOT / 'native/cmake/shared/dsv4_programs.cmake'}")
     assert arguments("alone", "CUTEAFD_ENABLE_GLM54_AOT") == (["glm54"], ["glm54"])
 
 
+def test_an_edited_glm54_generator_is_exported_again(tmp_path):
+    """The build's arguments stay the same, so only a dependency on the file can tell."""
+    shutil.copytree(ROOT / "python/tools", tmp_path / "python/tools", ignore=shutil.ignore_patterns("__pycache__"))
+    (tmp_path / "native").mkdir()
+    shutil.copytree(ROOT / "native/cmake", tmp_path / "native/cmake")
+    exporter = tmp_path / "exporter"
+    exporter.write_text("""#!/bin/sh
+echo run >> "$RUNS"
+while [ "$1" != --output-dir ]; do shift; done
+mkdir -p "$2" && touch "$2/dsv4_programs.h" "$2/dsv4_programs.json" "$2/x.o"
+""")
+    exporter.chmod(0o755)
+
+    def exports(switch):
+        source, runs = tmp_path / switch, tmp_path / f"{switch}.runs"
+        source.mkdir()
+        (source / "CMakeLists.txt").write_text(f"""
+cmake_minimum_required(VERSION 3.24)
+project(glm54_generator NONE)
+set(CMAKE_AR true)
+set(CMAKE_CURRENT_SOURCE_DIR "{tmp_path / 'native'}")
+set(CUTEAFD_CUDA_ARCHITECTURES "120")
+set({switch} ON)
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
+set(Python3_EXECUTABLE "{exporter}")
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{tmp_path / 'native/cmake/shared/dsv4_programs.cmake'}")
+""")
+        env = {**os.environ, "RUNS": str(runs)}
+        subprocess.run(["cmake", "-S", source, "-B", source / "build", "-G", "Ninja"], check=True, timeout=60, env=env)
+
+        def build():
+            subprocess.run(["cmake", "--build", source / "build", "--target", "cuteafd_dsv4_programs_export"],
+                           check=True, timeout=60, env=env)
+            return len(runs.read_text().splitlines())
+
+        counts = [build()]
+        archive = source / "build/dsv4_programs/libcuteafd_dsv4_programs.a"
+        archive.touch()  # the stand-in for ar writes none
+        counts.append(build())
+        later = archive.stat().st_mtime + 5
+        os.utime(tmp_path / "python/tools/aot/glm54_programs.py", (later, later))
+        return counts + [build()]
+
+    assert exports("CUTEAFD_ENABLE_GLM54_AOT") == [1, 1, 2]
+    assert exports("CUTEAFD_ENABLE_GLM_AOT") == [1, 1, 1]
+
+
 @pytest.mark.parametrize("families", [("glmf",), ("hy4f", "glmf", "qwen4moe", "nemochonk")])
 def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, families):
     """The programs of each code a build adds mirror those of fq6, one by one. The others stay as they are."""

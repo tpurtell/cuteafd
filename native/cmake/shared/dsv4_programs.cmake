@@ -554,6 +554,10 @@ if(CUTEAFD_PMUL_AOT_DIR)
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/kernel-records.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/qualify/deepseek_v41/inspect-cute-object.py")
 endif()
+set(glm54_module)
+if(CUTEAFD_ENABLE_GLM54_AOT)
+  set(glm54_module "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/glm54_programs.py")
+endif()
 set(stamp "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs.stamp")
 file(GENERATE OUTPUT "${stamp}" CONTENT "${CUTEAFD_BUILD_KIND}|${CUTEAFD_DSV4_EXPORT_ARGS}${pmul_stamp}\n")
 # The program list lives in the exporter; objects are collected into one
@@ -584,7 +588,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_sparkinfer_capabilities.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_kimi_split_aot.py"
-    ${CUTEAFD_LIVE_PROGRAM_MODULES}
+    ${glm54_module} ${CUTEAFD_LIVE_PROGRAM_MODULES}
     ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}
   COMMENT "Exporting coordinator programs (${CUTEAFD_PROGRAM_GEOMETRY})"
   VERBATIM)
