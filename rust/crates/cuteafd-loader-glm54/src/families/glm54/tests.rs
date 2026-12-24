@@ -86,6 +86,24 @@ fn refuses_any_deviation_by_name() {
     assert!(GlmLoopConfig::from_hf(&clamped).unwrap_err().to_string().contains("vision_config.swiglu_limit"));
 }
 
+/// The last token of the vocabulary is 154,879. The next number is no token, wherever it stands.
+#[test]
+fn token_ids_must_be_in_the_vocabulary() {
+    for path in ["/text_config/eos_token_id/2", "/text_config/pad_token_id", "/image_token_id", "/image_start_token_id",
+        "/image_end_token_id", "/video_token_id", "/video_start_token_id", "/video_end_token_id"] {
+        let read = |id: Value| {
+            let mut changed = config();
+            *changed.pointer_mut(path).unwrap() = id;
+            GlmLoopConfig::from_hf(&changed).map_err(|error| error.to_string())
+        };
+        read(json!(154_879)).unwrap();
+        let key = path[1..].trim_end_matches("/2").replace('/', ".");
+        for id in [json!(154_880), json!(u64::from(u32::MAX) + 1), json!(-1)] {
+            assert_eq!(read(id.clone()).unwrap_err(), format!("GLM-5.4 {key} = {id} is not one of the 154880 tokens"));
+        }
+    }
+}
+
 #[test]
 fn layers_run_in_the_order_of_the_reference() {
     let cfg = cfg();
@@ -191,7 +209,7 @@ fn what_a_package_holds_wrong_is_named() {
         Catalog::from_manifest(cfg(), &package).unwrap_err().to_string()
     };
     let gate = "loop_region_gate_1_1.weight";
-    let expert = catalog::expert_tensor(9, 17, Operand::Gate);
+    let expert = catalog::expert_tensor(9, 17, Operand::Gate).unwrap();
     let error = refusal(&|p| { p.records.remove(gate); });
     assert!(error.contains(&format!("lacks {gate} (1 tensors missing)")), "{error}");
     let error = refusal(&|p| { let extra = p.records[gate].clone(); p.records.insert("loop_region_gate_1_2.weight".into(), extra); });
@@ -206,6 +224,21 @@ fn what_a_package_holds_wrong_is_named() {
         let error = refusal(&|p| p.records.get_mut(name).unwrap().kind = kind.clone());
         assert!(error.contains(name) && error.contains("no program"), "{error}");
     }
+}
+
+/// An operand that a layer or an expert doesn't have is an error, never a panic.
+#[test]
+fn a_lookup_of_something_absent_is_an_error() {
+    let catalog = Catalog::open(package()).unwrap();
+    for (operand, _) in catalog::LAYER {
+        let error = catalog.expert(9, 17, operand).unwrap_err().to_string();
+        assert!(error.contains(&format!("no {operand:?}")), "{error}");
+    }
+    for (operand, _) in catalog::FFN { catalog.expert(9, 17, operand).unwrap(); }
+    assert!(catalog.expert(2, 0, Operand::Gate).is_err()); // a dense layer
+    assert!(catalog.expert(9, 256, Operand::Gate).is_err());
+    assert!(catalog.layer(2, Operand::Router).is_err());
+    assert!(catalog.layer(3, Operand::IndexK).is_err()); // takes the selection of layer 2
 }
 
 /// `down_proj` in BF16 runs on one card only, in the dense layers and in the shared expert. The drafter doesn't count.
@@ -237,7 +270,7 @@ fn package_record(name: &str) -> Record { package().fitq2().unwrap().records[nam
 fn dense_matrices_are_fq6_or_plain8() {
     let layer = |operand| catalog::layer_tensor(&cfg(), 9, operand);
     let dense = [layer(Operand::QB), layer(Operand::Down), catalog::HEAD.to_owned()];
-    let expert = catalog::expert_tensor(9, 17, Operand::Gate);
+    let expert = catalog::expert_tensor(9, 17, Operand::Gate).unwrap();
     let expected = catalog::expected(&cfg());
     let read = |name: &str, code: usize| {
         let mut record = package().fitq2().unwrap().records[name].clone();

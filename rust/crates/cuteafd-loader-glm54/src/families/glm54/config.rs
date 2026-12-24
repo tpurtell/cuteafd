@@ -129,8 +129,13 @@ impl Fields<'_> {
             .try_into()?)
     }
 
-    fn token(&self, key: &str) -> Result<u32> {
-        Ok(self.usize(key)?.try_into()?)
+    fn token(&self, key: &str, vocab: usize) -> Result<u32> {
+        self.check_token(key, self.get(key)?, vocab)
+    }
+
+    fn check_token(&self, key: &str, id: &Value, vocab: usize) -> Result<u32> {
+        id.as_u64().filter(|&id| id < vocab as u64).and_then(|id| u32::try_from(id).ok())
+            .with_context(|| format!("GLM-5.4 {}{key} = {id} is not one of the {vocab} tokens", self.0))
     }
 
     fn f64(&self, key: &str) -> Result<f64> {
@@ -211,12 +216,12 @@ impl GlmLoopConfig {
         ] {
             rope.require(key, expected)?;
         }
+        let vocab = text.usize("vocab_size")?;
         let eos_tokens = text.get("eos_token_id")?.as_array().context("GLM-5.4 text_config.eos_token_id must be a list")?
-            .iter().map(|id| Ok(u32::try_from(id.as_u64().context("GLM-5.4 text_config.eos_token_id holds no token")?)?))
-            .collect::<Result<Vec<_>>>()?;
+            .iter().map(|id| text.check_token("eos_token_id", id, vocab)).collect::<Result<Vec<_>>>()?;
         ensure!(!eos_tokens.is_empty(), "GLM-5.4 text_config.eos_token_id is empty");
         Ok(Self {
-            vocab_size: text.usize("vocab_size")?,
+            vocab_size: vocab,
             hidden: text.usize("hidden_size")?,
             layers,
             heads: text.usize("num_attention_heads")?,
@@ -249,14 +254,14 @@ impl GlmLoopConfig {
             },
             mtp_layers: text.usize("num_nextn_predict_layers")?,
             eos_tokens,
-            pad_token: text.token("pad_token_id")?,
+            pad_token: text.token("pad_token_id", vocab)?,
             media: MediaTokens {
-                image: root.token("image_token_id")?,
-                image_start: root.token("image_start_token_id")?,
-                image_end: root.token("image_end_token_id")?,
-                video: root.token("video_token_id")?,
-                video_start: root.token("video_start_token_id")?,
-                video_end: root.token("video_end_token_id")?,
+                image: root.token("image_token_id", vocab)?,
+                image_start: root.token("image_start_token_id", vocab)?,
+                image_end: root.token("image_end_token_id", vocab)?,
+                video: root.token("video_token_id", vocab)?,
+                video_start: root.token("video_start_token_id", vocab)?,
+                video_end: root.token("video_end_token_id", vocab)?,
             },
             vision: GlmLoopVisionConfig::from_hf(root.get("vision_config")?)?,
             kv_cache: cuteafd_core::MlaKvLayout::Fp8,

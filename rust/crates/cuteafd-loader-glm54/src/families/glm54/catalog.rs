@@ -118,7 +118,7 @@ pub(super) struct Expected {
 }
 
 /// A layer's tensors by name, but for the matrices of [`FFN`].
-const LAYER: [(Operand, &str); 20] = [
+pub(super) const LAYER: [(Operand, &str); 20] = [
     (Operand::InputNorm, "input_layernorm.weight"),
     (Operand::PostAttentionNorm, "post_attention_layernorm.weight"),
     (Operand::QA, "self_attn.q_a_proj.weight"),
@@ -142,7 +142,7 @@ const LAYER: [(Operand, &str); 20] = [
 ];
 
 /// The matrices of a dense MLP, the shared expert or a routed expert.
-const FFN: [(Operand, &str); 3] =
+pub(super) const FFN: [(Operand, &str); 3] =
     [(Operand::Gate, "gate_proj.weight"), (Operand::Up, "up_proj.weight"), (Operand::Down, "down_proj.weight")];
 
 fn leaf(table: &[(Operand, &'static str)], operand: Operand) -> Option<&'static str> {
@@ -162,9 +162,14 @@ pub fn layer_tensor(cfg: &GlmLoopConfig, layer: usize, operand: Operand) -> Stri
     }
 }
 
-/// The name of a routed expert's matrix: `operand` is `Gate`, `Up` or `Down`.
-pub fn expert_tensor(layer: usize, expert: usize, operand: Operand) -> String {
-    format!("{LAYERS}{layer}.mlp.experts.{expert}.{}", leaf(&FFN, operand).expect("a matrix of an expert"))
+fn expert_leaf(layer: usize, expert: usize, leaf: &str) -> String {
+    format!("{LAYERS}{layer}.mlp.experts.{expert}.{leaf}")
+}
+
+/// The name of a routed expert's matrix. It has `Gate`, `Up` and `Down`; any other operand is an error.
+pub fn expert_tensor(layer: usize, expert: usize, operand: Operand) -> Result<String> {
+    let leaf = leaf(&FFN, operand).with_context(|| format!("a routed expert has no {operand:?}, only Gate, Up and Down"))?;
+    Ok(expert_leaf(layer, expert, leaf))
 }
 
 /// What `name` is, from the name alone.
@@ -252,9 +257,9 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
         }
         if !cfg.is_moe(layer) { continue; }
         for expert in 0..cfg.experts {
-            for (operand, shape) in [(Operand::Gate, [cfg.moe_intermediate, h]), (Operand::Up, [cfg.moe_intermediate, h]),
-                (Operand::Down, [h, cfg.moe_intermediate])] {
-                add(expert_tensor(layer, expert, operand), Role::Expert { layer, expert, operand }, &shape, Forms::Expert);
+            for (operand, leaf) in FFN {
+                let shape = if operand == Operand::Down { [h, cfg.moe_intermediate] } else { [cfg.moe_intermediate, h] };
+                add(expert_leaf(layer, expert, leaf), Role::Expert { layer, expert, operand }, &shape, Forms::Expert);
             }
         }
     }
@@ -329,7 +334,7 @@ impl Catalog {
     }
 
     pub fn expert(&self, layer: usize, expert: usize, operand: Operand) -> Result<&Tensor> {
-        self.get(&expert_tensor(layer, expert, operand))
+        self.get(&expert_tensor(layer, expert, operand)?)
     }
 
     /// The tensors of the vision tower, by full name.
