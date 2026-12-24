@@ -11,7 +11,7 @@ mistake causes, name -> NN of hidden.NN -> [all rows, worst row]; layers it cann
 left out), mistakes_single.json (the same with every layer fed from the reference; a damp blend
 is its own step from the reference's raw.NN, so keys are hidden.NN, and raw.NN for the layer
 before a blend) and
-bf16.json (the official layers in BF16, the size of a normal error).
+bf16.json (the official layers in BF16, the size of a normal error). Run again on the same --out, it only computes what is missing.
 
 Small mistakes are no larger than that normal error, so a limit on the size cannot find them.
 Their direction can: with e = engine - reference and d = mistake - reference for one layer fed
@@ -336,13 +336,19 @@ def compare(out, family, tokens, wanted):
     import torch
     from safetensors.torch import load_file, save_file
     reference = wanted.states()
-    results = {"mistakes": {}, "mistakes_single": {}, "bf16": {}, "shares": {}}
-    (out / "single").mkdir()
+    results = {name: json.loads((out / f"{name}.json").read_bytes()) if (out / f"{name}.json").exists() else {}
+               for name in ("mistakes", "mistakes_single", "bf16", "shares")}
+    (out / "single").mkdir(exist_ok=True)
     saved = {}
     start, layers = family.config.loop_prelude_layers, family.config.loop_layers
 
     def both(name, context=nullcontext, whole=None, single=None, **options):
+        file = out / "single" / (re.sub("[^a-z0-9]+", "-", name) + ".safetensors")
+        if single:
+            saved[name] = file
         for target, layerwise in (("mistakes", False), ("mistakes_single", True)):
+            if name in results[target]:
+                continue
             with context():
                 result = run(family, tokens, single=layerwise, source=wanted,
                              **((single if layerwise else whole) or {}), **options)
@@ -350,20 +356,21 @@ def compare(out, family, tokens, wanted):
             if name == "bf16":
                 results["bf16"]["layer by layer" if layerwise else "whole"] = flips(result, wanted)
                 if layerwise:
-                    for mistake, file in saved.items():
+                    for mistake, path in saved.items():
                         results["shares"][mistake] = {k: share(result.states()[k], v, reference[k])
-                                                      for k, v in load_file(file).items()}
-            elif layerwise and "first" in (single or {}):
+                                                      for k, v in load_file(path).items()}
+            elif layerwise and single:
                 changed = {k: v for k, v in result.states().items() if not torch.equal(v, reference[k])}
-                saved[name] = out / "single" / (re.sub("[^a-z0-9]+", "-", name) + ".safetensors")
-                save_file({k: v.contiguous().clone() for k, v in changed.items()}, saved[name])
-            for file, value in results.items():
-                (out / f"{file}.json").write_text(json.dumps(value, indent=1) + "\n")
+                save_file({k: v.contiguous().clone() for k, v in changed.items()}, file)
+            for kind, value in results.items():
+                (out / f"{kind}.json").write_text(json.dumps(value, indent=1) + "\n")
             print(f"{target}: {name}", {k: "%.1e/%.1e" % tuple(v) for k, v in results[target][name].items()}, flush=True)
-    rounded = run(family, tokens, fp8=True)
-    save_file(rounded.tensors(tokens), out / "reference_fp8_experts.safetensors")
-    results["mistakes"]["experts' input in FP8"] = rounded.errors(wanted)
-    results["mistakes_single"]["experts' input in FP8"] = run(family, tokens, fp8=True, source=wanted, single=True).errors(wanted)
+    fp8 = "experts' input in FP8"
+    if fp8 not in results["mistakes"]:
+        rounded = run(family, tokens, fp8=True)
+        save_file(rounded.tensors(tokens), out / "reference_fp8_experts.safetensors")
+        results["mistakes"][fp8] = rounded.errors(wanted)
+        results["mistakes_single"][fp8] = run(family, tokens, fp8=True, source=wanted, single=True).errors(wanted)
     last = start + 2 * layers
     for target in ("mistakes", "mistakes_single"):
         results[target]["second blend's input taken for its output"] = {
@@ -395,7 +402,8 @@ def build(out, text, tokens):
     from transformers.models.glm_loop import modeling_glm_loop
     layer_major.DEVICE = "cpu"
     with stand_in(modeling_glm_loop):
-        write_checkpoint(out / "checkpoint", text)
+        if not (out / "checkpoint").exists():
+            write_checkpoint(out / "checkpoint", text)
         family = Family(out / "checkpoint", "cpu")
         family.configure()
         wanted = run(family, tokens)

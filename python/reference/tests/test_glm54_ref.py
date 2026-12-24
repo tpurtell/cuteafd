@@ -881,3 +881,15 @@ def test_mini_model(official, tmp_path, monkeypatch):
     print({k: {n: round(x, 3) for n, x in v.items()} for k, v in shares.items()})
     assert set(shares) == set(mini.mistakes(family)) and all(abs(x) < 0.5 for v in shares.values() for x in v.values())
     assert len(list((tmp_path / "mini/single").iterdir())) == len(shares)
+    # Stopped before the last pass: a second start computes that one only and ends with the same numbers.
+    complete = {name: (tmp_path / f"mini/{name}.json").read_bytes() for name in ("mistakes", "mistakes_single", "bf16", "shares")}
+    del single["bf16"]
+    (tmp_path / "mini/mistakes_single.json").write_text(json.dumps(single))
+    (tmp_path / "mini/shares.json").write_text("{}")
+    started = []
+    original = mini.run
+    monkeypatch.setattr(mini, "run", lambda *a, **k: (started.append(k), original(*a, **k))[1])
+    mini.build(tmp_path / "mini", text, random_tokens(300, 4))
+    assert len(started) == 2 and started[1]["bf16"] and started[1]["single"]
+    for name, value in complete.items():
+        assert json.loads((tmp_path / f"mini/{name}.json").read_bytes()) == json.loads(value), name
