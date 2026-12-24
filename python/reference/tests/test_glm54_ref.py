@@ -101,6 +101,47 @@ def test_layer_state_drops_unreferenced_files_and_loads_only_what_is_read(tmp_pa
     assert (tmp_path / "layer002").exists()
 
 
+def test_abort_while_writing_the_first_state(tmp_path, monkeypatch):
+    """The leftovers must not cost the restart its headroom; files the run cannot have written stay."""
+    torch = pytest.importorskip("torch")
+    import layer_major
+    binding = {"state_bytes_per_layer": 4000, "windows": {"a": "", "b.1": ""}}
+    root = tmp_path / "state"
+    disk = layer_major.HEADROOM + 6000
+
+    def usage(path):
+        return SimpleNamespace(free=disk - sum(p.stat().st_size for p in Path(path).rglob("*") if p.is_file()))
+    monkeypatch.setattr(layer_major.shutil, "disk_usage", usage)
+    sync, calls = os.fsync, []
+
+    def die(descriptor):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        sync(descriptor)
+    state = layer_major.LayerState(root, binding)
+    pending = state.begin(-1)
+    monkeypatch.setattr(layer_major.os, "fsync", die)
+    state.save(pending, "a", {"hidden": torch.ones(500)})
+    with pytest.raises(KeyboardInterrupt):
+        state.save(pending, "b.1", {"hidden": torch.ones(500)})
+    monkeypatch.setattr(layer_major.os, "fsync", sync)
+    assert sorted(p.name for p in root.glob("*/*")) == ["a.hidden.bin", "b.1.hidden.bin"]
+    assert not (root / "latest.json").exists()
+    with pytest.raises(ValueError, match="headroom"):
+        state.begin(-1)  # what a restart met before: the leftovers are in the way
+    for foreign in ("layer000/other.hidden.bin", "layer000/notes.txt", "layer050/a.hidden.bin"):
+        (root / foreign).parent.mkdir(exist_ok=True)
+        (root / foreign).write_bytes(b"x")
+    restarted = layer_major.LayerState(root, binding)
+    assert sorted(str(p.relative_to(root)) for p in root.glob("*/*")) == [
+        "layer000/notes.txt", "layer000/other.hidden.bin", "layer050/a.hidden.bin"]
+    pending = restarted.begin(-1)
+    restarted.save(pending, "a", {"hidden": torch.ones(500)})
+    restarted.commit(pending)
+    assert torch.equal(layer_major.LayerState(root, binding).load("a", "cpu")["hidden"], torch.ones(500))
+
+
 # --- against the official model ---------------------------------------------------
 
 

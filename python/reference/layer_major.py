@@ -80,6 +80,12 @@ class LayerState:
                     self.verify(blob)
             # A crash between the last commit and its cleanup must not cost begin() its headroom.
             self.prune()
+        else:
+            # Without a committed state, a run can only have died while writing the first one:
+            # its windows' files in layer000. Anything else here is not known to be ours.
+            for path in (self.root / "layer000").glob("*.bin"):
+                if any(path.name.startswith(f"{wid}.") for wid in binding.get("windows", ())):
+                    path.unlink()
 
     def contained(self, name):
         path = self.root / name
