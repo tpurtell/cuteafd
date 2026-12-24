@@ -46,6 +46,26 @@ TOWERS = {
         model="GlmLoopVisionModel", config="GlmLoopVisionConfig", rotary="rotary_emb"),
 }
 GRIDS = {16: (8, 8), 187: (22, 34), 256: (16, 64), 1024: (32, 128), 4096: (64, 256), 8000: (160, 200)}
+# Swapped rows and columns look the same in a square image.
+CONTROL_TOKENS = 187
+# Patch embedding, every fourth block, post-layernorm, output.
+STAGES = (0, 4, 8, 12, 16, 20, 24, 25, 26)
+
+
+def image_sizes(requested, tower, native_only):
+    """A run against the reference always has the image that the controls need."""
+    sizes = list(requested or [16, CONTROL_TOKENS, 1024, tower["tokens"]])
+    if not native_only and CONTROL_TOKENS not in sizes:
+        sizes.append(CONTROL_TOKENS)
+    return sizes
+
+
+def require_stages(**sides):
+    """Without this a tower that reports only its output passes on the output alone."""
+    for name, stages in sides.items():
+        if sorted(stages) != list(STAGES):
+            raise ValueError(f"{name} has stages {sorted(stages)}, need {list(STAGES)}")
+
 
 def read_visual(snapshot):
     index = json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
@@ -268,7 +288,7 @@ def merge_transposed(model, config):
         model.downsample.weight.data = weight
 
 
-# Applied to the smallest image that is not square. Past 16384 patches one more
+# Applied to the CONTROL_TOKENS image. Past 16384 patches one more
 # control drops the keys that the older full-image program could not reach.
 CONTROLS = (clamp_flipped, rows_and_columns_swapped, merge_transposed)
 
@@ -289,7 +309,7 @@ def run(args):
     config = json.loads((args.snapshot / "config.json").read_text())
     tower = TOWERS[config["model_type"]]
     width, device = tower["width"], "cpu" if args.rehearse else "cuda"
-    tokens_list = args.tokens or [16, 187, 1024, tower["tokens"]]
+    tokens_list = image_sizes(args.tokens, tower, args.native_only)
     if max(tokens_list) > tower["tokens"]:
         raise SystemExit(f"{config['model_type']} admits {tower['tokens']} tokens per image")
     tensors = read_visual(args.snapshot) if args.random is None else random_tensors(width, args.random)
@@ -414,12 +434,13 @@ def run(args):
             right, floor = reference(tokens), reference_bf16(tokens)
             if args.rehearse:
                 native = floor
+            require_stages(native=native, reference=right, reference_bf16=floor)
             yardstick = {str(stage): common.metrics(value, right[stage]) for stage, value in floor.items()}
             result["bf16_yardstick"][str(tokens)] = yardstick
             result["g2"][str(tokens)] = {str(stage): calibrated_metrics(common.metrics(value, right[stage]), yardstick[str(stage)], stage)
                 for stage, value in native.items()}
             print(json.dumps(dict(event="G2", tokens=tokens, stages=result["g2"][str(tokens)])), flush=True)
-            if tokens == min((t for t in tokens_list if GRIDS[t][0] != GRIDS[t][1]), default=None):
+            if tokens == CONTROL_TOKENS:
                 for broken in CONTROLS:
                     with broken(model, config):
                         control(tokens, broken.__name__, reference(tokens), right, native, floor)
@@ -468,7 +489,7 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--tokens", type=int, nargs="+", choices=sorted(GRIDS),
-        help="default: 16, 187, 1024 and the tower's largest image")
+        help="default: 16, 187, 1024 and the tower's largest image; 187 is added for the controls")
     parser.add_argument("--random", type=int, metavar="SEED")
     parser.add_argument("--native-only", action="store_true")
     parser.add_argument("--rehearse", action="store_true")

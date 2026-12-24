@@ -23,8 +23,9 @@ fn main() -> Result<()> {
             "mistral" => ImageFamily::Mistral,
             _ => anyhow::bail!("unknown processor"),
         };
-        let config = if matches!(family, ImageFamily::GlmFlash | ImageFamily::Glm54) && manifest.get("glm_processor").is_some() {
-            let source = &manifest["glm_processor"];
+        // Each GLM reads the processor of its own snapshot, as the reference side did.
+        let config = if matches!(family, ImageFamily::GlmFlash | ImageFamily::Glm54) {
+            let source = &manifest["glm_processors"][case["family"].as_str().context("family")?];
             let snapshot = Path::new(source["snapshot"].as_str().context("GLM snapshot")?);
             ensure!(digest(&std::fs::read(snapshot.join("processor_config.json"))?)
                 == source["processor_sha256"].as_str().context("GLM processor hash")?,

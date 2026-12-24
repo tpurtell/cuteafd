@@ -29,6 +29,33 @@ def test_glm_pointer_count_abi_matches_rust():
     assert gate.Spec.perception.offset == 256
 
 
+def test_glm_reference_run_always_has_an_image_for_the_controls():
+    gate = load_gate()
+    height, width = gate.GRIDS[gate.CONTROL_TOKENS]
+    assert height != width
+    for tower in gate.TOWERS.values():
+        for requested in (None, [16], [16, 187], [1024]):
+            sizes = gate.image_sizes(requested, tower, native_only=False)
+            assert sizes.count(gate.CONTROL_TOKENS) == 1 and set(requested or ()) <= set(sizes)
+        assert gate.image_sizes([16], tower, native_only=True) == [16]
+
+
+def test_glm_comparison_needs_every_stage_on_every_side():
+    gate = load_gate()
+    full = dict.fromkeys(gate.STAGES)
+    gate.require_stages(native=full, reference=dict(full))
+    for side in ("native", "reference"):
+        for missing in gate.STAGES:
+            sides = dict(native=dict(full), reference=dict(full))
+            del sides[side][missing]
+            with pytest.raises(ValueError, match=side):
+                gate.require_stages(**sides)
+    with pytest.raises(ValueError, match="native"):
+        gate.require_stages(native={26: None}, reference=full)
+    with pytest.raises(ValueError, match="native"):
+        gate.require_stages(native={**full, 3: None}, reference=full)
+
+
 def test_glm_patch_order_duplicates_temporal_axis_and_keeps_merge_units():
     gate = load_gate()
     rgb = np.arange(28 * 56 * 3, dtype=np.uint16).astype(np.uint8).reshape(28, 56, 3)
@@ -126,8 +153,8 @@ def test_glm_g1_reads_actual_nested_processor(tmp_path):
     spec = importlib.util.spec_from_file_location("preprocess_goldens_glm", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    config = module.glm_processor_config()
-    changed = dict(config, min_image_tokens=32, max_image_tokens=1024)
+    (tmp_path / "processor_config.json").write_text(json.dumps({"image_processor": {}}))
+    changed = dict(module.glm_processor_config(tmp_path), min_image_tokens=32, max_image_tokens=1024)
     (tmp_path / "processor_config.json").write_text(json.dumps({"image_processor": changed,
         "video_processor": {"patch_size": 99}}))
     assert module.glm_processor_config(tmp_path) == changed
