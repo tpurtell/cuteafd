@@ -1426,7 +1426,7 @@ mod tests {
         let catalog = Arc::new(Catalog::open(&installed.view)?);
         let open = |prefill, buckets| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest {
             programs: &installed.programs, gpus: 1, attention: AttentionPlacement::Heads, sparks: 2,
-            rows: DenseRows { prefill: 256, decode: 64 }, prefill, decode: Default::default(),
+            rows: DenseRows { prefill: 1024, decode: 64 }, prefill, decode: Default::default(),
             buckets, prefill_reply: cuteafd_core::SparkReplyFormat::Bf16,
         });
         let decode = "core:int8,rtx:exact";
@@ -1435,7 +1435,17 @@ mod tests {
         assert!(line.contains("INT8 (all rows)") && line.contains("INT8 above 128 rows") && line.contains("spark_experts=A16"), "{line}");
         let bucketed = open(Request::Auto, BucketsMode::On)?;
         report(Some(&bucketed), Request::Auto, true, false, "int8", "exact", Level::INFO);
-        std::fs::remove_dir_all(launch.bank.card_dir().join("m256-a8"))?;
+
+        // A partial bank refuses auto. Reporting what auto would do must still let exact start.
+        let card = launch.bank.card_dir();
+        std::fs::remove_dir_all(card.join("m1024-a8"))?;
+        assert!(card.join("m256-a8/v41_exl3.json").is_file());
+        let error = format!("{:#}", open(Request::Auto, BucketsMode::Auto).unwrap_err());
+        assert!(error.contains("only some") && error.contains("rtx-tp1/m1024-a8/v41_exl3.json"), "{error}");
+        let exact = open(Request::Exact, BucketsMode::Auto)?;
+        report(Some(&exact), Request::Exact, true, false, "exact", decode, Level::INFO);
+
+        std::fs::remove_dir_all(card.join("m256-a8"))?;
         let launch = open(Request::Auto, BucketsMode::Auto)?;
         let line = report(Some(&launch), Request::Auto, true, false, "core:int8,rtx:exact", decode, Level::WARN);
         assert!(line.contains("rtx-tp1/m256-a8/v41_exl3.json"), "{line}");
