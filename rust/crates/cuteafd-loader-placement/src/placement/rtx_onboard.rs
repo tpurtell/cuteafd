@@ -220,7 +220,7 @@ pub fn exl3_workspace_with_decode(catalog: &crate::OfficialV41Catalog, manifest:
     if decode.routed == crate::plan::fitq_prefill::Policy::Int8 {
         ensure!(exl3.codebook() == cuteafd_loader_io::Exl3Codebook::FitqF32,
             "{}={decode} requires FITQ 2.0 (FP32 row-scale) routed experts", crate::plan::fitq_decode::KEY);
-        decode.check_tiers(exl3.decoder_tiers())?;
+        decode.check_tiers(&exl3.program_codes())?;
     }
     let fitq_prefill = exl3_routed_prefill(catalog, manifest, tp, request)?;
     let programs = crate::plan::fitq_decode::RoutedPrograms { prefill: fitq_prefill, decode: decode.routed, c6_decode: false };

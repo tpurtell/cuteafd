@@ -1947,19 +1947,19 @@ the routed experts. GLM Flash FITQ 2.0 serving is still pending (`#1133`). On de
     - **Both (`EXL3_DECODE=int8`):** runs stacked dense-core INT8 + paired routed INT8 under all routed INT8
       preconditions (0 Sparks, paired trunk + active MTP, `DECODE_ROWS <= 64`, no `fq5`/`fq5p5` tiers).
   - **GLM 5.3 Flash** still awaits FITQ 2.0 placement and serving (`#1133`) and hardware qualification. Regular SM120
-    coordinator builds export its exact-row stacked dense INT8 decode (`core:int8`, `#1148`) and paired routed INT8
-    decode (`rtx:int8`, `#1115`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`) for 1 or 2 RTX cards,
+    coordinator builds export its exact-row stacked dense INT8 decode (`core:int8`, `#1148`) and routed INT8 decode
+    (`rtx:int8`, `#1115`, `#1193`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`) for 1 or 2 RTX cards,
     including the bundled NextN body. Up to 128 rows run in stripes of at most 64. Bucketed INT8 graphs are unavailable.
-    Routed INT8 (`rtx:int8`) and combined INT8 (`int8`) require paired expert packages, 0 Sparks, `DECODE_ROWS <= 64`
-    and no `fq5` or `fq5p5` routed tiers. `auto` keeps 16-bit decode until hardware qualification.
+    Routed INT8 (`rtx:int8`) and combined INT8 (`int8`) take paired and slot expert packages and require 0 Sparks,
+    `DECODE_ROWS <= 64` and no expert in `fq5` or `fq5p5`. `auto` keeps 16-bit decode until hardware qualification.
   - Routed INT8 with Sparks (including a vision-only Spark on NemoChonk), other families and codebooks, experts with
     `fq5` / `fq5p5` codes (under routed INT8), and unsupported `DECODE_ROWS` are refused with a message that names the
     reason.
 - **Checkpoints with three or more expert codes,** or two codes that no pair program decodes, run general programs that
   read each layer's codes at launch, up to four codes in a layer. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0
   checkpoints. Qwen4 MoE, NemoChonk and Hy4-flash (16-bit decode only) have these programs; GLM 5.3 Flash has its
-  3–4 code slot programs prepared, but GLM Flash FITQ 2.0 cannot be launched yet (`#1133`) and keeps slot experts at 16 bits; other families refuse
-  such a checkpoint by name. On Qwen4 MoE they have the same choices for `EXL3_DECODE`. On
+  3–4 code slot programs prepared, but GLM Flash FITQ 2.0 cannot be launched yet (`#1133`); other families refuse
+  such a checkpoint by name. On Qwen4 MoE and GLM 5.3 Flash they have the same choices for `EXL3_DECODE`. On
   NemoChonk slot packages accept `EXL3_DECODE=core:int8` for the dense core while routed experts stay at 16 bits until
   paired 2× RTX whole-step measurements complete. A bundled MTP drafter picks its
   programs by its own experts' codes (staying at 16 bits on Qwen4 MoE, on GLM 5.3 Flash slot drafters, and on NemoChonk

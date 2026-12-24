@@ -7,7 +7,7 @@ use crate::plan::families::glm5_flash::fitq2::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        ExpertTileOrder, plan_routed_staging_abi, rank_arena_layout, routed_slices,
+        ExpertTileOrder, fitq2_layer_codes, plan_routed_staging_abi, rank_arena_layout, routed_slices,
         verify_fitq2_ep_expert_block,
     },
     plan::checkpoint::CheckpointView,
@@ -441,6 +441,26 @@ pub fn admit_rtx_with_mtp<'a>(
     Ok((admitted, plans, draft))
 }
 
+/// The one place that refuses INT8 decode for expert codes its programs have no body for, by name. [`admit_target`]
+/// asks it for every admission. The mount also asks it before it reads the package: a package for such codes holds no
+/// INT8 programs, and the refusal would otherwise name a missing file instead of the codes. Slot class X has INT8
+/// programs with those bodies (#1193); once a build mounts them, the installed programs decide here. The drafter's
+/// experts are not asked about: its bank checks its own codes.
+pub fn check_decode_codes(view: &CheckpointView, decode: Policy) -> Result<()> {
+    if decode == Policy::Exact {
+        return Ok(());
+    }
+    let decode = fitq_decode::Decode {
+        core: Policy::Exact,
+        routed: decode,
+    };
+    // A slot package's `bits` are its class menu, so ask about the checkpoint's own codes.
+    for codes in fitq2_layer_codes(view)?.values() {
+        decode.check_tiers(&codes.iter().copied().collect::<Vec<_>>())?;
+    }
+    Ok(())
+}
+
 fn admit_target<'a>(
     view: &'a CheckpointView,
     mut input: GlmfInputs<'_>,
@@ -485,22 +505,12 @@ fn admit_target<'a>(
     resolve_attention(Some(input.attention.mode), ranks, Some(input.attention))?;
     let programs = routed_programs(view)?;
     if rtx.policy.decode == Policy::Int8 {
-        if programs.is_some_and(|p| !p.abi().is_paired()) {
-            anyhow::bail!(
-                "GLM Flash FITQ 2.0 {}={} refused: slot-package INT8 decode is not supported; set {}=exact",
-                fitq_decode::KEY,
-                fitq_decode::Decode {
-                    core: Policy::Exact,
-                    routed: Policy::Int8,
-                },
-                fitq_decode::KEY,
-            );
-        }
         fitq_decode::Decode {
             core: Policy::Exact,
             routed: Policy::Int8,
         }
         .check_shape(usize::try_from(input.decode_rows)?, false)?;
+        check_decode_codes(view, rtx.policy.decode)?;
     }
     let routed_policy = programs.map_or(rtx.policy, |p| p.rtx(rtx.policy.prefill, rtx.policy.decode));
     let workspace = cuteafd_loader_placement::formats::fitq2::RtxWorkspace {
@@ -1299,6 +1309,57 @@ mod tests {
         .err()
         .context("accepted decode_rows=128 with routed INT8 decode")?;
         assert!(err.to_string().contains("DECODE_ROWS"), "{err:#}");
+        Ok(())
+    }
+
+    /// Callers of the admission that never went through the mount get the same refusal, with and without the drafter.
+    #[test]
+    fn glmf_fitq2_admission_refuses_int8_decode_of_codes_without_a_body() -> Result<()> {
+        use crate::plan::families::glm5_flash::fitq2::generate_fixture_with_codes;
+        for (codes, int8) in [
+            (&["fq4", "fq4p5", "fq6"][..], true),
+            (&["fq4", "fq4p5", "fq5"][..], false),
+            (&["fq5", "fq5p5", "fq6"][..], false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            // Only the second layer has the codes in question, so every layer has to be asked about.
+            generate_fixture_with_codes(dir.path(), 512, 8192, 0, Some("fq6"), &[&["fq4"], codes], &["fq2", "fq3"])?;
+            let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            let view = source.checkpoint().view.as_ref().unwrap();
+            let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+            for ranks in 1..=2 {
+                let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
+                input.spark_ranks = 0;
+                input.prefill_lanes = 1;
+                input.decode_rows = 64;
+                input.drafter_bytes = 0;
+                input.drafter_weights = ResidentWeights(0);
+                input.experts.clear();
+                input.expert_workspace = 0;
+                input.tp2_workspace = [0; 2];
+                let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+                for decode in [Policy::Exact, Policy::Int8] {
+                    let rtx = || Rtx {
+                        devices: &[3, 1][..ranks],
+                        policy: RoutedPrograms { prefill: Policy::Exact, decode, c6_decode: false },
+                        requests: vec![("scratch".into(), 4 << 20), ("output".into(), 2 << 20)],
+                    };
+                    for (path, admitted) in [
+                        ("admit_rtx", admit_rtx(view, input.clone(), 188, rtx(), process.clone()).map(|_| ())),
+                        ("admit_rtx_with_mtp", admit_rtx_with_mtp(view, input.clone(), 188, rtx(), process.clone()).map(|_| ())),
+                    ] {
+                        let label = format!("{path} {codes:?} at {decode:?}, {ranks} RTX");
+                        if int8 || decode == Policy::Exact {
+                            admitted.context(label)?;
+                            continue;
+                        }
+                        let error = admitted.err().with_context(|| format!("accepted {label}"))?;
+                        assert!(error.is::<fitq_decode::NoInt8>() && error.to_string().contains("no fq5 or fq5p5 form"),
+                            "{label}: {error:#}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

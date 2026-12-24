@@ -4,7 +4,10 @@ use cuteafd_loader_glm5_flash::{
     families::glm5_flash::GlmNextConfig, placement::families::glm5_flash::fixture::inputs,
 };
 use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_sparse_checkpoint};
-use cuteafd_loader_placement::{placement::inventory, plan::checkpoint::CoreView};
+use cuteafd_loader_placement::{
+    placement::inventory,
+    plan::{checkpoint::CoreView, fitq_prefill::Policy},
+};
 use serde_json::json;
 use std::path::Path;
 
@@ -1272,6 +1275,83 @@ fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
             .is_err(),
             "paired fq2+fq3 GLM Flash checkpoint must reject a slot package"
         );
+    }
+    Ok(())
+}
+
+/// #1193: slot packages decode in INT8 with the programs they hold for it; fq5 and fq5p5, which those programs have no
+/// body for, are refused by name.
+#[test]
+fn glmf_fitq2_slot_experts_decode_in_int8_with_the_installed_programs() -> Result<()> {
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_a8_decode, write_rtx_slot_package};
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass::{self, H, L, M, X};
+    use cuteafd_loader_placement::{
+        formats::fitq2::ExpertTileOrder,
+        plan::fitq_decode::{NoInt8, RoutedPrograms},
+        serving_capacity::{Exl3Epilogue, Exl3WorkspaceLayout},
+    };
+    let (geometry, order) = (ExpertGeometry::GLM5_FLASH, ExpertTileOrder::InputMajor);
+    let cases: &[(&[(i64, &[&str])], SlotClass, bool)] = &[
+        (&[(42, &["fq1p25", "fq1p75", "fq2"]), (44, &["fq2"])], L, true),
+        (&[(42, &["fq2p5", "fq3", "fq3p5"]), (44, &["fq3"])], M, true),
+        (&[(42, &["fq3p5", "fq4", "fq4p5"]), (44, &["fq4", "fq6"])], H, true),
+        (&[(42, &["fq3p5", "fq4", "fq4p5"]), (44, &["fq4", "fq4p5", "fq5"])], H, false),
+        (&[(42, &["fq0p5", "fq5", "fq5p5", "fq6"]), (44, &["fq5p5"])], X, false),
+    ];
+    for &(layers, package, int8) in cases {
+        let dir = tempfile::tempdir()?;
+        checkpoint_with_routed_codes(dir.path(), layers)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        for tp in [1, 2] {
+            let label = format!("{package:?} package, {tp} RTX");
+            let root = tempfile::tempdir()?;
+            write_rtx_slot_package(root.path(), geometry, tp, package, order, [12, 0], "fp32",
+                &[1, 80, 128, 256, 1024], true, true)?;
+            for prefill in [Policy::Exact, Policy::Int8] {
+                let programs = RoutedPrograms { prefill, decode: Policy::Int8, c6_decode: false };
+                let admit = |decode_rows| {
+                    let mut input = inputs(&cfg, tp, inventory::PRO_TOTAL_BYTES);
+                    input.spark_ranks = 0;
+                    input.prefill_lanes = 1;
+                    input.prefill_rows = 1024;
+                    input.decode_rows = decode_rows;
+                    input.drafter_bytes = 0;
+                    input.drafter_weights.0 = 0;
+                    input.expert_workspace = 0;
+                    input.tp2_workspace = [0; 2];
+                    admit_local(&view, input, 188, &[3, 1][..tp], root.path(), programs,
+                        ProcessOwners::new((512 << 30, 512 << 30), 8 << 30))
+                };
+                if !int8 {
+                    let error = admit(64).err().context("admitted a code without a body")?;
+                    assert!(error.chain().any(|cause| cause.is::<NoInt8>()) && format!("{error:#}").contains("no fq5 or fq5p5 form"),
+                        "{label}: {error:#}");
+                    continue;
+                }
+                // Never 16 bits instead of a missing program.
+                for cap in [1, 16, 64] {
+                    let _ = std::fs::remove_dir_all(root.path().join(format!("m{cap}-a8-decode")));
+                }
+                let missing = format!("{:#}", admit(64).err().context("admitted without INT8 programs")?);
+                assert!(missing.contains("m1-a8-decode"), "{label}: {missing}");
+                write_rtx_slot_a8_decode(root.path(), geometry, tp, package, order)?;
+                let (admitted, _) = admit(64).with_context(|| label.clone())?;
+                let workspace = admitted.fitq2_workspace.clone().unwrap();
+                assert_eq!(RoutedPrograms { c6_decode: false, ..workspace.policy }, programs, "{label}");
+                let manifests = [1u32, 16, 64, 256, 1024].map(|cap| {
+                    let file = root.path().join(workspace.policy.export(cap)).join("v41_exl3.json");
+                    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+                });
+                let layout = Exl3WorkspaceLayout::from_manifests(&manifests, true, Exl3Epilogue::Sum)?;
+                let scratch: usize = layout.owners.iter().map(|owner| owner.bytes as usize).sum();
+                assert_eq!(workspace.requests, [scratch, 1024 * 4096 * 4], "{label}");
+                assert_eq!(routed::prepare(&admitted, &[3, 1][..tp], root.path())?.1.len(), tp, "{label}");
+                let wide = format!("{:#}", admit(128).err().context("admitted 128 decode rows")?);
+                assert!(wide.contains("DECODE_ROWS is 128"), "{label}: {wide}");
+            }
+        }
     }
     Ok(())
 }

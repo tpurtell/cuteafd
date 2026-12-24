@@ -866,13 +866,6 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         for codes in inv.routed_codes.values() {
             decode.opt_in().check_tiers(codes)?;
         }
-        ensure!(
-            decode.opt_in().routed == cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact
-                || inv.routed_abi.is_paired(),
-            "GLM Flash FITQ 2.0 {}={decode} refused: slot-package INT8 decode is not supported; set {}=exact",
-            cuteafd_loader_placement::plan::fitq_decode::KEY,
-            cuteafd_loader_placement::plan::fitq_decode::KEY,
-        );
     }
     if decode.opt_in().core.dense() {
         check_stack_signs(&dense)?;
@@ -1554,7 +1547,7 @@ mod tests {
     }
 
     #[test]
-    fn glmf_dense_int8_staging_keeps_slot_experts_exact_and_serving_unavailable() -> Result<()> {
+    fn glmf_int8_staging_covers_slot_experts_and_leaves_serving_unavailable() -> Result<()> {
         use cuteafd_loader_placement::plan::fitq_decode::Request;
         let dir = tempfile::tempdir()?;
         generate_fixture_with_codes(
@@ -1577,8 +1570,29 @@ mod tests {
         assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
         assert!(!report.fits && !report.placement_supported && !report.executable());
         assert_eq!(report.fitq2.unwrap().routed_abi, Fitq2RoutedAbi::Slots);
-        let error = plan(Request::INT8, 64).err().context("accepted slot routed INT8")?;
-        assert!(format!("{error:#}").contains("slot-package"), "{error:#}");
+        assert_eq!(plan(Request::INT8, 64)?.runtime, Some(RuntimeStatus::Planned));
+        let error = plan(Request::INT8, 128).err().context("accepted 128 rows of routed INT8")?;
+        assert!(format!("{error:#}").contains("DECODE_ROWS is 128"), "{error:#}");
+        // fq5 lies in class H's package and has no INT8 decode body.
+        let fq5 = tempfile::tempdir()?;
+        generate_fixture_with_codes(
+            fq5.path(), 256, 512, 0, Some("fq6"),
+            &[&["fq4", "fq4p5", "fq5"], &["fq2", "fq3"]], &["fq2", "fq3"],
+        )?;
+        let fq5 = PlanInput::open_with_families(fq5.path(), crate::FAMILIES)?;
+        let planned = |fitq_decode| {
+            let opts = PlanOptions {
+                fitq_decode,
+                decode_rows: Some(64),
+                spark_budget_bytes: Some(1 << 30),
+                inventory_host_memory: Some((16 << 30, 8 << 30)),
+                ..Default::default()
+            };
+            fq5.plan_spark_count(&opts, 2, Some(0))
+        };
+        assert_eq!(planned(Request::CORE_INT8)?.runtime, Some(RuntimeStatus::Planned));
+        let error = planned(Request::INT8).err().context("accepted fq5 at INT8")?;
+        assert!(format!("{error:#}").contains("no fq5 or fq5p5 form"), "{error:#}");
 
         let mut draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;
         check_stack_signs(&draft.projections)?;
