@@ -503,15 +503,12 @@ impl Recipe {
         Ok(())
     }
 
-    fn prepare<'a, 'd>(
-        self,
-        weights: WeightArenaLayout,
-        device: Device<'d>,
-        out: &'a mut Option<ReadyArena<'d>>,
-        budget: usize,
-    ) -> Result<(DensePlan, Receiver<'a, 'd>)> {
+    fn price(
+        &self,
+        weights: &WeightArenaLayout,
+    ) -> Result<(ArenaLayout, ExpectedCoverage, HostStaging)> {
         let bytes = weights.bytes();
-        let layout = ArenaLayout::new([bytes], bytes)?.with_validation(self.tail, budget)?;
+        let layout = ArenaLayout::new([bytes], bytes)?.with_validation(self.tail, self.tail)?;
         let mut builder = Builder::new(
             &namespace(&self.snapshot)?.0,
             vec![layout.logical_bytes() as u64],
@@ -557,6 +554,18 @@ impl Recipe {
                 .and_then(|n| n.checked_add(self.heap_bytes()))
                 .context("FITQ host overflow")?,
         };
+        Ok((layout, coverage, staging))
+    }
+
+    fn prepare<'a, 'd>(
+        self,
+        weights: WeightArenaLayout,
+        device: Device<'d>,
+        out: &'a mut Option<ReadyArena<'d>>,
+        budget: usize,
+    ) -> Result<(DensePlan, Receiver<'a, 'd>)> {
+        let bytes = weights.bytes();
+        let (layout, coverage, staging) = self.price(&weights)?;
         ensure!(
             staging.bytes()? <= budget,
             "FITQ dense host admission exceeded"
@@ -719,6 +728,55 @@ impl PushDestination for Receiver<'_, '_> {
     }
 }
 
+fn rank_recipe(
+    view: &CheckpointView,
+    layout: &WeightArenaLayout,
+    rank: usize,
+    contract: Option<&DenseContract<'_>>,
+) -> Result<Recipe> {
+    let mut projections = Vec::new();
+    if let Some(c) = contract {
+        for p in plan_dense_staging(view, c.expected, c.widths, rank, 2, c.split)? {
+            if p.ranks == 1
+                && p.arena_regions()
+                    .iter()
+                    .all(|(name, _)| layout.view(name).is_none())
+            {
+                continue;
+            }
+            projections.push(p);
+        }
+    }
+    Recipe::new(view, layout, projections, contract.map(|c| c.expected))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DenseHostDemand {
+    /// Packed signs and row scales, already included in staging.table_bytes.
+    pub tail: usize,
+    pub staging: HostStaging,
+}
+
+/// Retained dense host demand for concurrent TP2 ranks, excluding the transport ring.
+/// Preparation independently checks these bounds before constructing each receiver.
+pub fn host_demand(
+    view: &CheckpointView,
+    layouts: &[WeightArenaLayout; 2],
+    contract: Option<&DenseContract<'_>>,
+) -> Result<[DenseHostDemand; 2]> {
+    let mut demand = [DenseHostDemand::default(); 2];
+    for (rank, layout) in layouts.iter().enumerate() {
+        let recipe = rank_recipe(view, layout, rank, contract)?;
+        let (_, _, staging) = recipe.price(layout)?;
+        staging.bytes()?;
+        demand[rank] = DenseHostDemand {
+            tail: recipe.tail,
+            staging,
+        };
+    }
+    Ok(demand)
+}
+
 pub(crate) fn prepare<'a, 'd>(
     view: &CheckpointView,
     layouts: [WeightArenaLayout; 2],
@@ -729,27 +787,13 @@ pub(crate) fn prepare<'a, 'd>(
 ) -> Result<(Vec<DensePlan>, Vec<Receiver<'a, 'd>>)> {
     let mut ranks = Vec::new();
     for (rank, (layout, out)) in layouts.into_iter().zip(outputs).enumerate() {
-        let mut projections = Vec::new();
-        if let Some(c) = &contract {
-            for p in plan_dense_staging(view, c.expected, c.widths, rank, 2, c.split)? {
-                if p.ranks == 1
-                    && p.arena_regions()
-                        .iter()
-                        .all(|(name, _)| layout.view(name).is_none())
-                {
-                    continue;
-                }
-                projections.push(p);
-            }
-        }
         ranks.push(
-            Recipe::new(
-                view,
-                &layout,
-                projections,
-                contract.as_ref().map(|c| c.expected),
-            )?
-            .prepare(layout, devices[rank], out, budgets[rank])?,
+            rank_recipe(view, &layout, rank, contract.as_ref())?.prepare(
+                layout,
+                devices[rank],
+                out,
+                budgets[rank],
+            )?,
         );
     }
     Ok(ranks.into_iter().unzip())
@@ -872,10 +916,15 @@ fn real_spark_fitq2_dense() -> Result<()> {
             [usize::MAX; 2],
             &mut outputs,
         )?;
-        let budgets = [
-            plans[0].host_staging.bytes()?,
-            plans[1].host_staging.bytes()?,
-        ];
+        let demand = host_demand(
+            &view,
+            &[layout.clone(), layout.clone()],
+            contract().as_ref(),
+        )?;
+        let budgets = [demand[0].staging.bytes()?, demand[1].staging.bytes()?];
+        for rank in 0..2 {
+            assert_eq!(demand[rank].staging, plans[rank].host_staging);
+        }
         for (rank, receiver) in receivers.iter().enumerate() {
             let recipe = &receiver.recipe;
             ensure!(budgets[rank] > recipe.tail + recipe.pinned + recipe.heap_bytes());
