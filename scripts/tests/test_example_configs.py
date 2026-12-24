@@ -1705,7 +1705,7 @@ HY4F_FITQ2_REVISION = "86dbf10a130d7004b45ba6b7ab56125b7e42da5a"
 
 
 def test_hy4_flash_fitq2_configs_pin_the_published_package() -> None:
-    """#1184: the package is published; its expert programs are still built on request (release-scope.py)."""
+    """#1184: the package is published; newer images than v9.0.0 have its expert programs (#1187)."""
     profiles = {"min": ("1", "0", "local"), "max": ("2", "0", "local"), "1rtx-1spark": ("1", "1", "spark")}
     readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
     guide = (ROOT / "docs/models/hy4_flash.md").read_text()

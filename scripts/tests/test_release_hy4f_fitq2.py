@@ -1,0 +1,124 @@
+"""Regular builds carry the expert programs of the Hy4-flash FITQ 2.0 package, slot class X (#1187)."""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module")
+def release():
+    spec = importlib.util.spec_from_file_location("release_scope_hy4f_fitq2", ROOT / "scripts/build/release-scope.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def offline(tmp_path, monkeypatch):
+    """No package on this host."""
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+
+def _entry(release, folder, config, **settings):
+    """What the release check wants for one example config named by itself."""
+    matrix = folder / "matrix.json"
+    matrix.write_text(json.dumps({"entries": [
+        {"name": config, "config": f"examples/configs/hy4-flash-fitq2-4bpw-{config}.config", "set": settings}]}))
+    entry, = release.requirements(ROOT, matrix, config)
+    return json.loads(json.dumps(entry))  # it travels to a Spark as JSON
+
+
+def _package(root, item, contract, role, layouts, without=None):
+    """The package as the packager leaves it, except for one program."""
+    path = root / "lib/exl3" / ("exl3-" + item.replace(":exl3-", "-"))
+    variants, files = [], {}
+    for layout in layouts:
+        for program in contract["programs"][role]:
+            directory = f"{layout}/{program}"
+            if directory == without:
+                continue
+            variants.append({"directory": directory, "bits": contract["bits"], "fitq_abi": 1})
+            for name in ("libcuteafd_exl3.so", "routes/libv41_exl3_routes.so"):
+                file = path / directory / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"x")
+                files[f"{directory}/{name}"] = {"bytes": 1, "sha256": hashlib.sha256(b"x").hexdigest()}
+    path.mkdir(parents=True, exist_ok=True)
+    manifest = {"schema": "cuteafd.exl3-package.v1", "role": "spark" if role == "expert" else role, "geometry": "hy4f",
+                "codebook": "fitq", "fitq_abi": 1, "variants": variants, "files": files}
+    (path / "manifest.json").write_text(json.dumps(manifest))
+    return path / "manifest.json", manifest
+
+
+def _cells():
+    for config, settings in (("min", {}), ("max", {}), ("1rtx-1spark", {}), ("1rtx-1spark", {"SPARK_COUNT": "2"}),
+                             ("1rtx-1spark", {"SPARK_COUNT": "4"})):
+        yield config, settings
+
+
+def test_every_named_config_wants_every_program_of_its_experts(release, offline, tmp_path):
+    """Each example config by itself: a build without any one of its expert programs is refused, on both roles."""
+    seen = set()
+    for number, (config, settings) in enumerate(_cells()):
+        entry = _entry(release, tmp_path, config, **settings)
+        item, = entry["experts"]
+        contract = entry["fitq_slot_packages"][item]
+        assert contract["bits"][-2:] == [10355, 1046]  # class X, with fq5p5
+        sparks = int(settings.get("SPARK_COUNT", config == "1rtx-1spark"))
+        roles = {"coordinator": ["rtx-tp1", *(["rtx-tp2"] if config == "max" else [])]}
+        if sparks:
+            roles["expert"] = [f"tp{sparks}-rank{rank}" for rank in range(sparks)]
+        assert bool(entry["spark_count"]) == ("expert" in roles) and entry["spark_experts"] == ([item] if sparks else [])
+        for role, layouts in roles.items():
+            # The dense programs have their own tests (test_fitq_a8_decode_defaults.py).
+            alone = {**entry, "programs": []}
+            alone.pop("fitq_dense_int8_decode")
+            root = tmp_path / f"{number}-{role}"
+            _package(root, item, contract, role, layouts)
+            release.check_inventory(root, role, [alone], symbols=set())
+            for layout in layouts:
+                for program in contract["programs"][role]:
+                    seen.add((role, program))
+                    _package(root, item, contract, role, layouts, without=f"{layout}/{program}")
+                    with pytest.raises(ValueError, match=rf"entry {config} .*{layout}/{program}\b"):
+                        release.check_inventory(root, role, [alone], symbols=set())
+            path, manifest = _package(root, item, contract, role, layouts)
+            for broken in (dict(variants=[{**v, "bits": v["bits"][:-1]} for v in manifest["variants"]]), dict(codebook="mul1"),
+                           dict(files={k: v for k, v in manifest["files"].items() if k != f"{layouts[-1]}/m4096-a8/libcuteafd_exl3.so"}),
+                           dict(files={k: v for k, v in manifest["files"].items() if k != f"{layouts[-1]}/m1/routes/libv41_exl3_routes.so"}),
+                           dict(fitq_abi=0)):
+                path.write_text(json.dumps({**manifest, **broken}))
+                with pytest.raises(ValueError, match=f"entry {config} "):
+                    release.check_inventory(root, role, [alone], symbols=set())
+    # 16-bit decode, 16-bit and INT8 prefill; the engine decodes these experts in 16 bits (#1193).
+    programs = {f"m{rows}" for rows in release.EXL3_CAPACITIES} | {f"m{rows}-a8" for rows in release.EXL3_CAPACITIES if rows > 128}
+    assert seen == {(role, program) for role in ("coordinator", "expert") for program in programs}
+
+
+def test_the_full_release_builds_the_package_for_every_layout_of_the_engine(release, monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    matrix = ROOT / release.DEFAULT_MATRIX
+    entries = {entry["name"]: entry for entry in release.requirements(ROOT, matrix, "all")
+               if any(item.startswith("hy4f:") and item.endswith("-fitq") for item in entry["experts"])}
+    assert {(entry["dual"], entry["spark_count"]) for entry in entries.values()} == {
+        (False, 0), (True, 0), (False, 1), (False, 2), (False, 4)}
+    item, = {item for entry in entries.values() for item in entry["experts"]}
+    assert all(item in entry["fitq_slot_packages"] for entry in entries.values())
+    env, _ = release.derive(ROOT, matrix, "all", {})
+    assert item in release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"])
+    counts = {count for count in release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"]) if count.startswith("hy4f:fitq=")}
+    engine = (ROOT / "rust/crates/cuteafd-loader-hy4/src/families/hy4_flash/fitq2/routed.rs").read_text()
+    worlds = json.loads(re.search(r"SPARK_WORLDS: \[usize; \d+\] = (\[[^\]]+\])", engine)[1])
+    assert counts == {f"hy4f:fitq={world}" for world in worlds} and tuple(worlds) == release.FITQ_ENGINE_WORLDS["hy4f"]
+
+
+def test_the_wanted_capacities_are_those_of_a_regular_build(release):
+    recipe = (ROOT / "native/cmake/shared/exl3.cmake").read_text()
+    capacities = re.search(r'set\(CUTEAFD_EXL3_CAPACITIES "([0-9;]+)" CACHE', recipe)[1]
+    assert tuple(map(int, capacities.split(";"))) == release.EXL3_CAPACITIES
