@@ -766,6 +766,8 @@ FITQ_DENSE_A8_DECODE_INVENTORY = {
     'muse_glimmer': ('glimmer', False, True),
 }
 FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
+# The geometries whose slot packages have it too (python/tools/lib/_fitq_aot.py; this file also runs without a checkout).
+FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf')
 FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
 
 
@@ -823,7 +825,8 @@ def check_default_fitq_routed_a8_decode(package, metadata, layouts):
         return
     variants = metadata.get('variants') or []
     bits = tuple(variants[0].get('bits', ())) if variants else ()
-    if not bits or 1035 in bits or 10355 in bits or (geometry != 'qwen4moe' and len(bits) != 2):
+    slot = len(bits) != 2
+    if not bits or 1035 in bits or 10355 in bits or (slot and geometry not in FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES):
         return
     shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
                and v.get('activations') == 'a8' and v.get('fitq_abi') == 1

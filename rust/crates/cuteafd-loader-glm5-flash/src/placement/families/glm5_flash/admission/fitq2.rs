@@ -485,17 +485,6 @@ fn admit_target<'a>(
     resolve_attention(Some(input.attention.mode), ranks, Some(input.attention))?;
     let programs = routed_programs(view)?;
     if rtx.policy.decode == Policy::Int8 {
-        if programs.is_some_and(|p| !p.abi().is_paired()) {
-            anyhow::bail!(
-                "GLM Flash FITQ 2.0 {}={} refused: slot-package INT8 decode is not supported; set {}=exact",
-                fitq_decode::KEY,
-                fitq_decode::Decode {
-                    core: Policy::Exact,
-                    routed: Policy::Int8,
-                },
-                fitq_decode::KEY,
-            );
-        }
         fitq_decode::Decode {
             core: Policy::Exact,
             routed: Policy::Int8,

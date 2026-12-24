@@ -19,9 +19,9 @@ FITQ_Q_BITS = FITQ_NATIVE_PAIRS
 FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
 # What the engine runs: the geometries with paired routed INT8 decode, and FITQ 2.0's FP32 row scales.
 FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash")
-# Slot-package routed INT8 decode: Qwen4 MoE only (NemoChonk slot-package INT8 decode waits on paired 2x RTX measurements),
-# and the classes whose kernel exists: fq5p5 has no INT8 form.
-FITQ_SLOT_A8_DECODE_GEOMETRIES = ("qwen4moe",)
+# Slot-package routed INT8 decode: Qwen4 MoE and GLM Flash (NemoChonk slot-package INT8 decode waits on paired 2x RTX
+# measurements), and the classes whose kernel exists: fq5p5 has no INT8 form, and class H's program none of fq5.
+FITQ_SLOT_A8_DECODE_GEOMETRIES = ("qwen4moe", "glmf")
 FITQ_SLOT_A8_DECODE_CLASSES = ("L", "M", "H")
 FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
 # Mirror exl3_storage::tier_tag.

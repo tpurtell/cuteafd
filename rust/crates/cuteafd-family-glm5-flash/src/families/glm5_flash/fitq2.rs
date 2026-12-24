@@ -83,16 +83,15 @@ fn rtx_requests(
         input.decode_rows,
     );
     let programs = routed_programs(view)?;
-    if policy.decode == Policy::Int8 && programs.is_some_and(|p| !p.abi().is_paired()) {
-        anyhow::bail!(
-            "GLM Flash FITQ 2.0 {}={} refused: slot-package INT8 decode is not supported; set {}=exact",
-            cuteafd_loader_placement::plan::fitq_decode::KEY,
-            cuteafd_loader_placement::plan::fitq_decode::Decode {
-                core: Policy::Exact,
-                routed: Policy::Int8,
-            },
-            cuteafd_loader_placement::plan::fitq_decode::KEY,
-        );
+    if policy.decode == Policy::Int8 {
+        // A slot package's `bits` are its class menu, so ask about the checkpoint's own codes.
+        let decode = cuteafd_loader_placement::plan::fitq_decode::Decode {
+            core: Policy::Exact,
+            routed: Policy::Int8,
+        };
+        for codes in cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?.values() {
+            decode.check_tiers(&codes.iter().copied().collect::<Vec<_>>())?;
+        }
     }
     let routed_policy = programs.map_or(policy, |p| p.rtx(policy.prefill, policy.decode));
     let rows_usize = usize::try_from(rows)?;

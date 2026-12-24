@@ -76,6 +76,12 @@ def test_every_fitq_a8_decode_family_is_in_exporter_and_cmake_defaults(monkeypat
         f"{sorted(set(fitq_aot.FITQ_A8_DECODE_GEOMETRIES) - set(cmake_default))}"
     )
 
+    # 3. The release check runs without a checkout, so it repeats the exporter's lists.
+    release = _load_module("fitq_a8_defaults_release_lists", RELEASE_SCOPE)
+    assert release.FITQ_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_A8_DECODE_GEOMETRIES
+    assert release.FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES
+    assert release.FITQ_ROUTED_A8_DECODE_CAPACITIES == fitq_aot.FITQ_A8_DECODE_CAPACITIES
+
 
 def test_wip_scripts_align_with_cmake_fitq_a8_decode_default():
     """wip.sh and build-wip-artifacts.sh must mirror native/CMakeLists.txt CUTEAFD_FITQ_A8_DECODE default."""
@@ -269,8 +275,13 @@ def test_release_scope_check_inventory_verifies_published_fitq_a8_decode_program
         (root / "share/PROGRAMS.json").write_text(json.dumps(good_manifest))
         release.check_inventory(root, "coordinator", [entry], symbols=set())
 
-    # 2. Routed coordinator paired FITQ EXL3 package check for glmf, nemochonk_nano, nemochonk_flash.
-    for geometry, bits in (("glmf", [4, 1046]), ("nemochonk_nano", [10325, 10235]), ("nemochonk_flash", [10325, 10235])):
+    # 2. Routed coordinator FITQ EXL3 package check: paired glmf, nemochonk_nano and nemochonk_flash, and glmf's slots.
+    fitq_aot = _load_module("fitq_a8_defaults_slot_menus", ROOT / "python/tools/lib/_fitq_aot.py")
+    menus = fitq_aot.fitq_slot_classes("glmf")
+    glmf_slots = [("glmf", list(menu)) for name, menu in menus.items() if fitq_aot.fitq_slot_a8_decode("glmf", name)]
+    assert len(glmf_slots) == 3
+    for geometry, bits in (("glmf", [4, 1046]), ("nemochonk_nano", [10325, 10235]), ("nemochonk_flash", [10325, 10235]),
+                           *glmf_slots):
         missing_meta = {
             "geometry": geometry, "codebook": "fitq", "fitq_abi": 1,
             "files": {"rtx-tp1/m1/libcuteafd_exl3.so": {}},
@@ -290,7 +301,12 @@ def test_release_scope_check_inventory_verifies_published_fitq_a8_decode_program
         }
         release.check_default_fitq_routed_a8_decode(f"exl3-{geometry}-fitq", complete_meta, ["rtx-tp1"])
 
-    # fq5 pairs and non-qwen4 slot packages do not require routed INT8 decode variants.
+    # fq5 pairs, slot class X and NemoChonk's slot packages do not require routed INT8 decode variants.
+    slot_x_meta = {
+        "geometry": "glmf", "codebook": "fitq", "fitq_abi": 1, "files": {},
+        "variants": [{"directory": "rtx-tp1/m1", "bits": list(menus["X"]), "activations": "a16", "fitq_abi": 1}],
+    }
+    release.check_default_fitq_routed_a8_decode("exl3-glmf-slotX-fitq", slot_x_meta, ["rtx-tp1"])
     fq5_meta = {
         "geometry": "glmf", "codebook": "fitq", "fitq_abi": 1, "files": {},
         "variants": [{"directory": "rtx-tp1/m1", "bits": [4, 1035], "activations": "a16", "fitq_abi": 1}],
