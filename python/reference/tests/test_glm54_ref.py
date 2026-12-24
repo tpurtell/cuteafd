@@ -844,36 +844,60 @@ def test_single_layers(official, snapshot, tmp_path, monkeypatch, one_thread):
             lambda *args, **options: (official(*args, **options)[0] * 1.01, None)))
         result = fails([0, 1, 2, 5, 6, 9], "tiles that compute something else")
         assert all(row["same_bits_as_a_longer_text"] and row["tiled"]["w0"][0] > 1e-4 for row in result)
+    # A wrong selection in a single row is not taken for rounding.
+    with monkeypatch.context() as patch:
+        indexer = golden.model.tiled_indexer
+
+        def one_other(official):
+            forward = indexer(official)
+
+            def changed(*args, **options):
+                ids = forward(*args, **options).clone()
+                missing = [i for i in range(ids.shape[1]) if i not in ids[0, -1]]
+                if missing:  # only past the top-k limit
+                    ids[0, -1, 0] = missing[0]
+                return ids
+            return changed
+        patch.setattr(golden.model, "tiled_indexer", one_other)
+        patch.setattr(check_layers, "CUTS", ())  # so that in layer 5 nothing else can fail
+        result = fails([0, 1, 5], "one selected position that no close call explains")
+        assert [e["close"] for e in result[1]["tipped"]["w0"]] == [False] and result[1]["tipped"]["w1"] == []
     with monkeypatch.context() as patch:
         patch.setattr(check_layers, "gate_left_out", lambda _: ("nothing", golden.model, "damp_blend", golden.model.damp_blend))
         fails([5, 9], "a planted mistake that does not show")
 
 
 def test_tipped_choices():
-    """Two forwards that rank two experts the other way round, and select one other position."""
+    """A close call between two candidates is allowed; any other change of the choice is not."""
     torch = pytest.importorskip("torch")
     from families.glm54 import check_layers
 
-    class Gate(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.e_score_correction_bias = torch.zeros(4)
-
-        def forward(self, logits):
-            return logits, None, logits.topk(2, dim=-1).indices
-    gate = Gate()
-    module = [SimpleNamespace(mlp=SimpleNamespace(gate=gate))]
-    logits = torch.tensor([[3.0, 2, 1, 0], [3, 1, 1.00001, 0], [0, 1, 2, 3]])
-    with check_layers.Choices(module) as a:
-        gate(logits)
-    with check_layers.Choices(module) as b:
-        gate(logits + torch.tensor([[0.0] * 4, [0, 2e-5, 0, 0], [0] * 4]))
-    mine, theirs = torch.tensor([[[0, 0], [0, 1], [0, 1]]]), torch.tensor([[[0, 2], [0, 1], [0, 2]]])
-    rows, tipped = a.tipped(b, mine, theirs)
-    assert rows.tolist() == [False, True, True] and tipped["selection"] == [{"row": 2, "positions": 1}]
-    (expert,) = tipped["experts"]
-    assert expert["row"] == 1 and 0 < expert["margin"] < expert["score_difference"] < 1e-5
-    assert not gate._forward_hooks
+    def made(scores, slots=2):
+        scores = torch.tensor(scores)
+        chosen = torch.zeros_like(scores, dtype=torch.bool).scatter_(1, scores.topk(slots, dim=-1).indices, True)
+        return SimpleNamespace(made={"experts": (scores, chosen)})
+    base = [[0.9, 0.5, 0.500001, 0.1], [0.9, 0.5, 0.500001, 0.1], [0.4, 0.3, 0.2, 0.1]]
+    near = [[0.9, 0.500002, 0.500001, 0.1], base[1], base[2]]
+    rows, (entry,) = check_layers.tipped(made(base), made(near))
+    assert rows.tolist() == [True, False, False] and (entry["row"], entry["pairs"]) == (0, 1)
+    assert 0 < entry["gap"] <= 2 * entry["score_difference"] and entry["close"] and check_layers.allowed(entry)
+    # The scores moved by more than rounding does.
+    _, (entry,) = check_layers.tipped(made(base), made([[0.9, 0.5001, 0.500001, 0.1], *base[1:]]))
+    assert entry["close"] and not check_layers.allowed(entry)
+    # Almost the same scores, yet another choice: an error, not a close call.
+    wrong = made(base)
+    wrong.made["experts"][1][2] = torch.tensor([True, False, False, True])
+    _, (entry,) = check_layers.tipped(made(base), wrong)
+    assert entry["row"] == 2 and not entry["close"] and not check_layers.allowed(entry)
+    # Also if a true close call hides it: another candidate far from the cutoff is exchanged too.
+    wrong = made(near)
+    wrong.made["experts"][1][0] = torch.tensor([False, True, False, True])
+    _, (entry,) = check_layers.tipped(made(base), wrong)
+    assert entry["pairs"] == 2 and entry["gap"] <= 2 * entry["score_difference"] and not entry["close"]
+    # Only the indexer's scores are judged relative to their size.
+    moved = {"close": True, "pairs": 1, "score_difference": 1e-3, "largest_score": 500.0}
+    assert check_layers.allowed({**moved, "what": "selection"}) and not check_layers.allowed({**moved, "what": "experts"})
+    assert not check_layers.allowed({**moved, "what": "selection", "pairs": 3})
 
 
 def check_taps(family, whole, root, manifest):

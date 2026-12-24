@@ -5,11 +5,14 @@ Takes the texts a pilot kept (OUT/taps) through the pilot's own layers, then thr
 and the last looped layer in both passes, which start from the pilot's last state. Per layer:
 
 * our fixed-row tiles against transformers' own untiled code, and against that code with a mistake;
-* rows in which rounding alone tips a choice, of an expert or of a selected position, with the
-  router's margin there: such a row jumps however small the rounding is, so the error is also given without them;
+* rows in which the two chose another expert or another selected position. Such a row jumps
+  however small the rounding is, so it is judged by its choice: a close call, see ``close``.
+  All other rows are judged by their error;
 * bit for bit: the rows a shorter text shares with a longer one, and the output beside replies.py.
 
-Layers with experts also get their reply sizes (replies.py), from these texts only.
+For the pilot's layers the two also run apart from the embedding on, each on its own results,
+as in ``pilot.py compare``; that is reported, not judged. Layers with experts also get their
+reply sizes (replies.py), from these texts only.
 """
 from __future__ import annotations
 
@@ -24,7 +27,10 @@ import layer_major
 from families.glm54 import model, replies
 from families.glm54.golden import Family
 
-ERROR = 1e-4  # relative, over all rows of a text; a planted mistake must reach ten times that
+ERROR = 1e-4  # relative, of the worst row; a planted mistake must reach ten times that over all rows
+SCORES = 1e-5  # what rounding may change in a row's scores: the router's as they are (they lie between 0 and
+#                1), the indexer's, a sum over heads without a fixed scale, relative to the row's largest
+TIPPED, PAIRS = 0.005, 2  # share of rows, and exchanged candidates in one row
 CUTS = ((576, 640), (2100, None))  # within the top-k limit, and past it
 
 
@@ -67,40 +73,71 @@ def previous_row_missing(carry, selector):
 
 
 class Choices:
-    """What one forward chose: experts with the router's scores, and its own selection."""
+    """What one forward chose and by which scores: experts, and tokens where the layer selects them itself."""
 
     def __init__(self, module):
-        self.gate = getattr(module[0].mlp, "gate", None)
+        self.gate, self.made = getattr(module[0].mlp, "gate", None), {}
 
     def __enter__(self):
+        import shape_invariant
+        import torch
+        self.topk, tiles = shape_invariant.fixed_index_topk, []
+
         def keep(gate, _args, output):
-            self.scores = output[0].float().sigmoid() + gate.e_score_correction_bias
-            self.experts = output[2].sort(dim=-1).values
+            scores = output[0].float().sigmoid() + gate.e_score_correction_bias
+            self.made["experts"] = scores, torch.zeros_like(scores, dtype=torch.bool).scatter_(1, output[2], True)
+
+        def topk(scores, slots):
+            tiles.append(scores[0])
+            return self.topk(scores, slots)
+        shape_invariant.fixed_index_topk, self.tiles = topk, tiles
         self.handle = self.gate.register_forward_hook(keep) if self.gate is not None else None
         return self
 
     def __exit__(self, *_):
+        import shape_invariant
+        shape_invariant.fixed_index_topk = self.topk
         if self.handle is not None:
             self.handle.remove()
 
-    def tipped(self, other, mine, theirs):
-        """Rows that chose differently, and the router's figures for them. ``mine``/``theirs``: selections or None."""
+    def selected(self, ids):
+        """Adds the layer's own selection, [1, rows, slots], to the scores of its tiles."""
         import torch
-        rows, result = None, {"experts": [], "selection": []}
-        if self.gate is not None:
-            rows = (self.experts != other.experts).any(-1)
-            best = self.scores.topk(self.experts.shape[-1] + 1, dim=-1).values
-            for row in rows.nonzero()[:, 0].tolist():
-                result["experts"].append({"row": row, "margin": (best[row, -2] - best[row, -1]).item(),
-                                          "score_difference": (self.scores[row] - other.scores[row]).abs().max().item()})
-        if mine is not None:
-            a, b = (torch.zeros((v.shape[1],) * 2, dtype=torch.bool, device=v.device).scatter_(1, v[0].long(), True).tril()
-                    for v in (mine, theirs))
-            different = (a != b).any(-1)
-            result["selection"] = [{"row": row, "positions": int((a[row] & ~b[row]).sum())}
-                                   for row in different.nonzero()[:, 0].tolist()]
-            rows = different if rows is None else rows | different
-        return rows, result
+        import torch.nn.functional as F
+        rows = ids.shape[1]
+        scores = torch.cat([F.pad(tile[:, :rows], (0, max(0, rows - tile.shape[1]))) for tile in self.tiles])[:rows]
+        chosen = torch.zeros((rows, rows), dtype=torch.bool, device=ids.device).scatter_(1, ids[0].long(), True)
+        self.made["selection"] = scores.masked_fill(~torch.ones_like(chosen).tril(), -torch.inf), chosen.tril()
+        self.tiles.clear()
+
+
+def tipped(mine, theirs):
+    """(mask of the rows that chose differently, one entry for each and what it chose)."""
+    import torch
+    rows, entries = None, []
+    for what, (scores, chosen) in mine.made.items():
+        others, other = theirs.made[what]
+        different = (chosen != other).any(-1)
+        rows = different if rows is None else rows | different
+        for row in different.nonzero()[:, 0].tolist():
+            a, b, picked = scores[row].double(), others[row].double(), chosen[row]
+            seen = a.isfinite()
+            lost, gained = picked & ~other[row], other[row] & ~picked
+            last, first = a[picked].min(), a[seen & ~picked].max()
+            difference = (a - b)[seen].abs().max()
+            exchanged = a[lost | gained]
+            entries.append({
+                "row": row, "what": what, "pairs": int(max(lost.sum(), gained.sum())), "gap": (last - first).item(),
+                "score_difference": difference.item(), "largest_score": a[seen].abs().max().item(),
+                # Both sides of the cutoff, and every exchanged candidate, lie within what rounding moved.
+                "close": bool(0 <= last - first <= 2 * difference and (exchanged <= last + 2 * difference).all()
+                              and (exchanged >= first - 2 * difference).all())})
+    return rows, entries
+
+
+def allowed(entry):
+    scale = entry["largest_score"] if entry["what"] == "selection" else 1.0
+    return entry["close"] and entry["score_difference"] < SCORES * scale and entry["pairs"] <= PAIRS
 
 
 def shorter(carry, rows, family):
@@ -125,10 +162,12 @@ def tap(root, wid, layer, name, width, device):
 
 
 def relative(a, b, without=None):
+    """Error over all rows, of the worst row, and how many rows are above ERROR."""
     a, b = a[0].double(), b[0].double()
     if without is not None:
         a, b = a[~without], b[~without]
-    return [((a - b).norm() / b.norm()).item(), ((a - b).norm(dim=-1) / b.norm(dim=-1)).max().item()]
+    rows = (a - b).norm(dim=-1) / b.norm(dim=-1)
+    return [((a - b).norm() / b.norm()).item(), rows.max().item(), (rows > ERROR).sum().item()]
 
 
 def bits(a, b):
@@ -145,6 +184,7 @@ def check(family, taps, texts, layers, out):
     lengths = {wid: (taps / wid / "layer000.hidden.bin").stat().st_size // (4 * width) for wid in texts}
     inputs = {wid: family.embed(tokens) for wid, tokens in texts.items()}
     carries = {wid: {} for wid in texts}
+    apart = {wid: (hidden, {}) for wid, hidden in inputs.items()}  # the untiled code on its own results
     family.release_outer()
     recorder = replies.Replies(family, out)
     for index in order:
@@ -152,7 +192,7 @@ def check(family, taps, texts, layers, out):
         family.check_layer(index)
         module = family.load_layer(index)
         row = {"logical": index, "physical": step.physical, "cycle": step.cycle,
-               "tiled": {}, "tipped": {}, "without_tipped_rows": {}, "mistakes": {},
+               "tiled": {}, "tipped": {}, "other_rows": {}, "mistakes": {},
                "same_bits_as_a_longer_text": True, "same_bits_beside_the_recorder": True}
         plants = [plant(family) for plant in (*([next_row_visible] if step.selects else ()),
                                               *([window_too_short] if step.cycle else ()),
@@ -167,14 +207,23 @@ def check(family, taps, texts, layers, out):
                 # The last looped layers read a selection of layers this check leaves out: take the latest one.
                 carry = {**carry, f"topk{step.selector}": carry[max((k for k in carry if k.startswith("topk")),
                                                                      key=lambda k: int(k[4:]))]}
-            with Choices(module) as mine:
-                tiled, written = run(hidden, carry)
-            with Choices(module) as theirs:
-                official, other = run(hidden, carry, family.official_geometry)
+            def choosing(hidden, carry, geometry):
+                with Choices(module) as choices:
+                    output, made = run(hidden, carry, geometry)
+                if step.selects:
+                    choices.selected(made[f"topk{step.selector}"])
+                return choices, output, made
+            mine, tiled, written = choosing(hidden, carry, family.geometry)
+            theirs, official, _ = choosing(hidden, carry, family.official_geometry)
             row["tiled"][wid] = relative(tiled, official)
-            name = f"topk{step.selector}"
-            rows, row["tipped"][wid] = mine.tipped(theirs, written.get(name), other.get(name))
-            row["without_tipped_rows"][wid] = relative(tiled, official, rows)
+            rows, row["tipped"][wid] = tipped(mine, theirs)
+            row["other_rows"][wid] = relative(tiled, official, rows)
+            if index < layers:
+                there, output, made = choosing(*apart[wid], family.official_geometry)
+                rows, entries = tipped(mine, there)
+                row.setdefault("from_the_embedding", {})[wid] = {
+                    "error": relative(tiled, output), "other_rows": relative(tiled, output, rows), "tipped": entries}
+                apart[wid] = output, {**apart[wid][1], **made}
             for name, owner, attribute, wrong in plants:
                 right = getattr(owner, attribute)
                 setattr(owner, attribute, wrong)
@@ -205,7 +254,12 @@ def check(family, taps, texts, layers, out):
         del module
         if family.device.type == "cuda":
             torch.cuda.empty_cache()
-        row["passed"] = (all(v[0] < ERROR for v in row["tiled"].values())
+        entries = [entry for found in row["tipped"].values() for entry in found]
+        # The worst row's error, and rows choosing differently only as few close calls.
+        row["passed"] = (all(v[1] < ERROR for v in row["other_rows"].values())
+                         and all(allowed(entry) for entry in entries)
+                         and len({(wid, e["row"]) for wid, found in row["tipped"].items() for e in found})
+                         <= TIPPED * sum(lengths.values())
                          and all(v[0] > 10 * ERROR for wids in row["mistakes"].values() for v in wids.values())
                          and all(v for k, v in row.items() if k.startswith("same_bits")))
         yield row
