@@ -62,6 +62,38 @@ fn what_cannot_run_is_refused_by_name() {
     assert!(error.contains("DECODE_ROWS is 128") && error.contains("stop at 64"), "{error}");
 }
 
+/// With every layer pinned to the cards the launch has no Sparks, so more of them are no help before the pin is gone.
+#[test]
+fn a_pin_that_is_in_the_way_is_part_of_the_advice() {
+    use cuteafd_loader_placement::placement::OnboardSetting;
+    let pinned = |setting| refusal(&plan(1, 4, |options| options.layout.as_mut().unwrap().onboard = Some(setting)));
+    let error = pinned(OnboardSetting::All);
+    for part in ["0 Spark(s)", "75 expert layers on the cards, rtx0 lacks", "Sparks out of the launch: set it to auto", "add 4 Sparks"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    let error = pinned(OnboardSetting::Layers(40));
+    assert!(error.contains("RTX_EXPERT_LAYERS keeps 40 expert layers on the cards: set it to auto"), "{error}");
+    assert!(!refusal(&plan(1, 2, |_| {})).contains("RTX_EXPERT_LAYERS"));
+}
+
+/// The explanation never takes the place of the refusal.
+#[test]
+fn the_refusal_itself_is_always_there() {
+    let pool = |tokens| refusal(&plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        (layout.context_tokens, layout.pool_tokens) = (262_144, Some(tokens));
+    }));
+    let error = pool(1 << 23);
+    assert!(error.contains("rtx0 lacks") && error.contains("exceeds the memory-derived bound"), "{error}");
+    // No card is large enough to explain this one with. The limit in the message is still that of the real card.
+    let bound = |error: &str| error.split_once("memory-derived bound of ").unwrap().1.split_once(' ').unwrap().0.to_owned();
+    let absurd = pool(1 << 30);
+    assert!(bound(&absurd) == bound(&error) && !absurd.contains("lacks"), "{absurd}");
+    // Too small for the context: no memory is missing.
+    let error = pool(4096);
+    assert!(error.contains("cannot hold selected context") && !error.contains("lacks"), "{error}");
+}
+
 /// Programs of another record format than the installed ones are missing, and the plan says which.
 #[test]
 fn a_record_format_needs_its_programs() {

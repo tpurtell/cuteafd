@@ -88,16 +88,18 @@ impl Case {
         cell.get_or_init(|| Arc::new(self.gather())).clone()
     }
 
-    fn gather(self) -> Glm54Inputs {
+    fn gather(self) -> Glm54Inputs { self.gather_on(Cards::Planned(vec![CARD; self.gpus]), None) }
+
+    fn gather_on(self, cards: Cards, pool_tokens: Option<u64>) -> Glm54Inputs {
         let package = package(self.code);
         let launch = self.launch().unwrap();
         gather(&FactsRequest {
             checkpoint: &package.checkpoint,
             launch: &launch,
-            cards: Cards::Planned(vec![CARD; self.gpus]),
+            cards,
             sparks: vec![SPARK; self.sparks],
             explicit_context: false,
-            pool_tokens: None,
+            pool_tokens,
             target_pool_tokens: None,
             draft: Some(DraftRequest { snapshot: &package.drafter, home: if self.gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 },
                 context_slots: 20, sequences: 8, fp8: self.plain_draft.then_some(false), kv_cache: cuteafd_core::WindowedPlaneKvLayout::Fp8, sms: 188 }),
@@ -209,6 +211,58 @@ fn a_launch_that_does_not_fit_says_what_each_device_lacks() {
     let fits = Case { code: "fq3", sparks: 2, ..CASE }.inputs();
     assert_eq!(fits.shortfall(fits.request(Onboard::Auto, SparkReplyFormats::default())).unwrap(), None);
     assert!(admit(&fits).unwrap().placement.pool_tokens > 262_144);
+}
+
+/// The most that a launch holds on card 0 at any time, without what other programs had in use before.
+fn most_on_card(inputs: &Glm54Inputs, held: usize) -> u64 {
+    let solved = inputs.admit(inputs.request(Onboard::Layers(held), SparkReplyFormats::default())).unwrap().solved;
+    solved.phases.iter().filter(|phase| phase.budget == "rtx0").map(|phase| phase.owned + phase.opaque).max().unwrap()
+}
+
+/// A real launch measures its cards. What it lacks is what it would hold, less what is free, and nothing else.
+#[test]
+fn a_measured_card_lacks_what_it_needs_beyond_its_free_bytes() {
+    const FLOOR: u64 = 262_144;
+    let planned = CASE.gather_on(Cards::Planned(vec![CARD]), Some(FLOOR));
+    let arena = |held: usize| rounded(planned.card_experts.arenas[0][held - 1].bytes());
+    // Program code comes later than the sample, so it is not among the bytes in use.
+    let needed = |held| most_on_card(&planned, 1) + arena(held) - arena(1);
+    let headroom = planned.budgets[0].headroom;
+    for (used, limit) in [(0, CARD), (7 * GIB, CARD), (7 * GIB, CARD - 9 * GIB)] {
+        let card = MeasuredCard { physical: CARD, limit, free: CARD - used, pending_code: planned.code[0] };
+        let measured = CASE.gather_on(Cards::Measured(vec![card]), Some(FLOOR));
+        for held in [30, 45] {
+            let request = measured.request(Onboard::Layers(held), SparkReplyFormats::default());
+            assert!(matches!(measured.admit(request.clone()), Err(Refusal::Capacity { .. })));
+            let short = measured.shortfall(request).unwrap().unwrap();
+            assert_eq!(short.missing, [("rtx0".to_string(), needed(held) - (limit - used - headroom))], "{used} in use, {held} layers");
+        }
+    }
+}
+
+/// A pool that not even an empty card could hold is refused before any layout is solved. The card still lacks a number of bytes.
+#[test]
+fn a_pool_above_the_ceiling_lacks_its_own_bytes() {
+    const FLOOR: u64 = 262_144;
+    let small = CASE.gather_on(Cards::Planned(vec![CARD]), Some(FLOOR));
+    let tokens = 2 * CASE.inputs().pool.ceiling();
+    let large = CASE.gather_on(Cards::Planned(vec![CARD]), Some(tokens));
+    let request = large.request(Onboard::Layers(0), SparkReplyFormats::default());
+    assert!(matches!(large.admit(request.clone()), Err(Refusal::PoolExceedsMemoryBound { .. })));
+    let short = large.shortfall(request).unwrap().unwrap();
+    assert_eq!(short.pool_tokens, tokens);
+    let cache = |tokens: u64| {
+        let cache = large.cache((tokens / 64) as usize).unwrap();
+        rounded(cache.bytes().unwrap()) + rounded(cache.index_bytes().unwrap())
+    };
+    let needed = most_on_card(&small, 0) + cache(tokens) - cache(FLOOR);
+    // A planned card has room for the CUDA context, which no phase counts.
+    assert_eq!(short.missing, [("rtx0".to_string(), needed - small.budgets[0].available().unwrap())]);
+
+    // The encoding of a pool ends somewhere too, and more memory does not move that.
+    let mut encoded = large.clone();
+    encoded.pool_facts.encoding_limit = Some(tokens / 2);
+    assert!(encoded.shortfall(encoded.request(Onboard::Layers(0), SparkReplyFormats::default())).is_err());
 }
 
 #[test]
