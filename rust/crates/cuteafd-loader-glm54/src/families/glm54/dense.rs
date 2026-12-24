@@ -140,15 +140,18 @@ impl DenseCore {
         validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         let gpus = shape.gpus;
         let mut out = Self { cards: Vec::new(), programs: BTreeSet::new(), blas_head: false };
-        let mut found = BTreeMap::<Key, Option<ProjectionScratchLayout>>::new();
-        let mut refused = Vec::new();
+        let mut found = BTreeMap::<Key, Result<ProjectionScratchLayout, String>>::new();
+        // By tensor, however many cards share it.
+        let mut refused = BTreeMap::<String, String>::new();
         for gpu in 0..gpus {
             let mut staging = catalog.dense_staging(view, gpu, gpus, AttentionPlacement::Context)?;
             staging.retain(|matrix| gpu == 0 || !is_head(&matrix.stem));
             let (mut scratch, mut head_scratch) = (None::<ProjectionScratchLayout>, None);
             for matrix in &staging {
                 let key = key(matrix);
-                let failed = |error: anyhow::Error| format!("{} ({} K{} N{}): {error:#}", matrix.record_name, key.4, key.0, key.1);
+                let mut refuse = |error: &str| {
+                    refused.insert(matrix.record_name.clone(), format!("({} K{} N{}): {error}", key.4, key.0, key.1));
+                };
                 if is_head(&matrix.stem) {
                     let rows = shape.logit_rows();
                     match validate_package_geometry_bits(programs, key.0, key.1, key.2, key.3, key.4, rows, TrellisDType::F32) {
@@ -156,21 +159,21 @@ impl DenseCore {
                             head_scratch = Some(ProjectionScratchLayout::for_exact_core(key.0, key.1, rows, names.len() == 4, key.4, key.3)?);
                             out.programs.extend(names);
                         }
-                        Err(error) => refused.push(failed(error.into())),
+                        Err(error) => refuse(&format!("{:#}", anyhow::Error::from(error))),
                     }
                     continue;
                 }
                 let layout = match found.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => entry.insert(match layer_programs(programs, key, shape, precision) {
-                        Ok((layout, names)) => { out.programs.extend(names); Some(layout) }
-                        Err(error) => { refused.push(failed(error)); None }
+                        Ok((layout, names)) => { out.programs.extend(names); Ok(layout) }
+                        Err(error) => Err(format!("{error:#}")),
                     }),
                 };
                 match (&mut scratch, layout) {
-                    (Some(scratch), Some(layout)) => scratch.merge(layout)?,
-                    (scratch @ None, Some(layout)) => *scratch = Some(layout.clone()),
-                    (_, None) => {}
+                    (_, Err(error)) => refuse(error),
+                    (Some(scratch), Ok(layout)) => scratch.merge(layout)?,
+                    (scratch @ None, Ok(layout)) => *scratch = Some(layout.clone()),
                 }
             }
             let mut joined_bytes = 0;
@@ -197,7 +200,7 @@ impl DenseCore {
                 let bytes = share.iter().product::<usize>() * element;
                 let mut bf16 = |[n, k]: [usize; 2]| match validate_bf16_geometry(programs, k, n, shape.most_rows()) {
                     Ok(program) => { out.programs.insert(program); }
-                    Err(error) => refused.push(format!("{name} (BF16 K{k} N{n}): {error}")),
+                    Err(error) => { refused.insert(name.clone(), format!("(BF16 K{k} N{n}): {error}")); }
                 };
                 match tensor.role {
                     Role::Head => out.blas_head = true,
@@ -235,11 +238,11 @@ impl DenseCore {
                 staging, scratch, head_scratch, joined_bytes,
             });
         }
-        if let Some(first) = refused.first() {
+        if let Some((tensor, reason)) = refused.first_key_value() {
             let more = if refused.len() > 1 { format!(", and {} more tensors", refused.len() - 1) } else { String::new() };
             let markers = out.cards.iter().flat_map(|card| card.staging.iter().map(|matrix| matrix.marker as usize));
             let hint = dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers).map_or(String::new(), |hint| format!(". {hint}"));
-            return Err(anyhow!("the installed programs cannot run GLM-5.4's dense weights: {first}{more}{hint}"));
+            return Err(anyhow!("the installed programs cannot run GLM-5.4's dense weights: {tensor} {reason}{more}{hint}"));
         }
         Ok(out)
     }
