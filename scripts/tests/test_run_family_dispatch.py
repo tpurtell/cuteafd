@@ -4786,12 +4786,21 @@ def test_hy4_flash_fitq_with_its_own_fp8_tables_starts_without_a_second_checkpoi
     result = _family_launch_result(tmp_path / "own", HY4F_FITQ_CONFIG, "test/hy41f-fitq", HY4F_KEYS, addendum=own)
     assert result.returncode == 0, result.stderr
     assert "--engram-snapshot" not in result.stderr and "Engram tables:" not in result.stdout
-    result = _family_launch_result(tmp_path / "named", HY4F_FITQ_CONFIG, "test/hy41f-fitq",
-                                   HY4F_KEYS + "ENGRAM_MODEL_ID=test/engram\n", addendum=own)
-    assert result.returncode != 0 and "has its own Engram tables; unset ENGRAM_MODEL_ID" in result.stderr, result.stderr
-    # An addendum that lists no FP8 tables, like that of the published Hy4-flash package, changes nothing.
-    result = _family_launch_result(tmp_path / "without", HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS, addendum={"source": {}})
+    for name, key, error in (("named", "ENGRAM_MODEL_ID=test/engram\n", "has its own Engram tables; unset ENGRAM_MODEL_ID"),
+                             ("spark", "ENGRAM_PLACEMENT=spark\n", "with its own FP8 Engram tables: it has not been tested")):
+        result = _family_launch_result(tmp_path / name, HY4F_FITQ_CONFIG, "test/hy41f-fitq", HY4F_KEYS + key, addendum=own)
+        assert result.returncode != 0 and error in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("addendum", [{"source": {}}, {"source": {}, "engram_fp8": None}])
+def test_hy4_flash_fitq_that_lists_no_fp8_tables_takes_them_from_the_second_checkpoint(tmp_path: Path, addendum: dict) -> None:
+    """The published Hy4-flash package has such an addendum; null counts as absent, as in the engine."""
+    result = _family_launch_result(tmp_path / "default", HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS, addendum=addendum)
     assert result.returncode != 0 and f"come from {HY4F_ENGRAM[0]}@{HY4F_ENGRAM[1]}, which is missing" in result.stderr, result.stderr
+    _snapshot(tmp_path / "named" / "hf", "test/engram", {"model_type": "hy_v4_flash"}, "d" * 40)
+    result = _family_launch_result(tmp_path / "named", HY4F_FITQ_CONFIG, "test/hy4f-fitq",
+                                   HY4F_KEYS + "ENGRAM_MODEL_ID=test/engram\n", addendum=addendum)
+    assert result.returncode == 0 and f"Engram tables: test/engram@{'d' * 40}" in result.stdout, result.stderr
 
 
 @pytest.mark.parametrize("config, keys, error", [
