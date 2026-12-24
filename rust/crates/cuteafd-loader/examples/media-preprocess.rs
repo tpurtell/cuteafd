@@ -19,10 +19,11 @@ fn main() -> Result<()> {
             "mimo" => ImageFamily::Mimo,
             "qwen" => ImageFamily::Qwen,
             "glm_flash" => ImageFamily::GlmFlash,
+            "glm54" => ImageFamily::Glm54,
             "mistral" => ImageFamily::Mistral,
             _ => anyhow::bail!("unknown processor"),
         };
-        let config = if family == ImageFamily::GlmFlash && manifest.get("glm_processor").is_some() {
+        let config = if matches!(family, ImageFamily::GlmFlash | ImageFamily::Glm54) && manifest.get("glm_processor").is_some() {
             let source = &manifest["glm_processor"];
             let snapshot = Path::new(source["snapshot"].as_str().context("GLM snapshot")?);
             ensure!(digest(&std::fs::read(snapshot.join("processor_config.json"))?)

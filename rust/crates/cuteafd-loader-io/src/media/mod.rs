@@ -160,6 +160,8 @@ pub enum ImageFamily {
     /// BailingMM2ImageProcessor, still images only.
     LingStill,
     GlmFlash,
+    /// GLM-5.4: GLM Flash's image processor with the tower's full 8000-token budget.
+    Glm54,
     Muse,
     /// Mistral Large 4's Pixtral processor: longest edge 1540, 28-pixel merged
     /// cells, no temporal axis and no pad canvas.
@@ -177,6 +179,10 @@ pub enum ImageFamily {
 }
 
 impl ImageFamily {
+    /// `Glm5NextImageProcessor`: token budgets, black-padded canvas, nested config.
+    fn glm(self) -> bool {
+        matches!(self, Self::GlmFlash | Self::Glm54)
+    }
     /// Span geometry serving and probe admission share: merge and whether each
     /// merged row ends in a marker row. Mistral's merge is checkpoint-declared
     /// (`ProcessorConfig::token_geometry` keeps the loaded value).
@@ -222,6 +228,8 @@ pub struct ProcessorConfig {
 }
 /// Largest Qwen merged image admitted by the calibrated BF16 tower.
 pub const QWEN_MAX_IMAGE_TOKENS: usize = 1024;
+/// GLM-5.4's processor budget (`max_image_tokens`), all of it admitted by its tower.
+pub const GLM54_MAX_IMAGE_TOKENS: usize = 8000;
 pub const LING_STILL_MAX_IMAGE_TOKENS: usize = 4096;
 /// Mistral Large 4's processor `size.longest_edge` (= params.json `max_image_size`).
 pub const MISTRAL_LONGEST_EDGE: u64 = 1540;
@@ -239,6 +247,7 @@ impl ProcessorConfig {
         match self.family {
             ImageFamily::LingStill=>Some(self.max_image_tokens.min(LING_STILL_MAX_IMAGE_TOKENS)),
             ImageFamily::Qwen=>Some(QWEN_MAX_IMAGE_TOKENS),
+            ImageFamily::Glm54=>Some(GLM54_MAX_IMAGE_TOKENS),
             ImageFamily::Mistral=>Some(self.max_image_tokens.min(MISTRAL_MAX_IMAGE_TOKENS)),
             ImageFamily::MiniMax=>Some(vision_contracts::minimax::MAX_IMAGE_TOKENS),
             ImageFamily::Kimi=>Some(vision_contracts::kimi::MAX_IMAGE_TOKENS as usize),
@@ -252,6 +261,7 @@ impl ProcessorConfig {
             ImageFamily::Kimi=>vision_contracts::kimi::MAX_IMAGE_TOKENS as usize,
             ImageFamily::Hy4Flash=>vision_contracts::hy4_flash::MAX_IMAGE_TOKENS,
             ImageFamily::Hy4=>vision_contracts::hy4::MAX_IMAGE_TOKENS,
+            ImageFamily::Glm54=>GLM54_MAX_IMAGE_TOKENS,
             _=>4096,
         }
     }
@@ -270,7 +280,7 @@ impl ProcessorConfig {
             ImageFamily::Mimo => (16, 3136, 12_845_056, CLIP_MEAN, CLIP_STD),
             ImageFamily::LingStill => (16, 4096, 4_194_304, CLIP_MEAN, CLIP_STD),
             ImageFamily::Qwen => (16, 65_536, 16_777_216, [0.5; 3], [0.5; 3]),
-            ImageFamily::GlmFlash => (14, 16, 8000, CLIP_MEAN, CLIP_STD),
+            ImageFamily::GlmFlash | ImageFamily::Glm54 => (14, 16, 8000, CLIP_MEAN, CLIP_STD),
             ImageFamily::Muse => (14, 1, 4096, [0.5; 3], [0.5; 3]),
             // Longest edge in pixels (min/max are edge bounds for Mistral).
             ImageFamily::Mistral => (14, 1, MISTRAL_LONGEST_EDGE, CLIP_MEAN, CLIP_STD),
@@ -294,6 +304,7 @@ impl ProcessorConfig {
             max_image_tokens: match family {
                 ImageFamily::LingStill => LING_STILL_MAX_IMAGE_TOKENS,
                 ImageFamily::Qwen => QWEN_MAX_IMAGE_TOKENS,
+                ImageFamily::Glm54 => GLM54_MAX_IMAGE_TOKENS,
                 ImageFamily::Mistral => MISTRAL_MAX_IMAGE_TOKENS,
                 ImageFamily::Kimi => vision_contracts::kimi::MAX_IMAGE_TOKENS as usize,
                 ImageFamily::MiniMax => vision_contracts::minimax::MAX_IMAGE_TOKENS,
@@ -352,7 +363,7 @@ impl ProcessorConfig {
         }
         // GLM's standard HF snapshot embeds image/video processors in this file.
         // MiMo/Qwen keep their existing AutoProcessor precedence unchanged.
-        let file = if matches!(family, ImageFamily::GlmFlash | ImageFamily::Muse | ImageFamily::Mistral) {
+        let file = if family.glm() || matches!(family, ImageFamily::Muse | ImageFamily::Mistral) {
             "processor_config.json"
         } else {
             "preprocessor_config.json"
@@ -361,7 +372,7 @@ impl ProcessorConfig {
             .map_err(|e| MediaError::Config(e.to_string()))?;
         let document: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| MediaError::Config(e.to_string()))?;
-        let value = if matches!(family, ImageFamily::GlmFlash | ImageFamily::Muse | ImageFamily::Mistral) {
+        let value = if family.glm() || matches!(family, ImageFamily::Muse | ImageFamily::Mistral) {
             document.get("image_processor").filter(|v| v.is_object()).ok_or_else(|| {
                 MediaError::Config("processor_config.json requires image_processor object".into())
             })?
@@ -414,7 +425,7 @@ impl ProcessorConfig {
                     .map_err(|e| MediaError::Config(format!("{name}: {e}")))?;
             }
         }
-        let (min_name, max_name) = if matches!(family, ImageFamily::GlmFlash | ImageFamily::Muse) {
+        let (min_name, max_name) = if family.glm() || family == ImageFamily::Muse {
             ("min_image_tokens", "max_image_tokens")
         } else {
             ("min_pixels", "max_pixels")
@@ -424,7 +435,7 @@ impl ProcessorConfig {
             (max_name, "longest_edge", &mut config.max_pixels),
         ] {
             let v = value.get(name).or_else(|| {
-                if matches!(family, ImageFamily::GlmFlash | ImageFamily::Muse) {
+                if family.glm() || family == ImageFamily::Muse {
                     None
                 } else {
                     value.get("size").and_then(|s| s.get(size_name))
@@ -608,7 +619,7 @@ impl ProcessorConfig {
     fn effective_max(&self) -> u64 {
         let cap = self.max_image_tokens as u64;
         self.max_pixels
-            .min(if matches!(self.family, ImageFamily::GlmFlash | ImageFamily::Muse) {
+            .min(if self.family.glm() || self.family == ImageFamily::Muse {
                 cap
             } else {
                 cap * u64::from(self.patch * self.merge).pow(2)
@@ -695,7 +706,7 @@ impl ProcessorConfig {
                 .ok_or_else(|| invalid("Muse resize dimensions overflow"))
         } else if self.family == ImageFamily::Mistral {
             Ok(mistral_resize(height, width, factor, self.max_pixels))
-        } else if self.family == ImageFamily::GlmFlash {
+        } else if self.family.glm() {
             glm_resize(height, width, factor, self.min_pixels, self.effective_max())
         } else {
             qwen_resize(height, width, factor, self.min_pixels, self.effective_max())
@@ -816,7 +827,7 @@ impl ImageProcessor for ProcessorConfig {
         if tokens == 0 || tokens > self.max_image_tokens {
             return Err(invalid("official resize exceeds the image token cap"));
         }
-        let rgb = if self.family == ImageFamily::GlmFlash {
+        let rgb = if self.family.glm() {
             // The pinned PIL path resizes content without distortion and pads
             // the aligned canvas with black before rescaling/normalization.
             let mut scale = (f64::from(height) / f64::from(image.height))

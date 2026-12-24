@@ -503,6 +503,35 @@ mod guard_tests {
     use tokio::sync::mpsc;
     use tower::ServiceExt;
 
+    /// GLM-5.4's official template would write video tags, so a loaded tower must
+    /// not open the way for video: the request ends here, before rendering.
+    #[tokio::test]
+    async fn glm54_with_loaded_vision_refuses_video_by_name_and_takes_images() {
+        use cuteafd_loader_io::media::{EncoderId, ImageFamily, ProcessorConfig};
+        let preparer = media::MediaPreparer::for_loaded_encoder(
+            ProcessorConfig::for_family(ImageFamily::Glm54), EncoderId([1; 32]), 1).unwrap();
+        assert_eq!(preparer.config().max_image_tokens, 8000);
+        let profile = ModelProfile::new("glm54", ModelEncoding::Glm(Arc::new(chat::glm5::fixtures::encoding())))
+            .with_loaded_vision(Arc::new(preparer));
+        let (queue, mut receive) = mpsc::channel(1);
+        let app = router_for_model(queue, NativeLimits::default(), Arc::new(std::sync::Mutex::new(serde_json::Value::Null)),
+            Duration::from_secs(1), ConsoleHub::disabled(), profile.clone());
+        let clip = json!({"url":"data:video/mp4;base64,AA=="});
+        for part in [json!({"type":"video_url","video_url":clip}), json!({"type":"video","video":clip}),
+            json!({"type":"input_video","video_url":clip}), json!({"type":"text","text":"hi","video_url":clip})] {
+            let body = json!({"model":"glm54","messages":[{"role":"user","content":[part, {"type":"text","text":"What is this?"}]}]});
+            let response = app.clone().oneshot(Request::post("/v1/chat/completions")
+                .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST, "{part}");
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("video input is not supported"), "{part}");
+            assert!(receive.try_recv().is_err());
+        }
+        let mut image = json!({"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]});
+        assert!(guard_content(&mut image, profile.capabilities).is_ok());
+        assert!(profile.with_glimmer_video(std::path::Path::new(".")).is_err());
+    }
+
     #[tokio::test]
     async fn unavailable_media_is_rejected_before_rendering_for_every_family() {
         let profiles = [
