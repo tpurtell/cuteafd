@@ -323,6 +323,20 @@ impl ContextLayout {
         Ok(Self { buffers, workspace, metadata_banks, metadata_rows, decode, tiles, dsa })
     }
 
+    /// Private prefill retains the admitted projection/index workspace.
+    /// Only the two gathered planes change. Candidate decode partials are
+    /// never dispatched or accepted as production decode descriptors.
+    pub fn with_bms_prefill(mut self, format: MlaKvLayout, gather: &cuteafd_ffi::programs::ProgramSpec) -> Result<Self> {
+        let family = if self.dsa { "kimik31" } else { "kimik3" };
+        ensure!(self.buffers.decode_rows == 64 && format.is_bms()
+            && gather.name == format!("{family}_paged_staging_gather{}", format.program_suffix()),
+            "Kimi BMS prefill requires a matching family gather and 64-row budget");
+        cuteafd_ffi::KimiBmsDenseContract::validate_gather(gather, format)?;
+        self.buffers.staging_unit_bytes = format.page_bytes(64, ROWS) as u64;
+        self.buffers.demands()?;
+        Ok(self)
+    }
+
     pub fn decode(&self) -> &DecodeBuckets { &self.decode }
     pub fn tiles(&self) -> Option<&TilePolicy> { self.tiles.as_ref() }
     pub fn dsa(&self) -> bool { self.dsa }

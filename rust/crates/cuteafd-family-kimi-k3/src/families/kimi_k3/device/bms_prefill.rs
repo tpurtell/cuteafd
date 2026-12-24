@@ -12,8 +12,8 @@ struct Rank<'a> {
     cache: Rc<CacheBank<'a>>,
     plan: KimiBmsOwners,
     metadata: Allocation<'a>,
-    _launch: Allocation<'a>,
-    _list: Allocation<'a>,
+    launch: Allocation<'a>,
+    list: Allocation<'a>,
 }
 
 struct Publication<'a> { sealed: [Event<'a>; 2], published: [Event<'a>; 2] }
@@ -68,13 +68,70 @@ impl<'a> Pair<'a> {
             device.run(|| unsafe { device.library.reserve_h2d_ordered(metadata.buffer, l.stream().raw) })?;
             // SAFETY: execution owns the allocations and retained bank through both stream drains.
             let writer = unsafe { l.mla.bind_bms_writer(0, binding, &plan, launch.buffer, list.buffer)? };
-            Ok(Rank { writer, cache: l.mla.clone(), plan, metadata, _launch: launch, _list: list })
+            Ok(Rank { writer, cache: l.mla.clone(), plan, metadata, launch, list })
         };
         let [a,b] = bindings;
         let [left,right] = plans;
         let events = || -> Result<_> { Ok([Event::new(local[0].stream().device)?, Event::new(local[1].stream().device)?]) };
-        Ok(Self { ranks: [bind(0,a,left)?, bind(1,b,right)?],
-            events: RefCell::new(Publication { sealed: events()?, published: events()? }) })
+        let pair = Self { ranks: [bind(0,a,left)?, bind(1,b,right)?],
+            events: RefCell::new(Publication { sealed: events()?, published: events()? }) };
+        pair.reconcile(local)?;
+        Ok(pair)
+    }
+
+    /// Compare the solver's checked owner inventory with retained CUDA
+    /// requests and both ordered pinned uploads, before admitting any rows.
+    fn reconcile(&self, local: &[LocalLane<'a>]) -> Result<()> {
+        use crate::shared::memory::receipts::Census;
+        use cuteafd_ffi::memory_ledger::{allocations, Space};
+        use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Location, PhaseOrder, Receipt};
+        let physical = [local[0].stream().device.id, local[1].stream().device.id];
+        let devices = CoordinatorDevices::new(&physical)?;
+        let records = allocations();
+        let mut census = Census::default();
+        for (rank, live) in self.ranks.iter().enumerate() {
+            let stream = local[rank].stream();
+            let open = live.cache.open.as_ref().context("Kimi BMS staging absent")?;
+            let mut expected = live.plan.allocations()?;
+            let mut observe = |id: String, address: usize, bytes: usize, location: Location, space, device| -> Result<()> {
+                let index = expected.iter().position(|a| a.id == id).context("Kimi BMS unplanned owner")?;
+                let allocation = expected.swap_remove(index);
+                let mut matches = records.iter().filter(|r| r.address == address && r.key.space == space
+                    && r.key.device == device);
+                let record = matches.next().with_context(|| format!("Kimi BMS untracked {id}"))?;
+                ensure!(matches.next().is_none() && allocation.location == location && record.bytes == bytes
+                    && allocation.bytes == bytes as u64 && record.key.tag.kind.category() == allocation.category,
+                    "Kimi BMS measured owner differs from plan: {id}");
+                if space == Space::Device && BmsOwner::named(&allocation.group).is_some() {
+                    ensure!(record.key.owner == Some(allocation.group.as_str()), "Kimi BMS ledger owner differs: {id}");
+                }
+                census.receipts.push(Receipt { allocation, address: address as u64 });
+                Ok(())
+            };
+            let mut device = |id, owner: &Allocation<'_>| {
+                let b = owner.raw_buffer();
+                observe(id, b.ptr as usize, b.bytes, devices.location(b.device_id)?, Space::Device, b.device_id)
+            };
+            device(format!("kimi_k3.cache.{rank}.bms_staging"), &open.slots)?;
+            if let Some(marks) = &open.marks {
+                device(format!("kimi_k3.cache.{rank}.bms_marks"), marks)?;
+            }
+            device(format!("kimi_k3.bms.{rank}.launch_rows"), &live.launch)?;
+            device(format!("kimi_k3.bms.{rank}.seal_list"), &live.list)?;
+            device(live.plan.metadata.id().to_owned(), &live.metadata)?;
+            for (id, dst) in [(format!("kimi_k3.bms.{rank}.seal_list.upload"), live.list.buffer),
+                (live.plan.uploads.id().to_owned(), live.metadata.buffer)] {
+                let b = stream.device.library.ordered_h2d_staging_buffer(dst, stream.raw)?
+                    .context("Kimi BMS missing ordered upload backing")?;
+                observe(id, b.ptr as usize, b.bytes, Location::PINNED, Space::Pinned, -1)?;
+            }
+            ensure!(expected.is_empty(), "Kimi BMS missing planned owner");
+        }
+        census.normalize(PhaseOrder::DRAFT_THEN_TARGET)?;
+        ensure!(census.receipts.iter().all(|r| r.allocation.view.is_none()), "Kimi BMS owner alias");
+        tracing::info!(owners = census.receipts.len(), bytes = census.receipts.iter()
+            .map(|r| r.allocation.bytes).sum::<u64>(), "Kimi paired BMS allocation receipts reconciled");
+        Ok(())
     }
 
     pub(in crate::families::kimi_k3) fn stage(&self, local: &[LocalLane<'a>], sequence: &SequenceRows<'_>,

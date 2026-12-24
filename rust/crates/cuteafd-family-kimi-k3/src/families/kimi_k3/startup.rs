@@ -274,7 +274,37 @@ pub fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>
     cfg: &KimiK3Config, options: Options<'_, RANKS>) -> Result<Loaded<'a>> {
     let formats = super::kv_programs::formats(options.cache_format, options.draft.as_ref())?;
     let checked = super::kv_programs::require_table(programs, options.manifest, formats)?;
-    load_formats(library, programs, checkpoint, full, cfg, options, formats, checked.as_ref())
+    load_formats(library, programs, checkpoint, full, cfg, options, formats, checked.as_ref(), None)
+}
+
+/// Private paired cache diagnostic only. The stock projection and index
+/// programs are cache-independent. The checked candidate owns every MLA
+/// read and write, including the physical gathered page stride.
+#[cfg(test)]
+pub(super) fn load_bms_prefill<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
+    programs: &'a cuteafd_ffi::programs::Programs<'a>,
+    checkpoint: &cuteafd_loader_placement::plan::Checkpoint, full: &KimiK3Config,
+    cfg: &KimiK3Config, options: Options<'_, 2>) -> Result<Loaded<'a>> {
+    use cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole;
+    ensure!(options.cache_format.is_bms() && options.role.skip_routed_experts()
+        && options.attention == Some(cuteafd_loader_placement::placement::AttentionPlacement::Context)
+        && options.draft.is_none() && options.peers.is_empty() && !options.graphs && !options.decode_graphs
+        && !options.prove_serve_admission && options.verify_rows == 0 && options.decode_rows == 64
+        && options.media.is_none() && options.marks > 0 && cfg.mla_layers() > 0 && cfg.dsa.is_some() == full.dsa.is_some(),
+        "Kimi private BMS requires eager skipped-routed TP2 Context prefill and exact marks");
+    let manifest = serde_json::from_slice(&std::fs::read(options.manifest)?)?;
+    let pin: serde_json::Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
+    let role = KimiBmsCandidateRole::check_canonical(&manifest,
+        pin["revision"].as_str().context("Kimi BMS native revision")?,
+        pin["source_tree_sha256"].as_str().context("Kimi BMS source identity")?)?;
+    role.check_linked(programs)?;
+    for &device in &options.devices {
+        let info = library.cuda_device_info(device)?;
+        ensure!(role.arch == 120 && info.compute_capability_major == 12
+            && info.compute_capability_minor == 0 && info.integrated == 0, "Kimi private BMS requires SM120 RTX");
+    }
+    let formats = super::kv_programs::formats(cuteafd_core::MlaKvLayout::Fp8, None)?;
+    load_formats(library, programs, checkpoint, full, cfg, options, formats, None, Some(&role))
 }
 
 /// Starts from a table and choice `kv_programs::open` checked together.
@@ -284,10 +314,10 @@ pub(super) fn load_opened<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::
     cfg: &KimiK3Config, options: Options<'_, RANKS>) -> Result<Loaded<'a>> {
     let formats = super::kv_programs::formats(options.cache_format, options.draft.as_ref())?;
     let checked = opened.require_start(options.manifest, formats)?;
-    load_formats(library, &opened.programs, checkpoint, full, cfg, options, formats, checked)
+    load_formats(library, &opened.programs, checkpoint, full, cfg, options, formats, checked, None)
 }
 
-/// `formats` is this start's only choice of KV records: packing, loading, module charges and the
+/// For ordinary launches `formats` is the only choice of KV records. Packing, loading, module charges and the
 /// drafter all use it. `checked` is the manifest they were checked in, for an integer launch.
 #[allow(clippy::too_many_arguments)]
 fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
@@ -295,7 +325,9 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     checkpoint: &cuteafd_loader_placement::plan::Checkpoint, full: &KimiK3Config,
     cfg: &KimiK3Config, mut options: Options<'_, RANKS>,
     formats: cuteafd_loader_kimi_k3::families::kimi_k3::records::KvFormats,
-    checked: Option<&super::kv_programs::Checked>) -> Result<Loaded<'a>> {
+    checked: Option<&super::kv_programs::Checked>,
+    bms: Option<&cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole>) -> Result<Loaded<'a>> {
+    ensure!(options.cache_format.is_bms() == bms.is_some(), "Kimi BMS requires a verified private role");
     ensure!(matches!(RANKS, 1 | 2), "Kimi startup requires one or two physical devices");
     let pmul = if options.role.skip_routed_experts() { None } else { checked_pmul(checkpoint, options.manifest)? };
     if let Some(role) = &pmul {
@@ -314,7 +346,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let mut memory = memory_phases(library, &options.devices)?;
     memory.sample("context-before-family-modules")?;
     if RANKS == 2 { options.attention = Some(cuteafd_loader_kimi_k3::families::kimi_k3::resolve_attention(options.attention, RANKS)); }
-    check_attention(options.attention, RANKS, options.graphs)?;
+    if bms.is_none() { check_attention(options.attention, RANKS, options.graphs)?; }
     ensure!(options.draft.as_ref().is_none_or(|draft| draft.cache_format == options.cache_format),
         "Kimi draft options must retain the target cache selection");
     let spark_ranks = options.peers.len();
@@ -459,11 +491,16 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let context_programs = devices.iter().map(|device|
         (options.attention == Some(cuteafd_loader_placement::placement::AttentionPlacement::Context))
             .then(|| device.run(|| super::context::Programs::load_for_config_rows(
-                programs, options.cache_format, full, decode_rows, max_bucket_rows,
+                programs, formats.target(), full, decode_rows, max_bucket_rows,
             ).map(Rc::new)))
             .transpose()).collect::<Result<Vec<_>>>()?;
     let context_programs = context_programs.try_into()
         .map_err(|_| anyhow::anyhow!("Kimi context program rank inventory"))?;
+    let parity = bms.map(|role| -> Result<_> {
+        let bind = |rank| super::bms::ParityPrograms::bind(devices[rank], programs, role,
+            options.cache_format, full.dsa.is_some());
+        Ok([bind(0)?, bind(1)?])
+    }).transpose()?;
     memory.sample("modules-context-attention")?;
     let qualified = qualified_for(decode_rows);
     let effective_bucket_mode = effective_mode(options.decode_graph_buckets, qualified);
@@ -498,8 +535,14 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         .collect::<Result<Vec<_>>>()?
         .try_into().map_err(|_| anyhow::anyhow!("Kimi lane physical rank inventory"))?;
     let context_layout = (options.attention == Some(cuteafd_loader_placement::placement::AttentionPlacement::Context))
-        .then(|| super::context::Programs::layout_rows(programs, options.cache_format,
-            options.max_context, unit, lane_layouts[0].metadata_banks(), full, decode_rows)).transpose()?;
+        .then(|| -> Result<_> {
+            let layout = super::context::Programs::layout_rows(programs, formats.target(),
+                options.max_context, unit, lane_layouts[0].metadata_banks(), full, decode_rows)?;
+            if bms.is_none() { return Ok(layout); }
+            let family = if full.dsa.is_some() { "kimik31" } else { "kimik3" };
+            let gather = format!("{family}_paged_staging_gather{}", options.cache_format.program_suffix());
+            layout.with_bms_prefill(options.cache_format, programs.spec(&gather)?)
+        }).transpose()?;
     let lane_layouts = vec![lane_layouts];
     let verify_rows = match options.verify_rows {
         0 => options.draft.as_ref().map(super::draft::Options::verify_rows).transpose()?.unwrap_or(0),
@@ -608,7 +651,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         serve_inputs.skip_routed_experts = Role::Serve.skip_routed_experts();
         Some(admission::admit(serve_inputs)?)
     } else { None };
-    let mut admitted = admission::admit(inputs)?;
+    let mut admitted = admission::admit_with_prefill(inputs, parity)?;
     #[cfg(test)]
     let admission_proof = serve_plan.as_ref().map(|serve| -> Result<_> {
         let ordinary = admission_snapshot(serve, options.context, options.cache_format)?;

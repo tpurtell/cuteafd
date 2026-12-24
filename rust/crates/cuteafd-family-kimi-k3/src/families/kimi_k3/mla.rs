@@ -379,7 +379,7 @@ impl CacheLayout {
 }
 
 pub(super) struct OpenPages<'a> {
-    slots: Allocation<'a>,
+    pub(super) slots: Allocation<'a>,
     pub(super) marks: Option<Rc<Allocation<'a>>>,
     pub(super) layout: cuteafd_core::BmsStaging,
     pub(super) count: usize,

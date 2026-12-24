@@ -309,7 +309,8 @@ impl<'a> Engine<'a> {
         let target_view = checkpoint.view.as_ref()
             .context("Kimi engine requires the immutable selected checkpoint view")?.clone();
         let mut engine = Self::bind(exchange_streams.into(), plan, peer, hops,
-            local, routed, io, experts, prefill, coordinator_packing_cap, target_view)?;
+            local, routed, io, experts, prefill, coordinator_packing_cap, target_view, admission.bms_prefill.take())?;
+        if engine.execution.has_bms_prefill() { memory.sample("kimi-bms-prefill-reconciled")?; }
         engine.execution.expert_usage = expert_usage;
         engine.execution.skip_routed_experts = skip_routed_experts;
         engine.max_pool_tokens_no_onboard = admission.placement.max_pool_tokens_no_onboard;
@@ -320,13 +321,14 @@ impl<'a> Engine<'a> {
 
     /// Bind only exact owners already allocated through Admission. No device
     /// allocations or program loading occur after this constructor returns.
-    pub fn bind(exchange_streams: Vec<Rc<Stream<'a>>>,
+    fn bind(exchange_streams: Vec<Rc<Stream<'a>>>,
         plan: LayerExecutionPlan, peer: Option<Rc<PeerExchange<'a>>>, hops: Option<HopLink<'a>>,
         local: Vec<Vec<LocalLane<'a>>>, routed: Vec<RoutedLane<'a>>,
         io: Vec<Vec<TokenIo<'a>>>,
         experts: Vec<Vec<Option<LocalExpert<'a>>>>,
         prefill: PrefillUnits, coordinator_packing_cap: usize,
-        target_view: cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<Self> {
+        target_view: cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        bms: Option<super::admission::BmsPrefill<'a>>) -> Result<Self> {
         ensure!(matches!(exchange_streams.len(), 1 | 2) && !local.is_empty()
             && local.len() == routed.len() && local.len() == io.len() && local.len() == experts.len(),
             "Kimi engine physical ranks or local/Spark/IO lane counts differ");
@@ -343,6 +345,9 @@ impl<'a> Engine<'a> {
             }
         }
         let mut execution = Execution::new(plan, peer.as_deref(), hops.as_ref(), exchange_streams.clone(), &local)?;
+        if let Some(pair) = bms {
+            execution.bind_bms_prefill(&local[0], pair.bindings, pair.owners)?;
+        }
         execution.pmul1x = target_view.hybrid_codec() == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5);
         let depth = crate::shared::prefill_depth::PrefillDepth::new(prefill.waves, prefill.unit_rows)?;
         let served_context = local[0][0].max_context();

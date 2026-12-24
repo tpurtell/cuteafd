@@ -142,7 +142,15 @@ pub fn plan_rtx_for_ranks(cfg: &KimiK3Config, catalog: &cuteafd_loader_placement
     Ok(RtxInventory { pmul: None, package, costs, workspace, layers: Onboard::Layers(layers) })
 }
 
+use cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners;
+
+pub(super) struct BmsPrefill<'a> {
+    pub bindings: [super::bms::ParityBinding<'a>; 2],
+    pub owners: [KimiBmsOwners; 2],
+}
+
 pub struct Admission<'a> {
+    pub(super) bms_prefill: Option<BmsPrefill<'a>>,
     pub vision: Option<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
     pub media_cache_bytes: u64,
     pub skip_routed_experts: bool,
@@ -872,7 +880,10 @@ impl<'a> Admission<'a> {
         let layout = self.check_mla(rank, device.id)?;
         let readers = self.lane_readers.iter().map(|pair| pair[rank].upgrade()
             .context("Kimi MLA requires live admitted lane streams")).collect::<Result<Vec<_>>>()?;
-        let bank = Rc::new(layout.allocate(device, readers)?);
+        let bank = Rc::new(match &self.bms_prefill {
+            Some(pair) => layout.allocate_planned(device, readers, Some(&pair.owners[rank]))?,
+            None => layout.allocate(device, readers)?,
+        });
         self.mla_owners[rank] = Rc::downgrade(&bank);
         self.mla_allocated[rank] = true;
         Ok(bank)
@@ -953,7 +964,12 @@ pub(super) fn host_geometry(cfg: &KimiK3Config, modes: &[LayerMode], ranks: usiz
         geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>(), draft)
 }
 
-pub fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Result<Admission<'a>> {
+pub fn admit<'a, const RANKS: usize>(inputs: Inputs<'_, RANKS>) -> Result<Admission<'a>> {
+    admit_with_prefill(inputs, None)
+}
+
+pub(super) fn admit_with_prefill<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>,
+    bindings: Option<[super::bms::ParityBinding<'a>; 2]>) -> Result<Admission<'a>> {
     ensure!(matches!(RANKS, 1 | 2), "Kimi admission physical rank count");
     let device_sampling = inputs.device_sampling;
     let cfg = inputs.cfg;
@@ -1116,6 +1132,25 @@ pub fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Result<Ad
     recipe.blas_owners(crate::shared::target_head::TargetHead::configured().blas_head(
         core.get_weight("language_model.lm_head").is_none()))?;
     let modes = recipe.resolved_attention();
+    let bms_prefill = bindings.map(|bindings| -> Result<_> {
+        ensure!(RANKS == 2 && lanes == 1 && cache_format.is_bms() && context.is_some()
+            && placement_mode == AttentionPlacement::Context && skip_routed_experts && !graph_reserve
+            && draft.is_none() && decode_rows == 64 && legacy_marks > 0,
+            "Kimi BMS private admission requires singleton eager TP2 Context prefill");
+        let layers = modes.iter().enumerate().filter_map(|(i, mode)|
+            (*mode == LayerMode::ContextSplit).then_some(i)).collect::<Vec<_>>();
+        let owner = |rank: usize| KimiBmsOwners::new(cache_format, rank, layers.clone(),
+            state_slots, legacy_marks, decode_rows, unit_rows, lane_layouts[0][rank].metadata_banks(), true)?
+            .context("Kimi BMS resident owners");
+        let owners = [owner(0)?, owner(1)?];
+        for plan in &owners {
+            for allocation in plan.allocations()? {
+                let bytes = planner::ByteCurve::fixed(allocation.bytes, maximum_pages);
+                recipe.owners.push(planner::Component::allocation(allocation, bytes, false, maximum_pages));
+            }
+        }
+        Ok(BmsPrefill { bindings, owners })
+    }).transpose()?;
     let prepared_graph_set = (graph_reserve && (RANKS != 2 || placement_mode != AttentionPlacement::Layers)).then(|| super::graphs::inventory_with_context(cfg, lanes as usize, graph_rows,
         graph_slots, graph_verify, RANKS,
         |rank, layer| !matches!(modes[layer], LayerMode::Whole { gpu, .. } if usize::from(gpu) != rank),
@@ -1203,7 +1238,19 @@ pub fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Result<Ad
         .collect::<Result<Vec<_>>>()?;
     let vision=recipe.vision.as_ref().and_then(|v|v.admitted(&admitted.solved));
     let media_cache_bytes=recipe.vision.as_ref().map_or(0,|v|v.media_cache);
-    let admission = Admission { vision,media_cache_bytes,receipt: admitted.solved, expert_usage: recipe.expert_usage.clone(), placement, host_prefix, mark_selection, graph_set, rtx, rtx_loaded: false, draft, draft_allocated: false, draft_marks_allocated: false, context, context_allocated: false, cfg: cfg.clone(), core, layouts, layer_owners, layer_uploaded, local_bound,
+    if let Some(pair) = &bms_prefill {
+        for (rank, owner) in pair.owners.iter().enumerate() {
+            ensure!(mla_layouts[rank].bms_owners(state_slots, legacy_marks, decode_rows, unit_rows,
+                lane_layouts[0][rank].metadata_banks())?.as_ref() == Some(owner),
+                "Kimi BMS resolved cache geometry differs from owner plan");
+            for expected in owner.allocations()? {
+                let mut found = admitted.solved.facts.allocations.iter().filter(|a| a.id == expected.id);
+                ensure!(found.next() == Some(&expected) && found.next().is_none(),
+                    "Kimi BMS owner absent, duplicated or changed by solver: {}", expected.id);
+            }
+        }
+    }
+    let admission = Admission { bms_prefill, vision,media_cache_bytes,receipt: admitted.solved, expert_usage: recipe.expert_usage.clone(), placement, host_prefix, mark_selection, graph_set, rtx, rtx_loaded: false, draft, draft_allocated: false, draft_marks_allocated: false, context, context_allocated: false, cfg: cfg.clone(), core, layouts, layer_owners, layer_uploaded, local_bound,
         skip_routed_experts, devices: devices.to_vec(), lanes, spark_ranks, waves: inputs_waves, unit_rows, lane_layouts, lane_allocated, lane_readers,
         kda_layout, kda_allocated: vec![false; devices.len()], kda_owners: vec![Weak::new(); devices.len()],
         mla_layouts, mla_allocated: vec![false; devices.len()], mla_owners: vec![Weak::new(); devices.len()],
