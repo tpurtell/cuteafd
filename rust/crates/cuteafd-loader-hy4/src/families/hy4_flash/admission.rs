@@ -488,20 +488,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Check concurrency and config.",
         )
     })?;
-    let prefix_mark_slots = request.prefix_slots.unwrap_or_else(|| {
-        if request.prefix_entries == 0 {
-            0
-        } else {
-            cuteafd_core::prefix::mark_slots_with_host(
-                request.sequences,
-                request.prefix_entries,
-                cache0.mark_bytes_per_slot as u64,
-                request.prefix_mark_budget,
-                request.host_cache_bytes != Some(0),
-            )
-        }
-    }) as usize;
-
     let host_chunk_bytes = {
         let geom = cuteafd_core::prefix::HostCacheGeometry {
             unit_rows: page_rows,
@@ -534,6 +520,19 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             )
         })?
     };
+    let prefix_mark_slots = request.prefix_slots.unwrap_or_else(|| {
+        if request.prefix_entries == 0 {
+            0
+        } else {
+            cuteafd_core::prefix::mark_slots_with_host(
+                request.sequences,
+                request.prefix_entries,
+                cache0.mark_bytes_per_slot as u64,
+                request.prefix_mark_budget,
+                host_quota > 0,
+            )
+        }
+    }) as usize;
     let host_prefix = cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
         quota_bytes: host_quota,
         chunk_bytes: host_chunk_bytes.min(host_quota.max(1)),

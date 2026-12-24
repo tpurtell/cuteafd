@@ -406,7 +406,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             baselines.push((total, Baseline::Planned { context_bytes: context, loaded_bytes: 0 }));
         }
         let speculation = draft > 0 || !draft_tp2.is_empty();
-        let inputs = glmf::GlmfInputs { decode_graphs: options.decode_graphs, target_pool_tokens: options.target_pool_tokens,
+        let mut inputs = glmf::GlmfInputs { decode_graphs: options.decode_graphs, target_pool_tokens: options.target_pool_tokens,
         resident_weight_limit: Some(cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes)), spark_reply_format: options.resolved_spark_reply_format(false), context: cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), attention, cfg: &cfg, layers: cfg.layers, local_tp2_exl3: local_tp2_exl3 && exlr8.is_none() && core.projections.is_empty(), gpus: baselines, pending_code,
             headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("glm5_flash"), spark_ranks, prefill_lanes: lanes, prefill_rows: rows,
             decode_rows, partial_bytes: if options.glmf_kda_fp32_partials && !native_kda { 4 } else { 2 }, max_context: context, sequences, speculation, state_slots: options.resolved_state_slots("glm5_flash"),
@@ -423,6 +423,15 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
 
              };
         let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
+        let geometry = glmf::admission::host_geometry(&inputs)?;
+        let quota = if options.prefix_entries("glm5_flash") == 0 || options.host_cache_bytes == Some(0) { 0 }
+            else { geometry.resolve(options.host_cache_bytes, context, sequences, host.0, geometry.chunk_bytes())
+                .context("invalid Flash host prefix geometry")? };
+        if options.prefix_slots.is_none() {
+            inputs.mark_slots = cuteafd_core::prefix::mark_slots_with_host(
+                options.glmf_mark_lanes.unwrap_or(sequences), options.prefix_entries("glm5_flash"),
+                mark_budget_bytes, options.mimo_prefix_mark_bytes, quota > 0);
+        }
         let mut process = glmf::admission::ProcessOwners::new(host, cuteafd_loader_placement::placement::reserve::host(host.0, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR));
         if ranks == 2 && attention.mode == placement::AttentionPlacement::Layers && exlr8.is_none() && core.projections.is_empty() {
             let mut alternate = resident::resident_weights_placed(checkpoint, &cfg, cfg.layers, ranks,
@@ -442,10 +451,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                     options.exlr8_prefill_activations)?;
             }
         }
-        let geometry = glmf::admission::host_geometry(&inputs)?;
-        let quota = if options.prefix_entries("glm5_flash") == 0 || options.host_cache_bytes == Some(0) { 0 }
-            else { geometry.resolve(options.host_cache_bytes, context, sequences, host.0, geometry.chunk_bytes())
-                .context("invalid Flash host prefix geometry")? };
         let embedding = if host_embedding { checkpoint.tensors.iter()
             .filter(|t| t.meta.name == "model.language_model.embed_tokens.weight")
             .map(|t| t.meta.byte_length).sum() } else { 0 };

@@ -8961,6 +8961,24 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
                             report.host_budget_bytes, 0,
                             "{label} small-host Auto must disable host tier (host_budget_bytes == 0)"
                         );
+                        // Verify Muse Spark's planner derives device-budgeted mark slots from the
+                        // admitted quota (matching HOST_CACHE_BYTES=0), not the 2 host-staging slots.
+                        if family == "muse_spark" {
+                            let off_note = off_report
+                                .memory_layout
+                                .as_ref()
+                                .and_then(|m| m.notes.iter().find(|n| n.contains("host prefix tier off: retains")))
+                                .unwrap_or_else(|| panic!("{label} off report missing host-off mark note"));
+                            let small_notes = &report
+                                .memory_layout
+                                .as_ref()
+                                .unwrap_or_else(|| panic!("{label} small-host Auto missing memory_layout"))
+                                .notes;
+                            assert!(
+                                small_notes.iter().any(|n| n == off_note),
+                                "{label} small-host Auto must retain exact host-off device marks ({off_note:?}), got {small_notes:?}"
+                            );
+                        }
                     }
                 }
             });

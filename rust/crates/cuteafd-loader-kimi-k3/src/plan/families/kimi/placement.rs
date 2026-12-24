@@ -202,11 +202,26 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             staging(context), staging(context) as f64 / GIB as f64,
             staging(COMPILED_CAPACITY), staging(COMPILED_CAPACITY) as f64 / GIB as f64));
     }
+    let (host_total, host_available) = match cuteafd_loader_plan::plan::layout::planner_host_memory(
+        opts.host_memory, cuteafd_loader_plan::plan::layout::HostMemorySample::Raw) {
+        Ok(host) => host,
+        Err(error) => { report.refuse_placement(format!("Kimi host inventory refused: {error:#}"), "Supply host memory capacity."); return memory; }
+    };
     let state = cfg.kda_layers() as u64 * (cfg.kda_state_bytes() + cfg.kda_conv_bytes()) * slots / gpus as u64;
     let mark_bytes = cfg.kda_layers() as u64 * (cfg.kda_state_bytes() + cfg.kda_conv_bytes()) / gpus as u64;
+    let host_active = opts.prefix_entries("kimi_k3") > 0 && {
+        let geom = cuteafd_core::prefix::HostCacheGeometry {
+            unit_rows: PAGE,
+            page_bytes: 1,
+            mark_bytes: gpus as u64 * mark_bytes,
+            draft_bytes: 0,
+            draft_page_bytes: u64::from(opts.kimi_drafter_snapshot.is_some()),
+        };
+        geom.host_tier_active(opts.host_cache_bytes, host_total, geom.chunk_bytes())
+    };
     let legacy_marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
         opts.resolved_concurrency("kimi_k3"), opts.prefix_entries("kimi_k3"), gpus as u64 * mark_bytes, opts.mimo_prefix_mark_bytes,
-        opts.host_cache_bytes != Some(0)));
+        host_active));
     let mut mark_demands = (0..gpus).map(|gpu| Demand::new(gpu as u8, Category::Prefix,
         "Kimi exact KDA marks", mark_bytes, Basis::Formula)).collect::<Vec<_>>();
     let mut fixed = Vec::new();
@@ -711,11 +726,6 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         }
     }
     let sparks = opts.spark_capacities(ranks);
-    let (host_total, host_available) = match cuteafd_loader_plan::plan::layout::planner_host_memory(
-        opts.host_memory, cuteafd_loader_plan::plan::layout::HostMemorySample::Raw) {
-        Ok(host) => host,
-        Err(error) => { report.refuse_placement(format!("Kimi host inventory refused: {error:#}"), "Supply host memory capacity."); return memory; }
-    };
     let host_quota = (|| -> anyhow::Result<u64> {
         if opts.host_cache_bytes == Some(0) || opts.mimo_prefix_entries == 0 { return Ok(0); }
         let cache = cuteafd_loader_plan::plan::FamilyModel::cache_geometry(model, cuteafd_loader_placement::serving_capacity::CacheOptions {

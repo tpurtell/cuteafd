@@ -3211,20 +3211,6 @@ pub fn solve_fitq2_memory_layout_with_draft(
             acc.checked_add(rank.retained_mark_bytes)
                 .context("FITQ 2.0 retained mark stride overflow")
         })?;
-    let retained_marks = if entries == 0 {
-        0u64
-    } else {
-        layout.prefix_slots.unwrap_or_else(|| {
-            cuteafd_core::prefix::mark_slots_with_host(
-                concurrency,
-                entries,
-                mark_stride,
-                layout.mimo_prefix_mark_bytes,
-                layout.host_cache_bytes != Some(0),
-            )
-        })
-    };
-
     // Derive portable pinned host backings directly from `QwenHost::components()` using the
     // exact same `Location::PINNED` (and non-view) predicate as `contract.rs::add_driver_page_tables`.
     // Never silently read live host RAM inside the solver; callers supply explicit `layout.host_memory`.
@@ -3250,6 +3236,19 @@ pub fn solve_fitq2_memory_layout_with_draft(
         native_mtp.is_some(),
     )?;
     let host_cache_active = qwen_host.prefix_quota > 0;
+    let retained_marks = if entries == 0 {
+        0u64
+    } else {
+        layout.prefix_slots.unwrap_or_else(|| {
+            cuteafd_core::prefix::mark_slots_with_host(
+                concurrency,
+                entries,
+                mark_stride,
+                layout.mimo_prefix_mark_bytes,
+                host_cache_active,
+            )
+        })
+    };
     let host_components = qwen_host
         .components(u64::MAX)
         .map_err(|e| anyhow::anyhow!("FITQ 2.0 host components: {e}"))?;

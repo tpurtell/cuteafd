@@ -284,18 +284,44 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         args.prefix_marks = marks;
     }
     cuteafd_bench::context::set_resolved("prefix-marks", match args.prefix_marks { PrefixMarks::Arena => "arena", PrefixMarks::Pool => "pool" });
-    // Either KV admission reserves the mark arena `prefix_cache` will allocate (none: marks in pool units),
-    // counted once the engine's layout is known (`with_engine`).
-    args.mark_arena = match args.prefix_marks {
-        PrefixMarks::Arena => super::prefix::ArenaMarks::Rule(prefix.mark_rule(lanes)),
-        PrefixMarks::Pool => super::prefix::ArenaMarks::None,
-    };
     let opened = match open(&args) {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
             return Ok(());
         }
+    };
+    // Either KV admission reserves the mark arena `prefix_cache` will allocate (none: marks in pool units),
+    // counted once the engine's layout is known (`with_engine`).
+    args.mark_arena = match args.prefix_marks {
+        PrefixMarks::Arena => {
+            let host_total = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()
+                .map_or(u64::MAX, |(total, _)| total);
+            let index = if args.index_cache == super::engine::IndexCache::Compact
+                && !(args.split_device.is_some()
+                    && args.attention_placement == "heads")
+            {
+                cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact
+            } else {
+                cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys
+            };
+            let mark_bytes = cuteafd_loader_glm5_flash::serving_capacity::glm_flash_budget_mark_bytes(
+                &opened.cfg,
+                args.layers.unwrap_or(opened.cfg.layers),
+                index,
+                args.kda_state.bytes() as u64,
+            )
+            .unwrap_or(0);
+            let host_geom = cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: 256,
+                page_bytes: 1,
+                mark_bytes,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+            };
+            super::prefix::ArenaMarks::Rule(prefix.mark_rule_for_host(lanes, host_geom, host_total))
+        }
+        PrefixMarks::Pool => super::prefix::ArenaMarks::None,
     };
     args.serving_spark_peers = remote.as_ref().map_or_else(Vec::new,
         |remote| remote.capacity_peers(args.peers.as_deref()));

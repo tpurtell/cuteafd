@@ -769,9 +769,18 @@ fn check_bms_capacity(
     {
         return Err(invalid("Ergo BMS pool differs from physical writer pages"));
     }
+    let host_geometry = cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: PAGE_ROWS,
+        page_bytes: cache.geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum(),
+        mark_bytes: cache.total_mark_bytes,
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+    };
+    let host_active = host.prefix_entries > 0
+        && host_geometry.host_tier_active(host.prefix_bytes, host.total, host_geometry.chunk_bytes());
     let expected = cuteafd_core::prefix::mark_slots_with_host(
         bank.slots as u64, host.prefix_entries, cache.total_mark_bytes,
-        mark_budget_bytes, host.prefix_bytes != Some(0),
+        mark_budget_bytes, host_active,
     );
     if mark_slots != expected {
         return Err(invalid("Ergo BMS mark count differs from the prefix budget"));
@@ -2284,6 +2293,11 @@ mod tests {
             let auto = HostInput { prefix_bytes: None, ..host };
             check(auto, pool, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS)?;
             assert!(check(auto, pool, 7).is_err());
+            // Auto on a 1 GiB host disables the host tier and retains full device-budgeted marks (7), not 2.
+            let small_auto = HostInput { total: 1 << 30, available: 900 << 20, prefix_bytes: None, ..host };
+            assert_eq!(small_auto.quotas_for_layout(&cfg, context, 2, &cache, 0)?.prefix_bytes, 0);
+            check(small_auto, pool, 7)?;
+            assert!(check(small_auto, pool, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS).is_err());
             for count in [0, 7] {
                 let components = prefix_state_components(&state, 0, count, pool.ceiling_units())?;
                 let allocations: Vec<_> = components.iter().filter_map(|c| match &c.kind {

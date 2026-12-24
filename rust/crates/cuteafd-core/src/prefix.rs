@@ -171,6 +171,19 @@ impl HostCacheGeometry {
         Some(Self { mark_bytes: u64::try_from(bytes).ok()?, ..self })
     }
 
+    /// Whether the host prefix tier is active for `explicit` (`None` = `auto`, `Some(0)` = off)
+    /// on a host with `host_total` bytes of RAM under `chunk`.
+    ///
+    /// Matches `self.resolve(explicit, context, concurrency, host_total, chunk).is_ok_and(|q| q > 0)`
+    /// for every valid `context >= 1` and `concurrency`, without needing a solved `context` first.
+    pub fn host_tier_active(self, explicit: Option<u64>, host_total: u64, chunk: u64) -> bool {
+        match explicit {
+            Some(0) => false,
+            Some(_) => true,
+            None => self.min_bytes(chunk).is_some_and(|min| default_host_cache_bytes(host_total) >= min),
+        }
+    }
+
     /// Resolve an explicit or automatic host prefix cache quota in bytes.
     ///
     /// - `Some(0)` disables the host tier (`Ok(0)`).
@@ -298,8 +311,13 @@ mod host_budget_tests {
         // cannot hold even one conversation, instead of starting an unusable non-zero cache or
         // crashing default startup on small-RAM hosts. Explicit undersized values still refuse.
         assert_eq!(g.resolve(None, 4096, 4, 1 << 30, chunk), Ok(0));
+        assert!(!g.host_tier_active(None, 1 << 30, chunk));
         assert_eq!(g.resolve(None, 4096, 4, 512 * mib, chunk), Ok(0));
+        assert!(!g.host_tier_active(None, 512 * mib, chunk));
         assert_eq!(g.resolve(None, 4096, 4, 2 << 30, chunk), Ok(512 * mib));
+        assert!(g.host_tier_active(None, 2 << 30, chunk));
+        assert!(!g.host_tier_active(Some(0), 128 << 30, chunk));
+        assert!(g.host_tier_active(Some(512 * mib), 1 << 30, chunk));
         assert_eq!(
             g.resolve(Some(256 * mib), 4096, 4, 1 << 30, chunk),
             Err(HostCacheQuotaError::TooSmall { quota_bytes: 256 * mib, min_bytes: 512 * mib })
@@ -308,7 +326,9 @@ mod host_budget_tests {
         let three_class = geometry(64, 2 * mib, 4 * mib, 0, 1 * mib);
         let tc = three_class.chunk_bytes();
         assert_eq!(three_class.resolve(None, 4096, 4, 2 << 30, tc), Ok(0));
+        assert!(!three_class.host_tier_active(None, 2 << 30, tc));
         assert_eq!(three_class.resolve(None, 4096, 4, 3 << 30, tc), Ok(768 * mib));
+        assert!(three_class.host_tier_active(None, 3 << 30, tc));
         assert_eq!(
             three_class.resolve(Some(512 * mib), 4096, 4, 2 << 30, tc),
             Err(HostCacheQuotaError::TooSmall { quota_bytes: 512 * mib, min_bytes: 768 * mib })

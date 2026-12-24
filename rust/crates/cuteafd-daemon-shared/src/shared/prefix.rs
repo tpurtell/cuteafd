@@ -160,6 +160,26 @@ impl PrefixArgs {
         }
     }
 
+    /// Whether the host prefix tier is active for `geometry` on a host with `host_total` bytes of
+    /// RAM (`HostBudget::Auto` disables cleanly when the automatic RAM cap falls below `min_bytes`).
+    pub fn host_tier_active(&self, geometry: cuteafd_core::prefix::HostCacheGeometry, host_total: u64) -> bool {
+        let explicit = match self.host_cache_bytes {
+            HostBudget::Auto => None,
+            HostBudget::Bytes(bytes) => Some(bytes),
+        };
+        geometry.host_tier_active(explicit, host_total, geometry.chunk_bytes())
+    }
+
+    /// [`Self::mark_rule`] using the resolved host tier state for `geometry` and `host_total`.
+    pub fn mark_rule_for_host(
+        &self,
+        lanes: usize,
+        geometry: cuteafd_core::prefix::HostCacheGeometry,
+        host_total: u64,
+    ) -> MarkRule {
+        self.mark_rule_with_host(lanes, self.host_tier_active(geometry, host_total))
+    }
+
     /// The device mark arena's knobs for `lanes` decoding sequences.
     pub fn mark_rule(&self, lanes: usize) -> MarkRule {
         self.mark_rule_with_host(lanes, self.host_cache_bytes.enabled())
@@ -495,14 +515,32 @@ mod tests {
         let mem_2g = budget::HostMemory { total: 2 << 30, available: 1800 << 20 };
         let mem_3g = budget::HostMemory { total: 3 << 30, available: 2700 << 20 };
 
-        // 1 GiB host -> 25% cap is 256 MiB < 512 MiB min -> Auto disables host tier cleanly.
+        // 1 GiB host -> 25% cap is 256 MiB < 512 MiB min -> Auto disables host tier cleanly and
+        // `mark_rule_for_host` falls back to device-budgeted marks (matching HOST_CACHE_BYTES=0).
         assert!(cli_auto.prefix.resolve_host_config_with(two_class, 32768, 4, || Ok(mem_1g)).unwrap().is_none());
+        let cli_off = Cli::parse_from(["serve", "--host-cache-bytes", "0"]);
+        assert_eq!(
+            cli_auto.prefix.mark_rule_for_host(4, two_class.host_geometry(), mem_1g.total),
+            cli_off.prefix.mark_rule(4)
+        );
+        assert!(
+            cli_auto.prefix.mark_rule_for_host(4, two_class.host_geometry(), mem_1g.total).slots(two_class.mark_bytes)
+                > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize
+        );
         // 2 GiB host -> 25% cap is 512 MiB == min for 2-class, but < 768 MiB min for 3-class.
         assert_eq!(
             cli_auto.prefix.resolve_host_config_with(two_class, 32768, 4, || Ok(mem_2g)).unwrap().unwrap().bytes,
             512 << 20
         );
+        assert_eq!(
+            cli_auto.prefix.mark_rule_for_host(4, two_class.host_geometry(), mem_2g.total).slots(two_class.mark_bytes),
+            cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize
+        );
         assert!(cli_auto.prefix.resolve_host_config_with(three_class, 32768, 4, || Ok(mem_2g)).unwrap().is_none());
+        assert_eq!(
+            cli_auto.prefix.mark_rule_for_host(4, three_class.host_geometry(), mem_2g.total),
+            cli_off.prefix.mark_rule(4)
+        );
         assert_eq!(
             cli_auto.prefix.resolve_host_config_with(three_class, 32768, 4, || Ok(mem_3g)).unwrap().unwrap().bytes,
             768 << 20

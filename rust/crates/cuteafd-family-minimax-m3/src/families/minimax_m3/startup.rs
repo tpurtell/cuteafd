@@ -216,7 +216,12 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
         drafter: if options.draft { Some(cuteafd_loader_plan::formats::block_dspark::NativeDsparkLayout::new_with_decode_rows(
             &checkpoint.snapshot.join("dspark"),options.sequences as usize,options.prefill.rows as usize,
             options.prefill.waves as usize,library.sm_count()? as usize,options.prefix.prefix_cache_entries,
-            options.prefix.prefix_cache_mark_mib as u64 * (1 << 20),options.prefix.host_cache_bytes.enabled(),
+            options.prefix.prefix_cache_mark_mib as u64 * (1 << 20),
+            cuteafd_loader_minimax_m3::families::minimax_m3::admission::host_tier_active(
+                cfg, options.kv_layout,
+                options.attention_placement == cuteafd_loader_placement::placement::AttentionPlacement::Heads,
+                physical.len(), host_cache_bytes, options.prefix.prefix_cache_entries as u64, host.0,
+            ),
             decode_cap as usize, options.draft_kv_cache)?) } else { None }, replies,
         head: crate::shared::target_head::TargetHead::configured().blas_head(true),
         decode_graphs: options.decode_graphs, expert_usage: usage_enabled, resident_weight_limit: options.resident_weights }, &samples, options.onboard)?;

@@ -1792,10 +1792,33 @@ mod contract_tests {
         input.total = 1;
         let tiny = input.quotas(&cfg, 1 << 20, 16).unwrap();
         assert_eq!((tiny.prefix_bytes, tiny.prefix_chunk), (0, 0));
-        // 1 GiB host -> 25% cap (256 MiB) < 768 MiB min -> Auto disables cleanly; explicit 256 MiB still refuses.
+        // 1 GiB and 2 GiB hosts -> 25% caps (256/512 MiB) < 768 MiB min -> Auto disables cleanly
+        // and device mark sizing from admitted `prefix_bytes > 0` retains full device-budgeted
+        // marks (matching HOST_CACHE_BYTES=0), not the 2 host-staging slots.
+        let mark_bytes = crate::placement::families::muse_spark::total_mark_bytes(&cfg, 1, crate::families::muse_spark::cache::MuseKvFormats::default());
+        let expected_off_marks = cuteafd_core::prefix::mark_slots_with_host(16, 20, mark_bytes, 2 << 30, false);
+        assert!(expected_off_marks > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+        for small_total in [1u64 << 30, 2u64 << 30] {
+            input.prefix_bytes = None;
+            input.total = small_total;
+            let small = input.quotas(&cfg, 1 << 20, 16).unwrap();
+            assert_eq!((small.prefix_bytes, small.prefix_chunk), (0, 0));
+            let small_marks = cuteafd_core::prefix::mark_slots_with_host(
+                16, 20, mark_bytes, 2 << 30, small.prefix_bytes > 0,
+            );
+            assert_eq!(small_marks, expected_off_marks);
+        }
+        // 3 GiB host -> 25% cap is 768 MiB == min -> Auto enables host tier and uses 2 staging marks.
+        input.prefix_bytes = None;
+        input.total = 3 << 30;
+        let at_min_auto = input.quotas(&cfg, 1 << 20, 16).unwrap();
+        assert_eq!((at_min_auto.prefix_bytes, at_min_auto.prefix_chunk), (min_bytes, chunk));
+        assert_eq!(
+            cuteafd_core::prefix::mark_slots_with_host(16, 20, mark_bytes, 2 << 30, at_min_auto.prefix_bytes > 0),
+            cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS
+        );
+        // Explicit undersized quota still refuses on small hosts.
         input.total = 1 << 30;
-        let small = input.quotas(&cfg, 1 << 20, 16).unwrap();
-        assert_eq!((small.prefix_bytes, small.prefix_chunk), (0, 0));
         input.prefix_bytes = Some(256 << 20);
         assert!(input.quotas(&cfg, 1 << 20, 16).is_err());
     }

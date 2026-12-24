@@ -310,8 +310,17 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     args.planner_media_cache_bytes = bytes as u64;
     // The MoE named mark arena is part of the shared solve even with a
     // pinned KV pool. Use the same runtime mark rule before either solve.
+    let host_total = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()
+        .map_or(u64::MAX, |(total, _)| total);
+    let qwen_host_geom = cuteafd_loader_qwen4::placement::families::qwen4::host::prefix_geometry(
+        &opened.cfg, opened.cfg.layers, args.mtp > 0, args.kv_format,
+    ).ok();
+    let effective_rule = match qwen_host_geom {
+        Some(geom) => prefix.mark_rule_for_host(max_sequences, geom, host_total),
+        None => prefix.mark_rule(max_sequences),
+    };
     if args.pool_tokens == 0 || opened.cfg.architecture == Qwen4Architecture::Moe {
-        args.planner_mark_rule = Some(prefix.mark_rule(max_sequences));
+        args.planner_mark_rule = Some(effective_rule);
     }
     args.planner_host_prefix = Some((prefix.clone(), max_sequences));
     if warm_prefix {
@@ -322,7 +331,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
             return Ok(());
         }
         use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::WarmAdmission, families::qwen4::draft_prefix::WarmMarkRule};
-        let rule = prefix.mark_rule(max_sequences);
+        let rule = effective_rule;
         let warm = args.parsed_drafter.as_ref().context("warm DFlash2 requires a validated drafter")
             .and_then(|parsed| cuteafd_loader_qwen4::families::qwen4::draft_prefix::resolve_warm_admission(parsed, &opened.checkpoint, &cuteafd_loader_io::default_hf_home(),
                 &opened.cfg, args.kv_format, args.draft_kv_cache, WarmMarkRule {
@@ -409,7 +418,7 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
         cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next",
     };
     anyhow::ensure!(args.prefix_partial == Toggle::Off, "{label} restores exact snapshots only (GDN state)");
-    let family = Qwen4Prefix::new(engine, |mark| args.mark_rule(lanes).slots(mark))?;
+    let family = Qwen4Prefix::new(engine, |mark| args.mark_rule_with_host(lanes, engine.host_prefix_config.is_some()).slots(mark))?;
     let host = engine.host_prefix_config.clone().map(|config|
         HostCopyEngine::registered_owned(engine.library, family.snapshot_owners()).map(|copy| (config, copy)))
         .transpose()?;

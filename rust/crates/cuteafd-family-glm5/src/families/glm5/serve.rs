@@ -253,7 +253,16 @@ fn size_prefix_marks(resolved: &mut super::ResolvedEngineArgs, prefix: &PrefixAr
     } else { 0 };
     let mark_bytes = draft + bms.map_or(0, |segment| segment.bytes());
     if mark_bytes == 0 { return Ok(()); }
-    let mut rule = prefix.mark_rule(max_sequences);
+    let host_total = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()
+        .map_or(u64::MAX, |(total, _)| total);
+    let host_geom = cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: 64,
+        page_bytes: 1,
+        mark_bytes: mark_bytes as u64,
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+    };
+    let mut rule = prefix.mark_rule_for_host(max_sequences, host_geom, host_total);
     let attention = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
         .map_err(anyhow::Error::msg)?.unwrap_or(cuteafd_loader_placement::placement::AttentionPlacement::Context);
     rule.host = cuteafd_loader_glm5::families::glm5::host_prefix_enabled(

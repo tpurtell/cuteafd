@@ -206,27 +206,6 @@ pub(super) fn layout(
         }
     };
     let mark_bytes = cache.total_mark_bytes;
-    let mark_slots = opts.prefix_slots.unwrap_or_else(|| {
-        cuteafd_core::prefix::mark_slots_with_host(
-            slots,
-            prefix_entries,
-            mark_bytes,
-            opts.mimo_prefix_mark_bytes,
-            opts.host_cache_bytes != Some(0),
-        )
-    });
-    if opts.host_cache_bytes == Some(0) {
-        memory.notes.push(format!(
-            "Ergo host prefix tier off: retains {mark_slots} exact prefix marks; \
-             {mark_bytes} B/mark across {gpus} GPU(s), device mark budget {} B{}",
-            opts.mimo_prefix_mark_bytes,
-            if opts.prefix_slots.is_some() {
-                " (explicit slot override)"
-            } else {
-                ""
-            }
-        ));
-    }
 
     let manifest_path = opts.workspace_manifest.as_deref().or_else(|| {
         let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
@@ -383,6 +362,48 @@ pub(super) fn layout(
         prefix_entries,
         device_sampling: true,
     };
+    let draft_page_bytes = match draft.as_ref().map(shared::draft::DraftOwners::page_bytes).transpose() {
+        Ok(bytes) => bytes.unwrap_or(0),
+        Err(error) => {
+            return refused(
+                report,
+                format!("Ergo draft page geometry refused: {error:#}"),
+                "Check draft KV cache format.",
+            );
+        }
+    };
+    let host_quota = match host.quotas_for_layout(cfg, context, slots, &cache, draft_page_bytes) {
+        Ok(quota) => quota,
+        Err(error) => {
+            return refused(
+                report,
+                format!("Ergo joint admission refused: {error}"),
+                "Set HOST_CACHE_BYTES to at least the required minimum, or to 0 to turn it off.",
+            );
+        }
+    };
+    let host_active = host_quota.prefix_bytes > 0;
+    let mark_slots = opts.prefix_slots.unwrap_or_else(|| {
+        cuteafd_core::prefix::mark_slots_with_host(
+            slots,
+            prefix_entries,
+            mark_bytes,
+            opts.mimo_prefix_mark_bytes,
+            host_active,
+        )
+    });
+    if !host_active {
+        memory.notes.push(format!(
+            "Ergo host prefix tier off: retains {mark_slots} exact prefix marks; \
+             {mark_bytes} B/mark across {gpus} GPU(s), device mark budget {} B{}",
+            opts.mimo_prefix_mark_bytes,
+            if opts.prefix_slots.is_some() {
+                " (explicit slot override)"
+            } else {
+                ""
+            }
+        ));
+    }
 
     // Ergo's vocabulary head is always its native projection program; the
     // diagnostic FP32 GEMM route (`TARGET_HEAD=exact`) does not exist for it.

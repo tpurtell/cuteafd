@@ -479,15 +479,31 @@ pub(super) fn prefix_cache<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs
     -> Result<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
     let rows = 64;
     let args = args.with_scoring(rows, rows, engine.cfg.vocab_size)?;
-    prefix_cache_with(engine, &args, concurrency, |layout| args.host_config(layout, engine.max_context, concurrency))
+    prefix_cache_with(engine, &args, concurrency, None, |layout| args.host_config(layout, engine.max_context, concurrency))
 }
 
 fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, concurrency: usize,
+    host_active: Option<bool>,
     host_config: impl FnOnce(cuteafd_engine::prefix::FamilyLayout)
         -> Result<Option<cuteafd_hostcache::config::Config>>)
     -> Result<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
     let entries = args.prefix_cache_entries;
-    let family = MimoPrefix::new_with_draft(engine, |mark| args.mark_rule(concurrency).slots(mark),
+    let host_total = if host_active.is_none() {
+        crate::shared::prefix::budget::host_memory().map_or(u64::MAX, |m| m.total)
+    } else { 0 };
+    let family = MimoPrefix::new_with_draft(engine, |mark| {
+        let active = host_active.unwrap_or_else(|| args.host_tier_active(
+            cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: 64,
+                page_bytes: 1,
+                mark_bytes: mark as u64,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+            },
+            host_total,
+        ));
+        args.mark_rule_with_host(concurrency, active).slots(mark)
+    },
         args.prefix_partial == Toggle::On, args.mimo_prefix_draft)?;
     let layout = family.layout();
     // Serving consumes the quota resolved before loading; diagnostics may
@@ -532,7 +548,8 @@ fn schedule(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path::Path
     media: &mut MediaAdmission<super::media::Prompt, super::media::Encoder>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, ready: impl FnOnce()) -> Result<()> {
     let mut owners = super::serving_owners::ServingOwners::new(engine);
-    let (family, cache) = prefix_cache_with(engine, prefix, max_sequences, |_| Ok(host_config))?;
+    let host_active = Some(host_config.is_some());
+    let (family, cache) = prefix_cache_with(engine, prefix, max_sequences, host_active, |_| Ok(host_config))?;
     owners.prefix(family, cache);
     owners.selector(TokenSelector::new(engine.library, select, engine.cfg.vocab_size, engine.decode_rows())?);
     schedule_inner(engine, opened, snapshot, receive, stats, max_sequences, policy, prefix, loop_abort,

@@ -255,17 +255,30 @@ struct Cli {
             assert_eq!((cfg_resolve.bytes, cfg_resolve.chunk_bytes), (expected_min, chunk), "{name}");
             assert_eq!((cfg_for.bytes, cfg_for.chunk_bytes), (expected_min, chunk), "{name}");
 
-            // Auto on a 1 GiB host (25% cap = 256 MiB < min) disables the host tier cleanly in both plan and serve.
+            // Auto on a 1 GiB host (25% cap = 256 MiB < min) disables the host tier cleanly in both plan and serve,
+            // and retains full device-budgeted marks (matching HOST_CACHE_BYTES=0) rather than 2 host-staging slots.
             assert_eq!(geom.resolve(None, 32768, 4, small_memory.total, chunk).unwrap(), 0, "{name}: small-host auto plan");
+            assert!(!geom.host_tier_active(None, small_memory.total, chunk), "{name}: small-host auto active");
             assert!(
                 cli_auto.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(small_memory))?.is_none(),
                 "{name}: small-host auto serve"
             );
+            assert_eq!(
+                cli_auto.prefix.mark_rule_for_host(4, geom, small_memory.total),
+                cli0.prefix.mark_rule(4),
+                "{name}: small-host auto mark rule must match HOST_CACHE_BYTES=0"
+            );
             // Auto on a normal host agrees on a positive usable quota in both plan and serve.
             let auto_plan = geom.resolve(None, 32768, 4, memory.total, chunk).unwrap();
             assert!(auto_plan >= expected_min, "{name}: auto_plan={auto_plan} < {expected_min}");
+            assert!(geom.host_tier_active(None, memory.total, chunk), "{name}: normal-host auto active");
             let auto_serve = cli_auto.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(memory))?.expect("auto enabled");
             assert_eq!(auto_serve.bytes, auto_plan, "{name}: normal-host auto plan vs serve");
+            assert_eq!(
+                cli_auto.prefix.mark_rule_for_host(4, geom, memory.total).host,
+                true,
+                "{name}: normal-host auto mark rule enables host staging"
+            );
         }
 
         // 2. Real family startup-vs-plan parity checks for distinct admission implementations.
@@ -418,11 +431,22 @@ struct Cli {
             assert_eq!(ok_input.quotas(&cfg, 32768, 16)?.prefix_bytes, min);
             let cli_min = Cli::parse_from(["serve", "--host-cache-bytes", &min.to_string()]);
             assert_eq!(cli_min.prefix.resolve_host_config_with(layout, 32768, 16, || Ok(memory))?.unwrap().bytes, min);
-            // Auto on a 1 GiB host disables cleanly in both plan and serve.
+            // Auto on a 1 GiB host disables cleanly in both plan and serve AND retains full device-budgeted mark slots.
             let small_input = HostInput { total: small_memory.total, available: small_memory.available, prefix_bytes: None, ..input };
             let small_admitted = small_input.quotas(&cfg, 32768, 16)?;
             assert_eq!((small_admitted.prefix_bytes, small_admitted.prefix_chunk), (0, 0));
             assert!(cli_auto.prefix.resolve_host_config_with(layout, 32768, 16, || Ok(small_memory))?.is_none());
+            let cli_off = Cli::parse_from(["serve", "--host-cache-bytes", "0"]);
+            let expected_off_slots = cli_off.prefix.mark_rule(16).slots(layout.mark_bytes);
+            assert!(expected_off_slots > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
+            assert_eq!(
+                cli_auto.prefix.mark_rule_for_host(16, geom, small_memory.total).slots(layout.mark_bytes),
+                expected_off_slots
+            );
+            assert_eq!(
+                cli_auto.prefix.mark_rule_with_host(16, small_admitted.prefix_bytes > 0).slots(layout.mark_bytes),
+                expected_off_slots
+            );
         }
 
         // 2e. Qwen4 (`qwen4::host::prefix_quota` vs `PrefixArgs::resolve_host_config_with`).
@@ -447,9 +471,15 @@ struct Cli {
             assert_eq!(host::prefix_quota(geom, Some(min), 32768, 4, memory.total)?.0, min);
             let cli_min = Cli::parse_from(["serve", "--host-cache-bytes", &min.to_string()]);
             assert_eq!(cli_min.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(memory))?.unwrap().bytes, min);
-            // Auto on a 1 GiB host disables cleanly in both plan and serve.
-            assert_eq!(host::prefix_quota(geom, None, 32768, 4, small_memory.total)?, (0, 0));
+            // Auto on a 1 GiB host disables cleanly in both plan and serve AND retains device-budgeted marks.
+            let small_qwen = host::prefix_quota(geom, None, 32768, 4, small_memory.total)?;
+            assert_eq!(small_qwen, (0, 0));
             assert!(cli_auto.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(small_memory))?.is_none());
+            let cli_off = Cli::parse_from(["serve", "--host-cache-bytes", "0"]);
+            assert_eq!(
+                cli_auto.prefix.mark_rule_for_host(4, geom, small_memory.total).slots(layout.mark_bytes),
+                cli_off.prefix.mark_rule(4).slots(layout.mark_bytes)
+            );
         }
 
         Ok(())
