@@ -2302,7 +2302,7 @@ pub fn resolve_decode(
 }
 
 // Keep the draft inside the same auto-decode decision as the target. A
-// missing INT8 draft export must retry both banks together in exact mode.
+// missing INT8 draft export alongside installed target exports is a partial build.
 #[allow(clippy::too_many_arguments)]
 fn resolve_decode_and<T>(
     catalog: &Qwen4Fitq2Catalog,
@@ -2434,55 +2434,8 @@ pub fn verify_program_bank_with_draft(
         spark_reply,
     )?;
 
-    // 3. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_abi == 1`).
-    let core_charges = {
-        ensure!(
-            !catalog.core_codes_present.is_empty()
-                && catalog
-                    .core_codes_present
-                    .iter()
-                    .all(|code| FITQ2_DENSE_CORE_CODES.contains(code)),
-            "Qwen4 MoE FITQ 2.0 dense core program verification requires fq6 or plain8 core \
-             (found codes {:?})",
-            catalog.core_codes_present
-        );
-        let core_projs = catalog.dense_core_projections()?;
-        let owners = topology.layer_owners(None)?;
-        let sms = if rank_sms.is_empty() {
-            vec![188usize; topology.rtx_ranks]
-        } else {
-            rank_sms.to_vec()
-        };
-        CoreCharges::from_package(
-            &catalog.geometry,
-            SplitCore::Trellis(&core_projs),
-            &owners,
-            topology.rtx_ranks,
-            topology.decode_rows,
-            topology.prefill_rows,
-            draft_head_rows,
-            CorePrecision {
-                fitq: resolved_prefill.core,
-                mul1: Policy::Exact,
-                fitq_decode: topology.decode.core,
-            },
-            &sms,
-            &manifest,
-        )
-        .with_context(|| format!("Qwen4 MoE FITQ 2.0 dense core program verification ({})", manifest_path.display()))?
-    };
-    if let Some(head_rows) = draft_head_rows {
-        ensure!(
-            core_charges
-                .draft_head
-                .as_ref()
-                .is_some_and(|head| head.rows == head_rows),
-            "Qwen4 MoE FITQ 2.0 dense core failed to admit trellis draft head scratch for {head_rows} rows"
-        );
-    }
-    let dense_core_programs = core_charges.programs.clone();
-
-    // 4. Verify RTX routed program bank when any layers are onboarded.
+    // 3. Verify RTX routed program bank when any layers are onboarded.
+    let mut int8 = cuteafd_loader_placement::plan::fitq_programs::Int8Programs::default();
     let mut resolved_tile_order = TileOrder::default();
     let layout = |part: &Qwen4Fitq2RankPartition, spark| RoutedLayout {
         geometry: ExpertGeometry::QWEN4_MOE,
@@ -2505,15 +2458,71 @@ pub fn verify_program_bank_with_draft(
             for cap in fitq_decode::ROUTED_CAPACITIES {
                 let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
                 let bytes = match fs::read(&path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(fitq_decode::NoInt8(format!(
-                        "this build has no routed int8 decode program {}, as CUTEAFD_FITQ_A8_DECODE exports them", path.display()))),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        int8.missing(format!("this build has no routed int8 decode program {}", path.display()));
+                        continue;
+                    }
                     read => read.with_context(|| path.display().to_string())?,
                 };
                 let value: Value = serde_json::from_slice(&bytes).with_context(|| path.display().to_string())?;
                 let order = rtx_layout.check_manifest(&value, &path, cap, SlotKernel::A8Decode)?;
                 resolved_tile_order.record(order, &path)?;
+                int8.found();
             }
         }
+    }
+
+    // 4. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_abi == 1`).
+    let core_charges = {
+        ensure!(
+            !catalog.core_codes_present.is_empty()
+                && catalog
+                    .core_codes_present
+                    .iter()
+                    .all(|code| FITQ2_DENSE_CORE_CODES.contains(code)),
+            "Qwen4 MoE FITQ 2.0 dense core program verification requires fq6 or plain8 core \
+             (found codes {:?})",
+            catalog.core_codes_present
+        );
+        let core_projs = catalog.dense_core_projections()?;
+        let owners = topology.layer_owners(None)?;
+        let sms = if rank_sms.is_empty() {
+            vec![188usize; topology.rtx_ranks]
+        } else {
+            rank_sms.to_vec()
+        };
+        CoreCharges::from_package_with_routed(
+            &catalog.geometry,
+            SplitCore::Trellis(&core_projs),
+            &owners,
+            topology.rtx_ranks,
+            topology.decode_rows,
+            topology.prefill_rows,
+            draft_head_rows,
+            CorePrecision {
+                fitq: resolved_prefill.core,
+                mul1: Policy::Exact,
+                fitq_decode: topology.decode.core,
+            },
+            &sms,
+            &manifest,
+            int8,
+        )
+        .with_context(|| format!("Qwen4 MoE FITQ 2.0 dense core program verification ({})", manifest_path.display()))?
+    };
+    if let Some(head_rows) = draft_head_rows {
+        ensure!(
+            core_charges
+                .draft_head
+                .as_ref()
+                .is_some_and(|head| head.rows == head_rows),
+            "Qwen4 MoE FITQ 2.0 dense core failed to admit trellis draft head scratch for {head_rows} rows"
+        );
+    }
+    let dense_core_programs = core_charges.programs.clone();
+
+    if topology.onboard_layers > 0 {
+        let programs = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed);
         // A slot package: every program this launch binds is the kernel its capacity needs.
         if catalog.routed.abi() == Fitq2RoutedAbi::Slots {
             for cap in programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), topology.bound_rows())? {
@@ -5197,8 +5206,33 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             fs::write(&path, original)?;
         }
         verify(&int8)?;
+        let partial = |part: &str, name: &str| -> Result<()> {
+            let err = resolve_decode(&catalog, &topology(1)?, &manifest, part.parse().map_err(anyhow::Error::msg)?,
+                Request::Auto, SparkReplyFormat::Bf16, &[188], None).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains("only some of the INT8 decode programs") && message.contains(name), "{message}");
+            Ok(())
+        };
+        let original = fs::read(&manifest)?;
+        for name in ["no int8 decode program for", "N[512, 512]", super::super::core_admission::A8_JOINED_ACT] {
+            let mut broken: Value = serde_json::from_slice(&original)?;
+            let dense = &mut broken["families"]["dense_trellis_k6"];
+            match name {
+                "no int8 decode program for" => {
+                    let matrix = dense["row_policies"].as_array_mut().unwrap().iter_mut()
+                        .find(|row| row["a8_decode_program"].is_string()).unwrap();
+                    matrix.as_object_mut().unwrap().retain(|key, _| !key.starts_with("a8_decode"));
+                }
+                "N[512, 512]" => dense["a8_decode_stacks"].as_array_mut().unwrap()
+                    .retain(|stack| stack["stack"] != "shared_gate_up"),
+                _ => broken["programs"].as_array_mut().unwrap().retain(|p| p["name"] != name),
+            }
+            fs::write(&manifest, serde_json::to_vec(&broken)?)?;
+            partial("core:auto", name)?;
+            fs::write(&manifest, &original)?;
+        }
         fs::remove_dir_all(package.join("m64-a8-decode"))?;
-        assert!(format!("{:#}", verify(&int8).unwrap_err()).contains("m64-a8-decode"));
+        partial("rtx:auto", "m64-a8-decode")?;
         // Sparks have no routed INT8 decode.
         let sparks = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
         assert!(sparks.clone().with_decode(&catalog, request("int8")?).unwrap_err().to_string().contains("Sparks"));

@@ -8,7 +8,7 @@ use anyhow::anyhow;
 use cuteafd_loader_io::formats::exl3_storage::core_width;
 use cuteafd_loader_placement::formats::fitq2::dense_codes_hint;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
-use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{self, Policy}};
+use cuteafd_loader_placement::plan::{fitq_programs::Int8Programs, fitq_prefill::{self, Policy}};
 
 use super::*;
 
@@ -137,7 +137,8 @@ impl DensePrograms {
         let mut found = BTreeMap::<(ProgramKey, bool), Option<ProjectionScratchLayout>>::new();
         let mut refusals = Vec::new();
         // INT8 decode programs this launch needs: those that were found, and those the build does not list at all.
-        let (mut int8, mut absent) = (0, 0);
+        let mut int8 = Int8Programs::default();
+        let mut absent = 0;
         let mut refused_pairs = BTreeSet::new();
         let mut cards = Vec::new();
         for gpu in 0..gpus {
@@ -155,7 +156,7 @@ impl DensePrograms {
                         };
                         entry.insert(match result {
                             Ok((layout, used)) => {
-                                int8 += usize::from(!decoded && runs.decode.dense());
+                                if !decoded && runs.decode.dense() { int8.found(); }
                                 names.extend(used);
                                 Some(layout)
                             }
@@ -183,7 +184,7 @@ impl DensePrograms {
                 let listed = !matches!(bundle, Ok(None));
                 let error = match bundle {
                     Ok(Some(bundle)) => {
-                        int8 += 1;
+                        int8.found();
                         if refusals.is_empty() {
                             let scratch = scratch.as_mut().context("a pair of matrices without scratch")?;
                             scratch.cover_joined_a8_decode_stack(rows.decode, key.output(), bundle.scratch)?;
@@ -207,11 +208,10 @@ impl DensePrograms {
             let markers = catalog.core.values().chain(catalog.decoded.values()).map(|matrix| matrix.bits);
             match dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers) {
                 Some(hint) => anyhow!("{error}. {hint}"),
-                // Only a build without any of them is a reason for `auto` to take 16 bits. One with a part of them is broken.
-                None if absent == refusals.len() && int8 == 0 => fitq_decode::NoInt8(format!("{error}. A build with hy4f in \
-                    CUTEAFD_FITQ_A8_DECODE has them")).into(),
-                None if absent > 0 && int8 > 0 => anyhow!("{error}. This build has only some of the INT8 decode programs that this launch \
-                    needs. A build with hy4f in CUTEAFD_FITQ_A8_DECODE has all of them; {}=exact decodes at 16 bits", fitq_decode::KEY),
+                None if absent == refusals.len() => {
+                    int8.missing(error.to_string());
+                    int8.decode("hy4f").unwrap_err()
+                }
                 None => error,
             }
         })?;
