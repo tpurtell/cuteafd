@@ -192,9 +192,8 @@ fn a_drafter_on_the_second_gpu_also_pays_for_the_exchange() {
 #[test]
 fn a_drafter_that_does_not_fit_is_refused_by_name() {
     let refused = |edit: &dyn Fn(&mut Value, &mut Value)| format!("{:#}", open(edit, DraftHome::Gpu0).unwrap_err());
-    // GLM-5.3's drafter: the same width and vocabulary, another target, and no name for it.
-    let glm53 = refused(&|config, _| { config.as_object_mut().unwrap().remove("speculators_config"); });
-    assert!(glm53.contains("does not name its target") && glm53.contains(MODEL), "{glm53}");
+    let unnamed = refused(&|config, _| { config.as_object_mut().unwrap().remove("speculators_config"); });
+    assert!(unnamed.contains("does not name its target") && unnamed.contains(MODEL), "{unnamed}");
     for (edit, expected) in [
         (&(|c: &mut Value, _: &mut Value| c["speculators_config"]["verifier"]["architectures"] = json!(["GlmMoeDsaForCausalLM"]))
             as &dyn Fn(&mut Value, &mut Value), "GlmMoeDsaForCausalLM"),
@@ -209,4 +208,27 @@ fn a_drafter_that_does_not_fit_is_refused_by_name() {
         let error = refused(edit);
         assert!(error.contains(expected), "{expected}: {error}");
     }
+}
+
+/// incoai/GLM-5.3-DFlash2 at 425aa615, with its published config. Width, vocabulary and mask token are GLM-5.4's.
+#[test]
+fn the_drafter_of_glm53_is_refused() {
+    let glm53: Value = serde_json::from_str(include_str!("../../../../tests/425aa615-glm53-dflash2-config.json")).unwrap();
+    let (ours, theirs) = (GlmDflashConfig::from_value(&drafter_config()).unwrap(), GlmDflashConfig::from_value(&glm53).unwrap());
+    assert_eq!((ours.hidden, ours.vocab, ours.mask_token), (theirs.hidden, theirs.vocab, theirs.mask_token));
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut config = glm53.clone();
+        edit(&mut config);
+        format!("{:#}", open(|c, _| *c = config, DraftHome::Gpu0).unwrap_err())
+    };
+    let error = refused(&|_| {});
+    assert!(error.contains("a target of 78 layers, and GLM-5.4 runs 106") && error.contains(MODEL), "{error}");
+    // The other checks hold without the layer count: first by the missing name, then by the states of GLM-5.3 in a
+    // config that names GLM-5.4.
+    let error = refused(&|c| { c.as_object_mut().unwrap().remove("num_target_layers"); });
+    assert!(error.contains("does not name its target"), "{error}");
+    let states: Vec<usize> = theirs.taps.iter().map(|layer| layer + 1).collect();
+    let error = refused(&|c| { *c = drafter_config(); c["aux_hidden_state_layer_ids"] = json!(states); });
+    assert!(error.contains("[6, 20, 34, 48, 62, 76]") && error.contains("78 layers without a loop"), "{error}");
+    open(|_, _| {}, DraftHome::Gpu0).unwrap();
 }
