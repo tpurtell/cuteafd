@@ -231,6 +231,21 @@ fn ranges_are_rows_of_the_whole_matrix() {
 }
 
 #[test]
+fn open_rejects_malformed_scale_extents() {
+    let dir = tempfile::tempdir().unwrap();
+    generate_every_form(dir.path(), json!({}), |_| {});
+    let mut manifest = open_package(dir.path(), EVERY_FORM).unwrap();
+    for (name, field, width) in [(EMBEDDING, "scale", 2), (HEAD, "s_row", 4)] {
+        let bytes = manifest.records[name].parts[field].byte_length;
+        for len in [bytes - width, bytes - 1, bytes + 1, bytes + width] {
+            manifest.records.get_mut(name).unwrap().parts.get_mut(field).unwrap().byte_length = len;
+            let err = Bf16Rows::open(dir.path(), &manifest, name).unwrap_err();
+            assert!(err.to_string().contains(&format!("invalid {field} byte length")), "{err}");
+        }
+    }
+}
+
+#[test]
 fn only_the_embedding_and_the_head_are_decoded() {
     let dir = tempfile::tempdir().unwrap();
     generate_every_form(dir.path(), json!({}), |_| {});

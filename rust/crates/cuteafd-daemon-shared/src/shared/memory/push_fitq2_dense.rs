@@ -1047,7 +1047,15 @@ fn real_matrix(head: bool) -> Result<()> {
                 receiver.copy_validation(at - plan.base + bytes as u64, &data)?;
             } else {
                 receiver.check_fragment(at, data.len() as u64)?;
-
+                // Adjacent K runs are legal. Extend each fragment through the
+                // first byte reserved for BF16 expansion to probe the boundary.
+                let (_, start, len, _) = receiver.recipe.matrices[0]
+                    .blocks()
+                    .find(|&(_, start, len, _)| (start..start + len).contains(&(at as usize)))
+                    .context("fragment outside packed matrix")?;
+                let remaining = (start + len) as u64 - at;
+                receiver.check_fragment(at, remaining)?;
+                ensure!(receiver.check_fragment(at, remaining + 1).is_err());
                 device.run(|| {
                     library.copy_h2d(receiver.destination(at as usize, data.len())?, &data)
                 })?;

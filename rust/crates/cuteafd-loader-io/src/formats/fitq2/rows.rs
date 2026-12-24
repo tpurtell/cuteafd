@@ -215,9 +215,15 @@ impl Bf16Rows {
             Ok(bytes)
         };
         let file = open(record)?;
+        let read_scales = |field: &str, width: usize| -> Result<Vec<u8>> {
+            let meta = part(record, field)?;
+            ensure!(rows.checked_mul(width) == Some(usize::try_from(meta.byte_length)?),
+                "{name}: invalid {field} byte length {} for {rows} rows", meta.byte_length);
+            read(&file, &meta)
+        };
         let form = match &record.kind {
             Kind::Int8Row => {
-                let raw = read(&file, &part(record, "scale")?)?;
+                let raw = read_scales("scale", 2)?;
                 let mut scales = Vec::with_capacity(rows);
                 for (row, bytes) in raw.chunks_exact(2).enumerate() {
                     scales.push(int8_scale(name, row, bytes)?);
@@ -225,7 +231,7 @@ impl Bf16Rows {
                 Form::Int8Row { u8: part(record, "u8")?.byte_offset, scales }
             }
             Kind::InputRotated { marker, sign_in } => {
-                let s_row = row_scales(name, 0, &read(&file, &part(record, "s_row")?)?)?;
+                let s_row = row_scales(name, 0, &read_scales("s_row", 4)?)?;
                 let signs = manifest.records.get(sign_in).with_context(|| format!("{name}: missing {sign_in}"))?;
                 let flips = unpack_signs(&read(&open(signs)?, &part(signs, "bits")?)?, cols)?
                     .into_iter().map(|sign| sign < 0).collect();
