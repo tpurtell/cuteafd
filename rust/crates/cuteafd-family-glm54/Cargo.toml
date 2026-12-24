@@ -30,3 +30,4 @@ cuteafd-loader-glm54 = { path = "../cuteafd-loader-glm54", features = ["test-sup
 cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
 tempfile.workspace = true
+tokio.workspace = true

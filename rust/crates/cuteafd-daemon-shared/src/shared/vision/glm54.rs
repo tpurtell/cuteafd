@@ -1,5 +1,6 @@
 //! GLM-5.4 images in the prompt: marker expansion, prefix identities, encoder jobs
-//! and rotary positions, bound together once per request.
+//! and rotary positions.
+use crate::shared::qwen::scheduler::Prompt;
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
@@ -13,18 +14,6 @@ pub struct Glm54Images {
     video: [u32; 3],
     merge: usize,
     hidden: usize,
-}
-
-/// One request's prompt as every later stage sees it.
-#[derive(Debug)]
-pub struct BoundPrompt {
-    /// Native ids with one image token per LM row; the tower's rows replace their embeddings.
-    pub tokens: Vec<u32>,
-    pub keys: MediaKeys,
-    pub media: RequestMedia,
-    pub jobs: Vec<EncodeJob>,
-    /// T, H, W for prompt and generated rows. Rebuilt per request, never stored in a prefix mark.
-    pub rope: RopePositions,
 }
 
 impl Glm54Images {
@@ -41,9 +30,9 @@ impl Glm54Images {
         })
     }
 
-    /// `tokens` is the rendered prompt with one placeholder per image, or a probe's
-    /// already expanded ids.
-    pub fn bind(&self, job: &NativeRequest, tokens: Vec<u32>, max_context: usize) -> Result<BoundPrompt> {
+    /// Expands the images. `tokens` is the rendered prompt with one placeholder per image, or a probe's already
+    /// expanded ids. The returned prompt has one image token per row that the tower replaces.
+    pub fn prepare(&self, job: NativeRequest, tokens: Vec<u32>, max_context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
         ensure!(job.audio.is_empty(), "GLM-5.4 has no audio tower");
         ensure!(!tokens.iter().any(|id| self.video.contains(id)), "video input is not supported");
         let images = job.media.iter().map(|image| image.as_ref().clone()).collect::<Vec<_>>();
@@ -56,18 +45,23 @@ impl Glm54Images {
             let expanded = self.images.expand(&tokens, &images, max_context)?;
             (expanded.tokens, expanded.media)
         };
-        crate::shared::probe::image_echo(job, &spans)?;
-        let grid = |image: &cuteafd_loader_io::media::PreparedImage| [image.grid.t, image.grid.h, image.grid.w];
-        let rotary = spans.iter().zip(&images).map(|(span, image)| ImageSpan {
-            start: span.start, grid: grid(image).map(|extent| extent as usize) }).collect::<Vec<_>>();
-        Ok(BoundPrompt {
-            keys: MediaKeys::new(&tokens, self.images.vocabulary, &spans)?,
-            rope: RopePositions::new(&tokens, &rotary, self.images.placeholder, self.merge)?,
-            jobs: images.iter().map(|image| EncodeJob::image_with_pixels(image.key, grid(image),
-                image.rgb8.clone(), image.pixels, image.tokens, self.hidden)).collect(),
-            media: RequestMedia::new(spans, self.hidden, tokens.len())?,
-            tokens,
-        })
+        crate::shared::probe::image_echo(&job, &spans)?;
+        let keys = MediaKeys::new(&tokens, self.images.vocabulary, &spans)?;
+        let media = RequestMedia::new(spans, self.hidden, tokens.len())?;
+        let jobs = images.iter().map(|image| EncodeJob::image_with_pixels(image.key, [image.grid.t, image.grid.h, image.grid.w],
+            image.rgb8.clone(), image.pixels, image.tokens, self.hidden)).collect();
+        Ok((Prompt { job, tokens, keys }, media, jobs))
+    }
+
+    /// T, H, W for the rows of the prompt and of everything generated after it, from what [`Self::prepare`] returned.
+    /// Computed for every request, also after a prefix hit, and never part of a snapshot.
+    pub fn rope(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<RopePositions> {
+        let spans = media.spans();
+        ensure!(spans.len() == job.media.len() && spans.iter().zip(&job.media).all(|(span, image)| span.key == image.key.into()),
+            "the images of the prompt are not those of the request");
+        let images = spans.iter().zip(&job.media).map(|(span, image)| ImageSpan { start: span.start,
+            grid: [image.grid.t, image.grid.h, image.grid.w].map(|extent| extent as usize) }).collect::<Vec<_>>();
+        Ok(RopePositions::new(tokens, &images, self.images.placeholder, self.merge)?)
     }
 }
 
@@ -84,6 +78,14 @@ mod tests {
     const END: u32 = 154831;
     const VOCABULARY: u32 = 154880;
 
+    struct Bound { tokens: Vec<u32>, keys: MediaKeys, media: RequestMedia, jobs: Vec<EncodeJob>, rope: RopePositions }
+    impl Glm54Images {
+        fn bind(&self, job: NativeRequest, tokens: Vec<u32>, max_context: usize) -> Result<Bound> {
+            let (Prompt { job, tokens, keys }, media, jobs) = self.prepare(job, tokens, max_context)?;
+            let rope = self.rope(&tokens, &job, &media)?;
+            Ok(Bound { tokens, keys, media, jobs, rope })
+        }
+    }
     fn binder(hidden: usize) -> Glm54Images {
         Glm54Images::from_config(&serde_json::json!({
             "image_token_id":IMAGE,"image_start_token_id":BEGIN,"image_end_token_id":END,
@@ -116,8 +118,8 @@ mod tests {
         let binder = binder(6144);
         // Image first, two next to each other, image last; no text around them.
         let tokens = vec![BEGIN, IMAGE, END, BEGIN, IMAGE, END, 7, BEGIN, IMAGE, END];
-        let job = request(vec![picture(1, 4, 6), picture(2, 5, 4), picture(3, 4, 4)]);
-        let bound = binder.bind(&job, tokens.clone(), 4096).unwrap();
+        let job = || request(vec![picture(1, 4, 6), picture(2, 5, 4), picture(3, 4, 4)]);
+        let bound = binder.bind(job(), tokens.clone(), 4096).unwrap();
         assert_eq!(bound.tokens.len(), 10 - 3 + 24 + 20 + 16);
         assert_eq!(bound.media.spans().iter().map(|s| (s.start, s.len)).collect::<Vec<_>>(), [(1, 24), (27, 20), (50, 16)]);
         for span in bound.media.spans() {
@@ -138,14 +140,27 @@ mod tests {
             ([&tokens[..], &[BEGIN, IMAGE, END]].concat(), 4096),   // four placeholders, three images
             (vec![7], 4096),                                        // images without a placeholder
         ] {
-            assert!(binder.bind(&job, wrong, limit).is_err());
+            assert!(binder.bind(job(), wrong, limit).is_err());
+        }
+    }
+
+    #[test]
+    fn positions_need_the_images_of_their_prompt() {
+        let binder = binder(6144);
+        let tokens = vec![BEGIN, IMAGE, END, BEGIN, IMAGE, END];
+        // As many rows in both, so that only the identity tells them apart.
+        let (wide, tall) = (picture(1, 3, 8), picture(2, 6, 4));
+        let (prompt, media, _) = binder.prepare(request(vec![wide.clone(), tall.clone()]), tokens, 4096).unwrap();
+        assert!(binder.rope(&prompt.tokens, &prompt.job, &media).is_ok());
+        for others in [vec![tall.clone(), wide.clone()], vec![wide.clone()], vec![wide.clone(), tall, wide], vec![]] {
+            assert!(binder.rope(&prompt.tokens, &request(others), &media).is_err());
         }
     }
 
     #[test]
     fn text_alone_keeps_one_dimensional_positions_and_native_keys() {
         let tokens: Vec<u32> = (100..400).collect();
-        let bound = binder(6144).bind(&request(vec![]), tokens.clone(), 4096).unwrap();
+        let bound = binder(6144).bind(request(vec![]), tokens.clone(), 4096).unwrap();
         assert_eq!((bound.keys.tokens(), &bound.tokens), (&tokens[..], &tokens));
         assert!(bound.jobs.is_empty() && bound.media.spans().is_empty());
         for row in [0, 1, 299, 300, 1_000_000] { assert_eq!(bound.rope.at(row).unwrap(), [row as i32; 3]); }
@@ -155,7 +170,7 @@ mod tests {
     fn prefix_keys_tell_images_apart_by_pixels_and_by_shape() {
         let binder = binder(6144);
         let tokens = vec![9, BEGIN, IMAGE, END, 8];
-        let bind = |image| binder.bind(&request(vec![image]), tokens.clone(), 4096).unwrap();
+        let bind = |image| binder.bind(request(vec![image]), tokens.clone(), 4096).unwrap();
         let base = bind(picture(1, 4, 6));
         assert_eq!(bind(picture(1, 4, 6)).keys.tokens(), base.keys.tokens());
         for other in [bind(picture(2, 4, 6)), bind(picture(1, 6, 4)), bind(picture(1, 3, 8))] {
@@ -187,7 +202,7 @@ mod tests {
         tokens.extend([BEGIN, IMAGE, END]);
         tokens.extend([4; 900]);
         let image = picture(9, 80, 100);
-        let mut bound = binder(HIDDEN).bind(&request(vec![image.clone()]), tokens, 1 << 20).unwrap();
+        let mut bound = binder(HIDDEN).bind(request(vec![image.clone()]), tokens, 1 << 20).unwrap();
         let (len, rows) = (bound.tokens.len(), 8000);
         assert_eq!(len, 700 + 2 + rows + 900);
         let features: Vec<u8> = (0..rows * HIDDEN).flat_map(|v| (v as u16).to_le_bytes()).collect();
@@ -232,7 +247,7 @@ mod tests {
             vec![154832, BEGIN, IMAGE, END, 154833],
             vec![1, 154855, BEGIN, IMAGE, END],
         ] {
-            let error = binder.bind(&job(), tokens, 4096).unwrap_err().to_string();
+            let error = binder.bind(job(), tokens, 4096).unwrap_err().to_string();
             assert!(error.contains("video input is not supported"), "{error}");
         }
     }
