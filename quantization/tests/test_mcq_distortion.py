@@ -73,9 +73,9 @@ def test_a_table_from_another_encoder_is_refused(tmp_path, monkeypatch):
     path.write_text(distortion.TABLE.read_text())
     assert distortion.load(path) == distortion.load()
     monkeypatch.setattr(fork, "pin", lambda: dict(revision="f" * 40, source_tree_sha256="0" * 64))
-    with pytest.raises(ValueError, match=r"measured with GPTQModel bc982122\w+ at beam 1024, but this checkout "
-                                         r"encodes with GPTQModel f{40} at beam 1024: re-measure it with "
-                                         r"python3 -m mcq.distortion"):
+    with pytest.raises(ValueError, match=rf"measured with GPTQModel {DOCUMENT['fork_revision']} at beam 1024, "
+                                         r"but this checkout encodes with GPTQModel f{40} at beam 1024: "
+                                         r"re-measure it with python3 -m mcq.distortion"):
         distortion.load(path)
     with pytest.raises(ValueError, match="re-measure"):
         allocate.distortion(2)
