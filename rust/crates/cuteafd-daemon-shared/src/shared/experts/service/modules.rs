@@ -716,6 +716,7 @@ mod tests {
             native_spark_roles: crate::shared::experts::service::NativeSparkRoles::Mxfp4,
             bf16_ingress: false,
             ergo_replies: None,
+            fitq_slot_class: None,
             encoder: None,
             audio_encoder: None,
         };
@@ -961,6 +962,7 @@ mod tests {
             native_spark_roles: crate::shared::experts::service::NativeSparkRoles::None,
             bf16_ingress: false,
             ergo_replies: None,
+            fitq_slot_class: None,
             encoder: None,
             audio_encoder: None,
         };

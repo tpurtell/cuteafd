@@ -1,4 +1,4 @@
-use super::super::fixture::{install, package_with_source, with_own_tables, write_with, Installed};
+use super::super::fixture::{install, package_with_source, with_own_tables, write_programs, write_with, Installed};
 use super::*;
 use crate::families::hy4_flash::admission::{self, Coordinator, Experts, FactsRequest};
 use crate::families::hy4_flash::fitq2::routed::package_name;
@@ -96,6 +96,44 @@ fn every_layout_has_a_plan_that_starts() -> Result<()> {
         if layout[0] == 1 && layout[1] > 0 {
             assert!(workspace[0][2] < workspace[1][2], "{layout:?} Spark workspace should shrink under auto INT8: {workspace:?}");
         }
+    }
+    Ok(())
+}
+
+/// A build with class X alone runs a package that needs less, and the plan names the programs it takes.
+#[test]
+fn the_plan_names_the_wider_class_it_takes() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotPrograms};
+    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+    let dir = tempfile::tempdir()?;
+    let low = install(dir.path(), |name| {
+        let (_, tail) = name.split_once(".mlp.experts.")?;
+        Some(["fq3", "fq4", "fq4p5"][tail.split('.').next()?.parse::<usize>().ok()? % 3])
+    });
+    let needed = Catalog::open(&low.view)?.routed_programs()?;
+    let wider = Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::X, c6_decode: false });
+    assert_eq!(needed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode: false }));
+    let exl3 = low.programs.with_file_name("exl3");
+    for (installed, noted) in [(needed, false), (wider, true)] {
+        if noted {
+            let build = tempfile::tempdir_in(dir.path())?;
+            write_programs(build.path(), wider, &[1], &[2]);
+            std::fs::remove_dir_all(exl3.join(package_name(needed)))?;
+            std::fs::rename(build.path().join("exl3").join(package_name(wider)), exl3.join(package_name(wider)))?;
+        }
+        let report = PlanInput::open_view_with_families(&low.view, crate::FAMILIES)?.plan(&options([1, 2], |_, options| {
+            options.workspace_manifest = Some(low.programs.clone());
+            options.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
+        }))?;
+        assert!(report.fits && report.executable(), "{:?}", report.hints);
+        let name = package_name(installed);
+        assert_eq!(report.experts.as_ref().unwrap().package, name.replacen("exl3-hy4f-", "hy4f:exl3-", 1));
+        let notes = &report.memory_layout.as_ref().unwrap().notes;
+        assert_eq!(notes.iter().any(|note| note.contains("of a wider class run it")), noted, "{notes:?}");
+        // The launcher asks the Sparks for the same package.
+        let options = DeploymentOptions { rtx_gpus: 1, speculator: "dfly2".into(), ..Default::default() };
+        let deployment = DeploymentSpec::from_report(&report, &options)?;
+        assert_eq!(deployment.artifact_requirements.spark_packages.into_keys().collect::<Vec<_>>(), [format!("exl3/{name}")]);
     }
     Ok(())
 }
