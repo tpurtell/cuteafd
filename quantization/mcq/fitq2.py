@@ -811,20 +811,26 @@ def addendum(*, source, weights, provenance, family=None, reply_ref=None):
     return (canonical(document) + "\n").encode()
 
 
+def extend_addendum(document, **entries):
+    """``cuteafd.json`` with further entries, everything else as it is."""
+    if document.get("schema") != ADDENDUM_SCHEMA:
+        raise ValueError(f"the package has no {ADDENDUM_SCHEMA} addendum")
+    return (canonical({**document, **entries}) + "\n").encode()
+
+
 def attach_reply_ref(package, entry, sidecar):
     """Add a reply-reference sidecar to a finished FITQ 2.0 package: the file beside the base (in no index), the entry
     in ``cuteafd.json``. The base, its manifest and its signature do not change. The entry must bind to the package's
     source; the sidecar's header must match the entry (schema metadata, tensor geometry). No byte is hashed."""
     from . import fitq2_verify
+    from .mc_package import mc_manifest
     package = Path(package)
     document = json.loads((package / ADDENDUM).read_text())
-    if document.get("schema") != ADDENDUM_SCHEMA:
-        raise ValueError(f"{package} has no {ADDENDUM_SCHEMA} addendum")
+    data = extend_addendum(document, reply_ref=entry)
+    mc_manifest.validate_reply_ref(entry, document["source"])
     check = fitq2_verify.Check()
     fitq2_verify._reply_ref_header(check, Path(sidecar), entry)
     check.done("reply_ref sidecar")
-    data = addendum(source=document["source"], weights=document["base"]["weights_sha256"],
-                    provenance=document["provenance"], family=document.get("family"), reply_ref=entry)
     _write(package / entry["file"], Path(sidecar).read_bytes())
     _write(package / ADDENDUM, data)
     fsync_directory(package)

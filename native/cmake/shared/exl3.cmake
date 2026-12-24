@@ -265,13 +265,15 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
   endif()
-  # The routed INT8 decode kernel has no fq5 or fq5p5 form. Slot packages have it for Qwen4 MoE and GLM Flash
-  # (NemoChonk's wait on paired 2x RTX whole-step measurements). hy4f names its dense core only. The Sparks have it for
-  # glm (GLM-5.4) alone, whose experts decode in no other way; the other families' wait on #1105.
-  if((CUTEAFD_EXL3_GEOMETRY STREQUAL "glm" OR (CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE
-         AND NOT CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f" AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator"))
-     AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)"
-     AND (CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|glm)$" OR tier_count EQUAL 2))
+  # The paired routed INT8 decode kernel has no fq5 or fq5p5 form; the slot kernel has one in class X (#1193). Slot
+  # packages of NemoChonk wait on paired 2x RTX whole-step measurements, and pairs of Hy4-flash have no engine path.
+  # The Sparks have it for glm (GLM-5.4) alone, whose experts decode in no other way; the other families' wait on #1105.
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
+     AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "glm"
+          OR (CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
+              AND ((tier_count GREATER 2 AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|hy4f)$")
+                   OR (tier_count EQUAL 2 AND NOT CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f"
+                       AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)")))))
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-a8-decode)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-a8-decode")
   endif()

@@ -753,6 +753,7 @@ impl<'a> LoadingArena<'a> {
 }
 
 impl<'a> DeliveredArena<'a> {
+    pub(super) fn footprint(&self) -> &ExpectedCoverage { &self.expected }
     pub fn device(&self) -> Device<'a> { self.allocation.device }
     pub fn buffer(&self, range: Range<usize>) -> Result<CuteafdDeviceBuffer> {
         slice(self.allocation.buffer, range)
@@ -832,7 +833,14 @@ impl<'a> DeliveredArena<'a> {
     }
 }
 
-impl ReadyArena<'_> {
+impl<'a> ReadyArena<'a> {
+    /// Reuse the verified named backing for the same execution views as a mount.
+    pub(crate) fn into_weights(self, tag: ArenaTag<arena_class::Immutable>) -> Result<DeviceWeightArena<'a>> {
+        let layout = self.layout.weights.context("push arena has no named weights")?;
+        ensure!(self.allocation.tag() == Some(tag.tag()), "push weight arena tag mismatch");
+        Ok(DeviceArena { layout, allocation: std::rc::Rc::new(self.allocation), tag })
+    }
+
     pub fn device(&self) -> Device<'_> { self.allocation.device }
     pub fn allocation_buffer(&self) -> CuteafdDeviceBuffer { self.allocation.buffer }
 

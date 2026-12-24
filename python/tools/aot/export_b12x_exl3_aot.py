@@ -28,7 +28,7 @@ from _fitq_aot import (
     FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_TARGETS, FITQ_CLAMPED_PAIR_A8_GEOMETRIES,
     FITQ_K4_PAIR, FITQ_Q_BITS,
     FITQ_Q_CODES,
-    FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_CLASSES, fitq_slot_arguments,
+    FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_CLASSES, fitq_slot_arguments, fitq_slot_bits,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -152,7 +152,7 @@ def write_bridge(output: Path, manifest: dict) -> None:
     slots = manifest.get('fitq2_slots')
     if slots is None and len(manifest['bits']) != 2:
         raise ValueError('EXL3 export requires two decoder tiers')
-    if slots is not None and (manifest['bits'] != list(FITQ_SLOT_CLASSES.get(slots['slot_class'], ()))
+    if slots is not None and (not fitq_slot_bits(slots['path'], slots['slot_class'], manifest['bits'])
                               or slots['tile_order'] not in FITQ2_SLOT_TILE_ORDERS
                               or manifest.get('native_info_version') != 4):
         raise ValueError('a FITQ 2.0 slot export declares its class menu as bits, a known class and tile order, '
@@ -1077,7 +1077,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
                  topk: int = 6, hidden: int = 5120, output_dtype: str = "fp32", activation: str = "silu",
                  swiglu_limit: float | None = None, tile_order: str = "input_major",
                  tile: tuple[int, ...] | None = None, slot_kernel: str | None = None,
-                 ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False) -> dict:
+                 ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False,
+                 package_class: str | None = None) -> dict:
     """Export one FITQ 2.0 slot-class program (#1053) of one routed path, for layers of 1..4 runtime codes of the
     class menu, over ``total_experts = experts`` descriptor and rotation strides, with its top-k sum and native route
     preparation (native info version 4).
@@ -1094,6 +1095,10 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     if output_dtype not in ("bf16", "fp32"):
         raise ValueError("EXL3 output must be bf16 or fp32")
     prefill, a8 = path.endswith("_prefill"), path.startswith("a8_")
+    # The class of the package that holds the program, whose menu every export of it records as `bits`.
+    bits = FITQ_SLOT_CLASSES.get(package_class or slot_class, ())
+    if not fitq_slot_bits(path, slot_class, bits):
+        raise ValueError(f"FITQ 2.0 slot packages of class {package_class} hold no {path} program of class {slot_class}")
     if path == "a8_decode" and slot_class not in FITQ_SLOT_A8_DECODE_CLASSES:
         raise ValueError(f"FITQ 2.0 slot class {slot_class} has no INT8 decode program")
     # As the paired INT8 decode (#1057).
@@ -1169,7 +1174,7 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         "physical_sms": props.multi_processor_count,
         "hidden": hidden, "intermediate": intermediate, "experts": experts, "top_k": topk,
         "capacity": capacity, "decode_capacity": not prefill, "output_dtype": output_dtype,
-        "bits": list(FITQ_SLOT_CLASSES[slot_class]),
+        "bits": list(bits),
         "swiglu_limit": swiglu_limit, "direct": False, "route_slots": route_slots, "route_blocks": route_blocks,
         "tile": list(force_tile), "blocks_per_sm": launch.blocks_per_sm,
         "shared_memory_bytes": launch.shared_memory_bytes, "buffers": layouts, "objects": objects,

@@ -112,6 +112,22 @@ pub fn bank_ships_a8(prefill: Request, dirs: impl Iterator<Item = PathBuf>, capa
     programs.prefill()
 }
 
+/// The INT8 decode programs of these capacities ([`fitq_decode::ROUTED_CAPACITIES`]) in the cards' layout.
+pub fn bank_a8_decode(layout_root: &Path, capacities: &[u32]) -> Result<Int8Programs> {
+    let mut programs = Int8Programs::default();
+    let mut missing = Vec::new();
+    for capacity in capacities {
+        let path = layout_root.join(format!("m{capacity}-a8-decode/v41_exl3.json"));
+        if path.try_exists().with_context(|| path.display().to_string())? {
+            programs.found();
+        } else {
+            missing.push(path.display().to_string());
+        }
+    }
+    if !missing.is_empty() { programs.missing(format!("no INT8 decode program for the experts: {}", missing.join(", "))); }
+    Ok(programs)
+}
+
 /// The manifests an executor of `capacities` binds from one installed rank layout.
 pub fn load_installed_manifests(
     layout_root: &Path,

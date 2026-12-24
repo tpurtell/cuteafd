@@ -66,6 +66,8 @@ docker_args=(
   -v "$hf_home:$hf_home:ro"
   -v "$hf_home:/root/.cache/huggingface:ro"
   -e HF_HOME="$hf_home"
+  # The NVIDIA base image otherwise enables TF32 in fresh PyTorch processes.
+  -e TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
   -e "CUTEAFD_EXPORT_IMAGE_ID=$(docker image inspect "$image" --format '{{.Id}}')"
 )
 # The host hub is usually a symlink into the shared store; mount its target too,
@@ -179,17 +181,18 @@ if [[ -n "${CUTEAFD_DEV_BASELINE_SOURCE:-}" ]]; then
     docker_args+=(-v "$baseline_git:$baseline_git:ro")
   fi
 fi
-# Memory cap for the whole container (e.g. 16g), so a test on a shared Spark's
-# unified memory cannot crowd out the host's services; swap is capped equally.
+# Memory cap for the whole container (e.g. 16g), so a test on a shared host or
+# Spark cannot crowd out services; swap is capped equally. Outside peerswarm job
+# run, unset CUTEAFD_DEV_MEMORY defaults to CUTEAFD_CONTAINER_MEMORY_DEFAULT (#1259).
 if [[ "$placement_export" == 1 ]]; then
   docker_args+=(
     -e "PEERSWARM_PLACEMENT_ADMISSION=$placement_receipt"
     -e CUDA_VISIBLE_DEVICES= -e NVIDIA_VISIBLE_DEVICES=void)
 elif [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   dev_memory_cap="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
-elif [[ -n "${CUTEAFD_DEV_MEMORY:-}" ]]; then
-  [[ "$CUTEAFD_DEV_MEMORY" =~ ^[0-9]+[kmg]?$ ]] || { echo "CUTEAFD_DEV_MEMORY must be a docker size such as 16g: $CUTEAFD_DEV_MEMORY" >&2; exit 2; }
-  docker_args+=(--memory "$CUTEAFD_DEV_MEMORY" --memory-swap "$CUTEAFD_DEV_MEMORY")
+else
+  dev_memory_cap="$(cuteafd_unmanaged_container_memory "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
+  docker_args+=(--memory "$dev_memory_cap" --memory-swap "$dev_memory_cap")
 fi
 # Name the container so a lease holder (build-resource.py --container) can stop
 # it by name before releasing the hardware mutex it runs under.

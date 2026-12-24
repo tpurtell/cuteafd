@@ -38,22 +38,23 @@ pub fn tower_shapes() -> Vec<(String, Vec<usize>)> { VisionContract::from_config
 
 fn json_file(path: &Path) -> Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() }
 
-/// Store every part of the last shard under its record's name, as a plain safetensors file does.
-fn name_tower_parts(dir: &Path) {
+/// Store the parts of `shard`'s records that `named` accepts under the record's name, as a plain safetensors file does.
+fn name_parts(dir: &Path, shard: usize, named: impl Fn(&str) -> bool) {
+    let shard_file = format!("model-0000{}-of-00003.safetensors", shard + 1);
     let (mut manifest, mut index) = (json_file(&dir.join("fitq_manifest.json")), json_file(&dir.join("model.safetensors.index.json")));
-    let path = dir.join(TOWER_SHARD);
+    let path = dir.join(&shard_file);
     let raw = std::fs::read(&path).unwrap();
     let length = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
     let mut header: Value = serde_json::from_slice(&raw[8..8 + length]).unwrap();
     let header = header.as_object_mut().unwrap();
-    for (name, record) in manifest["tensors"].as_object_mut().unwrap().iter_mut().filter(|(name, _)| name.starts_with("vit.")) {
+    for (name, record) in manifest["tensors"].as_object_mut().unwrap().iter_mut().filter(|(name, _)| named(name)) {
         let part = record["parts"]["data"].as_str().unwrap().to_owned();
         record["parts"]["data"] = json!(name);
         header.insert(name.clone(), header[&part].clone());
         header.remove(&part);
         let weights = index["weight_map"].as_object_mut().unwrap();
         weights.remove(&part);
-        weights.insert(name.clone(), json!(TOWER_SHARD));
+        weights.insert(name.clone(), json!(shard_file));
     }
     header.remove("__fitq_shard_pad");
     let end = header.iter().filter(|(name, _)| *name != "__metadata__")
@@ -71,7 +72,7 @@ fn name_tower_parts(dir: &Path) {
     file.write_all(&(text.len() as u64).to_le_bytes()).unwrap();
     file.write_all(&text).unwrap();
     file.set_len(bytes).unwrap();
-    let shard = &mut manifest["meta"]["shards"][2];
+    let shard = &mut manifest["meta"]["shards"][shard];
     (shard["bytes"], shard["data_offset"]) = (json!(bytes), json!(offset));
     std::fs::write(dir.join("fitq_manifest.json"), manifest.to_string()).unwrap();
     std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
@@ -100,7 +101,8 @@ pub fn package(dir: &Path, vit: Vit) {
         Vit::Plain => (vec![], vec![]),
     };
     generate_sparse_checkpoint(dir, 3, 42, None, &signs, &linears, &exacts);
-    if vit == Vit::Plain { name_tower_parts(dir); }
+    name_parts(dir, 0, lookup_table);
+    if vit == Vit::Plain { name_parts(dir, 2, |name| name.starts_with("vit.")); }
     let mut full = config();
     full["quantization_config"] = json_file(&dir.join("config.json"))["quantization_config"].clone();
     std::fs::write(dir.join("config.json"), full.to_string()).unwrap();
@@ -112,11 +114,53 @@ pub fn package(dir: &Path, vit: Vit) {
         std::io::Seek::seek(&mut shard, std::io::SeekFrom::Start(part.byte_offset)).unwrap();
         shard.write_all(&ids).unwrap();
     }
+    for (index, name) in tables.iter().enumerate() { write_own_rows(dir, name, ROWS[index], |row| row); }
+    encoded_from(dir, "synthetic/hy4-flash", &"a".repeat(40));
+}
+
+/// Name the original checkpoint of a package; [`package`] names the one [`source`] declares.
+pub fn encoded_from(dir: &Path, repo: &str, revision: &str) {
+    let weights = json_file(&dir.join("fitq_manifest.json"))["meta"]["weights_sha256"].clone();
+    std::fs::write(dir.join("cuteafd.json"), json!({"schema": "cuteafd-fitq-v1", "base": {"weights_sha256": weights},
+        "source": {"repo": repo, "revision": revision}}).to_string()).unwrap();
+}
+
+/// Fill the BF16 table `name` so that row `r` encodes to the scale that `source` writes for row `like(r)`.
+pub fn write_own_rows(dir: &Path, name: &str, rows: usize, like: impl Fn(usize) -> usize) {
+    let view = select(dir);
+    let record = &view.fitq2().unwrap().records[name];
+    let mut bytes = vec![0u8; rows * 192];
+    for (row, out) in bytes.chunks_exact_mut(192).enumerate() {
+        let peak = 448.0 * (0.5 + (like(row) % 17) as f32 * 0.125);
+        let at = row % 96 * 2;
+        out[at..at + 2].copy_from_slice(&((-peak).to_bits() >> 16).to_le_bytes()[..2]);
+    }
+    let shard = File::options().write(true).open(dir.join(&record.shard)).unwrap();
+    shard.write_all_at(&bytes, record.parts.values().next().unwrap().byte_offset).unwrap();
 }
 
 pub fn source(dir: &Path, tower: &[(String, Vec<usize>)]) -> Vec<Vec<u8>> {
     std::fs::create_dir_all(dir).unwrap();
     write_hy4_fp8_engram_source(dir, &config(), 2, tower).unwrap().1
+}
+
+/// Give `package` FP8 tables of its own: those of `source`.
+pub fn own_tables(package: &Path, source: &Path) {
+    let mc = json_file(&source.join("cuteafd-mc.json"));
+    for part in mc["engram_fp8"]["layers"].as_array().unwrap().iter().flat_map(|layer| layer["parts"].as_array().unwrap()) {
+        let file = part["file"].as_str().unwrap();
+        std::fs::copy(source.join(file), package.join(file)).unwrap();
+    }
+    edit_addendum(package, |addendum| {
+        addendum["engram_fp8"] = mc["engram_fp8"].clone();
+        addendum["engram_fp8"]["source"] = mc["source"].clone();
+    });
+}
+
+pub fn edit_addendum(package: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut addendum = json_file(&package.join("cuteafd.json"));
+    edit(&mut addendum);
+    std::fs::write(package.join("cuteafd.json"), addendum.to_string()).unwrap();
 }
 
 pub fn select(dir: &Path) -> CheckpointView { CheckpointView::select(dir, CoreView::Original).unwrap() }

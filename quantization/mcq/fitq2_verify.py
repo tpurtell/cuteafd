@@ -466,7 +466,7 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
                   bytes=sum(row["bytes"] for row in shards), groups=sorted({row["group"] for row in shards}),
                   codes=sorted({r.get("code", "plain8") for r in tensors.values()
                                 if r["kind"] in ("packed", "plain8")}))
-    report["addendum"] = _addendum(check, output, weights, weight_map)
+    report["addendum"] = _addendum(check, output, weights, weight_map, meta["tensor_sha256"])
     check.done(fitq2.ADDENDUM)
     if name is not None:
         try:
@@ -484,12 +484,12 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
     return report
 
 
-def _addendum(check, output, weights, weight_map):
+def _addendum(check, output, weights, weight_map, digests):
     path = output / fitq2.ADDENDUM
     if not check(path.is_file(), "cuteafd.json is missing"):
         return {}
     document = _document(path)
-    allowed = {"schema", "required_features", "source", "base", "provenance", "family", "reply_ref"}
+    allowed = {"schema", "required_features", "source", "base", "provenance", "family", "reply_ref", "engram_fp8"}
     check(set(document) <= allowed and {"schema", "source", "base", "provenance"} <= set(document),
           f"cuteafd.json keys {sorted(document)}")
     check(document.get("schema") == fitq2.ADDENDUM_SCHEMA, "cuteafd.json schema")
@@ -512,7 +512,44 @@ def _addendum(check, output, weights, weight_map):
                                                                    for n in weight_map),
               "the reply_ref sidecar is listed in the index")
         reply = _reply_ref_header(check, output / entry["file"], entry)
-    return dict(source=source, family=document.get("family"), reply_ref=reply)
+    engram = document.get("engram_fp8")
+    if engram is not None:
+        engram = engram_fp8(check, output, engram, source, digests, weight_map)
+    return dict(source=source, family=document.get("family"), reply_ref=reply, engram_fp8=engram)
+
+
+def engram_fp8(check, directory, entry, source, digests, weight_map):
+    """FP8 Engram tables beside the package's BF16 ones, against their ``cuteafd.json`` entry: made from the package's
+    source and from its own tables (``tensor_sha256``), in no index, every file in ``directory`` with the declared
+    tensor and extent. No byte is hashed."""
+    from .mc_package import mc_manifest
+    if not check(isinstance(entry, dict) and entry.get("source") == source,
+                 f"engram_fp8 was not made from the package's source {source}"):
+        return None
+    try:
+        mc_manifest.validate_engram_fp8({key: value for key, value in entry.items() if key != "source"})
+    except ValueError as error:
+        check(False, f"engram_fp8: {error}")
+        return None
+    parts = 0
+    for layer in entry["layers"]:
+        check(digests.get(layer["tensor"]) == layer["sha256"],
+              f"engram_fp8 was made from another {layer['tensor']} than the package's")
+        row = 0
+        for part in layer["parts"]:
+            path = directory / part["file"]
+            check(part["file"] not in weight_map.values() and part["tensor"] not in weight_map,
+                  f"{part['file']} is listed in the index")
+            if not check(path.is_file(), f"{part['file']} is missing"):
+                continue
+            header, _, data_offset, size = read_header(path)
+            check(header.pop("__metadata__", None) == dict(engram_layout=entry["layout"], row_start=str(row)),
+                  f"{part['file']} layout or first row")
+            check({name: (value["dtype"], value["shape"]) for name, value in header.items()}
+                  == {part["tensor"]: ("U8", [part["rows"], entry["row_bytes"]])}, f"{part['file']} tensors")
+            extents(check, part["file"], header, size - data_offset)
+            row, parts = row + part["rows"], parts + 1
+    return dict(layers=len(entry["layers"]), parts=parts)
 
 
 def _reply_ref_header(check, path, entry):

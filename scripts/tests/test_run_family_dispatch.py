@@ -1216,6 +1216,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           checkpoint_source: Path | None = None,
                           execute_workers: bool = False,
                           native_fixture: Path | None = None,
+                          addendum: dict | None = None,
                           stage_qwen4_dflash2: bool = True,
                           launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
@@ -1259,6 +1260,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         (repo / "scripts" / "build" / "verify-sparkinfer-source.py").write_text("print('test-pin')\n")
     hf = tmp_path / "hf"
     _snapshot(hf, model, family_config, "a" * 40 if native_v41 else "abc")
+    if addendum is not None:
+        (hf / "hub" / f"models--{model.replace('/', '--')}" / "snapshots" / "abc" / "cuteafd.json").write_text(json.dumps(addendum))
     if family_config.get("model_type") == "mimo_v2":
         (hf / "hub" / f"models--{model.replace('/', '--')}" / "snapshots/abc/dflash").mkdir(exist_ok=True)
 
@@ -3169,16 +3172,17 @@ def _qwen4_fitq2_launch(tmp_path, keys, planned):
 
 @pytest.mark.parametrize("asked", ["", "EXL3_DECODE=auto\n"])
 @pytest.mark.parametrize("planned,why", [("int8", "auto: int8, which this launch and its programs can run"),
-                                         ("exact", "auto: 16 bits, because this launch has experts on Sparks")])
+                                         ("exact", "auto: 16 bits, because this launch has experts on Sparks"),
+                                         ("core:int8,rtx:exact", "auto: 16 bits for the experts, because this launch has experts on Sparks")])
 def test_the_server_decodes_with_what_the_plan_made_of_auto(tmp_path, asked, planned, why):
     result, plans, served = _qwen4_fitq2_launch(tmp_path, asked, f"{planned}|{why}")
     assert all("--exl3-decode" not in plan for plan in plans), "the plan's own default is auto"
     assert served == [f"CUTEAFD_EXL3_DECODE={planned}"]
     assert f"EXL3_DECODE=auto -> {planned} ({why})" in result.stderr
-    # The server's own log gives the reason for 16 bits, and there is none for int8.
+    # The server's own log gives the reason for 16 bits, also of one part, and there is none for int8.
     serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
-    assert ("CUTEAFD_EXL3_DECODE_WHY=this launch has experts on Sparks" in serve.replace("\\", "")) == (planned == "exact"), serve
-    assert ("CUTEAFD_EXL3_DECODE_WHY" in serve) == (planned == "exact"), serve
+    assert ("CUTEAFD_EXL3_DECODE_WHY=this launch has experts on Sparks" in serve.replace("\\", "")) == (planned != "int8"), serve
+    assert ("CUTEAFD_EXL3_DECODE_WHY" in serve) == (planned != "int8"), serve
 
 
 @pytest.mark.parametrize("asked,planned", [("core:auto", "core:int8,rtx:exact"), ("core:exact,rtx:auto", "core:exact,rtx:int8")])
@@ -4778,6 +4782,29 @@ def test_hy4_flash_fitq_plans_and_serves_one_engram_source(tmp_path: Path, keys:
     snapshot = tmp_path / "hf" / "hub" / f"models--{source[0].replace('/', '--')}" / "snapshots" / source[1]
     assert {_kv_flag(line, "--engram-snapshot") for line in (plan, serve)} == {str(snapshot.resolve())}
     assert f"Engram tables: {source[0]}@{source[1]}" in result.stdout
+
+
+def test_hy4_flash_fitq_with_its_own_fp8_tables_starts_without_a_second_checkpoint(tmp_path: Path) -> None:
+    """#1237: nothing else is downloaded, and naming another source is an error."""
+    own = {"engram_fp8": {"format": "fp8"}}
+    result = _family_launch_result(tmp_path / "own", HY4F_FITQ_CONFIG, "test/hy41f-fitq", HY4F_KEYS, addendum=own)
+    assert result.returncode == 0, result.stderr
+    assert "--engram-snapshot" not in result.stderr and "Engram tables:" not in result.stdout
+    for name, key, error in (("named", "ENGRAM_MODEL_ID=test/engram\n", "has its own Engram tables; unset ENGRAM_MODEL_ID"),
+                             ("spark", "ENGRAM_PLACEMENT=spark\n", "with its own FP8 Engram tables: it has not been tested")):
+        result = _family_launch_result(tmp_path / name, HY4F_FITQ_CONFIG, "test/hy41f-fitq", HY4F_KEYS + key, addendum=own)
+        assert result.returncode != 0 and error in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("addendum", [{"source": {}}, {"source": {}, "engram_fp8": None}])
+def test_hy4_flash_fitq_that_lists_no_fp8_tables_takes_them_from_the_second_checkpoint(tmp_path: Path, addendum: dict) -> None:
+    """The published Hy4-flash package has such an addendum; null counts as absent, as in the engine."""
+    result = _family_launch_result(tmp_path / "default", HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS, addendum=addendum)
+    assert result.returncode != 0 and f"come from {HY4F_ENGRAM[0]}@{HY4F_ENGRAM[1]}, which is missing" in result.stderr, result.stderr
+    _snapshot(tmp_path / "named" / "hf", "test/engram", {"model_type": "hy_v4_flash"}, "d" * 40)
+    result = _family_launch_result(tmp_path / "named", HY4F_FITQ_CONFIG, "test/hy4f-fitq",
+                                   HY4F_KEYS + "ENGRAM_MODEL_ID=test/engram\n", addendum=addendum)
+    assert result.returncode == 0 and f"Engram tables: test/engram@{'d' * 40}" in result.stdout, result.stderr
 
 
 @pytest.mark.parametrize("config, keys, error", [

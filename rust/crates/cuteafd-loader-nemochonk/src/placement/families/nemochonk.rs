@@ -2159,6 +2159,12 @@ mod tests {
             A8Block::WholeToken,
             A8Block::Block(64),
         ] {
+            for req in [fitq_decode::Request::AUTO, fitq_decode::Request::EXACT] {
+                let decode = check_fitq2_decode(
+                    req, std::path::Path::new("nemochonk"), &fitq2_routed, true, false, None, Some(a8), 64, 0,
+                ).unwrap();
+                assert_eq!(decode, fitq_decode::Decode::EXACT, "{a8:?} {req}");
+            }
             for req in [fitq_prefill::Request::Auto, fitq_prefill::Request::Exact] {
                 assert_eq!(
                     check_fitq2_prefill(req, &fitq2_routed, Some(a8)).unwrap(),

@@ -16,7 +16,7 @@ pub use routed::Exlr8Codec;
 pub mod mc;
 pub mod view;
 pub use companion::{Companion, CompanionSource, EngramSource};
-pub use mc::CoreView;
+pub use mc::{CoreView, EngramFp8Origin};
 pub use view::{CheckpointView, SelectedConfig};
 
 /// Storage discovery is shared by inventories, catalogs and bootstrap identity.

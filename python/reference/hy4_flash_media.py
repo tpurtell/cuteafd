@@ -269,6 +269,8 @@ def export_main():
     p.add_argument("--out", dest="media_features_out", type=Path, required=True)
     p.add_argument("--tower-dtype", choices=("bf16", "fp32"), default="bf16")
     a = p.parse_args()
+    from reference_precision import configure_reference_precision
+    print("Reference precision", configure_reference_precision())
     features, _ = window_features(a, load_set(a.windows, "hy4_flash"))
     print(f"{a.media_features_out}: {len(features)} feature sets")
 

@@ -9,6 +9,8 @@ pub(super) mod routes;
 mod exlr8;
 mod pmul1x;
 pub mod push;
+mod push_fitq2;
+pub use push_fitq2::Fitq2SparkGroup;
 mod push_fp8;
 mod push_native;
 mod push_exlr8;
@@ -616,18 +618,34 @@ impl Fitq2SparkSource {
         Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
         crate::shared::memory::push_exl3::Fitq2RankPlan,
     )> {
-        let (ep_groups, routed_tp) = self.ep_tp(config.world)?;
-        let ep_rank = config.rank / routed_tp;
-        let tp_rank = config.rank % routed_tp;
         let programs = config.fitq_programs.context("FITQ 2.0 Spark worker requires coordinator-sealed FITQ routed program policy")?;
-        let a8 = programs.staging_policy().routed();
         let layers = config.resident_layers(self.geometry.layers as usize)?;
+        self.stage_rank(&layers, config.world, config.rank, config.device_budget, programs.staging_policy(), tile_order)
+    }
+
+    fn stage_rank(
+        &self,
+        layers: &[usize],
+        world: usize,
+        rank: usize,
+        admitted: usize,
+        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<(
+        Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
+        crate::shared::memory::push_exl3::Fitq2RankPlan,
+    )> {
+        let (ep_groups, routed_tp) = self.ep_tp(world)?;
+        ensure!(rank < world, "FITQ Spark rank outside world");
+        let ep_rank = rank / routed_tp;
+        let tp_rank = rank % routed_tp;
+        let a8 = prefill.routed();
         ensure!(
             !layers.is_empty(),
             "FITQ 2.0 Spark worker has no selected layers to stage"
         );
         let mut owned_plans = Vec::with_capacity(layers.len());
-        for &layer in &layers {
+        for &layer in layers {
             let prefix = self.layer_prefixes.get(&layer).with_context(|| {
                 format!(
                     "{} FITQ 2.0 Spark worker selected non-routed layer {layer}",
@@ -638,7 +656,7 @@ impl Fitq2SparkSource {
                 let width = self.geometry.intermediate as usize / routed_tp;
                 let expert_count = self.geometry.experts as usize / ep_groups;
                 let part = cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4Fitq2RankPartition {
-                    rank: config.rank,
+                    rank,
                     ep_world: ep_groups,
                     ep_rank,
                     tp_world: routed_tp,
@@ -647,7 +665,7 @@ impl Fitq2SparkSource {
                     intermediate_start: tp_rank * width,
                     expert_count,
                     expert_start: ep_rank * expert_count,
-                    layout_name: format!("tp{}-rank{}", config.world, config.rank),
+                    layout_name: format!("tp{}-rank{}", world, rank),
                 };
                 cuteafd_loader_qwen4::families::qwen4::fitq2::plan_qwen4_routed_layer_staging(
                     &self.view, catalog, layer, &part, true, a8, tile_order,
@@ -671,10 +689,10 @@ impl Fitq2SparkSource {
         let plan_refs: Vec<(usize, &_)> = owned_plans.iter().map(|(l, p)| (*l, p)).collect();
         let rank_plan = crate::shared::memory::push_exl3::Fitq2RankPlan::new(
             &plan_refs,
-            config.world,
-            config.rank,
+            world,
+            rank,
             self.geometry.experts as usize,
-            config.device_budget,
+            admitted,
         )?;
         Ok((owned_plans, rank_plan))
     }
@@ -2882,7 +2900,7 @@ mod fitq2_service_tests {
     };
     use cuteafd_transport::worker_selection::{ModelAdmission, WorkerIdentity, WorkerSelection};
 
-    fn test_service_config(
+    pub(super) fn test_service_config(
         snapshot: PathBuf,
         library: PathBuf,
         exl3_aot_dir: Option<PathBuf>,
@@ -3785,7 +3803,7 @@ mod fitq2_service_tests {
             for (request, prefill) in [(Request::Auto, Policy::Int8), (Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
                 let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards: 1, sparks: world,
                     rows: 4096, decode_rows: 64, prefill: request,
-                    prefill_reply: SparkReplyFormat::Bf16 })?;
+                    decode: Policy::Exact, prefill_reply: SparkReplyFormat::Bf16 })?;
                 assert_eq!(bank.spark_prefill, prefill, "{world} Sparks, {request}");
                 for rank in 0..world {
                     let library = dir.path().join("libcuteafd_native.so");

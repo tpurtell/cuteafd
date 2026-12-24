@@ -1406,7 +1406,7 @@ def supports_a8_decode(geometry: str, role: str, bits) -> bool:
     slot = fitq_slot_class('fitq', bits)
     if slot is None:
         return geometry in FITQ_A8_DECODE_GEOMETRIES and tuple(bits) in FITQ_A8_DECODE_PAIRS
-    return fitq_slot_a8_decode(geometry, slot, role=role)
+    return fitq_slot_a8_decode(geometry, slot, role=role) is not None
 
 
 def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
@@ -1482,8 +1482,10 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         if not ungated:
             exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
                                              **({'shared_fc1_rotation': True} if role == 'spark' else {})}))
-    if (a8_decode or int8_only) and fitq_slot_a8_decode(geometry, slot_class, role=role):
-        exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
+    program = fitq_slot_a8_decode(geometry, slot_class, role=role) if a8_decode or int8_only else None
+    if program is not None:
+        own = {} if program == slot_class else {'slot_class': program, 'package_class': slot_class}
+        exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode', **own})
                     for capacity in FITQ_A8_DECODE_CAPACITIES]
     if int8_only:
         exports = [export for export in exports if export[2]['path'].startswith('a8_')]
@@ -1505,9 +1507,10 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
         refuse('no such program')
     path, kernel = options['path'], options.get('slot_kernel')
     spark, prefill, int8_prefill = role == 'spark', path.endswith('_prefill'), path == 'a8_prefill'
-    menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][slot_class]
+    program = options['slot_class']
+    menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][program]
     if meta.get('fitq2_slots') != dict(
-            abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
+            abi_version=1, slot_count=4, slot_class=program, menu=menu, fitq_code_menu=mask,
             tile_order='input_major', path=path, **({'kernel': kernel} if kernel else {})):
         refuse('fitq2_slots record')
     experts, topk, dtype = next((entry[2:5] for entry in profiles_for_role(role, geometry)

@@ -4,6 +4,7 @@ Docker is replaced by a stub on PATH that plays the in-container runner, so
 these run on the CPU gate without a GPU or an image.
 """
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -140,6 +141,18 @@ def test_a_listed_file_that_is_not_in_the_source_is_refused(env, tmp_path):
     assert result.returncode == 2 and "is not a file" in result.stderr
 
 
+def _expected_default_memory_cap(meminfo=Path("/proc/meminfo")):
+    try:
+        totals = re.findall(r"^MemTotal:\s+([0-9]+)\s+kB\s*$", meminfo.read_text(), re.M)
+    except OSError:
+        return "24g"
+    if len(totals) == 1 and re.fullmatch(r"[1-9][0-9]{0,15}", totals[0]):
+        half_bytes = int(totals[0]) * 512
+        if half_bytes < 24 * 1024**3:
+            return str(max(6 * 1024**2, half_bytes))
+    return "24g"
+
+
 def test_inputs_are_mounted_and_forwarded(env, tmp_path):
     baseline = tmp_path / "baseline"
     baseline.mkdir()
@@ -154,6 +167,10 @@ def test_inputs_are_mounted_and_forwarded(env, tmp_path):
     assert "PYTHONPATH=/work:/workspace/cuteafd/third_party/transformers/src" in args
     assert "MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1" in args  # #1249
     assert args[args.index("--pids-limit") + 1] == "8192"  # #1250
+    expected_mem = _expected_default_memory_cap()
+    assert args[args.index("--memory") + 1] == expected_mem  # #1259
+    assert args[args.index("--memory-swap") + 1] == expected_mem  # #1259
+    assert args.count("--memory") == 1 and args.count("--memory-swap") == 1
     assert f"{env[3]}:/workspace/cuteafd:ro" in args
     for name, path in (("FIR_BASELINE_SOURCE", baseline), ("CUTEAFD_PE_VENDOR_DIR", vendor),
                        ("STEP5_REFERENCE_SNAPSHOT", other)):
@@ -197,3 +214,81 @@ def test_resume_is_invalidated_by_hf_home_and_by_optional_inputs(env, tmp_path):
     assert run(env, "--hf-home", str(first), CUTEAFD_PE_VENDOR_DIR=str(vendor)).returncode == 2
     provenance = (env[1] / "state/provenance.txt").read_text()
     assert str(first) not in provenance and "HF_HOME=" in provenance
+
+
+def test_unmanaged_memory_override_and_invalid_refusal(env):
+    ok = run(env, CUTEAFD_DEV_MEMORY="16g")
+    assert ok.returncode == 0, ok.stderr
+    args = (env[1] / "state/docker-args.txt").read_text().splitlines()
+    assert args[args.index("--memory") + 1] == "16g"
+    assert args[args.index("--memory-swap") + 1] == "16g"
+    assert args.count("--memory") == 1 and args.count("--memory-swap") == 1
+    assert not any(a.startswith("CUTEAFD_DEV_MEMORY=") for a in args)
+    assert "CUTEAFD_DEV_MEMORY=" not in (env[1] / "state/provenance.txt").read_text()
+
+
+def test_resume_succeeds_when_cuteafd_dev_memory_changes(env):
+    # A run that hits the default memory cap partway must resume cleanly with a higher cap.
+    partial = run(env, STUB_MODE="partial")
+    assert partial.returncode == 2
+    resumed = run(env, CUTEAFD_DEV_MEMORY="48g")
+    assert resumed.returncode == 0, resumed.stderr
+    assert len((env[1] / "state/results.tsv").read_text().splitlines()) == 3
+    args = (env[1] / "state/docker-args.txt").read_text().splitlines()
+    assert args[args.index("--memory") + 1] == "48g"
+    assert args[args.index("--memory-swap") + 1] == "48g"
+    assert not any(a.startswith("CUTEAFD_DEV_MEMORY=") for a in args)
+    assert "CUTEAFD_DEV_MEMORY=" not in (env[1] / "state/provenance.txt").read_text()
+    rerun = run(env, CUTEAFD_DEV_MEMORY="16g")
+    assert rerun.returncode == 0, rerun.stderr
+
+
+@pytest.mark.parametrize("bad", ["0", "0g", "-16g", "5m", "16gb", "max"])
+def test_unmanaged_invalid_memory_refused_before_docker_run(env, bad):
+    res = run(env, CUTEAFD_DEV_MEMORY=bad)
+    assert res.returncode == 2
+    assert "CUTEAFD_DEV_MEMORY" in res.stderr
+    assert not (env[1] / "state/docker-args.txt").exists()
+
+
+def test_managed_job_preserves_ephemeral_memory_admission(env, tmp_path):
+    _, out, _, repo = env
+    # Fix MemAvailable inside the fixture copy so the test never depends on host RAM.
+    (repo / "scripts/lib/peerswarm-ephemeral-memory.py").write_text(
+        f"#!{sys.executable}\n"
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        f"spec = importlib.util.spec_from_file_location('m', Path({str(ROOT / 'scripts/lib/peerswarm-ephemeral-memory.py')!r}))\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "print(m.resolve_cap(sys.argv[1], 'MemAvailable: 67108864 kB\\n'))\n"
+    )
+    cli = tmp_path / "fake-peerswarm"
+    cli.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "printf '%s\\n' \"$*\" > \"$ADMIT_LOG\"\n"
+        "printf '%s %s/cid\\n' '42949672960' \"$PEERSWARM_ROOT\"\n"
+    )
+    cli.chmod(0o755)
+    gen = "a" * 32
+    ws = "b" * 64
+    unit = f"peerswarm-cuteafd-suite-r1-{gen}.service"
+    res = run(
+        env,
+        ADMIT_LOG=str(tmp_path / "admit.txt"),
+        PEERSWARM_ROOT=str(tmp_path),
+        PEERSWARM_EPHEMERAL_CLI=str(cli),
+        PEERSWARM_JOB_GEN=gen,
+        PEERSWARM_JOB_WORKSPACE="v2:" + ws,
+        PEERSWARM_JOB_UNIT=unit,
+        PEERSWARM_JOB_ID="77",
+    )
+    assert res.returncode == 0, res.stderr
+    admit = (tmp_path / "admit.txt").read_text().strip()
+    assert f"--cap {64 * 1024**3} --auto" in admit
+    args = (out / "state/docker-args.txt").read_text().splitlines()
+    assert args[args.index("--memory") + 1] == "42949672960"
+    assert args[args.index("--memory-swap") + 1] == "42949672960"
+    assert args.count("--memory") == 1 and args.count("--memory-swap") == 1
+    assert args[args.index("--cidfile") + 1] == f"{tmp_path}/cid"
+    assert f"io.peerswarm.generation={gen}" in args

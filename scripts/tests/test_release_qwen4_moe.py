@@ -190,7 +190,7 @@ def test_a_fitq_package_needs_every_16_bit_program_and_all_files_of_each_program
             check({name: record for name, record in files.items() if name != gone})
     for rows in release.EXL3_CAPACITIES:
         gone = f"{layout}/m{rows}"
-        with pytest.raises(ValueError, match=rf"entry files .*missing (16-bit FITQ 2.0 programs|m1 variants) \['{gone}'\]"):
+        with pytest.raises(ValueError, match=rf"entry files .*missing (16-bit FITQ 2.0 programs|required variants) \['{gone}'\]"):
             check({name: record for name, record in files.items() if not name.startswith(gone + "/")},
                   [variant for variant in variants if variant["directory"] != gone])
 
@@ -227,7 +227,7 @@ def test_an_int8_only_package_needs_every_int8_program_and_no_16_bit_one(release
 
     check(programs)
     for gone in programs:
-        with pytest.raises(ValueError, match=rf"entry files .*missing (INT8 FITQ 2.0 programs|m1 variants) \['{layout}/{gone}'\]"):
+        with pytest.raises(ValueError, match=rf"entry files .*missing (INT8 FITQ 2.0 programs|required variants) \['{layout}/{gone}'\]"):
             check([program for program in programs if program != gone])
     for gone in release.FITQ_PROGRAM_FILES:
         with pytest.raises(ValueError, match="entry files .*missing FITQ 2.0 program files .*" + re.escape(gone)):

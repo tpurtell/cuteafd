@@ -182,6 +182,9 @@ QWEN4_MOE_OFFLINE_PACKAGES = {
 HY4F_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw', '86dbf10a130d7004b45ba6b7ab56125b7e42da5a'):
         'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq',
+    # Not published yet: the class that Hy4-flash's codes need, until its own are known.
+    ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw', None):
+        'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq',
 }
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
 # (Hy4-flash: SPARK_WORLDS in hy4_flash/fitq2/routed.rs).
@@ -267,7 +270,7 @@ def qwen4_fitq_packages(repo):
     packages = {}
     for bits, tag in tiers.items():
         decode = (bits in registry.FITQ_A8_DECODE_PAIRS and 'qwen4moe' in registry.FITQ_A8_DECODE_GEOMETRIES
-                  or bits in slots and registry.fitq_slot_a8_decode('qwen4moe', slots[bits]))
+                  or bits in slots and registry.fitq_slot_a8_decode('qwen4moe', slots[bits]) is not None)
         packages[f'qwen4moe:exl3-k{tag}-fitq'] = dict(
             bits=list(bits), a8=list(registry.FITQ_A8_DECODE_CAPACITIES) if decode else [])
     return packages
@@ -634,7 +637,7 @@ def check_package(root, package, layouts, role, verified=None, *, flash_geometry
         present = {directory.split('/')[0] for directory in variants}
         if role == 'expert':
             missing = sorted(layout + smallest for layout in layouts if layout + smallest not in variants)
-            require(not missing, f'{package}: missing m1 variants {missing}')
+            require(not missing, f'{package}: missing required variants {missing}')
     else:
         present = set(manifest.get('layouts', {}))
         # Both Spark and coordinator H128 slices require exact-width siblings.
@@ -851,7 +854,8 @@ FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf',
                                   'muse_glimmer': 'glimmer', 'hy4_flash': 'hy4f', 'glm54': 'glm54'}
 FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
 # The geometries whose slot packages have it too (python/tools/lib/_fitq_aot.py; this file also runs without a checkout).
-FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'glm')
+# Their INT8 decode takes fq5 and fq5p5 (slot class X), which the paired programs do not. glm has no class X.
+FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'hy4f', 'glm')
 FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
 
 
@@ -983,12 +987,12 @@ def check_fitq_slot_package(package, metadata, contract, layouts, role):
 def check_default_fitq_routed_a8_decode(package, metadata, layouts):
     """Verify published coordinator FITQ EXL3 packages carry m1/m16/m64-a8-decode for default families."""
     geometry = metadata.get('geometry')
-    if geometry not in FITQ_ROUTED_A8_DECODE_GEOMETRIES or metadata.get('codebook') != 'fitq':
+    if metadata.get('codebook') != 'fitq':
         return
     variants = metadata.get('variants') or []
     bits = tuple(variants[0].get('bits', ())) if variants else ()
-    slot = len(bits) != 2
-    if not bits or 1035 in bits or 10355 in bits or (slot and geometry not in FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES):
+    if not bits or (geometry not in FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES if len(bits) != 2 else
+                    geometry not in FITQ_ROUTED_A8_DECODE_GEOMETRIES or 1035 in bits or 10355 in bits):
         return
     shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
                and v.get('activations') == 'a8' and v.get('fitq_abi') == 1}

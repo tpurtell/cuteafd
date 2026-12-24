@@ -14,18 +14,17 @@ FITQ_NATIVE_PAIRS = (
     (4, 10345), (4, 1035), (10345, 1035),
 )
 FITQ_Q_BITS = FITQ_NATIVE_PAIRS
-# The routed INT8 decode kernel (#1064): its row cap, and the exports that cover 1..64 rows. fq5's half-step
-# centre has no INT8 form.
+# The routed INT8 decode kernel (#1064): its row cap, and the exports that cover 1..64 rows. fq5 and fq5p5 have a body
+# in slot class X only (#1193).
 FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
 # What the engine runs: the geometries with paired routed INT8 decode, and FITQ 2.0's FP32 row scales.
 FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash")
 # Native compute capability and top-k reply type of both paired and slot decode programs.
 FITQ_A8_DECODE_TARGETS = {"coordinator": ((12, 0), "fp32"), "spark": ((12, 1), "bf16")}
-# Slot-package routed INT8 decode: on SM120 Qwen4 MoE, GLM Flash and GLM-5.4 (glm); NemoChonk's waits on paired 2x RTX
-# measurements. SM121 can have it for these and for all paired geometries, but builds ship it for glm only (#1105). The
-# classes are those whose kernel exists: fq5p5 has no INT8 form, and class H's program none of fq5.
-FITQ_SLOT_A8_DECODE_GEOMETRIES = {"coordinator": ("qwen4moe", "glmf", "glm"), "spark": (*FITQ_A8_DECODE_GEOMETRIES, "glm")}
-FITQ_SLOT_A8_DECODE_CLASSES = ("L", "M", "H")
+# The geometries whose slot packages can hold routed INT8 decode, by role (NemoChonk's waits on paired 2x RTX
+# measurements; builds ship the Sparks' for glm only, #1105), and the classes whose kernel exists.
+FITQ_SLOT_A8_DECODE_GEOMETRIES = {"coordinator": ("qwen4moe", "glmf", "hy4f", "glm"), "spark": (*FITQ_A8_DECODE_GEOMETRIES, "glm")}
+FITQ_SLOT_A8_DECODE_CLASSES = ("L", "M", "H", "X")
 FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
 # Mirror exl3_storage::tier_tag.
 FITQ_NATIVE_TAGS = {
@@ -33,9 +32,8 @@ FITQ_NATIVE_TAGS = {
     for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR)
 }
 # The FITQ 2.0 slot packages (#1053) hold one width class: programs that serve every layer of up to four codes of its
-# menu. A package is named by the class menu of the routed INT8 decode, the narrowest of the kernel tables, and class
-# X, which has no INT8 decode, by that of the generic 16-bit decode; each program records the menu it was compiled
-# with. Mirrors cuteafd-loader-io `fitq2::slots::SlotClass`.
+# menu. A package is named by the class menu of the routed INT8 decode, the narrowest of the kernel tables; each
+# program records the menu it was compiled with. Mirrors cuteafd-loader-io `fitq2::slots::SlotClass`.
 _SLOT_L = (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325)
 _SLOT_M = (*_SLOT_L, 2030, 10235)
 FITQ_SLOT_CLASSES = {"L": _SLOT_L, "M": _SLOT_M, "H": (*_SLOT_M, 4, 10345, 1046),
@@ -71,12 +69,23 @@ def fitq_slot_classes(geometry):
     return {name: menu for name, menu in FITQ_SLOT_CLASSES.items() if geometry in FITQ_SLOT_CLASS_GEOMETRIES[name]}
 
 
-def fitq_slot_a8_decode(geometry, slot_class, *, role="coordinator"):
-    """Whether this role can package routed INT8 decode for the geometry and slot class.
+def fitq_slot_bits(path, slot_class, bits):
+    """Whether a package of these `bits` may hold a program of this path and class: its own class, or in a class H
+    package the INT8 decode of class X (:func:`fitq_slot_a8_decode`)."""
+    package = fitq_slot_class("fitq", bits)
+    return package is not None and (package == slot_class or (package, path, slot_class) == ("H", "a8_decode", "X"))
 
-    Release inventory checks call the two-argument coordinator query across build revisions.
-    """
-    return geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES.get(role, ()) and slot_class in FITQ_SLOT_A8_DECODE_CLASSES
+
+def fitq_slot_a8_decode(geometry, slot_class, *, role="coordinator"):
+    """The class of the routed INT8 decode programs in this role's packages of this geometry and class, or None: the
+    package's own, except that a class H package takes X's where the geometry has X. Class H serves fq5 on every other
+    path, and only X's INT8 decode has a body for it (#1193). The Sparks have no class X programs yet (#1246). The release check asks it with two arguments, for the
+    coordinator, in checkouts of other revisions."""
+    has_x = role == "coordinator" and geometry in FITQ_SLOT_CLASS_GEOMETRIES["X"]
+    if (geometry not in FITQ_SLOT_A8_DECODE_GEOMETRIES.get(role, ())
+            or geometry not in FITQ_SLOT_CLASS_GEOMETRIES.get(slot_class, ()) or slot_class == "X" and not has_x):
+        return None
+    return "X" if slot_class == "H" and has_x else slot_class
 
 
 def fitq_slot_arguments(int8_prefill):

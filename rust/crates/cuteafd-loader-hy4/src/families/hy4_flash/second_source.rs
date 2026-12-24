@@ -1,10 +1,14 @@
-//! The second checkpoint of a Hy4-flash FITQ 2.0 package.
+//! Where a Hy4-flash FITQ 2.0 package has its FP8 Engram tables from.
 //!
 //! The engine runs FP8 Engram tables and an unencoded vision tower only. A FITQ 2.0 package has its tables in
-//! BF16 and may have its tower encoded, so both come from the checkpoint `ENGRAM_MODEL_ID` and
+//! BF16. One that also stores them in FP8 (`engram_fp8` in its `cuteafd.json`) needs nothing else. For any other,
+//! which may have its tower encoded too, both come from the checkpoint `ENGRAM_MODEL_ID` and
 //! `ENGRAM_MODEL_REVISION` name, by default our EXL3 package. [`with_source`] checks that checkpoint and puts its
-//! shards into the view, with the small `lookup_table`s that belong to the tables. What they stand in for leaves
-//! the view, so nothing reads or charges its data (the FITQ 2.0 reader still checks every shard header).
+//! shards into the view, with the small `lookup_table`s that belong to the tables. Another model of the family can
+//! have tables of the same size with the same hashes, so both must name the same original checkpoint, and the first
+//! FP8 rows must be the package's own BF16 rows, encoded.
+//! What they stand in for leaves the view, so nothing reads or charges its data (the FITQ 2.0 reader still checks
+//! every shard header).
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -17,11 +21,13 @@ use cuteafd_loader_io::formats::fitq2::{Kind, Record};
 use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
 use cuteafd_loader_io::SafetensorsTensorMetadata;
 use cuteafd_loader_placement::plan::checkpoint::companion::{source_label, without_engram_source};
-use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, Companion, CoreView, EngramSource};
+use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, Companion, CoreView, EngramFp8Origin, EngramSource};
 use cuteafd_loader_placement::placement::planner::{Budget, Device};
 use cuteafd_loader_plan::plan::MediaMode;
 
+use super::engram::{f32_to_bf16_rne, ENGRAM_EMBED_WIDTH, ENGRAM_FP8_ROW_BYTES};
 use super::engram_remote::hy4_flash_engram_sources;
+use cuteafd_loader_placement::push_load::builder::EngramLayerSource;
 use super::Hy4FlashConfig;
 
 const PURPOSE: &str = "Hy4-flash FP8 Engram tables and vision tower (ENGRAM_MODEL_ID, ENGRAM_MODEL_REVISION)";
@@ -29,8 +35,8 @@ pub static SOURCE: EngramSource =
     EngramSource { purpose: PURPOSE, model: HY4_FLASH_ENGRAM, revision: HY4_FLASH_ENGRAM_REVISION };
 
 /// Why a deployment has no images: neither checkpoint has a tower the engine runs.
-pub const NO_TOWER: &str = "this deployment has no image input: the checkpoint's vision tower is encoded and the \
-    ENGRAM_MODEL_ID checkpoint has none; name one with an unencoded vision tower";
+pub const NO_TOWER: &str = "this deployment has no image input: the checkpoint's vision tower is encoded and no \
+    second checkpoint (ENGRAM_MODEL_ID) supplies an unencoded one";
 
 pub const SPARK_ENGRAM_UNSUPPORTED: &str = "ENGRAM_PLACEMENT=spark is unsupported for a Hy4-flash FITQ 2.0 checkpoint: \
     its Engram tables come from a second checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local";
@@ -58,9 +64,9 @@ pub fn is_hy4_flash(view: &CheckpointView) -> Result<bool> {
     Ok(view.config()?["model_type"] == "hy_v4_flash")
 }
 
-/// Whether `view` is a FITQ 2.0 package whose second checkpoint is still to be selected.
+/// Whether `view` is a FITQ 2.0 package without FP8 tables whose second checkpoint is still to be selected.
 pub fn needs_source(view: &CheckpointView) -> Result<bool> {
-    Ok(view.fitq2().is_some() && view.companion().is_none() && is_hy4_flash(view)?)
+    Ok(view.fitq2().is_some() && view.companion().is_none() && view.engram_fp8().is_none() && is_hy4_flash(view)?)
 }
 
 /// The checkpoint `view`'s vision tower comes from.
@@ -97,7 +103,7 @@ pub fn vision_mode(view: &CheckpointView, requested: MediaMode) -> Result<(Media
             Ok((requested, None))
         }
         Tower::Missing => {
-            ensure!(requested == MediaMode::Auto, "VISION: {NO_TOWER}, or use VISION=auto or off for text only");
+            ensure!(requested == MediaMode::Auto, "VISION: {NO_TOWER}; use VISION=auto or off for text only");
             Ok((MediaMode::Off, Some(NO_TOWER)))
         }
     }
@@ -113,10 +119,11 @@ pub fn vision_budgets(view: &CheckpointView, mut budgets: Vec<Budget>) -> Result
 }
 
 /// The view with its second checkpoint. `explicit` is the snapshot the launcher resolved; without one a FITQ 2.0
-/// package takes the pinned checkpoint of its own hub cache. Any other checkpoint takes none. `vision` is the
+/// package takes the pinned checkpoint of its own hub cache. A package with FP8 tables of its own, or any other
+/// checkpoint, takes none. `vision` is the
 /// policy the operator asked for: with `off` the second checkpoint's tower is neither taken nor checked.
 pub fn with_source(view: CheckpointView, explicit: Option<&Path>, vision: MediaMode) -> Result<CheckpointView> {
-    if !needs_source(&view)? { return without_engram_source(view, explicit); }
+    if !needs_source(&view)? { return with_own_tables(without_engram_source(view, explicit)?); }
     let config = view.config()?;
     let cfg = Hy4FlashConfig::from_hf(&config)?;
     let snapshot = SOURCE.select(view.snapshot(), explicit)?;
@@ -127,18 +134,32 @@ pub fn with_source(view: CheckpointView, explicit: Option<&Path>, vision: MediaM
     // An encoded tower leaves the view either way.
     let encoded_tower = tower(&view)? == Tower::Missing;
     let wants_tower = encoded_tower && vision != MediaMode::Off;
-    let engram = source.engram_fp8().with_context(|| format!("{PURPOSE}: {} has no FP8 Engram tables \
+    let (origin, engram) = EngramFp8Origin::of_mc(&snapshot)?.with_context(|| format!("{PURPOSE}: {} has no FP8 Engram tables \
         (engram-fp8-layer-*-part-*.safetensors declared in cuteafd-mc.json)", source_label(&snapshot)))?;
+    check_origin(&view, &origin).with_context(unfit)?;
     let companion = Companion::open_with_engram_fp8(&snapshot, PURPOSE, Arc::new(engram.clone()),
         |name| lookup_table(name) || wants_tower && VisionContract::is_tensor(name))?;
     let checked = || -> Result<()> {
-        hy4_flash_engram_sources(&snapshot, &cfg, engram)?;
+        let tables = hy4_flash_engram_sources(&snapshot, &cfg, &engram)?;
         check_lookup_tables(&view, &source, &cfg)?;
+        check_table_rows(&view, &tables, &cfg)?;
         if companion.tensors().keys().any(|name| VisionContract::is_tensor(name)) { check_tower(&config, &source)?; }
         Ok(())
     };
     checked().with_context(unfit)?;
     view.with_companion(companion, |name| table(name) || lookup_table(name) || encoded_tower && VisionContract::is_tensor(name))
+}
+
+/// A FITQ 2.0 package's own FP8 tables stand in for its BF16 ones.
+fn with_own_tables(view: CheckpointView) -> Result<CheckpointView> {
+    if view.fitq2().is_none() || !view.replaced().is_empty() || !is_hy4_flash(&view)? { return Ok(view); }
+    let Some(engram) = view.engram_fp8() else { return Ok(view) };
+    let cfg = Hy4FlashConfig::from_hf(&view.config()?)?;
+    let tables = hy4_flash_engram_sources(view.snapshot(), &cfg, engram)?;
+    check_table_rows(&view, &tables, &cfg).with_context(|| format!("FP8 Engram tables of {}", view.snapshot().display()))?;
+    // An encoded tower leaves the view as a whole.
+    let encoded_tower = tower(&view)? == Tower::Missing;
+    view.without(|name| table(name) || encoded_tower && VisionContract::is_tensor(name))
 }
 
 /// A table row means the same n-gram in both checkpoints only when both hash alike.
@@ -151,6 +172,16 @@ fn check_geometry(cfg: &Hy4FlashConfig, source: &CheckpointView) -> Result<()> {
         c.engram_pad_id, c.engram_seed, c.engram_lookup_table_size, c.masked_engram_tokens());
     ensure!(cfg.engram_vocab_sizes == other.engram_vocab_sizes && shape(cfg) == shape(&other),
         "its Engram geometry is another model's: {:?} instead of {:?}, or other rows per head", shape(&other), shape(cfg));
+    Ok(())
+}
+
+/// The tables must be made from the checkpoint the package was encoded from. A package without `cuteafd.json` names
+/// none; then [`check_table_rows`] alone decides.
+fn check_origin(view: &CheckpointView, tables: &EngramFp8Origin) -> Result<()> {
+    let Some(addendum) = view.fitq2().and_then(|manifest| manifest.addendum.as_ref()) else { return Ok(()) };
+    let own = EngramFp8Origin::of_fitq(addendum)?;
+    ensure!(own == *tables, "its Engram tables were made from {}@{}, but the package from {}@{}; name this model's FP8 tables in \
+        ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION", tables.repo, tables.revision, own.repo, own.revision);
     Ok(())
 }
 
@@ -168,6 +199,55 @@ fn check_lookup_tables(view: &CheckpointView, source: &CheckpointView, cfg: &Hy4
             "{name} differs, so its tables belong to another model");
     }
     Ok(())
+}
+
+/// The first rows of each table, enough to tell two trainings of one table apart: Hy4-flash's and Hy4.1-flash's
+/// differ in at least 56 of the 1,024 scales.
+const COMPARED_ROWS: u64 = 1024;
+
+/// The FP8 rows must be the package's own BF16 rows, encoded. A package without them gives no way to tell.
+fn check_table_rows(view: &CheckpointView, tables: &[EngramLayerSource], cfg: &Hy4FlashConfig) -> Result<()> {
+    let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
+    ensure!(tables.len() == cfg.engram_layers.len(), "it has {} Engram tables, not {}", tables.len(), cfg.engram_layers.len());
+    for (layer, source) in cfg.engram_layers.iter().zip(tables) {
+        let name = format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight");
+        let own = manifest.records.get(&name).filter(|record| record.kind == Kind::Exact)
+            .and_then(|record| Some((&record.shard, record.parts.values().next()?)))
+            .with_context(|| format!("the FITQ 2.0 package has no BF16 {name}, so nothing shows whether these FP8 tables are \
+                its own model's"))?;
+        let EngramLayerSource::SinglePlane { parts, .. } = source else { bail!("layer {layer}: unexpected Engram table layout") };
+        let rows = parts.iter().map(|part| part.rows).sum::<u64>().min(COMPARED_ROWS);
+        ensure!(rows > 0, "layer {layer} has no Engram rows");
+        let bytes = rows as usize * ENGRAM_EMBED_WIDTH * 2;
+        ensure!(own.1.dtype == DType::Bf16 && own.1.byte_length >= bytes as u64, "{name} is {:?} {:?}", own.1.dtype, own.1.shape);
+        let read = |path: &Path, offset: u64, bytes: usize| -> Result<Vec<u8>> {
+            let mut out = vec![0; bytes];
+            File::open(path)?.read_exact_at(&mut out, offset).with_context(|| format!("reading {}", path.display()))?;
+            Ok(out)
+        };
+        let ours = read(&view.snapshot().join(own.0), own.1.byte_offset, bytes)?;
+        // The parts hold the rows in order.
+        let mut theirs = Vec::with_capacity(rows as usize * ENGRAM_FP8_ROW_BYTES);
+        for part in parts {
+            let take = part.rows.min(rows - (theirs.len() / ENGRAM_FP8_ROW_BYTES) as u64);
+            theirs.extend(read(&part.path, part.offset, take as usize * ENGRAM_FP8_ROW_BYTES)?);
+        }
+        let other = different_scales(&ours, &theirs);
+        ensure!(other == 0, "{other} of the first {rows} rows of Engram layer {layer} differ from the package's own, so these \
+            tables belong to another model");
+    }
+    Ok(())
+}
+
+/// How many FP8 rows have another scale than the encoder gives the BF16 row: `max |x| / 448`, rounded to BF16.
+fn different_scales(bf16: &[u8], fp8: &[u8]) -> usize {
+    let widen = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    let least = widen(f32_to_bf16_rne(1e-12));
+    bf16.chunks_exact(ENGRAM_EMBED_WIDTH * 2).zip(fp8.chunks_exact(ENGRAM_FP8_ROW_BYTES)).filter(|(row, packed)| {
+        let peak = row.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]]) & 0x7fff).max().unwrap_or(0);
+        let scale = widen(f32_to_bf16_rne(widen(peak).max(least) / 448.0));
+        scale.to_le_bytes() != packed[ENGRAM_EMBED_WIDTH..]
+    }).count()
 }
 
 fn read(path: &Path, meta: &SafetensorsTensorMetadata) -> Result<Vec<u8>> {

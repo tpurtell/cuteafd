@@ -139,6 +139,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             f'glmf:exl3-k{slot_h}-fitq',
             f'glmf:exl3-k{slot_x}-fitq',
             'hy4f:exl3-kfq2fq3-fitq',
+            f'hy4f:exl3-k{slot_h}-fitq',
+            f'hy4f:exl3-k{slot_x}-fitq',
         ])
         def commands(arch, *options):
             with tempfile.TemporaryDirectory() as temporary:
@@ -158,16 +160,15 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 off = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=')
                 self.assertFalse(any('a8-decode' in line for line in off[0] + list(off[1].values())))
-                # Hy4-flash names its dense core only.
-                self.assertEqual(commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=hy4f'), off)
-                every = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
-                # Slot packages: classes with an INT8 decode program, and none of NemoChonk's.
-                slots = {'qwen4moe': [slot_h], 'glmf': [slot_h]}
-                for named in (every[:1], every):
+                # Slot packages: every class of these three, fq5 and fq5p5 included, and none of NemoChonk's. Hy4-flash's
+                # pairs have no engine path.
+                slots = {'qwen4moe': {slot_h}, 'glmf': {slot_h, slot_x}, 'hy4f': {slot_h, slot_x}}
+                every = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f')
+                for named in (every[:1], every[-1:], every):
                     on, stamps = commands(arch, f'-DCUTEAFD_FITQ_A8_DECODE={";".join(named)}')
                     asked = [line for line in on if '--fitq-a8-decode' in line]
-                    tags = [(family, tag) for family in named for tag in ('q3k2p5q2k3p5', *slots.get(family, ()))
-                            if arch == '120']
+                    tags = {(family, tag) for family in named for tag in slots.get(family, set()) | (
+                        set() if family == 'hy4f' else {'q3k2p5q2k3p5'})} if arch == '120' else set()
                     self.assertEqual(len(asked), len(tags))
                     self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text},
                                      {f'exl3_{family}_k{tag}_fitq_config.stamp' for family, tag in tags})
@@ -507,8 +508,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertIn(f'--require-layout {layouts}', command)
                             self.assertNotIn('--fitq-q-a8', command)
                             self.assertEqual('--fitq-a8-decode' in command,
-                                             geometry == 'glm' or a8_decode and architecture == '120'
-                                             and geometry in ('qwen4moe', 'glmf') and slot_class != 'X')
+                                             geometry == 'glm' or a8_decode and architecture == '120')
                             self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (

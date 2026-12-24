@@ -50,11 +50,15 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from reference_precision import configure_reference_precision  # noqa: E402
 
 
 def rms(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -332,6 +336,7 @@ def run_live(args):
     """Compare explicit Markov proposals and a bundled-style base-head chain."""
     import hashlib
     import importlib.util
+    precision = configure_reference_precision()
     from transformers import AutoTokenizer
     root = Path(__file__).resolve().parents[5]
     path = root / "scripts/qualify/qwen3_5/reference.py"
@@ -381,7 +386,7 @@ def run_live(args):
         with torch.inference_mode():
             _, logits = evaluate(prefix, [len(prefix) - 1])
             values, indices = logits[0].topk(2)
-        report = {"generated_index": len(fixture["prefix"]), "input_tokens": len(prefix),
+        report = {"precision": precision, "generated_index": len(fixture["prefix"]), "input_tokens": len(prefix),
                   "top2_tokens": indices.tolist(), "top2_logits": values.tolist(),
                   "top2_margin": float(values[0] - values[1]),
                   "base_token": fixture["base_token"], "markov_token": fixture["markov_token"]}
@@ -413,7 +418,7 @@ def run_live(args):
     report = {"mode": "live", "thinking": True, "temperature": 0, "target_dtype": "bf16",
               "target_revision": args.target.name, "draft_revision": args.draft.name,
               "target_replay": "full-prefix-use_cache-false", "taps": drafter.taps,
-              "native_fp32_parameters": fp32, "torch": torch.__version__,
+              "precision": precision, "native_fp32_parameters": fp32, "torch": torch.__version__,
               "oracle_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "base_head_semantics": "bundled-style proposals, explicit exact target replay (not spec_generate)",
               "requests": results}
@@ -456,7 +461,6 @@ def main() -> None:
             parser.error("--live requires --target, --out and a positive --max-new-tokens")
         if args.golden or args.positions or args.score or args.check_only:
             parser.error("--live cannot be combined with golden replay options")
-        torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
         run_live(args)
         return
@@ -522,6 +526,7 @@ def replay(drafter: Drafter, args) -> None:
     """Golden replay on `args.golden` (tokens.bin + layerNN.bin taps): `args.score` scores
     against greedy picks, `args.positions` writes drafts/confidence/hidden/meta to `args.out`.
     `args` needs golden, streams, device, kv_cache, score, positions and out."""
+    precision = configure_reference_precision()
     tokens = torch.frombuffer(bytearray((args.golden / "tokens.bin").read_bytes()), dtype=torch.int32)
     taps = golden_taps(args.golden, drafter.taps, drafter.hidden, args.device, args.streams)
     if taps.shape[0] != len(tokens):
@@ -565,7 +570,7 @@ def replay(drafter: Drafter, args) -> None:
             n = b - a
             if args.out:
                 args.out.mkdir(parents=True, exist_ok=True)
-                (args.out / "score.json").write_text(json.dumps(dict(anchors=n, block=drafter.block,
+                (args.out / "score.json").write_text(json.dumps(dict(precision=precision, anchors=n, block=drafter.block,
                     taps=drafter.taps, causal=drafter.causal, mean_accepted=kept_total / n,
                     first_draft=first_ok / n, histogram=hist, mean_confidence=[s / n for s in conf_sum],
                     score_from=a, score_until=b, markov=True, confidence_with_markov=True), indent=2) + "\n")
@@ -590,7 +595,7 @@ def replay(drafter: Drafter, args) -> None:
                      for p in positions]
             accepted = [next((i for i, (d, t) in enumerate(zip(ds, ts)) if d != t), len(ds))
                         for ds, ts in zip(drafts, truth)]
-            (args.out / "meta.json").write_text(json.dumps({"positions": positions, "taps": drafter.taps,
+            (args.out / "meta.json").write_text(json.dumps({"precision": precision, "positions": positions, "taps": drafter.taps,
                 "causal": drafter.causal, "window": drafter.window, "kv_cache": args.kv_cache, "accepted_vs_tokens": accepted,
                 "mean_accepted": sum(accepted) / len(accepted)}, indent=1))
             print(f"{len(positions)} anchors, mean accepted prefix vs golden tokens {sum(accepted) / len(accepted):.2f}")

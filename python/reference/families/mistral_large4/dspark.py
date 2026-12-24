@@ -47,6 +47,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from reference_precision import configure_reference_precision  # noqa: E402
 from families.mistral_large4 import ops  # noqa: E402
 
 PREFIX = "mtp_dspark."
@@ -171,6 +172,7 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--device", default="cuda")
     args = p.parse_args()
+    precision = configure_reference_precision()
     tokens = [int.from_bytes(b, "little") for b in
               (lambda d: [d[i:i + 4] for i in range(0, len(d), 4)])((args.golden / "tokens.bin").read_bytes())]
     taps = torch.cat([torch.frombuffer(bytearray((args.golden / f"layer{l:02d}.bin").read_bytes()), dtype=torch.bfloat16)
@@ -187,7 +189,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "drafts.bin").write_bytes(b"".join(t.to_bytes(4, "little") for row in drafts for t in row))
     (args.out / "hidden.bin").write_bytes(torch.stack(hidden).contiguous().view(torch.uint16).cpu().numpy().tobytes())
-    (args.out / "meta.json").write_text(json.dumps({"positions": positions, "depth": drafter.depth,
+    (args.out / "meta.json").write_text(json.dumps({"precision": precision, "positions": positions, "depth": drafter.depth,
                                                     "taps": TAPS, "window": drafter.window}, indent=1))
 
 

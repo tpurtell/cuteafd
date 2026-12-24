@@ -158,6 +158,27 @@ def test_slot_class_export_records_its_class_and_writes_slot_info_words(
     assert words[15] == (2 if compute == (12, 1) else 4)
 
 
+@pytest.mark.parametrize("hidden,intermediate,experts,topk", [(1536, 768, 512, 16), (4096, 2048, 512, 8)])
+@pytest.mark.parametrize("capacity", [1, 16, 64])
+def test_class_x_decodes_in_int8_in_the_buffers_of_class_h(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden, intermediate, experts, topk, capacity) -> None:
+    """Class X's INT8 decode also serves class H packages of Hy4-flash and GLM Flash, in the workspace those reserve:
+    both classes compile and size their buffers from the same values."""
+    exporter, calls = _slot_exporter(monkeypatch, tmp_path)
+    sized = []
+
+    def make_slot_buffers(launch, *, device, sms):
+        sized.append(sms)
+        return harness._make_fake_buffers(launch, device=device, sms=sms)
+
+    monkeypatch.setattr(sys.modules["b12x.moe._shared.kernels.w4a16.fitq2_slots"], "make_slot_buffers", make_slot_buffers)
+    x, h = (exporter.export_slots(tmp_path / cls, intermediate, experts, capacity, cls, "a8_decode", hidden=hidden, topk=topk)
+            for cls in "XH")
+    assert [call.pop("slot_class") for call in calls] == ["X", "H"]
+    assert calls[0] == calls[1] and sized[0] == sized[1] and x["buffers"] == h["buffers"]
+    assert (x["fitq2_slots"]["slot_class"], x["fitq2_slots"]["fitq_code_menu"]) == ("X", _MASKS["X"])
+
+
 @pytest.mark.parametrize("compute,path,capacity,options,compiled", [
     ((12, 0), "a16_decode", 80, dict(slot_kernel="c6"), dict(activations="a16", slot_kernel="c6")),
     ((12, 1), "a16_decode", 128, dict(slot_kernel="generic"), dict(activations="a16", slot_kernel="generic")),
@@ -201,7 +222,9 @@ def test_slot_mode_refuses_unknown_classes_orders_prefill_and_old_pins(
     exporter, _ = _slot_exporter(monkeypatch, tmp_path)
     base = dict(topk=8, hidden=2048)
     for args, kwargs, message in [
-        ((512, 256, 8, "X", "a8_decode"), {}, "slot class"),
+        ((512, 256, 16, "Y", "a8_decode"), {}, "slot class"),
+        ((512, 256, 16, "X", "a8_decode"), dict(package_class="M"), "class M hold no a8_decode program of class X"),
+        ((512, 256, 8, "X", "a16_decode"), dict(package_class="H", slot_kernel="generic"), "class H hold no a16_decode"),
         ((512, 256, 8, "H", "decode"), {}, "slot path"),
         ((512, 256, 16, "H", "a8_decode"), dict(tile_order="k64"), "tile order"),
         ((512, 256, 80, "H", "a8_decode"), {}, "INT8 decode requires capacities"),
@@ -221,6 +244,10 @@ def test_slot_mode_refuses_unknown_classes_orders_prefill_and_old_pins(
     for bad in ({"native_info_version": 2}, {"bits": [4, 1046]}):
         with pytest.raises(ValueError, match="native info version 4"):
             exporter.write_bridge(tmp_path / "z", {**manifest, **bad})
+    # The INT8 decode of class X in a class H package (#1193) records the package's bits.
+    manifest = exporter.export_slots(tmp_path / "xh", 512, 256, 16, "X", "a8_decode", package_class="H", **base)
+    from _fitq_aot import FITQ_SLOT_CLASSES
+    assert manifest["bits"] == list(FITQ_SLOT_CLASSES["H"]) and manifest["fitq2_slots"]["slot_class"] == "X"
     spark, _ = _slot_exporter(monkeypatch, tmp_path / "spark", (12, 1))
     with pytest.raises(ValueError, match="SM121 BF16"):
         spark.export_slots(tmp_path / "w", 512, 256, 16, "L", "a8_decode", **base)
@@ -246,6 +273,7 @@ def _capabilities(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 def test_menus_are_read_from_the_pinned_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # package_exl3_aot.verify compares every program's recorded menu with these.
+    monkeypatch.syspath_prepend(ROOT / "python/tools/lib")
     caps = _capabilities(monkeypatch)
     w4a16 = tmp_path / "b12x/moe/_shared/kernels/w4a16"
     w4a16.mkdir(parents=True)
@@ -274,22 +302,16 @@ def test_menus_are_read_from_the_pinned_tables(tmp_path: Path, monkeypatch: pyte
     menus = caps.routed_fitq2_slot_menus(pinned)
     monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
     from _fitq_aot import FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_CLASSES
-    # The INT8 decode's menu names the class, and the generic 16-bit decode's names X; every other program has fq5 in
-    # class H. SparkInfer #1193 added class X to a8_decode ahead of CuteAFD #1193 engine wiring.
-    int8, generic = menus["a8_decode", None], menus["a16_decode", "generic"]
-    assert tuple(name for name in int8 if name in FITQ_SLOT_A8_DECODE_CLASSES) == FITQ_SLOT_A8_DECODE_CLASSES
-    assert set(int8) - set(FITQ_SLOT_A8_DECODE_CLASSES) <= {"X"}
-    if "X" in int8:
-        assert tuple(int8["X"][0]) == FITQ_SLOT_CLASSES["X"]
-    assert {name: tuple((int8.get(name) or generic[name])[0]) for name in generic} == FITQ_SLOT_CLASSES
+    # The INT8 decode's menu names the class. It and C6 have no fq5 in class H; every other program has.
+    int8 = menus["a8_decode", None]
+    assert tuple(int8) == FITQ_SLOT_A8_DECODE_CLASSES
+    assert {name: tuple(menu) for name, (menu, _) in int8.items()} == FITQ_SLOT_CLASSES
     for kernel, classes in menus.items():
-        narrow_h = kernel[0] == "a8_decode" or kernel[1] == "c6"
-        has_x = "X" in classes
-        assert list(classes) == ["L", "M", "H"] + (["X"] if has_x else [])
-        assert has_x == (kernel[1] != "c6" and (kernel[0] != "a8_decode" or "X" in int8))
+        narrow = kernel[0] == "a8_decode" or kernel[1] == "c6"
+        assert list(classes) == ["L", "M", "H"] + ([] if kernel[1] == "c6" else ["X"])
         assert all(mask.bit_count() == len(set(menu)) for menu, mask in classes.values())
-        assert (1035 in classes["H"][0]) != narrow_h and 10355 not in classes["H"][0]
-        assert not has_x or tuple(classes["X"][0]) == FITQ_SLOT_CLASSES["X"]
+        assert (1035 in classes["H"][0]) != narrow and 10355 not in classes["H"][0]
+        assert "X" not in classes or tuple(classes["X"][0]) == FITQ_SLOT_CLASSES["X"]
 
 
 def _paired_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:

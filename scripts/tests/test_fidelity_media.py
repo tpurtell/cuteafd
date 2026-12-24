@@ -952,6 +952,8 @@ def test_official_tower_export_family_dispatch_preserves_mimo_default(tmp_path, 
     module.window_features = features
     monkeypatch.setitem(sys.modules, module.__name__, module)
     torch = fake_torch(monkeypatch)
+    precision = {"matmul_precision": "highest", "torch_matmul_tf32": False, "cudnn_tf32": False}
+    monkeypatch.setattr(exporter, "configure_reference_precision", lambda: seen.append("precision") or precision)
     torch.cuda.set_device = lambda value: seen.append(value)
     argv = ["golden_media", "--snapshot", str(tmp_path), "--windows", str(tmp_path / "input.json"),
             "--out", str(tmp_path / "features")]
@@ -959,7 +961,8 @@ def test_official_tower_export_family_dispatch_preserves_mimo_default(tmp_path, 
     monkeypatch.setattr(sys, "argv", argv)
     exporter.main()
     output = json.loads((tmp_path / "features/export.json").read_text())
-    assert seen == [0, expected] and output["feature_shapes"] == {span()["key"]: [4, 8]}
+    assert output["precision"] == precision
+    assert seen == ["precision", 0, expected] and output["feature_shapes"] == {span()["key"]: [4, 8]}
     assert output["scope"] == "tower only; not an LM prefix qualification"
     assert output["snapshot_identity"] == {"snapshot_revision": "test", "modeling_sha256": "a" * 64}
     if family: assert output["family"] == family
