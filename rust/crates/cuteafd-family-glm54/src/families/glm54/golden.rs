@@ -202,9 +202,9 @@ impl Runner for Mounted<'_, '_> {
     }
 }
 
-pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blocking(move || run(&args)).await? }
+pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blocking(move || run(args)).await? }
 
-fn run(args: &GoldenArgs) -> Result<()> {
+fn run(mut args: GoldenArgs) -> Result<()> {
     args.engine.check()?;
     let baseline = args.baseline.as_ref().map(|path| -> Result<Report> {
         Ok(serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?)?)
@@ -217,7 +217,7 @@ fn run(args: &GoldenArgs) -> Result<()> {
         let host = prefix.host_cache_bytes != HostBudget::Bytes(0);
         let tokens = tokens.unwrap_or_else(|| some_tokens(sizes.context.min(1 << 16)));
         ensure!(tokens.iter().all(|&token| (token as usize) < backend.geometry().vocab_size), "--tokens has ids past the vocabulary");
-        let runs = plan_runs(args, &tokens, &sizes, host)?;
+        let runs = plan_runs(&args, &tokens, &sizes, host)?;
         let mut mounted = Mounted { backend: &backend, prefix, cache: None, tier: Tier::Device };
         mounted.retain_on(Tier::Device)?;
         for cases in &runs { shapes(&mut mounted, cases, &mut report)?; }
