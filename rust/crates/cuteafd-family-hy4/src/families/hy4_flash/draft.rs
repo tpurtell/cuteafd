@@ -996,6 +996,39 @@ impl<'a> Drafter<'a> {
         lead.copy(lead.hidden(verify, row)?, src, stream)
     }
 
+    /// Write what a proposal for `member` reads, for `python/reference/families/hy4_flash/dfly_replay.py`: the target's
+    /// hidden row and each layer's recalled BF16 records. Overwrites the KV staging.
+    pub fn dump_inputs(
+        &self,
+        dir: &std::path::Path,
+        member: Member,
+        drafts: &[u32],
+        stream: &Stream<'a>,
+        cache: impl Fn(usize) -> Result<Buffer>,
+    ) -> Result<()> {
+        ensure!(self.ranks.len() == 1 && self.format == MlaKvLayout::Bf16, "DFly2 inputs are written for one GPU and BF16 KV");
+        ensure!(self.valid(member.slot, member.pos), "DFly2 has no taps for this position");
+        std::fs::create_dir_all(dir)?;
+        let r0 = &self.ranks[0];
+        let recall = BatchMeta::new(&[member], self.cfg.block_rows(), self.cfg.mask_token_id)?.recall[0];
+        let save = |name: &str, plane: Buffer| -> Result<()> {
+            let mut raw = vec![0; plane.bytes];
+            stream.copy_d2h(&mut raw, plane)?;
+            Ok(std::fs::write(dir.join(name), raw)?)
+        };
+        r0.device.run(|| {
+            for (stage, &target) in self.cfg.target_kv_layers.iter().enumerate() {
+                let args = [cache(target)?, r0.recall(self.cfg.layers, false, member.slot, stage)?, r0.b("kv")];
+                r0.launch("gather", &args, &[Scalar::I32(recall as i32), Scalar::I32(1), Scalar::I32(0)], stream)?;
+                save(&format!("records.{stage}.bf16"), slice_buf(r0.b("kv"), 0, recall * self.format.record_bytes())?)?;
+            }
+            save("hidden.bf16", r0.hidden(false, member.slot)?)
+        })?;
+        let request = serde_json::json!({"bonus": member.bonus, "position": member.pos, "rope_delta": member.rope_delta,
+            "drafts": drafts});
+        Ok(std::fs::write(dir.join("request.json"), request.to_string())?)
+    }
+
     pub fn accept(
         &self,
         slot: usize,

@@ -117,7 +117,8 @@ pub struct GoldenArgs {
     /// (prompt A in wave k, prompt B in wave k+1) and disjoint per-wave Engram buffers.
     #[arg(long)]
     pub verify_waves: bool,
-    /// Qualify the bundled drafter with the exact resume check and a rejected tail.
+    /// Qualify the bundled drafter with the exact resume check and a rejected tail. With `--dump-dir`, each proposal's
+    /// inputs are written for the reference (`dfly_replay.py`; one GPU, BF16 KV).
     #[arg(long, requires = "resume_at")]
     pub resume_dfly2: bool,
     /// Split DFly2 attention heads and MLP neurons across both RTX GPUs.
@@ -819,7 +820,7 @@ fn run_resume_check(
     if forced_verify {
         ensure!((2..=engine.decode_rows).contains(&resume_rows), "forced verify needs 2..={} rows", engine.decode_rows);
     }
-    let dump_root = forced_verify.then(|| engine.dump_dir.take()).flatten();
+    let dump_root = (forced_verify || dfly2).then(|| engine.dump_dir.take()).flatten();
     let mut parity_logits = Vec::new();
     let library = engine.library();
     let family = engine.prefix()?;
@@ -1024,12 +1025,17 @@ fn run_resume_check(
             // request must recover them from its first ordinary target step.
             engine.invalidate_draft(p_b.slot);
             let started = std::time::Instant::now();
-            let candidates = engine.draft_propose(&p_a, tokens[at], 5)?;
+            let candidates = engine.draft_propose(&p_a, tokens[at], engine.draft_length())?;
             let draft_us = started.elapsed().as_micros();
             ensure!(!candidates.is_empty(), "DFly2 fresh request produced no proposals");
-            ensure!(engine.draft_propose(&p_b, tokens[at], 5)?.is_empty(),
+            ensure!(engine.draft_propose(&p_b, tokens[at], engine.draft_length())?.is_empty(),
                 "DFly2 restored request proposed from stale taps");
             println!("hy4f-golden DFly2 resume={at}: restored request skips one proposal; fresh draft_us={draft_us} proposed={} ids={candidates:?}", candidates.len());
+            if let Some(root) = &dump_root {
+                let member = super::draft::Member { slot: p_a.slot, pos: p_a.len, bonus: tokens[at],
+                    depth: engine.draft_length(), rope_delta: p_a.rope.delta() };
+                engine.dump_draft(&root.join(format!("{at}/draft")), member, &candidates)?;
+            }
         }
 
         // 4) 1-token-at-a-time decode continuation comparison: A (straight) vs B (restored).
@@ -1061,7 +1067,7 @@ fn run_resume_check(
                     // schedules, with distinct anchors and a different depth per member.
                     let members = [&p_a, &p_b].into_iter().enumerate().map(|(i, p)| {
                         super::draft::Member { slot: p.slot, pos: p.len,
-                            bonus: if i == 0 { tok } else { (tok + 1) % vocab as u32 }, depth: 5 - i * 2,
+                            bonus: if i == 0 { tok } else { (tok + 1) % vocab as u32 }, depth: engine.draft_length() - i * 2,
                             rope_delta: p.rope.delta() }
                     }).collect::<Vec<_>>();
                     let separate = members.iter().map(|m| engine.draft_batch(std::slice::from_ref(m))

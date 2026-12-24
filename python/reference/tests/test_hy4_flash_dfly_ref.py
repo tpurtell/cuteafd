@@ -1,5 +1,6 @@
 """Hy4-flash DFly drafter reference: which configs it accepts, and causality of the draft block."""
 from dataclasses import replace
+import json
 from pathlib import Path
 import sys
 
@@ -7,7 +8,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from families.hy4_flash import dfly
+from families.hy4_flash import dfly, dfly_replay
 from families.hy4_flash.dfly_official import NEW, OLD, tiny_config, tiny_model
 
 
@@ -39,3 +40,23 @@ def test_unknown_settings_are_refused_by_name(release, change, message):
     raw, c = tiny_config({**release, **change})
     with pytest.raises(ValueError, match=message):
         dfly.Drafter.parse(raw, c)
+
+
+@pytest.mark.parametrize("release", [OLD, NEW])
+def test_a_written_proposal_is_replayed(release, tmp_path):
+    raw, c = tiny_config(release)
+    d = dfly.Drafter.parse(raw, c)
+    w, embed, head, hidden, records = tiny_model(c, d, 3)
+    tokens, _, _ = dfly.propose(5, 40, hidden, records, w, embed, head, c, d)
+
+    def write(name, values):
+        values.bfloat16().contiguous().view(torch.int16).numpy().tofile(tmp_path / name)
+
+    write("hidden.bf16", hidden)
+    for stage, pair in enumerate(records):
+        write(f"records.{stage}.bf16", torch.cat(pair, dim=-1))
+    (tmp_path / "request.json").write_text(json.dumps({"bonus": 5, "position": 40, "rope_delta": 0, "drafts": tokens}))
+    assert dfly_replay.replay(tmp_path, w, embed, head, c, d) == (tokens, tokens, [0.0] * d.depth)
+    write("records.0.bf16", torch.cat(records[0], dim=-1)[1:])
+    with pytest.raises(ValueError, match="expected 12 recalled records"):
+        dfly_replay.load(tmp_path, c, d)
