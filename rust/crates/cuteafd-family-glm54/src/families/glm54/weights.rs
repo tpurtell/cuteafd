@@ -15,7 +15,7 @@ use cuteafd_loader_glm54::families::glm54::{
     dense::{DenseCard, INDEX_KW, KV_B},
     Catalog, GlmLoopConfig, Stored,
 };
-use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, fitq2::Bf16Rows};
+use cuteafd_loader_io::formats::fitq2::Bf16Rows;
 use cuteafd_loader_placement::{formats::{fitq2::PhysicalPart, trellis_core::CoreSplit}, placement::AttentionPlacement,
     plan::checkpoint::CheckpointView};
 use std::{collections::BTreeMap, ops::Range};
@@ -237,9 +237,7 @@ impl<'a> Weights<'a> {
         stage_dense_projections(view.snapshot(), &card.staging, &mut sink)?;
         // Refuses a region that is not covered completely.
         let mut exact = sink.into_allocations()?;
-        let mut encoded = take_dense_weights(&card.staging, &mut exact)?;
-        // A matrix that one GPU holds whole runs the plain program, whichever side two GPUs would split.
-        if gpus == 1 { for weights in encoded.values_mut() { weights.side = TrellisSide::Output; } }
+        let encoded = take_dense_weights(&card.staging, &mut exact)?;
         let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
         let embedding = exact.remove(catalog::EMBEDDING).map(|table| {
             if matches!(catalog.get(catalog::EMBEDDING)?.stored, Stored::Int8Row) {

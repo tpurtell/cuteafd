@@ -1,5 +1,6 @@
 use super::{testing::*, *};
 use cuteafd_core::DType;
+use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_io::formats::fitq2::{slots::FITQ2_CODE_LADDER, Kind, Manifest, Record};
 use cuteafd_loader_placement::formats::fitq2::{fitq2_layer_codes, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi};
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -329,6 +330,10 @@ fn two_cards_split_the_dense_matrices_like_glm_5_3() {
             assert_eq!(slice.bytes.tiles * tp as u64, one[&stem(leaf)].bytes.tiles, "{leaf}");
         }
         assert_eq!(two["lm_head"].tp, 1);
+        // The blocks of a whole matrix lie in the order of its outputs, whichever side two cards would split.
+        for part in &catalog.dense_staging(view, 0, 1, attention).unwrap() {
+            assert_eq!((part.side, part.local_shape), (TrellisSide::Output, part.global_shape), "{}", part.stem);
+        }
         for rank in 0..2 {
             let staged = catalog.dense_staging(view, rank, 2, attention).unwrap();
             assert_eq!(staged.len(), two.len());
