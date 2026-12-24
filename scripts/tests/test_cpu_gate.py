@@ -3954,6 +3954,7 @@ def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkey
         assert cmd[cmd.index('--cpus') + 1] == str(getattr(ARGS, 'mcq_jobs', 1))
         assert cmd[cmd.index('--network') + 1] == 'none'
         assert cmd[cmd.index('--pull') + 1] == 'never'
+        assert cmd[cmd.index('--pids-limit') + 1] == '8192'  # #1250
         assert '--read-only' in cmd and '--privileged' not in cmd
         assert 'CUDA_VISIBLE_DEVICES=' in cmd
         assert 'NVIDIA_VISIBLE_DEVICES=void' in cmd

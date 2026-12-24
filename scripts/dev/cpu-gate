@@ -4095,6 +4095,15 @@ def mcq_base_inputs(source, head, env):
     return tests, None
 
 
+def container_pids_limit():
+    """The process limit cuteafd-dev.sh and sparkinfer-suite give their containers (#1250)."""
+    library = REPO / 'scripts/lib/peerswarm-ephemeral.sh'
+    found = re.findall(r'^CUTEAFD_CONTAINER_PIDS_LIMIT=([1-9][0-9]*)$', library.read_text(), re.M)
+    if len(found) != 1:
+        raise ValueError(f'{library} must set CUTEAFD_CONTAINER_PIDS_LIMIT once, to a number')
+    return found[0]
+
+
 def _mcq_pythonpath(source):
     """PYTHONPATH for the MCQ container pass (pinned fork Transformers; overlay stays opt-in via env)."""
     return os.pathsep.join(
@@ -4157,6 +4166,8 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
         OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
     )
 
+    pids_limit = container_pids_limit()
+
     def run_container(targets, path, *, collecting=False, active_marker_args=None):
         name = 'cuteafd-cpu-mcq-' + uuid.uuid4().hex
         basetemp = '/tmp/pytest-collect' if collecting else '/tmp/pytest'
@@ -4165,6 +4176,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
                '--runtime', 'runc', '--network', 'none', '--read-only',
                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
                '--user', f'{os.getuid()}:{os.getgid()}', '--cpus', str(getattr(args, 'mcq_jobs', 1)),
+               '--pids-limit', pids_limit,
                '--mount', f'type=bind,src={source},dst={source},readonly',
                '--mount', f'type=bind,src={home},dst=/gate-home',
                '--mount', f'type=bind,src={tmp},dst=/tmp', '--workdir', str(source),
