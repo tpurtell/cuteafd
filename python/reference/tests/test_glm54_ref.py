@@ -836,7 +836,7 @@ def test_mini_model(official, tmp_path, monkeypatch):
     """The engine comparison's builder at the tiny widths: right against the whole official model, mistakes visible."""
     import torch
     import layer_major
-    from safetensors.torch import load_file
+    from safetensors.torch import load_file, save_file
     from families.glm54 import mini
     monkeypatch.setattr(layer_major, "DEVICE", "cpu")
     text = {**TEXT, "num_nextn_predict_layers": 0, "hidden_size": 64}  # the wire has blocks of 32
@@ -879,8 +879,20 @@ def test_mini_model(official, tmp_path, monkeypatch):
     # The BF16 run makes none of the mistakes, though its errors are as large as some of them.
     shares = json.loads((tmp_path / "mini/shares.json").read_bytes())
     print({k: {n: round(x, 3) for n, x in v.items()} for k, v in shares.items()})
-    assert set(shares) == set(mini.mistakes(family)) and all(abs(x) < 0.5 for v in shares.values() for x in v.values())
+    assert set(shares) == set(mini.mistakes(family)) and all(abs(x) < 0.2 for v in shares.values() for x in v.values())
     assert len(list((tmp_path / "mini/single").iterdir())) == len(shares)
+    # And a BF16 run that does make a mistake is recognised, one no larger than the rounding included.
+    with mini.stand_in(official):
+        family = mini.Family(tmp_path / "mini/checkpoint", "cpu")
+        family.configure()
+        tokens = random_tokens(300, 4)
+        right = mini.run(family, tokens)
+        for name in ("window one row too short", "window one row too long", "second pass selects anew"):
+            context, reads = mini.mistakes(family)[name]
+            with context():
+                made = mini.run(family, tokens, single=True, source=right, first=5, stop=10, reads=reads, bf16=True)
+            for key, value in load_file(tmp_path / "mini/single" / (name.replace(" ", "-") + ".safetensors")).items():
+                assert 0.8 < mini.share(made.states()[key], value, right.states()[key]) < 1.2, (name, key)
     # Stopped before the last pass: a second start computes that one only and ends with the same numbers.
     complete = {name: (tmp_path / f"mini/{name}.json").read_bytes() for name in ("mistakes", "mistakes_single", "bf16", "shares")}
     del single["bf16"]
@@ -893,6 +905,15 @@ def test_mini_model(official, tmp_path, monkeypatch):
     assert len(started) == 2 and started[1]["bf16"] and started[1]["single"]
     for name, value in complete.items():
         assert json.loads((tmp_path / f"mini/{name}.json").read_bytes()) == json.loads(value), name
+    # An existing reference is never replaced, not even by one that differs in the last bit.
+    path = tmp_path / "mini/reference.safetensors"
+    other = load_file(path)
+    other["hidden.13"][0, 0] = torch.nextafter(other["hidden.13"][0, 0], torch.tensor(torch.inf))
+    save_file(other, path)
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="this type of machine"):
+        mini.build(tmp_path / "mini", text, random_tokens(300, 4))
+    assert path.read_bytes() == before
     check_mini_image(mini, official, whole, tmp_path / "mini", text)
 
 

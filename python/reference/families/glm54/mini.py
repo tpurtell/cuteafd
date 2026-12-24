@@ -18,8 +18,9 @@ the same checkpoint: official T, H, W positions, and random rows in place of the
 
 Small mistakes are no larger than that normal error, so a limit on the size cannot find them.
 Their direction can: with e = engine - reference and d = mistake - reference for one layer fed
-from the reference, share = <e, d> / <d, d> is near 1 if the engine makes the mistake and near 0
-if not. single/<mistake>.safetensors holds the mistake's changed hidden.NN and raw.NN; shares.json has the shares
+from the reference, a row's share <e, d> / <d, d> is near 1 if the engine makes the mistake and
+near 0 if not. Take the median over the rows d changes: in the sum over all rows, the few whose
+expert choice tips over through rounding alone reach 0.4. single/<mistake>.safetensors holds the mistake's changed hidden.NN and raw.NN; shares.json has the shares
 of the BF16 run, which makes none of them.
 """
 from __future__ import annotations
@@ -431,9 +432,13 @@ def compare(out, family, tokens, wanted, planted, whole, single, picture=None):
 
 
 def share(value, mistake, wanted):
-    """How much of a mistake is in ``value``: 1 if it makes it, near 0 if it only rounds differently."""
+    """How much of a mistake is in ``value``: 1 if it makes it, near 0 if it only rounds differently.
+
+    The median over the rows the mistake changes; see the module's docstring.
+    """
     e, d = value.double() - wanted, mistake.double() - wanted
-    return ((e * d).sum() / (d * d).sum()).item()
+    size = (d * d).sum(-1)
+    return ((e * d).sum(-1)[size > 0] / size[size > 0]).median().item()
 
 
 def positions(ids):
@@ -444,7 +449,8 @@ def positions(ids):
 
 
 def build(out, text, tokens, image=None):
-    from safetensors.torch import save_file
+    import torch
+    from safetensors.torch import load_file, save_file
     from transformers.models.glm_loop import modeling_glm_loop
     layer_major.DEVICE = "cpu"
     with stand_in(modeling_glm_loop):
@@ -463,8 +469,15 @@ def build(out, text, tokens, image=None):
             first, last = (i for i, step in enumerate(family.steps) if step.last)
             whole, single = {"first": first}, {"first": first, "stop": last + 1}
         wanted = run(family, tokens, picture=picture)
-        save_file(wanted.tensors(tokens), out / "reference.safetensors")
-        print("reference.safetensors written", flush=True)
+        path, tensors = out / "reference.safetensors", wanted.tensors(tokens)
+        if path.exists():
+            # Never replaced: others compare against it. Another CPU type rounds differently.
+            stored = load_file(path)
+            if set(stored) != set(tensors) or not all(torch.equal(stored[k], v) for k, v in tensors.items()):
+                raise ValueError(f"{path} was not computed by this code on this type of machine")
+        else:
+            save_file(tensors, path)
+            print("reference.safetensors written", flush=True)
         compare(out, family, tokens, wanted, planted, whole, single, picture)
     return family
 
