@@ -753,6 +753,7 @@ impl<'a> LoadingArena<'a> {
 }
 
 impl<'a> DeliveredArena<'a> {
+    pub(super) fn footprint(&self) -> &ExpectedCoverage { &self.expected }
     pub fn device(&self) -> Device<'a> { self.allocation.device }
     pub fn buffer(&self, range: Range<usize>) -> Result<CuteafdDeviceBuffer> {
         slice(self.allocation.buffer, range)
