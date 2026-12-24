@@ -970,9 +970,10 @@ pub fn admit_fitq2_host_memory(
     pool_tokens: usize,
     max_context: usize,
     draft: Option<Fitq2HostDraft<'_>>,
+    push: Option<&super::fitq2_weights::dense_push::StartupPush<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
     let (total, available) = host_memory_before_process()?;
-    admit_fitq2_host_memory_with_sample(
+    assess_fitq2_host(
         args,
         cfg,
         checkpoint,
@@ -981,6 +982,7 @@ pub fn admit_fitq2_host_memory(
         max_context,
         HostMemory { total, available },
         draft,
+        push,
     )
 }
 
@@ -1001,6 +1003,21 @@ pub fn admit_fitq2_host_memory_with_sample(
     max_context: usize,
     memory: HostMemory,
     draft: Option<Fitq2HostDraft<'_>>,
+) -> Result<Fitq2AdmittedHost> {
+    assess_fitq2_host(args, cfg, checkpoint, live_fitq2, pool_tokens, max_context, memory, draft, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assess_fitq2_host(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    checkpoint: &Checkpoint,
+    live_fitq2: &OpenedFitq2,
+    pool_tokens: usize,
+    max_context: usize,
+    memory: HostMemory,
+    draft: Option<Fitq2HostDraft<'_>>,
+    push: Option<&super::fitq2_weights::dense_push::StartupPush<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
     let native_mtp = match draft {
         Some(Fitq2HostDraft::NativeMtp(mtp)) => Some(mtp),
@@ -1147,13 +1164,12 @@ pub fn admit_fitq2_host_memory_with_sample(
 
     // Charge #1061 transient coordinator weight-staging peak during Phase::Load (released
     // before target KV / warmup / ready).
-    let load_staging_peak_bytes = live_fitq2
-        .staging
-        .rtx_accounting
-        .iter()
-        .map(|a| a.peak_transient_staging_bytes)
-        .max()
-        .unwrap_or(0);
+    // Mounted uploads are serial. Both push ranks receive concurrently.
+    let load_staging_peak_bytes = match push {
+        Some(group) => group.staging_bytes()?,
+        None => live_fitq2.staging.rtx_accounting.iter()
+            .map(|a| a.peak_transient_staging_bytes).max().unwrap_or(0),
+    };
     if load_staging_peak_bytes > 0 {
         facts.allocations.push(Allocation::buffer(
             "qwen.host.fitq2.load_staging",

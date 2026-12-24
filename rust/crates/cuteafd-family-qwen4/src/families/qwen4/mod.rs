@@ -3009,6 +3009,15 @@ impl Opened {
         Ok(MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader: loader })
     }
 
+    #[cfg(test)]
+    fn qualify_fitq2_push(&self, args: &EngineArgs) -> Result<()> {
+        let fitq2 = self.fitq2.as_deref().context("expected FITQ 2.0 checkpoint")?;
+        self.with_fitq2_delivery::<_, true>(
+            args, fitq2, None, || Ok(Default::default()), None,
+            |engine| engine.prepare_serving_workspaces(),
+        )
+    }
+
     /// Live native FITQ 2.0 execution path for `Qwen4Architecture::Moe` (`#930` Part 3):
     /// ZERO legacy `Exl3Catalog`, verified C5/C6 (`fitq_abi == 1`) Option-C bank &
     /// `#1061` staging plan, live RTX/Spark memory admission (`solve_fitq2_memory_layout`),
@@ -3016,6 +3025,21 @@ impl Opened {
     /// `1x`/`2x` RTX routed experts, and `SparkAdmission::plan_fitq2` for `1/2/4/8` Sparks
     /// (including EP2 x TP4 on 8 Sparks).
     fn with_fitq2_moe_engine_media<T>(
+        &self,
+        args: &EngineArgs,
+        fitq2: &fitq2_startup::OpenedFitq2,
+        draft: Option<&weights::fitq2_mtp::DraftExecution<'_>>,
+        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
+        graph_census_trial_cap: Option<u64>,
+        body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_fitq2_delivery::<T, false>(
+            args, fitq2, draft, media, graph_census_trial_cap, body,
+        )
+    }
+
+    // The true specialization is only instantiated by the ignored device test.
+    fn with_fitq2_delivery<T, const QUALIFY_TP2_PUSH: bool>(
         &self,
         args: &EngineArgs,
         fitq2: &fitq2_startup::OpenedFitq2,
@@ -3415,6 +3439,15 @@ impl Opened {
                 "Qwen4 MoE native FITQ 2.0 cannot combine external DFlash2 with native MTP"
             ),
         };
+        // Private hardware qualification only. Keep public startup unchanged
+        // until transport parity and measured host peaks are verified (#1224).
+        let startup_push = if QUALIFY_TP2_PUSH {
+            ensure!(matches!(mount_mode, MountMode::PushGroup), "FITQ push qualification requires SparkNest");
+            ensure!(host_draft.is_none(), "FITQ push does not yet deliver draft weights");
+            Some(fitq2_weights::dense_push::StartupPush::plan(&live_fitq2)?)
+        } else {
+            None
+        };
         let admitted_host = fitq2_startup::admit_fitq2_host_memory(
             args,
             &self.cfg,
@@ -3423,6 +3456,7 @@ impl Opened {
             pool,
             max_context,
             host_draft,
+            startup_push.as_ref(),
         )?;
 
         let spark_admission = if live_fitq2.topology.has_spark_layers() {
@@ -3588,25 +3622,23 @@ impl Opened {
             .iter()
             .map(|&device| Ok(std::rc::Rc::new(Stream::new(device)?)))
             .collect::<Result<Vec<_>>>()?;
-        let core_arenas = fitq2_weights::Qwen4Fitq2CoreArenas::allocate(
-            &devices,
-            &live_fitq2.view,
-            &self.cfg,
-            &live_fitq2.staging,
-            &owners,
-            true,
-        )?;
         let started = Instant::now();
-        let mut mounted = fitq2_weights::mount_fitq2_core_and_exact(
-            &self.library,
-            &devices,
-            &core_arenas,
-            &live_fitq2.view,
-            &self.cfg,
-            &live_fitq2.staging,
-            &owners,
-            self.embed_source()?,
-        )?;
+        let core_arenas;
+        let (mut mounted, source) = if let Some(push) = startup_push {
+            let admission = spark_admission.context("FITQ TP2 push requires Spark admission")?;
+            let peers = hybrid::parse_peers(args)?;
+            let delivered = push.deliver(admission.admission, &peers, &devices, &live_fitq2, &rtx_preflight)?;
+            (delivered.core, hybrid::Fitq2Source::Committed(delivered.routed))
+        } else {
+            core_arenas = fitq2_weights::Qwen4Fitq2CoreArenas::allocate(
+                &devices, &live_fitq2.view, &self.cfg, &live_fitq2.staging, &owners, true,
+            )?;
+            let core = fitq2_weights::mount_fitq2_core_and_exact(
+                &self.library, &devices, &core_arenas, &live_fitq2.view,
+                &self.cfg, &live_fitq2.staging, &owners, self.embed_source()?,
+            )?;
+            (core, hybrid::Fitq2Source::Mount(spark_admission))
+        };
         tracing::info!(
             layers = self.cfg.layers,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -3628,7 +3660,7 @@ impl Opened {
             &devices,
             &raw_streams,
             &rtx_preflight,
-            spark_admission,
+            source,
             preloaded_rtx_exl3,
         )?;
         if let Some(draft) = draft {

@@ -25,6 +25,85 @@ pub struct RankHostBudget {
     pub routed_pinned: usize,
 }
 
+/// One group owns both rank rings and keeps the packed and routed tails
+/// live across Done. Admission and delivery use the same immutable budgets.
+pub struct StartupPush<'v> {
+    dense: DenseAdmission<'v>,
+    budgets: [RankHostBudget; 2],
+}
+
+impl<'v> StartupPush<'v> {
+    pub fn plan(opened: &'v OpenedFitq2) -> Result<Self> {
+        use crate::shared::memory::push_fitq2::RoutedPush;
+        let dense = DenseAdmission::plan(
+            &opened.view,
+            &opened.catalog,
+            &opened.topology,
+            opened.staging.split_cut,
+        )?;
+        let bytes = dense.host_bytes()?;
+        let budget = |rank: usize| -> Result<RankHostBudget> {
+            let layers = opened
+                .staging
+                .rtx_routed
+                .get(rank)
+                .context("missing FITQ RTX rank staging")?;
+            ensure!(
+                layers.len() == opened.topology.onboard_layers,
+                "FITQ RTX routed staging count differs from topology"
+            );
+            let refs = layers.iter().map(|(_, layer)| layer).collect::<Vec<_>>();
+            let (routed_tail, routed_pinned) = if refs.is_empty() {
+                (0, 0)
+            } else {
+                let routed = RoutedPush::new(&refs, 0)?;
+                (routed.tail_bytes(), routed.pinned_bytes())
+            };
+            Ok(RankHostBudget {
+                dense_and_exact: bytes[rank],
+                routed_tail,
+                routed_pinned,
+            })
+        };
+        Ok(Self {
+            dense,
+            budgets: [budget(0)?, budget(1)?],
+        })
+    }
+
+    pub fn staging_bytes(&self) -> Result<u64> {
+        use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+        let ring = DEFAULT_SLOTS
+            .checked_mul(DEFAULT_SLOT_BYTES)
+            .context("FITQ ring overflow")?;
+        let bytes = self
+            .budgets
+            .iter()
+            .flat_map(|b| [ring, b.dense_and_exact, b.routed_tail, b.routed_pinned])
+            .try_fold(0usize, usize::checked_add)
+            .context("FITQ TP2 host staging overflow")?;
+        Ok(u64::try_from(bytes)?)
+    }
+
+    pub fn deliver<'d>(
+        self,
+        admission: crate::shared::placement::SparkAdmission,
+        peers: &[std::net::SocketAddr],
+        devices: &[Device<'d>],
+        opened: &OpenedFitq2,
+        preflight: &[RtxRoutedPreflight],
+    ) -> Result<DeliveredCore<'d>> {
+        self.dense.deliver(
+            admission,
+            peers,
+            devices.try_into().context("FITQ push requires TP2")?,
+            self.budgets,
+            opened,
+            preflight,
+        )
+    }
+}
+
 pub struct DeliveredCore<'d> {
     pub core: MountedFitq2Core<'d>,
     pub routed: Option<[Exl3Tp2Weights<'d>; 2]>,
@@ -332,6 +411,21 @@ impl Binding<'_> {
 }
 
 #[test]
+#[ignore = "requires two RTX GPUs, live Spark workers and CUTEAFD_QWEN_PUSH_ARGV"]
+fn fitq2_tp2_push_device() -> Result<()> {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Invocation {
+        #[command(flatten)]
+        engine: super::super::EngineArgs,
+    }
+    let argv: Vec<String> = serde_json::from_str(&std::env::var("CUTEAFD_QWEN_PUSH_ARGV")?)?;
+    let args =
+        Invocation::try_parse_from(std::iter::once("fitq2-push".to_owned()).chain(argv))?.engine;
+    super::super::open(&args)?.qualify_fitq2_push(&args)
+}
+
+#[test]
 #[ignore = "requires SparkNest Qwen4 FITQ checkpoint"]
 fn real_spark_fitq2_qwen_dense() -> Result<()> {
     // Geometry is process-wide. Keep QWEN4_MOE out of the parent test binary,
@@ -628,6 +722,18 @@ fn check_routed_binding(
     };
     use cuteafd_loader_placement::formats::fitq2::rank_arena_layout;
     let devices = [0, 1].map(|id| Device { library, id });
+    {
+        use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+        let startup = StartupPush::plan(&opened)?;
+        let mut expected =
+            startup.dense.concurrent_host_bytes()? + 2 * DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
+        for layers in &opened.staging.rtx_routed {
+            let refs = layers.iter().map(|(_, layer)| layer).collect::<Vec<_>>();
+            let routed = RoutedPush::new(&refs, 0)?;
+            expected += routed.tail_bytes() + routed.pinned_bytes();
+        }
+        assert_eq!(startup.staging_bytes()?, expected as u64);
+    }
     for (rank, plan) in plans.iter().enumerate() {
         let refs = [&opened.staging.rtx_routed[rank][0].1];
         let push = RoutedPush::new(&refs, 0)?;
