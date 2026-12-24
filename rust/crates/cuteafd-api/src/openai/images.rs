@@ -526,9 +526,12 @@ mod guard_tests {
             let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
             assert!(String::from_utf8_lossy(&bytes).contains("video input is not supported"), "{part}");
             assert!(receive.try_recv().is_err());
+            // The front check alone refuses it; the source loader behind it, also before rendering, is the second line.
+            let mut body = body;
+            assert_eq!(guard_media(profile.glimmer_video, &mut body, profile.capabilities), Err("video input is not supported"), "{part}");
         }
         let mut image = json!({"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]});
-        assert!(guard_content(&mut image, profile.capabilities).is_ok());
+        assert!(guard_media(profile.glimmer_video, &mut image, profile.capabilities).is_ok());
         assert!(profile.with_glimmer_video(std::path::Path::new(".")).is_err());
     }
 

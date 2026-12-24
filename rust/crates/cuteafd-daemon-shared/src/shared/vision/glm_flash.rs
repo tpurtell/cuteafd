@@ -294,6 +294,10 @@ mod tests {
         testing::write(dir.path(), |manifest| {
             manifest["tensors"].as_object_mut().unwrap().remove("model.visual.merger.proj.weight").unwrap();
         });
+        let path = dir.path().join("model.safetensors.index.json");
+        let mut index: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        index["weight_map"].as_object_mut().unwrap().remove("model.visual.merger.proj.weight").unwrap();
+        std::fs::write(&path, index.to_string()).unwrap();
         let error = TowerSpec::from_snapshot(dir.path(), 8000).unwrap_err().to_string();
         assert!(error.contains("model.visual.merger.proj.weight"), "{error}");
     }
