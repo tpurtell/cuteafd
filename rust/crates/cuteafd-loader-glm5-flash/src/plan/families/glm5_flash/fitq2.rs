@@ -4,7 +4,7 @@ use super::{GlmNextAttention, GlmNextConfig, Hint, RuntimeStatus};
 use crate::families::glm5_flash::core::{self, CoreSplit};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+use cuteafd_loader_io::formats::{exl3_storage::FITQ_FQ_TIERS, fitq2::{Bf16Rows, Kind, Manifest}};
 use cuteafd_loader_placement::kda::{KdaError, KdaOperand};
 use cuteafd_loader_placement::{
     formats::fitq2::{
@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod mtp;
 
 pub const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
+pub const HEAD: &str = "lm_head.weight";
 
 pub fn layer_leaf(stem: &str) -> Option<(usize, &str)> {
     let (layer, leaf) = stem
@@ -95,6 +96,45 @@ pub struct PackedView {
     pub name: String,
     pub parts: Vec<PackedPart>,
     pub bytes: usize,
+}
+
+/// A matrix the host decodes to BF16 while loading. Its arena view has the record's name and the BF16 size, as if
+/// the checkpoint stored it as BF16.
+pub struct DecodedRows {
+    pub record_name: String,
+    pub shape: [usize; 2],
+    /// Host memory of the decode.
+    pub host: usize,
+}
+
+impl DecodedRows {
+    pub fn bytes(&self) -> usize {
+        self.shape[0] * self.shape[1] * 2
+    }
+}
+
+/// The embedding if the package stores it as `int8row`, and the head if it is encoded without output rotation.
+fn decoded_rows(cfg: &GlmNextConfig, view: &CheckpointView) -> Result<Vec<DecodedRows>> {
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    let mut decoded = Vec::new();
+    for (name, record) in &manifest.records {
+        let (form, expected) = match &record.kind {
+            Kind::Int8Row => ("int8row embedding", EMBEDDING),
+            Kind::InputRotated { .. } => ("head without output rotation", HEAD),
+            _ => continue,
+        };
+        let shape = [cfg.vocab_size, cfg.hidden];
+        ensure!(
+            name == expected && record.layer == -1 && record.shape == shape,
+            "{name}: expected the {form} {expected} {shape:?}"
+        );
+        decoded.push(DecodedRows {
+            record_name: name.clone(),
+            shape,
+            host: Bf16Rows::host_bytes(&record.kind, shape)?,
+        });
+    }
+    Ok(decoded)
 }
 
 pub struct Absorption {
@@ -208,6 +248,55 @@ fn prepare_mla(
     })
 }
 
+/// The operands of a layer that the engine reads as FP32 whatever the checkpoint stores, besides those KDA packs.
+fn is_fp32(name: &str) -> bool {
+    layer_leaf(name).is_some_and(|(_, leaf)| {
+        leaf == "mlp.gate.e_score_correction_bias"
+            || ["attn", "ffn"].iter().any(|site| {
+                leaf.strip_prefix("hc_").and_then(|leaf| leaf.strip_prefix(site))
+                    .is_some_and(|part| matches!(part, "_fn" | "_scale" | "_base"))
+            })
+    })
+}
+
+/// Whether the target's head is BF16 on the card: stored so, or decoded while loading. No FITQ program runs it.
+pub fn bf16_head(view: &CheckpointView) -> bool {
+    view.fitq2().and_then(|m| m.records.get(HEAD))
+        .is_some_and(|r| matches!(r.kind, Kind::Exact | Kind::InputRotated { .. }))
+}
+
+/// Whether `source` widens to FP32 while loading. The engine takes no other type for these operands.
+fn widens(source: &ExactTensorStaging) -> Result<bool> {
+    let name = &source.record_name;
+    match source.dtype {
+        _ if !is_fp32(name) => Ok(false),
+        DType::F32 => Ok(false),
+        DType::Bf16 => Ok(true),
+        _ => anyhow::bail!("{name}: expected BF16 or FP32, found {:?}", source.dtype),
+    }
+}
+
+/// Take the BF16 ones out of `exact`: they widen while loading, into an FP32 view with the tensor's name.
+fn widen_fp32(exact: &mut Vec<ExactTensorStaging>) -> Result<Vec<PackedView>> {
+    let mut views = Vec::new();
+    let mut kept = Vec::with_capacity(exact.len());
+    for source in exact.drain(..) {
+        if !widens(&source)? {
+            kept.push(source);
+            continue;
+        }
+        let name = source.record_name.clone();
+        let bytes = usize::try_from(source.part.byte_length)?.checked_mul(2).context("FP32 operand size overflow")?;
+        views.push(PackedView {
+            name,
+            parts: vec![PackedPart { source, offset: 0, bytes, widen: true, heads: None }],
+            bytes,
+        });
+    }
+    *exact = kept;
+    Ok(views)
+}
+
 fn prepare_attention(
     config: &serde_json::Value,
     owners: Option<&[u8]>,
@@ -293,8 +382,10 @@ fn prepare_attention(
 /// Native dense owners after placement. Only ranks with local tensors need an arena.
 pub struct DenseRank<'a> {
     snapshot: &'a std::path::Path,
+    manifest: &'a Manifest,
     projections: Vec<DenseProjectionStaging>,
     exact: Vec<ExactTensorStaging>,
+    decoded: Vec<DecodedRows>,
     packed: Vec<PackedView>,
     absorptions: Vec<Absorption>,
     mtp_routed: Option<RoutedLayerStaging>,
@@ -326,7 +417,7 @@ impl<'a> DenseRank<'a> {
         Self::placed(view, rank, ranks, mla_owners, embedding_rank, false)
     }
 
-    /// Replace raw attention sources with native KDA and MLA operands.
+    /// Replace raw attention sources with native KDA and MLA operands, and widen the FP32 operands of each layer.
     pub fn prepared(
         view: &'a CheckpointView,
         rank: usize,
@@ -370,6 +461,9 @@ impl<'a> DenseRank<'a> {
         let mut exact = Vec::new();
         for tensor in plan_exact_staging(view)? {
             let name = tensor.record_name.as_str();
+            if super::is_vision(name) {
+                continue;
+            }
             let local = if let Some((layer, leaf)) = layer_leaf(name) {
                 ensure!(
                     layer < cfg.layers && tensor.layer == layer as i64,
@@ -383,11 +477,13 @@ impl<'a> DenseRank<'a> {
                     tensor.layer == -1,
                     "{name}: invalid GLM Flash global tensor"
                 );
-                if name == EMBEDDING {
+                if name == EMBEDDING || name == HEAD {
                     ensure!(
                         tensor.dtype == DType::Bf16 && tensor.shape == [cfg.vocab_size, cfg.hidden],
                         "{name}: expected BF16 [vocab, hidden]"
                     );
+                }
+                if name == EMBEDDING {
                     rank == embedding_rank
                 } else {
                     rank == 0
@@ -397,12 +493,18 @@ impl<'a> DenseRank<'a> {
                 exact.push(tensor);
             }
         }
+        let mut decoded = decoded_rows(&cfg, view)?;
+        // The head is whole on the first card, as an encoded one is.
+        decoded.retain(|d| rank == if d.record_name == EMBEDDING { embedding_rank } else { 0 });
         let projections = Self::placed_projections(&cfg, view, rank, ranks, attention, mla_owners)?;
-        if projections.is_empty() && exact.is_empty() {
+        if projections.is_empty() && exact.is_empty() && decoded.is_empty() {
             return Ok(None);
         }
         let (packed, absorptions) = if prepare {
-            prepare_attention(&config, mla_owners, &cfg, rank, ranks, &mut exact)?
+            let (mut packed, absorptions) =
+                prepare_attention(&config, mla_owners, &cfg, rank, ranks, &mut exact)?;
+            packed.extend(widen_fp32(&mut exact)?);
+            (packed, absorptions)
         } else {
             Default::default()
         };
@@ -411,6 +513,7 @@ impl<'a> DenseRank<'a> {
             format!("glmf/fitq2/dense/{rank}"),
             projections,
             exact,
+            decoded,
             packed,
             absorptions,
             None,
@@ -423,6 +526,7 @@ impl<'a> DenseRank<'a> {
         id: String,
         projections: Vec<DenseProjectionStaging>,
         exact: Vec<ExactTensorStaging>,
+        decoded: Vec<DecodedRows>,
         packed: Vec<PackedView>,
         absorptions: Vec<Absorption>,
         mtp_routed: Option<RoutedLayerStaging>,
@@ -439,10 +543,15 @@ impl<'a> DenseRank<'a> {
             .max()
             .unwrap_or(0);
         let packed_bytes = packed.iter().map(|v| v.bytes as u64).sum::<u64>();
-        let exact_views = exact
+        let decoded_bytes = decoded.iter().map(|d| d.bytes() as u64).sum::<u64>();
+        let decoded_peak = decoded.iter().map(|d| d.host).max().unwrap_or(0);
+        let mut exact_views = exact
             .iter()
             .map(|t| Ok((t.record_name.clone(), usize::try_from(t.part.byte_length)?)))
             .collect::<Result<Vec<_>>>()?;
+        // The exact tensors are in name order already. A decoded one takes the place it has in a BF16 package.
+        exact_views.extend(decoded.iter().map(|d| (d.record_name.clone(), d.bytes())));
+        exact_views.sort();
         let layout = WeightArenaLayout::new(
             id,
             projections
@@ -475,6 +584,7 @@ impl<'a> DenseRank<'a> {
             layout.payload_bytes() as u64
                 == accounting.dense_matrix_bytes.total()?
                     + accounting.exact_bytes
+                    + decoded_bytes
                     + packed_bytes
                     + absorbed_bytes
                     + routed_payload,
@@ -483,14 +593,16 @@ impl<'a> DenseRank<'a> {
         Ok(Self {
             mtp_routed,
             snapshot: view.snapshot(),
+            manifest: view.fitq2().context("missing FITQ 2.0 manifest")?,
             projections,
             exact,
+            decoded,
             packed,
             absorptions,
             layout,
             peak: accounting
                 .peak_transient_staging_bytes
-                .max(packed_peak.max(pinned) as u64),
+                .max(packed_peak.max(pinned).max(decoded_peak) as u64),
         })
     }
 
@@ -534,6 +646,15 @@ impl<'a> DenseRank<'a> {
 
     pub fn exact(&self) -> &[ExactTensorStaging] {
         &self.exact
+    }
+
+    pub fn decoded(&self) -> &[DecodedRows] {
+        &self.decoded
+    }
+
+    /// Open a matrix of [`Self::decoded`] for reading. It reads the row scales.
+    pub fn open_rows(&self, matrix: &DecodedRows) -> Result<Bf16Rows> {
+        Bf16Rows::open(self.snapshot, self.manifest, &matrix.record_name)
     }
 
     pub fn layout(&self) -> &WeightArenaLayout {
@@ -666,7 +787,9 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         return Ok(None);
     }
     let cfg = GlmNextConfig::from_hf(&ctx.view.config()?)?;
-    let exact = plan_exact_staging(ctx.view)?;
+    let (tower, exact): (Vec<_>, Vec<_>) =
+        plan_exact_staging(ctx.view)?.into_iter().partition(|t| super::is_vision(&t.record_name));
+    let tower_bytes = tower.iter().map(|t| t.part.byte_length).sum::<u64>();
     let dense = DenseRank::placed_projections(
         &cfg,
         ctx.view,
@@ -794,9 +917,21 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     }
     let (mut accounting, _, padding) = representative.context("missing FITQ routed rank")?;
     ensure!(
-        accounting.exact_bytes == inv.exact_bytes,
+        accounting.exact_bytes.checked_add(tower_bytes) == Some(inv.exact_bytes),
         "GLM Flash FITQ exact tensor bytes mismatch"
     );
+    // An operand widened while loading is resident as FP32.
+    for tensor in &exact {
+        if widens(tensor)? {
+            accounting.set_resident_exact_bytes(accounting.exact_bytes + tensor.part.byte_length)?;
+        }
+    }
+    // A matrix decoded while loading is resident as BF16, not at its size in the package.
+    for matrix in decoded_rows(&cfg, ctx.view)? {
+        accounting.set_resident_exact_bytes(accounting.exact_bytes + matrix.bytes() as u64)?;
+        accounting.peak_transient_staging_bytes =
+            accounting.peak_transient_staging_bytes.max(matrix.host as u64);
+    }
     let padding = padding as u64;
     accounting.total_resident_bytes = accounting
         .total_resident_bytes
@@ -871,6 +1006,140 @@ pub(crate) fn generate_fixture(
         &[&["fq2", "fq3"], &["fq2", "fq3"]],
         &["fq2p5", "fq3p5"],
     )
+}
+
+/// Store the embedding of a generated checkpoint as `int8row` or as the BF16 rows that stands for, and return these
+/// rows. They come from the definition, not from the loader: `scale * (u8 - 128)` in FP64, rounded to the nearest BF16.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn store_embedding(dir: &std::path::Path, int8row: bool) -> Vec<u8> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, int8row_record, PartSpec};
+    let nearest = |value: f64| -> u16 {
+        let float = |bits: u16| f64::from(f32::from_bits(u32::from(bits) << 16));
+        let below = ((value.abs() as f32).to_bits() >> 16) as u16;
+        let (low, high) = (value.abs() - float(below), float(below + 1) - value.abs());
+        let up = high < low || high == low && below % 2 == 1;
+        below + u16::from(up) | u16::from(value.is_sign_negative()) << 15
+    };
+    let mut rows = Vec::new();
+    edit_package(dir, [EMBEDDING, "lm_head.weight"], |records| {
+        let (_, (record, _)) = &records[EMBEDDING];
+        let shape: [usize; 2] = serde_json::from_value(record["shape"].clone()).unwrap();
+        // Every mantissa and sign, exponents 2^-14 to 2^15, and the smallest and largest subnormal.
+        let scale = |row: usize| match row % 97 {
+            0 => 0x0001,
+            1 => 0x83ff,
+            _ => (0x0400 + (row * 947 % 0x7800) as u16) | (row as u16 % 2) << 15,
+        };
+        let float = |bits: u16| -> f64 {
+            let (exponent, mantissa) = (i32::from(bits >> 10 & 31), f64::from(bits & 1023));
+            let size = if exponent == 0 { mantissa * 2f64.powi(-24) } else { (1024.0 + mantissa) * 2f64.powi(exponent - 25) };
+            if bits >> 15 == 1 { -size } else { size }
+        };
+        let scales: Vec<u16> = (0..shape[0]).map(scale).collect();
+        let u8s: Vec<u8> = (0..shape[0] * shape[1]).map(|i| (i / shape[1] * 31 + i % shape[1] * 7) as u8).collect();
+        rows = u8s.iter().enumerate()
+            .flat_map(|(i, &u)| nearest(float(scales[i / shape[1]]) * (f64::from(u) - 128.0)).to_le_bytes())
+            .collect();
+        let stored = if int8row {
+            int8row_record(shape, &scales, u8s)
+        } else {
+            (record.clone(), vec![PartSpec("data", "BF16", shape.to_vec(), rows.clone())])
+        };
+        records.insert(EMBEDDING.into(), (-1, stored));
+    });
+    rows
+}
+
+/// Store the head of a package without output rotation, its rows given by [`patterned_bytes`], as `plain8` or as the
+/// BF16 rows it stands for. They come from the definition: `row * H * diag(signs)`, with `H` the orthonormal Hadamard
+/// matrix of 128. Returns the BF16 rows.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn store_head(dir: &std::path::Path, encoded: bool) -> Vec<u8> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, patterned_bytes, PartSpec};
+    let mut rows = Vec::new();
+    edit_package(dir, [EMBEDDING, HEAD], |records| {
+        let (_, (record, _)) = records.remove(HEAD).unwrap();
+        let [n, k]: [usize; 2] = serde_json::from_value(record["shape"].clone()).unwrap();
+        // The other matrices of the input keep the signs, so the head gets its own.
+        let signs = patterned_bytes(31, "U32", k / 8);
+        let u8s = patterned_bytes(32, "U8", n * k);
+        // Powers of two, so that FP32 holds every scaled value and FP64 every sum.
+        let scales: Vec<f32> = (0..n).map(|row| 2f32.powi((row % 23) as i32 - 11) * if row % 3 == 0 { -1.0 } else { 1.0 }).collect();
+        for row in 0..n {
+            for column in 0..k {
+                let block = column / 128 * 128;
+                let sum = (0..128).fold(0f64, |sum, i| {
+                    let value = f64::from(scales[row]) * (f64::from(u8s[row * k + block + i]) - 128.0);
+                    if (i & (column % 128)).count_ones() % 2 == 1 { sum - value } else { sum + value }
+                });
+                let negative = signs[column / 8] >> (column % 8) & 1 == 1;
+                let value = sum / 128f64.sqrt() * if negative { -1.0 } else { 1.0 };
+                let bits = (value as f32).to_bits();
+                let up = bits & 0x8000 != 0 && bits & 0x1_7fff != 0;
+                rows.extend_from_slice(&(((bits >> 16) + u32::from(up)) as u16).to_le_bytes());
+            }
+        }
+        if encoded {
+            let record = serde_json::json!({"kind":"signs","role":"signs","n":k,"block":128,"shape":[k]});
+            records.insert("lm_head.sign_in".into(), (-1, (record, vec![PartSpec("bits", "U32", vec![k / 32], signs)])));
+            let record = serde_json::json!({"kind":"plain8","role":"head","shape":[n,k],"rot_in":128,"rot_out":1,
+                "sign_in":"lm_head.sign_in"});
+            let s_row = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+            records.insert(HEAD.into(), (-1, (record, vec![PartSpec("s_row", "F32", vec![n], s_row),
+                PartSpec("u8", "U8", vec![n, k], u8s)])));
+        } else {
+            let record = serde_json::json!({"kind":"exact","dtype":"BF16","role":"head","shape":[n,k]});
+            records.insert(HEAD.into(), (-1, (record, vec![PartSpec("data", "BF16", vec![n, k], rows.clone())])));
+        }
+    });
+    rows
+}
+
+/// Add the hyper-connection operands and router biases of a real checkpoint, `fn_dtype` being the type of the `fn`
+/// matrices. Returns the bytes of every added tensor.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn add_fp32_operands(dir: &std::path::Path, fn_dtype: &'static str) -> BTreeMap<String, Vec<u8>> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, patterned_bytes, PartSpec};
+    let mut added = BTreeMap::new();
+    edit_package(dir, [EMBEDDING, "lm_head.weight"], |records| {
+        for layer in 0..2 {
+            let mut add = |leaf: String, dtype: &'static str, shape: Vec<usize>| {
+                let name = format!("model.language_model.layers.{layer}.{leaf}");
+                let width = if dtype == "F32" { 4 } else { 2 };
+                let bytes = patterned_bytes(added.len() as u64, dtype, shape.iter().product::<usize>() * width);
+                added.insert(name.clone(), bytes.clone());
+                let record = serde_json::json!({"kind":"exact","dtype":dtype,"role":"native","shape":shape});
+                records.insert(name, (layer, (record, vec![PartSpec("data", dtype, shape, bytes)])));
+            };
+            for site in ["attn", "ffn"] {
+                add(format!("hc_{site}_fn"), fn_dtype, vec![24, 1024]);
+                add(format!("hc_{site}_scale"), "F32", vec![3]);
+                add(format!("hc_{site}_base"), "F32", vec![24]);
+            }
+            add("mlp.gate.e_score_correction_bias".into(), "F32", vec![2]);
+        }
+    });
+    added
+}
+
+/// Add three unencoded tensors of the vision tower. Returns their bytes in the package.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn add_tower(dir: &std::path::Path) -> u64 {
+    use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, patterned_bytes, PartSpec};
+    let mut total = 0;
+    edit_package(dir, [EMBEDDING, "lm_head.weight"], |records| {
+        for (leaf, len) in [("patch_embed.proj.bias", 1024), ("post_layernorm.weight", 1024), ("downsample.bias", 4096)] {
+            let record = serde_json::json!({"kind":"exact","dtype":"BF16","role":"native","shape":[len]});
+            let data = PartSpec("data", "BF16", vec![len], patterned_bytes(len as u64, "BF16", 2 * len));
+            records.insert(format!("model.visual.{leaf}"), (-1, (record, vec![data])));
+            total += 2 * len as u64;
+        }
+    });
+    total
 }
 
 /// Generate a miniature GLM Flash FITQ 2.0 checkpoint via the repo generator
@@ -1394,6 +1663,220 @@ mod tests {
             assert_eq!(a.routed_matrix_bytes.total()?, inv.per_rank_routed_bytes()?);
             assert!(a.dense_matrix_bytes.total()? > 0 && a.peak_transient_staging_bytes > 0);
         }
+        Ok(())
+    }
+
+    /// A package with an `int8row` embedding plans exactly as with the same rows in BF16, except for the inventory of
+    /// the files and the host memory of the decode.
+    #[test]
+    fn glmf_fitq2_int8row_embedding_plans_as_bf16() -> Result<()> {
+        const VOCAB: usize = 2560;
+        const HOST: u64 = VOCAB as u64 * (4 + 256 * 3);
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+        for (dir, int8row) in dirs.iter().zip([false, true]) {
+            generate_with_geometry(dir.path(), 256, VOCAB)?;
+            store_embedding(dir.path(), int8row);
+        }
+        let open = |dir: &tempfile::TempDir| PlanInput::open_with_families(dir.path(), crate::FAMILIES);
+        let [bf16, int8] = [open(&dirs[0])?, open(&dirs[1])?];
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        for sparks in [0, 2] {
+            let [bf16, int8] = [&bf16, &int8].map(|input| input.plan_spark_count(&opts, 2, Some(sparks)).unwrap().fitq2.unwrap());
+            let mut want = bf16.resident_accounting.unwrap();
+            want.peak_transient_staging_bytes = want.peak_transient_staging_bytes.max(HOST);
+            assert_eq!(want, int8.resident_accounting.unwrap(), "{sparks} Sparks");
+            let table = VOCAB as u64 * 256;
+            assert_eq!(bf16.exact_bytes - int8.exact_bytes, 2 * table);
+            assert_eq!(int8.dense_bytes - bf16.dense_bytes, table + 2 * VOCAB as u64);
+        }
+        let [bf16, int8] = [&bf16, &int8].map(|input| input.checkpoint().view.as_ref().unwrap());
+        for (ranks, owners) in [(1, None), (2, None), (2, Some([0u8, 1].as_slice()))] {
+            for home in 0..ranks {
+                for rank in 0..ranks {
+                    let [bf16, int8] = [bf16, int8].map(|view| DenseRank::prepared(view, rank, ranks, owners, home).unwrap().unwrap());
+                    assert_eq!(bf16.layout(), int8.layout(), "{ranks} cards, card {rank}, embedding on {home}");
+                    assert_eq!(int8.layout().view(EMBEDDING).map(|view| view.bytes()), (rank == home).then_some(VOCAB * 512));
+                    assert_eq!((bf16.decoded().len(), int8.decoded().len()), (0, usize::from(rank == home)));
+                    assert_eq!(bf16.exact().len(), int8.exact().len() + int8.decoded().len());
+                    let host = if rank == home { HOST } else { 0 };
+                    assert_eq!(int8.peak_transient_bytes(), bf16.peak_transient_bytes().max(host));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The vision runtime loads the tower, so a package with one has the dense arenas of a package without.
+    #[test]
+    fn glmf_fitq2_leaves_the_tower_out_of_the_dense_arenas() -> Result<()> {
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+        for dir in &dirs {
+            generate_dense_checkpoint(dir.path())?;
+        }
+        let tower = add_tower(dirs[1].path());
+        let open = |dir: &tempfile::TempDir| PlanInput::open_with_families(dir.path(), crate::FAMILIES);
+        let [without, with] = [open(&dirs[0])?, open(&dirs[1])?];
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        let [a, b] = [&without, &with].map(|input| input.plan_spark_count(&opts, 2, Some(0)).unwrap().fitq2.unwrap());
+        assert_eq!(b.exact_bytes - a.exact_bytes, tower); // the inventory of the files
+        assert_eq!(a.resident_accounting.unwrap(), b.resident_accounting.unwrap());
+        let [without, with] = [&without, &with].map(|input| input.checkpoint().view.as_ref().unwrap());
+        for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+            let [a, b] = [without, with].map(|view| DenseRank::prepared(view, rank, ranks, None, 0).unwrap().unwrap());
+            assert_eq!(a.layout(), b.layout(), "card {rank} of {ranks}");
+            assert_eq!(a.exact().len(), b.exact().len());
+        }
+        Ok(())
+    }
+
+    /// The BF16 `fn` matrices are planned at their FP32 size on every card, as if the package stored FP32.
+    #[test]
+    fn glmf_fitq2_plans_the_fp32_size_of_bf16_operands() -> Result<()> {
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        let mut plans = Vec::new();
+        for dtype in ["BF16", "F32"] {
+            let dir = tempfile::tempdir()?;
+            generate_dense_checkpoint(dir.path())?;
+            add_fp32_operands(dir.path(), dtype);
+            let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            let exact = input.plan_spark_count(&opts, 2, Some(0))?.fitq2.unwrap().resident_accounting.unwrap().exact_bytes;
+            let view = input.checkpoint().view.as_ref().unwrap();
+            let mut views = Vec::new();
+            for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+                let plan = DenseRank::prepared(view, rank, ranks, None, 0)?.unwrap();
+                for layer in 0..2 {
+                    let bytes = |leaf: &str| plan.layout().view(&format!("model.language_model.layers.{layer}.{leaf}")).unwrap().bytes();
+                    assert_eq!([bytes("hc_attn_fn"), bytes("hc_ffn_fn")], [24 * 1024 * 4; 2], "{dtype}");
+                    assert_eq!([bytes("hc_attn_scale"), bytes("hc_ffn_base"), bytes("mlp.gate.e_score_correction_bias")], [12, 96, 8]);
+                }
+                views.push(plan.layout().views().iter().map(|(name, view)| (name.clone(), view.bytes())).collect::<Vec<_>>());
+            }
+            plans.push((exact, views));
+        }
+        assert!(plans[0] == plans[1]);
+
+        let dir = tempfile::tempdir()?;
+        generate_dense_checkpoint(dir.path())?;
+        add_fp32_operands(dir.path(), "F16");
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let error = DenseRank::prepared(input.checkpoint().view.as_ref().unwrap(), 0, 1, None, 0).err().context("accepted F16")?;
+        assert!(format!("{error:#}").contains("hc_attn_fn: expected BF16 or FP32"), "{error:#}");
+        let error = input.plan_spark_count(&opts, 2, Some(0)).err().context("planned F16")?;
+        assert!(format!("{error:#}").contains("hc_attn_fn: expected BF16 or FP32"), "{error:#}");
+        Ok(())
+    }
+
+    /// A package whose head has no output rotation plans exactly as with the same head in BF16, except for the
+    /// inventory of the files and the host memory of the decode. The head is whole on the first card.
+    #[test]
+    fn glmf_fitq2_head_without_output_rotation_plans_as_bf16() -> Result<()> {
+        const VOCAB: usize = 512;
+        const HOST: u64 = VOCAB as u64 * (4 + 256 * 3) + 256 + 16 * 256 * 8;
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?];
+        for dir in &dirs {
+            generate_with_geometry(dir.path(), 256, VOCAB)?;
+        }
+        store_head(dirs[0].path(), false);
+        store_head(dirs[1].path(), true);
+        let open = |dir: &tempfile::TempDir| PlanInput::open_with_families(dir.path(), crate::FAMILIES);
+        let [bf16, plain, engine] = [open(&dirs[0])?, open(&dirs[1])?, open(&dirs[2])?];
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        for sparks in [0, 2] {
+            let [bf16, plain] = [&bf16, &plain].map(|input| {
+                input.plan_spark_count(&opts, 2, Some(sparks)).unwrap().fitq2.unwrap().resident_accounting.unwrap()
+            });
+            let mut want = bf16;
+            want.peak_transient_staging_bytes = want.peak_transient_staging_bytes.max(HOST);
+            assert_eq!(want, plain, "{sparks} Sparks");
+        }
+        let [bf16, plain, engine] = [&bf16, &plain, &engine].map(|input| input.checkpoint().view.as_ref().unwrap());
+        assert_eq!([bf16, plain, engine].map(bf16_head), [true, true, false]);
+        for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+            let [bf16, plain] = [bf16, plain].map(|view| DenseRank::prepared(view, rank, ranks, None, 0).unwrap().unwrap());
+            assert_eq!(bf16.layout(), plain.layout(), "card {rank} of {ranks}");
+            assert_eq!(plain.layout().view(HEAD).map(|view| view.bytes()), (rank == 0).then_some(VOCAB * 512));
+            assert_eq!((bf16.decoded().len(), plain.decoded().len()), (0, usize::from(rank == 0)));
+            let host = if rank == 0 { HOST } else { 0 };
+            assert_eq!(plain.peak_transient_bytes(), bf16.peak_transient_bytes().max(host));
+        }
+
+        let dir = tempfile::tempdir()?;
+        generate_mtp_checkpoint(dir.path(), "fq6")?;
+        store_head(dir.path(), true);
+        let view = CheckpointView::select(dir.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+        let error = DenseRank::mtp(&view, ExpertTileOrder::InputMajor).err().context("planned the MTP drafter")?;
+        assert!(format!("{error:#}").contains("needs a head it can run encoded"), "{error:#}");
+        Ok(())
+    }
+
+    /// Without the NextN drafter the target never reads its layer, whatever is encoded there. The drafter itself
+    /// still refuses an encoded `kv_b` and indexer.
+    #[test]
+    fn glmf_fitq2_target_ignores_an_encoded_drafter_layer() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, linear_record, signs_record};
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+        generate_dense_checkpoint(dirs[0].path())?;
+        generate_mtp_checkpoint(dirs[1].path(), "fq6")?;
+        edit_package(dirs[1].path(), [EMBEDDING, HEAD], |records| {
+            records.insert("drafter.sign_in".into(), (2, signs_record(256, 128, 41)));
+            for (leaf, outputs) in [("kv_b_proj", 512), ("indexer.wq_b", 256), ("indexer.wk", 128)] {
+                let record = linear_record("fq6", [outputs, 256], [128, 128], "drafter.sign_in", 42);
+                let old = records.insert(format!("model.language_model.layers.2.self_attn.{leaf}.weight"), (2, record));
+                assert_eq!(old.unwrap().1.0["kind"], "exact", "{leaf}");
+            }
+        });
+        let open = |dir: &tempfile::TempDir| PlanInput::open_with_families(dir.path(), crate::FAMILIES);
+        let [without, with] = [open(&dirs[0])?, open(&dirs[1])?];
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        for sparks in [0, 2] {
+            let [a, b] = [&without, &with].map(|input| {
+                input.plan_spark_count(&opts, 2, Some(sparks)).unwrap().fitq2.unwrap().resident_accounting.unwrap()
+            });
+            assert_eq!(a, b, "{sparks} Sparks");
+        }
+        let [without, with] = [&without, &with].map(|input| input.checkpoint().view.as_ref().unwrap());
+        for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+            let [a, b] = [without, with].map(|view| DenseRank::prepared(view, rank, ranks, None, 0).unwrap().unwrap());
+            assert_eq!(a.layout(), b.layout(), "card {rank} of {ranks}");
+        }
+        let error = DenseRank::mtp(with, ExpertTileOrder::InputMajor).err().context("planned the NextN drafter")?;
+        assert!(format!("{error:#}").contains("unexpected MTP projection"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_refuses_an_int8row_embedding_of_another_shape() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate_with_geometry(dir.path(), 256, 512)?;
+        store_embedding(dir.path(), true);
+        let path = dir.path().join("config.json");
+        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        config["vocab_size"] = 1024.into();
+        std::fs::write(&path, config.to_string())?;
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = input.checkpoint().view.as_ref().unwrap();
+        let error = DenseRank::prepared(view, 0, 1, None, 0).err().context("accepted 512 of 1024 rows")?;
+        assert!(format!("{error:#}").contains("expected the int8row embedding"), "{error:#}");
         Ok(())
     }
 

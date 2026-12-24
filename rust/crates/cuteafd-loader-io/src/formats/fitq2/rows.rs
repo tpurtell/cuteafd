@@ -4,8 +4,10 @@ use super::*;
 use cuteafd_core::reply_ref::to_bf16;
 use std::{fs::File, ops::Range, os::unix::fs::FileExt};
 
-/// Rows read and decoded at once. Bounds the host memory of one [`Bf16Rows::read_into`] call.
-const CHUNK_ROWS: usize = 1024;
+/// Rows read and decoded at once: whole tiles of every code. Bounds the host memory of one [`Bf16Rows::read_into`] call.
+pub const DECODE_ROWS: usize = 1024;
+/// The most threads a loader decodes one matrix with, each [`DECODE_ROWS`] rows at once.
+pub const DECODE_THREADS: usize = 16;
 const TILE: usize = 16;
 const BLOCK: usize = 128;
 
@@ -220,6 +222,29 @@ impl Bf16Rows {
         Ok(Self { name: name.to_owned(), rows, cols, file, form })
     }
 
+    /// The most host memory that loading a `rows` x `cols` matrix of this kind takes: while opening it the FP32 scales
+    /// beside the forms they are read in, then the FP32 scales with, for every thread, the bytes read, the BF16 rows
+    /// and the FP64 rows of a rotation. It needs the header only.
+    pub fn host_bytes(kind: &Kind, [rows, cols]: [usize; 2]) -> Result<usize> {
+        // Bytes per scale beside its FP32 value, read and unpacked bytes of 32 values, and FP64 rows per thread.
+        let (stored, read, rotated) = match kind {
+            Kind::Int8Row => (2, 32, 0),
+            Kind::InputRotated { marker: 8, .. } => (8, 32, 1),
+            // A tile of 256 values has `words` words, held as bytes and as words.
+            Kind::InputRotated { marker, .. } =>
+                (8, tile_code(*marker).with_context(|| format!("no BF16 decoder for code {marker}"))?.words, TILE),
+            kind => bail!("{kind:?} is not decoded to BF16 rows"),
+        };
+        let decode = rows.min(DECODE_THREADS * DECODE_ROWS).checked_mul(cols)
+            .and_then(|values| (values / 32).checked_mul(64 + read).zip((values % 32).checked_mul(3)))
+            .and_then(|(whole, rest)| whole.checked_add(rest)?.checked_add(DECODE_THREADS * rotated * 8 * cols));
+        // One flag per input for the signs.
+        let kept = rows.checked_mul(4).and_then(|scales| scales.checked_add(if rotated > 0 { cols } else { 0 }));
+        rows.checked_mul(stored).zip(decode).zip(kept)
+            .and_then(|((open, decode), kept)| kept.checked_add(open.max(decode)))
+            .context("BF16 row buffers overflow")
+    }
+
     pub fn shape(&self) -> [usize; 2] {
         [self.rows, self.cols]
     }
@@ -238,7 +263,7 @@ impl Bf16Rows {
         );
         ensure!(out.len() == range.len() * self.cols * 2, "{name}: {} output bytes for rows {range:?}", out.len());
         let mut start = range.start;
-        for out in out.chunks_mut(CHUNK_ROWS * self.cols * 2) {
+        for out in out.chunks_mut(DECODE_ROWS * self.cols * 2) {
             let end = start + out.len() / (self.cols * 2);
             self.chunk(start..end, out).with_context(|| format!("{name}: rows {start}..{end}"))?;
             start = end;

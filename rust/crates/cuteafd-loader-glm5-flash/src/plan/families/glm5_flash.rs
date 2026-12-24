@@ -175,7 +175,7 @@ impl Family for GlmFlash {
         if name.starts_with("lm_head.") {
             return Some(TensorRole::new(LmHead));
         }
-        if name.starts_with("model.visual.") || name.starts_with("visual.") || name.starts_with("model.vision") {
+        if is_vision(name) {
             return Some(TensorRole::new(Vision));
         }
         if let Some(role) = native_mtp_role(spec.layers.len(), name) { return Some(role); }
@@ -425,6 +425,11 @@ impl GlmFlash {
 
 pub fn glm_flash_vision_tensors() -> Vec<(String, Vec<usize>)> {
     cuteafd_loader_io::media::vision_contracts::glm::tensors(4096)
+}
+
+/// A tensor of the vision tower, which the vision runtime loads into an allocation of its own.
+fn is_vision(name: &str) -> bool {
+    name.starts_with("model.visual.") || name.starts_with("visual.") || name.starts_with("model.vision")
 }
 
 fn glm_flash_vision_shape(stem: &str) -> Option<Vec<usize>> {

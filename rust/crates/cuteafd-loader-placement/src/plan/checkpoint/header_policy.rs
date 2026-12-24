@@ -626,6 +626,7 @@ pub fn fitq2_forms(config: &Value) -> Forms {
             Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit.") }
         }
         Some(HeaderFamily::Glm54) => Forms { int8row_embedding: true, ..Forms::default() },
+        Some(HeaderFamily::Glm5Flash) => Forms { int8row_embedding: true, input_rotated_head: true, unused: None },
         _ => Forms::default(),
     }
 }
@@ -637,7 +638,7 @@ mod tests {
     use cuteafd_loader_io::formats::fitq2::{fixture::generate_every_form, Kind};
     use serde_json::json;
 
-    /// Hy4-flash takes every form, the others refuse each one for its own reason.
+    /// Hy4-flash takes every form, and GLM Flash those of the vocabulary. The others refuse each one for its own reason.
     #[test]
     fn fitq2_forms_are_stated_per_family() {
         const FORMS: [(&str, &str); 4] = [
@@ -662,7 +663,6 @@ mod tests {
         assert_eq!(view.fitq2().unwrap().records["model.embed_tokens.weight"].kind, Kind::Int8Row);
         for config in [
             json!({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}),
-            json!({"architectures":["Glm5NextForConditionalGeneration"]}),
             json!({"model_type":"muse_glimmer"}),
             json!({"model_type":"hy_v4_vl"}),
             json!({"hybrid_layer_pattern":"A","gdp":{},"residual":{"wide_residual":{}},"moe":{"expert_latent_dim":128}}),
@@ -673,11 +673,19 @@ mod tests {
                 assert!(error.contains(form) && error.contains(reason), "{config} {form}: {error}");
             }
         }
+        let glm_flash = json!({"architectures":["Glm5NextForConditionalGeneration"]});
+        assert_eq!(fitq2_forms(&glm_flash), Forms { int8row_embedding: true, input_rotated_head: true, unused: None });
+        for (form, reason) in &FORMS[2..] {
+            let error = format!("{:#}", open(&glm_flash, Some(form)).err().unwrap());
+            assert!(error.contains(form) && error.contains(reason), "{form}: {error}");
+        }
         // Hy4-flash reads the same records; only the parts of the removed ones then have no owner. Such signs it
         // takes only with their matrix, so from the whole package above.
-        for (form, _) in &FORMS[..3] {
-            let error = format!("{:#}", open(&hy4_flash, Some(form)).err().unwrap());
-            assert!(error.contains("orphan weight_map entry"), "{form}: {error}");
+        for (config, forms) in [(&hy4_flash, &FORMS[..3]), (&glm_flash, &FORMS[..2])] {
+            for (form, _) in forms {
+                let error = format!("{:#}", open(config, Some(form)).err().unwrap());
+                assert!(error.contains("orphan weight_map entry"), "{form}: {error}");
+            }
         }
     }
 }

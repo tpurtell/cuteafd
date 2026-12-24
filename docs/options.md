@@ -194,6 +194,22 @@ standalone coordinator or placement export, set `CUTEAFD_PMUL_SPARK_PROGRAMS`
 to the worker manifest at the same native source pin. The coordinator and
 placement kit install its exact bytes beside their primary as `PROGRAMS.spark.json`.
 
+## Spark kernel timing
+
+For timed `scripts/bench/golden-run.py` sessions with `--sm121-host` or
+`--spark-hosts`, pass `--spark-timing BASE` to repeat arm BASE as BASE-check.
+Each command should warm up immediately before measurement and print one
+`SPARK_TIMING_TOTAL=NUMBER` line, or use `--spark-timing-regex` with one
+capture group. With `--sm121-host`, pass `--sm121-cuda-bytes N` once for
+each concurrent CUDA worker, in addition to the Docker host memory cap.
+The runner checks the sum against available memory before launch.
+
+Both this mode and `scripts/bench/hy4f-sm121-decode.py --device` verify
+affinity to cores `5-9,15-19` and mark the session inconclusive if the two
+base totals differ by more than 0.3% of the smaller total. Hy4 Flash sums
+the median graph times across row counts and caps its single PyTorch
+allocator at 20% of device memory. Ordinary goldens and cards are unchanged.
+
 ## Benchmark panel configuration
 
 Before any timed profile or sweep, the server runs one untimed, authenticated

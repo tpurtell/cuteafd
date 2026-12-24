@@ -1,4 +1,4 @@
-use super::super::fixture::{generate_every_form, linear_outputs, linear_record, payload_scale, payload_word, open_package, signs_record, write_package, PartSpec, EVERY_FORM};
+use super::super::fixture::{generate_every_form, int8row_record, linear_outputs, linear_record, payload_scale, payload_word, open_package, signs_record, write_package, PartSpec, EVERY_FORM};
 use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -48,10 +48,7 @@ fn plain_head(rows: usize, u8s: Vec<u8>, s_row: Vec<f32>) -> Result<Vec<u8>> {
 
 fn embedding_rows(shape: [usize; 2], scales: &[u16], u8s: &[u8]) -> Result<(tempfile::TempDir, Bf16Rows)> {
     let dir = tempfile::tempdir()?;
-    let record = (json!({"kind":"int8row","role":"embedding","shape":shape}),
-        vec![PartSpec("scale", "F16", vec![shape[0]], scales.iter().flat_map(|s| s.to_le_bytes()).collect()),
-            PartSpec("u8", "U8", shape.to_vec(), u8s.to_vec())]);
-    write_package(dir.path(), json!({}), vec![(EMBEDDING, -1, record)], |_| {});
+    write_package(dir.path(), json!({}), vec![(EMBEDDING, -1, int8row_record(shape, scales, u8s.to_vec()))], |_| {});
     let rows = Bf16Rows::open(dir.path(), &open_package(dir.path(), EVERY_FORM)?, EMBEDDING)?;
     Ok((dir, rows))
 }
@@ -169,7 +166,7 @@ fn head_rows_match_the_reference_decoder() {
 /// The two halves of a 2-card split, and any other run of rows, are the same rows, also across a chunk.
 #[test]
 fn ranges_are_rows_of_the_whole_matrix() {
-    let rows = CHUNK_ROWS + 128;
+    let rows = DECODE_ROWS + 128;
     let scales: Vec<u16> = (0..rows as u16).map(|i| 0x2c00 + i).collect();
     let u8s: Vec<u8> = (0..rows * 128).map(|i| (i % 251) as u8).collect();
     for name in ["fq6", "fq5p5", "plain8", "int8row"] {
@@ -180,7 +177,7 @@ fn ranges_are_rows_of_the_whole_matrix() {
         };
         assert_eq!(source.shape(), [rows, 128]);
         let whole = all(&source);
-        for range in [0..rows / 2, rows / 2..rows, 16..48, CHUNK_ROWS - 16..CHUNK_ROWS + 16, 64..64] {
+        for range in [0..rows / 2, rows / 2..rows, 16..48, DECODE_ROWS - 16..DECODE_ROWS + 16, 64..64] {
             let mut out = vec![0; range.len() * 256];
             source.read_into(range.clone(), &mut out).unwrap();
             assert!(out == whole[range.start * 256..range.end * 256], "{name}: {range:?}");
@@ -204,6 +201,29 @@ fn only_the_embedding_and_the_head_are_decoded() {
         let error = Bf16Rows::open(dir.path(), &manifest, name).unwrap_err().to_string();
         assert!(error.contains(name), "{error}");
     }
+}
+
+/// The planned host memory: the scales, then the bytes and the BF16 rows of at most 16 x 1024 rows. For a tall and
+/// narrow matrix, reading the scales takes more.
+#[test]
+fn host_bytes_cover_opening_and_decoding() {
+    let bytes = |rows| Bf16Rows::host_bytes(&Kind::Int8Row, [rows, 4096]).unwrap();
+    assert_eq!(bytes(100), 100 * 4 + 100 * 4096 * 3);
+    assert_eq!(bytes(154_880), 154_880 * 4 + 16_384 * 4096 * 3);
+    let narrow = |rows| Bf16Rows::host_bytes(&Kind::Int8Row, [rows, 4]).unwrap();
+    assert_eq!(narrow(98_304), 98_304 * 6); // where both take the same
+    assert_eq!(narrow(98_303), 98_303 * 4 + 16_384 * 4 * 3);
+    assert_eq!(narrow(98_305), 98_305 * 6);
+    assert!(Bf16Rows::host_bytes(&Kind::Int8Row, [usize::MAX, 2]).is_err());
+    // A head also keeps one flag per input. plain8: one FP64 row per thread. fq6: 1.5 bytes read and unpacked per
+    // value, and 16 FP64 rows per thread.
+    let head = |marker, rows| Bf16Rows::host_bytes(&Kind::InputRotated { marker, sign_in: "s".into() }, [rows, 4096]).unwrap();
+    assert_eq!(head(8, 154_880), 154_880 * 4 + 4096 + 16_384 * 4096 * 3 + 16 * 4096 * 8);
+    assert_eq!(head(1046, 154_880), 154_880 * 4 + 4096 + 16_384 * 4096 / 2 * 7 + 16 * 16 * 4096 * 8);
+    let tall = Bf16Rows::host_bytes(&Kind::InputRotated { marker: 8, sign_in: "s".into() }, [1 << 20, 16]).unwrap();
+    assert_eq!(tall, (1 << 20) * 12 + 16); // reading the scales takes more
+    assert!(Bf16Rows::host_bytes(&Kind::InputRotated { marker: 2030, sign_in: "s".into() }, [128, 128]).is_err());
+    assert!(Bf16Rows::host_bytes(&Kind::Exact, [128, 128]).is_err());
 }
 
 /// Time of the real head and embedding sizes on one thread: `--ignored --nocapture` in a release build.

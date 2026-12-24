@@ -21,7 +21,7 @@ use cuteafd_loader_io::formats::{
     fitq2::{
         restage_expert_k16_row_n64_major_into, retile_plain8_tile_from_rows,
         stage_tile_words_into, unpack_signs_f16_range_into, Bf16Rows, SignUnpackCache,
-        FITQ2_PLAIN8_TILE_BYTES,
+        DECODE_ROWS, DECODE_THREADS, FITQ2_PLAIN8_TILE_BYTES,
     },
 };
 use cuteafd_loader_placement::{
@@ -1108,17 +1108,28 @@ pub fn stage_routed_layer_to_device_arena<'a>(
     })
 }
 
-/// Rows [`upload_bf16_rows`] gives one thread at once: whole tiles of every code.
-const DECODE_ROWS: usize = 1024;
-
 /// Decode `range` of a vocabulary matrix on the host and upload it to `destination`, which holds exactly those rows.
-/// Host memory is bounded by one chunk of rows per thread.
 pub fn upload_bf16_rows(device: Device<'_>, rows: &Bf16Rows, range: Range<usize>, destination: CuteafdDeviceBuffer)
     -> Result<()> {
     let row_bytes = rows.shape()[1] * 2;
     ensure!(range.start < range.end && destination.bytes == range.len() * row_bytes && destination.device_id == device.id,
         "BF16 rows {range:?} of {row_bytes} bytes do not fill {} bytes on device {}", destination.bytes, destination.device_id);
-    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
+    decode_bf16_rows(rows, range, |offset, bytes| {
+        let target = crate::shared::prefix::view(destination, offset, bytes.len())?;
+        device.run(|| device.library.copy_h2d(target, bytes))
+    })
+}
+
+/// Decode a whole vocabulary matrix on the host into its arena view.
+pub fn stage_bf16_rows(rows: &Bf16Rows, view: &str, sink: &mut dyn Fitq2ArenaSink) -> Result<()> {
+    decode_bf16_rows(rows, 0..rows.shape()[0], |offset, bytes| sink.write_view(view, offset, bytes))
+}
+
+/// Decode `range` and pass it on in order, each time with its byte offset in the range. Host memory is bounded by one
+/// chunk of rows per thread ([`Bf16Rows::host_bytes`]).
+fn decode_bf16_rows(rows: &Bf16Rows, range: Range<usize>, mut write: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
+    let row_bytes = rows.shape()[1] * 2;
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(DECODE_THREADS);
     let mut host = vec![0u8; range.len().min(threads * DECODE_ROWS) * row_bytes];
     let mut start = range.start;
     while start < range.end {
@@ -1132,8 +1143,7 @@ pub fn upload_bf16_rows(device: Device<'_>, rows: &Bf16Rows, range: Range<usize>
             decoders.into_iter().try_for_each(|decoder|
                 decoder.join().map_err(|_| anyhow::anyhow!("decoding BF16 rows panicked"))?)
         })?;
-        let target = crate::shared::prefix::view(destination, (start - range.start) * row_bytes, host.len())?;
-        device.run(|| device.library.copy_h2d(target, host))?;
+        write((start - range.start) * row_bytes, host)?;
         start += count;
     }
     Ok(())

@@ -56,6 +56,19 @@ by label) on every exit, timeouts and signals included, before the locks go. Rec
 summary.md take the raptor layout; argv.json adds host, host_gpu, compute_cap, memory and
 toolchain. Not with --gpus, --spark-hosts, --rdma, --fixtures or family goldens.
 
+Timed Spark sessions only: add --spark-timing BASE to either Spark mode. The
+runner brackets the entrants with BASE and an identical BASE-check, pins the
+Spark containers to cores 5-9,15-19 and checks their effective masks. Each
+payload must do its own untimed warm-up immediately before measuring and print
+one SPARK_TIMING_TOTAL=NUMBER line (or pass --spark-timing-regex with one capture
+group for the same positive metric). A base difference over 0.3% in any repeat
+invalidates the session. Container wall times include setup and are never scored.
+With --sm121-host also declare --sm121-cuda-bytes N for each simultaneously
+resident CUDA worker. The runner adds these budgets to the host container cap,
+checks fresh MemAvailable and takes an exclusive lease on LAN seeds. An enclosing
+lease must be a verifiable PeerSwarm --exclusive ticket on both seed locks.
+Without --spark-timing runs are unscored.
+
 Placeholders in ARGS and in --env/--arm-env values: {snapshot} (the checkpoint's
 container path), {hub} (the resolved host hub path), {out} (the run's writable output directory, e.g.
 `--save-logits {out}/logits`), {fixtures}, {peers} and {expert_layers}. Other existing
@@ -119,6 +132,7 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -134,6 +148,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
 import golden_kv_records  # noqa: E402
+import spark_timing  # noqa: E402
 
 
 def remote_script(script):
@@ -731,6 +746,16 @@ def check_sparks(state, arm, coordinator, at_grant=True):
     return records
 
 
+def timed_container(state):
+    return ['--cpuset-cpus', spark_timing.CPUSET] if state.get('timing') else []
+
+
+def timed_entrypoint(state):
+    if state.get('timing'):
+        return ['bash', '-c', spark_timing.CONTAINER_CHECK, 'spark-timing', ENTRYPOINT]
+    return [ENTRYPOINT]
+
+
 def worker_command(state, arm, rank, record):
     """The serving path's expertd-native for one rank, from the sealed spark-expert slot."""
     root = Path(record['root'])
@@ -755,7 +780,7 @@ def worker_command(state, arm, rank, record):
         mounts.append((snapshot, snapshot))
     cmd = ['docker', 'run', '-d', '--name', worker_name(state['task'], arm, rank), '--restart', 'no',
            '--label', f"{WORKER_LABEL}={state['task']}/{arm}", '--device', 'nvidia.com/gpu=all', '--network', 'host',
-           '--ipc', 'host', '--ulimit', 'memlock=-1:-1', '--device=/dev/infiniband', *record['serving_args']]
+           '--ipc', 'host', '--ulimit', 'memlock=-1:-1', '--device=/dev/infiniband', *record['serving_args'], *timed_container(state)]
     if sparks.get('memory'):  # a shared Spark's unified memory: cap the container, swap equally
         cmd += ['--memory', str(sparks['memory']), '--memory-swap', str(sparks['memory'])]
     for source, target in mounts:
@@ -775,7 +800,7 @@ def worker_command(state, arm, rank, record):
         cmd += ['-e', f'{key}={value}']
     # Bounded by itself: a killed driver still frees the Spark after the run's budget.
     lifetime = state['timeout'] + sparks['ready_timeout'] + 120
-    cmd += ['--entrypoint', 'timeout', record['image_id'], '--kill-after=30', str(lifetime), ENTRYPOINT,
+    cmd += ['--entrypoint', 'timeout', record['image_id'], '--kill-after=30', str(lifetime), *timed_entrypoint(state),
             'cuteafd', *record['spark_policy'], 'expertd-native', '--snapshot', snapshot, '--native-lib', f'{SLOT_LIB}/libcuteafd_native.so',
             '--rank', str(rank), '--world', str(len(sparks['hosts'])), '--device-budget-bytes', str(record['worker_budget_bytes']),
             '--listen', f"0.0.0.0:{sparks['port']}", *resolved_worker_args, *sparks['core_view_args'][arm]]
@@ -958,7 +983,7 @@ def sm121_docker_command(state, name, arm, record, remote_out, golden):
            '--label', f"{WORKER_LABEL}={state['task']}/{name}", *record['serving_args'],
            '--device', 'nvidia.com/gpu=all', '--ipc', 'host', '--ulimit', 'memlock=-1:-1',
            '--security-opt', f"seccomp={record['seccomp']}",
-           '--memory', state['sm121']['memory'], '--memory-swap', state['sm121']['memory']]
+           '--memory', state['sm121']['memory'], '--memory-swap', state['sm121']['memory'], *timed_container(state)]
     for source, target in mounts:
         cmd += ['-v', f'{source}:{target}:ro']
     cmd += ['-v', f'{remote_out}:{OUT}', '-w', SOURCE]
@@ -983,7 +1008,7 @@ def sm121_docker_command(state, name, arm, record, remote_out, golden):
     program = [f"{TEST_DIR}/{Path(record['native_test']['path']).name}"] if mode == 'native-test' else []
     # Bounded by itself: a killed driver still frees the Spark after the arm's budget.
     cmd += ['--entrypoint', 'timeout', record['image_id'], '--kill-after=30', str(state['timeout'] + 60),
-            'bash', '-c', check, 'golden-run', ENTRYPOINT, *program, *golden]
+            'bash', '-c', check, 'golden-run', *timed_entrypoint(state), *program, *golden]
     return cmd, env
 
 
@@ -1011,6 +1036,45 @@ def copy_back(host, remote, local):
     return None
 
 
+def require_exclusive_parent(locks):
+    """A lock name alone cannot distinguish a shared build slot from an exclusive seed."""
+    ticket = os.environ.get('PEERSWARM_RESOURCE_TICKET', '')
+    hint = f'timed Spark run needs a verified enclosing --exclusive lease for {",".join(locks)} or no outer locks'
+    if not re.fullmatch(r'[1-9][0-9]*', ticket):
+        raise ValueError(hint)
+    try:
+        result = run([hwlock.peerswarm_bin(), '--root', str(hwlock.repo_root()), '--json', 'resource', 'status'],
+                     timeout=30)
+        resources = {row['name']: row for row in json.loads(result.stdout)['resources']}
+        # resource exec owns the ticket while its command (possibly wrapped
+        # in a shell) runs. Reject ticket IDs belonging to unrelated processes.
+        parents = set()
+        pid = os.getppid()
+        while pid > 1 and pid not in parents:
+            parents.add(pid)
+            pid = int(Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[-1].split()[1])
+        for lock in locks:
+            row = resources[lock]
+            holder, = row['holders']
+            if (str(holder['seq']) != ticket or holder['pid'] not in parents or holder['exclusive'] is not True
+                    or row['capacity'] < 1 or sorted(holder['slots']) != list(range(row['capacity']))):
+                raise ValueError(f'ticket {ticket} does not exclusively hold {lock} for this process')
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError) as error:
+        raise ValueError(f'{hint} ({error})') from error
+
+
+def timed_memory(hosts, limits, samples=None):
+    # The serving planner already sampled each worker unless an explicit cap
+    # replaced the measurement. Raw commands get no serving attic credit.
+    serving_sample = samples is not None
+    samples = spark_plan.validate_samples(samples if serving_sample else spark_plan.sample(REPO, hosts), hosts)
+    if any(row['cached'] for row in samples):
+        raise ValueError('Spark timing requires fresh idle memory measurements')
+    available = [row['bytes'] + (row['carveout_bytes'] if serving_sample else 0) for row in samples]
+    return [spark_timing.check_memory(host, free, budgets)
+            for host, free, budgets in zip(hosts, available, limits, strict=True)]
+
+
 def run_arm_sm121(state, name, repeat, arms):
     arm, record = arms[name], state['slots'][name]
     host = state['sm121']['host']
@@ -1032,6 +1096,11 @@ def run_arm_sm121(state, name, repeat, arms):
                source_manifest_sha256=record['source_manifest_sha256'], env=env, arm_env=arm['env'],
                arm_args=arm['args'], gpus=[], memory=state['sm121']['memory'], locks=state['locks'],
                snapshot=state['snapshot'], timeout_s=state['timeout'], power_before=None, power_samples={})
+    if state.get('timing'):
+        memory = state['sm121']['memory']
+        shift = {'k': 10, 'm': 20, 'g': 30}.get(memory[-1], 0)
+        host_cap = int(memory.rstrip('kmg')) << shift
+        rec['timing_memory'] = timed_memory([host], [[host_cap, *state['timing']['cuda_bytes']]])
     print(f"golden-run: {name} r{repeat} on {host} -> {out_dir}", flush=True)
     started = time.time()
     code, problem, proc, timed_out = None, None, None, False
@@ -1843,6 +1912,8 @@ def run_arm(state, name, repeat, arms):
                   source_dirty=slot['source_dirty'], env=env, arm_env=arm['env'], arm_args=arm['args'], gpus=state['gpus'],
                   locks=state['locks'], snapshot=state['snapshot'], timeout_s=state['timeout'],
                   power_before=governor_summary())
+    if state.get('timing'):
+        record['timing_memory'] = timed_memory(sparks['hosts'], [[budget] for budget in budgets], samples)
     print(f"golden-run: {name} r{repeat} -> {out_dir}", flush=True)
     started = time.time()
     code, problem, proc, timed_out = None, None, None, False
@@ -2181,6 +2252,66 @@ def compare_one(state, python, tool, args, out, record):
     return dict(measured, **record, path_a=measured['a'], path_b=measured['b'])
 
 
+def timing_plan(args, arms):
+    base = args.spark_timing
+    if base is None:
+        if args.sm121_cuda_bytes or args.spark_timing_regex is not None:
+            raise ValueError('timing options require --spark-timing BASE')
+        return None
+    if not (args.spark_hosts or args.sm121_host) or base not in arms:
+        raise ValueError('--spark-timing needs a named base arm and --sm121-host or --spark-hosts')
+    if args.fixtures_writable or args.expect_kv_records:
+        raise ValueError('Spark timing cannot modify fixtures or add arms to an expected KV manifest')
+    if bool(args.sm121_host) != bool(args.sm121_cuda_bytes) or any(n <= 0 for n in args.sm121_cuda_bytes):
+        raise ValueError('with --sm121-host declare positive --sm121-cuda-bytes for each resident CUDA worker')
+    regex = args.spark_timing_regex if args.spark_timing_regex is not None else r'^SPARK_TIMING_TOTAL=(\S+)$'
+    try:
+        if re.compile(regex).groups != 1:
+            raise ValueError('--spark-timing-regex must have exactly one capture group')
+    except re.error as error:
+        raise ValueError(f'invalid --spark-timing-regex: {error}') from None
+    alias = base + '-check'
+    if alias in arms or any(v.partition(':')[0] == alias for v in args.arm_worker_env):
+        raise ValueError(f'arm {alias} is reserved for the duplicate base')
+    # Share the exact slot, program, args and environment. Only names and
+    # writable output directories differ. Copy worker overrides before resolution.
+    arms[alias] = arms[base]
+    args.arm_worker_env += [alias + v[len(base):] for v in args.arm_worker_env if v.startswith(base + ':')]
+    return dict(base=base, alias=alias, regex=regex, cuda_bytes=args.sm121_cuda_bytes,
+                cores=spark_timing.CPUSET, limit_percent=spark_timing.BASE_LIMIT_PERCENT)
+
+
+def timing_verdict(state, records, order):
+    plan = state['timing']
+    if [(r['arm'], r['repeat']) for r in records] != order or any(r['exit'] for r in records):
+        return dict(valid=False, error='incomplete or failed arm')
+    totals = {}
+    seals = {}
+    for r in records:
+        if r['arm'] in (plan['base'], plan['alias']):
+            identity = (r['slot'], r['seal_sha256'], r['image_id'], r.get('native_test_sha256'),
+                        [(w['host'], w['seal_sha256'], w['image_id']) for w in r['workers']])
+            if identity != seals.setdefault(r['repeat'], identity):
+                return dict(valid=False, error='different sealed artifacts for the two base runs')
+        key = r['arm'], r['repeat']
+        log = Path(state['root']) / r['arm'] / f"r{r['repeat']}" / 'log'
+        matches = re.findall(plan['regex'], ANSI.sub('', log.read_text(errors='replace')), re.MULTILINE)
+        try:
+            value, = matches
+            total = float(value)
+            if not math.isfinite(total) or total <= 0:
+                raise ValueError
+        except ValueError:
+            return dict(valid=False, error=f'{log}: expected exactly one positive finite timing metric')
+        totals[key] = total
+    checks = []
+    for name, repeat in order:
+        if name == plan['base']:
+            check = spark_timing.check_bases(totals[name, repeat], totals[plan['alias'], repeat])
+            checks.append(dict(repeat=repeat, **check))
+    return dict(valid=bool(checks) and all(c['valid'] for c in checks), checks=checks)
+
+
 def write_summary(state, records, comparisons):
     where = (f"SM121 host {state['sm121']['host']} ({next(iter(state['slots'].values()), {}).get('gpu', 'GB10')}), "
              f"memory cap {state['sm121']['memory']}" if state.get('sm121') else f"GPUs {state['gpus']}")
@@ -2227,6 +2358,10 @@ def write_summary(state, records, comparisons):
                 continue
             lines.append(f"| {c['a']} | {c['b']} | {c['repeat']} | {c['file']} | {c['byte_identical']} | {c['rows']} | "
                          f"{c['max_abs_diff']:.4e} | {c['mean_kl']:.6f} | {c['max_kl']:.6f} | {100 * c['top1_agreement']:.2f}% | {worst} |")
+    if state.get('timing'):
+        verdict = state['timing_verdict']
+        status = 'pass' if verdict['valid'] else 'INCONCLUSIVE'
+        lines += ['', f"## Spark timing {status}", '', json.dumps(verdict)]
     text = '\n'.join(lines) + '\n'
     (Path(state['root']) / 'summary.md').write_text(text)
     return text
@@ -2294,7 +2429,6 @@ def check_reference_logits(directory):
     # first value repeated (one bytes compare); a non-finite value makes the row's
     # float64 sum non-finite (F32 magnitudes cannot overflow a double sum).
     import array
-    import math
     row_bytes = vocab * 4
     per_chunk = max(1, REFERENCE_CHUNK // row_bytes)
     zero = bytes(row_bytes)
@@ -2470,6 +2604,10 @@ def main(argv=None):
     parser.add_argument('--gpus', help='raptor GPUs, locked gpu0 then gpu1 (default 0,1)')
     parser.add_argument('--power-lock', action='store_true',
                         help='hold the shared reference-counted 425 W RTX power lock (scripts/hw/rtx_power_lock.py) across the raptor run')
+    parser.add_argument('--spark-timing', metavar='BASE', help='timed Spark session with a duplicate of arm BASE')
+    parser.add_argument('--spark-timing-regex', metavar='REGEX', help='capture one positive timing total per arm')
+    parser.add_argument('--sm121-cuda-bytes', type=int, metavar='N', action='append', default=[],
+                        help='CUDA budget in addition to the Docker cap, once per concurrent --sm121-host worker')
     parser.add_argument('--sm121-host', metavar='HOST', help='run --native-test/--command on this Spark\'s GB10 GPU '
                         '(SM121) from the arm\'s sealed Spark leg instead of raptor: kakapo or cassowary (their build '
                         'lease and export turn), or a pool Spark (its serving lock)')
@@ -2539,7 +2677,10 @@ def main(argv=None):
                 raise ValueError(f'--arm-arg {value!r} names no arm (ARM:TOKEN)')
             arms[name]['args'].append(token)
         pairs = parse_pairs(args.compare_logits, arms)
+        timing = timing_plan(args, arms)
         state = build_state(args, arms)
+        if timing:
+            state['timing'] = timing
         if args.expect_kv_records is not None:
             if state['mode'] != 'golden' or state.get('fixtures_writable'):
                 raise ValueError('KV record pairing needs native coordinator goldens and read-only fixtures')
@@ -2563,11 +2704,18 @@ def main(argv=None):
         message = 'sealed CLI/container check failed' if isinstance(error, subprocess.SubprocessError) else str(error)
         print(f'golden-run: {message}', file=sys.stderr)
         return 78 if isinstance(error, hwlock.PreflightFailed) else 2
-    order = list(schedule(arms, args.repeats, not args.no_interleave))
+    names = list(arms)
+    if timing:
+        names.remove(timing['base'])
+        names.insert(0, timing['base'])
+    order = list(schedule(names, args.repeats, not args.no_interleave))
+    exclusive = bool(timing and args.sm121_host in hwlock.LAN_SEEDS)
     if args.preflight_only or args.dry_run:
         if args.dry_run:
             print(f"# locks (fair queue, in order): {','.join(state['locks'])}; "
                   f"--max-run {turn_max_run(state, len(order), args):.0f}")
+            if timing:
+                print(f'# Spark timing {timing}, order {order}, exclusive={exclusive}')
             if state.get('power_lock'):
                 print('# power lock: shared refcounted 425 W (scripts/hw/rtx_power_lock.py)')
             if state.get('sparks'):
@@ -2617,6 +2765,8 @@ def main(argv=None):
             with power_ctx:
                 for name, repeat in order:
                     records.append((run_arm_sm121 if state.get('sm121') else run_arm)(state, name, repeat, arms))
+                    if timing and records[-1]['exit']:
+                        break
         finally:
             if state.get('sm121'):
                 remove_sm121_scratch(state)
@@ -2624,12 +2774,14 @@ def main(argv=None):
     code = 0
     try:
         if set(state['locks']) <= held:
+            if exclusive:
+                require_exclusive_parent(state['locks'])
             body()  # an enclosing hwlock already holds our locks
         else:
             with hwlock.hold(state['locks'], args.wait, f'golden-run {args.task}', preflight=args.preflight,
                              preflight_timeout=args.preflight_timeout,
                              preflight_at_grant_only=args.preflight_at_grant,
-                             max_run=turn_max_run(state, len(order), args)) as grant:
+                             exclusive=exclusive, max_run=turn_max_run(state, len(order), args)) as grant:
                 body(grant)
     except hwlock.PreflightFailed as error:
         print(f'golden-run: {error}', file=sys.stderr)
@@ -2653,6 +2805,19 @@ def main(argv=None):
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     comparisons = compare_pairs(state, pairs, args.repeats) if records and len(records) == len(order) else []
+    if timing:
+        try:
+            if code or any(c.get('error') or (args.require_identical and not c.get('byte_identical'))
+                           for c in comparisons):
+                verdict = dict(valid=False, error='session or required comparison failed')
+            else:
+                verdict = timing_verdict(state, records, order)
+        except (OSError, ValueError) as error:
+            verdict = dict(valid=False, error=str(error))
+        state['timing_verdict'] = verdict
+        (root / 'spark-timing.json').write_text(json.dumps(verdict, indent=2) + '\n')
+        if not verdict['valid'] and not code:
+            code = 1
     print(write_summary(state, records, comparisons))
     if code:
         return code
