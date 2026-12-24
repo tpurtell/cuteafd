@@ -367,10 +367,13 @@ impl Catalog {
     }
 
     /// Where card `rank` of `ranks` reads its part of each encoded dense matrix from.
+    /// The order of a matrix's blocks follows the side that is split. One card splits nothing, and the programs of a whole matrix
+    /// read the order of its outputs.
     pub fn dense_staging(&self, view: &CheckpointView, rank: usize, ranks: usize, attention: AttentionPlacement)
         -> Result<Vec<DenseProjectionStaging>> {
         self.check_cards(ranks)?;
-        plan_dense_staging(view, &self.dense_shapes(), CORE_WIDTHS, rank, ranks, |stem| core_split(stem, attention))
+        plan_dense_staging(view, &self.dense_shapes(), CORE_WIDTHS, rank, ranks,
+            |stem| core_split(stem, attention).map(|split| if ranks == 1 { CoreSplit::Whole } else { split }))
     }
 
     /// The slot programs that decode every expert. `Fitq2RoutedPrograms::for_family` says whether they are exported.

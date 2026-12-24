@@ -3,12 +3,12 @@
 use super::{
     engine::{Engine, ExpertCall, Part, Plan, StepHost},
     memory::row_bytes,
-    schedule::Buf,
+    schedule::{Buf, Op},
     tables::Span,
     weights::{Loaded, Weights},
     window::WindowPool,
 };
-use crate::shared::{memory::{device::Device, weight_arena::DeviceWeightArena}, prefix::view, vision::still};
+use crate::shared::{memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena, TEST}, prefix::view, vision::still};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
@@ -281,10 +281,10 @@ impl Check {
         Ok(())
     }
 
-    /// What the engine gets wrong. `shares`: whether they judge as well.
-    fn faults(&self, shares: bool) -> Vec<String> {
+    /// What the engine gets wrong.
+    fn faults(&self) -> Vec<String> {
         let size = self.errors.iter().filter(|(_, error)| !(error.all() < LIMIT)).map(|(state, error)| format!("{state}: error {}", error.all()));
-        let made = self.shares.iter().filter(|(_, share)| shares && !(share.value() < 0.5))
+        let made = self.shares.iter().filter(|(_, share)| !(share.value() < 0.5))
             .map(|((mistake, state), share)| format!("{state}: {mistake}, share {}", share.value()));
         size.chain(made).collect()
     }
@@ -437,7 +437,7 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
         println!("== {kv} KV");
         let catalog = catalog(kv)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
-        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?, kv == Kv::Bf16)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
+        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
     }
     conclude(faults)
 }
@@ -493,23 +493,29 @@ fn an_encoded_core_matches_its_values() -> Result<()> { encoded_core(1) }
 #[ignore = "requires what the test on one card does, and two CUDA GPUs"]
 fn two_cards_match_one() -> Result<()> { encoded_core(2) }
 
-fn encoded_core(gpus: usize) -> Result<()> {
-    let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
-    let cfg = testing::small();
+/// The small model with a core in 6 bits, and the same matrices in BF16.
+fn packages(cfg: &GlmLoopConfig, folder: &Path) -> Result<[PathBuf; 2]> {
     let keep = |name: &str| name == catalog::HEAD || name == catalog::EMBEDDING;
     let encoded = prepared("encoded", |dir| {
-        testing::write_core(&cfg, dir, keep);
-        testing::fill(&cfg, dir, &folder.join("checkpoint"))
+        testing::write_core(cfg, dir, keep);
+        testing::fill(cfg, dir, &folder.join("checkpoint"))
     })?;
     let decoded = prepared("decoded", |dir| {
-        testing::write_as(&cfg, dir, |name| !name.contains(".experts.") && !name.ends_with("_bias"), |_| {});
-        testing::fill(&cfg, dir, &folder.join("checkpoint"))?;
-        let sizes = testing::decode_core(&cfg, dir, keep)?;
+        testing::write_as(cfg, dir, |name| !name.contains(".experts.") && !name.ends_with("_bias"), |_| {});
+        testing::fill(cfg, dir, &folder.join("checkpoint"))?;
+        let sizes = testing::decode_core(cfg, dir, keep)?;
         println!("the matrices are {sizes:?} times the root of their inputs");
         // Those of the checkpoint are 1.5.
         ensure!(sizes[0] > 1.0 && sizes[1] < 2.25, "the matrices have other sizes than those of the checkpoint: {sizes:?}");
         Ok(())
     })?;
+    Ok([encoded, decoded])
+}
+
+fn encoded_core(gpus: usize) -> Result<()> {
+    let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
+    let cfg = testing::small();
+    let [encoded, decoded] = packages(&cfg, &folder)?;
     let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
     let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
@@ -556,6 +562,67 @@ fn encoded_core(gpus: usize) -> Result<()> {
     conclude(faults)
 }
 
+/// Every encoded matrix alone: its launch in 6 bits, INT8 or 16 bits, against the host's product with its values.
+#[test]
+#[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
+fn every_encoded_matrix_matches_its_values() -> Result<()> {
+    const ROWS: usize = 1024;
+    /// Rows the host multiplies.
+    const CHECKED: usize = 4;
+    let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
+    let cfg = testing::small();
+    let [encoded, decoded] = packages(&cfg, &folder)?;
+    let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    let shape = StepShape { gpus: 1, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 4096, sequences: 4 };
+    let reference = Reference::open(&folder.join("reference.safetensors"))?;
+    // Real states of a layer, and whole numbers without any order.
+    let states = to_bf16(&reference.states("hidden.05", 0..2300)?);
+    let numbers = to_bf16(&(0..2300 * cfg.hidden).map(|i| (cuteafd_loader_io::formats::fitq2::fixture::payload_word(5, i as u32) % 255) as f32 - 127.0).collect::<Vec<_>>());
+    let values = Reference::open(&decoded.join("model.safetensors"))?;
+    let (_fixture, library) = cards(1, &manifest)?;
+    let programs = library.programs()?.with_manifest(&manifest_path)?;
+    let device = Device { library: &library, id: 0 };
+    let mut faults = Vec::new();
+    for (form, package, policy) in [("BF16", &decoded, Policy::Int8), ("6 bits, INT8", &encoded, Policy::Int8), ("6 bits, 16 bits", &encoded, Policy::Exact)] {
+        let precision = DensePrecision { prefill: policy, decode: policy };
+        let checkpoint = CheckpointView::select(package, CoreView::Original)?;
+        let catalog = testing::open(cfg.clone(), &checkpoint)?;
+        let core = DenseCore::resolve(&catalog, &checkpoint, &manifest, &shape, precision)?;
+        let engine = engine(&[device], &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
+        let used = engine.lists.decode.ops.iter().flat_map(|op| match *op {
+            Op::Project { layer, matrix, .. } => vec![(layer, matrix)],
+            Op::ProjectPair { layer, matrices, .. } => matrices.map(|matrix| (layer, matrix)).to_vec(),
+            _ => Vec::new(),
+        }).collect::<std::collections::BTreeSet<_>>();
+        for (layer, matrix) in used.into_iter().filter(|&(layer, _)| layer < 2) {
+            let name = super::weights::matrix(&cfg, layer, matrix);
+            // The two parts of the joined matrix are no tensor of the package.
+            let Some([k, n]) = values.has(&name).then(|| super::weights::matrix_shape(&cfg, layer, matrix, 1)) else { continue };
+            let weight = from_bf16(&values.rows(&name, 0..n)?);
+            for (what, source) in [("states", &states), ("numbers", &numbers)] {
+                let bytes = &source.iter().cycle().take(ROWS * k * 2).copied().collect::<Vec<_>>();
+                let input = Allocation::new(device, bytes.len(), TEST)?;
+                let output = Allocation::new(device, ROWS * n * 2, TEST)?;
+                device.run(|| library.copy_h2d(input.buffer, bytes))?;
+                let x = from_bf16(&bytes[..CHECKED * k * 2]);
+                let wanted = x.chunks_exact(k).flat_map(|x| weight.chunks_exact(k).map(move |w| w.iter().zip(x).map(|(w, x)| f64::from(*w) * f64::from(*x)).sum::<f64>() as f32)).collect::<Vec<_>>();
+                for (step, prefill, rows) in [("prefill", true, ROWS), ("decode", false, DECODE)] {
+                    engine.project(layer, matrix, prefill, rows, input.buffer, output.buffer)?;
+                    engine.drain()?;
+                    let mut found = vec![0; CHECKED * n * 2];
+                    engine.lead().stream.copy_d2h(&mut found, view(output.buffer, 0, CHECKED * n * 2)?)?;
+                    let mut error = Error::default();
+                    error.add(&from_bf16(&found), &wanted, n);
+                    println!("{form}, layer {layer} {matrix:?} [{n}, {k}], {what}, {step}: {:.5} {:.5}", error.all(), error.worst);
+                    if !(error.all() < LIMIT) { faults.push(format!("{form}, layer {layer} {matrix:?}, {what}, {step}: error {}", error.all())); }
+                }
+            }
+        }
+    }
+    conclude(faults)
+}
+
 /// The programs of `names` that this card does not load, and why.
 fn unloadable(programs: &Programs<'_>, names: Vec<String>) -> Vec<String> {
     let total = names.len();
@@ -593,7 +660,7 @@ const SHIFTED: &str = "window-shifted-by-one-without-the-row-itself";
 
 /// Runs every layer alone and the whole model, and returns what the engine gets wrong. `shares`: whether those of the planted
 /// mistakes judge, or are only printed.
-fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, shares: bool) -> Result<Vec<String>> {
+fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
     let window = engine.window_pool(4)?;
     let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
@@ -614,7 +681,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, s
 
     let run = model.whole(prompt)?;
     save(&check.saved, "whole", &run)?;
-    let mut faults = check.faults(shares);
+    let mut faults = check.faults();
     if check.mistakes.iter().any(|(name, _)| name == SHIFTED) {
         // The same once more, but the engine makes this mistake.
         let folder_of_it = check.saved.join("shifted");
@@ -629,7 +696,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, s
         println!("share of the shifted window, without and with it:");
         for (key, share) in &planted.shares {
             println!("  {}: {:.4} {:.4}", key.1, check.shares[key].value(), share.value());
-            if shares && !(share.value() >= 0.5) { faults.push(format!("{}: the shifted window is not noticed, share {}", key.1, share.value())); }
+            if !(share.value() >= 0.5) { faults.push(format!("{}: the shifted window is not noticed, share {}", key.1, share.value())); }
         }
     }
     println!("the whole model (all rows, worst row):");
@@ -690,7 +757,7 @@ fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
         let mut check = Check::open(dir.path(), tempfile::tempdir_in(dir.path())?.keep())?;
         // In two parts, as units come.
         for rows in [0..1, 1..4] { check.add("hidden.03", rows.clone(), &found[rows.start * 2048..rows.end * 2048], 2048)?; }
-        let found = check.faults(true);
+        let found = check.faults();
         ensure!(found.len() >= faults && (faults > 0 || found.is_empty()), "{found:?} instead of {faults}");
     }
     Ok(())

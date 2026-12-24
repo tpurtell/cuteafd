@@ -89,8 +89,7 @@ type Key = (usize, usize, usize, usize, &'static str);
 
 fn key(staging: &DenseProjectionStaging) -> Key {
     let (marker, [n, k]) = (staging.marker as usize, staging.local_shape);
-    // A matrix that one card holds whole runs the plain program, whichever side two cards would split.
-    let side = if staging.side == TrellisSide::Input && staging.ranks == 2 { 2 } else { 1 };
+    let side = if staging.side == TrellisSide::Input { 2 } else { 1 };
     (k, n, side, core_width(marker), Exl3Codebook::FitqF32.native_name(marker))
 }
 
