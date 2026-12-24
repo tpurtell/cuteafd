@@ -27,7 +27,7 @@ from fidelity_windows import MAX_TOKENS, SET_SCHEMA, bucket, canonical, set_hash
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
-FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
+FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "glm54", "step5", "kimi_k3", "kimi_k31",
             "muse_spark", "muse_glimmer", "mistral_large4", "nemochonk", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3")
 # Ling's tokenizer_config.json chat_template defaults enable_thinking to false while its
 # chat_template.jinja defaults to true; pin the thinking-on, preserved-thinking recipe.

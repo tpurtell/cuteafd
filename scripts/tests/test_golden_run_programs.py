@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -19,6 +20,15 @@ Options:
       --gqa-kv-cache <GQA_KV_CACHE> [default: fp8]
       --mtp-fp8-head <MTP_FP8_HEAD> [default: false] [possible values: true, false]
 """
+
+
+def test_every_golden_subcommand_is_a_daemon_command():
+    cli = (CRATES / 'cuteafd-daemon/src/cli.rs').read_text()
+    commands = set(re.findall(r'name = "([a-z0-9-]+-golden)"', cli))
+    commands |= {re.sub(r'(?<!^)(?=[A-Z])', '-', name).lower()
+                 for name in re.findall(r'^    (\w+Golden)\(', cli, re.MULTILINE)}
+    assert runner.SUBCOMMANDS['glm54'] == 'glm54-golden'
+    assert set(runner.SUBCOMMANDS.values()) <= commands
 
 
 @pytest.fixture

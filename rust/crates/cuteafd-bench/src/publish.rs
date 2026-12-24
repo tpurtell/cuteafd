@@ -31,6 +31,7 @@ pub fn family_title(family: &str) -> &str {
         "deepseek_v41" => "DeepSeek V4.1",
         "deepseek_v4" => "DeepSeek V4",
         "glm5" => "GLM 5.3",
+        "glm54" => "GLM-5.4",
         "mistral_large4" => "Mistral Large 4",
         "glm5_flash" => "GLM 5.3 Flash",
         "mimo_v2" => "MiMo V2",
@@ -661,7 +662,7 @@ fn link(dir: &Path, file: &str) -> String {
 }
 
 /// Family display order.
-const FAMILIES: [&str; 20] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mistral_large4",
+const FAMILIES: [&str; 21] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mistral_large4",
     "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3", "step5", "muse_spark", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3", "hy4_flash", "hy4",
     "ernie55_flash", "lfm3", "ergo"];
 
@@ -1196,6 +1197,14 @@ mod tests {
     fn mistral_large4_is_named_and_published() {
         assert_eq!(super::family_title("mistral_large4"), "Mistral Large 4");
         assert!(super::FAMILIES.contains(&"mistral_large4"));
+    }
+
+    #[test]
+    fn glm54_is_named_and_has_its_publication_page() {
+        assert_eq!(super::family_title("glm54"), "GLM-5.4");
+        assert!(super::FAMILIES.contains(&"glm54"));
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../..");
+        assert!(root.join("docs/models/glm54.md").is_file());
     }
 
     #[test]
