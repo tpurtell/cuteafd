@@ -4,6 +4,10 @@ use deepseek_recipe::stream::OutputChunk;
 use deepseek_recipe_core::tools::ToolDefinition;
 use serde_json::{json, Value};
 
+fn glm54_encoding() -> GlmEncoding {
+    GlmEncoding::new(include_str!("fixtures/glm54_zai.jinja"), GlmTokenIds::glm5()).unwrap()
+}
+
 fn goldens() -> Vec<Value> {
     serde_json::from_str(GOLDENS).unwrap()
 }
@@ -67,6 +71,21 @@ fn openai_requests_render_the_golden_prompts() {
         let body = request_for(&case["context"]);
         assert_eq!(encoding.render(&body, &prompt_options(&body, encoding.thinking_off())).unwrap(),
             case["expected"]["exl3_k4"].as_str().unwrap(), "{}", case["name"]);
+    }
+}
+
+#[test]
+fn glm54_openai_requests_match_transformers() {
+    // MiniJinja's built-in unique and sort must preserve case-sensitive tool IDs.
+    let encoding = glm54_encoding();
+    let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/glm54_template_goldens.json")).unwrap();
+    for case in cases {
+        let mut body = request_for(&case["context"]);
+        body["model"] = json!("zai-org/GLM-5.4");
+        let options = prompt_options(&body, encoding.thinking_off());
+        let prompt = encoding.render(&body, &options)
+            .unwrap_or_else(|error| panic!("{}: {error}", case["name"]));
+        assert_eq!(prompt, case["expected"]["glm54"].as_str().unwrap(), "{}", case["name"]);
     }
 }
 
@@ -1025,6 +1044,11 @@ mod router {
 
     #[tokio::test]
     async fn tool_calls_stream_and_aggregate_with_tool_calls_finish() {
+        check_tool_stream(encoding).await;
+        check_tool_stream(glm54_encoding).await;
+    }
+
+    async fn check_tool_stream(make_encoding: fn() -> GlmEncoding) {
         let tools = json!([{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object",
             "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}]);
         for assistance in [false, true] {
@@ -1034,7 +1058,7 @@ mod router {
                 if assistance {
                     body["tool_decoding_assistance"] = json!(true);
                 }
-                let (status, bytes) = serve(body,
+                let (status, bytes) = serve_with(make_encoding(), body,
                     "Use lookup.</think>\n<tool_call>lookup<arg_key>city</arg_key><arg_value>Taipei</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>",
                     move |job| {
                         assert!(job.prompt.contains("<tools>\n{\"name\": \"lookup\", \"parameters\": {\"type\": \"object\""));

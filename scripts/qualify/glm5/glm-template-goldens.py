@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Render GLM 5.3 chat-template goldens with Hugging Face's Jinja environment.
+"""Render GLM 5.x chat-template goldens with Hugging Face's Jinja environment.
 
-The Rust renderer (cuteafd-api `native_v41::glm`) must reproduce these strings
+The Rust renderer (cuteafd-api `openai::chat::glm5`) must reproduce these strings
 byte for byte. Each case is a template context: the request conversion under
 test produces the same context, so the goldens stay independent of it.
 
@@ -176,6 +176,35 @@ CASES = {
 }
 
 
+# zai-org/GLM-5.4@e123c583d8cea643b7fec941d9b4b925a4ca4c2b/chat_template.jinja
+GLM54_CASES = {
+    **CASES,
+    "max_effort_media": gen(
+        reasoning_effort="max",
+        messages=[{"role": "user", "content": [
+            {"type": "text", "text": "Compare:"},
+            *({"type": kind} for kind in ("image", "image_url", "video", "video_url", "audio", "audio_url", "input_audio")),
+            {"type": "text", "text": "What changed?"},
+        ]}],
+    ),
+    "case_sensitive_partial_results": gen(
+        messages=[
+            {"role": "user", "content": "Refresh."},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": ident, "type": "function", "function": {"name": "refresh", "arguments": {}}}
+                for ident in ("z", "a", "missing", "A")
+            ]},
+            {"role": "tool", "content": [
+                {"tool_call_id": "A", "output": "upper"},
+                {"tool_call_id": "a", "output": "lower"},
+            ]},
+            {"role": "tool", "tool_call_id": "z", "content": "first"},
+        ],
+        tools=[REFRESH],
+    ),
+}
+
+
 def main():
     # Render with the checkout's pinned source, not an installed distribution:
     # the pinned revision's chat-template helpers are what the Rust renderer is
@@ -187,11 +216,15 @@ def main():
     if pathlib.Path(transformers.__file__).resolve().parent != pinned:
         raise SystemExit(f"import transformers from the pinned checkout: {pinned}")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", default=str(FIXTURES / "glm53_template_goldens.json"))
+    parser.add_argument("--glm54", action="store_true", help="generate GLM-5.4 instead of GLM-5.3")
+    parser.add_argument("--out", type=pathlib.Path)
     args = parser.parse_args()
-    templates = {name: (FIXTURES / path).read_text() for name, path in TEMPLATES.items()}
+    paths = {"glm54": "glm54_zai.jinja"} if args.glm54 else TEMPLATES
+    cases = GLM54_CASES if args.glm54 else CASES
+    out = args.out or FIXTURES / ("glm54_template_goldens.json" if args.glm54 else "glm53_template_goldens.json")
+    templates = {name: (FIXTURES / path).read_text() for name, path in paths.items()}
     goldens = []
-    for name, context in CASES.items():
+    for name, context in cases.items():
         expected = {}
         for template_name, template in templates.items():
             kwargs = {k: v for k, v in context.items() if k not in ("messages", "tools", "add_generation_prompt")}
@@ -200,8 +233,8 @@ def main():
                 add_generation_prompt=context["add_generation_prompt"], **kwargs)
             expected[template_name] = rendered[0]
         goldens.append({"name": name, "context": context, "expected": expected})
-    pathlib.Path(args.out).write_text(json.dumps(goldens, ensure_ascii=False, indent=1) + "\n")
-    print(f"wrote {len(goldens)} cases to {args.out}")
+    out.write_text(json.dumps(goldens, ensure_ascii=False, indent=1) + "\n")
+    print(f"wrote {len(goldens)} cases to {out}")
 
 
 if __name__ == "__main__":
