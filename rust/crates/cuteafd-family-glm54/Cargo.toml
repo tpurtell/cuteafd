@@ -9,7 +9,9 @@ repository.workspace = true
 anyhow.workspace = true
 cuteafd-core = { path = "../cuteafd-core" }
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared" }
+cuteafd-engine = { path = "../cuteafd-engine" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
+cuteafd-hostcache = { path = "../cuteafd-hostcache" }
 cuteafd-loader-glm54 = { path = "../cuteafd-loader-glm54" }
 cuteafd-loader-io = { path = "../cuteafd-loader-io" }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
@@ -19,7 +21,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared", features = ["test-support"] }
-cuteafd-engine = { path = "../cuteafd-engine" }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-loader-glm54 = { path = "../cuteafd-loader-glm54", features = ["test-support"] }
 cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }

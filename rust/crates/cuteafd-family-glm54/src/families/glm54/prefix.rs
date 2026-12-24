@@ -1,0 +1,268 @@
+//! GLM-5.4 in the prefix cache. History pages are shared by reference, as for GLM-5.3. The second cycle's window
+//! belongs to one sequence and its old rows are overwritten, so a snapshot keeps a copy of it, and a hit ends only
+//! where a snapshot was taken.
+use super::{engine::Cache, window::WindowPool};
+use crate::shared::{memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixCopies, Reader}};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
+use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy}};
+use cuteafd_hostcache::copy::DeviceRange;
+use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout, GlmLoopConfig, MarkLayout};
+use cuteafd_loader_io::media::rope::RopePositions;
+use std::{cell::RefCell, rc::Rc};
+
+/// A request's place in the cache. Its window pages are in the [`WindowPool`], by slot.
+#[derive(Debug, Clone, Default)]
+pub struct Placement {
+    pub slot: usize,
+    pub pages: Vec<u32>,
+    pub len: usize,
+    /// Computed anew from the request on every admission, so a snapshot does not have it.
+    pub rope: RopePositions,
+    pub media: Option<RequestMedia>,
+}
+
+impl crate::shared::qwen::scheduler::Placement for Placement {
+    fn len(&self) -> usize { self.len }
+    fn set_len(&mut self, len: usize) { self.len = len; }
+    fn units(&self) -> &[u32] { &self.pages }
+    fn slot(&self) -> i32 { self.slot as i32 }
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] { self.media.as_ref().map_or(&[], |media| media.spans()) }
+}
+
+/// The copies between the window pages `ids` of a sequence and a snapshot: offsets in the records and in the
+/// snapshot, and bytes. All looped layers have a page under the same id.
+fn window_copies(layout: &CacheLayout, mark_pages: usize, ids: &[u32]) -> Vec<(usize, usize, usize)> {
+    layout.looped.clone().enumerate().flat_map(|(n, bank)| ids.iter().enumerate().map(move |(at, &id)|
+        (layout.bank(bank).start + id as usize * layout.page_bytes, (n * mark_pages + at) * layout.page_bytes, layout.page_bytes))).collect()
+}
+
+/// The two allocations of a [`Cache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region { Records, Keys }
+
+/// Every place of a history page.
+fn page_places(layout: &CacheLayout, page: usize) -> impl Iterator<Item = (Region, usize, usize)> + '_ {
+    let records = (0..layout.banks).map(move |bank| (Region::Records, layout.bank(bank).start + page * layout.page_bytes, layout.page_bytes));
+    let keys = (0..layout.index_banks).map(move |bank|
+        (Region::Keys, layout.index_bank(bank).start + page * layout.index_page_bytes, layout.index_page_bytes));
+    records.chain(keys)
+}
+
+/// The parts of a page that its first `rows` rows take, as offsets in the page and bytes: all records, or all keys and
+/// behind the page's keys the scales.
+fn row_parts(layout: &CacheLayout, region: Region, rows: usize) -> Vec<(usize, usize)> {
+    match region {
+        Region::Records => vec![(0, rows * layout.page_bytes / PAGE_ROWS)],
+        Region::Keys => {
+            let scales = PAGE_ROWS * 4;
+            let keys = layout.index_page_bytes - scales;
+            vec![(0, rows * keys / PAGE_ROWS), (keys, rows * 4)]
+        }
+    }
+}
+
+pub struct Prefix<'a> {
+    copies: PrefixCopies<'a>,
+    cache: Cache<'a>,
+    marks: Option<Rc<Allocation<'a>>>,
+    window: Rc<RefCell<WindowPool>>,
+    mark_pages: usize,
+    mark_bytes: usize,
+    slots: usize,
+    identity: PrefixIdentity,
+    /// The copies wait for these.
+    _readers: Vec<Rc<Stream<'a>>>,
+}
+
+impl<'a> Prefix<'a> {
+    /// `slots` snapshots. `readers` are all streams that read or write the cache.
+    pub fn new(cfg: &GlmLoopConfig, cache: Cache<'a>, window: Rc<RefCell<WindowPool>>, readers: Vec<Rc<Stream<'a>>>, slots: usize) -> Result<Self> {
+        let device = readers.first().context("GLM-5.4's prefix cache needs the engine's stream")?.device;
+        let mark_bytes = MarkLayout::new(cfg, 1).bytes()?;
+        let marks = match slots.checked_mul(mark_bytes).context("GLM-5.4 snapshots overflow")? {
+            0 => None,
+            bytes => Some(Rc::new(Allocation::new(device, bytes, Tag::prefix("glm54/marks"))?)),
+        };
+        let kv = KvRecords::Mla { layout: cfg.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_head_dim };
+        let copies = PrefixCopies::new(device.library,
+            vec![readers.iter().map(|stream| Reader { device: stream.device.id, stream: stream.raw }).collect()])?;
+        let mark_pages = window.borrow().geometry().mark_pages();
+        ensure!(cache.layout.looped.len() * mark_pages * cache.layout.page_bytes == mark_bytes, "GLM-5.4's snapshots differ from the plan");
+        Ok(Self { copies, cache, marks, window, mark_pages, mark_bytes, slots,
+            identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(KvSplit::Whole), _readers: readers })
+    }
+
+    /// What the host tier copies from and to.
+    pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.cache.owners().into_iter().chain(self.marks.clone()).collect()
+    }
+
+    fn mark(&self, slot: MarkSlot) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+        ensure!((slot.0 as usize) < self.slots, "GLM-5.4 has no snapshot {}", slot.0);
+        view(self.marks.as_ref().context("GLM-5.4 keeps no snapshots")?.buffer, slot.0 as usize * self.mark_bytes, self.mark_bytes)
+    }
+
+    fn move_window(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
+        let mark = self.mark(mark)?;
+        let ids = self.window.borrow().pages(slot)?.map(|page| page.id).collect::<Vec<_>>();
+        ensure!(ids.len() <= self.mark_pages, "GLM-5.4 window of slot {slot} has {} pages between steps", ids.len());
+        let copies = window_copies(&self.cache.layout, self.mark_pages, &ids).into_iter().map(|(records, saved, bytes)| {
+            let (live, saved) = (view(self.cache.records(), records, bytes)?, view(mark, saved, bytes)?);
+            Ok(if capture { (0, saved, live) } else { (0, live, saved) })
+        }).collect::<Result<Vec<_>>>()?;
+        // SAFETY: this owner holds both allocations and the streams that the copies are ordered against.
+        unsafe { self.copies.copy_d2d(&copies) }
+    }
+
+    fn range(&self, (region, offset, bytes): (Region, usize, usize)) -> DeviceRange {
+        let base = match region { Region::Records => self.cache.records(), Region::Keys => self.cache.keys() };
+        DeviceRange { addr: base.ptr as u64 + offset as u64, bytes }
+    }
+}
+
+impl PrefixFamily for Prefix<'_> {
+    type Placement = Placement;
+
+    fn layout(&self) -> FamilyLayout {
+        let layout = &self.cache.layout;
+        FamilyLayout {
+            page_rows: PAGE_ROWS,
+            pages: layout.history_pages,
+            page_bytes: layout.page_stride() + layout.index_page_stride(),
+            mark_bytes: self.mark_bytes,
+            draft_bytes: 0,
+            draft_page_bytes: 0,
+            rule: ReuseRule::EXACT,
+            mark_store: MarkStore::Arena,
+            page_owners: Default::default(),
+            open_page: cuteafd_core::prefix::OpenPageRows::of(false, false),
+        }
+    }
+
+    fn record_format(&self) -> PrefixIdentity { self.identity }
+    fn capture_reach(&self) -> usize { 0 }
+    fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
+
+    fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
+        if pages.iter().any(|&page| page as usize >= self.cache.layout.history_pages) { return Err("GLM-5.4 page past the pool".into()); }
+        placement.pages.extend_from_slice(pages);
+        Ok(())
+    }
+
+    fn commit_point(&self, placement: &Placement) -> usize { placement.len }
+
+    fn capture(&self, mark: MarkSlot, placement: &Placement, len: usize) -> Result<(), BoxError> {
+        // Behind the frontier, rows of the window may be gone.
+        if placement.len != len || self.window.borrow().len(placement.slot)? != len {
+            return Err(format!("a GLM-5.4 snapshot at {len} of a sequence that ends at {}", placement.len).into());
+        }
+        Ok(self.move_window(mark, placement.slot, true)?)
+    }
+
+    fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> {
+        if len.div_ceil(PAGE_ROWS) > placement.pages.len() { return Err(format!("{len} GLM-5.4 rows in {} pages", placement.pages.len()).into()); }
+        self.window.borrow_mut().restore(placement.slot, len)?;
+        if len > 0 { self.move_window(mark.ok_or("a GLM-5.4 hit without its window")?, placement.slot, false)?; }
+        placement.len = len;
+        Ok(())
+    }
+
+    fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
+        let layout = &self.cache.layout;
+        if copy.rows > PAGE_ROWS || [copy.from, copy.to].iter().any(|&page| page as usize >= layout.history_pages) {
+            return Err("GLM-5.4 page tail past the pool".into());
+        }
+        let copies = page_places(layout, copy.from as usize).zip(page_places(layout, copy.to as usize)).flat_map(|((region, from, _), (_, to, _))| {
+            let base = match region { Region::Records => self.cache.records(), Region::Keys => self.cache.keys() };
+            row_parts(layout, region, copy.rows).into_iter().map(move |(at, bytes)| Ok((0, view(base, to + at, bytes)?, view(base, from + at, bytes)?)))
+        }).collect::<Result<Vec<_>>>()?;
+        // SAFETY: as in `move_window`; the cache holds a reference to both pages.
+        Ok(unsafe { self.copies.copy_d2d(&copies) }?)
+    }
+
+    fn drain(&self) -> Result<(), BoxError> { Ok(self.copies.drain()?) }
+
+    fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+        page_places(&self.cache.layout, page as usize).map(|place| self.range(place)).collect()
+    }
+
+    fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
+        self.marks.iter().map(|marks| DeviceRange { addr: marks.buffer.ptr as u64 + slot.0 as u64 * self.mark_bytes as u64, bytes: self.mark_bytes }).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_glm54::families::glm54::{testing, WindowPages};
+
+    fn layout(cfg: &GlmLoopConfig) -> CacheLayout { CacheLayout::new(cfg, 1, 3, 2, 128).unwrap() }
+
+    /// Every record that a row after `len` reads, over all looped layers: its bytes stand for the row's number.
+    fn window(layout: &CacheLayout, pool: &WindowPool, slot: usize, len: usize) -> Vec<(usize, usize, std::ops::Range<usize>)> {
+        let record = layout.page_bytes / PAGE_ROWS;
+        layout.looped.clone().flat_map(|bank| (len.saturating_sub(127)..len).map(move |position| (bank, position))).map(|(bank, position)| {
+            let at = layout.bank(bank).start + pool.slot(slot, 0, position).unwrap().unwrap() as usize * record;
+            (bank, position, at..at + record)
+        }).collect()
+    }
+
+    /// Through a snapshot into another slot, with the source overwritten in between.
+    #[test]
+    fn a_restored_window_has_every_row_the_next_one_reads() {
+        let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+        let layout = layout(&cfg);
+        let geometry = WindowPages::new(&cfg, 1);
+        let value = |bank: usize, position: usize| (bank * 7 + position) as u8 | 1;
+        for len in [1, 63, 64, 65, 127, 128, 129, 200] {
+            let mut pool = WindowPool::new(geometry, 2, layout.window_ids().start, layout.window_pages).unwrap();
+            let mut records = vec![0u8; layout.bytes().unwrap()];
+            for start in (0..len).step_by(100) { pool.reserve(0, start, 100.min(len - start)).unwrap(); }
+            // Rejected drafts behind the text.
+            pool.commit(0, len).unwrap();
+            for (bank, position, at) in window(&layout, &pool, 0, len) { records[at].fill(value(bank, position)); }
+
+            let ids = |pool: &WindowPool, slot| pool.pages(slot).unwrap().map(|page| page.id).collect::<Vec<_>>();
+            let mut mark = vec![0u8; MarkLayout::new(&cfg, 1).bytes().unwrap()];
+            for (from, to, bytes) in window_copies(&layout, geometry.mark_pages(), &ids(&pool, 0)) { mark[to..to + bytes].copy_from_slice(&records[from..from + bytes]); }
+            records.fill(0);
+            pool.restore(1, len).unwrap();
+            let copies = window_copies(&layout, geometry.mark_pages(), &ids(&pool, 1));
+            let right = |records: &[u8]| window(&layout, &pool, 1, len).into_iter().all(|(bank, position, at)| records[at].iter().all(|&b| b == value(bank, position)));
+            // Without the last copy, the newest rows of layer 53 are missing.
+            for (skip, expected) in [(Some(copies.len() - 1), false), (None, true)] {
+                for (n, &(to, from, bytes)) in copies.iter().enumerate() {
+                    if Some(n) != skip { records[to..to + bytes].copy_from_slice(&mark[from..from + bytes]); }
+                }
+                assert_eq!(right(&records), expected, "length {len}");
+            }
+        }
+    }
+
+    /// A page is 78 latent and 21 index pages, none of them twice, none in the window.
+    #[test]
+    fn a_history_page_is_all_its_banks() {
+        let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+        let layout = layout(&cfg);
+        let mut taken = std::collections::BTreeMap::new();
+        for page in 0..layout.history_pages {
+            let places = page_places(&layout, page).collect::<Vec<_>>();
+            assert_eq!(places.iter().map(|&(_, _, bytes)| bytes).sum::<usize>(), layout.page_stride() + layout.index_page_stride());
+            for (region, at, bytes) in places { assert!(taken.insert((region == Region::Keys, at), bytes).is_none()); }
+        }
+        let ends = taken.iter().map(|(&(keys, at), &bytes)| (keys, at + bytes)).collect::<Vec<_>>();
+        assert!(ends.iter().zip(taken.keys().skip(1)).all(|(end, next)| end.0 != next.0 || end.1 <= next.1));
+        let window = layout.bank(26).start + layout.window_ids().start * layout.page_bytes;
+        assert!(taken.keys().all(|&(keys, at)| keys || !(window..layout.bank(26).end).contains(&at)));
+    }
+
+    #[test]
+    fn a_tail_takes_the_scales_of_its_keys_along() {
+        let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+        let layout = layout(&cfg);
+        assert_eq!(row_parts(&layout, Region::Records, 5), [(0, 5 * 656)]);
+        assert_eq!(row_parts(&layout, Region::Keys, 5), [(0, 5 * 128), (64 * 128, 20)]);
+        assert_eq!(row_parts(&layout, Region::Keys, 64), [(0, 64 * 128), (64 * 128, 256)]);
+    }
+}

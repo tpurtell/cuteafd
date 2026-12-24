@@ -5,6 +5,7 @@ pub mod engine;
 pub mod experts;
 pub mod memory;
 pub mod prefill;
+pub mod prefix;
 pub mod programs;
 pub mod projections;
 pub mod schedule;

@@ -16,7 +16,7 @@ use cuteafd_loader_glm54::families::glm54::{
     dense::{DenseCard, DensePrecision}, CacheLayout, GlmLoopConfig, LayerPlan, StepLayout, StepPrograms, WindowPages,
 };
 use cuteafd_loader_io::media::rope::mrope_axes;
-use std::{ffi::c_void, ops::Range};
+use std::{ffi::c_void, ops::Range, rc::Rc};
 
 /// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8. A looped layer's experts are
 /// called once per cycle: weights go by `physical`, everything that belongs to the call by `logical`.
@@ -46,18 +46,23 @@ pub trait StepHost {
     fn head(&mut self, input: Buffer, rows: usize, stream: *mut c_void) -> Result<()>;
 }
 
-/// Keys and values of all requests on one GPU.
+/// Keys and values of all requests on one GPU, shared with the prefix cache.
+#[derive(Clone)]
 pub struct Cache<'a> {
     pub layout: CacheLayout,
-    records: Allocation<'a>,
-    keys: Allocation<'a>,
+    records: Rc<Allocation<'a>>,
+    keys: Rc<Allocation<'a>>,
 }
 
 impl<'a> Cache<'a> {
     pub fn new(device: Device<'a>, layout: CacheLayout) -> Result<Self> {
-        Ok(Self { records: Allocation::new(device, layout.bytes()?, Tag::kv("glm54/records"))?,
-            keys: Allocation::new(device, layout.index_bytes()?, Tag::kv("glm54/index-keys"))?, layout })
+        Ok(Self { records: Rc::new(Allocation::new(device, layout.bytes()?, Tag::kv("glm54/records"))?),
+            keys: Rc::new(Allocation::new(device, layout.index_bytes()?, Tag::kv("glm54/index-keys"))?), layout })
     }
+
+    pub fn records(&self) -> Buffer { self.records.buffer }
+    pub fn keys(&self) -> Buffer { self.keys.buffer }
+    pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> { vec![self.records.clone(), self.keys.clone()] }
 
     /// The records of a physical layer: history pages, padding page, and in a looped layer the window pages.
     pub fn bank(&self, bank: usize) -> Result<Buffer> {
@@ -96,7 +101,7 @@ pub struct Engine<'a> {
     waves: Vec<DeviceArena<'a, arena_class::ReadWrite>>,
     scratch: Allocation<'a>,
     /// Last: everything above is freed only after its work.
-    pub stream: Stream<'a>,
+    pub stream: Rc<Stream<'a>>,
 }
 
 impl Drop for Engine<'_> {
@@ -143,7 +148,7 @@ impl<'a> Engine<'a> {
             waves: plan.step.waves.into_iter().map(|(_, layout)| arena(layout)).collect::<Result<_>>()?,
             scratch: Allocation::new(device, scratch.max(16), Tag::workspace("glm54/scratch"))?,
             cache: Cache::new(device, plan.cache)?,
-            stream: Stream::new(device)?,
+            stream: Rc::new(Stream::new(device)?),
             cfg, schedule, layout, weights, decode_route, projections, decode, prefill,
         };
         let axes = mrope_axes(engine.cfg.mrope_section).into_iter().map(i32::from).collect::<Vec<_>>();

@@ -1142,6 +1142,7 @@ dependencies = [
  "cuteafd-daemon-shared",
  "cuteafd-engine",
  "cuteafd-ffi",
+ "cuteafd-hostcache",
  "cuteafd-loader-glm54",
  "cuteafd-loader-io",
  "cuteafd-loader-placement",
