@@ -1281,7 +1281,7 @@ mod tests {
         input.expert_workspace = 0;
         input.tp2_workspace = [0; 2];
         let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-        let admit = |view| admit_rtx(
+        let admit = |view: &CheckpointView| admit_rtx(
             view,
             input.clone(),
             188,
@@ -1291,18 +1291,20 @@ mod tests {
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
             },
             process.clone(),
-        );
-        let (admitted, _) = admit(view)?;
+        ).map(|(admitted, _)| admitted);
+        let admitted = admit(view)?;
         assert_eq!(admitted.fitq2_workspace.unwrap().policy, int8);
 
         // With exact prefill, decode alone requires the 128-column activation contract.
         let path = dir.path().join(cuteafd_loader_io::formats::fitq2::MANIFEST);
         let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        manifest["meta"]["a8_block_size"] = serde_json::Value::Null;
-        std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
-        let other = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
-        let err = admit(other.checkpoint().view.as_ref().unwrap()).err().context("accepted whole-row INT8")?;
-        assert!(err.to_string().contains("a8_block_size=128"), "{err:#}");
+        for block in [64.into(), serde_json::Value::Null] {
+            manifest["meta"]["a8_block_size"] = block;
+            std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+            let other = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            let err = admit(other.checkpoint().view.as_ref().unwrap()).err().context("accepted incompatible INT8")?;
+            assert!(err.to_string().contains("a8_block_size=128"), "{err:#}");
+        }
 
         // DECODE_ROWS > 64 fails closed under routed INT8 decode.
         input.decode_rows = 128;

@@ -643,7 +643,7 @@ pub fn fitq_prefill_policy_with_manifest(
         );
         return Ok(fitq_prefill::Policy::Exact);
     };
-    if request.for_a8_block(package.a8)?.core() == fitq_prefill::Request::Exact {
+    if request.core().for_a8_block(package.a8)? == fitq_prefill::Request::Exact {
         return Ok(fitq_prefill::Policy::Exact);
     }
     let ships_a8 = match (manifest, dense) {

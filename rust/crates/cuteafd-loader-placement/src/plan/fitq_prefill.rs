@@ -460,6 +460,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn activation_blocks_apply_to_both_parts_before_program_selection() {
+        use cuteafd_loader_io::formats::fitq2::A8Block;
+        for value in ["auto", "exact", "core:exact", "rtx:exact", "int8", "core:int8", "rtx:int8", "core:exact,rtx:int8"] {
+            let request: Request = value.parse().unwrap();
+            for block in [A8Block::Default, A8Block::Block(128)] {
+                assert_eq!(request.for_a8_block(block).unwrap(), request);
+            }
+            for block in [A8Block::WholeToken, A8Block::Block(64)] {
+                let result = request.for_a8_block(block);
+                if value.contains("int8") {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("EXL3_PREFILL=") && error.contains("a8_block_size=128"), "{error}");
+                } else {
+                    assert_eq!(result.unwrap(), Request::Exact);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn auto_runs_int8_only_where_the_codebook_passed_and_the_package_has_it() {
         use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
         assert_eq!(Request::default(), Request::Auto);

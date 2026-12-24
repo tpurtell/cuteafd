@@ -88,6 +88,15 @@ pub fn fitq2_rtx_workspace_requests(
     )
 }
 
+/// Staging can be exact even when the same weights decode in INT8. Recheck the
+/// resolved policy against the mounted package before reading any programs.
+pub(super) fn check_activation_blocks(view: &CheckpointView, policy: RoutedPrograms) -> Result<()> {
+    if policy.prefill.routed() || policy.decode.routed() {
+        view.fitq2().context("missing FITQ 2.0 manifest")?.a8.require_a8()?;
+    }
+    Ok(())
+}
+
 /// One RTX rank's routed experts, checked against its installed programs before any GPU allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtxRoutedPreflight {
@@ -115,6 +124,7 @@ impl RtxRoutedPreflight {
         layers: &[(usize, RoutedLayerStaging)],
         budget: usize,
     ) -> Result<Self> {
+        check_activation_blocks(view, policy)?;
         let family = geometry.key();
         let requests = fitq2_rtx_workspace_requests(geometry, &package, tp, rows, policy, tile_order)?;
         let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
@@ -295,6 +305,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         tag: cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
     ) -> Result<Self> {
         let RtxWorkspace { rows: max_rows, policy, requests } = workspace;
+        check_activation_blocks(view, policy)?;
         ensure!(
             geometry == expert_geometry(),
             "FITQ 2.0 routed geometry {} differs from native process geometry {}",
@@ -1635,6 +1646,41 @@ mod tests {
             "Exl3Tp2Weights::load_fitq2 must reject swapped layer plans fail-closed"
         );
         assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
+
+        // A16 staging is valid for these packages. Both mounts and preflight must
+        // independently reject INT8 decode before even looking for its exports.
+        let path = snap.path().join("fitq_manifest.json");
+        let original = std::fs::read(&path)?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(&original)?;
+        for block in [64.into(), serde_json::Value::Null] {
+            manifest["meta"]["a8_block_size"] = block;
+            std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+            let other = CheckpointView::select(snap.path(), CoreView::Original)?;
+            let order = ExpertTileOrder::InputMajor;
+            let plan = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
+                &other, "model.layers.1.mlp", 2, 0, false, false, order,
+            )?;
+            let exact = workspace(64)?;
+            for policy in [RoutedPrograms { decode: Policy::Int8, ..exact.policy }, Policy::Int8.into()] {
+                let requested = RtxWorkspace { policy, ..exact };
+                let preflight = RtxRoutedPreflight::check(
+                    &other, geom, [0, 2], 0, pkg.path().to_owned(), 64, policy, order, &[(1, plan.clone())], 2 << 30,
+                );
+                let mount = Exl3Tp2Weights::load_fitq2(
+                    device, geom, &other, pkg.path(), RtxShard::Tp2 { rank: 0 },
+                    vec![(V41Exl3Layer::Backbone(1), plan.clone())], requested, 2 << 30,
+                );
+                let glmf = Exl3Tp2Weights::load_glmf_fitq2(
+                    device, &other, pkg.path(), RtxShard::Tp2 { rank: 0 }, vec![1], requested, 2 << 30,
+                );
+                for error in [preflight.err(), mount.err(), glmf.err()] {
+                    let error = error.context("accepted incompatible activation blocks")?;
+                    assert!(error.to_string().contains("a8_block_size=128"), "{policy:?}: {error:#}");
+                }
+            }
+            assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
+        }
+        std::fs::write(&path, original)?;
 
         // Matching totals cannot hide changed individual CUDA requests.
         let mut stale = workspace(128)?;
