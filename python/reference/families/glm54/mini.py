@@ -13,8 +13,9 @@ is its own step from the reference's raw.NN, so keys are hidden.NN, and raw.NN f
 before a blend) and
 bf16.json (the official layers in BF16, the size of a normal error).
 
-done.json is written last after each pass: the pass's files with their SHA-256, the reference's,
-and VERSION. Run again on the same --out, it computes only the passes without a valid mark. Its
+done.json is written last after each pass: the SHA-256 of the pass's files and of its values in the
+JSON files, the reference's, and VERSION. Run again on the same --out, it computes only the passes
+without a valid mark. Its
 "complete" lists every file; without it the folder is unfinished.
 
 --image writes the same files into --out/image for a text with one image that is not square, on
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
+import hashlib
 import json
 import math
 import os
@@ -421,11 +423,15 @@ def compare(out, family, tokens, wanted, planted, whole, single, picture=None):
     (out / "single").mkdir(exist_ok=True)
 
     def attempt(target, name, file=None, keep=None, context=nullcontext, **options):
-        """One pass, unless its mark, its values and its file are there. ``keep``: what of the run goes into ``file``."""
+        """One pass, unless its values and its file are those of its mark. ``keep``: what of the run goes into ``file``."""
         mark, label = f"{target}: {name}", "layer by layer" if options.get("single") else "whole"
-        files = done["passes"].get(mark)
-        if (files is not None and name in results[target] and (name != "bf16" or label in results["bf16"])
-                and all((out / k).exists() and layer_major.digest(out / k) == v for k, v in files.items())):
+
+        def state():
+            """The mark that fits what is there now: all values of this pass, and its file."""
+            values = [results[target].get(name), results["bf16"].get(label) if name == "bf16" else None]
+            return {"values": hashlib.sha256(layer_major.canonical(values)).hexdigest(),
+                    "files": {file: layer_major.digest(out / file) if (out / file).exists() else None} if file else {}}
+        if done["passes"].get(mark) == state():
             return
         with context():
             result = run(family, tokens, picture=picture, **options)
@@ -437,7 +443,7 @@ def compare(out, family, tokens, wanted, planted, whole, single, picture=None):
             results["bf16"][label] = flips(result, wanted)
         for kind in kinds:
             layer_major.atomic_json(out / f"{kind}.json", results[kind])
-        done["passes"][mark] = {file: layer_major.digest(out / file)} if file else {}
+        done["passes"][mark] = state()
         layer_major.atomic_json(out / "done.json", done)
         print(mark, {k: "%.1e/%.1e" % tuple(v) for k, v in results[target][name].items()}, flush=True)
 
