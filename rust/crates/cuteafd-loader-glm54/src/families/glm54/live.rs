@@ -32,6 +32,11 @@ pub fn three_bits_in_class_h(expert: usize) -> &'static str {
 /// 12dfcc9d on one RTX card and on 2 and 4 Sparks: at most 0.0123, and at least 0.72 with any [`Mistake`].
 pub const LIMIT: f64 = 0.05;
 
+/// What a compressed decode reply of the Sparks may add to the sum of the BF16 replies, as [`error`] measures it.
+/// Estimates until the first run.
+pub const FP8_REPLY_LIMIT: f64 = 0.05;
+pub const NVFP4_REPLY_LIMIT: f64 = 0.2;
+
 /// Seeds of the input signs a layer's matrices of `k` inputs share, and of one matrix.
 pub(super) fn sign_seed(layer: usize, k: usize) -> u32 { (2 * layer + usize::from(k == HIDDEN)) as u32 }
 

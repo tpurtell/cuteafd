@@ -1,23 +1,24 @@
 //! A small GLM-5.4 with random weights on one card, compared with the reference of #1211 after every logical layer.
 //! The kernels run at their real widths; the experts are a stand-in that both sides compute.
 use super::{
-    engine::{Engine, ExpertCall, Part, Plan, StepHost},
+    engine::{poison, Engine, ExpertCall, Part, Plan, StepHost},
     memory::row_bytes,
-    schedule::Buf,
+    prefix::{Placement, Prefix},
+    schedule::{Buf, Op},
     tables::Span,
     weights::{Loaded, Weights},
     window::WindowPool,
 };
-use crate::shared::{memory::{device::Device, weight_arena::DeviceWeightArena}, prefix::view, vision::still};
+use crate::shared::{memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena, TEST}, prefix::view, vision::still};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_engine::media::MediaChunk;
+use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
-use std::{collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}};
+use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc};
 
 const UNIT: usize = 1024;
 const DECODE: usize = 64;
@@ -64,10 +65,18 @@ pub(super) struct Prompt {
     pub(super) rope: RopePositions,
     /// The indices are rows of the request.
     pub(super) media: MediaChunk,
+    /// Rows of a prefill unit.
+    pub(super) unit: usize,
+    /// Where another request goes on from a snapshot of this one.
+    pub(super) snapshots: Vec<usize>,
 }
 
 impl Prompt {
-    fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default() } }
+    fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default(), unit: UNIT, snapshots: Vec::new() } }
+
+    /// Whether the same rows always have the same bits. In a rehearsal the token embedding writes nothing and the image's rows are
+    /// written, so what earlier steps have left stays between them.
+    fn gives_bits(&self) -> bool { !rehearsal() || self.media.indices.is_empty() }
 
     /// The features for the rows `rows`, counted from the first of them.
     fn features(&self, rows: Range<usize>) -> MediaChunk {
@@ -252,6 +261,8 @@ impl Check {
             let path = entry?.path();
             Ok((path.file_stem().context("name")?.to_string_lossy().into_owned(), Reference::open(&path)?))
         }).collect::<Result<Vec<_>>>()?;
+        // Far smaller than rounding in a text this short, so its share is chance. The test of `mrope_axes` checks the axes.
+        mistakes.retain(|(name, _)| name != "axes-strictly-by-turns");
         mistakes.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(Self { saved, reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
     }
@@ -281,10 +292,10 @@ impl Check {
         Ok(())
     }
 
-    /// What the engine gets wrong. `shares`: whether they judge as well.
-    fn faults(&self, shares: bool) -> Vec<String> {
+    /// What the engine gets wrong.
+    fn faults(&self) -> Vec<String> {
         let size = self.errors.iter().filter(|(_, error)| !(error.all() < LIMIT)).map(|(state, error)| format!("{state}: error {}", error.all()));
-        let made = self.shares.iter().filter(|(_, share)| shares && !(share.value() < 0.5))
+        let made = self.shares.iter().filter(|(_, share)| !(share.value() < 0.5))
             .map(|((mistake, state), share)| format!("{state}: {mistake}, share {}", share.value()));
         size.chain(made).collect()
     }
@@ -331,12 +342,7 @@ impl Model<'_> {
         let mut first: Option<Run> = None;
         for (slot, steps) in [(1usize, vec![(1usize, 1usize); DECODE]), (2, vec![(DECODE, DECODE)]),
             (3, vec![(17, 5), (64, 30), (2, 1), (1, 1), (33, 20), (7, 7)])] {
-            let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
-            for start in (0..split).step_by(UNIT) {
-                let rows = start..split.min(start + UNIT);
-                let (states, _) = self.step(slot, start, &tokens[rows.clone()], rows.len(), true, prompt)?;
-                for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
-            }
+            let mut run = self.prefilled(slot, split, prompt)?;
             let mut at = split;
             for (rows, keep) in steps {
                 // Rejected rows hold other tokens, as a wrong draft does.
@@ -348,10 +354,137 @@ impl Model<'_> {
             }
             assert_eq!(at, total, "the steps of slot {slot}");
             let Some(plain) = &first else { first = Some(run); continue };
+            if !prompt.gives_bits() { continue; }
             for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "slot {slot} differs from single rows before layer {boundary}"); }
             ensure!(run.logits == plain.logits, "slot {slot} has other logits");
         }
-        first.context("no run")
+        let plain = first.context("no run")?;
+        self.misses_what_is_not_stored(&plain, prompt)?;
+        Ok(plain)
+    }
+
+    /// The first `split` rows in units, in a slot and work buffers without anything of an earlier run.
+    fn prefilled(&mut self, slot: usize, split: usize, prompt: &Prompt) -> Result<Run> {
+        self.engine.poison(poisoned())?;
+        self.window.release(slot)?;
+        let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
+        for start in (0..split).step_by(prompt.unit) {
+            let rows = start..split.min(start + prompt.unit);
+            let (states, _) = self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
+        }
+        Ok(run)
+    }
+
+    /// The comparison with `plain` fails if rows of the prompt are not in a cache: records, window rows or index keys. What
+    /// nobody stores or copies there is what [`Engine::poison`] has left.
+    fn misses_what_is_not_stored(&mut self, plain: &Run, prompt: &Prompt) -> Result<()> {
+        let split = prompt.tokens.len() - DECODE;
+        for what in ["records", "window rows", "index keys"] {
+            self.prefilled(2, split, prompt)?;
+            self.engine.drain()?;
+            for gpu in &self.engine.gpus {
+                let (cache, looped) = (&gpu.cache, gpu.cache.layout.looped.start);
+                let rows = match what {
+                    "records" => cache.bank(1)?,
+                    "index keys" => cache.index_bank(1)?,
+                    _ => {
+                        let bank = cache.bank(looped)?;
+                        let window = cache.layout.window_ids().start as usize * cache.layout.page_bytes;
+                        view(bank, window, bank.bytes - window)?
+                    }
+                };
+                poison(gpu.stream.device, rows, poisoned())?;
+            }
+            let (_, logits) = self.step(2, split, &prompt.tokens[split..], DECODE, false, prompt)?;
+            let missed = logits != plain.logits;
+            println!("without the {what} of one layer: {}", if missed { "noticed" } else { "NOT noticed" });
+            ensure!(missed || rehearsal(), "nobody misses the {what}");
+        }
+        Ok(())
+    }
+
+    /// The rows from `at` on: the prompt in units, and its last 64 rows in one step.
+    fn rest(&mut self, slot: usize, at: usize, prompt: &Prompt) -> Result<Run> {
+        let split = prompt.tokens.len() - DECODE;
+        let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
+        for start in (at..split).step_by(prompt.unit) {
+            let rows = start..split.min(start + prompt.unit);
+            let (states, _) = self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
+        }
+        let (states, logits) = self.step(slot, split, &prompt.tokens[split..], DECODE, false, prompt)?;
+        for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
+        run.logits = logits;
+        Ok(run)
+    }
+
+    /// A request that goes on from a snapshot at row `at` of another one gets the bits of a request that computed all rows.
+    /// Before it does, the other one runs on with other text, so that its window is overwritten.
+    fn resumed(&mut self, prompt: &Prompt, at: usize) -> Result<()> {
+        let failed = |error| anyhow::anyhow!("{error}");
+        let shared = Rc::new(RefCell::new(self.engine.window_pool(4)?));
+        let prefix = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(), shared.clone(), 1)?;
+        let (source, cold, warm) = (1, 2, 3);
+        for slot in [source, cold] {
+            self.window.release(slot)?;
+            for start in (0..at).step_by(prompt.unit) {
+                let rows = start..at.min(start + prompt.unit);
+                self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            }
+        }
+        // The prefix cache works on the pool that it shares with the backend.
+        std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+        prefix.capture(MarkSlot(0), &Placement { slot: source, pages: self.pages(source), len: at, ..Default::default() }, at).map_err(failed)?;
+        std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+        let plain = self.rest(cold, at, prompt)?;
+        let other = Prompt::text(prompt.tokens.iter().map(|token| 16 + (token + 1) % 4000).collect());
+        self.rest(source, at, &Prompt { unit: prompt.unit, ..other })?;
+
+        let (pages, cache) = (prompt.tokens.len().div_ceil(PAGE), self.engine.gpus[0].cache.clone());
+        let window = cache.layout.looped.clone().map(|bank| {
+            let (ids, page) = (cache.layout.window_ids(), cache.layout.page_bytes);
+            view(cache.records(), cache.layout.bank(bank).start + ids.start * page, ids.len() * page)
+        }).collect::<Result<Vec<_>>>()?;
+        let mut go_on = |prompt: &Prompt, fault: Option<Fault>| -> Result<Run> {
+            self.window.release(warm)?;
+            // Slot `warm` has held these very rows before. Nothing of them may be left, and no window page is needed any more.
+            let history = self.pages(warm).into_iter().take(pages).flat_map(|page| prefix.page_segments(page))
+                .map(|part| Buffer { ptr: part.addr as *mut c_void, bytes: part.bytes, ..cache.records() }).chain(window.iter().copied()).collect::<Vec<_>>();
+            self.engine.drain()?;
+            prefix.drain().map_err(failed)?;
+            for part in history { poison(self.engine.lead().stream.device, part, poisoned())?; }
+            let mut placement = Placement { slot: warm, pages: self.pages(warm), ..Default::default() };
+            std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+            // The cache would share the full pages. Copying them all is the same for the reader.
+            for (n, (from, to)) in self.pages(source).into_iter().zip(self.pages(warm)).take(at.div_ceil(PAGE)).enumerate() {
+                if n == 0 && fault == Some(Fault::FirstPage) { continue; }
+                prefix.copy_rows(TailCopy { from, to, rows: PAGE.min(at - n * PAGE), owner: None }).map_err(failed)?;
+            }
+            prefix.restore(Some(MarkSlot(0)), &mut placement, at).map_err(failed)?;
+            std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+            ensure!((placement.len, self.window.len(warm)?) == (at, at), "restored to row {} and a window at {}", placement.len, self.window.len(warm)?);
+            if fault == Some(Fault::Window) {
+                prefix.drain().map_err(failed)?;
+                for &part in &window { poison(self.engine.lead().stream.device, part, poisoned())?; }
+            }
+            self.rest(warm, placement.len, prompt)
+        };
+        let same = |run: &Run| -> Result<()> {
+            for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
+            ensure!(run.logits == plain.logits, "other logits");
+            Ok(())
+        };
+        let run = go_on(prompt, None)?;
+        if prompt.gives_bits() { same(&run)?; }
+        // Each of these must show, or the comparison above proves nothing.
+        let flat = Prompt { rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(), features: prompt.media.features.clone(),
+            ..Default::default() }, unit: prompt.unit, ..Prompt::text(prompt.tokens.clone()) };
+        for (what, prompt, fault) in [("the positions of text", &flat, None), ("no copy of the first page", prompt, Some(Fault::FirstPage)), ("no window", prompt, Some(Fault::Window))] {
+            let run = go_on(prompt, fault).with_context(|| format!("with {what}"))?;
+            ensure!(!prompt.gives_bits() || same(&run).is_err(), "with {what} everything is the same");
+        }
+        Ok(())
     }
 
     /// One card only: the same rows, with every logical layer started from the reference's state. Errors by boundary.
@@ -389,6 +522,10 @@ impl Model<'_> {
         self.window.commit(slot, rows.end)
     }
 }
+
+/// What a request finds that goes on from a snapshot nobody has copied completely.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault { FirstPage, Window }
 
 /// The arena of the first prefill slot.
 fn frame_wave() -> usize { 1 }
@@ -437,7 +574,7 @@ pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Resul
         println!("== {kv} KV");
         let catalog = catalog(kv)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
-        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?, kv == Kv::Bf16)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
+        faults.extend(compare(engine, &compared, &prompt, saved(part, kv)?)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
     }
     conclude(faults)
 }
@@ -446,6 +583,10 @@ fn var(key: &str) -> Result<String> { std::env::var(key).with_context(|| format!
 
 /// Everything runs, but on a stand-in for the cards whose kernels compute nothing.
 fn rehearsal() -> bool { std::env::var_os("CUTEAFD_GLM54_REHEARSE").is_some() }
+
+/// What memory holds that nobody has written: large numbers in every format. The stand-in's kernels write nothing, and a zero
+/// is an expert that exists.
+fn poisoned() -> u8 { if rehearsal() { 0 } else { 0x5a } }
 
 /// The library with its cards, or the stand-in for a rehearsal.
 fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrary)> {
@@ -493,23 +634,29 @@ fn an_encoded_core_matches_its_values() -> Result<()> { encoded_core(1) }
 #[ignore = "requires what the test on one card does, and two CUDA GPUs"]
 fn two_cards_match_one() -> Result<()> { encoded_core(2) }
 
-fn encoded_core(gpus: usize) -> Result<()> {
-    let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
-    let cfg = testing::small();
+/// The small model with a core in 6 bits, and the same matrices in BF16.
+fn packages(cfg: &GlmLoopConfig, folder: &Path) -> Result<[PathBuf; 2]> {
     let keep = |name: &str| name == catalog::HEAD || name == catalog::EMBEDDING;
     let encoded = prepared("encoded", |dir| {
-        testing::write_core(&cfg, dir, keep);
-        testing::fill(&cfg, dir, &folder.join("checkpoint"))
+        testing::write_core(cfg, dir, keep);
+        testing::fill(cfg, dir, &folder.join("checkpoint"))
     })?;
     let decoded = prepared("decoded", |dir| {
-        testing::write_as(&cfg, dir, |name| !name.contains(".experts.") && !name.ends_with("_bias"), |_| {});
-        testing::fill(&cfg, dir, &folder.join("checkpoint"))?;
-        let sizes = testing::decode_core(&cfg, dir, keep)?;
+        testing::write_as(cfg, dir, |name| !name.contains(".experts.") && !name.ends_with("_bias"), |_| {});
+        testing::fill(cfg, dir, &folder.join("checkpoint"))?;
+        let sizes = testing::decode_core(cfg, dir, keep)?;
         println!("the matrices are {sizes:?} times the root of their inputs");
         // Those of the checkpoint are 1.5.
         ensure!(sizes[0] > 1.0 && sizes[1] < 2.25, "the matrices have other sizes than those of the checkpoint: {sizes:?}");
         Ok(())
     })?;
+    Ok([encoded, decoded])
+}
+
+fn encoded_core(gpus: usize) -> Result<()> {
+    let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
+    let cfg = testing::small();
+    let [encoded, decoded] = packages(&cfg, &folder)?;
     let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
     let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
@@ -556,6 +703,73 @@ fn encoded_core(gpus: usize) -> Result<()> {
     conclude(faults)
 }
 
+/// Every encoded matrix alone: its launch in 6 bits, INT8 or 16 bits, against the host's product with its values.
+#[test]
+#[ignore = "requires what the first test does, and CUTEAFD_GLM54_WORK"]
+fn every_encoded_matrix_matches_its_values() -> Result<()> {
+    const ROWS: usize = 1024;
+    /// Rows the host multiplies.
+    const CHECKED: usize = 4;
+    let folder = PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
+    let cfg = testing::small();
+    let [encoded, decoded] = packages(&cfg, &folder)?;
+    let manifest_path = PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    let shape = StepShape { gpus: 1, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves: 1, context: 4096, sequences: 4 };
+    let reference = Reference::open(&folder.join("reference.safetensors"))?;
+    // Real states of a layer, and whole numbers without any order.
+    let states = to_bf16(&reference.states("hidden.05", 0..2300)?);
+    let numbers = to_bf16(&(0..2300 * cfg.hidden).map(|i| (cuteafd_loader_io::formats::fitq2::fixture::payload_word(5, i as u32) % 255) as f32 - 127.0).collect::<Vec<_>>());
+    let values = Reference::open(&decoded.join("model.safetensors"))?;
+    let (_fixture, library) = cards(1, &manifest)?;
+    let programs = library.programs()?.with_manifest(&manifest_path)?;
+    let device = Device { library: &library, id: 0 };
+    let mut faults = Vec::new();
+    for (form, package, policy) in [("BF16", &decoded, Policy::Int8), ("6 bits, INT8", &encoded, Policy::Int8), ("6 bits, 16 bits", &encoded, Policy::Exact)] {
+        let precision = DensePrecision { prefill: policy, decode: policy };
+        let checkpoint = CheckpointView::select(package, CoreView::Original)?;
+        let catalog = testing::open(cfg.clone(), &checkpoint)?;
+        let core = DenseCore::resolve(&catalog, &checkpoint, &manifest, &shape, precision)?;
+        let engine = engine(&[device], &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
+        let used = engine.lists.decode.ops.iter().flat_map(|op| match *op {
+            Op::Project { layer, matrix, .. } => vec![(layer, matrix)],
+            Op::ProjectPair { layer, matrices, .. } => matrices.map(|matrix| (layer, matrix)).to_vec(),
+            _ => Vec::new(),
+        }).collect::<std::collections::BTreeSet<_>>();
+        for (layer, matrix) in used.into_iter().filter(|&(layer, _)| layer < 2) {
+            let name = super::weights::matrix(&cfg, layer, matrix);
+            // The two parts of the joined matrix are no tensor of the package.
+            let Some([k, n]) = values.has(&name).then(|| super::weights::matrix_shape(&cfg, layer, matrix, 1)) else { continue };
+            let weight = from_bf16(&values.rows(&name, 0..n)?);
+            for (what, source) in [("states", &states), ("numbers", &numbers)] {
+                let bytes = &source.iter().cycle().take(ROWS * k * 2).copied().collect::<Vec<_>>();
+                let input = Allocation::new(device, bytes.len(), TEST)?;
+                let output = Allocation::new(device, ROWS * n * 2, TEST)?;
+                device.run(|| library.copy_h2d(input.buffer, bytes))?;
+                let x = from_bf16(&bytes[..CHECKED * k * 2]);
+                let wanted = x.chunks_exact(k).flat_map(|x| weight.chunks_exact(k).map(move |w| w.iter().zip(x).map(|(w, x)| f64::from(*w) * f64::from(*x)).sum::<f64>() as f32)).collect::<Vec<_>>();
+                for (step, prefill, rows) in [("prefill", true, ROWS), ("decode", false, DECODE)] {
+                    // The step before and an earlier engine have had the same results in this memory.
+                    poison(device, output.buffer, poisoned())?;
+                    let result = || {
+                        let (mut found, mut error) = (vec![0; CHECKED * n * 2], Error::default());
+                        engine.lead().stream.copy_d2h(&mut found, view(output.buffer, 0, CHECKED * n * 2)?)?;
+                        error.add(&from_bf16(&found), &wanted, n);
+                        Ok::<_, anyhow::Error>(error)
+                    };
+                    ensure!(!(result()?.all() < LIMIT), "{matrix:?}: the result is there before the launch");
+                    engine.project(layer, matrix, prefill, rows, input.buffer, output.buffer, poisoned())?;
+                    engine.drain()?;
+                    let error = result()?;
+                    println!("{form}, layer {layer} {matrix:?} [{n}, {k}], {what}, {step}: {:.5} {:.5}", error.all(), error.worst);
+                    if !(error.all() < LIMIT) { faults.push(format!("{form}, layer {layer} {matrix:?}, {what}, {step}: error {}", error.all())); }
+                }
+            }
+        }
+    }
+    conclude(faults)
+}
+
 /// The programs of `names` that this card does not load, and why.
 fn unloadable(programs: &Programs<'_>, names: Vec<String>) -> Vec<String> {
     let total = names.len();
@@ -593,7 +807,7 @@ const SHIFTED: &str = "window-shifted-by-one-without-the-row-itself";
 
 /// Runs every layer alone and the whole model, and returns what the engine gets wrong. `shares`: whether those of the planted
 /// mistakes judge, or are only printed.
-fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, shares: bool) -> Result<Vec<String>> {
+fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
     let window = engine.window_pool(4)?;
     let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
@@ -604,8 +818,9 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, s
     let total = prompt.tokens.len();
 
     // Each layer from the reference's state.
-    for start in (0..total).step_by(UNIT) {
-        model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut check, false)?;
+    model.engine.poison(poisoned())?;
+    for start in (0..total).step_by(prompt.unit) {
+        model.layers_alone(0, start..total.min(start + prompt.unit), prompt, &mut check, false)?;
     }
     println!("each layer alone (all rows, worst row):");
     for (name, error) in &check.errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
@@ -614,22 +829,23 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, s
 
     let run = model.whole(prompt)?;
     save(&check.saved, "whole", &run)?;
-    let mut faults = check.faults(shares);
+    let mut faults = check.faults();
     if check.mistakes.iter().any(|(name, _)| name == SHIFTED) {
         // The same once more, but the engine makes this mistake.
         let folder_of_it = check.saved.join("shifted");
         std::fs::create_dir_all(&folder_of_it)?;
         let mut planted = Check::open(folder, folder_of_it)?;
         planted.mistakes.retain(|(name, _)| name == SHIFTED);
-        model.engine.drain()?;
+        model.engine.poison(poisoned())?;
         model.window.release(0)?;
-        for start in (0..total).step_by(UNIT) {
-            model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut planted, true)?;
+        let unit = prompt.unit.next_multiple_of(PAGE);
+        for start in (0..total).step_by(unit) {
+            model.layers_alone(0, start..total.min(start + unit), prompt, &mut planted, true)?;
         }
         println!("share of the shifted window, without and with it:");
         for (key, share) in &planted.shares {
             println!("  {}: {:.4} {:.4}", key.1, check.shares[key].value(), share.value());
-            if shares && !(share.value() >= 0.5) { faults.push(format!("{}: the shifted window is not noticed, share {}", key.1, share.value())); }
+            if !(share.value() >= 0.5) { faults.push(format!("{}: the shifted window is not noticed, share {}", key.1, share.value())); }
         }
     }
     println!("the whole model (all rows, worst row):");
@@ -647,6 +863,10 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt, saved: PathBuf, s
     let mut scores = Error::default();
     scores.add(&f32s(&run.logits), &reference.states("logits", 0..DECODE)?, cfg.vocab_size);
     println!("  logits: {:.5} {:.5}", scores.all(), scores.worst);
+    for &at in &prompt.snapshots {
+        model.resumed(prompt, at).with_context(|| format!("from a snapshot at row {at}"))?;
+        println!("from a snapshot at row {at}: {}", if prompt.gives_bits() { "the same bits" } else { "ran, nothing compared" });
+    }
     Ok(faults)
 }
 
@@ -690,7 +910,7 @@ fn a_small_mistake_shows_in_much_larger_rounding() -> Result<()> {
         let mut check = Check::open(dir.path(), tempfile::tempdir_in(dir.path())?.keep())?;
         // In two parts, as units come.
         for rows in [0..1, 1..4] { check.add("hidden.03", rows.clone(), &found[rows.start * 2048..rows.end * 2048], 2048)?; }
-        let found = check.faults(true);
+        let found = check.faults();
         ensure!(found.len() >= faults && (faults > 0 || found.is_empty()), "{found:?} instead of {faults}");
     }
     Ok(())

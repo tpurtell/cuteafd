@@ -495,6 +495,40 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Fills the caches, the rows of all steps and the scratch with `value`: what a launch or a copy leaves out is then not
+    /// there from an earlier run, whose engine may have had the same memory.
+    #[cfg(test)]
+    pub(super) fn poison(&self, value: u8) -> Result<()> {
+        self.drain()?;
+        for gpu in &self.gpus {
+            // The engine writes these two only when it is made.
+            let kept = [Buf::Axes, Buf::RowIndex].into_iter().map(|buf| {
+                let buffer = gpu.buffer(0, buf)?;
+                let mut data = vec![0; buffer.bytes];
+                gpu.stream.copy_d2h(&mut data, buffer)?;
+                Ok((buffer, data))
+            }).collect::<Result<Vec<_>>>()?;
+            let staging = gpu.half.iter().map(|half| &half.staging);
+            let arenas = std::iter::once(&gpu.step).chain(&gpu.waves).chain(staging).map(|arena| arena.allocation().buffer);
+            for buffer in arenas.chain([gpu.scratch.buffer, gpu.cache.records(), gpu.cache.keys()]) { poison(gpu.stream.device, buffer, value)?; }
+            gpu.projections.poison(gpu.stream.device, value)?;
+            for (buffer, data) in kept { gpu.stream.device.run(|| gpu.stream.device.library.copy_h2d(buffer, &data))?; }
+        }
+        Ok(())
+    }
+
+    /// One matrix alone, on GPU 0, with `value` in all that the launch before has left between its steps.
+    #[cfg(test)]
+    pub(super) fn project(&self, layer: usize, matrix: super::schedule::Matrix, prefill: bool, rows: usize, input: Buffer, output: Buffer, value: u8) -> Result<()> {
+        let gpu = self.lead();
+        self.drain()?;
+        gpu.projections.poison(gpu.stream.device, value)?;
+        let route = if prefill { Route::Prefill } else { self.decode_route };
+        // SAFETY: the caller drains the stream before it frees or reads them.
+        gpu.stream.device.run(|| unsafe { gpu.projections.launch(&gpu.weights, matrix_shape(&self.cfg, layer, matrix, 1), layer, matrix, route, rows,
+            input, None, output, gpu.stream.raw) })
+    }
+
     /// The whole buffer behind an operand on GPU `n`.
     pub fn buffer(&self, n: usize, wave: usize, buf: Buf) -> Result<Buffer> {
         let gpu = &self.gpus[n];
@@ -645,6 +679,16 @@ impl<'a> Gpu<'a> {
         self.upload(table, bytes(&lists))?;
         Ok(counts)
     }
+}
+
+/// Nothing may be queued that uses `buffer`.
+#[cfg(test)]
+pub(super) fn poison(device: Device<'_>, buffer: Buffer, value: u8) -> Result<()> {
+    let part = vec![value; buffer.bytes.min(16 << 20)];
+    device.run(|| (0..buffer.bytes).step_by(part.len()).try_for_each(|at| {
+        let bytes = part.len().min(buffer.bytes - at);
+        device.library.copy_h2d(view(buffer, at, bytes)?, &part[..bytes])
+    }))
 }
 
 fn named(arena: &DeviceArena<'_, arena_class::ReadWrite>, name: &str) -> Result<Buffer> {

@@ -81,6 +81,8 @@ fn serve_media(command: &mut Commands) -> Option<ServeMedia<'_>> {
             vision: &mut args.vision, audio: None }),
         Commands::ServeGlmf(args) => Some(ServeMedia { snapshot: &args.engine.snapshot,
             vision: &mut args.vision, audio: None }),
+        Commands::ServeGlm54(args) => Some(ServeMedia { snapshot: &args.engine.snapshot,
+            vision: &mut args.engine.media.vision, audio: None }),
         _ => None,
     }
 }
@@ -90,6 +92,8 @@ fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut c
     match command {
         Commands::ServeGlmf(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
         Commands::GlmfGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
+        Commands::ServeGlm54(args) => Some((&args.engine.snapshot, &mut args.engine.attention, None)),
+        Commands::Glm54Golden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, None)),
         Commands::ServeGlm(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
         Commands::GlmGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
         Commands::ServeKimi(args) => Some((&args.snapshot, &mut args.attention, args.exlr8_manifest.as_deref())),
@@ -158,6 +162,8 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
         Commands::GlmGolden(args) => ("glm5", &mut args.engine.attention.attention_precision),
         Commands::ServeGlmf(args) => ("glm5_flash", &mut args.engine.attention.attention_precision),
         Commands::GlmfGolden(args) => ("glm5_flash", &mut args.engine.attention.attention_precision),
+        Commands::ServeGlm54(args) => ("glm54", &mut args.engine.attention.attention_precision),
+        Commands::Glm54Golden(args) => ("glm54", &mut args.engine.attention.attention_precision),
         Commands::ServeMimo(args) => ("mimo_v2", &mut args.engine.attention_precision),
         Commands::MimoGolden(args) => ("mimo_v2", &mut args.engine.attention_precision),
         Commands::ServeQwen4(args) => ("qwen4", &mut args.engine.attention_precision),
@@ -209,6 +215,8 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         Commands::ServeDsv4(args) => Some(("deepseek_v4", &args.prefix)),
         Commands::ServeGlm(args) => Some(("glm5", &args.prefix)),
         Commands::ServeGlmf(args) => Some(("glm5_flash", &args.prefix)),
+        Commands::ServeGlm54(args) => Some(("glm54", &args.engine.prefix)),
+        Commands::Glm54Golden(args) => Some(("glm54", &args.engine.prefix)),
         Commands::ServeMimo(args) => Some(("mimo_v2", &args.prefix)),
         Commands::ServeQwen4(args) => Some(("qwen4", &args.prefix)),
         Commands::ServeQwen35(args) => Some(("qwen3_5", &args.prefix)),
@@ -669,6 +677,8 @@ mod media_defaults_tests {
             ("serve-dsv4", "deepseek_v4", vec![]),
             ("serve-glm", "glm5", vec![]),
             ("serve-glmf", "glm5_flash", vec![]),
+            ("serve-glm54", "glm54", vec![]),
+            ("glm54-golden", "glm54", vec![]),
             ("serve-mimo", "mimo_v2", vec![]),
             ("serve-qwen4", "qwen4", vec![]),
             ("serve-qwen35", "qwen3_5", vec![]),
@@ -925,9 +935,9 @@ async fn run() -> Result<()> {
         args.memory = memory;
     } else if let Some(cap) = policy.gpu_cap {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
-            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
+            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
-            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
+            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Glm54Golden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
         cuteafd_ffi::set_coordinator_gpu_budget(cap)?;
         tracing::info!(bytes = cap, "installed per-GPU memory cap; SM count and L2 unchanged");
@@ -953,7 +963,7 @@ async fn run() -> Result<()> {
             shared::memory_report::monitor("expertd", std::time::Duration::from_secs(10));
             shared::thermal::monitor("expertd");
         }
-        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_)
+        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_)
         | Commands::ServeGlm(_) | Commands::ServeDsv4(_) => {
             shared::host_heap::start();
             tracing::info!(target: "cuteafd::fabric", source = "sparknest", status = cuteafd_transport::traffic::storage_status(), "local storage traffic source");
@@ -1007,6 +1017,8 @@ async fn run() -> Result<()> {
         Commands::ServeQwen35(args) => families::qwen3_5::serve::run_serve(args).await,
         Commands::ServeQwen4(args) => families::qwen4::serve::run_serve(args).await,
         Commands::ServeGlmf(args) => families::glm5_flash::serve::run_serve(args).await,
+        Commands::ServeGlm54(args) => families::glm54::serve::run(args).await,
+        Commands::Glm54Golden(args) => families::glm54::golden::run_golden(args).await,
         Commands::ServeGlm(args) => families::glm5::serve::run_serve(args).await,
         Commands::ServeDsv4(args) => families::deepseek_v4::serve::run_serve(args).await,
         Commands::Fabric(args) => {

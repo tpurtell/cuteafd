@@ -45,7 +45,7 @@ release_check_attention_placement() {
     *:lfm3) release_die "LFM3 supports heads attention only (1 RTX or 2 RTX TP2); context and layers are not implemented" ;;
     layers:hy4_flash) release_die "hy4_flash supports context (2-GPU default) or explicit heads attention; layers is not implemented" ;;
     layers:hy4) release_die "hy4 supports context (2-GPU default) or explicit heads attention; layers is not implemented" ;;
-    auto:*|heads:*|context:glm5|context:glm5_flash|context:deepseek_v4|context:hy4_flash|context:hy4|layers:qwen4|layers:qwen3_5) ;;
+    auto:*|heads:*|context:glm5|context:glm5_flash|context:glm54|context:deepseek_v4|context:hy4_flash|context:hy4|layers:qwen4|layers:qwen3_5) ;;
     # K4/P7 qualified explicit layers; context remains the recorded auto default.
     # The planner still requires the selected image's executor and native programs.
     layers:glm5|layers:glm5_flash)

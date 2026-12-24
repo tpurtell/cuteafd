@@ -804,6 +804,7 @@ dependencies = [
  "cuteafd-loader-ernie55-flash",
  "cuteafd-loader-glm5",
  "cuteafd-loader-glm5-flash",
+ "cuteafd-loader-glm54",
  "cuteafd-loader-hy4",
  "cuteafd-loader-inkling2",
  "cuteafd-loader-io",
@@ -1139,6 +1140,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "clap",
  "cuteafd-api",
  "cuteafd-bench",
  "cuteafd-core",
@@ -1152,7 +1154,9 @@ dependencies = [
  "cuteafd-loader-plan",
  "cuteafd-transport",
  "serde_json",
+ "sha2",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 

@@ -4,14 +4,19 @@ pub mod backend;
 pub mod draft;
 pub mod engine;
 pub mod experts;
+pub mod golden;
 pub mod host;
+pub mod media;
 pub mod memory;
+pub mod options;
 pub mod owners;
 pub mod prefill;
 pub mod prefix;
 pub mod programs;
 pub mod projections;
 pub mod schedule;
+pub mod serve;
+pub mod startup;
 pub mod tables;
 pub mod weights;
 pub mod window;
@@ -20,6 +25,8 @@ pub mod window;
 mod fixture_tests;
 #[cfg(test)]
 mod library_tests;
+#[cfg(test)]
+mod media_tests;
 #[cfg(test)]
 mod prefix_points_tests;
 #[cfg(test)]
