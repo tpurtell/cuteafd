@@ -1,7 +1,7 @@
 //! A small GLM-5.4 with random weights on one card, compared with the reference of #1211 after every logical layer.
 //! The kernels run at their real widths; the experts are a stand-in that both sides compute.
 use super::{
-    engine::{poison, Engine, ExpertCall, Part, Plan, StepHost},
+    engine::{poison, Engine, Frame, ExpertCall, Part, Plan, StepHost},
     memory::row_bytes,
     prefix::{Placement, Prefix},
     schedule::{Buf, Op},
@@ -18,7 +18,7 @@ use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
-use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::{Path, PathBuf}, rc::Rc};
 
 const UNIT: usize = 1024;
 const DECODE: usize = 64;
@@ -94,6 +94,7 @@ impl Prompt {
 
 struct Host<'e, 'a> {
     engine: &'e Engine<'a>,
+    wave: usize,
     tokens: Vec<u32>,
     media: MediaChunk,
     /// By boundary.
@@ -101,6 +102,47 @@ struct Host<'e, 'a> {
     /// By logical layer.
     routes: BTreeMap<usize, Vec<i32>>,
     logits: Vec<u8>,
+    /// Two cards: the first boundary at which they have another residual stream.
+    differs: Option<String>,
+}
+
+/// Both cards have the same bits in the first `rows` rows of `buf`; or how many values differ, by how much, and where.
+fn same_on_both(engine: &Engine<'_>, wave: usize, buf: Buf, rows: usize) -> Result<()> {
+    let row = super::memory::row_bytes(&engine.cfg, buf, 2).context("a buffer without rows")?;
+    let [first, second] = [0, 1].map(|gpu| -> Result<Vec<u8>> {
+        let mut out = vec![0; rows * row];
+        engine.gpus[gpu].stream.copy_d2h(&mut out, view(engine.buffer(gpu, wave, buf)?, 0, rows * row)?)?;
+        Ok(out)
+    });
+    let (first, second) = (first?, second?);
+    if first == second { return Ok(()); }
+    let at = first.chunks_exact(2).zip(second.chunks_exact(2)).enumerate().filter(|(_, (a, b))| a != b).map(|(at, _)| at).collect::<Vec<_>>();
+    let most = from_bf16(&first).iter().zip(from_bf16(&second)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    let (rows_of, columns_of) = (at.iter().map(|at| at / (row / 2)).collect::<BTreeSet<_>>(), at.iter().map(|at| at % (row / 2)).collect::<BTreeSet<_>>());
+    let range = |of: &BTreeSet<usize>| format!("{} between {:?} and {:?}", of.len(), of.first(), of.last());
+    anyhow::bail!("{buf:?}: {} of {} values differ, by at most {most} if they are BF16; rows {}, columns {}; first [{}, {}]", at.len(), first.len() / 2,
+        range(&rows_of), range(&columns_of), at[0] / (row / 2), at[0] % (row / 2))
+}
+
+/// Runs the launches of `frame` one by one, up to the first after which the cards have other bits.
+fn first_difference(engine: &Engine<'_>, frame: &Frame, wave: usize, host: &mut Host<'_, '_>) -> Result<String> {
+    let rows = host.tokens.len();
+    for (at, op) in engine.list(frame).ops.iter().enumerate() {
+        engine.run(frame, at..at + 1, host)?;
+        if op.lead_only() { continue; }
+        // What a launch gives that both cards have as a whole.
+        let given = match op {
+            Op::Program { pointers, .. } => pointers.iter().filter(|(name, _)| ["residual", "out", "q_resid", "output_indices"].contains(name)).map(|&(_, buf)| buf).collect(),
+            Op::Project { output, .. } | Op::Join { output, .. } => vec![*output],
+            Op::SelectRoutes { .. } => vec![Buf::RouteIds, Buf::RouteWeights],
+            Op::Share => vec![Buf::Hidden],
+            _ => Vec::new(),
+        };
+        for buf in given.into_iter().filter(|buf| matches!(buf, Buf::Hidden | Buf::Input | Buf::Delta | Buf::QueryResidual | Buf::Topk | Buf::RouteIds | Buf::RouteWeights)) {
+            if let Err(error) = same_on_both(engine, wave, buf, rows) { return Ok(format!("one by one: first after launch {at}, {op:?}: {error}")); }
+        }
+    }
+    Ok("one by one: no difference".into())
 }
 
 impl Host<'_, '_> {
@@ -135,6 +177,10 @@ impl StepHost for Host<'_, '_> {
         unsafe { self.engine.gpus[call.gpu].stream.device.library.copy_h2d_ordered(call.out, &to_bf16(&out), stream) }
     }
     fn tap(&mut self, boundary: usize, hidden: Buffer, rows: usize, _: *mut c_void) -> Result<()> {
+        // Behind the last layer only card 0 goes on.
+        if self.engine.gpus.len() == 2 && self.differs.is_none() && boundary < self.engine.lists.decode.layers.len() {
+            self.differs = same_on_both(self.engine, self.wave, Buf::Hidden, rows).err().map(|error| format!("before layer {boundary}: {error}"));
+        }
         let state = self.read(0, hidden, rows * self.engine.cfg.hidden * 2)?;
         self.states.insert(boundary, state);
         Ok(())
@@ -319,6 +365,19 @@ struct Run { states: BTreeMap<usize, Vec<u8>>, logits: Vec<u8> }
 struct Model<'a> { engine: Engine<'a>, window: WindowPool, layers: usize }
 
 impl Model<'_> {
+    /// The comparison of two cards after every step notices one changed value on card 1.
+    fn sees_another_value(&self) -> Result<()> {
+        let gpu = &self.engine.gpus[1];
+        let one = view(self.engine.buffer(1, 0, Buf::Delta)?, 2 * self.engine.cfg.hidden + 6, 2)?;
+        let mut value = [0; 2];
+        gpu.stream.copy_d2h(&mut value, one)?;
+        gpu.stream.device.run(|| gpu.stream.device.library.copy_h2d(one, &[value[0] ^ 1, value[1]]))?;
+        let error = same_on_both(&self.engine, 0, Buf::Delta, 2).err().context("another value on one card is not noticed")?.to_string();
+        ensure!(error.contains(": 1 of ") && error.ends_with("first [1, 3]"), "{error}");
+        println!("another value on one card: noticed");
+        Ok(())
+    }
+
     /// The pages of a quarter of the pool. On two GPUs their numbers alternate between them, as those of the pool do.
     fn pages(&self, slot: usize) -> Vec<u32> {
         let each = self.engine.layout.history_pages * self.engine.gpus.len() / 4;
@@ -332,13 +391,18 @@ impl Model<'_> {
         let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
         let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans, tokens.len())? };
-        let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(start..start + keep), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
+        let wave = if prefill { frame_wave() } else { 0 };
+        let new = || Ok::<_, anyhow::Error>(Host { engine, wave, tokens: tokens.to_vec(), media: prompt.features(start..start + keep), states: BTreeMap::new(),
+            routes: BTreeMap::new(), logits: Vec::new(), differs: None });
+        let mut host = new()?;
         engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut host)?;
         if engine.gpus.len() == 2 {
-            // Each card has the whole residual stream, with the same bits.
-            for buf in [Buf::Hidden, Buf::Delta] {
-                let read = |gpu| host.read(gpu, engine.buffer(gpu, if prefill { frame_wave() } else { 0 }, buf)?, tokens.len() * engine.cfg.hidden * 2);
-                ensure!(read(0)? == read(1)?, "the two cards have another {buf:?} after {} rows from {start}", tokens.len());
+            // Only card 0 adds what the last layer gives to the residual stream: that is part of the last norm.
+            let last = || same_on_both(engine, wave, Buf::Delta, tokens.len()).err().map(|error| format!("after the last layer: {error}"));
+            if let Some(differs) = host.differs.take().or_else(last) {
+                // Twice, to see whether it is always the same.
+                for _ in 0..2 { println!("{}", first_difference(engine, &frame, wave, &mut new()?)?); }
+                anyhow::bail!("the cards differ in {} rows from {start} on, {differs}", tokens.len());
             }
         }
         self.window.commit(slot, start + keep)?;
@@ -516,7 +580,8 @@ impl Model<'_> {
             engine.lead().write(frame_wave(), Buf::Positions, &positions)?;
         }
         let list = engine.list(&frame);
-        let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(rows.clone()), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
+        let mut host = Host { engine, wave: frame_wave(), tokens: tokens.to_vec(), media: prompt.features(rows.clone()), states: BTreeMap::new(), routes: BTreeMap::new(),
+            logits: Vec::new(), differs: None };
         engine.run(&frame, list.entry.clone(), &mut host)?;
         let hidden = engine.cfg.hidden;
         // A blend comes at the start of the layer after it, so such a layer takes the state before the blend.
@@ -695,7 +760,10 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, view)?;
             let engine = engine(&devices[..*gpus], &programs, &manifest, &catalog, view, core, &shape(*gpus), precision)?;
             let window = engine.window_pool(4)?;
-            Model { layers: engine.lists.decode.layers.len(), engine, window }.whole(&prompt)
+            let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
+            let run = model.whole(&prompt)?;
+            if *gpus == 2 { model.sees_another_value()?; }
+            Ok(run)
         }).collect::<Result<Vec<_>>>()?.into_iter();
         if let Some(fixture) = &fixture { fixture.forget_peer_operations(&library)?; }
         let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
@@ -749,7 +817,7 @@ fn every_encoded_matrix_matches_its_values() -> Result<()> {
             Op::Project { layer, matrix, .. } => vec![(layer, matrix)],
             Op::ProjectPair { layer, matrices, .. } => matrices.map(|matrix| (layer, matrix)).to_vec(),
             _ => Vec::new(),
-        }).collect::<std::collections::BTreeSet<_>>();
+        }).collect::<BTreeSet<_>>();
         for (layer, matrix) in used.into_iter().filter(|&(layer, _)| layer < 2) {
             let name = super::weights::matrix(&cfg, layer, matrix);
             // The two parts of the joined matrix are no tensor of the package.
