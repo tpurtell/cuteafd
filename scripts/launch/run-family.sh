@@ -3099,8 +3099,8 @@ if [[ $serve == serve-dsv4 || $serve == serve-glm || $serve == serve-mimo ]]; th
     *) family_args+=("$onboard_flag" "$local_layers") ;;
   esac
 fi
-# GLM 5.3 / ML4 and GLM Flash MLA records: Rust resolves MLA_KV_CACHE. GLM Flash serves fp8
-# (default), bf16, i8, i4 and the opt-in BMS pages i4m (MlaKvLayout::glm_flash). GLM 5.3 / ML4
+# GLM 5.3 / ML4, GLM-5.4 and GLM Flash MLA records: Rust resolves MLA_KV_CACHE. GLM Flash serves fp8
+# (default), bf16, i8, i4 and the opt-in BMS pages i4m (MlaKvLayout::glm_flash). GLM 5.3 / ML4 and GLM-5.4
 # serve fp8 (default), bf16, i8, i8:i8, i4, i4:i8 and the opt-in BMS pages i4m, i4m:i8
 # (MlaKvLayout::glm). Serve takes
 # the record the deployment plan names (below). ML4's mtp_dspark ring (an MLA drafter,

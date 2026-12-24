@@ -7319,8 +7319,22 @@ def test_glm54_serves_images_where_the_plan_says(tmp_path):
     assert _kv_flag(plan, "--vision") == "auto" and _kv_flag(serve, "--vision") == "rtx:1"
 
 
+@pytest.mark.parametrize("record", ["i4m", "i4m:i8"])
+def test_glm54_block_records_leave_graphs_and_waves_to_their_defaults(tmp_path, record):
+    keys = f"RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\nMLA_KV_CACHE={record}\n"
+    result, serve, plan = _glm54_launch(tmp_path / "served", keys, extra_env={"STUB_K2_KERNELS": "1"})
+    assert result.returncode == 0, result.stderr
+    assert _kv_flag(serve, "--mla-kv-cache") == _kv_flag(plan, "--mla-kv-cache") == record
+    assert "--prefill-waves" not in plan, "the plan chooses one unit at a time itself"
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(plan, "--decode-graphs")) == ("false", "off")
+    # The launcher asks the planner first, and a planner that refuses the record ends the launch.
+    result, serve, _ = _glm54_launch(tmp_path / "refused", keys)
+    assert result.returncode != 0 and f"MLA_KV_CACHE={record}: refused by the plan above; nothing was stopped" in result.stderr
+    assert not serve
+
+
 @pytest.mark.parametrize("keys,message", [
-    ("MLA_KV_CACHE=i4m\n", "MLA_KV_CACHE"),
+    ("MLA_KV_CACHE=i4mr\n", "MLA_KV_CACHE=i4mr is not a glm54 KV cache format"),
     ("SPECULATOR=mtp\n", "SPECULATOR=mtp"),
     ("SPECULATOR=dspark\n", "SPECULATOR=dspark"),
 ])
