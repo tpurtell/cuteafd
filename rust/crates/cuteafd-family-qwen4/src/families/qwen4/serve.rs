@@ -449,7 +449,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     type Placement = super::engine::Qwen4Placement;
     type Draft = super::speculate::MtpSeq;
     type History = cuteafd_loader_qwen4::families::qwen4::NgramHistory;
-    type Coordinates = cuteafd_loader_qwen4::families::qwen4::RopePositions;
+    type Coordinates = cuteafd_loader_io::media::rope::RopePositions;
     type Encoder = crate::shared::qwen::Encoder;
     type Meta = super::prefix::Frontier;
     type Prefix = Qwen4Prefix<'e, 'a>;

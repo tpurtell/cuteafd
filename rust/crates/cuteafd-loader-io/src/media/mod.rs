@@ -16,6 +16,7 @@ pub mod hy4;
 pub mod muse_vision;
 pub mod perception_vision;
 mod resize;
+pub mod rope;
 mod spans;
 pub mod step5;
 pub mod vision_contracts;

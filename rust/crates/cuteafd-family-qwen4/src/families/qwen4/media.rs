@@ -320,8 +320,8 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
 }
 
 pub(super) fn rope_positions(tokens: &[u32], job: &NativeRequest, media: &RequestMedia,
-    config: &serde_json::Value) -> Result<cuteafd_loader_qwen4::families::qwen4::RopePositions> {
-    use cuteafd_loader_qwen4::{families::qwen4::ImageSpan, families::qwen4::RopePositions};
+    config: &serde_json::Value) -> Result<cuteafd_loader_io::media::rope::RopePositions> {
+    use cuteafd_loader_io::media::rope::{ImageSpan, RopePositions};
     anyhow::ensure!(media.spans().len() == job.media.len(), "Qwen rotary span count differs");
     let images = media.spans().iter().zip(&job.media).map(|(span, image)| ImageSpan {
         start: span.start, grid: [image.grid.t as usize, image.grid.h as usize, image.grid.w as usize],

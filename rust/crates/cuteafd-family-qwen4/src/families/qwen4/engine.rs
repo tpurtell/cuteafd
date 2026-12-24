@@ -389,7 +389,7 @@ pub struct Qwen4Placement {
     pub history: NgramHistory,
     /// Request metadata from native ids/span grids, recomputed on prefix restore.
     /// Never radix keys; rotary coordinates never change logical cache rows.
-    pub rope: cuteafd_loader_qwen4::families::qwen4::RopePositions,
+    pub rope: cuteafd_loader_io::media::rope::RopePositions,
     pub media: Option<cuteafd_engine::media::RequestMedia>,
 }
 
@@ -1118,7 +1118,8 @@ mod tests {
 
     #[test]
     fn image_rotary_metadata_leaves_logical_slots_and_native_ple_history_unchanged() {
-        use cuteafd_loader_qwen4::{families::qwen4::ImageSpan, families::qwen4::NgramHistory, families::qwen4::RopePositions};
+        use cuteafd_loader_io::media::rope::{ImageSpan, RopePositions};
+        use cuteafd_loader_qwen4::families::qwen4::NgramHistory;
         let ids = [10, 248053, 248056, 248056, 248056, 248056, 248056, 248056, 248054];
         let images = [ImageSpan { start: 2, grid: [1, 4, 6] }];
         let hasher = NgramHasher::from_config(248_320, 20_000_000, 3, 8, 0, 1234, 248044);

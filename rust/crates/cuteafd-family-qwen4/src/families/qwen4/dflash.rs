@@ -739,7 +739,7 @@ mod tests {
             mtp_frontier: std::cell::Cell::new(0),
             mtp_snapshot_pending: std::cell::Cell::new(false),
             history: cuteafd_loader_qwen4::families::qwen4::NgramHistory(Vec::new()),
-            rope: cuteafd_loader_qwen4::families::qwen4::RopePositions::default(),
+            rope: cuteafd_loader_io::media::rope::RopePositions::default(),
             media: None,
         };
         let mut p0 = placement(0, 22);
@@ -866,7 +866,7 @@ mod tests {
             mtp_frontier: std::cell::Cell::new(0),
             mtp_snapshot_pending: std::cell::Cell::new(false),
             history: cuteafd_loader_qwen4::families::qwen4::NgramHistory(Vec::new()),
-            rope: cuteafd_loader_qwen4::families::qwen4::RopePositions::default(),
+            rope: cuteafd_loader_io::media::rope::RopePositions::default(),
             media: None,
         };
         let mut committed = vec![SlotCommit::default(); 3];
