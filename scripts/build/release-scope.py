@@ -882,38 +882,46 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
     for row in policies:
         require(all(row.get(key) and 'dense_trellis_k6_' + row[key] in names for key in ('a8_decode_input', 'a8_decode_program')),
                 f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
-    # Only the bucketed decode graphs of Muse-Glimmer and GLM-5.4 run live twins of them.
-    if prefix in ('glimmer', 'glm54') and any(name.startswith(f'dense_trellis_k6_trellis_{prefix}_') and name.endswith('_live') for name in names):
-        # By size: a matrix that several families share has the name of the first one in the build.
-        sizes = {tuple(matrix) for matrix in matrices}
-        twins = {row.get(key) for row in dense.get('row_policies', []) for key in ('a8_decode_input', 'a8_decode_program')
-                 if (row['input_features'], row['output_features'], row['sharded_side'], row.get('bits', 6), row['codebook']) in sizes}
-        twins |= {stack[key] for stack in stacks for key in ('input_program', 'core_program', 'output_program')}
-        absent = sorted(name for name in twins if f'dense_trellis_k6_{name}_live' not in names)
-        require(not absent, f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode live twin of {absent}')
+    # Only Muse-Glimmer's bucketed decode graphs run live twins of them.
+    if prefix == 'glimmer' and any(name.startswith('dense_trellis_k6_trellis_glimmer_') and name.endswith('_live') for name in names):
+        for row in policies:
+            for key in ('a8_decode_input', 'a8_decode_program'):
+                require('dense_trellis_k6_' + row[key] + '_live' in names,
+                        'PROGRAMS.json missing glimmer FITQ dense INT8 decode live twin')
+
+
+# Its decode graphs run only live twins of the dense INT8 decode programs; the engine refuses a build without one.
+FITQ_DENSE_A8_DECODE_LIVE_ONLY = ('glm54',)
 
 
 def check_fitq_dense_int8_decode(needs, dense, programs, families=None):
     """Every family of the build, or each one of `families`, has all dense INT8 decode programs it needs. Its cards don't
     matter, and an entry counts by its size and code, as in the engine: families with an equal matrix share one, under
-    any of their names."""
+    any of their names. A family in FITQ_DENSE_A8_DECODE_LIVE_ONLY also needs the live twin of all three steps."""
     names = {p.get('name') for p in programs if p.get('family') == 'dense_trellis_k6'}
 
-    def complete(row, *keys):
-        return all(row.get(key) and 'dense_trellis_k6_' + row[key] in names for key in keys)
+    def complete(row, *keys, twin):
+        return all(row.get(key) and f'dense_trellis_k6_{row[key]}{twin}' in names for key in keys)
 
-    matrices = {(row.get('input_features'), row.get('output_features'), row.get('sharded_side'), row.get('bits', 6),
-                 row.get('codebook')) for row in dense.get('row_policies', [])
-                if complete(row, 'a8_decode_input', 'a8_decode_program', 'output_program')}
-    stacks = {(row['input_features'], tuple(row['output_widths']), row['bits'], row['codebook'])
-              for row in dense.get('a8_decode_stacks', []) if complete(row, 'input_program', 'core_program', 'output_program')}
+    def listed(twin):
+        matrices = {(row.get('input_features'), row.get('output_features'), row.get('sharded_side'), row.get('bits', 6),
+                     row.get('codebook')) for row in dense.get('row_policies', [])
+                    if complete(row, 'a8_decode_input', 'a8_decode_program', 'output_program', twin=twin)}
+        stacks = {(row['input_features'], tuple(row['output_widths']), row['bits'], row['codebook'])
+                  for row in dense.get('a8_decode_stacks', [])
+                  if complete(row, 'input_program', 'core_program', 'output_program', twin=twin)}
+        return matrices, stacks
+
+    exact, live = listed(''), listed('_live')
     problems = []
     for family in [name for name in dense.get('architectures', []) if name in needs] if families is None else families:
         need = needs[family]
-        absent = [f'{k} x {n} side {side} {bits} bits {book}' for k, n, side, bits, book in need['matrices']
-                  if (k, n, side, bits, book) not in matrices]
-        absent += [f'stack {k} x {"+".join(map(str, widths))} {bits} bits {book}' for k, widths, bits, book in need['stacks']
-                   if (k, tuple(widths), bits, book) not in stacks]
+        absent = []
+        for (matrices, stacks), twin in ((exact, ''), (live, 'live twin of '))[:1 + (family in FITQ_DENSE_A8_DECODE_LIVE_ONLY)]:
+            absent += [f'{twin}{k} x {n} side {side} {bits} bits {book}' for k, n, side, bits, book in need['matrices']
+                       if (k, n, side, bits, book) not in matrices]
+            absent += [f'{twin}stack {k} x {"+".join(map(str, widths))} {bits} bits {book}'
+                       for k, widths, bits, book in need['stacks'] if (k, tuple(widths), bits, book) not in stacks]
         absent += [name for name in need['companions'] if 'dense_trellis_k6_' + name not in names]
         if absent:
             problems.append(f'{family} ({len(absent)}): {"; ".join(absent)}')

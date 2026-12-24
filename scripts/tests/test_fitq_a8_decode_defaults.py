@@ -267,6 +267,18 @@ def test_release_scope_verifies_published_routed_fitq_a8_decode_variants():
     release.check_default_fitq_routed_a8_decode("exl3-nemochonk_nano-slotL-fitq", slot_meta, ["rtx-tp1"])
 
 
+def _glm54_live(dense, families, header, monkeypatch):
+    """The live twins of a build of `families` with GLM-5.4: those of the exporter, and the output steps that
+    live_programs/glm54.py adds."""
+    with monkeypatch.context() as patch:
+        patch.setattr(dense, "_probed", lambda name: True)
+        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(families)}, families, live_families=("glm54",))
+    shapes = {(k, n) for _, k, n, side in dense.GLM54_SHAPES if dense.output_dtype(k, n, side) == "bf16"}
+    return {item[1] for item in work if item[1].endswith("_live")} | {
+        row["output_program"] + "_live" for row in header["row_policies"]
+        if (row["input_features"], row["output_features"]) in shapes and row["output_program"].endswith("_bf16")}
+
+
 def _build_of(dense, families, monkeypatch, codes=()):
     """The dense part of the PROGRAMS.json that the exporter's work list gives for these families, with the codes on
     request; nothing is compiled."""
@@ -278,6 +290,8 @@ def _build_of(dense, families, monkeypatch, codes=()):
         dense.add_fitq_extra_codes(work, header, families, codes)
     dense.add_fitq_a8_decode(work, header, families)
     names = {item[1] for item in work} | {row["output_program"] for row in header["row_policies"]}
+    if "glm54" in families:
+        names |= _glm54_live(dense, families, header, monkeypatch)
     return header, [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in sorted(names)]
 
 
@@ -379,23 +393,44 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
     with pytest.raises(ValueError, match=r"need: qwen4moe \(1\): qwen4moe_shared_act_joined$"):
         release.check_fitq_dense_int8_decode(
             needs, header, [p for p in programs if not p["name"].endswith("qwen4moe_shared_act_joined")])
-    # Bucketed decode graphs run live twins of the same programs: Muse-Glimmer's and GLM-5.4's. GLM-5.4 shares matrices with
-    # GLM 5.x, so in a build of both they have that family's name.
+    # Bucketed decode graphs run live twins of the same programs: Muse-Glimmer's if the build has any, GLM-5.4's always.
     assert dense.FITQ_A8_DECODE_LIVE_CONSUMERS == ("glimmer", "glm54")
     monkeypatch.setattr(dense, "_probed", lambda name: True)
-    shared = ("glm", *families)
-    for built, consumer, count in ((families, "glimmer", 15), (families, "glm54", 52), (shared, "glm54", 52)):
-        header, programs = _build_of(dense, built, monkeypatch)
-        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(built)}, built, live_families=(consumer,))
-        live = ["dense_trellis_k6_" + item[1] for item in work if item[1].endswith("_live")]
-        assert len(live) == count, (consumer, len(live))
-        assert any(name.startswith("dense_trellis_k6_trellis_glm_") for name in live) == (built is shared)
-        programs += [{"family": "dense_trellis_k6", "name": name} for name in live]
-        release.check_default_fitq_dense_a8_decode(alone[consumer], needs, header, programs)
-        for name in live:
-            with pytest.raises(ValueError, match=f"missing {consumer} FITQ dense INT8 decode live twin"):
-                release.check_default_fitq_dense_a8_decode(
-                    alone[consumer], needs, header, [p for p in programs if p["name"] != name])
+    header, programs = _build_of(dense, families, monkeypatch)
+    dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(families)}, families, live_families=("glimmer",))
+    live = ["dense_trellis_k6_" + item[1] for item in work if item[1].endswith("_live")]
+    assert len(live) == 15
+    programs += [{"family": "dense_trellis_k6", "name": name} for name in live]
+    release.check_default_fitq_dense_a8_decode(alone["glimmer"], needs, header, programs)
+    for name in live:
+        with pytest.raises(ValueError, match="missing glimmer FITQ dense INT8 decode live twin"):
+            release.check_default_fitq_dense_a8_decode(
+                alone["glimmer"], needs, header, [p for p in programs if p["name"] != name])
+
+
+@pytest.mark.parametrize("built", [("glm54",), ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer"),
+                                   ("glm", "glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")], ids=["alone", "all", "shared"])
+def test_glm54_needs_the_live_twin_of_every_step_under_any_name(monkeypatch, built):
+    """Its engine opens the live input, core and output step of every matrix and stack. GLM-5.4 shares matrices with GLM 5.x,
+    so in a build of both they have that family's name (#4531)."""
+    release = _load_module("fitq_a8_decode_release_live", RELEASE_SCOPE)
+    dense = _load_module("fitq_a8_live_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    needs = release.fitq_dense_int8_decode(ROOT)
+    header, programs = _build_of(dense, built, monkeypatch)
+    live = [p["name"] for p in programs if p["name"].endswith("_live")]
+    outputs = [name for name in live if re.search(r"trellis_output_n\d+_bf16_live$", name)]
+    # 52 of the exporter, and the output step of each of the six widths.
+    assert (len(live), len(outputs)) == (58, 6)
+    assert any(name.startswith("dense_trellis_k6_trellis_glm_") for name in live) == ("glm" in built)
+    checks = (lambda programs: release.check_fitq_dense_int8_decode(needs, header, programs),
+              lambda programs: release.check_default_fitq_dense_a8_decode("glm54", {"glm54": needs["glm54"]}, header, programs))
+    for check in checks:
+        check(programs)
+        for gone in ([name] for name in live):
+            with pytest.raises(ValueError, match=r"families need: glm54 \(\d+\): live twin of "):
+                check([p for p in programs if p["name"] not in gone])
+        with pytest.raises(ValueError, match=r"families need: glm54 \(32\): live twin of "):
+            check([p for p in programs if p["name"] not in live])
 
 
 FITQ_CONFIGS = sorted(path.stem for path in (ROOT / "examples/configs").glob("*fitq*.config"))

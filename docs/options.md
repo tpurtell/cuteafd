@@ -1958,7 +1958,7 @@ independent of `EXL3_PREFILL` and takes the same form:
 | --- | --- |
 | `auto` (default) | GLM-5.4 uses INT8 for the dense core and the experts and has no fallback: a build that lacks any required program is refused, even if it has none of them. The joined programs of `gate_proj` and `up_proj` are required too. Qwen4 MoE uses INT8 for the dense core and routed experts when the launch supports it and the scratch fits. Muse-Glimmer FITQ 2.0 and Hy4-flash use INT8 for the dense core. Hy4-flash experts use 16 bits. For the INT8 paths of these other families, a build with none of the required programs runs at 16 bits and logs the reason. If only some programs are present, startup fails and names the missing ones. Required programs include Qwen4 stacks and active expert capacities, and Muse-Glimmer `*_a8_decode_live` twins when bucketed graphs are active. Hy4-flash charges INT8 scratch without a memory fallback. Other families use 16 bits. |
 | `int8` | INT8 in the dense core (and in the routed experts on MoE models), or the launch is refused. It never falls back to 16 bits. |
-| `exact` | 16 bits. The launch is the same with or without INT8 decode programs in the package. |
+| `exact` | 16 bits. The launch is the same with or without INT8 decode programs in the package. GLM-5.4 refuses it, because its experts run in INT8 only; `core:exact,rtx:int8` decodes its dense core in 16 bits. |
 
 The plan resolves `auto` once: `resolved_settings.exl3_decode` holds the result and, for 16 bits, the reason. The
 launcher prints both and passes the result to the server. A server started without the launcher resolves `auto` with the
