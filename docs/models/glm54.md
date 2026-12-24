@@ -53,6 +53,12 @@ GLM-5.4 activations in prefill: dense core INT8, routed experts INT8; LM head 16
 GLM-5.4 activations in decode: dense core INT8, routed experts INT8; LM head 16 bits
 ```
 
+**Speed of INT8 decode depends on the build.** With other models in the build, as in a release, these matrices take
+another route through the same kernel than in a build of GLM-5.4 alone: the attention output (two cards: 6 bits at every
+row count, 8 bits up to 16 and from 49 rows; one card: 8 bits from 49 rows), and from 17 rows (6 bits) or 49 rows (8 bits)
+the dense layers' down projection and, on one card, `q_b`. The kernel is built to give the same bits on every route.
+What it costs is not measured yet (#1258), so say which build a speed was measured with.
+
 **Replies of the Sparks** are BF16. `SPARK_DECODE_REPLY_FORMAT=fp8` or `nvfp4` compresses those of decode, with release
 builds only; neither has been measured. NVFP4 cuts off values above 2,688, FP8 does not. Replies of prefill can't be
 compressed, because INT8 prefill adds the experts up inside its own program: `SPARK_PREFILL_REPLY_FORMAT=fp8` or `nvfp4`
