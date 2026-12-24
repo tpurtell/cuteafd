@@ -1,0 +1,377 @@
+use super::*;
+use crate::families::glm54::{admission::*, draft::DraftRequest, launch::LaunchRequest, testing, Catalog, Launch};
+use cuteafd_core::MlaKvLayout;
+use cuteafd_loader_placement::plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}, fitq_decode, fitq_prefill};
+use cuteafd_loader_plan::plan::MediaMode;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const GIB: u64 = 1 << 30;
+/// An RTX PRO 6000 and a Spark, as the planner sees them.
+const CARD: u64 = 95 * GIB;
+const SPARK: u64 = 115 * GIB;
+
+pub(crate) struct Package {
+    _dir: tempfile::TempDir,
+    pub checkpoint: Checkpoint,
+    pub catalog: Catalog,
+    pub programs: PathBuf,
+    pub drafter: PathBuf,
+}
+
+/// The two packages: experts at 4 bits (338 GiB) and at 3 bits (253 GiB).
+pub(crate) fn package(code: &'static str) -> &'static Package {
+    static FQ4: OnceLock<Package> = OnceLock::new();
+    static FQ3: OnceLock<Package> = OnceLock::new();
+    let cell = match code { "fq4" => &FQ4, "fq3" => &FQ3, _ => unreachable!() };
+    cell.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let [model, programs, drafter] = ["model", "programs", "drafter"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            path
+        });
+        testing::write_experts(&model, match code { "fq4" => |_| "fq4", _ => |_| "fq3" });
+        testing::write_drafter(&drafter);
+        let view = CheckpointView::select(&model, CoreView::Original).unwrap();
+        let catalog = Catalog::open(&view).unwrap();
+        let programs = testing::install(&programs, &catalog.cfg, catalog.routed_programs(&view).unwrap(),
+            exported_scratch);
+        Package { checkpoint: Checkpoint::open_view(&view).unwrap(), catalog, programs, drafter, _dir: dir }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Case {
+    code: &'static str,
+    kv: MlaKvLayout,
+    gpus: usize,
+    sparks: usize,
+    context: usize,
+    sequences: usize,
+    /// The drafter in BF16, which converts nothing on the card.
+    plain_draft: bool,
+}
+
+const CASE: Case = Case { code: "fq4", kv: MlaKvLayout::Fp8, gpus: 1, sparks: 4, context: 1 << 20, sequences: 16,
+    plain_draft: false };
+
+impl Case {
+    fn launch(self) -> anyhow::Result<Launch> {
+        let package = package(self.code);
+        let mut catalog = package.catalog.clone();
+        catalog.cfg = catalog.cfg.with_kv_cache(self.kv);
+        let request = LaunchRequest { programs: &package.programs, sms: &[188, 188][..self.gpus], sparks: self.sparks, decode_rows: 64,
+            prefill_rows: 2752, waves: if self.sparks == 0 { 1 } else { 3 }, context: self.context, sequences: self.sequences,
+            prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO };
+        let view = package.checkpoint.view.as_ref().unwrap();
+        if self.kv == MlaKvLayout::Fp8 { return Launch::open(view, Arc::new(catalog), &request); }
+        // Other records have programs of their own.
+        let dir = package.programs.with_file_name(format!("programs-{}", self.kv));
+        std::fs::create_dir_all(&dir)?;
+        let programs = testing::install(&dir, &catalog.cfg, catalog.routed_programs(view)?, exported_scratch);
+        Launch::open(view, Arc::new(catalog), &LaunchRequest { programs: &programs, ..request })
+    }
+
+    /// Its facts, which several tests share.
+    fn inputs(self) -> Arc<Glm54Inputs> {
+        static KNOWN: Mutex<Vec<(Case, Arc<OnceLock<Arc<Glm54Inputs>>>)>> = Mutex::new(Vec::new());
+        let cell = {
+            let mut known = KNOWN.lock().unwrap();
+            match known.iter().find(|(case, _)| *case == self) {
+                Some((_, cell)) => cell.clone(),
+                None => { known.push((self, Default::default())); known.last().unwrap().1.clone() }
+            }
+        };
+        cell.get_or_init(|| Arc::new(self.gather())).clone()
+    }
+
+    fn gather(self) -> Glm54Inputs {
+        let package = package(self.code);
+        let launch = self.launch().unwrap();
+        gather(&FactsRequest {
+            checkpoint: &package.checkpoint,
+            launch: &launch,
+            cards: Cards::Planned(vec![CARD; self.gpus]),
+            sparks: vec![SPARK; self.sparks],
+            explicit_context: false,
+            pool_tokens: None,
+            target_pool_tokens: None,
+            draft: Some(DraftRequest { snapshot: &package.drafter, home: if self.gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 },
+                context_slots: 20, sequences: 8, fp8: self.plain_draft.then_some(false), kv_cache: cuteafd_core::WindowedPlaneKvLayout::Fp8, sms: 188 }),
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+            host: (256 * GIB, 240 * GIB),
+            host_cache_bytes: None,
+            prefix_entries: 32,
+            prefix_mark_budget: GIB,
+            prefix_slots: Some(24),
+            replies: SparkReplyFormats::default(),
+            decode_graphs: true,
+            expert_usage: true,
+            resident_weight_limit: None,
+        }).unwrap()
+    }
+}
+
+fn admit(inputs: &Glm54Inputs) -> Result<Admitted, Refusal> {
+    inputs.admit(inputs.request(Onboard::Auto, SparkReplyFormats::default()))
+}
+
+/// The scratch of the largest programs in the build of #1202, 2026-12-24. The most a launch binds is the indexer's.
+fn exported_scratch(name: &str) -> usize {
+    match name {
+        "glm54_index_topk_prefill_m4096" => INDEX_PREFILL_SCRATCH,
+        "glm54_scored_index_topk_decode_m64" => 257 << 20,
+        _ => 1 << 20,
+    }
+}
+
+const INDEX_PREFILL_SCRATCH: usize = 742_556_672;
+
+/// The size of every allocation of a solved launch by its name. Two of one name would be one byte charged twice.
+fn owners(solved: &ResolvedPlan) -> BTreeMap<&str, u64> {
+    let mut out = BTreeMap::new();
+    for owner in solved.facts.allocations.iter().filter(|owner| owner.view.is_none()) {
+        assert!(out.insert(owner.id.as_str(), owner.bytes).is_none(), "{} twice", owner.id);
+    }
+    out
+}
+
+fn admitted(case: Case) -> (Arc<Glm54Inputs>, Admitted) {
+    let inputs = case.inputs();
+    let admitted = admit(&inputs).unwrap();
+    (inputs, admitted)
+}
+
+/// What the driver takes for one allocation that grows with the pool.
+fn rounded(bytes: usize) -> u64 { (bytes as u64).next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES) }
+
+#[test]
+fn every_layout_is_planned_or_refused_for_the_right_reason() {
+    for (code, half_bits) in [("fq4", 8), ("fq3", 6)] {
+        // 75 layers of 256 experts with three matrices of 2048 x 6144: 337.5 and 253.1 GiB.
+        let tiles = 75 * 256 * 3 * 2048 * 6144 * half_bits / 16;
+        for (gpus, sparks) in [(1, 0), (1, 2), (1, 4), (2, 0), (2, 2), (2, 4)] {
+            let case = Case { code, gpus, sparks, ..CASE };
+            let inputs = case.inputs();
+            let full = match (gpus, sparks) { (_, 0) => Some("rtx0"), (1, 2) if code != "fq3" => Some("spark0"), _ => None };
+            if let Some(full) = full {
+                let error = admit(&inputs).unwrap_err().to_string();
+                assert!(error.contains(&format!("memory budget '{full}'")), "{code} {gpus}+{sparks}: {error}");
+                continue;
+            }
+            let Admitted { placement, solved } = admit(&inputs).unwrap();
+            let held = placement.onboard_layers;
+            // Two Sparks have room for 215 GiB of experts beside what they need to run; the cards hold the rest.
+            assert_eq!(held > 0, gpus == 2 || sparks == 2, "{code} {gpus}+{sparks}: {held}");
+            let mut first = inputs.routed[..held].to_vec();
+            first.sort_unstable();
+            let on_cards = placement.layers.iter().enumerate().filter(|(_, layer)| !matches!(layer.experts, ExpertHome::Spark | ExpertHome::Dense))
+                .map(|(layer, _)| layer).collect::<Vec<_>>();
+            assert_eq!(on_cards, first);
+            assert!(on_cards.iter().take(28).all(|layer| (26..54).contains(layer)), "looped layers go first: {on_cards:?}");
+            assert!(placement.pool_tokens >= 262_144 && placement.pool_tokens % (64 * gpus as u64) == 0);
+            // Every expert is in one place: together they take the package's size, and up to 6 GiB for row scales, and
+            // for signs that every rank keeps.
+            let on_sparks: u64 = inputs.spark_experts[held].iter().map(|rank| rank.experts).sum();
+            let on_cards = if held == 0 { 0 } else { inputs.card_experts.arenas.iter().map(|card| card[held - 1].bytes() as u64).sum() };
+            let more = (on_sparks + on_cards).checked_sub(tiles).unwrap();
+            assert!(more < 6 * GIB, "{code} {gpus}+{sparks}: {more} bytes beside the codes");
+            if (gpus, sparks) == (1, 4) {
+                let launch = case.launch().unwrap();
+                assert_eq!(launch.accounting(0).unwrap().routed_matrix_bytes.tiles * 4, tiles);
+                assert_eq!(launch.expert_bits().unwrap(), half_bits as f64 / 2.0);
+            }
+            owners(&solved);
+        }
+    }
+}
+
+/// One card and two Sparks need the package with 3-bit experts. At 4 bits both Sparks lack the same, and the card is full.
+#[test]
+fn a_launch_that_does_not_fit_says_what_each_device_lacks() {
+    let inputs = Case { sparks: 2, ..CASE }.inputs();
+    let request = inputs.request(Onboard::Auto, SparkReplyFormats::default());
+    let short = inputs.shortfall(request.clone()).unwrap().unwrap();
+    let at = |held| inputs.shortfall(Request { onboard: Pin::Exact(held as u64), ..request.clone() }).unwrap().unwrap().missing;
+    assert_eq!(short.missing, at(short.held));
+    assert_eq!(short.missing.iter().map(|(budget, _)| budget.as_str()).collect::<Vec<_>>(), ["spark0", "spark1"]);
+    assert!(at(short.held + 1).iter().any(|(budget, _)| budget == "rtx0"));
+    // Half of a layer lies on each Spark: 256 experts x 3 matrices x 2048 x 6144 / 2 bytes, halved, and its scales and signs.
+    let layer = at(short.held - 1)[0].1 - short.missing[0].1;
+    assert!((2_415_919_104..2_500_000_000).contains(&layer), "{layer}");
+    assert!(short.to_string().contains("spark0 lacks ") && short.to_string().contains(" GiB and spark1 lacks "), "{short}");
+
+    let fits = Case { code: "fq3", sparks: 2, ..CASE }.inputs();
+    assert_eq!(fits.shortfall(fits.request(Onboard::Auto, SparkReplyFormats::default())).unwrap(), None);
+    assert!(admit(&fits).unwrap().placement.pool_tokens > 262_144);
+}
+
+#[test]
+fn unsupported_layouts_are_refused_by_name() {
+    for (case, reason) in [(Case { sparks: 1, ..CASE }, "do not fit on 1 Spark"), (Case { sparks: 3, ..CASE }, "do not run on 3 Sparks"),
+        (Case { sparks: 8, ..CASE }, "not on 8")] {
+        let error = format!("{:#}", case.launch().unwrap_err());
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+/// The pool, the windows and the snapshots by hand, for 16 sequences, 64 decode rows and prefill units of 2752.
+#[test]
+fn the_cache_by_hand_in_every_format() {
+    for (kv, record) in [(MlaKvLayout::Fp8, Some(656)), (MlaKvLayout::Bf16, Some(1152)), (MlaKvLayout::I8, None), (MlaKvLayout::I4m, None)] {
+        for (gpus, sparks) in [(1, 4), (2, 4)] {
+            let (inputs, Admitted { placement, solved }) = admitted(Case { kv, gpus, sparks, ..CASE });
+            let page = inputs.cfg.page_bytes();
+            if let Some(record) = record { assert_eq!(page, 64 * record, "{kv:?}"); }
+            // Two cards share the pool, so each has one page of a pair.
+            let pages = placement.pool_tokens as usize / (64 * gpus);
+            // Window pages of 16 sequences with room for the rows of a unit: see `cache::tests::sizes_by_hand`.
+            let window = [106, 61][gpus - 1];
+            // A snapshot: 3 pages of a sequence, of which a card of two has 2 at most.
+            let snapshot = [3, 2][gpus - 1] * 28 * page + if kv.is_bms() { 106 * 64 * 512 * 2 } else { 0 };
+            let owners = owners(&solved);
+            for gpu in 0..gpus {
+                let owner = |name: &str| owners[format!("glm54.cache.{gpu}.{name}").as_str()];
+                assert_eq!(owner("kv"), rounded((78 * (pages + 1) + 28 * window) * page), "{kv:?} {gpus}");
+                assert_eq!(owner("index"), rounded(21 * (pages + 1) * 64 * 132), "{kv:?} {gpus}");
+                assert_eq!(owner("marks"), 24 * snapshot as u64, "{kv:?} {gpus}");
+                let seals = owners.keys().filter(|id| id.starts_with(&format!("glm54.bms.{gpu}.seal.")) && !id.ends_with(".upload")).count();
+                assert_eq!(seals, if kv.is_bms() { 2 * gpus } else { 0 });
+            }
+        }
+    }
+}
+
+/// The largest buffers that only two cards have, and the joined selections that both cycles read.
+#[test]
+fn the_exchange_and_the_joined_selections_by_hand() {
+    let (inputs, Admitted { placement, solved }) = admitted(Case { gpus: 2, ..CASE });
+    let owners = owners(&solved);
+    let (rows, half) = (2752, 2752 * 6144 * 4);
+    for gpu in 0..2 {
+        assert_eq!(owners[format!("glm54.peer.{gpu}.recv.attention").as_str()], half);
+        // The shared expert's half and the routed experts' half.
+        assert_eq!(owners[format!("glm54.peer.{gpu}.recv.ffn").as_str()], 2 * half);
+        assert_eq!(owners[format!("glm54.scratch.{gpu}").as_str()], INDEX_PREFILL_SCRATCH as u64);
+        // The check keeps 8 routes of 8 bytes per row, unit and call. All of these layers are called twice.
+        let held = placement.onboard_layers;
+        assert!((1..=28).contains(&held));
+        assert!(placement.summary().contains(&format!("({}..{})", 26, 26 + held)), "{}", placement.summary());
+        assert_eq!(owners[format!("glm54.routes.{gpu}.check.{held}").as_str()], 2 * held as u64 * 3 * rows * 8 * 8);
+        // Seven lists of 2048 + 128 positions with their lengths, per unit in flight and for decode.
+        for (wave, layout) in &inputs.steps[gpu].waves {
+            let rows = if wave.to_string() == "decode" { 64 } else { rows };
+            let lists = layout.views().iter().filter(|(name, _)| name.starts_with("loop_")).map(|(_, view)| view.bytes() as u64).sum::<u64>();
+            assert_eq!(lists, rows * 7 * (2176 * 4 + 4), "{wave}");
+            assert_eq!(owners[layout.id()], layout.bytes() as u64);
+        }
+        assert_eq!(inputs.steps[gpu].waves.len(), 4);
+    }
+}
+
+/// What the engine reports of a card: every buffer it sizes from the shared layouts.
+fn reported(inputs: &Glm54Inputs, cache: impl Fn(usize) -> CacheLayout, marks: usize, pages: usize) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for gpu in 0..inputs.gpus() {
+        let cache = cache(pages);
+        out.insert(format!("glm54.cache.{gpu}.kv"), rounded(cache.bytes().unwrap()));
+        out.insert(format!("glm54.cache.{gpu}.index"), rounded(cache.index_bytes().unwrap()));
+        out.insert(format!("glm54.cache.{gpu}.marks"), (marks * MarkLayout::new(&inputs.cfg, inputs.gpus()).bytes().unwrap()) as u64);
+        let steps = StepShape { gpu, ..inputs.shape }.layout(&inputs.cfg).unwrap();
+        for arena in std::iter::once(&steps.step).chain(steps.waves.iter().chain(&steps.uploads).map(|(_, arena)| arena)) {
+            out.insert(arena.id().to_owned(), arena.bytes() as u64);
+        }
+        out.insert(inputs.dense.cards[gpu].arena.id().to_owned(), inputs.dense.cards[gpu].arena.bytes() as u64);
+    }
+    out
+}
+
+/// Receipts of everything the plan has when it serves, each at an address of its own, with the reported sizes.
+fn receipts(solved: &ResolvedPlan, mut reported: BTreeMap<String, u64>) -> Vec<Receipt> {
+    let (mut next, mut at) = (1u64 << 40, BTreeMap::new());
+    let live = solved.facts.allocations.iter().filter(|owner| owner.lifetime.contains(Phase::Ready, solved.facts.phase_order));
+    let (views, roots): (Vec<_>, Vec<_>) = live.cloned().partition(|owner| owner.view.is_some());
+    let mut out = Vec::new();
+    for mut allocation in roots {
+        if let Some(bytes) = reported.remove(&allocation.id) { allocation.bytes = bytes; }
+        let address = next.next_multiple_of(allocation.alignment.max(1));
+        next = address + allocation.bytes;
+        at.insert(allocation.id.clone(), address);
+        out.push(Receipt { allocation, address });
+    }
+    assert!(reported.is_empty(), "the plan has no {:?}", reported.keys());
+    out.extend(views.into_iter().map(|allocation| {
+        let view = allocation.view.as_ref().unwrap();
+        let address = at[&view.backing] + view.offset;
+        Receipt { allocation, address }
+    }));
+    out
+}
+
+/// Plan and engine agree to the byte, and an engine that sizes the window wrongly is caught.
+#[test]
+fn the_plan_reconciles_with_what_the_engine_reports() {
+    for (gpus, sparks) in [(1, 4), (2, 2)] {
+        let (inputs, Admitted { placement, solved }) = admitted(Case { gpus, sparks, plain_draft: true, ..CASE });
+        let pages = placement.pool_tokens as usize / (64 * gpus);
+        let check = |sequences: usize, rows: usize, marks: usize| {
+            let cache = |pages| CacheLayout::new(&inputs.cfg, gpus, pages, sequences, rows).unwrap();
+            reconcile(&solved, Phase::Ready, &receipts(&solved, reported(&inputs, cache, marks, pages)))
+        };
+        check(16, 2752, 24).unwrap();
+        for (mistake, sequences, rows, marks, owner) in [
+            ("one window for the card, not one per sequence", 1, 2752, 24, "kv"),
+            ("no room for a prefill unit", 16, 64, 24, "kv"),
+            ("one snapshot less", 16, 2752, 23, "marks"),
+        ] {
+            let error = check(sequences, rows, marks).expect_err(mistake).to_string();
+            assert!(error.contains(&format!("Contract(\"glm54.cache.0.{owner}\")")), "{mistake}: {error}");
+        }
+        // The tower has an owner of its own; reported a second time, it is refused like any other owner.
+        let mut twice = receipts(&solved, BTreeMap::new());
+        twice.push(twice[0].clone());
+        assert!(reconcile(&solved, Phase::Ready, &twice).unwrap_err().to_string().contains("Duplicate"));
+    }
+}
+
+/// The package has the tower's 347 tensors, and neither the dense weights nor their loader count one of them.
+#[test]
+fn the_dense_core_holds_nothing_of_the_tower_the_drafter_or_the_experts() {
+    let package = package("fq4");
+    assert_eq!(package.checkpoint.tensors.iter().filter(|tensor| tensor.meta.name.contains("visual.")).count(), 347);
+    let launch = Case { gpus: 2, ..CASE }.launch().unwrap();
+    for card in &launch.dense.cards {
+        for name in card.arena.views().keys() {
+            assert!(!["visual.", ".mlp.experts.", "layers.78."].iter().any(|other| name.contains(other)), "{name}");
+        }
+    }
+}
+
+#[test]
+fn decode_graphs_scale_with_the_layers_of_a_step() {
+    let plan = Case::launch(CASE).unwrap().plan;
+    let mib = |gpus, gpu, rows| {
+        let set = graph_working_set(&plan, gpus, gpu, rows);
+        [set.w1, set.step_growth, set.capture_growth].map(|bytes| bytes >> 20)
+    };
+    // 174 x 106 / 78 = 236.5 and 24 x 106 / 78 = 32.6, in steps of 2 MiB.
+    assert_eq!(mib(1, 0, 64), [238, 34, 4]);
+    assert_eq!(mib(1, 0, 8), mib(1, 0, 64));
+    assert_eq!(mib(2, 1, 64), [482, 56, 4]);
+}
+
+/// After the 28 looped layers the cards take the others from the first one on, which leaves a gap.
+#[test]
+fn a_gap_in_the_layers_on_the_cards_is_named() {
+    let inputs = Case { gpus: 2, sparks: 2, ..CASE }.inputs();
+    let mut placement = admit(&inputs).unwrap().placement;
+    for (layer, assignment) in placement.layers.iter_mut().enumerate() {
+        if layer >= 3 { assignment.experts = if layer < 5 || (26..54).contains(&layer) { ExpertHome::RtxTp2 } else { ExpertHome::Spark }; }
+    }
+    placement.tp2 = Some(Tp2Range { first: 3, layers: 30, peak_bytes: [0; 2] });
+    assert!(placement.summary().contains("halves ([3, 4, 26, 27, "), "{}", placement.summary());
+}
