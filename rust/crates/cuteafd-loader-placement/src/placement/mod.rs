@@ -663,8 +663,9 @@ pub struct Placement {
     pub residual: Vec<ResidualHome>,
     /// Every residual move the layer modes imply, in execution order.
     pub hops: Vec<Hop>,
-    /// TP2 RTX expert halves (placement PR 4): one contiguous range of routed
-    /// layers whose halves live on both GPUs, with each GPU's arena peak.
+    /// TP2 RTX expert halves (placement PR 4): the first and the number of the
+    /// routed layers whose halves live on both GPUs, with each GPU's arena peak.
+    /// The per-layer `experts` homes say which layers those are; they may have gaps.
     pub tp2: Option<Tp2Range>,
     /// Independently placed draft/MTP expert residency (for example, Qwen4 MoE's
     /// native layer-40 MTP arena held whole on rank 0 across 1-RTX and 2-RTX).
@@ -741,8 +742,14 @@ impl Placement {
             hops.push_str(&format!("; direct-input residual hops [{}] (no extra receive storage)", direct.join(", ")));
         }
         if let Some(t) = self.tp2 {
-            return format!("attention {attention}; pool {} tokens{counterfactual}; onboard {} RTX expert layers: rtx0/rtx1: {} TP2 expert layer halves ({}..{}); arenas [{}, {}] B; TP1 dSpark {} B{hops}",
-                self.pool_tokens, self.onboard_layers, t.layers, t.first, t.first + t.layers,
+            let end = t.first + t.layers;
+            let halves = self.layers.iter().enumerate().filter_map(|(layer, a)| (a.experts == ExpertHome::RtxTp2).then_some(layer))
+                .collect::<Vec<_>>();
+            // A family may give the cards other layers than the first ones.
+            let halves = if halves.iter().all(|layer| (t.first..end).contains(layer)) { format!("{}..{end}", t.first) }
+                else { format!("{halves:?}") };
+            return format!("attention {attention}; pool {} tokens{counterfactual}; onboard {} RTX expert layers: rtx0/rtx1: {} TP2 expert layer halves ({halves}); arenas [{}, {}] B; TP1 dSpark {} B{hops}",
+                self.pool_tokens, self.onboard_layers, t.layers,
                 t.peak_bytes[0], t.peak_bytes[1], self.expert_ranges[0].peak_bytes);
         }
         let ranges = self.expert_ranges.iter().enumerate()

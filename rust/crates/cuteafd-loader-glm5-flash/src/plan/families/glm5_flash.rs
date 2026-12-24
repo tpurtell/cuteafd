@@ -1,5 +1,6 @@
 //! GLM 5.3 Flash (`glm5_next`): hybrid Kimi-Delta-Attention + DSA MLA with mHC.
 use anyhow::Result;
+use cuteafd_loader_io::media::vision_contracts::glm::GLM_FLASH;
 use serde_json::Value;
 
 use cuteafd_loader_plan::plan::families::{bf16, bf16_or_f32, bf16_or_fp8_block128, describe, fp8_f32_block128, leaf, require, routed_shape};
@@ -423,9 +424,7 @@ impl GlmFlash {
     }
 }
 
-pub fn glm_flash_vision_tensors() -> Vec<(String, Vec<usize>)> {
-    cuteafd_loader_io::media::vision_contracts::glm::tensors(4096)
-}
+pub fn glm_flash_vision_tensors() -> Vec<(String, Vec<usize>)> { GLM_FLASH.tensors() }
 
 /// A tensor of the vision tower, which the vision runtime loads into an allocation of its own.
 fn is_vision(name: &str) -> bool {
@@ -439,33 +438,10 @@ fn glm_flash_vision_shape(stem: &str) -> Option<Vec<usize>> {
 }
 
 pub fn glm_flash_vision_resident_weights(checkpoint: &Checkpoint) -> Result<u64, String> {
-    let config = &checkpoint.config;
-    let v = &config["vision_config"];
-    for (name, expected) in [("depth", 24), ("hidden_size", 1024), ("intermediate_size", 4096),
-        ("num_heads", 16), ("out_hidden_size", 4096), ("patch_size", 14), ("temporal_patch_size", 2),
-        ("spatial_merge_size", 2), ("projection_intermediate_size", 10240), ("in_channels", 3)] {
-        if v[name].as_u64() != Some(expected) { return Err(format!("GLM vision_config.{name} needs {expected}; add a tower kernel")); }
-    }
-    if config["model_type"] != "glm5_next" || config["text_config"]["hidden_size"] != 4096
-        || v["attention_bias"] != true || v["hidden_act"] != "silu"
-        || v["rms_norm_eps"].as_f64() != Some(1e-5) || v["swiglu_limit"].as_f64() != Some(10.0)
-        || v.get("rope_parameters").is_some_and(|rope| rope["rope_type"] != "axial" || rope["rope_theta"].as_f64() != Some(10000.0)) {
-        return Err("GLM Flash vision/LM geometry is not supported by the resident tower".into());
-    }
-    let tensors: std::collections::BTreeMap<_, _> = checkpoint.tensors.iter()
-        .filter_map(|t| t.meta.name.strip_prefix("model.visual.").map(|name| (name, &t.meta))).collect();
-    let expected = glm_flash_vision_tensors();
-    if tensors.len() != expected.len() { return Err(format!("GLM resident tower needs {} tensors, found {}", expected.len(), tensors.len())); }
-    let mut bytes = 0;
-    for (name, shape) in expected {
-        let tensor = tensors.get(name.as_str()).ok_or_else(|| format!("missing model.visual.{name}"))?;
-        if tensor.dtype != cuteafd_core::DType::Bf16 || tensor.shape != shape
-            || tensor.byte_length != (shape.iter().product::<usize>() * 2) as u64 {
-            return Err(format!("model.visual.{name} needs BF16 {shape:?}"));
-        }
-        bytes += tensor.byte_length * if shape.len() == 1 { 2 } else { 1 };
-    }
-    Ok(bytes + 64)
+    GLM_FLASH.validate(&checkpoint.config)
+        .and_then(|()| GLM_FLASH.resident_regions(checkpoint.tensors.iter().map(|t| &t.meta)))
+        .map(|regions| regions.iter().map(|(_, bytes)| *bytes as u64).sum())
+        .map_err(|error| error.to_string())
 }
 
 struct GlmFlashModel {

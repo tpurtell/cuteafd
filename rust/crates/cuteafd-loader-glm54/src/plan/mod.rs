@@ -1,8 +1,12 @@
 //! The GLM-5.4 family descriptor.
-use crate::families::glm54::{catalog, config, Catalog, GlmLoopConfig, Operand, Role, Tensor};
+use crate::families::glm54::{catalog, config, routed, window::PAGE_ROWS, CacheLayout, Catalog, GlmLoopConfig, MarkLayout, Operand,
+    Role, Tensor, WindowPages};
+mod layout;
+
 use anyhow::{Context, Result};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
+use cuteafd_loader_placement::serving_capacity::{CacheGeometryError, CacheOptions, FamilyCacheGeometry, KvPlacement, RankCacheGeometry};
 use cuteafd_loader_plan::plan::{self, family::*, family_policy::family_policy, spec::*, QuantOperand};
 
 pub struct Glm54;
@@ -10,6 +14,7 @@ pub static GLM54: Glm54 = Glm54;
 pub const ID: &str = "glm54";
 
 struct Model {
+    view: Option<CheckpointView>,
     catalog: Catalog,
     spec: ModelSpec,
 }
@@ -93,6 +98,7 @@ impl Family for Glm54 {
             last_expert_layer: Some(cfg.layers - 1),
         })
     }
+    fn fitq2_family_layout(&self) -> bool { true }
     fn fitq2_dense_slices(&self, view: &CheckpointView, ranks: usize, attention: AttentionPlacement)
         -> Result<Option<plan::fitq2::DenseSlices>> {
         Catalog::open(view)?.dense_slices(view, ranks, attention).map(Some)
@@ -110,7 +116,7 @@ impl Family for Glm54 {
         let catalog = GlmLoopConfig::from_hf(&checkpoint.config)
             .and_then(|_| Catalog::open(checkpoint.view.as_ref().context("GLM-5.4 needs a checkpoint view")?))
             .map_err(ConfigError::from_anyhow)?;
-        Ok(Box::new(Model { spec: spec(&catalog.cfg), catalog }))
+        Ok(Box::new(Model { spec: spec(&catalog.cfg), view: checkpoint.view.clone(), catalog }))
     }
     fn classify(&self, spec: &ModelSpec, name: &str) -> Option<TensorRole> {
         catalog::role(name).map(|role| component(role, spec))
@@ -124,6 +130,17 @@ impl Family for Glm54 {
 }
 
 impl Model {
+    /// What the launcher may offer: the cards and numbers of Sparks that the experts run on.
+    fn experts(&self) -> Option<ExpertContract> {
+        let view = self.view.as_ref()?;
+        let name = routed::package_name(self.catalog.routed_programs(view).ok()?);
+        Some(ExpertContract {
+            package: name.replacen("exl3-glm-", "glm:exl3-", 1),
+            block: 128,
+            spark_worlds: routed::SPARK_WORLDS.to_vec(),
+            local: Ok("GLM-5.4 FITQ 2.0 experts on 1 card, or halved on 2".into()),
+        })
+    }
     fn tensor(&self, stem: &str) -> Result<&Tensor, String> {
         [format!("{stem}.weight"), stem.to_owned()].iter().find_map(|name| self.catalog.tensors.get(name))
             .ok_or_else(|| format!("{stem} is not a tensor of GLM-5.4"))
@@ -132,6 +149,38 @@ impl Model {
 
 impl FamilyModel for Model {
     fn spec(&self) -> &ModelSpec { &self.spec }
+    fn contract_admission(&self) -> bool { true }
+    fn native_serving_admission(&self) -> bool { true }
+    fn cache_geometry(&self, options: CacheOptions) -> Result<Option<FamilyCacheGeometry>, CacheGeometryError> {
+        let gpus = options.coordinator_ranks;
+        let unsupported = |what| CacheGeometryError::Unsupported { family: ID, what };
+        if !matches!(gpus, 1 | 2) { return Err(unsupported("runs on 1 or 2 cards")); }
+        if options.native_mtp_layers > 0 { return Err(unsupported("does not run its built-in draft layer")); }
+        if gpus == 2 && !matches!(options.attention_placement, None | Some(AttentionPlacement::Context)) {
+            return Err(unsupported("splits the context on two cards (ATTENTION_PLACEMENT=context)"));
+        }
+        let cfg = self.catalog.cfg.clone().with_kv_cache(options.mla_kv);
+        let overflow = |_| CacheGeometryError::Overflow("GLM-5.4 cache");
+        // One sequence between two steps keeps the window pages of a snapshot.
+        let cache = CacheLayout::new(&cfg, gpus, 1, 1, 1).map_err(overflow)?;
+        let window = WindowPages::new(&cfg, gpus);
+        let rank = RankCacheGeometry {
+            persistent_unit_bytes: (cache.page_stride() + cache.index_page_stride()) as u64,
+            active_state_per_sequence_bytes: window.bytes(&cfg, window.mark_pages()) as u64,
+            retained_mark_bytes: MarkLayout::new(&cfg, gpus).bytes().map_err(overflow)? as u64,
+            ..Default::default()
+        };
+        Ok(Some(FamilyCacheGeometry {
+            logical_unit_rows: (PAGE_ROWS * gpus) as u64,
+            placement: if gpus == 2 { KvPlacement::PartitionedContext } else { KvPlacement::SingleDevice },
+            ranks: vec![rank; gpus],
+        }))
+    }
+    fn placement(&self, input: &plan::PlanInput, report: &mut plan::PlanReport, options: &mut plan::layout::LayoutOptions,
+        requested: plan::ExpertPlacement) -> Option<Result<cuteafd_core::memory_layout::MemoryLayout>> {
+        report.experts = self.experts();
+        Some(Ok(layout::layout(&self.catalog, input, report, options, requested)))
+    }
     fn activation(&self, layer: usize, _shared: bool) -> Option<cuteafd_core::FfnActivation> {
         (layer < self.catalog.cfg.layers).then_some(cuteafd_core::FfnActivation::SiluBf16Product { limit: None })
     }
@@ -144,3 +193,6 @@ impl FamilyModel for Model {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

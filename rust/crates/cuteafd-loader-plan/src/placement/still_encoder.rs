@@ -23,6 +23,7 @@ impl StillEncoder {
             Some("kimi_k3" | "kimi_k31") => cuteafd_loader_io::media::vision_contracts::kimi::MAX_IMAGE_TOKENS as usize,
             Some("minimax_m3_vl") => cuteafd_loader_io::media::vision_contracts::minimax::MAX_IMAGE_TOKENS,
             Some("inkling2" | "inkling2_loop" | "step5_vl") => 4096,
+            Some("glm_loop") => cuteafd_loader_io::media::GLM54_MAX_IMAGE_TOKENS,
             Some("hy_v4_flash") => cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS,
             Some("hy_v4_vl") => cuteafd_loader_io::media::vision_contracts::hy4::MAX_MERGED_ROWS,
             None if checkpoint.config.get("vision_encoder").is_some() => {

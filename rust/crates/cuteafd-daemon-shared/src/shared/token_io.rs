@@ -309,9 +309,16 @@ impl<'a> TokenEmbedding<'a> {
     /// Decode a FITQ 2.0 `int8row` table to BF16 into `owner`, on the owner's device.
     pub fn decoded(rows: Bf16Rows, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("embedding");
+        let (device, [vocab, _]) = (owner.device, rows.shape());
+        crate::shared::fitq2_staging::upload_bf16_rows(device, &rows, 0..vocab, owner.buffer)?;
+        Self::resident(rows, owner)
+    }
+
+    /// As [`Self::decoded`], for an `owner` that already holds the decoded table.
+    pub fn resident(rows: Bf16Rows, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
         let (device, [vocab, hidden]) = (owner.device, rows.shape());
         ensure!(rows.row_step() == 1, "an embedding is read row by row");
-        crate::shared::fitq2_staging::upload_bf16_rows(device, &rows, 0..vocab, owner.buffer)?;
+        ensure!(owner.buffer.bytes == vocab * hidden * 2, "a decoded embedding of {} bytes for [{vocab}, {hidden}]", owner.buffer.bytes);
         Ok(Self { library: device.library, vocab, hidden, rows: TableRows::Decoded(rows),
             table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
     }
